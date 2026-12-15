@@ -11,26 +11,96 @@ use term_contracts::{
 };
 use term_platform::{GroupHandle, StopPhase};
 
+/// `recorded` is confirmed absent in this boot: gone, or its pid is another
+/// process now. An unreadable process is not an absence.
+#[cfg(target_os = "macos")]
+fn confirmed_absent(recorded: &term_contracts::ids::ProcessIdentity) -> bool {
+    use term_platform::identity::{boot_id, process_identity_checked};
+    recorded.boot_id == boot_id()
+        && matches!(
+            process_identity_checked(recorded.pid),
+            Ok(now) if now.as_ref().is_none_or(|now| !now.same_process(recorded))
+        )
+}
+
+/// What the kernel said about the recorded root's pid on Linux.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidState {
+    /// A live process holds the pid; `same` tells whether it is the recorded one.
+    Live { same: bool },
+    /// `/proc/<pid>/stat` is readable, but the entry is a zombie or dead.
+    Exited,
+    /// No entry, and `kill(pid, 0)` reports ESRCH: nothing holds the pid.
+    Gone,
+    /// Anything else: an unreadable entry (hidepid), another errno, no pid.
+    Unknown,
+}
+
+/// `stat` is the `/proc/<pid>/stat` read and `live` the identity read from it.
+/// A missing entry is also what a hidden process looks like, so only the
+/// kernel's own answer (`probe`) settles that case.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn pid_state(
+    stat: io::Result<String>,
+    live: Option<term_contracts::ids::ProcessIdentity>,
+    recorded: &term_contracts::ids::ProcessIdentity,
+    probe: impl FnOnce() -> io::Result<()>,
+) -> PidState {
+    match (stat, live) {
+        (Ok(_), Some(now)) => PidState::Live {
+            same: now.same_process(recorded),
+        },
+        (Ok(_), None) => PidState::Exited,
+        (Err(error), None) if error.kind() == io::ErrorKind::NotFound => match probe() {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => PidState::Gone,
+            _ => PidState::Unknown,
+        },
+        _ => PidState::Unknown,
+    }
+}
+
+/// Only positive evidence counts: another live process holds the pid, or
+/// nothing does. Everything else keeps the group under observation.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn confirmed_gone(state: PidState) -> bool {
+    matches!(state, PidState::Live { same: false } | PidState::Gone)
+}
+
+/// Compiled for the unit tests on every Unix so this Mac can run it: there
+/// `/proc` does not exist and only the kernel's half of the rule is exercised.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn linux_confirmed_absent(recorded: &term_contracts::ids::ProcessIdentity) -> bool {
+    confirmed_gone(pid_state(
+        std::fs::read_to_string(format!("/proc/{}/stat", recorded.pid)),
+        term_platform::identity::process_identity(recorded.pid),
+        recorded,
+        || {
+            let pid = i32::try_from(recorded.pid)
+                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            // SAFETY: signal 0 is never delivered; it only asks whether the pid exists.
+            if unsafe { libc::kill(pid, 0) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+    ))
+}
+
 /// The guardian that alone could prove this group empty is gone, and so is the
 /// root it watched: both confirmed absent in this boot (an unreadable process
 /// is not an absence). Its descendants are then beyond any daemon's sight.
 #[cfg(target_os = "macos")]
 fn guardian_and_root_gone(record: &ExecRecord) -> bool {
     use term_contracts::workload::GroupRecoveryIdentity::MacosGuardian;
-    use term_platform::identity::{boot_id, boot_id_reliable, process_identity_checked};
+    use term_platform::identity::boot_id_reliable;
     let (Some(root), Some(MacosGuardian { guardian, .. })) =
         (&record.identity, &record.group_identity)
     else {
         return false;
     };
-    boot_id_reliable()
-        && [guardian, root].into_iter().all(|recorded| {
-            recorded.boot_id == boot_id()
-                && matches!(
-                    process_identity_checked(recorded.pid),
-                    Ok(now) if now.as_ref().is_none_or(|now| !now.same_process(recorded))
-                )
-        })
+    boot_id_reliable() && [guardian, root].into_iter().all(confirmed_absent)
 }
 
 /// Pinned-handle budget shared by recovered and stranded entries so the
@@ -466,6 +536,22 @@ impl ExecSupervisor {
                     return Ok(true);
                 }
                 let action = self.inner.persistence.recovered_action(record)?;
+                // The root already ended, so only leftovers remain: nothing of
+                // the run is still working, and a live daemon stops those at
+                // close. Only macOS and Linux can tell an absence from an
+                // unreadable process; elsewhere the group is still watched.
+                #[cfg(target_os = "macos")]
+                let action = if record.identity.as_ref().is_some_and(confirmed_absent) {
+                    RecoveredAction::Stop
+                } else {
+                    action
+                };
+                #[cfg(target_os = "linux")]
+                let action = if record.identity.as_ref().is_some_and(linux_confirmed_absent) {
+                    RecoveredAction::Stop
+                } else {
+                    action
+                };
                 // A reboot of this machine took the root together with the guardian
                 // or cgroup that could prove its exit; asking for that group would
                 // fail for ever. Another machine's boot id proves nothing.
@@ -599,6 +685,103 @@ mod tests {
     use term_contracts::workload::GroupRecoveryIdentity;
     use term_core::{AdmissionConfig, AdmissionHost};
     use term_platform::group::mock::{MockMember, MockPlatform};
+
+    /// The Linux rule runs here too: every branch is decided from the two
+    /// kernel answers, so this Mac can tell which ones count as absence.
+    #[cfg(unix)]
+    #[test]
+    fn only_positive_evidence_counts_as_an_absent_root() {
+        use term_contracts::ids::ProcessIdentity;
+        let recorded = ProcessIdentity {
+            pid: 7,
+            start_token: "recorded".into(),
+            boot_id: "boot".into(),
+        };
+        let live = |token: &str| {
+            Some(ProcessIdentity {
+                start_token: token.into(),
+                ..recorded.clone()
+            })
+        };
+        let state = |stat: Result<&str, io::ErrorKind>,
+                     live: Option<ProcessIdentity>,
+                     probe: Result<(), i32>| {
+            pid_state(
+                stat.map(str::to_string).map_err(io::Error::from),
+                live,
+                &recorded,
+                || probe.map_err(io::Error::from_raw_os_error),
+            )
+        };
+        let missing = Err(io::ErrorKind::NotFound);
+        assert_eq!(state(missing, None, Err(libc::ESRCH)), PidState::Gone);
+        assert_eq!(state(missing, None, Ok(())), PidState::Unknown);
+        assert_eq!(state(missing, None, Err(libc::EPERM)), PidState::Unknown);
+        assert_eq!(
+            state(Err(io::ErrorKind::PermissionDenied), None, Err(libc::ESRCH)),
+            PidState::Unknown,
+            "an unreadable entry is never settled by a probe"
+        );
+        assert_eq!(
+            state(Ok(""), live("another-start"), Ok(())),
+            PidState::Live { same: false }
+        );
+        assert_eq!(
+            state(Ok(""), live("recorded"), Ok(())),
+            PidState::Live { same: true }
+        );
+        assert_eq!(state(Ok(""), None, Ok(())), PidState::Exited);
+        for state in [PidState::Gone, PidState::Live { same: false }] {
+            assert!(confirmed_gone(state), "{state:?}");
+        }
+        for state in [
+            PidState::Live { same: true },
+            PidState::Exited,
+            PidState::Unknown,
+        ] {
+            assert!(!confirmed_gone(state), "{state:?}");
+        }
+    }
+
+    /// The Linux probe against real pids: a live root is never absent, a pid
+    /// nothing holds is, and a zombie or an impossible pid number stays under
+    /// observation.
+    #[cfg(unix)]
+    #[test]
+    fn the_linux_probe_asks_the_kernel_about_real_pids() {
+        use term_contracts::ids::ProcessIdentity;
+        let with_pid = |pid: u32| ProcessIdentity {
+            pid,
+            start_token: "another-start".into(),
+            boot_id: term_platform::identity::boot_id(),
+        };
+        let me = term_platform::identity::process_identity(std::process::id()).unwrap();
+        assert!(!linux_confirmed_absent(&me), "a live root is never absent");
+        // Linux reads the live entry and sees the other start token; this Mac
+        // has no `/proc` and keeps observing instead.
+        assert_eq!(
+            linux_confirmed_absent(&with_pid(me.pid)),
+            cfg!(target_os = "linux")
+        );
+        let mut zombie = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        zombie.kill().unwrap();
+        assert!(
+            !linux_confirmed_absent(&with_pid(zombie.id())),
+            "a zombie is not gone"
+        );
+        zombie.wait().unwrap();
+        assert!(
+            linux_confirmed_absent(&with_pid(2_000_000_000)),
+            "nothing holds this pid"
+        );
+        assert!(
+            !linux_confirmed_absent(&with_pid(u32::MAX)),
+            "no such pid number"
+        );
+    }
 
     fn stranded_supervisor(platform: Arc<MockPlatform>) -> ExecSupervisor {
         supervisor_with(

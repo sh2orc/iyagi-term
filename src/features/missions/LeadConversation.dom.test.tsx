@@ -616,6 +616,49 @@ describe("LeadConversation 계획 카드와 빈 상태", () => {
   });
 });
 
+describe("스트리밍 대화 렌더링", () => {
+  it("다른 메시지와 미션 revision이 바뀌어도 기존 메시지는 다시 렌더하지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    const first = fakeMessage(mission.id, "agent", {
+      body_ref: await uploadMockText(client, "첫 응답"), created_at: "2026-09-13T01:00:00.000Z", run_id: run.id,
+    });
+    const second = fakeMessage(mission.id, "agent", {
+      body_ref: await uploadMockText(client, "둘째 응답"), created_at: "2026-09-13T02:00:00.000Z",
+    });
+    seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [first, second] });
+    const opened = vi.fn();
+    const view = (current: typeof mission) => <LeadConversation mission={current}
+      onOpenRun={() => opened(current.revision)} onStartFollowUp={() => undefined} />;
+    const handle = renderUi(view(mission));
+    await flushAsync(6);
+    const hours = vi.spyOn(Date.prototype, "getHours");
+    try {
+      for (let i = 0; i < 3; i++) {
+        const body = await uploadMockText(client, `chunk-${i}`);
+        act(() => {
+          seedStore({ messages: [{ ...second, body_ref: body }] });
+          handle.rerender(view({ ...mission, revision: String(i + 2) }));
+        });
+        await flushAsync(5);
+      }
+      const rendersFor = (message: typeof first) => hours.mock.contexts.filter(date =>
+        date instanceof Date && date.getTime() === Date.parse(message.created_at)).length;
+      expect(rendersFor(first)).toBe(0);
+      expect(rendersFor(second)).toBeGreaterThan(0);
+      click(handle.container.querySelector(`#mission-message-${first.id} [data-testid=msg-run-link]`)!);
+      expect(opened).toHaveBeenLastCalledWith("4");
+      expect(handle.container.querySelector(`#mission-message-${second.id}`)?.textContent).toContain("chunk-2");
+      expect(handle.container.querySelector(`#mission-message-${first.id}`)?.textContent).toContain("첫 응답");
+    } finally {
+      hours.mockRestore();
+      handle.unmount();
+    }
+  });
+});
+
 describe("긴 대화 첫 입력 성능", () => {
   it("복구가 늦어도 세션 전환 후 첫 입력을 바로 반영한다", async () => {
     const client = installMockClient();

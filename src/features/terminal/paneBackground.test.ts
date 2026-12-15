@@ -102,6 +102,7 @@ describe("agentTintKey", () => {
     expect(agentTintKey(agent("codex", "gpt-5.6-sol"))).toBe("codex");
     expect(agentTintKey(agent("opencode"))).toBe("opencode");
     expect(agentTintKey(agent("kimi"))).toBe("kimi");
+    expect(agentTintKey(agent("mcode"))).toBe("mcode");
   });
   it("모르는 에이전트와 미감지는 null", () => {
     expect(agentTintKey(agent("cursor"))).toBeNull();
@@ -143,6 +144,18 @@ describe("paneBackgroundColor", () => {
       .toBe(tintedSurface(DARK, DEFAULT_AGENT_TINTS.kimi));
     expect(paneBackgroundColor(prefs({ agentBackgroundColors: colors }), { custom: null, agent: kimi }, DARK))
       .toBe(tintedSurface(DARK, "#ff00ff"));
+  });
+  it("MiniMax Code도 pane마다 구분되는 색조를 쓰고 사용자 지정 색을 따른다", () => {
+    const mcode = agent("mcode");
+    const colors = { ...DEFAULT_AGENT_TINTS, mcode: "#ff00ff" };
+    expect(paneBackgroundColor(prefs(), { custom: null, agent: mcode }, DARK))
+      .toBe(tintedSurface(DARK, DEFAULT_AGENT_TINTS.mcode));
+    expect(paneBackgroundColor(prefs({ agentBackgroundColors: colors }), { custom: null, agent: mcode }, DARK))
+      .toBe(tintedSurface(DARK, "#ff00ff"));
+    // Kimi·Codex 사이 자리라 다른 에이전트와 같은 면이면 pane을 구분할 수 없다.
+    const others = Object.entries(DEFAULT_AGENT_TINTS).filter(([key]) => key !== "mcode")
+      .map(([, tint]) => tintedSurface(DARK, tint));
+    expect(others).not.toContain(paneBackgroundColor(prefs(), { custom: null, agent: mcode }, DARK));
   });
 });
 

@@ -6,6 +6,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../i18n";
 import type { SessionController } from "../features/terminal/sessionController";
 import { makeLeaf } from "../features/terminal/splitTree";
 import { usePreferences } from "../store/preferences";
@@ -181,6 +182,33 @@ describe("ModalHost", () => {
       opener.remove();
       act(() => useWorkbenchStore.setState({ panes, focusedLeafId }));
     }
+  });
+
+  it("프로젝트 이름이 UTF-8 128바이트를 넘으면 사유를 알리고 줄이면 복구한다", async () => {
+    const projects = {
+      id: "default", name: "Default", failed: () => false, subscribe: () => () => undefined,
+      list: async () => [], open: vi.fn(), save: vi.fn(), remove: vi.fn(),
+    };
+    render({ projects: projects as unknown as SessionController["projects"] });
+    await act(async () => { useWorkbenchStore.getState().openModal({ kind: "projects" }); });
+    const input = host.querySelector<HTMLInputElement>("#project-name")!;
+    const setName = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    setName("한".repeat(43));
+    const problem = host.querySelector<HTMLElement>("#project-name-length");
+    expect(problem?.textContent).toBe(t("project.nameTooLong", { bytes: 129 }));
+    expect(input.getAttribute("aria-describedby")?.split(" ")).toContain(problem!.id);
+    expect(input.getAttribute("aria-errormessage")).toBe(problem!.id);
+    const save = [...host.querySelectorAll("button")].find(button => button.textContent === t("project.save"))!;
+    expect(save.disabled).toBe(true);
+
+    setName("한".repeat(42));
+    expect(host.querySelector("#project-name-length")).toBeNull();
+    expect(input.hasAttribute("aria-errormessage")).toBe(false);
+    expect(input.getAttribute("aria-invalid")).toBe("false");
+    expect(save.disabled).toBe(false);
   });
 
   it.each<[ModalState]>([

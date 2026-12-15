@@ -122,6 +122,8 @@ fn validate_provider(base_url: &str, model: &str) -> Result<(), RpcError> {
         base_url: base_url.to_owned(),
         model: model.to_owned(),
         api_key: None,
+        label: None,
+        mode: None,
     }
     .validate()
     .map_err(|_| issue("version_provider"))?;

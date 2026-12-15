@@ -110,6 +110,11 @@ export function CommandLibrary(props: Props) {
   }, [page]);
   const count = page?.total ?? total;
   const rows = page?.entries.slice(start - offset, start - offset + 18) ?? [];
+  const emptySearch = !!page && count === 0 && query.trim().length > 0;
+  const changeQuery = (value: string) => {
+    setQuery(safeCommand(value)); setSelected(0); setTop(0); setTotal(0);
+    if (list.current) list.current.scrollTop = 0;
+  };
   const keyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || !count) return;
     const box = list.current!;
@@ -138,17 +143,18 @@ export function CommandLibrary(props: Props) {
       aria-errormessage={query === masked ? id + "-status" : undefined}
       aria-controls="library-list" aria-expanded="true" aria-autocomplete="list"
       aria-activedescendant={rows[selected - start] ? "library-item-" + selected : undefined}
-      onKeyDown={keyDown} onChange={e => {
-        setQuery(safeCommand(e.target.value)); setSelected(0); setTop(0); setTotal(0);
-        if (list.current) list.current.scrollTop = 0;
-      }} />
+      onKeyDown={keyDown} onChange={e => changeQuery(e.target.value)} />
     {query === masked ? <p id={id + "-status"} role="alert">{t("library.palette_sensitive")}</p> :
       failed ? <p role="alert"><span id={id + "-status"}>{t("library.error")}</span> <button type="button" onClick={() => {
       input.current?.focus(); reload();
     }}>{t("library.retry")}</button></p> :
       <p id={id + "-status"} role="status">{!page ? t("library.loading") :
         !count ? t(query.trim() ? "library.none" : view.scope === "recent" ? "library.noRecent" : "library.noTemplates")
-          : t("library.count", { n: count })}</p>}
+          : t("library.count", { n: count })}
+        {emptySearch ? <>{" "}<button type="button" onClick={() => {
+          changeQuery("");
+          input.current?.focus();
+        }}>{t("library.clearSearch")}</button></> : null}</p>}
     <div id="library-list" role="listbox" className="library-list" ref={list}
       aria-label={t("library." + view.scope)} aria-busy={!page && !failed && query !== masked}
       onScroll={e => {
@@ -220,7 +226,7 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
         if (safeCommand(result.command) === masked) { setError("palette_sensitive"); setValues({}); return; }
         setPreview(result);
       } else if (result.kind === "execution") {
-        setValues({});
+        if (result.outcome !== "unsent") setValues({});
         setNotice(result.outcome);
       } else if (result.kind === "saved") {
         navigate({ scope: "templates" });

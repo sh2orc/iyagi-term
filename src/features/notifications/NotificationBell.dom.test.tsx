@@ -335,7 +335,8 @@ describe("NotificationBell 자동 입력 알림", () => {
     });
     const writeText = vi.fn(async (_text: string): Promise<void> => undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
-    const el = render({ toast: vi.fn() });
+    const toast = vi.fn();
+    const el = render({ toast });
 
     openFirst(el);
     expect(useWorkbenchStore.getState().page).toBe("automation");
@@ -345,6 +346,7 @@ describe("NotificationBell 자동 입력 알림", () => {
     act(() => useNotificationStore.setState({ panelOpen: true }));
     await act(async () => buttonByText(el, t("notifications.action.copyDraft"))!.click());
     expect(writeText).toHaveBeenCalledWith("continue");
+    expect(toast).toHaveBeenLastCalledWith(t("notifications.draft.copiedClosed"));
     expect(useWorkbenchStore.getState().page).toBe("automation");
     expect(useNotificationStore.getState().panelOpen).toBe(true);
   });

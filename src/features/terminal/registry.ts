@@ -182,6 +182,12 @@ export type DomFactory = () => RegistryDom;
 /** DOM node the registry owns per terminal (a wrapper div in the app). */
 export interface RegistryDom {
   className: string;
+  /** 시험용 가짜 DOM에는 없다 — 없으면 띠 색만 넘기지 않을 뿐이다. */
+  style?: {
+    setProperty(name: string, value: string): void;
+    getPropertyValue(name: string): string;
+    removeProperty(name: string): void;
+  };
   parentElement: { getBoundingClientRect(): { width: number; height: number } } | null;
   remove(): void;
 }
@@ -743,6 +749,18 @@ function applyTheme(options: NonNullable<TerminalLike["options"]>, theme: unknow
   if (options.theme !== theme) options.theme = theme;
 }
 
+/**
+ * xterm은 줄×셀 높이만큼만 배경을 칠한다 — 그 아래 남는 띠는 CSS(.xterm-viewport)가
+ * `--pane-background`로 칠한다. 색조·사용자 지정 색 창의 맨 아래 줄만 테마 패널색으로
+ * 남지 않게 덮어쓰기 색을 호스트에 넘긴다(null이면 지워 CSS 기본값으로 돌아간다).
+ */
+function paintHostBackground(dom: RegistryDom, color: string | null): void {
+  const style = dom.style;
+  if (!style) return;
+  if (color === null) style.removeProperty("--pane-background");
+  else if (style.getPropertyValue("--pane-background") !== color) style.setProperty("--pane-background", color);
+}
+
 /** Reuse a pane's active tint even after it has been evicted from the shared cache. */
 function applyBackgroundTheme(options: NonNullable<TerminalLike["options"]>, theme: unknown, color: string | null): void {
   const baseOrigin = isThemeObject(theme) ? tintOrigins.get(theme) : undefined;
@@ -974,6 +992,7 @@ export class TerminalRegistry {
       const override = this.backgroundOverrides.get(viewId);
       if (override !== undefined && terminal.options) {
         applyTheme(terminal.options, withBackground(this.baseTheme ?? terminal.options.theme, override));
+        paintHostBackground(dom, override);
       }
     }
     return entry;
@@ -1052,11 +1071,15 @@ export class TerminalRegistry {
    * 자연스럽게 보이게(내장 테마가 background와 같은 값을 쓰는 것과 같은 규칙).
    */
   setBackgroundOverride(viewId: string, color: string | null): void {
+    const previous = this.backgroundOverrides.get(viewId) ?? null;
     if (color === null) this.backgroundOverrides.delete(viewId);
     else this.backgroundOverrides.set(viewId, color);
-    const options = this.entries.get(viewId)?.terminal.options;
+    const entry = this.entries.get(viewId);
+    // workload.changed마다 같은 색으로 다시 불린다 — 값이 바뀔 때만 띠 색을 다시 넘긴다.
+    if (entry && previous !== color) paintHostBackground(entry.dom, color);
+    const options = entry?.terminal.options;
     if (!options) return;
-    // workload.changed마다 같은 색으로 다시 불린다 — 기억해 둔 같은 참조면 대입하지 않는다.
+    // 기억해 둔 같은 참조면 대입하지 않는다.
     applyBackgroundTheme(options, this.baseTheme ?? options.theme, color);
   }
 

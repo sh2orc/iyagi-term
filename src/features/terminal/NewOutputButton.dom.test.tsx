@@ -108,6 +108,44 @@ describe("NewOutputButton", () => {
     root = createRoot(host);
   });
 
+  it("두 패널의 스크롤 위치와 새 출력 알림·하단 이동이 서로 영향을 주지 않는다", () => {
+    const nextActive = { type: "normal", viewportY: 100, baseY: 100 };
+    const nextScroll: Listener[] = [];
+    const nextWrite: Listener[] = [];
+    const nextBottom = vi.fn(() => {
+      nextActive.viewportY = nextActive.baseY;
+      for (const listener of nextScroll) listener();
+    });
+    const nextTerminal = {
+      buffer: { active: nextActive }, onScroll: subscribe(nextScroll), onWriteParsed: subscribe(nextWrite), scrollToBottom: nextBottom,
+    };
+    const first = controller.registry.get("v1");
+    controller.registry.get.mockImplementation((viewId: string) =>
+      viewId === "v2" ? { terminal: nextTerminal } : viewId === "v1" ? first : undefined);
+    act(() => root.render(
+      <ControllerContext.Provider value={controller as unknown as SessionController}>
+        <><NewOutputButton viewId="v1" /><NewOutputButton viewId="v2" /></>
+      </ControllerContext.Provider>,
+    ));
+    const buttons = () => [...host.querySelectorAll<HTMLButtonElement>("button.new-output-below")];
+    active.viewportY = 10;
+    fire(scroll);
+    nextActive.viewportY = 20;
+    fire(nextScroll);
+    fire(write);
+    fire(nextWrite);
+    expect(buttons()).toHaveLength(2);
+
+    active.viewportY = active.baseY;
+    fire(scroll);
+    expect(buttons()).toHaveLength(1);
+    expect(nextActive.viewportY).toBe(20);
+    act(() => buttons()[0].click());
+    expect(nextBottom).toHaveBeenCalledTimes(1);
+    expect(scrollToBottom).not.toHaveBeenCalled();
+    expect(buttons()).toHaveLength(0);
+  });
+
   it("터미널을 바꾸면 이전 터미널의 새 출력 표시가 남지 않고 새 터미널의 출력을 따른다", () => {
     active.viewportY = 10;
     fire(write);

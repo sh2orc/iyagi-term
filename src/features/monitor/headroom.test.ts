@@ -27,9 +27,16 @@ function host(total: string | null, available: string | null): HostSample {
 describe("safeAvailableBytes", () => {
   it("예비(max(2 GiB, 15%))를 뺀 여유를 돌려준다", () => {
     const total = 32 * 1024 ** 3;
-    expect(hostReserveBytes(total)).toBe(Math.round(total * 0.15));
+    expect(hostReserveBytes(total)).toBe(Math.ceil(total * 0.15));
     expect(hostReserveBytes(8 * 1024 ** 3)).toBe(HOST_RESERVE_MIN_BYTES);
     expect(safeAvailableBytes(host(String(8 * 1024 ** 3), String(3 * 1024 ** 3)))).toBe(1024 ** 3);
+  });
+
+  it("데몬과 같이 소수점 이하는 올리고 그 예비를 안전 여유에서 뺀다", () => {
+    const total = 16 * 1024 ** 3 + 3;
+    const expected = Math.ceil(total * 0.15);
+    expect(hostReserveBytes(total)).toBe(expected);
+    expect(safeAvailableBytes(host(String(total), String(expected)))).toBe(0);
   });
 
   it("측정값이 없으면 0이 아니라 null", () => {

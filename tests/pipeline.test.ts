@@ -958,6 +958,20 @@ describe("InputQueue — 4 KiB chunks, one in-flight", () => {
     }
   });
 
+  it("releases a large input waiting behind an unfinished exclusive send on dispose", async () => {
+    const queue = new InputQueue(async () => undefined);
+    const generation = queue.discardGeneration;
+    void queue.exclusive(generation, () => new Promise<void>(() => undefined));
+    const waiting = queue.enqueueLarge("broadcast");
+    let result: boolean | "pending" = "pending";
+    void waiting.then(value => { result = value; });
+
+    queue.dispose();
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+
+    expect(result).toBe(false);
+  });
+
   it("discards waiting producers without blocking another terminal or subsequent input", async () => {
     let release!: () => void;
     const sent: string[] = [];

@@ -111,6 +111,8 @@ it.each(["Escape", "button"])("최근 세션에서 초점을 순환하고 %s로 
     expect(toggle().hasAttribute("aria-controls")).toBe(false);
     toggle().focus();
     press("Tab");
+    expect(document.activeElement).toBe(button("agentSessions.showAllFolders"));
+    press("Tab");
     expect(document.activeElement).toBe(button("agentSessions.refresh"));
     opener.focus();
     expect(document.activeElement).toBe(button("agentSessions.refresh"));
@@ -217,6 +219,23 @@ it("전체 목록의 늦은 응답이 현재 폴더의 빈 결과를 덮지 않�
   await act(async () => finish([record(1, folder), record(2, other)]));
   expect(host.querySelector('[role="status"]')?.textContent).toBe(t("agentSessions.emptyFolder"));
   expect(titles()).toEqual([]);
+});
+
+it("빈 범위 결과에서 전체 세션 보기로 돌아간다", async () => {
+  client.seedAgentSessions([record(1, other), record(2, other)]);
+  const list = vi.spyOn(client, "agentSessionList");
+  await open();
+  await act(async () => toggle().click());
+  expect(host.querySelector('[role="status"]')?.textContent).toBe(t("agentSessions.emptyFolder"));
+  expect(titles()).toEqual([]);
+  const showAll = button("agentSessions.showAllFolders");
+  expect(showAll).toBeDefined();
+
+  await act(async () => showAll!.click());
+  expect(toggle().checked).toBe(false);
+  expect(list).toHaveBeenLastCalledWith({ limit: 100 });
+  expect(titles()).toEqual(["Session 2", "Session 1"]);
+  expect(document.activeElement).toBe(toggle());
 });
 
 it("기록을 제거하는 동안 범위를 바꾸면 제거 완료 후에도 선택한 범위를 새로 읽는다", async () => {

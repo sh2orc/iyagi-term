@@ -142,6 +142,49 @@ describe("broadcast mode reports", () => {
     expect(send.mock.calls[0][0]).toBe(pasted);
   });
 
+  it("warns when a captured sibling reconnects before delayed input is delivered", () => {
+    const { controller, internals, send } = setup();
+    const toast = vi.spyOn(controller, "toast");
+    const captured = controller as unknown as {
+      captureBroadcastToSiblings(leafId: string, data: string): () => void;
+    };
+    const pending = captured.captureBroadcastToSiblings("a", "run tests\r");
+    const replacement = vi.fn(async () => true);
+    useWorkbenchStore.setState(state => ({
+      panes: {
+        ...state.panes,
+        b: { ...state.panes.b, sessionId: "session-reconnected", workloadId: "work-reconnected" },
+      },
+    }));
+    internals.pipelines.set("view-b", { sendLargeInput: replacement });
+
+    pending();
+
+    expect(send).not.toHaveBeenCalled();
+    expect(replacement).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(t("terminal.input.broadcastUnavailable", { n: 1 }));
+  });
+
+  it("warns once when delivery is rejected asynchronously and again after recovery", async () => {
+    const { controller, internals, send } = setup();
+    const toast = vi.spyOn(controller, "toast");
+    const deliver = async (data: string) => {
+      internals.broadcastToSiblings("a", data);
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    send.mockResolvedValue(false);
+    await deliver("one");
+    await deliver("two");
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(t("terminal.input.broadcastUnavailable", { n: 1 }));
+
+    send.mockResolvedValue(true);
+    await deliver("recovered");
+    send.mockResolvedValue(false);
+    await deliver("failed-again");
+    expect(toast).toHaveBeenCalledTimes(2);
+  });
+
   it("warns once when a sibling cannot receive typed input, then warns again after recovery", () => {
     const { controller, internals, send } = setup();
     const toast = vi.spyOn(controller, "toast");

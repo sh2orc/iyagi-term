@@ -30,6 +30,11 @@ export function bindingSupportsRole(binding: Binding, role: Role): boolean {
 export function capabilityBlocked(code: string | null): boolean {
   return code?.startsWith("capability_") ?? false;
 }
+/** 디스패치가 세운 blocked_code: 저장된 연결의 resource_policy가 LaunchPolicy 범위 밖이다(기능 문제가 아니다). */
+export const RESOURCE_POLICY_BLOCKED = "capability_resource_policy";
+export function resourcePolicyBlocked(code: string | null): boolean {
+  return code === RESOURCE_POLICY_BLOCKED;
+}
 
 /** registry가 실험적 동의로 연 기능에 붙이는 Support.reason_code(11 §3.1). */
 export const EXPERIMENTAL_OPT_IN_REASON = "experimental_opt_in";

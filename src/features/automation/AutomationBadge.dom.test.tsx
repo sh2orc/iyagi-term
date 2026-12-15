@@ -169,6 +169,40 @@ it("승인 대기 중인 AI 입력과 데몬이 설명한 실패를 화면을 �
   expect(host.querySelector(".pane-automation")).toBeNull();
 });
 
+it("아는 AI 실패 원인은 배지 설명에 우리말로 실리고, 모르는 문구는 원문 그대로 남는다", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  useI18nStore.setState({ language: "ko" });
+  const rule: AutomationRule = {
+    rule_id: "rule-1", status: "active", created_at_ms: 1, updated_at_ms: 1, ended_reason: null,
+    spec: { name: "driver", target: { kind: "sessions", session_ids: ["s-1"] }, agents: [],
+      trigger: { kind: "idle", quiet_ms: 300_000 }, text: "", submit: true, stop_phrase: null, max_fires: null,
+      pause_on_user_input: true, writer: { goal: "verify" } },
+    targets: [],
+  };
+  useWorkbenchStore.setState({ page: "terminal", automationLeafId: null });
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  act(() => root!.render(<AutomationBadge leafId="leaf-1" sessionId="s-1" />));
+  const show = (detail: string) => act(() => useAutomationStore.setState({ rules: [{ ...rule, targets: [
+    { session_id: "s-1", phase: "watching", fires: 0, reason_code: "ai-error", detail },
+  ] }] }));
+  const badge = () => host!.querySelector<HTMLButtonElement>(".pane-automation")!;
+
+  // 그날 밤 가장 잦았던 실패("provider circuit open") — 툴팁과 읽기 도구 이름 모두 데몬의 영어 대신 우리말이다.
+  show("provider circuit open");
+  expect(badge().title).toContain("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+  expect(badge().title).not.toContain("provider circuit open");
+  expect(badge().getAttribute("aria-label")).toContain("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+  act(() => useI18nStore.setState({ language: "en" }));
+  expect(badge().title).toContain("The AI provider kept failing");
+  expect(badge().title).not.toContain("provider circuit open");
+  act(() => useI18nStore.setState({ language: "ko" }));
+
+  // 모르는 문구는 가려 두지 않고 원문 그대로 — 새 문구가 생겨도 이유를 알 수 있다.
+  show("policy refused");
+  expect(badge().title).toContain("policy refused");
+});
+
 /** 요청 한 번이 끝날 때까지(목록 갱신까지) 기다린다. */
 async function click(element: HTMLElement) {
   await act(async () => { element.click(); await new Promise(resolve => setTimeout(resolve, 0)); });

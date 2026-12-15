@@ -47,12 +47,17 @@ export function missionRoleBindings<T extends { role: Role }>(bindings: readonly
   return requireReview ? [...bindings] : bindings.filter((binding) => binding.role !== "reviewer");
 }
 
+/** 이 앱이 만드는 모든 연결의 자원 정책 — 설정 화면은 이 값을 보여 주거나 고치지 않는다. */
+export function defaultResourcePolicy(): Binding["resource_policy"] {
+  return { reservation_bytes: "2147483648", cpu_slots: 1, enforcement: "observe", memory_max_bytes: null, cpu_max_cores: null, pids_max: null };
+}
+
 export function newBinding(runtime: RuntimeKind = "codex"): Binding {
   const unknown = { supported: false, reason_code: "not_checked" };
   return { id: newRequestId(), revision: "0", label: "", runtime, program: "", runtime_version: null, experimental_version: null, local_evidence: null,
     provider_id: runtime === "claude" ? "anthropic" : "openai", model_id: "", effort: null, auth_route: runtime === "opencode" ? "api_key" : "subscription",
     credential_ref: null, endpoint_ref: null, checked_at: null, enabled: true, estimated_run_cost_usd_micros: null,
-    resource_policy: { reservation_bytes: "2147483648", cpu_slots: 1, enforcement: "observe", memory_max_bytes: null, cpu_max_cores: null, pids_max: null },
+    resource_policy: defaultResourcePolicy(),
     capabilities: { structured_result: unknown, events: unknown, cancel: unknown, resume: unknown, steer: unknown, approval_reply: unknown,
       read_only: unknown, scoped_write: unknown, model_listing: unknown, usage: unknown, native_terminal_attach: unknown } };
 }
@@ -61,6 +66,21 @@ export function validConnectionRefs(binding: Pick<Binding, "credential_ref" | "e
   const uuid="[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
   return (binding.credential_ref===null || new RegExp(`^keyring:${uuid}$`).test(binding.credential_ref))
     && (binding.endpoint_ref===null || new RegExp(`^${uuid}$`).test(binding.endpoint_ref));
+}
+/** The ranges the daemon holds a connection's resource policy to (`LaunchPolicy::validate`). */
+export function validResourcePolicy(policy: Binding["resource_policy"]): boolean {
+  const positiveBytes = (value: string) => /^\d+$/.test(value) && /[1-9]/.test(value);
+  return Number.isInteger(policy.cpu_slots) && policy.cpu_slots >= 1 && policy.cpu_slots <= 1024
+    && positiveBytes(policy.reservation_bytes) && (policy.memory_max_bytes === null || positiveBytes(policy.memory_max_bytes))
+    && (policy.cpu_max_cores === null || (Number.isFinite(policy.cpu_max_cores) && policy.cpu_max_cores > 0 && policy.cpu_max_cores <= 1024))
+    && (policy.pids_max === null || (Number.isInteger(policy.pids_max) && policy.pids_max >= 1));
+}
+/**
+ * 설정 화면은 연결의 resource_policy를 보여 주지 않으니, binding.save가 범위를 검사하기 전에 저장된
+ * 올바르지 않은 정책은 보낼 때 템플릿 값으로 바로잡는다. 올바른 값은 다른 클라이언트가 저장한 것도 그대로 둔다.
+ */
+export function bindingForSave(binding: Binding): Binding {
+  return validResourcePolicy(binding.resource_policy) ? binding : { ...binding, resource_policy: defaultResourcePolicy() };
 }
 export { parseCommandArgs } from "../app/commandArgs";
 /** Parse dollars without floating-point rounding or accepting NaN/negative caps. */

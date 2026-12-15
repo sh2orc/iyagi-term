@@ -771,16 +771,14 @@ fn probe_metadata_matches_live_evidence_registry() {
         }
         .into(),
     );
+    // Even this OS's exact recorded live version claims nothing: those
+    // sessions ran the CLI only, and the server's model listing is left to
+    // the local self-check.
     let probe = OpencodeAdapter::probe_metadata(&live);
-    let proven_here = cfg!(any(target_os = "windows", target_os = "linux"));
-    assert_eq!(probe.supported, proven_here);
+    assert!(!probe.supported);
     assert_eq!(
         probe.reason_code.as_deref(),
-        if proven_here {
-            None
-        } else {
-            Some("no_compatibility_evidence")
-        }
+        Some("no_compatibility_evidence")
     );
 
     // An unknown newer version resets evidence to unclaimed.

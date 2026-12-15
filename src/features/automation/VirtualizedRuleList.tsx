@@ -9,7 +9,8 @@ const OVERSCAN = 360;
 
 type Range = { start: number; end: number };
 
-export function VirtualizedRuleList({ rules, renderRule, focusRule, revealRuleId, label, hint, hintId }: {
+export function VirtualizedRuleList({ id, rules, renderRule, focusRule, revealRuleId, label, hint, hintId }: {
+  id?: string;
   rules: readonly AutomationRule[];
   renderRule: (rule: AutomationRule, index: number) => ReactNode;
   focusRule: (ruleId: string) => void;
@@ -166,7 +167,7 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, revealRuleId
   return (
     <>
       <span id={hintId} hidden>{hint}</span>
-      <ul ref={listRef} className="automation-rules" tabIndex={0} aria-label={label}
+      <ul id={id} ref={listRef} className="automation-rules" tabIndex={0} aria-label={label}
         aria-describedby={hintId} aria-keyshortcuts="ArrowUp ArrowDown Home End" onKeyDown={onKeyDown}>
         {topHeight > 0 && <li className="automation-virtual-spacer" aria-hidden="true" style={{ height: topHeight }} />}
         {rules.slice(start, end).map((rule, offset) => {

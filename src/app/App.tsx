@@ -13,6 +13,7 @@ import { createDaemonClient } from "../features/bridge/realClient";
 import { HostClientManager } from "../features/bridge/hostClients";
 import { isTauri, tauriIpcAdapter } from "../features/bridge/ipc";
 import { mockSystemProbe, tauriSystemProbe } from "../features/bridge/systemProbe";
+import { retryPauseForReviewOnce } from "../features/automation/pauseForReview";
 import { setManagedRunDeps } from "../features/workloads/managedRunDeps";
 import { setShellProbe } from "../features/terminal/shellDeps";
 import { autoConfigureDetectedProfiles } from "../features/profiles/autoDiscovery";
@@ -33,6 +34,8 @@ const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayou
  * change during a session.
  */
 const client = createDaemonClient();
+// "초안만 받기"는 규칙이 방금 보내거나 실패한 만큼으로도 거절된다 — 페이지는 손대지 않고 여기서 한 번 다시 보낸다.
+retryPauseForReviewOnce(client);
 const hosts = new HostClientManager(client);
 
 // Vite can replace this module without destroying the native WebView. Drop
@@ -65,8 +68,8 @@ export function App(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState(() => typeof window === "undefined" ? 1024 : window.innerWidth);
   const platform = currentPlatform();
-  // 회전 중에도 열어 둔 팔레트·자동 입력 화면과 대상 세션을 유지한다. Android는 항상 모바일 전용이다.
-  const keepWorkbench = useWorkbenchStore(state => state.page === "automation" || state.modal?.kind === "palette");
+  // 회전 중에도 열어 둔 팔레트·프로젝트·자동 입력 화면과 대상 세션을 유지한다. Android는 항상 모바일 전용이다.
+  const keepWorkbench = useWorkbenchStore(state => state.page === "automation" || state.modal?.kind === "palette" || state.modal?.kind === "projects");
   const mobile = isMobileLayout(width, platform) && (platform === "android" || !keepWorkbench);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);

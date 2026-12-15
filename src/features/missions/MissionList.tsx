@@ -101,6 +101,7 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [tabLimit, setTabLimit] = useState(false);
   const mounted = useRef(true);
+  const requestSeq = useRef<Record<ListKind, number>>({ active: 0, archived: 0 });
   const workspace = useWorkspaceUsage(null);
   // useI18n의 t는 렌더마다 새 함수다 — load를 t에 묶으면 load가 매번 바뀌어 아래 보관됨 effect가
   // 렌더마다 다시 돈다. 최신 t는 ref로 읽고 load 자체는 한 번만 만든다.
@@ -110,25 +111,30 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   const load = useCallback(
     async (which: ListKind): Promise<void> => {
       const t = tRef.current;
+      const seq = ++requestSeq.current[which];
+      const current = () => mounted.current && requestSeq.current[which] === seq;
       const client = getMissionClient();
       if (!client) {
-        setLoadError({
-          which,
-          error: { code: null, reasonCode: null, message: t("missions.sync.noClient"), detail: null, action: null },
-        });
+        if (current()) {
+          setLoadError({
+            which,
+            error: { code: null, reasonCode: null, message: t("missions.sync.noClient"), detail: null, action: null },
+          });
+          setLoading((previous) => ({ ...previous, [which]: false }));
+        }
         return;
       }
       setLoading((previous) => ({ ...previous, [which]: true }));
       setLoadError((previous) => (previous?.which === which ? null : previous));
       try {
         const items = await listAllMissions(client, which === "archived");
-        if (!mounted.current) return;
+        if (!current()) return;
         upsertMissionSummaries(items);
         setLists((previous) => ({ ...previous, [which]: items }));
       } catch (cause) {
-        if (mounted.current) setLoadError({ which, error: missionError(tRef.current, cause) });
+        if (current()) setLoadError({ which, error: missionError(tRef.current, cause) });
       } finally {
-        if (mounted.current) setLoading((previous) => ({ ...previous, [which]: false }));
+        if (current()) setLoading((previous) => ({ ...previous, [which]: false }));
       }
     },
     [],

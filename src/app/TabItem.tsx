@@ -568,7 +568,7 @@ export function TabItem({
             <button
               type="button"
               className="tab-close"
-              aria-label={t("app.closeTab", { index: index + 1 })}
+              aria-label={t("app.closeTab", { title })}
               onClick={(e) => {
                 e.stopPropagation();
                 onClose();
@@ -627,7 +627,7 @@ function TabTitleEditor({ value, label, onCommit, onCancel }: TabTitleEditorProp
         // 한글 조합을 확정하는 Enter는 이름 확정이 아니다(04 §3 IME 규칙). WebKit은 후보를 고르는
         // Enter를 compositionend 뒤에 keyCode 229로 보내므로 그것도 조합으로 본다.
         if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) onCommit(draft);
-        else if (e.key === "Escape") onCancel();
+        else if (e.key === "Escape" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) onCancel();
       }}
     />
   );

@@ -77,3 +77,68 @@ test("긴 기록을 읽으며 AI 목표를 입력해도 관련 제안의 전송 
   await expect(expanded.locator("ol li")).toHaveCount(2);
   expect(redraws).toBe(0);
 });
+
+test("확장한 실패 기록은 규칙 검색 시 전체 기록을 다시 찾지 않는다", async ({ page }) => {
+  await prepare(page);
+  await page.evaluate(async () => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    const sessionId = Object.values(useWorkbenchStore.getState().panes)[0]?.sessionId;
+    if (!sessionId) throw new Error("No live terminal");
+    const failure = {
+      rule_id: "driver", session_id: sessionId, event_id: "failed-0", at_ms: 5000,
+      change: "failed", reason_code: "ai-error", audit: { proposal_id: "p0", submit: true, trigger: "manual" },
+    };
+    const rule = {
+      rule_id: "driver", status: "active", ended_reason: null, created_at_ms: 1, updated_at_ms: 1,
+      spec: {
+        name: "검토", target: { kind: "all" }, agents: [], trigger: { kind: "idle", quiet_ms: 300_000 },
+        text: "", writer: { goal: "점검" }, submit: true, pause_on_user_input: true,
+      },
+      targets: [{ session_id: sessionId, phase: "watching", fires: 0, reason_code: "ai-error" }],
+    };
+    const history = Array.from({ length: 100 }, (_, i) => ({
+      ...failure, event_id: `failed-${i}`, at_ms: 5000 - i, audit: { ...failure.audit, proposal_id: `p${i}` },
+    }));
+    Object.assign(window.__mockDaemon!.client, {
+      automationList: async () => structuredClone({ rules: [rule], history }),
+      automationHistoryPage: async () => structuredClone({ history, pending_save: false }),
+    });
+  });
+  await page.locator(".automation-button").click();
+  await page.locator(".automation-history-disclosure > summary").click();
+  const rows = page.locator(".automation-history-row");
+  await expect(rows).toHaveCount(100);
+  await rows.locator(".automation-collapse-toggle").evaluateAll(buttons => buttons.forEach(button => (button as HTMLElement).click()));
+  await expect(page.locator(".automation-history-row:not(.collapsed)")).toHaveCount(100);
+  for (let i = 0; i < 100; i++) await rows.nth(i).locator("summary").click();
+  await expect(page.locator(".automation-history-text[open]")).toHaveCount(100);
+  await expect(rows.locator('button[aria-haspopup="dialog"]')).toHaveCount(1);
+  const probe = await page.evaluateHandle(async () => {
+    const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+    const find = Array.prototype.find;
+    let scans = 0;
+    Array.prototype.find = function (...args) {
+      if (this === useAutomationStore.getState().history) scans++;
+      return find.apply(this, args);
+    };
+    return {
+      finish() {
+        Array.prototype.find = find;
+        return scans;
+      },
+    };
+  });
+  let scans: number;
+  try {
+    await page.locator(".automation-side input[type=search]").focus();
+    for (const letter of "review") {
+      await page.keyboard.press(letter);
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+    }
+  } finally {
+    scans = await probe.evaluate(p => p.finish());
+    await probe.dispose();
+  }
+  await expect(page.locator(".automation-side input[type=search]")).toHaveValue("review");
+  expect(scans).toBe(0);
+});

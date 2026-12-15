@@ -228,13 +228,22 @@ export async function retryTarget(client: AutomationPauseClient, ruleId: string,
   if (updated.rule_id !== ruleId) return "unconfirmed";
   const { rules } = useAutomationStore.getState();
   const index = rules.findIndex(rule => rule.rule_id === ruleId);
-  const current = rules[index];
+  const current: AutomationRuleSnapshot | undefined = rules[index];
   if (current?.status !== "active" || updated.status !== "active") return "changed";
-  // 다른 터미널의 결과는 보존한다. 그 사이 같은 대상이 바뀌었다면 새 상태를 우선한다.
-  const targetIndex = current.targets.indexOf(before);
+  // 다른 터미널의 결과는 보존한다. 요청 뒤에 온 목록이 같은 대상을 바꿨다면 응답보다 새 상태이므로
+  // 덮어쓰지 않는다. 성공 응답은 재시도가 접수됐다는 뜻이므로 거절로 알리지 않는다.
+  const targetIndex = current.targets.findIndex(item => item.session_id === sessionId);
   const target = updated.targets.find(item => item.session_id === sessionId);
   if (targetIndex < 0) return "changed";
   if (!target) return "unconfirmed";
+  if (current.targets[targetIndex] !== before) {
+    // 알림은 이 목록이 보이는 행과 맞아야 한다. 실행 중으로 바뀌었으면 접수로 알리고, 재시도가 이미
+    // 끝났거나(다시 실패·보냄) 아직 실행 전이면 "다시 시도합니다"라고 알리지 않는다.
+    if (current.targets[targetIndex].in_flight) return "accepted";
+    // 조용히 넘어가면 페이지가 목록을 다시 읽는다. 그 조회가 지금보다 뒤로 가는 일은 실행 버전이 있어야
+    // 막히므로, 버전 없는 응답에서는 접수로만 알린다.
+    return /^\d+$/.test(current.execution_revision ?? "") ? "superseded" : "accepted";
+  }
   // 다음 틱에 실행되는 재시도는 접수 응답에 직전 오류가 남아 있다.
   // 조회가 성공하면 같은 오류라도 새 결과로 교체한다.
   const targets: CachedTarget[] = current.targets.slice();
@@ -245,6 +254,37 @@ export async function retryTarget(client: AutomationPauseClient, ruleId: string,
   return "accepted";
 }
 
+/**
+ * 한 글 규칙에서 아직 받지 못한 터미널만 보낸다(`fire_unreceived`, 대상마다 요청 하나). 데몬이 대상마다 받았는지와
+ * 지금 받을 수 있는지를 다시 확인하므로 받은 터미널에 같은 글이 다시 가지 않는다. 거절은 그대로 던진다.
+ * 이 액션을 모르는 이전 데몬이면 "unsupported"다. 텍스트 규칙에는 설정 버전이 없어 요청 ID 없이 보내고
+ * (텍스트 규칙의 지금 보내기와 같다), 응답은 목록 조회가 대신 반영한다.
+ */
+export async function fireUnreceivedTargets(client: AutomationPauseClient, ruleId: string, sessionIds: readonly string[]):
+  Promise<"sent" | "unsupported" | "superseded"> {
+  if (!Object.is(client, refreshClient)) return "superseded";
+  if (!sessionIds.length) return "superseded";
+  let sent = false;
+  for (const sessionId of sessionIds) {
+    let updated: AutomationRuleSnapshot;
+    try {
+      updated = await client.automationUpdate({ rule_id: ruleId, action: "fire_unreceived", session_id: sessionId });
+    } catch (error) {
+      if (!unsupportedAction(error)) throw error;
+      return sent ? "sent" : "unsupported";
+    }
+    if (!Object.is(client, refreshClient) || updated.rule_id !== ruleId) return "superseded";
+    sent = true;
+  }
+  return "sent";
+}
+
+// 이 액션을 모르는 이전 데몬은 계약 enum을 읽지 못해 사유 코드 없이 이 오류를 돌려준다(`dispatch.rs` automation_update).
+function unsupportedAction(error: unknown): boolean {
+  return error instanceof RpcClientError && error.code === "INVALID_ARGUMENT" && error.details?.reason_code === undefined &&
+    /invalid automation update payload/.test(error.message);
+}
+
 function confirmRule(rules: AutomationRule[], index: number, updated: AutomationRule) {
   const next = rules.slice();
   updated = maskReview(updated);
@@ -253,7 +293,22 @@ function confirmRule(rules: AutomationRule[], index: number, updated: Automation
   useAutomationStore.setState(state => ({ rules: next, regenerations: currentRegenerations(next, state.regenerations) }));
 }
 
-export function pauseAllActiveRules(client: AutomationPauseClient) {
+/** 멈춤이 "실행 상태 변경"으로 거절된 뒤 다시 읽어 되풀이하는 횟수(첫 요청 포함). */
+const PAUSE_ATTEMPTS = 3;
+
+/** 데몬이 "다른 곳에서 실행이 바뀌었다"고 거절했는가 — 멈춤·재개·결정이 옛 버전일 때. */
+function executionMoved(result: PromiseSettledResult<void>): boolean {
+  return result.status === "rejected" && result.reason instanceof RpcClientError
+    && result.reason.details?.reason_code === "automation_execution_changed";
+}
+
+/** 멈춤을 누른 뒤 다른 창의 멈춤·재개·편집은 없었는가. 규칙이 보내거나 실패하는 것만으로는 바뀌지 않는 값들이다. */
+function untouchedSince(viewed: AutomationRuleSnapshot | undefined, current: AutomationRuleSnapshot | undefined): boolean {
+  return !!viewed && !!current && current.status === "active"
+    && current.updated_at_ms === viewed.updated_at_ms && current.rule_revision === viewed.rule_revision;
+}
+
+export function pauseAllActiveRules(client: AutomationPauseClient & AutomationListClient) {
   const ids = useAutomationStore.getState().rules
     .filter((rule) => rule.status === "active")
     .map((rule) => rule.rule_id);
@@ -261,11 +316,31 @@ export function pauseAllActiveRules(client: AutomationPauseClient) {
 }
 
 /** 종료된 토스트와 화면 이동에 관계없이, 멈춤을 확인하지 못한 규칙을 구별한다. */
-export async function pauseRules(client: AutomationPauseClient, ids: string[]) {
+export async function pauseRules(client: AutomationPauseClient & AutomationListClient, ids: string[]) {
   const connection = refreshClient;
-  const results = await Promise.allSettled(
-    ids.map(id => changeRuleStatus(client, id, "pause")),
-  );
+  const rereading = client === refreshClient ? client : null;
+  const viewed = new Map(useAutomationStore.getState().rules.map(rule => [rule.rule_id, rule]));
+  let results = await Promise.allSettled(ids.map(id => changeRuleStatus(client, id, "pause")));
+  // 데몬은 규칙이 보내거나 실패할 때마다 실행 버전을 바꾼다. 보내는 중에 누른 멈춤은 옛 버전이라
+  // 거절되는데 갱신 시각·설정은 그대로다 — 다른 창의 멈춤·재개·편집과 구분해서, 아직 도는 규칙이면
+  // 다시 읽은 버전으로 다시 멈춘다. 이미 멈췄거나 끝났으면 실패로 세지 않는다.
+  for (let attempt = 1; attempt < PAUSE_ATTEMPTS && rereading !== null && connection === refreshClient; attempt++) {
+    const moved = results.flatMap((result, index) => executionMoved(result) ? [index] : []);
+    if (!moved.length) break;
+    await useAutomationStore.getState().refresh(rereading);
+    if (connection !== refreshClient) break;
+    const { rules, error } = useAutomationStore.getState();
+    const again: number[] = [];
+    for (const index of moved) {
+      const current = rules.find(rule => rule.rule_id === ids[index]);
+      if (!current || error !== null) continue;
+      if (current.status !== "active") results[index] = { status: "fulfilled", value: undefined };
+      else if (untouchedSince(viewed.get(ids[index]), current)) again.push(index);
+    }
+    if (!again.length) break;
+    const retried = await Promise.allSettled(again.map(index => changeRuleStatus(client, ids[index], "pause")));
+    again.forEach((index, position) => { results[index] = retried[position]; });
+  }
   if (connection === refreshClient) {
     useAutomationStore.setState(state => {
       const failures = new Map(state.pauseFailures);
@@ -429,24 +504,32 @@ function reuseRules(previous: AutomationRule[], incoming: AutomationRuleSnapshot
   return previous.length === rules.length && rules.every((rule, i) => rule === previous[i]) ? previous : rules;
 }
 
+/** 같은 내용인가 — audit 참조가 같으면(둘 다 없으면 포함) 문자열로 만들지 않는다. */
+function sameEntry(a: AutomationChangedPayload, b: AutomationChangedPayload): boolean {
+  return a.event_id === b.event_id && a.rule_id === b.rule_id && a.change === b.change && a.at_ms === b.at_ms
+    && a.session_id === b.session_id && a.reason_code === b.reason_code
+    && a.name === b.name && a.text === b.text && a.detail === b.detail
+    && (a.audit === b.audit || sameJson(a.audit, b.audit));
+}
+
 function reuseHistory(previous: AutomationChangedPayload[], incoming: AutomationChangedPayload[]): AutomationChangedPayload[] {
   // 보통은 1,000건까지의 기록 전체가 그대로다. 이때는 문자열 키와 맵을 만들지 않는다.
-  if (previous.length === incoming.length && incoming.every((entry, i) => {
-    const old = previous[i];
-    return entry.event_id === old.event_id && sameJson(entry.audit, old.audit)
-      && entry.rule_id === old.rule_id && entry.change === old.change && entry.at_ms === old.at_ms
-      && entry.session_id === old.session_id && entry.reason_code === old.reason_code
-      && entry.name === old.name && entry.text === old.text && entry.detail === old.detail;
-  })) return previous;
+  if (previous.length === incoming.length && incoming.every((entry, i) => sameEntry(previous[i], entry))) return previous;
+  // 새 기록은 앞에 쌓인다. 이전 첫 항목이 새 기록의 몇 번째인지만 찾아 그 뒤는 자리끼리 본다 — 항목 하나가
+  // 늘 때마다 1,000건을 지문으로 다시 만들지 않는다. 자리가 어긋나면 아래에서 내용으로 찾는다.
+  const added = previous.length > 0 ? incoming.findIndex((entry) => sameEntry(previous[0], entry)) : -1;
+  if (added >= 0 && incoming.every((entry, i) => i < added || i - added >= previous.length || sameEntry(previous[i - added], entry))) {
+    return incoming.map((entry, i) => i < added || i - added >= previous.length ? maskEntry(entry) : previous[i - added]);
+  }
   const oldByChange = new Map<string, AutomationChangedPayload[]>();
   for (let i = previous.length - 1; i >= 0; i -= 1) {
     const entry = previous[i];
-    const key = changeFingerprint(entry);
+    const key = fingerprintOf(entry);
     const entries = oldByChange.get(key);
     if (entries) entries.push(entry);
     else oldByChange.set(key, [entry]);
   }
-  return incoming.map((entry) => oldByChange.get(changeFingerprint(entry))?.pop() ?? maskEntry(entry));
+  return incoming.map((entry) => oldByChange.get(fingerprintOf(entry))?.pop() ?? maskEntry(entry));
 }
 
 export const useAutomationStore = create<AutomationState>((set, get) => ({
@@ -679,6 +762,12 @@ function noticeLabel(payload: AutomationChangedPayload): string {
  */
 const notifiedFailures = new Map<string, { reason: string; detail: string }>();
 
+/** 규칙 단위로 일어나는 일(예산·연결 거절·같은 원인의 일시적 실패)이 여러 터미널에서 몰려 오는 사이. */
+const NOTICE_BURST_MS = 5_000;
+/** 규칙 한 번에, 또는 같은 원인으로 여러 터미널이 함께 멈추거나 실패하는 이유. 터미널마다 사람이 뭔가
+ * 해야 하는 초안·승인·질문·입력 실패는 없다 — 그것은 터미널마다 알린다. */
+const RULE_WIDE_REASONS = new Set(["ai-budget", "ai-auth", "ai-rejected", "ai-max-tokens", "ai-quota", "ai-error", "ai-rate-limited"]);
+
 /** 같은 실패도 다시 알리게 한다 — "지금 보내기"처럼 사람이 직접 다시 시도할 때. */
 export function forgetFailureNotices(ruleId: string, sessionId?: string): void {
   if (sessionId !== undefined) {
@@ -807,6 +896,15 @@ function changeFingerprint(payload: AutomationChangedPayload): string {
   ]);
 }
 
+// 기록 항목은 내용이 바뀌면 새 객체다. 같은 객체의 지문은 한 번만 만든다.
+const fingerprints = new WeakMap<AutomationChangedPayload, string>();
+
+function fingerprintOf(payload: AutomationChangedPayload): string {
+  let fingerprint = fingerprints.get(payload);
+  if (fingerprint === undefined) fingerprints.set(payload, (fingerprint = changeFingerprint(payload)));
+  return fingerprint;
+}
+
 // 화면 폴링도 이벤트 구독과 같은 조회를 사용해, 느린 연결에서 요청을 쌓지 않는다.
 const polls = new WeakMap<AutomationListClient, () => void>();
 
@@ -835,7 +933,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   let lastHistory: AutomationChangedPayload[] | undefined;
   const seenChanges = new Set<string>();
   const rememberChange = (payload: AutomationChangedPayload): boolean => {
-    const id = changeFingerprint(payload);
+    const id = fingerprintOf(payload);
     if (seenChanges.has(id)) return false;
     seenChanges.add(id);
     // 데몬 기록 1,000개와 아직 조회에 반영되지 않은 실시간 이벤트를 함께 기억한다.
@@ -843,6 +941,24 @@ export function startAutomationSync(client: DaemonClient): () => void {
       const oldest = seenChanges.values().next().value;
       if (oldest !== undefined) seenChanges.delete(oldest);
     }
+    return true;
+  };
+  // 규칙이 한 번에 멈추거나 실패하면 터미널 수만큼 같은 원인의 이벤트가 몰려 온다. 처음 것만 토스트·OS
+  // 알림으로 알리고 그 줄에 터미널 수를 적는다 — 한 사건이 터미널 수만큼 울리지 않게.
+  const bursts = new Map<string, { id: string; at: number; terminals: number }>();
+  const joinsBurst = (payload: AutomationChangedPayload): boolean => {
+    if (payload.session_id == null || !RULE_WIDE_REASONS.has(payload.reason_code ?? "")) return false;
+    const burstKey = `${payload.rule_id}\n${payload.change}\n${payload.reason_code}\n${payload.detail ?? ""}`;
+    const first = bursts.get(burstKey);
+    if (!first || payload.at_ms > first.at + NOTICE_BURST_MS) {
+      bursts.set(burstKey, { id: changeId(payload), at: payload.at_ms, terminals: 1 });
+      return false;
+    }
+    first.terminals += 1;
+    const title = `${ruleLabel(payload)} · ${t("automation.list.targetsCount", { n: first.terminals })}`;
+    // 여러 터미널의 일이다 — 누르면 한 터미널이 아니라 규칙 화면으로 간다.
+    useNotificationStore.setState(state => ({ items: state.items.map(item => item.id === first.id
+      ? { ...item, title, sessionId: null } : item) }));
     return true;
   };
   const presentChange = (entry: AutomationChangedPayload): void => {
@@ -854,6 +970,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
     const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
     if (payload.reason_code === "cli-draft" && !acceptDraft(payload, reason)) return;
+    if (joinsBurst(payload)) return;
     const label = noticeLabel(payload);
     const title = t(key, { rule: label, reason });
     const added = useNotificationStore.getState().push({
@@ -900,7 +1017,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
           return;
         }
         // 구독이 끊긴 동안의 변화는 이벤트로 오지 않으므로 새 기록을 같은 알림 경로로 복구한다.
-        const missed = history.filter((entry) => !seenChanges.has(changeFingerprint(entry)));
+        const missed = history.filter((entry) => !seenChanges.has(fingerprintOf(entry)));
         for (let i = missed.length - 1; i >= 0; i -= 1) presentChange(missed[i]);
       })
       .finally(() => {
@@ -1000,6 +1117,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
     const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
     if (payload.reason_code === "cli-draft" && !acceptDraft(payload, reason)) return;
+    if (joinsBurst(payload)) return;
     const label = noticeLabel(payload);
     const title = t(key, { rule: label, reason });
     flashToast(title);

@@ -134,6 +134,36 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   // 에이전트 pane의 "AI 팀에 맡기기" 항목 가용성(숨김·비활성·사유) — 원시값만 구독한다.
   const missionProtocol = useWorkbenchStore((s) => s.missionProtocol);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // ⋯ 메뉴를 키보드로 열었는가 — 연 순간 단추가 초점을 갖고 있었다(마우스로 열면 초점은 터미널에 남는다).
+  const menuFromKeyboardRef = useRef(false);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  // 메뉴가 초점을 가져가니 닫을 때 돌려준다 — 초점이 사라진 채로 두면 다음 키 입력이 셸에 닿지 않는다. 키보드로 연
+  // 사람은 연 단추로 돌아간다(상단 바 표면과 같은 규칙, useSurfaceFocus): 터미널로 보내면 Tab이 셸로 가서 다음
+  // 조작으로 못 간다. 마우스로 연 사람은 보고 있는 터미널로. 대화상자·이름 편집·다른 화면이면 그쪽의 것이다.
+  const restoreMenuFocus = () => {
+    if (menuFromKeyboardRef.current && menuButtonRef.current?.isConnected) {
+      menuButtonRef.current.focus();
+      return;
+    }
+    const state = useWorkbenchStore.getState();
+    if (state.page === "terminal" && state.modal === null && state.renamingTabId === null && state.focusedLeafId) {
+      controller.focusPaneTerminal(state.focusedLeafId);
+    }
+  };
+  /** 초점이 아무 데도 없나 — 메뉴 항목이 방금 지워져 아직 body로 정리되지 않은 경우도(focusTerminal.ts focusIsLost와 같다). */
+  const menuFocusLost = () => {
+    const active = document.activeElement;
+    return !active || active === document.body || !active.isConnected;
+  };
+  // 메뉴 바깥을 누르는 순간부터 초점은 누른 곳의 것이다 — 키보드로 연 채로 다른 창을 눌렀으면 연 단추로 돌려보내지 않는다.
+  useEffect(() => {
+    if (menu === null) return;
+    const outside = (event: MouseEvent) => {
+      if (event.target instanceof Element && !event.target.closest('[role="menu"]')) menuFromKeyboardRef.current = false;
+    };
+    window.addEventListener("mousedown", outside, true);
+    return () => window.removeEventListener("mousedown", outside, true);
+  }, [menu]);
   // 활동 마커의 출력 활동 근거 — 자체 상태를 알리지 않는 에이전트(Codex·opencode)용.
   const outputActive = useTerminalActivity(
     (s) => typeof pane?.sessionId === "string" && s.sessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
@@ -181,13 +211,32 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   ];
   const openMenuAt = (x: number, y: number) =>
     setMenu(actionMenuPosition(x, y, menuItems.length, { width: window.innerWidth, height: window.innerHeight }));
-  // 메뉴가 초점을 가져갔으니 닫을 때 터미널에 돌려준다 — 안 그러면 초점이
-  // 사라진 버튼 자리(body)에 남아 다음 키 입력이 셸에 닿지 않는다. 항목이
-  // 모달을 여는 경우는 모달의 autoFocus가 그 뒤에 실행되어 이긴다.
+  /** 닫는 이 순간 메뉴가 초점을 갖고 있었나 — 항목에 있거나(키보드·Chromium의 항목 누름), 항목을 눌러 비워졌거나(WebKit은 단추를 눌러도 초점을 주지 않는다). 다른 조작이 초점을 갖고 있으면 아니다. */
+  const menuOwnsFocus = () => {
+    if (menuFocusLost()) return true;
+    return document.activeElement instanceof Element && document.activeElement.closest('[role="menu"]') !== null;
+  };
+  // 닫는 순간 메뉴가 초점을 갖고 있었으면 그 자리에서 바로 돌려준다 — 효과와 다음 프레임까지 기다리면 그 사이에
+  // 친 글이 빠진다. 바깥을 눌러 닫았고 누른 곳이 이미 초점을 가졌으면(다른 창의 터미널) 건드리지 않는다.
   const closeMenu = () => {
     setMenu(null);
-    const entry = controller.registry.get(pane.viewId);
-    (entry?.terminal.element as HTMLElement | null)?.querySelector<HTMLTextAreaElement>("textarea")?.focus();
+    if (!menuOwnsFocus()) return;
+    restoreMenuFocus();
+    // 돌려준 초점이 같은 누름 안에서 다시 비워질 수 있다 — 초점을 받지 않는 자리(창 머리글)를 누르면 브라우저가
+    // 누름을 마치며 비우고(초점이 떠나는 사건으로 안다), 항목이 창을 다시 그리면(최대화) 입력 칸이 떨어지며
+    // 비워진다(WebKit은 이때 사건을 주지 않는다 — 같은 누름의 커밋이 끝난 뒤 마이크로태스크로 안다). 비워지는
+    // 그 순간 다시 돌려준다 — 커밋과 다음 프레임, 타이머를 기다리면 그 사이에 친 글이 빠진다.
+    const regain = () => { if (menuFocusLost()) restoreMenuFocus(); };
+    queueMicrotask(regain);
+    const stopWatching = () => document.removeEventListener("focusout", onLeave, true);
+    const onLeave = (event: FocusEvent) => {
+      // 초점이 다른 요소로 옮겨가는 중이면 이제 그쪽의 것이다 — 보기를 끝낸다. 옮겨가는 틈에는 activeElement가
+      // body라 비워진 것으로 보이는데, 그때 돌려주면 옮겨가던 초점(다른 입력 칸, 대화상자)을 가로챈다.
+      if (event.relatedTarget) stopWatching();
+      else queueMicrotask(regain);
+    };
+    document.addEventListener("focusout", onLeave, true);
+    setTimeout(stopWatching, 0);
   };
   const onRetry = () => controller.retryPane(leafId);
   const onNewShell = () => controller.retryPane(leafId, { newShell: true });
@@ -316,6 +365,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         ) : null}
         {/* 원격 pane에만 호스트 배지를 붙인다 — 로컬에는 중복 정보를 표시하지 않는다. */}
         <button
+          ref={menuButtonRef}
           type="button"
           className="pane-menu"
           aria-label={t("app.paneMenu.aria")}
@@ -326,6 +376,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
           onClick={(event) => {
             // 메뉴가 가리키는 창을 먼저 초점으로 — 어떤 창의 메뉴인지 눈으로 보이게.
             onFocus();
+            // 메뉴 안의 첫 항목이 곧 초점을 가져가니, 연 단추가 초점을 가졌는가는 지금 적어 둔다.
+            menuFromKeyboardRef.current = document.activeElement === event.currentTarget;
             const rect = event.currentTarget.getBoundingClientRect();
             openMenuAt(rect.left, rect.bottom);
           }}

@@ -46,8 +46,9 @@ export function historyFilterCatalog<T>(
 }
 
 export function useAuditPage(client: Reader | null, revision: string | undefined, filter: Filter) {
-  const [navigation, navigate] = useState<{ filter: Filter; stack: Cursor[] }>();
-  const stack = navigation?.filter === filter ? navigation.stack : initial;
+  const [navigation, navigate] = useState<{ client: Reader | null; revision?: string; filter: Filter; stack: Cursor[] }>();
+  const stack = navigation?.client === client && navigation.revision === revision && navigation.filter === filter
+    ? navigation.stack : initial;
   const cursor = stack[stack.length - 1];
   const [retry, refresh] = useState(0);
   const request = useMemo(() => ({ client, revision, filter, cursor, retry }), [client, revision, filter, cursor, retry]);
@@ -93,7 +94,7 @@ export function useAuditPage(client: Reader | null, revision: string | undefined
     return () => { ignore = true; };
   }, [request, client, revision, filter, cursor]);
   // Keep expanded rows and keyboard focus during a background refresh.
-  // A new client, filter or navigation must never display a previous result.
+  // A new client, revision, filter or navigation must never display a previous result.
   const prior = result?.request;
   const page = revision && prior?.client === client && prior.filter === filter
     && prior.cursor === cursor && prior.retry === retry ? result?.page : undefined;
@@ -102,9 +103,9 @@ export function useAuditPage(client: Reader | null, revision: string | undefined
     : page.pending_save ? "pending" : "ready";
   return {
     page, catalog, status, start: cursor.start, previous: stack.length > 1,
-    back: () => navigate({ filter, stack: stack.slice(0, -1) }),
+    back: () => navigate({ client, revision, filter, stack: stack.slice(0, -1) }),
     next: () => {
-      if (page?.next_before) navigate({ filter, stack: [...stack, { before: page.next_before, start: cursor.start + page.history.length }] });
+      if (page?.next_before) navigate({ client, revision, filter, stack: [...stack, { before: page.next_before, start: cursor.start + page.history.length }] });
     },
     ...historyPageRecovery({
       status, previous: stack.length > 1, hasPage: !!page,

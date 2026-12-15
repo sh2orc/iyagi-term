@@ -74,10 +74,10 @@ pub struct AutomationWriter {
     // true면 완료 판단 뒤에도 목표 범위에서 다음 지시를 보낸다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuous: Option<bool>,
-    // Approval is separate from PTY delivery, even with FULL ACCESS.
+    // FULL ACCESS defaults to local commits. An explicit false disables Git integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggest_commits: Option<bool>,
-    // Explicit per-rule consent for the writer to approve local commits.
+    // Compatibility with older clients. FULL ACCESS always handles approval when Git is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate_commits: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +258,9 @@ pub struct AutomationWorkProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub commit_mixed_blocked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_skipped: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -640,7 +643,7 @@ pub struct AutomationRuleSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub applied_draft_key: Option<String>,
-    // Rule-wide reservations, including in-flight attempts. Never infer from PTY deliveries.
+    // Rule-wide reservations, including in-flight attempts. Omitted for FULL ACCESS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub call_budget: Option<AutomationCallBudget>,
@@ -683,6 +686,10 @@ pub enum AutomationAction {
     /// 그대로라 막히면 보내지 않고 그 이유를 보인다. 실행 중인 규칙만, 정의 교체와 함께
     /// 쓸 수 없다.
     FireNow,
+    /// 아직 한 번도 받지 못한 터미널 하나만 다음 틱에 한 번 보낸다 — 받은 터미널에는 다시 보내지
+    /// 않는다. 텍스트 규칙(AI가 쓰지 않는 규칙)만, 실행 중인 규칙만 쓸 수 있고 `session_id`가 필요하다.
+    /// 이미 받았거나 지금 받을 수 없는(입력 중·예약됨·멈춤·끝) 대상은 거절한다.
+    FireUnreceived,
     /// 선택한 터미널의 오래된 AI 초안을 최신 맥락으로 다시 작성한다. `session_id`가 필요하다.
     Regenerate,
     /// AI 작성이 실패한 터미널 하나만 다시 시도한다(안전장치는 유지).
@@ -780,8 +787,7 @@ pub struct AutomationDeleteResult {
     pub deleted: bool,
 }
 
-/// 자동 입력이 다음 지시를 쓸 때 부르는 AI 연결 — OpenAI 호환 chat completions API
-/// 하나(데몬에 하나만 둔다). 키는 데몬이 OS 자격 증명 저장소에 두고 다시 내주지 않는다.
+/// 자동 입력에 저장한 OpenAI 호환 API 연결. 키 값은 데몬에서 내보내지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationAiConfig {
@@ -792,10 +798,11 @@ pub struct AutomationAiConfig {
     pub model: String,
     /// 키가 저장되어 있다(키 없이 부르는 로컬 서버면 false).
     pub has_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
-/// `automation.ai.get`·`automation.ai.set`·`automation.ai.clear` result. 설정이 없으면
-/// `config`가 없다.
+/// `config`는 현재 사용 중인 연결이다. 여러 연결을 지원하는 데몬은 `endpoints`도 보낸다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationAiConfigResult {
@@ -803,10 +810,21 @@ pub struct AutomationAiConfigResult {
     pub config: Option<AutomationAiConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_continuous: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<Vec<AutomationAiConfig>>,
 }
 
-/// `automation.ai.set` params. `api_key`를 주면 바꾸고(빈 문자열이면 지운다 — 키 없이
-/// 부르는 로컬 서버), 주지 않으면 저장된 키를 그대로 둔다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationAiSetMode {
+    Create,
+    Update,
+    Select,
+}
+
+/// `automation.ai.set`은 저장한 연결을 활성화한다. 키 생략 시 같은 API 주소의 키만 유지한다.
+/// 빈 문자열은 키 삭제를 뜻한다. 구 클라이언트는 mode를 생략해 주소별로 추가·수정한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationAiSetParams {
@@ -814,6 +832,19 @@ pub struct AutomationAiSetParams {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AutomationAiSetMode>,
+}
+
+/// `automation.ai.clear`에서 주소를 생략하면 현재 사용 중인 연결을 지운다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationAiClearParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 /// `automation.ai.test` result: 저장된 설정으로 짧게 불러 본 결과.
@@ -829,8 +860,8 @@ pub struct AutomationAiTestResult {
 }
 
 /// `automation.ai.models` params: 이 주소의 OpenAI 호환 `/models`에서 고를 수 있는 모델을
-/// 불러온다(저장하지 않는다). `api_key`가 없으면 저장된 키를 쓴다 — 단 저장된 연결과 같은
-/// 서버(scheme·host·port)일 때만. 빈 문자열이면 키 없이 부른다.
+/// 불러온다(저장하지 않는다). 키를 생략하면 경로까지 같은 API 주소의 키만 쓴다.
+/// 빈 문자열이면 키 없이 부른다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationAiModelsParams {
@@ -906,6 +937,16 @@ impl AutomationAiSetParams {
         if model.chars().any(char::is_control) {
             return Err("the model must not contain control characters");
         }
+        if self.label.as_deref().is_some_and(|label| {
+            label.trim().len() > AI_LABEL_MAX_BYTES || label.chars().any(char::is_control)
+        }) {
+            return Err("the connection label exceeds 120 bytes or contains control characters");
+        }
+        if self.mode == Some(AutomationAiSetMode::Select)
+            && (self.api_key.is_some() || self.label.is_some())
+        {
+            return Err("selecting a saved connection cannot change its key or label");
+        }
         validate_ai_key(self.api_key.as_deref())
     }
 }
@@ -954,6 +995,7 @@ pub mod limits {
     pub const GOAL_MAX_BYTES: usize = 4_000;
     /// AI 연결의 주소·모델·키 상한.
     pub const AI_URL_MAX_BYTES: usize = 512;
+    pub const AI_LABEL_MAX_BYTES: usize = 120;
     pub const AI_MODEL_MAX_BYTES: usize = 200;
     pub const AI_KEY_MAX_BYTES: usize = 4_096;
 }
@@ -962,6 +1004,18 @@ pub mod limits {
 pub type SpecError = &'static str;
 
 impl AutomationSpec {
+    /// FULL ACCESS also submits rules saved as insert-only by earlier clients.
+    pub fn commits_enabled(&self) -> bool {
+        let full = self.full_access == Some(true);
+        (self.submit || full)
+            && self.trigger != AutomationTrigger::ManualContext
+            && self.writer.as_ref().is_some_and(|w| w.suggest_commits.unwrap_or(full))
+    }
+
+    pub fn uses_call_budget(&self) -> bool {
+        self.writer.is_some() && self.full_access != Some(true)
+    }
+
     /// 무제한 AI 규칙은 저장된 정의에 예전 횟수 상한이 남아 있어도 계속 실행한다.
     pub fn effective_max_fires(&self) -> Option<u32> {
         if self
@@ -1041,10 +1095,7 @@ impl AutomationSpec {
         }
         if let Some(writer) = &self.writer {
             if writer.delegate_commits == Some(true)
-                && (self.full_access != Some(true)
-                    || writer.suggest_commits != Some(true)
-                    || !self.submit
-                    || matches!(self.trigger, AutomationTrigger::ManualContext))
+                && (self.full_access != Some(true) || !self.commits_enabled())
             {
                 return Err("AI commit approval requires full access, commit suggestions and submission");
             }
@@ -1360,21 +1411,27 @@ mod tests {
     }
 
     #[test]
-    fn commit_delegation_is_separate_from_full_access() {
+    fn full_access_delegates_local_commits_even_for_legacy_rules() {
         let mut rule = spec(AutomationTrigger::AgentDone, "");
-        rule.writer = Some(serde_json::from_str(r#"{"goal":"parser","suggest_commits":true}"#).unwrap());
+        rule.writer = Some(serde_json::from_str(r#"{"goal":"parser"}"#).unwrap());
+        assert!(!rule.commits_enabled());
+        assert!(rule.uses_call_budget());
         rule.full_access = Some(true);
+        rule.submit = false;
         assert!(rule.validate().is_ok());
-        assert_eq!(rule.writer.as_ref().unwrap().delegate_commits, None);
+        assert!(rule.commits_enabled());
+        assert!(!rule.uses_call_budget());
+        rule.writer.as_mut().unwrap().delegate_commits = Some(false);
+        assert!(rule.commits_enabled());
         rule.writer.as_mut().unwrap().delegate_commits = Some(true);
         assert!(rule.validate().is_ok());
+        rule.submit = true;
+        rule.writer.as_mut().unwrap().suggest_commits = Some(true);
         rule.full_access = None;
         assert!(rule.validate().is_err());
         rule.full_access = Some(true);
-        rule.submit = false;
-        assert!(rule.validate().is_err());
-        rule.submit = true;
-        rule.writer.as_mut().unwrap().suggest_commits = None;
+        rule.writer.as_mut().unwrap().suggest_commits = Some(false);
+        assert!(!rule.commits_enabled());
         assert!(rule.validate().is_err());
     }
 
@@ -1439,6 +1496,8 @@ mod tests {
             base_url: base_url.into(),
             model: model.into(),
             api_key: api_key.map(str::to_string),
+            label: None,
+            mode: None,
         };
         assert!(
             params("https://api.openai.com/v1", "gpt-4o-mini", Some("sk-x"))
@@ -1487,10 +1546,12 @@ mod tests {
         // 키는 응답에 실리지 않는다 — 결과 타입에는 키 필드가 없다.
         let result = AutomationAiConfigResult {
             supports_continuous: Some(true),
+            endpoints: Some(vec![]),
             config: Some(AutomationAiConfig {
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4o-mini".into(),
                 has_key: true,
+                label: None,
             }),
         };
         let json = serde_json::to_string(&result).unwrap();

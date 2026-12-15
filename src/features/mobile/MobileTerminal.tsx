@@ -54,6 +54,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   const [ownerViewId, setOwnerViewId] = useState<string | null | undefined>(writer ? viewId : undefined);
   const [ownerLabel, setOwnerLabel] = useState<string | null>(null);
   const [readOnly, setReadOnly] = useState(!writer);
+  const [controlPending, setControlPending] = useState(false);
   const pipelineRef = useRef<SessionPipeline | null>(null);
   const submittingRef = useRef(false);
   const accessRef = useRef<"writer" | "reader">(writer ? "writer" : "reader");
@@ -283,6 +284,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     const pipeline = pipelineRef.current;
     if (!pipeline || takingControl.current || reconnecting.current || pipeline.isAttachPending) return;
     takingControl.current = true;
+    setControlPending(true);
     if (!resuming) setError(null);
     const before = ownerVersion.current;
     try {
@@ -312,6 +314,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       if (!resuming) setError(hostErrorText(cause));
     } finally {
       takingControl.current = false;
+      setControlPending(false);
     }
   };
 
@@ -383,7 +386,9 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       ) : !canWrite && phase !== "exited" ? (
         <div className="mobile-owner" role="status">
           <span>{ownerViewId && ownerViewId !== viewId ? t("hosts.owner", { name: ownerLabel ?? ownerViewId }) : t("hosts.noOwner")}</span>
-          <button type="button" onClick={() => void takeControl()}>{t("hosts.takeControl")}</button>
+          <button type="button" aria-disabled={controlPending} aria-busy={controlPending} onClick={() => void takeControl()}>
+            {t(controlPending ? "hosts.takingControl" : "hosts.takeControl")}
+          </button>
         </div>
       ) : null}
       {error ? <p id={id + "-error"} className="mobile-error" role="alert">{error}</p> : null}

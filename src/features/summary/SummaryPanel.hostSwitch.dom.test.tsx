@@ -57,6 +57,13 @@ it.each(["success", "failure"] as const)("does not show another host's terminals
     else {
       expect(container.querySelector('[role="alert"]')?.textContent).toBe("host B unavailable");
       expect(container.textContent).not.toContain(t("summary.noSessions"));
+      const retry = [...container.querySelectorAll("button")].find(button => button.textContent === t("terminal.overlay.retry"));
+      expect(retry).toBeDefined();
+      await act(async () => retry!.click());
+      expect(container.textContent).toContain(t("summary.loadingSessions"));
+      await act(async () => resolveB({ workloads: [{ session_id: "b-session", title: "Terminal B recovered" }] }));
+      expect(container.querySelector(".summary-panel > p[role='alert']")).toBeNull();
+      expect(container.textContent).toContain("Terminal B recovered");
     }
   } finally {
     await act(async () => root.unmount());

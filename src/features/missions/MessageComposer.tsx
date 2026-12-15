@@ -48,6 +48,7 @@ export function MessageComposer(props: Props): JSX.Element {
   const allowed = messageTargetAcceptsInput(mission, task ?? null);
   const offline = props.disconnected === true;
   const sizeErrorId = useId();
+  const offlineNoteId = useId();
   const excessBytes = useMemo(() => messageExcessBytes(draft.text), [draft.text]);
   const disabled = offline || !draft.ready || draft.busy || (!unresolved && (!allowed || !draft.text.trim() || excessBytes > 0));
   const send = () => submitMessage(mission, task ?? null);
@@ -90,7 +91,7 @@ export function MessageComposer(props: Props): JSX.Element {
     <div className="mission-composer-row">
       <textarea className="mission-composer-input" value={draft.text} placeholder={props.placeholder}
         aria-label={props.recipient} rows={2} aria-invalid={excessBytes > 0 || undefined}
-        aria-describedby={excessBytes > 0 ? sizeErrorId : undefined}
+        aria-describedby={[excessBytes > 0 ? sizeErrorId : null, offline ? offlineNoteId : null].filter(Boolean).join(" ") || undefined}
         // 보내는 동안은 읽기 전용만 — disabled면 브라우저가 초점을 빼서 Enter로 보낸 뒤 이어 쓸 수 없었다.
         disabled={!draft.busy && ((!draft.ready && !!draft.error) || unresolved || !allowed)} readOnly={draft.busy}
         data-testid={task ? "task-composer-input" : "lead-composer"}
@@ -116,7 +117,7 @@ export function MessageComposer(props: Props): JSX.Element {
     {!draft.ready && !draft.error ? <p className="muted" role="status">{t("missions.composer.restoring")}</p> : null}
     {!draft.ready && draft.error ? <button type="button" onClick={() => void restoreMessageDraft(mission.id, task?.id ?? null)}>{t("missions.composer.restoreRetry")}</button> : null}
     {unresolved && !draft.busy ? <p className="muted" role="status" data-testid="message-receipt-note">{t("missions.composer.receiptPending")}</p> : null}
-    {offline ? <p className="muted" data-testid="composer-offline">{t("missions.composer.lockedOffline")}</p> : null}
+    {offline ? <p id={offlineNoteId} className="muted" role="status" data-testid="composer-offline">{t("missions.composer.lockedOffline")}</p> : null}
     {!allowed && !unresolved ? <p className="muted" data-testid="composer-locked">{t(lockedComposerTextKey(mission))}</p> : null}
     {excessBytes > 0 ? <p id={sizeErrorId} className="mission-area-error" role="alert">
       {t("missions.messageRecovery.tooLarge", { excess: excessBytes.toLocaleString(language) })}

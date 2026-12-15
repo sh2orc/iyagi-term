@@ -111,6 +111,26 @@ describe("CRUD + 라벨 중복 가드", () => {
     expect(store.getState().removeProfile(id)).toBe(false);
   });
 
+  it("저장소 쓰기 실패는 상태를 바꾸지 않고 복구 후 추가·수정을 재시도한다", () => {
+    const { store, storage } = setup();
+    const write = storage.setItem.bind(storage);
+    storage.setItem = () => { throw new Error("storage full"); };
+    expect(store.getState().addProfile(makeProfile("재시도")).ok).toBe(false);
+    expect(store.getState().profileByLabel("재시도")).toBeNull();
+
+    storage.setItem = write;
+    const added = store.getState().addProfile(makeProfile("재시도"));
+    expect(added.ok).toBe(true);
+    const id = added.ok ? added.id! : "";
+    storage.setItem = () => { throw new Error("storage full"); };
+    expect(store.getState().updateProfile(id, { notes: "저장 실패" }).ok).toBe(false);
+    expect(store.getState().profileById(id)?.notes).not.toBe("저장 실패");
+
+    storage.setItem = write;
+    expect(store.getState().updateProfile(id, { notes: "저장 복구" }).ok).toBe(true);
+    expect(store.getState().profileById(id)?.notes).toBe("저장 복구");
+  });
+
   it("같은 라벨 추가/변경을 거부한다", () => {
     const { store } = setup();
     expect(store.getState().addProfile(makeProfile("claude"))).toEqual({

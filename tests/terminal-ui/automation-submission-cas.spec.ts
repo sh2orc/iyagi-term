@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { AutomationRuleUpdate, RpcClientError } from "../../src/features/daemon/client";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 test("비보호 규칙은 전송 중 편집 충돌을 확인하고 최신 버전으로 한 번 재시도한다", async ({ page, context }) => {
   // 잠금을 공유하지 않는 편집 클라이언트도 같은 데몬에 연결할 수 있다.
@@ -69,6 +69,7 @@ test("비보호 규칙은 전송 중 편집 충돌을 확인하고 최신 버전
   const send = card.getByRole("button", { name: /^지금 보내기/ });
   await expect(card).toContainText("기존 목표");
   await page.locator(".automation-button").click();
+  await expandRuleCard(page);
   await page.getByRole("button", { name: "편집 · 검토" }).click();
   const goal = page.locator("#automation-goal");
   await goal.fill("새 목표");

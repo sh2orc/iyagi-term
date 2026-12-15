@@ -11,7 +11,7 @@ async function openRuleSearch(page: Page) {
     return rule.rule_id;
   });
   await page.getByRole("button", { name: "자동 입력", exact: true }).click();
-  const search = page.getByRole("searchbox", { name: "규칙 이름·보낼 내용·AI 목표 검색" });
+  const search = page.getByRole("searchbox", { name: "규칙 이름·보낼 내용·조건 문구·AI 목표·터미널 검색" });
   const clear = page.getByRole("button", { name: "규칙 검색 지우기" });
   return { id, search, clear };
 }
@@ -83,4 +83,27 @@ test("갱신으로 검색 결과가 사라지면 그 카드에 있던 초점만 
   await expect(edit).toHaveCount(0);
   await expect(draft).toBeFocused();
   await expect(draft).toHaveValue("작성 중");
+});
+
+test("규칙 검색은 보조 기술 수정자 Escape를 양보하고 결과 수와 목록을 연결한다", async ({ page }) => {
+  const { search } = await openRuleSearch(page);
+  await search.fill("Release");
+  await expect(search).toHaveAttribute("aria-keyshortcuts", "Escape");
+  await expect(search).toHaveAttribute("aria-describedby", "automation-rule-search-count");
+  await expect(search).toHaveAttribute("aria-controls", "automation-rule-results");
+  await expect(page.locator("#automation-rule-search-count")).toHaveAttribute("aria-live", "polite");
+  await expect(page.locator("#automation-rule-results")).toBeVisible();
+
+  for (const modifier of ["Control", "Meta", "Alt"]) {
+    await search.press(`${modifier}+Escape`);
+    await expect(search).toHaveValue("Release");
+    await expect(search).toBeFocused();
+  }
+  await search.press("Escape");
+  await expect(search).toHaveValue("");
+
+  await search.fill("missing");
+  await expect(search).not.toHaveAttribute("aria-controls", "automation-rule-results");
+  await expect(search).toHaveAttribute("aria-describedby", "automation-rule-search-count");
+  await expect(page.locator("#automation-rule-search-count")).toHaveText("전체 1개 중 0개");
 });

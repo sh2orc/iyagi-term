@@ -93,8 +93,7 @@ impl Binding {
         if t.phase == AutomationTargetPhase::Done {
             return Err(invalid("AI automation target ended"));
         }
-        let writer_exhausted =
-            t.phase == AutomationTargetPhase::Paused && t.reason == Some(AI_QUOTA);
+        let writer_exhausted = t.waiting_for_connection() && t.reason == Some(AI_QUOTA);
         if rule.status == AutomationStatus::Paused
             || t.in_flight()
             || t.report.as_ref().is_some_and(|r| r.commits.busy())
@@ -112,11 +111,9 @@ impl Binding {
         Ok(Some(Intent {
             goal: writer.goal.clone(),
             writer_exhausted,
-            commit_note: (writer.suggest_commits == Some(true) && rule.spec.submit
-                && !matches!(rule.spec.trigger, AutomationTrigger::ManualContext)).then(|| {
-                let delegated = writer.delegate_commits == Some(true) && rule.spec.full_access == Some(true);
-                let mut note = String::from(if delegated {
-                    "Iyagi's AI writer handles local commit approval. Report changed repository-relative paths at completion. Do not stage, commit or push."
+            commit_note: rule.spec.commits_enabled().then(|| {
+                let mut note = String::from(if rule.spec.full_access == Some(true) {
+                    "Iyagi handles local commits automatically. Report changed repository-relative paths at completion. Do not ask for approval, stage, commit or push."
                 } else {
                     "The user reviews local commits in Iyagi. Leave staging, commits and pushes to them."
                 });
@@ -146,7 +143,7 @@ impl Binding {
             .and_then(|e| self.rule(state, e))
             .and_then(|rt| bound_target(rt, self.generation, source))
             .is_some_and(|(_, target)| {
-                target.phase == AutomationTargetPhase::Paused && target.reason == Some(AI_QUOTA)
+                target.waiting_for_connection() && target.reason == Some(AI_QUOTA)
             })
     }
 
@@ -248,7 +245,7 @@ pub(super) fn move_target(
     next.tree_fingerprint = old.tree_fingerprint;
     // The CLI has the goal and can work on its own. The writer still needs
     // its connection restored before it can compose another instruction.
-    if old.phase == AutomationTargetPhase::Paused {
+    if old.phase == AutomationTargetPhase::Paused || old.waiting_for_connection() {
         next.phase = old.phase;
         next.paused_at = old.paused_at;
         next.reason = old.reason;

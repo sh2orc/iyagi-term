@@ -3,4 +3,4 @@
 /**
  * `automation.update`의 상태 동작.
  */
-export type AutomationAction = "pause" | "pause_for_review" | "resume" | "fire_now" | "regenerate" | "retry_target" | "recompose_edited" | "cancel_edited" | "resume_interrupted" | "cancel_interrupted" | "apply_draft" | "draft_status" | "discard_draft" | "approve" | "reject" | "undo";
+export type AutomationAction = "pause" | "pause_for_review" | "resume" | "fire_now" | "fire_unreceived" | "regenerate" | "retry_target" | "recompose_edited" | "cancel_edited" | "resume_interrupted" | "cancel_interrupted" | "apply_draft" | "draft_status" | "discard_draft" | "approve" | "reject" | "undo";

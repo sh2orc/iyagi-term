@@ -288,6 +288,51 @@ describe("MissionList 빈 상태·보관", () => {
     expect(ui.container.querySelector(`[data-testid=mission-list-group-finished] [data-mission-id="${archived.id}"]`)).not.toBeNull();
     ui.unmount();
   });
+
+  it("보관 해제 후 첫 조회가 늦게 끝나도 최신 목록을 덮지 않는다", async () => {
+    const archived = fakeMission({ title: "지난 작업", state: "completed", phase: "done", archived_at: "2026-09-13T02:00:00.000Z" });
+    const unarchived = { ...archived, archived_at: null, revision: "5" };
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((accept) => { resolve = accept; });
+      return { promise, resolve };
+    };
+    const initial = deferred<Mission[]>();
+    const refreshed = deferred<Mission[]>();
+    let activeCalls = 0;
+    let archivedCalls = 0;
+    setMissionClient({
+      missionList: (params: MissionListParams) => {
+        if (!params.archived) {
+          activeCalls += 1;
+          const request = activeCalls === 1 ? initial.promise : refreshed.promise;
+          return request.then(items => ({ items, next_cursor: null }));
+        }
+        archivedCalls += 1;
+        return Promise.resolve({ items: archivedCalls === 1 ? [archived] : [], next_cursor: null });
+      },
+      missionControl: async (params: MissionControlParams): Promise<MutationResult> => ({
+        mission_id: params.mission_id, revision: "5", event_seq: "9", entity_ids: [params.mission_id],
+      }),
+    } as unknown as DaemonClient);
+
+    const ui = renderUi(<MissionList onClose={() => undefined} />);
+    click(ui.container.querySelector("[data-testid=mission-list-filter-archived]")!);
+    await flushAsync();
+    click(ui.container.querySelector("[data-testid=mission-list-unarchive]")!);
+    await flushAsync();
+    expect(activeCalls).toBe(2);
+
+    await act(async () => { refreshed.resolve([unarchived]); await refreshed.promise; });
+    await flushAsync();
+    click(ui.container.querySelector("[data-testid=mission-list-filter-all]")!);
+    expect(ui.container.querySelector(`[data-mission-id="${archived.id}"]`)).not.toBeNull();
+
+    await act(async () => { initial.resolve([]); await initial.promise; });
+    await flushAsync();
+    expect(ui.container.querySelector(`[data-mission-id="${archived.id}"]`)).not.toBeNull();
+    ui.unmount();
+  });
 });
 
 describe("MissionList 다시 그리기", () => {

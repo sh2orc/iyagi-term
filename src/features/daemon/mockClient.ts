@@ -34,6 +34,7 @@ import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, ScheduleListPage } from "./client";
+import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
@@ -74,7 +75,7 @@ import type { AutomationDeleteResult } from "../../generated/AutomationDeleteRes
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
-import { aiConnectionError, automationSpecError, canFireTargetNow } from "../automation/automationSpec";
+import { aiBaseUrl, aiConnectionError, automationSpecError, canFireTargetNow } from "../automation/automationSpec";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -1356,6 +1357,7 @@ export class MockDaemonClient implements DaemonClient {
   private automationHistory: AutomationChangedPayload[] = [];
   /** AI 작성기 연결(모의는 부르지 않는다 — 연결 확인은 늘 성공한다). */
   private automationAi: AutomationAiConfig | null = null;
+  private automationEndpoints = new Map<string, AutomationAiConfig>();
 
   /** 시험용: 규칙을 심는다(대상 진행 상황 포함 — 데몬 메모리를 흉내 낸다). */
   seedAutomationRules(
@@ -1794,7 +1796,7 @@ export class MockDaemonClient implements DaemonClient {
     if (params.action === "draft_status") {
       throw new RpcClientError("INPUT_OUTCOME_UNKNOWN", "no durable PTY receipt");
     }
-    if (this.providers.paused && ["approve", "fire_now", "regenerate", "retry_target", "resume_interrupted"].includes(params.action ?? "")) {
+    if (this.providers.paused && ["approve", "fire_now", "fire_unreceived", "regenerate", "retry_target", "resume_interrupted"].includes(params.action ?? "")) {
       throw new RpcClientError("INVALID_STATE", "resume automation first");
     }
     if (params.feedback && params.action !== "reject") throw new RpcClientError("INVALID_ARGUMENT", "feedback requires rejection");
@@ -1805,7 +1807,7 @@ export class MockDaemonClient implements DaemonClient {
         reason_code: "automation_execution_changed",
       });
     }
-    if (rule.spec.trigger.kind === "manual_context" && ["fire_now", "regenerate", "retry_target"].includes(params.action ?? "")) {
+    if (rule.spec.trigger.kind === "manual_context" && ["fire_now", "fire_unreceived", "regenerate", "retry_target"].includes(params.action ?? "")) {
       throw new RpcClientError("INVALID_STATE", "preview context first");
     }
     if (params.spec && (rule.spec.writer?.policy || params.spec.writer?.policy)) throw new RpcClientError("INVALID_STATE", "Managed rule");
@@ -1825,6 +1827,14 @@ export class MockDaemonClient implements DaemonClient {
       }
       this.automationChanged(rule, "updated", target);
       return structuredClone(rule);
+    }
+    if (params.action === "fire_unreceived") {
+      if ((params.expected_rule_revision ?? "0") !== (rule.rule_revision ?? "0")) {
+        throw new RpcClientError("REVISION_CONFLICT", "automation rule changed", false, {
+          reason_code: "automation_rule_changed", current_revision: rule.rule_revision,
+        });
+      }
+      return this.automationFireUnreceived(rule, params);
     }
     if (params.action === "fire_now" || params.action === "approve") {
       // 이전 클라이언트의 버전 생략은 최초 설정에서만 허용한다. 검사와 실행 사이에 양보하지 않는다.
@@ -2029,6 +2039,39 @@ export class MockDaemonClient implements DaemonClient {
     return structuredClone(rule);
   }
 
+  /** 받지 않은 터미널만 보내기 — 데몬처럼 받았거나 규칙에 없거나 지금 받을 수 없는 대상은 거절한다. */
+  private automationFireUnreceived(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
+    if (params.spec || !params.session_id) {
+      throw new RpcClientError("INVALID_ARGUMENT", "fire_unreceived requires one session_id and no edit");
+    }
+    if (rule.status !== "active") {
+      throw new RpcClientError("INVALID_STATE", "only a running rule can send now — resume it first", false, {
+        reason_code: "automation_rule_not_running",
+      });
+    }
+    if (rule.spec.writer) {
+      throw new RpcClientError("INVALID_STATE", "fire_unreceived is for text rules", false, { reason_code: "automation_rule_not_text" });
+    }
+    rule.targets = this.automationTargets(rule);
+    const target = rule.targets.find(item => item.session_id === params.session_id);
+    if (!target) {
+      throw new RpcClientError("INVALID_ARGUMENT", "terminal is not a target of this rule", false, { reason_code: "automation_target_missing" });
+    }
+    if (target.fires > 0) {
+      throw new RpcClientError("INVALID_STATE", "terminal already received this rule's input", false, {
+        reason_code: "automation_target_received",
+      });
+    }
+    if (!canFireTargetNow(target)) {
+      throw new RpcClientError("INVALID_STATE", "terminal cannot take input now", false, { reason_code: "automation_target_not_ready" });
+    }
+    // 텍스트 규칙에는 설정 버전이 없어 데몬처럼 요청 ID나 영수증 없이 처리한다.
+    target.fires += 1;
+    target.last_fired_at_ms = this.opts.monotonicNow();
+    this.automationChanged(rule, "fired", target);
+    return structuredClone(rule);
+  }
+
   private automationRegenerateDraft(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
     if (params.spec) throw new RpcClientError("INVALID_ARGUMENT", "regenerate cannot be combined with an edit");
     if (rule.status !== "active" || !rule.spec.writer) {
@@ -2058,7 +2101,11 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async automationAiGet(): Promise<AutomationAiConfigResult> {
-    return { supports_continuous: true, config: this.automationAi ? { ...this.automationAi } : null };
+    return {
+      supports_continuous: true,
+      config: this.automationAi ? { ...this.automationAi } : null,
+      endpoints: Array.from(this.automationEndpoints.values(), entry => ({ ...entry })),
+    };
   }
 
   private invalidatePendingReviews(): void {
@@ -2072,20 +2119,29 @@ export class MockDaemonClient implements DaemonClient {
   async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
     const problem = aiConnectionError(params);
     if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
+    const base_url = aiBaseUrl(params.base_url);
+    const previous = this.automationEndpoints.get(base_url);
+    const model = params.model.trim();
+    if (params.mode === "create" && previous) throw new RpcClientError("INVALID_ARGUMENT", "this API address is already saved");
+    if (params.mode === "update" && !previous) throw new RpcClientError("INVALID_ARGUMENT", "the saved connection no longer exists");
+    if (params.mode === "select" && (previous?.model !== model || params.api_key != null || params.label != null)) {
+      throw new RpcClientError("INVALID_ARGUMENT", "the saved connection has changed");
+    }
     const key = params.api_key?.trim();
-    const baseUrl = params.base_url.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
-    // 데몬처럼: 다른 서버로 옮기면서 새 키를 주지 않으면 저장된 키를 지운다.
-    const moved = this.automationAi != null && new URL(this.automationAi.base_url).origin !== new URL(baseUrl).origin;
-    const hasKey = key == null ? !moved && (this.automationAi?.has_key ?? false) : key !== "";
-    this.automationAi = { base_url: baseUrl, model: params.model.trim(), has_key: hasKey };
+    const label = params.label?.trim() ?? previous?.label;
+    const has_key = key == null ? previous?.has_key ?? false : key !== "";
+    this.automationAi = { base_url, model, has_key, ...(label ? { label } : {}) };
+    this.automationEndpoints.set(base_url, this.automationAi);
     this.invalidatePendingReviews();
-    return { supports_continuous: true, config: { ...this.automationAi } };
+    return this.automationAiGet();
   }
 
-  async automationAiClear(): Promise<AutomationAiConfigResult> {
-    this.automationAi = null;
+  async automationAiClear(params: AutomationAiClearParams = {}): Promise<AutomationAiConfigResult> {
+    const url = params.base_url == null ? this.automationAi?.base_url : aiBaseUrl(params.base_url);
+    if (url) this.automationEndpoints.delete(url);
+    if (this.automationAi?.base_url === url) this.automationAi = null;
     this.invalidatePendingReviews();
-    return { supports_continuous: true, config: null };
+    return this.automationAiGet();
   }
 
   async automationAiTest(): Promise<AutomationAiTestResult> {

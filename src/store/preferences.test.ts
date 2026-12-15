@@ -164,6 +164,9 @@ describe("sanitizePreferences", () => {
     // 빠진 항목도 기본값.
     expect(agentBackgroundColors.opencode).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.opencode);
     expect(agentBackgroundColors.kimi).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.kimi);
+    // MiniMax Code 색조가 생기기 전에 저장한 설정도 기본값을 받는다.
+    expect(agentBackgroundColors.mcode).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.mcode);
+    expect(agentBackgroundColors.mcode).toMatch(/^#[0-9a-f]{6}$/);
     expect(sanitizePreferences({ agentBackgroundColors: { kimi: "#FF00FF", codex: "#0000ff" } }).agentBackgroundColors)
       .toMatchObject({ kimi: "#ff00ff", codex: "#0000ff" });
   });
@@ -267,6 +270,7 @@ describe("preferences store", () => {
         kimi: "#d9aa26",
         zai: "#6d3df5",
         minimax: "#e0277a",
+        mcode: "#89d723",
       },
       theme: "light",
       baseFontSize: 18,

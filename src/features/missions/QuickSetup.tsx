@@ -12,7 +12,7 @@ import { ZAI_MAIN_MODELS } from "../../store/preferences";
 import { isTauri } from "../bridge/ipc";
 import { SUBSCRIPTION_REFRESH_EVENT, getMinimaxKeyStatus, getZaiKeyStatus } from "../subscriptions/client";
 import { bindingSupportsRole } from "./bindingSupport";
-import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding, REVIEWED_TEAM_ROLES } from "./configuration";
+import { CUSTOM_MODEL_OPTION, bindingForSave, missionPolicy, newBinding, REVIEWED_TEAM_ROLES } from "./configuration";
 import { errorText, newRequestId } from "./viewUtils";
 import "./missions.css";
 import "./createFlow.css";
@@ -312,9 +312,8 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
       } else if (existing) {
         // Same connection, first consent: record it.
         report("progress",{key:"missions.quickSetup.step.saveBinding"});
-        binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:existing.revision,binding:{
-          ...existing,experimental_version:experimentalVersion,
-        }})).binding;
+        binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:existing.revision,
+          binding:bindingForSave({...existing,experimental_version:experimentalVersion})})).binding;
         if (mounted.current) onBindingSaved?.(binding);
       } else {
         report("progress",{key:"missions.quickSetup.step.saveBinding"});

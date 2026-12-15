@@ -705,10 +705,16 @@ pub async fn route(
             );
         }
         methods::AUTOMATION_AI_CLEAR => {
+            let params = request.params.clone();
             return defer_blocking(
                 &request.id,
                 observed(Arc::clone(&state), &request.method, move |state| {
-                    crate::automation::ai_clear(state).and_then(|result| encode(&result).map(Some))
+                    let params: term_contracts::automation::AutomationAiClearParams =
+                        serde_json::from_value(params).map_err(|_| {
+                            RpcError::new(ErrorCode::InvalidArgument, "invalid AI connection address")
+                        })?;
+                    let result = crate::automation::ai_clear(state, params.base_url.as_deref())?;
+                    encode(&result).map(Some)
                 }),
             );
         }

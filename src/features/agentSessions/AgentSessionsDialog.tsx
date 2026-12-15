@@ -160,7 +160,13 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
       {state.status === "loading" ? <p className="muted" role="status">{t("agentSessions.loading")}</p> : null}
       {state.status === "error" ? <p id={id + "-error"} className="muted" role="alert">{t("agentSessions.error")}</p> : null}
       {state.status === "ready" && records.length === 0 ? (
-        <p className="muted" role="status">{t(cwd ? "agentSessions.emptyFolder" : "agentSessions.empty")}</p>
+        <>
+          <p className="muted" role="status">{t(cwd ? "agentSessions.emptyFolder" : "agentSessions.empty")}</p>
+          {cwd ? <button type="button" onClick={() => {
+            document.getElementById(id + "-folder")?.focus();
+            setFolderOnly(false);
+          }}>{t("agentSessions.showAllFolders")}</button> : null}
+        </>
       ) : null}
       {records.length > 0 ? (
         <ul className="agent-session-list" id={id + "-list"} aria-labelledby="agent-sessions-title">

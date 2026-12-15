@@ -731,7 +731,7 @@ impl MissionService {
             None
         };
         if let Some(binding) = binding.as_ref() {
-            if let Some(missing) = Self::missing_binding_capability(binding, task.kind) {
+            if let Some(missing) = Self::missing_launch_support(binding, task.kind) {
                 self.block_task(&mission.id, &task.id, &format!("capability_{missing}"))?;
                 return Ok(DispatchOutcome::Deferred);
             }

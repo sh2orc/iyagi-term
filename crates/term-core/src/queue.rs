@@ -11,7 +11,8 @@
 //!   the current conditions admit may start; skipped heads record their wait
 //!   reason for the UI. 큰 요청이 [`HOL_BYPASS_LIMIT_MS`] 넘게 자원(메모리
 //!   여유·CPU 슬롯·예약 예산)을 기다렸으면 더는 추월시키지 않는다 — 작은
-//!   요청이 끝없이 앞질러 큰 요청이 굶는 것을 막는다.
+//!   요청이 끝없이 앞질러 큰 요청이 굶는 것을 막는다. 이때 건너뛴 항목은
+//!   평가되지 않으므로 호출자가 그 항목의 공유 순번을 내어놓아야 한다.
 //!
 //! `pick_next` does **not** reserve anything: it hands the winner to the
 //! caller, which pairs it with [`crate::reservation::ReservationLedger`].

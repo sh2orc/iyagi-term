@@ -8,6 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MockDaemonClient } from "../features/daemon/mockClient";
+import { t } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { Workbench } from "./Workbench";
 
@@ -125,5 +126,52 @@ describe("탭 막대 tablist", () => {
       expect(key(tabs[0], { key: "ArrowRight", ...init }).defaultPrevented).toBe(false);
       expect(document.activeElement).toBe(tabs[0]);
     }
+  });
+
+  it.each([
+    { key: "Enter", saved: true },
+    { key: "Escape", saved: false },
+  ] as const)("$key로 이름 편집을 끝낼 때 뒤따르는 blur까지 한 번만 처리한다", async ({ key: keyName, saved }) => {
+    const rename = useWorkbenchStore.getState().renameTab;
+    const commit = vi.fn((id: string, title: string) => rename(id, title));
+    useWorkbenchStore.setState({ renameTab: commit });
+    const [tab] = await mountTabs(1);
+    act(() => useWorkbenchStore.getState().startTabRename("tab-1"));
+    const input = host.querySelector<HTMLInputElement>(".tab-title-input")!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      set.call(input, "바뀐 이름");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    key(input, { key: keyName });
+
+    expect(useWorkbenchStore.getState().renamingTabId).toBeNull();
+    expect(host.querySelector(".tab-title-input")).toBeNull();
+    expect(commit).toHaveBeenCalledTimes(saved ? 1 : 0);
+    if (saved) expect(commit).toHaveBeenCalledWith("tab-1", "바뀐 이름");
+    const title = saved ? "바뀐 이름" : "탭 1";
+    expect(tab.textContent).toContain(title);
+    expect(tab.querySelector(".tab-close")?.getAttribute("aria-label")).toBe(t("app.closeTab", { title }));
+  });
+
+  it.each(["isComposing", "keyCode"] as const)("IME %s 상태의 Escape는 이름 편집을 끝내지 않고 일반 Escape만 취소한다", async kind => {
+    const commit = vi.fn();
+    useWorkbenchStore.setState({ renameTab: commit });
+    await mountTabs(1);
+    act(() => useWorkbenchStore.getState().startTabRename("tab-1"));
+    const input = host.querySelector<HTMLInputElement>(".tab-title-input")!;
+    const event = new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true, ...(kind === "isComposing" ? { isComposing: true } : {}),
+    });
+    if (kind === "keyCode") Object.defineProperty(event, "keyCode", { value: 229 });
+    act(() => { input.dispatchEvent(event); });
+
+    expect(useWorkbenchStore.getState().renamingTabId).toBe("tab-1");
+    expect(input.isConnected).toBe(true);
+    expect(commit).not.toHaveBeenCalled();
+
+    key(input, { key: "Escape" });
+    expect(useWorkbenchStore.getState().renamingTabId).toBeNull();
+    expect(commit).not.toHaveBeenCalled();
   });
 });

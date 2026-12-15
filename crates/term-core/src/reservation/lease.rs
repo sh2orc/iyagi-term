@@ -3,7 +3,15 @@
 use super::meter::History;
 use super::*;
 use crate::admission::AdmissionInput;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+
+/// A priority level above 0 that has been refused on capacity for this long
+/// stops losing the capacity its request needs to requests that waited less.
+pub const STARVATION_AFTER_MS: u64 = 15_000;
+
+/// … until the level is served, or this long passes without a refusal from
+/// it. Longer than Auto Input's 5 s between a deferral and its next attempt.
+pub const STARVATION_IDLE_MS: u64 = 10_000;
 
 pub(super) struct Live {
     request: AdmissionRequest,
@@ -11,8 +19,19 @@ pub(super) struct Live {
 }
 struct Waiting {
     id: u64,
+    /// First refusal of this waiter: when its turn began.
+    since_ms: u64,
     request: AdmissionRequest,
     priority: term_contracts::launch::Priority,
+}
+
+/// The request a level above 0 was last refused on capacity, and since when
+/// that level keeps being refused.
+#[derive(Clone, Copy)]
+struct Starving {
+    since_ms: u64,
+    refused_ms: u64,
+    request: AdmissionRequest,
 }
 
 #[derive(Default)]
@@ -21,6 +40,8 @@ pub(super) struct Resources {
     pub(super) live: HashMap<u64, Live>,
     pub(super) history: History,
     queue: VecDeque<Waiting>,
+    /// Keyed by the priority level's number.
+    starving: BTreeMap<u8, Starving>,
     recovering: bool,
 }
 
@@ -57,23 +78,57 @@ impl LedgerState {
         ticket: Option<(u64, ReservationOptions)>,
         request: AdmissionRequest,
         reason: QueueReason,
+        now: u64,
     ) {
         let Some((id, options)) = ticket else { return };
-        let queue = &mut self.resources.queue;
-        if matches!(
-            reason,
-            QueueReason::Admit | QueueReason::ResourceUnschedulable
-        ) {
-            queue.retain(|entry| entry.id != id);
-        } else if let Some(entry) = queue.iter_mut().find(|entry| entry.id == id) {
-            entry.request = request;
-            entry.priority = options.priority;
-        } else {
-            queue.push_back(Waiting {
-                id,
-                request,
-                priority: options.priority,
-            });
+        let level = options.priority.0;
+        {
+            let queue = &mut self.resources.queue;
+            if matches!(
+                reason,
+                QueueReason::Admit | QueueReason::ResourceUnschedulable
+            ) {
+                queue.retain(|entry| entry.id != id);
+            } else if let Some(entry) = queue.iter_mut().find(|entry| entry.id == id) {
+                entry.request = request;
+                entry.priority = options.priority;
+            } else {
+                queue.push_back(Waiting {
+                    id,
+                    since_ms: now,
+                    request,
+                    priority: options.priority,
+                });
+            }
+        }
+        // Capacity waits start or continue a level's starvation; serving it
+        // ends one. The top level never starves: nothing is served before it.
+        let starving = &mut self.resources.starving;
+        if level == 0 {
+            return;
+        }
+        match reason {
+            QueueReason::Admit => {
+                starving.remove(&level);
+            }
+            QueueReason::WaitConcurrency
+            | QueueReason::WaitCpuSlots
+            | QueueReason::WaitReservationBudget
+            | QueueReason::WaitMemoryHeadroom => {
+                let since_ms = starving
+                    .get(&level)
+                    .filter(|starved| now.saturating_sub(starved.refused_ms) < STARVATION_IDLE_MS)
+                    .map_or(now, |starved| starved.since_ms);
+                starving.insert(
+                    level,
+                    Starving {
+                        since_ms,
+                        refused_ms: now,
+                        request,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -163,26 +218,99 @@ impl ReservationLedger {
         if reason != QueueReason::Admit {
             return reason;
         }
+        let now = (self.model_time)();
+        let starving = &state.resources.starving;
+        let level = options.priority.0;
+        let (waited_ms, starved) = turn(
+            starving,
+            level,
+            state
+                .resources
+                .queue
+                .iter()
+                .find(|entry| entry.id == id)
+                .map_or(now, |entry| entry.since_ms),
+            now,
+        );
         // Queue order is the time of first refusal, independent of ticket
-        // allocation. Later peers can pass only when strictly higher priority.
+        // allocation. Later peers can pass only when strictly higher priority,
+        // and nobody passes a request whose level has starved since before
+        // their own turn began, whatever either priority is.
         let mut before = true;
         for waiting in &state.resources.queue {
             if waiting.id == id {
                 before = false;
                 continue;
             }
-            if waiting.priority > options.priority
-                || (!before && waiting.priority == options.priority)
+            let (since_ms, waiting_starved) =
+                turn(starving, waiting.priority.0, waiting.since_ms, now);
+            let goes_first = waiting_starved && (since_ms, waiting.priority.0) < (waited_ms, level);
+            let keeps_turn = starved && (waited_ms, level) < (since_ms, waiting.priority.0);
+            if !goes_first
+                && (keeps_turn
+                    || waiting.priority > options.priority
+                    || (!before && waiting.priority == options.priority))
             {
                 continue;
             }
-            let mut older = input.clone();
-            older.request = waiting.request;
-            if self.config.decide(&older) == QueueReason::Admit {
+            let mut earlier = input.clone();
+            earlier.request = waiting.request;
+            if self.config.decide(&earlier) == QueueReason::Admit {
+                return QueueReason::WaitConcurrency;
+            }
+        }
+        self.yields_to_starved(state, input, level, waited_ms, now)
+    }
+
+    /// Bounded waiting for a level whose requests are not waiting right now
+    /// (Auto Input defers for 5 s between attempts): a request whose turn
+    /// began later may not take what would shut the starved level's last
+    /// request out. Running work is never preempted and a request that
+    /// leaves it admissible starts as before.
+    fn yields_to_starved(
+        &self,
+        state: &LedgerState,
+        input: &AdmissionInput,
+        level: u8,
+        waited_ms: u64,
+        now: u64,
+    ) -> QueueReason {
+        let newcomer = unsampled(input.request);
+        let mut trial = input.clone();
+        for (&starved_level, starved) in &state.resources.starving {
+            if starved_level == level
+                || (waited_ms, level) < (starved.since_ms, starved_level)
+                || now.saturating_sub(starved.since_ms) < STARVATION_AFTER_MS
+                || now.saturating_sub(starved.refused_ms) >= STARVATION_IDLE_MS
+            {
+                continue;
+            }
+            trial.request = starved.request;
+            let alone = self.config.decide(&trial) == QueueReason::Admit;
+            trial.active.push(newcomer);
+            let shut_out = self.config.decide(&trial) != QueueReason::Admit;
+            trial.active.pop();
+            if alone && shut_out {
                 return QueueReason::WaitConcurrency;
             }
         }
         QueueReason::Admit
+    }
+}
+
+/// When a request's turn began, and whether its level has starved. A level
+/// refused on capacity is one voice: each of its requests shares the level's
+/// turn, so one that starts later is not overtaken either.
+fn turn(starving: &BTreeMap<u8, Starving>, level: u8, since_ms: u64, now: u64) -> (u64, bool) {
+    match starving
+        .get(&level)
+        .filter(|starved| now.saturating_sub(starved.refused_ms) < STARVATION_IDLE_MS)
+    {
+        Some(starved) => (
+            starved.since_ms,
+            now.saturating_sub(starved.since_ms) >= STARVATION_AFTER_MS,
+        ),
+        None => (since_ms, false),
     }
 }
 
@@ -309,12 +437,17 @@ impl ResourceWaiter {
                     g.rejected(false);
                 }
             }
-            state.update_wait(ticket, offers[0].demand, QueueReason::ResourceUnschedulable);
+            state.update_wait(
+                ticket,
+                offers[0].demand,
+                QueueReason::ResourceUnschedulable,
+                now,
+            );
             return Err(QueueReason::ResourceUnschedulable);
         };
         let request = offers[winner].demand;
         let reason = reasons[winner];
-        state.update_wait(ticket, request, reason);
+        state.update_wait(ticket, request, reason, now);
         if reason != QueueReason::Admit {
             return Err(reason);
         }
@@ -385,6 +518,7 @@ impl ResourceWaiter {
                         Some((self.id, self.options)),
                         request,
                         QueueReason::ResourceUnschedulable,
+                        (self.ledger.model_time)(),
                     );
                     return Err(QueueReason::ResourceUnschedulable);
                 }
@@ -394,7 +528,12 @@ impl ResourceWaiter {
         let reason = self
             .ledger
             .verdict(&state, &input, Some((self.id, self.options)));
-        state.update_wait(Some((self.id, self.options)), request, reason);
+        state.update_wait(
+            Some((self.id, self.options)),
+            request,
+            reason,
+            (self.ledger.model_time)(),
+        );
         if reason != QueueReason::Admit {
             return Err(reason);
         }

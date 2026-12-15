@@ -262,6 +262,70 @@ fn reserved_shell_starting_and_terminal_write_failures_release_resources() {
     );
 }
 
+/// A reserved shell can fail after its PTY exists (here: the ownership
+/// write). Only the root is killed, so a child that ignores the hang-up
+/// outlives the failed launch and the reservation must stay with it.
+#[test]
+fn reserved_shell_that_fails_after_spawn_keeps_its_reservation_until_its_session_is_empty() {
+    let daemon = DaemonProc::spawn_placement_fixture(
+        "failure-after-spawn",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(15));
+    let db = rusqlite::Connection::open(daemon.data_dir.join("data/iyagi.db")).unwrap();
+    // The first write after the spawn fails, late enough for the shell to
+    // have started a child: the 128 MiB blob takes well over 100 ms to build.
+    db.execute_batch("CREATE TRIGGER reject_ownership BEFORE INSERT ON process_ownership BEGIN SELECT RAISE(ABORT, 'injected ownership failure') WHERE length(randomblob(134217728)) > 0; END;").unwrap();
+    let mut request = launch_request(
+        "shell",
+        &["-c", "trap '' HUP; sleep 60 & echo $! > leftover.pid"],
+        "1048576",
+    );
+    request["program"] = json!("/bin/sh");
+    request["cwd"] = json!(daemon.data_dir.to_string_lossy());
+    request["required_disk_bytes"] = json!((1u64 << 30).to_string());
+    let error = client
+        .request("workload.launch_reserved_shell_resources_v1", request)
+        .expect_err("the ownership write must fail");
+    assert_eq!(error["code"], "DAEMON_UNAVAILABLE");
+    assert_eq!(
+        client.request("system.snapshot", json!({})).unwrap()["workloads"][0]["state"],
+        "FAILED"
+    );
+    struct Leftover(u32);
+    impl Drop for Leftover {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+    let pid = std::fs::read_to_string(daemon.data_dir.join("leftover.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let leftover = Leftover(pid);
+    assert!(
+        term_platform::identity::process_identity(leftover.0).is_some(),
+        "the hang-up-immune child outlives the failed launch"
+    );
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    let info = client.request("host.info", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 1 << 20, 1, 1);
+    assert_eq!(
+        info["journal_disk_placement_v1"]["available_bytes"],
+        (7u64 << 30).to_string(),
+        "the journal disk stays reserved with the session"
+    );
+    drop(leftover);
+    wait_journal_available(&mut client, 8 << 30);
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    let info = client.request("host.info", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 0, 0, 0);
+}
+
 #[test]
 fn journal_disk_inventory_reserves_and_releases_capacity() {
     let daemon = DaemonProc::spawn_placement_fixture(

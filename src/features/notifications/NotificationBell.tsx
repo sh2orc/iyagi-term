@@ -327,8 +327,9 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
       return;
     }
     useNotificationStore.getState().acknowledge(item.id);
-    if (sessionPane(item.sessionId)) focusSession(item);
-    controller.toast(t("notifications.draft.copied"));
+    const hasTarget = sessionPane(item.sessionId) !== undefined;
+    if (hasTarget) focusSession(item);
+    controller.toast(t(hasTarget || item.sessionId === null ? "notifications.draft.copied" : "notifications.draft.copiedClosed"));
   };
 
   return (

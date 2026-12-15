@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 use term_contracts::automation::{
     clip_detail, limits, AutomationAiConfig, AutomationAiConfigResult, AutomationAiModelsParams,
-    AutomationAiModelsResult, AutomationAiSetParams, AutomationAiTestResult,
+    AutomationAiModelsResult, AutomationAiSetMode, AutomationAiSetParams, AutomationAiTestResult,
     AutomationProviderOutcome as Outcome,
 };
 use term_contracts::error::{ErrorCode, RpcError};
@@ -44,8 +44,8 @@ use crate::state::DaemonState;
 /// 연결 설정 파일(데이터 폴더).
 const CONFIG_FILE: &str = "automation-ai.json";
 /// 설정 파일 상한 — 넘으면 없는 것으로 본다.
-const CONFIG_MAX: u64 = 16 * 1024;
-/// 키를 두는 자격 증명 계정.
+const CONFIG_MAX: u64 = 128 * 1024;
+/// 기존 단일 연결의 계정. 새로 저장하는 키는 각각 새 UUID를 쓴다.
 const KEY_ACCOUNT: &str = "automation-ai";
 /// 연결 맺기 상한(DNS+TCP+TLS).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,15 +117,56 @@ struct StoredConfig {
     base_url: String,
     model: String,
     has_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<uuid::Uuid>,
 }
 
 impl StoredConfig {
+    fn account(&self) -> String {
+        self.key_id.map_or_else(|| KEY_ACCOUNT.into(), |id| id.to_string())
+    }
+
     fn public(&self) -> AutomationAiConfig {
         AutomationAiConfig {
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             has_key: self.has_key,
+            label: self.label.clone(),
         }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedConnections {
+    active: Option<String>,
+    endpoints: Vec<StoredConfig>,
+}
+
+impl SavedConnections {
+    fn find(&self, url: &str) -> Option<&StoredConfig> {
+        self.endpoints.iter().find(|entry| entry.base_url == url)
+    }
+
+    fn current(&self) -> Option<&StoredConfig> {
+        self.find(self.active.as_deref()?)
+    }
+
+    fn save(&self, path: &Path) -> Result<(), RpcError> {
+        if self.endpoints.is_empty() {
+            return match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(save_failed()),
+            };
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|_| save_failed())?;
+        if bytes.len() as u64 > CONFIG_MAX {
+            return Err(invalid("the saved AI connection list is full"));
+        }
+        write_private(path, &bytes).map_err(|_| save_failed())
     }
 }
 
@@ -142,131 +183,201 @@ impl Endpoint {
     }
 }
 
-/// 데몬에 하나 두는 AI 연결.
+/// 데몬에 저장한 연결 목록과 현재 연결의 키 캐시.
 pub(crate) struct AiStore {
     path: PathBuf,
-    /// OS 자격 증명 저장소(쓸 수 없으면 없다 — 키 없는 연결만 된다).
     credentials: Option<Arc<dyn CredentialStore>>,
-    config: Option<StoredConfig>,
-    /// 읽어 둔 키(처음 쓸 때 저장소에서 한 번 읽는다).
+    saved: SavedConnections,
     key: Option<Zeroizing<String>>,
 }
 
 impl AiStore {
     pub(crate) fn open(root: &Path, credentials: Option<Arc<dyn CredentialStore>>) -> Self {
         let path = root.join(CONFIG_FILE);
-        let config = read_config(&path);
+        let saved = read_config(&path).unwrap_or_default();
         AiStore {
             path,
             credentials,
-            config,
+            saved,
             key: None,
         }
     }
 
     pub(crate) fn config(&self) -> Option<AutomationAiConfig> {
-        self.config.as_ref().map(StoredConfig::public)
+        self.saved.current().map(StoredConfig::public)
+    }
+
+    fn result(&self) -> AutomationAiConfigResult {
+        AutomationAiConfigResult {
+            config: self.config(),
+            endpoints: Some(self.saved.endpoints.iter().map(StoredConfig::public).collect()),
+            supports_continuous: Some(true),
+        }
     }
 
     fn credentials(&self) -> Result<&Arc<dyn CredentialStore>, RpcError> {
         self.credentials.as_ref().ok_or_else(store_unavailable)
     }
 
-    /// 주소·모델을 바꾸고, 키를 주면 바꾼다(빈 키는 지운다 — 키 없이 부르는 로컬 서버).
+    /// 새 키는 다른 계정에 먼저 쓴다. 목록 쓰기가 실패해도 기존 주소와 키의 짝은 유지된다.
+    fn commit(
+        &mut self,
+        next: SavedConnections,
+        new_key: Option<(&str, &str)>,
+        remove: Option<String>,
+    ) -> Result<(), RpcError> {
+        if let Some((account, key)) = new_key {
+            self.credentials()?
+                .put(account, key)
+                .map_err(|error| store_error("save", &error))?;
+        }
+        let cleanup = || {
+            if let (Some((account, _)), Some(store)) = (new_key, &self.credentials) {
+                if store.delete(account).is_err() {
+                    tracing::warn!("could not remove an uncommitted AI credential");
+                }
+            }
+        };
+        if let Err(error) = next.save(&self.path) {
+            cleanup();
+            return Err(error);
+        }
+        if let Some(account) = remove {
+            if let Err(error) = self.credentials().and_then(|store| {
+                store.delete(&account).map_err(|error| store_error("delete", &error))
+            }) {
+                if self.saved.save(&self.path).is_ok() {
+                    cleanup();
+                } else {
+                    // 메타데이터 복구도 실패했다면 디스크에 남은 목록과 일치시킨다.
+                    self.saved = next;
+                    self.key = None;
+                    tracing::error!("could not roll back the AI connection list");
+                }
+                return Err(error);
+            }
+        }
+        if self.saved.current() != next.current() {
+            self.key = new_key.map(|(_, key)| Zeroizing::new(key.to_owned()));
+        }
+        self.saved = next;
+        Ok(())
+    }
+
     pub(crate) fn set(
         &mut self,
         params: &AutomationAiSetParams,
     ) -> Result<AutomationAiConfig, RpcError> {
         params.validate().map_err(invalid)?;
         let base_url = normalize_base_url(&params.base_url).map_err(invalid)?;
-        let model = params.model.trim().to_string();
-        if super::history::sensitive(&model) {
+        let model = params.model.trim();
+        if super::history::sensitive(model) {
             return Err(invalid("the model name must not contain credentials"));
         }
-        let mut has_key = self.config.as_ref().is_some_and(|config| config.has_key);
-        // 저장된 키는 그 키를 넣을 때의 서버에만 보낸다 — 주소의 서버(scheme·host·port)를
-        // 바꾸면서 새 키를 주지 않으면 지운다(다른 서버로 키가 새지 않게).
-        let moved = self
-            .config
-            .as_ref()
-            .is_some_and(|config| origin_of(&config.base_url) != origin_of(&base_url));
-        let api_key = match params.api_key.as_deref().map(str::trim) {
-            None if moved && has_key => Some(""),
-            other => other,
-        };
-        match api_key {
-            None => {}
-            Some("") => {
-                if has_key {
-                    self.credentials()?
-                        .delete(KEY_ACCOUNT)
-                        .map_err(|error| store_error("delete", &error))?;
-                }
-                has_key = false;
-                self.key = None;
+        // 같은 서버의 다른 경로도 독립된 API다. 선택은 저장된 모델·키를 수정하지 않는다.
+        let previous = self.saved.find(&base_url);
+        let mut next = self.saved.clone();
+        next.active = Some(base_url.clone());
+        match params.mode {
+            Some(AutomationAiSetMode::Create) if previous.is_some() => {
+                return Err(invalid("this API address is already saved"));
             }
-            Some(key) => {
-                self.credentials()?
-                    .put(KEY_ACCOUNT, key)
-                    .map_err(|error| store_error("save", &error))?;
-                has_key = true;
-                self.key = Some(Zeroizing::new(key.to_string()));
+            Some(AutomationAiSetMode::Select) => {
+                let entry = previous.filter(|entry| entry.model == model)
+                    .ok_or_else(|| invalid("the saved connection has changed"))?;
+                let public = entry.public();
+                self.commit(next, None, None)?;
+                return Ok(public);
             }
+            Some(AutomationAiSetMode::Update) if previous.is_none() => {
+                return Err(invalid("the saved connection no longer exists"));
+            }
+            _ => {}
         }
-        let stored = StoredConfig {
-            base_url,
-            model,
-            has_key,
+        let label = match params.label.as_deref().map(str::trim) {
+            None => previous.and_then(|entry| entry.label.clone()),
+            Some("") => None,
+            Some(label) if super::history::sensitive(label) => {
+                return Err(invalid("the connection label must not contain credentials"));
+            }
+            Some(label) => Some(label.to_owned()),
         };
-        let bytes = serde_json::to_vec_pretty(&stored).map_err(|_| save_failed())?;
-        write_private(&self.path, &bytes).map_err(|_| save_failed())?;
-        let public = stored.public();
-        self.config = Some(stored);
+        let key = params.api_key.as_deref().map(str::trim);
+        let mut entry = StoredConfig {
+            base_url,
+            model: model.to_owned(),
+            label,
+            has_key: previous.is_some_and(|entry| entry.has_key),
+            key_id: previous.and_then(|entry| entry.key_id),
+        };
+        if let Some(key) = key {
+            entry.has_key = !key.is_empty();
+            entry.key_id = entry.has_key.then(uuid::Uuid::new_v4);
+        }
+        let remove = previous
+            .filter(|entry| entry.has_key && key.is_some())
+            .map(StoredConfig::account);
+        let account = entry.account();
+        let public = entry.public();
+        if let Some(slot) = next.endpoints.iter_mut().find(|e| e.base_url == entry.base_url) {
+            *slot = entry;
+        } else {
+            next.endpoints.push(entry);
+        }
+        let new_key = key.filter(|key| !key.is_empty()).map(|key| (account.as_str(), key));
+        self.commit(next, new_key, remove)?;
         Ok(public)
     }
 
-    /// 연결과 키를 지운다.
-    pub(crate) fn clear(&mut self) -> Result<(), RpcError> {
-        if self.config.as_ref().is_some_and(|config| config.has_key) {
-            self.credentials()?
-                .delete(KEY_ACCOUNT)
-                .map_err(|error| store_error("delete", &error))?;
+    /// 현재 연결을 지워도 다른 주소로 자동 전환하지 않는다.
+    fn clear(&mut self, base_url: Option<&str>) -> Result<(), RpcError> {
+        let entry = match base_url {
+            Some(url) => self.saved.find(&normalize_base_url(url).map_err(invalid)?),
+            None => self.saved.current(),
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let mut next = self.saved.clone();
+        next.endpoints.retain(|saved| saved.base_url != entry.base_url);
+        if next.active.as_ref() == Some(&entry.base_url) {
+            next.active = None;
         }
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(save_failed()),
-        }
-        self.config = None;
-        self.key = None;
-        Ok(())
+        self.commit(next, None, entry.has_key.then(|| entry.account()))
     }
 
     /// 부를 곳 — 연결이 없으면 None. 키는 처음 쓸 때 한 번 읽어 둔다(한 스레드에서 쓸 때).
     #[cfg(test)]
     pub(crate) fn endpoint(&mut self) -> Result<Option<Endpoint>, String> {
-        let pending = self.pending_endpoint();
+        let pending = self.pending_endpoint(None);
+        let key_id = pending.config.as_ref().and_then(|config| config.key_id);
         let resolved = pending.resolve()?;
         if let Some(endpoint) = &resolved {
-            self.remember_key(endpoint);
+            self.remember_key(endpoint, key_id);
         }
         Ok(resolved)
     }
 
     /// 부를 곳을 정하는 데 필요한 것(키는 아직 읽지 않았을 수 있다).
-    fn pending_endpoint(&self) -> PendingEndpoint {
+    fn pending_endpoint(&self, url: Option<&str>) -> PendingEndpoint {
+        let current = self.saved.current();
+        let config = match url {
+            None => current,
+            Some(url) => self.saved.find(url),
+        };
         PendingEndpoint {
-            config: self.config.clone(),
-            cached: self.key.clone(),
+            config: config.cloned(),
+            cached: if config == current { self.key.clone() } else { None },
             credentials: self.credentials.clone(),
         }
     }
 
     /// 읽어 온 키를 둔다 — 그사이 연결을 바꿨으면(키를 새로 두었거나 지웠으면) 두지 않는다.
-    fn remember_key(&mut self, endpoint: &Endpoint) {
+    fn remember_key(&mut self, endpoint: &Endpoint, key_id: Option<uuid::Uuid>) {
         if self.key.is_none()
-            && self.config.as_ref().is_some_and(|config| {
+            && self.saved.current().is_some_and(|config| {
                 config.has_key
+                    && config.key_id == key_id
                     && config.base_url == endpoint.base_url
                     && config.model == endpoint.model
             })
@@ -299,7 +410,7 @@ impl PendingEndpoint {
                     .ok_or_else(|| key_read_failed(None))?;
                 Some(
                     store
-                        .get(KEY_ACCOUNT)
+                        .get(&config.account())
                         .map_err(|error| key_read_failed(Some(&error)))?,
                 )
             }
@@ -361,14 +472,22 @@ fn save_failed() -> RpcError {
     )
 }
 
-fn read_config(path: &Path) -> Option<StoredConfig> {
+fn read_config(path: &Path) -> Option<SavedConnections> {
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(CONFIG_MAX + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > CONFIG_MAX {
         return None;
     }
-    serde_json::from_slice(&bytes).ok()
+    if let Ok(saved) = serde_json::from_slice::<SavedConnections>(&bytes) {
+        return Some(saved);
+    }
+    // 단일 연결 파일과 그 키를 그대로 읽고 다음 저장 때 목록 형식으로 전환한다.
+    let legacy = serde_json::from_slice::<StoredConfig>(&bytes).ok()?;
+    Some(SavedConnections {
+        active: Some(legacy.base_url.clone()),
+        endpoints: vec![legacy],
+    })
 }
 
 /// 소유자만 읽는 파일로 바꿔 쓴다(임시 파일 → 이름 바꾸기).
@@ -416,24 +535,25 @@ pub(super) fn normalize_base_url(raw: &str) -> Result<String, &'static str> {
     Ok(url.to_string())
 }
 
-/// 주소의 서버(scheme·host·port) — 키를 보낼 곳이 같은지 견줄 때.
-fn origin_of(url: &str) -> Option<String> {
-    reqwest::Url::parse(url)
-        .ok()
-        .map(|url| url.origin().ascii_serialization())
-}
-
 struct EncryptedCredentialFallback {
     primary: Option<Arc<dyn CredentialStore>>,
-    local: term_secrets::LocalSecretStore,
+    root: PathBuf,
 }
 
 impl EncryptedCredentialFallback {
     fn new(root: &Path, primary: Option<Arc<dyn CredentialStore>>) -> Self {
         Self {
             primary,
-            local: term_secrets::LocalSecretStore::automation_ai(root),
+            root: root.to_owned(),
         }
+    }
+
+    fn local(&self, account: &str) -> std::io::Result<term_secrets::LocalSecretStore> {
+        if account == KEY_ACCOUNT {
+            return Ok(term_secrets::LocalSecretStore::automation_ai(&self.root));
+        }
+        let id = uuid::Uuid::parse_str(account).map_err(|_| Self::local_error("invalid account"))?;
+        Ok(term_secrets::LocalSecretStore::automation_ai_endpoint(&self.root, id))
     }
 
     fn local_error(error: &'static str) -> std::io::Error {
@@ -446,7 +566,7 @@ impl CredentialStore for EncryptedCredentialFallback {
         if let Some(primary) = &self.primary {
             match primary.put(account, value) {
                 Ok(()) => {
-                    self.local.remove().map_err(Self::local_error)?;
+                    self.local(account)?.remove().map_err(Self::local_error)?;
                     return Ok(());
                 }
                 Err(error)
@@ -456,7 +576,7 @@ impl CredentialStore for EncryptedCredentialFallback {
                 Err(error) => return Err(error),
             }
         }
-        self.local.write(value).map_err(Self::local_error)
+        self.local(account)?.write(value).map_err(Self::local_error)
     }
 
     fn get(&self, account: &str) -> std::io::Result<Zeroizing<String>> {
@@ -473,7 +593,7 @@ impl CredentialStore for EncryptedCredentialFallback {
                 Err(error) => return Err(error),
             }
         }
-        self.local
+        self.local(account)?
             .read_zeroizing()
             .map_err(Self::local_error)?
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "credential_missing"))
@@ -490,12 +610,12 @@ impl CredentialStore for EncryptedCredentialFallback {
                 Err(error) => return Err(error),
             }
         }
-        self.local.remove().map_err(Self::local_error)
+        self.local(account)?.remove().map_err(Self::local_error)
     }
 }
 
 // ---------------------------------------------------------------------------
-// 데몬의 연결 하나
+// 데몬의 저장 목록과 활성 연결
 
 fn with_store<T>(state: &DaemonState, f: impl FnOnce(&mut AiStore) -> T) -> T {
     // The path and credentials belong to the daemon that owns this lease.
@@ -520,12 +640,12 @@ fn with_store<T>(state: &DaemonState, f: impl FnOnce(&mut AiStore) -> T) -> T {
 
 /// 저장된 연결이 있는가(AI가 쓰는 규칙을 만들 때 본다).
 pub(crate) fn configured(state: &DaemonState) -> bool {
-    with_store(state, |store| store.config.is_some())
+    with_store(state, |store| store.saved.current().is_some())
 }
 
 /// 부를 곳(연결이 없으면 None).
 pub(crate) fn endpoint(state: &DaemonState) -> Result<Option<Endpoint>, String> {
-    let pending = with_store(state, |store| store.pending_endpoint());
+    let pending = with_store(state, |store| store.pending_endpoint(None));
     resolve_endpoint(state, pending)
 }
 
@@ -533,9 +653,10 @@ fn resolve_endpoint(
     state: &DaemonState,
     pending: PendingEndpoint,
 ) -> Result<Option<Endpoint>, String> {
+    let key_id = pending.config.as_ref().and_then(|config| config.key_id);
     let resolved = pending.resolve()?;
     if let Some(endpoint) = &resolved {
-        with_store(state, |store| store.remember_key(endpoint));
+        with_store(state, |store| store.remember_key(endpoint, key_id));
     }
     Ok(resolved)
 }
@@ -549,15 +670,14 @@ pub(super) fn endpoint_for(
     let Some(policy) = policy else {
         return endpoint(state);
     };
-    let pending = with_store(state, |store| store.pending_endpoint());
-    let Some(saved) = &pending.config else {
+    let pending = with_store(state, |store| {
+        store.saved.current()?;
+        Some(store.pending_endpoint(Some(&policy.base_url)))
+    });
+    let Some(pending) = pending else {
         return Ok(None);
     };
-    let key = if saved.base_url == policy.base_url {
-        resolve_endpoint(state, pending)?.and_then(|endpoint| endpoint.key)
-    } else {
-        None
-    };
+    let key = resolve_endpoint(state, pending)?.and_then(|endpoint| endpoint.key);
     Ok(Some(Endpoint {
         base_url: policy.base_url.clone(),
         model: policy.model.clone(),
@@ -567,10 +687,7 @@ pub(super) fn endpoint_for(
 
 /// `automation.ai.get`.
 pub fn get(state: &DaemonState) -> AutomationAiConfigResult {
-    AutomationAiConfigResult {
-        config: with_store(state, |store| store.config()),
-        supports_continuous: Some(true),
-    }
+    with_store(state, |store| store.result())
 }
 
 /// `automation.ai.set`.
@@ -578,19 +695,17 @@ pub fn set(
     state: &DaemonState,
     params: &AutomationAiSetParams,
 ) -> Result<AutomationAiConfigResult, RpcError> {
-    let config = with_store(state, |store| store.set(params))?;
-    Ok(AutomationAiConfigResult {
-        config: Some(config),
-        supports_continuous: Some(true),
+    with_store(state, |store| {
+        store.set(params)?;
+        Ok(store.result())
     })
 }
 
 /// `automation.ai.clear`.
-pub fn clear(state: &DaemonState) -> Result<AutomationAiConfigResult, RpcError> {
-    with_store(state, AiStore::clear)?;
-    Ok(AutomationAiConfigResult {
-        config: None,
-        supports_continuous: Some(true),
+pub fn clear(state: &DaemonState, base_url: Option<&str>) -> Result<AutomationAiConfigResult, RpcError> {
+    with_store(state, |store| {
+        store.clear(base_url)?;
+        Ok(store.result())
     })
 }
 
@@ -666,12 +781,13 @@ pub fn models(state: &DaemonState, params: &AutomationAiModelsParams) -> Automat
     let key = match params.api_key.as_deref().map(str::trim) {
         Some("") => None,
         Some(key) => Some(Zeroizing::new(key.to_string())),
-        // 키를 주지 않으면 저장된 키 — 저장된 연결과 같은 서버일 때만 보낸다.
-        None => match endpoint(state) {
-            Ok(Some(saved)) if origin_of(&saved.base_url) == origin_of(&base_url) => saved.key,
-            Ok(_) => None,
-            Err(detail) => return failed(detail),
-        },
+        None => {
+            let pending = with_store(state, |store| store.pending_endpoint(Some(&base_url)));
+            match resolve_endpoint(state, pending) {
+                Ok(saved) => saved.and_then(|entry| entry.key),
+                Err(detail) => return failed(detail),
+            }
+        }
     };
     let endpoint = Endpoint {
         base_url,
@@ -769,7 +885,7 @@ pub(crate) enum Reply {
 /// 이번 차례에 할 일([`compose`]의 결과). 사람을 기다리는 갈래는 없다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// 새 근거가 생길 때까지 같은 화면으로 다시 묻지 않는다.
+    /// 새 근거나 FULL ACCESS의 다음 재시도까지 같은 화면으로 다시 묻지 않는다.
     NoStep,
     /// 입력할 지시.
     Instruction(String),
@@ -785,7 +901,7 @@ by a colon and a one-line summary.";
 const KEEP_WORKING: &str = "The user selected continuous work. Choose a concrete remaining \
 step within the goal. Never expand the scope.";
 const NO_STEP: &str = "When neither completion nor a new action is supported and no focused \
-observation remains to request, set next to NO_STEP. FULL ACCESS continuous work retries it every minute.";
+observation remains to request, set next to NO_STEP. FULL ACCESS retries automatically.";
 /// 모델이 `HOLD`로 답했을 때 다시 묻는 말.
 const NO_HOLD: &str = "Do not wait for the user: they are away and want the work to keep \
 moving. Decide for them where needed and reply according to the configured completion policy.";
@@ -795,7 +911,7 @@ pub(crate) struct ComposeInput<'a> {
     pub goal: &'a str,
     pub continuous: bool,
     pub suggest_commits: bool,
-    pub delegate_commits: bool,
+    pub full_access: bool,
     /// 그 터미널에서 도는 AI CLI(`claude`·`codex` …).
     pub agent: Option<&'a str>,
     /// 최근에 보인 글자(제어 시퀀스를 걷어 낸 근사).
@@ -805,6 +921,7 @@ pub(crate) struct ComposeInput<'a> {
     pub previous: Option<&'a Report>,
     pub screen_end: u64,
     pub forced: bool,
+    pub retry_no_step: bool,
     pub manual_check: bool,
     pub fires: u32,
     pub max_fires: Option<u32>,
@@ -817,7 +934,7 @@ pub(crate) struct ComposeInput<'a> {
 /// 모델이 사람을 기다리자고(`HOLD`) 답하면 그러지 말라고 한 번 더 묻는다. 그래도
 /// 그러면 잠깐의 실패로 센다 — 규칙은 멈추지 않고 쉬었다 다시 묻는다.
 struct Trace<'a> {
-    rule_id: &'a AutomationId,
+    budget_rule: Option<&'a AutomationId>,
     session: Option<[u8; 16]>,
     store: &'a super::providers::Store,
     correlation: uuid::Uuid,
@@ -892,7 +1009,7 @@ impl Trace<'_> {
             lease.bind_proposal(&self.correlation.to_string(), self.session);
         }
         let call = self.store.begin(
-            self.rule_id,
+            self.budget_rule,
             endpoint,
             self.correlation,
             self.fallback,
@@ -989,7 +1106,7 @@ pub(super) fn reviewed_chat(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<String, Failure> {
     let trace = Trace {
-        rule_id,
+        budget_rule: Some(rule_id),
         session: None,
         store,
         correlation,
@@ -1023,7 +1140,7 @@ pub(super) fn tracked_compose(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<Decision, Failure> {
     let mut trace = Trace {
-        rule_id,
+        budget_rule: (!input.full_access).then_some(rule_id),
         session,
         store,
         correlation,
@@ -1152,7 +1269,7 @@ fn compose_using(
 ) -> Result<Decision, Failure> {
     let key = endpoint.key.as_ref().map(|key| key.as_str());
     let (request, observation) = build_prompt(input, key);
-    if !input.forced && observation.fresh.trim().is_empty() {
+    if !input.forced && !input.retry_no_step && observation.fresh.trim().is_empty() {
         if let Some(previous) = input.previous.filter(|r| r.wait_cursor.is_some()) {
             let mut report = previous.clone();
             report.wait_cursor = Some(input.screen_end);
@@ -1184,7 +1301,7 @@ fn compose_using(
     } else {
         ""
     };
-    let delegation = if input.suggest_commits && input.delegate_commits {
+    let delegation = if input.suggest_commits && input.full_access {
         supervisor::DELEGATED_COMMIT_GUIDANCE
     } else {
         ""
@@ -1264,6 +1381,7 @@ fn compose_using(
                     return Err(Failure::interrupted());
                 }
                 // Don't replay an untrusted rejected answer or any credentials it contained.
+                report.approved_paths.clear();
                 milestone = report.commit_message.is_some().then_some(report);
                 messages[1]["content"] = json!(format!("{prompt}\n\nRevision request: {feedback}"));
             }
@@ -1274,6 +1392,8 @@ fn compose_using(
                 if attempt != 0 {
                     return finish(Next::NoStep, report);
                 }
+                // DONE can be a valid milestone even in continuous mode. Only the
+                // next instruction changes, and the snapshot is still checked at commit.
                 milestone = report.commit_message.is_some().then_some(report);
                 messages.push(json!({ "role": "assistant", "content": "DONE" }));
                 messages.push(json!({ "role": "user", "content": KEEP_WORKING }));
@@ -2478,7 +2598,7 @@ fn status_failure(
     wait: Option<Duration>,
     message: String,
 ) -> Failure {
-    match status.as_u16() {
+    let mut failure = match status.as_u16() {
         401 | 403 => Failure::new(FailureKind::Auth, message),
         402 | 429 if out_of_credit(body) => {
             let mut failure = Failure::new(FailureKind::QuotaExhausted, message);
@@ -2498,7 +2618,11 @@ fn status_failure(
         }
         _ if status.is_client_error() => Failure::new(FailureKind::Rejected, message),
         _ => Failure::transient(message),
+    };
+    if failure.retry && failure.retry_after.is_none() {
+        failure.retry_after = wait;
     }
+    failure
 }
 
 fn rejects_max_tokens(body: &[u8]) -> bool {
@@ -2748,6 +2872,8 @@ mod tests {
             base_url: base_url.into(),
             model: model.into(),
             api_key: api_key.map(str::to_string),
+            label: None,
+            mode: None,
         }
     }
 
@@ -2775,6 +2901,7 @@ mod tests {
                 base_url: "https://api.example.com/v1".into(),
                 model: "gpt-test".into(),
                 has_key: true,
+                label: None,
             }
         );
         let file = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
@@ -2788,15 +2915,18 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        assert_eq!(
+        // 키는 연결마다 제 슬롯에 둔다 — 구 단일 슬롯(KEY_ACCOUNT)은 예전 설정만 쓴다.
+        let stored = |credentials: &MemoryCredentials| -> Vec<String> {
             credentials
                 .items
                 .lock()
                 .unwrap()
-                .get(KEY_ACCOUNT)
-                .map(String::as_str),
-            Some("sk-secret-1234")
-        );
+                .values()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(stored(&credentials), ["sk-secret-1234"]);
+        assert!(!credentials.items.lock().unwrap().contains_key(KEY_ACCOUNT));
 
         // 다시 열면 파일에서 연결을, 처음 부를 때 저장소에서 키를 한 번만 읽는다.
         let mut reopened = AiStore::open(
@@ -2812,14 +2942,14 @@ mod tests {
         reopened.endpoint().unwrap();
         assert_eq!(*credentials.reads.lock().unwrap(), 1);
 
-        // 같은 서버면 키를 주지 않아도 그대로, 빈 키는 지운다.
+        // 같은 주소면 키를 주지 않아도 그대로, 빈 키는 지운다.
         let kept = reopened
-            .set(&set_params("https://api.example.com/v2", "gpt-other", None))
+            .set(&set_params("https://api.example.com/v1", "gpt-other", None))
             .unwrap();
         assert!(kept.has_key);
         let cleared = reopened
             .set(&set_params(
-                "https://api.example.com/v2",
+                "https://api.example.com/v1",
                 "gpt-other",
                 Some(""),
             ))
@@ -2828,7 +2958,8 @@ mod tests {
         assert!(credentials.items.lock().unwrap().is_empty());
         assert!(reopened.endpoint().unwrap().unwrap().key.is_none());
 
-        // 다른 서버로 옮기면서 새 키를 주지 않으면 저장된 키를 지운다 — 새 서버로 보내지 않는다.
+        // 다른 주소는 따로 저장한 연결이다 — 키를 주지 않으면 키 없이 쓰고, 앞 연결의 키는 보내지도
+        // 지우지도 않는다.
         reopened
             .set(&set_params(
                 "https://api.example.com/v1",
@@ -2840,20 +2971,22 @@ mod tests {
             .set(&set_params("http://127.0.0.1:11434/v1", "llama3", None))
             .unwrap();
         assert!(!moved.has_key);
-        assert!(credentials.items.lock().unwrap().is_empty());
         assert!(reopened.endpoint().unwrap().unwrap().key.is_none());
-        let cleared = moved;
+        assert_eq!(stored(&credentials), ["sk-again"]);
 
         // 잘못된 값은 저장하지 않는다.
         let error = reopened
             .set(&set_params("https://api.example.com/v1?x=1", "m", None))
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
-        assert_eq!(reopened.config(), Some(cleared));
+        assert_eq!(reopened.config(), Some(moved));
 
-        reopened.clear().unwrap();
+        // 주소 없이 지우면 사용 중인 연결만 지운다. 남은 연결은 주소로 지운다.
+        reopened.clear(None).unwrap();
         assert_eq!(reopened.config(), None);
-        assert!(!dir.path().join(CONFIG_FILE).exists());
+        assert_eq!(stored(&credentials), ["sk-again"]);
+        reopened.clear(Some("https://api.example.com/v1")).unwrap();
+        assert!(credentials.items.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2974,7 +3107,7 @@ mod tests {
             &credentials.delete,
             refused(CredentialFailure::Denied, Some(-25244)),
         );
-        let error = store.clear().unwrap_err();
+        let error = store.clear(None).unwrap_err();
         assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
         let details = error.details.expect("the cause travels in details");
         assert_eq!(details["reason_code"], "credential_denied");
@@ -3149,12 +3282,13 @@ Tests:  12 passed
             goal: "Ship the CSV importer",
             continuous: false,
             suggest_commits: false,
-            delegate_commits: false,
+            full_access: false,
             agent: Some("claude"),
             screen: "⏺ Parser done. Next?",
             sent: &sent,
             previous: None,
             forced: false,
+            retry_no_step: false,
             manual_check: false,
             screen_end: 0,
             fires: 1,
@@ -3352,6 +3486,31 @@ Tests:  12 passed
     }
 
     #[test]
+    fn full_access_composes_past_an_exhausted_budget_even_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::providers::Store::open(dir.path());
+        let rule = AutomationId::generate();
+        store.set_remaining(&rule, 0);
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        let request = ComposeInput {
+            full_access: true,
+            ..input("Importer written.", &[])
+        };
+        let decision = tracked_compose(
+            &store,
+            (&rule, uuid::Uuid::new_v4(), None),
+            None,
+            &endpoint_at(&base, None),
+            &request,
+            &|| true,
+            &|| true,
+        ).unwrap();
+        assert!(matches!(decision.next, Next::Instruction(_)));
+        assert!(!server.join().unwrap().contains("approve_commit_paths"));
+        assert!(store.lock().as_ref().unwrap().exhausted(&rule));
+    }
+
+    #[test]
     fn rule_budget_counts_retries_and_blocks_composition_and_review_after_restart() {
         use super::super::providers::Store;
         let dir = tempfile::tempdir().unwrap();
@@ -3362,7 +3521,7 @@ Tests:  12 passed
         store.set_remaining(&rule, 2);
         let mut calls = 0;
         let failure = retry(&|| true, |attempt| {
-            let call = store.begin(&rule, &endpoint, correlation, false, attempt)?;
+            let call = store.begin(Some(&rule), &endpoint, correlation, false, attempt)?;
             calls += 1;
             store.finish(call, Outcome::Unavailable, None, 0)?;
             Err::<(), _>(Failure::transient("temporary failure").retryable())
@@ -3398,7 +3557,7 @@ Tests:  12 passed
         assert_eq!(failure.kind, FailureKind::BudgetExhausted);
         let other = AutomationId::generate();
         assert!(store
-            .begin(&other, &endpoint, correlation, false, 1)
+            .begin(Some(&other), &endpoint, correlation, false, 1)
             .is_ok());
     }
 
@@ -3826,6 +3985,32 @@ Tests:  12 passed
     }
 
     #[test]
+    fn transient_failures_preserve_retry_after() {
+        for status in [
+            "502 Bad Gateway",
+            "408 Request Timeout",
+            "409 Conflict",
+            "425 Too Early",
+        ] {
+            let (base, server) = serve_once(&format!("{status}\r\nRetry-After: 120"), "{}");
+            let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .starts_with("POST /v1/chat/completions "),
+                "{status}"
+            );
+            assert_eq!(failure.kind, FailureKind::Transient, "{status}");
+            assert_eq!(
+                failure.retry_after,
+                Some(Duration::from_secs(120)),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
     fn cancel_drops_the_http_exchange_without_an_answer_or_retry() {
         use std::io::ErrorKind;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -4127,7 +4312,7 @@ Tests:  12 passed
         let decide = |plan: &Value, delegate| {
             let request = ComposeInput {
                 suggest_commits: true,
-                delegate_commits: delegate,
+                full_access: delegate,
                 ..input("CSV quoting fixed in src/parser.rs\n", &sent)
             };
             compose_using(&endpoint, &request, &|| true, |messages| {
@@ -4143,6 +4328,22 @@ Tests:  12 passed
         });
         assert!(decide(&plan, false).approved_paths.is_empty());
         assert_eq!(decide(&plan, true).approved_paths, ["src/parser.rs"]);
+        let continuous = ComposeInput {
+            full_access: true,
+            suggest_commits: true,
+            continuous: true,
+            ..input("CSV quoting fixed in src/parser.rs\n", &sent)
+        };
+        let mut calls = 0;
+        let revised = compose_using(&endpoint, &continuous, &|| true, |_| {
+            calls += 1;
+            if calls == 1 {
+                return parse_reply(&plan.to_string()).map_err(Failure::transient);
+            }
+            Ok(Reply::Instruction("Skip empty CSV rows".into()))
+        }).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(revised.report.unwrap().approved_paths, ["src/parser.rs"]);
         for (field, bad) in [
             ("approve_commit_paths", json!(true)),
             ("approve_commit_paths", json!(["src/other.rs"])),
@@ -4346,6 +4547,36 @@ Tests:  12 passed
             Ok(Reply::Instruction("Continue".into()))
         });
         assert!(stopped.is_err());
+    }
+
+    #[test]
+    fn a_scheduled_continuous_retry_can_act_on_an_unchanged_terminal() {
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = ComposeInput {
+            continuous: true,
+            ..input("The requested milestone is complete.", &[])
+        };
+        let first = compose_using(&endpoint, &request, &|| true, |_| Ok(Reply::NoStep))
+            .unwrap()
+            .report
+            .unwrap();
+        assert!(first.wait_cursor.is_some());
+        let retry = ComposeInput {
+            previous: Some(&first),
+            retry_no_step: true,
+            ..request
+        };
+        let calls = std::cell::Cell::new(0);
+        let decision = compose_using(&endpoint, &retry, &|| true, |_| {
+            calls.set(calls.get() + 1);
+            Ok(Reply::Instruction("Inspect keyboard navigation next".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            decision.next,
+            Next::Instruction("Inspect keyboard navigation next".into())
+        );
+        assert_eq!(calls.get(), 1, "the retry must reach the model");
     }
 
     #[test]
@@ -4617,12 +4848,13 @@ Tests:  12 passed
             goal: "Finish the importer",
             continuous: false,
             suggest_commits: false,
-            delegate_commits: false,
+            full_access: false,
             agent: Some("codex"),
             screen,
             screen_end: screen.len() as u64,
             previous: None,
             forced: false,
+            retry_no_step: false,
             manual_check: false,
             sent,
             fires: 0,

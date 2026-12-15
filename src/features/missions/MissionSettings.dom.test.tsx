@@ -1,6 +1,8 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import type { BindingSaveParams } from "../../generated/BindingSaveParams";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
+import { RpcClientError } from "../daemon/client";
 import type { MockDaemonClient } from "../daemon/mockClient";
 import { MissionSettings } from "./MissionSettings";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
@@ -74,6 +76,29 @@ it.each(["ko", "en"] as const)("%s 설치 실패를 활성화 설정과 구분�
     click([...handle.container.querySelectorAll("button")].find(button=>button.textContent===t("missions.settings.saveModel"))!);
     await flushAsync();
     expect(save.mock.calls[0][0]).toMatchObject({expected_revision:"2",binding:{enabled:true,label:"After probe"}});
+  } finally {handle.unmount();}
+});
+
+it("모델 저장 충돌 뒤 초안을 유지한 채 최신 revision으로 다시 저장한다", async () => {
+  const client=stubDetect(installMockClient());
+  const saved=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...newBinding(),label:"Original",program:"/fixture/cli",model_id:"model",enabled:true}})).binding;
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    setValue(fieldIn(handle.container,"missions.settings.savedModels"),saved.id);
+    await flushAsync();
+    setValue(fieldIn(handle.container,"missions.settings.label"),"Draft label");
+    const external=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:saved.revision,
+      binding:{...saved,label:"External"}})).binding;
+    const save=vi.spyOn(client,"bindingSave").mockRejectedValueOnce(new RpcClientError("REVISION_CONFLICT","stale"));
+    click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
+    expect(save.mock.calls[0][0].expected_revision).toBe(saved.revision);
+    expect(fieldIn(handle.container,"missions.settings.label")).toHaveProperty("value","Draft label");
+
+    click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
+    expect(save.mock.calls[1][0]).toMatchObject({expected_revision:external.revision,binding:{label:"Draft label"}});
+    expect(handle.container.querySelector("[data-testid=mission-settings-notice]")?.textContent).toBe(t("missions.settings.saved"));
   } finally {handle.unmount();}
 });
 
@@ -671,6 +696,69 @@ it("새 연결의 추론 강도를 저장하고, 같은 모델을 다시 저장�
     expect(save).toHaveBeenCalledTimes(1);
     expect(probeSpy).toHaveBeenLastCalledWith({binding_id:savedId});
     expect(templateSave).toHaveBeenCalledTimes(2);
+  } finally { handle.unmount(); }
+});
+
+/**
+ * 데몬은 binding.save에서 범위 밖 resource_policy를 INVALID_ARGUMENT로 거절한다(LaunchPolicy::validate,
+ * crates/iyagi-termd/tests/mission_rpc.rs). 저장에 같은 규칙을 걸어, 저장 검사 앞서 잘못 저장된 연결을
+ * 다시 보내는 경로가 실패하는지 재현한다. 판정은 화면의 정규화 코드와 다른 사본이다.
+ */
+function refuseBrokenPolicy(client: MockDaemonClient) {
+  const store=client.bindingSave.bind(client);
+  const save=vi.fn(async (params: BindingSaveParams)=>{
+    if (params.binding.resource_policy.cpu_slots<1) throw new RpcClientError("INVALID_ARGUMENT","cpu_slots out of 1..=1024");
+    return store(params);
+  });
+  client.bindingSave=save;
+  return save;
+}
+
+it.each(["ko", "en"] as const)("%s 잘못된 자원 정책으로 저장된 연결의 실험 동의는 정책을 기본값으로 바로잡아 저장한다", async language => {
+  useI18nStore.setState({ language });
+  const client=stubDetect(installMockClient());
+  const unknown={supported:false,reason_code:"no_compatibility_evidence"};
+  const base=newBinding("codex");
+  const saved=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",binding:{...base,label:"Codex astra",program:"/fixture/codex",model_id:"gpt-6-astra",
+    runtime_version:"0.154.0",resource_policy:{...base.resource_policy,cpu_slots:0},
+    capabilities:{...base.capabilities,structured_result:unknown,events:unknown,cancel:unknown,read_only:unknown,scoped_write:unknown}}})).binding;
+  const save=refuseBrokenPolicy(client);
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    setValue(fieldIn(handle.container,"missions.settings.savedModels"),saved.id);
+    await flushAsync();
+    click(handle.container.querySelector("[data-testid=mission-binding-consent-agree]")!);await flushAsync();
+    expect(handle.container.querySelector("[data-testid=mission-settings-error]")?.textContent ?? "").not.toContain("INVALID_ARGUMENT");
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0]).toMatchObject({expected_revision:saved.revision,binding:{id:saved.id,experimental_version:"0.154.0",resource_policy:base.resource_policy}});
+    expect(handle.container.querySelector("[data-testid=mission-binding-consent]")).toBeNull();
+    expect(handle.container.querySelector("[data-testid=mission-settings-notice]")?.textContent).toBe(t("missions.settings.saved"));
+  } finally { handle.unmount(); }
+});
+
+it.each(["ko", "en"] as const)("%s 팀 저장이 기존 연결에 동의를 적용할 때 잘못된 자원 정책을 다시 보내지 않는다", async language => {
+  useI18nStore.setState({ language });
+  const client=stubDetect(installMockClient(),[{...detectedRuntime("codex",[{id:"gpt-6-astra",efforts:[]}]),version:"1.0.0"}]);
+  // The pick was saved earlier without a consent, with a policy the daemon now refuses.
+  const existing=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",binding:{...newBinding("codex"),label:"Codex astra",program:"/fixture/codex",
+    provider_id:"openai",model_id:"gpt-6-astra",auth_route:"subscription",credential_ref:null,endpoint_ref:null,enabled:true,experimental_version:null,
+    resource_policy:{...newBinding().resource_policy,cpu_slots:0}}})).binding;
+  const save=refuseBrokenPolicy(client);
+  const templateSave=vi.spyOn(client,"templateSave");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const card=handle.container.querySelector("[data-setting-id=missionTeams]")!;
+    const all=card.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.settings.allRoles")}"]`)!;
+    setValue(all,[...all.options].find(option=>option.textContent==="gpt-6-astra")!.value);
+    click(card.querySelector("[data-testid=team-experimental-consent]")!);
+    setValue(card.querySelector("input")!,"Legacy team");
+    click(buttonIn(card,"missions.settings.saveTeam"));await flushAsync();
+    expect(handle.container.querySelector("[data-testid=mission-settings-error]")?.textContent ?? "").not.toContain("INVALID_ARGUMENT");
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0]).toMatchObject({expected_revision:existing.revision,binding:{id:existing.id,experimental_version:"1.0.0",resource_policy:newBinding().resource_policy}});
+    expect(templateSave).toHaveBeenCalledTimes(1);
   } finally { handle.unmount(); }
 });
 

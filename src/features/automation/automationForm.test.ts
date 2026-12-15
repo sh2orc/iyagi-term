@@ -3,7 +3,9 @@
  */
 import { describe, expect, it } from "vitest";
 import type { AutomationRule } from "../../generated/AutomationRule";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { PaneMeta, TabState } from "../../store/workbenchStore";
+import type { WorkloadMemory } from "../../store/workloadMemory";
 import { makeLeaf, type SplitNode } from "../terminal/splitTree";
 import { toLocalInputValue } from "../schedule/scheduleText";
 import {
@@ -14,6 +16,7 @@ import {
   liveTerminals,
   nextLocalHour,
   oncePlan,
+  resumedSessions,
   ruleFormError,
   specFromForm,
   terminalLabels,
@@ -84,6 +87,42 @@ describe("liveTerminals", () => {
     // 이름 없는 탭은 순번 이름.
     expect(live[1].tabName).not.toBe("");
     expect(groupByTab(live).map((group) => group.items.length)).toEqual([1, 1]);
+  });
+});
+
+describe("resumedSessions — 데몬 재시작으로 끝난 대상을 이어서 열린 터미널으로", () => {
+  const workload = (workload_id: string, session_id: string | null) => ({ workload_id, session_id }) as WorkloadSummary;
+  // 재시작 전: pane a는 wl-a(sess-a). 재시작으로 wl-a는 끝났고 pane a에서 wl-a2(sess-a2)가 이어받았다.
+  const workloads = [workload("wl-a", "sess-a"), workload("wl-a2", "sess-a2"), workload("wl-b", null)];
+  const bySession = (listed: WorkloadSummary[]) =>
+    new Map(listed.flatMap((item) => item.session_id ? [[item.session_id, item] as const] : []));
+  const memory: WorkloadMemory = { "wl-a": { title: null, agent: null, recoveredBy: "wl-a2" } };
+  const resumed = { ...panes, a: pane("a", { sessionId: "sess-a2", workloadId: "wl-a2" }) };
+  const live = liveTerminals(tabs, resumed);
+
+  it("끝난 세션 → 그 작업을 이어받은 살아 있는 pane의 세션. 기억이 없거나 모르는 세션은 없다", () => {
+    const found = resumedSessions(["sess-a", "sess-b", "sess-unknown"], live, { workloadBySession: bySession(workloads), workloadMemory: memory, panes: resumed });
+    expect([...found]).toEqual([["sess-a", "sess-a2"]]);
+  });
+
+  it("이어받은 작업도 끝났으면(재시작이 거듭난 경우) 그다음 이어받은 작업까지 따라간다", () => {
+    const twice = { ...panes, a: pane("a", { sessionId: "sess-a3", workloadId: "wl-a3" }) };
+    const found = resumedSessions(["sess-a"], liveTerminals(tabs, twice), {
+      workloadBySession: bySession(workloads),
+      workloadMemory: { ...memory, "wl-a2": { title: null, agent: null, recoveredBy: "wl-a3" } },
+      panes: twice,
+    });
+    expect([...found]).toEqual([["sess-a", "sess-a3"]]);
+  });
+
+  it("이어받은 작업이 살아 있는 pane에 없으면(닫았거나 아직 이어서 열지 않음) 없다", () => {
+    const closed = { ...panes, a: pane("a", { phase: "exited" }) };
+    expect(resumedSessions(["sess-a"], liveTerminals(tabs, closed), { workloadBySession: bySession(workloads), workloadMemory: memory, panes: closed }).size).toBe(0);
+  });
+
+  it("기억이 서로를 가리켜도 끝난다", () => {
+    const loop: WorkloadMemory = { "wl-a": { title: null, agent: null, recoveredBy: "wl-x" }, "wl-x": { title: null, agent: null, recoveredBy: "wl-a" } };
+    expect(resumedSessions(["sess-a"], live, { workloadBySession: bySession(workloads), workloadMemory: loop, panes: resumed }).size).toBe(0);
   });
 });
 
@@ -306,6 +345,29 @@ describe("formFromRule", () => {
     });
   });
 
+  it("이어서 열린 터미널이 있으면 끝난 대상 자리에서 대신 고르고 그 수를 기억한다", () => {
+    const live = liveTerminals(tabs, panes);
+    const rule: AutomationRule = {
+      rule_id: "r-1",
+      spec: { name: "loop", target: { kind: "sessions", session_ids: ["sess-b", "sess-gone-1", "sess-gone-2"] },
+        agents: [], trigger: { kind: "idle", quiet_ms: 10_000 }, text: "", writer: { goal: "계속" },
+        submit: true, stop_phrase: null, max_fires: null, pause_on_user_input: true },
+      status: "ended", created_at_ms: 1, updated_at_ms: 2, ended_reason: "daemon-restart", targets: [],
+    };
+    expect(formFromRule(rule, live, NOW).sessionIds).toEqual([]);
+    expect(formFromRule(rule, live, NOW)).not.toHaveProperty("resumedSessionIds");
+    // sess-gone-2가 이어받은 터미널은 살아 있지 않다 — 그 대상은 빠진다.
+    const resumedLive = [...live, { ...live[0], sessionId: "sess-a2" }];
+    const substitutes = new Map([["sess-b", "sess-a2"], ["sess-gone-1", "sess-d"], ["sess-gone-2", "sess-closed"]]);
+    const form = formFromRule(rule, resumedLive, NOW, substitutes);
+    expect(form.sessionIds).toEqual(["sess-a2", "sess-d"]);
+    expect(form.resumedSessionIds).toEqual(["sess-a2", "sess-d"]);
+    // 아직 살아 있는 대상은 바꾸지 않는다.
+    const stillLive = { ...rule, spec: { ...rule.spec, target: { kind: "sessions" as const, session_ids: ["sess-a", "sess-b"] } } };
+    expect(formFromRule(stillLive, resumedLive, NOW, new Map([["sess-a", "sess-x"], ["sess-b", "sess-a2"]])).sessionIds)
+      .toEqual(["sess-a", "sess-a2"]);
+  });
+
   it("AI가 작성: 목표만 실어 보내고(텍스트·단계는 비운다), 규칙에서 다시 열면 그 방식·목표로 돌아온다", () => {
     const live = liveTerminals(tabs, panes);
     const form: AutomationFormState = {
@@ -339,19 +401,21 @@ describe("formFromRule", () => {
     };
     const reopened = formFromRule(rule, live, NOW);
     expect(reopened.textMode).toBe("ai");
-    expect(reopened.delegateCommits).toBe(true);
     const delegated = { ...reopened, fullAccess: true };
     const delegatedSpec = specFromForm(delegated);
     expect(delegatedSpec.writer?.delegate_commits).toBe(true);
-    expect(formFromRule({ ...rule, spec: delegatedSpec }, live, NOW).delegateCommits).toBe(true);
+    expect(specFromForm(formFromRule({ ...rule, spec: delegatedSpec }, live, NOW))).toEqual(delegatedSpec);
     expect(specFromForm({ ...delegated, fullAccess: false }).writer?.delegate_commits).toBeUndefined();
-    expect(specFromForm({ ...delegated, submit: false }).writer?.delegate_commits).toBeUndefined();
-    expect(specFromForm({ ...delegated, suggestCommits: false }).writer?.delegate_commits).toBeUndefined();
+    expect(specFromForm({ ...delegated, submit: false }).writer?.delegate_commits).toBe(true);
+    const disabled = specFromForm({ ...delegated, suggestCommits: false });
+    expect(disabled.writer?.delegate_commits).toBeUndefined();
+    expect(disabled.writer?.suggest_commits).toBe(false);
+    expect(formFromRule({ ...rule, spec: disabled }, live, NOW).suggestCommits).toBe(false);
     expect(specFromForm({ ...delegated, trigger: "manual_context" }).writer?.delegate_commits).toBeUndefined();
-    // 직접 끈 값은 저장되고, 다시 열어도 유지된다.
-    const manual = { ...delegated, delegateCommits: false };
-    expect(specFromForm(manual).writer?.delegate_commits).toBe(false);
-    expect(formFromRule({ ...rule, spec: specFromForm(manual) }, live, NOW).delegateCommits).toBe(false);
+    for (const writer of [{ goal: form.goal }, { goal: form.goal, suggest_commits: true, delegate_commits: false }]) {
+      const old = formFromRule({ ...rule, spec: { ...delegatedSpec, submit: false, writer } }, live, NOW);
+      expect(specFromForm(old).writer).toEqual(delegatedSpec.writer);
+    }
     const legacy = formFromRule({ ...rule, spec: { ...spec, writer: { goal: form.goal } } }, live, NOW);
     expect(legacy.suggestCommits).toBe(false);
     expect(specFromForm(legacy).writer).toEqual({ goal: form.goal });

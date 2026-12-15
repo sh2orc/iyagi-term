@@ -9,7 +9,9 @@ import type { HandoffTarget } from "../terminal/handoff";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationTrigger } from "../../generated/AutomationTrigger";
-import type { PaneMeta, TabState } from "../../store/workbenchStore";
+import type { PaneMeta, TabState, WorkbenchState } from "../../store/workbenchStore";
+import { workloadHostId } from "../../store/workloadMemory";
+import { scopedWorkloadKey } from "../bridge/hostKeys";
 import { listLeaves } from "../terminal/splitTree";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { layoutTabName } from "../terminal/layoutDrag";
@@ -17,7 +19,9 @@ import { COMMAND_MAX_BYTES, MAX_HORIZON_MS, fromLocalInputValue, toLocalInputVal
 import {
   AUTOMATION_LIMITS,
   automationSpecError,
+  commitOptions,
   splitDuration,
+  specCommitsEnabled,
   specFullAccess,
   withFullAccess,
   UNIT_MS,
@@ -57,6 +61,8 @@ export interface AutomationFormState {
   editBase?: AutomationSpec;
   /** "복사해서 만들기"의 원래 규칙 — 끝난 터미널 안내가 초안과 함께 남는다(화면을 닫았다 열어도). */
   copiedFromRuleId?: string;
+  /** 데몬 재시작으로 끝난 대상 대신 이어서 열린 터미널로 담은 세션 — 안내가 초안과 함께 남는다. */
+  resumedSessionIds?: readonly string[];
   name: string;
   /** 같은 터미널에서 동시에 맞는 규칙의 실행 순서(작은 값이 먼저). */
   priority: string;
@@ -80,8 +86,6 @@ export interface AutomationFormState {
   goal: string;
   continuous: boolean;
   suggestCommits: boolean;
-  /** AI가 직접 로컬 커밋할지(기본 켜짐, 끄면 사람이 승인). FULL ACCESS·커밋 제안·전송이 켜진 규칙에만 적용된다. */
-  delegateCommits: boolean;
   protected: boolean;
   /**
    * FULL ACCESS — 사람의 승인 대기 없이 끝까지 진행한다(데몬이 승인 대기를 만들지 않고,
@@ -139,6 +143,36 @@ export function liveTerminals(tabs: readonly TabState[], panes: Readonly<Record<
 }
 
 /**
+ * 데몬 재시작으로 끝난 대상 세션 → 그 터미널에서 이어서 열린 살아 있는 세션. 끝난 작업을 어느 새
+ * 작업이 이어받았는지는 작업 기억(`recoveredBy`)만 알고, 그 작업이 어느 pane에 붙었는지는 pane이
+ * 안다. 이어받은 작업도 끝났으면(재시작이 거듭난 경우) 그다음 이어받은 작업까지 따라간다.
+ */
+export function resumedSessions(
+  sessionIds: readonly string[],
+  live: readonly LiveTerminal[],
+  state: Pick<WorkbenchState, "workloadBySession" | "workloadMemory" | "panes">,
+): Map<string, string> {
+  const sessionOfLive = new Map<string, string>();
+  for (const terminal of live) {
+    const pane = state.panes[terminal.leafId];
+    if (pane?.workloadId) sessionOfLive.set(scopedWorkloadKey(pane.hostId, pane.workloadId), terminal.sessionId);
+  }
+  const out = new Map<string, string>();
+  for (const sessionId of sessionIds) {
+    const ended = state.workloadBySession.get(sessionId);
+    let workload = ended && scopedWorkloadKey(workloadHostId(ended), ended.workload_id);
+    // 실제 연결은 두세 칸을 넘지 않는다 — 칸 수를 묶어 둔 것은 저장이 깨져 서로를 가리킬 때를 위해서다.
+    for (let hops = 0; workload && hops < 16; hops++) {
+      const session = sessionOfLive.get(workload);
+      if (session !== undefined) { out.set(sessionId, session); break; }
+      workload = Object.hasOwn(state.workloadMemory, workload)
+        ? state.workloadMemory[workload].recoveredBy ?? undefined : undefined;
+    }
+  }
+  return out;
+}
+
+/**
  * 새 규칙의 기본값. 화면을 연 자리의 터미널을 고르고, 거기서 AI CLI가 돌면 "AI CLI가 돌 때만"을
  * 기본으로 한다 — CLI가 끝난 뒤 맨 셸에 continue 같은 텍스트가 들어가지 않게. 응답 끝을 알리는
  * CLI면 조건도 "응답이 끝나면"으로 둔다.
@@ -165,7 +199,6 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     goal: "",
     continuous: false,
     suggestCommits: true,
-    delegateCommits: true,
     protected: false,
     fullAccess: false,
     handoffChoice: "",
@@ -196,11 +229,24 @@ export function withAgentGuard(
   return toAll || addsAi ? { ...after, agentMode: "anyAi" } : after;
 }
 
-/** 규칙을 고치는 폼. 이미 끝난 터미널은 대상에서 뺀다(데몬이 거절한다). */
-export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[], nowMs: number): AutomationFormState {
+/**
+ * 규칙을 고치는 폼. 이미 끝난 터미널은 대상에서 뺀다(데몬이 거절한다). `substitutes`(끝난 세션 →
+ * 이어서 열린 세션, `resumedSessions`)가 있으면 그 자리에서 대신 고른다.
+ */
+export function formFromRule(
+  rule: AutomationRule,
+  live: readonly LiveTerminal[],
+  nowMs: number,
+  substitutes?: ReadonlyMap<string, string>,
+): AutomationFormState {
   const spec = rule.spec;
   const base = defaultForm(null, nowMs);
   const liveIds = new Set(live.map((terminal) => terminal.sessionId));
+  const targets = new Set((spec.target.kind === "sessions" ? spec.target.session_ids : []).flatMap((id) => {
+    const resumed = substitutes?.get(id);
+    return liveIds.has(id) ? [id] : resumed !== undefined && liveIds.has(resumed) ? [resumed] : [];
+  }));
+  const resumedSessionIds = [...new Set(substitutes?.values() ?? [])].filter((id) => targets.has(id));
   const form: AutomationFormState = {
     ...base,
     editingRuleId: rule.rule_id,
@@ -208,7 +254,8 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     name: spec.name,
     priority: String(spec.priority ?? 0),
     targetKind: spec.target.kind,
-    sessionIds: spec.target.kind === "sessions" ? spec.target.session_ids.filter((id) => liveIds.has(id)) : [],
+    sessionIds: [...targets],
+    ...(resumedSessionIds.length > 0 ? { resumedSessionIds } : {}),
     agentMode: spec.agents == null ? "any" : spec.agents.length === 0 ? "anyAi" : "only",
     agents: spec.agents ?? [],
     trigger: spec.trigger.kind,
@@ -217,9 +264,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     steps: spec.steps != null && spec.steps.length > 0 ? [...spec.steps] : base.steps,
     goal: spec.writer?.goal ?? "",
     continuous: spec.writer?.continuous === true,
-    suggestCommits: spec.writer?.suggest_commits === true,
-    // 저장된 `false`(직접 끔)만 유지하고, 한 번도 고르지 않은 규칙은 기본값(켜짐)으로 연다.
-    delegateCommits: spec.writer?.delegate_commits !== false,
+    suggestCommits: specCommitsEnabled(spec),
     protected: spec.protected === true,
     fullAccess: specFullAccess(spec),
     submit: spec.submit || specFullAccess(spec),
@@ -286,13 +331,12 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const stopPhrase = form.stopPhrase.trim();
   const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
   const continuous = form.textMode === "ai" && form.continuous;
-  const suggest = form.suggestCommits && form.submit && trigger.kind !== "manual_context";
+  const full = form.fullAccess && trigger.kind !== "manual_context";
+  const submit = form.submit || full;
   const writer = form.textMode === "ai" ? {
     goal: form.goal,
     ...(continuous ? { continuous: true } : {}),
-    ...(suggest ? { suggest_commits: true } : {}),
-    // FULL ACCESS일 때만 실린다. 직접 끈 값(false)도 저장해야 다시 열었을 때 유지된다.
-    ...(suggest && form.fullAccess ? { delegate_commits: form.delegateCommits } : {}),
+    ...(submit && trigger.kind !== "manual_context" ? commitOptions(full, form.suggestCommits) : {}),
   } : null;
   const priority = Number(form.priority.trim());
   const spec: AutomationSpec = {
@@ -306,7 +350,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     writer,
     protected: form.trigger === "manual_context" || form.protected,
     // manual context는 사람이 지시를 넣는 방식이라 데몬이 FULL ACCESS와의 조합을 거절한다 — 보내지 않는다.
-    submit: form.submit || (form.fullAccess && form.trigger !== "manual_context"),
+    submit,
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
     max_fires: continuous || maxFires === "" ? null : Number(maxFires),
     stall_limit: stallLimit === "" ? null : Number(stallLimit),
@@ -374,12 +418,14 @@ export function oncePlan(
 }
 
 /** 탭별로 묶은 대상 목록(고르기 화면). */
-export function groupByTab(live: readonly LiveTerminal[]): { tabId: string; tabName: string; items: LiveTerminal[] }[] {
+export function groupByTab(visible: readonly LiveTerminal[], live = visible): { tabId: string; tabName: string; items: LiveTerminal[] }[] {
+  // 검색으로 다른 탭이 숨겨져도 같은 탭의 선택 단추는 같은 번호로 읽힌다.
+  const names = numberDuplicateLabels(new Map(live.map(({ tabId, tabName }) => [tabId, tabName])));
   const groups: { tabId: string; tabName: string; items: LiveTerminal[] }[] = [];
-  for (const terminal of live) {
+  for (const terminal of visible) {
     const last = groups[groups.length - 1];
     if (last && last.tabId === terminal.tabId) last.items.push(terminal);
-    else groups.push({ tabId: terminal.tabId, tabName: terminal.tabName, items: [terminal] });
+    else groups.push({ tabId: terminal.tabId, tabName: names.get(terminal.tabId) ?? terminal.tabName, items: [terminal] });
   }
   return groups;
 }
@@ -418,20 +464,23 @@ export function terminalLabels(live: readonly LiveTerminal[]): Map<string, strin
       labels.set(terminal.sessionId, `${base} #${n}`);
     }
   }
-  // 서로 다른 제목 그룹도 조합된 표시 문자열이 같을 수 있다. 기존의 고유한
-  // 이름과 충돌하지 않는 번호를 붙여 대상 선택에서 모든 터미널을 구분한다.
+  return numberDuplicateLabels(labels);
+}
+
+// 같은 표시 이름에만 번호를 붙인다. 사용자가 이미 붙인 번호는 건너뛴다.
+function numberDuplicateLabels(labels: Map<string, string>): Map<string, string> {
   const counts = new Map<string, number>();
   for (const label of labels.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
   const reserved = new Set(labels.values());
   const nextNumber = new Map<string, number>();
-  for (const [sessionId, label] of labels) {
+  for (const [id, label] of labels) {
     if ((counts.get(label) ?? 0) < 2) continue;
     let n = nextNumber.get(label) ?? 1;
     while (reserved.has(`${label} #${n}`)) n += 1;
     const unique = `${label} #${n}`;
     reserved.add(unique);
     nextNumber.set(label, n + 1);
-    labels.set(sessionId, unique);
+    labels.set(id, unique);
   }
   return labels;
 }

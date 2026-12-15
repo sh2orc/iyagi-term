@@ -1,4 +1,4 @@
-//! Git supplies all candidates. Explicit delegation permits the writer to
+//! Git supplies all candidates. FULL ACCESS permits the writer to
 //! select evidenced paths from a local snapshot. Diffs never enter prompts.
 mod repository;
 
@@ -23,6 +23,8 @@ type Files = Vec<(String, String)>;
 pub(crate) struct Progress {
     base: Option<Arc<Baseline>>,
     pending: Option<Arc<Candidate>>,
+    // Leftovers are excluded from the next snapshot without exposing a review ticket.
+    skipped: Option<Arc<Candidate>>,
     pub(crate) last_commit: Option<String>,
     pub(crate) last_by_ai: bool,
     pub(crate) index_warning: bool,
@@ -185,6 +187,10 @@ impl Progress {
         self.pending.as_ref().map(|p| p.proposal.clone())
     }
 
+    pub(crate) fn skipped(&self) -> bool {
+        self.skipped.is_some() && !self.mixed_blocked
+    }
+
     pub(super) fn invalidate_preview(&self) {
         if let Some(candidate) = &self.pending {
             *candidate.ticket.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -207,10 +213,10 @@ impl Progress {
         if base.root != current.root || base.branch != current.branch {
             return Err(stale());
         }
-        // Don't re-approve a pending manual review on the next milestone.
-        // Independent files in the same checkout can still proceed.
+        // Don't re-approve an earlier change on the next milestone.
+        let excluded = self.pending.as_ref().or(self.skipped.as_ref());
         let paths: Vec<_> = base.candidates(current).into_iter()
-            .filter(|p| self.pending.as_ref().is_none_or(|c| c.paths.binary_search(p).is_err()))
+            .filter(|p| excluded.is_none_or(|c| c.paths.binary_search(p).is_err()))
             .collect();
         if paths.is_empty() || paths.len() > MAX_FILES {
             return Err(issue("commit_limit"));
@@ -229,9 +235,30 @@ impl Progress {
         Ok(Snapshot { base: Arc::clone(base), ticket })
     }
 
-    // One attempt per fresh milestone. On any refusal the existing proposal
-    // remains available for manual review, without any automatic retries.
-    pub(super) fn delegate(
+    // One attempt per fresh milestone. A refused or partial commit never
+    // turns into a request for a human decision under FULL ACCESS.
+    fn finish_delegation(
+        &mut self,
+        snapshot: Option<Snapshot>,
+        mixed: bool,
+        paths: &[String],
+        authorized: impl Fn() -> bool,
+    ) -> bool {
+        if self.pending.is_none() {
+            return false;
+        }
+        let published = match snapshot {
+            Some(snapshot) if !paths.is_empty() => self.delegate(snapshot, paths, authorized),
+            _ => {
+                self.mixed_blocked = mixed;
+                false
+            }
+        };
+        self.skipped = self.pending.take();
+        published
+    }
+
+    fn delegate(
         &mut self,
         snapshot: Snapshot,
         paths: &[String],
@@ -282,6 +309,7 @@ impl Progress {
         let Some(base) = self.base.as_ref().filter(|b| b.can_follow(&current)) else {
             self.base = Some(Arc::new(current));
             self.pending = None;
+            self.skipped = None;
             self.last_commit = None;
             self.last_by_ai = false;
             self.index_warning = false;
@@ -310,6 +338,7 @@ impl Progress {
             index_warning: result.index_error.is_some(),
             mixed_blocked: false,
             pending: None,
+            skipped: None,
         };
         if progress.index_warning {
             return progress;
@@ -363,18 +392,9 @@ pub(super) fn apply_delegation(
     report: &mut super::writer::Report,
 ) {
     let paths = std::mem::take(&mut report.approved_paths);
-    if !job.full_access || !job.submit || !ai.delegate_commits || !ai.suggest_commits
-        || ai.context.is_some() || paths.is_empty()
-    {
+    if !job.full_access || !job.submit || !ai.suggest_commits || ai.context.is_some() {
         return;
     }
-    let Some(snapshot) = snapshot else {
-        // The approval was never bound: an overlapping commit already changed a path.
-        if mixed {
-            report.commits.mixed_blocked = true;
-        }
-        return;
-    };
     let authorized = || {
         if ai.request.input_changed() || ai.request.output_changed()
             || super::session_moved_since(&job.session_id, job.decided_at)
@@ -389,7 +409,7 @@ pub(super) fn apply_delegation(
                 })
         })
     };
-    if report.commits.delegate(snapshot, &paths, authorized) {
+    if report.commits.finish_delegation(snapshot, mixed, &paths, authorized) {
         // A later failure sending the next PTY input cannot undo a published
         // commit. Keep its receipt independently of the delivery result.
         if let Some(previous) = engine().as_mut()

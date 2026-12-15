@@ -439,7 +439,7 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
   }
   const retryNotice = error ? (
     <div>
-      <p className="mission-area-error">{t("missions.detail.activityError")}</p>
+      <p className="mission-area-error" role="alert">{t("missions.detail.activityError")}</p>
       <button type="button" onClick={() => setRefreshKey((k) => k + 1)}>
         {t("missions.detail.activityRefresh")}
       </button>

@@ -236,6 +236,8 @@ const BLOCKED_KEYS: Record<string, string> = {
   plan_format_repair: "missions.blocked.planFormatRepair",
   binding_missing: "missions.blocked.bindingMissing",
   binding_unavailable: "missions.blocked.bindingUnavailable",
+  // 저장된 연결의 resource_policy가 범위 밖(디스패치) — capability_ 접두사 문장보다 먼저 본다.
+  capability_resource_policy: "missions.blocked.resourcePolicy",
   // 실행 실패 code가 그대로 blocked_code로 남는 경우(SCREAMING_SNAKE로 정규화).
   AUTH_REQUIRED: "missions.blocked.authRequired",
   MODEL_UNAVAILABLE: "missions.blocked.modelUnavailable",

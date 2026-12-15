@@ -1687,7 +1687,7 @@
   color: var(--warn);
 }
 
-/* AI 연결: 폼 안의 작은 상자(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다). */
+/* AI 연결: 저장된 주소와 현재 사용하는 연결. */
 .automation-ai {
   container: automation-ai / inline-size;
   display: flex;
@@ -1735,6 +1735,35 @@
   align-items: baseline;
   gap: 2px 10px;
   font-size: 12px;
+}
+
+.automation-ai-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.automation-ai-picker .automation-label {
+  grid-column: 1 / -1;
+}
+
+.automation-ai-picker select {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.automation-ai-picker button {
+  font-size: 12px;
+}
+
+.automation-ai-selection {
+  overflow-wrap: anywhere;
+}
+
+@container automation-ai (min-width: 460px) {
+  .automation-ai-picker { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .automation-ai-picker .automation-label { grid-column: auto; }
 }
 
 .automation-ai-model-head {
@@ -2466,6 +2495,7 @@
   white-space: nowrap;
 }
 
+
 .automation-rule.collapsed > :not(.automation-rule-head, .automation-error, .automation-completion, .automation-goal-warning),
 .automation-rule.collapsed .automation-rule-actions > :not(.automation-rule-run, .automation-rule-fire, .automation-rule-retry) {
   display: none;
@@ -2582,7 +2612,11 @@
   flex-wrap: nowrap;
 }
 
-.automation-history-row.collapsed > :not(.automation-history-time):not(.automation-history-change):not(.automation-history-rule):not(.automation-history-target):not(.automation-history-reason):not(.automation-collapse-toggle) {
+.automation-history-row.collapsed > :not(.automation-history-time):not(.automation-history-change):not(.automation-history-rule):not(.automation-history-target):not(.automation-history-reason):not(.automation-collapse-toggle):not(.automation-history-text) {
+  display: none;
+}
+
+.automation-history-row.collapsed .automation-history-text > :not(summary) {
   display: none;
 }
 

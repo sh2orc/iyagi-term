@@ -119,7 +119,8 @@ export function dispatch(element: Element, event: Event): void {
   });
 }
 
-export function click(element: Element): void {
+export function click(element: Element | null): void {
+  if (!element) throw new Error("Cannot click a missing element");
   act(() => {
     element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   });

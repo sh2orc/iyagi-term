@@ -74,6 +74,8 @@ const REASONS: Record<string, Mapping> = {
   // 저장소 .iyagi/roles/<role>.md가 일반 파일이 아니거나 상한 초과·비 UTF-8(10 §2). 경로는 detail에 있다.
   role_instruction_invalid: { key: "missions.error.reason.roleInstructionInvalid", action: null },
   model_unavailable: { key: "missions.error.reason.modelUnavailable", action: "change_model" },
+  // 역할 연결의 resource_policy가 LaunchPolicy 범위 밖(저장 검사 앞서 저장된 연결). 설정에서 다시 저장하면 기본값으로 바로잡힌다.
+  resource_policy: { key: "missions.error.reason.resourcePolicy", action: "open_settings" },
   capability_unsupported: { key: "missions.error.reason.capabilityUnsupported", action: "change_model" },
   illegal_transition: { key: "missions.error.reason.illegalTransition", action: "resync" },
   verification_unsupported_os: { key: "missions.error.reason.verificationUnsupportedOs", action: null },

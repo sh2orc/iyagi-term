@@ -2397,4 +2397,246 @@ mod tests {
             task.abort();
         });
     }
+
+    /// Read one whole request off `sock`.
+    fn read_request(sock: &mut std::net::TcpStream) {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut buf).unwrap();
+            if n == 0 {
+                return;
+            }
+            seen.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let length: usize = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if seen.len() >= head_end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A gateway request holds a ledger slot from admission to its last byte.
+    /// Two streams fill both slots, and a lower level is refused while they
+    /// do. Once that level has starved past the ledger's bound, the next
+    /// gateway request — the one that arrives the moment a slot frees — is
+    /// kept off that slot, the lower level takes it, and the gateway request
+    /// still completes well inside its two-second wait.
+    #[test]
+    fn a_gateway_request_waits_for_a_starved_lower_level_and_still_completes() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use term_contracts::metrics::{Metric, PressureLevel};
+        use term_contracts::snapshot::QueueReason;
+        use term_contracts::U64String;
+        use term_core::reservation::ResourceClass;
+
+        const STREAM: &str = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"glm-5.3[1m]\",\"usage\":{\"input_tokens\":11}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            STREAM.len()
+        );
+        let split = STREAM.find("event: message_delta").unwrap();
+        let upstream = StdListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (release_first, held_first) = std::sync::mpsc::channel::<()>();
+        let (release_second, held_second) = std::sync::mpsc::channel::<()>();
+        let counted = Arc::clone(&hits);
+        let upstream_thread = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            for held in [Some(held_first), Some(held_second), None] {
+                let mut sock = loop {
+                    match upstream.accept() {
+                        Ok((sock, _)) => break sock,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                started.elapsed() < Duration::from_secs(30),
+                                "upstream timed out"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("upstream accept: {error}"),
+                    }
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let head = head.clone();
+                std::thread::spawn(move || {
+                    sock.set_nonblocking(false).unwrap();
+                    read_request(&mut sock);
+                    match held {
+                        // Answered up to a point, then held until the test says so.
+                        Some(held) => {
+                            sock.write_all(head.as_bytes()).unwrap();
+                            sock.write_all(STREAM[..split].as_bytes()).unwrap();
+                            let _ = held.recv_timeout(Duration::from_secs(30));
+                            let _ = sock.write_all(STREAM[split..].as_bytes());
+                        }
+                        None => {
+                            sock.write_all(head.as_bytes()).unwrap();
+                            sock.write_all(STREAM.as_bytes()).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        rt.block_on(async move {
+            async fn until(what: &str, condition: impl Fn() -> bool) {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !condition() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            }
+            async fn request(port: u16, token: String) -> String {
+                let body = r#"{"model":"glm-5.3[1m]"}"#;
+                let request = format!(
+                    "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut response)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&response).into_owned()
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let now = Arc::new(AtomicU64::new(1_000_000));
+            let clock = Arc::clone(&now);
+            // A daemon whose ledger runs on a clock the test moves.
+            let state = crate::Daemon::start_with_setup(
+                dir.path().into(),
+                handle,
+                |state| {
+                    state.ledger = term_core::ReservationLedger::with_model_time(
+                        *state.ledger.config(),
+                        move || clock.load(Ordering::SeqCst),
+                    );
+                },
+            )
+            .unwrap()
+            .state;
+            let gib: u64 = 1 << 30;
+            let measured = |bytes: u64| Metric::measured("test", U64String::new(bytes).unwrap());
+            let normal = || {
+                let mut host = state.host.lock().unwrap().0.clone().unwrap();
+                host.physical_total_bytes = measured(16 * gib);
+                host.physical_available_bytes = measured(12 * gib);
+                *state.host.lock().unwrap() = (Some(host), state.now_ms());
+                *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+            };
+            normal();
+
+            let secrets = tempfile::tempdir().unwrap();
+            let mut raw = gateway_with_key(secrets.path());
+            raw.upstream_base = format!("http://{upstream_addr}/");
+            // What the handler reads the ledger through: a weak link to the state.
+            let _ = raw.daemon.set(Arc::downgrade(&state));
+            let gateway = Arc::new(raw);
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            gateway.set_listening(port);
+            let gw_server = Arc::clone(&gateway);
+            let task = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = server.accept().await.unwrap();
+                    let gw = Arc::clone(&gw_server);
+                    tokio::spawn(async move {
+                        handle_conn(gw, stream).await;
+                    });
+                }
+            });
+            let token = || {
+                gateway
+                    .issue_route(&WorkloadId::generate(), &SessionId::generate())
+                    .unwrap()
+                    .token
+                    .as_str()
+                    .to_owned()
+            };
+
+            // Two gateway streams fill both slots and hold them while they stream.
+            let _first = tokio::spawn(request(port, token()));
+            let _second = tokio::spawn(request(port, token()));
+            until("both streams at the upstream", || {
+                hits.load(Ordering::SeqCst) == 2 && state.ledger.active_count() == 2
+            })
+            .await;
+            // `automation/writer.rs` asks for Auto Input this way; it is refused.
+            let key = crate::model_history::key("https://auto-input.invalid", "model", 0);
+            let auto_input = || {
+                normal();
+                state
+                    .try_acquire_call(
+                        &mut state.ledger.waiter(),
+                        ResourceClass::Writer,
+                        Some(key),
+                        Some(Duration::from_secs(60)),
+                    )
+                    .map(|_| ())
+            };
+            assert_eq!(
+                auto_input().err(),
+                Some(QueueReason::WaitConcurrency)
+            );
+            // Sixteen seconds of refusals, the way a caller that keeps retrying leaves them.
+            for _ in 0..16 {
+                now.fetch_add(1_000, Ordering::SeqCst);
+                assert_eq!(
+                    auto_input().err(),
+                    Some(QueueReason::WaitConcurrency)
+                );
+            }
+            // One stream ends, and a gateway request arrives at once, the way sustained traffic does.
+            release_second.send(()).unwrap();
+            until("the second stream's slot is free", || state.ledger.active_count() == 1).await;
+            let third = tokio::spawn(request(port, token()));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                2,
+                "the gateway request is kept off the last slot"
+            );
+            assert!(!third.is_finished());
+            // The starved level takes the slot …
+            auto_input().unwrap();
+            // … and gives it back at once: the gateway request completes well inside its wait.
+            let text = tokio::time::timeout(Duration::from_secs(5), third)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+            task.abort();
+            drop(release_first);
+        });
+        upstream_thread.join().unwrap();
+    }
 }

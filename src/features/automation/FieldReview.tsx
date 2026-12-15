@@ -201,7 +201,7 @@ export function FieldReview(props: Props) {
   useLayoutEffect(() => {
     if (props.open) props.onModified(modified);
   }, [props.open, modified, props.onModified]);
-  const hasDiff = !!report?.text && !report.issue && (changed.length > 0 || report.submit !== props.submit);
+  const hasDiff = changed.length > 0 || (!!report?.text && !report.issue && report.submit !== props.submit);
   const confidence = useMemo(() => scores.map(score =>
     t("automation.fields.score", { score: score.confidence, yes: score.accepted, no: score.misses })), [scores, t]);
   function invalidate() {
@@ -586,7 +586,7 @@ export function FieldReview(props: Props) {
                   }}>{t("automation.fields.restoreLine", { n: i + 1 })}</button>
               </li>;
             })}
-            {report.submit !== props.submit && <li>{t("automation.fields.noEnter")}</li>}
+            {report && report.submit !== props.submit && <li>{t("automation.fields.noEnter")}</li>}
           </ul>
         </section>}
         <div role="status" aria-atomic="true">

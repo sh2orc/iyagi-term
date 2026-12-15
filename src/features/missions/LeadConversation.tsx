@@ -18,7 +18,7 @@
  *   draft/수신자 보존.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Message } from "../../generated/Message";
@@ -62,6 +62,11 @@ const INTERACTIVE_REGIONS = ".mission-plan-card, .mission-goal-card, .mission-ou
 export function LeadConversation(props: LeadConversationProps): JSX.Element {
   const { t } = useI18n();
   const mission = props.mission;
+  // 메시지 복구 자격은 미션 id·상태·보관 여부로 결정한다. 스트리밍 revision만 바뀌면 행 props를 유지한다.
+  const rowMission = useMemo(() => mission, [mission.id, mission.state, mission.archived_at]);
+  const openRunRef = useRef(props.onOpenRun);
+  openRunRef.current = props.onOpenRun;
+  const openRun = useCallback((run: Run) => openRunRef.current(run), []);
   // 다른 미션 필드만 갱신되면 목록 참조를 유지한다. tail-follow effect가
   // 새 배열을 받아 자기 상태 갱신으로 다시 실행되는 루프를 막는다.
   const messages = useMissionStore(useShallow((s) => selectMissionMessages(s, mission.id)));
@@ -222,10 +227,10 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
               <LeadMessage
                 key={message.id}
                 message={message}
-                mission={mission}
+                mission={rowMission}
                 original={messageLinks.byId.get(message.supersedes_message_id ?? "")}
                 replacement={messageLinks.replacement.get(message.id)}
-                onOpenRun={props.onOpenRun}
+                onOpenRun={openRun}
               />
             ))
           )}
@@ -429,7 +434,7 @@ function summarize(text: string, limit = 160): string {
   return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : flat;
 }
 
-function LeadMessage(props: { message: Message; mission: Mission; original?: Message; replacement?: Message; onOpenRun: (run: Run) => void }): JSX.Element {
+const LeadMessage = memo(function LeadMessage(props: { message: Message; mission: Mission; original?: Message; replacement?: Message; onOpenRun: (run: Run) => void }): JSX.Element {
   const { t } = useI18n();
   const message = props.message;
   const body = useArtifactText(message.body_ref);
@@ -488,7 +493,7 @@ function LeadMessage(props: { message: Message; mission: Mission; original?: Mes
       <MessageRecovery mission={props.mission} message={message} text={body.text} bodyError={body.error} original={props.original} replacement={props.replacement} />
     </article>
   );
-}
+});
 
 /** `결정: {선택지 라벨}` 카드(+자유 입력 요약). */
 function DecisionAnswer(props: {

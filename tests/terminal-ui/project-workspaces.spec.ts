@@ -28,6 +28,21 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
 });
 
+test("좁은 뷰포트로 바꿔도 프로젝트 모달과 이름 초안을 유지한다", async ({ page }) => {
+  const dialog = await projects(page);
+  const name = dialog.getByLabel("프로젝트 이름");
+  await name.fill("좁은 화면 초안");
+  await page.setViewportSize({ width: 365, height: 640 });
+  await expect(page.locator(".mobile-app")).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await expect(name).toHaveValue("좁은 화면 초안");
+  const box = await dialog.boundingBox();
+  expect(box!.x).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width).toBeLessThanOrEqual(365);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});
+
 test("프로젝트 저장·전환·복원과 취소 가능한 정리는 키보드로 동작하고 세션 ID를 보존한다", async ({ page }) => {
   await page.getByTestId("new-tab-button").click();
   await page.locator(".empty-actions button").first().click();

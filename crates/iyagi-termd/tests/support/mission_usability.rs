@@ -132,6 +132,50 @@ fn start_requires_lead_and_builder_and_a_reviewer_only_with_independent_review()
     start(&rig, &integrator_optional).unwrap();
 }
 
+/// `binding.save` refuses a policy outside the launch ranges, but the store
+/// does not: a binding saved before that check keeps what it was saved with.
+/// Start must not open a mission whose roles launch from it.
+#[test]
+fn start_refuses_a_stored_binding_with_an_invalid_resource_policy_until_it_is_saved_valid() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let mut document = rig.storage.mission_bindings().unwrap().remove(0);
+    document["resource_policy"]["cpu_slots"] = json!(0);
+    rig.storage
+        .save_mission_binding(
+            Id::generate(),
+            "legacy-fixture",
+            &"c".repeat(64),
+            1,
+            document,
+            "2026-09-16T00:00:00Z".into(),
+        )
+        .unwrap();
+    let id = draft(&rig, &rig.base, false, &["lead", "builder"], None).unwrap();
+    let refused = start(&rig, &id).unwrap_err();
+    assert_eq!(refused.code, MissionErrorCode::InvalidArgument);
+    assert_eq!(reason(&refused), Some("resource_policy"));
+    assert_eq!(refused.message, "cpu_slots out of 1..=1024");
+    assert_eq!(
+        workflow::load_entities(&rig.storage, &id)
+            .unwrap()
+            .mission
+            .state,
+        MissionState::Draft,
+        "nothing started"
+    );
+    // Saved valid again: the same start is accepted.
+    let mut binding: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    binding.resource_policy = fake_binding().resource_policy;
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":binding.revision,"binding":binding}),
+    );
+    assert_eq!(start(&rig, &id).unwrap()["revision"], "2");
+}
+
 #[test]
 fn quick_mission_without_reviewer_skips_review_and_accepts() {
     let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);

@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { AutomationRule } from "../../src/generated/AutomationRule";
 import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdateParams";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 test("두 탭의 AI 규칙 편집이 겹쳐도 먼저 저장한 목표와 다른 탭의 초안을 모두 보존한다", async ({ page, context }) => {
   const rule: AutomationRule = {
@@ -47,6 +47,7 @@ test("두 탭의 AI 규칙 편집이 겹쳐도 먼저 저장한 목표와 다른
       base_url: "http://localhost:11434/v1", model: "local",
     }));
     await tab.locator(".automation-button").click();
+    await expandRuleCard(tab);
     await tab.getByRole("button", { name: "편집 · 검토" }).click();
     const goal = tab.locator("#automation-goal");
     await expect(goal).toHaveValue("원래 목표");
@@ -84,6 +85,7 @@ test("두 탭의 AI 규칙 편집이 겹쳐도 먼저 저장한 목표와 다른
   expect(rule.spec.writer?.goal).toBe("변경 파일만 검토");
 
   await other.locator(".automation-form-actions").getByRole("button", { name: "취소" }).click();
+  await expandRuleCard(other);
   await other.getByRole("button", { name: "편집 · 검토" }).click();
   await expect(second.goal).toHaveValue("변경 파일만 검토");
   await second.name.fill("최종 확인");
@@ -131,6 +133,7 @@ test("두 탭의 텍스트 규칙 편집이 겹치면 최신 저장을 덮지 �
   async function edit(tab: Page) {
     await prepare(tab);
     await tab.locator(".automation-button").click();
+    await expandRuleCard(tab);
     await tab.getByRole("button", { name: "편집 · 반복 지시" }).click();
     const text = tab.locator("#automation-text");
     await expect(text).toHaveValue("원래 지시");
@@ -151,6 +154,7 @@ test("두 탭의 텍스트 규칙 편집이 겹치면 최신 저장을 덮지 �
   expect(rule.spec.text).toBe("첫 탭에서 저장한 지시");
 
   await other.locator(".automation-form-actions").getByRole("button", { name: "취소" }).click();
+  await expandRuleCard(other);
   await other.getByRole("button", { name: "편집 · 반복 지시" }).click();
   await expect(second.text).toHaveValue("첫 탭에서 저장한 지시");
   await second.text.fill("최신 규칙에 다시 쓴 지시");

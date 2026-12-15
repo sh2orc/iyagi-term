@@ -572,7 +572,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const requests: AutomationRuleUpdate[] = [];
     const duplicates: string[] = [];
     let peerResult: string | undefined;
-    let pauseResult: string | undefined;
+    const pauseResults: string[] = [];
     const prior = overlap ? (await rpc(dir, "automation.list", {})).result : null;
     const outcomes: string[] = [];
     for (const tab of [page, runner]) {
@@ -638,7 +638,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         }
         const response = await rpc(dir, "automation.update", params);
         if (params.action === "pause" && tab === page) {
-          pauseResult = response.error?.details?.reason_code ?? response.error?.code ?? "accepted";
+          pauseResults.push(response.error?.details?.reason_code ?? response.error?.code ?? "accepted");
         }
         if ((recovery === "late" || recovery === "lostCancel") && params.action === "pause" && !response.error) answer();
         // 데몬은 접수했지만, 실행한 탭은 중단이 끝날 때까지 그 응답을 받지 못한다.
@@ -1366,15 +1366,13 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         const pause = peer.getByRole("button", { name: /^멈춤/ });
         await pause.press("Enter");
         if (recovery === "submitted") {
-          // The completed send can advance execution_revision before the
-          // first pause reaches the daemon. A stale pause requires a new click.
-          await expect.poll(() => pauseResult).toBeDefined();
-          if (pauseResult === "automation_execution_changed") {
-            await expect(peer.getByRole("alert")).toContainText("실행 상태가 바뀌어");
-            expect((await current()).rules[0].status).toBe("active");
-            await expect(pause).toBeEnabled();
-            await pause.press("Enter");
-          }
+          // The completed send can advance execution_revision before the first
+          // pause reaches the daemon. The page reads the rule again and pauses
+          // again by itself: the last pause is accepted and nobody clicks twice.
+          await expect.poll(() => pauseResults.at(-1)).toBe("accepted");
+          expect(pauseResults.length).toBeGreaterThanOrEqual(1);
+          expect(pauseResults.length).toBeLessThanOrEqual(3);
+          await expect(peer).not.toContainText("실행 상태가 바뀌어");
         }
       }
       await expect.poll(async () => (await current()).rules[0].status).toBe("paused");

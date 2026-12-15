@@ -41,6 +41,42 @@ it.each(["ko", "en"] as const)("%s 호스트 제거 버튼과 확인 단계의 �
   }
 });
 
+it("빈 호스트 목록의 조회 실패에서 새로고침으로 기존 호스트를 복구한다", async () => {
+  let hosts: HostDescriptor[] = [];
+  const listeners = new Set<() => void>();
+  const refresh = vi.fn()
+    .mockRejectedValueOnce(new Error("daemon unavailable"))
+    .mockImplementationOnce(async () => {
+      hosts = [{ host_id: "server", name: "Server", direct_addr: "100.64.0.1:47391", color: "blue", control_alive: true, data_alive: true }];
+      listeners.forEach(listener => listener());
+    });
+  const manager = {
+    hosts: () => hosts, refresh,
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
+  } as unknown as HostClientManager;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    await act(async () => root.render(<HostsPanel manager={manager} client={{} as DaemonClient} allowLocalRemote={false} />));
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("hosts.errorUnreachable"));
+    expect(host.textContent).toContain(t("hosts.empty"));
+    const button = [...host.querySelectorAll("button")].find(item => item.textContent === t("hosts.refresh"));
+    expect(button).not.toBeUndefined();
+
+    await act(async () => button!.click());
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.textContent).not.toContain(t("hosts.empty"));
+    expect(host.querySelectorAll(".host-row")).toHaveLength(1);
+    expect(host.querySelector<HTMLInputElement>(".host-row input")?.value).toBe("Server");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("allows an already paired host to be added without another code", async () => {
   const add = vi.fn().mockResolvedValue(undefined);
   const hosts: HostDescriptor[] = [];

@@ -995,9 +995,11 @@ input[type="checkbox"]:focus-visible {
 }
 
 /* The grid fits whole rows; the viewport also covers the remaining pixels.
-   xterm's default black would otherwise leave a strip below the last row. */
+   xterm's default black would otherwise leave a strip below the last row.
+   A tinted or custom-coloured pane hands its colour down as --pane-background
+   (registry.ts), so the strip follows the pane instead of the theme panel. */
 .terminal-view .xterm-viewport {
-  background-color: var(--bg-panel);
+  background-color: var(--pane-background, var(--bg-panel));
 }
 
 .pane-overlay {

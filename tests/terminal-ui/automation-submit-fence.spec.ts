@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdateParams";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 for (const delay of ["저장 응답", "탭 알림"]) {
   test(delay === "탭 알림"
@@ -62,6 +62,7 @@ for (const delay of ["저장 응답", "탭 알림"]) {
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
     await page.locator(".automation-button").click();
+    await expandRuleCard(page);
     await page.getByRole("button", { name: "편집 · 검토" }).click();
     const goal = page.locator("#automation-goal");
     await goal.fill("새 목표");

@@ -1129,6 +1129,23 @@ describe("broadcast input (동기 입력)", () => {
     }
   });
 
+  it("does not broadcast an empty paste after control characters are sanitized", async () => {
+    const { mock, controller, origin, sibling, terminalOf } = await twoLivePanes();
+    try {
+      controller.toggleBroadcast(true);
+      terminalOf(origin.viewId).modes.bracketedPasteMode = false;
+      terminalOf(sibling.viewId).modes.bracketedPasteMode = true;
+      const inputSpy = vi.spyOn(mock, "sessionInput");
+      controller.pasteText("\x00\x1b\x7f", origin.leafId);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(inputsFor(inputSpy, origin.sessionId!)).toEqual([]);
+      expect(inputsFor(inputSpy, sibling.sessionId!)).toEqual([]);
+    } finally {
+      controller.stop();
+      mock.dispose();
+    }
+  });
+
   it("never broadcasts terminal-generated reports", async () => {
     const { mock, controller, origin, sibling, terminalOf } = await twoLivePanes();
     useWorkbenchStore.getState().toggleBroadcastInput(true);

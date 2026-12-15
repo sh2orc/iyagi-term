@@ -6577,6 +6577,7 @@ export class SessionController {
     // xterm의 paste()와 같은 규칙: 개행은 CR로, 괄호는 이 pane의 셸이 DECSET 2004를
     // 켰을 때만(cmd·PowerShell 5는 마커를 문자 그대로 받는다).
     const body = preparePaste(text, false);
+    if (!body) return;
     // 괄호 여부는 보내는 순간의 셸 모드로 정한다. 재생 중 모아 둔 붙여넣기는 live가 된 뒤에
     // 가는데, 재생 중의 터미널 모드는 아직 못 미친 기록(프롬프트가 돌아오며 켜는 ?2004h) 앞에서
     // 멈춰 있어 실제 셸과 다르다 — 꺼져 있다고 감싸지 않고 보내면 셸이 여러 줄을 바로 실행한다.
@@ -6600,6 +6601,7 @@ export class SessionController {
    * 않는다 — 같은 말을 두 번 하지 않는다.
    */
   private broadcastUnavailableViews = new Set<string>();
+  private broadcastRejectedViews = new Map<string, SessionPipeline>();
   private broadcastGeneration = 0;
 
   toggleBroadcast(on?: boolean): void {
@@ -6607,6 +6609,7 @@ export class SessionController {
     useWorkbenchStore.getState().toggleBroadcastInput(on);
     if (useWorkbenchStore.getState().broadcastInput !== previous) this.broadcastGeneration++;
     this.broadcastUnavailableViews.clear();
+    this.broadcastRejectedViews.clear();
   }
 
   /**
@@ -6656,7 +6659,11 @@ export class SessionController {
     hostId: string | undefined; pipeline: SessionPipeline | undefined;
   }>): void {
     const store = useWorkbenchStore.getState();
-    if (!store.broadcastInput) { this.broadcastUnavailableViews.clear(); return; }
+    if (!store.broadcastInput) {
+      this.broadcastUnavailableViews.clear();
+      this.broadcastRejectedViews.clear();
+      return;
+    }
     if (isTerminalReport(data) || isTerminalModeReport(data)) return;
     const unavailable = new Set<string>();
     for (const { leafId, viewId } of this.siblingViews(originLeafId)) {
@@ -6664,14 +6671,27 @@ export class SessionController {
       const pipeline = this.pipelines.get(viewId);
       if (recipients) {
         const original = recipients.get(leafId);
-        if (!original || original.viewId !== viewId || original.sessionId !== pane?.sessionId ||
-            original.workloadId !== pane?.workloadId || original.hostId !== pane?.hostId || original.pipeline !== pipeline) continue;
+        if (!original) continue;
+        if (original.viewId !== viewId || original.sessionId !== pane?.sessionId ||
+            original.workloadId !== pane?.workloadId || original.hostId !== pane?.hostId || original.pipeline !== pipeline) {
+          unavailable.add(viewId);
+          continue;
+        }
       }
       if (!pipeline || pane?.readOnly || pane?.phase === "exited" || pane?.phase === "failed") {
         unavailable.add(viewId);
         continue;
       }
-      void pipeline.sendLargeInput(data);
+      void pipeline.sendLargeInput(data).then(ok => {
+        if (this.pipelines.get(viewId) !== pipeline || !useWorkbenchStore.getState().broadcastInput) return;
+        if (ok) {
+          this.broadcastRejectedViews.delete(viewId);
+          return;
+        }
+        if (this.broadcastRejectedViews.get(viewId) === pipeline) return;
+        this.broadcastRejectedViews.set(viewId, pipeline);
+        this.toast(t("terminal.input.broadcastUnavailable", { n: 1 }));
+      });
     }
     if ([...unavailable].some((viewId) => !this.broadcastUnavailableViews.has(viewId))) {
       this.toast(t("terminal.input.broadcastUnavailable", { n: unavailable.size }));
@@ -6686,7 +6706,11 @@ export class SessionController {
    */
   private broadcastPaste(originLeafId: string, body: string): void {
     const store = useWorkbenchStore.getState();
-    if (!store.broadcastInput) { this.broadcastUnavailableViews.clear(); return; }
+    if (!store.broadcastInput) {
+      this.broadcastUnavailableViews.clear();
+      this.broadcastRejectedViews.clear();
+      return;
+    }
     if (isTerminalReport(body)) return;
     const unavailable = new Set<string>();
     for (const { leafId, viewId, terminal } of this.siblingViews(originLeafId)) {

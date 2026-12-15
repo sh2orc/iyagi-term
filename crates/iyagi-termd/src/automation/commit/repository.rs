@@ -578,6 +578,9 @@ mod tests {
         let (foreign, cancelled, changed, approved) = (snapshot(), snapshot(), snapshot(), snapshot());
         progress.pending = Candidate::new(Arc::clone(&base), base.candidates(&current), "fix: source".into());
         let paths = ["source.txt".into()];
+        let mut unbound = progress.clone();
+        assert!(!unbound.finish_delegation(None, false, &[], || true));
+        assert!(unbound.proposal().is_none() && unbound.skipped());
         assert!(!progress.delegate(foreign, &["other.txt".into()], || true));
         assert!(progress.mixed_blocked);
         let calls = std::cell::Cell::new(0);
@@ -593,12 +596,12 @@ mod tests {
         assert!(progress.pending.is_some());
         assert_eq!(git(root, &["rev-parse", "HEAD"]), base.head);
         fs::write(root.join("source.txt"), "reviewed\n").unwrap();
-        assert!(progress.delegate(approved, &paths, || true));
+        assert!(progress.finish_delegation(Some(approved), false, &paths, || true));
         assert!(!progress.mixed_blocked);
         assert!(progress.last_by_ai);
         assert_eq!(progress.last_commit.as_ref().unwrap(), &git(root, &["rev-parse", "HEAD"]));
         assert_eq!(git(root, &["diff", "--name-only", "HEAD^", "HEAD"]), "source.txt");
-        assert_eq!(progress.pending.as_ref().unwrap().paths, ["other.txt"]);
+        assert!(progress.proposal().is_none() && progress.skipped());
         let now = Baseline::capture(root).unwrap();
         assert!(progress.snapshot_at(&now, "Updated other.txt").is_err());
     }

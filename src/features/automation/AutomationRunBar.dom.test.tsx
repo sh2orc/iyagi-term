@@ -96,6 +96,21 @@ it("작성이 끝나도 사용자가 이동한 입력 칸의 초점을 빼앗지
   expect(document.activeElement).toBe(outside);
 });
 
+it("구 데몬의 in_flight 없는 작성 대상도 진행 목록에 보이고 선택한 규칙을 중단한다", () => {
+  const { host, render, onStop } = mount();
+  const legacy = rule("legacy");
+  legacy.targets = [{ session_id: "session-legacy", phase: "watching", reason_code: "ai-writing", fires: 0 }];
+  const current = rule("current");
+  render([legacy, current]);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("legacy");
+  const select = host.querySelector("select")!;
+  expect(host.querySelectorAll("option")).toHaveLength(2);
+
+  act(() => { select.value = "current"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  act(() => host.querySelector<HTMLButtonElement>(".automation-run-stop")!.click());
+  expect(onStop).toHaveBeenCalledWith("current");
+});
+
 it("보호된 작성·버전 없는 규칙·검토 중에는 중단만 가능하고 종료·완료 후에는 제어를 없앤다", () => {
   const { host, render, onStop } = mount();
   const current = rule("current");

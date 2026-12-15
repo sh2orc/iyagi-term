@@ -37,7 +37,10 @@ it("keeps mobile terminals available after returning home and switches between t
     const back = async () => act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="terminal"] button')!.click(); });
     open(0);
     expect(container.querySelector('[data-testid="terminal"]')?.textContent).toContain("one");
+    container.querySelector<HTMLButtonElement>('[data-testid="terminal"] button')!.focus();
     await back();
+    const reopened = container.querySelector<HTMLButtonElement>(".mobile-open-terminal")!;
+    expect(document.activeElement).toBe(reopened);
     expect(container.querySelector(".mobile-open-tabs")?.textContent).toContain("one");
     open(1);
     expect(container.querySelector('[data-testid="terminal"]')?.textContent).toContain("two");

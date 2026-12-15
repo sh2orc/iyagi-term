@@ -296,7 +296,7 @@ impl ReservationLedger {
         })?;
         let input = host.into_input(state.active(None), request);
         let reason = self.verdict(&state, &input, ticket);
-        state.update_wait(ticket, request, reason);
+        state.update_wait(ticket, request, reason, (self.model_time)());
         if reason != QueueReason::Admit {
             return Err(CoreError::AdmissionDenied { reason });
         }
@@ -2051,5 +2051,348 @@ mod tests {
             .map(|w| w.reservation_bytes)
             .sum();
         assert_eq!(reserved, 4 * GIB, "sum equals B exactly, never over");
+    }
+
+    /// Auto Input's and the gateway's cadence in the daemon
+    /// (`automation/writer.rs`, `gateway.rs`).
+    const POLL_MS: u64 = 50;
+    const CALL_WAIT_MS: u64 = 2_000;
+    const CALL_RETRY_MS: u64 = 5_000;
+    const STREAM_MS: u64 = 3_000;
+    const STAGGER_MS: u64 = 1_500;
+    use super::lease::{STARVATION_AFTER_MS, STARVATION_IDLE_MS};
+    use std::sync::atomic::AtomicU64;
+
+    /// A ledger on a wall clock the test moves, and that clock.
+    fn shared_ledger() -> (ReservationLedger, Arc<AtomicU64>) {
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let ledger = ReservationLedger::with_model_time(
+            AdmissionConfig {
+                managed_concurrency: 2,
+                ..config(8)
+            },
+            {
+                let now = Arc::clone(&now);
+                move || now.load(Ordering::SeqCst)
+            },
+        );
+        (ledger, now)
+    }
+
+    fn caller(priority: u8, class: ResourceClass) -> ReservationOptions {
+        ReservationOptions {
+            priority: term_contracts::launch::Priority(priority),
+            max_duration: None,
+            class,
+        }
+    }
+
+    /// One gateway request against `host`, without waiting.
+    fn urgent(
+        ledger: &ReservationLedger,
+        host: AdmissionHost,
+    ) -> Result<ResourceLease, QueueReason> {
+        ledger
+            .waiter()
+            .with_options(caller(0, ResourceClass::Gateway))
+            .acquire(request(), || host)
+    }
+
+    /// Move the clock forward by `duration_ms`, refusing `waiter` every 5 s
+    /// on the way: a caller that keeps retrying never leaves a longer gap.
+    fn starve_for(
+        waiter: &mut ResourceWaiter,
+        request: AdmissionRequest,
+        host: AdmissionHost,
+        now: &AtomicU64,
+        duration_ms: u64,
+    ) {
+        for _ in 0..duration_ms / CALL_RETRY_MS {
+            now.fetch_add(CALL_RETRY_MS, Ordering::SeqCst);
+            assert!(waiter.acquire(request, || host).is_err());
+        }
+    }
+
+    /// What a lower-priority caller went through while urgent requests kept
+    /// arriving.
+    #[derive(Debug)]
+    struct Sustained {
+        /// When the caller got its lease, in ms after its first refusal.
+        served_after_ms: Option<u64>,
+        /// Urgent requests admitted while the caller was waiting.
+        urgent_admitted: u64,
+        /// Urgent requests refused although a slot was free.
+        urgent_refused: u64,
+    }
+
+    /// Auto Input (priority 1) polls every 50 ms for 2 s and defers for 5 s.
+    /// A gateway request (priority 0) takes a slot the moment one is free,
+    /// before anything else runs, and holds it for `STREAM_MS`; two streams
+    /// are kept staggered so a slot keeps freeing.
+    fn auto_input_under_gateway_inflow(horizon_ms: u64) -> Sustained {
+        let (ledger, now) = shared_ledger();
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let mut streams: Vec<(ResourceLease, u64)> = Vec::new();
+        let mut attempt: Option<(ResourceWaiter, u64)> = None;
+        let mut next_call_at = 0;
+        let (mut first_refusal, mut served) = (None, None);
+        let (mut urgent_admitted, mut urgent_refused) = (0, 0);
+        let start = now.load(Ordering::SeqCst);
+        for step in 0..horizon_ms / POLL_MS {
+            let at = start + step * POLL_MS;
+            now.store(at, Ordering::SeqCst);
+            streams.retain(|(_, ends_at)| *ends_at > at);
+            while ledger.active_count() < 2 {
+                match ledger
+                    .waiter()
+                    .with_options(caller(0, ResourceClass::Gateway))
+                    .acquire(request(), || host)
+                {
+                    Ok(lease) => {
+                        urgent_admitted += 1;
+                        let ends_at =
+                            at + STREAM_MS + if streams.is_empty() { 0 } else { STAGGER_MS };
+                        streams.push((lease, ends_at));
+                    }
+                    Err(reason) => {
+                        assert_eq!(
+                            reason,
+                            QueueReason::WaitConcurrency,
+                            "an urgent request is refused only for the waiting caller"
+                        );
+                        urgent_refused += 1;
+                        break;
+                    }
+                }
+            }
+            if attempt.is_none() && at >= next_call_at {
+                attempt = Some((
+                    ledger
+                        .waiter()
+                        .with_options(caller(1, ResourceClass::Writer)),
+                    at,
+                ));
+            }
+            if let Some((waiter, started_at)) = &mut attempt {
+                match waiter.acquire(request(), || host) {
+                    Ok(lease) => {
+                        served = Some(at - first_refusal.unwrap_or(at));
+                        drop(lease);
+                        break;
+                    }
+                    Err(reason) => {
+                        assert_eq!(
+                            reason,
+                            QueueReason::WaitConcurrency,
+                            "a slot is never free when the caller is refused"
+                        );
+                        first_refusal.get_or_insert(at);
+                        if at - *started_at >= CALL_WAIT_MS {
+                            attempt = None;
+                            next_call_at = at + CALL_RETRY_MS;
+                        }
+                    }
+                }
+            }
+        }
+        Sustained {
+            served_after_ms: served,
+            urgent_admitted,
+            urgent_refused,
+        }
+    }
+
+    /// Sustained priority-0 inflow cannot starve a priority-1 caller: from
+    /// `STARVATION_AFTER_MS` on, the next slot it can use is kept for it.
+    #[test]
+    fn sustained_urgent_inflow_cannot_starve_a_lower_level_past_the_bound() {
+        let run = auto_input_under_gateway_inflow(120_000);
+        let served_after_ms = run.served_after_ms.expect("the caller is served");
+        // The turn begins at the bound; then a stream has to end (3 s) and, if
+        // the caller has just deferred, it has to come back (5 s).
+        assert!(served_after_ms >= STARVATION_AFTER_MS, "{run:?}");
+        assert!(
+            served_after_ms <= STARVATION_AFTER_MS + STREAM_MS + CALL_RETRY_MS,
+            "{run:?}"
+        );
+        // Urgent requests took every free slot until the bound …
+        assert!(
+            run.urgent_admitted >= STARVATION_AFTER_MS / (STREAM_MS + STAGGER_MS),
+            "{run:?}"
+        );
+        // … and gave up only the polls until the caller took its slot.
+        assert!(
+            run.urgent_refused <= (STARVATION_IDLE_MS + STREAM_MS) / POLL_MS,
+            "{run:?}"
+        );
+    }
+
+    #[test]
+    fn urgent_requests_lose_only_the_last_slot_a_starved_caller_needs() {
+        let (ledger, now) = shared_ledger();
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let running: Vec<_> = (0..2).map(|_| urgent(&ledger, host).unwrap()).collect();
+        let mut waiting = ledger
+            .waiter()
+            .with_options(caller(1, ResourceClass::Writer));
+        assert_eq!(
+            waiting.acquire(request(), || host).err(),
+            Some(QueueReason::WaitConcurrency)
+        );
+        // Running work is never preempted: both leases stay and the caller waits.
+        starve_for(&mut waiting, request(), host, &now, STARVATION_AFTER_MS);
+        drop(running);
+        // The starved caller is asked before any urgent request …
+        assert_eq!(
+            urgent(&ledger, host).err(),
+            Some(QueueReason::WaitConcurrency)
+        );
+        let served = waiting.acquire(request(), || host).unwrap();
+        // … and the slot it leaves is the urgent requests' again.
+        drop(urgent(&ledger, host).unwrap());
+        drop(served);
+        drop(urgent(&ledger, host).unwrap());
+    }
+
+    #[test]
+    fn a_turn_nobody_asks_for_any_more_ends() {
+        let (ledger, now) = shared_ledger();
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let running: Vec<_> = (0..2).map(|_| urgent(&ledger, host).unwrap()).collect();
+        let mut waiting = ledger
+            .waiter()
+            .with_options(caller(1, ResourceClass::Writer));
+        assert!(waiting.acquire(request(), || host).is_err());
+        starve_for(&mut waiting, request(), host, &now, STARVATION_AFTER_MS);
+        drop(running);
+        drop(waiting);
+        // Between two attempts (5 s) the turn still holds: a request that
+        // leaves room starts, one that would take the last slot the caller
+        // needs waits.
+        let spare = urgent(&ledger, host).unwrap();
+        assert_eq!(
+            urgent(&ledger, host).err(),
+            Some(QueueReason::WaitConcurrency)
+        );
+        now.fetch_add(STARVATION_IDLE_MS - 1, Ordering::SeqCst);
+        assert_eq!(
+            urgent(&ledger, host).err(),
+            Some(QueueReason::WaitConcurrency)
+        );
+        // A level that stopped asking holds nothing.
+        now.fetch_add(2, Ordering::SeqCst);
+        drop(urgent(&ledger, host).unwrap());
+        drop(spare);
+    }
+
+    /// Two starved levels whose requests each fit alone but not together
+    /// cannot hold each other up: the turn that began first goes, whichever
+    /// level is the more urgent.
+    #[test]
+    fn the_oldest_starvation_goes_first() {
+        let big = AdmissionRequest {
+            reservation_bytes: 5 * GIB,
+            cpu_slots: 1,
+        };
+        let blocker = AdmissionRequest {
+            reservation_bytes: 4 * GIB,
+            cpu_slots: 1,
+        };
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        for (older, younger) in [(1, 2), (2, 1)] {
+            let (ledger, now) = shared_ledger();
+            let running = ledger
+                .waiter()
+                .with_options(caller(0, ResourceClass::Gateway))
+                .acquire(blocker, || host)
+                .unwrap();
+            let mut first = ledger
+                .waiter()
+                .with_options(caller(older, ResourceClass::Exec));
+            assert!(first.acquire(big, || host).is_err());
+            now.fetch_add(1, Ordering::SeqCst);
+            let mut second = ledger
+                .waiter()
+                .with_options(caller(younger, ResourceClass::Exec));
+            assert!(second.acquire(big, || host).is_err());
+            for _ in 0..STARVATION_AFTER_MS / CALL_RETRY_MS {
+                now.fetch_add(CALL_RETRY_MS, Ordering::SeqCst);
+                assert!(first.acquire(big, || host).is_err());
+                assert!(second.acquire(big, || host).is_err());
+            }
+            drop(running);
+            let served = first.acquire(big, || host).unwrap_or_else(|reason| {
+                panic!("the older turn (level {older}) is served first: {reason:?}")
+            });
+            // The younger turn then waits for an ordinary reason: both do not fit.
+            assert_eq!(
+                second.acquire(big, || host).err(),
+                Some(QueueReason::WaitReservationBudget)
+            );
+            drop(served);
+            drop(second.acquire(big, || host).unwrap());
+        }
+    }
+
+    /// A request that waited longer than a starved level's turn keeps its own
+    /// turn, even where it would shut the starved request out.
+    #[test]
+    fn an_older_urgent_waiter_keeps_its_turn() {
+        let big = AdmissionRequest {
+            reservation_bytes: 5 * GIB,
+            cpu_slots: 1,
+        };
+        let blocker = AdmissionRequest {
+            reservation_bytes: 4 * GIB,
+            cpu_slots: 1,
+        };
+        let (ledger, now) = shared_ledger();
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let running = ledger
+            .waiter()
+            .with_options(caller(0, ResourceClass::Gateway))
+            .acquire(blocker, || host)
+            .unwrap();
+        let mut older = ledger
+            .waiter()
+            .with_options(caller(0, ResourceClass::Gateway));
+        assert!(older.acquire(big, || host).is_err());
+        now.fetch_add(1, Ordering::SeqCst);
+        let mut waiting = ledger
+            .waiter()
+            .with_options(caller(1, ResourceClass::Writer));
+        assert!(waiting.acquire(big, || host).is_err());
+        for _ in 0..STARVATION_AFTER_MS / CALL_RETRY_MS {
+            now.fetch_add(CALL_RETRY_MS, Ordering::SeqCst);
+            assert!(older.acquire(big, || host).is_err());
+            assert!(waiting.acquire(big, || host).is_err());
+        }
+        drop(running);
+        // It would shut the starved request out, but it waited first.
+        drop(older.acquire(big, || host).unwrap());
+    }
+
+    #[test]
+    fn refusals_that_are_not_about_capacity_start_no_turn() {
+        let (ledger, now) = shared_ledger();
+        let mut pressured = healthy_host(16 * GIB, 10 * GIB);
+        pressured.pressure = PressureLevel::Critical;
+        let mut waiting = ledger
+            .waiter()
+            .with_options(caller(1, ResourceClass::Writer));
+        assert_eq!(
+            waiting.acquire(request(), || pressured).err(),
+            Some(QueueReason::WaitHostPressure)
+        );
+        starve_for(
+            &mut waiting,
+            request(),
+            pressured,
+            &now,
+            STARVATION_AFTER_MS,
+        );
+        // No capacity was ever denied to the level, so nothing is held for it.
+        drop(waiting);
+        drop(urgent(&ledger, healthy_host(16 * GIB, 10 * GIB)).unwrap());
     }
 }

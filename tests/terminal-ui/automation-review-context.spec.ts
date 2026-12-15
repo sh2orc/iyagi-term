@@ -264,10 +264,12 @@ test("같은 터미널의 AI 지시를 키보드로 구별하고 Enter 전송 �
   const status = history.getByRole("combobox", { name: "상태", exact: true });
   await status.selectOption("approved");
   const row = history.locator(".automation-history-row");
+  await row.locator(".automation-collapse-toggle").click();
   await row.locator("summary").press("Enter");
   await expect(row.getByRole("list").locator("li")).toHaveText([/승인 요청/, /승인/, /보냄/]);
   await expect(row).toContainText("Enter 없이 입력");
   await status.selectOption("rejected");
+  await row.locator(".automation-collapse-toggle").click();
   await row.locator("summary").press("Enter");
   await expect(row.getByRole("list").locator("li")).toHaveText([/승인 요청/, /거절/]);
 });

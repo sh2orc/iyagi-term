@@ -111,6 +111,7 @@ export function needsApprovalConfirmation(entry: Reload, rules: AutomationRuleSn
 // false면 목록 전체가 아직 과거 상태다. 승인·단계는 저장소에서 재구성하지 않는다.
 export function restoreReviewDraft(entry: Reload, rules: AutomationRuleSnapshot[]) {
   const byId = new Map(rules.map(rule => [rule.rule_id, rule]));
+  const removed = new Set<string>();
   let found = false;
   for (const item of entry.pending) {
     const current = byId.get(item.rule);
@@ -118,13 +119,19 @@ export function restoreReviewDraft(entry: Reload, rules: AutomationRuleSnapshot[
     found = true;
     const version = current.execution_revision;
     if (!revision(version) || BigInt(version) < BigInt(item.version)) return false;
-    if (version === item.version && item.request) {
+    if (version === item.version) {
       const target = current.targets.find(t => t.session_id === item.session);
-      if (target?.manual_fire?.request_id !== item.request) return false;
+      if (!target) {
+        removed.add(item.session);
+        continue;
+      }
+      if (item.request && target.manual_fire?.request_id !== item.request) return false;
     }
   }
   if (!found || !entry.draft) return null;
-  const form = entry.draft;
+  const sessionIds = entry.draft.sessionIds.filter(id => !removed.has(id));
+  if (removed.size && !sessionIds.length) return false;
+  const form = removed.size ? { ...entry.draft, sessionIds } : entry.draft;
   if (!form.editingRuleId) return form;
   const edited = byId.get(form.editingRuleId);
   // 다른 창에서 편집한 규칙을 새 기준으로 삼아 덮어쓰지 않는다.

@@ -11,7 +11,7 @@ import type { VerificationSaveParams } from "../../generated/VerificationSavePar
 import type { RepositoryInspectResult } from "../../generated/RepositoryInspectResult";
 import { useI18n } from "../../i18n";
 import { errorText, newRequestId } from "./viewUtils";
-import { CUSTOM_MODEL_OPTION, dollarsToMicros, missionPolicy, newBinding, parseCommandArgs, validConnectionRefs } from "./configuration";
+import { CUSTOM_MODEL_OPTION, bindingForSave, dollarsToMicros, missionPolicy, newBinding, parseCommandArgs, validConnectionRefs } from "./configuration";
 import { microsToDollars } from "./costs";
 import { MissionGuide } from "./MissionGuide";
 import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, minimaxModelChoices, MINIMAX_PROVIDER_ID, modelChoices, runtimeNames, zaiModelChoices } from "./QuickSetup";
@@ -155,8 +155,20 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     if (!validConnectionRefs(binding)) throw new Error(t("missions.settings.connectionInvalid"));
     let estimate: string | null;
     try { estimate=dollarsToMicros(estimatedCost); } catch { throw new Error(t("missions.create.costInvalid")); }
-    const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:binding.revision,binding:{...binding,estimated_run_cost_usd_micros:estimate}});
-    setBinding(saved);setBindings(list=>[...list.filter(b=>b.id!==saved.id),saved]);setNotice(t("missions.settings.saved"));
+    const draft=bindingForSave({...binding,estimated_run_cost_usd_micros:estimate});
+    try {
+      const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:binding.revision,binding:draft});
+      setBinding(saved);setBindings(list=>[...list.filter(b=>b.id!==saved.id),saved]);setNotice(t("missions.settings.saved"));
+    } catch (cause) {
+      if ((cause as {code?:unknown})?.code!=="REVISION_CONFLICT") throw cause;
+      const latest=(await client.bindingList()).bindings.find(item=>item.id===draft.id);
+      if (!latest) throw cause;
+      setBindings(list=>list.map(item=>item.id===latest.id?latest:item));
+      setBinding(current=>current.id===draft.id&&current.revision===draft.revision
+        ? {...current,revision:latest.revision,estimated_run_cost_usd_micros:draft.estimated_run_cost_usd_micros}
+        : current);
+      throw cause;
+    }
   });
   const savedBinding=bindings.find(b=>b.id===binding.id);
   const bindingDirty=savedBinding!=null && (JSON.stringify(savedBinding)!==JSON.stringify(binding)
@@ -166,7 +178,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const recordExperimentalConsent=()=>perform(async()=>{
     if (!savedBinding?.runtime_version) return;
     const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:savedBinding.revision,
-      binding:{...savedBinding,experimental_version:savedBinding.runtime_version}});
+      binding:bindingForSave({...savedBinding,experimental_version:savedBinding.runtime_version})});
     setBinding(saved);setBindings(list=>list.map(b=>b.id===saved.id?saved:b));setNotice(t("missions.settings.saved"));
   });
   const probe=()=>perform(async()=>{
@@ -323,7 +335,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           const effortChanged=wantEffort!==null && current.effort!==wantEffort;
           if (consentChanged || effortChanged) {
             const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:current.revision,
-              binding:{...current,experimental_version:consentChanged?wantConsent:current.experimental_version,effort:effortChanged?wantEffort:current.effort}});
+              binding:bindingForSave({...current,experimental_version:consentChanged?wantConsent:current.experimental_version,effort:effortChanged?wantEffort:current.effort})});
             known=[...known.filter(b=>b.id!==saved.id),saved];current=saved;
           }
         } else {

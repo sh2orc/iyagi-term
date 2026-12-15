@@ -35,6 +35,7 @@ export const AUTOMATION_LIMITS = {
   MAX_AGENTS: 8,
   GOAL_MAX_BYTES: 4_000,
   AI_URL_MAX_BYTES: 512,
+  AI_LABEL_MAX_BYTES: 120,
   AI_MODEL_MAX_BYTES: 200,
   AI_KEY_MAX_BYTES: 4_096,
 } as const;
@@ -185,6 +186,11 @@ export function automationSpecError(spec: AutomationSpec): string | null {
 /** Rust `char::is_whitespace`에 가까운 공백(주소에 섞이면 안 된다). */
 const WHITESPACE = /\s/;
 
+/** 데몬의 normalize_base_url과 같은 주소로 비교한다. 같은 서버의 다른 경로는 별개다. */
+export function aiBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "").replace(/\/+chat\/completions$/, "");
+}
+
 /** AI 연결 값의 첫 문제(i18n 키) — 데몬 `AutomationAiSetParams::validate`와 같은 순서다. */
 export function aiConnectionError(params: AutomationAiSetParams): string | null {
   const url = params.base_url.trim();
@@ -195,6 +201,9 @@ export function aiConnectionError(params: AutomationAiSetParams): string | null 
   const model = params.model.trim();
   if (model === "" || utf8ByteLength(model) > AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES || CONTROL.test(model)) {
     return "automation.ai.error.model";
+  }
+  if (params.label && (utf8ByteLength(params.label.trim()) > AUTOMATION_LIMITS.AI_LABEL_MAX_BYTES || CONTROL.test(params.label))) {
+    return "automation.ai.error.label";
   }
   const key = params.api_key ?? null;
   if (key !== null && (utf8ByteLength(key) > AUTOMATION_LIMITS.AI_KEY_MAX_BYTES || CONTROL.test(key))) {
@@ -298,10 +307,15 @@ export function ruleTitle(spec: AutomationSpec, t: TFunc): string {
   return `${triggerSummary(spec.trigger, t)} → ${outgoingPreview(spec, t)}`;
 }
 
-/** 데몬의 fire_now 대상 판정. 이전 데몬도 AI가 작성 중이면 이유 코드로 알려 준다. */
+/**
+ * 데몬의 fire_now 대상 판정. 이전 데몬도 AI가 작성 중이면 이유 코드로 알려 준다. 앞선 "지금 보내기"의
+ * 접수가 아직 처리 전(영수증 pending)인 터미널은 데몬이 이미 예약했으므로 새 요청에서 뺀다 — 데몬은
+ * 그 터미널을 뺀 목록만 받고, 섞여 오면 "전송 대상이 바뀌었다"고 거절한다.
+ */
 export function canFireTargetNow(target: AutomationTargetState): boolean {
   const inFlight = target.in_flight ?? (target.reason_code === "ai-writing");
-  return target.phase !== "done" && target.phase !== "paused" && !inFlight;
+  return target.phase !== "done" && target.phase !== "paused" && !inFlight
+    && target.manual_fire?.status !== "pending";
 }
 
 /** A manual context grant is single-use. Never promise an automatic retry or echo provider text. */
@@ -427,10 +441,11 @@ export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth
   return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected" || reason === "ai-max-tokens" || reason === "ai-quota") ? reason : null;
 }
 
-/** 데몬이 예약한 한도 복구 시각. 다른 멈춤·보류의 시각은 재연결 약속이 아니다. */
+/** 할당량 복구 또는 FULL ACCESS 연결 재시도 시각. */
 export function scheduledQuotaRetryAt(target: AutomationTargetState): number | null {
   const waiting = target.review_status !== "pending" && target.review_status !== "partial"
     && ((target.phase === "paused" && target.reason_code === "ai-quota")
+      || (target.phase === "watching" && ["ai-quota", "ai-auth", "ai-rejected", "ai-max-tokens"].includes(target.reason_code ?? ""))
       || (target.phase === "held" && target.reason_code === "cli-quota"));
   return waiting ? target.next_fire_at_ms ?? null : null;
 }
@@ -519,6 +534,21 @@ export function specFullAccess(spec: AutomationSpec): boolean {
   return (spec as SpecWithFullAccess).full_access === true;
 }
 
+/** Match AutomationSpec::commits_enabled, including older FULL ACCESS rules. */
+export function specCommitsEnabled(spec: AutomationSpec): boolean {
+  const full = specFullAccess(spec);
+  return !!spec.writer && (spec.submit || full) && spec.trigger.kind !== "manual_context"
+    && (spec.writer.suggest_commits ?? full);
+}
+
+/** Keep the approval bit for older daemons. Only disabling Git itself opts out. */
+export function commitOptions(full: boolean, enabled: boolean) {
+  return {
+    suggest_commits: full ? enabled : enabled || undefined,
+    delegate_commits: full && enabled ? true : undefined,
+  };
+}
+
 /** `full_access`를 실은 정의. */
 export function withFullAccess(spec: AutomationSpec, fullAccess: boolean): AutomationSpec {
   return { ...spec, full_access: fullAccess } as SpecWithFullAccess;
@@ -537,9 +567,8 @@ export function ruleCreationKey(spec: AutomationSpec): string {
     trigger.kind === "every" ? trigger.interval_ms : trigger.kind === "idle" ? trigger.quiet_ms
       : trigger.kind === "output" ? trigger.phrase : null,
     spec.text, spec.steps,
-    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, spec.writer?.suggest_commits ?? false,
-    spec.writer?.delegate_commits ?? false,
-    spec.protected ?? false, specFullAccess(spec), spec.submit,
+    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, specCommitsEnabled(spec),
+    spec.protected ?? false, specFullAccess(spec), spec.submit || specFullAccess(spec),
     spec.stop_phrase, spec.max_fires, spec.stall_limit, spec.end_at_ms,
   ]);
 }

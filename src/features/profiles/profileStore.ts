@@ -349,8 +349,8 @@ export function createProfilesStore(
       }
       const profile: LaunchProfile = { ...input, label, id: input.id ?? uuid() };
       const profiles = withUniqueProfileIds([...get().profiles, profile], uuid);
+      if (getStorage() && !persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
-      persist(profiles);
       return { ok: true, id: profiles[profiles.length - 1].id };
     },
 
@@ -363,8 +363,8 @@ export function createProfilesStore(
         return { ok: false, error: t("profile.error.duplicate", { label }) };
       }
       const profiles = get().profiles.map((p) => (p.id === id ? { ...p, ...patch, label, id } : p));
+      if (getStorage() && !persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
-      persist(profiles);
       return { ok: true, id };
     },
 

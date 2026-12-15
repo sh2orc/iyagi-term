@@ -1986,6 +1986,9 @@ export class InputQueue {
 
   dispose(): void {
     this.disposed = true;
+    const largeInputWaiters = this.largeInputWaiters;
+    this.largeInputWaiters = [];
+    for (const resolve of largeInputWaiters) resolve();
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.chunks = [];

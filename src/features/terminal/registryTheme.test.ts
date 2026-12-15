@@ -202,3 +202,71 @@ describe("TerminalRegistry — 같은 테마면 options.theme에 대입하지 �
     registry.disposeAll();
   });
 });
+
+/** 호스트의 인라인 스타일 — 쓴 횟수를 센다(style이 없는 가짜 DOM도 그대로 쓸 수 있다). */
+function styleHost(): RegistryDom & { values: Map<string, string>; writes: number } {
+  const host = {
+    className: "", parentElement: null, remove: () => undefined,
+    values: new Map<string, string>(), writes: 0,
+    style: {
+      setProperty: (name: string, value: string) => { host.values.set(name, value); host.writes += 1; },
+      getPropertyValue: (name: string) => host.values.get(name) ?? "",
+      removeProperty: (name: string) => { if (host.values.delete(name)) host.writes += 1; },
+    },
+  };
+  return host;
+}
+
+describe("TerminalRegistry — 창 맨 아래 띠의 색(--pane-background)", () => {
+  // xterm은 줄×셀 높이만큼만 칠한다. 그 아래 남는 띠는 CSS(.xterm-viewport)가 이 변수로 칠한다 —
+  // 에이전트 tint·사용자 지정 색 창에서 맨 아래 줄만 테마 패널색으로 남지 않게.
+  it("덮어쓰기가 바뀔 때만 호스트에 색을 넘기고, 지우면 변수도 지운다", () => {
+    const { terminal } = countingTerminal();
+    const host = styleHost();
+    const registry = new TerminalRegistry({ createTerminal: () => terminal, createDom: () => host });
+    try {
+      registry.applyGlobalPreferences({ theme: BASE });
+      registry.acquire("v1");
+      // 덮어쓰기가 없으면 CSS 기본값(테마 패널색) 그대로 — 아무것도 쓰지 않는다.
+      expect(host.writes).toBe(0);
+
+      registry.setBackgroundOverride("v1", TINT);
+      expect(host.values.get("--pane-background")).toBe(TINT);
+      // workload.changed마다 같은 색으로 다시 불린다 — 다시 쓰지 않는다.
+      registry.setBackgroundOverride("v1", TINT);
+      registry.setBackgroundOverride("v1", TINT);
+      expect(host.writes).toBe(1);
+
+      registry.setBackgroundOverride("v1", OTHER_TINT);
+      expect(host.values.get("--pane-background")).toBe(OTHER_TINT);
+      // 테마를 바꿔도 색조 면은 그대로다 — 변수도 그대로.
+      registry.applyGlobalPreferences({ theme: { ...BASE, foreground: "#eeeeee" } });
+      expect(host.values.get("--pane-background")).toBe(OTHER_TINT);
+      expect(host.writes).toBe(2);
+
+      registry.setBackgroundOverride("v1", null);
+      expect(host.values.has("--pane-background")).toBe(false);
+      expect(host.writes).toBe(3);
+    } finally {
+      registry.disposeAll();
+    }
+  });
+
+  it("뷰가 생기기 전에 정한 덮어쓰기는 acquire 때 띠 색으로도 넘어간다", () => {
+    const { terminal } = countingTerminal();
+    const host = styleHost();
+    const registry = new TerminalRegistry({ createTerminal: () => terminal, createDom: () => host });
+    try {
+      registry.setBackgroundOverride("later", TINT);
+      expect(host.writes).toBe(0);
+      registry.acquire("later");
+      expect(host.values.get("--pane-background")).toBe(TINT);
+      registry.setBackgroundOverride("later", TINT);
+      expect(host.writes).toBe(1);
+      registry.setBackgroundOverride("later", null);
+      expect(host.values.has("--pane-background")).toBe(false);
+    } finally {
+      registry.disposeAll();
+    }
+  });
+});

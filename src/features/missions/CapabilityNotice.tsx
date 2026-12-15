@@ -1,7 +1,7 @@
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
-import { capabilityBlocked } from "./bindingSupport";
+import { capabilityBlocked, resourcePolicyBlocked } from "./bindingSupport";
 import { useArtifactText } from "./viewUtils";
 import { StatusNotice } from "./StatusNotice";
 
@@ -13,6 +13,7 @@ export function CapabilityNotice({ task, run, onChangeModel, onOpenSettings }: {
 }): JSX.Element | null {
   const { t } = useI18n();
   const waiting = task.state === "blocked" && capabilityBlocked(task.blocked_code);
+  const policy = waiting && resourcePolicyBlocked(task.blocked_code);
   const failed = task.state === "failed" && run?.failure_code === "CAPABILITY_UNSUPPORTED" && run.retry_evidence?.basis === "request_not_submitted";
   const failure = useArtifactText(failed ? run?.result_ref ?? null : null);
   const installationChanged = failure.text?.includes("changed after installation check") === true;
@@ -26,10 +27,10 @@ export function CapabilityNotice({ task, run, onChangeModel, onOpenSettings }: {
   return (
     <StatusNotice
       testId="capability-notice"
-      line={t(waiting ? "missions.notice.capabilityWaiting" : installationChanged ? "missions.compatibility.installationChanged" : "missions.notice.capabilityChanged")}
+      line={t(policy ? "missions.notice.resourcePolicyWaiting" : waiting ? "missions.notice.capabilityWaiting" : installationChanged ? "missions.compatibility.installationChanged" : "missions.notice.capabilityChanged")}
       actions={actions}
       details={<>
-        <p>{t(waiting ? "missions.compatibility.waiting" : "missions.compatibility.changed")}</p>
+        <p>{t(policy ? "missions.compatibility.resourcePolicyWaiting" : waiting ? "missions.compatibility.waiting" : "missions.compatibility.changed")}</p>
         {failed && failure.text ? <pre className="mission-capability-failure">{failure.text}</pre> : null}
       </>}
     />

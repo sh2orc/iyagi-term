@@ -332,7 +332,7 @@ function ZaiPanel(): JSX.Element {
             </>
           ) : (
             <>
-              <p role="status">{configured ? t("settings.zai.editing") : t("settings.zai.notConfigured")}</p>
+              <p role="status">{busy ? t("settings.zai.saving") : configured ? t("settings.zai.editing") : t("settings.zai.notConfigured")}</p>
               <div className="integration-actions">
                 <input
                   className="integration-key-field"

@@ -2,7 +2,7 @@
 
 /**
  * `automation.ai.models` params: 이 주소의 OpenAI 호환 `/models`에서 고를 수 있는 모델을
- * 불러온다(저장하지 않는다). `api_key`가 없으면 저장된 키를 쓴다 — 단 저장된 연결과 같은
- * 서버(scheme·host·port)일 때만. 빈 문자열이면 키 없이 부른다.
+ * 불러온다(저장하지 않는다). 키를 생략하면 경로까지 같은 API 주소의 키만 쓴다.
+ * 빈 문자열이면 키 없이 부른다.
  */
 export type AutomationAiModelsParams = { base_url: string, api_key?: string | null, };

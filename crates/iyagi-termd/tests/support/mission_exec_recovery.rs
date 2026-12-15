@@ -100,6 +100,16 @@ fn previous_native_exec() -> Option<(Rig, ExecRecord, NativeChild)> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn native_exec_started_at(started: Option<String>) -> Option<(Rig, ExecRecord, NativeChild)> {
+    native_exec_started_with(started, "/bin/sleep", &["60"])
+}
+
+/// A `Spawned` record of an earlier daemon whose root is `program args`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_exec_started_with(
+    started: Option<String>,
+    program: &str,
+    args: &[&str],
+) -> Option<(Rig, ExecRecord, NativeChild)> {
     use term_contracts::{
         ids::{SessionId, WorkloadId},
         workload::{GroupKind, WorkloadDescriptor},
@@ -124,7 +134,7 @@ fn native_exec_started_at(started: Option<String>) -> Option<(Rig, ExecRecord, N
     );
     let mut binding: Binding =
         serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
-    binding.program = "/bin/sleep".into();
+    binding.program = program.into();
     rpc(
         &rig.service,
         &rig.conn,
@@ -133,7 +143,7 @@ fn native_exec_started_at(started: Option<String>) -> Option<(Rig, ExecRecord, N
     );
     let (mut exec, body) = prepared_exec(&rig);
     let mut manifest: Value = serde_json::from_slice(&body).unwrap();
-    manifest["argv"] = json!(["60"]);
+    manifest["argv"] = json!(args);
     let body = serde_json::to_vec(&manifest).unwrap();
     exec.launch_manifest_ref.sha256 = format!("{:x}", Sha256::digest(&body));
     exec.launch_manifest_ref.bytes =
@@ -147,8 +157,8 @@ fn native_exec_started_at(started: Option<String>) -> Option<(Rig, ExecRecord, N
         workload_id: WorkloadId::parse(exec.id.as_str()).unwrap(),
         session_id: SessionId::generate(),
         cwd: manifest["cwd"].as_str().unwrap().into(),
-        program: "/bin/sleep".into(),
-        argv: vec!["60".into()],
+        program: program.into(),
+        argv: args.iter().map(|arg| arg.to_string()).collect(),
         env_overrides: Default::default(),
         cols: 80,
         rows: 24,
@@ -193,8 +203,8 @@ fn native_exec_started_at(started: Option<String>) -> Option<(Rig, ExecRecord, N
         (group, Some(child))
     };
     let child = NativeChild(
-        std::process::Command::new("/bin/sleep")
-            .arg("60")
+        std::process::Command::new(program)
+            .args(args)
             .current_dir(&descriptor.cwd)
             .spawn()
             .unwrap(),
@@ -1193,4 +1203,62 @@ fn inherited_deadline_stops_a_verified_child_without_a_cancel_rpc() {
     assert_eq!(replacement.ledger().resources().active_count(), 0);
     let snapshot = rig.snapshot();
     assert!(snapshot.runs[0].active_time_ms >= snapshot.mission.policy.run_time_limit_ms);
+}
+
+/// Ends this test's leftover process on every exit from the test.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Leftover(u32);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+/// A daemon that dies mid-run leaves the agent's process tree to the next one.
+/// Once that agent process has ended and only its descendants remain, nothing
+/// of the run is working any more: the next daemon stops the leftovers as a
+/// live one does at close instead of watching them until the run's time limit
+/// while they hold the execution's reservation. Linux needs a delegated cgroup
+/// subtree; without one the fixture returns early, like the other native tests.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_root_that_already_ended_leaves_only_leftovers_so_recovery_stops_them() {
+    let Some((rig, _exec, mut root)) = native_exec_started_with(
+        None,
+        "/bin/sh",
+        &["-c", "sleep 60 & echo $! > leftover.pid; sleep 1"],
+    ) else {
+        return;
+    };
+    // The provider process ends by itself; its child outlives it.
+    root.0.wait().unwrap();
+    let pid_file = Path::new(&rig.snapshot().workspaces[0].path).join("leftover.pid");
+    let leftover = Leftover(
+        std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    );
+    assert!(term_platform::process_identity(leftover.0).is_some());
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    replacement.refresh_recovery().unwrap();
+    assert_eq!(replacement.ledger().active_count(), 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while rig.snapshot().execs[0].state != ExecState::Exited {
+        assert!(replacement.reconcile_native_recovery().is_empty());
+        assert!(
+            Instant::now() < until,
+            "leftovers of an ended root kept its execution slot"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(rig.snapshot().execs[0].exit_code.is_none());
+    assert_eq!(replacement.refresh_recovery().unwrap(), 0);
+    assert_eq!(replacement.ledger().resources().active_count(), 0);
 }

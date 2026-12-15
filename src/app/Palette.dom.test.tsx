@@ -7,7 +7,8 @@ import { useAutomationStore } from "../features/automation/automationStore";
 import { t } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { ControllerContext } from "./controllerContext";
-import { CommandEditor } from "./CommandLibrary";
+import type { PaletteRequest } from "../generated/PaletteRequest";
+import { CommandEditor, CommandLibrary } from "./CommandLibrary";
 import { ModalHost } from "./Modals";
 
 let host: HTMLDivElement;
@@ -91,6 +92,33 @@ describe("명령 팔레트 키보드", () => {
     expect(message().textContent).not.toBe(t("library.palette_sensitive"));
   });
 
+  it("빈 검색 결과에서 검색어를 지우고 전체 명령 목록으로 복구한다", async () => {
+    const entry = { id: "build", name: "Build", pattern: "npm run build", at_ms: 1, pinned: false, outcome: null };
+    const terminalPalette = vi.fn(async (request: PaletteRequest) => {
+      const empty = request.action === "search" && request.query === "missing";
+      return { kind: "page" as const, entries: empty ? [] : [entry], total: empty ? 0 : 1 };
+    });
+    await act(async () => {
+      root.render(<CommandLibrary client={{ terminalPalette }} target="host" session="s"
+        view={{ scope: "templates" }} navigate={vi.fn()} />);
+      await new Promise(resolve => setTimeout(resolve, 60));
+    });
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    edit(input, "missing");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 220)); });
+    const status = document.getElementById(input.getAttribute("aria-describedby")!)!;
+    expect(status.textContent).toContain(t("library.none"));
+    const clear = [...status.querySelectorAll("button")].find(button => button.textContent === t("library.clearSearch"));
+    expect(clear).not.toBeUndefined();
+
+    act(() => clear!.click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+    expect(host.querySelector('[role="option"]')?.textContent).toContain("Build");
+    expect(status.textContent).toBe(t("library.count", { n: 1 }));
+  });
+
   it("새 명령의 라벨과 오류를 각 입력에 연결하고 수정 후에는 오류 참조를 제거한다", () => {
     act(() => host.querySelector<HTMLButtonElement>(".library-nav .library-add")!.click());
     const fields = host.querySelector("fieldset")!;
@@ -143,6 +171,25 @@ describe("명령 팔레트 키보드", () => {
     expect(command).toBe("echo example");
     expect(preview.querySelector("button")!.disabled).toBe(true);
     expect(terminalPalette).toHaveBeenCalledTimes(1);
+  });
+
+  it("Enter 미전송 결과에서는 변수 값을 유지해 다시 미리 볼 수 있다", async () => {
+    const entry = { id: "one", name: "작업", pattern: "echo {{target}}", at_ms: 1, pinned: false, outcome: null };
+    const terminalPalette = vi.fn()
+      .mockResolvedValueOnce({ kind: "preview", ticket: "one", command: "echo build", high_risk: false })
+      .mockResolvedValueOnce({ kind: "execution", outcome: "unsent" })
+      .mockResolvedValueOnce({ kind: "preview", ticket: "two", command: "echo build", high_risk: false });
+    act(() => root.render(<CommandEditor client={{ terminalPalette }} target="host" session="s"
+      navigate={vi.fn()} view={{ scope: "templates", edit: entry }} />));
+    const variable = host.querySelector<HTMLInputElement>('input[id$="-variable-0"]')!;
+    edit(variable, "build");
+    await act(async () => host.querySelector<HTMLButtonElement>("fieldset .library-add")!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(".library-preview .primary")!.click());
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("library.unsent"));
+    expect(variable.value).toBe("build");
+
+    await act(async () => host.querySelector<HTMLButtonElement>("fieldset .library-add")!.click());
+    expect(terminalPalette.mock.calls[2][0]).toMatchObject({ action: "preview", values: { target: "build" } });
   });
 
   it("템플릿 삭제 확인은 취소에 초점을 두고 Tab을 순환하며 Esc로 삭제 단추에 돌아간다", () => {

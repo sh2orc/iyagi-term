@@ -52,14 +52,13 @@ function errorKey(error: unknown, approving: boolean) {
 
 // Keep the patch in this view only. Never retain it in the automation store,
 // client history, notifications or model requests.
-export function CommitReview({ client, context, ruleId, sessionId, proposal, disabled, delegated }: {
+export function CommitReview({ client, context, ruleId, sessionId, proposal, disabled }: {
   client: AutomationPageClient;
   context: string;
   ruleId: string;
   sessionId: string;
   proposal: AutomationCommitProposal;
   disabled: boolean;
-  delegated: boolean;
 }) {
   const { t } = useI18n();
   const id = useId();
@@ -162,7 +161,6 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
     <section className="automation-commit" tabIndex={-1} data-commit-review=""
       aria-label={`${t("automation.commit.pending")} · ${context}`} aria-describedby={description} aria-busy={busy}>
       <strong id={id}>{t(proposal.message ? "automation.commit.title" : "automation.commit.remaining", { n: proposal.count })}</strong>
-      {delegated && !preview && <small>{t("automation.commit.manualReview")}</small>}
       {!preview && message && <span id={id + "-message"}>{message}</span>}
       {scope && <div id={id + "-repo"}><bdi>{scope.repo}</bdi> · <bdi>{scope.branch}</bdi> · <code>{scope.head.slice(0, 10)}</code></div>}
       {picking && page && <>

@@ -129,6 +129,30 @@ it("leaves the input with a view that took it while the phone was away", async (
   expect(banner()).toContain("laptop");
 });
 
+it("shows progress while taking input back and restores the action after failure", async () => {
+  const host = fakeHost();
+  await open(host);
+  host.owner = "laptop";
+  await act(async () => {
+    host.emit({ kind: "session.owner_changed", payload: { session_id: "session", epoch: "new", owner_view_id: "laptop", new_owner_label: "laptop" } });
+  });
+  let fail!: (error: Error) => void;
+  host.takeControl.mockImplementationOnce(() => new Promise<never>((_, reject) => { fail = reject; }));
+  const button = () => container.querySelector<HTMLButtonElement>(".mobile-owner button")!;
+  act(() => button().click());
+  expect(button().textContent).toBe(t("hosts.takingControl"));
+  expect(button().getAttribute("aria-busy")).toBe("true");
+  expect(button().getAttribute("aria-disabled")).toBe("true");
+  await act(async () => button().click());
+  expect(host.takeControl).toHaveBeenCalledTimes(1);
+
+  await act(async () => fail(new Error("denied")));
+  expect(alertText()).toBe("denied");
+  expect(button().textContent).toBe(t("hosts.takeControl"));
+  expect(button().getAttribute("aria-busy")).toBe("false");
+  expect(button().getAttribute("aria-disabled")).toBe("false");
+});
+
 it("keeps the connection and the input over a short switch to another app", async () => {
   const host = fakeHost();
   await open(host);

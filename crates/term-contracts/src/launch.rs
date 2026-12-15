@@ -161,6 +161,37 @@ pub enum LaunchValidation {
     Invalid(&'static str),
 }
 
+impl LaunchPolicy {
+    /// The ranges every launch path holds a policy to: terminal launches
+    /// through `LaunchRequest::validate`, mission bindings at `binding.save`.
+    /// The floors are the storage schema's CHECKs, answered as INVALID_ARGUMENT
+    /// instead of a raw SQLite constraint error. NaN is rejected too.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.cpu_slots == 0 || self.cpu_slots > 1024 {
+            return Err("cpu_slots out of 1..=1024");
+        }
+        if self.reservation_bytes.get() == 0 {
+            return Err("reservation_bytes must be positive");
+        }
+        if let Some(cores) = self.cpu_max_cores {
+            if cores.is_nan() || cores <= 0.0 || cores > 1024.0 {
+                return Err("cpu_max_cores out of (0, 1024]");
+            }
+        }
+        if let Some(bytes) = &self.memory_max_bytes {
+            if bytes.get() == 0 {
+                return Err("memory_max_bytes must be positive when set");
+            }
+        }
+        if let Some(pids) = self.pids_max {
+            if pids == 0 {
+                return Err("pids_max must be positive when set");
+            }
+        }
+        Ok(())
+    }
+}
+
 impl LaunchRequest {
     /// Pure, filesystem-independent validation. Duplicate-request detection
     /// and path existence are daemon-side concerns that need storage/fs.
@@ -238,27 +269,8 @@ impl LaunchRequest {
         if self.priority.0 > limits::PRIORITY_MAX {
             return Invalid("priority out of 0..=2");
         }
-        if self.policy.cpu_slots == 0 || self.policy.cpu_slots > 1024 {
-            return Invalid("cpu_slots out of 1..=1024");
-        }
-        if let Some(cores) = self.policy.cpu_max_cores {
-            // schema.sql: CHECK (cpu_max_cores > 0) — reject here as
-            // INVALID_ARGUMENT instead of surfacing a raw SQLite constraint
-            // error from record_launch_intent. NaN is rejected too.
-            if cores.is_nan() || cores <= 0.0 || cores > 1024.0 {
-                return Invalid("cpu_max_cores out of (0, 1024]");
-            }
-        }
-        if let Some(bytes) = &self.policy.memory_max_bytes {
-            // schema.sql: CHECK (memory_max_bytes > 0).
-            if bytes.get() == 0 {
-                return Invalid("memory_max_bytes must be positive when set");
-            }
-        }
-        if let Some(pids) = self.policy.pids_max {
-            if pids == 0 {
-                return Invalid("pids_max must be positive when set");
-            }
+        if let Err(reason) = self.policy.validate() {
+            return Invalid(reason);
         }
         LaunchValidation::Valid
     }

@@ -158,6 +158,18 @@ describe("TeamList 필터와 검색", () => {
     expect(rows[0].textContent).toContain("API 구현");
     handle.unmount();
   });
+  it("NFD 한글 제목도 NFC 검색어로 찾는다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    const task = fakeTask(MISSION_ID, "running", { title: "문서화".normalize("NFD") });
+    seedStore({ missions: [mission], tasks: [task] });
+    const view = (search: string) => <TeamList missionId={MISSION_ID} selectedTaskId={null} filter="all" search={search}
+      onSelectTask={() => undefined} onFilterChange={() => undefined} onSearchChange={() => undefined} />;
+    const handle = renderUi(view("문서화"));
+    expect(handle.container.querySelectorAll("[data-testid='team-row']")).toHaveLength(1);
+    handle.rerender(view(""));
+    expect(handle.container.querySelectorAll("[data-testid='team-row']")).toHaveLength(1);
+    handle.unmount();
+  });
 });
 
 describe("TeamList 상한과 더보기(05 §5: 12+ 행)", () => {

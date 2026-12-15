@@ -40,11 +40,16 @@ it("keeps snapshot and launch errors independent on the mobile terminal list", a
     expect(emptyCard.textContent).toContain(t("mobile.noSessions"));
 
     act(() => { offlineCard.querySelector("button")!.click(); });
+    const launching = offlineCard.querySelector("button")!;
+    expect(launching.textContent).toBe(t("mobile.creatingTerminal"));
+    expect(launching.getAttribute("aria-busy")).toBe("true");
     expect(offlineCard.textContent).toContain("snapshot offline");
     expect(offlineCard.textContent).not.toContain(t("mobile.loadingSessions"));
     await act(async () => { failLaunch(new Error("launch offline")); });
     expect([...offlineCard.querySelectorAll('[role="alert"]')].map((node) => node.textContent))
       .toEqual(["snapshot offline", "launch offline"]);
+    expect(launching.textContent).toBe(t("mobile.newTerminal"));
+    expect(launching.getAttribute("aria-busy")).toBe("false");
 
     await act(async () => { emptyCard.querySelector("button")!.click(); });
     expect(emptyCard.textContent).toContain("launch failed");

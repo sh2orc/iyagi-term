@@ -13,7 +13,7 @@ import type { AutomationVersionAction as Action } from "../../generated/Automati
 import type { AutomationVersions as Book } from "../../generated/AutomationVersions";
 import { useI18n } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
-import { triggerSummary } from "./automationSpec";
+import { commitOptions, specCommitsEnabled, triggerSummary } from "./automationSpec";
 import { auditText, isRedactedGoal } from "./auditMask";
 import type { AutomationPageClient } from "./AutomationPage";
 import { useAutomationStore } from "./automationStore";
@@ -44,8 +44,8 @@ function fields(spec: AutomationSpec | null) {
     safety: policy?.safety ? JSON.stringify(policy.safety) : null,
     model: policy?.model, threshold: policy?.threshold, submit: spec.submit, protected: !!spec.protected,
     continuous: !!spec.writer?.continuous, max: spec.max_fires, stop: spec.stop_phrase,
-    suggestCommits: !!spec.writer?.suggest_commits,
-    fullAccess: !!spec.full_access, delegateCommits: !!spec.writer?.delegate_commits,
+    suggestCommits: !spec.full_access && specCommitsEnabled(spec),
+    fullAccess: !!spec.full_access, delegateCommits: !!spec.full_access && specCommitsEnabled(spec),
     stall: spec.stall_limit, end: spec.end_at_ms ? new Date(spec.end_at_ms).toISOString() : null,
   };
 }
@@ -100,7 +100,7 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
   const locked = pilot?.phase === "observing" || pilot?.phase === "stopped";
   const selectedRule = rules.find(r => r.rule_id === selected);
   const targets = selectedRule?.targets.filter(t => t.phase !== "done").map(t => t.session_id) ?? [];
-  const [baseUrl, setBaseUrl] = useState("");
+  const [savedUrls, setSavedUrls] = useState<string[]>([]);
   useLayoutEffect(() => {
     if (focusStatus.current && !busy) {
       focusStatus.current = false;
@@ -130,7 +130,7 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
       const policy = result.draft?.writer?.policy ?? result.current?.writer?.policy ?? {
         base_url: auditText(ai.config?.base_url ?? ""), model: auditText(ai.config?.model ?? ""), threshold: "risky" as const,
       };
-      setBaseUrl(ai.config?.base_url ?? "");
+      setSavedUrls((ai.endpoints ?? (ai.config ? [ai.config] : [])).map(entry => entry.base_url));
       if (result.rollout?.phase === "observing" || result.rollout?.phase === "stopped") {
         if (imported) setError("rollout_active");
         imported = undefined;
@@ -203,9 +203,8 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
 
   const edit = (value: AutomationSpec) => {
     setStaged(false);
-    if (value.writer?.delegate_commits && (!value.full_access || !value.submit
-        || !value.writer.suggest_commits || value.trigger.kind === "manual_context")) {
-      value = { ...value, writer: { ...value.writer, delegate_commits: undefined } };
+    if (value.writer && value.full_access && value.trigger.kind !== "manual_context") {
+      value = { ...value, submit: true, writer: { ...value.writer, ...commitOptions(true, specCommitsEnabled(value)) } };
     }
     setSpec(value);
     setDirty(true);
@@ -348,7 +347,7 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
           <label>{t("automation.ver.field.model")}
             <input autoComplete="off" value={policy.model} onChange={e => patchPolicy({ model: e.target.value })} />
           </label>
-          <p>{t(baseUrl && baseUrl === policy.base_url ? "automation.ver.key" : "automation.ver.noKey")}</p>
+          <p>{t(savedUrls.includes(policy.base_url) ? "automation.ver.key" : "automation.ver.noKey")}</p>
           <label>{t("automation.ver.field.timeout")}
             <input type="number" min={1} max={120} step={1} value={policy.timeout_secs ?? 120}
               onChange={e => patchPolicy({ timeout_secs: Number(e.target.value) })} />
@@ -376,17 +375,12 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
             change={safety => patchPolicy({ safety })} />
           <label><input type="checkbox" checked={!!spec.full_access || spec.submit} disabled={!!spec.full_access} onChange={e => edit({ ...spec, submit: e.target.checked })} />
             {t("automation.ver.field.submit")}</label>
-          {spec.submit && spec.trigger.kind !== "manual_context" && <label>
-            <input type="checkbox" checked={!!spec.writer?.suggest_commits}
-              onChange={e => edit({ ...spec, writer: { ...spec.writer!, suggest_commits: e.target.checked || undefined } })} />
-            {t("automation.commit.enable")}
-          </label>}
-          {spec.full_access && spec.submit && spec.writer?.suggest_commits && spec.trigger.kind !== "manual_context" && <>
-            <label><input type="checkbox" checked={!!spec.writer.delegate_commits}
-              aria-describedby="automation-version-delegate-hint"
-              onChange={e => edit({ ...spec, writer: { ...spec.writer!, delegate_commits: e.target.checked || undefined } })} />
-              {t("automation.commit.delegate")}</label>
-            <p id="automation-version-delegate-hint">{t("automation.commit.delegateHint")}</p>
+          {(spec.submit || spec.full_access) && spec.trigger.kind !== "manual_context" && <>
+            <label><input type="checkbox" checked={specCommitsEnabled(spec)}
+              aria-describedby="automation-version-commit-hint"
+              onChange={e => edit({ ...spec, writer: { ...spec.writer!, ...commitOptions(!!spec.full_access, e.target.checked) } })} />
+              {t(spec.full_access ? "automation.commit.auto" : "automation.commit.enable")}</label>
+            <p id="automation-version-commit-hint">{t(spec.full_access ? "automation.commit.delegated" : "automation.commit.hint")}</p>
           </>}
           <p>{t("automation.ver.guard")}</p>
           <button type="button" disabled={(!dirty && !!stage && !book.stale) || (!!policy.safety && !validSafety(policy.safety))}

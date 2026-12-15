@@ -136,6 +136,8 @@ fn scheduled_rounds_call_only_for_terminals_turned_on_with_new_output_within_the
         base_url,
         model: "summary-test".into(),
         api_key: None,
+        label: None,
+        mode: None,
     };
     automation::ai_set(state, &ai).unwrap();
     // A day-long interval keeps the daemon's own loop out; the test runs each round.

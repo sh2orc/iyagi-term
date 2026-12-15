@@ -358,9 +358,9 @@ describe("표시 문구", () => {
     for (const text of [ko.maxTokens, ko.contextMaxTokens, en.maxTokens, en.contextMaxTokens]) {
       expect(text).toContain("max_tokens");
     }
-    expect(ko.rejected).toMatch(/다시 보내지/);
+    expect(ko.rejected).toMatch(/FULL ACCESS.*자동으로 다시 시도/);
     expect(ko.context).toMatch(/다시 보내지/);
-    expect(en.rejected).toMatch(/resending/);
+    expect(en.rejected).toMatch(/FULL ACCESS retries automatically/);
     expect(en.context).toMatch(/resend/);
     expect(contextFailureText("ai-max-tokens", t)).toBe(t("context.maxTokens"));
     expect(ko.rejected).not.toBe(en.rejected);
@@ -643,6 +643,11 @@ describe("한도 복구 시각", () => {
     expect(scheduledQuotaRetryAt({
       session_id: "s-1", phase: "held", fires: 0, reason_code: "cli-quota", next_fire_at_ms: 5678,
     })).toBe(5678);
+    for (const reason_code of ["ai-quota", "ai-auth", "ai-rejected", "ai-max-tokens"]) {
+      expect(scheduledQuotaRetryAt({
+        session_id: "s-1", phase: "watching", fires: 0, reason_code, next_fire_at_ms: 5678,
+      })).toBe(5678);
+    }
     for (const target of [
       { phase: "paused", reason_code: "ai-quota" },
       // 예산 소진은 자동 재연결 약속이 아니다 — 직접 재개할 때만 새 예산으로 이어간다.

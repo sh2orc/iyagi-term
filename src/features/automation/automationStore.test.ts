@@ -7,11 +7,13 @@ import { RpcClientError, type DaemonEvent } from "../daemon/client";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
 import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
 import { t } from "../../i18n";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
+import { restoreReviewDraft, saveReviewReload } from "./reviewReload";
 import { defaultForm } from "./automationForm";
 import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, confirmProviderPause, forgetFailureNotices, pauseAllActiveRules, pollAutomation, regenerateReview, resumeAllPausedRules, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
 
@@ -357,6 +359,153 @@ describe("useAutomationStore.refresh", () => {
     reject(new Error("late error"));
     await request;
     expect(useAutomationStore.getState().pauseFailures.size).toBe(0);
+  });
+
+  /** 데몬이 "실행 상태가 바뀌었다"고 거절할 때의 오류 — 멈춤·재개·결정이 옛 버전일 때. */
+  function movedExecution() {
+    return new RpcClientError("REVISION_CONFLICT", "automation execution changed", false,
+      { reason_code: "automation_execution_changed" });
+  }
+
+  /** 도는 규칙 하나. 갱신 시각·설정 버전은 다른 창의 멈춤·재개·편집이 있어야 바뀐다. */
+  function running(rule_id: string, execution_revision: string, change: Partial<AutomationRule> = {}): AutomationRule {
+    return { rule_id, status: "active", updated_at_ms: 7, rule_revision: "spec", execution_revision, targets: [], ...change } as unknown as AutomationRule;
+  }
+
+  it("request_id가 없는 검토 대상은 현재 규칙에서 제거됐으면 복원하지 않는다", () => {
+    const entry = {
+      at: Date.now(),
+      pending: [{ rule: "r", session: "removed", version: "1" }],
+      draft: { ...defaultForm(null, 0), editingRuleId: "r", sessionIds: ["removed"] },
+      editRevision: "spec",
+    };
+    expect(restoreReviewDraft(entry, [running("r", "1")])).toBe(false);
+  });
+
+  it("복원할 때 제거된 대상만 제외하고 현재 유효한 대상은 유지한다", async () => {
+    const tab = new EventTarget();
+    const storage = new Map<string, string>();
+    vi.stubGlobal("window", tab);
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    const valid = { session_id: "valid", phase: "paused" as const, review_id: "valid-review", review_status: "pending" as const, fires: 0 };
+    const removed = { session_id: "removed", phase: "paused" as const, review_id: "removed-review", review_status: "pending" as const, fires: 0 };
+    const original = { ...running("r", "1"), targets: [valid, removed] };
+    const draft = { ...defaultForm(null, 0), editingRuleId: "r", sessionIds: ["valid", "removed"], editBase: original.spec };
+    saveReviewReload([original], draft, undefined, []);
+    const current = { ...original, targets: [valid] };
+    const h = harness(async () => ({ rules: [current], history: [] }));
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(useAutomationStore.getState().rules).toEqual([current]);
+      expect(useAutomationStore.getState().draft?.sessionIds).toEqual(["valid"]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("방금 보내거나 실패해 실행 버전이 바뀐 규칙은 다시 읽어 한 번 더 멈춘다", async () => {
+    // 데몬은 규칙이 보내거나 실패할 때마다 실행 버전을 바꾼다. 보내는 중에 누른 멈춤은 옛 버전이라 거절된다.
+    let rules = [running("a", "1")];
+    const { client } = harness(async () => ({ rules, history: [] }));
+    const moved = movedExecution();
+    const update = vi.fn().mockRejectedValueOnce(moved).mockImplementationOnce(async () => {
+      rules = [{ ...rules[0], status: "paused" }];
+      return rules[0];
+    });
+    client.automationUpdate = update;
+    await useAutomationStore.getState().refresh(client);
+    rules = [running("a", "2")];
+    const { failed } = await pauseAllActiveRules(client);
+    expect(update.mock.calls).toEqual([
+      [{ rule_id: "a", action: "pause", expected_execution_revision: "1" }],
+      [{ rule_id: "a", action: "pause", expected_execution_revision: "2" }],
+    ]);
+    expect(failed).toEqual([]);
+    expect(useAutomationStore.getState().rules.map(rule => rule.status)).toEqual(["paused"]);
+    expect(useAutomationStore.getState().pauseFailures.size).toBe(0);
+  });
+
+  it.each([
+    ["재개", { updated_at_ms: 8 }],
+    ["편집", { updated_at_ms: 8, rule_revision: "edited" }],
+  ] as const)("다른 곳에서 %s된 규칙은 다시 멈추지 않고 거절을 그대로 알린다", async (_kind, change) => {
+    let rules = [running("a", "1")];
+    const { client } = harness(async () => ({ rules, history: [] }));
+    const moved = movedExecution();
+    const update = vi.fn().mockRejectedValue(moved);
+    client.automationUpdate = update;
+    await useAutomationStore.getState().refresh(client);
+    rules = [running("a", "2", change)];
+    const { failed } = await pauseAllActiveRules(client);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(failed).toEqual([{ status: "rejected", reason: moved }]);
+    expect([...useAutomationStore.getState().pauseFailures.keys()]).toEqual(["a"]);
+  });
+
+  it("거절을 읽는 사이 이미 멈추거나 끝난 규칙은 실패로 세지 않는다", async () => {
+    let rules = [running("a", "1")];
+    const { client } = harness(async () => ({ rules, history: [] }));
+    const update = vi.fn().mockRejectedValueOnce(movedExecution());
+    client.automationUpdate = update;
+    await useAutomationStore.getState().refresh(client);
+    rules = [running("a", "2", { status: "paused", updated_at_ms: 8 })];
+    const { failed } = await pauseAllActiveRules(client);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(failed).toEqual([]);
+    expect(useAutomationStore.getState().pauseFailures.size).toBe(0);
+  });
+
+  it("다시 읽는 동안 목록을 못 읽으면 옛 버전으로 다시 멈추지 않는다", async () => {
+    let rules = [running("a", "1")];
+    const { client, automationList } = harness(async () => ({ rules, history: [] }));
+    const moved = movedExecution();
+    const update = vi.fn().mockRejectedValue(moved);
+    client.automationUpdate = update;
+    await useAutomationStore.getState().refresh(client);
+    automationList.mockRejectedValueOnce(new Error("offline"));
+    const { failed } = await pauseAllActiveRules(client);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(failed).toEqual([{ status: "rejected", reason: moved }]);
+  });
+
+  it("다시 멈춘 요청도 밀리면 상한까지 다시 읽고, 넘기면 거절을 알린다", async () => {
+    let revision = 0;
+    const { client, automationList } = harness(async () => ({ rules: [running("a", String(revision + 1))], history: [] }));
+    const update = vi.fn().mockImplementation(async () => { revision += 1; throw movedExecution(); });
+    client.automationUpdate = update;
+    await useAutomationStore.getState().refresh(client);
+    const { failed } = await pauseAllActiveRules(client);
+    expect(update.mock.calls.map(([params]) => params.expected_execution_revision)).toEqual(["1", "2", "3"]);
+    expect(automationList).toHaveBeenCalledTimes(3);
+    expect(failed).toHaveLength(1);
+  });
+
+  it("모두 멈춤에서 밀린 규칙만 다시 멈추고 다시 읽는 것은 한 번이다", async () => {
+    let rules = [running("a", "1"), running("b", "1")];
+    const { client, automationList } = harness(async () => ({ rules, history: [] }));
+    let aStopped = false;
+    const update = vi.fn(async ({ rule_id }: AutomationUpdateParams) => {
+      if (rule_id === "a" && !aStopped) {
+        // 첫 멈춤이 데몬에 닿기 전에 a가 한 번 보냈다.
+        aStopped = true;
+        rules = rules.map(rule => rule.rule_id === "a" ? running("a", "2") : rule);
+        throw movedExecution();
+      }
+      rules = rules.map(rule => rule.rule_id === rule_id ? { ...rule, status: "paused" as const } : rule);
+      return { ...rules.find(rule => rule.rule_id === rule_id)! };
+    });
+    client.automationUpdate = update;
+    await useAutomationStore.getState().refresh(client);
+    const { failed } = await pauseAllActiveRules(client);
+    expect(update.mock.calls.map(([params]) => `${params.rule_id}:${params.expected_execution_revision}`)).toEqual(["a:1", "b:1", "a:2"]);
+    expect(automationList).toHaveBeenCalledTimes(2);
+    expect(failed).toEqual([]);
+    expect(useAutomationStore.getState().rules.map(rule => rule.status)).toEqual(["paused", "paused"]);
   });
 
   it("구 데몬의 '모르는 메서드'는 unsupported로 표시한다", async () => {

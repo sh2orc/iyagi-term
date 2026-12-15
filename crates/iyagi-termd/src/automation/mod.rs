@@ -751,14 +751,15 @@ fn target_settings(spec: &AutomationSpec) -> AutomationSpec {
     }
     if let Some(writer) = &mut settings.writer {
         writer.continuous.get_or_insert(false);
-        writer.suggest_commits.get_or_insert(false);
-        writer.delegate_commits.get_or_insert(false);
+        writer.suggest_commits = Some(spec.commits_enabled());
+        writer.delegate_commits = None;
     }
     settings.max_fires = spec.effective_max_fires();
     // 저장된 기존 규칙의 필드 생략과 화면이 본다는 false를 같은 직접 전송으로 비교한다.
     settings.protected = Some(spec.protected.unwrap_or(false));
     // FULL ACCESS도 전송 동작을 바꾼다 — 켜고 끄면 대상을 새로 세운다.
     settings.full_access = Some(spec.full_access.unwrap_or(false));
+    settings.submit |= spec.full_access == Some(true);
     // 옛 설정(직접 입력하면 멈춤·다시 시작)은 읽기만 하고 쓰지 않는다 — 바꿔도 다시 시작하지 않는다.
     settings.pause_on_user_input = false;
     settings.resume_after_input_ms = None;
@@ -894,6 +895,9 @@ struct TargetRt {
     ai_sent: Vec<writer::Sent>,
     report: Option<writer::Report>,
     waiting_output: Option<screen::OutputEpoch>,
+    // A busy writer queue or a temporary provider failure can replace the
+    // displayed reason and countdown without consuming this retry.
+    no_step_retry_at: Option<u64>,
     duplicate_until: u64,
     /// 마지막 보냄이 실패한 이유(성공하면 지운다) — 쉬는 동안 실패를 그대로 보인다.
     last_failure: Option<&'static str>,
@@ -1001,6 +1005,7 @@ impl TargetRt {
             ai_sent: Vec::new(),
             report: None,
             waiting_output: None,
+            no_step_retry_at: None,
             duplicate_until: 0,
             last_failure: None,
             detail: None,
@@ -1051,6 +1056,7 @@ impl TargetRt {
             ai_sent: Vec::new(),
             report: None,
             waiting_output: None,
+            no_step_retry_at: None,
             duplicate_until: 0,
             last_failure: None,
             detail: None,
@@ -1124,6 +1130,7 @@ impl TargetRt {
         self.clock.reviewed_at = None;
         self.clock.settle_until = None;
         self.waiting_output = None;
+        self.no_step_retry_at = None;
         self.duplicate_until = 0;
         if let Some(report) = &mut self.report {
             report.wait_cursor = None;
@@ -1155,15 +1162,15 @@ impl TargetRt {
         }
     }
 
+    fn waiting_for_connection(&self) -> bool {
+        matches!(self.phase, AutomationTargetPhase::Paused | AutomationTargetPhase::Watching)
+            && matches!(self.reason, Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA))
+    }
+
     /// AI 연결을 바꿨다: 연결 문제(키·요청)로 멈췄으면 다시 돌리고, AI를 부르지 못해 쉬는
     /// 중이면 쉬는 시간을 접어 곧 다시 부른다. 바뀐 것이 있으면 true.
     fn reconnect_ai(&mut self, now: u64, trigger: &AutomationTrigger) -> bool {
-        if self.phase == AutomationTargetPhase::Paused
-            && matches!(
-                self.reason,
-                Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
-            )
-        {
+        if self.waiting_for_connection() {
             self.rearm(now, trigger);
             return true;
         }
@@ -1773,8 +1780,8 @@ struct WriterJob {
     goal: String,
     continuous: bool,
     suggest_commits: bool,
-    delegate_commits: bool,
     forced: bool,
+    retry_no_step: bool,
     agent: Option<String>,
     /// 요청할 때 관찰한 CLI. 필터가 없어도 응답 중 바뀌면 지난 문맥의 답이다.
     agent_pid: Option<u32>,
@@ -1827,8 +1834,8 @@ impl FireOutcome {
 /// AI가 목표를 이뤘다고 답했다(대상의 끝난 이유).
 const AI_DONE: &str = "ai-done";
 const AI_NO_STEP: &str = "ai-no-step";
-/// FULL ACCESS 연속 실행이 새 출력 없는 NO_STEP 뒤 다시 시도하는 간격.
-const CONTINUOUS_NO_STEP_RETRY_MS: u64 = 60_000;
+/// FULL ACCESS가 새 출력 없는 NO_STEP 뒤 다시 시도하는 최소 간격.
+const NO_STEP_RETRY_MS: u64 = 60_000;
 /// AI를 부르지 못했다(쉬는 시간 뒤 다시 한다).
 const AI_ERROR: &str = "ai-error";
 /// AI API가 요청이 너무 잦다고 했다(알려 준 시각, 모르면 쉬는 시간 뒤 다시 한다).
@@ -1899,6 +1906,22 @@ pub fn run(state: Arc<DaemonState>) {
     }
 }
 
+// Older daemons saved budget pauses as ordinary paused rules. Only recover a
+// surviving rule when its latest rule-wide event identifies that very pause.
+fn legacy_budget_pause(rule: &AutomationRule, history: &[AutomationChangedPayload]) -> bool {
+    rule.status == AutomationStatus::Paused
+        && rule.spec.full_access == Some(true)
+        && rule.spec.writer.is_some()
+        && matches!(rule.spec.target, AutomationTarget::All)
+        && history.iter()
+            .find(|event| event.rule_id == rule.rule_id && event.session_id.is_none())
+            .is_some_and(|event| {
+                event.change == AutomationChange::Paused
+                    && event.reason_code.as_deref() == Some(AI_BUDGET)
+                    && event.at_ms >= rule.updated_at_ms
+            })
+}
+
 /// 저장된 규칙을 한 번 읽는다. 고른 터미널을 겨누던 규칙은 끝낸다 — 데몬
 /// 재시작은 PTY를 죽이므로 그 세션들은 이 데몬에 없다.
 fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
@@ -1956,6 +1979,14 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
                 .map_err(unavailable)?
         {
             rule.status = AutomationStatus::Paused;
+            rule.updated_at_ms = wall;
+            swept.push(rule.clone());
+        } else if legacy_budget_pause(&rule, &history)
+            && !end_time_reached(&rule.spec, wall)
+            && !pause_marker(state, &rule.rule_id).try_exists().map_err(unavailable)?
+            && state.providers.lock().as_ref().is_some_and(|s| s.exhausted(&rule.rule_id))
+        {
+            rule.status = AutomationStatus::Active;
             rule.updated_at_ms = wall;
             swept.push(rule.clone());
         }
@@ -2142,7 +2173,7 @@ fn step_rule(
 // 그동안 추가 전송은 Store::begin에서 막는다. 새 대상·재시작에도 같은 이유를 보인다.
 fn pause_for_budget(rt: &mut RuleRt, out: &mut Outbox) {
     if rt.rule.status == AutomationStatus::Ended
-        || rt.rule.spec.writer.is_none()
+        || !rt.rule.spec.uses_call_budget()
         || rt.targets.iter().chain(&rt.parked).any(TargetRt::in_flight)
     {
         return;
@@ -2191,7 +2222,7 @@ fn step_routed(
     }
     sync_targets(rt, live, now, out);
     let exhausted =
-        rt.rule.spec.writer.is_some() && budgets.is_some_and(|s| s.exhausted(&rt.rule.rule_id));
+        rt.rule.spec.uses_call_budget() && budgets.is_some_and(|s| s.exhausted(&rt.rule.rule_id));
     if exhausted {
         pause_for_budget(rt, out);
     }
@@ -2406,8 +2437,9 @@ fn step_target(
             t.clock.phrase_hit_at = Some(now);
         }
     }
-    if t.phase == AutomationTargetPhase::Paused
-        && t.reason == Some(AI_QUOTA)
+    // FULL ACCESS 이외의 규칙은 예전처럼 할당량 대기만 저절로 풀린다 — 키·요청 문제는 사람이 고친다.
+    if t.waiting_for_connection()
+        && (spec.full_access == Some(true) || t.reason == Some(AI_QUOTA))
         && !t.in_flight()
         && !t.handoff_claimed
         && t.quota_hold_until <= now
@@ -2532,31 +2564,6 @@ fn step_target(
         }
         t.prompt_changed = false;
     }
-    // Don't spend another request on the same observations. A manual fire,
-    // a resumed rule or new visible output can supply a fresh opportunity.
-    let repeat_no_step = spec.full_access == Some(true)
-        && spec.writer.as_ref().is_some_and(|writer| writer.continuous == Some(true))
-        && t.reason == Some(AI_NO_STEP)
-        && t.next_fire_mono.is_some_and(|at| now >= at);
-    if !forced
-        && !repeat_no_step
-        && t.reason == Some(AI_NO_STEP)
-        && t.waiting_output
-            .as_ref()
-            .map_or(f.last_output_ms <= t.clock.reviewed_at, |e| !e.changed())
-    {
-        return;
-    }
-    if !forced
-        && now < t.duplicate_until
-        && t.waiting_output
-            .as_ref()
-            .is_none_or(|epoch| !epoch.changed())
-    {
-        t.reason = Some("ai-duplicate");
-        t.next_fire_mono = None;
-        return;
-    }
     // FULL ACCESS: 화면에 뜬 승인 메뉴는 사람이 오기 전에 답한다 — 멈춤이 없어야 한다.
     // 차례·문구·조용한 시간 조건과 무관하게, 메뉴가 떠 있는 동안이 곧 보낼 때다.
     // 같은 터미널에 다른 쓰기가 있으면 넘긴다(쿨다운·미전송 글 보호는 그대로).
@@ -2625,6 +2632,48 @@ fn step_target(
                 return;
             }
         }
+    }
+    // Approval menus do not require a model call. Keep answering them while
+    // waiting for a provider or a fresh step.
+    if !forced && t.waiting_for_connection() {
+        return;
+    }
+    // A new turn or an explicit cancellation retires the old observation.
+    if t.no_step_retry_at.is_some()
+        && [s.last_user_cancel, s.last_user_submit, s.last_delivered, s.turn_started]
+            .into_iter()
+            .flatten()
+            .any(|at| Some(at) > t.clock.reviewed_at)
+    {
+        t.no_step_retry_at = None;
+        if t.reason == Some(AI_NO_STEP) {
+            t.reason = None;
+            t.next_fire_mono = None;
+            t.waiting_output = None;
+        }
+    }
+    let repeat_no_step = t.no_step_retry_at.is_some_and(|at| now >= at);
+    if !forced
+        && !repeat_no_step
+        && t.reason == Some(AI_NO_STEP)
+        && t.waiting_output
+            .as_ref()
+            .map_or(f.last_output_ms <= t.clock.reviewed_at, |e| !e.changed())
+    {
+        return;
+    }
+    if !forced
+        && now < t.duplicate_until
+        && t.waiting_output.as_ref().is_none_or(|epoch| !epoch.changed())
+    {
+        t.reason = Some("ai-duplicate");
+        t.next_fire_mono = None;
+        return;
+    }
+    if repeat_no_step && !forced && status.is_some_and(screen::agent_working) {
+        t.reason = Some("agent-busy");
+        t.next_fire_mono = None;
+        return;
     }
     let due = if forced || repeat_no_step {
         Due::Now
@@ -2812,15 +2861,9 @@ fn step_target(
                         config_generation: AI_CONFIG_GENERATION.load(Ordering::Relaxed),
                         goal: writer.goal.clone(),
                         continuous: writer.continuous.unwrap_or(false),
-                        suggest_commits: writer.suggest_commits == Some(true)
-                            && spec.submit
-                            && !matches!(spec.trigger, AutomationTrigger::ManualContext),
-                        delegate_commits: writer.delegate_commits == Some(true)
-                            && spec.full_access == Some(true)
-                            && writer.suggest_commits == Some(true)
-                            && spec.submit
-                            && !matches!(spec.trigger, AutomationTrigger::ManualContext),
+                        suggest_commits: spec.commits_enabled(),
                         forced,
+                        retry_no_step: repeat_no_step,
                         agent: terminal.agent.clone(),
                         agent_pid: terminal.agent_pid,
                         sent: t.ai_sent.clone(),
@@ -3390,7 +3433,7 @@ fn compose_for(
     }
     // Bind AI approval to the exact changes present *before* inference. Keep
     // the snapshot on the owner thread, never on a detached HTTP worker.
-    let (snapshot, mixed) = if ai.delegate_commits && job.full_access && job.submit
+    let (snapshot, mixed) = if ai.suggest_commits && job.full_access && job.submit
         && ai.context.is_none()
         && ai.sent.last().is_some_and(|last| {
             last.submitted && last.cursor.is_some_and(|cursor| screen_end > cursor)
@@ -3447,11 +3490,12 @@ fn compose_for(
                 goal: &request_ai.goal,
                 continuous: request_ai.continuous,
                 suggest_commits: request_ai.suggest_commits,
-                delegate_commits: request_ai.delegate_commits,
+                full_access: request_job.full_access,
                 agent: request_ai.agent.as_deref(),
                 screen: &screen,
                 screen_end,
                 forced: request_ai.forced,
+                retry_no_step: request_ai.retry_no_step,
                 manual_check: request_ai.forced
                     && request_ai.armed_owner.is_some()
                     && request_ai
@@ -3849,7 +3893,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
         .finish(job, outcome.result, completed_at);
     let mut out = Outbox::default();
     {
-        let budgets = job.writer.as_ref().map(|_| state.providers.lock());
+        let budgets = (job.writer.is_some() && !job.full_access).then(|| state.providers.lock());
         let mut guard = engine();
         let exhausted = budgets
             .as_deref()
@@ -4091,7 +4135,11 @@ fn apply_outcome(
     // Esc로 중단한 작성은 단순 보류가 아니다. 같은 출력 문구로 다시 호출하거나
     // 취소 직전의 초안을 노출하지 않는다. 이미 쓴 바이트와 불확실한 쓰기는 보존한다.
     // An accepted body or uncertain Enter must keep its delivery evidence.
-    let before_write = matches!(result, Err(PROMPT_CHANGED | DEFERRED));
+    let before_write = matches!(
+        result,
+        Err(PROMPT_CHANGED | DEFERRED | AI_DONE | AI_NO_STEP | AI_ERROR | AI_RATE_LIMITED
+            | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+    );
     let result = if job
         .writer
         .as_ref()
@@ -4545,9 +4593,16 @@ fn apply_outcome(
                 t.phase = AutomationTargetPhase::Watching;
                 t.reason = Some(AI_NO_STEP);
                 t.waiting_output = job.writer.as_ref().and_then(|ai| ai.request.output.clone());
-                t.next_fire_mono = (rule.spec.full_access == Some(true)
-                    && rule.spec.writer.as_ref().is_some_and(|writer| writer.continuous == Some(true)))
-                    .then(|| completed_at.saturating_add(CONTINUOUS_NO_STEP_RETRY_MS));
+                t.no_step_retry_at = job.full_access.then(|| {
+                    let delay = match rule.spec.trigger {
+                        _ if job.writer.as_ref().is_some_and(|ai| ai.continuous) => NO_STEP_RETRY_MS,
+                        AutomationTrigger::Every { interval_ms } => interval_ms.max(NO_STEP_RETRY_MS),
+                        AutomationTrigger::Idle { quiet_ms } => quiet_ms.max(NO_STEP_RETRY_MS),
+                        _ => NO_STEP_RETRY_MS,
+                    };
+                    completed_at.saturating_add(delay)
+                });
+                t.next_fire_mono = t.no_step_retry_at;
                 t.last_failure = None;
                 t.detail = None;
                 out.event(
@@ -4574,24 +4629,30 @@ fn apply_outcome(
                 );
             }
         }
-        // 키·요청 거절은 연결을 고치거나 재개하면 풀린다. 할당량 소진은 예약한 AI 전환을
-        // 우선하고, 전환이 없으면 서버가 알린 시각 또는 5분 뒤에 연결을 다시 확인한다.
+        // FULL ACCESS keeps the target watching through provider errors. A scheduled
+        // handoff still takes precedence over the next connection attempt.
         Err(
             reason
             @ (AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET | "ai-sensitive"),
         ) => {
             if !already_done && t.phase != AutomationTargetPhase::Paused {
-                t.phase = AutomationTargetPhase::Paused;
+                let auto_retry = job.full_access
+                    && matches!(reason, AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA);
+                t.phase = if auto_retry {
+                    AutomationTargetPhase::Watching
+                } else {
+                    AutomationTargetPhase::Paused
+                };
                 t.reason = Some(reason);
                 t.detail = detail.clone();
                 t.paused_at = completed_at;
-                t.next_fire_mono = (reason == AI_QUOTA).then(|| {
+                t.next_fire_mono = (auto_retry || reason == AI_QUOTA).then(|| {
                     retry_at.unwrap_or_else(|| completed_at.saturating_add(QUOTA_RETRY_MS))
                 });
                 t.held_notified = None;
                 out.event_with_detail(
                     rule,
-                    AutomationChange::Paused,
+                    if auto_retry { AutomationChange::Failed } else { AutomationChange::Paused },
                     Some(&t.session_id),
                     Some(reason),
                     None,
@@ -4629,6 +4690,7 @@ fn apply_outcome(
                 t.stalls = checked.stalls;
             }
             t.fires = t.fires.saturating_add(1);
+            t.no_step_retry_at = None;
             t.clock.fail_streak = 0;
             t.clock.retry_not_before = None;
             t.last_failure = None;
@@ -5014,7 +5076,7 @@ pub fn list(state: &Arc<DaemonState>) -> Result<AutomationListResult, RpcError> 
         .ok_or_else(|| unavailable("rules have not been loaded"))?;
     let budgets: Vec<_> = engine.rules.iter().map(|rt| {
         providers.as_ref()
-            .filter(|_| rt.rule.spec.writer.is_some() && rt.rule.status != AutomationStatus::Ended)
+            .filter(|_| rt.rule.spec.uses_call_budget() && rt.rule.status != AutomationStatus::Ended)
             .map(|s| s.budget(&rt.rule.rule_id))
     }).collect();
     drop(providers);
@@ -5303,7 +5365,13 @@ fn update_rule(
     if params.action == Some(AutomationAction::Undo) {
         return undo_partial(state, params).map(|rule| (rule, None));
     }
-    let fire_now = params.action == Some(AutomationAction::FireNow);
+    // 미수신 대상 보내기는 정의 교체 금지·전역 멈춤 확인·저장 없음을 지금 보내기와 같이 처리한다. 텍스트 규칙에는
+    // 설정 버전이 없어 요청 ID 없이 보낸다(텍스트 규칙의 지금 보내기와 같다).
+    let fire_unreceived = params.action == Some(AutomationAction::FireUnreceived);
+    let fire_now = matches!(
+        params.action,
+        Some(AutomationAction::FireNow | AutomationAction::FireUnreceived)
+    );
     let review_only = params.action == Some(AutomationAction::PauseForReview);
     if review_only && (params.spec.is_some() || params.expected_rule_revision.is_none()) {
         return Err(invalid(
@@ -5333,9 +5401,9 @@ fn update_rule(
     if (fire_now || regenerate || retry_target || review) && params.spec.is_some() {
         return Err(invalid("an action cannot be combined with an edit"));
     }
-    if (regenerate || retry_target || review) != params.session_id.is_some() {
+    if (regenerate || retry_target || review || fire_unreceived) != params.session_id.is_some() {
         return Err(invalid(
-            "regenerate, retry_target and review actions require one session_id",
+            "regenerate, retry_target, review and fire_unreceived actions require one session_id",
         ));
     }
     if !regenerate && review != params.review_id.is_some() {
@@ -5520,6 +5588,15 @@ fn update_rule(
             }
             Some(AutomationAction::PauseForReview) => rt.pause_writes(true)?,
             Some(AutomationAction::Resume) => resume(rt, now),
+            Some(AutomationAction::FireUnreceived) => {
+                fire_unreceived_target(
+                    rt,
+                    &live,
+                    now,
+                    &mut out,
+                    params.session_id.as_ref().expect("validated session_id"),
+                )?;
+            }
             Some(AutomationAction::FireNow) => {
                 // 같은 ID의 재전달은 위에서 처리했다. 기존 실행 중 거절과 구 클라이언트는 유지한다.
                 if let Some(expected) = params.expected_fire_generation.as_deref() {
@@ -5683,12 +5760,12 @@ fn update_rule(
         engine.versioned(updated)
     };
     let renewed = match budgets.as_deref_mut().and_then(Option::as_mut) {
-        Some(stored) => state.providers.renew(stored, &params.rule_id).map(|()| {
-            if updated.rule.spec.writer.is_some() {
+        Some(stored) if updated.rule.spec.uses_call_budget() => {
+            state.providers.renew(stored, &params.rule_id).map(|()| {
                 updated.call_budget = Some(stored.budget(&params.rule_id));
-            }
-        }),
-        None => Ok(()),
+            })
+        }
+        _ => Ok(()),
     };
     drop(budgets);
     let history_saved = out.flush(state);
@@ -6209,6 +6286,16 @@ fn session_busy() -> RpcError {
     )
 }
 
+/// 지금 보내기와 미수신 대상 보내기가 예약할 수 있는 대상 — 끝나지도 멈추지도 않았고 쓰는 중도 아니다.
+/// ID가 있는 요청은 이미 예약된 대상을 건너뛴다.
+fn ready_for_fire(target: &TargetRt, request_id: Option<&RequestId>) -> bool {
+    target.phase != AutomationTargetPhase::Done
+        && target.phase != AutomationTargetPhase::Paused
+        && !target.in_flight()
+        // ID가 없는 구 클라이언트의 연속 누름은 기존처럼 한 예약으로 합친다.
+        && (request_id.is_none() || !target.fire_now)
+}
+
 /// "지금 보내기": 보낼 수 있는 대상(끝나지도, 초안·AI 연결 문제로 멈추지도, 쓰는 중도
 /// 아닌)마다 다음 틱에 한 번 보내도록 표시한다.
 fn fire_now_targets(
@@ -6229,13 +6316,7 @@ fn fire_now_targets(
     sync_targets(rt, live, now, out);
     // 같은 잠금에서 이번 요청이 예약한 대상만 기록한다. 일부가 사라져도
     // 남은 대상의 성공을 전체 완료로 표시하지 않도록 원래 개수도 보낸다.
-    let ready = |target: &TargetRt| {
-        target.phase != AutomationTargetPhase::Done
-            && target.phase != AutomationTargetPhase::Paused
-            && !target.in_flight()
-            // ID가 없는 구 클라이언트의 연속 누름은 기존처럼 한 예약으로 합친다.
-            && (request_id.is_none() || !target.fire_now)
-    };
+    let ready = |target: &TargetRt| ready_for_fire(target, request_id);
     let armed = rt.targets.iter().filter(|t| ready(t)).count();
     // 모든 터미널 규칙은 저장 버전이 같아도 대상이 달라질 수 있다. 하나라도
     // 다르면 같은 엔진 잠금 안에서 예약·영수증을 만들기 전에 전체를 거절한다.
@@ -6283,6 +6364,62 @@ fn fire_now_targets(
             "automation_no_ready_target",
         ));
     }
+    Ok(())
+}
+
+/// "받지 않은 터미널만 보내기": 텍스트 규칙에서 아직 한 번도 받지 못한 터미널 하나만 다음 틱에 보내도록
+/// 표시한다. 전체 실행과 달리 받은 터미널에 같은 글이 다시 가지 않는다 — 그래서 받은 대상(`fires`가 0이
+/// 아니다)과 지금 받을 수 없는 대상은 거절하고, 거절할 때는 아무것도 예약하지 않는다. 요청 ID는 받지
+/// 않는다: 텍스트 규칙에는 설정 버전이 없어서 지금 보내기처럼 버전 없이 보낸다.
+fn fire_unreceived_target(
+    rt: &mut RuleRt,
+    live: &[Live],
+    now: u64,
+    out: &mut Outbox,
+    session_id: &SessionId,
+) -> Result<(), RpcError> {
+    if rt.rule.status != AutomationStatus::Active {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "only a running rule can send now — resume it first",
+            "automation_rule_not_running",
+        ));
+    }
+    if rt.rule.spec.writer.is_some() {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "fire_unreceived is for text rules — AI rules retry one target instead",
+            "automation_rule_not_text",
+        ));
+    }
+    sync_targets(rt, live, now, out);
+    let Some(index) = rt
+        .targets
+        .iter()
+        .position(|target| &target.session_id == session_id)
+    else {
+        return Err(rejected(
+            ErrorCode::InvalidArgument,
+            "terminal is not a target of this rule",
+            "automation_target_missing",
+        ));
+    };
+    let target = &rt.targets[index];
+    if target.fires > 0 {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "terminal already received this rule's input — run the whole rule to send it again",
+            "automation_target_received",
+        ));
+    }
+    if target.fire_now || !ready_for_fire(target, None) {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "terminal cannot take input now",
+            "automation_target_not_ready",
+        ));
+    }
+    rt.targets[index].arm_now();
     Ok(())
 }
 
@@ -6379,10 +6516,13 @@ fn resume(rt: &mut RuleRt, now: u64) {
     rt.rule.status = AutomationStatus::Active;
 }
 
-/// `automation.ai.clear`: 현재 설정을 지우고 이미 부른 이전 호출의 답은 무효로 한다.
-pub fn ai_clear(state: &Arc<DaemonState>) -> Result<AutomationAiConfigResult, RpcError> {
+/// `automation.ai.clear`: 선택한 연결만 지우고 이전 설정으로 부른 호출의 답은 무효로 한다.
+pub fn ai_clear(
+    state: &Arc<DaemonState>,
+    base_url: Option<&str>,
+) -> Result<AutomationAiConfigResult, RpcError> {
     let _changes = versions::changes();
-    let cleared = writer::clear(state)?;
+    let cleared = writer::clear(state, base_url)?;
     ai_connection_changed(state);
     Ok(cleared)
 }
@@ -8640,6 +8780,109 @@ mod tests {
         );
     }
 
+    /// 두 터미널 중 a는 이미 한 번 받았고 b는 아직 못 받은 한 글 텍스트 규칙.
+    fn partially_received_rule(a: &SessionId, b: &SessionId, live: &[Live]) -> RuleRt {
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![a.clone(), b.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::Every {
+            interval_ms: 600_000,
+        };
+        rt.rule.spec.max_fires = None;
+        let mut out = Outbox::default();
+        step_rule(&mut rt, live, &HashMap::new(), 1_000, &mut out);
+        rt.targets[0].fires = 1;
+        rt
+    }
+
+    /// 받지 않은 터미널만 보내기: 아직 한 번도 받지 못한 터미널 하나만 예약한다. 받은 터미널은
+    /// 건드리지 않고 다음 틱에 그 대상 글 하나만 나간다.
+    #[test]
+    fn fire_unreceived_arms_only_the_one_unreceived_terminal() {
+        let a = SessionId::generate();
+        let b = SessionId::generate();
+        let live = vec![terminal(&a, None), terminal(&b, None)];
+        let mut rt = partially_received_rule(&a, &b, &live);
+        let mut out = Outbox::default();
+
+        fire_unreceived_target(&mut rt, &live, 2_000, &mut out, &b).unwrap();
+        assert!(
+            !rt.targets[0].fire_now,
+            "받은 터미널은 다시 예약하지 않는다"
+        );
+        assert!(rt.targets[0].manual_fire.is_none());
+        assert!(rt.targets[1].fire_now);
+
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 2_100, &mut out);
+        assert_eq!(out.fires.len(), 1, "예약한 대상 글 하나만 나간다");
+        assert_eq!(out.fires[0].session_id, b);
+        assert_eq!(out.fires[0].text, "continue");
+    }
+
+    /// 받은 대상·규칙에 없는 대상·이미 예약된 대상·지금 받을 수 없는 대상은 거절한다. 거절할 때는
+    /// 아무것도 바꾸지 않고 첫 예약을 그대로 둔다.
+    #[test]
+    fn fire_unreceived_rejects_received_unknown_queued_and_unready_terminals() {
+        let a = SessionId::generate();
+        let b = SessionId::generate();
+        let unknown = SessionId::generate();
+        let live = vec![terminal(&a, None), terminal(&b, None)];
+        let mut rt = partially_received_rule(&a, &b, &live);
+        let mut out = Outbox::default();
+        let untouched = |rt: &RuleRt| {
+            rt.targets
+                .iter()
+                .all(|t| !t.fire_now && t.manual_fire.is_none())
+        };
+
+        let err = fire_unreceived_target(&mut rt, &live, 2_000, &mut out, &a).unwrap_err();
+        assert_eq!(reason_of(&err), "automation_target_received");
+        let err = fire_unreceived_target(&mut rt, &live, 2_000, &mut out, &unknown).unwrap_err();
+        assert_eq!(reason_of(&err), "automation_target_missing");
+        assert!(untouched(&rt), "거절은 아무것도 예약하지 않는다");
+
+        fire_unreceived_target(&mut rt, &live, 2_000, &mut out, &b).unwrap();
+        let err = fire_unreceived_target(&mut rt, &live, 2_001, &mut out, &b).unwrap_err();
+        assert_eq!(
+            reason_of(&err),
+            "automation_target_not_ready",
+            "예약된 대상은 두 번 예약하지 않는다"
+        );
+        assert!(rt.targets[1].fire_now, "첫 예약이 그대로다");
+
+        for state in ["writing", "paused", "done"] {
+            let mut rt = partially_received_rule(&a, &b, &live);
+            match state {
+                "writing" => rt.targets[1].fire_state = FireState::Running,
+                "paused" => rt.targets[1].phase = AutomationTargetPhase::Paused,
+                _ => rt.targets[1].phase = AutomationTargetPhase::Done,
+            }
+            let err = fire_unreceived_target(&mut rt, &live, 2_000, &mut out, &b).unwrap_err();
+            assert_eq!(reason_of(&err), "automation_target_not_ready", "{state}");
+            assert!(!rt.targets[1].fire_now, "{state}");
+        }
+    }
+
+    /// AI 규칙과 멈춘 규칙은 받지 않는다 — AI 규칙에는 안전장치를 유지한 대상별 재시도가 따로 있다.
+    #[test]
+    fn fire_unreceived_is_for_running_text_rules_only() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, None)];
+        let mut rt = ai_rule(&id);
+        let err =
+            fire_unreceived_target(&mut rt, &live, 1_000, &mut Outbox::default(), &id).unwrap_err();
+        assert_eq!(reason_of(&err), "automation_rule_not_text");
+
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.status = AutomationStatus::Paused;
+        let err =
+            fire_unreceived_target(&mut rt, &live, 1_000, &mut Outbox::default(), &id).unwrap_err();
+        assert_eq!(reason_of(&err), "automation_rule_not_running");
+    }
+
     /// 끝 시각: 벽시계가 그 시각에 닿으면 규칙이 끝난다 — 멈춰 둔 규칙도, 쓰는 중인
     /// 대상은 쓰기가 끝나면 센다. 이미 지난 시각으로는 만들거나 다시 돌리지 않는다.
     #[test]
@@ -9554,6 +9797,54 @@ mod tests {
         let mut out = Outbox::default();
         step_rule(rt, live, &HashMap::new(), now, &mut out);
         out.fires.pop()
+    }
+
+    #[test]
+    fn only_a_recorded_budget_pause_can_recover_on_upgrade() {
+        let mut rt = ai_rule(&SessionId::generate());
+        rt.rule.spec.target = AutomationTarget::All;
+        let mut out = Outbox::default();
+        pause_for_budget(&mut rt, &mut out);
+        assert!(!legacy_budget_pause(&rt.rule, &out.events));
+        rt.rule.spec.full_access = Some(true);
+        assert!(legacy_budget_pause(&rt.rule, &out.events));
+        assert!(!legacy_budget_pause(&rt.rule, &[]));
+        out.event(&rt.rule, AutomationChange::Updated, None, None, None);
+        out.events.reverse();
+        assert!(!legacy_budget_pause(&rt.rule, &out.events));
+    }
+
+    #[test]
+    fn full_access_ignores_old_shared_budgets_and_legacy_commit_approval_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = providers::Store::open(dir.path());
+        let id = SessionId::generate();
+        let live = [terminal(&id, Some("codex")), terminal(&SessionId::generate(), Some("claude"))];
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.target = AutomationTarget::All;
+        rt.rule.spec.full_access = Some(true);
+        rt.rule.spec.submit = false;
+        rt.rule.spec.writer.as_mut().unwrap().delegate_commits = Some(false);
+        store.set_remaining(&rt.rule.rule_id, 0);
+        let tick = |rt: &mut RuleRt, now| {
+            let mut out = Outbox::default();
+            step_routed(rt, &live, &HashMap::new(), now, &mut out, None, store.lock().as_ref());
+            out
+        };
+        assert!(tick(&mut rt, 0).fires.is_empty());
+        let out = tick(&mut rt, 60_000);
+        assert_eq!(rt.rule.status, AutomationStatus::Active);
+        assert_eq!(out.fires.len(), 2);
+        assert!(out.fires.iter().all(|job| job.full_access && job.submit
+            && job.writer.as_ref().unwrap().suggest_commits));
+        for (target, job) in rt.targets.iter_mut().zip(&out.fires) {
+            apply_outcome(&rt.rule, target, job, FireOutcome::of(Ok(())), 60_100, &mut Outbox::default());
+        }
+        pause_for_budget(&mut rt, &mut Outbox::default());
+        assert_eq!(tick(&mut rt, 120_000).fires.len(), 2);
+        rt.pause().unwrap();
+        assert!(tick(&mut rt, 180_000).fires.is_empty());
+        assert_eq!(rt.rule.status, AutomationStatus::Paused);
     }
 
     #[test]
@@ -10849,6 +11140,55 @@ mod tests {
     }
 
     #[test]
+    fn full_access_retries_provider_refusals_without_a_manual_resume() {
+        let id = SessionId::generate();
+        let live = [terminal(&id, Some("codex"))];
+        for reason in [AI_QUOTA, AI_AUTH, AI_REJECTED, AI_MAX_TOKENS] {
+            let mut rt = ai_rule(&id);
+            rt.rule.spec.full_access = Some(true);
+            assert!(ai_step(&mut rt, &live, 0).is_none());
+            let job = ai_step(&mut rt, &live, 60_000).unwrap();
+            let events = ai_finish(&mut rt, &job, FireOutcome::of(Err(reason)), 60_100);
+            assert!(events.iter().all(|e| e.change != AutomationChange::Paused));
+            assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+            assert_eq!(rt.targets[0].fires, 0);
+            let retry = 60_100 + QUOTA_RETRY_MS;
+            assert_eq!(rt.targets[0].next_fire_mono, Some(retry));
+            assert!(ai_step(&mut rt, &live, retry - 1).is_none());
+            assert!(ai_step(&mut rt, &live, retry).is_some());
+        }
+    }
+
+    #[test]
+    fn full_access_answers_menus_during_no_step_and_retries_even_after_queueing() {
+        let id = SessionId::generate();
+        let live = [terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.full_access = Some(true);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        ai_finish(&mut rt, &job, FireOutcome::of(Err(AI_NO_STEP)), 60_100);
+        let menu = HashMap::from([(id, WatchFacts {
+            approval_answer: Some("y"),
+            ..WatchFacts::default()
+        })]);
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &menu, 70_000, &mut out);
+        let answer = out.fires.pop().unwrap();
+        assert!(answer.approve_only);
+        ai_finish(&mut rt, &answer, FireOutcome::of(Ok(())), 70_100);
+        assert!(ai_step(&mut rt, &live, 120_099).is_none());
+        out.writer_turns = Some(WriterTurns::new(Default::default(), 0));
+        step_rule(&mut rt, &live, &HashMap::new(), 120_100, &mut out);
+        assert_eq!(rt.targets[0].reason, Some(WRITER_QUEUED));
+        let retry = ai_step(&mut rt, &live, 120_200).unwrap();
+        assert!(retry.writer.as_ref().unwrap().retry_no_step);
+        assert_eq!(rt.targets[0].fires, 0);
+        ai_finish(&mut rt, &retry, FireOutcome::of(Err(AI_DONE)), 120_300);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Done);
+    }
+
+    #[test]
     fn full_access_continuous_repeats_a_no_step_answer_without_new_output() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, Some("codex"))];
@@ -10858,9 +11198,32 @@ mod tests {
         rt.rule.spec.writer.as_mut().unwrap().continuous = Some(true);
         assert!(ai_step(&mut rt, &live, 0).is_none());
         let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        assert!(!job.writer.as_ref().unwrap().retry_no_step);
         ai_finish(&mut rt, &job, FireOutcome::of(Err(AI_NO_STEP)), 60_100);
         assert!(ai_step(&mut rt, &live, 120_099).is_none());
-        assert!(ai_step(&mut rt, &live, 120_100).is_some());
+        let retry = ai_step(&mut rt, &live, 120_100).unwrap();
+        assert!(retry.writer.as_ref().unwrap().retry_no_step);
+    }
+
+    #[test]
+    fn pausing_before_a_continuous_no_step_retry_blocks_the_scheduled_fire() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.trigger = AutomationTrigger::Idle { quiet_ms: 60_000 };
+        rt.rule.spec.full_access = Some(true);
+        rt.rule.spec.writer.as_mut().unwrap().continuous = Some(true);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        ai_finish(&mut rt, &job, FireOutcome::of(Err(AI_NO_STEP)), 60_100);
+        assert_eq!(rt.targets[0].next_fire_mono, Some(120_100));
+
+        rt.pause().unwrap();
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 120_100, &mut out);
+        assert!(out.fires.is_empty());
+        assert_eq!(rt.targets[0].fires, 0);
+        assert_eq!(rt.rule.status, AutomationStatus::Paused);
     }
 
     #[test]

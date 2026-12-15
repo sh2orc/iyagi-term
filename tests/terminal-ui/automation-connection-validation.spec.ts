@@ -52,14 +52,17 @@ test("다른 서버의 키를 전송하기 전에는 입력 칸과 모델 불러
   await url.fill("https://second.example.test/v1");
   await expect(save).toBeDisabled();
   for (const control of [url, key, load, save]) {
-    await expect(control).toHaveAccessibleDescription(/다른 서버에서 입력한 키/);
+    await expect(control).toHaveAccessibleDescription(/다른 API 주소에서 입력한 키/);
     await expect(control).not.toHaveAccessibleDescription(/example-only-key/);
   }
   await url.fill("https://first.example.test/v2");
+  await expect(save).toBeDisabled();
+  await expect(load).toHaveAccessibleDescription(/다른 API 주소에서 입력한 키/);
+  await url.fill("https://first.example.test/v1/chat/completions/");
   await expect(save).toBeEnabled();
   await expect(load).not.toHaveAttribute("aria-describedby");
   await expect(save).toHaveAccessibleDescription(disclosure);
-  await expect(save).not.toHaveAccessibleDescription(/다른 서버에서 입력한 키/);
+  await expect(save).not.toHaveAccessibleDescription(/다른 API 주소에서 입력한 키/);
   expect((await page.evaluate(() => window.__mockDaemon!.client.automationAiGet())).config).toBeNull();
 });
 

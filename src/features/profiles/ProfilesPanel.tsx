@@ -45,6 +45,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   }, [confirmDelete]);
   const [creating, setCreating] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [appliedImport, setAppliedImport] = useState<{ filename: string; count: number } | null>(null);
   const [preview, setPreview] = useState<{ filename: string; count: number; text: string } | null>(null);
   const latestFile = useRef(0);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -57,6 +58,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
     if (!file) return;
     const request = ++latestFile.current;
     setImportError(null);
+    setAppliedImport(null);
     setPreview(null);
     try {
       const text = await file.text();
@@ -75,6 +77,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
       return;
     }
     setImportError(null);
+    setAppliedImport({ filename: preview.filename, count: preview.count });
     setPreview(null);
     setEditingId(null);
     setCreating(false);
@@ -158,6 +161,9 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
         </div>
       ) : null}
       {importError ? <p className="workload-notice notice-warn" role="alert">{importError}</p> : null}
+      {appliedImport ? <p className="workload-notice" role="status" data-testid="profile-import-applied">
+        {t("profile.importApplied", { file: appliedImport.filename, count: appliedImport.count })}
+      </p> : null}
 
       {creating || editing ? (
         <ProfileForm

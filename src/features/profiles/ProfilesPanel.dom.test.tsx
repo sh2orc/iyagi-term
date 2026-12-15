@@ -104,6 +104,15 @@ it("같은 경로를 다시 확인하지 못해도 기존 프로필의 마지막
   expect(editor.stored()).toMatchObject({ program: "/tools/first", detected_version: "1.0" });
 });
 
+it("동일한 백업 적용 후 파일명과 개수로 완료를 알린다", async () => {
+  const file = new File([serializeProfiles(original)], "same.json");
+  await choose(file);
+  act(() => button(t("profile.importReplace")).click());
+  expect(useProfilesStore.getState().profiles).toEqual(original);
+  expect(host.querySelector('[data-testid="profile-import-applied"]')?.textContent)
+    .toBe(t("profile.importApplied", { file: file.name, count: original.length }));
+});
+
 it("빈 백업도 교체 전 개수를 보여주고, 취소 후 같은 파일을 다시 골라야 적용할 수 있다", async () => {
   const file = new File([serializeProfiles([])], "empty.json");
   await choose(file);

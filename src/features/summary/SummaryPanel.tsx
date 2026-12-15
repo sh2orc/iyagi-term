@@ -27,6 +27,7 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
   const [configResult, setConfigResult] = useState<{ hostId: string; value: SummaryConfig | null; error?: string } | null>(null);
   const [configDrafts, setConfigDrafts] = useState<Record<string, SummaryConfig>>({});
   const [configAttempt, setConfigAttempt] = useState(0);
+  const [snapshotAttempt, setSnapshotAttempt] = useState(0);
   const contextVersion = useRef(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,7 +55,7 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
     };
     void load();
     return () => { active = false; };
-  }, [hostId, manager]);
+  }, [hostId, manager, snapshotAttempt]);
 
   useEffect(() => {
     contextVersion.current += 1;
@@ -131,7 +132,14 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
         <button type="button" aria-label={t("summary.close")} onClick={close}>×</button>
       </header>
       <HostSelect manager={manager} value={hostId} onChange={useSummaryStore.getState().open} />
-      {error ? <p role="alert">{error}</p> : null}
+      {error ? <>
+        <p role="alert">{error}</p>
+        {selectedSnapshot?.workloads === null ? <button type="button" onClick={() => {
+          setSnapshot(null);
+          setError(null);
+          setSnapshotAttempt((attempt) => attempt + 1);
+        }}>{t("terminal.overlay.retry")}</button> : null}
+      </> : null}
       <section className="summary-config">
         <h3>{t("summary.config")}</h3>
         {!selectedConfig ? <p role="status">{t("summary.loadingConfig")}</p> : selectedConfig.error ? <>

@@ -197,3 +197,29 @@ it("provider_conflict 거절이면 충돌 문구만 토스트로 알리고 일�
   expect(toast).not.toContain(t("automation.provider.error"));
   useWorkbenchStore.setState({ toast: null });
 });
+it("AI 실패가 있으면 설명에 원인을 우리말로 싣는다 — 모르는 원인은 실패 수만 알린다", () => {
+  const failed = (detail: string): AutomationRule => ({
+    ...rule(),
+    spec: { ...rule().spec, writer: { goal: "g" } },
+    targets: [{ session_id: "s1", phase: "watching", fires: 0, reason_code: "ai-error", detail }],
+  });
+  const open = render([failed("provider circuit open")]);
+  const description = () => document.getElementById(open.getAttribute("aria-describedby")!)?.textContent ?? "";
+  expect(description()).toContain("AI 오류 1건");
+  expect(description()).toContain("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+  expect(open.title).toContain("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+  act(() => useI18nStore.setState({ language: "en" }));
+  expect(description()).toContain("The AI provider kept failing");
+  act(() => useI18nStore.setState({ language: "ko" }));
+
+  // 알 수 없는 문구는 번역하지 않고 실패 수만 알린다.
+  act(() => useAutomationStore.setState({ rules: [failed("policy refused")] }));
+  expect(description()).toContain("AI 오류 1건");
+  expect(description()).not.toContain("policy refused");
+
+  const mixed = failed("policy refused");
+  mixed.targets = [...mixed.targets, { ...failed("provider circuit open").targets[0], session_id: "s2" }];
+  act(() => useAutomationStore.setState({ rules: [mixed] }));
+  expect(description()).toContain("AI 오류 2건");
+  expect(description()).toContain("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+});

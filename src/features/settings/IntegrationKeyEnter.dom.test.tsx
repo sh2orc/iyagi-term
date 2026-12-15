@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { useI18nStore } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -98,6 +98,27 @@ it.each([
   await typeAndEnter(card, "abcdefgh-1234");
   expect(save).toHaveBeenCalledTimes(1);
   expect(save).toHaveBeenCalledWith(...args);
+});
+
+it("Z.ai 키 저장은 저장 중·완료·실패를 알린다", async () => {
+  let finish!: (value: { configured: boolean }) => void;
+  keys.zai.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await typeAndEnter("zaiCodingPlan", "abcdefgh-1234");
+  const card = host.querySelector<HTMLElement>("[data-setting-id='zaiCodingPlan']")!;
+  const status = () => card.querySelector("p[role='status']");
+  expect(status()?.textContent).toBe(t("settings.zai.saving"));
+  const save = [...card.querySelectorAll("button")].find(button => button.textContent === t("settings.zai.save"));
+  expect(save?.disabled).toBe(true);
+
+  await act(async () => finish({ configured: true }));
+  expect(status()?.textContent).toBe(t("settings.zai.saved"));
+
+  await act(async () => {
+    [...card.querySelectorAll("button")].find(button => button.textContent === t("settings.zai.edit"))!.click();
+  });
+  keys.zai.mockRejectedValueOnce(new Error("denied"));
+  await typeAndEnter("zaiCodingPlan", "abcdefgh-5678");
+  expect(card.querySelector('[role="alert"]')?.textContent).toContain("denied");
 });
 
 it("MiniMax 라우팅은 키와 데몬 지원이 있어야 켜지고, 제 키를 지울 때만 꺼진다", async () => {

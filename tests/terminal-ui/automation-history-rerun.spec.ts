@@ -44,7 +44,10 @@ test("실패 기록에서 재실행해도 같은 규칙의 다른 터미널이�
   const retry = panel.getByRole("button", { name: /^이 터미널에서 재실행/ });
   await search.fill("과거 입력");
   await expect(rows.locator("code")).toHaveText(["과거 입력"]);
+  await expect(rows.locator("summary")).toBeVisible();
   await rows.locator("summary").press("Enter");
+  await expect(rows).not.toHaveClass(/collapsed/);
+  await expect(rows.locator("details")).toHaveJSProperty("open", true);
   await expect(rows.locator("dl")).toBeVisible();
   await expect(retry).toHaveCount(0);
   await search.fill("최근 입력");

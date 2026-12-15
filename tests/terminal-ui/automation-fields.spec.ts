@@ -94,9 +94,9 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
   const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
   const press = (key: string) => page.keyboard.press(key);
   // locator.press는 대상을 직접 포커스하므로 실제 탭 경로를 검사할 수 없다.
-  const tabTo = async (target: Locator, key = tab) => {
+  const tabTo = async (target: Locator, key = tab, limit = 40) => {
     await expect(target).toBeVisible();
-    for (let i = 0; i < 40 && !await target.evaluate(el => el === document.activeElement); i++) await press(key);
+    for (let i = 0; i < limit && !await target.evaluate(el => el === document.activeElement); i++) await press(key);
     await expect(target).toBeFocused();
   };
   await press(mac ? "Meta+k" : "Control+k");
@@ -132,7 +132,8 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
   const badge = page.locator(".automation-review-status");
   await expect(draft).toBeFocused();
   await expect(badge).toHaveAttribute("aria-live", "polite");
-  await tabTo(page.locator(".automation-review-jump"), browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
+  // 초안 본문에서 머리말의 검토 바로가기까지는 43번이다(대상 행 1 · 규칙 카드 6 · 목록 열 12 · 폼 21 · 머리말 3).
+  await tabTo(page.locator(".automation-review-jump"), browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab", 43);
   await press("Enter");
   await expect(draft).toBeFocused();
 
@@ -194,7 +195,10 @@ test("줄별 선택을 적용하고 전송 없이 되돌린 뒤 선택한 내용
     await form.getByLabel("3번 입력 수정").fill("새 지시");
     await expect(form.getByLabel("3번 입력 수정")).toHaveAccessibleDescription(/수정할 지시.*원안 신뢰도 50%/);
     const diff = form.getByRole("region", { name: "원안과 달라지는 내용" });
-    await expect(diff).toHaveCount(0);
+    await expect(diff).toBeVisible();
+    await expect(diff.locator("del")).toHaveText(["빼야 할 지시", "수정할 지시"]);
+    await expect(diff.locator("ins")).toHaveText("새 지시");
+    await expect(form.locator("pre")).toHaveCount(0);
     await form.getByRole("checkbox").press("Space");
     await expect(form).toHaveAccessibleName(/Enter 없이 입력/);
     await expect(apply).not.toHaveAccessibleDescription(/입력 후 Enter/);
@@ -270,7 +274,9 @@ test("검증 요청 후 바뀐 줄은 느린 응답이 덮지 못하고 새 미�
   await expect(edit).toBeEditable();
   await expect(edit).toHaveAccessibleDescription(/미리보기와 다른 입력/);
   await expect(form.getByLabel("2번 입력 처리")).toHaveValue("reject");
-  await expect(form.locator("pre, .automation-field-diff")).toHaveCount(0);
+  await expect(form.locator("pre")).toHaveCount(0);
+  await expect(form.locator(".automation-field-diff del")).toHaveText(["첫 지시", "빼야 할 지시"]);
+  await expect(form.locator(".automation-field-diff ins")).toHaveText("초안 B");
   await expect(apply).toBeDisabled();
   await apply.evaluate((button: HTMLButtonElement) => button.click());
   expect(await gate.evaluate(state => state.calls)).toEqual(["preview/초안 A"]);
@@ -316,7 +322,9 @@ test("검증 뒤 직접 교체한 줄은 이전 제안으로 덮지 않고 미�
   await expect(validate).toBeFocused();
   await expect(validate).toHaveAccessibleDescription(/입력 충돌/);
   await expect(apply).toBeDisabled();
-  await expect(form.locator("pre, .automation-field-diff")).toHaveCount(0);
+  await expect(form.locator("pre")).toHaveCount(0);
+  await expect(form.locator(".automation-field-diff del")).toHaveText(["빼야 할 지시", "수정할 지시"]);
+  await expect(form.locator(".automation-field-diff ins")).toHaveText("수정 C");
   await expect(page.locator(".automation-review-text")).toHaveText("첫 지시\n빼야 할 지시\n수정할 지시");
   await expect(second).toHaveValue("reject");
   await expect(edit).toHaveValue("수정 C");
@@ -349,7 +357,10 @@ test("검증된 차이에서 한 줄만 복원하면 나머지 선택은 유지�
   await expect(second).toBeFocused();
   await expect(second).toHaveValue("accept");
   await expect(form.getByLabel("3번 입력 수정")).toHaveValue("변경 유지");
-  await expect(diff).toHaveCount(0);
+  await expect(diff).toBeVisible();
+  await expect(diff.locator("del")).toHaveText("수정할 지시");
+  await expect(diff.locator("ins")).toHaveText("변경 유지");
+  await expect(form.locator("pre")).toHaveCount(0);
   const apply = form.getByRole("button", { name: "선택 적용", exact: true });
   await expect(apply).toBeDisabled();
   await validate.press("Enter");
@@ -527,7 +538,9 @@ test("민감값은 숨기고 형식·교차 규칙 오류는 검증 후 수정�
   await expect(form.getByRole("alert")).toContainText("민감한 값");
   await expect(validate).toBeDisabled();
   await expect(page.locator("body")).not.toContainText("hidden-example");
-  await expect(form.getByRole("region", { name: "원안과 달라지는 내용" })).toHaveCount(0);
+  const maskedDiff = form.getByRole("region", { name: "원안과 달라지는 내용" });
+  await expect(maskedDiff.locator("del")).toHaveText("첫 지시");
+  await expect(maskedDiff.locator("ins")).toHaveText("[redacted]");
   await expect(input).toHaveAttribute("readonly", "");
   const recover = form.getByRole("button", { name: "1번 입력으로 이동" });
   const reset = form.getByRole("button", { name: "비밀값 없이 다시 입력" });
@@ -589,7 +602,9 @@ test("빈 결과와 손상된 민감값 응답을 버리고 같은 편집본을 
     await validate.press("Enter");
     await expect(form.getByRole("alert")).toContainText("적용을 막았습니다");
     await expect(apply).toBeDisabled();
-    await expect(form.locator("pre, .automation-field-diff")).toHaveCount(0);
+    await expect(form.locator("pre")).toHaveCount(0);
+    await expect(form.locator(".automation-field-diff del")).toHaveText(["빼야 할 지시", "수정할 지시"]);
+    await expect(form.locator(".automation-field-diff ins")).toHaveText("보존할 수정");
     await expect(second).toHaveValue("reject");
     await expect(third).toHaveValue("보존할 수정");
     await expect(third).toBeEditable();
@@ -636,7 +651,9 @@ test("한 줄의 검증 상태가 빠지면 적용을 막고 제외·수정을 �
   await expect(form.getByRole("alert")).toContainText("적용을 막았습니다");
   await expect(validate).toHaveAccessibleDescription(/선택 검증을 다시/);
   await expect(apply).toBeDisabled();
-  await expect(form.locator("pre, .automation-field-diff")).toHaveCount(0);
+  await expect(form.locator("pre")).toHaveCount(0);
+  await expect(form.locator(".automation-field-diff del")).toHaveText(["빼야 할 지시", "수정할 지시"]);
+  await expect(form.locator(".automation-field-diff ins")).toHaveText("수정한 지시");
   await expect(second).toHaveValue("reject");
   await expect(third).toHaveValue("수정한 지시");
   await expect(page.locator(".automation-review-text")).toHaveText("첫 지시\n빼야 할 지시\n수정할 지시");

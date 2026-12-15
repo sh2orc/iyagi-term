@@ -43,6 +43,7 @@ import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { HandoffContext, HandoffPreview, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage, RemoteAccessStatus, RemoteDevice, PairingOffer, HostInfo } from "../daemon/client";
+import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
@@ -843,8 +844,8 @@ export class RealDaemonClient implements DaemonClient {
     return this.rpc<AutomationAiConfigResult>("automation.ai.set", params);
   }
 
-  async automationAiClear(): Promise<AutomationAiConfigResult> {
-    return this.rpc<AutomationAiConfigResult>("automation.ai.clear", {});
+  async automationAiClear(params: AutomationAiClearParams = {}): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.clear", params);
   }
 
   async automationAiTest(): Promise<AutomationAiTestResult> {

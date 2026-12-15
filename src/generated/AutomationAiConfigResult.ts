@@ -2,7 +2,6 @@
 import type { AutomationAiConfig } from "./AutomationAiConfig";
 
 /**
- * `automation.ai.get`·`automation.ai.set`·`automation.ai.clear` result. 설정이 없으면
- * `config`가 없다.
+ * `config`는 현재 사용 중인 연결이다. 여러 연결을 지원하는 데몬은 `endpoints`도 보낸다.
  */
-export type AutomationAiConfigResult = { config?: AutomationAiConfig | null, supports_continuous?: boolean | null, };
+export type AutomationAiConfigResult = { config?: AutomationAiConfig | null, supports_continuous?: boolean | null, endpoints?: Array<AutomationAiConfig> | null, };

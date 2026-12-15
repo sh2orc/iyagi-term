@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 test("검색한 AI 규칙이 삭제 확인 중 바뀌면 다시 확인하고 목록과 기록의 필터를 유지한다", async ({ page }) => {
   await prepare(page);
@@ -38,6 +38,7 @@ test("검색한 AI 규칙이 삭제 확인 중 바뀌면 다시 확인하고 목
   const filter = history.locator(".automation-history-head select");
   const id = await probe.evaluate(p => p.id);
   await filter.selectOption(id);
+  await expandRuleCard(card);
   const remove = card.getByRole("button", { name: /^삭제/ });
   const confirm = card.getByRole("button", { name: /^한 번 더 누르면 삭제/ });
   await remove.press("Enter");

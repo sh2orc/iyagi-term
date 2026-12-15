@@ -150,7 +150,8 @@ archive는 목록 분류다. 삭제나 cancel이 아니다. 활성 작업 archiv
 | `follow_up_not_accepted` | INVALID_ARGUMENT(create), INVALID_STATE(start) | mission.create, start | 같은 저장소의 확정 완료 미션을 선택 |
 | `follow_up_base_mismatch` | INVALID_ARGUMENT(create), INVALID_STATE(start) | mission.create, start | base를 이전 미션의 확정 결과 commit으로 다시 지정. commit에 도달할 수 없으면 일반 새 작업 생성 |
 | `model_unavailable` | MODEL_UNAVAILABLE | start | 역할별 활성 연결·모델 지정 |
-| `capability_<name>` | CAPABILITY_UNSUPPORTED | start, policy.update, plan 적용, task.control retry/reassign, 결정 재시도 | 설치 재확인 또는 호환 연결 선택. `<name>`은 부족한 capability: `structured_result`·`events`·`cancel`·`scoped_write`(쓰기 작업)·`read_only`(그 외). 같은 값이 작업 `blocked_code`에도 쓰인다 |
+| `resource_policy` | INVALID_ARGUMENT | start | 역할 연결의 `resource_policy`가 LaunchPolicy 범위 밖(CPU 슬롯 0, 예약 바이트 0 등). 메시지에 범위. `binding.save`가 같은 범위를 검사하므로 연결을 다시 저장 — 검사 앞서 저장된 binding이 이 경로로 거절된다 |
+| `capability_<name>` | CAPABILITY_UNSUPPORTED | start, policy.update, plan 적용, task.control retry/reassign, 결정 재시도 | 설치 재확인 또는 호환 연결 선택. `<name>`은 부족한 capability: `structured_result`·`events`·`cancel`·`scoped_write`(쓰기 작업)·`read_only`(그 외). 같은 값이 작업 `blocked_code`에도 쓰인다. 디스패치는 저장된 binding의 `resource_policy`가 범위 밖일 때도 `capability_resource_policy`로 작업을 막고, 유효하게 다시 저장되면 Ready로 돌려보낸다 |
 | `experimental_consent_withdrawn` | CAPABILITY_UNSUPPORTED | 실행 준비·시작 직전 검사에서 현재 binding 문서가 실험적 사용 동의를 철회(null)했거나 binding이 삭제돼 `experimental_opt_in` 기능을 적용할 수 없을 때([11 §7](11-local-evidence.md#7-저장투영게이트-missionservicers-missionbinding_evidencers) `consent_withdrawn`) | 설정에서 다시 동의하거나 다른 연결 선택 |
 | `illegal_transition` | INVALID_STATE | mission.control | 현재 상태 재동기화 |
 | `plan_format_rejected` | RESULT_INVALID, PLAN_CYCLE | mission.plan.apply, decision.answer(`apply`), Lead 계획 결과 | 계획 형식/그래프 오류. Lead 형식 수리 또는 수정 요청 |

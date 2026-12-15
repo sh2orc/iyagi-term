@@ -91,7 +91,7 @@ const QueueDrawer = lazy(() => import("../features/workloads/QueueDrawer").then(
 const ModalHost = lazy(() => import("./Modals").then(m => ({ default: m.ModalHost })));
 const SettingsPage = lazy(() => import("./SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const LayoutEditorPage = lazy(() => import("./LayoutEditorPage").then((m) => ({ default: m.LayoutEditorPage })));
-const AutomationPage = lazy(() => import("../features/automation/AutomationPage").then((m) => ({ default: m.AutomationPage })));
+const AutomationPage = lazy(() => import("../features/automation/AutomationPagePlainTab").then((m) => ({ default: m.AutomationPagePlainTab })));
 const MissionCreateSidebar = lazy(() => import("../features/missions/MissionCreateSidebar").then((m) => ({ default: m.MissionCreateSidebar })));
 const MissionPage = lazy(() => import("../features/missions/MissionPage").then((m) => ({ default: m.MissionPage })));
 const MissionAgentView = lazy(() => import("../features/missions/MissionAgentView").then((m) => ({ default: m.MissionAgentView })));

@@ -586,12 +586,16 @@ fn launch_shell(
         };
         if let Err(error) = state.storage.save_group_identity(ownership) {
             kill_and_reap_child(state, &workload_id, &pty);
+            // Lets fail_workload wait for the session this shell started.
+            state.record_shell_identity(&workload_id, identity.clone());
             fail_workload(
                 state,
                 &workload_id,
                 ErrorCode::DaemonUnavailable,
                 "reserved shell identity persistence failed",
             );
+            // fail_workload released the reservation or keeps it for the session.
+            rollback.workload_id = None;
             return Err(storage_error(error));
         }
     }
@@ -602,7 +606,7 @@ fn launch_shell(
     }
 
     // The failed journal path kills the shell before releasing its slot.
-    start_session_actor(
+    if let Err(error) = start_session_actor(
         state,
         &workload_id,
         &session_id,
@@ -613,7 +617,12 @@ fn launch_shell(
         claude_provider
             .as_ref()
             .map(|routed| Arc::clone(&routed.redactor)),
-    )?;
+    ) {
+        // Its only failure already ran fail_workload, which released the
+        // reservation or keeps it for the reserved shell's session.
+        rollback.workload_id = None;
+        return Err(error);
+    }
 
     // STARTING -> RUNNING only once the session actor is up. RUNNING ->
     // FAILED is not a legal transition, so committing RUNNING first left a
@@ -650,6 +659,7 @@ fn launch_shell(
                 ErrorCode::DaemonUnavailable,
                 "running commit failed",
             );
+            rollback.workload_id = None;
             return Err(storage_error(e));
         }
     }
@@ -2471,7 +2481,7 @@ fn fail_workload(
     message: &str,
 ) {
     cleanup_group(state, workload_id);
-    release_reservation(state, workload_id);
+    release_failed_launch(state, workload_id);
     let recorded = state.storage.mark_terminal(
         workload_id,
         WorkloadState::Failed,
@@ -2673,6 +2683,46 @@ pub fn release_reservation(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
         }
         tracing::debug!(workload = %workload_id, "reservation released");
     }
+}
+
+/// Ends the reservation of a launch that failed. A reserved shell that
+/// already spawned keeps it until the PTY session it started is empty:
+/// only the root is killed, and its children can ignore the hang-up.
+#[cfg(unix)]
+fn release_failed_launch(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
+    let reserved = state
+        .workload_entry(workload_id)
+        .is_some_and(|entry| entry.lock().unwrap_or_else(|p| p.into_inner()).reserved);
+    let Some(root) = state.shell_identity(workload_id).filter(|_| reserved) else {
+        release_reservation(state, workload_id);
+        return;
+    };
+    if crate::reserved_session::live_session_members(&root) == Some(0) {
+        release_reservation(state, workload_id);
+        return;
+    }
+    tracing::warn!(workload = %workload_id, pid = root.pid, "reserved shell failed after its spawn; keeping its reservation until its session is empty");
+    let state = Arc::clone(state);
+    let watched = workload_id.clone();
+    // Like the session watcher, a wait that cannot start leaves the
+    // reservation held: it is never released under a live process.
+    let _ = std::thread::Builder::new()
+        .name(format!("reserved-failure-{watched}"))
+        .spawn(move || {
+            let shutdown = state.shutdown.subscribe();
+            while crate::reserved_session::live_session_members(&root) != Some(0) {
+                if *shutdown.borrow() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            release_reservation(&state, &watched);
+        });
+}
+
+#[cfg(not(unix))]
+fn release_failed_launch(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
+    release_reservation(state, workload_id);
 }
 
 fn code_as_str(code: ErrorCode) -> String {
@@ -2977,9 +3027,8 @@ fn finalize_session_inner(
         // state (spec 01 §7: initial-failure cleanup passes through internal
         // steps but records the external terminal state exactly once).
         cleanup_group(&state, &workload_id);
-        if reserved {
-            release_reservation(&state, &workload_id);
-        }
+        // The launch-failure path owns the reservation: it released it, or
+        // keeps it while the reserved shell's session is still alive.
         state.note_session_finalized(&session_id);
         // Launch-failure path already recorded the external terminal state;
         // the exit cause lives in last_error_code, not in a process exit.

@@ -29,7 +29,7 @@ export function usedPhysicalMemory(host: HostSample): Metric<number> {
 /** host 예비 바이트 — 총량을 모르면 null. */
 export function hostReserveBytes(totalBytes: number | null): number | null {
   if (totalBytes === null) return null;
-  return Math.max(HOST_RESERVE_MIN_BYTES, Math.round(totalBytes * HOST_RESERVE_PERCENT));
+  return Math.max(HOST_RESERVE_MIN_BYTES, Math.ceil(totalBytes * HOST_RESERVE_PERCENT));
 }
 
 /** 예비를 뺀 안전 여유(0 하한) — 측정값이 없으면 null(0으로 대체하지 않는다). */

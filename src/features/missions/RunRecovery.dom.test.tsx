@@ -223,7 +223,9 @@ it("모델 변경 후 재시도는 허용된 모델만 표시하고 한 요청�
   expect(control).toHaveBeenCalledTimes(1);
   expect(control.mock.calls[0][0]).toMatchObject({ mission_id: mission.id, task_id: task.id,
     action: "retry", binding_id: binding.id, expected_revision: mission.revision });
-  expect(handle.container.querySelector("[role='alert']")).toBeNull();
+  // mock에는 실행 활동이 없어 활동 탭의 읽기 오류(role=alert)는 따로 뜬다 — 재시도 오류만 없어야 한다.
+  expect([...handle.container.querySelectorAll("[role='alert']")]
+    .filter((node) => node.textContent !== t("missions.detail.activityError"))).toEqual([]);
   handle.unmount();
 });
 

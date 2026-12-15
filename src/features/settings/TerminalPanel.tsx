@@ -59,6 +59,7 @@ const AGENT_TINT_LABELS: Record<AgentTintKey, string> = {
   codex: "Codex",
   opencode: "OpenCode",
   kimi: "Kimi",
+  mcode: "MiniMax Code",
 };
 const badgeItem = items.find((i) => i.id === "interventionTextBadge")!;
 const defaultShellItem = items.find((i) => i.id === "defaultShell")!;

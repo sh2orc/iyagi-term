@@ -31,7 +31,8 @@ export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, on
   const [selected, setSelected] = useState<string>();
   const running = useMemo(() => rules.flatMap(rule => {
     if (!rule.spec.writer || rule.status === "ended") return [];
-    const writing = rule.targets.filter(target => target.phase !== "done" && target.in_flight
+    const writing = rule.targets.filter(target => target.phase !== "done"
+      && (target.in_flight ?? (target.reason_code === "ai-writing"))
       && (target.reason_code === "ai-writing" || target.reason_code === "ai-review-writing"));
     if (!writing.length) return [];
     const reviewing = writing.some(target => target.reason_code === "ai-review-writing");

@@ -1,4 +1,4 @@
-import { capabilityBlocked, isExperimentalBinding } from "./bindingSupport";
+import { capabilityBlocked, isExperimentalBinding, resourcePolicyBlocked } from "./bindingSupport";
 /**
  * TeamList(05-ui §5): 오른쪽 참여 작업 목록.
  *
@@ -57,6 +57,7 @@ export interface TeamListProps {
 }
 
 const FILTERS: readonly TeamFilter[] = ["all", "running", "awaiting", "waiting", "done"];
+const fold = (text: string): string => text.normalize("NFC").toLowerCase();
 
 function useClock(intervalMs: number): number {
   const [now, setNow] = useState(() => Date.now());
@@ -88,7 +89,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const hostWait = useHostWaitText(missionState === "running" && tasks.some((task) => task.state === "ready"));
 
   const filtered = useMemo(() => {
-    const needle = props.search.trim().toLowerCase();
+    const needle = fold(props.search.trim());
     return tasks.filter((task) => {
       const matches = props.filter === "awaiting" ? awaitingIds.has(task.id) : taskMatchesFilter(task.state, props.filter);
       if (!matches) return false;
@@ -96,10 +97,10 @@ export function TeamList(props: TeamListProps): JSX.Element {
       const model = modelByTask[task.id] ?? "";
       const role = task.role ?? "";
       return (
-        task.title.toLowerCase().includes(needle) ||
-        role.toLowerCase().includes(needle) ||
-        roleLabel(t, task.role).toLowerCase().includes(needle) ||
-        model.toLowerCase().includes(needle)
+        fold(task.title).includes(needle) ||
+        fold(role).includes(needle) ||
+        fold(roleLabel(t, task.role)).includes(needle) ||
+        fold(model).includes(needle)
       );
     });
   }, [tasks, props.filter, props.search, modelByTask, awaitingIds, t]);
@@ -334,7 +335,7 @@ function BlockedReason(props: {
 }): JSX.Element {
   const { t } = useI18n();
   const code = props.task.blocked_code;
-  if (capabilityBlocked(code)) return <span className="muted">{t("missions.compatibility.short")}</span>;
+  if (capabilityBlocked(code)) return <span className="muted">{t(resourcePolicyBlocked(code) ? "missions.blocked.resourcePolicy" : "missions.compatibility.short")}</span>;
   if (code === "provider_rate_limited") return <span className="muted">{t("missions.quota.short")}</span>;
   if (code === "transient_retry") return <span className="muted">{t("missions.retry.short")}</span>;
   if (code === "plan_format_repair") return <span className="muted">{t("missions.planRepair.short")}</span>;

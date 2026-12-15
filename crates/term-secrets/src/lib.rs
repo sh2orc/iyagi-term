@@ -29,8 +29,9 @@ pub use pool::{KeyPoolStore, PoolKeyInfo};
 
 pub struct LocalSecretStore {
     directory: PathBuf,
-    file_name: &'static str,
-    context: &'static [u8],
+    file_name: String,
+    context: Vec<u8>,
+    max_secret_bytes: usize,
 }
 
 impl LocalSecretStore {
@@ -51,6 +52,15 @@ impl LocalSecretStore {
         Self::slot(data_dir, "automation-ai.enc", AUTOMATION_AI_CONTEXT)
     }
 
+    /// 각 자동 입력 키는 별도 파일에 두고 암호문도 그 슬롯에서만 열 수 있게 한다.
+    pub fn automation_ai_endpoint(data_dir: &Path, id: uuid::Uuid) -> Self {
+        let mut store = Self::automation_ai(data_dir);
+        store.file_name = format!("automation-ai-{id}.enc");
+        store.context.extend_from_slice(id.as_bytes());
+        store.max_secret_bytes = 4096;
+        store
+    }
+
     pub fn iroh_endpoint(data_dir: &Path) -> Self {
         Self::slot(data_dir, "iroh-endpoint.enc", IROH_ENDPOINT_CONTEXT)
     }
@@ -58,18 +68,20 @@ impl LocalSecretStore {
     fn slot(data_dir: &Path, file_name: &'static str, context: &'static [u8]) -> Self {
         Self {
             directory: data_dir.join("secrets"),
-            file_name,
-            context,
+            file_name: file_name.into(),
+            context: context.into(),
+            max_secret_bytes: 1024,
         }
     }
 
     fn path(&self) -> PathBuf {
-        self.directory.join(self.file_name)
+        self.directory.join(&self.file_name)
     }
 
     pub fn read(&self) -> Result<Option<String>, &'static str> {
         let _guard = ACCESS.lock().map_err(|_| "credential_store_error")?;
-        let Some(bytes) = read_private(&self.path())? else {
+        let limit = LIMIT.max((self.max_secret_bytes + FORMAT.len() + 12 + AES_256_GCM.tag_len()) as u64);
+        let Some(bytes) = read_private_limited(&self.path(), limit)? else {
             return Ok(None);
         };
         let key = load_master_key(&self.directory)?;
@@ -85,7 +97,7 @@ impl LocalSecretStore {
         let plain = cipher(&key)?
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(self.context),
+                Aad::from(self.context.as_slice()),
                 ciphertext.as_mut_slice(),
             )
             .map_err(|_| "credential_store_error")?;
@@ -103,7 +115,7 @@ impl LocalSecretStore {
 
     pub fn write(&self, secret: &str) -> Result<(), &'static str> {
         let _guard = ACCESS.lock().map_err(|_| "credential_store_error")?;
-        if secret.is_empty() || secret.len() > 1024 {
+        if secret.is_empty() || secret.len() > self.max_secret_bytes {
             return Err("api_key_invalid");
         }
         fs::create_dir_all(&self.directory).map_err(|_| "credential_store_error")?;
@@ -123,7 +135,7 @@ impl LocalSecretStore {
         cipher(&key)?
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(self.context),
+                Aad::from(self.context.as_slice()),
                 &mut encrypted,
             )
             .map_err(|_| "credential_store_error")?;
@@ -182,6 +194,13 @@ pub(crate) fn ensure_master_key(directory: &Path) -> Result<(), &'static str> {
     if MASTER_KEY_USERS
         .iter()
         .any(|file| directory.join(file).exists())
+        || fs::read_dir(directory)
+            .map_err(|_| "credential_store_error")?
+            .any(|entry| entry.map_or(true, |entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("automation-ai-") && name.ends_with(".enc")
+            }))
     {
         return Err("credential_store_error");
     }

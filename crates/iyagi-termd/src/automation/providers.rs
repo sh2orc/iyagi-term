@@ -25,7 +25,7 @@ const MAX_PROVIDERS: usize = 64;
 const MAX_EVENTS: usize = 100;
 const OPEN_MS: u64 = 60_000;
 const THRESHOLD: u32 = 3;
-/// 규칙 하나에 짧은 작업 32단계와 단계마다 한 번 더 물을 여유를 준다.
+/// FULL ACCESS 이외의 규칙 하나에 짧은 작업 32단계와 단계마다 한 번 더 물을 여유를 준다.
 /// 재시도·대체 공급자·여러 터미널을 합쳐 64회, 출력은 최대 64 × 4,096토큰이다.
 const RULE_CALL_LIMIT: u32 = 64;
 
@@ -182,7 +182,7 @@ impl Store {
 
     pub(super) fn begin(
         &self,
-        rule_id: &AutomationId,
+        budget_rule: Option<&AutomationId>,
         endpoint: &writer::Endpoint,
         correlation_id: Uuid,
         fallback: bool,
@@ -193,7 +193,7 @@ impl Store {
             .as_mut()
             .filter(|s| !s.report.paused)
             .ok_or_else(writer::Failure::interrupted)?;
-        if stored.exhausted(rule_id) {
+        if budget_rule.is_some_and(|id| stored.exhausted(id)) {
             return Err(writer::Failure::new(
                 writer::FailureKind::BudgetExhausted,
                 "automation rule AI call budget exhausted",
@@ -250,9 +250,14 @@ impl Store {
         record(report, event.clone());
         // Reserve under the same lock as admission. An open circuit costs
         // nothing. Once admitted, even a cancelled or timed-out call counts.
-        *stored.rule_calls.entry(rule_id.clone()).or_default() += 1;
+        // FULL ACCESS keeps the same provider trace, breaker and global pause.
+        if let Some(id) = budget_rule {
+            *stored.rule_calls.entry(id.clone()).or_default() += 1;
+        }
         if self.save(stored).is_err() {
-            *stored.rule_calls.get_mut(rule_id).expect("reserved call") -= 1;
+            if let Some(id) = budget_rule {
+                *stored.rule_calls.get_mut(id).expect("reserved call") -= 1;
+            }
             stored.report.providers[0].in_flight -= 1;
             stored.report.recent[0].outcome = Outcome::Cancelled;
             return Err(writer::Failure::interrupted());
@@ -444,6 +449,25 @@ mod tests {
     }
 
     #[test]
+    fn unmetered_calls_still_record_usage_and_respect_global_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let id = Uuid::new_v4();
+        for fallback in [false, true] {
+            let call = store.begin(None, &endpoint(), id, fallback, 1).unwrap();
+            store.finish(call, Outcome::Success, None, 0).unwrap();
+        }
+        {
+            let mut guard = store.lock();
+            let stored = guard.as_mut().unwrap();
+            assert!(stored.rule_calls.is_empty());
+            assert_eq!(stored.report.providers[0].requests, 2);
+            stored.report.paused = true;
+        }
+        assert!(store.begin(None, &endpoint(), id, false, 1).is_err());
+    }
+
+    #[test]
     fn the_last_budget_slot_cannot_be_shared_or_replenished_early() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
@@ -454,7 +478,7 @@ mod tests {
         store.renew(store.lock().as_mut().unwrap(), &rule).unwrap();
         assert_eq!(store.lock().as_ref().unwrap().budget(&rule).remaining, 1);
         let first = store
-            .begin(&rule, &endpoint(), Uuid::new_v4(), false, 1)
+            .begin(Some(&rule), &endpoint(), Uuid::new_v4(), false, 1)
             .unwrap();
         // Reservation counts before delivery, and remains scoped to this rule.
         assert_eq!(store.lock().as_ref().unwrap().budget(&rule).remaining, 0);
@@ -462,7 +486,7 @@ mod tests {
         let mut backup = endpoint();
         backup.model = "backup".into();
         let blocked = store
-            .begin(&rule, &backup, Uuid::new_v4(), true, 1)
+            .begin(Some(&rule), &backup, Uuid::new_v4(), true, 1)
             .err()
             .expect("the first target already reserved the last call");
         assert_eq!(blocked.kind, writer::FailureKind::BudgetExhausted);
@@ -482,15 +506,15 @@ mod tests {
         let id = Uuid::new_v4();
         let rule = AutomationId::generate();
         for i in 1..=3 {
-            let call = store.begin(&rule, &endpoint(), id, false, i).unwrap();
+            let call = store.begin(Some(&rule), &endpoint(), id, false, i).unwrap();
             store.finish(call, Outcome::Unavailable, None, 0).unwrap();
         }
         let store = Store::open(root.path());
-        assert!(store.begin(&rule, &endpoint(), id, false, 1).is_err());
+        assert!(store.begin(Some(&rule), &endpoint(), id, false, 1).is_err());
         store.lock().as_mut().unwrap().report.providers[0].open_until_ms = Some(1);
-        let call = store.begin(&rule, &endpoint(), id, false, 1).unwrap();
+        let call = store.begin(Some(&rule), &endpoint(), id, false, 1).unwrap();
         assert!(call.probe);
-        assert!(store.begin(&rule, &endpoint(), id, false, 1).is_err());
+        assert!(store.begin(Some(&rule), &endpoint(), id, false, 1).is_err());
         assert_eq!(store.lock().as_ref().unwrap().rule_calls[&rule], 4);
         let answer = serde_json::json!({"usage":{"prompt_tokens":45,"completion_tokens":6,"cost":0.000123},"message":"secret-response"});
         store
@@ -514,7 +538,7 @@ mod tests {
         let store = Store::open(root.path());
         let rule = AutomationId::generate();
         let call = store
-            .begin(&rule, &endpoint(), Uuid::new_v4(), true, 1)
+            .begin(Some(&rule), &endpoint(), Uuid::new_v4(), true, 1)
             .unwrap();
         let restored = Store::open(root.path());
         let status = restored.lock();
@@ -532,7 +556,7 @@ mod tests {
         assert!(store.paused().is_err());
         let rule = AutomationId::generate();
         assert!(store
-            .begin(&rule, &endpoint(), Uuid::new_v4(), false, 1)
+            .begin(Some(&rule), &endpoint(), Uuid::new_v4(), false, 1)
             .is_err());
     }
 }

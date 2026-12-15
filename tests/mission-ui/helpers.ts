@@ -5,7 +5,7 @@
  * 모든 콜백은 window.__mockDaemon에 직접 접근하는 자기완결 함수다.
  */
 
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import type { DaemonClient } from "../../src/features/daemon/client";
 
 /** 첫 실행 셸 선택 모달이 뜨지 않게 기본 프로필 + 한국어를 미리 심는다. */
@@ -22,6 +22,16 @@ export async function prepare(page: Page): Promise<void> {
   });
   await page.goto("/");
   await expect(page.getByTestId("new-tab-button")).toBeVisible({ timeout: 20_000 });
+}
+
+/**
+ * 자동 입력의 규칙 카드는 한 줄로 접혀 있어 편집·삭제 같은 단추는 펼쳐야 보인다. `scope`는 카드나
+ * 그 상위 영역이다. 이미 펼쳐져 있으면 그대로 둔다.
+ */
+export async function expandRuleCard(scope: Locator | Page): Promise<void> {
+  const toggle = scope.locator(".automation-rule-toggle").first();
+  await expect(toggle).toBeVisible();
+  if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
 }
 
 interface HarnessApi {

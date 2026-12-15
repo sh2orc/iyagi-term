@@ -296,8 +296,13 @@ it("멈추는 중·보관된 작업의 입력창은 상태별 이유를 보이�
   expect(ui.container.querySelector<HTMLTextAreaElement>('[data-testid="lead-composer"]')!.disabled).toBe(false);
   expect(ui.container.querySelector<HTMLButtonElement>('[data-testid="lead-send"]')!.disabled).toBe(true);
   expect(ui.container.querySelector('[data-testid="composer-offline"]')?.textContent).toBe(t("missions.composer.lockedOffline"));
+  const offlineInput = ui.container.querySelector<HTMLTextAreaElement>('[data-testid="lead-composer"]')!;
+  const offlineNote = ui.container.querySelector<HTMLElement>('[data-testid="composer-offline"]')!;
+  expect(offlineNote.getAttribute("role")).toBe("status");
+  expect(offlineInput.getAttribute("aria-describedby")).toBe(offlineNote.id);
   ui.rerender(render(running, false));
   expect(ui.container.querySelector<HTMLButtonElement>('[data-testid="lead-send"]')!.disabled).toBe(false);
+  expect(offlineInput.hasAttribute("aria-describedby")).toBe(false);
   ui.unmount();
 });
 

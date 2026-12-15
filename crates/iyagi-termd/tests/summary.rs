@@ -105,6 +105,8 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
             base_url: format!("http://{address}/v1"),
             model: "summary-test".into(),
             api_key: None,
+            label: None,
+            mode: None,
         },
     )
     .unwrap();
@@ -241,6 +243,8 @@ fn configure_probe(
             base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: model.into(),
             api_key: None,
+            label: None,
+            mode: None,
         },
     )
     .unwrap();

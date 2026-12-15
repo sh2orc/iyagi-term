@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionController } from "../features/terminal/sessionController";
+import { NO_SEARCH_MATCH } from "../features/terminal/terminalSearch";
 import type { SessionSearchResult } from "../generated/SessionSearchResult";
 import { t } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
@@ -19,6 +20,8 @@ const clearSearchHighlights = vi.fn<SessionController["clearSearchHighlights"]>(
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   searchJournals.mockResolvedValue({ matches: [], truncated: false, sessions_scanned: 0 });
+  // 진짜 컨트롤러처럼 찾지 못한 결과를 돌려준다 — 입력하는 동안에도 찾므로 단추를 누르기 전에 불린다.
+  searchFocused.mockReturnValue(NO_SEARCH_MATCH);
   searchMatchRect.mockReturnValue(null);
   useWorkbenchStore.getState().openModal({ kind: "search" });
   host = document.createElement("div");
@@ -270,10 +273,125 @@ describe("찾기 옵션(대소문자 구분·정규식)", () => {
       .map(id => document.getElementById(id)?.textContent);
     expect(descriptions()).toEqual([t("search.hint"), t("search.invalidRegex")]);
     expect(document.getElementById(input.getAttribute("aria-errormessage")!)?.textContent).toBe(t("search.invalidRegex"));
+    // 고친 식은 Enter 없이 바로 다시 찾아 본다 — 표시가 지워지고 결과가 바로 보인다.
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
     edit("fail(ed)?");
+    expect(searchFocused).toHaveBeenLastCalledWith("fail(ed)?", "next", { caseSensitive: false, regex: true });
     expect(input.hasAttribute("aria-invalid")).toBe(false);
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.position", { index: 1, count: 1 }));
     expect(input.hasAttribute("aria-errormessage")).toBe(false);
     expect(descriptions()).toEqual([t("search.hint")]);
     act(() => option(1).click());
+  });
+});
+
+describe("입력하면서 찾기", () => {
+  const status = () => host.querySelector('[role="status"]')?.textContent ?? "";
+  const plain = { caseSensitive: false, regex: false };
+  /** 찾기 옵션은 앱이 켜져 있는 동안 기억되므로 앞선 시험이 남긴 켜진 옵션을 끈다. */
+  const plainFlags = (): void => {
+    for (const box of host.querySelectorAll<HTMLInputElement>('[role="group"] input[type="checkbox"]')) {
+      if (box.checked) act(() => box.click());
+    }
+  };
+
+  it("글자를 칠 때마다 바로 찾아 몇 개 중 몇 번째인지 알리고, Enter는 다음 일치로 간다", () => {
+    scope("scrollback");
+    plainFlags();
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 3 });
+    edit("alp");
+    expect(searchFocused.mock.calls).toEqual([["alp", "next", plain]]);
+    expect(status()).toBe(t("search.position", { index: 1, count: 3 }));
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
+    edit("alpha");
+    expect(searchFocused).toHaveBeenLastCalledWith("alpha", "next", plain);
+    expect(status()).toBe(t("search.position", { index: 1, count: 1 }));
+    // Enter는 같은 검색어의 다음 일치다.
+    searchFocused.mockReturnValue({ found: true, index: 2, count: 3 });
+    searchFocused.mockClear();
+    enter();
+    expect(searchFocused.mock.calls).toEqual([["alpha", "next", plain]]);
+    expect(status()).toBe(t("search.position", { index: 2, count: 3 }));
+    // 지워 빈 검색어가 되면 찾지 않고 알림도 비운다.
+    searchFocused.mockClear();
+    edit("");
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(status()).toBe("");
+    // 다시 같은 글자를 쳐도 찾는다.
+    edit("alpha");
+    expect(searchFocused).toHaveBeenCalledTimes(1);
+  });
+
+  it("기록 범위에서는 단추로만 찾는다", () => {
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
+    edit("build");
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(searchJournals).not.toHaveBeenCalled();
+  });
+
+  it("조합 중인 글자로는 찾지 않고 조합이 끝난 글자로 한 번만 찾는다", () => {
+    scope("scrollback");
+    plainFlags();
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "한글");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(status()).toBe("");
+    // WebKit: 조합이 끝난 마지막 input도 조합 중으로 온다 — compositionend에서 찾는다.
+    act(() => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "한글" })));
+    expect(searchFocused.mock.calls).toEqual([["한글", "next", plain]]);
+    expect(status()).toBe(t("search.position", { index: 1, count: 1 }));
+    // Chromium: 그 뒤 같은 글자의 input이 한 번 더 온다 — 다음 일치로 넘어가지 않게 다시 찾지 않는다.
+    edit("한글");
+    expect(searchFocused).toHaveBeenCalledTimes(1);
+  });
+
+  it("찾기 옵션을 바꾸면 친 검색어를 그 옵션으로 바로 다시 찾는다", () => {
+    scope("scrollback");
+    plainFlags();
+    const caseBox = host.querySelectorAll<HTMLInputElement>('[role="group"] input[type="checkbox"]')[0];
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
+    edit("Error");
+    searchFocused.mockClear();
+    act(() => caseBox.click());
+    expect(searchFocused.mock.calls).toEqual([["Error", "next", { caseSensitive: true, regex: false }]]);
+    expect(status()).toBe(t("search.position", { index: 1, count: 1 }));
+    act(() => caseBox.click());
+    expect(searchFocused).toHaveBeenLastCalledWith("Error", "next", plain);
+  });
+
+  it("입력 중 일치가 대화상자에 가려지면 일치에서 먼 쪽으로 비켜 서고, 글자를 더 쳐도 오락가락하지 않는다", () => {
+    scope("scrollback");
+    plainFlags();
+    edit("a");
+    const dialog = host.querySelector<HTMLElement>(".search-dialog")!;
+    let box = { left: 300, top: 80, right: 700, bottom: 350 };
+    vi.spyOn(dialog.closest<HTMLElement>(".modal")!, "getBoundingClientRect").mockImplementation(() =>
+      ({ ...box, x: box.left, y: box.top, width: box.right - box.left, height: box.bottom - box.top }) as DOMRect);
+    const below = () => dialog.classList.contains("below");
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
+    // 화면 위쪽 일치가 가려졌다 — 아래로.
+    searchMatchRect.mockReturnValue({ left: 390, top: 100, right: 470, bottom: 120 });
+    edit("al");
+    expect(below()).toBe(true);
+    edit("alp");
+    expect(below()).toBe(true);
+    // 가려지지 않는 일치 — 자리를 바꾸지 않는다.
+    searchMatchRect.mockReturnValue({ left: 10, top: 100, right: 90, bottom: 120 });
+    edit("alph");
+    expect(below()).toBe(true);
+    // 화면 아래쪽 일치가 아래 자리의 대화상자에 가려졌다 — 위로.
+    box = { left: 300, top: 390, right: 700, bottom: 650 };
+    searchMatchRect.mockReturnValue({ left: 390, top: 600, right: 470, bottom: 620 });
+    edit("alpha");
+    expect(below()).toBe(false);
+    // 찾지 못했으면 자리를 묻지 않는다.
+    searchMatchRect.mockClear();
+    searchFocused.mockReturnValue({ found: false, index: null, count: null });
+    edit("alphaz");
+    expect(searchMatchRect).not.toHaveBeenCalled();
+    expect(below()).toBe(false);
   });
 });

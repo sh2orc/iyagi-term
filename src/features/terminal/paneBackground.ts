@@ -1,7 +1,7 @@
 /**
  * 터미널 pane 배경색(pane마다 다르게).
  *
- * - 자동: 세션에서 감지된 에이전트(claude/codex/opencode/kimi, Claude가 GLM
+ * - 자동: 세션에서 감지된 에이전트(claude/codex/opencode/kimi/mcode, Claude가 GLM
  *   모델로 돌면 zai, MiniMax면 minimax)마다 색조(hue)를 정의한다. 배경은 **어두운 테마 배경보다
  *   한 단계 어두운 면**에 그 색조를 입힌 것이고, 밝은 테마에서도 같은 면을
  *   쓴다 — 밝은 테마에서 밝기를 끌어오면 파스텔 면이 되어 눈에 거슬린다는
@@ -20,14 +20,14 @@ import type { AgentStatus } from "../../generated/AgentStatus";
 import { agentDisplayId } from "./agentNames";
 import { DARK_THEME } from "./terminalPalette";
 
-export type AgentTintKey = "claude" | "zai" | "minimax" | "codex" | "opencode" | "kimi";
-export const AGENT_TINT_KEYS: readonly AgentTintKey[] = ["claude", "zai", "minimax", "codex", "opencode", "kimi"];
+export type AgentTintKey = "claude" | "zai" | "minimax" | "codex" | "opencode" | "kimi" | "mcode";
+export const AGENT_TINT_KEYS: readonly AgentTintKey[] = ["claude", "zai", "minimax", "codex", "opencode", "kimi", "mcode"];
 
 /**
  * 기본 색조 — 서로 확실히 구분되는 색상(hue)들. 여기서 쓰는 건 색상과
  * 채도뿐이고 밝기는 TINT_BASE_BACKGROUND에서 온다. 그래서 값이 밝아 보여도
- * 실제 배경은 어둡게 나온다(색상환 위치: 15°·256°·334°·157°·216°·44°로 여섯 방향에
- * 흩어 둔다).
+ * 실제 배경은 어둡게 나온다(색상환 위치: 15°·256°·334°·157°·216°·44°·86°로 일곱 방향에
+ * 흩어 둔다 — 86°는 Kimi 금색과 Codex 초록 사이 가장 넓은 자리다).
  */
 export const DEFAULT_AGENT_TINTS: Record<AgentTintKey, string> = {
   claude: "#e0521f", // Claude 테라코타
@@ -36,6 +36,7 @@ export const DEFAULT_AGENT_TINTS: Record<AgentTintKey, string> = {
   codex: "#06a86b", // Codex 초록
   opencode: "#1f6fe8", // OpenCode 파랑
   kimi: "#d9aa26", // Kimi 금색
+  mcode: "#89d723", // MiniMax Code 라임
 };
 
 /**
@@ -51,6 +52,7 @@ export const LEGACY_AGENT_TINTS: Readonly<Record<AgentTintKey, readonly string[]
   codex: ["#189a6c"],
   opencode: ["#3d7bd9"],
   kimi: [],
+  mcode: [],
 };
 
 /**

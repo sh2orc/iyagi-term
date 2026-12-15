@@ -50,6 +50,9 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page,
   const nextAction = card.getByRole("button", { name: /^한도 전환 자동 예약/ });
   await expect(nextAction).toBeEnabled();
   await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  // 상태 바로 뒤는 카드의 펼치기 단추다(한 줄 요약) — 그다음이 다음 동작이다.
+  await expect(card.locator(".automation-rule-toggle")).toBeFocused();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
   await expect(nextAction).toBeFocused();
   const focused = await card.locator("button:focus").elementHandle();
   await finish.evaluate(run => run("ok"));

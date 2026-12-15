@@ -64,7 +64,7 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
       <section className="hosts-card" aria-labelledby="hosts-list-title">
         <div className="host-local">
           <h3 id="hosts-list-title">{t("hosts.registered")} <span className="host-count">{hosts.length}</span></h3>
-          {hosts.length > 0 && <button type="button" disabled={busy} onClick={() => void run(() => manager.refresh())}>{t("hosts.refresh")}</button>}
+          <button type="button" disabled={busy} onClick={() => void run(() => manager.refresh())}>{t("hosts.refresh")}</button>
         </div>
         {hosts.length === 0 ? <p className="muted">{t("hosts.empty")}</p> : null}
         {hosts.map((host) => {

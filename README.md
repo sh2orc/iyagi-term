@@ -252,14 +252,24 @@ level, where the work actually runs:
   Switching tabs leaves the original terminal as the destination. A change in input ownership
   stops delivery.
   If the input line changes before typing starts, the writer drops the old response and uses
-  fresh context once input settles. Each new call counts toward the AI budget. Explicit stops
-  and uncertain writes never trigger an automatic replay.
+  fresh context once input settles. **FULL ACCESS has no per-rule AI call limit.** Retries and
+  fallback requests can incur additional costs. The writer retries rejected requests after
+  five minutes. For exhausted quotas it uses the provider's reset time when available.
+  Configured stop conditions still apply. Explicit stops and uncertain writes never trigger
+  an automatic replay.
 
-  The **AI calls left** meter on each rule expands to explain the count. All terminals in one
+  With FULL ACCESS off, the **AI calls left** meter explains the count. All terminals in one
   rule share 64 calls. Each request counts when it starts, so retries and fallback calls can
   raise usage above the number of terminal inputs. After the last call, the rule pauses when
   outstanding requests finish. Select **Resume** to start with 64 calls again. Clearing history
   or restarting the daemon preserves the remaining count.
+
+  At startup, the daemon resumes older FULL ACCESS rules targeting all terminals when the
+  history and counters confirm a budget pause. Manually paused rules stay paused.
+
+  A daemon restart ends rules that target chosen terminals. After **Resume** reopens them,
+  **Edit** on the rule has the terminals that resumed its targets selected in their place, so
+  checking them and saving restarts the rule. Targets not resumed yet must be picked by hand.
 
   Expand **AI work progress** to see the goal, completed work, remaining requirements, blockers,
   the reason for the selected step and the last five inputs. Only inputs submitted with Enter
@@ -268,7 +278,7 @@ level, where the work actually runs:
   The working summary and comparison history stay in daemon memory until you clear all recent
   history or restart the daemon.
 
-  **Suggest Git commits after completed milestones** is on for new AI writer rules. Edit existing
+  With FULL ACCESS off, new AI writer rules **Suggest Git commits after completed milestones**. Edit existing
   rules to opt in. The writer looks for fresh evidence on the next turn after submitting an input
   with Enter to a detected AI CLI. This requires structured model output and a Git checkout on a
   branch. Manual context and typed-only rules are excluded. Auto Input continues and keeps the latest
@@ -280,11 +290,12 @@ level, where the work actually runs:
   approving a **local commit**. You can review the remaining candidates with a new subject or dismiss
   the suggestion.
 
-  Under **FULL ACCESS**, turn on **Let AI approve local commits** to let this rule's AI writer
-  select files and a subject. This is off by default, including for copied rules. Existing rules
-  keep their settings. Recent terminal output must show completion and repository-relative paths.
-  Iyagi records the changes locally before calling the model and commits only explicitly selected
-  files whose contents still match. Remaining suggestions stay available for manual review.
+  Under **FULL ACCESS**, **Commit locally in Git after completed milestones** is on by default.
+  AI selects the files and subject without waiting for approval, even if an older rule had
+  delegation turned off. Turn off automatic commits to skip this feature. Recent terminal output
+  must show completion and repository-relative paths. Iyagi records the changes locally before
+  calling the model and commits only explicitly selected files whose contents still match.
+  It skips unverified changes and continues without opening a review.
   **AI approved** appears next to the resulting commit ID.
 
   Approval uses the existing terminal log without sending an additional diff. Whole-file commits
@@ -301,8 +312,9 @@ level, where the work actually runs:
   The writer requests one revision for repeated or vague instructions such as “keep going”.
   When commit suggestions are enabled, detected Git writes share that one revision attempt.
   If there is still no concrete step, or continuous mode gets two completion replies, it waits
-  without counting a send. FULL ACCESS continuous work retries NO_STEP every 60 seconds even without
-  new output. A hook-reported approval falls back to Enter when its menu is not recognized on screen.
+  without counting a send. FULL ACCESS retries NO_STEP after 60 seconds even without new output.
+  When continuous work is off, longer interval or idle settings take precedence.
+  A hook-reported approval falls back to Enter when its menu is not recognized on screen.
   Echoes and recognized status updates alone skip the next API call.
   After a wait, earlier logs remain available as background and only fresh output counts as
   new evidence. Fresh output and a matching trigger allow another attempt. **Draft now** requests one manually.

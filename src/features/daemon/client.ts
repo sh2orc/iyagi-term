@@ -25,6 +25,7 @@ import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleOutcome } from "../../generated/ScheduleOutcome";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { AutoContinueState } from "../../generated/AutoContinueState";
+import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
@@ -655,13 +656,13 @@ export interface DaemonClient {
   automationAiGet(): Promise<AutomationAiConfigResult>;
   /** 연결 저장(`automation.ai.set`). `api_key`가 없으면 저장된 키를 두고, ""면 지운다. */
   automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult>;
-  /** 연결과 키를 지운다(`automation.ai.clear`). */
-  automationAiClear(): Promise<AutomationAiConfigResult>;
+  /** 지정한 주소의 연결과 키를 지운다. 주소를 생략하면 현재 연결을 지운다. */
+  automationAiClear(params?: AutomationAiClearParams): Promise<AutomationAiConfigResult>;
   /** 저장된 연결로 짧게 불러 본다(`automation.ai.test` — 최대 30초쯤 걸린다). */
   automationAiTest(): Promise<AutomationAiTestResult>;
   /**
    * 이 주소에서 고를 수 있는 모델(`automation.ai.models` — OpenAI 호환 `/models`). 저장하지
-   * 않는다. `api_key`가 없으면 같은 서버에 저장된 키를 쓰고, ""면 키 없이 부른다.
+   * 않는다. `api_key`가 없으면 같은 API 주소의 키를 쓰고, ""면 키 없이 부른다.
    */
   automationAiModels(params: AutomationAiModelsParams): Promise<AutomationAiModelsResult>;
   /** 저널 전체 substring 검색(W2 — 스크롤백 밖 과거 출력). */

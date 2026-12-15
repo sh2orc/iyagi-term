@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { AutomationRule } from "../../src/generated/AutomationRule";
 import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdateParams";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 for (const stop of ["pause", "delete"] as const) {
   test(`다른 탭이 AI 규칙을 중단하면 다음 폴링 전에 작성 상태와 재시도를 해제한다 (${stop})`, async ({ page, context }) => {
@@ -72,6 +72,7 @@ for (const stop of ["pause", "delete"] as const) {
     await other.locator(".automation-button").click();
     await expect(remote).toContainText("AI가 다음 지시를 쓰는 중");
     if (stop === "delete") {
+      await expandRuleCard(remote);
       await remote.getByRole("button", { name: /^삭제/ }).press("Enter");
       await remote.getByRole("button", { name: /^한 번 더 누르면 삭제/ }).press("Enter");
       await expect(remote).toHaveCount(0);

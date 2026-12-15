@@ -1253,6 +1253,14 @@ impl MissionService {
                     .iter()
                     .find(|binding| binding.id == role.primary_binding_id)
                 {
+                    // The ranges `binding.save` holds; a binding stored
+                    // before that check keeps what it was saved with.
+                    if let Err(reason) = binding.resource_policy.validate() {
+                        return Err(Self::with_reason(
+                            MissionRpcError::new(MissionErrorCode::InvalidArgument, reason),
+                            "resource_policy",
+                        ));
+                    }
                     self.require_binding_capability(
                         binding,
                         term_core::mission::capability::role_kind(role.role),
@@ -1645,6 +1653,14 @@ impl MissionService {
             return Err(MissionRpcError::new(
                 MissionErrorCode::InvalidArgument,
                 "estimated run cost must be positive or null",
+            ));
+        }
+        // The ranges a terminal launch is held to: a zero slot or reservation
+        // would put this binding's runs outside the ledger's CPU and memory math.
+        if let Err(reason) = params.binding.resource_policy.validate() {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                reason,
             ));
         }
         if params

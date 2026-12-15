@@ -822,3 +822,43 @@ fn binding_save_rejects_raw_credentials_without_persisting_or_echoing_them() {
     assert!(listed["bindings"].as_array().unwrap().is_empty());
     daemon.kill();
 }
+
+/// A terminal launch refuses these policies; a mission binding must too, or
+/// its runs sit outside the ledger's CPU-slot and memory math.
+#[test]
+fn binding_save_rejects_the_resource_policies_a_terminal_launch_rejects() {
+    use term_contracts::ids::U64String;
+    use term_contracts::mission::types::Binding;
+    fn save(client: &mut Client, binding: &Binding) -> Result<Value, Value> {
+        client.request(
+            "binding.save",
+            json!({"request_id":uuid(),"expected_revision":"0","binding":binding}),
+        )
+    }
+    let rejected = |client: &mut Client, binding: &Binding, reason: &str| {
+        let error = save(client, binding).unwrap_err();
+        let encoded = format!("{error:?}");
+        assert!(encoded.contains("INVALID_ARGUMENT"), "{encoded}");
+        assert!(encoded.contains(reason), "{encoded}");
+    };
+    let mut daemon = DaemonProc::spawn("binding-resource-policy", None);
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut binding = iyagi_termd_lib::agent_runtime::fake::fake_binding();
+    binding.resource_policy.cpu_slots = 0;
+    rejected(&mut client, &binding, "cpu_slots out of 1..=1024");
+    binding.resource_policy.cpu_slots = 1;
+    binding.resource_policy.reservation_bytes = U64String::new(0).unwrap();
+    rejected(&mut client, &binding, "reservation_bytes must be positive");
+    binding.resource_policy.reservation_bytes = U64String::new(1 << 20).unwrap();
+    binding.resource_policy.memory_max_bytes = Some(U64String::new(0).unwrap());
+    rejected(
+        &mut client,
+        &binding,
+        "memory_max_bytes must be positive when set",
+    );
+    let listed = client.request("binding.list", json!({})).unwrap();
+    assert!(listed["bindings"].as_array().unwrap().is_empty());
+    binding.resource_policy.memory_max_bytes = None;
+    assert!(save(&mut client, &binding).is_ok());
+    daemon.kill();
+}

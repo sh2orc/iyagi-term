@@ -807,6 +807,126 @@ fn an_ai_writer_rule_sends_what_the_api_answers_until_it_says_done() {
 }
 
 #[test]
+fn ai_prompts_keep_terminal_context_and_history_separate() {
+    fn prompt(body: &Value) -> &str {
+        body["messages"][1]["content"].as_str().unwrap()
+    }
+    let plan = |name: &str| format!(
+        r#"{{"outcome":"success","evidence":"{name}-context passed","completed":"{name}-complete","remaining":"{name}-remaining","blocker":"","basis":"{name}-basis","task":"{name}-task","next":"{name}-step"}}"#
+    );
+    let ai = fake_ai(&[&plan("alpha"), &plan("beta"), "DONE", "DONE"]);
+    let daemon = spawn("automation-ai-context-isolation");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let alpha = live_echo_shell(&mut control);
+    let beta = live_echo_shell(&mut control);
+    for (session, marker) in [(&alpha, "alpha-context passed"), (&beta, "beta-context passed")] {
+        let (view, epoch) = attach_writer(&mut control, session);
+        send_input(&mut control, session, &epoch, &view, &format!("{marker}\r"));
+        wait_journal(&mut control, session, marker);
+    }
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "test" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [alpha.clone(), beta.clone()] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "writer": { "goal": "Review both terminals" },
+            "text": "", "submit": true, "full_access": true
+        }),
+    )
+    .unwrap();
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap();
+    let wait_for_calls = |count| {
+        let deadline = Instant::now() + SETTLE;
+        while ai.requests.lock().unwrap().len() < count {
+            assert!(Instant::now() < deadline, "only {} AI calls arrived", ai.requests.lock().unwrap().len());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for_calls(2);
+    let initial = ai.requests.lock().unwrap().clone();
+    assert_eq!(initial.len(), 2);
+    let mut alpha_step = None;
+    let mut beta_step = None;
+    for (index, (_, body)) in initial.iter().enumerate() {
+        let text = prompt(body);
+        let is_alpha = text.contains("alpha-context passed");
+        let is_beta = text.contains("beta-context passed");
+        assert_ne!(is_alpha, is_beta, "initial prompt mixes sessions: {text}");
+        assert!(text.contains("(none yet)"), "unexpected initial history: {text}");
+        let step = if index == 0 { "alpha-step" } else { "beta-step" };
+        if is_alpha {
+            assert!(alpha_step.replace(step).is_none(), "duplicate alpha context");
+        } else {
+            assert!(beta_step.replace(step).is_none(), "duplicate beta context");
+        }
+    }
+    let alpha_step = alpha_step.expect("alpha screen is missing");
+    let beta_step = beta_step.expect("beta screen is missing");
+    wait_journal(&mut control, &alpha, alpha_step);
+    wait_journal(&mut control, &beta, beta_step);
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        if list["rules"][0]["targets"].as_array().unwrap().iter().all(|target| target["in_flight"] != true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "first writes did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(750));
+
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap_or_else(|error| {
+            let state = control.request("automation.list", json!({}));
+            panic!("second fire failed: {error:?}; targets: {state:?}");
+        });
+    wait_for_calls(4);
+    let requests = ai.requests.lock().unwrap();
+    for (name, own_step, other_step) in [("alpha", alpha_step, beta_step), ("beta", beta_step, alpha_step)] {
+        let own_marker = format!("{name}-context passed");
+        let other_marker = if name == "alpha" { "beta-context passed" } else { "alpha-context passed" };
+        let matching: Vec<_> = requests[2..]
+            .iter()
+            .filter(|(_, body)| {
+                let text = prompt(body);
+                text.contains(&own_marker) && !text.contains(other_marker)
+            })
+            .collect();
+        assert_eq!(matching.len(), 1, "missing or mixed {name} prompt");
+        let text = prompt(&matching[0].1);
+        // 가짜 AI는 도착 순서대로 답한다 — 두 요청이 뒤바뀌어 오면 이 터미널이 받은 답은 다른 이름의 계획이다.
+        // 그 답의 완료 근거는 이 화면에 없어 완료 항목은 버려지므로, 받은 계획과 이름이 같을 때만 본다.
+        let own_plan = own_step.trim_end_matches("-step");
+        let other_plan = other_step.trim_end_matches("-step");
+        let mut expected = vec![own_step.to_string(), format!("{own_plan}-remaining")];
+        if own_plan == name {
+            expected.push(format!("{name}-complete"));
+        }
+        for expected in &expected {
+            assert!(text.contains(expected.as_str()), "{name} prompt lost its own context: {text}");
+        }
+        for unexpected in [other_step, &format!("{other_plan}-complete"), &format!("{other_plan}-remaining")] {
+            assert!(!text.contains(unexpected), "{name} prompt includes the other session: {text}");
+        }
+    }
+}
+
+#[test]
 fn retry_one_failed_ai_target_leaves_the_other_sent_target_untouched() {
     let ai = fake_ai(&["first-pane-draft", "HOLD", "HOLD", "second-pane-draft"]);
     let daemon = spawn("automation-ai-retry-target");
@@ -1441,6 +1561,111 @@ fn fire_now_deduplicates_across_connections_without_consuming_rejected_ids() {
     assert_eq!(ai.requests.lock().unwrap().len(), 2);
 }
 
+/// 받지 않은 터미널만 보내기: 터미널 하나만 보내고 받은 터미널에는 다시 가지 않는다. 텍스트 규칙에는 설정 버전이
+/// 없어 지금 보내기처럼 요청 ID 없이 보낸다. 대상이 없는 요청과 규칙에 없는 터미널은 거절하고, 예약된 대상과
+/// 받은 대상은 다시 예약하지 않는다.
+#[test]
+fn fire_unreceived_arms_one_terminal_and_never_resends_to_a_terminal_that_received() {
+    let daemon = spawn("fire-unreceived");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let first = live_echo_shell(&mut control);
+    let second = live_echo_shell(&mut control);
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [first.clone(), second.clone()] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "unreceived-once", "submit": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        rule["rule_revision"],
+        Value::Null,
+        "텍스트 규칙에는 설정 버전이 없다"
+    );
+    macro_rules! send {
+        ($params:expr) => {
+            control.request("automation.update", $params.clone())
+        };
+    }
+    let request = json!({
+        "rule_id": rule["rule_id"], "action": "fire_unreceived", "session_id": first
+    });
+
+    // 지정한 터미널 하나만 예약한다 — 다른 터미널은 받지 않는다.
+    send!(request).unwrap();
+    // 예약된(또는 이미 쓰는 중인) 대상은 다시 예약하지 않는다.
+    let queued = send!(request).unwrap_err();
+    assert_eq!(
+        queued["details"]["reason_code"], "automation_target_not_ready",
+        "{queued}"
+    );
+    let fired = wait_fired(&mut control, &["failed", "paused"]);
+    assert_eq!(fired["session_id"], first, "{fired}");
+    assert_eq!(fired["text"], "unreceived-once", "{fired}");
+    // 터미널 간격(3초)이 지나도 두 번 다시 가지 않는다 — 보낸 기록은 한 번뿐이고 다른 터미널에는 가지 않았다.
+    std::thread::sleep(Duration::from_millis(3_300));
+    let sent_count = |control: &mut Client, session: &str| {
+        control.request("automation.history", json!({})).unwrap()["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["change"] == "fired" && event["session_id"] == session)
+            .count()
+    };
+    assert_eq!(sent_count(&mut control, &first), 1);
+    assert_eq!(sent_count(&mut control, &second), 0);
+
+    // 받은 터미널에는 다시 보내지 않는다.
+    let refused = send!(request).unwrap_err();
+    assert_eq!(
+        refused["details"]["reason_code"], "automation_target_received",
+        "{refused}"
+    );
+    // 요청 ID는 버전이 있는 실행에만 쓴다 — 텍스트 규칙의 지금 보내기와 같다.
+    let mut versioned = request.clone();
+    versioned["request_id"] = json!(uuid_v4());
+    assert_eq!(send!(versioned).unwrap_err()["code"], "INVALID_ARGUMENT");
+    // 대상이 없는 요청과 규칙에 없는 터미널은 받지 않는다.
+    let mut no_target = request.clone();
+    no_target.as_object_mut().unwrap().remove("session_id");
+    assert_eq!(send!(no_target).unwrap_err()["code"], "INVALID_ARGUMENT");
+    let mut unknown = request.clone();
+    unknown["session_id"] = json!(uuid_v4());
+    let refused = send!(unknown).unwrap_err();
+    assert_eq!(refused["code"], "INVALID_ARGUMENT", "{refused}");
+    assert_eq!(
+        refused["details"]["reason_code"],
+        "automation_target_missing"
+    );
+
+    // 아직 받지 못한 다른 터미널은 보낸다.
+    let mut other = request.clone();
+    other["session_id"] = json!(second);
+    send!(other).unwrap();
+    let fired = wait_fired(&mut control, &["failed", "paused"]);
+    assert_eq!(fired["session_id"], second, "{fired}");
+    let list = control.request("automation.list", json!({})).unwrap();
+    let fires = |session: &str| {
+        list["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["rule_id"] == rule["rule_id"])
+            .and_then(|item| item["targets"].as_array())
+            .and_then(|targets| {
+                targets
+                    .iter()
+                    .find(|target| target["session_id"] == session)
+            })
+            .map(|target| target["fires"].clone())
+            .unwrap()
+    };
+    assert_eq!(fires(&first), 1);
+    assert_eq!(fires(&second), 1);
+}
+
 #[test]
 fn fire_now_claim_survives_restart_and_storage_failure_never_arms_a_target() {
     let dir = tempfile::tempdir().unwrap();
@@ -2060,6 +2285,55 @@ fn continuous_ai_keeps_firing_after_done_and_a_stored_cap_until_paused_or_stoppe
     let stopped = wait_change(&mut control, "target_done", &["fired"]);
     assert_eq!(stopped["reason_code"], "stop-phrase");
     wait_change(&mut control, "ended", &["fired"]);
+}
+
+#[test]
+fn continuous_ai_reaches_the_provider_again_after_a_no_step_wait() {
+    let ai = fake_ai(&["NO_STEP", "next-after-no-step"]);
+    let daemon = spawn("automation-continuous-no-step");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    attach_writer(&mut control, &session);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "test" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 10_000 },
+            "writer": { "goal": "Implement the milestones", "continuous": true },
+            "text": "", "submit": true, "full_access": true
+        }),
+    )
+    .unwrap();
+    let waiting = wait_change(&mut control, "held", &["fired", "failed", "paused"]);
+    assert_eq!(waiting["reason_code"], "ai-no-step");
+    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(65);
+    while ai.requests.lock().unwrap().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the scheduled retry never reached the local HTTP server"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let fired = wait_fired(&mut control, &["failed", "paused"]);
+    assert_eq!(fired["text"], "next-after-no-step");
+    assert_eq!(records(&mut control, &session, "next-after-no-step"), 1);
+    let requests = ai.requests.lock().unwrap();
+    assert!(requests[1].0.starts_with("POST /v1/chat/completions "));
+    drop(requests);
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "pause" }),
+        )
+        .unwrap();
 }
 
 /// AI가 지시를 쓰는 동안 그 터미널의 AI CLI가 끝나게 하고, 남은 맨 셸(echo)에 그 지시가 쳐졌는지

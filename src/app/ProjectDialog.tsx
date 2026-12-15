@@ -58,7 +58,9 @@ export function ProjectDialog() {
     }
   }, [confirm]);
   const dismiss = () => setConfirm(undefined);
-  const valid = !!name.trim() && metadataText(name) === name && new TextEncoder().encode(name.trim()).length <= 128;
+  const nameBytes = new TextEncoder().encode(name.trim()).length;
+  const nameTooLong = nameBytes > 128;
+  const valid = !!name.trim() && metadataText(name) === name && !nameTooLong;
   const save = async () => {
     if (pane && lang !== (pane.environment?.LANG ?? "")) {
       const environment = safeEnvironment({ ...pane.environment, LANG: lang });
@@ -78,9 +80,14 @@ export function ProjectDialog() {
     <p id="projects-hint" className="muted">{t("project.hint")}</p>
     <label htmlFor="project-name">{t("project.name")}
       <input id="project-name" ref={input} autoFocus autoComplete="off" value={name} maxLength={128} aria-invalid={!valid}
-        aria-describedby="project-name-help" onChange={e => { setName(e.target.value); setSaved(false); }} />
+        aria-describedby={`project-name-help${nameTooLong ? " project-name-length" : ""}`}
+        aria-errormessage={nameTooLong ? "project-name-length" : undefined}
+        onChange={e => { setName(e.target.value); setSaved(false); }} />
     </label>
     <small id="project-name-help">{t("project.nameHelp")}</small>
+    {nameTooLong ? <small id="project-name-length" className="setting-error" role="alert">
+      {t("project.nameTooLong", { bytes: nameBytes })}
+    </small> : null}
     {pane && <label htmlFor="project-locale">{t("project.locale")}
       <select id="project-locale" value={lang} onChange={e => { setLang(e.target.value); setSaved(false); }}>
         <option value="">{t("project.inherit")}</option>

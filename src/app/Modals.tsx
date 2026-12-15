@@ -567,6 +567,8 @@ function SearchDialog(): JSX.Element {
   // 지금 일치가 대화상자 밑에 깔리면 화면 반대쪽(위↔아래)으로 비켜 선다 — 그대로면 "1개 중 1번째"만 보이고 일치는 가려졌다.
   const [below, setBelow] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
+  // 입력으로 찾은 마지막 검색어 — 조합이 끝난 같은 글자가 두 번 들어와도 다음 일치로 넘어가지 않게.
+  const typed = useRef("");
   const journalRequest = useRef<object | null>(null);
   const journalResults = feedback?.kind === "results" ? feedback.result : null;
   const invalidRegex = feedback?.kind === "message" && feedback.key === "search.invalidRegex";
@@ -589,17 +591,37 @@ function SearchDialog(): JSX.Element {
     setFeedback(null);
     // 같은 검색어라도 옵션이 바뀌면 지난 강조는 다른 결과다.
     controller.clearSearchHighlights();
+    // 친 검색어가 있으면 그 옵션으로 바로 다시 찾는다 — 아직 그려지지 않은 새 옵션을 직접 넘긴다.
+    typed.current = "";
+    if (scope === "scrollback") searchAsTyped(query, next);
   };
-  const run = (direction: "next" | "previous") => {
-    const { found, index, count, invalidPattern } = controller.searchFocused(query, direction, flags);
+  /** 검색어로 찾아 결과를 알린다. 일치가 대화상자에 가려지면 그 일치의 화면 위치, 아니면 null. */
+  const execute = (term: string, direction: "next" | "previous", searchFlags: SearchFlags) => {
+    const { found, index, count, invalidPattern } = controller.searchFocused(term, direction, searchFlags);
     setFeedback(invalidPattern ? { kind: "message", key: "search.invalidRegex" }
       : found && index !== null && count !== null ? { kind: "position", index, count }
         : { kind: "message", key: found ? "search.found" : "search.none" });
     const match = found ? controller.searchMatchRect() : null;
     const box = dialogRef.current?.closest(".modal")?.getBoundingClientRect();
-    if (match && box && match.left < box.right && box.left < match.right && match.top < box.bottom && box.top < match.bottom) {
-      setBelow((current) => !current);
+    return match && box && match.left < box.right && box.left < match.right && match.top < box.bottom && box.top < match.bottom
+      ? match
+      : null;
+  };
+  const run = (direction: "next" | "previous") => {
+    // 가려진 채 다시 찾으면 반대쪽으로 — 누른 사람이 고른 자리다.
+    if (execute(query, direction, flags)) setBelow((current) => !current);
+  };
+  /** 입력하는 동안 바로 찾는다(브라우저·편집기의 찾기처럼) — Enter는 다음 일치로 간다. */
+  const searchAsTyped = (term: string, searchFlags: SearchFlags) => {
+    if (!term) {
+      typed.current = "";
+      return;
     }
+    if (term === typed.current) return;
+    typed.current = term;
+    const covered = execute(term, "next", searchFlags);
+    // 가려진 일치가 화면 위쪽이면 아래로, 아래쪽이면 위로 — 글자를 더 칠 때마다 오락가락하지 않게 일치 위치로만 정한다.
+    if (covered) setBelow(covered.top < window.innerHeight / 2);
   };
   const runJournal = async () => {
     const term = query.trim();
@@ -637,6 +659,13 @@ function SearchDialog(): JSX.Element {
           setFeedback(null);
           // 바뀐 검색어에 지난 검색어의 강조가 남지 않게 한다.
           controller.clearSearchHighlights();
+          // 조합 중(한글 등)에는 찾지 않는다 — 조합이 끝난 글자로 한 번만.
+          const composing = e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing;
+          if (scope === "scrollback" && !composing) searchAsTyped(e.target.value, flags);
+        }}
+        onCompositionEnd={(e) => {
+          // WebKit은 조합이 끝난 마지막 input도 조합 중으로 알린다.
+          if (scope === "scrollback") searchAsTyped(e.currentTarget.value, flags);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {

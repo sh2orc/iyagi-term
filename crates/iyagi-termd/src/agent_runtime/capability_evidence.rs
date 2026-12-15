@@ -531,12 +531,14 @@ pub fn claims_any(capabilities: &RuntimeCapabilities) -> bool {
     .any(|support| support.supported)
 }
 
+/// `thread/resume` was proven live, but the adapter never resumes a thread,
+/// so it is not claimed (the rule OpenCode's `cli_continue_proven_only` sets).
 fn codex_proven() -> RuntimeCapabilities {
     RuntimeCapabilities {
         structured_result: yes(),
         events: yes(),
         cancel: yes(),
-        resume: yes(),
+        resume: no_reason("cli_resume_proven_only"),
         steer: yes(),
         approval_reply: yes(),
         read_only: yes(),
@@ -547,12 +549,14 @@ fn codex_proven() -> RuntimeCapabilities {
     }
 }
 
+/// `--resume` was proven live as a second CLI process, but `start` never passes
+/// a session and the authenticated route refuses it, so it is not claimed.
 fn claude_proven() -> RuntimeCapabilities {
     RuntimeCapabilities {
         structured_result: yes(),
         events: yes(),
         cancel: no(),
-        resume: yes(),
+        resume: no_reason("cli_resume_proven_only"),
         steer: no_reason("print_mode_no_active_turn_steer"),
         approval_reply: no_reason("print_mode_no_approval_reply"),
         read_only: no(),
@@ -577,6 +581,8 @@ fn codex_macos_proven() -> RuntimeCapabilities {
     }
 }
 
+/// Both live sessions ran the CLI only (`opencode run`); the owned server's
+/// model listing is left to the local self-check, not claimed here.
 fn opencode_proven() -> RuntimeCapabilities {
     RuntimeCapabilities {
         structured_result: no_reason("cli_text_only_live_server_turn_pending"),
@@ -587,7 +593,7 @@ fn opencode_proven() -> RuntimeCapabilities {
         approval_reply: no(),
         read_only: no(),
         scoped_write: no(),
-        model_listing: yes(),
+        model_listing: no_reason("live_model_listing_pending"),
         usage: no_reason("live_usage_payload_pending"),
         native_terminal_attach: no_reason("server_process"),
     }
@@ -961,7 +967,7 @@ mod tests {
         let linux = capabilities_for(RuntimeKind::Codex, OS_LINUX, Some(CODEX_LINUX_VERSION));
         assert!(linux.structured_result.supported);
         assert!(linux.cancel.supported);
-        assert!(linux.resume.supported);
+        assert_eq!(linux.resume, no_reason("cli_resume_proven_only"));
         // A newer untested version resets to unknown.
         let newer = capabilities_for(RuntimeKind::Codex, OS_LINUX, Some("0.155.0"));
         assert_eq!(
@@ -1002,7 +1008,11 @@ mod tests {
         binding.experimental_version = Some(CODEX_LINUX_VERSION.into());
         let caps = capabilities_for_binding(&binding, OS_LINUX, Some(CODEX_LINUX_VERSION));
         assert_eq!(caps.events, yes());
-        assert_eq!(caps.resume, yes(), "evidence wins over the adapter table");
+        assert_eq!(
+            caps.resume,
+            no_reason(ADAPTER_NOT_IMPLEMENTED),
+            "bounded by the adapter table"
+        );
         assert_eq!(
             caps.scoped_write.reason_code.as_deref(),
             Some(EXPERIMENTAL_OPT_IN)
@@ -1230,7 +1240,11 @@ mod tests {
         );
         binding.local_evidence = Some(proven);
         let caps = capabilities_for_binding(&binding, OS_LINUX, Some("0.155.0"));
-        assert_eq!(caps.resume, yes_reason(VERSION_LINE), "shipped-only claim");
+        assert_eq!(
+            caps.resume,
+            no(),
+            "the line inherits only what the shipped entry claims"
+        );
         assert_eq!(
             caps.structured_result,
             yes_reason(VERSION_LINE),
@@ -1463,7 +1477,7 @@ mod tests {
     fn per_runtime_claim_sets_are_exact() {
         let claude = capabilities_for(RuntimeKind::Claude, OS_LINUX, Some(CLAUDE_LINUX_VERSION));
         assert!(claude.events.supported);
-        assert!(claude.resume.supported);
+        assert!(!claude.resume.supported);
         assert!(claude.usage.supported);
         assert!(!claude.cancel.supported);
         let oc = capabilities_for(
@@ -1471,7 +1485,30 @@ mod tests {
             OS_LINUX,
             Some(OPENCODE_LINUX_VERSION),
         );
-        assert!(oc.model_listing.supported);
+        assert_eq!(oc.model_listing, no_reason("live_model_listing_pending"));
         assert!(!oc.events.supported);
+    }
+
+    #[test]
+    fn shipped_evidence_never_claims_resume() {
+        // No adapter resumes a session (03 §6 table), so a live CLI resume
+        // stays out of every shipped entry; the version line inherits only those.
+        for runtime in [
+            RuntimeKind::Codex,
+            RuntimeKind::Claude,
+            RuntimeKind::Opencode,
+        ] {
+            assert!(!adapter_capabilities(runtime).resume.supported);
+            for os in [OS_WINDOWS, OS_LINUX, OS_MACOS] {
+                for version in evidence_versions(runtime, os) {
+                    assert!(
+                        !capabilities_for(runtime, os, Some(version))
+                            .resume
+                            .supported,
+                        "{runtime:?} {os} {version}: resume has no adapter path"
+                    );
+                }
+            }
+        }
     }
 }

@@ -80,3 +80,26 @@ test("Cmd+T로 새 탭을 열고 Cmd+1…9로 그 번째·마지막 탭으로 �
   await page.keyboard.type("ok");
   await expect.poll(() => typed(page)).toBe("ok");
 });
+
+test("탭 이름 편집은 Enter로만 저장하고 Escape는 취소하며 닫기 접근 이름도 갱신한다", async ({ page }) => {
+  await prepare(page);
+  const tab = page.getByRole("tab").first();
+  const original = (await tab.locator(".tab-title").textContent())!;
+
+  await tab.dblclick();
+  const editor = page.locator(".tab-title-input");
+  await expect(editor).toBeFocused();
+  await editor.fill("취소할 이름");
+  await editor.press("Escape");
+  await expect(editor).toHaveCount(0);
+  await expect(tab.locator(".tab-title")).toHaveText(original);
+  await expect(tab.locator(".tab-close")).toHaveAttribute("aria-label", `탭 닫기 · ${original}`);
+
+  await tab.dblclick();
+  await expect(editor).toBeFocused();
+  await editor.fill("새 이름");
+  await editor.press("Enter");
+  await expect(editor).toHaveCount(0);
+  await expect(tab.locator(".tab-title")).toHaveText("새 이름");
+  await expect(tab.locator(".tab-close")).toHaveAttribute("aria-label", "탭 닫기 · 새 이름");
+});

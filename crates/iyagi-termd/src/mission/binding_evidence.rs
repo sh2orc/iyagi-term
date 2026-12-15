@@ -301,6 +301,21 @@ impl MissionService {
         term_core::mission::capability::missing(&binding.capabilities, kind)
     }
 
+    /// What keeps a stored binding from giving a task a Run: a missing
+    /// capability, or a resource policy outside the launch ranges. The store
+    /// accepts such a policy, so a binding saved before `binding.save` held
+    /// policies to them keeps it; its Runs would hold a lease with no CPU or
+    /// memory share.
+    pub(super) fn missing_launch_support(
+        binding: &Binding,
+        kind: TaskKind,
+    ) -> Option<&'static str> {
+        if binding.resource_policy.validate().is_err() {
+            return Some("resource_policy");
+        }
+        Self::missing_binding_capability(binding, kind)
+    }
+
     pub(super) fn require_binding_capability(
         &self,
         binding: &Binding,
@@ -358,7 +373,7 @@ impl MissionService {
                     }) else {
                         continue;
                     };
-                    if Self::missing_binding_capability(binding, task.kind).is_none() {
+                    if Self::missing_launch_support(binding, task.kind).is_none() {
                         let mut task = task.clone();
                         task.state = TaskState::Ready;
                         task.blocked_code = None;

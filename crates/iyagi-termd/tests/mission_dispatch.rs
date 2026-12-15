@@ -713,3 +713,71 @@ fn cancelling_a_task_then_its_mission_reuses_the_same_cancel_intent() {
         MissionState::Stopping
     );
 }
+
+/// `binding.save` refuses a policy outside the launch ranges, but the store
+/// does not: a binding saved before that check keeps what it was saved with.
+/// A Run from it would hold a lease with no CPU or memory share.
+#[test]
+fn a_stored_binding_with_an_invalid_resource_policy_waits_until_it_is_saved_valid() {
+    for (field, invalid) in [("cpu_slots", json!(0)), ("reservation_bytes", json!("0"))] {
+        let rig = Rig::new();
+        let mut document = rig.storage.mission_bindings().unwrap().remove(0);
+        document["resource_policy"][field] = invalid;
+        rig.storage
+            .save_mission_binding(
+                Id::generate(),
+                "legacy-fixture",
+                &"c".repeat(64),
+                1,
+                document,
+                "2026-09-16T00:00:00Z".into(),
+            )
+            .unwrap();
+        let id = rig.seed(MissionState::Running, 1, 64);
+        assert_eq!(rig.service.dispatch_tick().unwrap(), 0, "{field}");
+        let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
+        assert!(snapshot.runs.is_empty(), "{field}");
+        assert_eq!(snapshot.tasks[0].attempt_count, 0);
+        assert_eq!(snapshot.mission.automatic_start_count, 0);
+        assert_eq!(
+            snapshot.tasks[0].blocked_code.as_deref(),
+            Some("capability_resource_policy"),
+            "{field}"
+        );
+        let revision = snapshot.mission.revision;
+        assert_eq!(rig.service.dispatch_tick().unwrap(), 0, "{field}");
+        assert_eq!(
+            workflow::load_entities(&rig.storage, &id)
+                .unwrap()
+                .mission
+                .revision,
+            revision,
+            "an unchanged invalid policy must not churn events"
+        );
+        // Saved valid again: the block lifts and the same task gets its Run.
+        let mut document = rig.storage.mission_bindings().unwrap().remove(0);
+        document["resource_policy"] = serde_json::to_value(&rig.binding.resource_policy).unwrap();
+        rig.storage
+            .save_mission_binding(
+                Id::generate(),
+                "legacy-fixture",
+                &"d".repeat(64),
+                2,
+                document,
+                "2026-09-16T00:00:00Z".into(),
+            )
+            .unwrap();
+        assert_eq!(rig.service.dispatch_tick().unwrap(), 1, "{field}");
+        let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
+        assert_eq!(snapshot.runs.len(), 1, "{field}");
+        assert_eq!(snapshot.tasks[0].blocked_code, None, "{field}");
+        assert_eq!(
+            snapshot.runs[0]
+                .binding_snapshot
+                .as_ref()
+                .unwrap()
+                .resource_policy,
+            rig.binding.resource_policy
+        );
+    }
+}

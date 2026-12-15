@@ -13,6 +13,7 @@ import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { normalizeHostId } from "../bridge/hostKeys";
 import type { DaemonClient } from "../daemon/client";
 import { auditText } from "./auditMask";
+import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
 import {
   automationDraftNeedsReview, automationReasonText, paneAutomationSummary, paneReviewTarget, specFullAccess, textPreview,
 } from "./automationSpec";
@@ -519,9 +520,10 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
   const reviewHint = reviewPreview === null ? ""
     : [reviewRule, t("automation.badge.held", { reason: automationReasonText(reviewReason, t) ?? reviewReason }),
       reviewPreview, reviewStale ? t("automation.review.stale") : ""].filter(Boolean).join(" · ");
+  // 아는 원인은 우리말 문구로, 모르는 문구는 데몬의 원문 그대로.
   const failureHint = failureDetail === null ? ""
     : [connectionReason ? t(`automation.reason.${connectionReason}`) : automationReasonText(failureReason, t) ?? failureReason,
-      failureDetail].filter(Boolean).join(" · ");
+      automationFailureCauseText(automationFailureCause(failureDetail), language) ?? failureDetail].filter(Boolean).join(" · ");
   const hint = [reviewHint, failureHint].filter(Boolean).join(" · ")
     || (connectionReason ? t(`automation.reason.${connectionReason}`)
       : heldReason ? t("automation.badge.held", { reason: automationReasonText(heldReason, t) ?? heldReason })

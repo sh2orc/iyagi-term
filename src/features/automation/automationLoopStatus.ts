@@ -17,6 +17,12 @@ export type AutomationFailureCause =
   | "rejected"
   | "max-tokens"
   | "no-response"
+  | "circuit-open"
+  | "interrupted"
+  | "echoed-credential"
+  | "deadline"
+  | "not-json"
+  | "invalid-plan"
   | "unknown";
 
 const CAUSES: Readonly<Record<string, AutomationFailureCause>> = {
@@ -27,11 +33,39 @@ const CAUSES: Readonly<Record<string, AutomationFailureCause>> = {
   "provider rejected the request": "rejected",
   "provider rejected max_tokens": "max-tokens",
   "no usable provider response": "no-response",
+  "provider circuit open": "circuit-open",
+  "provider request interrupted or audit unavailable": "interrupted",
+  "provider echoed a credential": "echoed-credential",
+  "model call deadline elapsed": "deadline",
+  "the API answered with something other than JSON": "not-json",
+  "invalid nested plan": "invalid-plan",
 };
 
 /** 실패 설명 한 줄 → 원인. */
 export function automationFailureCause(detail: string | null | undefined): AutomationFailureCause {
   return (detail == null ? undefined : CAUSES[detail.trim()]) ?? "unknown";
+}
+
+/** 원인별 문구 — 상단 바 단추와 pane 배지가 같은 말을 쓴다. */
+const CAUSE_TEXT: Record<Exclude<AutomationFailureCause, "unknown">, { ko: string; en: string }> = {
+  timeout: { ko: "AI 응답 시간이 초과됐습니다", en: "The AI request timed out" },
+  credentials: { ko: "AI 공급자 인증 정보를 확인하세요", en: "Check the AI provider credentials" },
+  "rate-limit": { ko: "AI 공급자 호출 한도에 걸렸습니다", en: "The AI provider rate limit was reached" },
+  unavailable: { ko: "AI 공급자가 일시적으로 응답하지 않습니다", en: "The AI provider is temporarily unavailable" },
+  rejected: { ko: "AI 공급자가 요청을 거절했습니다", en: "The AI provider rejected the request" },
+  "max-tokens": { ko: "AI 공급자가 max_tokens 파라미터를 거절했습니다", en: "The AI provider rejected the max_tokens parameter" },
+  "no-response": { ko: "AI 공급자가 사용할 수 있는 응답을 보내지 않았습니다", en: "The AI provider sent no usable response" },
+  "circuit-open": { ko: "AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다", en: "The AI provider kept failing, so calls rest for a moment" },
+  interrupted: { ko: "AI 요청이 중단되었거나 요청 기록을 남기지 못했습니다", en: "The AI request was interrupted, or its record could not be written" },
+  "echoed-credential": { ko: "AI 공급자 응답에 인증 정보가 들어 있어 받지 않았습니다", en: "The AI provider's answer contained a credential, so it was not used" },
+  deadline: { ko: "AI 응답이 마감 시간을 넘겨 중단했습니다", en: "The AI answer missed its deadline and was stopped" },
+  "not-json": { ko: "AI 공급자가 JSON이 아닌 응답을 보냈습니다", en: "The AI provider answered with something other than JSON" },
+  "invalid-plan": { ko: "AI가 보낸 계획 형식이 올바르지 않습니다", en: "The AI sent a plan in an unexpected shape" },
+};
+
+/** 실패 원인 문구. unknown이면 null — 호출자가 데몬의 원문을 보인다. */
+export function automationFailureCauseText(cause: AutomationFailureCause, language: "ko" | "en"): string | null {
+  return cause === "unknown" ? null : CAUSE_TEXT[cause][language];
 }
 
 export interface AutomationLoopStatus {
@@ -59,7 +93,7 @@ export function automationLoopStatus(rules: readonly AutomationRuleSnapshot[], n
     if (rule.status === "ended") continue;
     for (const target of rule.targets) {
       if (!failed(target)) continue;
-      if (status.failures === 0) status.cause = automationFailureCause(target.detail);
+      if (status.cause === "unknown") status.cause = automationFailureCause(target.detail);
       status.failures += 1;
       // 자동 재시도는 실행 중인 규칙이 다시 보낼 수 있는 대상에만 있다(보류·멈춤은 사람이 풀어야 한다).
       const next = rule.status === "active" && target.phase === "watching" ? target.next_fire_at_ms ?? null : null;

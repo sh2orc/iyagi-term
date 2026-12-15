@@ -15,6 +15,7 @@ import type { Role } from "../../generated/Role";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import type { TemplateSaveParams } from "../../generated/TemplateSaveParams";
 import { t, useI18nStore } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
 import { QuickSetup } from "./QuickSetup";
 import { click, flushAsync, renderUi, resetAllMissionState, setValue, type RenderHandle } from "./testSupport";
@@ -586,6 +587,36 @@ it("아직 동의가 없는 저장 연결에는 동의를 한 번 기록한다",
     await flushAsync();
     expect(stub.bindingSave).toHaveBeenCalledTimes(1);
     expect(stub.bindingSave.mock.calls[0][0]).toMatchObject({ expected_revision: "5", binding: { id: "binding-fresh", experimental_version: "2.1.300" } });
+    expect(onTeamCreated).toHaveBeenCalledTimes(1);
+  } finally { handle.unmount(); }
+});
+
+it("잘못된 자원 정책으로 저장된 기존 연결에는 동의를 기록하면서 정책을 기본값으로 바로잡는다", async () => {
+  // 데몬은 binding.save에서 범위 밖 resource_policy를 거절한다(LaunchPolicy::validate) — 저장에 같은 규칙을 걸어 재현한다.
+  const existing: Binding = { ...newBinding("claude"), id: "binding-legacy", revision: "5", label: "Claude", program: "/usr/local/bin/claude",
+    provider_id: "anthropic", model_id: "claude-opus-5", resource_policy: { ...newBinding().resource_policy, cpu_slots: 0 } };
+  const { stub, client } = stubClient({
+    runtimes: [detected({ runtime: "claude", version: "2.1.300", grade: "unverified", configured_model_id: "claude-opus-5", experimental_roles: [...allRoles] })],
+    bindings: [existing],
+    probe: binding => withCapabilities(binding, "experimental_opt_in"),
+  });
+  const store = stub.bindingSave;
+  stub.bindingSave = vi.fn(async (params: BindingSaveParams) => {
+    if (params.binding.resource_policy.cpu_slots < 1) throw new RpcClientError("INVALID_ARGUMENT", "cpu_slots out of 1..=1024");
+    return store(params);
+  });
+  const onTeamCreated = vi.fn();
+  const handle = renderUi(<QuickSetup client={client} onTeamCreated={onTeamCreated} />);
+  try {
+    await flushAsync();
+    const claude = card(handle, "Claude Code");
+    click(claude.querySelector("[data-testid=quick-setup-experimental-consent]")!);
+    await flushAsync(2);
+    click(button(claude, "missions.quickSetup.create"));
+    await flushAsync();
+    expect(claude.querySelector('[role="alert"]')?.textContent ?? "").not.toContain("INVALID_ARGUMENT");
+    expect(stub.bindingSave).toHaveBeenCalledTimes(1);
+    expect(stub.bindingSave.mock.calls[0][0]).toMatchObject({ expected_revision: "5", binding: { id: "binding-legacy", experimental_version: "2.1.300", resource_policy: newBinding().resource_policy } });
     expect(onTeamCreated).toHaveBeenCalledTimes(1);
   } finally { handle.unmount(); }
 });

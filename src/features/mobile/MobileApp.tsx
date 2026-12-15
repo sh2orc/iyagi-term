@@ -40,6 +40,7 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   // A removed host has no client any more: its terminals cannot be shown.
   const targets = openTargets.filter((target) => hosts.some((host) => host.host_id === target.hostId));
   const [selected, setSelected] = useState<string | null>(null);
+  const returnFocus = useRef<string | null>(null);
   const [touchStart, setTouchStart] = useState<{ x: number; y: number } | null>(null);
   const [foregroundRevision, setForegroundRevision] = useState(0);
   const registry = useMemo(() => new TerminalRegistry({
@@ -62,6 +63,14 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   };
   const index = targets.findIndex((target) => `${target.hostId}:${target.sessionId}` === selected);
   const current = index >= 0 ? targets[index] : null;
+
+  useLayoutEffect(() => {
+    const key = returnFocus.current;
+    if (current || key === null) return;
+    returnFocus.current = null;
+    const target = targets.findIndex(item => `${item.hostId}:${item.sessionId}` === key);
+    appRef.current?.querySelectorAll<HTMLButtonElement>(".mobile-open-terminal")[target]?.focus();
+  }, [current, targets]);
 
   useEffect(() => onForeground((awayMs) => {
     setForegroundRevision((revision) => revision + 1);
@@ -109,6 +118,7 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
           onClose={() => {
             // 홈으로 돌아가는 것은 터미널을 목록에서 닫는 동작이 아니다.
             // 다시 열 때는 스와이프로 전환할 때와 같이 읽기 상태에서 시작한다.
+            returnFocus.current = `${current.hostId}:${current.sessionId}`;
             setTargets((items) => items.map((item) =>
               item.sessionId === current.sessionId && item.hostId === current.hostId
                 ? { ...item, writer: false } : item));
@@ -322,7 +332,9 @@ function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
           <MobileHostWait entry={hostWaits[host.host_id]} />
           {snapshotErrors[host.host_id] ? <p role="alert">{snapshotErrors[host.host_id]}</p> : null}
           {errors[host.host_id] ? <p role="alert">{errors[host.host_id]}</p> : null}
-          <button type="button" className="primary" disabled={busy !== null} onClick={() => void launch(host)}>{t("mobile.newTerminal")}</button>
+          <button type="button" className="primary" disabled={busy !== null} aria-busy={busy === host.host_id} onClick={() => void launch(host)}>
+            {t(busy === host.host_id ? "mobile.creatingTerminal" : "mobile.newTerminal")}
+          </button>
           {snapshotErrors[host.host_id] ? <button type="button" onClick={() => {
             setSnapshotErrors((current) => ({ ...current, [host.host_id]: "" }));
             setSnapshotRetry((revision) => revision + 1);

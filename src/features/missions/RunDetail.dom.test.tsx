@@ -396,7 +396,9 @@ describe("RunDetail 활동", () => {
       await flushAsync();
       const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]");
       expect(log?.textContent).toBe("first\n");
-      expect(ui.container.textContent).toContain(t("missions.detail.activityError"));
+      const streamError = [...ui.container.querySelectorAll("p")]
+        .find(node => node.textContent === t("missions.detail.activityError"));
+      expect(streamError?.getAttribute("role")).toBe("alert");
       Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
       log!.scrollTop = 100;
       dispatch(log!, new Event("scroll"));

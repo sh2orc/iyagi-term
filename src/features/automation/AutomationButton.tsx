@@ -5,7 +5,7 @@ import { ControllerContext } from "../../app/controllerContext";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
-import { automationLoopStatus } from "./automationLoopStatus";
+import { automationFailureCauseText, automationLoopStatus } from "./automationLoopStatus";
 import { globalAutomationSummary } from "./automationSpec";
 import { useAutomationStore, confirmProviderPause } from "./automationStore";
 import "./automation.css";
@@ -18,16 +18,6 @@ const loopLabels = {
     budget: (remaining: number, limit: number) => `AI 호출 ${remaining}/${limit} 남음`,
     errorShort: (n: number) => `오류 ${n}`,
     low: "곧 멈춤",
-    cause: {
-      timeout: "AI 응답 시간이 초과됐습니다",
-      credentials: "AI 공급자 인증 정보를 확인하세요",
-      "rate-limit": "AI 공급자 호출 한도에 걸렸습니다",
-      unavailable: "AI 공급자가 일시적으로 응답하지 않습니다",
-      rejected: "AI 공급자가 요청을 거절했습니다",
-      "max-tokens": "AI 공급자가 max_tokens 파라미터를 거절했습니다",
-      "no-response": "AI 공급자가 사용할 수 있는 응답을 보내지 않았습니다",
-      unknown: "",
-    },
   },
   en: {
     failure: (n: number) => `${n} AI ${n === 1 ? "error" : "errors"}`,
@@ -35,16 +25,6 @@ const loopLabels = {
     budget: (remaining: number, limit: number) => `${remaining}/${limit} AI calls left`,
     errorShort: (n: number) => `${n} ${n === 1 ? "error" : "errors"}`,
     low: "pauses soon",
-    cause: {
-      timeout: "The AI request timed out",
-      credentials: "Check the AI provider credentials",
-      "rate-limit": "The AI provider rate limit was reached",
-      unavailable: "The AI provider is temporarily unavailable",
-      rejected: "The AI provider rejected the request",
-      "max-tokens": "The AI provider rejected the max_tokens parameter",
-      "no-response": "The AI provider sent no usable response",
-      unknown: "",
-    },
   },
 };
 
@@ -87,7 +67,7 @@ export function AutomationButton(): JSX.Element {
     summary.attention > 0 ? t("automation.attentionCount", { n: summary.attention }) : null,
     summary.unconfirmed > 0 ? t("automation.list.pauseUnconfirmed", { n: summary.unconfirmed }) : null,
     loop.failures > 0 ? copy.failure(loop.failures) : null,
-    loop.failures > 0 && loop.cause !== "unknown" ? copy.cause[loop.cause] : null,
+    loop.failures > 0 ? automationFailureCauseText(loop.cause, language) : null,
     loop.retryAtMs !== null ? copy.retryAt(new Date(loop.retryAtMs).toLocaleTimeString(language)) : null,
     loop.budgetRemaining !== null && loop.budgetLimit !== null ? copy.budget(loop.budgetRemaining, loop.budgetLimit) : null,
   ].filter(Boolean).join(" · ");

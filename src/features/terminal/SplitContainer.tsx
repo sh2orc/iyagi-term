@@ -47,7 +47,8 @@ export const SplitContainer = memo(function SplitContainer(props: { tabId: strin
   useEffect(() => {
     if (maximized !== null && maximized !== focusedLeafId) useMaximizedPane.setState({ leafId: null });
   }, [maximized, focusedLeafId]);
-  const onlyLeafId = maximized !== null && maximized === focusedLeafId && findLeaf(root, maximized) ? maximized : null;
+  const maximizedLeaf = maximized !== null && maximized === focusedLeafId ? findLeaf(root, maximized) : null;
+  const onlyLeafId = maximizedLeaf?.id ?? null;
   const visibleSessions = useWorkbenchStore(useShallow((state) => {
     if (!root) return [];
     return listLeaves(root)
@@ -71,8 +72,9 @@ export const SplitContainer = memo(function SplitContainer(props: { tabId: strin
   if (!root) return null;
   // 최대화한 창이 이 탭의 초점 창이면 그 창 하나로 채운다 — 나머지는 탭을 바꿀 때처럼 내린다.
   const paneCount = onlyLeafId ? leafCount(root) : 1;
+  const minimum = minSize(maximizedLeaf ?? root);
   return (
-    <div className="split-root">
+    <div className="split-root" style={{ minWidth: minimum.width, minHeight: minimum.height }}>
       {paneCount > 1 ? <TerminalPane leafId={maximized!} maximizedOf={paneCount} /> : <NodeView node={root} />}
     </div>
   );
@@ -89,6 +91,8 @@ const NodeView = memo(function SplitNodeView(props: { node: SplitNode }): JSX.El
     return <TerminalPane leafId={node.id} />;
   }
 
+  const firstMin = minSize(node.first);
+  const secondMin = minSize(node.second);
   const firstGrow = Math.max(1, Math.round(node.ratio * 10000));
   const secondGrow = Math.max(1, Math.round((1 - node.ratio) * 10000));
 
@@ -132,20 +136,20 @@ const NodeView = memo(function SplitNodeView(props: { node: SplitNode }): JSX.El
 
   return (
     <div ref={boxRef} className={`split split-${node.axis}`}>
-      <div className="pane-slot" style={{ flexGrow: firstGrow, flexShrink: 1, flexBasis: 0 }}>
+      <div className="pane-slot" style={{ flexGrow: firstGrow, minWidth: firstMin.width, minHeight: firstMin.height }}>
         <NodeView node={node.first} />
       </div>
       <Divider
         key={JSON.stringify([tabId, node.id])}
         axis={node.axis}
         ratio={node.ratio}
-        minFirst={node.axis === "row" ? minSize(node.first).width : minSize(node.first).height}
-        minSecond={node.axis === "row" ? minSize(node.second).width : minSize(node.second).height}
+        minFirst={node.axis === "row" ? firstMin.width : firstMin.height}
+        minSecond={node.axis === "row" ? secondMin.width : secondMin.height}
         onCommit={commitRatio}
         onReset={resetRatio}
         onKeyDown={onKeyDown}
       />
-      <div className="pane-slot" style={{ flexGrow: secondGrow, flexShrink: 1, flexBasis: 0 }}>
+      <div className="pane-slot" style={{ flexGrow: secondGrow, minWidth: secondMin.width, minHeight: secondMin.height }}>
         <NodeView node={node.second} />
       </div>
     </div>

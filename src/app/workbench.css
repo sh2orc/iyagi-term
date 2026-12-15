@@ -650,10 +650,9 @@ input[type="checkbox"]:focus-visible {
   min-height: 0;
 }
 
-/* A split node is always a flex child of .split-root or .pane-slot; without
-   grow it stays at its content width instead of filling the whole area. */
+/* 터미널 출력 폭과 무관하게 부모 슬롯의 가용 폭을 채운다. */
 .split {
-  flex: 1 0 auto;
+  flex: 1 1 0;
 }
 
 .split-row {
@@ -665,11 +664,10 @@ input[type="checkbox"]:focus-visible {
   flex-direction: column;
 }
 
-/* pane 최소 크기 유지 — 창이 더 작으면 바깥 .split-scroll이 스크롤된다. */
+/* 슬롯별 최소 크기는 하위 분할 구조에서 계산한다. */
 .pane-slot {
   display: flex;
-  min-width: 240px;
-  min-height: 144px;
+  flex: 1 1 0;
 }
 
 /* 경계선은 pane 카드 사이의 얇은 여백이다. 6px을 --border로 꽉 칠하면

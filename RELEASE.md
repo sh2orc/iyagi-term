@@ -5,6 +5,70 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.39 — 2026-12-15
+
+**FULL ACCESS** rules no longer have an AI call limit, auto input can keep several AI connections, and a
+text rule can send only to the terminals that have not received it yet. Read the first point if you use
+FULL ACCESS: it changes what a rule may cost.
+
+**Changed: no AI call limit under FULL ACCESS.** A FULL ACCESS rule no longer stops after 64 AI calls.
+Retries and fallback calls keep costing money until the rule stops or one of its stop conditions is met.
+A rejected request (address, model, credit) is retried after five minutes instead of stopping the rule, and
+an exhausted quota waits for the reset time the provider reports. FULL ACCESS rules for all terminals that
+had stopped on the 64-call budget resume when the new daemon starts; rules you paused yourself stay paused.
+Rules with FULL ACCESS off keep the 64-call budget.
+
+### Auto input
+
+- **Several AI connections.** Save more than one API address, each with its own key and an optional name,
+  and pick the one in use. Switching applies at once to every AI rule without its own address and checks
+  the connection. Keys stay in the daemon, one slot per connection.
+- **FULL ACCESS commits on its own.** Under FULL ACCESS, *Commit locally in Git after completed milestones*
+  is on by default and needs no approval. A file that also holds other changes is skipped and the rule
+  keeps going instead of waiting for a review. Nothing is pushed. With FULL ACCESS off, commit suggestions
+  work as before.
+- **Send only to terminals that have not received it.** When a text rule has already reached some of its
+  terminals, **Send now** warns that the others would get the text twice and offers **Send to unreceived
+  terminals only**. A terminal whose earlier send is still queued is left out instead of the whole request
+  being refused.
+- **After a daemon restart,** a rule aimed at chosen terminals ends. Once you resume those terminals,
+  **Edit** on the rule has the resumed terminals selected in their place; save to restart it.
+- When several terminals of one rule report the same event within five seconds, you get one toast and one
+  notification instead of one per terminal.
+- **Pause for review** and **Retry this terminal only** no longer fail when the rule changed in the
+  meantime, and a double click or a held key no longer confirms the delete, send-to-unreceived or AI-clear prompt by accident.
+- The rule search also finds condition text and terminal names.
+
+### Missions
+
+- A task whose connection has an invalid resource policy (CPU slots, reserved memory) waits with a message
+  that says how to fix it: re-save the connection in Settings › AI work and the task resumes by itself.
+- Requests of lower priority are no longer starved by a steady stream of gateway and urgent requests in
+  the shared resource ledger.
+
+### Terminals and app
+
+- Terminal search (Cmd+F / Ctrl+Shift+F) finds as you type; Enter goes to the next match.
+- **MiniMax Code** panes get their own background tint, and tinted panes are tinted down to the bottom edge
+  (no band in the theme color under the last line).
+- Keyboard: a pane's ⋯ menu returns focus to where you were when it closes, Tab reaches every button on
+  the Auto Input page in the macOS app (WebKit skipped them), and clearing the target selection keeps focus
+  in the list.
+- Tab close buttons are named after the tab, project names longer than 128 bytes are refused with a
+  message, and a draft whose terminal was closed is copied for you to paste.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. The changes
+  above need the new daemon. Restarting ends open terminals; agent conversations can be resumed from each
+  pane, and rules aimed at chosen terminals have to be re-saved as described above.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.39; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.39_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.39/IYAGI.Term_0.1.39_aarch64.dmg) | 30 MB (31,338,748 bytes) | `a4e53c31d01dd892ab581238d7c9f67f1be674192f79c099252e09703352b2b3` |
+
 ## 0.1.38 — 2026-12-15
 
 A small fix on top of [0.1.37](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.37): auto input works

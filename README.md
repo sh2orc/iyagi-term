@@ -27,9 +27,9 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.38](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.38)** (2026-12-15) —
-auto input works with newer OpenAI models (GPT-5 and later, o-series) again. Since
-[0.1.37](RELEASE.md), AI commits without approval are on by default in FULL ACCESS rules. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
+**Latest: [0.1.39](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.39)** (2026-12-15) —
+FULL ACCESS rules no longer have an AI call limit (mind the cost), auto input keeps several AI connections,
+and a text rule can send only to the terminals that have not received it. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,18 +43,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.38_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.38/IYAGI.Term_0.1.38_aarch64.dmg) | 30 MB | `2102f29ad90b8aa8669a25cf310b552fba63d3d921c0c5bff2e53a60b485355a` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.39_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.39/IYAGI.Term_0.1.39_aarch64.dmg) | 30 MB | `a4e53c31d01dd892ab581238d7c9f67f1be674192f79c099252e09703352b2b3` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
 The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
-0.1.29 through 0.1.38 are macOS-only until Windows catches up.
+0.1.29 through 0.1.39 are macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.38_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.39_aarch64.dmg
 ```
 
 ```powershell
@@ -719,7 +719,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.38** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.39** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

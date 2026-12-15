@@ -5,6 +5,25 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.41 — 2026-12-15
+
+A layout fix for split terminals on top of 0.1.40.
+
+- **Split panes share the window again.** In 0.1.40 a split could size itself to its content, so one
+  side of a split could take more than its share of the window. Panes now fill their slot by the
+  divider ratio, whatever the terminal output's width.
+- Minimum pane sizes come from the split tree: each slot reserves room for the panes nested inside
+  it, and a maximized pane needs only its own minimum. When the window is smaller than the layout
+  needs, the split area scrolls instead of squeezing panes.
+- The daemon's code did not change, so restarting it is optional. Settings › General may still mark it as
+  outdated because the version number changed; a restart ends the open terminals.
+- The macOS DMG is signed with Developer ID, notarized and stapled. There are no Windows installers
+  for 0.1.41; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.41_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_aarch64.dmg) | 30 MB (31,369,367 bytes) | `108f39f0c88047231e35b807c7447871234cbb7553e0dd6e2ce57be342115e99` |
+
 ## 0.1.40 — 2026-12-15
 
 Switching a terminal to **Kimi** now opens an interactive Kimi tab, auto input no longer types twice when a

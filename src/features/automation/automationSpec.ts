@@ -327,6 +327,7 @@ export function contextFailureText(reason: string | null | undefined, t: TFunc):
     case "ai-budget": return t("automation.reason.ai-budget");
     case "ai-rejected": return t("context.rejected");
     case "ai-max-tokens": return t("context.maxTokens");
+    case "ai-empty-reply": return t("automation.reason.ai-empty-reply");
     case "ai-error": return t("context.failed");
     default: return null;
   }
@@ -338,6 +339,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
   switch (reason) {
     case "ai-request-superseded":
       return t("automation.error.rejected.automation_request_superseded");
+    case "delivery-unconfirmed":
+      return t("schedule.reason.delivery-unconfirmed");
     case "approval-pending":
     case "agent-waiting":
     case "secret-prompt":
@@ -380,6 +383,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "writer-queued":
     case "ai-writing":
     case "ai-error":
+    case "ai-empty-reply":
     case "ai-hold":
     case "ai-done":
     case "ai-not-configured":

@@ -12,10 +12,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DaemonClient } from "../daemon/client";
 import { useI18n } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import { normalizeHostId } from "../bridge/hostKeys";
 import { SettingRow } from "./controls";
 import type { SettingsItemDef } from "./schema";
 
 type Phase = "idle" | "confirm" | "restarting" | "done" | "failed";
+
+function RestartImpact(): JSX.Element {
+  const { t } = useI18n();
+  const count = useWorkbenchStore(({ panes }) => {
+    const sessions = new Set<string>();
+    for (const pane of Object.values(panes)) {
+      if (!pane.sessionId || normalizeHostId(pane.hostId) !== "local") continue;
+      if (pane.phase === "live" || pane.phase === "replaying") sessions.add(pane.sessionId);
+    }
+    return sessions.size;
+  });
+  return <p role="status">{t("settings.item.daemonRestart.connected", { count })}</p>;
+}
 
 export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; client: DaemonClient }): JSX.Element {
   const { t } = useI18n();
@@ -33,7 +48,8 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
   const refresh = useCallback(async () => {
     try {
       const status = await client.transportStatus?.();
-      setOutdated(status ? status.daemonOutdated : null);
+      // 연결 해제 시 브리지가 daemonOutdated를 false로 초기화하므로 버전은 알 수 없다.
+      setOutdated(status?.controlAlive ? status.daemonOutdated : null);
     } catch {
       // 재연결 중이면 상태를 모른다 — 상태 줄을 비운다.
       setOutdated(null);
@@ -78,6 +94,7 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
           {phase === "confirm" ? (
             <>
               <p>{t("settings.item.daemonRestart.confirm")}</p>
+              <RestartImpact />
               <div className="daemon-restart-actions">
                 {/* 모든 터미널이 끝나는 동작이라 초점은 안전한 쪽(취소)에 둔다. */}
                 <button type="button" autoFocus onClick={() => { returnFocus.current = true; setPhase("idle"); }}>

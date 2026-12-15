@@ -131,6 +131,27 @@ test("검증 실패와 승인 후 수정, 게시 응답 유실 시 자동 재요
   await expect(panel.getByRole("status")).toContainText("저장된 초안 없음");
 });
 
+test("실행 우선순위만 바꾼 초안도 승인 전에 기존 기본값과 변경값을 표시한다", async ({ page }) => {
+  const panel = await open(page);
+  await panel.getByLabel("버전 규칙 이름").fill("순서 검토");
+  await panel.getByLabel("목표 프롬프트").fill("현재 작업 검토");
+  await panel.getByRole("button", { name: "버전 초안 저장" }).click();
+  await approve(panel);
+  await publish(panel);
+  await page.evaluate(async () => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const [{ rule_id }] = (await client.automationList()).rules;
+    const { current, revision } = await client.automationVersions({ action: "read", rule_id });
+    await client.automationVersions({ action: "save", rule_id, revision, spec: { ...current!, priority: 7 } });
+  });
+  await panel.getByRole("button", { name: "버전 다시 조회" }).click();
+  await panel.getByRole("button", { name: "초안 검증" }).click();
+  await panel.getByRole("button", { name: "변경사항 비교" }).click();
+  const diff = panel.getByRole("region", { name: "게시 전 변경사항" });
+  await expect(diff.locator("dt")).toHaveText(["실행 우선순위"]);
+  await expect(diff.locator("dd")).toHaveText(["현재 0", "게시 예정 7"]);
+});
+
 test("작성 폼에서 초안을 가져와도 저장 도중 새로 편집한 목표와 실행 중인 규칙은 바꾸지 않는다", async ({ page }) => {
   const panel = await open(page);
   await panel.locator("summary").press("Enter");
@@ -163,7 +184,7 @@ test("작성 폼에서 초안을 가져와도 저장 도중 새로 편집한 목
   await expect(panel.locator(".version-diff")).not.toContainText("다음 작업 검토");
 });
 
-async function startPilot(page: Page, mode: "manual" | "promote" | "rollback" = "manual") {
+async function startPilot(page: Page, mode: "manual" | "promote" | "rollback" = "manual", observeSeconds = 1) {
   const panel = await open(page, true);
   await panel.getByLabel("버전 규칙 이름").fill("단계 검토");
   await panel.getByLabel("목표 프롬프트").fill("첫 번째 설정");
@@ -181,7 +202,7 @@ async function startPilot(page: Page, mode: "manual" | "promote" | "rollback" = 
   await expect(boxes.nth(1)).toBeDisabled();
   const start = group.getByRole("button", { name: "소량 배포 시작" });
   await expect(start).toBeDisabled();
-  await group.getByLabel("최소 관찰 시간(초)").fill("1");
+  await group.getByLabel("최소 관찰 시간(초)").fill(String(observeSeconds));
   if (mode !== "manual") {
     await group.getByRole("checkbox", {name:"관찰 후 자동 승격·롤백 사용"}).press("Space");
     await expect(group).toContainText("남은 전송 한도");
@@ -213,6 +234,18 @@ async function startPilot(page: Page, mode: "manual" | "promote" | "rollback" = 
   await expect(panel).not.toContainText("never-copy-the-key");
   return panel;
 }
+
+test.describe("단계적 배포 시각", () => {
+  test.use({ timezoneId: "America/New_York" });
+
+  test("서머타임 종료로 같은 시각이 반복돼도 배포 상태 변경과 관찰 종료를 구별한다", async ({ page }) => {
+    await page.clock.setFixedTime(new Date("2026-11-01T05:30:00Z"));
+    const panel = await startPilot(page, "manual", 3600);
+    const rollout = panel.getByRole("region", { name: "단계적 배포" });
+    await expect(rollout).toContainText("배포 상태 변경 2026. 11. 1. 오전 1:30:00 GMT-04:00");
+    await expect(rollout).toContainText("2026. 11. 1. 오전 1:30:00 GMT-05:00 이후");
+  });
+});
 
 test("소량 배포의 입력 성공을 관찰하고 전체 확대 후 이전 버전으로 즉시 복구한다", async ({page}) => {
   const panel = await startPilot(page);

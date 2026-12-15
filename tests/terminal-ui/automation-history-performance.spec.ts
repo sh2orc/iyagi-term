@@ -44,24 +44,31 @@ test("긴 기록을 읽으며 AI 목표를 입력해도 관련 제안의 전송 
   // 매 입력마다 새 데몬 스냅샷을 적용한다. 처리 시간 대신 무관한 기록의 시각을 다시 그렸는지 센다.
   const probe = await page.evaluateHandle(async () => {
     const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
-    const format = Date.prototype.toLocaleString;
-    let count = 0;
-    Date.prototype.toLocaleString = function (...args) {
-      if (+this >= 3802 && +this <= 4000) count++;
-      return format.apply(this, args);
-    };
+    const prototype = Intl.DateTimeFormat.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, "format")!;
+    const times: number[] = [];
+    Object.defineProperty(prototype, "format", {
+      ...descriptor,
+      get() {
+        const format = descriptor.get!.call(this);
+        return (ms?: number | Date) => {
+          times.push(Number(ms));
+          return format(ms);
+        };
+      },
+    });
     return {
       async refresh() {
         await useAutomationStore.getState().refresh(window.__mockDaemon!.client);
         await new Promise(requestAnimationFrame);
       },
       finish() {
-        Date.prototype.toLocaleString = format;
-        return count;
+        Object.defineProperty(prototype, "format", descriptor);
+        return times;
       },
     };
   });
-  let redraws: number;
+  let redraws: number[];
   try {
     for (const letter of "review") {
       await page.keyboard.press(letter);
@@ -75,11 +82,13 @@ test("긴 기록을 읽으며 AI 목표를 입력해도 관련 제안의 전송 
   await expect(goal).toHaveValue("review");
   await expect(expanded).toContainText("터미널에 입력을 보냈습니다");
   await expect(expanded.locator("ol li")).toHaveCount(2);
-  expect(redraws).toBe(0);
+  expect(redraws).toContain(6000);
+  expect(redraws.filter(ms => ms >= 3802 && ms <= 4000)).toHaveLength(0);
 });
 
 test("확장한 실패 기록은 규칙 검색 시 전체 기록을 다시 찾지 않는다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.evaluate(async () => {
     const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
     const sessionId = Object.values(useWorkbenchStore.getState().panes)[0]?.sessionId;

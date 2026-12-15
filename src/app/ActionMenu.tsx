@@ -98,8 +98,8 @@ function hangulInitial(label: string): string | null {
 }
 
 /** 현재 항목 다음부터 돌며 label이 그 글자(또는 한글 초성)로 시작하는 첫 항목(대소문자 무시). */
-export function menuTypeAheadIndex(
-  items: readonly ActionMenuItem[],
+export function menuTypeAheadIndex<T extends Pick<ActionMenuItem, "label" | "disabled">>(
+  items: readonly T[],
   currentIndex: number | null,
   char: string,
 ): number | null {
@@ -178,6 +178,7 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
     enabledItems(menuRef.current)[0]?.focus();
     const dismiss = () => onCloseRef.current();
     const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") dismiss();
     };
     window.addEventListener("mousedown", dismiss);
@@ -200,10 +201,19 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
       aria-label={label}
       // 작은 창에서 항목이 화면 밖으로 잘리지 않게 메뉴 자체를 스크롤한다.
       style={{ left: x, top: y, maxHeight: `calc(100vh - ${VIEWPORT_MARGIN_PX * 2}px)`, overflowY: "auto", boxSizing: "border-box" }}
+      // 비활성 단추에는 mousedown이 오지 않는다. 항목 사이 여백과 함께 pointerdown에서 초점 이탈을 막는다.
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        if (event.target === event.currentTarget || (event.target instanceof Element && event.target.closest("button:disabled"))) {
+          event.preventDefault();
+        }
+      }}
       // 메뉴 안의 mousedown이 window까지 올라가면 자기 자신을 닫는다.
       onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
+        // 한글 조합의 글자·Enter·Esc는 메뉴 단축키가 아니라 입력기에 맡긴다.
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         // 규칙은 항목 index로 굴린다 — 렌더 순서와 버튼 순서가 같으므로 그대로 초점에 옮긴다.
         const buttons = Array.from(
           menuRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]') ?? [],
@@ -217,6 +227,8 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
         if (action.kind === "focus") {
           buttons[action.index]?.focus();
         } else if (action.kind === "activate") {
+          // 메뉴를 연 키를 누르고 있어도 첫 항목을 바로 실행하지 않는다.
+          if (event.repeat) return;
           const item = items[action.index];
           if (item) {
             // 클릭과 같은 차례 — 먼저 닫는다.

@@ -5,6 +5,16 @@ const KiB = 1024;
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
 
+describe("formatBytesPerSec", () => {
+  it("distinguishes slow transfers from idle and unavailable graph samples", () => {
+    expect(formatBytesPerSec(null)).toBe("—");
+    expect(formatBytesPerSec(0)).toBe("0 B/s");
+    expect(formatBytesPerSec(1 / 4)).toBe("<1 B/s");
+    expect(formatBytesPerSec(0.99)).toBe("<1 B/s");
+    expect(formatBytesPerSec(1)).toBe("1 B/s");
+  });
+});
+
 describe("formatGiB", () => {
   it("keeps the existing unit choices", () => {
     expect(formatGiB(null)).toBe("—");

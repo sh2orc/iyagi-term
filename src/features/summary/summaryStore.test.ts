@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadHostSummaries, startSummarySync, summaryFor, summarySendGuard, useSummaryStore } from "./summaryStore";
+import { loadHostSummaries, refreshSummary, startSummarySync, summaryFor, summarySendGuard, useSummaryStore } from "./summaryStore";
 import type { DaemonClient, DaemonEventListener } from "../daemon/client";
 import { useNotificationStore } from "../notifications/notificationStore";
 import type { SummaryRecord } from "../../generated/SummaryRecord";
@@ -22,6 +22,65 @@ describe("summary store", () => {
     expect(summaryFor("host-a", "session")?.source_seq).toBe("4");
     expect(summaryFor("host-b", "session")?.source_seq).toBe("4");
     expect(Object.keys(useSummaryStore.getState().records).sort()).toEqual(["host-a:session", "host-b:session"]);
+  });
+
+  it("invalidates even a first read on session removal without blocking another host or a later read", async () => {
+    const client = { summaryList: async () => ({ items: [record()] }) } as DaemonClient;
+    const first = refreshSummary(client, "host-a", "session");
+    const other = loadHostSummaries(client, "host-b", ["session"]);
+    useSummaryStore.getState().forget("host-a", "session");
+    await expect(first).rejects.toThrow("summary unavailable");
+    await other;
+    expect(summaryFor("host-a", "session")).toBeNull();
+    expect(summaryFor("host-b", "session")).toEqual(record());
+    await expect(refreshSummary(client, "host-a", "session")).resolves.toEqual(record());
+  });
+
+  it("keeps a concurrent change without losing stale output or a newer summary", async () => {
+    const store = useSummaryStore.getState();
+    store.upsert("local", record());
+    const old = { ...record(), stale: true };
+    const latest = { ...record(), updated_at_ms: 20, source_seq: "8", summary: "complete" };
+    const client = { summaryList: vi.fn().mockResolvedValueOnce({ items: [old] })
+      .mockResolvedValueOnce({ items: [latest] }) } as unknown as DaemonClient;
+    const read = refreshSummary(client, "local", "session");
+    store.upsert("local", { ...record(), enabled: false });
+    await expect(read).resolves.toMatchObject({ enabled: false, stale: true });
+    const next = refreshSummary(client, "local", "session");
+    store.upsert("local", record());
+    await expect(next).resolves.toEqual(latest);
+  });
+
+  it.each([true, false])("prefers the later list request for the same summary (older resolves first: %s)", async olderFirst => {
+    let finishOlder!: () => void;
+    const older = new Promise(resolve => { finishOlder = () => resolve({ items: [record()] }); });
+    const latest = { ...record(), enabled: false };
+    const client = { summaryList: vi.fn().mockReturnValueOnce(older)
+      .mockResolvedValueOnce({ items: [latest] }) } as unknown as DaemonClient;
+    const first = loadHostSummaries(client, "local", ["session"]);
+    if (olderFirst) finishOlder();
+    const second = loadHostSummaries(client, "local", ["session"]);
+    await second;
+    if (!olderFirst) finishOlder();
+    await first;
+    expect(summaryFor("local", "session")).toEqual(latest);
+  });
+
+  it.each([true, false])("keeps the suggestion for newer output after a clock rollback (older resolves first: %s)", async olderFirst => {
+    const old = { ...record(), source_seq: "9", updated_at_ms: 200, suggested_input: "echo old" };
+    const latest = { ...record(), source_seq: "10", updated_at_ms: 100, suggested_input: "echo latest" };
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    const client = { summaryList: async () => {
+      await delayed;
+      return { items: [old] };
+    } } as DaemonClient;
+    const read = loadHostSummaries(client, "local", ["session"]);
+    if (!olderFirst) useSummaryStore.getState().upsert("local", latest);
+    release();
+    await read;
+    if (olderFirst) useSummaryStore.getState().upsert("local", latest);
+    expect(summaryFor("local", "session")).toEqual(latest);
   });
 
   it("marks a cached draft stale when its session emits new output", async () => {

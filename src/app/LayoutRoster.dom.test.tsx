@@ -54,6 +54,27 @@ describe("배치 편집 터미널 목록 검색", () => {
     expect(dragPlaced).toHaveBeenCalledWith("p1", expect.anything());
   });
 
+  it("배치 여부와 관계없이 화면에 보이는 축약 경로와 원본 경로를 모두 찾는다", () => {
+    const windowsPath = "C:\\work\\Billing\\Frontend";
+    const paths = { ...roster, placed: [{ ...roster.placed[0], cwd: windowsPath }] };
+    act(() => root.render(<LayoutRosterView roster={paths} />));
+    const placed = '[data-layout-roster-leaf="p1"]';
+    const unplaced = '[data-layout-roster-session="s1"]';
+    expect(host.querySelector(placed)?.textContent).toContain("…/Billing/Frontend");
+    expect(host.querySelector(unplaced)?.textContent).toContain("…/src/web");
+
+    for (const query of ["billing/frontend", "…/Billing/Frontend", windowsPath]) {
+      filter(query);
+      expect(host.querySelector(placed), query).not.toBeNull();
+      expect(host.querySelector(unplaced), query).toBeNull();
+    }
+    filter("…/src/web");
+    expect(host.querySelector(placed)).toBeNull();
+    expect(host.querySelector(unplaced)).not.toBeNull();
+    filter("");
+    expect(host.querySelectorAll("li")).toHaveLength(2);
+  });
+
   it("macOS의 NFD 한글 경로·제목도 입력기 검색어(NFC)로 찾는다", () => {
     const korean: LayoutRoster = {
       unplaced: [{ sessionId: "s2", workloadId: "w2", title: "빌드".normalize("NFD"), cwd: "/work/프로젝트".normalize("NFD"), state: "RUNNING", agent: null }],

@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { AutomationCommitAction } from "../../generated/AutomationCommitAction";
 import type { AutomationCommitProposal } from "../../generated/AutomationCommitProposal";
 import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
@@ -62,7 +62,12 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
 }) {
   const { t } = useI18n();
   const id = useId();
-  const [message, setMessage] = useState(proposal.message);
+  const section = useRef<HTMLElement>(null);
+  const editor = useRef<HTMLInputElement>(null);
+  const [edit, setEdit] = useState<{ text: string; pending: boolean } | null>(null);
+  // 보이지 않는 문자만 있는 제안은 비워 두되, 실제 문구의 결합 문자 등은 보존한다.
+  const suggestion = /[^\s\p{Default_Ignorable_Code_Point}]/u.test(proposal.message) ? proposal.message : "";
+  const message = edit?.text ?? suggestion;
   const [preview, setPreview] = useState<Preview | null>(null);
   const [page, setPage] = useState<Page | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
@@ -81,13 +86,27 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
     setError(null);
   }
 
-  useEffect(() => {
+  // A new milestone invalidates the diff and ticket, but not the user's subject.
+  // A completed commit starts a separate review (keyed by last_commit).
+  useLayoutEffect(() => {
+    setEdit(null);
+  }, [client, ruleId, sessionId]);
+
+  useLayoutEffect(() => {
     close();
     setBusy(false);
     setFinished(null);
-    setMessage(proposal.message);
+    setEdit(current => current && {
+      text: current.text,
+      pending: !!suggestion && current.text !== suggestion,
+    });
     return () => { active.current = null; };
-  }, [client, ruleId, sessionId, proposal.id, proposal.message]);
+  }, [client, ruleId, sessionId, proposal.id, suggestion]);
+
+  function resolveSuggestion(text: string) {
+    setEdit({ text, pending: false });
+    (preview ? editor.current : section.current)?.focus({ preventScroll: true });
+  }
 
   function expire() {
     setPreview(null);
@@ -156,12 +175,14 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
   const subject = message.trim();
   const scope = preview ?? page;
   const picking = page && !preview;
-  const description = [id, !preview && message && id + "-message", scope && id + "-repo"].filter(Boolean).join(" ");
+  const showEditor = !!preview || edit?.pending;
+  const description = [id, !showEditor && message && id + "-message", scope && id + "-repo",
+    edit?.pending && id + "-suggestion"].filter(Boolean).join(" ");
   return (
-    <section className="automation-commit" tabIndex={-1} data-commit-review=""
+    <section ref={section} className="automation-commit" tabIndex={-1} data-commit-review=""
       aria-label={`${t("automation.commit.pending")} · ${context}`} aria-describedby={description} aria-busy={busy}>
-      <strong id={id}>{t(proposal.message ? "automation.commit.title" : "automation.commit.remaining", { n: proposal.count })}</strong>
-      {!preview && message && <span id={id + "-message"}>{message}</span>}
+      <strong id={id}>{t(suggestion ? "automation.commit.title" : "automation.commit.remaining", { n: proposal.count })}</strong>
+      {!showEditor && message && <span id={id + "-message"}>{message}</span>}
       {scope && <div id={id + "-repo"}><bdi>{scope.repo}</bdi> · <bdi>{scope.branch}</bdi> · <code>{scope.head.slice(0, 10)}</code></div>}
       {picking && page && <>
         <small>{t("automation.commit.pickHint", { n: chosen.length, max: page.max_files })}</small>
@@ -204,11 +225,22 @@ export function CommitReview({ client, context, ruleId, sessionId, proposal, dis
             </div>
           ))}
         </div>
-        <label>
-          {t("automation.commit.message")}
-          <input type="text" maxLength={160} value={message} disabled={busy}
-            onChange={event => setMessage(event.target.value)} />
-        </label>
+      </>}
+      {showEditor && <label>
+        {t("automation.commit.message")}
+        <input ref={editor} type="text" maxLength={160} value={message} disabled={busy}
+          onChange={event => setEdit({ text: event.target.value, pending: edit?.pending ?? false })} />
+      </label>}
+      {edit?.pending && <>
+        <div role="status" id={id + "-suggestion"}>
+          {t("automation.commit.suggestion")} <bdi>{suggestion}</bdi>
+        </div>
+        <div className="automation-commit-actions">
+          <button type="button" disabled={busy} aria-describedby={id + "-suggestion"}
+            onClick={() => resolveSuggestion(suggestion)}>{t("automation.commit.applySuggestion")}</button>
+          <button type="button" disabled={busy} aria-describedby={id + "-suggestion"}
+            onClick={() => resolveSuggestion(message)}>{t("automation.form.cancel")}</button>
+        </div>
       </>}
       {error && <div role="alert" className="automation-error">{t(error)}</div>}
       <div className="automation-commit-actions">

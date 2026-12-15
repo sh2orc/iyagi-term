@@ -221,10 +221,18 @@ function confirmReview(request: ReviewCommand, before: AutomationTargetState, up
 export async function retryTarget(client: AutomationPauseClient, ruleId: string, sessionId: string): Promise<"accepted" | "changed" | "superseded" | "unconfirmed"> {
   const before = useAutomationStore.getState().rules.find(rule => rule.rule_id === ruleId)
     ?.targets.find(target => target.session_id === sessionId);
-  if (!Object.is(client, refreshClient)) return "superseded";
+  if (!refreshClient || !Object.is(client, refreshClient)) return "superseded";
   if (!before) return "changed";
-  const updated = await client.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
-  if (!Object.is(client, refreshClient)) return "superseded";
+  const isCurrent = automationConnectionGuard(refreshClient);
+  let updated: AutomationRuleSnapshot;
+  try {
+    updated = await client.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
+  } catch (error) {
+    // 이전 연결의 실패를 같은 ID를 쓰는 새 규칙의 오류로 표시하지 않는다.
+    if (!isCurrent()) return "superseded";
+    throw error;
+  }
+  if (!isCurrent()) return "superseded";
   if (updated.rule_id !== ruleId) return "unconfirmed";
   const { rules } = useAutomationStore.getState();
   const index = rules.findIndex(rule => rule.rule_id === ruleId);
@@ -454,9 +462,16 @@ export function isUnknownMethod(error: unknown): boolean {
 let refreshSeq = 0;
 let appliedRefreshSeq = 0;
 let refreshClient: AutomationListClient | undefined;
+let connectionSeq = 0;
 let reload: ReturnType<typeof takeReviewReload>;
 // 동작 확인 전에 시작한 조회도 다른 규칙과 기록에는 유효하다.
 const confirmedAt = new WeakMap<AutomationRule, number>();
+
+/** 같은 연결의 목록 갱신은 허용하되, 다른 연결을 거쳐 돌아오면 이전 요청은 만료한다. */
+export function automationConnectionGuard(client: AutomationListClient): () => boolean {
+  const connection = connectionSeq;
+  return () => client === refreshClient && connection === connectionSeq;
+}
 
 function sameJson(previous: unknown, next: unknown): boolean {
   return JSON.stringify(previous) === JSON.stringify(next);
@@ -577,6 +592,7 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
     const seq = ++refreshSeq;
     if (client !== refreshClient) {
       refreshClient = client;
+      connectionSeq = seq;
       reload = takeReviewReload();
       // 클라이언트 교체 전에 시작된 조회는 새 목록을 기다리는 동안에도 반영하지 않는다.
       appliedRefreshSeq = seq - 1;
@@ -671,7 +687,7 @@ export async function regenerateReview(client: AutomationListClient & Automation
   ruleId: string, sessionId: string, reviewId: string) {
   const state = useAutomationStore.getState();
   const request: Regeneration = { ruleId, sessionId, reviewId, phase: "requesting" };
-  if (client !== refreshClient || state.error !== null || !canRegenerate(state.rules, request) ||
+  if (client !== refreshClient || state.reviewSyncRequired || state.error !== null || !canRegenerate(state.rules, request) ||
     reviewRequestFor(state, ruleId, sessionId, reviewId)?.phase === "pending" ||
     state.regenerations.some(item => item.ruleId === ruleId && item.phase !== "failed")) return;
   const others = state.regenerations.filter(item => item.ruleId !== ruleId || item.sessionId !== sessionId);
@@ -766,7 +782,7 @@ const notifiedFailures = new Map<string, { reason: string; detail: string }>();
 const NOTICE_BURST_MS = 5_000;
 /** 규칙 한 번에, 또는 같은 원인으로 여러 터미널이 함께 멈추거나 실패하는 이유. 터미널마다 사람이 뭔가
  * 해야 하는 초안·승인·질문·입력 실패는 없다 — 그것은 터미널마다 알린다. */
-const RULE_WIDE_REASONS = new Set(["ai-budget", "ai-auth", "ai-rejected", "ai-max-tokens", "ai-quota", "ai-error", "ai-rate-limited"]);
+const RULE_WIDE_REASONS = new Set(["ai-budget", "ai-auth", "ai-rejected", "ai-max-tokens", "ai-quota", "ai-error", "ai-empty-reply", "ai-rate-limited"]);
 
 /** 같은 실패도 다시 알리게 한다 — "지금 보내기"처럼 사람이 직접 다시 시도할 때. */
 export function forgetFailureNotices(ruleId: string, sessionId?: string): void {
@@ -886,7 +902,7 @@ function waitAlreadyNoticed(payload: AutomationChangedPayload): boolean {
 /** 알림 항목의 멱등 키와 조회 기록의 전체 식별자. */
 function changeId(payload: AutomationChangedPayload): string {
   if (payload.event_id) return `automation:${payload.event_id}`;
-  return `automation:${payload.rule_id}:${payload.session_id ?? "-"}:${payload.change}:${payload.at_ms}`;
+  return `automation:${payload.rule_id}:${payload.session_id ?? "-"}:${payload.change}:${payload.reason_code ?? "-"}:${payload.at_ms}`;
 }
 
 function changeFingerprint(payload: AutomationChangedPayload): string {
@@ -1041,7 +1057,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     inFlight = undefined;
     stale = false;
     appliedRefreshSeq = refreshSeq;
-    useAutomationStore.setState({ reviewSyncRequired: true, reviewRequests: [], providerPaused: false, providerRevision: null });
+    useAutomationStore.setState({ reviewSyncRequired: true, reviewRequests: [], regenerations: [], providerPaused: false, providerRevision: null });
   };
   const hide = () => {
     if (client !== refreshClient || suspended) return;

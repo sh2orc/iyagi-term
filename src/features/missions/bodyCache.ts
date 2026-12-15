@@ -12,6 +12,8 @@ import { base64ToBytes } from "../daemon/base64";
 
 /** 캐시 상한(바이트). 본문 문자열 길이를 근사 바이트로 계산한다. */
 export const BODY_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+/** 빈 본문도 키와 Map 항목을 차지하므로 본문 크기와 별도로 개수를 제한한다. */
+export const BODY_CACHE_MAX_ENTRIES = 1024;
 
 interface CacheEntry {
   text: string;
@@ -47,9 +49,19 @@ function cacheKey(client: ArtifactReader, artifactId: string): string {
   return `${clientId}:${artifactId}`;
 }
 
+/** 전송은 성공했지만 해석할 수 없던 본문만 재시도 전에 비운다. */
+export function discardArtifactText(client: ArtifactReader | null, artifactId: string, text: string): void {
+  if (!client) return;
+  const key = cacheKey(client, artifactId);
+  const entry = cache.get(key);
+  if (entry?.text !== text) return;
+  cache.delete(key);
+  totalBytes -= entry.bytes;
+}
+
 function evictIfNeeded(): void {
   // Map은 삽입 순서대로 순회되므로 첫 원소가 가장 오래된 것이다(LRU).
-  while (totalBytes > BODY_CACHE_MAX_BYTES && cache.size > 1) {
+  while (totalBytes > BODY_CACHE_MAX_BYTES || cache.size > BODY_CACHE_MAX_ENTRIES) {
     const oldest = cache.keys().next().value as string;
     const entry = cache.get(oldest);
     cache.delete(oldest);

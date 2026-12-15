@@ -63,6 +63,7 @@ export function formatGiB(bytes: number | null): string {
 /** Rate formatting in MiB/s with GiB promotion. */
 export function formatBytesPerSec(bytesPerSec: number | null): string {
   if (bytesPerSec === null || !Number.isFinite(bytesPerSec)) return UNAVAILABLE;
+  if (bytesPerSec > 0 && bytesPerSec < 1) return "<1 B/s";
   return `${formatGiB(bytesPerSec)}/s`;
 }
 

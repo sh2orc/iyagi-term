@@ -13,14 +13,14 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionNotificationId, startMissionNotifications } from "./missionNotifications";
 import { useNotificationStore } from "./notificationStore";
 
-const desktop = vi.hoisted(() => ({ calls: [] as Array<[string, string]> }));
+const desktop = vi.hoisted(() => ({ calls: [] as Array<[string, string, string | undefined]> }));
 
 vi.mock("./notificationStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./notificationStore")>();
   return {
     ...actual,
-    maybeDesktopNotify: (title: string, body: string) => {
-      desktop.calls.push([title, body]);
+    maybeDesktopNotify: (title: string, body: string, eventId?: string) => {
+      desktop.calls.push([title, body, eventId]);
     },
   };
 });
@@ -80,7 +80,7 @@ describe("mission notifications — 요약 경로(snapshot 없음)", () => {
     expect(ids()).toEqual([missionNotificationId("m-1", "decision", "r4")]);
     const item = useNotificationStore.getState().items[0];
     expect(item).toMatchObject({ kind: "mission", missionId: "m-1", missionEvent: "decision", acknowledged: false, title: "로그인 기능" });
-    expect(desktop.calls).toHaveLength(1);
+    expect(desktop.calls).toEqual([[t("notifications.kind.missionDecision"), "로그인 기능", missionNotificationId("m-1", "decision", "r4")]]);
 
     // 같은 요약이 다시 와도(재전송·다른 필드 갱신) 중복하지 않는다.
     setMission(mission({ open_decision_count: 2, revision: "4", title: "로그인 기능" }));
@@ -116,6 +116,27 @@ describe("mission notifications — snapshot 경로(결정 id)", () => {
       sync: { ...s.sync, "m-1": { atSeq: "10", revision: "1", loading: false, error: null, dirty: false, hintSeq: null } },
     }));
   }
+
+  it.each([false, true])("첫 상세 동기화에서 늘어난 결정은 한 번만 알린다 (요약 선착 %s)", summaryFirst => {
+    setMission(mission());
+    stop = startMissionNotifications(useMissionStore, { now: () => START });
+    const updated = mission({ open_decision_count: 1, revision: "2" });
+    if (summaryFirst) setMission(updated);
+    // applySnapshotPages는 작업, 결정, 동기화 상태를 동시에 반영한다.
+    const snapshot = {
+      missions: { "m-1": updated },
+      decisions: { "d-new": decision("d-new") },
+      sync: { "m-1": { atSeq: "10", revision: "2", loading: false, error: null, dirty: false, hintSeq: null } },
+    };
+    useMissionStore.setState(snapshot);
+    expect(ids()).toHaveLength(1);
+    expect(useNotificationStore.getState().items[0]).toMatchObject({
+      missionId: "m-1", missionEvent: "decision", acknowledged: false,
+    });
+    useMissionStore.setState({ decisions: { ...snapshot.decisions } });
+    expect(ids()).toHaveLength(1);
+    expect(desktop.calls).toHaveLength(1);
+  });
 
   it("처음 알게 된 결정 id는 기준선이고, 새 결정 id만 결정 id를 키로 한 번 알린다", () => {
     setMission(mission());

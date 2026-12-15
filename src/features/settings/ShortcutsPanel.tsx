@@ -22,7 +22,7 @@ import {
   type ShortcutAction,
   type ShortcutOverrides,
 } from "../terminal/shortcuts";
-import { usePreferences } from "../../store/preferences";
+import { isPersistableShortcutCode, usePreferences } from "../../store/preferences";
 import { ShortcutTable, shortcutBindingLabel } from "./ShortcutTable";
 import { shortcutHints } from "./shortcutHints";
 
@@ -194,6 +194,7 @@ function validateOverrideFor(
   overrides: ShortcutOverrides,
   platform: Platform,
 ): OverrideError | null {
+  if (!isPersistableShortcutCode(binding.code)) return { key: "settings.shortcuts.error.code" };
   if (isReservedForTerminal(binding)) return { key: "settings.shortcuts.error.reserved" };
   const candidate: ShortcutOverrides = { ...overrides };
   // 같은 액션의 기존 재정의를 교체할 때는 자기 자신과 충돌하지 않게 뺀다.

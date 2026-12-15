@@ -1,5 +1,4 @@
-/* 자동 입력 화면(AutomationPage) — 배치 편집과 같은 머리, 왼쪽 폼 · 오른쪽 규칙 목록·예약·기록.
-   pane 헤더 배지(.pane-automation)와 상단 바 버튼(.automation-button)도 여기서 그린다. */
+/* 자동 입력 화면(AutomationPage) — 배치 편집과 같은 머리, 왼쪽 폼 · 오른쪽 규칙 목록·예약·기록. */
 
 .automation-page {
   --automation-gutter: clamp(14px, 1.55vw, 24px);
@@ -827,6 +826,8 @@
   .automation-plan { flex-basis: 100%; }
   .automation-plan span { display: none; }
   .automation-plan button { justify-content: center; font-size: 11px; }
+  /* 긴 터미널 이름만 줄이고 실행 조건과 Enter 전송 여부는 끝까지 표시한다. */
+  .automation-plan button:not(:first-child) b { white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
   .automation-form-buttons button { padding-inline: 9px; }
 }
 
@@ -908,8 +909,13 @@
   flex: none;
 }
 
-.automation-picker {
+/* Chromium에서 검색으로 탭이 줄면 목록 안의 컨트롤이 사라질 수 있어
+   검색 중에도 유지되는 대상 필드의 너비를 기준으로 삼는다. */
+.automation-basic-field:has([name="automation-target"]) {
   container: automation-picker / inline-size;
+}
+
+.automation-picker {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1001,8 +1007,8 @@
 }
 
 /* 두 열 이상이면 칸이 좁다 — 경로는 자리만 차지하므로 숨기고 이름이 칸을 채운다.
-   경로는 줄의 title에 남는다. */
-@container automation-picker (min-width: 260px) {
+   경로는 줄의 title에 남는다. 목록 안쪽 260px에 좌우 여백과 테두리 18px을 더한다. */
+@container automation-picker (min-width: 278px) {
   .automation-picker-cwd {
     display: none;
   }
@@ -1628,63 +1634,13 @@
 .automation-once-status:focus,
 .automation-page summary:focus-visible,
 .automation-phase:focus-visible,
-.automation-controls button:focus-visible,
 .automation-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
-/* pane 헤더 배지: 이 터미널을 보고 있는 실행 중인 규칙이 있다. */
-.pane-automation {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  border: 1px solid var(--accent-strong);
-  border-radius: 3px;
-  background: none;
-  color: var(--accent);
-  font-size: 11px;
-  line-height: 16px;
-  white-space: nowrap;
-}
-
-.pane-automation.held {
-  border-color: var(--warn);
-  color: var(--warn);
-  font-weight: 600;
-}
-
-/* 상단 바에는 실행·멈춤 수와 확인이 필요한 상태를 표시한다. */
-.automation-controls {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 0 0 auto;
-}
-
-.automation-button {
-  position: relative;
-}
-
 .automation-resume-all {
   color: var(--ok);
-}
-
-.automation-global-badge {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  color: var(--fg-muted);
-  font-size: 10px;
-  line-height: 16px;
-  white-space: nowrap;
-}
-
-.automation-global-badge.state-review,
-.automation-global-badge.state-held,
-.automation-global-badge.state-unconfirmed {
-  border-color: var(--warn);
-  color: var(--warn);
 }
 
 /* AI 연결: 저장된 주소와 현재 사용하는 연결. */
@@ -2569,6 +2525,8 @@
 @container automation-side (max-width: 370px) {
   .automation-rule { padding-inline: 7px; }
   .automation-rule-head { gap: 5px; }
+  .automation-rule.collapsed .automation-rule-head:has(.automation-rule-retry) { flex-wrap: wrap; }
+  .automation-rule-actions:has(.automation-rule-retry) { flex-basis: 100%; }
   .automation-rule-run { padding-inline: 6px; }
   .automation-rule-summary { flex-wrap: wrap; gap: 2px 5px; }
   .automation-rule-summary > span + span { display: none; }
@@ -2607,9 +2565,9 @@
   user-select: text;
 }
 
-/* 기록 행: 한 줄로 줄이고 입력 내용·근거는 접는다. */
-.automation-history-row.collapsed {
-  flex-wrap: nowrap;
+/* 접힌 기록은 요약만큼만 폭을 쓰고 공간이 부족하면 다음 줄로 넘긴다. */
+.automation-history-row.collapsed .automation-history-text {
+  flex: 0 1 auto;
 }
 
 .automation-history-row.collapsed > :not(.automation-history-time):not(.automation-history-change):not(.automation-history-rule):not(.automation-history-target):not(.automation-history-reason):not(.automation-collapse-toggle):not(.automation-history-text) {
@@ -2632,6 +2590,7 @@
 }
 
 @media (any-pointer: coarse) {
+  .automation-target > button.automation-target-name,
   .automation-collapse-toggle,
   .automation-rule .automation-rule-head .automation-rule-toggle {
     min-height: 44px;

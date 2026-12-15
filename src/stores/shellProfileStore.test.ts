@@ -60,6 +60,50 @@ describe("shellProfileStore", () => {
     expect(state.custom.map((p) => p.id)).toEqual(["custom:bash"]);
   });
 
+  it("다른 창에서 기본 셸을 변경해도 추가한 셸이 사라지거나 삭제한 셸이 되살아나지 않는다", () => {
+    const storage = new MemoryStorage();
+    const first = createShellProfileStore(storage);
+    const second = createShellProfileStore(storage);
+    const fish = customProfile("fish", "/usr/bin/fish", ["-l"]);
+    first.getState().addCustom(fish);
+    second.getState().setDefault("zsh");
+    expect(createShellProfileStore(storage).getState().custom).toEqual([fish]);
+    expect(second.getState().custom).toEqual([fish]);
+
+    first.getState().removeCustom(fish.id);
+    expect(first.getState().defaultProfileId).toBe("zsh");
+    second.getState().setDefault("bash");
+    expect(createShellProfileStore(storage).getState().custom).toEqual([]);
+  });
+
+  it("두 창에서 추가한 셸을 모두 보존하고 같은 id로 덮어쓰지 않는다", () => {
+    const storage = new MemoryStorage();
+    const first = createShellProfileStore(storage);
+    const second = createShellProfileStore(storage);
+    const fish = customProfile("fish", "/usr/bin/fish", []);
+    const bash = customProfile("bash", "/bin/bash", []);
+    first.getState().addCustom(fish);
+    expect(second.getState().addCustom({ ...fish, program: "/other/fish" })).toBe(false);
+    expect(second.getState().addCustom(bash)).toBe(true);
+    expect(createShellProfileStore(storage).getState().custom).toEqual([fish, bash]);
+  });
+
+  it("오래된 창에서 삭제해도 다른 창이 같은 이름으로 다시 만든 셸은 보존한다", () => {
+    const storage = new MemoryStorage();
+    const first = createShellProfileStore(storage);
+    const old = customProfile("tools", "/bin/bash", []);
+    first.getState().addCustom(old);
+    const second = createShellProfileStore(storage);
+    const replacement = customProfile("tools", "/bin/zsh", ["-l"]);
+    first.getState().removeCustom(old.id);
+    first.getState().addCustom(replacement);
+    first.getState().setDefault(replacement.id);
+    second.getState().removeCustom(old.id);
+    expect(createShellProfileStore(storage).getState()).toMatchObject({
+      custom: [replacement], defaultProfileId: replacement.id,
+    });
+  });
+
   it("스키마가 다른 저장값은 거부(빈 상태로 시작)", async () => {
     const storage = new MemoryStorage();
     storage.setItem(

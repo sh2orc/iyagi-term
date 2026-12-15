@@ -151,10 +151,15 @@ impl LocalSecretStore {
     }
 
     pub fn remove(&self) -> Result<(), &'static str> {
+        self.remove_if_present().map(|_| ())
+    }
+
+    /// 키체인을 쓸 수 없을 때 실제로 로컬 키를 지웠는지 구분한다.
+    pub fn remove_if_present(&self) -> Result<bool, &'static str> {
         let _guard = ACCESS.lock().map_err(|_| "credential_store_error")?;
         match fs::remove_file(self.path()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(_) => Err("credential_store_error"),
         }
     }
@@ -306,6 +311,25 @@ mod tests {
         assert!(store.read_zeroizing().unwrap().is_none());
         store.remove().unwrap();
         assert!(!dir.path().join("secrets").exists());
+    }
+
+    #[test]
+    fn automation_endpoint_keys_are_isolated_and_support_the_full_key_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = LocalSecretStore::automation_ai_endpoint(dir.path(), uuid::Uuid::new_v4());
+        let b = LocalSecretStore::automation_ai_endpoint(dir.path(), uuid::Uuid::new_v4());
+        let key = "a".repeat(4096);
+        a.write(&key).unwrap();
+        b.write("other").unwrap();
+        assert_eq!(a.read().unwrap().as_deref(), Some(key.as_str()));
+        assert_eq!(b.read().unwrap().as_deref(), Some("other"));
+        fs::copy(a.path(), b.path()).unwrap();
+        assert!(b.read().is_err());
+        assert!(b.remove_if_present().unwrap());
+        assert!(!b.remove_if_present().unwrap());
+        fs::remove_file(a.directory.join("master.key")).unwrap();
+        assert!(b.write("another").is_err());
+        assert!(!a.directory.join("master.key").exists());
     }
 
     #[test]

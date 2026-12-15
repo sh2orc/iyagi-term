@@ -7,6 +7,23 @@ test.beforeEach(async ({ page }) => {
   await page.getByTestId("new-mission-button").click();
 });
 
+test("작성 사이드바에서 키보드로 완료 조건을 추가하면 새 입력 칸에서 바로 작성한다", async ({ page }) => {
+  const panel = page.getByTestId("mission-create-sidebar");
+  await panel.getByTestId("create-requirements").locator("summary").press("Enter");
+  const first = panel.getByTestId("create-req-0");
+  await first.fill("기존 조건");
+  const add = panel.getByTestId("create-add-req");
+  await add.press("Enter");
+  const next = panel.getByTestId("create-req-1");
+  await expect(next).toBeVisible();
+  await expect(next).toBeFocused({ timeout: 1500 });
+  await page.keyboard.insertText("추가 조건");
+  await expect(next).toHaveValue("추가 조건");
+  await expect(first).toHaveValue("기존 조건");
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+});
+
 test("작성 패널을 닫았다가 다시 열어도 입력과 실행 설정을 복원한다", async ({ page }) => {
   let panel = page.getByTestId("mission-create-sidebar");
   await panel.getByTestId("create-goal").fill("검색 결과 정렬을 개선해 주세요.");

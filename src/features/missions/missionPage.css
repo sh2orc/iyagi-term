@@ -450,6 +450,9 @@
   border-radius: 0;
   padding: 12px;
 }
+/* 확대 시 여러 줄이 된 헤더가 목록과 상세 본문을 밀어내면 페이지를 스크롤한다. */
+.mission-workspace.mode-narrow { overflow-y: auto; }
+.mission-workspace.mode-narrow .mission-workspace-body { min-height: 16em; }
 .mission-workspace.mode-narrow .mission-workspace-team {
   flex: 1 1 0;
   border-right: 0;

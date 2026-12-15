@@ -163,6 +163,29 @@ describe("새 터미널: 고른 셸을 쓸 수 없을 때", () => {
     } finally { controller.dispose(); }
   });
 
+  it("생성 실패 후 다시 시도하면 그 창에서 고른 셸과 인자를 유지한다", async () => {
+    let first = true;
+    const { controller, launches } = setup({
+      failFor: () => {
+        if (!first) return null;
+        first = false;
+        return new RpcClientError("SPAWN_FAILED", "pty spawn failed", false, { reason_code: "spawn_host_exhausted" });
+      },
+    });
+    try {
+      controller.newTerminal(fish);
+      await vi.waitFor(() => expect(panes()[0]?.phase).toBe("failed"));
+      const { leafId } = panes()[0];
+      controller.retryPane(leafId);
+      await vi.waitFor(() => expect(panes()[0]?.sessionId).toBe("s-2"));
+      expect(launches[1].argv).toEqual(launches[0].argv);
+      expect(panes()[0]).toMatchObject({ leafId, workloadId: "w-2", title: fish.label, error: null });
+      controller.newTerminal();
+      await vi.waitFor(() => expect(launches).toHaveLength(3));
+      expect(launches.map(shellOf)).toEqual([fish.program, fish.program, "/bin/zsh"]);
+    } finally { controller.dispose(); }
+  });
+
   it("지워진 셸 프로필이면 기본 셸로 열고 알린다", async () => {
     const { controller, launches } = setup({ missingPrograms: [fish.program], resolveShell: () => fish });
     try {

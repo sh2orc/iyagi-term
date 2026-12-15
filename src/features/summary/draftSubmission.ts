@@ -24,6 +24,7 @@ export async function submitReviewedDraft(
   beforeSend: () => boolean,
 ): Promise<void> {
   const data = reviewedDraftSubmission(text);
+  if (data === "\r") throw new Error(t("summary.draftEmpty"));
   if (new TextEncoder().encode(data).length > 4096) throw new Error(t("summary.draftTooLong"));
   let sent: boolean;
   try {

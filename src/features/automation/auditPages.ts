@@ -114,6 +114,18 @@ export function useAuditPage(client: Reader | null, revision: string | undefined
   };
 }
 
+// 데몬 조회는 취소 신호를 받지 않는다. 응답이 지연돼도 취소 즉시 대기를 끝내고 늦은 응답은 무시한다.
+function readAuditPage(client: Reader, query: Filter, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let onAbort: () => void;
+  const page = new Promise<Slice>((resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    client.automationHistoryQuery!(query).then(resolve, reject);
+  });
+  return page.finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 // Only explicit exports and expanded proposal details can walk multiple pages.
 // An expired snapshot never produces a silently truncated file.
 export async function collectAudit(client: Reader, filter: Filter, revision: string, signal: AbortSignal) {
@@ -121,8 +133,7 @@ export async function collectAudit(client: Reader, filter: Filter, revision: str
   const seen = new Set<string>();
   let before: string | undefined;
   do {
-    signal.throwIfAborted();
-    const page = await client.automationHistoryQuery!({ ...filter, before, revision });
+    const page = await readAuditPage(client, { ...filter, before, revision }, signal);
     signal.throwIfAborted();
     if (page.revision !== revision || page.pending_save || page.matched > HISTORY_LIMIT) throw new Error("Audit changed");
     for (const item of page.history) {

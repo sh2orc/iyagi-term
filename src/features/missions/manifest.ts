@@ -26,6 +26,7 @@ export interface ManifestEntry {
 }
 
 export interface CandidateManifest {
+  unreadable?: true;
   baseOid: string | null;
   /** capture manifest에는 없다(null) — Candidate.commit_oid를 쓴다. */
   commitOid: string | null;
@@ -35,7 +36,7 @@ export interface CandidateManifest {
 /** 변경 파일 목록을 한 번에 펼치는 행 수. */
 export const MANIFEST_VISIBLE_LIMIT = 20;
 
-const EMPTY: CandidateManifest = { baseOid: null, commitOid: null, entries: [] };
+const EMPTY: CandidateManifest = { baseOid: null, commitOid: null, entries: [], unreadable: true };
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
@@ -47,7 +48,7 @@ function entryBytes(value: unknown, change: string): number | null {
   return value;
 }
 
-/** manifest artifact 본문(JSON)을 읽는다. 실패는 빈 결과(null OID, 빈 목록). */
+/** 실제 빈 entries와 읽지 못한 변경 목록을 구분한다. */
 export function parseCandidateManifest(text: string | null): CandidateManifest {
   if (!text) return { ...EMPTY, entries: [] };
   let parsed: unknown;
@@ -58,17 +59,17 @@ export function parseCandidateManifest(text: string | null): CandidateManifest {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { ...EMPTY, entries: [] };
   const record = parsed as { base_oid?: unknown; commit_oid?: unknown; entries?: unknown };
+  if (!Array.isArray(record.entries)) return { ...EMPTY, entries: [] };
   const entries: ManifestEntry[] = [];
-  if (Array.isArray(record.entries)) {
-    for (const raw of record.entries) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const item = raw as { path?: unknown; change?: unknown; bytes?: unknown };
-      const path = nonEmptyString(item.path);
-      if (path === null) continue;
-      const change = nonEmptyString(item.change) ?? "modified";
-      entries.push({ path, change, bytes: entryBytes(item.bytes, change) });
-    }
+  for (const raw of record.entries) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const item = raw as { path?: unknown; change?: unknown; bytes?: unknown };
+    const path = nonEmptyString(item.path);
+    if (path === null) continue;
+    const change = nonEmptyString(item.change) ?? "modified";
+    entries.push({ path, change, bytes: entryBytes(item.bytes, change) });
   }
+  if (record.entries.length && !entries.length) return { ...EMPTY, entries: [] };
   return {
     baseOid: nonEmptyString(record.base_oid),
     commitOid: nonEmptyString(record.commit_oid),

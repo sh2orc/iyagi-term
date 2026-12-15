@@ -52,7 +52,7 @@ it("메뉴를 열어 둔 채 기본 셸을 삭제하고 같은 이름으로 다�
   act(() => settings.removeCustom(shell.id));
   expect(host.querySelectorAll(".shell-picker-start")).toHaveLength(1);
   act(() => button(".shell-picker > button").click());
-  expect(onNewTerminal).toHaveBeenLastCalledWith({ program: "/bin/bash", argv: ["-l", "-i"], label: "bash" });
+  expect(onNewTerminal).toHaveBeenLastCalledWith({ program: "/bin/bash", argv: ["-l", "-i"], label: "bash" }, "local");
 
   const updated = customProfile(shell.label, "/opt/new/shell", ["--config", "work profile"]);
   act(() => { settings.addCustom(updated); });
@@ -64,7 +64,7 @@ it("메뉴를 열어 둔 채 기본 셸을 삭제하고 같은 이름으로 다�
   act(() => choices[1].click());
   act(() => button(".shell-picker > button").click());
   const expected = { program: updated.program, argv: updated.argv, label: updated.label };
-  expect(onNewTerminal.mock.calls.slice(1)).toEqual([[expected], [expected]]);
+  expect(onNewTerminal.mock.calls.slice(1)).toEqual([[expected, "local"], [expected, "local"]]);
 });
 
 it("내장 셸 탐지가 늦게 끝나도 그사이 추가하거나 삭제한 사용자 셸을 현재 설정대로 표시한다", async () => {
@@ -89,7 +89,38 @@ it("내장 셸 탐지가 늦게 끝나도 그사이 추가하거나 삭제한 �
   expect([...host.querySelectorAll(".shell-picker-label")].map(el => el.textContent)).toEqual(["zsh", added.label]);
   expect(listShells).toHaveBeenCalledTimes(1);
   act(() => button(".shell-picker > button").click());
-  expect(onNewTerminal).toHaveBeenCalledWith({ program: added.program, argv: [], label: added.label });
+  expect(onNewTerminal).toHaveBeenCalledWith({ program: added.program, argv: [], label: added.label }, "local");
+});
+
+it("원격 창에 초점이 있어도 로컬을 선택하면 기본 버튼과 셸 목록 모두 로컬에서 시작한다", async () => {
+  const { panes, focusedLeafId } = useWorkbenchStore.getState();
+  const descriptors = [{ host_id: "remote", name: "remote", control_alive: true, data_alive: true }];
+  const remote = { hostInfo: async () => ({ os: "linux" }), hostListShells: async () => [] };
+  const hosts = { hosts: () => descriptors, subscribe: () => () => undefined, get: () => remote } as unknown as HostClientManager;
+  setShellProbe({ ...mockSystemProbe(), listShells: async () => [{ program: "/bin/zsh", kind: "unix", distro: null }] });
+  useWorkbenchStore.setState({
+    focusedLeafId: "r",
+    panes: { r: { leafId: "r", viewId: "v", hostId: "remote", sessionId: "s", workloadId: null,
+      title: "remote", cwd: null, phase: "live", error: null, usage: null, flowBlocked: false } },
+  });
+  try {
+    await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
+    const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+    expect(select.value).toBe("remote");
+    await act(async () => {
+      select.value = "local";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    act(() => button(".shell-picker > button").click());
+    act(() => button(".shell-picker-toggle").click());
+    act(() => button(".shell-picker-start").click());
+    expect(onNewTerminal.mock.calls).toEqual([
+      [expect.objectContaining({ program: shell.program }), "local"],
+      [expect.objectContaining({ program: "/bin/zsh" }), "local"],
+    ]);
+  } finally {
+    await act(async () => { useWorkbenchStore.setState({ panes, focusedLeafId }); });
+  }
 });
 
 it("uses the selected remote host's shells and keeps that host when opening the menu", async () => {
@@ -301,9 +332,18 @@ it("allows custom resource combinations and explains unavailable or insufficient
     expect(onNewTerminal).toHaveBeenCalledWith(expect.objectContaining({ program: "/bin/bash" }), "remote", true, undefined, 3, true, 3.5 * GiB, 1.25 * GiB);
     onNewTerminal.mockClear();
     await change(fields[2], "not-a-number");
+    const settings = host.querySelector<HTMLDetailsElement>(".shell-resource-settings")!;
+    settings.open = false;
+    button(".shell-picker > button").focus();
     await start();
     expect(notice()).toContain(t("hosts.resourceInvalid"));
     expect(onNewTerminal).not.toHaveBeenCalled();
+    expect(settings.open).toBe(true);
+    expect(document.activeElement).toBe(fields[2]);
+    expect(fields.map(field => field.value)).toEqual(["3", "3.5", "not-a-number"]);
+    await change(fields[2], "1.25");
+    await start();
+    expect(onNewTerminal).toHaveBeenCalledTimes(1);
   } finally {
     useWorkbenchStore.setState({ remoteHostSamples: {}, remoteHostSampleReceivedAt: {} });
   }
@@ -1306,6 +1346,37 @@ describe("ShellPicker 초점", () => {
     expect(focusPaneTerminal).toHaveBeenCalledWith("a");
   });
 
+  it("열린 셸 메뉴에서 방향키와 Home·End로 셸을 탐색하고 Esc로 열기 단추에 돌아온다", async () => {
+    await mountInWorkbench();
+    const toggle = button(".shell-picker-toggle");
+    toggle.focus();
+    act(() => toggle.click());
+    const items = host.querySelectorAll<HTMLButtonElement>(".shell-picker-start");
+    const press = (key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(press("ArrowDown")).toBe(true);
+    expect(document.activeElement).toBe(items[0]);
+    expect(press("ArrowDown", { ctrlKey: true })).toBe(false);
+    expect(press("ArrowDown", { isComposing: true })).toBe(false);
+    expect(document.activeElement).toBe(items[0]);
+    press("ArrowDown");
+    expect(document.activeElement).toBe(items[1]);
+    press("End");
+    expect(document.activeElement).toBe(items[2]);
+    press("Home");
+    expect(document.activeElement).toBe(items[0]);
+    press("ArrowUp");
+    expect(document.activeElement).toBe(items[2]);
+    press("Escape");
+    expect(menuOpen()).toBe(false);
+    expect(document.activeElement).toBe(toggle);
+    expect(onNewTerminal).not.toHaveBeenCalled();
+    expect(useShellProfileStore.getState().defaultProfileId).toBe(shell.id);
+  });
+
   it("키보드로 열면 ▾에 초점이 머물고, 안의 단추를 두고 Esc로 닫으면 ▾로 돌아온다", async () => {
     await mountInWorkbench();
     const toggle = button(".shell-picker-toggle");
@@ -1319,4 +1390,46 @@ describe("ShellPicker 초점", () => {
     expect(document.activeElement).toBe(toggle);
     expect(focusPaneTerminal).not.toHaveBeenCalled();
   });
+});
+
+it("checks custom resource boundaries before placement and distinguishes overflow from malformed input", async () => {
+  const statuses = vi.fn(async () => []);
+  const descriptors: never[] = [];
+  const hosts = { hosts: () => descriptors, subscribe: () => () => undefined, statuses } as unknown as HostClientManager;
+  await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
+  const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+  act(() => {
+    select.value = AUTO_CUSTOM_HOST_ID;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const check = async (name: string, value: string, valid: boolean) => {
+    const field = host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    statuses.mockClear();
+    await act(async () => button(".shell-picker > button").click());
+    expect(statuses).toHaveBeenCalledTimes(valid ? 1 : 0);
+    if (!valid) {
+      expect(document.activeElement).toBe(field);
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      return document.getElementById(field.getAttribute("aria-describedby")!)?.textContent;
+    }
+  };
+  for (const value of ["0", "1025", "1.5", "1e2"]) {
+    expect(await check("cpu", value, false)).toBe(t("hosts.resourceInvalid"));
+  }
+  await check("cpu", "1024", true);
+  await check("cpu", "1", true);
+  for (const name of ["memory", "disk"]) {
+    for (const value of ["0", "-1", "1,5", "1e2"]) {
+      expect(await check(name, value, false)).toBe(t("hosts.resourceInvalid"));
+    }
+    await check(name, "0.0000000001", true);
+    // (2^53 - 1) bytes in GiB. Any fraction of a byte above it rounds up.
+    await check(name, "8388607.999999999068677425384521484375", true);
+    expect(await check(name, "8388607.999999999068677425384521484376", false)).toContain("8,388,608 GiB");
+    await check(name, name === "disk" ? "" : "2", true);
+  }
 });

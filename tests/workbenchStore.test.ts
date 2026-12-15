@@ -639,6 +639,25 @@ describe("tab focus follows the active tab", () => {
     expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-a");
   });
 
+  it("탭을 순환해도 마지막 분할 창을 복원하고 명시한 이동 대상과 닫힌 창을 구분한다", () => {
+    const store = twoTabs();
+    store.applySplit("tab-a", "leaf-a", {
+      leafId: "right", viewId: "view-right", sessionId: "sess-right", title: "right", cwd: null,
+    }, "split", "row");
+    store.cycleTab(1, false);
+    store.cycleTab(-1, false);
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("right");
+
+    store.setActiveTab("tab-b");
+    store.setActiveTab("tab-a", "leaf-a");
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-a");
+    store.focusPane("right");
+    store.setActiveTab("tab-b");
+    store.applyClose("right");
+    store.setActiveTab("tab-a");
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-a");
+  });
+
   it("setActiveTab is a no-op when the focused leaf already belongs to that tab", () => {
     const store = twoTabs();
     const before = useWorkbenchStore.getState();
@@ -1230,6 +1249,34 @@ describe("close-all/quit 흐름 — mission은 숨김, 취소 없음 (05 §8)", 
       controller.dispose();
       vi.useRealTimers();
       useWorkbenchStore.setState({ toast: null });
+    }
+  });
+
+  it.each([
+    { kind: "다른 문구", message: "새 안내", timed: true },
+    { kind: "같은 문구", message: "첫 안내", timed: true },
+    { kind: "직접 닫는 안내", message: "탭 상한 안내", timed: false },
+  ])("토스트 구독 중 교체된 안내를 첫 타이머가 닫지 않는다 ($kind)", ({ message, timed }) => {
+    vi.useFakeTimers();
+    resetStore();
+    const unsubscribe = useWorkbenchStore.subscribe(state => {
+      if (state.toast !== "첫 안내" || state.toastCount !== 1) return;
+      if (timed) flashToast(message, 8000);
+      else state.setToast(message);
+    });
+    try {
+      flashToast("첫 안내", 4000);
+      expect(useWorkbenchStore.getState().toastCount).toBe(message === "첫 안내" ? 2 : 1);
+      vi.advanceTimersByTime(4000);
+      expect(useWorkbenchStore.getState().toast).toBe(message);
+      vi.advanceTimersByTime(3999);
+      expect(useWorkbenchStore.getState().toast).toBe(message);
+      vi.advanceTimersByTime(1);
+      expect(useWorkbenchStore.getState().toast).toBe(timed ? null : message);
+    } finally {
+      unsubscribe();
+      useWorkbenchStore.getState().setToast(null);
+      vi.useRealTimers();
     }
   });
 

@@ -188,6 +188,45 @@ describe("useAutomationStore.refresh", () => {
     expect(useAutomationStore.getState().rules[0].targets[0].pending_text).toBe("latest");
   });
 
+  it("재연결 후 같은 검토본이 남아도 이전 연결의 늦은 재생성 응답이 규칙을 잠그지 않는다", async () => {
+    const rule: AutomationRule = {
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: false, pause_on_user_input: true },
+      targets: [{ session_id: "s", phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", review_id: "same", pending_text: "draft", draft_stale: true }],
+    };
+    const { client, automationList } = harness(async () => ({ rules: [rule], history: [] }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationUpdate = vi.fn().mockImplementationOnce(async () => {
+      await gate;
+      return { ...rule, targets: [{ ...rule.targets[0], review_id: "obsolete" }] };
+    }).mockResolvedValueOnce(rule);
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(client);
+    try {
+      await settle();
+      const old = regenerateReview(client, "r", "s", "same");
+      publishTransportStatus({ connected: false, generation: 1 });
+      publishTransportStatus({ connected: true, generation: 2 });
+      expect(useAutomationStore.getState().reviewSyncRequired).toBe(true);
+      void regenerateReview(client, "r", "s", "same");
+      expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+      await settle();
+      expect(useAutomationStore.getState().reviewSyncRequired).toBe(false);
+      release();
+      await old;
+      expect(useAutomationStore.getState().regenerations).toHaveLength(0);
+      expect(automationList).toHaveBeenCalledTimes(2);
+      await regenerateReview(client, "r", "s", "same");
+      expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      stop();
+    }
+  });
+
   it("취소한 검토본의 늦은 재생성은 승인 대기를 되살리지 않는다", async () => {
     const draft = (id: string, status: "pending" | "rejected" = "pending"): AutomationRule => ({
       rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
@@ -766,7 +805,7 @@ describe("startAutomationSync", () => {
     },
   );
 
-  it.each(["pending", "delivered", "typing", "cleared", "sensitive"] as const)(
+  it.each(["pending", "delivered", "typing", "cleared", "sensitive", "ai", "manual-time", "invalid-time"] as const)(
     "승인 대기 중 새로고침은 데몬 확인 후에만 최신 폼과 실행을 복원한다 (%s)", async scenario => {
       const tab = new EventTarget();
       const storage = new Map<string, string>();
@@ -799,6 +838,15 @@ describe("startAutomationSync", () => {
       try {
         await settle();
         const form = { ...defaultForm(null, 0), text: scenario === "sensitive" ? "token=hidden-value" : "local edit" };
+        if (scenario === "ai") {
+          form.textMode = "ai";
+          form.goal = "check the latest test results";
+        }
+        if (scenario === "manual-time") {
+          form.onceAt = "2027-01-03T10:30";
+          form.onceAtMs = undefined;
+        }
+        if (scenario === "invalid-time") form.onceAtMs = Number.MAX_SAFE_INTEGER;
         useAutomationStore.setState({ draft: form });
         const late = submitReview(old.client, command);
         tab.dispatchEvent(new Event("pagehide"));
@@ -831,7 +879,8 @@ describe("startAutomationSync", () => {
         release();
         expect(await late).toBe("superseded");
         unsubscribe();
-        const expected = scenario === "typing" ? newer : scenario === "sensitive" || scenario === "cleared" ? null : form;
+        const expected = scenario === "typing" ? newer
+          : scenario === "sensitive" || scenario === "cleared" || scenario === "invalid-time" ? null : form;
         expect(commits).toEqual([[[fresh], expected, false]]);
         expect(storage.size).toBe(0);
         expect(next.client.automationUpdate).not.toHaveBeenCalled();

@@ -12,7 +12,7 @@ interface ManagerInternals {
 }
 
 interface MockHostApi {
-  add(id: string, name: string): void;
+  add(id: string, name: string, address?: string): void;
   setConnected(id: string, connected: boolean): void;
   input(id: string): string;
 }
@@ -27,7 +27,7 @@ export function installMockHostHarness(manager: HostClientManager): void {
   const connected = new Map<string, boolean>();
   const inputs = new Map<string, string>();
   window.__mockHosts = {
-    add(id, name) {
+    add(id, name, address = "127.0.0.1:47391") {
       const client = new MockDaemonClient({ resourceIntervalMs: 0 });
       const sessionInput = client.sessionInput.bind(client);
       const generation = { value: 0 };
@@ -48,7 +48,7 @@ export function installMockHostHarness(manager: HostClientManager): void {
       });
       connected.set(id, true);
       internals.clients.set(id, client);
-      internals.descriptors.set(id, { host_id: id, name, direct_addr: "127.0.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true });
+      internals.descriptors.set(id, { host_id: id, name, direct_addr: address, color: "#5b8def", control_alive: true, data_alive: true });
       internals.listenHost(id);
       internals.snapshot = [...internals.descriptors.values()];
       for (const listener of internals.listeners) listener();

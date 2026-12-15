@@ -116,14 +116,32 @@ describe("bytesToBase64", () => {
     expect(bytesToBase64(bytes)).toBe(Buffer.from(bytes).toString("base64"));
   });
 
-  it("keeps intermediate binary strings bounded and pads only the final chunk", () => {
+  it("encodes an image view in one native call without building binary strings", () => {
+    const view = Uint8Array.from({ length: 200_002 }, (_, i) => i % 256).subarray(1, -1);
+    const native = vi.fn(function (this: Uint8Array) {
+      return Buffer.from(this).toString("base64");
+    });
+    Object.defineProperty(view, "toBase64", { value: native });
+    const encode = vi.spyOn(globalThis, "btoa");
+    try {
+      expect(bytesToBase64(view)).toBe(Buffer.from(view).toString("base64"));
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
+  it("keeps fallback binary strings bounded and pads only the final chunk", () => {
     const bytes = Uint8Array.from({ length: 200_000 }, (_, index) => index % 256);
     const encode = vi.spyOn(globalThis, "btoa");
     try {
       for (const length of [199_998, 199_999, 200_000]) {
         const input = bytes.subarray(0, length);
+        Object.defineProperty(input, "toBase64", { value: undefined });
         expect(bytesToBase64(input)).toBe(Buffer.from(input).toString("base64"));
       }
+      expect(encode).toHaveBeenCalled();
       expect(Math.max(...encode.mock.calls.map(([binary]) => binary.length))).toBeLessThanOrEqual(32 * 1024);
     } finally {
       encode.mockRestore();

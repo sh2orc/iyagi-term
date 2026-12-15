@@ -54,8 +54,11 @@
 .host-state, .host-count { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 99px; background: var(--bg-elevated); color: var(--fg-muted); font-size: 12px; }
 .host-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .host-state[data-active="true"] { background: color-mix(in srgb, var(--ok) 10%, transparent); color: var(--ok); }
+/* 긴 호스트명이 같은 그리드의 연결 진단까지 화면 밖으로 밀어내지 않게 한다. */
+.mobile-host-card header { flex-wrap: wrap; overflow-wrap: anywhere; }
 .mobile-home .hosts-card button { min-height: 44px; }
 .mobile-home .hosts-card summary { padding: 6px 0; }
+.mobile-home .host-row-main small { white-space: normal; }
 .hosts-status { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px; color: var(--fg-muted); font-size: 10px; }
 .hosts-status > span { min-width: 0; overflow-wrap: anywhere; }
 .host-connected { color: var(--success, #3aa981); }

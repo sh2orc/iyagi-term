@@ -73,6 +73,8 @@ test("조회 실패 시 내부 오류 원문을 가리고 재시도하며 늦은
   const refresh = panel.getByRole("button");
   await refresh.press("Enter");
   await expect(refresh).toBeDisabled();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(panel.getByRole("status")).toContainText("데몬 상태를 확인하고 있습니다");
   await summary.press("Enter");
   await expect(refresh).toHaveCount(0);
   await summary.press("Enter");

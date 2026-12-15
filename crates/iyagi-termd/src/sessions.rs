@@ -2281,6 +2281,47 @@ mod data_queue_tests {
         assert!(conn.reserve_frame().is_ok());
     }
 
+    #[test]
+    fn late_data_link_wakes_only_its_attached_views() {
+        use super::*;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (daemon_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = crate::Daemon::start(daemon_dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let id = SessionId::generate();
+        let (session, _journal, _) = journal_release_tests::session_entry(dir.path(), &id);
+        state.sessions.lock().unwrap().insert(id, session.clone());
+        let control = ConnectionId::generate();
+        let view_id = ViewId::generate();
+        session.views.lock().unwrap().insert(
+            view_id.clone(),
+            ViewEntry {
+                view_id,
+                access: AttachAccess::Reader,
+                client_label: None,
+                conn: control.clone(),
+                epoch: session.current_epoch(),
+                next_seq: 1,
+                input_in_flight: false,
+            },
+        );
+        let (mut other, _other_rx) = handle(16);
+        other.linked_control = Some(ConnectionId::generate());
+        state.register_connection(Arc::new(other));
+        assert!(!session.wake_pending.load(Ordering::Acquire));
+
+        let (mut conn, _rx) = handle(16);
+        conn.linked_control = Some(control);
+        state.register_connection(Arc::new(conn));
+        assert!(session.wake_pending.load(Ordering::Acquire));
+    }
+
     /// A view the pass left out (full queue, shut window, just attached) can lie
     /// before the window read for the others. Records past its cursor would be a
     /// gap: the daemon drops the view, or a fresh view silently misses records.

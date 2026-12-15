@@ -34,6 +34,33 @@ function enter(input: HTMLInputElement, text: string): void {
   });
 }
 
+it("사용자 셸 이름 충돌을 해소하면 중복 오류를 지우고 작성한 경로와 인자로 저장한다", () => {
+  const [name, program, args] = host.querySelectorAll<HTMLInputElement>(".custom-shell-form input");
+  const add = host.querySelector<HTMLButtonElement>(".custom-shell-form button")!;
+  const alert = () => host.querySelector(".custom-shells [role=alert]");
+  enter(name, "Dev");
+  enter(program, "cmd.exe");
+  act(() => add.click());
+  enter(name, "Dev");
+  enter(program, "pwsh.exe");
+  enter(args, "-NoLogo");
+  act(() => add.click());
+  expect(alert()?.textContent).toBe(t("settings.customShell.duplicate"));
+  enter(name, "Dev ");
+  expect(alert()?.textContent).toBe(t("settings.customShell.duplicate"));
+  enter(name, "Dev 2");
+  expect(alert()).toBeNull();
+  enter(name, "Dev");
+  act(() => add.click());
+  expect(alert()?.textContent).toBe(t("settings.customShell.duplicate"));
+  act(() => host.querySelector<HTMLButtonElement>(".custom-shell-list button")!.click());
+  expect(alert()).toBeNull();
+  act(() => add.click());
+  expect(useShellProfileStore.getState().custom).toMatchObject([
+    { label: "Dev", program: "pwsh.exe", argv: ["-NoLogo"] },
+  ]);
+});
+
 it("잘못된 인자를 고친 뒤 공백이 있는 경로와 빈 인자를 각각 그대로 저장한다", () => {
   const [name, program, args] = host.querySelectorAll<HTMLInputElement>(".custom-shell-form input");
   const add = host.querySelector<HTMLButtonElement>(".custom-shell-form button")!;
@@ -52,6 +79,33 @@ it("잘못된 인자를 고친 뒤 공백이 있는 경로와 빈 인자를 각�
     label: "Dev shell", program: "pwsh.exe", argv: ["-File", "C:\\Dev Tools\\start.ps1", ""],
   }]);
   expect(host.querySelector("[role=alert]")).toBeNull();
+});
+
+it("글꼴 미리보기는 저장 전에 입력값과 크기를 반영하고 이름을 지우면 자동 글꼴로 돌아간다", () => {
+  const { fontFamily, baseFontSize } = usePreferences.getState();
+  const input = host.querySelector<HTMLInputElement>('[data-setting-id="fontFamily"] input')!;
+  const size = host.querySelector<HTMLInputElement>('[data-setting-id="fontSize"] input[type="range"]')!;
+  const preview = host.querySelector<HTMLElement>(".setting-font-preview")!;
+  try {
+    act(() => usePreferences.setState({ fontFamily: null, baseFontSize: 13 }));
+    const automatic = preview.style.fontFamily;
+    expect(automatic).toContain("monospace");
+    expect(preview.textContent).toContain("한글");
+    expect(preview.textContent).toContain("0O 1Il");
+    input.focus();
+    enter(input, "  Menlo, monospace  ");
+    expect(preview.style.fontFamily).toBe("Menlo, monospace");
+    expect(usePreferences.getState().fontFamily).toBeNull();
+    act(() => input.blur());
+    expect(usePreferences.getState().fontFamily).toBe("Menlo, monospace");
+    enter(size, "20");
+    expect(preview.style.fontSize).toBe("20px");
+    enter(input, "");
+    expect(preview.style.fontFamily).toBe(automatic);
+    expect(usePreferences.getState().fontFamily).toBe("Menlo, monospace");
+  } finally {
+    act(() => usePreferences.setState({ fontFamily, baseFontSize }));
+  }
 });
 
 it("확정한 글꼴 목록에서 이 컴퓨터에 없는 글꼴을 칸 아래에 알리고, 하나도 없으면 경고색으로 이름을 확인하라고 한다", () => {

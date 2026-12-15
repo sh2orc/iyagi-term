@@ -30,6 +30,13 @@ function safeForm(input: AutomationFormState | null) {
   for (const key of Object.keys(form) as (keyof AutomationFormState)[]) {
     const value = input[key];
     if (key === "editingRuleId" && value === null) continue;
+    if (key === "onceAtMs") {
+      // 직접 입력한 시각에는 프리셋의 절대 시각이 없다.
+      if (value === undefined) delete form.onceAtMs;
+      else if (typeof value === "number" && new Date(value).getTime() === value) form.onceAtMs = value;
+      else return null;
+      continue;
+    }
     if (Array.isArray(form[key])) {
       if (!Array.isArray(value) || !value.every(safe)) return null;
     } else if (typeof form[key] === "boolean") {

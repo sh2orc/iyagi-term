@@ -59,3 +59,31 @@ describe("workspace cleanup when switching missions", () => {
     expect(container.querySelector<HTMLButtonElement>("[data-testid='workspace-cleanup-button']")?.disabled).toBe(false);
   });
 });
+
+describe("cleanup confirmation focus", () => {
+  it("전체 정리가 끝나면 결과 요약으로 초점을 돌려준다", async () => {
+    let finish!: (result: WorkspaceCleanupResult) => void;
+    const workspaceCleanup = vi.fn(() => new Promise<WorkspaceCleanupResult>((resolve) => { finish = resolve; }));
+    setMissionClient({ workspaceCleanup } as unknown as DaemonClient);
+    renderMission("mission-a");
+    click("workspace-cleanup-button");
+    expect(document.activeElement).toBe(container.querySelector("[data-testid='workspace-cleanup-cancel']"));
+    click("workspace-cleanup-ok");
+    await act(async () => finish({ removed: 1, freed_bytes: "1024", kept: [] }));
+    const result = container.querySelector("[data-testid='workspace-cleanup-result']");
+    expect(result).not.toBeNull();
+    expect(document.activeElement).toBe(result);
+  });
+
+  it("정리에 실패하면 다시 시도할 수 있는 정리 단추로 초점을 돌려준다", async () => {
+    const workspaceCleanup = vi.fn(async () => { throw new Error("offline"); });
+    setMissionClient({ workspaceCleanup } as unknown as DaemonClient);
+    renderMission("mission-a");
+    click("workspace-cleanup-button");
+    click("workspace-cleanup-ok");
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const trigger = container.querySelector<HTMLButtonElement>("[data-testid='workspace-cleanup-button']")!;
+    expect(trigger.disabled).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+});

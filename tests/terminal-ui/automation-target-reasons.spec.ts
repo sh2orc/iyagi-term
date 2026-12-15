@@ -1,5 +1,6 @@
 import { expect, test, type Locator } from "@playwright/test";
-import { prepare } from "../mission-ui/helpers";
+import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 const DETAIL = "HTTP 401 Unauthorized: invalid api key provided for this organization (request id req_0123456789abcdef)";
 
@@ -31,6 +32,7 @@ test("사람이 할 일이 있는 터미널 행은 이유와 원인을 끝까지
     Object.assign(window.__mockDaemon!.client, { automationList: async () => ({ rules: [rule], history: [] }) });
   }, DETAIL);
   await page.getByRole("button", { name: "자동 입력", exact: true }).click();
+  await expandRuleCard(page);
 
   const rows = page.locator(".automation-target");
   await expect(rows).toHaveCount(3);
@@ -51,4 +53,57 @@ test("사람이 할 일이 있는 터미널 행은 이유와 원인을 끝까지
   expect(await clipped(retryRow.locator(".automation-target-name"))).toBe(false);
   expect(await clipped(retryRow.locator(".automation-phase"))).toBe(false);
   expect(await lines(retryRow.getByRole("button", { name: /다시 시도/ }))).toBe(1);
+});
+
+test.describe("좁은 화면의 규칙 대상 상세", () => {
+  test.use({ isMobile: true, hasTouch: true });
+
+  test("다음 전송과 마지막 전송 시각을 펼쳐도 터미널 이름과 감시 상태를 가리지 않는다", async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
+    await page.evaluate(async () => {
+      const client = window.__mockDaemon!.client as MockDaemonClient;
+      const rule = await client.automationCreate({ spec: {
+        name: "상태 확인", target: { kind: "all" }, agents: null, trigger: { kind: "idle", quiet_ms: 300_000 },
+        text: "echo ready", protected: true, submit: true, max_fires: 3, pause_on_user_input: true,
+      } });
+      Object.assign(rule.targets[0], {
+        fires: 1, last_fired_at_ms: new Date(2026, 0, 1, 11, 28, 22).getTime(), next_fire_at_ms: Date.now() + 265_000,
+      });
+      client.seedAutomationRules([rule]);
+    });
+    await page.locator(".automation-button").tap();
+    await expandRuleCard(page);
+    const target = page.locator(".automation-target");
+    const toggle = target.locator(".automation-collapse-toggle");
+    const terminal = target.locator("button.automation-target-name");
+    const phase = target.locator(".automation-phase");
+    const times = target.locator(".automation-target-when");
+    await page.setViewportSize({ width: 320, height: 568 });
+    const expectTerminalTouchTarget = async () => {
+      await expect(terminal).toBeVisible();
+      const box = await terminal.boundingBox();
+      expect(box!.width).toBeGreaterThanOrEqual(44);
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+      await terminal.tap({ trial: true });
+    };
+    await expectTerminalTouchTarget();
+    await toggle.tap();
+    await expect(times).toHaveText([/^다음 .+ 후$/, /^마지막 /]);
+    await expect(phase).toHaveText("감시 중");
+    for (const width of [320, 360, 375]) {
+      await page.setViewportSize({ width, height: 568 });
+      await target.scrollIntoViewIfNeeded();
+      for (const item of [terminal, phase, times.first(), times.last(), target]) {
+        expect(await clipped(item), `${width}px · ${item}`).toBe(false);
+        await expect(item).toBeInViewport({ ratio: 0.99 });
+      }
+      await expectTerminalTouchTarget();
+    }
+    await toggle.tap();
+    await expect(times.first()).toBeHidden();
+    await expect(terminal).toBeVisible();
+    await expect(phase).toBeVisible();
+  });
 });

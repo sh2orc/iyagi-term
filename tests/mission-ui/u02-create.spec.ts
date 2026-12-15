@@ -53,6 +53,83 @@ async function fillRepositoryAndRequirement(dialog: Locator): Promise<void> {
   await expect(dialog.getByTestId("create-submit-reason")).toHaveCount(0);
 }
 
+test("빈 AI 작업 목록에서 키보드로 첫 작업을 만들어 시작한다", async ({ page }) => {
+  await page.getByTestId("mission-list-button").press("Enter");
+  const search = page.getByTestId("mission-list-search");
+  const start = page.getByTestId("mission-list-empty").getByTestId("mission-list-new");
+  await expect(start).toBeEnabled();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveAccessibleDescription(/↓.*새 AI 작업.*Enter/);
+  await page.keyboard.press("ArrowDown");
+  await expect(start).toBeFocused({ timeout: 1500 });
+  await page.keyboard.press("ArrowUp");
+  await expect(search).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("create-goal")).toBeFocused();
+  const dialog = await fillDialog(page, "키보드로 첫 작업 만들기");
+  for (const id of ["create-location", "create-requirements"]) {
+    const section = dialog.getByTestId(id);
+    if (!await section.evaluate(el => (el as HTMLDetailsElement).open)) await section.locator("summary").press("Enter");
+  }
+  await dialog.getByTestId("create-repo").fill("/repo");
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByTestId("create-repo-status")).toContainText("/repo");
+  await dialog.getByTestId("create-req-0").fill("The requested behavior works.");
+  const submit = dialog.getByTestId("create-submit");
+  await expect(submit).toBeEnabled();
+  for (let i = 0; i < 30 && !await submit.evaluate(el => el === document.activeElement); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(submit).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("mission-page")).toBeVisible();
+  await expect.poll(async () => (await harnessMissions(page)).map(m => m.state)).toEqual(["running"]);
+});
+
+test("접힌 실행 설정의 비용 상한 오류로 초점을 옮겨 키보드로 수정하고 제출한다", async ({ page }) => {
+  await page.getByTestId("new-mission-button").press("Enter");
+  const dialog = await fillDialog(page, "비용 상한을 확인하며 작업 시작");
+  await fillRepositoryAndRequirement(dialog);
+  const settings = dialog.getByTestId("create-run-settings");
+  const toggle = settings.locator("summary");
+  const cost = dialog.getByTestId("create-cost-cap");
+  const submit = dialog.getByTestId("create-submit");
+  await toggle.press("Enter");
+  await dialog.getByTestId("create-time-limit").press("Tab");
+  await expect(cost).toBeFocused();
+  await page.keyboard.type("1.12345678");
+  await toggle.press("Enter");
+  await expect(cost).toBeHidden();
+
+  // 접힌 실행 설정 다음에는 도움말을 거쳐 작업 시작으로 이동한다.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(submit).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByTestId("create-error")).toContainText("소수점 이하 6자리");
+  await expect(cost).toBeFocused({ timeout: 1500 });
+  await expect(cost).toBeInViewport();
+  await expect(cost).toHaveAttribute("aria-invalid", "true");
+  await expect(cost).toHaveAccessibleDescription(/소수점 이하 6자리/);
+  await expect(cost).toHaveValue("1.12345678");
+  expect(await harnessMissions(page)).toHaveLength(0);
+
+  await page.keyboard.press("End");
+  await page.keyboard.press("Backspace");
+  await expect(cost).toHaveValue("1.1234567");
+  await expect(cost).toHaveAccessibleDescription(/소수점 이하 6자리/);
+  await page.keyboard.press("Backspace");
+  await expect(cost).toHaveValue("1.123456");
+  await expect(cost).not.toHaveAttribute("aria-invalid", "true");
+  await expect(cost).toHaveAccessibleDescription("");
+  await expect(dialog.getByTestId("create-error")).toHaveCount(0);
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.getByTestId("create-time-limit")).toBeFocused();
+  await submit.press("Enter");
+  await expect.poll(async () => (await harnessMissions(page)).map(m => m.state)).toEqual(["running"]);
+});
+
 test("U02: 상단 새 AI 작업 버튼으로 mission을 만들고 시작한다", async ({ page }) => {
   await page.getByTestId("new-mission-button").click();
 

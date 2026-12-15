@@ -1,4 +1,23 @@
 import { expect, test } from "@playwright/test";
+import { prepare } from "../mission-ui/helpers";
+
+for (const language of ["ko", "en"]) {
+  test(`640×400 메모리 진단에서 안내와 확인 버튼이 함께 보인다 (${language})`, async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 400 });
+    await prepare(page);
+    await page.evaluate(`import("/src/i18n/index.ts").then(m => m.useI18nStore.setState({ language: "${language}" }))`);
+    await page.evaluate(`import("/src/store/workbenchStore.ts").then(m => m.useWorkbenchStore.getState()
+      .openModal({ kind: "memory-diagnostics", report: "diagnostics\\n".repeat(100) }))`);
+    const modal = page.locator('.modal[data-kind="memory-diagnostics"]');
+    const report = modal.getByRole("textbox");
+    await expect(report).toBeFocused();
+    expect(await modal.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
+    await expect(modal.getByRole("heading")).toBeInViewport({ ratio: 1 });
+    await expect(modal.locator("#memory-diagnostics-copy-hint")).toBeInViewport({ ratio: 1 });
+    await expect(modal.getByRole("button")).toBeInViewport({ ratio: 1 });
+    expect(await report.evaluate(el => el.clientHeight > 60 && el.scrollHeight > el.clientHeight)).toBe(true);
+  });
+}
 
 test("클립보드 복사가 거부되면 키보드로 복사할 수 있도록 진단 보고서 전체를 선택한다", async ({ page }) => {
   await page.addInitScript(() => {

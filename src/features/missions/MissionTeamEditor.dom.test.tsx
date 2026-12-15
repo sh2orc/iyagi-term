@@ -104,6 +104,102 @@ it("모델을 바꾸면 새 연결을 허용 목록에 더해 policy.update로 �
   ui.unmount();
 });
 
+it("저장 실패 후 배정을 원래대로 되돌리면 이전 요청을 재시도하지 않고 새 변경만 저장한다", async () => {
+  const { client, mission, lead, other } = teamRig();
+  const update = vi.spyOn(client, "missionPolicyUpdate")
+    .mockRejectedValueOnce(new RpcClientError("INTERNAL", "socket closed"))
+    .mockResolvedValueOnce(result(mission.id));
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const builder = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+    const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+    const retry = () => ui.container.querySelector<HTMLButtonElement>("[data-action=retry]");
+    setValue(builder, other.id);
+    click(save);
+    await flushAsync();
+    expect(retry()).not.toBeNull();
+
+    setValue(builder, lead.id);
+    expect(save.disabled).toBe(true);
+    const staleRetry = retry();
+    if (staleRetry) click(staleRetry);
+    await flushAsync();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(retry()).toBeNull();
+    expect(ui.container.querySelector("[data-testid=team-saved]")).toBeNull();
+
+    setValue(ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-integrator]")!, other.id);
+    click(save);
+    await flushAsync();
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update.mock.calls[1][0].role_bindings).toEqual([
+      ...mission.role_bindings,
+      { role: "integrator", primary_binding_id: other.id, fallback_binding_ids: [] },
+    ]);
+    expect(ui.container.querySelector("[data-testid=team-saved]")).not.toBeNull();
+  } finally {
+    ui.unmount();
+  }
+});
+
+it.each(["before", "after"])("저장 응답 뒤 원래 모델로 다시 바꾼 초안을 유지한다 (첫 저장 동기화 %s 두 번째 저장)", async (timing) => {
+  const { client, mission: template, lead, other } = teamRig();
+  await client.missionCreate({
+    request_id: crypto.randomUUID(), title: template.title, repository_path: template.repository_path,
+    expected_base_oid: template.base_oid, goal_ref: template.goal_ref, requirements: template.requirements,
+    policy: template.policy, role_bindings: template.role_bindings,
+  });
+  const mission = client.missions[0];
+  seedStore({ missions: [mission] });
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const persist = client.missionPolicyUpdate.bind(client);
+  const update = vi.spyOn(client, "missionPolicyUpdate")
+    .mockImplementationOnce(async (params) => { await pending; return persist(params); });
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const builder = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+    const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+    setValue(builder, other.id);
+    click(save);
+    expect(builder.disabled).toBe(true);
+    expect(save.disabled).toBe(true);
+    finish();
+    await flushAsync();
+    expect(builder.disabled).toBe(false);
+    expect(builder.value).toBe(other.id);
+    expect(save.disabled).toBe(true);
+    setValue(builder, lead.id);
+    const synced = client.missions[0];
+    expect(synced.role_bindings).toContainEqual(expect.objectContaining({ role: "builder", primary_binding_id: other.id }));
+    const syncFirst = () => {
+      seedStore({ missions: [synced] });
+      ui.rerender(<MissionTeamEditor mission={synced} />);
+    };
+    if (timing === "before") syncFirst();
+    expect(builder.value).toBe(lead.id);
+    expect(save.disabled).toBe(false);
+    expect(ui.container.querySelector("[data-testid=team-saved]")).toBeNull();
+    click(save);
+    await flushAsync();
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update.mock.calls[1][0]).toMatchObject({ expected_revision: synced.revision, policy: synced.policy, role_bindings: mission.role_bindings });
+    if (timing === "after") syncFirst();
+    expect(builder.value).toBe(lead.id);
+    expect(save.disabled).toBe(true);
+    expect(ui.container.querySelector("[data-testid=team-saved]")).not.toBeNull();
+    const snapshot = await client.missionSnapshot({ mission_id: mission.id, snapshot_id: null, cursor: null });
+    expect(BigInt(snapshot.revision)).toBe(BigInt(synced.revision) + 1n);
+    expect(snapshot.entities.find(entity => entity.kind === "mission")?.value).toMatchObject({
+      id: mission.id, revision: snapshot.revision, role_bindings: mission.role_bindings,
+    });
+  } finally {
+    ui.unmount();
+  }
+});
+
 it("선택 역할을 비우면 역할 연결에서 빠진다", async () => {
   const { client, mission, lead, other } = teamRig();
   const withIntegrator = {

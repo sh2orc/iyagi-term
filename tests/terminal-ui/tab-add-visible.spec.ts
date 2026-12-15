@@ -73,6 +73,37 @@ test("막대가 좁아져도 활성 탭은 가려지지 않는다", async ({ pag
   await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
 });
 
+test("창을 좁혀도 End로 초점을 옮긴 탭은 새 탭 단추 앞에 보이고 Enter로 선택할 수 있다", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await prepare(page);
+  const tabs = page.getByRole("tab");
+  await expect(tabs).toHaveCount(1);
+  for (let count = 2; count <= 6; count += 1) {
+    await page.getByTestId("new-tab-button").click();
+    await expect(tabs).toHaveCount(count);
+  }
+  await tabs.first().click();
+  await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+  // 탭을 선택한 다음 프레임에 터미널로 초점이 돌아간 뒤 키보드 탐색을 시작한다.
+  await expect(page.locator(".xterm-helper-textarea:focus")).toHaveCount(1);
+  await tabs.first().press("End");
+  await expect(tabs.last()).toBeFocused();
+  await expect(tabs.last()).toBeInViewport({ ratio: 1 });
+
+  await page.setViewportSize({ width: 640, height: 600 });
+  await expect(tabs.last()).toBeFocused();
+  await expect.poll(() => tabs.last().evaluate(tab => {
+    const bar = tab.closest(".tab-bar")!;
+    const add = bar.querySelector(".tab-add")!.getBoundingClientRect();
+    const rect = tab.getBoundingClientRect();
+    return Math.max(bar.getBoundingClientRect().left - rect.left, rect.right - add.left);
+  })).toBeLessThanOrEqual(1);
+  await expect(tabs.last()).toBeFocused();
+  await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Enter");
+  await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+});
+
 test("마지막 탭으로 말리는 도중에 이미 보이는 탭을 고르면 막대는 그 자리에 멈춘다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 600 });
   await prepare(page);
@@ -208,4 +239,32 @@ test("사용자가 다른 탭을 보려고 밀어 둔 막대는 폭이 바뀌어
   await page.setViewportSize({ width: 640, height: 600 });
   await expect.poll(hidden).toBeGreaterThan(before);
   await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+});
+
+test("창을 좁혀도 Tab으로 이동한 비활성 탭의 닫기 단추가 새 탭 단추에 가려지지 않는다", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await prepare(page);
+  const tabs = page.getByRole("tab");
+  await expect(tabs).toHaveCount(1);
+  for (let count = 2; count <= 6; count++) {
+    await page.getByTestId("new-tab-button").press("Enter");
+    await expect(tabs).toHaveCount(count);
+  }
+  await tabs.last().press("Home");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".xterm-helper-textarea:focus")).toHaveCount(1);
+  await tabs.first().press("End");
+  await page.keyboard.press("Tab");
+  const close = tabs.last().locator(".tab-close");
+  await expect(close).toBeFocused();
+  await expect(close).toBeInViewport({ ratio: 1 });
+
+  await page.setViewportSize({ width: 640, height: 600 });
+  await expect.poll(() => close.evaluate(button => {
+    const add = button.closest(".tab-bar")!.querySelector(".tab-add")!;
+    return button.getBoundingClientRect().right - add.getBoundingClientRect().left;
+  })).toBeLessThanOrEqual(0);
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await expect(close).toBeFocused();
+  await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
 });

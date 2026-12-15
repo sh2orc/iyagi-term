@@ -75,6 +75,7 @@ use crate::sessions::SessionEntry;
 use crate::state::DaemonState;
 
 use decide::{Due, GuardFacts, SessionClock, TargetClock};
+use inject::DELIVERY_UNCONFIRMED;
 use screen::{SessionWatch, Typed, WatchFacts};
 
 pub use inject::{type_text, TypeError};
@@ -1177,7 +1178,7 @@ impl TargetRt {
         let resting = self.clock.fail_streak > 0
             && matches!(
                 self.last_failure,
-                Some(AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED)
+                Some(AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED | AI_NOT_CONFIGURED)
             );
         if resting {
             self.clock.fail_streak = 0;
@@ -1838,6 +1839,7 @@ const AI_NO_STEP: &str = "ai-no-step";
 const NO_STEP_RETRY_MS: u64 = 60_000;
 /// AI를 부르지 못했다(쉬는 시간 뒤 다시 한다).
 const AI_ERROR: &str = "ai-error";
+const AI_EMPTY_REPLY: &str = "ai-empty-reply";
 /// AI API가 요청이 너무 잦다고 했다(알려 준 시각, 모르면 쉬는 시간 뒤 다시 한다).
 const AI_RATE_LIMITED: &str = "ai-rate-limited";
 const CLI_QUOTA: &str = "cli-quota";
@@ -3618,6 +3620,7 @@ fn unwritten_from(failure: writer::Failure, now: u64) -> Unwritten {
             retry_at: Some(now.saturating_add(ADMISSION_RETRY_MS)),
             ..unwritten(DEFERRED, None)
         },
+        writer::FailureKind::EmptyReply => unwritten(AI_EMPTY_REPLY, None),
         writer::FailureKind::Transient => Unwritten {
             retry_at: failure.retry_after.map(|wait| {
                 let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
@@ -3886,6 +3889,11 @@ fn still_writable(job: &FireJob, now: u64) -> bool {
         .is_some_and(|engine| engine.wants_fire(job, now, wall_now_ms()))
 }
 
+/// 일부라도 PTY에 닿았을 수 있다면 취소나 쓰기 전 거절로 바꾸지 않는다.
+fn may_have_written(result: Result<(), &'static str>) -> bool {
+    matches!(result, Ok(()) | Err("left-unsent" | "submit-timeout" | DELIVERY_UNCONFIRMED))
+}
+
 fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutcome) {
     let completed_at = state.now_ms();
     state
@@ -3910,10 +3918,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
         }
         // 일부 입력 또는 이미 제출된 결과에는 미전송 안내를 붙이지 않는다.
         if engine.superseded(job) {
-            if !matches!(
-                outcome.result,
-                Ok(()) | Err("left-unsent" | "submit-timeout")
-            ) {
+            if !may_have_written(outcome.result) {
                 engine.notify_superseded(job, &mut out);
                 engine.commit(&mut out);
                 drop(guard);
@@ -3948,7 +3953,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
             // category in the target snapshot and history for reviewed requests.
             if matches!(
                 outcome.result,
-                Err(AI_ERROR | AI_AUTH | AI_RATE_LIMITED | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+                Err(AI_ERROR | AI_EMPTY_REPLY | AI_AUTH | AI_RATE_LIMITED | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
             ) {
                 outcome.detail = None;
             }
@@ -4013,7 +4018,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
                         Err(
                             DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | AI_SHELL_CHANGED
                             | NO_PROGRESS | AI_DONE | AI_NO_STEP | CLI_DRAFT | AI_APPROVAL
-                            | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
+                            | AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
                             | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET,
                         ) => {}
                         Err(reason) => out.event_with_detail(
@@ -4137,14 +4142,14 @@ fn apply_outcome(
     // An accepted body or uncertain Enter must keep its delivery evidence.
     let before_write = matches!(
         result,
-        Err(PROMPT_CHANGED | DEFERRED | AI_DONE | AI_NO_STEP | AI_ERROR | AI_RATE_LIMITED
+        Err(PROMPT_CHANGED | DEFERRED | AI_DONE | AI_NO_STEP | AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED
             | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
     );
     let result = if job
         .writer
         .as_ref()
         .is_some_and(|ai| ai.request.focus_changed())
-        && !matches!(result, Ok(()) | Err("left-unsent" | "submit-timeout"))
+        && !may_have_written(result)
     {
         Err(AI_FOCUS_CHANGED)
     } else if matches!(
@@ -4156,6 +4161,7 @@ fn apply_outcome(
             | AI_NO_STEP
             | CLI_DRAFT
             | AI_ERROR
+            | AI_EMPTY_REPLY
             | AI_RATE_LIMITED
             | AI_NOT_CONFIGURED
             | AI_AUTH
@@ -4293,9 +4299,7 @@ fn apply_outcome(
     };
     // 실제 전송·부분 입력·제출 여부가 불확실한 결과는 기존 경로에서 보존한다.
     // 종료된 세션의 늦은 초안·완료·오류는 본문 없이 한 번만 기록한다.
-    if state == FireState::SessionEnded
-        && !matches!(result, Ok(()) | Err("left-unsent" | "submit-timeout"))
-    {
+    if state == FireState::SessionEnded && !may_have_written(result) {
         t.settle_manual_fire(AutomationFireStatus::Failed);
         t.detail = None;
         t.finish(AI_SESSION_ENDED);
@@ -4323,6 +4327,7 @@ fn apply_outcome(
                 | AI_NO_STEP
                 | CLI_DRAFT
                 | AI_ERROR
+                | AI_EMPTY_REPLY
                 | AI_RATE_LIMITED
                 | AI_NOT_CONFIGURED
                 | AI_AUTH
@@ -4334,7 +4339,8 @@ fn apply_outcome(
     t.settle_manual_fire(match result {
         _ if stopped => AutomationFireStatus::Cancelled,
         Ok(()) | Err(CLI_DRAFT | AI_DONE | AI_NO_STEP) => AutomationFireStatus::Completed,
-        Err(DEFERRED | "left-unsent" | "submit-timeout") => AutomationFireStatus::Unconfirmed,
+        Err(DEFERRED) => AutomationFireStatus::Unconfirmed,
+        Err(_) if may_have_written(result) => AutomationFireStatus::Unconfirmed,
         Err(_) if cancelled => AutomationFireStatus::Unconfirmed,
         Err(_) => AutomationFireStatus::Failed,
     });
@@ -4366,7 +4372,7 @@ fn apply_outcome(
     // 그 밖의 늦은 결과로 재개한 규칙을 끝내거나 다시 멈추지 않는다.
     if job.approved && t.phase != AutomationTargetPhase::Done {
         if let Err(reason) = result {
-            if !matches!(reason, "left-unsent" | "submit-timeout" | NO_PROGRESS) {
+            if !may_have_written(result) && reason != NO_PROGRESS {
                 // 쓰기 전 차단·취소는 새 검토로 돌아간다. 원래 paused_at을 유지해야
                 // 승인 중 바뀐 터미널을 새 제안으로 오인하지 않는다.
                 let mut retry = safety::interrupted(job);
@@ -4407,7 +4413,7 @@ fn apply_outcome(
             }
         }
     }
-    if cancelled && !matches!(result, Ok(()) | Err("left-unsent" | "submit-timeout")) {
+    if cancelled && !may_have_written(result) {
         return;
     }
     // 초안은 보낸 것처럼 센다(차례·단계·횟수 — 같은 기회에 다시 알리지 않게) — 알린 뒤 멈춘다.
@@ -4760,6 +4766,9 @@ fn apply_outcome(
             }
         }
         Err(reason) => {
+            if reason == DELIVERY_UNCONFIRMED && current && !already_done {
+                t.reason = Some(reason);
+            }
             if matches!(reason, "left-unsent" | "submit-timeout")
                 && job.writer.is_some()
                 && !already_done
@@ -6252,6 +6261,7 @@ fn retry_ai_target(
         target.last_failure,
         Some(
             AI_ERROR
+                | AI_EMPTY_REPLY
                 | AI_RATE_LIMITED
                 | AI_NOT_CONFIGURED
                 | CLI_NOT_READING

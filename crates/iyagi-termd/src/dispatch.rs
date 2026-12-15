@@ -691,7 +691,7 @@ pub async fn route(
             return defer_blocking(
                 &request.id,
                 observed(Arc::clone(&state), &request.method, move |state| {
-                    encode(&crate::automation::ai_get(state)).map(Some)
+                    encode(&crate::automation::ai_get(state)?).map(Some)
                 }),
             );
         }

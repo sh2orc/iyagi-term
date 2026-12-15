@@ -35,11 +35,26 @@ const desktop = new Set(initial);
 const nativeWindow = [...chunks.values()].find(({ chunk }) => chunk.name === "window");
 if (nativeWindow) collect(nativeWindow.chunk.fileName, desktop);
 report("Desktop", desktop);
-for (const name of ["webglRenderer", "AutomationPage"]) {
-  const target = [...chunks.values()].find(({ chunk }) => chunk.name === name);
-  if (!target || initial.has(target.chunk.fileName)) throw new Error(`${name} must be lazy`);
+// A route wrapper can change the chunk name. Check the actual implementation.
+const chunkFor = source => [...chunks.values()].find(({ chunk }) =>
+  chunk.moduleIds.some(id => id.endsWith(source)))?.chunk;
+for (const [name, source, ...pageAssets] of [
+  ["webglRenderer", "/src/features/terminal/webglRenderer.ts"],
+  ["AutomationPage", "/src/features/automation/AutomationPage.tsx",
+    "/src/i18n/automationPageCatalog.ts", "/src/features/automation/automation.css"],
+  ["SettingsPage", "/src/app/SettingsPage.tsx"],
+]) {
+  const target = chunkFor(source);
+  if (!target) throw new Error(`Missing module: ${source}`);
+  if (desktop.has(target.fileName)) throw new Error(`${name} must be lazy`);
   const files = new Set(desktop);
-  collect(target.chunk.fileName, files);
+  collect(target.fileName, files);
+  for (const asset of pageAssets) {
+    const owner = chunkFor(asset);
+    if (!owner || desktop.has(owner.fileName) || !files.has(owner.fileName)) {
+      throw new Error(`${asset} must load with ${name}`);
+    }
+  }
   report(`Desktop + ${name}`, files);
 }
 report("All JS", chunks.keys());

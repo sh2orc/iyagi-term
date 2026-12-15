@@ -29,21 +29,41 @@ interface SummaryState {
  */
 const observed = new Map<string, string>();
 
-export const useSummaryStore = create<SummaryState>((set, get) => ({
-  records: {},
-  openHostId: null,
-  upsert: (hostId, record) => set((state) => {
-    const key = scopedSessionKey(hostId, record.session_id);
+// 진행 중인 조회만 요청 순서대로 추적한다. 세션이 종료되면 첫 조회 중이라도 그 키를 지운다.
+type SummaryRead = Map<string, "pending" | "changed">;
+const pendingReads = new Set<SummaryRead>();
+const pendingRuns = new Set<{ key: string; forgotten: boolean }>();
+
+function storeSummary(hostId: string, record: SummaryRecord, source?: SummaryRead): void {
+  const key = scopedSessionKey(hostId, record.session_id);
+  useSummaryStore.setState((state) => {
     const previous = state.records[key];
-    if (previous && (previous.updated_at_ms > record.updated_at_ms ||
-      (previous.updated_at_ms === record.updated_at_ms && isAfter(previous.source_seq, record.source_seq)))) return state;
-    const stale = record.stale || (previous?.stale === true && previous.source_seq === record.source_seq && previous.updated_at_ms === record.updated_at_ms)
-      || isAfter(observed.get(key), record.source_seq);
-    const next = { ...record, stale };
+    // 시스템 시각은 뒤로 갈 수 있으므로 같은 세션의 출력 순번을 먼저 비교한다.
+    if (previous && (previous.source_seq === record.source_seq
+      ? previous.updated_at_ms > record.updated_at_ms
+      : isAfter(previous.source_seq, record.source_seq))) return state;
+
+    // Set의 등록 순서대로 이번 요청보다 먼저 시작한 조회에만 변경을 표시한다.
+    // 직접 저장과 이벤트는 source가 없으므로 진행 중인 모든 조회에 표시한다.
+    for (const read of pendingReads) {
+      if (read === source) break;
+      if (read.has(key)) read.set(key, "changed");
+    }
+    // 켜기·끄기와 오류 갱신은 시각·순번을 바꾸지 않는다. 같은 요약의 뒤늦은 응답에서는
+    // 새 출력이 있었다는 정보만 반영한다.
+    const sameVersion = previous && previous.source_seq === record.source_seq && previous.updated_at_ms === record.updated_at_ms;
+    const stale = record.stale || (sameVersion && previous.stale) || isAfter(observed.get(key), record.source_seq);
+    const next = { ...(sameVersion && source?.get(key) === "changed" ? previous : record), stale };
     if (previous && Object.keys(next).length === Object.keys(previous).length &&
       (Object.keys(next) as Array<keyof SummaryRecord>).every((field) => next[field] === previous[field])) return state;
     return { records: { ...state.records, [key]: next } };
-  }),
+  });
+}
+
+export const useSummaryStore = create<SummaryState>((set, get) => ({
+  records: {},
+  openHostId: null,
+  upsert: storeSummary,
   observeOutput: (hostId, sessionId, seq) => {
     const key = scopedSessionKey(hostId, sessionId);
     if (!isAfter(seq, observed.get(key))) return;
@@ -60,6 +80,8 @@ export const useSummaryStore = create<SummaryState>((set, get) => ({
   forget: (hostId, sessionId) => {
     const key = scopedSessionKey(hostId, sessionId);
     observed.delete(key);
+    for (const read of pendingReads) read.delete(key);
+    for (const run of pendingRuns) if (run.key === key) run.forgotten = true;
     set((state) => {
       if (!(key in state.records)) return state;
       const records = { ...state.records };
@@ -69,6 +91,8 @@ export const useSummaryStore = create<SummaryState>((set, get) => ({
   },
   reset: () => {
     observed.clear();
+    for (const read of pendingReads) read.clear();
+    for (const run of pendingRuns) run.forgotten = true;
     set({ records: {}, openHostId: null });
   },
   open: (hostId) => set({ openHostId: normalizeHostId(hostId) }),
@@ -98,22 +122,54 @@ export function summarySendGuard(hostId: string | undefined, sessionId: string):
   };
 }
 
-export async function loadHostSummaries(client: DaemonClient, hostId: string, sessionIds: string[]): Promise<void> {
+async function readSummaries(client: DaemonClient, hostId: string, sessionIds: string[]): Promise<number> {
   if (!client.summaryList) throw new Error("summary.list unavailable");
-  const result = await client.summaryList({ session_ids: sessionIds });
-  for (const record of result.items) useSummaryStore.getState().upsert(hostId, record);
+  const read: SummaryRead = new Map(sessionIds.map(id => [scopedSessionKey(hostId, id), "pending"]));
+  pendingReads.add(read);
+  try {
+    const { items } = await client.summaryList({ session_ids: sessionIds });
+    let received = 0;
+    for (const record of items) {
+      if (!read.has(scopedSessionKey(hostId, record.session_id))) continue;
+      storeSummary(hostId, record, read);
+      received++;
+    }
+    return received;
+  } finally {
+    pendingReads.delete(read);
+  }
+}
+
+export async function loadHostSummaries(client: DaemonClient, hostId: string, sessionIds: string[]): Promise<void> {
+  await readSummaries(client, hostId, sessionIds);
 }
 
 export async function refreshSummary(client: DaemonClient, hostId: string, sessionId: string): Promise<SummaryRecord> {
-  if (!client.summaryList) throw new Error("summary.list unavailable");
-  const record = (await client.summaryList({ session_ids: [sessionId] })).items.find((item) => item.session_id === sessionId);
-  if (!record) throw new Error("summary unavailable");
-  useSummaryStore.getState().upsert(hostId, record);
-  return summaryFor(hostId, sessionId)!;
+  const received = await readSummaries(client, hostId, [sessionId]);
+  const current = summaryFor(hostId, sessionId);
+  if (!received || !current) throw new Error("summary unavailable");
+  return current;
+}
+
+export async function runSummaryNow(client: DaemonClient, hostId: string, sessionId: string): Promise<void> {
+  if (!client.summaryRunNow) throw new Error(t("summary.unsupported"));
+  const run = { key: scopedSessionKey(hostId, sessionId), forgotten: false };
+  pendingRuns.add(run);
+  try {
+    const next = await client.summaryRunNow(sessionId);
+    if (!run.forgotten) storeSummary(hostId, next);
+  } finally {
+    pendingRuns.delete(run);
+  }
 }
 
 export function startSummarySync(client: DaemonClient, hosts?: HostClientManager): () => void {
   const listen = (record: SummaryRecord, hostId: string) => {
+    // 데몬은 run_now 응답보다 먼저 같은 결과를 이벤트로도 보낸다.
+    const key = scopedSessionKey(hostId, record.session_id);
+    if (!useSummaryStore.getState().records[key]) {
+      for (const run of pendingRuns) if (run.key === key && run.forgotten) return;
+    }
     useSummaryStore.getState().upsert(hostId, record);
     // A failed or capped round sends the last summary again, with its error.
     if (!record.needs_attention || record.updated_at_ms === 0 || record.error) return;

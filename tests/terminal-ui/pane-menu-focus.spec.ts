@@ -153,6 +153,54 @@ for (const lateFrame of [false, true]) {
   }
 }
 
+test("창 ⋯ 메뉴에서 비활성 항목이나 여백을 눌러도 방향키 이동과 Esc 초점 복귀가 유지된다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const trigger = page.locator(".pane-menu");
+  await trigger.press("Enter");
+  const menu = page.getByRole("menu", { name: "터미널 창 메뉴" });
+  const enabled = menu.locator('button[role="menuitem"]:enabled');
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  await expect(enabled.first()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(enabled.nth(1)).toBeFocused();
+
+  // 비활성 단추도 실제 포인터로 누를 수 있다. Playwright의 활성화 대기만 건너뛴다.
+  const maximize = menu.getByRole("menuitem", { name: "창 최대화" });
+  await expect(maximize).toBeDisabled();
+  await maximize.click({ force: true });
+  await expect(menu).toBeVisible();
+  await expect(enabled.nth(1)).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(enabled.first()).toBeFocused();
+
+  await menu.click({ position: { x: 10, y: 2 } });
+  await expect(enabled.first()).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(enabled.last()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await expect(trigger).toBeFocused();
+});
+
+test("창 메뉴를 연 Enter를 길게 눌러도 첫 항목이 실행되지 않는다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const trigger = page.locator(".pane-menu");
+  await trigger.focus();
+  await page.keyboard.down("Enter");
+  const menu = page.getByRole("menu");
+  const first = menu.locator('button[role="menuitem"]:enabled').first();
+  await expect(first).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  await expect(first).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+});
+
 test("키보드로 연 메뉴를 Esc로 닫으면 연 단추로 돌아와 Enter로 다시 열 수 있다", async ({ page }) => {
   const current = await scene(page);
   await pane(page, current.left).locator(".terminal-view").click();

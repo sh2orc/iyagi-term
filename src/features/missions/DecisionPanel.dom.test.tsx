@@ -4,7 +4,7 @@
 
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { DecisionPanel } from "./DecisionPanel";
+import { DECISION_ANSWER_MAX_BYTES, DecisionPanel } from "./DecisionPanel";
 import {
   click,
   compatibleBinding,
@@ -112,6 +112,76 @@ it("일반 텍스트로 저장된 이전 승인 요청도 내용을 읽은 뒤 �
 });
 
 describe("DecisionPanel 답변 흐름", () => {
+  it("질문 본문을 다시 읽을 때까지 선택지를 잠그고, 복구 후 직접 고른 답만 보낸다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const question = "기존 버전과의 호환성을 유지할까요?";
+    const decision = fakeDecision(mission.id, { question_ref: await uploadMockText(client, question) });
+    seedStore({ missions: [mission], decisions: [decision] });
+    const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new Error("timeout"));
+    const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(mutationResult(mission));
+    const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
+    try {
+      const option = handle.container.querySelector<HTMLButtonElement>("[data-option-id=keep]")!;
+      const retry = () => handle.container.querySelector("[data-testid=decision-question-retry]");
+      await flushAsync();
+      expect(handle.container.textContent).toContain(t("missions.decision.questionError"));
+      expect(option.disabled).toBe(true);
+      click(option);
+      expect(answer).not.toHaveBeenCalled();
+
+      click(retry());
+      expect(retry()).toBeNull();
+      expect(option.disabled).toBe(true);
+      await flushAsync();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read.mock.calls[1][0].artifact_id).toBe(decision.question_ref.id);
+      expect(handle.container.querySelector("[data-testid=decision-question]")?.textContent).toBe(question);
+      expect(option.disabled).toBe(false);
+      expect(answer).not.toHaveBeenCalled();
+      click(option);
+      await flushAsync();
+      expect(answer).toHaveBeenCalledTimes(1);
+      expect(answer.mock.calls[0][0]).toMatchObject({ decision_id: decision.id, option_id: "keep" });
+    } finally { handle.unmount(); }
+  });
+
+  it("질문 조회가 다시 실패해도 작성 중인 답을 유지하고 본문 복구 전에는 단축키로도 보내지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const decision = fakeDecision(mission.id, { options: [], question_ref: await uploadMockText(client, "어느 환경에서 검증할까요?") });
+    seedStore({ missions: [mission], decisions: [decision] });
+    vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new Error("timeout")).mockRejectedValueOnce(new Error("timeout"));
+    const { begin } = stubUpload(client);
+    const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(mutationResult(mission));
+    const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
+    try {
+      const input = handle.container.querySelector<HTMLTextAreaElement>("[data-testid=decision-text]")!;
+      const send = handle.container.querySelector<HTMLButtonElement>("[data-testid=decision-text-send]")!;
+      const retry = () => handle.container.querySelector("[data-testid=decision-question-retry]");
+      await flushAsync();
+      setValue(input, "staging");
+      click(retry());
+      await flushAsync();
+      expect(input.value).toBe("staging");
+      expect(send.disabled).toBe(true);
+      pressKey(input, "Enter", { ctrlKey: true });
+      expect(begin).not.toHaveBeenCalled();
+      expect(answer).not.toHaveBeenCalled();
+
+      click(retry());
+      await flushAsync();
+      expect(retry()).toBeNull();
+      expect(input.value).toBe("staging");
+      expect(send.disabled).toBe(false);
+      expect(answer).not.toHaveBeenCalled();
+      pressKey(input, "Enter", { ctrlKey: true });
+      await flushAsync();
+      expect(answer).toHaveBeenCalledTimes(1);
+      expect(input.value).toBe("");
+    } finally { handle.unmount(); }
+  });
+
   it("선택지 클릭 → mission.decision.answer(option_id) 호출", async () => {
     const client = installMockClient();
     const questionRef = await uploadMockText(client, "기존 API 호환 범위를 선택해 주세요.");
@@ -184,6 +254,7 @@ describe("DecisionPanel 답변 흐름", () => {
     const handle = renderUi(
       <DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />,
     );
+    await flushAsync();
     click(handle.container.querySelectorAll("[data-testid='decision-option']")[1]);
     await flushAsync();
     const snapshot = await client.missionSnapshot({ mission_id: created.mission_id, snapshot_id: null, cursor: null });
@@ -378,6 +449,45 @@ describe("DecisionPanel 자유 입력", () => {
       expect(begin.mock.calls[0][0]).toMatchObject({ mission_id: mission.id, bytes: String(new TextEncoder().encode("테스트 작업을 먼저 넣어 주세요").byteLength) });
       expect(answer.mock.calls[1][0]).toMatchObject({ decision_id: decision.id, option_id: "revise", answer_ref: ref });
       expect(textarea.value).toBe("");
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("자유 답변 전송 실패 후 다시 시도도 수정한 본문의 필수 입력과 바이트 제한을 지킨다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const decision = fakeDecision(mission.id, { options: [], question_ref: await uploadMockText(client, "배포 대상은?") });
+    seedStore({ missions: [mission], decisions: [decision] });
+    const { begin } = stubUpload(client);
+    const answer = vi.spyOn(client, "missionDecisionAnswer")
+      .mockRejectedValueOnce(new RpcClientError("INTERNAL", "socket closed"))
+      .mockResolvedValueOnce(mutationResult(mission));
+    const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
+    try {
+      await flushAsync();
+      const field = handle.container.querySelector<HTMLTextAreaElement>("[data-testid=decision-text]")!;
+      const send = handle.container.querySelector<HTMLButtonElement>("[data-testid=decision-text-send]")!;
+      const retry = () => handle.container.querySelector<HTMLButtonElement>("[data-testid=mission-error-action][data-action=retry]");
+      setValue(field, "staging");
+      click(send);
+      await flushAsync();
+      expect(retry()).not.toBeNull();
+      for (const invalid of ["   ", "가".repeat(Math.ceil(DECISION_ANSWER_MAX_BYTES / 3))]) {
+        setValue(field, invalid);
+        expect(send.disabled).toBe(true);
+        if (retry()) click(retry()!);
+        await flushAsync();
+        expect(answer).toHaveBeenCalledTimes(1);
+        expect(begin).toHaveBeenCalledTimes(1);
+        expect(retry()).toBeNull();
+      }
+      setValue(field, "production");
+      click(retry()!);
+      await flushAsync();
+      expect(answer).toHaveBeenCalledTimes(2);
+      expect(field.value).toBe("");
+      expect(handle.container.querySelector("[data-testid=mission-error]")).toBeNull();
     } finally {
       handle.unmount();
     }
@@ -681,7 +791,7 @@ describe("DecisionPanel 전송 오류", () => {
   it("REVISION_CONFLICT면 재동기화 후 최신 revision과 새 request_id로 한 번 더 답한다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ revision: "5" });
-    const decision = fakeDecision(mission.id);
+    const decision = fakeDecision(mission.id, { question_ref: await uploadMockText(client, "기존 API를 유지할까요?") });
     seedStore({ missions: [mission], decisions: [decision] });
     const { sync, restore } = stubSync(mission, "8");
     const answer = vi.spyOn(client, "missionDecisionAnswer")
@@ -689,6 +799,7 @@ describe("DecisionPanel 전송 오류", () => {
       .mockResolvedValueOnce(mutationResult(mission));
     const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
     try {
+      await flushAsync();
       click(handle.container.querySelector("[data-testid=decision-option]")!);
       await flushAsync();
       expect(sync).toHaveBeenCalledTimes(1);
@@ -704,12 +815,13 @@ describe("DecisionPanel 전송 오류", () => {
   it("답변 오류는 원인 문장·행동 버튼·자세히(원문)를 한 번만 알린다", async () => {
     const client = installMockClient();
     const mission = fakeMission();
-    const decision = fakeDecision(mission.id);
+    const decision = fakeDecision(mission.id, { question_ref: await uploadMockText(client, "기존 API를 유지할까요?") });
     seedStore({ missions: [mission], decisions: [decision] });
     const { sync, restore } = stubSync(mission, "6");
     vi.spyOn(client, "missionDecisionAnswer").mockRejectedValue(new RpcClientError("STALE_DECISION", "decision moved on"));
     const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
     try {
+      await flushAsync();
       click(handle.container.querySelector("[data-testid=decision-option]")!);
       await flushAsync();
       const alerts = handle.container.querySelectorAll("[role=alert]");

@@ -57,8 +57,7 @@ export function HostDiagnostics({ manager, host, disabled }: {
   const { t } = useI18n();
   const [result, setResult] = useState<Diagnostic>();
   const [running, setRunning] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [manual, setManual] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
   const request = useRef(0);
   useEffect(() => () => { request.current++; }, []);
   const check = async (reconnect: boolean) => {
@@ -66,8 +65,7 @@ export function HostDiagnostics({ manager, host, disabled }: {
     const id = ++request.current;
     const client = manager.get(host.host_id);
     setRunning(true);
-    setCopied(false);
-    setManual(false);
+    setCopyState("idle");
     setResult(undefined);
     const next = await diagnoseHost(client, reconnect);
     if (id !== request.current) return;
@@ -86,6 +84,17 @@ export function HostDiagnostics({ manager, host, disabled }: {
     ...(result.platform ? [`${result.platform} · ${result.build} · ${result.elapsed} ms`,
       t("hosts.channels", { control: channel(result.control), data: channel(result.data) })] : []),
   ].join("\n") : "";
+  const copyReport = async () => {
+    if (copyState === "copying") return;
+    const id = request.current;
+    setCopyState("copying");
+    try {
+      await navigator.clipboard.writeText(report);
+      if (id === request.current) setCopyState("copied");
+    } catch {
+      if (id === request.current) setCopyState("failed");
+    }
+  };
 
   return (
     <>
@@ -101,13 +110,14 @@ export function HostDiagnostics({ manager, host, disabled }: {
         </>}
         <div className="host-actions">
           {reason && !result.outdated && <button type="button" disabled={disabled} onClick={() => void check(true)}>{t("hosts.redial")}</button>}
-          <button type="button" onClick={async () => {
-            try { await navigator.clipboard.writeText(report); setCopied(true); }
-            catch { setManual(true); }
-          }}>{t(copied ? "hosts.copied" : "hosts.copyReport")}</button>
+          <button type="button" aria-disabled={copyState === "copying"} onClick={copyReport}>{t("hosts.copyReport")}</button>
           <button type="button" onClick={() => setResult(undefined)}>{t("hosts.closeProbe")}</button>
+          <span role="status" aria-atomic="true"
+            className={copyState === "failed" ? "host-warning" : copyState === "copied" ? "host-notice" : undefined}>
+            {copyState !== "idle" && t(`hosts.reportCopy.${copyState}`)}
+          </span>
         </div>
-        {manual && <textarea readOnly aria-label={t("hosts.selectCopy")} value={report} onFocus={(event) => event.currentTarget.select()} />}
+        {copyState === "failed" && <textarea readOnly aria-label={t("hosts.report")} value={report} onFocus={(event) => event.currentTarget.select()} />}
       </div>}
     </>
   );

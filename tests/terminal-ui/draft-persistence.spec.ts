@@ -131,6 +131,48 @@ test("cleanup during restore keeps what another window wrote in the meantime", a
   expect(drafts).toEqual({ "host:old": "written by another window", "host:damaged": "rewritten by another window" });
 });
 
+test("an aborted IndexedDB write preserves other draft edits and deletions until retry", async ({ page }) => {
+  await page.goto("/");
+  const handle = await page.evaluateHandle(async () => {
+    const persistencePath = "/src/features/summary/draftPersistence.ts";
+    const storePath = "/src/features/summary/draftStore.ts";
+    const disk = (await import(persistencePath)).encryptedDraftPersistence();
+    await disk.save("h:edit", { text: "original" }, 1);
+    await disk.save("h:sent", { text: "sent" }, 2);
+    const store = (await import(storePath)).createDraftStore(disk, { retryMs: { first: 60_000, max: 60_000 } });
+    return { disk, store };
+  });
+  await expect.poll(() => handle.evaluate(({ store }) => store.getState().storage)).toBe("ready");
+  const failed = await handle.evaluate(async ({ disk, store }) => {
+    const put = IDBObjectStore.prototype.put;
+    let aborted = false;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value, key) {
+      const request = put.call(this, value, key);
+      if (key === "draft:h:edit") {
+        this.transaction.abort();
+        aborted = true;
+      }
+      return request;
+    };
+    try {
+      store.getState().set("h", "edit", "revised");
+      store.getState().set("h", "other", "keep");
+      store.getState().clearIfUnchanged("h", "sent", "sent");
+      const flushed = await store.flush(3000);
+      return { aborted, flushed, storage: store.getState().storage, drafts: (await disk.load()).drafts };
+    } finally {
+      IDBObjectStore.prototype.put = put;
+    }
+  });
+  expect(failed).toEqual({
+    aborted: true, flushed: false, storage: "error", drafts: { "h:edit": "original", "h:other": "keep" },
+  });
+  expect(await handle.evaluate(async ({ disk, store }) => {
+    const flushed = await store.flush(3000);
+    return { flushed, storage: store.getState().storage, drafts: (await disk.load()).drafts };
+  })).toEqual({ flushed: true, storage: "ready", drafts: { "h:edit": "revised", "h:other": "keep" } });
+});
+
 test("two windows writing the same terminal at once: the newer edit wins and a sent draft stays gone", async ({ page }) => {
   await page.goto("/");
   const result = await page.evaluate(async () => {
@@ -190,4 +232,86 @@ test("encrypted drafts recover after the browser process exits", async ({ browse
     await context.close();
     await rm(profile, { recursive: true, force: true });
   }
+});
+
+test("two windows with identical edit timestamps keep the later edit and deletion", async ({ page, context }) => {
+  await page.goto("/");
+  const other = await context.newPage();
+  await other.goto("/");
+  // After a clock rollback, both windows stamp edits with the same future time.
+  await page.evaluate(async () => {
+    const path = "/src/features/summary/draftPersistence.ts";
+    const disk = (await import(path)).encryptedDraftPersistence();
+    await disk.save("host:sent", { text: "send me" }, Date.now() + 86_400_000);
+  });
+  const open = async (win: typeof page, delay: boolean) => win.evaluateHandle(async hold => {
+    const persistencePath = "/src/features/summary/draftPersistence.ts";
+    const storePath = "/src/features/summary/draftStore.ts";
+    const disk = (await import(persistencePath)).encryptedDraftPersistence();
+    const { createDraftStore } = await import(storePath);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const save = disk.save.bind(disk);
+    if (hold) disk.save = async (...args: unknown[]) => {
+      await gate;
+      if (hold) {
+        hold = false;
+        throw new Error("transient write failure");
+      }
+      return save(...args);
+    };
+    const store = createDraftStore(disk, { retryMs: { first: 60_000, max: 60_000 } });
+    // Both windows see exactly the same wall and high-resolution clocks during each edit.
+    const edit = (action: () => void) => {
+      const original = Date.now;
+      Date.now = () => 1_700_000_000_000;
+      Object.defineProperty(performance, "timeOrigin", { configurable: true, value: Date.now() });
+      Object.defineProperty(performance, "now", { configurable: true, value: () => 0 });
+      try { action(); } finally {
+        Date.now = original;
+        Reflect.deleteProperty(performance, "now");
+        Reflect.deleteProperty(performance, "timeOrigin");
+      }
+    };
+    return { store, release, edit };
+  }, delay);
+  const first = await open(page, true);
+  const second = await open(other, false);
+  for (const handle of [first, second]) {
+    await expect.poll(() => handle.evaluate(({ store }) => store.getState().storage)).toBe("ready");
+  }
+  await first.evaluate(({ store, edit }) => edit(() => {
+    store.getState().set("host", "edit", "older");
+    store.getState().set("host", "sent", "stale retry");
+  }));
+  await other.bringToFront();
+  expect(await second.evaluate(({ store, edit }) => {
+    edit(() => {
+      store.getState().set("host", "edit", "latest");
+      store.getState().clearIfUnchanged("host", "sent", "send me");
+    });
+    return store.flush(2000);
+  })).toBe(true);
+  await first.evaluate(({ release }) => release());
+  await expect.poll(() => first.evaluate(({ store }) => store.getState().storage)).toBe("error");
+  // Retry the failed write and drain the queued edit with their original order.
+  expect(await first.evaluate(({ store }) => store.flush(2000))).toBe(true);
+  // Reopening one window must not give it permanent priority over an older window.
+  await page.reload();
+  const reopened = await open(page, false);
+  await expect.poll(() => reopened.evaluate(({ store }) => store.getState().storage)).toBe("ready");
+  expect(await reopened.evaluate(({ store }) => store.getState().drafts)).toEqual({ "host:edit": "latest" });
+  expect(await reopened.evaluate(({ store }) => {
+    store.getState().set("host", "edit", "after reload");
+    return store.flush(2000);
+  })).toBe(true);
+  expect(await second.evaluate(({ store }) => {
+    store.getState().set("host", "edit", "final");
+    return store.flush(2000);
+  })).toBe(true);
+  const restored = await other.evaluate(async () => {
+    const path = "/src/features/summary/draftPersistence.ts";
+    return (await (await import(path)).encryptedDraftPersistence().load()).drafts;
+  });
+  expect(restored).toEqual({ "host:edit": "final" });
 });

@@ -181,7 +181,9 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
         break;
       case "Enter":
       case " ": {
-        const item = navigableItems(entries).find((candidate) => candidate.id === activeId);
+        // aria-disabled 버튼도 클릭하면 초점을 받을 수 있어 activeId와 실제 초점이 다를 수 있다.
+        const focusedId = event.target instanceof HTMLButtonElement ? event.target.dataset.id : undefined;
+        const item = navigableItems(entries).find((candidate) => candidate.id === focusedId);
         if (item) activate(item);
         break;
       }

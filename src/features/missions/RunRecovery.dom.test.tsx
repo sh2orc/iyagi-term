@@ -1,3 +1,4 @@
+import { act } from "react";
 import { compatibleBinding } from "./testSupport";
 import { beforeEach, expect, it, vi } from "vitest";
 import { RunDetail } from "./RunDetail";
@@ -8,6 +9,54 @@ import { useI18nStore, t } from "../../i18n";
 import { click, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
 
 beforeEach(resetAllMissionState);
+
+it.each(["cancel", "retry"] as const)("%s 요청 실패 후 다시 시도는 같은 실행에만 적용된다", async action => {
+  const client = installMockClient();
+  const mission = fakeMission({ phase: "implementing" });
+  const state = action === "cancel" ? "running" : "failed";
+  const task = fakeTask(mission.id, state);
+  const first = fakeRun(mission.id, task, state);
+  if (state === "failed") task.active_run_id = null;
+  seedStore({ missions: [mission], tasks: [task], runs: [first] });
+  const timeout = { code: "DAEMON_UNAVAILABLE", message: "timeout" };
+  const control = vi.spyOn(client, "missionTaskControl")
+    .mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+    .mockResolvedValue({ mission_id: mission.id, revision: "8", event_seq: "8", entity_ids: [task.id] });
+  const view = (current: typeof task) =>
+    <RunDetail mission={mission} task={current} detailTab="activity" onDetailTabChange={() => undefined} />;
+  const ui = renderUi(view(task));
+  const issue = () => {
+    click(ui.container.querySelector(`[data-testid=task-${action}]`));
+    if (action === "cancel") click(ui.container.querySelector("[data-testid=task-cancel-confirm] button.danger"));
+  };
+  const retry = () => ui.container.querySelector('[data-testid=mission-error-action][data-action="retry"]');
+  try {
+    issue();
+    await flushAsync();
+    // 다른 할 일의 변경으로 미션 버전만 올랐다면 원래 요청을 다시 보낼 수 있다.
+    act(() => seedStore({ missions: [{ ...mission, revision: "6" }] }));
+    click(retry());
+    await flushAsync();
+    expect(control).toHaveBeenCalledTimes(2);
+    expect(control.mock.calls[1][0]).toMatchObject({ action, task_id: task.id, expected_revision: "6" });
+    expect(retry()).not.toBeNull();
+
+    // 같은 할 일이 다음 시도에서도 같은 상태가 됐지만 이전 실행의 요청은 끝났다.
+    const next = { ...task, attempt_count: 2 };
+    const second = fakeRun(mission.id, next, state);
+    if (state === "failed") next.active_run_id = null;
+    act(() => seedStore({ missions: [{ ...mission, revision: "7" }], tasks: [next],
+      runs: [{ ...first, state: "failed" }, second] }));
+    ui.rerender(view(next));
+    expect(retry()).toBeNull();
+    expect(control).toHaveBeenCalledTimes(2);
+    issue();
+    await flushAsync();
+    expect(control).toHaveBeenCalledTimes(3);
+    expect(control.mock.calls[2][0]).toMatchObject({ action, task_id: task.id, expected_revision: "7" });
+    expect(ui.container.querySelector("[data-testid=mission-error]")).toBeNull();
+  } finally { ui.unmount(); }
+});
 
 it.each(["ko", "en"] as const)("%s 충돌 후보 제외는 기록 보존과 필수 대체 계획을 안내한다", async language => {
   useI18nStore.setState({ language });

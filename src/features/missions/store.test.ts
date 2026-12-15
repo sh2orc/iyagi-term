@@ -16,6 +16,7 @@ import type { TaskState } from "../../generated/TaskState";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import { selectMissionTabBadge } from "./missionStatus";
+import { fakeMessage, fakeRun, fakeTask } from "./testSupport";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
 import {
   openFirstMissionTab,
@@ -157,6 +158,56 @@ describe("missionStore — syncMission", () => {
     expect(state.decisions["d-1"]).toMatchObject({ id: "d-1", state: "open" });
     expect(state.sync["m-1"]).toMatchObject({ atSeq: "10", revision: "5", loading: false, error: null, dirty: false });
     unsubscribe();
+  });
+
+  it("전달 상태 한 건을 동기화할 때 다른 대화 카드의 메시지와 실행 참조를 유지한다", async () => {
+    fake.pageSize = 50;
+    // IPC처럼 매 응답의 중첩 객체까지 새로 만든다.
+    fake.script = async (params) => structuredClone(fake.pageFrom(params));
+    const task = fakeTask("m-1", "running");
+    const run = fakeRun("m-1", task, "running");
+    fake.entities.push({ kind: "task", value: task }, { kind: "run", value: run });
+    const history = Array.from({ length: 199 }, () => fakeMessage("m-1", "agent", { run_id: run.id }));
+    const pending = fakeMessage("m-1", "user", { run_id: run.id, delivery: "queued" });
+    for (const value of [...history, pending]) fake.entities.push({ kind: "message", value });
+    await useMissionStore.getState().syncMission("m-1");
+    const before = useMissionStore.getState();
+
+    pending.delivery = "delivered";
+    await before.syncMission("m-1");
+    const after = useMissionStore.getState();
+    expect(before.messages[pending.id].delivery).toBe("queued");
+    expect(after.messages[pending.id].delivery).toBe("delivered");
+    expect(history.filter(({ id }) => after.messages[id] !== before.messages[id])).toHaveLength(0);
+    expect(after.runs[run.id]).toBe(before.runs[run.id]);
+  });
+
+  it("같은 ID의 본문 참조와 실행 사용량 변경, 스냅샷에서 사라진 메시지를 반영한다", async () => {
+    fake.script = async (params) => structuredClone(fake.pageFrom(params));
+    const task = fakeTask("m-1", "running");
+    const run = fakeRun("m-1", task, "running");
+    const message = fakeMessage("m-1", "user", { run_id: run.id });
+    const removed = fakeMessage("m-1", "agent");
+    fake.entities.push(
+      { kind: "task", value: task },
+      { kind: "run", value: run },
+      { kind: "message", value: message },
+      { kind: "message", value: removed },
+    );
+    await useMissionStore.getState().syncMission("m-1");
+    const before = useMissionStore.getState();
+    expect(before.messages[removed.id]).toBeDefined();
+
+    message.body_ref = removed.body_ref;
+    run.usage.output_tokens = "3000";
+    fake.entities.pop();
+    await before.syncMission("m-1");
+    const after = useMissionStore.getState();
+    expect(after.messages[message.id]).not.toBe(before.messages[message.id]);
+    expect(after.messages[message.id].body_ref).toEqual(removed.body_ref);
+    expect(after.runs[run.id]).not.toBe(before.runs[run.id]);
+    expect(after.runs[run.id].usage.output_tokens).toBe("3000");
+    expect(after.messages[removed.id]).toBeUndefined();
   });
 
   it("페이지가 기다리는 동안에는 부분 상태가 없다(로딩만 참)", async () => {

@@ -147,7 +147,7 @@ struct GuardState {
     /// Newest output record seq the reviewer saw; any later output refuses.
     expected_output_seq: u64,
     process_only: bool,
-    allowed: Box<dyn Fn() -> bool + Send + Sync>,
+    allowed: Box<dyn Fn(usize) -> bool + Send + Sync>,
     deadline: Instant,
     claim: AtomicU8,
 }
@@ -158,12 +158,12 @@ impl ChunkGuard {
         allowed: impl Fn() -> bool + Send + Sync + 'static,
         deadline: Instant,
     ) -> Self {
-        Self::with_condition(Some(expected_output_seq), allowed, deadline)
+        Self::with_condition(Some(expected_output_seq), move |_| allowed(), deadline)
     }
 
     pub(crate) fn with_condition(
         reviewed: Option<u64>,
-        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        allowed: impl Fn(usize) -> bool + Send + Sync + 'static,
         deadline: Instant,
     ) -> Self {
         Self(Arc::new(GuardState {
@@ -184,7 +184,11 @@ impl ChunkGuard {
     }
 
     pub fn allowed(&self) -> bool {
-        (self.0.allowed)()
+        self.allowed_at(0)
+    }
+
+    pub(crate) fn allowed_at(&self, written: usize) -> bool {
+        (self.0.allowed)(written)
     }
 
     pub fn deadline(&self) -> Instant {

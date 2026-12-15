@@ -876,6 +876,51 @@ describe("MockDaemonClient automation.update", () => {
     }
   });
 
+  it.each(["exited", "stopping", "replaced"] as const)("keeps context approvals on the reviewed terminal (%s)", async state => {
+    const { client } = newMock();
+    const first = await client.workloadLaunch(shellLaunch("first"));
+    const second = await client.workloadLaunch(shellLaunch("second"));
+    const a = first.session_id!, b = second.session_id!;
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const rule = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "sessions", session_ids: state === "replaced" ? [a] : [a, b] },
+      trigger: { kind: "manual_context" },
+      text: "", writer: { goal: "Review" }, protected: true, submit: true, pause_on_user_input: true,
+    } });
+    const preview = async (session_id: string, revision: string) => {
+      const result = await client.automationContext({
+        action: "preview", rule_id: rule.rule_id, revision, session_id,
+        documents: [], files: [], input_rate: 1, output_rate: 4, output: false,
+      });
+      if (result.kind !== "preview") throw Error("missing preview");
+      return result.ticket;
+    };
+    const approve = async (ticket: string, session_id: string) => {
+      const result = await client.automationContext({ action: "approve", ticket });
+      const { rules: [current] } = await client.automationList();
+      const target = current.targets.find(t => t.session_id === session_id);
+      if (target?.review_id) await client.automationUpdate({
+        action: "approve", rule_id: current.rule_id, session_id, review_id: target.review_id,
+        expected_rule_revision: current.rule_revision, expected_execution_revision: current.execution_revision,
+      });
+      return result;
+    };
+    const ticketA = await preview(a, rule.rule_revision!);
+    const current = state === "replaced" ? await client.automationUpdate({
+      rule_id: rule.rule_id, spec: { ...rule.spec, target: { kind: "sessions", session_ids: [b] } },
+    }) : rule;
+    const ticketB = await preview(b, current.rule_revision!);
+    if (state === "exited") client.killSession(a);
+    if (state === "stopping") await client.workloadCancel({ request_id: "stop-first", workload_id: first.workload_id });
+
+    const stale = await approve(ticketA, a);
+    expect(await approve(ticketB, b)).toEqual({ kind: "status", status: "completed" });
+    const { history } = await client.automationList();
+    expect(history.filter(entry => entry.change === "fired").map(entry => entry.session_id)).toEqual([b]);
+    expect(stale).toEqual({ kind: "status", status: "expired" });
+    await expect(preview(a, current.rule_revision!)).rejects.toMatchObject({ details: { reason_code: "context_stale" } });
+  });
+
   it("keeps B approvable after an out-of-order preview A", async () => {
     const { client } = newMock();
     await client.workloadLaunch(shellLaunch("preview"));

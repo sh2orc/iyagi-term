@@ -1,3 +1,51 @@
+/* 상단 바와 터미널 헤더는 자동 입력 화면을 열기 전에도 표시된다. */
+.automation-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.automation-button {
+  position: relative;
+}
+
+.automation-global-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg-muted);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.automation-global-badge.state-review,
+.automation-global-badge.state-held,
+.automation-global-badge.state-unconfirmed {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.pane-automation {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border: 1px solid var(--accent-strong);
+  border-radius: 3px;
+  background: none;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.pane-automation.held {
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: 600;
+}
+
 .pane-review-only {
   flex: 0 0 auto;
   padding: 0 6px;
@@ -10,6 +58,7 @@
   white-space: nowrap;
 }
 
+.automation-controls button:focus-visible,
 .pane-review-only:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;

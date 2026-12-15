@@ -295,6 +295,25 @@ describe("JSON 내보내기/가져오기 (버전 필드 검증)", () => {
     expect(store.getState().importJson(dup).ok).toBe(false);
   });
 
+  it("가져온 라벨도 생성·수정과 같이 앞뒤 공백을 제거한다", () => {
+    const { store } = setup();
+    const result = store.getState().importJson(serializeProfiles([makeProfile("  배포 서버  ")]));
+    expect(result.ok).toBe(true);
+    expect(store.getState().profiles.map(profile => profile.label)).toContain("배포 서버");
+    expect(store.getState().profiles.some(profile => profile.label !== profile.label.trim())).toBe(false);
+  });
+
+  it.each([
+    ["공백만 있는 이름", ["   "]],
+    ["공백을 제거하면 같은 이름", ["배포 서버", " 배포 서버 "]],
+  ])("가져오기에서 %s은 기존 프로필을 교체하지 않고 거부한다", (_, labels) => {
+    const { store } = setup();
+    const before = store.getState().profiles;
+    const result = store.getState().importJson(serializeProfiles(labels.map(label => makeProfile(label))));
+    expect(result.ok).toBe(false);
+    expect(store.getState().profiles).toEqual(before);
+  });
+
   it("serialize→parse 항등", () => {
     const profiles = seedProfiles(uuid);
     expect(parseEnvelope(serializeProfiles(profiles)).profiles).toEqual(profiles);

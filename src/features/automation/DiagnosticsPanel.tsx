@@ -119,7 +119,7 @@ export function DiagnosticsPanel({ client, trace }: Trace & { client: Client }) 
         <button type="button" onClick={() => void refresh()} aria-disabled={busy}>
           {t("automation.ops.refresh")}
         </button>
-        {!active ? <p role="status">{t("automation.ops.loading")}</p>
+        {!active || (busy && !active.report) ? <p role="status">{t("automation.ops.loading")}</p>
           : active.report ? <Report report={active.report} trace={trace} />
           : <p role="alert">{t("automation.ops.error")}</p>}
       </>}

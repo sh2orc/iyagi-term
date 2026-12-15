@@ -33,8 +33,22 @@ function mount() {
   const writing = (id: string): AutomationTargetState => ({
     session_id: id, phase: "watching", fires: 0, reason_code: "ai-writing", in_flight: true, detail: "private",
   });
-  return { host, render, a: writing("a"), b: writing("b") };
+  return { host, heading, render, a: writing("a"), b: writing("b") };
 }
+
+it("구 데몬이 in_flight를 생략해도 작성 중임을 알리고 명시적인 false는 존중한다", () => {
+  const { host, heading, render, a } = mount();
+  heading.focus();
+  const legacy = { ...a, in_flight: undefined };
+  render([legacy]);
+  const status = host.querySelector('[role="status"][aria-live="polite"]')!;
+  expect(status.textContent).toBe("build · a · AI가 다음 지시를 쓰는 중");
+  render([{ ...a, in_flight: false }]);
+  expect(status.textContent).toBe("");
+  render([legacy]);
+  expect(status.textContent).toBe("build · a · AI가 다음 지시를 쓰는 중");
+  expect(document.activeElement).toBe(heading);
+});
 
 it("동시에 바뀐 대상만 함께 읽고 폴링·정렬·남은 시간 변경은 다시 읽지 않는다", () => {
   const { host, render, a, b } = mount();

@@ -448,6 +448,100 @@ fn actor_drives_plan_writers_real_verification_review_and_user_acceptance() {
     );
 }
 
+#[test]
+fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
+    let mut rig = Rig::new(true, &["status", "--porcelain"]);
+    rig.service = Arc::new(
+        MissionService::new(
+            rig.storage.clone(),
+            ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions")),
+        )
+        .with_binding_evidence(
+            |_, _| Ok("fixture-v1".into()),
+            |_, _, _| fake_binding().capabilities,
+        ),
+    );
+    let mut selected = Vec::new();
+    for (runtime, provider_id) in [
+        (RuntimeKind::Codex, "openai"),
+        (RuntimeKind::Claude, "anthropic"),
+    ] {
+        let mut binding = fake_binding();
+        binding.runtime = runtime;
+        binding.provider_id = provider_id.into();
+        binding.auth_route = AuthRoute::Subscription;
+        let id = binding.id.clone();
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "binding.save",
+            json!({"request_id":Id::generate(),"expected_revision":"0","binding":binding}),
+        );
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "binding.probe",
+            json!({"binding_id":id}),
+        );
+        selected.push(id);
+    }
+    let before = rig.snapshot();
+    let mut policy = before.mission.policy.clone();
+    policy.allowed_binding_ids.extend(selected.iter().cloned());
+    let mut role_bindings = before.mission.role_bindings.clone();
+    for role in &mut role_bindings {
+        let binding = match role.role {
+            Role::Lead | Role::Reviewer => &selected[0],
+            Role::Builder => &selected[1],
+            _ => continue,
+        };
+        role.primary_binding_id = binding.clone();
+    }
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,"policy":policy,"role_bindings":role_bindings}),
+    );
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = observed.clone();
+    let normal = factory(Arc::new(Mutex::new(Vec::new())));
+    let factory: AdapterFactory = Arc::new(move |run| {
+        seen.lock().unwrap().push((
+            context(run)["task_kind"].as_str().unwrap().to_owned(),
+            run.binding.runtime,
+        ));
+        normal(run)
+    });
+    let mut actor = rig.actor(factory);
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+
+    assert!(
+        rig.snapshot()
+            .runs
+            .iter()
+            .all(|run| run.state == RunState::Succeeded)
+    );
+    let observed = observed.lock().unwrap();
+    let combinations: std::collections::HashSet<_> = observed.iter().cloned().collect();
+    assert_eq!(
+        combinations,
+        std::collections::HashSet::from([
+            ("plan".into(), RuntimeKind::Fake),
+            ("implement".into(), RuntimeKind::Claude),
+            ("review".into(), RuntimeKind::Codex),
+        ])
+    );
+    assert_eq!(
+        observed
+            .iter()
+            .filter(|(kind, runtime)| kind == "implement" && *runtime == RuntimeKind::Claude)
+            .count(),
+        2
+    );
+}
+
 /// 11 §7: a Run that finished is the strongest thing this machine knows about
 /// the CLI it used. The counters are written after the transition commits,
 /// they distinguish the two workspace modes, and they never reach back into

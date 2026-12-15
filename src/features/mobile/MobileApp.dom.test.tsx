@@ -6,6 +6,7 @@ import { RpcClientError } from "../daemon/client";
 import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
 import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
 import { currentPlatform } from "../terminal/shortcuts";
+import * as statusStrings from "../monitor/statusStrings";
 import { MobileApp } from "./MobileApp";
 import { useSummaryStore } from "../summary/summaryStore";
 import { t } from "../../i18n";
@@ -60,6 +61,61 @@ describe("mobile host list", () => {
       await act(async () => { root.render(<MobileApp manager={manager} />); });
       expect(container.querySelector(".mobile-host-card")?.textContent).toContain("Remote progress");
     } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      useSummaryStore.setState({ records: {} });
+      container.remove();
+    }
+  });
+
+  it("keeps 300 session rows stable on idle host info, touch scrolling and a single summary update", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    useSummaryStore.setState({ records: {} });
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const workloads = Array.from({ length: 300 }, (_, i) => ({
+      workload_id: `work-${i}`, session_id: `session-${i}`, title: `shell ${i}`, state: "RUNNING", agent: null,
+    }));
+    let finishInfo!: (info: { host_name: string }) => void;
+    const remote = {
+      systemSnapshot: async () => ({ workloads }),
+      hostInfo: () => new Promise(resolve => { finishInfo = resolve; }),
+    };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const format = vi.spyOn(statusStrings, "workloadStateText");
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      expect(container.querySelectorAll(".mobile-session")).toHaveLength(300);
+      expect(format.mock.calls.length).toBeGreaterThanOrEqual(300);
+      format.mockClear();
+      await act(async () => finishInfo({ host_name: "EC2" }));
+      expect(format.mock.calls.length).toBe(0);
+      const session = container.querySelector(".mobile-session-open")!;
+      for (const type of ["touchstart", "touchend"]) {
+        const event = new Event(type, { bubbles: true });
+        Object.defineProperty(event, "changedTouches", {
+          value: [{ clientX: 150, clientY: type === "touchstart" ? 475 : 175 }],
+        });
+        act(() => { session.dispatchEvent(event); });
+      }
+      expect(format.mock.calls.length).toBe(0);
+
+      act(() => useSummaryStore.getState().upsert("remote", {
+        session_id: "session-150", enabled: true, status: "working", summary: "Updated progress",
+        needs_attention: false, source_seq: "4", updated_at_ms: 10, stale: false,
+      }));
+      const row = container.querySelector('[data-session-key="remote:session-150"]')?.closest(".mobile-session");
+      expect(row?.querySelector(".mobile-summary")?.textContent).toContain("Updated progress");
+      expect(format).not.toHaveBeenCalled();
+    } finally {
+      format.mockRestore();
       await act(async () => root.unmount());
       local.dispose();
       useSummaryStore.setState({ records: {} });

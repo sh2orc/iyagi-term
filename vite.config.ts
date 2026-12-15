@@ -4,10 +4,12 @@ import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { catalog } from "./src/i18n/catalog";
 import { automationCatalog } from "./src/i18n/automationCatalog";
+import { automationPageCatalog } from "./src/i18n/automationPageCatalog";
 
 // 빌드에서는 원본 섹션과 병합 코드를 싣지 않고 키·언어별 문자열 배열만 내보낸다.
 const catalogId = normalizePath(path.resolve(__dirname, "src/i18n/catalog.ts"));
 const automationCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/automationCatalog.ts"));
+const automationPageCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/automationPageCatalog.ts"));
 function packedMessages(): Plugin {
   return {
     name: "iyagi-packed-messages",
@@ -15,6 +17,7 @@ function packedMessages(): Plugin {
     load(id) {
       if (id === catalogId) return `export const catalog = ${JSON.stringify(catalog)};`;
       if (id === automationCatalogId) return `export const automationCatalog = ${JSON.stringify(automationCatalog)};`;
+      if (id === automationPageCatalogId) return `export const automationPageCatalog = ${JSON.stringify(automationPageCatalog)};`;
     },
   };
 }

@@ -97,6 +97,76 @@ describe("개입 종류 라벨 키", () => {
 });
 
 describe("maybeDesktopNotify — 비포커스+권한 게이트(§2.1)", () => {
+  it.each(["throw", "reject"])("잠금 요청 실패(%s) 시 표시 실패는 재시도하고 성공한 ID만 중복을 막는다", async mode => {
+    const request = vi.fn(() => {
+      const error = new Error("locks unavailable");
+      if (mode === "throw") throw error;
+      return Promise.reject(error);
+    });
+    let saved: string | null = null;
+    const show = vi.fn().mockImplementationOnce(() => { throw new Error("display failed"); });
+    const doc = { hidden: true };
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("navigator", { locks: { request } });
+    vi.stubGlobal("indexedDB", undefined);
+    vi.stubGlobal("localStorage", {
+      getItem: () => saved,
+      setItem: (_key: string, value: string) => { saved = value; },
+    });
+    vi.stubGlobal("Notification", Object.assign(show, { permission: "granted" }));
+    const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+    try {
+      maybeDesktopNotify("title", "body", "event-1");
+      await settle();
+      expect(show).toHaveBeenCalledOnce();
+      expect(saved).toBeNull();
+
+      maybeDesktopNotify("title", "body", "event-1");
+      maybeDesktopNotify("title", "body", "event-1");
+      await settle();
+      expect(show).toHaveBeenCalledTimes(2);
+      expect(show).toHaveBeenLastCalledWith("title", { body: "body", silent: true, tag: "event-1" });
+      expect(saved).toBe(JSON.stringify(["event-1"]));
+
+      maybeDesktopNotify("title", "body", "event-2");
+      doc.hidden = false;
+      await settle();
+      expect(show).toHaveBeenCalledTimes(2);
+      expect(saved).toBe(JSON.stringify(["event-1"]));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("저장소가 차단되고 잠금이 동시에 거절돼도 같은 ID는 성공할 때까지만 시도한다", async () => {
+    const pending: Array<() => void> = [];
+    const request = () => new Promise<void>((_, reject) => {
+      pending.push(() => reject(new Error("locks unavailable")));
+    });
+    const show = vi.fn().mockImplementationOnce(() => { throw new Error("display failed"); });
+    vi.stubGlobal("document", { hidden: true });
+    vi.stubGlobal("navigator", { locks: { request } });
+    vi.stubGlobal("indexedDB", undefined);
+    vi.stubGlobal("localStorage", undefined);
+    vi.stubGlobal("Notification", Object.assign(show, { permission: "granted" }));
+    try {
+      for (let i = 0; i < 5; i++) maybeDesktopNotify("title", "body", "concurrent");
+      expect(pending).toHaveLength(5);
+      pending.splice(0).forEach(reject => reject());
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(show).toHaveBeenCalledTimes(2); // 첫 실패와 다음 성공
+
+      maybeDesktopNotify("title", "body", "concurrent");
+      maybeDesktopNotify("title", "body", "other");
+      pending.splice(0).forEach(reject => reject());
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(show).toHaveBeenCalledTimes(3);
+      expect(show).toHaveBeenLastCalledWith("title", { body: "body", silent: true, tag: "other" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("권한이 없으면 조용히 건너뛴다", () => {
     const ctor = vi.fn();
     (globalThis as { Notification?: unknown }).Notification = Object.assign(ctor, {

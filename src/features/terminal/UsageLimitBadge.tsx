@@ -25,10 +25,11 @@ export function UsageLimitBadge(props: {
   const resetsAtMs = typeof props.resetsAtMs === "function" ? props.resetsAtMs(now) : props.resetsAtMs;
   if (resetsAtMs === undefined) return null;
   if (!usageLimitVisible(resetsAtMs, now)) return null;
-  const label =
-    resetsAtMs === null
-      ? t("app.usageLimitNoReset")
-      : formatDuration(Math.max(0, resetsAtMs - now), t);
+  const countingDown = resetsAtMs !== null && resetsAtMs > now;
+  const label = countingDown
+    ? formatDuration(resetsAtMs - now, t)
+    : t(resetsAtMs === null ? "app.usageLimitNoReset" : "app.usageLimitResetPassed");
+  const title = countingDown ? t("app.usageLimitBadge") : label;
   // 모래시계는 장식이다 — 낭독기가 버튼마다 "hourglass not done"을 읽지 않게 숨긴다(의미는 title).
   const icon = <span aria-hidden="true">⏳</span>;
   const className =
@@ -39,17 +40,15 @@ export function UsageLimitBadge(props: {
     <button
       type="button"
       className={className}
-      title={t("app.usageLimitBadge")}
-      aria-label={resetsAtMs === null
-        ? `${label} · ${t("handoff.title")}`
-        : `${t("app.usageLimitBadge")} ${label} · ${t("handoff.title")}`}
+      title={title}
+      aria-label={`${countingDown ? `${title} ${label}` : label} · ${t("handoff.title")}`}
       onClick={props.onHandoff}
     >
       {icon} {label} · {t("handoff.title")}
     </button>
   );
   return (
-    <span className={className} title={t("app.usageLimitBadge")}>
+    <span className={className} title={title}>
       {icon} {label}
     </span>
   );

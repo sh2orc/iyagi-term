@@ -17,6 +17,7 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const current = useRef(0);
+  const controls = useRef<HTMLDivElement>(null);
   // 누른 단추는 동작 중 비활성이 되거나("복구 필요"의 끄기) 사라져 초점이 문서 맨 앞으로 빠졌다 — 끝나면 주 단추로 돌려준다.
   const mainButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
@@ -28,23 +29,23 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
       setBusy(true);
       setError("");
     }
+    let actual: LoginAgentStatus | null = null;
+    let message = "";
     try {
-      const actual = await client.loginAgent!(enabled);
-      if (id === current.current) {
-        setStatus(actual);
-        setError("");
-      }
+      actual = await client.loginAgent!(enabled);
     } catch (reason) {
-      if (id === current.current) {
-        setError(String(reason));
-        setStatus(null);
-      }
-    } finally {
-      if (id === current.current) setBusy(false);
+      message = String(reason);
     }
+    if (id !== current.current) return;
+    // 창 복귀 후 단추가 바뀌면 응답 시점에 이 행 안에 있던 초점만 복원한다.
+    if (quiet) refocus.current = !!controls.current?.contains(document.activeElement);
+    setStatus(actual);
+    setError(message);
+    setBusy(false);
   }, [client]);
 
   useEffect(() => {
+    refocus.current = false;
     void update();
     return () => { ++current.current; };
   }, [update]);
@@ -54,7 +55,7 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
     refocus.current = false;
     // 그사이 사용자가 다른 곳으로 옮겼으면 빼앗지 않는다.
     if (!document.activeElement || document.activeElement === document.body) mainButton.current?.focus();
-  }, [busy]);
+  }, [busy, status]);
   const act = (enabled?: boolean) => {
     refocus.current = true;
     void update(enabled);
@@ -69,7 +70,7 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
   const enable = status === "disabled" || status === "needs_repair";
   const action = enable ? "settings.item.loginAgent.enable" : "settings.item.loginAgent.disable";
   return <SettingRow item={item} layout="stacked">{id =>
-    <div className="daemon-restart" aria-busy={busy}>
+    <div ref={controls} className="daemon-restart" aria-busy={busy}>
       {status && <p role="status">{t(statusKeys[status])}</p>}
       {error && <p role="alert" className="setting-error">{t("settings.item.loginAgent.error")} {error}</p>}
       {status === null

@@ -1,5 +1,47 @@
 import { expect, it, vi } from "vitest";
+import { bytesToBase64 } from "../daemon/base64";
 import { SessionPipeline, type PipelineTerminal } from "./pipeline";
+
+it("지속 출력에서 대기열이 비기 전에도 렌더링을 마친 바이트를 놓는다", async () => {
+  const size = 16 * 1024;
+  const callbacks: Array<() => void> = [];
+  const written: number[] = [];
+  const terminal: PipelineTerminal = {
+    write(bytes, callback) {
+      for (let i = 0; i < bytes.length; i += size) written.push(bytes[i]);
+      if (callback) callbacks.push(callback);
+    },
+    resize() {},
+    onData: () => ({ dispose() {} }),
+  };
+  const client = {
+    sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+    sessionInput: async () => ({ input_id: "input", accepted_bytes: 0 }),
+    sessionResize: async () => ({ resize_id: "resize", applied_seq: "0" }),
+    sessionAck: vi.fn(),
+  };
+  const pipeline = new SessionPipeline({ client, terminal, sessionId: "session", viewId: "view", outputCoalesceMs: 16 });
+  try {
+    await pipeline.attach();
+    // 64 KiB 쓰기마다 다음 묶음과 한 레코드를 남겨 큐가 계속 차 있는 상태를 유지한다.
+    for (let seq = 1; seq <= 261; seq++) {
+      pipeline.handleOutput({
+        session_id: "session", epoch: "epoch", seq: String(seq), kind: "output",
+        data_b64: bytesToBase64(new Uint8Array(size).fill(seq)), raw_len: size,
+      });
+      if (seq >= 9 && (seq - 9) % 4 === 0) callbacks.shift()!();
+    }
+    expect(pipeline.ackedThrough).toBe(256);
+    const { pending } = pipeline as unknown as { pending: { consumed: boolean; bytes?: Uint8Array }[] };
+    const retained = pending.reduce((sum, r) => sum + (r.consumed ? r.bytes?.byteLength ?? 0 : 0), 0);
+    while (callbacks.length) callbacks.shift()!();
+    expect(pipeline.ackedThrough).toBe(261);
+    expect(written).toEqual(Array.from({ length: 261 }, (_, i) => (i + 1) % 256));
+    expect(retained).toBe(0);
+  } finally {
+    pipeline.dispose();
+  }
+});
 
 it("drains a large output backlog in order across a resize barrier", async () => {
   vi.useFakeTimers();
@@ -30,6 +72,16 @@ it("drains a large output backlog in order across a resize barrier", async () =>
     pipeline.handleOutput({ session_id: "session", epoch: "epoch", seq: "2402", kind: "resize", data_b64: "", raw_len: 0, cols: 120, rows: 40 });
     for (let seq = 2403; seq <= 5002; seq++) pipeline.handleOutput(output(seq, "Yg=="));
     expect(operations).toEqual(["A"]);
+    callbacks.shift()!();
+    expect(operations).toEqual(["A", "a".repeat(2400)]);
+    // 2,400개 레코드를 쓴 한 번의 완료 콜백에서 진행 시각을 레코드마다 읽지 않는다.
+    const clock = vi.spyOn(Date, "now");
+    try {
+      callbacks.shift()!();
+      expect(clock.mock.calls.length).toBeLessThan(10);
+    } finally {
+      clock.mockRestore();
+    }
     while (callbacks.length) callbacks.shift()?.();
     await vi.advanceTimersByTimeAsync(120);
     while (callbacks.length) callbacks.shift()?.();

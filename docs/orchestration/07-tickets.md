@@ -32,7 +32,7 @@ O18 → O19 / O20 / O21 / O22
 
 - 입력: 00 문서, 현재 코드, 기존 R1 동작.
 - 변경: `crates/iyagi-termd/src/config.rs`, contract hello capability, UI feature discovery.
-- 구현: `mission_protocol:1`의 선언과 실제 기능 활성화를 분리한다. 기능 미구현이면 false/absent. 런타임 탐지 목록과 dirty 파일을 기록한다. feature gate default는 development에서만 on 가능, release는 O18 전 off.
+- 구현: `mission_protocol:1`의 선언과 실제 기능 활성화를 분리한다. 기능 미구현이면 false/absent. 런타임 탐지 목록과 dirty 파일을 기록한다. feature gate default는 development에서만 on 가능, release는 O18 전 off. (2026-12-15 변경: 사용자 요청으로 모든 빌드에서 기본 on이고 `IYAGI_MISSION_PROTOCOL=0`으로만 끈다. 미리보기로 켠 것이며 O18의 나머지 증거는 완료로 표시하지 않는다. [구현 상태](IMPLEMENTATION_STATUS.md))
 - 기존 terminal start/attach/cancel smoke를 baseline으로 기록한다. 시간/메모리 기준 장비도 기록한다.
 - 완료: gate off일 때 기존 화면·RPC가 그대로 동작하고 O1 자동 모델 호출이 0이다.
 
@@ -176,7 +176,7 @@ O18 → O19 / O20 / O21 / O22
 - 실제 승인된 계정/예산에서 runtime/auth/OS별 end-to-end와 06 제품 평가를 수행한다.
 - macOS/Windows/Linux의 지원 기능 표를 완성하고 capability 없는 조합은 UI에서 차단한다.
 - 비용·개입·완료율과 baseline 비교, 알려진 한계, rollback/기존 workspace 복원 확인.
-- 완료: O1 필수 기준 통과 후에만 release flag 활성화. 최고 수준 성능을 주장하려면 별도 비교 증거 필요.
+- 완료: O1 필수 기준 통과 후에만 release flag 활성화. 최고 수준 성능을 주장하려면 별도 비교 증거 필요. (2026-12-15: 플래그는 미리보기로 먼저 켰다. 이 출시 판정은 그대로 열어 두고, 아래 항목을 통과하기 전까지 최고 수준을 주장하지 않는다.)
 
 ## O19. 적응형 배정과 비교 실행
 

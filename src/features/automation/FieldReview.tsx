@@ -7,6 +7,20 @@ import { auditText } from "./auditMask";
 import { beginFieldMutation, refreshReviewIfCurrent } from "./automationStore";
 import type { AutomationPageClient } from "./AutomationPage";
 
+export type FieldEdit = { line: number; text: string };
+
+export function PreviousFieldEdits({ edits, hint, hintId }: { edits: FieldEdit[]; hint: string; hintId?: string }) {
+  const { t } = useI18n();
+  return <fieldset>
+    <legend>{t("automation.fields.previous")}</legend>
+    <div id={hintId} role="status">{hint}</div>
+    {edits.map(edit => <label className="automation-field-edit" key={edit.line}>
+      {t("automation.fields.previousLine", { n: edit.line })}
+      <textarea rows={2} readOnly value={edit.text} spellCheck={false} autoComplete="off" />
+    </label>)}
+  </fieldset>;
+}
+
 type Props = {
   sectionRef: (section: HTMLElement | null) => void;
   client: AutomationPageClient;
@@ -23,7 +37,8 @@ type Props = {
   disabled: boolean;
   open: boolean;
   onOpen: (open: boolean) => void;
-  onModified: (modified: boolean) => void;
+  previousEdits?: FieldEdit[];
+  onModified: (modified: boolean, edits: FieldEdit[]) => void;
   onFocusIssue: (control: HTMLElement | null) => void;
   scrollControl: (control: HTMLElement, mode: "if-needed") => void;
   onMutation: (phase: "pending" | "failed") => void;
@@ -126,8 +141,9 @@ export function FieldReview(props: Props) {
   const { t } = useI18n();
   const id = useId();
   const appliedId = props.reviewTextId + "-applied";
-  const split = props.text.split("\n");
-  const lines = split.length > 32 ? [props.text] : split;
+  const split = useMemo(() => props.text.split("\n"), [props.text]);
+  const lines = useMemo(() => split.length > 32 ? [props.text] : split, [split, props.text]);
+  const [keepPrevious, setKeepPrevious] = useState(false);
   const initial = () => lines.map((): Choice => ({ kind: "accept" }));
   const [choices, setChoices] = useState(initial);
   const [submit, setSubmit] = useState(props.submit);
@@ -197,11 +213,14 @@ export function FieldReview(props: Props) {
   const changed = choices.flatMap((choice, i) =>
     choice.kind === "accept" || (choice.kind === "edit" && choice.text === lines[i]) ? [] : [i]);
   const modified = changed.length > 0 || modeChanged;
-  // 검토 ID가 교체될 때 필요한 것은 변경 여부뿐이다. 편집값은 이 검토본 밖에 남기지 않는다.
+  // 새 제안과 비교할 수 있도록 직접 고친 줄만 남긴다. 선택·검증·Undo는 이 검토본에만 속한다.
   useLayoutEffect(() => {
-    if (props.open) props.onModified(modified);
-  }, [props.open, modified, props.onModified]);
-  const hasDiff = changed.length > 0 || (!!report?.text && !report.issue && report.submit !== props.submit);
+    if (!props.open) return;
+    const edits = choices.flatMap((choice, i) =>
+      choice.kind === "edit" && !masked(choice) && choice.text !== lines[i]
+        ? [{ line: i + 1, text: choice.text }] : []);
+    props.onModified(modified, edits);
+  }, [props.open, modified, props.onModified, choices, lines]);
   const confidence = useMemo(() => scores.map(score =>
     t("automation.fields.score", { score: score.confidence, yes: score.accepted, no: score.misses })), [scores, t]);
   function invalidate() {
@@ -518,26 +537,36 @@ export function FieldReview(props: Props) {
           void refreshReviewIfCurrent(props.client).finally(() => setRefreshing(false));
         }}>{t("automation.fields.reload")}</button>
     </>}
+    {props.previousEdits && <PreviousFieldEdits edits={props.previousEdits} hintId={id + "-replacement"}
+      hint={t(keepPrevious ? "automation.fields.kept" : "automation.fields.replaceHint")} />}
     {props.applied ? <>
       {!props.awaitingReview && <span id={appliedId} role="status">{t("automation.fields.applied")}</span>}
       <button type="button" aria-busy={pending === "undo"} aria-describedby={[contextId, props.reviewTextId, appliedId, problemId].filter(Boolean).join(" ")}
         disabled={locked} onClick={() => void run("undo")}>{t("automation.fields.undo")}</button>
     </> : <button ref={toggle} type="button" aria-expanded={props.open} aria-controls={id}
-      aria-describedby={props.open ? contextId + " " + id + "-hint" : contextId}
+      aria-describedby={props.previousEdits ? contextId + " " + id + "-replacement" : props.open ? contextId + " " + id + "-hint" : contextId}
       hidden={props.awaitingReview}
       aria-keyshortcuts={props.open && !helpOpen && !props.awaitingReview ? "Escape" : undefined}
       disabled={props.open ? pending === "apply" : props.disabled}
       aria-disabled={props.open ? pending === "apply" : props.disabled}
       onClick={() => {
         // 적용·되돌리기는 끝까지 확인해야 한다. 화면에 그리기 전의 요청까지 실제로 막는다.
-        if (props.open) {
+        if (keepPrevious) {
+          setKeepPrevious(false);
+        } else if (props.open) {
           if (pending === "apply" || running.current?.action === "apply") return;
           cancelEditing();
         } else if (!running.current && !props.disabled) {
           props.onOpen(true);
           void run("preview");
         }
-      }}>{t(props.open ? "automation.fields.close" : "automation.fields.open")}</button>}
+      }}>{t(keepPrevious ? "automation.fields.compareAgain" : props.previousEdits ? "automation.fields.useProposal"
+        : props.open ? "automation.fields.close" : "automation.fields.open")}</button>}
+    {props.previousEdits && !keepPrevious && <button type="button" aria-describedby={id + "-replacement"}
+      onClick={() => {
+        setKeepPrevious(true);
+        toggle.current?.focus();
+      }}>{t("automation.form.cancel")}</button>}
     <div id={id} hidden={!props.open || props.awaitingReview}>
       {props.open && <>
         <p id={id + "-hint"}>{t("automation.fields.hint")} {t("automation.fields.prior")} {t("automation.fields.escape")}</p>
@@ -564,7 +593,7 @@ export function FieldReview(props: Props) {
           {t("automation.fields.summary", { accepted, edited, rejected })}
           {!busy && !report && !error && !sensitive && " · " + t("automation.fields.recheck")}
         </p>
-        {hasDiff && <section className="automation-field-diff" id={id + "-changes"} aria-labelledby={id + "-diff"}>
+        {modified && <section className="automation-field-diff" id={id + "-changes"} aria-labelledby={id + "-diff"}>
           <strong id={id + "-diff"}>{t("automation.fields.diff")}</strong>
           <ul>
             {changed.map(i => {
@@ -586,7 +615,7 @@ export function FieldReview(props: Props) {
                   }}>{t("automation.fields.restoreLine", { n: i + 1 })}</button>
               </li>;
             })}
-            {report && report.submit !== props.submit && <li>{t("automation.fields.noEnter")}</li>}
+            {modeChanged && <li>{t("automation.fields.noEnter")}</li>}
           </ul>
         </section>}
         <div role="status" aria-atomic="true">
@@ -603,8 +632,8 @@ export function FieldReview(props: Props) {
             void run("preview");
           }}>{t("automation.fields.preview")}</button>
         <button type="button" ref={applyButton} className="primary" aria-busy={pending === "apply"} disabled={locked || !report?.text || !!report.issue || sensitive}
-          aria-details={hasDiff ? id + "-changes" : undefined}
-          aria-describedby={[!modeChanged && contextId, id + "-summary", hasDiff && id + "-diff", report?.text && id + "-result", report?.text && id + "-text",
+          aria-details={modified ? id + "-changes" : undefined}
+          aria-describedby={[!modeChanged && contextId, id + "-summary", modified && id + "-diff", report?.text && id + "-result", report?.text && id + "-text",
             report?.text && report.confirmation && id + "-confirm"].filter(Boolean).join(" ")}
           onClick={() => void run("apply")}>{t("automation.fields.apply")}</button>
         {!canceled && history.length > 0 && <button type="button" aria-keyshortcuts="Control+Z Meta+Z" disabled={undoLocked}

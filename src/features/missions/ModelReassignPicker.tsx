@@ -107,7 +107,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         });
       });
       props.onDone?.();
-      props.onClose();
+      // 할 일을 바꾸면 이전 선택기는 사라지지만 RunDetail의 열림 상태는 공유된다.
+      // 늦게 끝난 배정이 새로 연 선택기를 닫지 않도록 요청한 선택기가 남아 있을 때만 닫는다.
+      if (pickerRef.current) props.onClose();
     } catch (cause) {
       setError(missionError(t, cause));
     } finally {

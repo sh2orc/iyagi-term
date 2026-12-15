@@ -41,6 +41,7 @@ class BranchWatch {
   private readonly listeners = new Set<BranchListener>();
   private cached: { branch: GitBranchInfo | null; expiresAt: number } | null = null;
   private pending = false;
+  private invalidated = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly cwd: string) {}
@@ -55,15 +56,24 @@ class BranchWatch {
     return () => {
       if (!this.listeners.delete(listener) || this.listeners.size > 0) return;
       clearTimeout(this.timer);
-      document.removeEventListener("visibilitychange", this.refresh);
-      // 분할로 pane이 재마운트되면 아직 진행 중인 요청에 다시 합류할 수 있다.
-      if (!this.pending) watches.delete(this.cwd);
+      // 다시 합류할 수 있는 조회가 남아 있으면 배지가 없는 동안에도 숨김을 감지한다.
+      if (!this.pending) this.dispose();
     };
+  }
+
+  private dispose(): void {
+    document.removeEventListener("visibilitychange", this.refresh);
+    watches.delete(this.cwd);
   }
 
   private refresh = async (): Promise<void> => {
     clearTimeout(this.timer);
-    if (document.hidden || this.pending) return;
+    if (document.hidden) {
+      this.invalidated = true;
+      return;
+    }
+    if (this.pending) return;
+    this.invalidated = false;
     this.pending = true;
     this.cached = null;
     const expiresAt = performance.now() + CACHE_MS;
@@ -76,10 +86,16 @@ class BranchWatch {
     }
     this.pending = false;
     if (this.listeners.size === 0) {
-      watches.delete(this.cwd);
+      this.dispose();
       return;
     }
-    if (!document.hidden) this.timer = setTimeout(this.refresh, POLL_MS);
+    // 숨기기 전 요청이 복귀 후 끝나도 그 결과를 캐시하거나 배지에 표시하지 않는다.
+    if (this.invalidated || document.hidden) {
+      this.cached = null;
+      if (!document.hidden) void this.refresh();
+      return;
+    }
+    this.timer = setTimeout(this.refresh, POLL_MS);
     for (const listener of this.listeners) listener(branch);
   };
 }

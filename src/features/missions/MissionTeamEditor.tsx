@@ -69,7 +69,13 @@ export function requiredTeamRole(mission: Mission, role: Role): boolean {
 }
 
 export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
-  const { mission } = props;
+  // 저장 응답이 스토어보다 먼저 오면 다음 편집과 저장은 방금 확정된 배정을 기준으로 한다.
+  const [confirmed, setConfirmed] = useState<Pick<Mission, "id" | "revision" | "policy" | "role_bindings"> | null>(null);
+  const withConfirmedTeam = (snapshot: Mission) =>
+    confirmed?.id === snapshot.id && BigInt(confirmed.revision) > BigInt(snapshot.revision)
+      ? { ...snapshot, ...confirmed }
+      : snapshot;
+  const mission = withConfirmedTeam(props.mission);
   const { t } = useI18n();
   const titleId = useId();
   const [bindings, setBindings] = useState<Binding[] | null>(null);
@@ -133,8 +139,10 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const dirty = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role));
   const missingRequired = roles.filter((role) => requiredTeamRole(mission, role) && !pickFor(role));
   const disabled = busy || !editable || bindings === null || loadError !== null;
+  const canSave = !disabled && dirty && missingRequired.length === 0;
 
   const save = async () => {
+    if (!canSave) return;
     const client = getMissionClient();
     if (!client) {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
@@ -144,7 +152,8 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     setError(null);
     setSaved(false);
     try {
-      await mutateWithResync(mission.id, async (latest) => {
+      const team = await mutateWithResync(mission.id, async (snapshot) => {
+        const latest = withConfirmedTeam(snapshot);
         const conflicts = ROLE_ORDER.filter((role) => {
           const edit = edits[role];
           if (!edit) return false;
@@ -177,14 +186,17 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           allowed.add(binding.primary_binding_id);
           for (const id of binding.fallback_binding_ids) allowed.add(id);
         }
-        return client.missionPolicyUpdate({
+        const policy = { ...latest.policy, allowed_binding_ids: [...allowed] };
+        const result = await client.missionPolicyUpdate({
           request_id: newRequestId(),
           mission_id: latest.id,
           expected_revision: latest.revision,
-          policy: { ...latest.policy, allowed_binding_ids: [...allowed] },
+          policy,
           role_bindings: chosen,
         });
+        return { id: latest.id, revision: result.revision, policy, role_bindings: chosen };
       });
+      setConfirmed(team);
       setSaved(true);
       props.onSaved?.();
     } catch (cause) {
@@ -210,6 +222,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
               const value = event.target.value || null;
               const previous = primaryFor(mission.role_bindings, role);
               setSaved(false);
+              setError(null);
               setEdits((current) => {
                 if (value === previous) return withoutRoles(current, [role]);
                 return { ...current, [role]: { previous, value } };
@@ -270,7 +283,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
         <button
           type="button"
           className="primary"
-          disabled={disabled || !dirty || missingRequired.length > 0}
+          disabled={!canSave}
           onClick={() => void save()}
           data-testid="team-save"
         >
@@ -284,8 +297,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
       </div>
       {saved ? <p role="status" data-testid="team-saved">{t("missions.team.saved")}</p> : null}
       {error ? (
-        // 목록을 읽지 못해 생긴 오류라면 저장 재시도를 권하지 않는다.
-        <MissionErrorNotice error={error} onRetry={bindings && bindings.length > 0 ? () => void save() : undefined} />
+        <MissionErrorNotice error={error} onRetry={canSave ? () => void save() : undefined} />
       ) : null}
     </section>
   );

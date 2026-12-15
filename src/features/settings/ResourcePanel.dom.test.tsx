@@ -156,6 +156,36 @@ describe("ResourcePanel", () => {
     expect(fake.resetGuardPolicy).toHaveBeenCalledWith(["cpu_cores_limit"]);
   });
 
+  it("전체 되돌리기 실패는 자동 일시정지 대신 전체 버튼 옆에 표시하고 재시도 성공 시 지운다", async () => {
+    useWorkbenchStore.setState({ guardPolicy: { ...DEFAULTS, cpu_cores_limit: 4 }, guardPolicyDefault: DEFAULTS });
+    const fake = controller();
+    vi.mocked(fake.resetGuardPolicy).mockRejectedValueOnce(new Error("reset failed"));
+    const el = render(fake);
+    const actions = el.querySelector<HTMLElement>(".setting-resource-actions")!;
+    const resetAll = actions.querySelector("button")!;
+    await act(async () => resetAll.click());
+    expect(actions.querySelector('[role="alert"]')?.textContent).toBe(
+      t("settings.resources.error.failed", { message: "reset failed" }),
+    );
+    expect(row(el, "resourceAutoSuspend").querySelector('[role="alert"]')).toBeNull();
+    expect(row(el, "resourceCpuLimit").querySelector("input")?.value).toBe("4");
+    await act(async () => resetAll.click());
+    expect(fake.resetGuardPolicy).toHaveBeenCalledTimes(2);
+    expect(actions.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("개별 되돌리기 실패는 해당 항목에만 표시한다", async () => {
+    useWorkbenchStore.setState({ guardPolicy: { ...DEFAULTS, cpu_cores_limit: 4 }, guardPolicyDefault: DEFAULTS });
+    const fake = controller();
+    vi.mocked(fake.resetGuardPolicy).mockRejectedValueOnce(new Error("cpu rejected"));
+    const el = render(fake);
+    const cpu = row(el, "resourceCpuLimit");
+    const reset = [...cpu.querySelectorAll("button")].find(button => button.textContent === t("settings.resetItem"))!;
+    await act(async () => reset.click());
+    expect(cpu.querySelector('[role="alert"]')?.textContent).toContain("cpu rejected");
+    expect(el.querySelector('.setting-resource-actions [role="alert"]')).toBeNull();
+  });
+
   it("연속 저장 중 첫 요청이 실패해도 마지막 응답까지 전체 되돌리기를 잠근다", async () => {
     const policy = { ...DEFAULTS, cpu_cores_limit: 4 };
     useWorkbenchStore.setState({ guardPolicy: policy, guardPolicyDefault: DEFAULTS });
@@ -235,6 +265,38 @@ describe("ResourcePanel", () => {
     expect(alert()).toBeNull();
     expect(memory.value).toBe("8");
     expect(fake.setGuardPolicy).not.toHaveBeenCalled();
+  });
+
+  it("CPU 한도를 연속 저장하면 앞선 성공 뒤 거절된 최신 값을 유지하고 Enter로 재시도한다", async () => {
+    useWorkbenchStore.setState({ guardPolicy: DEFAULTS, guardPolicyDefault: DEFAULTS });
+    const fake = controller();
+    let acceptFirst!: () => void;
+    let rejectSecond!: (error: Error) => void;
+    const save = vi.mocked(fake.setGuardPolicy)
+      .mockImplementationOnce(patch => new Promise(resolve => {
+        acceptFirst = () => {
+          const applied = { ...DEFAULTS, ...patch };
+          useWorkbenchStore.getState().setGuardPolicy(applied);
+          resolve(applied);
+        };
+      }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectSecond = reject; }));
+    const field = row(render(fake), "resourceCpuLimit");
+    const cpu = field.querySelector("input")!;
+    setValue(cpu, "4");
+    await commit(cpu);
+    setValue(cpu, "3");
+    await commit(cpu);
+    await act(async () => acceptFirst());
+    await act(async () => rejectSecond(new Error("save failed")));
+    expect(field.querySelector('[role="alert"]')?.textContent).toContain("save failed");
+    expect(useWorkbenchStore.getState().guardPolicy?.cpu_cores_limit).toBe(4);
+    expect(cpu.value).toBe("3");
+    await commit(cpu);
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(save).toHaveBeenLastCalledWith({ cpu_cores_limit: 3 });
+    expect(useWorkbenchStore.getState().guardPolicy?.cpu_cores_limit).toBe(3);
+    expect(field.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("데몬이 거절하면 그 사유를 항목 아래에 보인다", async () => {

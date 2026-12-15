@@ -134,6 +134,28 @@ it("ignores a late replay request but retains a new epoch request arriving befor
   }
 });
 
+it("재연결 요청이 거절돼도 기존 연결에서 대기 중 받은 출력과 후속 출력을 한 번씩 이어 쓴다", async () => {
+  const terminal = fakeTerminal();
+  const client = fakeClient("old");
+  const pipeline = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal, uuid: () => "u" });
+  try {
+    await pipeline.attach();
+    pipeline.handleOutput(outputEvent("old", 1, "A"));
+    client.sessionAttach = async () => { throw new Error("attach rejected"); };
+    const pending = pipeline.attach(true);
+    pipeline.handleOutput(outputEvent("other", 2, "X"));
+    pipeline.handleOutput(outputEvent("old", 2, "B"));
+    pipeline.handleOutput(outputEvent("old", 2, "B"));
+    await expect(pending).rejects.toThrow("attach rejected");
+    pipeline.handleOutput(outputEvent("old", 3, "C"));
+    expect(terminal.writes.map(bytes => new TextDecoder().decode(bytes)).join("")).toBe("ABC");
+    expect(pipeline.ackedThrough).toBe(3);
+    expect(terminal.calls).not.toContain("reset");
+  } finally {
+    pipeline.dispose();
+  }
+});
+
 it("rejects a new attach after disposal even while the old attach is pending", async () => {
   let reply!: (result: AttachResult) => void;
   const sessionAttach = vi.fn(() => new Promise<AttachResult>((resolve) => { reply = resolve; }));
@@ -602,6 +624,20 @@ describe("SessionPipeline 프레임 붙잡기(커서 숨김으로 끝난 묶음)
       outputCoalesceMs: 16,
     });
   }
+
+  it("기본 창에서 64 KiB가 꽉 찬 순간 다음 프레임을 기다리지 않고 쓴다", async () => {
+    const terminal = fakeTerminal();
+    const pipeline = livePipeline(terminal);
+    await pipeline.attach();
+    const chunk = "a".repeat(1024);
+    for (let seq = 1; seq <= 63; seq++) pipeline.handleOutput(outputEvent("e1", seq, chunk));
+    expect(terminal.writes).toHaveLength(0);
+    pipeline.handleOutput(outputEvent("e1", 64, chunk));
+    expect(terminal.writes.map(write => write.length)).toEqual([64 * 1024]);
+    await vi.advanceTimersByTimeAsync(16);
+    expect(terminal.writes).toHaveLength(1);
+    pipeline.dispose();
+  });
 
   it("열린 프레임의 조각은 다음 조각을 기다렸다가 한 번에 쓴다", async () => {
     const terminal = fakeTerminal();

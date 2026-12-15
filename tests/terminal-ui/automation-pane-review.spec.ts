@@ -207,6 +207,46 @@ async function refreshPaneRules(page: Page) {
   });
 }
 
+test("검토 창을 연 Enter를 계속 눌러도 실행 제안이 승인되지 않는다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
+  const calls = await page.evaluateHandle(async () => {
+    const path = "/src/store/workbenchStore.ts";
+    const { panes, focusedLeafId } = (await import(path)).useWorkbenchStore.getState();
+    const session_id = panes[focusedLeafId].sessionId;
+    const rule = {
+      rule_id: "build", rule_revision: "v1", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "Build", target: { kind: "sessions", session_ids: [session_id] },
+        trigger: { kind: "idle", quiet_ms: 300_000 }, text: "", writer: { goal: "verify" }, submit: true, pause_on_user_input: true },
+      targets: [{ session_id, phase: "paused", fires: 0, reason_code: "ai-approval", review_status: "pending",
+        review_id: "review-1", pending_text: "make", pending_submit: true }],
+    };
+    const actions: string[] = [];
+    Object.assign(window.__mockDaemon!.client, {
+      automationList: async () => structuredClone({ rules: [rule], history: [] }),
+      automationUpdate: async ({ action }: { action: string }) => {
+        actions.push(action);
+        Object.assign(rule.targets[0], { phase: "watching", reason_code: "approved", review_status: "approved" });
+        return structuredClone(rule);
+      },
+    });
+    return actions;
+  });
+  await refreshPaneRules(page);
+  await page.locator(".pane-review-open").focus();
+  await page.keyboard.down("Enter");
+  const dialog = page.locator("dialog.pane-review-dialog");
+  await expect(dialog).toBeFocused();
+  await expect(dialog.getByRole("button", { name: "승인", exact: true })).toBeEnabled();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  expect(await calls.jsonValue()).toEqual([]);
+  await expect(dialog).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await calls.jsonValue()).toEqual(["approve"]);
+});
+
 test("pane에서 대기 원문을 확인하고 고쳐 적용한 뒤 승인하면 실제 PTY에 한 번 입력된다", async ({ page }) => {
   test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");
   test.slow();

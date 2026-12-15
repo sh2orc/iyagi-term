@@ -82,8 +82,12 @@ export function imageFileOf(data: DataTransfer | null | undefined): File | null 
   return firstUnsupported;
 }
 
-/** 3바이트의 배수로 나눠 조각마다 인코딩하면 마지막 조각에만 패딩이 붙는다. */
 export function bytesToBase64(bytes: Uint8Array): string {
+  // 큰 이미지를 중간 문자열로 펼치지 않고 현재 뷰만 직접 인코딩한다.
+  const native = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof native === "function") return native.call(bytes);
+
+  // 구형 웹뷰에서는 3바이트의 배수로 나눠 마지막 조각에만 패딩이 붙게 한다.
   const chunkSize = 24 * 1024;
   let encoded = "";
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {

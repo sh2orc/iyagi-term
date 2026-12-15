@@ -287,6 +287,13 @@ describe("이어서 열 수 있는 종료 pane 오버레이(04-ui §5)", () => {
     expect(html).toContain("claude --resume 0123456789abcdef");
   });
 
+  it("재접속 뒤 이어서 열 대화가 있어도 데몬 재시작 사유를 표시한다", () => {
+    const error = t("terminal.session.daemonRestarted");
+    const html = renderPaneWith({ phase: "exited", resume, error, exit: null });
+    expect(html).toContain(error);
+    expect(html).toContain(t("terminal.resume.open"));
+  });
+
   it("비정상 종료면 제목 아래에 사유 한 줄을 더한다", () => {
     const exit: PaneExitInfo = { code: 1, reason: "process_exit", detail: null };
     const html = renderPaneWith({ phase: "exited", sessionId: null, workloadId: null, resume, exit });
@@ -295,6 +302,26 @@ describe("이어서 열 수 있는 종료 pane 오버레이(04-ui §5)", () => {
     // 사유는 제목과 위치 줄 사이에 온다.
     expect(html.indexOf("pane-resume-title")).toBeLessThan(html.indexOf("pane-exit-reason"));
     expect(html.indexOf("pane-exit-reason")).toBeLessThan(html.indexOf("pane-resume-where"));
+  });
+
+  it.each(["ko", "en"] as const)("출력 저장 중단 시 디스크 부족과 저널 한도를 구분한다 (%s)", language => {
+    useI18nStore.setState({ language });
+    try {
+      for (const [detail, key] of [["DISK_FULL", "monitor.exit.diskFull"], ["JOURNAL_LIMIT", "monitor.exit.journalCap"]] as const) {
+        const exit: PaneExitInfo = { code: 0, reason: "journal_limit", detail };
+        for (const target of [undefined, resume]) {
+          const html = renderPaneWith({ phase: "exited", resume: target, exit });
+          expect(html).not.toContain(t("monitor.exit.journalLimit"));
+          expect(html).toContain(t(key));
+          expect(html).toContain(t("monitor.exit.detail", { detail }));
+          expect(html).toContain(t(target ? "terminal.resume.open" : "terminal.overlay.restart"));
+        }
+      }
+      const exit: PaneExitInfo = { code: null, reason: "journal_limit", detail: null };
+      expect(renderPaneWith({ phase: "exited", exit })).toContain(t("monitor.exit.journalLimit"));
+    } finally {
+      useI18nStore.setState({ language: initialLanguage });
+    }
   });
 
   const quietExits: Array<[string, PaneExitInfo]> = [
@@ -327,6 +354,11 @@ describe("이어서 열 수 있는 종료 pane 오버레이(04-ui §5)", () => {
     expect(withPanes()).not.toContain(openAll(1));
     expect(withPanes(exited("leaf-2", resume))).not.toContain("모두 이어서 열기");
     expect(withPanes(exited("leaf-2", other, { pendingStart: "turn" }))).not.toContain("모두 이어서 열기");
+    const queued = exited("leaf-2", other, { pendingStart: "turn" });
+    const duplicate = exited("leaf-3", other);
+    expect(withPanes(queued, duplicate)).not.toContain(openAll(2));
+    expect(withPanes(duplicate, queued)).not.toContain(openAll(2));
+    expect(withPanes(queued, { ...duplicate, hostId: "remote" })).toContain(openAll(2));
     expect(withPanes(exited("leaf-2", other, { phase: "live" }))).not.toContain("모두 이어서 열기");
     const html = withPanes(exited("leaf-2", other), exited("leaf-3", resume));
     expect(html).toContain(`>${openAll(2)}</button>`);

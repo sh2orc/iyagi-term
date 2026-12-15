@@ -31,6 +31,8 @@ export const ARCHIVE_UNDO_MS = 8000;
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
+type UndoState = "archived" | "undoing" | "syncing" | "stillArchived" | "unarchived" | MissionUiError;
+
 interface ActiveToast {
   root: Root;
   host: HTMLElement;
@@ -81,23 +83,47 @@ function ArchiveUndoToast(props: {
   onDone: () => void;
 }): JSX.Element {
   const { t } = useI18n();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<MissionUiError | null>(null);
+  const [state, setState] = useState<UndoState>("archived");
+  const busy = state === "undoing" || state === "syncing";
+  const error = typeof state === "string" ? null : state;
   const [focusInside, setFocusInside] = useState(false);
   const [pointerInside, setPointerInside] = useState(false);
   const [away, setAway] = useState(windowAway);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const workspace = useWorkspaceUsage(props.missionId);
   const workspaceEntry = workspaceUsageEntry(workspace.usage, props.missionId);
   const { onDone } = props;
+  const observedMission = useMissionStore(s => s.missions[props.missionId]);
+  const archivedRevision = useRef<bigint>();
+  useEffect(() => {
+    // 보관 직후에는 이전 요약이 남아 있다. 보관을 확인한 뒤 더 새 버전에서
+    // 목록 등의 보관 해제가 확인되면 더 이상 되돌리기를 제안하지 않는다.
+    if (!observedMission || (state !== "archived" && state !== "stillArchived")) return;
+    const revision = BigInt(observedMission.revision);
+    if (archivedRevision.current !== undefined && revision <= archivedRevision.current) return;
+    if (observedMission.archived_at !== null) archivedRevision.current = revision;
+    else if (archivedRevision.current !== undefined) onDone();
+  }, [observedMission, state, onDone]);
+
   const keepOpen = focusInside || pointerInside || busy || error !== null || away;
-  // 되돌리는 동안 비활성이 된 단추에서 브라우저가 초점을 뺀다 — 실패해 토스트가 남으면 그 단추로 돌려준다(Enter로 다시).
-  const undoButton = useRef<HTMLButtonElement>(null);
+  // 상태 확인에 실패한 뒤 Enter를 누르면 보관 해제를 다시 보내지 않고 조회를 재시도한다.
+  const toast = useRef<HTMLDivElement>(null);
+  const primaryButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
   useEffect(() => {
     if (busy || !refocus.current) return;
     refocus.current = false;
-    if (document.activeElement === null || document.activeElement === document.body) undoButton.current?.focus();
-  }, [busy]);
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== primaryButton.current) return;
+    const target = error?.action === "resync"
+      ? toast.current?.querySelector<HTMLButtonElement>('[data-action="resync"]')
+      : primaryButton.current;
+    target?.focus();
+  }, [busy, error]);
 
   useEffect(() => {
     const leave = () => setAway(true);
@@ -118,15 +144,42 @@ function ArchiveUndoToast(props: {
     return () => clearTimeout(timer);
   }, [keepOpen, onDone]);
 
+  const resync = async () => {
+    if (busy) return;
+    refocus.current = true;
+    setState("syncing");
+    const client = getMissionClient();
+    // syncMission은 조회 실패도 정상 반환한다. 이전에 저장된 보관 여부만 보고 성공으로 판단하지 않는다.
+    await useMissionStore.getState().syncMission(props.missionId);
+    const store = useMissionStore.getState();
+    const sync = store.sync[props.missionId];
+    const mission = store.missions[props.missionId];
+    if (!client || client !== getMissionClient() || !sync || sync.loading || sync.dirty ||
+        sync.error !== null || !mission || mission.revision !== sync.revision) {
+      setState({
+        code: null, reasonCode: null, message: t("missions.sync.failed"),
+        detail: sync?.error ?? null, action: "resync",
+      });
+      return;
+    }
+    setState(mission.archived_at === null ? "unarchived" : "stillArchived");
+  };
+
+  const open = () => {
+    if (!mounted.current) return;
+    useWorkbenchStore.getState().openMissionTab(props.missionId, props.title);
+    onDone();
+  };
+
   const undo = async () => {
+    if (busy) return;
     const client = getMissionClient();
     if (!client) {
-      setError(missionError(t, new Error(t("missions.sync.noClient"))));
+      setState(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
     refocus.current = true;
-    setBusy(true);
-    setError(null);
+    setState("undoing");
     try {
       // 보관 직후라 store의 archived_at은 아직 비어 있을 수 있다 — 종료 상태만 전제로 본다.
       await mutateWithResync(props.missionId, (current) =>
@@ -139,18 +192,19 @@ function ArchiveUndoToast(props: {
             })
           : null,
       );
-      useWorkbenchStore.getState().openMissionTab(props.missionId, props.title);
+      open();
       void useMissionStore.getState().syncMission(props.missionId);
-      onDone();
     } catch (cause) {
-      setError(missionError(t, cause));
-    } finally {
-      setBusy(false);
+      setState(missionError(t, cause));
     }
   };
 
+  const title = props.title || t("missions.tabTitle");
+  const status = state === "syncing" ? t("missions.sync.loading")
+    : t(`missions.control.${typeof state === "string" ? state : "undoUnconfirmed"}`);
   return (
     <div
+      ref={toast}
       className="toast mission-undo-toast"
       data-testid="archive-undo-toast"
       onFocus={() => setFocusInside(true)}
@@ -158,12 +212,13 @@ function ArchiveUndoToast(props: {
       onPointerEnter={() => setPointerInside(true)}
       onPointerLeave={() => setPointerInside(false)}
     >
-      <span role="status" aria-label={t("missions.control.archivedNamed", { title: props.title || t("missions.tabTitle") })}>
-        {t("missions.control.archived")}
+      <span role="status" aria-atomic="true" aria-label={state === "archived" ? t("missions.control.archivedNamed", { title }) : `${title} · ${status}`}>
+        {status}
       </span>
-      <span className="mission-undo-toast-title">{props.title || t("missions.tabTitle")}</span>
-      <button ref={undoButton} type="button" className="link" disabled={busy} onClick={() => void undo()} data-testid="archive-undo">
-        {t("missions.control.undoArchive")}
+      <span className="mission-undo-toast-title">{title}</span>
+      <button ref={primaryButton} type="button" className="link" disabled={busy}
+        onClick={state === "unarchived" ? open : undo} data-testid={state === "unarchived" ? "archive-open" : "archive-undo"}>
+        {t(state === "unarchived" ? "missions.banner.open" : "missions.control.undoArchive")}
       </button>
       <button
         type="button"
@@ -173,7 +228,7 @@ function ArchiveUndoToast(props: {
       >
         ×
       </button>
-      {workspaceEntry !== null && workspaceCleanable(workspaceEntry) ? (
+      {(state === "archived" || state === "stillArchived") && workspaceEntry !== null && workspaceCleanable(workspaceEntry) ? (
         <span className="mission-undo-toast-hint" role="status" data-testid="archive-cleanup-hint">
           {t("missions.workspaceCleanup.archivedHint", { size: formatStorageSize(workspaceEntry.bytes) })}{" "}
           <button
@@ -192,11 +247,8 @@ function ArchiveUndoToast(props: {
       {error ? (
         <MissionErrorNotice
           error={error}
-          onRetry={() => void undo()}
-          onAction={(action) => {
-            if (action === "resync") void useMissionStore.getState().syncMission(props.missionId);
-            else if (action === "retry") void undo();
-          }}
+          onRetry={undo}
+          onAction={error.action === "resync" ? resync : undefined}
         />
       ) : null}
     </div>

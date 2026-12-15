@@ -140,7 +140,7 @@ fn validate_provider(base_url: &str, model: &str) -> Result<(), RpcError> {
 fn effective(state: &DaemonState, mut spec: AutomationSpec) -> Result<AutomationSpec, RpcError> {
     let writer = spec.writer.as_mut().ok_or_else(|| issue("version_rule"))?;
     if writer.policy.is_none() {
-        let config = writer::get(state)
+        let config = writer::get(state)?
             .config
             .ok_or_else(|| issue("version_provider"))?;
         writer.policy = Some(AutomationPolicy {

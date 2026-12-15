@@ -77,7 +77,7 @@ async function render(targets: Target[]) {
   const send = [...container.querySelectorAll("button")]
     .find(item => item.textContent?.trim() === t("automation.list.fireNow"));
   expect(send, "지금 보내기 단추").toBeTruthy();
-  return { el: container, automationUpdate, send: send! };
+  return { el: container, automationUpdate, send: send!, rule, client };
 }
 
 async function press(send: HTMLElement): Promise<void> {
@@ -164,6 +164,30 @@ describe("지금 보내기와 데몬에 접수된 터미널", () => {
     expect(send.disabled).toBe(true);
     await press(send);
     expect(automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("AI 입력이 한 터미널에서만 완료됐을 때 지금 보내기를 연타해도 완료한 터미널에 다시 요청하지 않는다", async () => {
+    const { automationUpdate, send, rule, client } = await render([idle("sess-a"), idle("sess-b")]);
+    await press(send);
+    const complete = async (sessionId: string) => {
+      const target = rule.targets.find(item => item.session_id === sessionId)!;
+      target.manual_fire!.status = "completed";
+      target.fires++;
+      await act(async () => { await useAutomationStore.getState().refresh(client); });
+    };
+
+    // 한 요청에서 A는 전송을 마쳤고 B는 접수됐지만 아직 작성을 시작하지 않았다.
+    await complete("sess-a");
+    await act(async () => { send.click(); send.click(); send.click(); });
+    expect(sentTo(automationUpdate)).toEqual([["sess-a", "sess-b"]]);
+    expect(send.disabled).toBe(true);
+    expect(document.getElementById(send.getAttribute("aria-describedby")!)?.textContent)
+      .toBe(t("automation.list.waitForTargets"));
+
+    await complete("sess-b");
+    expect(send.disabled).toBe(false);
+    await press(send);
+    expect(sentTo(automationUpdate)).toEqual([["sess-a", "sess-b"], ["sess-a", "sess-b"]]);
   });
 });
 

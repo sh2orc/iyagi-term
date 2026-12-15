@@ -5,6 +5,7 @@ import type { DaemonClient } from "../daemon/client";
 import type { InputParams } from "../../generated/InputParams";
 import { base64ToBytes } from "../daemon/base64";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useAutomationStore } from "../automation/automationStore";
 import { useDraftStore } from "../summary/draftStore";
 import { t } from "../../i18n";
 import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
@@ -21,6 +22,37 @@ function terminalLike(): TerminalLike {
 async function flush(): Promise<void> {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 }
+
+it("알림에서 요청한 초안 재생성은 응답 시점에도 같은 연결일 때만 목록을 갱신한다", async () => {
+  const before = useAutomationStore.getState();
+  const automationList = vi.fn(async () => ({ rules: [], history: [] }));
+  const automationUpdate = vi.fn().mockResolvedValue({});
+  const client = { automationList, automationUpdate } as unknown as DaemonClient;
+  const registry = new TerminalRegistry({
+    createTerminal: terminalLike,
+    createDom: () => ({ className: "", parentElement: null, remove: () => undefined }),
+  });
+  const controller = new SessionController({ client, registry, platform: "linux" });
+  try {
+    await before.refresh(client);
+    automationList.mockClear();
+    await controller.regenerateAutomationDraft("r", "s");
+    expect(automationList).toHaveBeenCalledTimes(1);
+
+    let finish!: () => void;
+    automationUpdate.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const pending = controller.regenerateAutomationDraft("r", "s");
+    const latest = { rule_id: "r", change: "paused" as const, at_ms: 2, reason_code: "cli-draft", text: "latest" };
+    await before.refresh({ automationList: async () => ({ rules: [], history: [latest] }) });
+    finish();
+    await pending;
+    expect(useAutomationStore.getState().history).toEqual([latest]);
+    expect(automationList).toHaveBeenCalledTimes(1);
+  } finally {
+    controller.dispose();
+    useAutomationStore.setState(before);
+  }
+});
 
 describe("SessionController summary draft insertion", () => {
   afterEach(() => useWorkbenchStore.setState({ tabs: [], panes: {}, activeTabId: null, focusedLeafId: null, workloads: [], queue: [] }));

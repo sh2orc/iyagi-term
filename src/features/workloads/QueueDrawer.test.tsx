@@ -91,6 +91,24 @@ afterEach(() =>
   useWorkbenchStore.setState({ queueDrawerOpen: false, workloads: [], queue: [], panes: {}, workloadMemory: {} }),
 );
 
+it("resolves a long queue without scanning all workloads for each row", () => {
+  const queue = Array.from({ length: 32 }, (_, i) => ({
+    workload_id: `queued-${i}`, request_id: `req-${i}`, priority: 1, effective_priority: 1, queued_at_ms: 1,
+  }));
+  let reads = 0;
+  const workloads = queue.map(entry => ({
+    ...workload({ state: "QUEUED", session_id: null }),
+    get workload_id() {
+      reads += 1;
+      return entry.workload_id;
+    },
+  }));
+  useWorkbenchStore.setState({ queueDrawerOpen: true, queue, workloads, panes: {} });
+  const html = renderToStaticMarkup(<ControllerContext.Provider value={{} as SessionController}><QueueDrawer /></ControllerContext.Provider>);
+  expect(html.match(/class="queue-title">claude</g)).toHaveLength(queue.length);
+  expect(reads).toBeLessThanOrEqual(queue.length * 10);
+});
+
 it("shows queue positions per host and omits them when an entry's host is unknown", () => {
   const entry = (id: string) => ({ workload_id: id, request_id: `req-${id}`, priority: 1, effective_priority: 1, queued_at_ms: 1 });
   const local1 = workload({ workload_id: "local-1", state: "QUEUED", session_id: null });

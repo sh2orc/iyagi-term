@@ -79,14 +79,18 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
     };
   }, [controller, viewId]);
 
-  if (state.viewId !== viewId || !state.output.fresh) return null;
+  const fresh = state.viewId === viewId && state.output.fresh;
   const jumpToBottom = (): void => {
     const terminal = scrollableTerminal(controller.registry.get(viewId)?.terminal);
     terminal?.scrollToBottom();
     terminal?.element?.querySelector<HTMLTextAreaElement>("textarea")?.focus();
   };
   return (
-    <button
+    <>
+      <span className="new-output-sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {fresh ? t("terminal.newOutputBelow") : ""}
+      </span>
+      {fresh && <button
       type="button"
       className="new-output-below"
       title={t("terminal.newOutputBelow.title")}
@@ -100,6 +104,7 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
       }}
     >
       {t("terminal.newOutputBelow")}
-    </button>
+    </button>}
+    </>
   );
 }

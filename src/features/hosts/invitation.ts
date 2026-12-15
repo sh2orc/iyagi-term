@@ -58,7 +58,8 @@ export function parseInvitation(input: string): Invitation | null {
 }
 
 export async function readInvitationImage(file: File): Promise<string> {
-  if (!file.type.startsWith("image/") || file.size > 20 * 1024 * 1024) throw new Error("invalid image");
+  // 파일 선택기가 MIME 유형을 비워 두면 실제 이미지 디코딩으로 판별한다.
+  if (file.size > 20 * 1024 * 1024 || (file.type && !file.type.startsWith("image/"))) throw new Error("invalid image");
   const bitmap = await createImageBitmap(file);
   try {
     const canvas = document.createElement("canvas");
@@ -87,8 +88,9 @@ export async function readInvitationClipboard(): Promise<string> {
   } catch {
     return navigator.clipboard.readText();
   }
+  const text = items.find(item => item.types.includes("text/plain"));
+  if (text) return (await text.getType("text/plain")).text();
   for (const item of items) {
-    if (item.types.includes("text/plain")) return (await item.getType("text/plain")).text();
     if (item.types.includes("image/png")) {
       const png = await item.getType("image/png");
       return readInvitationImage(new File([png], "qr.png", { type: png.type }));

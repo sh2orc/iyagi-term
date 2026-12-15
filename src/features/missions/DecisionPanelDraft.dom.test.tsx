@@ -77,6 +77,7 @@ it("Ctrl+Enter로 보내는 동안 답변 칸은 읽기 전용일 뿐 비활성�
 it("보내기·선택지 단추로 보낸 뒤 실패하면 그 단추로 초점을 돌려준다 — 보내는 동안 비활성이 되며 브라우저가 초점을 빼, Enter로 다시 보낼 수 없었다", async () => {
   const client = installMockClient();
   const mission = fakeMission();
+  const questionRef = await uploadMockText(client, "배포 대상 환경은?");
   client.artifactBegin = vi.fn(async () => ({ upload_id: "upload-1", chunk_bytes: 4096 }));
   client.artifactWrite = vi.fn(async () => ({ next_offset: "12" }));
   client.artifactCommit = vi.fn(async () => ({ id: "artifact-answer", sha256: "0".repeat(64), bytes: "12", media_type: "text/plain; charset=utf-8" }));
@@ -97,7 +98,7 @@ it("보내기·선택지 단추로 보낸 뒤 실패하면 그 단추로 초점�
     await flushAsync();
   };
   for (const options of [[], [{ id: "keep", label: "Keep" }, { id: "breaking", label: "Break" }]]) {
-    const decision = fakeDecision(mission.id, { kind: "product", question_ref: await uploadMockText(client, "배포 대상 환경은?"), options });
+    const decision = fakeDecision(mission.id, { kind: "product", question_ref: questionRef, options });
     seedStore({ missions: [mission], decisions: [decision] });
     const ui = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
     await flushAsync();

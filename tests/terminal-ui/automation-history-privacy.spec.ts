@@ -83,6 +83,62 @@ test("필터로 고른 모든 페이지를 CSV와 JSON 파일로 내려받고 �
   }
 });
 
+test("내보내기 취소 후 지연된 응답을 기다리지 않고 실패한 다운로드도 다시 시도한다", async ({ page }) => {
+  const panel = await archive(page);
+  const tools = panel.locator(".automation-audit-tools");
+  const csv = tools.getByRole("button", { name: "CSV 내보내기" });
+  const json = tools.getByRole("button", { name: "JSON 내보내기" });
+  const cancel = tools.getByRole("button", { name: "취소", exact: true });
+  const downloads: string[] = [];
+  page.on("download", file => downloads.push(file.suggestedFilename()));
+  const pending = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const read = client.automationHistoryQuery.bind(client);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    let fail!: () => void;
+    const failure = new Promise<void>(resolve => { fail = resolve; });
+    const state = { attempts: 0, release, fail };
+    client.automationHistoryQuery = async query => {
+      if (query.revision && !query.before) {
+        state.attempts++;
+        if (state.attempts === 1) await wait;
+        else if (state.attempts === 2) {
+          await failure;
+          throw new Error("History unavailable");
+        }
+      }
+      return read(query);
+    };
+    return state;
+  });
+
+  await csv.press("Enter");
+  await expect(cancel).toBeVisible();
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(tools.getByRole("status")).toHaveText("내보내기를 취소했습니다.");
+  await expect(cancel).toHaveCount(0);
+  await expect(csv).toBeEnabled();
+  await expect(json).toBeEnabled();
+  await expect(csv).toBeFocused();
+  await json.press("Enter");
+  await expect(cancel).toBeFocused();
+  await pending.evaluate(state => state.fail());
+  await expect(tools.getByRole("alert")).toContainText("내보내기를 완료하지 못했습니다");
+  await expect(json).toBeEnabled();
+  await expect(json).toBeFocused();
+  expect(downloads).toEqual([]);
+
+  const received = page.waitForEvent("download");
+  await page.keyboard.press("Enter");
+  const file = await received;
+  expect(JSON.parse(await readFile(await file.path(), "utf8"))).toHaveLength(126);
+  await pending.evaluate(state => state.release());
+  await expect(tools.getByRole("status")).toHaveText("126건의 다운로드를 요청했습니다.");
+  expect(downloads).toEqual([expect.stringMatching(/\.json$/)]);
+});
+
 test("보관 기간 변경과 전체 삭제에 확인이 필요하고 Esc 취소 시 초점과 기록을 유지한다", async ({ page }) => {
   const panel = await archive(page);
   await panel.getByRole("combobox", { name: "보관 기간" }).selectOption("7");

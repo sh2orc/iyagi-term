@@ -18,21 +18,32 @@ const labels = {
   },
 };
 
+// 실행 줄과 마찬가지로 구 데몬이 생략한 진행 상태만 작성 사유로 보완한다.
+function inFlight(target: AutomationTargetState) {
+  return target.in_flight ?? (target.reason_code === "ai-writing");
+}
+
 // 현재 규칙의 submit 설정은 이전 쓰기의 증거가 아니다. 구 데몬과 미확인 결과는 구별하지 않는다.
 export function deliveryLabel(target: AutomationTargetState, language: keyof typeof labels) {
-  if (target.in_flight || target.reason_code === "cli-draft" || typeof target.last_pty_submitted !== "boolean") return null;
+  if (inFlight(target) || target.reason_code === "cli-draft" || typeof target.last_pty_submitted !== "boolean") return null;
   return target.last_pty_submitted ? labels[language].submitted : labels[language].typed;
 }
 
-// 진행과 취소 요청은 최종 미전송 확인과 다르다. 본문·오류 상세는 읽지 않는다.
-function progress(rule: AutomationRuleSnapshot, target: AutomationTargetState) {
-  if (target.phase === "done" || rule.status === "ended") return null;
-  if (target.in_flight) {
+// 검색·접힘과 무관하게 공통 라이브 영역에서 알릴 상태다. 본문·오류 상세는 읽지 않는다.
+export function targetAnnouncement(status: AutomationRuleSnapshot["status"], target: AutomationTargetState) {
+  // 목표 달성은 마지막 대상과 규칙이 함께 끝나기도 하며, 별도의 PTY 전송 결과가 없다.
+  if (target.phase === "done") {
+    return target.reason_code === "ai-done" && !inFlight(target) ? "automation.reason.ai-done" : null;
+  }
+  if (status === "ended") return null;
+  if (inFlight(target)) {
     if (target.reason_code === "ai-review-writing") return "automation.target.reviewWriting";
     if (target.reason_code === "ai-writing") {
-      return rule.status === "paused" ? "automation.target.cancelling" : "automation.reason.ai-writing";
+      return status === "paused" ? "automation.target.cancelling" : "automation.reason.ai-writing";
     }
-  } else if (target.reason_code === "ai-cancelled" && rule.status === "paused") {
+  } else if (status === "active" && target.phase === "watching" && target.reason_code === "writer-queued") {
+    return "automation.reason.writer-queued";
+  } else if (target.reason_code === "ai-cancelled" && status === "paused") {
     return "automation.target.cancelled";
   } else if (target.reason_code === "cli-draft" && target.phase === "paused") {
     return target.draft_stale ? "automation.target.promptChanged" : "automation.target.draftReady";
@@ -72,25 +83,30 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
       if (!sameRevision || targets.size !== rule.targets.length) changed = true;
       for (const target of rule.targets) {
         const before = targets.get(target.session_id);
-        const phase = progress(rule, target);
-        const previousPhase = before && old ? progress(old, before) : null;
+        const phase = targetAnnouncement(rule.status, target);
+        const previousPhase = before && old ? targetAnnouncement(old.status, before) : null;
         if (phase !== previousPhase) {
           changed = true;
-          // 첫 조회에서는 현재 진행 중인 작업만 읽는다. 이전 취소·초안은 새 결과가 아니다.
-          if (phase && (target.in_flight || (sameRevision && before))) {
+          // 첫 조회에서는 대기 중이거나 진행 중인 작업만 읽는다. 지난 완료·취소·초안은 다시 읽지 않는다.
+          if (phase && (inFlight(target) || phase === "automation.reason.writer-queued" || (sameRevision && before))) {
             messages.push([rule.spec.name.trim(), labelFor(target.session_id), t(phase)].filter(Boolean).join(" · "));
           }
         }
         // PTY 도착은 아래 결과 행에서만 알린다.
         if (!sameRevision || !before || !deliveryLabel(target, language)) continue;
         const key = receiptKey(rule, target);
-        if (target.fires > before.fires || visible.has(key)) next.add(key);
+        if (target.fires > before.fires || before.last_pty_submitted !== target.last_pty_submitted || visible.has(key)) next.add(key);
       }
     }
     if (changed) setNotice(messages.join(". "));
-    if (next.size !== visible.size || [...next].some(key => !visible.has(key))) setVisible(next);
+    if (next.size !== visible.size || [...next].some(key => !visible.has(key))) {
+      const retained = [...visible].filter(key => next.has(key));
+      setVisible(new Set([...retained, ...next]));
+    }
   }, [rules, visible, language, labelFor, t]);
 
+  // 폴링 순서가 바뀌어도 기존 결과가 라이브 영역에 다시 삽입되지 않게 한다.
+  const order = new Map([...visible].map((key, index) => [key, index]));
   const rows = [];
   for (const rule of rules) {
     if (!visible.size) break;
@@ -98,11 +114,12 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
       const status = deliveryLabel(target, language);
       if (!status) continue;
       const key = receiptKey(rule, target);
-      if (!visible.has(key)) continue;
+      const index = order.get(key);
+      if (index === undefined) continue;
       const id = target.session_id;
       const name = [rule.spec.name.trim(), labelFor(id)].filter(Boolean).join(" · ");
-      const descriptionId = deliveryId + "-" + rows.length;
-      rows.push(
+      const descriptionId = deliveryId + "-" + index;
+      rows[index] = (
         <div key={key} className="automation-delivery-row">
           <div aria-atomic="true">
             <span title={name}>{name}</span>

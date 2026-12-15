@@ -48,3 +48,18 @@ test("CPU·RAM·디스크 선은 전체 용량 기준 높이에 있고 요약에
     expect(net.summary).not.toContain("전체");
   }
 });
+
+test("작은 창에서 키보드로 자원 그래프를 끝까지 스크롤할 수 있다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await prepare(page);
+  await page.locator(".strip-metrics").press("Enter");
+  const grid = page.locator(".graph-grid");
+  await expect(grid.locator("path")).toHaveCount(5);
+  expect(await grid.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+
+  await page.locator(".graph-drawer .drawer-header button").focus();
+  await page.keyboard.press("Tab");
+  await expect(grid).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(grid.locator(".graph-cell").last()).toBeInViewport({ ratio: 0.99 });
+});

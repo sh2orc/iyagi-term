@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import type { DaemonClient } from "../daemon/client";
 import type { Binding } from "../../generated/Binding";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
+import type { TemplateSaveParams } from "../../generated/TemplateSaveParams";
 import type { ProbeModel } from "../../generated/ProbeModel";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { Role } from "../../generated/Role";
@@ -105,6 +106,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const [estimatedCost,setEstimatedCost]=useState("");
   useEffect(()=>{setEstimatedCost(binding.estimated_run_cost_usd_micros ? microsToDollars(BigInt(binding.estimated_run_cost_usd_micros)) : "");},[binding.id,binding.revision]);
   const [teamName,setTeamName]=useState(""),[team,setTeam]=useState<Record<string,string>>({});
+  const pendingTeam = useRef<{ key: string; params: TemplateSaveParams } | null>(null);
   const [repositoryPath,setRepositoryPath]=useState("");
   const [repository,setRepository]=useState<RepositoryInspectResult|null>(null),[commands,setCommands]=useState<VerificationCommand[]>([]);
   const [commandTitle,setCommandTitle]=useState(""),[program,setProgram]=useState(""),[args,setArgs]=useState(""),[cwd,setCwd]=useState("");
@@ -130,7 +132,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
   // Quick setup writes through the daemon; re-read so the sections below show its connection and team.
   const reloadSaved=useCallback(()=>{void Promise.all([client.bindingList(),client.templateList({repository_id:null})]).then(([b,list])=>{if(mounted.current){setBindings(b.bindings);setTemplates(list.templates);}},e=>{if(mounted.current)setError(errorText(e));});},[client]);
-  // A connection quick setup saved stays listed even when setup stops before creating a team.
+  // Keep each confirmed connection even if quick setup or team creation stops before saving the team.
   const bindingSaved=useCallback((saved: Binding)=>{if(mounted.current)setBindings(list=>list.some(b=>b.id===saved.id)?list.map(b=>b.id===saved.id?saved:b):[...list,saved]);},[]);
   // Quick setup above already ran runtime.detect for its own cards, so this screen reuses that
   // result rather than issuing a second one (every run spawns the installed CLIs). Candidates are
@@ -336,16 +338,21 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           if (consentChanged || effortChanged) {
             const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:current.revision,
               binding:bindingForSave({...current,experimental_version:consentChanged?wantConsent:current.experimental_version,effort:effortChanged?wantEffort:current.effort})});
-            known=[...known.filter(b=>b.id!==saved.id),saved];current=saved;
+            current=saved;
           }
         } else {
           const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:"0",
             binding:{...draft,effort:wantEffort,experimental_version:wantConsent}});
-          known=[...known.filter(b=>b.id!==saved.id),saved];current=saved;
+          current=saved;
         }
+        // Publish the saved id before probing so a failed probe can retry on the same connection.
+        // This probe also serves as OpenCode's catalog request when the new connection appears.
+        if (current.runtime==="opencode") catalogRequested.current.add(current.id);
+        if (current!==existing) bindingSaved(current);
         const probe=await client.bindingProbe({binding_id:current.id});
         const probed=probe.binding;
         known=[...known.filter(b=>b.id!==probed.id),probed];
+        bindingSaved(probed);
         setProbedModels(m=>({...m,[probed.id]:probe.models ?? []}));
         resolved.set(value,probed);
         connection=probed;
@@ -353,10 +360,20 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       ids[role]=connection.id;
       if (!bindingSupportsRole(connection,role)) unsupported.push(role);
     }
-    setBindings(known);
     const role_bindings=roles.map(role=>({role,primary_binding_id:ids[role],fallback_binding_ids:[]}));
-    const {template}=await client.templateSave({request_id:newRequestId(),expected_revision:"0",template:{id:newRequestId(),revision:"0",label:teamName,repository_id:null,role_bindings,policy:missionPolicy([...new Set(Object.values(ids))])}});
-    setTemplates(list=>[...list,template]);setTeamName("");
+    const draft = { label: teamName, repository_id: null, role_bindings, policy: missionPolicy([...new Set(Object.values(ids))]) };
+    // A lost reply can leave the team saved. Replay only for the same resolved roles and policy.
+    const key = JSON.stringify(draft);
+    if (pendingTeam.current?.key !== key) {
+      pendingTeam.current = {
+        key,
+        params: { request_id: newRequestId(), expected_revision: "0", template: { ...draft, id: newRequestId(), revision: "0" } },
+      };
+    }
+    const { template } = await client.templateSave(pendingTeam.current.params);
+    pendingTeam.current = null;
+    setTemplates(list => list.some(item => item.id === template.id) ? list : [...list, template]);
+    setTeamName("");
     // The picks now name the connections they resolved to, so the selects keep showing them.
     if (resolved.size>0) setTeam(Object.fromEntries(roles.map(role=>[role,ids[role]])));
     setNotice(unsupported.length>0
@@ -448,7 +465,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       {notice?<p role="status" className="mission-settings-ok" data-testid="mission-settings-notice">{notice}</p>:null}
     </div>:null}
 
-    <section className="mission-settings-card" data-setting-id="missionModels">
+    <section className="mission-settings-card" data-setting-id="missionModels"
+      onChange={()=>{if(notice===t("missions.settings.saved"))setNotice(null);}}>
       <header className="mission-settings-card-head">
         <h3>{t("missions.settings.models")}</h3>
         <p>{t("settings.item.missionModels.description")}</p>

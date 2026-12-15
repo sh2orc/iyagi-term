@@ -69,18 +69,20 @@ function shortOid(oid: string): string {
   return oid.slice(0, 10);
 }
 
-type CopyStatus = { key: string; ok: boolean } | null;
+type CopyStatus = { key: string; text: string; ok: boolean } | null;
 
 function useCopy(): { status: CopyStatus; copy: (key: string, text: string) => Promise<boolean> } {
   const [status, setStatus] = useState<CopyStatus>(null);
+  const latestCopy = useRef(0);
   useEffect(() => {
     if (!status) return;
     const timer = setTimeout(() => setStatus(null), 2500);
     return () => clearTimeout(timer);
   }, [status]);
   const copy = async (key: string, text: string) => {
+    const request = ++latestCopy.current;
     const ok = await copyText(text);
-    setStatus({ key, ok });
+    if (request === latestCopy.current) setStatus({ key, text, ok });
     return ok;
   };
   return { status, copy };
@@ -88,7 +90,7 @@ function useCopy(): { status: CopyStatus; copy: (key: string, text: string) => P
 
 function CopyButton(props: { copyKey: string; text: string; status: CopyStatus; onCopy: (key: string, text: string) => void }): JSX.Element {
   const { t } = useI18n();
-  const mine = props.status?.key === props.copyKey ? props.status : null;
+  const mine = props.status?.key === props.copyKey && props.status.text === props.text ? props.status : null;
   return (
     <>
       <button

@@ -4689,11 +4689,29 @@ var GlyphRenderer = class extends Disposable {
     this._activeBuffer = (this._activeBuffer + 1) % 2;
     const activeBuffer = this._vertices.attributesBuffers[this._activeBuffer];
     let bufferLength = 0;
+    const attributes = this._vertices.attributes;
     for (let y = 0; y < renderModel.lineLengths.length; y++) {
       const si = y * this._terminal.cols * INDICES_PER_CELL;
-      const sub = this._vertices.attributes.subarray(si, si + renderModel.lineLengths[y] * INDICES_PER_CELL);
-      activeBuffer.set(sub, bufferLength);
-      bufferLength += sub.length;
+      const end = si + renderModel.lineLengths[y] * INDICES_PER_CELL;
+      let i = si;
+      while (i < end) {
+        if (attributes[i + 2] === 0 || attributes[i + 3] === 0) {
+          i += INDICES_PER_CELL;
+          continue;
+        }
+        const start = i;
+        do {
+          i += INDICES_PER_CELL;
+        } while (i < end && attributes[i + 2] !== 0 && attributes[i + 3] !== 0);
+        if (i - start >= 8 * INDICES_PER_CELL) {
+          activeBuffer.set(attributes.subarray(start, i), bufferLength);
+          bufferLength += i - start;
+        } else {
+          for (let j = start; j < i; j++) {
+            activeBuffer[bufferLength++] = attributes[j];
+          }
+        }
+      }
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, this._attributesBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, activeBuffer.subarray(0, bufferLength), gl.STREAM_DRAW);

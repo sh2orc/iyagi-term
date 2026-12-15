@@ -56,7 +56,9 @@ describe("newMissionGoalDraft", () => {
   it("작업의 저장소로 대화상자를 연다(client가 없으면 목표 없이)", async () => {
     const mission = { id: "mission-1", title: "로그인 기능", state: "failed", repository_path: "/repo/app", goal_ref: { id: "goal", sha256: "0", bytes: "1", media_type: "text/plain" } } as unknown as Mission;
     await openNewMissionFrom(mission, "same-goal");
-    expect(useWorkbenchStore.getState().missionCreate).toStrictEqual({ kind: "mission-create", repositoryPath: "/repo/app" });
+    expect(useWorkbenchStore.getState().missionCreate).toStrictEqual({
+      kind: "mission-create", repositoryPath: "/repo/app", sameGoalOf: mission.id,
+    });
   });
 
   it("후속 작업은 이전 작업 id를 함께 넘겨 이전 결과 위에서 시작하게 한다(계약 E)", async () => {
@@ -100,7 +102,7 @@ describe("후속 작업 목표를 읽는 동안 다른 화면을 연 경우", ()
     slow.finish();
     await slow.pending;
     expect(useWorkbenchStore.getState().missionCreate).toEqual({
-      kind: "mission-create", repositoryPath: "/second", goal: "second",
+      kind: "mission-create", repositoryPath: "/second", goal: "second", sameGoalOf: second.id,
     });
   });
 

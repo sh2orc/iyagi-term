@@ -65,6 +65,52 @@ function mount(connection: ReturnType<typeof client>) {
   return { panel, render, toggle, click, start: () => click("fieldset button"), status: panel.querySelector('[role="status"]')! };
 }
 
+it("단가 설정을 접어도 잘못된 항목을 알리고 두 단가를 고치면 미리보기를 허용한다", async () => {
+  const daemon = client();
+  daemon.automationContext.mockResolvedValueOnce(preview("rates"));
+  const { panel, start } = mount(daemon);
+  const settings = panel.querySelector("fieldset details")!;
+  const summary = settings.querySelector("summary")!;
+  const [input, output] = settings.querySelectorAll<HTMLInputElement>('input[type="number"]');
+  const button = panel.querySelector<HTMLButtonElement>("fieldset button")!;
+  function edit(field: HTMLInputElement, value: string) {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  act(() => summary.click());
+  edit(input, "");
+  edit(output, "10001");
+  act(() => summary.click());
+  expect(settings.hasAttribute("open")).toBe(false);
+  expect(panel.querySelectorAll('[role="alert"]')).toHaveLength(2);
+  for (const [field, label] of [[input, "context.inRate"], [output, "context.outRate"]] as const) {
+    const errorId = field.getAttribute("aria-describedby")!;
+    const message = document.getElementById(errorId)!;
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(settings.contains(message)).toBe(false);
+    expect(message.textContent).toContain(t(label));
+    expect(summary.getAttribute("aria-describedby")).toContain(errorId);
+    expect(button.getAttribute("aria-describedby")).toContain(errorId);
+  }
+  await start();
+  expect(daemon.automationContext).not.toHaveBeenCalled();
+  act(() => summary.click());
+  edit(input, "0");
+  expect(input.hasAttribute("aria-invalid")).toBe(false);
+  expect(panel.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  expect(button.disabled).toBe(true);
+  edit(output, "10000");
+  expect(panel.querySelector('[role="alert"]')).toBeNull();
+  expect(summary.hasAttribute("aria-describedby")).toBe(false);
+  expect(button.disabled).toBe(false);
+  await start();
+  expect(daemon.automationContext).toHaveBeenCalledWith(expect.objectContaining({
+    action: "preview", input_rate: 0, output_rate: 10000,
+  }));
+});
+
 it("취소한 A가 B보다 늦게 성공하면 A만 폐기하고 현재 선택과 B의 승인을 유지한다", async () => {
   const first = pending(), next = pending();
   const daemon = client();
@@ -414,6 +460,7 @@ it("생성 실패 원인은 같은 티켓에서만 읽고 재시도에는 새 �
 it.each([
   ["ai-auth", "context.authFailed"],
   ["ai-rejected", "context.rejected"],
+  ["ai-empty-reply", "automation.reason.ai-empty-reply"],
   ["ai-max-tokens", "context.maxTokens"],
   ["ai-quota", "context.quotaExhausted"],
   [undefined, "context.failed"],
@@ -473,6 +520,32 @@ it.each(["status", "summary", "outside"] as const)(
     expect(panel.querySelector("pre")?.textContent).toContain("ready");
     expect(document.activeElement).toBe(destination === "status" ? panel.querySelector("h4")
       : destination === "summary" ? summary : outside);
+  },
+);
+
+it.each(["section h4", "section pre", "section input", "section button", '[role="status"] + button', "summary", "outside"])(
+  "미리보기 만료로 사라지는 요소에 초점이 있을 때만 만료 안내로 옮긴다 (%s)", async selector => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const daemon = client();
+    daemon.automationContext.mockResolvedValueOnce(preview("expiring"));
+    const { panel, start, click, status } = mount(daemon);
+    await start();
+    await click("section input");
+    const outside = document.body.appendChild(document.createElement("input"));
+    onTestFinished(() => outside.remove());
+    const focused = selector === "outside" ? outside : panel.querySelector<HTMLElement>(selector)!;
+    focused.focus();
+    expect(document.activeElement).toBe(focused);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(status.textContent).toBe(t("context.expired"));
+    expect(panel.querySelector("section")).toBeNull();
+    expect(document.activeElement).toBe(selector === "summary" || selector === "outside" ? focused : status);
+    const retry = panel.querySelector<HTMLButtonElement>("fieldset button")!;
+    expect(retry.disabled).toBe(false);
+    expect(retry.getAttribute("aria-describedby")).toBe(status.id);
+    expect(daemon.automationContext).toHaveBeenCalledTimes(1);
   },
 );
 

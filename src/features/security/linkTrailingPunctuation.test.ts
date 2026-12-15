@@ -15,6 +15,24 @@ it.each([
   expect(text.slice(found.start, found.end)).toBe(url);
 });
 
+it.each([
+  ["“https://example.com/docs”에서 확인", "https://example.com/docs"],
+  ["‘http://localhost:5173’로 접속", "http://localhost:5173"],
+  ["‘https://example.com/it’s’에서 확인", "https://example.com/it’s"],
+  ["「https://example.com/서울」을 참고", "https://example.com/서울"],
+  ["『https://example.com/a_(b)』", "https://example.com/a_(b)"],
+])("인용된 주소의 클릭 범위와 열리는 주소는 닫는 따옴표 앞에서 끝난다: %s", (text, url) => {
+  expect(findUrls(text)).toEqual([{ start: 1, end: 1 + url.length, url: new URL(url).toString() }]);
+});
+
+it("붙어 있는 두 인용 링크를 구분하고 경로 안의 아포스트로피는 보존한다", () => {
+  const text = "“https://example.com/it’s”“https://example.org/next”";
+  expect(findUrls(text).map(({ start, end }) => text.slice(start, end))).toEqual([
+    "https://example.com/it’s",
+    "https://example.org/next",
+  ]);
+});
+
 it("주소 안의 구두점·질의는 그대로 둔다", () => {
   const text = "https://example.com/a.b/c?b=1&c=2 http://localhost:5173/ https://example.com/v1.2:3";
   expect(findUrls(text).map(({ start, end }) => text.slice(start, end))).toEqual([

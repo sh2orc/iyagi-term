@@ -5,7 +5,7 @@ import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnaps
 import type { SessionController } from "../terminal/sessionController";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -117,6 +117,73 @@ it("AI 작성·검토·초안 상태를 현재 터미널에만 알리고 전환 
   show({ ...rule, status: "ended" });
   expect(host.querySelector(".pane-automation")).toBeNull();
 });
+
+it.each([
+  "ai-empty-reply", "ai-error", "ai-rate-limited", "ai-not-configured", "write-failed", "input-blocked", "cli-not-reading",
+  "ai-cancelled", "ai-input-cancelled", "ai-turn-cancelled",
+] as const)(
+  "터미널의 AI 작성 실패·취소 시 배지에 키보드 초점과 대상별 안내를 유지한다 (%s)", reason => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    useI18nStore.setState({ language: "ko" });
+    const writing = { session_id: "s-1", phase: "watching" as const, fires: 0, in_flight: true, reason_code: "ai-writing" };
+    const rule: AutomationRuleSnapshot = {
+      rule_id: "writer", rule_revision: "1", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "build", target: { kind: "sessions", session_ids: ["s-1"] },
+        trigger: { kind: "idle", quiet_ms: 300_000 }, text: "", writer: { goal: "private goal" },
+        submit: true, pause_on_user_input: true },
+      targets: [writing],
+    };
+    const show = (next: AutomationRuleSnapshot) => act(() => useAutomationStore.setState({ rules: [next] }));
+    useAutomationStore.setState({ rules: [rule], error: null });
+    const controller = { hostManager: { local: {} } } as SessionController;
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(<ControllerContext.Provider value={controller}>
+      <AutomationBadge leafId="leaf-1" sessionId="s-1" />
+      <AutomationBadge leafId="leaf-2" sessionId="s-2" />
+    </ControllerContext.Provider>));
+    const badge = host.querySelector<HTMLButtonElement>(".pane-automation")!;
+    const shortcut = host.querySelector<HTMLButtonElement>(".pane-review-only")!;
+    const live = host.querySelector('[role="status"][aria-live="polite"][aria-atomic="true"]')!;
+    expect(live.textContent).toContain("AI 작성 중");
+    const stopped = reason === "ai-cancelled";
+    const interrupted = reason === "ai-input-cancelled" || reason === "ai-turn-cancelled";
+    (stopped ? badge : shortcut).focus();
+    if (stopped) {
+      show({ ...rule, status: "paused" });
+      expect(live.textContent).toBe(`build · ${t("automation.target.cancelling")}`);
+      expect(document.activeElement).toBe(badge);
+    }
+    const result: AutomationRuleSnapshot = {
+      ...rule, status: stopped ? "paused" : "active",
+      targets: [{ ...writing, phase: interrupted ? "paused" : "watching", in_flight: false, reason_code: reason }],
+    };
+    show(result);
+    const message = t(stopped ? "automation.target.cancelled" : `automation.reason.${reason}`);
+    expect(live.isConnected).toBe(true);
+    expect(live.textContent).toContain(message);
+    expect(live.textContent).not.toMatch(/private goal|입력 후 Enter/);
+    expect(badge.getAttribute("aria-label")).toContain(message);
+    expect(badge.getAttribute("aria-label")).toContain(stopped || interrupted ? "취소됨" : "자동 입력 오류");
+    expect(host.querySelectorAll(".pane-automation")).toHaveLength(1);
+    expect(shortcut.isConnected).toBe(false);
+    expect(document.activeElement).toBe(badge);
+
+    const text = live.firstChild;
+    show(structuredClone(result));
+    expect(live.firstChild).toBe(text);
+    show(rule);
+    expect(live.textContent).toContain("AI 작성 중");
+    expect(live.textContent).not.toContain(message);
+    expect(document.activeElement).toBe(badge);
+
+    const outside = document.body.appendChild(document.createElement("input"));
+    onTestFinished(() => outside.remove());
+    outside.focus();
+    show(result);
+    expect(document.activeElement).toBe(outside);
+  },
+);
 
 it("승인 대기 중인 AI 입력과 데몬이 설명한 실패를 화면을 열지 않고 알린다", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -412,6 +479,112 @@ function resetAutomation() {
     rules: [], reviewRequests: [], fieldMutations: [], regenerations: [], error: null, reviewSyncRequired: false,
   });
 }
+
+async function openEditableReview() {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  useI18nStore.setState({ language: "ko" });
+  useWorkbenchStore.setState({ page: "terminal", automationLeafId: null, toast: null });
+  resetAutomation();
+  onTestFinished(stubDialog());
+  const rule = pendingReview();
+  let current = rule;
+  const fields = vi.fn(async ({ choices }: { choices: AutomationFieldChoice[] }) => {
+    const source = current.targets[0].pending_text!.split("\n");
+    const text = choices.map((choice, i) => choice.kind === "edit" ? choice.text : source[i]).join("\n");
+    return { rows: [], text, bytes: new TextEncoder().encode(text).length, limit: 4000, submit: true, issue: null, confirmation: false };
+  });
+  const update = vi.fn();
+  const client = {
+    automationList: async () => ({ rules: [current], history: [] }),
+    automationFields: fields, automationUpdate: update,
+  } as unknown as DaemonClient;
+  const refresh = () => act(async () => { await useAutomationStore.getState().refresh(client); });
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  await refresh();
+  act(() => root!.render(
+    <ControllerContext.Provider value={{ hostManager: { local: client } } as SessionController}>
+      <AutomationBadge leafId="leaf-1" sessionId="s-1" />
+    </ControllerContext.Provider>,
+  ));
+  const button = (label: string) =>
+    [...host!.querySelectorAll<HTMLButtonElement>("dialog button")].find(item => item.textContent === label)!;
+  const input = () => host!.querySelector<HTMLTextAreaElement>("dialog textarea")!;
+  await click(host.querySelector<HTMLButtonElement>(".pane-review-open")!);
+  const replace = async (reviewId: string, text: string, risk = false) => {
+    current = { ...rule, targets: [{
+      ...rule.targets[0], review_id: reviewId, pending_text: text, risk_confirmation_required: risk,
+    }] };
+    await refresh();
+  };
+  return { fields, update, button, input, replace };
+}
+
+it.each(["새 제안 적용", "취소"])("AI 입력 검토에서 새 제안을 받으면 직접 고친 줄을 보존한다 · %s", async decision => {
+  const { fields, update, button, input, replace } = await openEditableReview();
+  edit(input(), "make test");
+  await click(button("검증"));
+  expect(button("수정 적용").disabled).toBe(false);
+
+  await replace("review-2", "make check");
+  expect(input().value).toBe("make test");
+  expect(host!.querySelector("dialog pre")?.textContent).toBe("make check");
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(button("승인").disabled).toBe(true);
+  await press(host!.querySelector("dialog")!, "Enter");
+  await click(button(decision));
+  expect(fields).toHaveBeenCalledTimes(1);
+  expect(update).not.toHaveBeenCalled();
+  expect(button("새 제안 적용")).toBeUndefined();
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(input().value).toBe(decision === "취소" ? "make test" : "make check");
+  expect(button("승인").disabled).toBe(decision === "취소");
+  if (decision === "취소") {
+    await click(button("검증"));
+    expect(fields).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "preview", review_id: "review-2", choices: [{ kind: "edit", text: "make test" }],
+    }));
+    expect(button("수정 적용").disabled).toBe(false);
+  }
+});
+
+it("AI 입력 검토에서 줄 수가 달라져도 직접 비운 줄을 남기고 재검토하면 최신 제안만 적용한다", async () => {
+  const { fields, update, button, input, replace } = await openEditableReview();
+  const lines = () => [...host!.querySelectorAll<HTMLTextAreaElement>("dialog textarea")].map(row => row.value);
+  edit(input(), "");
+  await replace("review-2", "make check");
+  await replace("review-3", "make test\nmake build");
+  expect(lines()).toEqual([""]);
+  expect(host!.querySelector("dialog pre")?.textContent).toBe("make test\nmake build");
+  await click(button("취소"));
+  expect(lines()).toEqual([""]);
+  expect(host!.querySelector("dialog [role=status]")?.textContent).toContain("줄 수가 달라");
+  expect(button("검증").disabled).toBe(true);
+  expect(button("승인").disabled).toBe(true);
+  await click(button("새 제안 다시 보기"));
+  await click(button("새 제안 적용"));
+  expect(lines()).toEqual(["make test", "make build"]);
+  expect(fields).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("AI 입력 검토에서 원문만 보던 중에는 새 제안을 바로 표시하고 이전 위험 확인은 재사용하지 않는다", async () => {
+  const { button, input, replace, update } = await openEditableReview();
+  const risk = () => host!.querySelector<HTMLInputElement>('dialog input[type="checkbox"]')!;
+  await replace("review-2", "make check", true);
+  expect(input().value).toBe("make check");
+  expect(button("새 제안 적용")).toBeUndefined();
+  await click(risk());
+  edit(input(), "make test");
+  await replace("review-3", "make build", true);
+  expect(risk().checked).toBe(false);
+  await click(button("새 제안 적용"));
+  expect(input().value).toBe("make build");
+  expect(button("승인").disabled).toBe(true);
+  await click(risk());
+  expect(button("승인").disabled).toBe(false);
+  expect(update).not.toHaveBeenCalled();
+});
 
 it("검토 창은 Enter로 승인하고 Esc로 닫는다", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -948,11 +1121,11 @@ it.each([
     expect(dialog.getAttribute("aria-describedby")).toBe(status.id);
     const validate = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === button)!;
     await click(validate);
-    expect(dialog.getAttribute("aria-busy")).toBe("true");
+    expect(dialog.querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     expect(dialog.querySelector('[role="status"]')).toBe(status);
     expect(status.textContent).toBe(pending);
     await act(async () => { fail(new Error("transport unavailable")); await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(dialog.getAttribute("aria-busy")).toBe("false");
+    expect(dialog.querySelector("footer")!.getAttribute("aria-busy")).toBe("false");
     expect(dialog.querySelector('[role="status"]')).toBe(status);
     expect(status.textContent).toContain(failed);
     expect(status.getAttribute("data-outcome")).toBe("unconfirmed");
@@ -1006,8 +1179,11 @@ it("승인 처리 중에는 다시 들어갈 수 없고 대기 상태를 알린�
     });
     expect(update).toHaveBeenCalledTimes(1);
 
-    // 대기 상태 — 바쁜 창, 처리 중 문구, 비활성 버튼.
-    expect(dialog().getAttribute("aria-busy")).toBe("true");
+    // 처리 중 문구가 aria-busy 영역 안에 있으면 창이 닫힐 때까지 낭독이 보류될 수 있다.
+    expect(status().closest('[aria-busy="true"]')).toBeNull();
+    expect(dialog().getAttribute("aria-describedby")).toBe(status().id);
+    expect(document.getElementById(dialog().getAttribute("aria-labelledby")!)?.textContent).toContain("AI");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     expect(status().getAttribute("aria-live")).toBe("polite");
     expect(status().getAttribute("aria-atomic")).toBe("true");
     expect(status().textContent).toContain("승인 요청을 처리하는 중입니다");
@@ -1019,7 +1195,7 @@ it("승인 처리 중에는 다시 들어갈 수 없고 대기 상태를 알린�
     await press(dialog(), "Enter");
     await click(button("거절"));
     expect(update).toHaveBeenCalledTimes(1);
-    expect(dialog().getAttribute("aria-busy")).toBe("true");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     expect(status().textContent).toContain("승인 요청을 처리하는 중입니다");
 
     // 요청이 끝나면 창이 닫힌다.
@@ -1069,7 +1245,7 @@ it("거절 처리 중에는 다시 들어갈 수 없고 대기 상태를 알린�
       await new Promise(resolve => setTimeout(resolve, 0));
     });
     expect(update).toHaveBeenCalledTimes(1);
-    expect(dialog().getAttribute("aria-busy")).toBe("true");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     expect(status().textContent).toContain("거절 요청을 처리하는 중입니다");
     expect(button("승인").disabled).toBe(true);
     expect(button("거절").disabled).toBe(true);
@@ -1125,7 +1301,7 @@ it("처리 중 검토본이 바뀌어 폼이 교체돼도 대기 상태를 지�
     expect(dialog()).not.toBe(first);
 
     // 새 폼도 대기 상태를 알아야 한다 — 처리 중인데 거절로 알리면 안 된다.
-    expect(dialog().getAttribute("aria-busy")).toBe("true");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     expect(status().textContent).toContain("승인 요청을 처리하는 중입니다");
     expect(status().getAttribute("data-outcome")).toBe("");
     expect(button("승인").disabled).toBe(true);
@@ -1184,7 +1360,7 @@ it.each([
     current = { ...current, targets: [{ ...current.targets[0], config_version: 2 }] };
     act(() => useAutomationStore.setState({ rules: [current] }));
     expect(old.isConnected).toBe(false);
-    expect(dialog().getAttribute("aria-busy")).toBe("true");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     await act(async () => { fail(error); await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(status().getAttribute("data-outcome")).toBe(outcome);
     expect(status().textContent).toContain(message);
@@ -1228,7 +1404,7 @@ it("다른 화면이 먼저 보낸 결정은 거절이 아니라 처리 중으�
     const status = () => host!.querySelector<HTMLElement>("dialog [role=status]")!;
     const button = (label: string) =>
       [...host!.querySelectorAll<HTMLButtonElement>("dialog button")].find(item => item.textContent === label)!;
-    expect(dialog().getAttribute("aria-busy")).toBe("false");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("false");
 
     // 자동 입력 화면이 같은 검토본의 승인을 먼저 보낸다 — 이 창의 클릭과 같은 틱이라 창은 아직 모른다.
     await act(async () => {
@@ -1239,7 +1415,7 @@ it("다른 화면이 먼저 보낸 결정은 거절이 아니라 처리 중으�
 
     // 보낸 요청은 다른 화면의 하나뿐이고, 창은 거절이 아니라 처리 중으로 알린다.
     expect(update).toHaveBeenCalledTimes(1);
-    expect(dialog().getAttribute("aria-busy")).toBe("true");
+    expect(dialog().querySelector("footer")!.getAttribute("aria-busy")).toBe("true");
     expect(status().getAttribute("data-outcome")).toBe("");
     expect(status().textContent).toContain("승인 요청을 처리하는 중입니다");
     expect(status().textContent).not.toContain("거절");

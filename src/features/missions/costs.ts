@@ -16,8 +16,7 @@ export function summarizeUsage(runs: readonly Run[]) {
   let input = 0n, output = 0n, unknownInput = 0, unknownOutput = 0;
   for (const run of runs) {
     if (!run.binding_snapshot) continue;
-    const owned = runHoldsExecutionSlot(run);
-    if (run.dispatch_state === "unsent" && !owned) continue;
+    if (run.dispatch_state === "unsent" && !runHoldsExecutionSlot(run)) continue;
     if (run.usage.input_tokens === null) unknownInput++; else input += BigInt(run.usage.input_tokens);
     if (run.usage.output_tokens === null) unknownOutput++; else output += BigInt(run.usage.output_tokens);
     const reported = run.usage.cost_usd_micros !== null && run.usage.cost_source !== "unknown"
@@ -27,7 +26,9 @@ export function summarizeUsage(runs: readonly Run[]) {
     if (reported !== null) {
       if (run.usage.cost_source === "provider") { observed += reported; reportedRuns++; } else estimated += reported;
     }
-    if (owned || reported === null) {
+    // budget::summarize_cost와 같이 로컬 종료가 확인돼도 unknown/interrupted의 제공자 비용은 미확정이다.
+    const finalOutcome = run.state === "succeeded" || run.state === "failed" || run.state === "cancelled";
+    if (!finalOutcome || reported === null) {
       if (reservation === null) unknownCost++;
       else if (reservation > (reported ?? 0n)) estimated += reservation - (reported ?? 0n);
     }

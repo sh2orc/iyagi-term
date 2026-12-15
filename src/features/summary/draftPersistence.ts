@@ -13,17 +13,19 @@ export interface DraftLoad {
   origins: Record<string, DraftOrigin>;
   /** Stored drafts that could no longer be decrypted or parsed were dropped. */
   lost: boolean;
-  /** Newest stored edit time: later edits are stamped after it even if the clock went back. */
+  /** Lower bound for new edits, including recovery after clock rollback. */
   latestAt: number;
 }
 
 export interface DraftPersistence {
   load(): Promise<DraftLoad>;
+  /** Allocate an edit order across windows before waiting for any earlier save. */
+  reserveRevision?(): Promise<number>;
   /**
    * Store one terminal's draft (null: it was sent or emptied) edited at `at`,
    * unless storage already holds a later edit of it from another window.
    */
-  save(key: string, entry: DraftEntry | null, at: number): Promise<void>;
+  save(key: string, entry: DraftEntry | null, at: number, revision?: number): Promise<void>;
 }
 
 /** Stored drafts are unreadable for good: dropped and reported, never retried. */
@@ -38,7 +40,7 @@ const LEGACY_SNAPSHOT = "snapshot";
 const TOMBSTONE_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface Envelope { iv: Uint8Array; data: ArrayBuffer }
-type DraftRecord = { at: number; deleted: true } | ({ at: number } & Envelope);
+type DraftRecord = { at: number; revision?: number } & ({ deleted: true } | Envelope);
 
 function openDatabase(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined" || typeof crypto?.subtle === "undefined") {
@@ -134,8 +136,9 @@ export function encryptedDraftPersistence(): DraftPersistence {
       const result: DraftLoad = { drafts: {}, origins: {}, lost: false, latestAt: 0 };
       const records = [...stored].filter(([name]) => name.startsWith(PREFIX) || name === LEGACY_SNAPSHOT);
       for (const [, value] of records) {
-        const at = (value as { at?: unknown } | null)?.at;
-        if (typeof at === "number" && Number.isFinite(at)) result.latestAt = Math.max(result.latestAt, at);
+        const { at } = (value ?? {}) as Partial<DraftRecord>;
+        if (typeof at !== "number" || !Number.isFinite(at)) continue;
+        result.latestAt = Math.max(result.latestAt, at);
       }
       const keyMissing = records.length > 0 && !stored.get("key");
       const drop: string[] = [];
@@ -195,23 +198,42 @@ export function encryptedDraftPersistence(): DraftPersistence {
           request.onsuccess = () => { if (request.result === undefined) store.put({ at: 1, ...envelope }, PREFIX + draftKey); };
         }
         for (const name of drop) {
-          const seen = (stored.get(name) as { at?: unknown } | null)?.at;
+          const seen = stored.get(name) as DraftRecord | null;
           const request = store.get(name);
-          request.onsuccess = () => { if ((request.result as { at?: unknown } | undefined)?.at === seen) store.delete(name); };
+          request.onsuccess = () => {
+            const current = request.result as DraftRecord | undefined;
+            if (current?.at === seen?.at && current?.revision === seen?.revision) store.delete(name);
+          };
         }
         await done(tx);
         if (sealed.length > 0) result.latestAt = Math.max(result.latestAt, 1);
       }
       return result;
     },
-    async save(draftKey, entry, at) {
-      const record: DraftRecord = entry ? { at, ...await encrypt(entry) } : { at, deleted: true };
+    async reserveRevision() {
+      // 같은 저장소의 readwrite 트랜잭션은 창 사이에서도 직렬화된다.
+      const tx = (await db()).transaction(STORE, "readwrite");
+      const store = tx.objectStore(STORE);
+      const request = store.get("revision");
+      let revision = 0;
+      request.onsuccess = () => {
+        revision = (request.result ?? 0) + 1;
+        store.put(revision, "revision");
+      };
+      await done(tx);
+      return revision;
+    },
+    async save(draftKey, entry, at, revision) {
+      const record: DraftRecord = entry ? { at, revision, ...await encrypt(entry) } : { at, revision, deleted: true };
       const tx = (await db()).transaction(STORE, "readwrite");
       const store = tx.objectStore(STORE);
       const request = store.get(PREFIX + draftKey);
       request.onsuccess = () => {
         const current = request.result as DraftRecord | undefined;
-        if (!current || typeof current.at !== "number" || current.at <= at) store.put(record, PREFIX + draftKey);
+        // 순번이 없던 기존 기록과 직접 저장 호출은 종전 시각 비교를 유지한다.
+        if (current && (current.revision !== undefined && revision !== undefined
+          ? current.revision >= revision : current.at > at)) return;
+        store.put(record, PREFIX + draftKey);
       };
       await done(tx);
     },

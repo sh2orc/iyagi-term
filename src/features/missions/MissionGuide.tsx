@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useI18n } from "../../i18n";
 
 /** 펼치면 기본 흐름 다섯 줄만 보인다: 준비 → 시작 → 진행 → 확인 → 확정. */
@@ -23,8 +24,8 @@ export const MISSION_GUIDE_TROUBLE = [
  * Available beside creation and in settings, including before any mission exists.
  * `settingId` marks this block as a settings row so 설정 검색 can scroll to it.
  */
-export function MissionGuide({ settingId }: { settingId?: string }): JSX.Element {
-  const { t }=useI18n();
+export const MissionGuide = memo(function MissionGuide({ settingId }: { settingId?: string }): JSX.Element {
+  const { t } = useI18n();
   return <details className="mission-guide" data-testid="mission-guide" data-setting-id={settingId}>
     <summary>{t("missions.guide.title")}</summary>
     <ol data-testid="mission-guide-steps">{MISSION_GUIDE_STEPS.map(step=><li key={step}>{t(`missions.guide.${step}`)}</li>)}</ol>
@@ -36,4 +37,4 @@ export function MissionGuide({ settingId }: { settingId?: string }): JSX.Element
       </section>)}
     </details>
   </details>;
-}
+});

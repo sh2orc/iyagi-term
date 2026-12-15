@@ -20,6 +20,7 @@ import {
   MIN_BASE_FONT_SIZE,
   MIN_SCROLLBACK_LINES,
   QUIT_BEHAVIORS,
+  sanitizeFontFamily,
   usePreferences,
   type ImeToggleMode,
   type PreferenceValues,
@@ -30,7 +31,7 @@ import { useShellProfileStore } from "../../stores/shellProfileStore";
 import { detectShellProfiles } from "../terminal/shellDeps";
 import { parseCommandArgs } from "../app/commandArgs";
 import { AGENT_TINT_KEYS, tintedSurface, type AgentTintKey } from "../terminal/paneBackground";
-import { checkFontStack } from "../terminal/defaultFont";
+import { checkFontStack, resolveDefaultFontFamily } from "../terminal/defaultFont";
 import { resolveTheme, systemPrefersLight } from "../../app/theme";
 import { terminalTheme } from "../terminal/terminalPalette";
 import { customProfile, profileDisplayLabel, type ShellProfile } from "../terminal/shellProfiles";
@@ -92,6 +93,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
   // 입력 중에는 로컬 초안 — 저장 시점의 정리(trim·레거시 스택→자동)가
   // 타이핑 중 공백("Courier New")을 먹지 않게 blur/Enter에 확정한다.
   const [fontDraft, setFontDraft] = useState(fontFamily ?? "");
+  const previewFont = useMemo(() => sanitizeFontFamily(fontDraft) ?? resolveDefaultFontFamily(), [fontDraft]);
   useEffect(() => {
     setFontDraft(fontFamily ?? "");
   }, [fontFamily]);
@@ -114,9 +116,9 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
   // 미리보기는 지금 테마 기준이다 — 밝은 테마도 어두운 테마와 같은 면이
   // 나오지만, 더 어두운 테마를 쓰면 면도 그만큼 더 어두워진다.
   const themePreference = usePreferences((s) => s.theme);
-  const themeBackground = terminalTheme(
+  const { background: themeBackground, foreground: themeForeground } = terminalTheme(
     resolveTheme(themePreference, systemPrefersLight()),
-  ).background;
+  );
   const interventionTextBadge = usePreferences((s) => s.interventionTextBadge);
 
   return (
@@ -175,6 +177,11 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
           </span>
         )}
       </SettingRow>
+
+      <div className="setting-font-preview" title={previewFont}
+        style={{ fontFamily: previewFont, fontSize: baseFontSize, background: themeBackground, color: themeForeground }}>
+        $ echo "한글 AaZz 0O 1Il 0123456789" → [OK]
+      </div>
 
       <SettingRow
         item={cursorStyleItem}
@@ -437,25 +444,26 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
   const [label, setLabel] = useState("");
   const [program, setProgram] = useState("");
   const [argv, setArgv] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<"invalid" | "invalidArgs" | "duplicate" | null>(null);
+  const showError = error && (error !== "duplicate" || props.custom.some(profile => profile.label === label.trim()));
 
   const add = (): void => {
     const trimmedLabel = label.trim();
     const trimmedProgram = program.trim();
     if (!trimmedLabel || !trimmedProgram) {
-      setError(t("settings.customShell.invalid"));
+      setError("invalid");
       return;
     }
     let args: string[];
     try {
       args = parseCommandArgs(argv);
     } catch {
-      setError(t("settings.customShell.invalidArgs"));
+      setError("invalidArgs");
       return;
     }
     const profile = customProfile(trimmedLabel, trimmedProgram, args);
     if (!useShellProfileStore.getState().addCustom(profile)) {
-      setError(t("settings.customShell.duplicate"));
+      setError("duplicate");
       return;
     }
     setError(null);
@@ -483,9 +491,9 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
           {t("settings.customShell.add")}
         </button>
       </div>
-      {error ? (
+      {showError ? (
         <p className="setting-error" role="alert">
-          {error}
+          {t(`settings.customShell.${error}`)}
         </p>
       ) : null}
       {props.custom.length === 0 ? (

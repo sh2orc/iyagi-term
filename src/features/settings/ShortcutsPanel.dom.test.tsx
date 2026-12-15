@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { usePreferences } from "../../store/preferences";
+import { sanitizePreferences, usePreferences } from "../../store/preferences";
 import { t } from "../../i18n";
 import { OVERRIDABLE_ACTIONS } from "../terminal/shortcuts";
 import { ShortcutsPanel } from "./ShortcutsPanel";
@@ -69,6 +69,18 @@ it("Alt 조합은 받지 않는다 — Alt를 빼고 다른 조합으로 저장�
   expect(usePreferences.getState().shortcutOverrides).toEqual({});
   expect(host.textContent).toContain(t("settings.shortcuts.error.reserved"));
   expect(host.querySelector(".shortcut-capturing")).not.toBeNull();
+});
+
+it.each(["", "MediaTrackPrevious"])("복원할 수 없는 코드 %j는 기존 조합을 유지하고 다시 입력받는다", code => {
+  const action = OVERRIDABLE_ACTIONS[0];
+  const original = { [action]: "pass" as const };
+  act(() => usePreferences.setState({ shortcutOverrides: original }));
+  press(document.activeElement!, code || "x", code, { metaKey: true });
+  expect(usePreferences.getState().shortcutOverrides).toEqual(original);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("settings.shortcuts.error.code"));
+  expect(host.querySelector(".shortcut-capturing")).not.toBeNull();
+  press(document.activeElement!, "y", "KeyY", { metaKey: true });
+  expect(sanitizePreferences(usePreferences.getState()).shortcutOverrides[action]).toMatchObject({ code: "KeyY", meta: true });
 });
 
 it("겹치는 조합은 기록 중인 행 바로 아래에서 어느 동작과 겹치는지 알린다", () => {

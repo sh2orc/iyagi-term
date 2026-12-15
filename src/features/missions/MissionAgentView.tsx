@@ -5,7 +5,7 @@
  * 동기화가 끝나기 전에는 판단하지 않는다(이전 동기화 결과로 "기록 없음"이 잠깐 비치지 않게).
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useMissionStore } from "./store";
@@ -15,6 +15,24 @@ import { missionError, MissionErrorNotice } from "./errors";
 import { classifySyncError, syncErrorCause } from "./missionConnection";
 import { useArtifactText } from "./viewUtils";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
+
+const GOAL_PREVIEW_LIMIT = 80;
+const goalSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+/** 한글 자모와 조합 이모지를 한 글자로 센다. 구형 WebView에서는 기존 코드 포인트 단위를 유지한다. */
+function goalPreview(text: string): string {
+  if (text.length <= GOAL_PREVIEW_LIMIT) return text;
+  let count = 0;
+  let end = 0;
+  for (const part of goalSegmenter?.segment(text) ?? text) {
+    if (count === GOAL_PREVIEW_LIMIT) return `${text.slice(0, end)}…`;
+    end += typeof part === "string" ? part.length : part.segment.length;
+    count++;
+  }
+  return text;
+}
 
 export function MissionAgentView(props: { missionId: string; taskId: string }): JSX.Element {
   const { t } = useI18n();
@@ -39,11 +57,8 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
   }, [props.missionId, props.taskId, syncMission]);
 
   const goal = useArtifactText(mission ? mission.goal_ref : (null as ArtifactRef | null));
-  // 머리글에는 목표 앞 80자만 보인다. 예전에는 표시 없이 문장 중간에서 끊겨 전체처럼 읽혔다 —
-  // 잘렸으면 …를 붙이고 전체는 툴팁으로 둔다. 글자 단위로 잘라 이모지를 반으로 가르지 않는다.
   const goalText = goal.error ? "" : goal.text ?? "";
-  const goalChars = Array.from(goalText);
-  const goalLine = goalChars.length > 80 ? `${goalChars.slice(0, 80).join("")}…` : goalText;
+  const goalLine = useMemo(() => goalPreview(goalText), [goalText]);
 
   // mission 기록이 없거나, 이 보기의 snapshot을 다 받았는데(더 새 힌트도 없음) 이 할 일이 없으면
   // 더 기다릴 것이 없다. 동기화가 끝나기 전·진행 중에는 로딩으로 둔다.

@@ -7,9 +7,10 @@
  * 최신 상태를 확인할 수 없다는 안내를 함께 보여 준다.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useI18n } from "../../i18n";
+import { createVisibleTicker } from "../visibleTicker";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import type { DaemonClient } from "../daemon/client";
 import { useScheduleStore } from "./scheduleStore";
@@ -26,8 +27,8 @@ import {
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { PaneMeta } from "../../store/workbenchStore";
 
-/** 카운트다운 갱신 주기 — 대화상자가 열려 있는 동안에만 돈다. */
-const NOW_TICK_MS = 1_000;
+/** 표시 중인 카운트다운끼리만 1초 타이머를 공유한다. */
+const subscribeSecond = createVisibleTicker(1_000);
 /** 처음 열 때 시각 입력의 기본값: 5분 뒤. */
 const DEFAULT_LEAD_MS = 5 * 60 * 1_000;
 /** 퀵칩: [키, 오프셋 밀리초]. */
@@ -67,6 +68,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
   const previousCursors = useScheduleStore((s) => s.previousCursors);
   const pageLoading = useScheduleStore((s) => s.pageLoading);
   const refresh = useScheduleStore((s) => s.refresh);
+  const retry = useScheduleStore((s) => s.retry);
   const firstPage = useScheduleStore((s) => s.firstPage);
   const nextPage = useScheduleStore((s) => s.nextPage);
   const previousPage = useScheduleStore((s) => s.previousPage);
@@ -80,7 +82,6 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
   const submittingRef = useRef(false);
   const cancelingRef = useRef(new Set<string>());
   const [canceling, setCanceling] = useState<Set<string>>(() => new Set());
-  const [now, setNow] = useState(() => Date.now());
 
   /** sessionId가 있는 pane만 예약 대상이 될 수 있다. */
   const targets = useMemo(
@@ -106,12 +107,6 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       setTargetSession(targets[0].sessionId);
     }
   }, [targets, targetSession]);
-
-  // 카운트다운은 1초 단위로 흐른다 — 행 데이터는 다시 읽지 않는다.
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), NOW_TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     if (client) void firstPage(client);
@@ -193,10 +188,6 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
         .sort((a, b) => a.fire_at_ms - b.fire_at_ms),
     [items],
   );
-  const history = useMemo(
-    () => items.filter((item) => item.status !== "pending" && item.status !== "firing"),
-    [items],
-  );
 
   const paneTitleFor = useCallback(
     (sessionId: string): string => {
@@ -206,6 +197,19 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
     },
     [targets],
   );
+
+  // 명령을 입력할 때마다 완료 기록의 대상 창을 다시 찾지 않는다.
+  const history = useMemo(() => items
+    .filter((item) => item.status !== "pending" && item.status !== "firing")
+    .map((item) => (
+      <ScheduleRow
+        key={item.schedule_id}
+        item={item}
+        paneTitle={paneTitleFor(item.session_id)}
+        onCancel={null}
+        canceling={false}
+      />
+    )), [items, paneTitleFor]);
 
   return (
     <div
@@ -290,7 +294,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       {loadError || !client ? (
         <p role="alert">
           {t("schedule.error.list")}{" "}
-          {client ? <button type="button" onClick={() => void refresh(client)}>{t("schedule.list.retry")}</button> : null}
+          {client ? <button type="button" disabled={pageLoading} onClick={() => void retry(client)}>{t("schedule.list.retry")}</button> : null}
         </p>
       ) : null}
       {loaded && !loadError && client && pending.length === 0 && history.length === 0 ? (
@@ -304,9 +308,8 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
               <ScheduleRow
                 key={item.schedule_id}
                 item={item}
-                now={now}
                 paneTitle={paneTitleFor(item.session_id)}
-                onCancel={item.status === "pending" ? () => cancel(item.schedule_id) : null}
+                onCancel={item.status === "pending" ? cancel : null}
                 canceling={canceling.has(item.schedule_id)}
               />
             ))}
@@ -316,18 +319,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       {history.length > 0 ? (
         <>
           <h4>{t("schedule.list.history")}</h4>
-          <ul className="schedule-list">
-            {history.map((item) => (
-              <ScheduleRow
-                key={item.schedule_id}
-                item={item}
-                now={now}
-                paneTitle={paneTitleFor(item.session_id)}
-                onCancel={null}
-                canceling={false}
-              />
-            ))}
-          </ul>
+          <ul className="schedule-list">{history}</ul>
         </>
       ) : null}
       {client && paginationSupported && (previousCursors.length > 0 || nextCursor !== null) ? (
@@ -350,11 +342,17 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
   );
 }
 
-function ScheduleRow(props: {
+function ScheduleCountdown({ fireAtMs }: { fireAtMs: number }): JSX.Element {
+  const { t } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => subscribeSecond(() => setNow(Date.now())), []);
+  return <span className="schedule-when">{countdownText(fireAtMs, now, t)}</span>;
+}
+
+const ScheduleRow = memo(function ScheduleRow(props: {
   item: ScheduledCommand;
-  now: number;
   paneTitle: string;
-  onCancel: (() => void) | null;
+  onCancel: ((scheduleId: string) => void) | null;
   canceling: boolean;
 }): JSX.Element {
   const { t, language } = useI18n();
@@ -366,7 +364,7 @@ function ScheduleRow(props: {
       <span className="schedule-command" title={item.command}>{item.command}</span>
       <span className="schedule-target" title={props.paneTitle}>{props.paneTitle}</span>
       {pending ? (
-        <span className="schedule-when">{countdownText(item.fire_at_ms, props.now, t)}</span>
+        <ScheduleCountdown fireAtMs={item.fire_at_ms} />
       ) : item.status === "fired" ? null : (
         <span className="schedule-when">{scheduleReasonText(item.reason_code, t) ?? ""}</span>
       )}
@@ -374,10 +372,10 @@ function ScheduleRow(props: {
         <span className="schedule-when">{new Date(item.fired_at_ms).toLocaleTimeString(language)}</span>
       ) : null}
       {props.onCancel ? (
-        <button type="button" className="schedule-cancel" onClick={props.onCancel} disabled={props.canceling}>
+        <button type="button" className="schedule-cancel" onClick={() => props.onCancel?.(item.schedule_id)} disabled={props.canceling}>
           {t(props.canceling ? "schedule.list.canceling" : "schedule.list.cancel")}
         </button>
       ) : null}
     </li>
   );
-}
+});

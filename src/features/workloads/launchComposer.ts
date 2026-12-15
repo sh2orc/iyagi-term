@@ -59,7 +59,7 @@ export interface ComposeLaunchDeps {
 
 export type ComposeLaunchResult =
   | { ok: true; request: LaunchRequest }
-  | { ok: false; errors: string[] };
+  | { ok: false; errors: string[]; cwdError?: string };
 
 /** 폼의 GiB 값 → bytes(반올림, 소수 GiB 허용). */
 export function gibToBytes(gib: number): number {
@@ -83,12 +83,9 @@ export function composeLaunchRequest(
 
   // 2) cwd: 폼 값 우선, 없으면 프로필 기본값. 존재 확인은 daemon이 한다.
   const cwd = form.cwd.trim() || profile.cwd.trim();
-  if (!cwd) {
-    errors.push(t("launch.cwdRequired"));
-  } else {
-    const cwdCheck = validateCwd(cwd, deps.platform);
-    if (!cwdCheck.ok) errors.push(cwdCheck.message);
-  }
+  const cwdCheck = validateCwd(cwd, deps.platform);
+  const cwdError = cwdCheck.ok ? undefined : cwd ? cwdCheck.message : t("launch.cwdRequired");
+  if (cwdError) errors.push(cwdError);
 
   // 3) argv: interpreter prefix + 프로필 prefix + 추가 인수, 예산 검증 포함.
   const effective = effectiveLaunchCommand(profile, form.extraArgv, form.fullAutonomy);
@@ -123,7 +120,7 @@ export function composeLaunchRequest(
     errors.push(t("launch.cpuSlotsMin"));
   }
 
-  if (errors.length > 0) return { ok: false, errors };
+  if (errors.length > 0) return { ok: false, errors, cwdError };
 
   const request: LaunchRequest = {
     request_id: deps.uuid(),

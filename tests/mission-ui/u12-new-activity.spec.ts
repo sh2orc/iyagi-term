@@ -43,3 +43,29 @@ test("U12: 스크롤을 올린 채 새 메시지가 오면 새 활동 버튼만 
   await expect(page.getByTestId("new-activity")).toHaveCount(0);
   await expect(page.getByTestId("lead-scroll")).toContainText("위로 벗어난 사이 새 보고");
 });
+
+test("U12: 키보드로 새 활동으로 이동한 뒤 PageUp으로 긴 보고를 계속 읽는다", async ({ page, browserName }) => {
+  const missionId = await seedAndOpen(page, { agents: 1 });
+  await page.getByTestId("toggle-lead").click();
+  const scroll = page.getByTestId("lead-scroll");
+  const bottomGap = () => scroll.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await harnessAddMessage(page, missionId, { role: "agent", text: "진행 상황\n".repeat(70) });
+  await expect(scroll).toContainText("진행 상황");
+  await page.getByTestId("plan-toggle").press("Home");
+  await expect.poll(bottomGap).toBeGreaterThan(48);
+
+  const id = await harnessAddMessage(page, missionId, { role: "agent", text: "새 보고\n".repeat(70) });
+  const latest = scroll.locator(`[id="mission-message-${id}"]`);
+  await expect(latest).toContainText("새 보고");
+  const button = page.getByTestId("new-activity");
+  await expect(button).toBeVisible();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(button).toBeFocused();
+  await page.keyboard.press("Enter");
+
+  await expect(button).toHaveCount(0);
+  await expect(latest).toBeFocused();
+  await expect.poll(bottomGap).toBeLessThan(1);
+  await page.keyboard.press("PageUp");
+  await expect.poll(bottomGap).toBeGreaterThan(48);
+});

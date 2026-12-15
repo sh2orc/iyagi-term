@@ -18,6 +18,8 @@ export function AuditTools({ client, filter, page, reload }: {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
+  const exportOpener = useRef<HTMLButtonElement | null>(null);
+  const cancelExport = useRef<HTMLButtonElement | null>(null);
   const status = useRef<HTMLSpanElement>(null);
   const [confirmation, setConfirmation] = useState<Confirmation>();
   const [days, setDays] = useState(page?.retention_days ?? 0);
@@ -33,6 +35,17 @@ export function AuditTools({ client, filter, page, reload }: {
     if (confirmation && dialog.current && !dialog.current.open) showConfirmation(dialog.current);
     if (busy === "manage") status.current?.focus();
   }, [confirmation, busy]);
+  useLayoutEffect(() => {
+    const trigger = exportOpener.current;
+    if (!trigger) return;
+    if (busy === "export") {
+      cancelExport.current?.focus();
+    } else {
+      // 취소 버튼이 사라져 초점이 빠진 경우에만 원래 형식으로 돌아간다.
+      exportOpener.current = null;
+      if (document.activeElement === document.body) trigger.focus();
+    }
+  }, [busy]);
   const blocked = !page || page.pending_save || !!busy;
   function ask(action: Confirmation["action"], trigger: HTMLButtonElement) {
     if (!page || blocked) return;
@@ -68,8 +81,9 @@ export function AuditTools({ client, filter, page, reload }: {
       setBusy(undefined);
     }
   }
-  async function download(format: "csv" | "json") {
+  async function download(format: "csv" | "json", trigger: HTMLButtonElement | null) {
     if (!page || blocked || active.current) return;
+    exportOpener.current = trigger;
     const controller = new AbortController();
     active.current = controller;
     setBusy("export");
@@ -104,11 +118,12 @@ export function AuditTools({ client, filter, page, reload }: {
       <div role="group" aria-label={t("automation.history.export")} aria-describedby={id + "-privacy"}>
         <span>{t("automation.history.export")}</span>
         {(["csv", "json"] as const).map(format => (
-          <button key={format} type="button" disabled={blocked || !page?.matched} onClick={() => void download(format)}>
+          <button key={format} type="button" disabled={blocked || !page?.matched}
+            onClick={event => void download(format, event.detail === 0 ? event.currentTarget : null)}>
             {t("automation.history.download", { format: format.toUpperCase() })}
           </button>
         ))}
-        {busy === "export" && <button type="button" onClick={() => active.current?.abort()}>{t("automation.history.cancel")}</button>}
+        {busy === "export" && <button ref={cancelExport} type="button" onClick={() => active.current?.abort()}>{t("automation.history.cancel")}</button>}
       </div>
       <small id={id + "-privacy"}>{t("automation.history.privacy")}</small>
       <div role="group" aria-label={t("automation.history.manage")}>

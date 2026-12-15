@@ -9,7 +9,7 @@ import { MockDaemonClient } from "../daemon/mockClient";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
-import { useNotificationStore } from "../notifications/notificationStore";
+import { selectUnreadCount, useNotificationStore } from "../notifications/notificationStore";
 import type { InterventionNotice } from "../../generated/InterventionNotice";
 import type { AgentStatus } from "../../generated/AgentStatus";
 import { t } from "../../i18n";
@@ -211,6 +211,33 @@ describe("저널 저장 실패 알림", () => {
     expect(item.sessionId).toBe("pty-leaf-1");
     expect(item.notificationType).toBe("journal_flush_failed");
     expect(item.acknowledged).toBe(false);
+  });
+
+  it("저장된 알림 100개가 늦게 도착해도 조회 중 받은 미읽음 알림을 맨 앞에 남긴다", async () => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const { controller } = setup({}, client);
+    for (let i = 0; i < 100; i++) {
+      client.pushIntervention({
+        ...failure, report_id: `saved-${i}`, reported_at: new Date(Date.parse(failure.reported_at) + i).toISOString(),
+      });
+    }
+    const list = client.interventionList.bind(client);
+    client.interventionList = async () => {
+      const history = await list();
+      controller.handleEvent({ kind: "intervention.reported", payload: {
+        ...failure, report_id: "live", reported_at: "2026-12-07T00:00:01Z",
+      } });
+      return history;
+    };
+    try {
+      await controller.restoreWorkspace();
+      const { items } = useNotificationStore.getState();
+      expect(items).toHaveLength(100);
+      expect(selectUnreadCount(items)).toBe(1);
+      expect(items[0]).toMatchObject({ id: "live", acknowledged: false });
+      expect(items[1]).toMatchObject({ id: "saved-99", acknowledged: true });
+      expect(items[99].id).toBe("saved-1");
+    } finally { controller.dispose(); }
   });
 
   it("앱을 다시 켠 뒤 저장된 알림 목록에서 읽어도 같은 문구다", async () => {

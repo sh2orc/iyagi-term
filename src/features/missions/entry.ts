@@ -34,6 +34,8 @@ export function focusedRepositoryHint(state: WorkbenchState): string | null {
 export interface OpenMissionCreateOptions {
   goal?: string | null;
   followUpOf?: string | null;
+  /** 같은 목표로 여는 초안을 구분할 원본 ID. 후속 작업의 시작점으로 쓰지 않는다. */
+  sameGoalOf?: string | null;
 }
 
 /** 새 AI 작업 작성 패널을 연다. 경로가 없으면 빈 입력으로 연다. 비어 있는 옵션은 상태에 싣지 않는다. */
@@ -41,10 +43,12 @@ export function openMissionCreate(repositoryPath?: string | null, options?: Open
   const path = repositoryPath?.trim() ? repositoryPath : null;
   const goal = options?.goal?.trim() ? options.goal : null;
   const followUpOf = options?.followUpOf?.trim() ? options.followUpOf : null;
+  const sameGoalOf = options?.sameGoalOf?.trim() ? options.sameGoalOf : null;
   useWorkbenchStore.getState().openModal({
     kind: "mission-create",
     repositoryPath: path,
     ...(goal === null ? {} : { goal }),
     ...(followUpOf === null ? {} : { followUpOf }),
+    ...(sameGoalOf === null ? {} : { sameGoalOf }),
   });
 }

@@ -55,3 +55,27 @@ test("자동 입력: 목록에서 Tab이 규칙 단추를 하나씩 지나가고
   await page.keyboard.press("Enter");
   await expect(card.locator("[data-rule-status]")).toBeFocused();
 });
+
+test("규칙의 편집·복사·삭제를 Tab으로 이동하고 Escape로 삭제 확인만 취소한다", async ({ page }) => {
+  await openPage(page);
+  const cards = page.locator(".automation-rule");
+  const card = cards.nth(1);
+  const name = (await card.locator(".automation-rule-title").innerText()).trim();
+  const action = (label: string) => card.getByRole("button", { name: label + " · " + name, exact: true });
+  await card.locator(".automation-rule-toggle").press("Enter");
+  for (const label of ["지금 보내기", "멈춤", "편집", "복사해서 만들기", "삭제"]) {
+    await page.keyboard.press("Tab");
+    await expect(action(label)).toBeFocused();
+  }
+  await page.keyboard.press("Enter");
+  await expect(action("한 번 더 누르면 삭제")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(action("삭제")).toBeFocused();
+  await expect(cards).toHaveCount(2);
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(action("편집")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#automation-form-title")).toBeFocused();
+  await expect(page.locator("#automation-name")).toHaveValue(name);
+});

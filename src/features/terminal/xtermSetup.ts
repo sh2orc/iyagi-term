@@ -173,6 +173,7 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
     const prefs = usePreferences.getState();
     const windowsPty = windowsPtyOption(options.platform ?? currentPlatform());
     const fontFamily = prefs.fontFamily ?? resolveDefaultFontFamily();
+    const reducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
     const term = new Terminal({
       ...(windowsPty ? { windowsPty } : {}),
       fontSize: prefs.baseFontSize ?? DEFAULT_FONT_SIZE,
@@ -184,7 +185,7 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       scrollback: prefs.scrollbackLines ?? 2000,
       fontFamily,
       cursorStyle: prefs.cursorStyle ?? "block",
-      cursorBlink: true,
+      cursorBlink: !reducedMotion?.matches,
       macOptionIsMeta: prefs.optionAsMeta,
       // 박스·블록·파워라인 글자를 글꼴 대신 셀 크기로 직접 그린다 — WebGL
       // 렌더러에서만 효력이 있고 DOM 렌더러는 글꼴 그대로 그린다(xterm 계약).
@@ -192,6 +193,13 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       allowProposedApi: true,
       theme: terminalTheme(resolveTheme(prefs.theme, systemPrefersLight())),
     });
+    if (reducedMotion) {
+      const updateBlink = () => { term.options.cursorBlink = !reducedMotion.matches; };
+      term.loadAddon({
+        activate: () => reducedMotion.addEventListener("change", updateBlink),
+        dispose: () => reducedMotion.removeEventListener("change", updateBlink),
+      });
+    }
     // OSC 8 하이퍼링크(xterm 6 네이티치트): 활성화는 우리 링크 정책
     // (http/https만, OS opener)을 따른다 — confirm 폴백의 무조건 경고 대신.
     term.options.linkHandler = {
@@ -268,6 +276,9 @@ interface XtermInternals {
   _compositionHelper?: {
     _coreService?: NonNullable<XtermInternals["coreService"]>;
     _isComposing: boolean;
+    _isSendingComposition?: boolean;
+    _compositionPosition?: { start: number };
+    _dataAlreadySent?: string;
     _compositionView: HTMLElement;
     updateCompositionElements(dontRecurse?: boolean): void;
   };
@@ -306,15 +317,31 @@ export function attachWebKitImeBridge(
     imeToggle?: Pick<ImeToggle, "handleKeydown" | "availability" | "family" | "refresh">;
   } = {},
 ): () => void {
-  if ((options.engine ?? detectImeEngine()) !== "webkit") return () => undefined;
   const internals = (terminal as { _core?: XtermInternals })._core;
   const trigger = internals?.coreService?.triggerDataEvent?.bind(internals.coreService);
   const textarea = host.querySelector<HTMLTextAreaElement>("textarea");
   if (!internals || !trigger || !textarea) return () => undefined;
+  const compositionHelper = internals._compositionHelper;
+  // xterm은 compositionend 다음 태스크에서 확정 글자를 읽지만 blur 때 즉시
+  // textarea를 비운다. 그 사이 초점이 옮겨지면 남은 글자를 먼저 한 번만 보낸다.
+  const flushCommittedText = () => {
+    if (!compositionHelper?._isSendingComposition || compositionHelper._isComposing ||
+        !compositionHelper._compositionPosition || typeof compositionHelper._dataAlreadySent !== "string") return;
+    const start = compositionHelper._compositionPosition.start + compositionHelper._dataAlreadySent.length;
+    const text = textarea.value.slice(start);
+    if (!text || !compositionHelper._coreService?.triggerDataEvent) return;
+    compositionHelper._isSendingComposition = false;
+    compositionHelper._coreService.triggerDataEvent(text, true);
+  };
+  if (compositionHelper?._compositionPosition) textarea.addEventListener("blur", flushCommittedText, true);
+  const detachFlush = () => {
+    if (compositionHelper?._compositionPosition) textarea.removeEventListener("blur", flushCommittedText, true);
+  };
+  if ((options.engine ?? detectImeEngine()) !== "webkit") return detachFlush;
+
   // 표준 composition 이벤트는 폴백 코어를 우회한다. xterm 조합기가
   // 지연 전송하는 문자열에도 같은 NBSP 보정을 적용한다. 조합기 전용
   // 서비스만 감싸므로 클립보드 paste와 터미널 응답은 원문을 유지한다.
-  const compositionHelper = internals._compositionHelper;
   const compositionService = compositionHelper?._coreService;
   const compositionTrigger = compositionService?.triggerDataEvent;
   const normalizedCompositionService = compositionService && compositionTrigger
@@ -712,6 +739,7 @@ export function attachWebKitImeBridge(
   host.addEventListener("compositionend", onCompositionEnd, true);
   host.addEventListener("blur", onBlur, true);
   return () => {
+    detachFlush();
     if (compositionHelper && compositionHelper._coreService === normalizedCompositionService) {
       compositionHelper._coreService = compositionService;
     }

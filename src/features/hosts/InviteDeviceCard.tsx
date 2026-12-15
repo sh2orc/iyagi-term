@@ -9,6 +9,11 @@ import { invitationText } from "./invitation";
 const QRCode = lazy(async () => ({ default: (await import("qrcode.react")).QRCodeCanvas }));
 const tick = createVisibleTicker(1000);
 
+// 같은 기기를 다시 등록하면 이전 등록의 해제 확인과 응답을 적용하지 않는다.
+function registrationKey(device: RemoteDevice): string {
+  return `${device.device_id}:${device.paired_at_ms}`;
+}
+
 export function InviteDeviceCard({ client, onLocalId }: {
   client: DaemonClient;
   onLocalId: (id: string) => void;
@@ -96,7 +101,8 @@ export function InviteDeviceCard({ client, onLocalId }: {
     }
   };
   const enable = (addr: string) => run(async () => {
-    await client.remoteEnable?.(addr.trim());
+    if (!client.remoteEnable) return;
+    setRemote(await client.remoteEnable(addr.trim()));
     setListen(undefined);
     setOffer(undefined);
   });
@@ -148,16 +154,26 @@ export function InviteDeviceCard({ client, onLocalId }: {
             ) : (
               <>
                 {address && <button type="button" className={offer ? "" : "primary"} disabled={busy || !client.remotePairBegin}
-                  onClick={() => void run(async () => setOffer(await client.remotePairBegin?.()))}>
+                  onClick={() => void run(async () => {
+                    const issued = await client.remotePairBegin?.();
+                    if (!issued) return;
+                    setOffer(issued);
+                    // 만료 시각은 취소할 초대의 식별자다. 후속 상태 조회가 실패해도 발급 응답을 반영한다.
+                    setRemote(current => current?.host_id === issued.host_id && current.pairing_expires_at_ms !== undefined
+                      ? { ...current, pairing_expires_at_ms: issued.expires_at_ms } : current);
+                  })}>
                   {t(offer || pending ? "hosts.reissue" : "hosts.newPairing")}
                 </button>}
                 {pending && client.remotePairCancel && <button type="button" disabled={busy}
                   onClick={() => void run(async () => {
                     await client.remotePairCancel?.(pending);
                     setOffer(undefined);
+                    setRemote(current => current?.pairing_expires_at_ms === pending
+                      ? { ...current, pairing_expires_at_ms: null } : current);
                   })}>{t("hosts.cancelInvite")}</button>}
                 <button type="button" disabled={busy || !client.remoteDisable} onClick={() => void run(async () => {
-                  await client.remoteDisable?.();
+                  if (!client.remoteDisable) return;
+                  setRemote(await client.remoteDisable());
                   setOffer(undefined);
                 })}>{t("hosts.disable")}</button>
               </>
@@ -186,20 +202,23 @@ export function InviteDeviceCard({ client, onLocalId }: {
             <div>
               <h4>{t("hosts.devices")} · {devices.length}</h4>
               {devices.map((device) => (
-                <div className="device-row" key={device.device_id}>
+                <div className="device-row" key={registrationKey(device)}>
                   <div className="host-row-main">
                     <span title={device.device_id}>{device.name} <code>{device.device_id.slice(0, 8)}</code></span>
                     <small>{remote.connected_devices.includes(device.device_id) ? t("hosts.connected")
                       : t("hosts.lastSeen", { time: new Date(device.last_seen_ms).toLocaleString() })}</small>
                   </div>
-                  {revoke === device.device_id ? <>
+                  {revoke === registrationKey(device) ? <>
                     <small>{t("hosts.revokeHint")}</small>
                     <button type="button" disabled={busy} onClick={() => setRevoke(undefined)}>{t("settings.cancel")}</button>
                     <button type="button" className="danger" disabled={busy} onClick={() => void run(async () => {
-                      await client.remoteRevoke?.(device.device_id);
+                      if (!client.remoteRevoke) return;
+                      await client.remoteRevoke(device.device_id);
+                      // false도 이미 해제된 기기다. 후속 목록 조회가 실패해도 해제 결과를 유지한다.
+                      setDevices(current => current.filter(item => registrationKey(item) !== registrationKey(device)));
                       setRevoke(undefined);
                     })}>{t("hosts.confirmRevoke")}</button>
-                  </> : <button type="button" disabled={busy || !client.remoteRevoke} onClick={() => setRevoke(device.device_id)}>{t("hosts.revoke")}</button>}
+                  </> : <button type="button" disabled={busy || !client.remoteRevoke} onClick={() => setRevoke(registrationKey(device))}>{t("hosts.revoke")}</button>}
                 </div>
               ))}
             </div>
@@ -213,8 +232,7 @@ export function InviteDeviceCard({ client, onLocalId }: {
 function Invitation({ offer, address }: { offer: PairingOffer; address: string }): JSX.Element {
   const { t } = useI18n();
   const [now, setNow] = useState(Date.now);
-  const [copy, setCopy] = useState<"idle" | "copied" | "manual">("idle");
-  const [imageCopy, setImageCopy] = useState<"idle" | "copied" | "failed">("idle");
+  const [copy, setCopy] = useState<"idle" | "copying" | "copied" | "manual" | "qrCopied" | "qrFailed">("idle");
   const canvas = useRef<HTMLCanvasElement>(null);
   const value = invitationText(offer, address);
   const left = Math.ceil((offer.expires_at_ms - now) / 1000);
@@ -234,8 +252,10 @@ function Invitation({ offer, address }: { offer: PairingOffer; address: string }
         <QRCode ref={canvas} value={value} role="img" aria-label={t("hosts.qrTitle")} level="M" marginSize={4} size={490} />
       </Suspense>
       <p>{t("hosts.shareHint")}</p>
-      <button type="button" className="primary" onClick={async () => {
+      <button type="button" className="primary" aria-disabled={copy === "copying"} onClick={async () => {
+        if (copy === "copying") return;
         if (Date.now() >= offer.expires_at_ms) { setNow(Date.now()); return; }
+        setCopy("copying");
         try {
           await navigator.clipboard.writeText(value);
           setCopy("copied");
@@ -243,19 +263,20 @@ function Invitation({ offer, address }: { offer: PairingOffer; address: string }
           setCopy("manual");
         }
       }}>{t(copy === "copied" ? "hosts.copied" : "hosts.copyInvite")}</button>
-      {typeof ClipboardItem !== "undefined" && navigator.clipboard?.write && <button type="button" onClick={async () => {
-        if (!canvas.current || Date.now() >= offer.expires_at_ms) return;
+      {typeof ClipboardItem !== "undefined" && navigator.clipboard?.write && <button type="button" aria-disabled={copy === "copying"} onClick={async () => {
+        if (copy === "copying" || !canvas.current || Date.now() >= offer.expires_at_ms) return;
+        setCopy("copying");
         try {
           const png = new Promise<Blob>((resolve, reject) => {
             canvas.current!.toBlob((blob) => blob ? resolve(blob) : reject(new Error()), "image/png");
           });
           await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-          setImageCopy("copied");
+          setCopy("qrCopied");
         } catch {
-          setImageCopy("failed");
+          setCopy("qrFailed");
         }
-      }}>{t(imageCopy === "copied" ? "hosts.qrCopied" : "hosts.copyQr")}</button>}
-      {imageCopy === "failed" && <p role="alert">{t("hosts.copyQrFailed")}</p>}
+      }}>{t(copy === "qrCopied" ? "hosts.qrCopied" : "hosts.copyQr")}</button>}
+      {copy === "qrFailed" && <p role="alert">{t("hosts.copyQrFailed")}</p>}
       {copy === "manual" && <label>{t("hosts.selectCopy")}<input readOnly value={value} onFocus={(event) => event.target.select()} /></label>}
       <details>
         <summary>{t("hosts.manual")}</summary>

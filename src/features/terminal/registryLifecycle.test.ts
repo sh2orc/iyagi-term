@@ -80,6 +80,83 @@ describe("TerminalRegistry mount lifecycle", () => {
   });
 });
 
+describe("TerminalRegistry repeated mounts", () => {
+  it("keeps listeners, observers and scheduled work bounded across repeated mounts", () => {
+    const listeners = new Set<() => void>();
+    const cell = { width: 8, height: 16 };
+    const terminal: TerminalLike = {
+      ...fakeTerminal(),
+      _core: { _renderService: { dimensions: { css: { cell } } } },
+      onRender: (listener: () => void) => {
+        listeners.add(listener);
+        return { dispose: () => listeners.delete(listener) };
+      },
+    } as TerminalLike;
+    const observers: { active: boolean; observe(): void; unobserve(): void; disconnect(): void }[] = [];
+    const frames = new Map<number, () => void>();
+    const timers = new Map<number, () => void>();
+    let nextId = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
+      frames.set(++nextId, callback);
+      return nextId;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frames.delete(id); });
+    vi.stubGlobal("setTimeout", (callback: () => void) => {
+      timers.set(++nextId, callback);
+      return nextId;
+    });
+    vi.stubGlobal("clearTimeout", (id: number) => { timers.delete(id); });
+    const renderer = { dispose: vi.fn() };
+    const registry = new TerminalRegistry({
+      createTerminal: () => terminal,
+      createDom: () => ({ className: "", parentElement: null, remove: vi.fn() }),
+      createFitAddon: () => ({ proposeDimensions: () => ({ cols: 80, rows: 24 }) }),
+      createResizeObserver: () => {
+        const observer = {
+          active: false,
+          observe() { this.active = true; },
+          unobserve() { this.active = false; },
+          disconnect() { this.active = false; },
+        };
+        observers.push(observer);
+        return observer;
+      },
+      createRenderer: () => renderer,
+    });
+    const entry = registry.acquire("view-1");
+    const parent = {
+      appendChild: vi.fn(),
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    } as unknown as MountPoint;
+    try {
+      for (let index = 0; index < 10; index += 1) {
+        entry.mount(parent);
+        expect(listeners.size).toBe(1);
+        expect(observers.filter(observer => observer.active)).toHaveLength(1);
+        expect(timers.size).toBe(0);
+        cell.width += 1;
+        for (const listener of [...listeners]) listener();
+        expect(frames.size).toBe(1);
+        entry.unmount();
+        expect(listeners.size).toBe(0);
+        expect(observers.every(observer => !observer.active)).toBe(true);
+        expect(frames.size).toBe(0);
+        expect(timers.size).toBe(1);
+      }
+      expect(observers).toHaveLength(10);
+      expect(renderer.dispose).not.toHaveBeenCalled();
+      registry.disposeAll();
+      expect(renderer.dispose).toHaveBeenCalledTimes(1);
+      expect(timers.size).toBe(0);
+      expect(frames.size).toBe(0);
+      expect(listeners.size).toBe(0);
+    } finally {
+      registry.disposeAll();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("TerminalRegistry onOpen cleanup", () => {
   it("runs the onOpen disposer exactly once, before the terminal is disposed", () => {
     const order: string[] = [];

@@ -148,6 +148,7 @@ it("does not attribute or cancel a queued ID that is missing or shared by multip
   expect(rows[1].querySelector(".queue-title")?.textContent).toBe("shared-i");
   expect(rows[2].querySelector(".queue-title")?.textContent).toBe("unknown-");
   expect(rows[3].querySelector(".queue-title")?.textContent).toBe("unique job");
+  for (const row of rows.slice(0, 3)) expect(row.textContent).not.toContain(t("hosts.local"));
   const buttons = rows.map((row) => row.querySelector<HTMLButtonElement>("button")!);
   expect(buttons.map((button) => button.disabled)).toEqual([true, true, true, false]);
   await act(async () => { for (const button of buttons) button.click(); });
@@ -170,6 +171,22 @@ it("does not cancel a local workload for a remote queue entry with the same ID",
   expect(controller.cancelWorkload).not.toHaveBeenCalled();
 });
 
+it("passes the selected host when attaching a running workload with the same ID on another host", async () => {
+  const controller = controllerFor(client!);
+  controller.attachWorkloadTerminal = vi.fn(async () => true);
+  const workload = (hostId: string) => ({
+    workload_id: "shared", hostId, session_id: `session-${hostId}`, title: `${hostId} job`, state: "RUNNING", mode: "shell",
+    program: "sh", cwd: "/work", priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe",
+    root_exited: false, cancel_requested: false, connection: "attached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+  }) as unknown as WorkloadSummary;
+  useWorkbenchStore.setState({ workloads: [workload("local"), workload("remote")] });
+  render(controller);
+  const remote = [...container!.querySelectorAll<HTMLLIElement>(".workload-row")]
+    .find(row => row.querySelector(".workload-title")?.textContent === "remote job")!;
+  await act(async () => { remote.querySelector<HTMLButtonElement>(".workload-actions button")!.click(); });
+  expect(controller.attachWorkloadTerminal).toHaveBeenCalledWith("shared", { expectedHostId: "remote" });
+});
+
 it("identifies and cancels colliding queued IDs using their recorded hosts", async () => {
   const controller = controllerFor(client!);
   controller.cancelWorkload = vi.fn(async () => {});
@@ -180,7 +197,13 @@ it("identifies and cancels colliding queued IDs using their recorded hosts", asy
   const rows = [...container!.querySelectorAll<HTMLLIElement>(".queue-list > ol > li")];
   expect(rows.map((row) => row.querySelector(".queue-title")?.textContent)).toEqual(["local job", "remote job"]);
   expect(rows.map((row) => row.querySelector(".queue-order")?.textContent)).toEqual(["#1", "#1"]);
-  await act(async () => { rows[1].querySelector<HTMLButtonElement>("button")!.click(); });
+  // 호스트 목록을 아직 받지 못했다면 원격 이름 대신 ID를 표시한다.
+  const buttons = rows.map(row => row.querySelector<HTMLButtonElement>("button")!);
+  const cancelLabel = (title: string) => t("queue.workloadAction", { title, id: "same-id", action: t("queue.cancel") });
+  expect(buttons[0].getAttribute("aria-label")).toBe(cancelLabel(`${t("hosts.local")} · local job`));
+  const remote = buttons.find(button => button.getAttribute("aria-label") === cancelLabel("remote · remote job"));
+  expect(remote).toBeDefined();
+  await act(async () => { remote!.click(); });
   expect(controller.cancelWorkload).toHaveBeenCalledOnce();
   expect(controller.cancelWorkload).toHaveBeenCalledWith("same-id", "remote");
 });
@@ -189,12 +212,23 @@ it("passes the selected host and displayed state when terminating colliding runn
   const controller = controllerFor(client!);
   controller.cancelWorkload = vi.fn(async () => {});
   const workload = (hostId: string, title: string) => ({ workload_id: "same-id", hostId, title, cwd: "/work", program: "make", state: "RUNNING", mode: "managed", priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe", connection: "detached", relief: { kind: "NONE" }, guard: { kind: "NONE" } }) as unknown as WorkloadSummary;
-  useWorkbenchStore.setState({ workloads: [workload("local", "local job"), workload("remote", "remote job")] });
+  useWorkbenchStore.setState({ workloads: [workload("local", "build"), workload("remote", "build")] });
   render(controller);
   const rows = [...container!.querySelectorAll<HTMLElement>(".workload-row")];
   expect(rows).toHaveLength(2);
-  const terminate = [...rows[1].querySelectorAll<HTMLButtonElement>(".workload-actions button")].find((button) => button.textContent === t("queue.terminate"))!;
+  const label = (host: string, action: string) =>
+    t("queue.workloadAction", { title: `${host} · build`, id: "same-id", action: t(action) });
+  for (const [index, host] of [t("hosts.local"), "remote"].entries()) {
+    expect(rows[index].querySelector(".workload-meta")?.textContent).toContain(host);
+    const names = [...rows[index].querySelectorAll("button")].map(button => button.getAttribute("aria-label"));
+    expect(names).toContain(label(host, "queue.terminate"));
+    expect(names).toContain(label(host, "queue.guard.suspend"));
+  }
+  const terminate = [...container!.querySelectorAll<HTMLButtonElement>(".workload-actions button")]
+    .find(button => button.getAttribute("aria-label") === label("remote", "queue.terminate"))!;
   await act(async () => terminate.click());
+  expect(terminate.getAttribute("aria-label")).toBe(label("remote", "queue.terminateConfirm"));
+  expect(controller.cancelWorkload).not.toHaveBeenCalled();
   await act(async () => terminate.click());
   expect(controller.cancelWorkload).toHaveBeenCalledWith("same-id", "remote", "RUNNING");
   expect(controller.cancelWorkload).toHaveBeenCalledOnce();

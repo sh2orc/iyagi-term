@@ -46,6 +46,14 @@
   flex-wrap: wrap;
 }
 
+/* 전송 시각이 터미널 이름과 상태를 밀어내면 다음 줄에 표시한다. */
+@container automation-side (max-width: 370px) {
+  .automation-target:not(.collapsed):has(.automation-target-when) {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+}
+
 .automation-delivery-last {
   flex-basis: 100%;
   font-weight: 600;

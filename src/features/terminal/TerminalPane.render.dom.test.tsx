@@ -64,6 +64,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root?.unmount());
+  vi.useRealTimers();
   root = null;
   host?.remove();
   host = null;
@@ -138,6 +139,34 @@ it("스피너 프레임만 바뀌면 제목 글자만 바뀌고 머리글은 다
   }
 });
 
+it("출력 흐름 제어가 짧게 반복돼도 배지를 띄우거나 창 전체를 다시 그리지 않는다", () => {
+  vi.useFakeTimers();
+  const renders = probe.renders;
+  for (let i = 0; i < 24; i++) {
+    act(() => { useWorkbenchStore.getState().paneFlowBlocked("a", i % 2 === 0); });
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(host!.querySelector(".pane-flow")).toBeNull();
+  }
+  expect(probe.renders - renders).toBe(0);
+});
+
+it("출력 흐름 제어가 400ms 이어지면 배지만 표시하고 해제할 때도 같은 시간을 기다린다", () => {
+  vi.useFakeTimers();
+  const renders = probe.renders;
+  const badge = () => host!.querySelector(".pane-flow")?.textContent;
+  act(() => { useWorkbenchStore.getState().paneFlowBlocked("a", true); });
+  act(() => { vi.advanceTimersByTime(399); });
+  expect(badge()).toBeUndefined();
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(badge()).toBe(t("terminal.pane.flowPaused"));
+  act(() => { useWorkbenchStore.getState().paneFlowBlocked("a", false); });
+  act(() => { vi.advanceTimersByTime(399); });
+  expect(badge()).toBe(t("terminal.pane.flowPaused"));
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(badge()).toBeUndefined();
+  expect(probe.renders - renders).toBe(0);
+});
+
 it("제목 글자가 실제로 바뀌면 다시 그리고 새 제목을 보인다", () => {
   const renders = probe.renders;
   setTitle(`${FRAME_A} Ship the importer`);
@@ -197,4 +226,18 @@ it("초점 pane이 실패·종료되면 첫 단추(다시 시도)로 초점을 �
   setPhase("exited");
   expect(document.activeElement).toBe(elsewhere);
   elsewhere.remove();
+});
+
+it("자원 예약 결과가 불확실하면 재시도 대신 호스트 확인을 안내하고 닫기에 초점을 둔다", () => {
+  act(() => useWorkbenchStore.setState(s => ({ panes: { a: {
+    ...s.panes.a, sessionId: null, workloadId: null, reservedPlacement: true,
+    reservedLaunchUncertain: true, phase: "failed", error: "reply lost",
+  } } })));
+  const overlay = host!.querySelector(".pane-overlay-error")!;
+  expect(overlay.textContent).not.toContain(t("terminal.overlay.retry"));
+  expect(overlay.querySelector("p")?.textContent).toContain(t("terminal.overlay.launchUncertain"));
+  const close = overlay.querySelector("button")!;
+  expect(close.textContent).toBe(t("terminal.overlay.close"));
+  expect(document.activeElement).toBe(close);
+  expect(close.getAttribute("aria-describedby")).toBe(overlay.querySelector("p")!.id);
 });

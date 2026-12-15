@@ -98,12 +98,13 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
       </button>
     </div>
     <p id="provider-control-hint">{t("automation.provider.hint")}</p>
-    {current?.error && <p role="alert">{t(current?.conflict ? "automation.provider.conflict" : "automation.provider.error")}</p>}
+    {current?.error && <p id="provider-status-error" role="alert">{t(current.conflict ? "automation.provider.conflict" : "automation.provider.error")}</p>}
+    <button type="button" aria-disabled={busy} aria-describedby={current?.error ? "provider-status-error" : undefined}
+      onClick={() => void load({ action: "read" })}>
+      {t("automation.provider.refresh")}
+    </button>
     <details open={open} onToggle={e => setOpen(e.currentTarget.open)}>
       <summary>{t("automation.provider.title")}</summary>
-      {open && <button type="button" aria-disabled={busy} onClick={() => void load({ action: "read" })}>
-        {t("automation.provider.refresh")}
-      </button>}
       {open && report && <>
         <p>{t("automation.provider.policy")}</p>
         {!report.providers.length && <p>{t("automation.provider.empty")}</p>}

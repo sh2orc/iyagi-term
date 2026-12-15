@@ -13,13 +13,22 @@ export type InterventionPattern = "permission" | "question";
 
 const PERMISSION_PATTERNS: readonly RegExp[] = [
   /do you want to (proceed|allow|continue)/i,
-  /\b(permission|approve|allow)\b.*\?/i,
   /\b(y\/n|yes\/no)\b/i,
   /waiting for (your )?(approval|permission)/i,
   /\byour (permission|approval)\b/i,
-  // 영어 줄과 같이 물음일 때만 — 괄호가 없으면 "승인되었습니다"처럼 "승인"만 있어도 맞았다.
-  /(승인|허용).*\?/,
 ];
+
+const PERMISSION_WORD = /\b(?:permission|approve|allow)\b|승인|허용/i;
+
+function hasPermissionQuestion(text: string): boolean {
+  if (!text.includes("?") || !PERMISSION_WORD.test(text)) return false;
+  // 승인 단어마다 줄 끝까지 재탐색하지 않도록 각 줄의 마지막 물음표 앞만 검사한다.
+  for (const line of text.split(/[\r\n\u2028\u2029]/)) {
+    const end = line.lastIndexOf("?");
+    if (end > 0 && PERMISSION_WORD.test(line.slice(0, end))) return true;
+  }
+  return false;
+}
 
 const QUESTION_PATTERNS: readonly RegExp[] = [
   /waiting for (your )?(input|response|reply)/i,
@@ -41,6 +50,7 @@ export function detectInterventionPattern(text: string): InterventionPattern | n
     const suffix = end < text.length ? (/\w/.test(text[end]) ? "x" : " ") : "";
     const window = prefix + text.slice(start, end) + suffix;
     if (PERMISSION_PATTERNS.some((pattern) => pattern.test(window))) return "permission";
+    if (hasPermissionQuestion(window)) return "permission";
     if (!foundQuestion && QUESTION_PATTERNS.some((pattern) => pattern.test(window))) {
       foundQuestion = true;
     }

@@ -28,7 +28,16 @@ export function StatusNotice(props: StatusNoticeProps): JSX.Element {
         {props.actions ? <span className="mission-status-notice-actions">{props.actions}</span> : null}
       </div>
       {props.details ? (
-        <details className="mission-status-notice-details">
+        <details
+          className="mission-status-notice-details"
+          onToggle={(event) => {
+            const details = event.currentTarget;
+            // 확대하면 실행 상세의 스크롤 영역 끝에 초점만 남고 펼친 설명이 가려질 수 있다.
+            if (details.open && details.querySelector(":scope > summary:focus-visible")) {
+              details.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }
+          }}
+        >
           <summary id={detailsId} aria-labelledby={`${lineId} ${detailsId}`}>{t("missions.common.details")}</summary>
           <div className="mission-status-notice-body">{props.details}</div>
         </details>

@@ -56,6 +56,76 @@ function edit(input: HTMLInputElement | HTMLTextAreaElement, value: string): voi
 }
 
 describe("명령 팔레트 키보드", () => {
+  it.each(["templates", "recent"] as const)("전역 검색에서 %s 조회만 실패하면 다른 결과를 유지하고 재시도로 복구한다", async failed => {
+    vi.useFakeTimers();
+    try {
+      let offline = true;
+      const client = { terminalPalette: async (request: PaletteRequest) => {
+        if (request.action !== "search" || (offline && request.scope === failed)) throw new Error("timeout");
+        const entry = { id: request.scope, name: request.scope, pattern: "echo xyz789", at_ms: 1,
+          pinned: false, outcome: request.scope === "recent" ? "sent" as const : null };
+        return { kind: "page" as const, entries: [entry], total: 1 };
+      } };
+      act(() => root.render(<ControllerContext.Provider value={{ paletteClient: () => client } as unknown as SessionController}>
+        <ModalHost platform="darwin" />
+      </ControllerContext.Provider>));
+      const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+      edit(input, "xyz789");
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      const options = () => Array.from(host.querySelectorAll('[role="option"]'), row => row.textContent);
+      expect(options()).toEqual([expect.stringContaining(failed === "templates" ? "recent" : "templates")]);
+      const alert = host.querySelector('[role="alert"]')!;
+      expect(alert.textContent).toContain(t("library." + failed));
+      offline = false;
+      act(() => alert.querySelector("button")!.click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(input.value).toBe("xyz789");
+      expect(options()).toEqual([expect.stringContaining("templates"), expect.stringContaining("recent")]);
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["ready", "pending"])("입력 권한을 잃어도 초안은 유지하고 이전 미리보기는 폐기한다 (%s)", async state => {
+    const { panes, focusedLeafId } = useWorkbenchStore.getState();
+    const pane = { leafId: "a", viewId: "v", sessionId: "s", workloadId: null, title: "sh",
+      cwd: null, phase: "live" as const, error: null, usage: null, flowBlocked: false };
+    const access = (readOnly: boolean) => act(() => {
+      useWorkbenchStore.setState({ focusedLeafId: "a", panes: { a: { ...pane, readOnly } } });
+    });
+    const reply = { kind: "preview", ticket: "one", command: "echo build", high_risk: true };
+    let resolve!: () => void;
+    const terminalPalette = vi.fn().mockResolvedValue(reply);
+    if (state === "pending") terminalPalette.mockReturnValueOnce(new Promise(done => { resolve = () => done(reply); }));
+    const client = { terminalPalette };
+    const preview = () => host.querySelector<HTMLButtonElement>("fieldset .library-add")!;
+    const variable = () => host.querySelector<HTMLInputElement>('input[id$="-variable-0"]')!;
+    try {
+      access(false);
+      act(() => root.render(<ControllerContext.Provider value={{ paletteClient: () => client } as unknown as SessionController}>
+        <ModalHost platform="darwin" />
+      </ControllerContext.Provider>));
+      act(() => host.querySelector<HTMLButtonElement>(".library-nav .library-add")!.click());
+      edit(host.querySelector("textarea")!, "echo {{target}}");
+      edit(variable(), "build");
+      await act(async () => preview().click());
+      if (state === "ready") act(() => host.querySelector<HTMLInputElement>(".library-preview input")!.click());
+      access(true);
+      expect(host.querySelector("textarea")!.value).toBe("echo {{target}}");
+      expect(preview().disabled).toBe(true);
+      access(false);
+      if (state === "pending") await act(async () => resolve());
+      expect(variable().value).toBe("build");
+      expect(host.querySelector(".library-preview")).toBeNull();
+      await act(async () => preview().click());
+      expect(host.querySelector<HTMLButtonElement>(".library-preview button")!.disabled).toBe(true);
+      expect(terminalPalette.mock.calls.map(([request]) => request.action)).toEqual(["preview", "preview"]);
+    } finally {
+      act(() => useWorkbenchStore.setState({ panes, focusedLeafId }));
+    }
+  });
+
   it("조합 표시 없는 키도 조합 종료 전에는 선택·실행·닫기를 하지 않는다", () => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     const selected = input.getAttribute("aria-activedescendant");
@@ -153,6 +223,45 @@ describe("명령 팔레트 키보드", () => {
     expect(document.activeElement).toBe(name);
   });
 
+  it("템플릿 이름이 160바이트를 넘으면 이름 칸에 알리고 수정하면 기존 변수로 미리 볼 수 있다", async () => {
+    const terminalPalette = vi.fn().mockResolvedValue({
+      kind: "preview", ticket: "one", command: "echo build", high_risk: false,
+    });
+    act(() => root.render(<CommandEditor client={{ terminalPalette }} target="host" session="s"
+      navigate={vi.fn()} view={{ scope: "templates", edit: "new" }} />));
+    const name = host.querySelector<HTMLInputElement>('input[id$="-name"]')!;
+    const pattern = host.querySelector("textarea")!;
+    edit(pattern, "echo {{target}}");
+    edit(host.querySelector<HTMLInputElement>('input[id$="-variable-0"]')!, "build");
+    const button = (key: string) => [...host.querySelectorAll("button")].find(b => b.textContent === t(key))!;
+    const save = button("library.save");
+    const preview = button("library.preview");
+    edit(name, "한".repeat(54));
+    expect(name.getAttribute("aria-invalid")).toBe("true");
+    const error = document.getElementById(name.getAttribute("aria-errormessage")!)!;
+    expect(error.getAttribute("role")).toBe("alert");
+    expect(name.getAttribute("aria-describedby")).toBe(error.id);
+    expect(error.textContent).toContain("162");
+    expect(error.textContent).toContain("160");
+    expect(save.disabled).toBe(true);
+    expect(preview.disabled).toBe(true);
+    act(() => { save.click(); preview.click(); });
+    expect(terminalPalette).not.toHaveBeenCalled();
+
+    const limit = "한".repeat(53) + "a";
+    edit(name, " " + limit + " ");
+    expect(error.isConnected).toBe(false);
+    expect(name.hasAttribute("aria-invalid")).toBe(false);
+    expect(name.hasAttribute("aria-errormessage")).toBe(false);
+    expect(name.hasAttribute("aria-describedby")).toBe(false);
+    expect(save.disabled).toBe(false);
+    expect(preview.disabled).toBe(false);
+    await act(async () => preview.click());
+    expect(terminalPalette).toHaveBeenCalledWith({
+      action: "preview", session_id: "s", name: limit, pattern: "echo {{target}}", values: { target: "build" },
+    });
+  });
+
   it("위험 확인란이 실제 전송 대상과 명령을 설명하고 명시적 확인 전에는 실행을 막는다", async () => {
     const terminalPalette = vi.fn().mockResolvedValue({
       kind: "preview", ticket: "one", command: "echo example", high_risk: true,
@@ -173,11 +282,11 @@ describe("명령 팔레트 키보드", () => {
     expect(terminalPalette).toHaveBeenCalledTimes(1);
   });
 
-  it("Enter 미전송 결과에서는 변수 값을 유지해 다시 미리 볼 수 있다", async () => {
+  it.each(["unsent", "blocked", "uncertain"] as const)("전달되지 않았거나 확인할 수 없는 결과에서는 변수 값을 유지해 다시 미리 본다 (%s)", async outcome => {
     const entry = { id: "one", name: "작업", pattern: "echo {{target}}", at_ms: 1, pinned: false, outcome: null };
     const terminalPalette = vi.fn()
       .mockResolvedValueOnce({ kind: "preview", ticket: "one", command: "echo build", high_risk: false })
-      .mockResolvedValueOnce({ kind: "execution", outcome: "unsent" })
+      .mockResolvedValueOnce({ kind: "execution", outcome })
       .mockResolvedValueOnce({ kind: "preview", ticket: "two", command: "echo build", high_risk: false });
     act(() => root.render(<CommandEditor client={{ terminalPalette }} target="host" session="s"
       navigate={vi.fn()} view={{ scope: "templates", edit: entry }} />));
@@ -185,11 +294,26 @@ describe("명령 팔레트 키보드", () => {
     edit(variable, "build");
     await act(async () => host.querySelector<HTMLButtonElement>("fieldset .library-add")!.click());
     await act(async () => host.querySelector<HTMLButtonElement>(".library-preview .primary")!.click());
-    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("library.unsent"));
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t(`library.${outcome}`));
     expect(variable.value).toBe("build");
 
     await act(async () => host.querySelector<HTMLButtonElement>("fieldset .library-add")!.click());
     expect(terminalPalette.mock.calls[2][0]).toMatchObject({ action: "preview", values: { target: "build" } });
+  });
+
+  it("sent 결과에서는 변수를 비워 다음 입력을 새로 시작한다", async () => {
+    const entry = { id: "one", name: "작업", pattern: "echo {{target}}", at_ms: 1, pinned: false, outcome: null };
+    const terminalPalette = vi.fn()
+      .mockResolvedValueOnce({ kind: "preview", ticket: "one", command: "echo build", high_risk: false })
+      .mockResolvedValueOnce({ kind: "execution", outcome: "sent" });
+    act(() => root.render(<CommandEditor client={{ terminalPalette }} target="host" session="s"
+      navigate={vi.fn()} view={{ scope: "templates", edit: entry }} />));
+    const variable = host.querySelector<HTMLInputElement>('input[id$="-variable-0"]')!;
+    edit(variable, "build");
+    await act(async () => host.querySelector<HTMLButtonElement>("fieldset .library-add")!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(".library-preview .primary")!.click());
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("library.sent"));
+    expect(variable.value).toBe("");
   });
 
   it("템플릿 삭제 확인은 취소에 초점을 두고 Tab을 순환하며 Esc로 삭제 단추에 돌아간다", () => {
@@ -245,6 +369,36 @@ describe("명령 팔레트 키보드", () => {
     expect(input.hasAttribute("aria-activedescendant")).toBe(true);
   });
 
+  it("자동 입력 중지 명령이 앞에 추가돼도 방향키로 선택한 명령을 실행한다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const rows = Array.from(host.querySelectorAll('[role="option"]:not([aria-disabled="true"])'));
+    const index = rows.findIndex(row => row.textContent?.startsWith(t("palette.nextAwaiting")));
+    expect(index).toBeGreaterThan(0);
+    act(() => input.focus());
+    for (let i = 0; i < index; i++) press(input, "ArrowDown");
+    const active = () => document.getElementById(input.getAttribute("aria-activedescendant")!);
+    expect(active()).toBe(rows[index]);
+    act(() => useAutomationStore.setState({ rules: [{ status: "active" } as AutomationRule] }));
+    expect(document.activeElement).toBe(input);
+    expect(active()?.textContent).toContain(t("palette.nextAwaiting"));
+    press(input, "Enter");
+    expect(pauseAllAutomation).not.toHaveBeenCalled();
+    expect(dispatchShortcut).toHaveBeenCalledWith("next-awaiting");
+    expect(useWorkbenchStore.getState().modal).toBeNull();
+  });
+
+  it("목록 앞쪽이 갱신돼도 결과 단추의 초점을 유지하고 Escape로 닫는다", () => {
+    const button = Array.from(host.querySelectorAll(".palette-list button"))
+      .find(row => row.textContent?.startsWith(t("palette.nextAwaiting"))) as HTMLButtonElement;
+    act(() => button.focus());
+    act(() => useAutomationStore.setState({ rules: [{ status: "active" } as AutomationRule] }));
+    expect(document.activeElement).toBe(button);
+    press(button, "Escape");
+    expect(useWorkbenchStore.getState().modal).toBeNull();
+    expect(dispatchShortcut).not.toHaveBeenCalled();
+    expect(pauseAllAutomation).not.toHaveBeenCalled();
+  });
+
   it("비활성 명령을 건너뛰고 검색 결과의 첫 실행 가능한 항목을 선택한다", () => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     const selected = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
@@ -263,6 +417,21 @@ describe("명령 팔레트 키보드", () => {
     expect(selected()).toBe(t("palette.missionSettings"));
     press(input, "ArrowUp");
     expect(selected()).toBe(t("palette.missionSettings"));
+  });
+
+  it("앱 업데이트가 필요한 명령을 검색하면 마우스를 올리지 않아도 사유를 읽을 수 있다", () => {
+    act(() => useWorkbenchStore.setState({ missionProtocol: 99 }));
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    edit(input, t("palette.missionNew"));
+    press(input, "Enter");
+    expect(useWorkbenchStore.getState().modal?.kind).toBe("palette");
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+    const reason = t("missions.newMission.updateApp");
+    expect(host.textContent).toContain(reason);
+    expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent).toBe(reason);
+    edit(input, t("palette.paste"));
+    expect(host.textContent).not.toContain(reason);
+    expect(input.hasAttribute("aria-describedby")).toBe(false);
   });
 
   it("실행 가능한 결과가 없으면 Enter로 닫히지 않고 다음 검색을 계속한다", () => {

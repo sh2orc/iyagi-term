@@ -45,6 +45,53 @@ test("반복·Enter 설정만 바꿔도 자동 입력 화면을 나갔다 돌아
   await expect(page.getByRole("checkbox", { name: "입력 후 Enter 누르기" })).not.toBeChecked();
 });
 
+test("키보드로 모델 조회 진행과 실패를 확인하고 재시도하면 모델 선택으로 이동한다", async ({ page }) => {
+  await prepare(page);
+  await page.evaluate(() => {
+    let first = true;
+    Object.assign(window.__mockDaemon!.client, {
+      automationAiGet: async () => ({ config: null, supports_continuous: true }),
+      automationAiModels: async () => {
+        if (!first) return { ok: true, models: ["local"] };
+        first = false;
+        await new Promise<void>(resolve => window.addEventListener("finish-models", () => resolve(), { once: true }));
+        return { ok: false, models: [], message: "HTTP 503" };
+      },
+    });
+  });
+  await page.getByRole("button", { name: "자동 입력", exact: true }).press("Enter");
+  await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).press("Enter");
+  const panel = page.locator(".automation-ai");
+  await panel.getByRole("button", { name: "Ollama", exact: true }).press("Enter");
+  const status = panel.locator(".automation-ai-model-head").getByRole("status");
+  await expect(status).toHaveText("모델 목록을 불러오는 중…");
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-models")));
+  await expect(panel.getByRole("alert")).toContainText("HTTP 503");
+  const load = panel.getByRole("button", { name: "모델 불러오기" });
+  await expect(load).toHaveAccessibleDescription(/HTTP 503/);
+  await load.focus();
+  await page.keyboard.press("Tab");
+  const model = panel.getByRole("textbox", { name: "모델", exact: true });
+  await expect(model).toBeFocused();
+  await expect(model).toHaveAccessibleDescription(/HTTP 503/);
+  await page.keyboard.press("Shift+Tab");
+  await expect(load).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(status).toHaveText("모델 1개");
+  await expect(load).not.toHaveAttribute("aria-describedby");
+  await page.keyboard.press("Tab");
+  await expect(model).toBeFocused();
+  await expect(model).not.toHaveAttribute("aria-describedby");
+  await page.keyboard.press("Tab");
+  await expect(panel.getByRole("button", { name: "목록에서 고르기" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  const list = panel.getByRole("combobox", { name: "모델", exact: true });
+  await expect(list).toBeFocused();
+  await page.keyboard.press("l");
+  await expect(list).toHaveValue("local");
+  await expect(list).not.toHaveAttribute("aria-describedby");
+});
+
 test("AI 연결 저장이 끝나기까지 연결 필드와 프리셋은 비활성화된다", async ({ page }) => {
   await prepare(page);
   await page.evaluate(() => {

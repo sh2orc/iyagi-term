@@ -32,11 +32,13 @@ export function fileChangeRequest(text: string | null | undefined): FileChangeRe
   } catch { return null; }
 }
 
+type DiffPart = { text: string; tone: "add" | "del" | "hunk" | null };
+
 /**
  * Per-line diff tone. Codex sends a unified diff for updates (only lines after the first @@ are changes)
  * and the file body for adds and deletes, so every line of those is added or removed.
  */
-export function diffLines(kind: Change["kind"]["type"], diff: string): { text: string; tone: "add" | "del" | "hunk" | null }[] {
+export function diffLines(kind: Change["kind"]["type"], diff: string): DiffPart[] {
   let inHunk = false;
   return diff.split("\n").map((text) => {
     if (kind !== "update") return { text, tone: kind === "add" ? "add" : "del" };
@@ -46,6 +48,17 @@ export function diffLines(kind: Change["kind"]["type"], diff: string): { text: s
     }
     return { text, tone: !inHunk ? null : text.startsWith("+") ? "add" : text.startsWith("-") ? "del" : null };
   });
+}
+
+// 같은 색이 이어지는 줄은 한 span으로 그려 긴 diff의 DOM과 레이아웃 비용을 줄인다.
+function diffSpans(kind: Change["kind"]["type"], diff: string): DiffPart[] {
+  const spans: DiffPart[] = [];
+  for (const line of diffLines(kind, diff)) {
+    const last = spans.at(-1);
+    if (last && last.tone === line.tone) last.text += "\n" + line.text;
+    else spans.push(line);
+  }
+  return spans;
 }
 
 export function FileChangeApproval({ request }: { request: FileChangeRequest }): JSX.Element {
@@ -58,8 +71,8 @@ export function FileChangeApproval({ request }: { request: FileChangeRequest }):
     {request.changes?.map((change, index) => <div key={index}>
       <strong>{t(`missions.decision.file.${change.kind.type}`)}: <code>{change.path}</code></strong>
       {change.kind.move_path != null ? <p>{t("missions.decision.moveTo", { path: change.kind.move_path })}</p> : null}
-      <pre>{diffLines(change.kind.type, change.diff).map((line, lineIndex) => (
-        <span key={lineIndex} className={line.tone ? `diff-${line.tone}` : undefined}>{lineIndex > 0 ? "\n" : ""}{line.text}</span>
+      <pre>{diffSpans(change.kind.type, change.diff).map((span, spanIndex) => (
+        <span key={spanIndex} className={span.tone ? `diff-${span.tone}` : undefined}>{spanIndex > 0 ? "\n" : ""}{span.text}</span>
       ))}</pre>
     </div>)}
   </div>;

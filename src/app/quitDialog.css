@@ -13,3 +13,12 @@
   .modal.quit-modal .quit-choice-copy > span { line-height: 1.45; }
   .modal.quit-modal .quit-footer { margin-top: 12px; padding-top: 10px; }
 }
+
+/* 낮고 넓은 창에서는 가로 여유를 써서 설명이 접히는 줄 수를 줄인다. */
+@media (max-height: 390px) {
+  .modal-backdrop:has(> .quit-modal) { padding-block: 8px; }
+  .modal.quit-modal { width: 580px; max-height: calc(100dvh - 16px); }
+  .modal.quit-modal .quit-dialog { padding-block: 10px; }
+  .modal.quit-modal .quit-description { margin-bottom: 6px; }
+  .modal.quit-modal .quit-footer { margin-top: 6px; padding-top: 6px; }
+}

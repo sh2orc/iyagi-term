@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { ResultReview, type ResultReviewProps } from "./ResultReview";
+import * as manifestUtils from "./manifest";
 import {
   click,
   compatibleBinding,
@@ -410,6 +411,41 @@ describe("결과 가져오기", () => {
     ui.unmount();
   });
 
+  it("후보가 바뀌면 이전 명령의 복사 안내를 숨기고 늦은 응답도 새 안내를 덮지 않는다", async () => {
+    installMockClient();
+    const writeText = clipboardStub();
+    const { mission, candidate } = stage({ integrity: "enforced" });
+    const ui = render(mission);
+    const branch = () => q(ui.container, "import-command-branch")!;
+    const copy = () => click(q(ui.container, "copy-branch")!);
+    try {
+      await flushAsync();
+      copy();
+      await flushAsync();
+      expect(branch().textContent).toContain(t("missions.result.copied"));
+      let finish!: () => void;
+      writeText.mockImplementationOnce(() => new Promise<undefined>(resolve => { finish = () => resolve(undefined); }));
+      copy();
+      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining(candidate.commit_oid));
+      const next = fakeCandidate(mission.id, { commit_oid: "c".repeat(40) });
+      seedStore({ candidates: [next] });
+      ui.rerender(<ResultReview mission={{ ...mission, candidate_id: next.id }} onRefresh={() => undefined} />);
+      expect(branch().textContent).toContain(next.commit_oid);
+      expect(branch().textContent).not.toContain(t("missions.result.copied"));
+
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      copy();
+      await flushAsync();
+      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining(next.commit_oid));
+      expect(branch().textContent).toContain(t("missions.result.copyFailed"));
+      await act(async () => finish());
+      await flushAsync();
+      expect(branch().textContent).toContain(t("missions.result.copyFailed"));
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("현재 HEAD가 base와 다르면 경고하고 새 브랜치를 추천한다", async () => {
     const client = installMockClient();
     clipboardStub();
@@ -501,6 +537,33 @@ describe("받아들이지 않을 때", () => {
     ui.unmount();
   });
 
+  it.each([false, true])("버리기 확인 중 다른 창에서 확정한 결과는 보관하지 않는다 (화면 갱신 지연 %s)", async delayed => {
+    const client = installMockClient();
+    const { mission } = stage();
+    const control = vi.spyOn(client, "missionControl").mockResolvedValue({ ...MUTATION, mission_id: mission.id });
+    const onArchived = vi.fn();
+    const ui = render(mission, { onArchived });
+    try {
+      await flushAsync();
+      click(q(ui.container, "discard-button")!);
+      const confirm = q(ui.container, "discard-confirm-ok")!;
+      expect(confirm).not.toBeNull();
+      const accepted = { ...mission, revision: "7", state: "completed" as const, phase: "done" as const,
+        accepted_at: "2026-09-13T03:00:00.000Z" };
+      seedStore({ missions: [accepted] });
+      if (delayed) click(confirm);
+      ui.rerender(<ResultReview mission={accepted} onRefresh={() => undefined} onArchived={onArchived} />);
+      await flushAsync();
+      expect(control).not.toHaveBeenCalled();
+      expect(onArchived).not.toHaveBeenCalled();
+      expect(q(ui.container, "discard-confirm")).toBeNull();
+      expect(q(ui.container, "discard-status")).toBeNull();
+      expect(q(ui.container, "accepted-notice")).not.toBeNull();
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("버리기: 확인창 → 중단 → 종료 확인 후 보관", async () => {
     const client = installMockClient();
     const { mission } = stage();
@@ -537,6 +600,87 @@ describe("받아들이지 않을 때", () => {
 });
 
 describe("변경·검증 내용", () => {
+  it("긴 변경 파일 목록을 더 펼칠 때 새로 보이는 파일의 크기만 계산한다", async () => {
+    const client = installMockClient();
+    const { mission, candidate } = stage();
+    const entries = Array.from({ length: 500 }, (_, index) => ({
+      path: `src/feature/file-${index}.ts`, change: "modified", bytes: 1024 + index,
+    }));
+    const manifestRef = await uploadMockText(client, JSON.stringify({ entries }));
+    seedStore({ candidates: [{ ...candidate, manifest_ref: manifestRef }] });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      const list = ui.container.querySelector(".result-review-files")!;
+      const batch = manifestUtils.MANIFEST_VISIBLE_LIMIT;
+      expect(list.children).toHaveLength(batch);
+      const format = vi.spyOn(manifestUtils, "formatManifestBytes");
+      for (let start = batch; start < entries.length; start += batch) {
+        click(list.nextElementSibling);
+        expect(document.activeElement).toBe(list.children[start]);
+      }
+      expect(format).toHaveBeenCalledTimes(entries.length - batch);
+      const paths = [...list.querySelectorAll(".result-review-path")].map(node => node.textContent);
+      expect(paths).toEqual(entries.map(entry => entry.path));
+      expect(list.nextElementSibling).toBeNull();
+
+      // 확인란은 펼친 파일과 무관하다. 같은 포맷 함수를 쓰는 검증 로그는 제외한다.
+      format.mockClear();
+      const check = q<HTMLInputElement>(ui.container, "human-check")!;
+      click(check);
+      expect(check.checked).toBe(true);
+      const fileSizes = new Set(entries.map(entry => entry.bytes));
+      expect(format.mock.calls.filter(([bytes]) => fileSizes.has(bytes))).toHaveLength(0);
+
+      // 이미 펼친 묶음도 표시 언어가 바뀌면 갱신한다.
+      act(() => useI18nStore.setState({ language: "en" }));
+      expect(list.querySelector(".result-review-change")?.textContent).toBe(t("missions.result.changeModified"));
+    } finally { ui.unmount(); }
+  });
+
+  it.each([[1, "offline"], [0, "offline"], [1, "invalid JSON"]] as const)("결과 화면에서 변경 목록 조회 실패 후 재시도하면 확인을 유지하고 파일 %i개를 표시한다 (%s)", async (count, failure) => {
+    const client = installMockClient();
+    const { mission, candidate } = stage();
+    const entries = count ? [{ path: "src/login.ts", change: "modified" }] : [];
+    const manifest = await uploadMockText(client, JSON.stringify({ entries }));
+    seedStore({ candidates: [{ ...candidate, manifest_ref: manifest }] });
+    const read = client.artifactRead.bind(client);
+    let attempts = 0;
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === manifest.id && ++attempts === 1) {
+        if (failure === "offline") throw new Error("offline");
+        return { ...await read(params), data_b64: btoa("?".repeat(Number(manifest.bytes))) };
+      }
+      return read(params);
+    });
+    const ui = render(mission);
+    const commit = candidate.commit_oid.slice(0, 10);
+    const summary = () => q(ui.container, "result-diff-summary")!;
+    const section = summary().closest("section")!;
+    const retry = () => [...section.querySelectorAll("button")].find(button => button.textContent === t("missions.common.retry"));
+    try {
+      expect(summary().textContent).toBe(t("missions.result.changesLoading", { commit }));
+      await flushAsync();
+      expect(summary().textContent).toBe(t("missions.result.changesUnreadable", { commit }));
+      expect(retry()).toBeDefined();
+      expect(summary().getAttribute("role")).toBe("alert");
+      click(q(ui.container, "human-check")!);
+      expect(attempts).toBe(1);
+
+      retry()!.focus();
+      click(retry()!);
+      expect(document.activeElement).toBe(section.querySelector("h4"));
+      expect(summary().textContent).toBe(t("missions.result.changesLoading", { commit }));
+      expect(retry()).toBeUndefined();
+      await flushAsync();
+      expect(attempts).toBe(2);
+      expect(section.querySelector("[role=alert]")).toBeNull();
+      expect(summary().textContent).toBe(t("missions.result.changesSummary", { count, commit }));
+      expect([...section.querySelectorAll(".result-review-path")].map(el => el.textContent)).toEqual(entries.map(entry => entry.path));
+      expect(q<HTMLInputElement>(ui.container, "human-check")?.checked).toBe(true);
+    } finally { ui.unmount(); }
+  });
+
   it.each(["ko", "en"] as const)("%s 전체 변경 파일에서 유형을 고르고 그 유형 안에서 더 펼칠 수 있다", async language => {
     useI18nStore.setState({ language });
     const client = installMockClient();
@@ -573,6 +717,45 @@ describe("변경·검증 내용", () => {
     }
   });
 
+  it("변경 유형을 오가도 필터별로 더 펼친 파일을 유지하고 새 변경 목록에서는 처음부터 보여 준다", async () => {
+    const client = installMockClient();
+    const { mission, candidate } = stage();
+    const entries = Array.from({ length: 43 }, (_, index) => ({
+      path: `src/file-${index}.ts`, change: index % 2 ? "deleted" : "modified",
+    }));
+    const manifest = await uploadMockText(client, JSON.stringify({ entries }));
+    seedStore({ candidates: [{ ...candidate, manifest_ref: manifest }] });
+    const ui = render(mission);
+    const files = () => [...ui.container.querySelectorAll(".result-review-path")].map(el => el.textContent);
+    const more = () => ui.container.querySelector<HTMLButtonElement>(".result-review-files + button");
+    const filter = (label: string) => [...ui.container.querySelectorAll(".result-review-change-filter button")]
+      .find(button => button.textContent?.startsWith(label))!;
+    try {
+      await flushAsync();
+      click(more());
+      expect(files()).toHaveLength(40);
+      click(filter(t("missions.result.changeDeleted")));
+      expect(files()).toHaveLength(20);
+      click(more());
+      expect(more()).toBeNull();
+
+      click(filter(t("missions.result.allChanges")));
+      expect(files()).toEqual(entries.slice(0, 40).map(entry => entry.path));
+      expect(more()?.textContent).toBe(t("missions.result.changesMore", { count: 3 }));
+      click(more());
+      expect(document.activeElement).toBe(ui.container.querySelectorAll("[data-testid=result-file]")[40]);
+      click(filter(t("missions.result.changeDeleted")));
+      expect(files()).toEqual(entries.filter(entry => entry.change === "deleted").map(entry => entry.path));
+      expect(more()).toBeNull();
+
+      const next = await uploadMockText(client, JSON.stringify({ entries: entries.slice(1) }));
+      act(() => seedStore({ candidates: [{ ...candidate, manifest_ref: next }] }));
+      await flushAsync();
+      expect(files()).toEqual(entries.slice(1, 21).map(entry => entry.path));
+      expect(filter(t("missions.result.allChanges")).getAttribute("aria-pressed")).toBe("true");
+    } finally { ui.unmount(); }
+  });
+
   it("변경 파일을 20개씩 더 펼쳐 마지막 파일까지 이름, 변경 유형과 크기를 확인한다", async ({ onTestFinished }) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     onTestFinished(() => { vi.unstubAllGlobals(); });
@@ -605,6 +788,55 @@ describe("변경·검증 내용", () => {
     expect(paths).toEqual(entries.map(entry => entry.path));
     expect(more()).toBeNull();
     ui.unmount();
+  });
+
+  it.each([0, 4096])("검증 결과 목록에서 로그 조회가 %i 바이트에서 실패해도 펼친 채로 재시도한다", async failAt => {
+    const client = installMockClient();
+    const { mission, verification } = stage();
+    const text = "x".repeat(4095) + "검증 완료\n";
+    const log = await uploadMockText(client, text);
+    seedStore({ verifications: [{ ...verification, log_ref: log }] });
+    const read = client.artifactRead.bind(client);
+    const offsets: number[] = [];
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === log.id) {
+        const offset = Number(params.offset);
+        const fail = offset === failAt && !offsets.includes(offset);
+        offsets.push(offset);
+        if (fail) throw new Error("offline");
+      }
+      return read(params);
+    });
+    const onRefresh = vi.fn();
+    const ui = render(mission, { onRefresh });
+    try {
+      await flushAsync();
+      const details = q<HTMLDetailsElement>(ui.container, "verification-log")!;
+      const summary = details.querySelector("summary")!;
+      expect(offsets).toEqual([]);
+      click(summary);
+      expect(details.textContent).toContain(t("missions.result.logLoading"));
+      await flushAsync();
+      expect(details.textContent).toContain(t("missions.result.logError"));
+      expect(q(details, "verification-log-body")).toBeNull();
+      click(q(ui.container, "human-check"));
+      const failedReads = failAt === 0 ? [0] : [0, 4096];
+      expect(offsets).toEqual(failedReads);
+      const retry = details.querySelector("button");
+      expect(retry?.textContent).toBe(t("missions.common.retry"));
+      retry!.focus();
+      click(retry);
+      expect(document.activeElement).toBe(summary);
+      expect(details.querySelector("button")).toBeNull();
+      expect(details.querySelector("[role=status]")?.textContent).toBe(t("missions.result.logLoading"));
+      await flushAsync();
+      expect(offsets).toEqual([...failedReads, 0, 4096]);
+      expect(details.open).toBe(true);
+      expect(details.textContent).not.toContain(t("missions.result.logError"));
+      expect(q(details, "verification-log-body")?.textContent).toBe(text);
+      expect(q<HTMLInputElement>(ui.container, "human-check")?.checked).toBe(true);
+      expect(onRefresh).not.toHaveBeenCalled();
+    } finally { ui.unmount(); }
   });
 
   it("검증은 명령 이름·결과·무결성 노트를, 남은 한계는 심각도 라벨을 보인다", async () => {
@@ -710,7 +942,9 @@ describe("데몬 새 기능 연결(계약 A·C·D)", () => {
 
   it("확정 뒤 사용량 조회가 실패하면 제안을 조용히 숨긴다", async () => {
     const client = installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission, candidate } = stage({ integrity: "enforced" });
+    const manifest = await uploadMockText(client, JSON.stringify({ entries: [] }));
+    seedStore({ candidates: [{ ...candidate, manifest_ref: manifest }] });
     Object.assign(client, { workspaceUsage: vi.fn(async () => { throw new Error("unknown method"); }) });
     const accepted = { ...mission, state: "completed" as const, phase: "done" as const, accepted_at: "2026-09-13T03:00:00.000Z" };
     seedStore({ missions: [accepted] });

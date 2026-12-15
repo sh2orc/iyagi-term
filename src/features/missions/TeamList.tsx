@@ -15,7 +15,7 @@ import { capabilityBlocked, isExperimentalBinding, resourcePolicyBlocked } from 
  * - 좁은 목록(≤320px)에서는 제목을 첫 줄, 모델·상태를 둘째 줄에 둔다(CSS).
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Task } from "../../generated/Task";
 import type { Run } from "../../generated/Run";
@@ -58,6 +58,7 @@ export interface TeamListProps {
 
 const FILTERS: readonly TeamFilter[] = ["all", "running", "awaiting", "waiting", "done"];
 const fold = (text: string): string => text.normalize("NFC").toLowerCase();
+const searchTerm = (text: string): string => fold(text.trim());
 
 function useClock(intervalMs: number): number {
   const [now, setNow] = useState(() => Date.now());
@@ -79,6 +80,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const maxAttempts = useMissionStore((s) => s.missions[props.missionId]?.policy.max_attempts_per_task ?? null);
   const [visible, setVisible] = useState(TEAM_LIST_PAGE);
   const listRef = useRef<HTMLUListElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
   const now = useClock(CLOCK_TICK_MS);
 
   const modelByTask = useMissionModelIndex(props.missionId);
@@ -88,8 +90,8 @@ export function TeamList(props: TeamListProps): JSX.Element {
   // 배정은 실행 중인 작업에서만 일어난다 — 그때만 호스트가 붙잡아 둔 사유를 묻는다.
   const hostWait = useHostWaitText(missionState === "running" && tasks.some((task) => task.state === "ready"));
 
+  const needle = searchTerm(props.search);
   const filtered = useMemo(() => {
-    const needle = fold(props.search.trim());
     return tasks.filter((task) => {
       const matches = props.filter === "awaiting" ? awaitingIds.has(task.id) : taskMatchesFilter(task.state, props.filter);
       if (!matches) return false;
@@ -103,7 +105,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
         fold(model).includes(needle)
       );
     });
-  }, [tasks, props.filter, props.search, modelByTask, awaitingIds, t]);
+  }, [tasks, props.filter, needle, modelByTask, awaitingIds, t]);
 
   // 선택한 할 일(자동 선택·결정·대화 링크)이 펼친 행 밖이면 그 행까지 펼친다 — "더 보기" 뒤에 숨어 선택 표시가 안 보였다.
   const selectedIndex = props.selectedTaskId === null ? -1 : filtered.findIndex((task) => task.id === props.selectedTaskId);
@@ -154,7 +156,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
               data-testid={`filter-${filter}`}
               onClick={() => {
                 props.onFilterChange(filter);
-                setVisible(TEAM_LIST_PAGE);
+                if (filter !== props.filter) setVisible(TEAM_LIST_PAGE);
               }}
             >
               {t(`missions.team.filter.${filter}`)}
@@ -163,19 +165,31 @@ export function TeamList(props: TeamListProps): JSX.Element {
         </div>
         <input
           type="search"
+          ref={searchRef}
           className="mission-team-search"
           placeholder={t("missions.team.searchPlaceholder")}
           aria-label={t("missions.team.searchLabel")}
           value={props.search}
           data-testid="team-search"
           onChange={(e) => {
-            props.onSearchChange(e.target.value);
-            setVisible(TEAM_LIST_PAGE);
+            const search = e.currentTarget.value;
+            props.onSearchChange(search);
+            if (searchTerm(search) !== needle) setVisible(TEAM_LIST_PAGE);
           }}
         />
       </header>
       {rows.length === 0 ? (
-        <p className="mission-team-empty muted">{t("missions.team.empty")}</p>
+        <p className="mission-team-empty muted">
+          {tasks.length === 0 ? t("missions.team.empty") : <>
+            {t("missions.team.noMatch")}{" "}
+            <button type="button" onClick={() => {
+              props.onSearchChange("");
+              props.onFilterChange("all");
+              setVisible(TEAM_LIST_PAGE);
+              searchRef.current?.focus();
+            }}>{t("missions.team.resetFilters")}</button>
+          </>}
+        </p>
       ) : (
         <ul
           className="mission-team-list"
@@ -216,7 +230,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
 
 const LIVE_STATES: readonly Run["state"][] = ["prepared", "starting", "running", "awaiting_input", "stopping"];
 
-function TeamRow(props: {
+const TeamRow = memo(function TeamRow(props: {
   task: Task;
   missionId: string;
   selected: boolean;
@@ -321,7 +335,7 @@ function TeamRow(props: {
       ) : null}
     </li>
   );
-}
+});
 
 /**
  * 막힌 이유. 다음 행동 안내가 붙은 기존 짧은 문구(호환성·제공자 한도·자동 재시도·

@@ -4,12 +4,13 @@ import { AgentIcon } from "./AgentIcon";
  * xterm container, STARTING placeholder, retry/close on failure.
  */
 
-import { memo, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import { memo, useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { TerminalContextMenu, type PaneMenuAnchor } from "./TerminalContextMenu";
 import { rightClickRouting } from "./paneContextMenu";
 import { reliefMenuItems } from "./reliefMenu";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta, type PaneStartWait } from "../../store/workbenchStore";
+import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { withoutStatusGlyph as stripStatusGlyph } from "./osc";
 import { useController } from "../../app/controllerContext";
@@ -63,25 +64,15 @@ interface PaneProps {
 
 const NO_HOSTS: HostDescriptor[] = [];
 
-/**
- * 맨 앞 상태 글리프를 뗀 제목의 pane — 글리프만 다른 프레임에서는 머리글이 다시 그려지지 않는다.
- * 제목은 `title`·`terminalTitle` 두 칸에 들어가므로 둘 다 뗀다.
- */
-function withoutStatusGlyph(pane: PaneMeta | undefined): PaneMeta | undefined {
+// 제목 스피너와 흐름 제어는 각 표시가 직접 구독한다. 저장·복원용 스크롤 위치도
+// 창 전체의 렌더링에서 제외하고, 보정이 필요할 때만 한 번 복사한다.
+function paneForRender(pane: PaneMeta | undefined): PaneMeta | undefined {
   if (!pane) return pane;
   const title = stripStatusGlyph(pane.title);
-  const reported = typeof pane.terminalTitle === "string" ? stripStatusGlyph(pane.terminalTitle) : null;
-  if (title === pane.title && reported === null) return pane;
-  return reported === null ? { ...pane, title } : { ...pane, title, terminalTitle: reported };
-}
-
-/**
- * 스크롤 위치를 뗀 pane — 스크롤은 저장·복원에만 쓰이고 머리글과는 무관하다.
- * 구독에서 빼 두지 않으면 휠 한 번에 창 전체(머리글·메뉴 항목)가 다시 그려진다.
- */
-function withoutScrollOffset(pane: PaneMeta | undefined): PaneMeta | undefined {
-  if (!pane || pane.scrollOffset === undefined) return pane;
-  const next = { ...pane };
+  const reported = typeof pane.terminalTitle === "string" ? stripStatusGlyph(pane.terminalTitle) : pane.terminalTitle;
+  if (title === pane.title && reported === pane.terminalTitle && pane.scrollOffset === undefined && !pane.flowBlocked) return pane;
+  const next = { ...pane, title, flowBlocked: false };
+  if (reported !== pane.terminalTitle) next.terminalTitle = reported;
   delete next.scrollOffset;
   return next;
 }
@@ -89,18 +80,16 @@ function withoutScrollOffset(pane: PaneMeta | undefined): PaneMeta | undefined {
 /** 흐름 제어 배지가 켜지거나 꺼지기까지 그 상태가 이어져야 하는 시간. */
 const FLOW_BADGE_SETTLE_MS = 400;
 
-/**
- * `value`가 `delayMs` 동안 유지된 뒤에만 따라가는 값 — 초당 여러 번 뒤집히는
- * 플래그(흐름 제어)로 배지가 깜빡이며 헤더를 흔들지 않게 한다.
- */
-function useSettledFlag(value: boolean, delayMs: number): boolean {
-  const [settled, setSettled] = useState(value);
+function FlowPausedBadge({ leafId }: { leafId: string }): JSX.Element | null {
+  const { t } = useI18n();
+  const blocked = useWorkbenchStore(s => s.panes[leafId]?.flowBlocked ?? false);
+  const [paused, setPaused] = useState(blocked);
   useEffect(() => {
-    if (value === settled) return;
-    const timer = setTimeout(() => setSettled(value), delayMs);
+    if (blocked === paused) return;
+    const timer = setTimeout(() => setPaused(blocked), FLOW_BADGE_SETTLE_MS);
     return () => clearTimeout(timer);
-  }, [value, settled, delayMs]);
-  return settled;
+  }, [blocked, paused]);
+  return paused ? <span className="pane-flow">{t("terminal.pane.flowPaused")}</span> : null;
 }
 
 export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: PaneProps): JSX.Element {
@@ -110,7 +99,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   // 에이전트가 작업 중이면 제목 맨 앞 스피너가 초당 ~1회 바뀐다. 그때마다 머리글 전체를 다시
   // 그리지 않는다 — 여기서는 글리프를 뗀 제목으로 구독하고(값이 같으면 같은 객체), 도는 글리프는
   // PaneTitleText가 혼자 다시 그린다. 프레임당 몇 ms가 머리글에 들지 않게 한다.
-  const pane = useWorkbenchStore(useShallow((s) => withoutScrollOffset(withoutStatusGlyph(s.panes[leafId]))));
+  const pane = useWorkbenchStore(useShallow((s) => paneForRender(s.panes[leafId])));
   const focused = useWorkbenchStore((s) => s.focusedLeafId === leafId);
   // mcode가 상태 보고로 알린 활동 — 데몬이 모르는 mcode의 작업 중·확인 대기를 마커에 싣는다.
   const mcodeActivity = useWorkbenchStore((s) => s.panes[leafId]?.mcodeActivity ?? null);
@@ -170,9 +159,6 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   );
   // 오른쪽 클릭 메뉴가 열린 자리(닫혀 있으면 null) — pane 안의 UI 상태라 store에 두지 않는다.
   const [menuAnchor, setMenuAnchor] = useState<PaneMenuAnchor | null>(null);
-  // 흐름 제어 배지는 출력이 많을 때 초당 여러 번 켜졌다 꺼진다 — 잠시 이어진
-  // 상태만 보여 헤더가 깜빡이지 않게 한다.
-  const flowPaused = useSettledFlag(pane?.flowBlocked ?? false, FLOW_BADGE_SETTLE_MS);
   const summary = useSummaryStore((state) => pane?.sessionId
     ? state.records[scopedSessionKey(pane.hostId, pane.sessionId)]
     : undefined);
@@ -180,6 +166,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
 
   if (!pane) return <section className="terminal-pane pane-empty" />;
 
+  const phaseLabel = pane.phase === "detached" && pane.error ? pane.error : panePhaseText(pane.phase);
   const onFocus = () => {
     useWorkbenchStore.getState().focusPane(leafId);
     // 사용자가 이 pane을 보고 있다 — 패턴 배지를 끈다(W3-5).
@@ -325,14 +312,14 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         {broadcasting ? <span className="pane-broadcast">{t("app.broadcast.pane")}</span> : null}
         {/* 정상 상태(live)의 "실행 중"은 정보가 없어 적지 않는다 — 시작·재생·종료·실패·연결 해제만 적는다. */}
         {pane.phase !== "live" ? (
-          <span className={`pane-state state-${pane.phase}`}>{panePhaseText(pane.phase)}</span>
+          <span className={`pane-state state-${pane.phase}`}>{phaseLabel}</span>
         ) : null}
         <span className="pane-detached-announcement" role="status" aria-atomic="true">
           {pane.phase === "detached"
-            ? `${t("terminal.pane.aria", { title: terminalDisplayTitle(pane.title) })}: ${panePhaseText(pane.phase)}`
+            ? `${t("terminal.pane.aria", { title: terminalDisplayTitle(pane.title) })}: ${phaseLabel}`
             : ""}
         </span>
-        {flowPaused ? <span className="pane-flow">{t("terminal.pane.flowPaused")}</span> : null}
+        <FlowPausedBadge leafId={leafId} />
         <ReliefBadges pane={pane} />
         <InputHealthBadges pane={pane} />
         <GuardWarningBadge pane={pane} />
@@ -405,6 +392,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
           <button type="button" onClick={() => void controller.takePaneControl(leafId)}>{t("hosts.takeControl")}</button>
         </div>
       ) : null}
+      {controller.kimiHandoffRetries && pane.phase === "live" && !pane.readOnly &&
+        <KimiHandoffNotice pane={pane} />}
       <div
         className="pane-body"
         data-phase={pane.phase}
@@ -428,6 +417,50 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
     </section>
   );
 });
+
+function KimiHandoffNotice({ pane }: { pane: PaneMeta }): JSX.Element | null {
+  const controller = useController();
+  const { t } = useI18n();
+  const retry = useStore(controller.kimiHandoffRetries, entries => entries.get(pane.viewId));
+  const statusId = useId();
+  const [sending, setSending] = useState(false);
+  const [notReady, setNotReady] = useState(false);
+  useEffect(() => setNotReady(false), [retry]);
+  if (!retry || retry.sessionId !== pane.sessionId || retry.workloadId !== pane.workloadId ||
+    retry.hostId !== workloadHostId(pane) || (pane.agent && (pane.agent.agent !== "kimi" ||
+      (retry.pid !== undefined && retry.pid !== pane.agent.pid)))) {
+    return <div><span id={statusId} role="status" aria-atomic="true" /></div>;
+  }
+
+  const send = async () => {
+    if (sending || !retry.send) return;
+    setSending(true);
+    try {
+      await retry.send();
+      const current = controller.kimiHandoffRetries.getState().get(pane.viewId);
+      if (current === retry) setNotReady(true);
+      if (!current?.send) refocusActiveTerminal(controller);
+    } finally {
+      setSending(false);
+    }
+  };
+  const message = !retry.send ? "handoff.kimiNotSent" : sending ? "handoff.kimiSending"
+    : notReady ? "handoff.kimiNotReady" : "handoff.kimiPaused";
+  return (
+    <div className="pane-kimi-handoff">
+      <span id={statusId} role="status" aria-atomic="true">{t(message)}</span>
+      {retry.send && (
+        <button type="button" className="primary" aria-describedby={statusId} aria-disabled={sending} onClick={() => void send()}>
+          {t("handoff.kimiSend")}
+        </button>
+      )}
+      <button type="button" aria-describedby={statusId} disabled={sending} onClick={() => {
+        controller.dismissKimiHandoff(pane.viewId);
+        refocusActiveTerminal(controller);
+      }}>{t(retry.send ? "handoff.kimiDiscard" : "handoff.close")}</button>
+    </div>
+  );
+}
 
 /**
  * 제목 글자 — 작업 중인 에이전트의 스피너 글리프가 도는 부분이다. 머리글에서 이 글자만
@@ -754,6 +787,7 @@ function PaneOverlay(props: {
   const { pane, focused, onRetry, onNewShell, onClose, onResume, onResumeAll, onStartNow } = props;
   // 끝남·실패 오버레이의 첫 단추(다시 시작·다시 시도) — 다른 오버레이가 떠 있으면 비어 있다.
   const actionRef = useRef<HTMLButtonElement>(null);
+  const failureId = useId();
   // 오버레이가 걷히면(다시 시작·이어서 열기) 눌렀던 단추와 함께 초점이 body로 빠진다 — 보던 터미널로 돌려준다.
   useSurfaceFocus(pane.phase === "exited" || pane.phase === "failed", useController(), actionRef);
   useOverlayFocus(focused, actionRef, `${pane.phase}:${pane.pendingStart ?? ""}:${pane.resume ? 1 : 0}`);
@@ -796,29 +830,30 @@ function PaneOverlay(props: {
           className="pane-replay-badge"
           title={pane.heldInput ? t("terminal.overlay.replayingHeldDetail") : undefined}
         >
-          {t("terminal.overlay.replaying")}
+          {pane.checkingSession ? t("terminal.overlay.checkingSession") : t("terminal.overlay.replaying")}
           {pane.heldInput ? ` · ${t("terminal.overlay.replayingHeld")}` : ""}
         </span>
       </div>
     );
   }
   if (pane.phase === "failed") {
-    const error = pane.error?.includes("session journal is unavailable")
+    const uncertain = pane.reservedLaunchUncertain;
+    const error = uncertain ? t("terminal.overlay.launchUncertain") : pane.error?.includes("session journal is unavailable")
       ? `${t("terminal.session.attachFailed")}. ${t("terminal.session.journalUnavailable")}`
       : pane.error;
     return (
       <div className="pane-overlay pane-overlay-error" role="alert">
-        <p title={error !== pane.error ? pane.error ?? undefined : undefined}>{error ?? t("terminal.overlay.failed")}</p>
+        <p id={failureId} title={error !== pane.error ? pane.error ?? undefined : undefined}>{error ?? t("terminal.overlay.failed")}</p>
         <div className="overlay-actions">
-          <button type="button" ref={actionRef} onClick={onRetry}>
+          {!uncertain && <button type="button" ref={actionRef} aria-describedby={failureId} onClick={onRetry}>
             {t("terminal.overlay.retry")}
-          </button>
-          {pane.resume || (pane.sessionId && !pane.reservedLaunchUncertain) ? (
+          </button>}
+          {!uncertain && (pane.resume || pane.sessionId) ? (
             <button type="button" onClick={onNewShell}>
               {t("terminal.resume.newShell")}
             </button>
           ) : null}
-          <button type="button" onClick={onClose}>
+          <button type="button" ref={uncertain ? actionRef : undefined} aria-describedby={uncertain ? failureId : undefined} onClick={onClose}>
             {t("terminal.overlay.close")}
           </button>
         </div>
@@ -908,6 +943,7 @@ function ResumeOverlay(props: {
       <p className="pane-resume-title">
         {t("terminal.resume.title", { agent: agentDisplayName(resume.agent) })}
       </p>
+      {pane.error ? <p className="pane-exit-reason">{pane.error}</p> : null}
       {abnormal ? <p className="pane-exit-reason">{exitReasonText(abnormal)}</p> : null}
       {/* 세션 이름과 작업 경로를 한 줄에 둔다 — 오버레이를 세 줄(제목·위치·선택지)로 유지한다. */}
       <p className="pane-resume-where">

@@ -62,6 +62,28 @@ test("U13: 700px 좁은 폭 — 한 영역만 표시 + 탐색", async ({ page })
   await page.screenshot({ path: test.info().outputPath("mission-700.png"), fullPage: false });
 });
 
+test("U13: 작은 창에서 200% 확대해도 마지막 할 일을 선택할 수 있다", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 480 });
+  await seedAndOpen(page, { agents: 3, title: "웹사이트 새 버전 통합 검증과 배포 준비" });
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  await expect(page.getByTestId("mission-page")).toHaveAttribute("data-mode", "narrow");
+  const last = page.getByTestId("team-row").last();
+  await last.click({ timeout: 3000 });
+  const detail = page.getByTestId("run-detail");
+  await expect(detail).toBeVisible();
+  // 마지막 행을 클릭할 때 자동으로 스크롤될 수 있어 상단에서 다시 시작한다.
+  const workspace = page.getByTestId("mission-page");
+  const content = detail.getByTestId("activity-empty");
+  await expect(content).toBeVisible();
+  await workspace.evaluate(el => { el.scrollTop = 0; });
+  await expect(content).not.toBeInViewport();
+  await workspace.hover({ position: { x: 20, y: 20 } });
+  await page.mouse.wheel(0, 600);
+  await expect.poll(() => workspace.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await expect(content).toBeInViewport({ ratio: 1 });
+  await assertNoHorizontalOverflow(page);
+});
+
 test("U13: 200% zoom — 가로 넘침/겹침 없음", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedAndOpen(page, { agents: 3 });

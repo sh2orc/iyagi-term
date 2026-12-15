@@ -84,11 +84,14 @@ export function ResourcePanel(): JSX.Element {
   const yieldReason = useWorkbenchStore((s) => s.schedulingYield?.reason ?? null);
   // 항목별 오류(검증 실패·데몬 거절) — 고치거나 다른 값이 적용되면 지운다.
   const [errors, setErrors] = useState<Partial<Record<GuardField | "auto_yield", string>>>({});
+  const [resetAllError, setResetAllError] = useState<string | null>(null);
   const [pendingWrites, setPendingWrites] = useState(0);
+  const [resetVersions, setResetVersions] = useState<Partial<Record<GuardField, number>>>({});
   const busy = pendingWrites > 0;
   // 쓰는 동안 비활성이 된 스위치에서 브라우저가 초점을 뺀다 — 끝나면 누른 자리로 돌려준다(Space로 바로 다시 바꾸게).
   const busyFocus = useRef<HTMLElement | null>(null);
   const beginWrite = (): void => {
+    setResetAllError(null);
     if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) busyFocus.current = document.activeElement;
     setPendingWrites((count) => count + 1);
   };
@@ -112,14 +115,16 @@ export function ResourcePanel(): JSX.Element {
   const failure = (value: unknown): string =>
     t("settings.resources.error.failed", { message: value instanceof Error ? value.message : String(value) });
 
-  const apply = async (field: GuardField, patch: Partial<GuardPolicy>): Promise<void> => {
-    if (!controller) return;
+  const apply = async (field: GuardField, patch: Partial<GuardPolicy>): Promise<boolean> => {
+    if (!controller) return false;
     beginWrite();
     try {
       await controller.setGuardPolicy(patch);
       setError(field, null);
+      return true;
     } catch (value) {
       setError(field, failure(value));
+      return false;
     } finally {
       setPendingWrites((count) => count - 1);
     }
@@ -130,9 +135,15 @@ export function ResourcePanel(): JSX.Element {
     beginWrite();
     try {
       await controller.resetGuardPolicy(fields);
+      setResetVersions(current => {
+        const next = { ...current };
+        for (const field of fields) next[field] = (current[field] ?? 0) + 1;
+        return next;
+      });
       for (const field of fields) setError(field, null);
     } catch (value) {
-      setError(fields[0], failure(value));
+      if (fields.length > 1) setResetAllError(failure(value));
+      else setError(fields[0], failure(value));
     } finally {
       setPendingWrites((count) => count - 1);
     }
@@ -186,6 +197,7 @@ export function ResourcePanel(): JSX.Element {
           <span className="setting-resource">
             <PolicyNumber
               id={id}
+              resetVersion={resetVersions[field]}
               value={shown}
               step={spec.step}
               disabled={!ready}
@@ -200,7 +212,7 @@ export function ResourcePanel(): JSX.Element {
                   setError(field, t(problem));
                   return;
                 }
-                void apply(field, { [field]: next } as Partial<GuardPolicy>);
+                return apply(field, { [field]: next } as Partial<GuardPolicy>);
               }}
               onInvalid={() => setError(field, t("settings.resources.error.number"))}
               onRevert={() => setError(field, null)}
@@ -249,16 +261,19 @@ export function ResourcePanel(): JSX.Element {
         )}
       </SettingRow>
       <div className="setting-resource-actions">
-        <button
-          type="button"
-          disabled={!ready || busy || !anyChanged}
-          onClick={() => {
-            void reset(GUARD_FIELDS);
-            if (!autoYield) void applyAutoYield(true);
-          }}
-        >
-          {t("settings.resources.resetAll")}
-        </button>
+        <div className="setting-resource">
+          <button
+            type="button"
+            disabled={!ready || busy || !anyChanged}
+            onClick={() => {
+              void reset(GUARD_FIELDS);
+              if (!autoYield) void applyAutoYield(true);
+            }}
+          >
+            {t("settings.resources.resetAll")}
+          </button>
+          {resetAllError ? <span className="setting-error" role="alert">{resetAllError}</span> : null}
+        </div>
       </div>
     </>
   );
@@ -275,20 +290,20 @@ function PolicyNumber(props: {
   unit: string;
   ariaLabel: string;
   disabled: boolean;
-  onCommit: (value: number) => void;
+  resetVersion?: number;
+  onCommit: (value: number) => Promise<boolean> | undefined;
   onInvalid: () => void;
   /** 비우거나 지금 값으로 되돌려 보낼 것이 없을 때. */
   onRevert: () => void;
 }): JSX.Element {
-  const [draft, setDraft] = useState(props.value === null ? "" : String(props.value));
-  useEffect(() => {
-    setDraft(props.value === null ? "" : String(props.value));
-  }, [props.value]);
+  const [draft, setDraft] = useState<string | null>(null);
+  useEffect(() => { setDraft(null); }, [props.resetVersion]);
+  const displayed = draft ?? (props.value === null ? "" : String(props.value));
   const commit = (): void => {
-    const raw = draft.trim();
+    const raw = displayed.trim();
     if (raw === "" || Number(raw) === props.value) {
       // 예전에는 그냥 끝나 빈 칸이나 이미 고친 값 옆에 지난 오류가 남았다 — 적용 중인 값을 다시 보인다.
-      setDraft(props.value === null ? "" : String(props.value));
+      setDraft(null);
       props.onRevert();
       return;
     }
@@ -297,7 +312,10 @@ function PolicyNumber(props: {
       props.onInvalid();
       return;
     }
-    props.onCommit(parsed);
+    // 앞선 저장이 완료돼도 그 사이 새로 입력한 값은 유지한다.
+    void props.onCommit(parsed)?.then(saved => {
+      if (saved) setDraft(current => current === draft ? null : current);
+    });
   };
   return (
     <span className="setting-number">
@@ -306,7 +324,7 @@ function PolicyNumber(props: {
         type="number"
         className="setting-number-input"
         step={props.step}
-        value={draft}
+        value={displayed}
         disabled={props.disabled}
         aria-label={props.ariaLabel}
         onChange={(event) => setDraft(event.target.value)}

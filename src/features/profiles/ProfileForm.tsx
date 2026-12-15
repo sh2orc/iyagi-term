@@ -15,7 +15,7 @@
  * 값을 입력받는 필드는 존재하지 않는다(01 §7).
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useI18n } from "../../i18n";
 import type { SystemProbe } from "./probeTypes";
@@ -39,11 +39,12 @@ import {
   validateCwd,
   validateEnvEntries,
   validateProgram,
+  type EnvValidationIssue,
   type PlatformFlag,
 } from "./validation";
 import { defaultPolicyDraft, draftToProfilePolicy, fromProfilePolicy, type PolicyDraft } from "./policyDraft";
 import { PolicyEditor } from "./PolicyEditor";
-import { useProfilesStore } from "./profileStore";
+import { profileLabelError, useProfilesStore } from "./profileStore";
 
 export interface ProfileFormProps {
   /** null이면 새 프로필. */
@@ -68,6 +69,13 @@ interface ProfileFormDraft {
   interpreterPrefixText: string;
   policy: PolicyDraft;
 }
+
+interface EnvFormError {
+  issues: EnvValidationIssue[];
+  focusFirst: boolean;
+}
+
+type FieldError = { field: keyof ProfileFormDraft; message: string };
 
 function initialDraft(profile: LaunchProfile | null): ProfileFormDraft {
   return {
@@ -94,8 +102,22 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   const [draft, setDraft] = useState<ProfileFormDraft>(() => initialDraft(props.profile));
   const [lastProbe, setLastProbe] = useState<(VersionProbeState & { program: string }) | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryState>(DISCOVERY_IDLE);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | FieldError | EnvFormError | null>(null);
   const [saved, setSaved] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  const errorId = useId();
+  const fieldError = error && typeof error !== "string" && "field" in error ? error : null;
+  const envError = error && typeof error !== "string" && "issues" in error ? error : null;
+  const invalidProps = (field: keyof ProfileFormDraft) => fieldError?.field === field
+    ? { "aria-invalid": true, "aria-describedby": errorId } : {};
+  const fieldNotice = (field: keyof ProfileFormDraft) => fieldError?.field === field
+    ? <p id={errorId} className="workload-notice notice-warn" role="alert">{fieldError.message}</p> : null;
+  const errorSummary = typeof error === "string" ? error
+    : envError?.issues.map(i => (i.key ? `${i.key}: ${i.message}` : i.message)).join("\n");
+  // 오류 설명이 연결된 뒤 첫 입력 칸으로 이동한다. 수정 중에는 초점을 옮기지 않는다.
+  useEffect(() => {
+    if (fieldError || envError?.focusFirst) form.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }, [fieldError, envError]);
 
   const program = normalizeProgramPath(draft.program, platform);
   const stored = props.profile?.descriptor;
@@ -117,10 +139,21 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   }, [props.probe]);
 
   // 고치는 순간 "저장했습니다"는 더는 사실이 아니다 — 남아 있으면 저장 안 한 내용도, 실패한 저장도 저장된 것처럼 보였다.
-  const patch = (p: Partial<ProfileFormDraft>): void => {
+  const patch = useCallback((p: Partial<ProfileFormDraft>): void => {
     setSaved(false);
+    if (fieldError) {
+      const { field } = fieldError;
+      const modeChanged = "interpreterEnabled" in p &&
+        (field === "program" || field === "interpreterExecutable" || field === "interpreterPrefixText");
+      if (field in p || modeChanged) setError(null);
+    }
+    if (p.env && envError) {
+      // 행 삭제나 이름 변경은 다른 행의 위치와 중복 여부도 바꾼다.
+      const { issues } = validateEnvEntries(p.env);
+      setError(issues.length ? { issues, focusFirst: false } : null);
+    }
     setDraft((d) => ({ ...d, ...p }));
-  };
+  }, [fieldError, envError]);
 
   const suggestions = useMemo(
     () => (discovery.status === "ready" ? candidatesForKind(discovery.candidates, draft.kind) : []),
@@ -164,26 +197,31 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
     if (versionProbe.status === "pending") return;
     setError(null);
     setSaved(false);
-    const programCheck = validateProgram({ program, platform, interpreter });
-    if (!programCheck.ok) {
-      setError(programCheck.message);
+    const label = draft.label.trim();
+    const labelError = profileLabelError(useProfilesStore.getState().profiles, label, props.profile?.id);
+    if (labelError) {
+      setError({ field: "label", message: labelError });
       return;
     }
-    const envCheck = validateEnvEntries(draft.env);
-    if (!envCheck.ok) {
-      // 오류는 폼 아래에 모아 보이므로, 이름이 있는 행은 그 이름을 앞에 붙여 어느 변수의 문제인지 알린다.
-      setError(envCheck.issues.map((i) => (i.key ? `${i.key}: ${i.message}` : i.message)).join("\n"));
+    const programCheck = validateProgram({ program, platform, interpreter });
+    if (!programCheck.ok) {
+      setError(platform === "windows" || programCheck.field === "program" ? programCheck : programCheck.message);
       return;
     }
     if (draft.cwd.trim()) {
       const cwdCheck = validateCwd(draft.cwd.trim(), platform);
       if (!cwdCheck.ok) {
-        setError(cwdCheck.message);
+        setError({ field: "cwd", message: cwdCheck.message });
         return;
       }
     }
+    const envCheck = validateEnvEntries(draft.env);
+    if (!envCheck.ok) {
+      setError({ issues: envCheck.issues, focusFirst: true });
+      return;
+    }
     const nextProfile = {
-      label: draft.label.trim(),
+      label,
       descriptor: {
         kind: draft.kind,
         program,
@@ -198,10 +236,10 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       notes: draft.notes,
       interpreter,
     };
-    const profile = nextProfile;
+    // 저장 완료를 알리기 전에 새로고침 후에도 읽을 수 있도록 저장소에 기록해야 한다.
     const result = props.profile
-      ? updateProfile(props.profile.id, profile)
-      : addProfile(profile);
+      ? updateProfile(props.profile.id, nextProfile, "persistent")
+      : addProfile(nextProfile, "persistent");
     if (!result.ok) {
       setError(result.error);
       return;
@@ -212,6 +250,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
   return (
     <form
+      ref={form}
       className="profile-form"
       onSubmit={(e) => {
         e.preventDefault();
@@ -222,8 +261,9 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
       <label>
         {t("profile.form.name")}
-        <input value={draft.label} onChange={(e) => patch({ label: e.target.value })} required aria-label={t("profile.form.nameAria")} />
+        <input value={draft.label} onChange={(e) => patch({ label: e.target.value })} required aria-label={t("profile.form.nameAria")} {...invalidProps("label")} />
       </label>
+      {fieldNotice("label")}
       <label>
         {t("profile.form.kind")}
         <select value={draft.kind} onChange={(e) => patch({ kind: e.target.value as CliKind })} aria-label={t("profile.form.kindAria")}>
@@ -296,8 +336,10 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
           onChange={(e) => patch({ program: e.target.value })}
           placeholder={platform === "windows" ? "C:\\…\\program.exe" : "/usr/local/bin/program"}
           aria-label={t("profile.form.programAria")}
+          {...invalidProps("program")}
         />
       </label>
+      {fieldNotice("program")}
       <p className="muted" aria-label={t("profile.form.previewAria")}>
         {t("profile.form.preview")} <code>{[preview.program, ...preview.argv].join(" ") || "—"}</code>
       </p>
@@ -343,19 +385,23 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
                 {t("profile.form.interpreterExe")}
                 <input
                   value={draft.interpreterExecutable}
+                  {...invalidProps("interpreterExecutable")}
                   onChange={(e) => patch({ interpreterExecutable: e.target.value })}
                   placeholder="C:\\Program Files\\nodejs\\node.exe"
                 />
               </label>
+              {fieldNotice("interpreterExecutable")}
               <label>
                 {t("profile.form.scriptPrefix")}
                 <textarea
                   value={draft.interpreterPrefixText}
+                  {...invalidProps("interpreterPrefixText")}
                   onChange={(e) => patch({ interpreterPrefixText: e.target.value })}
                   rows={2}
                   placeholder="C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\…\\cli.js"
                 />
               </label>
+              {fieldNotice("interpreterPrefixText")}
               <p className="muted">{t("profile.form.interpreterNote")}</p>
             </>
           ) : null}
@@ -364,85 +410,11 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
       <label>
         {t("profile.form.cwd")}
-        <input value={draft.cwd} onChange={(e) => patch({ cwd: e.target.value })} aria-label={t("profile.form.cwdAria")} />
+        <input value={draft.cwd} onChange={(e) => patch({ cwd: e.target.value })} aria-label={t("profile.form.cwdAria")} {...invalidProps("cwd")} />
       </label>
+      {fieldNotice("cwd")}
 
-      <fieldset className="env-editor">
-        <legend>{t("profile.form.envLegend")}</legend>
-        {draft.env.length === 0 ? <p className="muted">{t("profile.form.envEmpty")}</p> : null}
-        {draft.env.map((entry, index) => {
-          const secretMode = entry.secretRef !== null;
-          return (
-            <div key={index} className="env-row">
-              <input
-                value={entry.key}
-                placeholder={t("profile.form.envName")}
-                aria-label={t("profile.form.envNameAria", { index: index + 1 })}
-                onChange={(e) => {
-                  const env = [...draft.env];
-                  env[index] = { ...entry, key: e.target.value };
-                  patch({ env });
-                }}
-              />
-              {secretMode ? (
-                <input
-                  value={entry.secretRef ?? ""}
-                  placeholder={t("profile.form.envSecretPlaceholder")}
-                  aria-label={t("profile.form.envSecretAria", { index: index + 1 })}
-                  onChange={(e) => {
-                    const env = [...draft.env];
-                    env[index] = { key: entry.key, value: null, secretRef: e.target.value };
-                    patch({ env });
-                  }}
-                />
-              ) : (
-                <input
-                  value={entry.value ?? ""}
-                  placeholder={t("profile.form.envValue")}
-                  aria-label={t("profile.form.envValueAria", { index: index + 1 })}
-                  onChange={(e) => {
-                    const env = [...draft.env];
-                    env[index] = { key: entry.key, value: e.target.value, secretRef: null };
-                    patch({ env });
-                  }}
-                />
-              )}
-              <label className="muted">
-                <input
-                  type="checkbox"
-                  checked={secretMode}
-                  onChange={(e) => {
-                    const env = [...draft.env];
-                    env[index] = e.target.checked
-                      ? { key: entry.key, value: null, secretRef: "" }
-                      : { key: entry.key, value: "", secretRef: null };
-                    patch({ env });
-                  }}
-                />
-                {t("profile.form.envSecretToggle")}
-              </label>
-              <button
-                type="button"
-                aria-label={t("profile.form.envRemoveAria", { index: index + 1 })}
-                onClick={() => patch({ env: draft.env.filter((_, i) => i !== index) })}
-              >
-                {t("profile.delete")}
-              </button>
-              {secretMode ? (
-                <p className="muted env-secret-note">
-                  {t("profile.form.envSecretNote")}
-                </p>
-              ) : null}
-            </div>
-          );
-        })}
-        <button
-          type="button"
-          onClick={() => patch({ env: [...draft.env, { key: "", value: "", secretRef: null }] })}
-        >
-          {t("profile.form.addEnv")}
-        </button>
-      </fieldset>
+      <EnvEditor entries={draft.env} envError={envError} patch={patch} />
 
       <PolicyEditor
         draft={draft.policy}
@@ -456,9 +428,9 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
         <textarea value={draft.notes} onChange={(e) => patch({ notes: e.target.value })} rows={2} />
       </label>
 
-      {error ? (
+      {errorSummary ? (
         <div className="workload-notice notice-warn" role="alert">
-          <pre>{error}</pre>
+          <pre>{errorSummary}</pre>
         </div>
       ) : null}
       {saved ? <p role="status">{t("profile.form.saved")}</p> : null}
@@ -476,3 +448,107 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
     </form>
   );
 }
+
+const EnvEditor = memo(function EnvEditor({ entries, envError, patch }: {
+  entries: ProfileEnvEntry[];
+  envError: EnvFormError | null;
+  patch: (change: Pick<ProfileFormDraft, "env">) => void;
+}) {
+  const { t } = useI18n();
+  const envId = useId();
+  const fieldMessages = new Map<string, string>();
+  for (const { index, field, message } of envError?.issues ?? []) {
+    const id = `${envId}-${index}-${field}`;
+    const previous = fieldMessages.get(id);
+    fieldMessages.set(id, previous ? `${previous} ${message}` : message);
+  }
+  const fieldErrorProps = (id: string) => fieldMessages.has(id)
+    ? { "aria-invalid": true, "aria-describedby": id } : {};
+
+  return (
+    <fieldset className="env-editor">
+      <legend>{t("profile.form.envLegend")}</legend>
+      {entries.length === 0 ? <p className="muted">{t("profile.form.envEmpty")}</p> : null}
+      {entries.map((entry, index) => {
+        const secretMode = entry.secretRef !== null;
+        const keyErrorId = `${envId}-${index}-key`;
+        const valueErrorId = `${envId}-${index}-${secretMode ? "secretRef" : "value"}`;
+        return (
+          <div key={index} className="env-row">
+            <input
+              value={entry.key}
+              placeholder={t("profile.form.envName")}
+              aria-label={t("profile.form.envNameAria", { index: index + 1 })}
+              {...fieldErrorProps(keyErrorId)}
+              onChange={(e) => {
+                const env = [...entries];
+                env[index] = { ...entry, key: e.target.value };
+                patch({ env });
+              }}
+            />
+            {secretMode ? (
+              <input
+                value={entry.secretRef ?? ""}
+                placeholder={t("profile.form.envSecretPlaceholder")}
+                aria-label={t("profile.form.envSecretAria", { index: index + 1 })}
+                {...fieldErrorProps(valueErrorId)}
+                onChange={(e) => {
+                  const env = [...entries];
+                  env[index] = { key: entry.key, value: null, secretRef: e.target.value };
+                  patch({ env });
+                }}
+              />
+            ) : (
+              <input
+                value={entry.value ?? ""}
+                placeholder={t("profile.form.envValue")}
+                aria-label={t("profile.form.envValueAria", { index: index + 1 })}
+                {...fieldErrorProps(valueErrorId)}
+                onChange={(e) => {
+                  const env = [...entries];
+                  env[index] = { key: entry.key, value: e.target.value, secretRef: null };
+                  patch({ env });
+                }}
+              />
+            )}
+            <label className="muted">
+              <input
+                type="checkbox"
+                checked={secretMode}
+                onChange={(e) => {
+                  const env = [...entries];
+                  env[index] = e.target.checked
+                    ? { key: entry.key, value: null, secretRef: "" }
+                    : { key: entry.key, value: "", secretRef: null };
+                  patch({ env });
+                }}
+              />
+              {t("profile.form.envSecretToggle")}
+            </label>
+            <button
+              type="button"
+              aria-label={t("profile.form.envRemoveAria", { index: index + 1 })}
+              onClick={() => patch({ env: entries.filter((_, i) => i !== index) })}
+            >
+              {t("profile.delete")}
+            </button>
+            {[keyErrorId, valueErrorId].map(id => fieldMessages.has(id) && (
+              <p key={id} id={id} className="env-error">{fieldMessages.get(id)}</p>
+            ))}
+            {secretMode ? (
+              <p className="muted env-secret-note">
+                {t("profile.form.envSecretNote")}
+              </p>
+            ) : null}
+          </div>
+        );
+      })}
+      <button
+        type="button"
+        onClick={() => patch({ env: [...entries, { key: "", value: "", secretRef: null }] })}
+      >
+        {t("profile.form.addEnv")}
+      </button>
+    </fieldset>
+  );
+});

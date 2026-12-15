@@ -165,6 +165,59 @@ fn create_deduplicates_an_identical_live_rule_across_connections() {
     assert_eq!(list["rules"].as_array().unwrap().len(), 1, "{list}");
 }
 
+#[cfg(unix)]
+#[test]
+fn queued_automation_input_does_not_complete_a_one_shot_rule() {
+    let daemon = spawn("automation-queued");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut launch = common::launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    launch["argv"] = json!(["-c", "stty raw -echo; echo READY; exec sleep 30"]);
+    let launched = control.request("workload.launch", launch).unwrap();
+    let session = launched["session_id"].as_str().unwrap();
+    let (view, epoch) = attach_writer(&mut control, session);
+    wait_journal(&mut control, session, "READY");
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "pending-body", "submit": false, "max_fires": 1
+        }),
+    )
+    .unwrap();
+
+    // PTY 버퍼 크기는 OS마다 다르다. 읽지 않는 프로그램 앞에서 실제로 쓰기가 막힐 때까지 채운다.
+    let filled = (0..16).any(|_| {
+        let reply = control
+            .request(
+                "session.input",
+                json!({
+                    "session_id": session, "epoch": epoch, "view_id": view,
+                    "input_id": uuid_v4(), "data_b64": b64(&[b'x'; 4096]),
+                }),
+            )
+            .unwrap();
+        reply["queued"] == true
+    });
+    assert!(filled, "PTY input did not stall");
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap();
+
+    let event = wait_change(&mut control, "failed", &["fired", "target_done", "ended"]);
+    assert_eq!(event["reason_code"], "delivery-unconfirmed", "{event}");
+    let list = control.request("automation.list", json!({})).unwrap();
+    let listed = &list["rules"][0];
+    assert_eq!(listed["status"], "active");
+    assert_eq!(listed["targets"][0]["reason_code"], "delivery-unconfirmed");
+    assert_eq!(listed["targets"][0]["fires"], 0);
+    assert!(listed["targets"][0]["last_fired_at_ms"].is_null());
+}
+
 #[test]
 fn output_phrase_rule_fires_without_an_input_approval_delay_and_completes_at_max_runs() {
     let daemon = spawn("automation-fire");
@@ -676,6 +729,47 @@ fn fake_ai_outcomes_with(
         }
     });
     FakeAi { base_url, requests }
+}
+
+/// 단일 설정을 읽어 목록에 추가하고 재시작해도 선택과 주소별 삭제 범위가 유지된다.
+#[test]
+fn saved_ai_connections_are_queryable_across_restart_and_clear_by_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation-ai.json");
+    let first = json!({"base_url":"https://example.test/a", "model":"original", "has_key":false});
+    let second = json!({"base_url":"https://example.test/b", "model":"other", "has_key":false, "label":"B"});
+    let config = Some(common::relaxed_admission(json!({})));
+    std::fs::write(&path, b"{").unwrap();
+    {
+        let mut daemon = DaemonProc::spawn_on(dir.path().to_owned(), "ai-settings-1", config.clone());
+        let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+        client.request("automation.ai.get", json!({})).expect_err("not an empty list");
+        std::fs::write(&path, first.to_string()).unwrap();
+        let old = client.request("automation.ai.get", json!({})).unwrap();
+        assert_eq!(old["config"], first);
+        assert_eq!(old["endpoints"], json!([first]));
+        let created = client.request("automation.ai.set", json!({
+            "mode":"create", "base_url":"https://example.test/b/chat/completions/",
+            "model":"other", "label":"B"
+        })).unwrap();
+        assert_eq!(created["config"], second);
+        assert_eq!(created["endpoints"], json!([first, second]));
+        client.request("automation.ai.set", json!({
+            "mode":"select", "base_url":first["base_url"], "model":"original"
+        })).unwrap();
+        daemon.kill();
+    }
+    let daemon = DaemonProc::spawn_on(dir.path().to_owned(), "ai-settings-2", config);
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let loaded = client.request("automation.ai.get", json!({})).unwrap();
+    assert_eq!(loaded["config"], first);
+    assert_eq!(loaded["endpoints"], json!([first, second]));
+    let result = client.request("automation.ai.clear", json!({"base_url":second["base_url"]})).unwrap();
+    assert_eq!(result["config"], first);
+    assert_eq!(result["endpoints"], json!([first]));
+    let empty = client.request("automation.ai.clear", json!({})).unwrap();
+    assert_eq!(empty["config"], Value::Null);
+    assert_eq!(empty["endpoints"], json!([]));
 }
 
 /// AI 작성기: 연결이 없으면 규칙을 만들지 않는다. 연결하면 정한 때마다 목표와 그
@@ -2287,6 +2381,36 @@ fn continuous_ai_keeps_firing_after_done_and_a_stored_cap_until_paused_or_stoppe
     wait_change(&mut control, "ended", &["fired"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn empty_ai_reply_never_types_text_or_enter() {
+    let ai = fake_ai(&["<think>private-thought</think>   "]);
+    let daemon = spawn("automation-empty-reply");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_line_shell(&mut control);
+    let (view, epoch) = attach_writer(&mut control, &session);
+    control.request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "test" })).unwrap();
+    let rule = create(&mut control, json!({
+        "target": { "kind": "sessions", "session_ids": [session] },
+        "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+        "writer": { "goal": "Review the next step" },
+        "text": "", "submit": true
+    })).unwrap();
+    control.request("automation.update", json!({
+        "rule_id": rule["rule_id"], "action": "fire_now"
+    })).unwrap();
+    let failed = wait_change(&mut control, "failed", &["fired", "held"]);
+    assert_eq!(failed["reason_code"], "ai-empty-reply", "{failed}");
+    assert!(failed["text"].is_null() && failed["detail"].is_null());
+    assert_eq!(fires(&mut control), 0);
+
+    // A manual line flushes any pending text. A stray Enter would add a second LINE.
+    send_input(&mut control, &session, &epoch, &view, "manual-marker\r");
+    wait_journal(&mut control, &session, "LINE[manual-marker]");
+    assert_eq!(records(&mut control, &session, "LINE["), 1);
+    assert_eq!(records(&mut control, &session, "private-thought"), 0);
+}
+
 #[test]
 fn continuous_ai_reaches_the_provider_again_after_a_no_step_wait() {
     let ai = fake_ai(&["NO_STEP", "next-after-no-step"]);
@@ -2739,6 +2863,37 @@ fn records(control: &mut Client, session: &str, query: &str) -> usize {
 fn fires(control: &mut Client) -> u64 {
     let list = control.request("automation.list", json!({})).unwrap();
     list["rules"][0]["targets"][0]["fires"].as_u64().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn full_size_multibyte_ai_reply_reaches_the_pty_as_one_paste() {
+    let first = format!("HEAD-{}", "한".repeat(1330));
+    let reply = format!("{first}\r\n🧪");
+    let ai = fake_ai(&[&reply]);
+    // Record exactly what the CLI received, without the PTY translating CR to LF.
+    let mut cli = fire_ai_at_fake_cli(
+        "automation-full-size-paste",
+        "/usr/bin/tee",
+        "stty raw -echo; printf '\\033[?2004hREADY\\n'; exec {claude} {claude}.input",
+        &ai,
+    );
+    let pending = wait_change(&mut cli.control, "paused", &["fired", "failed"]);
+    assert_eq!(pending["text"], format!("{first}\n🧪"));
+    let list = cli.control.request("automation.list", json!({})).unwrap();
+    let rule = &list["rules"][0];
+    cli.control.request("automation.update", json!({
+        "rule_id": rule["rule_id"], "action": "approve", "risk_confirmed": true,
+        "session_id": cli.session, "review_id": rule["targets"][0]["review_id"]
+    })).unwrap();
+    let expected = format!("\x1b[200~{first}\r🧪\x1b[201~\r");
+    let path = cli.dir.join("claude.input");
+    wait_fired(&mut cli.control, &["failed"]);
+    let deadline = Instant::now() + SETTLE;
+    while std::fs::metadata(&path).unwrap().len() < expected.len() as u64 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
 }
 
 #[cfg(unix)]

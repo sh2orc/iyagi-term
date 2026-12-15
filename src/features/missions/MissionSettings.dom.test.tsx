@@ -321,6 +321,50 @@ it.each(["ko", "en"] as const)("%s 모든 역할에 같은 모델을 한 번에 
   } finally { handle.unmount(); }
 });
 
+it.each(["기존 구성", "검토자 변경"] as const)("팀 저장 응답 유실 후 재시도 시 같은 구성만 기존 요청을 재사용한다 (%s)", async scenario => {
+  const client = stubDetect(installMockClient());
+  const first = { ...newBinding(), label: "First model", model_id: "first-id" };
+  const second = { ...newBinding(), label: "Second model", model_id: "second-id" };
+  client.bindingList = vi.fn(async () => ({ bindings: [first, second] }));
+  const commit = client.templateSave.bind(client);
+  const save = vi.spyOn(client, "templateSave").mockImplementationOnce(async params => {
+    await commit(params);
+    throw new Error("team save response lost");
+  });
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    const name = fieldIn(card, "missions.settings.teamName");
+    setValue(fieldIn(card, "missions.settings.allRoles"), first.id);
+    setValue(name, "Release team");
+    click(buttonIn(card, "missions.settings.saveTeam"));
+    await flushAsync();
+    expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("team save response lost");
+    expect(name.value).toBe("Release team");
+
+    if (scenario === "검토자 변경") setValue(fieldIn(card, "missions.role.reviewer"), second.id);
+    click(buttonIn(card, "missions.settings.saveTeam"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    const { templates } = await client.templateList({ repository_id: null });
+    expect(templates).toHaveLength(scenario === "기존 구성" ? 1 : 2);
+    expect(name.value).toBe("");
+    const [[original], [retry]] = save.mock.calls;
+    if (scenario === "기존 구성") {
+      expect(retry).toEqual(original);
+      expect(card.querySelectorAll(".mission-settings-list > li")).toHaveLength(1);
+      expect(card.querySelector(".mission-settings-list strong")?.textContent).toBe("Release team");
+    } else {
+      expect(retry.request_id).not.toBe(original.request_id);
+      expect(retry.template.id).not.toBe(original.template.id);
+      const saved = templates.find(item => item.id === retry.template.id);
+      expect(saved?.role_bindings.find(entry => entry.role === "reviewer")?.primary_binding_id).toBe(second.id);
+      expect(card.querySelector(".mission-settings-list")?.textContent).toContain(second.label);
+    }
+  } finally { ui.unmount(); }
+});
+
 it.each(["ko", "en"] as const)("%s 검증 명령 인수를 공백 구분이나 JSON 배열로 저장하고 짝이 맞지 않는 따옴표를 거부한다", async language => {
   useI18nStore.setState({ language });
   const client=stubDetect(installMockClient());
@@ -662,6 +706,49 @@ it.each(["ko", "en"] as const)("%s 역할 선택에 감지된 모델이 런타�
   } finally { handle.unmount(); }
 });
 
+it("공급자와 모델 변경 후 연결 확인이 실패해도 팀 저장 재시도에서 기존 연결을 재사용한다", async () => {
+  const client=stubDetect(installMockClient(),[
+    {...detectedRuntime("claude",[{id:"opus",efforts:[]}]),version:"2.1.271",grade:"verified",
+      alt_models:[{provider_id:"zai-coding-plan",models:[{id:"glm-5.3",efforts:[]}]}]},
+  ]);
+  const save=vi.spyOn(client,"bindingSave");
+  const probe=vi.spyOn(client,"bindingProbe").mockRejectedValueOnce(new Error("Probe unavailable"));
+  const templateSave=vi.spyOn(client,"templateSave");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const card=handle.container.querySelector("[data-setting-id=missionTeams]")!;
+    const all=fieldIn(card,"missions.settings.allRoles") as HTMLSelectElement;
+    const name=fieldIn(card,"missions.settings.teamName");
+    const submit=buttonIn(card,"missions.settings.saveTeam");
+    setValue(all,[...all.options].find(option=>option.textContent==="opus")!.value);
+    const glm=[...all.options].find(option=>option.textContent==="glm-5.3")!.value;
+    setValue(all,glm);
+    setValue(name,"GLM team");
+    click(card.querySelector("[data-testid=team-experimental-consent]")!);
+    click(submit);await flushAsync();
+
+    expect(handle.container.querySelector("[data-testid=mission-settings-error]")?.textContent).toContain("Probe unavailable");
+    expect(templateSave).not.toHaveBeenCalled();
+    const {bindings}=await client.bindingList();
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]).toMatchObject({provider_id:"zai-coding-plan",model_id:"glm-5.3"});
+    const id=bindings[0].id;
+    expect(name.value).toBe("GLM team");
+    expect(all.value).toBe(glm);
+    expect.soft([...all.options].map(option=>option.value)).toContain(id);
+    expect(submit.disabled).toBe(false);
+
+    click(submit);await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(probe.mock.calls).toEqual([[{binding_id:id}],[{binding_id:id}]]);
+    expect(templateSave).toHaveBeenCalledTimes(1);
+    expect(templateSave.mock.calls[0][0].template.role_bindings).toEqual(teamRoles.map(role=>({role,primary_binding_id:id,fallback_binding_ids:[]})));
+    expect(all.value).toBe(id);
+    expect(handle.container.querySelector("[data-testid=mission-settings-error]")).toBeNull();
+  } finally { handle.unmount(); }
+});
+
 it("새 연결의 추론 강도를 저장하고, 같은 모델을 다시 저장하면 연결을 재사용한다", async () => {
   const client=stubDetect(installMockClient(),[
     {...detectedRuntime("codex",[{id:"gpt-6-astra",efforts:["low","high"]}]),version:"0.154.0"},
@@ -882,10 +969,19 @@ it.each(["ko", "en"] as const)("%s 모델이 광고한 추론 강도를 고르�
     setValue(effort,"high");
     click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
     expect(save.mock.calls[0][0].binding).toMatchObject({model_id:"gpt-6-astra",effort:"high"});
+    const notice = () => handle.container.querySelector("[data-testid=mission-settings-notice]");
+    expect(notice()?.textContent).toBe(t("missions.settings.saved"));
     // The empty option means the runtime default, which is stored as no effort at all.
     setValue(effortSelectIn(handle.container)!,"");
-    click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(notice()).toBeNull();
+    const saveButton = buttonIn(handle.container,"missions.settings.saveModel");
+    click(saveButton);
+    expect(saveButton.disabled).toBe(true);
+    expect(notice()).toBeNull();
+    await flushAsync();
     expect(save.mock.calls[1][0].binding.effort).toBeNull();
+    expect(notice()?.textContent).toBe(t("missions.settings.saved"));
   } finally { handle.unmount(); }
 });
 

@@ -184,14 +184,26 @@ describe("이 터미널만 다시 시도와 목록 갱신의 경합", () => {
     expect(el.querySelector(".automation-target .automation-phase")?.textContent).toContain(t("automation.reason.ai-writing"));
   });
 
-  it("대조: 응답을 기다리는 사이 목록이 그대로면 평소처럼 '재시도 접수'로 알린다", async () => {
-    const listed = rule([failed, idle]);
-    const { el, automationUpdate, retry, answer } = await render(() => listed, () => rule([failed, idle]));
+  it.each([
+    ["AI timeout", "AI 요청을 처리하지 못했습니다."],
+    ["AI request timed out", "AI 응답 시간이 초과됐습니다"],
+    ["provider temporarily unavailable", "AI 공급자가 일시적으로 응답하지 않습니다"],
+  ])("복구 안내에서 원인을 구분하고 목록이 그대로면 재시도 접수를 알린다 (%s)", async (detail, reason) => {
+    const listed = rule([{ ...failed, detail }, idle]);
+    const { el, automationUpdate, retry, answer } = await render(() => listed, () => structuredClone(listed));
+    const options = el.querySelector(".automation-recovery-row button")!;
+    const description = document.getElementById(options.getAttribute("aria-describedby")!)!;
+    expect(description.textContent).toContain("자동 재시도 대기");
+    expect(description.textContent).toContain("다음 시도 예상");
+    expect(description.textContent).toContain(reason);
+    expect(description.textContent).not.toContain(detail);
     await act(async () => { retry.click(); });
     await settle();
     expect(automationUpdate).toHaveBeenCalledTimes(1);
+    expect(automationUpdate.mock.calls[0][0]).toMatchObject({ action: "retry_target", session_id: "sess-a" });
     await act(async () => { answer(); });
     await settle();
+    expect(useAutomationStore.getState().rules[0].spec.writer?.goal).toBe("검토");
     expect(alertText(el)).toBeNull();
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.target.retryRequested"));
     expect(el.querySelector(".automation-target")?.textContent).toContain(t("automation.target.retryQueued"));

@@ -1,6 +1,6 @@
 import { useId, useSyncExternalStore } from "react";
 import { useI18n } from "../../i18n";
-import { LOCAL_HOST_ID, type HostClientManager } from "../bridge/hostClients";
+import { LOCAL_HOST_ID, type HostClientManager, type HostDescriptor } from "../bridge/hostClients";
 export const AUTO_HOST_ID = "__auto__";
 export const AUTO_ARM64_HOST_ID = "__auto_aarch64__";
 export const AUTO_X64_HOST_ID = "__auto_x86_64__";
@@ -37,6 +37,16 @@ export function automaticArchitecture(id: string): "aarch64" | "x86_64" | undefi
   return undefined;
 }
 
+/** 선택 목록과 대기열 모두 이름이 겹칠 때만 주소를, 주소도 겹치면 ID까지 표시한다. */
+export function formatHostLabel(host: HostDescriptor, hosts: readonly HostDescriptor[], reservedLabels: readonly string[]): string {
+  const sameName = hosts.filter((other) => other.name === host.name);
+  const needsAddress = sameName.length > 1 || reservedLabels.includes(host.name);
+  const sameAddress = sameName.some((other) => other.host_id !== host.host_id && other.direct_addr === host.direct_addr);
+  return needsAddress
+    ? `${host.name} — ${host.direct_addr}${sameAddress ? ` (${host.host_id})` : ""}`
+    : host.name;
+}
+
 export function HostSelect({ manager, value, onChange, allowLocal = true, allowAuto = false, disabled = false, ariaLabel }: {
   manager: HostClientManager;
   value: string;
@@ -55,14 +65,7 @@ export function HostSelect({ manager, value, onChange, allowLocal = true, allowA
     ...(allowLocal ? [t("hosts.local")] : []),
     ...(allowAuto ? [t("hosts.auto"), t("hosts.customResources"), `${t("hosts.auto")} · ARM64`, `${t("hosts.auto")} · x86-64`, `${t("hosts.auto")} · CPU × 2`, `${t("hosts.auto")} · GPU × 1`, `${t("hosts.auto")} · RAM 4 GiB`, `${t("hosts.auto")} · Journal 1 GiB`, combinedLabel] : []),
   ];
-  const hostLabel = (host: (typeof hosts)[number]): string => {
-    const sameName = hosts.filter((other) => other.name === host.name);
-    const needsAddress = sameName.length > 1 || reservedLabels.includes(host.name);
-    const sameAddress = sameName.some((other) => other.host_id !== host.host_id && other.direct_addr === host.direct_addr);
-    return needsAddress
-      ? `${host.name} — ${host.direct_addr}${sameAddress ? ` (${host.host_id})` : ""}`
-      : host.name;
-  };
+  const hostLabel = (host: HostDescriptor) => formatHostLabel(host, hosts, reservedLabels);
   const selectedHost = hosts.find((host) => host.host_id === value);
   const label = ariaLabel ?? t("hosts.select");
   const local = value === LOCAL_HOST_ID;

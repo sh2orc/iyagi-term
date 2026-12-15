@@ -35,6 +35,7 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page,
         target.fires++;
         target.last_fired_at_ms = Date.now();
       }
+      if (target.manual_fire) target.manual_fire.status = result === "ok" ? "completed" : "failed";
       client.seedAutomationRules([structuredClone(rule)]);
       await useAutomationStore.getState().refresh(client);
     };

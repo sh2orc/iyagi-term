@@ -222,6 +222,8 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
     ? capabilityGate(numericPolicy, capabilities)
     : { blocked: false, message: null as string | null, blockedLimits: [] };
   const composeErrors = compose && !compose.ok ? compose.errors : [];
+  const cwdError = compose && !compose.ok ? compose.cwdError : undefined;
+  const otherErrors = cwdError ? composeErrors.filter(error => error !== cwdError) : composeErrors;
   const programInvalid = programCheck !== null && !programCheck.ok;
   const canLaunch =
     !!client && !!compose?.ok && !gate.blocked && !launching && !acceptedHostChanged && !programInvalid && budget?.ok !== false && !routingRefused &&
@@ -397,9 +399,12 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
           onChange={(e) => setCwdDraft(e.target.value)}
           placeholder={defaultCwd ? undefined : platformFlag === "windows" ? "D:\\project\\iyagi" : "/home/user/project"}
           aria-label={t("managed.cwdAria")}
-          aria-describedby={showCwdHint ? cwdHintId : undefined}
+          aria-invalid={cwdError ? true : undefined}
+          aria-describedby={cwdError || showCwdHint ? cwdHintId : undefined}
         />
-        {showCwdHint && (
+        {cwdError ? (
+          <small id={cwdHintId} className="workload-notice notice-warn" role="alert">{cwdError}</small>
+        ) : showCwdHint && (
           <small id={cwdHintId} className="muted managed-cwd-hint">
             {t("managed.cwdDefaultHint", { path: launchCwd })}
           </small>
@@ -476,9 +481,9 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
           <pre>{gate.message}</pre>
         </div>
       ) : null}
-      {composeErrors.length > 0 ? (
+      {otherErrors.length > 0 ? (
         <div className="workload-notice notice-warn" role="alert">
-          <pre>{composeErrors.join("\n")}</pre>
+          <pre>{otherErrors.join("\n")}</pre>
         </div>
       ) : null}
       {launchError ? (

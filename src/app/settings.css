@@ -29,6 +29,8 @@
 .settings-nav {
   width: 230px;
   flex: 0 0 auto;
+  /* 위쪽 결과로 이동할 때 고정된 검색창 아래에 선택한 행을 표시한다. */
+  scroll-padding-top: calc(1lh + 24px);
   padding: 20px 12px;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
@@ -98,6 +100,9 @@
 /* ---- 설정 검색 · 그룹 내비게이션 -------------------------------------- */
 
 .settings-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   width: 100%;
   margin-bottom: 12px;
   padding: 7px 9px;
@@ -194,6 +199,15 @@
 /* 스크롤백 메모리 어림 — 컨트롤 아래 작은 안내(2만 줄 초과는 경고색). */
 .setting-scrollback,
 .setting-font-family { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.setting-font-preview {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  line-height: 1.5;
+  letter-spacing: 0.5px;
+  overflow-wrap: anywhere;
+}
 .setting-hint { color: var(--fg-muted); font-size: 12px; max-width: 36ch; text-align: right; }
 .setting-hint-warn { color: var(--warn, #d9a441); }
 
@@ -218,12 +232,13 @@
 .custom-shell-list { list-style: none; margin: 12px 0 0; padding: 0; }
 .custom-shell-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 8px 0;
   border-top: 1px solid var(--border);
 }
-.custom-shell-name { font-weight: 600; }
+.custom-shell-name { font-weight: 600; overflow-wrap: anywhere; }
 .custom-shell-list code { color: var(--fg-muted); overflow-wrap: anywhere; flex: 1; }
 
 @media (max-width: 760px) {

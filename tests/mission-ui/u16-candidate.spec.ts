@@ -22,6 +22,40 @@ async function checkAll(section: Locator): Promise<void> {
   }
 }
 
+test("결과 상세 폭 320~375px에서 긴 파일명과 검증 명령이 있는 요구사항을 가로 스크롤 없이 읽는다", async ({ page }) => {
+  const missionId = await seedAndOpen(page, { agents: 1 });
+  await harnessStageForAcceptance(page, missionId);
+  const filename = "LoginSessionTokenRefreshIntegrationTest.kt";
+  const command = "verifySessionTokenRefreshAfterReauthentication";
+  await page.evaluate(async ({ missionId, filename, command }) => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const mission = client.missions.find(item => item.id === missionId);
+    const { entities } = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
+    const verify = entities.find(entity => entity.kind === "task" && entity.value.kind === "verify");
+    if (!mission || verify?.kind !== "task") throw new Error("Missing verification fixture");
+    const requirements = mission.requirements.map(req => ({ ...req, text: `${filename} 테스트를 통과한다` }));
+    client.seedMissionEntities(missionId, [
+      { kind: "mission", value: { ...mission, requirements } },
+      { kind: "task", value: { ...verify.value, title: `verify: ${command}` } },
+    ]);
+  }, { missionId, filename, command });
+
+  const details = page.getByTestId("result-details");
+  const row = details.getByTestId("req-row");
+  await expect(row).toContainText(filename);
+  await expect(row).toContainText(command);
+  // 600px 이하 창은 모바일 홈으로 전환되므로 200% 확대해 결과 패널의 실효 폭을 맞춘다.
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  for (const width of [320, 360, 375]) {
+    await page.setViewportSize({ width: width * 2, height: 1440 });
+    await expect.poll(() => details.evaluate(el => el.clientWidth)).toBe(width);
+    const overflow = await details.evaluate(el => el.scrollWidth - el.clientWidth);
+    expect(overflow, `${width}px 결과 상세 가로 넘침`).toBeLessThanOrEqual(1);
+    await row.scrollIntoViewIfNeeded();
+    await expect(row).toBeInViewport({ ratio: 0.99 });
+  }
+});
+
 test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 새 후보의 전체 목록으로 돌아간다", async ({ page, browserName }) => {
   const missionId = await seedAndOpen(page, { agents: 1 });
   const { candidateId } = await harnessStageForAcceptance(page, missionId);

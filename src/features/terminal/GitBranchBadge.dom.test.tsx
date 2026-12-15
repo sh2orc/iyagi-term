@@ -50,6 +50,57 @@ const badges = () => Array.from(host.querySelectorAll(".pane-git-branch"), (el) 
 const project = (id: string) => useWorkbenchStore.getState().panes[id].project ?? null;
 
 describe("split pane Git branch badges", () => {
+  it("stops watching visibility when a pending lookup finishes without a badge", async () => {
+    let finish!: (value: GitBranchInfo) => void;
+    const slow = new Promise<GitBranchInfo>(resolve => { finish = resolve; });
+    const invoke = vi.spyOn(tauriIpcAdapter, "invoke").mockReturnValueOnce(slow).mockResolvedValue(main);
+    await render(["a", "/repo"]);
+    await render();
+    await act(async () => finish(main));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick(8_000);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a stale lookup when the app was hidden between badge mounts", async () => {
+    let finish!: (value: GitBranchInfo) => void;
+    const slow = new Promise<GitBranchInfo>(resolve => { finish = resolve; });
+    const invoke = vi.spyOn(tauriIpcAdapter, "invoke").mockReturnValueOnce(slow).mockResolvedValue(main);
+    await render(["a", "/repo"]);
+    await render();
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await render(["b", "/repo"]);
+    await act(async () => finish({ ...main, name: "old-branch" }));
+    expect(badges()).toEqual(["git:main"]);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["hidden", "visible"])("discards a pre-hide lookup completed while %s and shares one fresh lookup", async (phase) => {
+    let finish!: (value: GitBranchInfo) => void;
+    const slow = new Promise<GitBranchInfo>((resolve) => { finish = resolve; });
+    const invoke = vi.spyOn(tauriIpcAdapter, "invoke").mockReturnValueOnce(slow).mockResolvedValue(main);
+    await render(["a", "/repo"], ["b", "/repo"]);
+    hidden = true;
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (phase === "hidden") {
+      await act(async () => finish(detached));
+      expect(badges()).toEqual([]);
+      expect(project("a")).toBeNull();
+    }
+    expect(invoke).toHaveBeenCalledTimes(1);
+    hidden = false;
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (phase === "visible") {
+      expect(invoke).toHaveBeenCalledTimes(1);
+      await act(async () => finish(detached));
+    }
+    expect(badges()).toEqual(["git:main", "git:main"]);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
   it("shares a slow lookup, reuses a fresh result, and refreshes all panes at expiry and on the next poll", async () => {
     let finish!: (value: GitBranchInfo) => void;
     const slow = new Promise<GitBranchInfo>((resolve) => { finish = resolve; });

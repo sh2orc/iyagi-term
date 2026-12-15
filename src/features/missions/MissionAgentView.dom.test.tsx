@@ -184,4 +184,19 @@ describe("MissionAgentView 머리글 목표", () => {
     const line = await headerGoal("로그인 기능을 구현해 주세요.");
     expect(line.textContent).toBe("· 로그인 기능을 구현해 주세요.");
   });
+
+  it("80번째 글자가 자모로 분리된 한글이면 글자를 온전히 보이고 말줄임표를 붙이지 않는다", async () => {
+    const goal = "가".repeat(79) + "한".normalize("NFD");
+    const line = await headerGoal(goal);
+    expect(line.textContent).toBe(`· ${goal}`);
+    expect(line.getAttribute("title")).toBe(goal);
+  });
+
+  it.each(["👩🏽‍💻", "🇰🇷", "e\u0301"])("80번째 글자 %s 전체를 보인 뒤에만 줄임표를 붙인다", async (last) => {
+    const preview = "가".repeat(79) + last;
+    const goal = preview + " 추가 요구 사항";
+    const line = await headerGoal(goal);
+    expect(line.textContent).toBe(`· ${preview}…`);
+    expect(line.getAttribute("title")).toBe(goal);
+  });
 });

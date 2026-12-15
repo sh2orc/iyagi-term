@@ -155,6 +155,43 @@ it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생�
 });
 
 describe("MissionCreate 제출 흐름", () => {
+  it("제출 버튼이 비활성화되기 전에 연속으로 눌러도 목표 업로드와 작업 생성은 한 번만 요청한다", async () => {
+    const client = await configuredClient();
+    const onClose = vi.fn();
+    const ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "검색 결과에 문서 제목 표시");
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      const inspect = client.repositoryInspect.bind(client);
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const inspection = vi.spyOn(client, "repositoryInspect").mockImplementation(async params => {
+        await pending;
+        return inspect(params);
+      });
+      const upload = vi.spyOn(client, "artifactBegin");
+      const create = vi.spyOn(client, "missionCreate");
+
+      act(() => { submit.click(); submit.click(); submit.click(); });
+      expect(submit.disabled).toBe(true);
+      expect(submit.textContent).toBe(t("missions.create.creating"));
+      expect(goal.disabled).toBe(true);
+      expect(create).not.toHaveBeenCalled();
+
+      await act(async () => release());
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(1);
+      expect(inspection).toHaveBeenCalledTimes(1);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("목표 저장에 실패하면 저장소 오류를 알리고 입력한 목표 그대로 다시 제출할 수 있다", async () => {
     const client = await configuredClient();
     vi.spyOn(client, "artifactBegin").mockRejectedValueOnce(
@@ -225,6 +262,46 @@ describe("MissionCreate 제출 흐름", () => {
     );
     expect(onClose).not.toHaveBeenCalled();
     handle.unmount();
+  });
+
+  it.each([
+    ["공백", "   ", "missions.create.goalEmpty"],
+    ["용량 초과", "가".repeat(Math.floor(MISSION_TEXT_MAX_BYTES / 3) + 1), "missions.create.goalTooBig"],
+  ] as const)("목표 제출 오류(%s)는 입력란으로 초점을 돌리고 수정 후 다시 제출할 수 있다", async (_, value, message) => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      setValue(goal, value);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        submit.focus();
+        expect(document.activeElement).toBe(submit);
+        click(submit);
+        const error = query<HTMLElement>(ui, "create-error");
+        expect(error.querySelector('[role="alert"]')?.textContent).toContain(t(message));
+        expect(document.activeElement).toBe(goal);
+        expect(goal.getAttribute("aria-invalid")).toBe("true");
+        expect(document.getElementById(goal.getAttribute("aria-describedby")!)).toBe(error);
+        expect(goal.value).toBe(value);
+        expect(create).not.toHaveBeenCalled();
+      }
+      setValue(goal, value + " ");
+      expect(goal.getAttribute("aria-invalid")).toBe("true");
+      expect(query(ui, "create-error").textContent).toContain(t(message));
+      setValue(goal, "로그인 화면의 안내 문구 수정");
+      expect(goal.hasAttribute("aria-invalid")).toBe(false);
+      expect(goal.hasAttribute("aria-describedby")).toBe(false);
+      expect(query(ui, "create-error")).toBeNull();
+      submit.focus();
+      click(submit);
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      ui.unmount();
+    }
   });
 });
 
@@ -603,6 +680,55 @@ describe("MissionCreate 팀", () => {
 });
 
 describe("MissionCreate 완료 조건·실행 설정", () => {
+  it("여러 필드를 입력해도 사용법은 다시 그리지 않고 언어 변경은 반영한다", async () => {
+    await configuredClient();
+    const i18n = await import("../../i18n");
+    const useI18n = i18n.useI18n;
+    // 사용법이 렌더링될 때 한 번 읽는 제목을 센다. 실제 언어 구독은 유지한다.
+    let guideRenders = 0;
+    vi.spyOn(i18n, "useI18n").mockImplementation(() => {
+      const { language, t } = useI18n();
+      return {
+        language,
+        t(key, params) {
+          if (key === "missions.guide.title") guideRenders++;
+          return t(key, params);
+        },
+      };
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(6);
+      query<HTMLDetailsElement>(ui, "create-requirements").open = true;
+      query<HTMLDetailsElement>(ui, "create-run-settings").open = true;
+      const guide = query<HTMLDetailsElement>(ui, "mission-guide");
+      expect(guide.querySelector("summary")?.textContent).toBe(t("missions.guide.title"));
+      expect(guideRenders).toBeGreaterThan(0);
+      guideRenders = 0;
+      const fields = [
+        [query<HTMLTextAreaElement>(ui, "create-goal"), "설정 저장 오류를 수정하고 재현 절차를 문서화해 주세요."],
+        [query<HTMLInputElement>(ui, "create-req-0"), "다시 열어도 저장한 내용이 유지된다"],
+        [query<HTMLInputElement>(ui, "create-time-limit"), "45"],
+        [query<HTMLInputElement>(ui, "create-cost-cap"), "3.25"],
+      ] as const;
+      for (const [field, text] of fields) {
+        for (let end = 1; end <= text.length; end++) setValue(field, text.slice(0, end));
+      }
+      expect(guideRenders).toBe(0);
+      for (const [field, text] of fields) expect(field.value).toBe(text);
+      const summary = query<HTMLElement>(ui, "create-run-settings-summary").textContent;
+      expect(summary).toContain("45분");
+      expect(summary).toContain(t("missions.create.costCapSummary", { cap: "3.25" }));
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
+
+      act(() => i18n.useI18nStore.setState({ language: "en" }));
+      expect(guide.querySelector("summary")?.textContent).toBe(t("missions.guide.title"));
+    } finally {
+      ui.unmount();
+      i18n.useI18nStore.setState({ language: "ko" });
+    }
+  });
+
   it("완료 조건과 실행 설정은 접혀 있고, 실행 설정 요약에 현재 값을 보인다", async () => {
     await configuredClient();
     const ui = renderUi(<MissionCreate onClose={() => undefined} />);
@@ -617,6 +743,65 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
     );
     expect(runSettings.querySelector("summary")?.textContent).toBe("실행 설정 · 병렬 4 · 시도 2 · 60분 · 비용 상한 없음");
     ui.unmount();
+  });
+
+  it("검증 명령이 없는 저장소로 바꾼 뒤 이전 명령을 명시적으로 해제하고 작업을 생성할 수 있다", async () => {
+    const client = await configuredClient();
+    const { repository_id } = await client.repositoryInspect({ path: "/fixture" });
+    const { command } = await client.verificationSave({
+      request_id: newRequestId(), expected_revision: "0",
+      command: {
+        id: newRequestId(), revision: "0", repository_id, title: "Unit tests", program: "npm", argv: ["test"],
+        cwd_relative: "", timeout_ms: 300000, env_profile_ref: null, allowed_network: false,
+      },
+    });
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    try {
+      await fillRequired(ui);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "Fix login");
+      const repo = query<HTMLInputElement>(ui, "create-repo");
+      blur(repo);
+      await flushAsync();
+      const section = query<HTMLDetailsElement>(ui, "create-requirements");
+      section.open = true;
+      const verification = query<HTMLSelectElement>(ui, "create-req-verification-0");
+      setValue(verification, command.id);
+      expect(verification.value).toBe(command.id);
+      section.open = false;
+
+      setValue(repo, "/other");
+      blur(repo);
+      await flushAsync();
+      click(query<HTMLButtonElement>(ui, "create-submit"));
+      await flushAsync(30);
+      expect(create).not.toHaveBeenCalled();
+      expect(verification.disabled).toBe(false);
+      expect(verification.value).toBe(command.id);
+      expect(verification.selectedOptions[0]?.textContent).toBe(t("missions.create.verificationUnavailable"));
+      expect([...verification.options].find(option => option.value === "")).toMatchObject({
+        disabled: false, textContent: t("missions.create.clearVerification"),
+      });
+      expect(verification.getAttribute("aria-invalid")).toBe("true");
+      expect(section.open).toBe(true);
+      const warning = document.getElementById(verification.getAttribute("aria-describedby")!);
+      expect(warning?.textContent).toContain(t("missions.create.verificationInvalid"));
+      expect(upload).not.toHaveBeenCalled();
+
+      setValue(verification, "");
+      expect(verification.hasAttribute("aria-invalid")).toBe(false);
+      expect(verification.hasAttribute("aria-describedby")).toBe(false);
+      expect(warning?.isConnected).toBe(false);
+      click(query<HTMLButtonElement>(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).toMatchObject({
+        repository_path: "/other",
+        requirements: [{ text: "Required outcome", verification_ids: [] }],
+        policy: { allowed_verification_ids: [] },
+      });
+    } finally { ui.unmount(); }
   });
 
   it("완료 조건을 비우면 목표 첫 줄(200자)로 사용자 확인 조건 하나를 보낸다", async () => {
@@ -654,6 +839,32 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
     ]);
     ui.unmount();
   });
+
+  it.each([["99", 12], ["3.7", 3], ["0", 1]] as const)(
+    "할 일당 최대 시도 %s를 정수 한도에 맞춰 입력·요약·생성 요청·저장 상태에 반영한다",
+    async (input, expected) => {
+      const client = await configuredClient();
+      const create = vi.spyOn(client, "missionCreate");
+      const stopSync = startMissionSync(client);
+      const ui = renderUi(<MissionCreate onClose={() => undefined} />);
+      try {
+        await fillRequired(ui);
+        const attempts = [...ui.container.querySelectorAll("label")]
+          .find(label => label.textContent?.includes("할 일당 최대 시도"))!.querySelector("input")!;
+        setValue(attempts, input);
+        setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "시도 횟수 확인");
+        click(query<HTMLButtonElement>(ui, "create-submit"));
+        await flushAsync(60);
+        expect(create.mock.calls[0][0].policy.max_attempts_per_task).toBe(expected);
+        expect(attempts.value).toBe(String(expected));
+        expect(query(ui, "create-run-settings-summary").textContent).toContain(`시도 ${expected} ·`);
+        expect(useMissionStore.getState().missions[client.missions[0].id].policy.max_attempts_per_task).toBe(expected);
+      } finally {
+        ui.unmount();
+        stopSync();
+      }
+    },
+  );
 
   it("시간 제한은 분으로 받아 ms로 보낸다", async () => {
     const client = await configuredClient();

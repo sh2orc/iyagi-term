@@ -95,3 +95,59 @@ test("품질 순위는 열 때만 조회하고 키보드로 다음 페이지를 
   await panel.getByRole("button", { name: "이전 페이지" }).press("Enter");
   await expect(panel.getByRole("listitem")).toHaveCount(20);
 });
+
+test("품질 순위가 목록 갱신보다 먼저 21개가 되면 표시한 순위의 버전으로 다음 페이지를 한 번만 읽는다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const gate = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const history = Array.from({ length: 21 }, (_, i) => ({
+      rule_id: "rule-" + String(i + 1).padStart(2, "0"), name: "규칙 " + (i + 1), at_ms: i + 1,
+      change: "paused" as const, reason_code: "ai-approval", session_id: "s",
+      audit: { proposal_id: "p" + i, submit: true, trigger: "manual" },
+    }));
+    // 상위 목록은 직전 조회 결과를 유지하고, 순위 조회는 새 기록까지 읽는다.
+    client.seedAutomationRules([], history.slice(0, 20));
+    const previous = await client.automationList();
+    client.automationList = async () => previous;
+    client.seedAutomationRules([], history);
+    const read = client.automationQuality.bind(client);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const requests: { offset: number; revision?: string }[] = [];
+    let firstRevision: string;
+    client.automationQuality = async (offset = 0, revision) => {
+      requests.push({ offset, revision });
+      if (offset) await wait;
+      const result = await read(offset, revision);
+      if (offset === 0) firstRevision = result.revision;
+      return result;
+    };
+    return { release, requests, firstRevision: () => firstRevision };
+  });
+  await page.locator(".automation-button").click();
+  const panel = page.locator(".automation-quality");
+  const status = panel.getByRole("status");
+  const next = panel.getByRole("button", { name: "다음 페이지" });
+  const prev = panel.getByRole("button", { name: "이전 페이지" });
+  const rows = panel.getByRole("listitem");
+  await panel.locator(":scope > summary").press("Enter");
+  await expect(status).toHaveText("규칙 21개 중 1–20번째");
+  await expect(rows).toHaveCount(20);
+  await next.press("Enter");
+  await expect(status).toContainText("불러오는 중");
+  await expect(next).toBeDisabled();
+  await expect(prev).toBeDisabled();
+  await expect(rows).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  const firstRevision = await gate.evaluate(g => g.firstRevision());
+  expect(await gate.evaluate(g => g.requests[1])).toEqual({ offset: 20, revision: firstRevision });
+  await gate.evaluate(g => g.release());
+  await expect(status).toHaveText("규칙 21개 중 21–21번째");
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("규칙 21");
+  await expect(next).toBeDisabled();
+  await prev.press("Enter");
+  await expect(status).toHaveText("규칙 21개 중 1–20번째");
+  expect(await gate.evaluate(g => g.requests.map(r => r.offset))).toEqual([0, 20, 0]);
+});

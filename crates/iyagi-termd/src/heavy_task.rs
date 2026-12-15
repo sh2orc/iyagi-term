@@ -25,7 +25,17 @@ const NODE_TOOLS: &[(&str, &[&str])] = &[
 ];
 
 /// 다음 인수를 값으로 쓰는 node 플래그 — 그 값을 시작 파일로 읽지 않는다.
-const NODE_VALUE_FLAGS: &[&str] = &["-r", "--require", "--import", "--loader"];
+const NODE_VALUE_FLAGS: &[&str] = &[
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "-C",
+    "--conditions",
+    "--env-file",
+    "--env-file-if-exists",
+];
 
 /// 이만큼 CPU를 쓰면 일하는 중이다. 파일 변경을 기다리는 `vitest --watch`나 빌드
 /// 잠금을 기다리는 cargo는 이름이 같아도 0에 가깝다.
@@ -223,6 +233,29 @@ mod tests {
     }
 
     #[test]
+    fn node_option_values_do_not_hide_a_busy_build() {
+        for (flag, value) in [
+            ("--conditions", "development"),
+            ("-C", "development"),
+            ("--env-file", ".env"),
+            ("--env-file-if-exists", ".env.local"),
+            ("--experimental-loader", "/p/loader.mjs"),
+        ] {
+            let cmd = [
+                "node",
+                flag,
+                value,
+                "/p/node_modules/typescript/bin/tsc",
+                "-b",
+            ];
+            let tool = heavy_tool(&process("/opt/node", &cmd));
+            let mut watch = HeavyWatch::default();
+            assert_eq!(watch.observe_cpu(tool, Some(1.0)), None);
+            assert_eq!(watch.observe_cpu(tool, Some(1.0)), Some("tsc"), "{cmd:?}");
+        }
+    }
+
+    #[test]
     fn names_in_arguments_and_look_alikes_are_not_builds() {
         for (exe, cmd) in [
             ("/usr/bin/vim", &["vim", "cargo"][..]),
@@ -232,6 +265,7 @@ mod tests {
             ("/u/.cargo/bin/cargo-watch", &["cargo-watch", "-x", "test"]),
             ("/opt/claude", &["claude", "run cargo test"]),
             ("/opt/node", &["node", "/p/server.js", "vitest"]),
+            ("/opt/node", &["node", "-C", "jest", "/p/app.js"]),
             ("/opt/node", &["node", "/p/vitest.config.mjs"]),
             ("/opt/node", &["node", "-r", "/p/node_modules/.bin/vitest"]),
             ("/opt/node", &["node"]),

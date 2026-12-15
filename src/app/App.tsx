@@ -66,10 +66,15 @@ export function App(): JSX.Element {
   const { language, t } = useI18n();
   const [home, setHome] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
+  const [homeAttempt, setHomeAttempt] = useState(0);
+  const [homeSlow, setHomeSlow] = useState(false);
   const [width, setWidth] = useState(() => typeof window === "undefined" ? 1024 : window.innerWidth);
   const platform = currentPlatform();
-  // 회전 중에도 열어 둔 팔레트·프로젝트·자동 입력 화면과 대상 세션을 유지한다. Android는 항상 모바일 전용이다.
-  const keepWorkbench = useWorkbenchStore(state => state.page === "automation" || state.modal?.kind === "palette" || state.modal?.kind === "projects");
+  // 회전 중에도 열린 화면과 미션 목록에서 선택한 작업·작성 패널을 유지한다. Android는 항상 모바일 전용이다.
+  const keepWorkbench = useWorkbenchStore(state => state.page === "automation" || state.modal?.kind === "palette" ||
+    state.modal?.kind === "projects" || state.modal?.kind === "mission-list" ||
+    (state.page === "terminal" && (state.missionCreate !== null ||
+      state.tabs.some(tab => tab.id === state.activeTabId && tab.kind === "mission"))));
   const mobile = isMobileLayout(width, platform) && (platform === "android" || !keepWorkbench);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
@@ -83,12 +88,14 @@ export function App(): JSX.Element {
   useEffect(() => {
     if (mobile || !isTauri() || home !== undefined || error !== null) return;
     let active = true;
+    setHomeSlow(false);
+    const timer = setTimeout(() => setHomeSlow(true), 5_000);
     void homeDir().then(
       (path) => { if (active) setHome(path); },
       (cause: unknown) => { if (active) setError(String(cause)); },
     );
-    return () => { active = false; };
-  }, [home, error, mobile]);
+    return () => { active = false; clearTimeout(timer); };
+  }, [home, error, mobile, homeAttempt]);
   if (mobile) return (
     <Suspense fallback={<main className="app-startup" role="status">{t("agentSessions.loading")}</main>}>
       <MobileApp manager={hosts} />
@@ -98,11 +105,16 @@ export function App(): JSX.Element {
   if (isTauri() && home === undefined) {
     return (
       <main className="app-startup">
-        {error === null ? <p role="status">{t("app.startup.loadingHome")}</p> : (
-          <>
-            <p role="alert">{t("app.startup.homeError", { reason: error })}</p>
-            <button type="button" onClick={() => setError(null)}>{t("app.startup.retry")}</button>
-          </>
+        {error === null ? (
+          <p role="status">{t(homeSlow ? "app.startup.slowHome" : "app.startup.loadingHome")}</p>
+        ) : (
+          <p role="alert">{t("app.startup.homeError", { reason: error })}</p>
+        )}
+        {(error !== null || homeSlow) && (
+          <button type="button" onClick={() => {
+            setError(null);
+            setHomeAttempt(attempt => attempt + 1);
+          }}>{t("app.startup.retry")}</button>
         )}
       </main>
     );

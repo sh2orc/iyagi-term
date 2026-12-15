@@ -653,7 +653,7 @@ input[type="checkbox"]:focus-visible {
 /* A split node is always a flex child of .split-root or .pane-slot; without
    grow it stays at its content width instead of filling the whole area. */
 .split {
-  flex: 1 1 auto;
+  flex: 1 0 auto;
 }
 
 .split-row {
@@ -829,7 +829,8 @@ input[type="checkbox"]:focus-visible {
   color: var(--fg-muted);
 }
 
-.pane-detached-announcement {
+.pane-detached-announcement,
+.toast-repeat {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -976,6 +977,18 @@ input[type="checkbox"]:focus-visible {
 .layout-editor-button {
   white-space: nowrap;
 }
+
+.pane-kimi-handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.pane-kimi-handoff > span { flex: 1 1 18rem; min-width: 0; overflow-wrap: anywhere; }
+.pane-kimi-handoff > button { font-size: inherit; padding: 3px 8px; }
 
 .pane-body {
   position: relative;
@@ -1316,6 +1329,9 @@ input[type="checkbox"]:focus-visible {
 
 .graph-drawer {
   flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  max-height: 45vh;
   background: var(--bg-panel);
   border-top: 1px solid var(--border);
   padding: 6px 10px;
@@ -1323,6 +1339,7 @@ input[type="checkbox"]:focus-visible {
 
 .graph-grid {
   display: grid;
+  overflow-y: auto;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 8px;
 }
@@ -1503,8 +1520,8 @@ input[type="checkbox"]:focus-visible {
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 6px;
-  min-width: 380px;
-  max-width: 640px;
+  min-width: min(380px, calc(100vw - 24px));
+  max-width: min(640px, calc(100vw - 24px));
   max-height: 70vh;
   overflow: auto;
   padding: 12px 14px;
@@ -1842,12 +1859,23 @@ input[type="checkbox"]:focus-visible {
   border-radius: 4px;
   padding: 0;
   z-index: 30;
-  max-width: 380px;
+  max-width: min(380px, calc(100vw - 32px));
+}
+
+.toast[role="status"] {
+  /* 자동 입력 화면의 하단 76px과 위쪽 여백을 남긴다. 검토 중에는 더 낮은 높이 제한을 따른다. */
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 96px);
 }
 
 .toast-dismiss {
   display: block;
   width: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   padding: 8px 12px;
   border: 0;
   background: transparent;
@@ -1977,6 +2005,8 @@ input[type="checkbox"]:focus-visible {
   right: 0;
   z-index: 30;
   min-width: 260px;
+  max-height: calc(100vh - var(--header-h) - 8px);
+  overflow-y: auto;
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -2056,8 +2086,20 @@ input[type="checkbox"]:focus-visible {
 }
 
 /* 시작 터미널 선택 대화상자(첫 실행/기본 미지정) */
+.modal[data-kind="shell-select"],
+.shell-select {
+  display: flex;
+  flex-direction: column;
+}
+
 .shell-select {
   min-width: 320px;
+  min-height: 0;
+}
+
+@media (max-height: 520px) {
+  .modal-backdrop:has(.shell-select) { padding-top: 4vh; }
+  .modal[data-kind="shell-select"] { max-height: 92vh; }
 }
 
 .shell-select h2 {
@@ -2070,10 +2112,15 @@ input[type="checkbox"]:focus-visible {
   flex-direction: column;
   gap: 4px;
   margin-top: 10px;
+  /* 셸을 고르면 즉시 실행되므로 기본 저장 여부와 취소는 선택 전에 보여야 한다. */
+  min-height: 4rem;
+  overflow-y: auto;
 }
 
 .shell-select-item {
   display: flex;
+  flex-shrink: 0;
+  outline-offset: -2px;
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
@@ -2473,6 +2520,10 @@ input[type="checkbox"]:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.notif-item > button:focus-visible .notif-title {
+  -webkit-line-clamp: unset;
+}
+
 .notif-at {
   color: var(--fg-muted, #9aa0aa);
   font-size: 11px;
@@ -2745,6 +2796,12 @@ input[type="checkbox"]:focus-visible {
   18% { opacity: 1; transform: translateY(-118%) scale(1); }
   70% { opacity: 1; transform: translateY(-118%) scale(1); }
   100% { opacity: 0; transform: translateY(-135%) scale(0.95); }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* 두 입력 전환 경로 모두 animationend에서 풍선을 지우므로 표시 시간은 유지한다. */
+  @keyframes ime-mode-balloon {
+    from, to { transform: translateY(-118%); }
+  }
 }
 
 /* Service colors, with readable light-theme variants for small title text. */

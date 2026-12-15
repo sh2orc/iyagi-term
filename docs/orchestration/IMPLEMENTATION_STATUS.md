@@ -932,3 +932,11 @@
 - 동의 철회는 `experimental_consent_withdrawn`(CAPABILITY_UNSUPPORTED) reason_code로 거절한다(`experimental_version_mismatch` 대체; 01 §reason_code 표·11 §3.4). UI 근거 줄은 자가 진단을 "안 함"(runs만 있음)과 "실패"(`local_probe_failed`)로 구분해 후자는 `프로토콜 확인 실패`로 표시한다.
 - `python3 docs/orchestration/verify_spec.py`만 실행해 문서 링크·07-tickets.md의 O01–O21 존재·06-verification.md의 E/W/U 사례·SQL 제약을 검사했고 통과했다(`git diff --check`도 통과). 이 검사는 문서 정합성만 확인하며 코드나 UI 동작을 검증하지 않는다.
 - 이 PC(macOS)에 설치된 실제 Codex 0.155.0·Claude 2.1.276·OpenCode 1.18.30으로 로컬 자가 진단·실행 관측을 아직 한 번도 실행하지 않았다. 라이브 probe 실행과 결과 확인은 남은 작업이다.
+
+### 릴리스 빌드 AI 작업 게이트 개방 (2026-12-15, 미검증)
+
+- 원인: 0.1.39 릴리스 앱에서 설정 → AI 작업이 빠른 설정과 모델 목록 자리에 `CAPABILITY_UNSUPPORTED: mission orchestration is disabled on this daemon`을 보였다. `config.rs`의 `missions_gate_default`가 `cfg!(debug_assertions)`로 릴리스 빌드를 꺼 두었고(프로토콜 선언과 `MissionService`가 없다), 설정 그룹은 진입점과 달리 그 게이트를 따르지 않았다.
+- 변경: 게이트를 모든 빌드에서 기본 on으로 했다. `IYAGI_MISSION_PROTOCOL=0`은 어느 빌드에서나 끈다. `mission_rpc`의 `gate_off_answers_capability_unsupported_and_terminals_work`가 그 경로를 고정한다. 선언 값은 그대로 `mission_protocol: 1`이고, 역할별·연결별 capability gate와 실험적 연결 동의는 바꾸지 않았다. 모델 호출은 사용자가 AI 작업을 만들고 시작할 때만 일어난다.
+- O18(실제 호환성과 출시 증거)의 판정을 통과한 것으로 표시하지 않는다. 사용자가 설정 화면의 오류를 이유로 연 것이라 플래그만 먼저 켰고, 아래는 그대로 열어 둔다. 다른 CLI/OS/인증 조합의 실제 모델 증거, Windows 네이티브 복구, Linux cgroup 위임 없는 환경의 실행·복구, 세 OS 릴리스 빌드에서의 종단 확인, fmt gate 때문에 CI에서 돌지 않는 Rust 시험.
+- 검증: 빌드 지시가 없어 cargo를 돌리지 않았다. 한 일은 `rustfmt --check`(차이 0)과 위 경로의 대조뿐이다. 릴리스 빌드의 데몬이 `mission_protocol`을 선언하는지는 다음 릴리스 빌드에서 확인해야 한다.
+- 앱을 갱신한 뒤에도 옛 데몬 프로세스가 살아 있으면 프로토콜이 없다. 설정 → 일반의 백그라운드 실행 관리자(데몬)에서 다시 시작한 뒤 설정 → AI 작업을 열어야 한다.

@@ -186,6 +186,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const ui = useMissionUiStore((s) => s.perMission[missionId]);
   const patchUi = useMissionUiStore((s) => s.patchUi);
   const selectTaskInUi = useMissionUiStore((s) => s.selectTask);
+  const selectTeamTask = useCallback((taskId: string) => selectTaskInUi(missionId, taskId), [missionId, selectTaskInUi]);
   const autoSelectTask = useMissionUiStore((s) => s.autoSelectTask);
   const openTaskDetail = useMissionUiStore((s) => s.openTaskDetail);
   const chooseRightPane = useMissionUiStore((s) => s.chooseRightPane);
@@ -458,7 +459,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
               selectedTaskId={rightPane === "detail" ? effectiveUi.selectedTaskId : null}
               filter={effectiveUi.filter}
               search={effectiveUi.search}
-              onSelectTask={(taskId) => selectTaskInUi(missionId, taskId)}
+              onSelectTask={selectTeamTask}
               onFilterChange={(filter) => patchUi(missionId, { filter })}
               onSearchChange={(search) => patchUi(missionId, { search })}
             />
@@ -466,6 +467,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
         ) : null}
         {showContent ? (
           <main className="mission-workspace-content" data-testid="right-bottom" tabIndex={-1}
+            aria-label={rightPane === "detail" ? selectedTaskLive?.title : undefined}
             onKeyDown={(event) => {
               if (mode === "narrow" && rightPane === "detail" && event.key === "Escape" && !event.defaultPrevented) {
                 event.preventDefault();
@@ -496,7 +498,11 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
                   ) : null}
                 </div>
                 {selectedTaskLive ? runDetail(selectedTaskLive) : (
-                  <p className="muted mission-detail-empty">{t("missions.detail.noSelection")}</p>
+                  <p className="muted mission-detail-empty">
+                    {mission.state === "draft"
+                      ? t("missions.draft.empty", { start: t("missions.draft.start") })
+                      : t("missions.detail.noSelection")}
+                  </p>
                 )}
               </>
             )}
@@ -550,9 +556,15 @@ function SyncNotice(props: {
       </div>
     );
   }
+  const error = missionError(t, syncErrorCause(props.error));
+  // 커서 반복처럼 RPC 코드가 없는 조회 실패도 새 스냅샷으로 다시 시작할 수 있다.
   return (
     <div className="mission-sync-error" data-testid="sync-error">
-      <MissionErrorNotice error={missionError(t, syncErrorCause(props.error))} onRetry={retry} onAction={props.onAction} />
+      <MissionErrorNotice
+        error={error.code === null && error.action === null ? { ...error, action: "retry" } : error}
+        onRetry={retry}
+        onAction={props.onAction}
+      />
     </div>
   );
 }
@@ -604,6 +616,38 @@ function MissionHeader(props: {
   const terminal = TERMINAL_MISSION_STATES.has(mission.state);
   const settling = mission.state === "stopping" || mission.state === "pausing";
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const controlButton = useRef<HTMLButtonElement>(null);
+  const openAtEnd = useRef(false);
+  const enterMenu = useCallback((menu: HTMLDivElement | null) => {
+    if (!menu) return;
+    const items = menu.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
+    (items[openAtEnd.current ? items.length - 1 : 0] ?? menu).focus();
+  }, []);
+
+  const menuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (event.key === "Escape" || event.key === "Tab") {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      // Tab은 메뉴 단추 위치에서 브라우저의 다음·이전 초점으로 이어진다.
+      controlButton.current?.focus();
+      setMenuOpen(false);
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    if (!items.length) return;
+    const current = items.findIndex(item => item === document.activeElement);
+    let next = 0;
+    if (event.key === "End") next = items.length - 1;
+    if (event.key === "ArrowUp") next = current <= 0 ? items.length - 1 : current - 1;
+    if (event.key === "ArrowDown") next = (current + 1) % items.length;
+    items[next].focus();
+  };
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -611,7 +655,7 @@ function MissionHeader(props: {
       if (!menuRef.current?.contains(event.target as globalThis.Node)) setMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) setMenuOpen(false);
     };
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
@@ -678,29 +722,26 @@ function MissionHeader(props: {
     setBusy(true);
     setError(null);
     try {
-      let cancelledRevision: string | null = null;
-      if ((useMissionStore.getState().missions[mission.id] ?? mission).state === "draft") {
-        const cancelled = await mutateWithResync(mission.id, (current) =>
-          current.state === "draft"
-            ? client.missionControl({
-                request_id: newRequestId(),
-                mission_id: current.id,
-                expected_revision: current.revision,
-                action: "cancel",
-              })
-            : null,
-        );
-        cancelledRevision = cancelled.revision;
-        await useMissionStore.getState().syncMission(mission.id);
-      }
+      // 확인 후에도 초안인 작업을 직접 중단한 경우에만 보관한다.
+      const cancelled = await mutateWithResync(mission.id, (current) =>
+        current.state === "draft"
+          ? client.missionControl({
+              request_id: newRequestId(),
+              mission_id: current.id,
+              expected_revision: current.revision,
+              action: "cancel",
+            })
+          : null,
+      );
+      await useMissionStore.getState().syncMission(mission.id);
       await mutateWithResync(mission.id, (current) => {
         if (current.archived_at !== null) return null;
-        const stale = cancelledRevision !== null && BigInt(current.revision) < BigInt(cancelledRevision);
-        if (!stale && !TERMINAL_MISSION_STATES.has(current.state)) return null;
+        const stale = BigInt(current.revision) < BigInt(cancelled.revision);
+        if (!stale && current.state !== "cancelled") return null;
         return client.missionControl({
           request_id: newRequestId(),
           mission_id: current.id,
-          expected_revision: stale && cancelledRevision !== null ? cancelledRevision : current.revision,
+          expected_revision: stale ? cancelled.revision : current.revision,
           action: "archive",
         });
       });
@@ -746,7 +787,8 @@ function MissionHeader(props: {
     if (action === null) return;
     if (action === "delete-draft") {
       setError(null);
-      setConfirm("delete-draft");
+      if (draft) setConfirm("delete-draft");
+      else if (mission.state === "cancelled" && mission.archived_at === null) setConfirm("archive");
       return;
     }
     // 중단·보관은 다시 확인을 받는다.
@@ -772,19 +814,32 @@ function MissionHeader(props: {
       </div>
       <div className="mission-header-actions" ref={menuRef}>
         <button
+          ref={controlButton}
           type="button"
           className="mission-control-button"
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           disabled={terminal || props.disconnected}
           title={terminal ? t("missions.control.disabledTerminal") : props.disconnected ? t("missions.control.offline") : undefined}
-          onClick={() => setMenuOpen(!menuOpen)}
+          onKeyDown={event => {
+            if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+              event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            event.preventDefault();
+            openAtEnd.current = event.key === "ArrowUp";
+            setMenuOpen(true);
+          }}
+          onClick={() => {
+            openAtEnd.current = false;
+            setMenuOpen(!menuOpen);
+          }}
           data-testid="mission-control"
         >
           {t("missions.page.controlMenu")} ▾
         </button>
         {menuOpen ? (
-          <div className="mission-control-menu" role="menu" data-testid="mission-control-menu">
+          <div className="mission-control-menu" role="menu" data-testid="mission-control-menu"
+            ref={enterMenu} tabIndex={-1} aria-label={t("missions.page.controlMenu")} onKeyDown={menuKeys}>
             {settling ? (
               <>
                 <div className="mission-control-waiting" role="menuitem" aria-disabled="true" data-testid="control-waiting">
@@ -937,7 +992,7 @@ function MissionHeader(props: {
             </button>
           </>
         ) : null}
-        {confirm === "delete-draft" ? (
+        {draft && confirm === "delete-draft" ? (
           <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`draft-delete-title-${mission.id}`}
             aria-describedby={`draft-delete-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-draft-delete-confirm">
             <h4 id={`draft-delete-title-${mission.id}`}>{t("missions.draft.deleteTitle")}</h4>

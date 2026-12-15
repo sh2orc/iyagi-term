@@ -30,6 +30,8 @@ test("위로 올라가 있는 동안 온 출력을 알리고, 누르면 맨 아�
   const sessionId = (await firstSession(page))!;
   const terminal = page.locator(".terminal-view").first();
   const button = page.getByRole("button", { name: "새 출력 ↓" });
+  const announcement = page.locator(".new-output-sr-only");
+  await expect(announcement).toHaveText("");
 
   // 맨 아래에서 흐르는 출력에는 뜨지 않는다.
   await emit(page, sessionId, lines(1, 150));
@@ -45,6 +47,7 @@ test("위로 올라가 있는 동안 온 출력을 알리고, 누르면 맨 아�
     await emit(page, sessionId, lines(next++, 1));
     await expect(button).toBeVisible({ timeout: 500 });
   }).toPass();
+  await expect(announcement).toHaveText("새 출력 ↓");
   // 오른쪽 아래, pane 안에 놓인다.
   const pill = (await button.boundingBox())!;
   expect(pill.x + pill.width).toBeLessThanOrEqual(box.x + box.width);
@@ -53,6 +56,7 @@ test("위로 올라가 있는 동안 온 출력을 알리고, 누르면 맨 아�
 
   await button.click();
   await expect(button).toHaveCount(0);
+  await expect(announcement).toHaveText("");
   await expect.poll(() => page.evaluate(() => document.activeElement?.classList.contains("xterm-helper-textarea") ?? false)).toBe(true);
 
   // 올라가기만 하고 출력이 없으면 뜨지 않는다. 손으로 맨 아래까지 굴려 돌아와도 사라진다 — 버튼 위에서
@@ -62,8 +66,10 @@ test("위로 올라가 있는 동안 온 출력을 알리고, 누르면 맨 아�
   await expect(button).toHaveCount(0);
   await emit(page, sessionId, lines(next++, 1));
   await expect(button).toBeVisible();
+  await expect(announcement).toHaveText("새 출력 ↓");
   await expect(async () => {
     await page.mouse.wheel(0, 2000);
     await expect(button).toHaveCount(0, { timeout: 300 });
   }).toPass();
+  await expect(announcement).toHaveText("");
 });

@@ -259,16 +259,31 @@ export function selectAutoSelectTaskId(state: MissionStoreState, missionId: stri
   return (lead ?? running[0])?.id ?? null;
 }
 
+// 결정 목록이 교체될 때만 색인을 다시 만들고 모든 시스템 메시지가 공유한다.
+const answersBySnapshot = new WeakMap<MissionStoreState["decisions"], Map<string, Map<string, Decision>>>();
+
 /** 이 메시지를 답변 기록으로 남긴 결정(시스템 메시지 → 결정 카드). */
 export function selectDecisionByAnswerMessage(
   state: MissionStoreState,
   missionId: string,
   messageId: string,
 ): Decision | null {
-  for (const decision of Object.values(state.decisions)) {
-    if (decision.mission_id === missionId && decision.answer_message_id === messageId) return decision;
+  let index = answersBySnapshot.get(state.decisions);
+  if (!index) {
+    index = new Map();
+    for (const decision of Object.values(state.decisions)) {
+      const id = decision.answer_message_id;
+      if (id == null) continue;
+      let answers = index.get(decision.mission_id);
+      if (!answers) {
+        answers = new Map();
+        index.set(decision.mission_id, answers);
+      }
+      if (!answers.has(id)) answers.set(id, decision);
+    }
+    answersBySnapshot.set(state.decisions, index);
   }
-  return null;
+  return index.get(missionId)?.get(messageId) ?? null;
 }
 
 /**

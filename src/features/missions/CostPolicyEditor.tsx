@@ -35,10 +35,10 @@ type LimitField = "active" | "starts" | "repair" | "attempts" | "parallel" | "co
 
 const unitMs = (unit: TimeUnit): number => (unit === "hours" ? HOUR_MS : MINUTE_MS);
 
-/** ms → 입력칸 문자열(해당 단위, 소수는 최대 2자리). */
+/** 시간 단위로 소수 7자리까지 표시하면 반올림 오차가 최대 0.18ms여서 저장 시 원래 ms로 돌아온다. */
 function msToUnitText(ms: number, unit: TimeUnit): string {
   const value = ms / unitMs(unit);
-  return Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100);
+  return String(Math.round(value * 1e7) / 1e7);
 }
 
 /** 정수 한도를 [min, max]로 맞춘다. 정수가 아니면 null. */
@@ -64,7 +64,9 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
   const titleId = useId();
   const stored = useMissionStore((s) => s.missions[props.mission.id]);
   const mission = stored ?? props.mission;
-  const initial = useRef(mission.policy).current;
+  const policy = mission.policy;
+  const previousPolicy = useRef(policy);
+  const initial = previousPolicy.current;
   const liveRuns = useMissionStore((s) => selectLiveRunCount(s, mission.id));
   const maxRepairCycle = useMissionStore((s) => {
     let max = 0;
@@ -98,6 +100,24 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
   const [error, setError] = useState<MissionUiError | null>(null);
   const editable = EDITABLE_STATES.includes(mission.state);
   const dirty = Object.values(touched).some(Boolean);
+
+  // 동기화로 바뀐 필드만 갱신한다. 저장 응답보다 늦게 도착하는 정책이 편집값을 되돌리지 않도록 한다.
+  useEffect(() => {
+    const prev = previousPolicy.current;
+    if (prev === policy) return;
+    previousPolicy.current = policy;
+    if (!touched.active && prev.active_time_limit_ms !== policy.active_time_limit_ms) {
+      setActiveText(msToUnitText(Number(policy.active_time_limit_ms), unit));
+    }
+    if (!touched.starts && prev.max_automatic_starts !== policy.max_automatic_starts) setStartsText(String(policy.max_automatic_starts));
+    if (!touched.repair && prev.max_repair_cycles !== policy.max_repair_cycles) setRepairText(String(policy.max_repair_cycles));
+    if (!touched.attempts && prev.max_attempts_per_task !== policy.max_attempts_per_task) setAttemptsText(String(policy.max_attempts_per_task));
+    if (!touched.parallel && prev.max_parallel_runs !== policy.max_parallel_runs) setParallelText(String(policy.max_parallel_runs));
+    if (!touched.cost && prev.max_cost_usd_micros !== policy.max_cost_usd_micros) {
+      setCostText(policy.max_cost_usd_micros === null ? "" : microsToDollars(BigInt(policy.max_cost_usd_micros)));
+    }
+    if (!touched.unknown && prev.unknown_cost !== policy.unknown_cost) setUnknown(policy.unknown_cost);
+  }, [policy, touched, unit]);
 
   useEffect(() => {
     if (validation) invalidInput.current?.focus();
@@ -195,7 +215,6 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
   };
 
   const disabled = busy || !editable;
-  const policy = mission.policy;
   const validationProps = (field: LimitField) => validation?.field === field
     ? { ref: invalidInput, "aria-invalid": true, "aria-describedby": validationId }
     : {};

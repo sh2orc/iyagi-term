@@ -15,6 +15,7 @@ export function draftRisks(text: string) {
 const labels = {
   ko: {
     title: "위험한 명령 확인", cancel: "취소하고 편집", confirm: "위험을 확인하고 입력",
+    command: "입력할 명령",
     note: "Enter는 보내지 않지만 터미널에서 입력 즉시 동작할 수 있습니다.",
     delete: "파일이나 폴더를 삭제하면 복구하기 어려울 수 있습니다.",
     disk: "디스크 데이터나 파일 시스템을 덮어쓸 수 있습니다.",
@@ -28,6 +29,7 @@ const labels = {
   },
   en: {
     title: "Confirm risky command", cancel: "Cancel and edit", confirm: "Accept risk and insert",
+    command: "Command to insert",
     note: "Enter will not be sent, but the terminal may act on input immediately.",
     delete: "Deleted files or directories may be difficult to recover.",
     disk: "This may overwrite disk data or a file system.",
@@ -63,7 +65,9 @@ export function DraftRiskDialog({ label, confirmation, onCancel, onConfirm }: {
     <dialog ref={ref} role="alertdialog" className="automation-draft-review"
       aria-labelledby={id} aria-describedby={description} {...confirmationKeys(onCancel)}>
       <h2 id={id}>{copy.title} · {label}</h2>
-      <pre tabIndex={0} id={id + "-command"}>{confirmation.text}</pre>
+      <pre tabIndex={0} role="group" aria-label={copy.command} aria-describedby={id + "-command"}>
+        <span id={id + "-command"}>{confirmation.text}</span>
+      </pre>
       <div id={id + "-risks"}>
         <ul>{confirmation.risks.map(key => <li key={key}>{copy[key]}</li>)}</ul>
         <p>{copy.note}</p>

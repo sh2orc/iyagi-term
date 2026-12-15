@@ -84,9 +84,10 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
   const entries = runtime?.models ?? [];
   const models = [...new Set([...(fixed ?? kimiModels), ...entries.map(entry => entry.id), runtime?.configured_model_id, runtime?.proven_model_id])]
     .filter((model): model is string => !!model && validHandoffModel(provider, { model, effort: "" }));
-  const efforts = entries.find(entry => entry.id === value.model)?.efforts ?? (provider === "codex" ? CODEX_EFFORTS[value.model] : undefined);
+  const efforts = entries.find(entry => entry.id === value.model)?.efforts ??
+    (provider === "codex" && Object.hasOwn(CODEX_EFFORTS, value.model) ? CODEX_EFFORTS[value.model] : undefined);
   const effortChoices = efforts?.length ? efforts : provider === "codex" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high", "xhigh", "max"];
-  // A saved value missing from the list stays editable as typed text.
+  // Keep a focused custom field in typed mode even if cleared or matched by a late catalog.
   const typedModel = typed.model || (value.model !== "" && !models.includes(value.model));
   const typedEffort = typed.effort || (value.effort !== "" && !effortChoices.includes(value.effort));
   const pick = (field: "model" | "effort", next: string) => {
@@ -105,6 +106,7 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
     </label>
     {typedModel && <label htmlFor={id + "-model-text"}>{t("handoff.model")} · {t("handoff.typed")}
       <input id={id + "-model-text"} {...validation(modelError)} value={value.model} maxLength={128} placeholder={t("handoff.cliDefault")}
+        onFocus={() => { if (!typed.model) pick("model", TYPED); }}
         onChange={event => onChange({ model: event.target.value, effort: "" })} />
     </label>}
     <label htmlFor={id + "-effort"}>{t("handoff.effort")}
@@ -117,6 +119,7 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
     </label>
     {typedEffort && <label htmlFor={id + "-effort-text"}>{t("handoff.effort")} · {t("handoff.typed")}
       <input id={id + "-effort-text"} {...validation(effortError)} value={value.effort} maxLength={32} placeholder={t("handoff.cliDefault")}
+        onFocus={() => { if (!typed.effort) pick("effort", TYPED); }}
         onChange={event => onChange({ ...value, effort: event.target.value })} />
     </label>}
     {status === "loading" && <span role="status">{t("handoff.catalogLoading")}</span>}

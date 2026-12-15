@@ -420,6 +420,44 @@ it("renders only the cards in compact mode and points OpenCode to settings", asy
   } finally { handle.unmount(); }
 });
 
+it.each([
+  { language: "ko", compact: false, missing: ["codex", "claude", "opencode"] },
+  { language: "en", compact: true, missing: [] },
+] as const)("$language 설치된 CLI가 없으면 준비 방법을 안내하고 다시 찾으면 팀 만들기를 이어 간다", async ({ language, compact, missing }) => {
+  useI18nStore.setState({ language });
+  const { stub, client } = stubClient({ runtimes: [detected({ runtime: "codex" })] });
+  stub.runtimeDetect.mockResolvedValueOnce({
+    runtimes: missing.map(runtime =>
+      detected({ runtime, installation: "not_found", program: "", version: null, login: "unknown" })),
+  });
+  const handle = renderUi(<QuickSetup client={client} compact={compact} />);
+  try {
+    const retry = button(handle.container, "missions.quickSetup.redetect");
+    const hint = () => handle.container.querySelector(".mission-quick-setup-toolbar [role=status]");
+    expect(hint()).toBeNull();
+    await flushAsync();
+    expect(handle.container.querySelectorAll(".is-missing")).toHaveLength(missing.length);
+    expect(hint()).not.toBeNull();
+    expect(hint()?.textContent).toContain("Codex CLI");
+    expect(hint()?.textContent).toContain("Claude Code");
+    expect(hint()?.textContent).toContain(language === "ko" ? "설치" : "Install");
+    expect(hint()?.textContent).toContain(retry.textContent);
+    expect(retry.getAttribute("aria-describedby")).toBe(hint()?.id);
+    expect(retry.disabled).toBe(false);
+
+    click(retry);
+    expect(hint()).toBeNull();
+    await flushAsync();
+    expect(stub.runtimeDetect).toHaveBeenCalledTimes(2);
+    expect(hint()).toBeNull();
+    expect(retry.hasAttribute("aria-describedby")).toBe(false);
+    const codex = card(handle, "Codex");
+    setValue(codex.querySelector("input")!, "some-model");
+    expect(button(codex, "missions.quickSetup.create").disabled).toBe(false);
+    expect(stub.bindingSave).not.toHaveBeenCalled();
+  } finally { handle.unmount(); }
+});
+
 it("shows a detection failure and recovers through search again", async () => {
   const { stub, client } = stubClient({ runtimes: [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })] });
   stub.runtimeDetect.mockRejectedValueOnce(new Error("daemon unavailable"));
@@ -429,6 +467,7 @@ it("shows a detection failure and recovers through search again", async () => {
     expect(button(handle.container, "missions.quickSetup.redetect").disabled).toBe(true);
     await flushAsync();
     expect(handle.container.querySelector("[role=alert]")?.textContent).toBe(t("missions.quickSetup.detectFailed", { error: "daemon unavailable" }));
+    expect(handle.container.querySelector(".mission-quick-setup-toolbar [role=status]")).toBeNull();
     expect(handle.container.querySelector("[role=group]")).toBeNull();
     expect(handle.container.textContent).not.toContain(t("missions.quickSetup.detecting"));
     const retry = button(handle.container, "missions.quickSetup.redetect");

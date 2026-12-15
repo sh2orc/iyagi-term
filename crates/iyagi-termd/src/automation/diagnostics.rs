@@ -216,7 +216,7 @@ fn classify(reason: &str) -> Fault {
     match reason {
         AI_AUTH | AI_NOT_CONFIGURED => Fault::Authentication,
         AI_QUOTA | AI_RATE_LIMITED => Fault::RateLimit,
-        AI_ERROR | AI_REJECTED | AI_MAX_TOKENS => Fault::Provider,
+        AI_ERROR | AI_EMPTY_REPLY | AI_REJECTED | AI_MAX_TOKENS => Fault::Provider,
         "submit-timeout" => Fault::Timeout,
         "left-unsent" => Fault::Partial,
         "audit-unavailable" | "automation_history_unavailable" => Fault::Storage,

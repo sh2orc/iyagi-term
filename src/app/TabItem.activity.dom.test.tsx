@@ -143,6 +143,33 @@ it("does not confuse a local session containing a colon with remote output", () 
   expect(host.querySelector('[data-tab-id="local"] .tab-unread-output')).toBeNull();
 });
 
+it("24개 탭이 작업 목록을 한 번만 읽고 터미널 제목 변경에는 다시 읽지 않는다", () => {
+  const panes = Array.from({ length: 24 }, (_, i) => pane(`tab-${i}`));
+  let reads = 0;
+  const workloads = Array.from({ length: 48 }, (_, i) => {
+    const id = `workload-tab-${i}`;
+    return {
+      get workload_id() { reads++; return id; },
+      state: i < panes.length ? "RUNNING" : "SUCCEEDED",
+    } as WorkloadSummary;
+  });
+  useWorkbenchStore.setState({ workloads });
+  reads = 0;
+  const { host } = mount(panes.map(tab), panes);
+  const initialReads = reads;
+  reads = 0;
+  for (let i = 0; i < 10; i++) {
+    act(() => useWorkbenchStore.getState().paneTerminalTitle("tab-0", `build ${i}`));
+  }
+  expect(initialReads).toBe(workloads.length);
+  expect(reads).toBe(0);
+
+  const next = workloads.slice();
+  next[1] = { ...next[1], state: "QUEUED" };
+  act(() => useWorkbenchStore.setState({ workloads: next }));
+  expect(host.querySelector('[data-tab-id="tab-1"] .tab-badge-queued')).not.toBeNull();
+});
+
 it("keeps queued, running and guard indicators scoped to the pane's host", () => {
   const local = { ...pane("local"), workloadId: "same", hostId: "local" };
   const remote = { ...pane("remote"), workloadId: "same", hostId: "remote" };
@@ -161,6 +188,15 @@ it("keeps queued, running and guard indicators scoped to the pane's host", () =>
   expect(remoteTab.querySelector(".tab-running-dot")).toBeNull();
   expect(remoteTab.querySelector(".tab-badge-queued")).not.toBeNull();
   expect(remoteTab.querySelector(".tab-badge-relief-suspended")).not.toBeNull();
+
+  // 같은 호스트에 같은 ID가 두 번 오면 어느 작업의 상태도 탭에 표시하지 않는다.
+  act(() => useWorkbenchStore.setState(s => ({
+    workloads: [...s.workloads, workload("remote", "QUEUED", suspended)],
+  })));
+  expect(remoteTab.querySelector(".tab-badge-queued")).toBeNull();
+  expect(remoteTab.querySelector(".tab-badge-relief")).toBeNull();
+  act(() => useWorkbenchStore.getState().setActiveTab("remote"));
+  expect(host.querySelector('[data-tab-id="local"] .tab-badge-queued')).not.toBeNull();
 });
 
 it("분할 탭은 세션 교체 직후에도 각 에이전트의 출력 활동을 따라간다", () => {

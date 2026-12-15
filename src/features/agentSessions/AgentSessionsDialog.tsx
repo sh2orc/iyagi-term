@@ -6,7 +6,7 @@
  * "이어서 열기"를 눌렀을 때만 기록된 cwd에서 새 실행을 만든다.
  */
 
-import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { DaemonClient } from "../daemon/client";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
@@ -32,15 +32,16 @@ export interface AgentSessionsDialogProps {
 }
 
 type LoadState =
-  | { status: "loading" }
+  | { status: "loading"; keepSearch?: boolean }
   | { status: "ready"; records: AgentSessionRecord[] }
   | { status: "error" };
 
 /** 상대 시각 기준점을 다시 잡는 주기 — 목록이 열려 있는 동안에도 흐른다. */
 const NOW_REFRESH_MS = 30_000;
+const fold = (text: string) => text.normalize("NFC").toLowerCase();
 
 export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const controller = useController();
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -60,6 +61,8 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
   });
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const [folderOnly, setFolderOnly] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
   const cwd = folderOnly ? folder : null;
   const [state, setState] = useState<LoadState>(() =>
     props.records ? { status: "ready", records: props.records } : { status: "loading" },
@@ -79,7 +82,8 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
       return;
     }
     let current = true;
-    setState({ status: "loading" });
+    // 제거 응답을 기다리다 검색창으로 돌아온 경우, 갱신 중에도 입력과 초점을 유지한다.
+    setState({ status: "loading", keepSearch: searchRef.current?.matches(":focus") });
     void client
       .agentSessionList(cwd ? { limit: 100, cwd } : { limit: 100 })
       .then((records) => {
@@ -113,14 +117,53 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
     [client, controller, close],
   );
 
-  const records = useMemo(() => {
+  const scoped = useMemo(() => {
     if (state.status !== "ready") return [];
     return cwd ? state.records.filter((record) => record.cwd === cwd) : state.records;
   }, [state, cwd]);
+  const term = fold(query.trim());
+  const searching = term.length > 0;
+  // 검색을 시작할 때만 각 필드를 정규화하고, 같은 목록에서 이어 치는 동안 재사용한다.
+  const searchFields = useMemo(() => {
+    if (!searching) return null;
+    return scoped.map(record => [
+      record.title ?? "", record.agent_session_id, record.agent, agentDisplayName(record.agent),
+      record.cwd, abbreviateHome(record.cwd, homeDir),
+    ].map(fold));
+  }, [scoped, searching, homeDir, language]);
+  const records = useMemo(() => searchFields
+    ? scoped.filter((_, index) => searchFields[index].some(value => value.includes(term)))
+    : scoped, [scoped, searchFields, term]);
 
   // 제거한 행의 단추가 사라지면 초점이 body로 빠져 Esc가 대화상자에 닿지 않고 Tab은 뒤의 탭 막대로 샜다 —
   // 다시 읽은 목록에서 같은 자리의 행(마지막이었으면 그 위, 다 지웠으면 닫기)으로 돌려놓는다.
   const forgottenAt = useRef<number | null>(null);
+  const onResume = useCallback(async (record: AgentSessionRecord) => {
+    if (resumingIds.current.has(record.id)) return;
+    resumingIds.current.add(record.id);
+    setResuming(new Set(resumingIds.current));
+    try {
+      await actions.resume(record);
+    } finally {
+      resumingIds.current.delete(record.id);
+      setResuming(new Set(resumingIds.current));
+    }
+  }, [actions]);
+  const onForget = useCallback(async (record: AgentSessionRecord, button: HTMLButtonElement) => {
+    if (forgettingIds.current.has(record.id)) return;
+    forgettingIds.current.add(record.id);
+    setActionError(null);
+    setForgetting(new Set(forgettingIds.current));
+    // 검색으로 순서가 바뀌어도 행을 다시 그리지 않도록 제거할 때만 현재 위치를 구한다.
+    const buttons = dialogRef.current?.querySelectorAll(".agent-session-forget");
+    forgottenAt.current = buttons ? Array.from(buttons).indexOf(button) : null;
+    try {
+      await actions.forget(record);
+    } finally {
+      forgettingIds.current.delete(record.id);
+      setForgetting(new Set(forgettingIds.current));
+    }
+  }, [actions]);
   useEffect(() => {
     const at = forgottenAt.current;
     if (at === null || state.status === "loading") return;
@@ -142,7 +185,9 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
         if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
-          if (!e.repeat) close();
+          if (e.repeat) return;
+          if (query && e.target instanceof HTMLInputElement && e.target.type === "search") setQuery("");
+          else close();
         } else if (e.key === "Tab" && !e.ctrlKey && !e.metaKey) {
           cyclePanelTab(e);
         }
@@ -157,20 +202,26 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
           {t("agentSessions.onlyFolder", { path: abbreviateHome(folder, homeDir) })}
         </label>
       ) : null}
-      {state.status === "loading" ? <p className="muted" role="status">{t("agentSessions.loading")}</p> : null}
+      {state.status === "loading" ? <p id={id + "-loading"} className="muted" role="status">{t("agentSessions.loading")}</p> : null}
       {state.status === "error" ? <p id={id + "-error"} className="muted" role="alert">{t("agentSessions.error")}</p> : null}
-      {state.status === "ready" && records.length === 0 ? (
+      {(scoped.length > 0 || (state.status === "loading" && state.keepSearch)) && <input ref={searchRef} type="search" className="palette-input" autoComplete="off"
+        aria-label={t("agentSessions.filter")} placeholder={t("agentSessions.filter")}
+        aria-describedby={state.status === "loading" ? id + "-loading" : !records.length ? id + "-no-matches" : undefined}
+        value={query} onChange={event => setQuery(event.currentTarget.value)} />}
+      {scoped.length > 0 && !records.length && <p id={id + "-no-matches"} className="muted" role="status">{t("agentSessions.noMatches")}</p>}
+      {state.status === "ready" && scoped.length === 0 ? (
         <>
           <p className="muted" role="status">{t(cwd ? "agentSessions.emptyFolder" : "agentSessions.empty")}</p>
           {cwd ? <button type="button" onClick={() => {
             document.getElementById(id + "-folder")?.focus();
+            setQuery("");
             setFolderOnly(false);
           }}>{t("agentSessions.showAllFolders")}</button> : null}
         </>
       ) : null}
       {records.length > 0 ? (
         <ul className="agent-session-list" id={id + "-list"} aria-labelledby="agent-sessions-title">
-          {records.map((record, index) => (
+          {records.map(record => (
             <AgentSessionRow
               key={record.id}
               record={record}
@@ -178,29 +229,8 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
               actions={actions}
               forgetting={forgetting.has(record.id)}
               resuming={resuming.has(record.id)}
-              onResume={async () => {
-                if (resumingIds.current.has(record.id)) return;
-                resumingIds.current.add(record.id);
-                setResuming(new Set(resumingIds.current));
-                try {
-                  await actions.resume(record);
-                } finally {
-                  resumingIds.current.delete(record.id);
-                  setResuming(new Set(resumingIds.current));
-                }
-              }}
-              onForget={async () => {
-                if (forgettingIds.current.has(record.id)) return;
-                forgettingIds.current.add(record.id);
-                setForgetting(new Set(forgettingIds.current));
-                forgottenAt.current = index;
-                try {
-                  await actions.forget(record);
-                } finally {
-                  forgettingIds.current.delete(record.id);
-                  setForgetting(new Set(forgettingIds.current));
-                }
-              }}
+              onResume={onResume}
+              onForget={onForget}
             />
           ))}
         </ul>
@@ -211,7 +241,7 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
           <button
             type="button"
             aria-disabled={state.status === "loading" || undefined}
-            aria-describedby={state.status === "error" ? id + "-error" : undefined}
+            aria-describedby={state.status === "ready" ? undefined : id + "-" + state.status}
             onClick={() => {
               if (state.status === "loading") return;
               setActionError(null);
@@ -231,14 +261,14 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
   );
 }
 
-function AgentSessionRow(props: {
+const AgentSessionRow = memo(function AgentSessionRow(props: {
   record: AgentSessionRecord;
   now: number;
   actions: ReturnType<typeof agentSessionActions>;
   forgetting: boolean;
   resuming: boolean;
-  onResume: () => Promise<void>;
-  onForget: () => Promise<void>;
+  onResume: (record: AgentSessionRecord) => Promise<void>;
+  onForget: (record: AgentSessionRecord, button: HTMLButtonElement) => Promise<void>;
 }): JSX.Element {
   const { t } = useI18n();
   const { record, now, actions, forgetting, resuming, onResume, onForget } = props;
@@ -290,7 +320,7 @@ function AgentSessionRow(props: {
             aria-disabled={resuming || undefined}
             aria-busy={resuming || undefined}
             title={resumable ? undefined : t("agentSessions.notResumable")}
-            onClick={() => void onResume()}
+            onClick={() => void onResume(record)}
           >
             {t("agentSessions.resume")}
           </button>
@@ -301,11 +331,11 @@ function AgentSessionRow(props: {
           aria-label={t("agentSessions.forgetAria", { label })}
           aria-disabled={forgetting || undefined}
           aria-busy={forgetting || undefined}
-          onClick={() => void onForget()}
+          onClick={event => void onForget(record, event.currentTarget)}
         >
           {t("agentSessions.forget")}
         </button>
       </span>
     </li>
   );
-}
+});

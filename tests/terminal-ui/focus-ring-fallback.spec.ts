@@ -48,7 +48,7 @@ function strongChangesOnEdge(page: Page, clip: Rect, box: Rect, before: Buffer, 
 }
 
 /** 초점 없는 모습과 키보드 초점(:focus-visible) 모습을 견준 링 넓이와, 1px 한 바퀴 넓이. */
-async function ringArea(page: Page, control: Locator): Promise<{ area: number; need: number }> {
+async function ringArea(page: Page, control: Locator, focus = () => control.focus()): Promise<{ area: number; need: number }> {
   await control.evaluate((el) => el.scrollIntoView({ block: "center", inline: "nearest" }));
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   const box = await control.boundingBox();
@@ -64,7 +64,7 @@ async function ringArea(page: Page, control: Locator): Promise<{ area: number; n
   const before = await page.screenshot({ clip });
   // 키를 누른 뒤 주는 초점은 키보드로 옮긴 초점처럼 :focus-visible이다.
   await page.keyboard.press("Shift");
-  await control.focus();
+  await focus();
   await expect(control).toBeFocused();
   const after = await page.screenshot({ clip });
   const inner = { x: box.x - left, y: box.y - top, width: box.width, height: box.height };
@@ -81,6 +81,25 @@ function settle(page: Page): Promise<void> {
         .map((a) => a.finished.catch(() => undefined)),
     ).then(() => undefined),
   );
+}
+
+for (const theme of ["dark", "light"] as const) {
+  test(`화살표로 이동한 비활성 탭의 초점 링과 Enter 선택 (${theme})`, async ({ page }) => {
+    await page.addInitScript(value => {
+      localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { theme: value }, version: 0 }));
+    }, theme);
+    await prepare(page);
+    const tabs = page.getByRole("tab");
+    await expect(tabs).toHaveCount(1);
+    await page.getByTestId("new-tab-button").click();
+    await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+    await settle(page);
+    const { area, need } = await ringArea(page, tabs.first(), () => tabs.last().press("ArrowLeft"));
+    await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("Enter");
+    await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+    expect(area).toBeGreaterThanOrEqual(need);
+  });
 }
 
 for (const theme of ["dark", "light"] as const) {

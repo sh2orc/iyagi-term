@@ -50,6 +50,26 @@ describe("layoutRoster", () => {
     expect(roster.unplaced).toEqual([]);
   });
 
+  it("numbers duplicate names including empty groups without repeatedly looking up tab IDs", () => {
+    let reads = 0;
+    const groups = Array.from({ length: 32 }, (_, index) => ({
+      kind: "terminal" as const,
+      get id() {
+        reads += 1;
+        return String(index);
+      },
+      title: "api",
+      root: index === 0 ? null : leaf(String(index)),
+    }));
+    const roster = layoutRoster({
+      tabs: [groups[0], { kind: "mission", id: "m", missionId: "m", title: "api" }, ...groups.slice(1)],
+      panes: Object.fromEntries(groups.slice(1).map((_, i) => [String(i + 1), pane(String(i + 1))])),
+      workloads: [], workloadMemory: {},
+    });
+    expect(roster.placed.map(item => item.tabTitle)).toEqual(groups.slice(1).map((_, i) => `api #${i + 2}`));
+    expect(reads).toBeLessThanOrEqual(groups.length * 3);
+  });
+
   it("lists live sessions no pane holds as unplaced — never queued, finished, or already attached ones", () => {
     const roster = layoutRoster({
       tabs,

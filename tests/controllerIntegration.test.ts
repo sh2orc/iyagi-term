@@ -98,14 +98,17 @@ function makeStack(fitDims = { cols: 80, rows: 24 }) {
   return { mock, registry, controller, terminals, launchSpy, detachSpy, fitCalls };
 }
 
-function holdNextDetach(mock: MockDaemonClient): () => void {
+function holdNextDetach(mock: MockDaemonClient) {
+  let notify!: () => void;
+  const started = new Promise<void>(resolve => { notify = resolve; });
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   vi.mocked(mock.sessionDetach).mockImplementationOnce(async (params) => {
+    notify();
     await gate;
     return MockDaemonClient.prototype.sessionDetach.call(mock, params);
   });
-  return release;
+  return { started, release };
 }
 
 function resetStore() {
@@ -145,7 +148,7 @@ describe("controller end-to-end (mock daemon)", () => {
    */
   it("closes the pane (and the emptied tab) when a shell exits cleanly", async () => {
     const { mock, controller, registry, detachSpy, launchSpy } = makeStack();
-    const release = holdNextDetach(mock);
+    const { release } = holdNextDetach(mock);
     try {
       controller.start();
       controller.newTerminal();
@@ -372,7 +375,7 @@ describe("controller end-to-end (mock daemon)", () => {
         workload_id: original.workloadId!, pty_session_id: original.sessionId!,
         cwd: "/work", source: "registry" as const, first_seen_at: "", last_seen_at: "",
       };
-      const finishDetach = when === "after detach" ? undefined : holdNextDetach(mock);
+      const finishDetach = when === "after detach" ? undefined : holdNextDetach(mock).release;
       const closing = when === "during close all"
         ? controller.confirmClosePanes([original.leafId], false, undefined, true)
         : controller.confirmClosePanes([original.leafId], false, state.activeTabId!);
@@ -449,7 +452,7 @@ describe("controller end-to-end (mock daemon)", () => {
   });
 
   it("다른 pane의 detach가 지연되어도 나머지 pane 종료를 시작한다", async () => {
-    const { mock, controller, registry } = makeStack();
+    const { mock, controller, registry, detachSpy } = makeStack();
     const cancel = vi.spyOn(mock, "workloadCancel");
     let closing: Promise<void> | undefined;
     let release: (() => void) | undefined;
@@ -459,13 +462,16 @@ describe("controller end-to-end (mock daemon)", () => {
       controller.newTerminal();
       await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes).filter(pane => pane.phase === "live")).toHaveLength(2));
       const [first, second] = Object.values(useWorkbenchStore.getState().panes);
-      release = holdNextDetach(mock);
+      const held = holdNextDetach(mock);
+      release = held.release;
       closing = controller.confirmClosePanes([first.leafId, second.leafId], true);
 
-      await vi.waitFor(() => expect(cancel.mock.calls.map(([params]) => params.workload_id)).toContain(second.workloadId));
-      expect(cancel.mock.calls.map(([params]) => params.workload_id)).not.toContain(first.workloadId);
+      await held.started;
+      expect(detachSpy.mock.calls[0][0].session_id).toBe(first.sessionId);
+      expect(cancel.mock.invocationCallOrder[0]).toBeLessThan(detachSpy.mock.invocationCallOrder[0]);
+      await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[second.leafId]).toBeUndefined());
+      expect(cancel.mock.calls.map(([params]) => params.workload_id)).toEqual([first.workloadId, second.workloadId]);
       expect(useWorkbenchStore.getState().panes[first.leafId]).toBeDefined();
-      expect(useWorkbenchStore.getState().panes[second.leafId]).toBeUndefined();
     } finally {
       release?.();
       await closing;
@@ -490,7 +496,7 @@ describe("controller end-to-end (mock daemon)", () => {
         return MockDaemonClient.prototype.sessionDetach.call(mock, params);
       });
       closing = controller.confirmClosePanes(panes.map(pane => pane.leafId), true);
-      expect(detachSpy).toHaveBeenCalledTimes(3);
+      await vi.waitFor(() => expect(detachSpy).toHaveBeenCalledTimes(3));
 
       const fourth = panes[3];
       controller.retryPane(fourth.leafId);
@@ -527,7 +533,7 @@ describe("controller end-to-end (mock daemon)", () => {
   it.each(["single tab", "all tabs"])("keeps a pane opened while tab termination is pending (%s)", async (scope) => {
     const { mock, controller, registry, detachSpy } = makeStack();
     const cancel = vi.spyOn(mock, "workloadCancel");
-    const release = holdNextDetach(mock);
+    const { started, release } = holdNextDetach(mock);
     let closing: Promise<void> | undefined;
     try {
       controller.start();
@@ -541,6 +547,7 @@ describe("controller end-to-end (mock daemon)", () => {
       if (confirmation?.kind !== "close-panes") throw new Error("expected close confirmation");
       initial.closeModal();
       closing = controller.confirmClosePanes(confirmation.leafIds, true, confirmation.tabId, confirmation.closeAllTabs);
+      await started;
       expect(detachSpy).toHaveBeenCalledWith({ session_id: original.sessionId, view_id: original.viewId });
 
       expect(controller.splitFocused("row")).toBe(true);
@@ -561,9 +568,69 @@ describe("controller end-to-end (mock daemon)", () => {
     }
   });
 
+  it("종료가 거절되면 기존 창에서 연결 재시도를 계속한다", async () => {
+    const { mock, controller, registry, detachSpy } = makeStack();
+    const attach = vi.spyOn(mock, "sessionAttach").mockRejectedValueOnce(new Error("attach timeout"));
+    vi.spyOn(mock, "workloadCancel").mockRejectedValueOnce(new Error("cancel rejected"));
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce());
+      const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+      await controller.closePane(pane.leafId, true);
+      expect(detachSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(attach).toHaveBeenCalledTimes(2);
+      expect(useWorkbenchStore.getState().panes[pane.leafId]).toMatchObject({
+        sessionId: pane.sessionId, viewId: pane.viewId, phase: "live",
+      });
+    } finally {
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it("종료 수락 후 연결 해제가 지연돼도 자동 재시도가 닫는 창을 되살리지 않는다", async () => {
+    const { mock, controller, registry, terminals, detachSpy } = makeStack();
+    const attach = vi.spyOn(mock, "sessionAttach").mockRejectedValueOnce(new Error("attach timeout"));
+    const cancel = vi.spyOn(mock, "workloadCancel").mockResolvedValueOnce({ state: "STOPPING" });
+    const { started, release } = holdNextDetach(mock);
+    let closing: Promise<void> | undefined;
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce());
+      const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+      expect(pane.phase).toBe("replaying");
+      closing = controller.confirmClosePanes([pane.leafId], true);
+      await started;
+      await vi.advanceTimersByTimeAsync(2_000);
+      release();
+      await closing;
+      expect(useWorkbenchStore.getState().panes[pane.leafId]).toBeUndefined();
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(detachSpy).toHaveBeenCalledOnce();
+      expect(attach).toHaveBeenCalledOnce();
+      expect(registry.liveCount).toBe(0);
+      expect(terminals[0].disposed).toBe(true);
+      expect(terminals[0].dataCb).toBeNull();
+    } finally {
+      release();
+      await closing;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
   it("keeps a pane reattached while an earlier terminating close is pending", async () => {
     const { mock, controller, registry, detachSpy } = makeStack();
-    const release = holdNextDetach(mock);
+    // This mock emits session.exited synchronously on cancellation. Hold the
+    // request before acceptance to exercise reattachment to the same session.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const cancel = vi.spyOn(mock, "workloadCancel").mockImplementationOnce(async params => {
+      await gate;
+      return MockDaemonClient.prototype.workloadCancel.call(mock, params);
+    });
     let closing: Promise<void> | undefined;
     try {
       controller.start();
@@ -571,7 +638,8 @@ describe("controller end-to-end (mock daemon)", () => {
       await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
       const original = Object.values(useWorkbenchStore.getState().panes)[0];
       closing = controller.closePane(original.leafId, true);
-      expect(detachSpy).toHaveBeenCalledWith({ session_id: original.sessionId, view_id: original.viewId });
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+      expect(detachSpy).not.toHaveBeenCalled();
 
       // The user retries the same pane before the earlier close finishes.
       controller.retryPane(original.leafId);
@@ -580,6 +648,7 @@ describe("controller end-to-end (mock daemon)", () => {
         expect(current?.viewId).not.toBe(original.viewId);
       });
       const reattached = useWorkbenchStore.getState().panes[original.leafId];
+      expect(detachSpy).toHaveBeenCalledWith({ session_id: original.sessionId, view_id: original.viewId });
       release();
       await closing;
 
@@ -589,6 +658,46 @@ describe("controller end-to-end (mock daemon)", () => {
       const current = useWorkbenchStore.getState().panes[original.leafId];
       expect(current).toMatchObject({ viewId: reattached.viewId, sessionId: original.sessionId });
       expect(useWorkbenchStore.getState().tabs).toHaveLength(1);
+    } finally {
+      release();
+      await closing;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it("종료 수락 뒤 연결 해제를 기다리는 동안 시작한 새 세션을 유지한다", async () => {
+    const { mock, controller, registry, terminals, detachSpy } = makeStack();
+    const cancel = vi.spyOn(mock, "workloadCancel");
+    const unsubscribe = vi.fn();
+    Object.assign(mock, { sessionUnsubscribe: unsubscribe });
+    const { started, release } = holdNextDetach(mock);
+    let closing: Promise<void> | undefined;
+    try {
+      controller.start();
+      controller.newTerminal();
+      const pane = () => Object.values(useWorkbenchStore.getState().panes)[0];
+      await vi.waitFor(() => expect(pane()?.phase).toBe("live"));
+      const original = pane();
+      closing = controller.closePane(original.leafId, true);
+      await started;
+      const repeated = controller.closePane(original.leafId, true);
+      controller.retryPane(original.leafId);
+      await vi.waitFor(() => expect(pane()?.phase).toBe("live"));
+      const restarted = pane();
+      expect(restarted.sessionId).not.toBe(original.sessionId);
+      expect(restarted.viewId).not.toBe(original.viewId);
+      release();
+      await Promise.all([closing, repeated]);
+      expect(pane()).toMatchObject({ leafId: original.leafId, viewId: restarted.viewId, sessionId: restarted.sessionId, phase: "live" });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect.soft(detachSpy).toHaveBeenCalledOnce();
+      expect.soft(unsubscribe).toHaveBeenCalledOnce();
+      expect(detachSpy).toHaveBeenCalledWith({ session_id: original.sessionId, view_id: original.viewId });
+      expect(terminals[0].disposed).toBe(true);
+      expect(terminals[0].dataCb).toBeNull();
+      expect(registry.liveCount).toBe(1);
+      const { viewHosts } = controller as unknown as { viewHosts: Map<string, string> };
+      expect([...viewHosts.keys()]).toEqual([restarted.viewId]);
     } finally {
       release();
       await closing;
@@ -878,6 +987,8 @@ describe("controller end-to-end (mock daemon)", () => {
       }
 
       await controller.closePane(first.leafId, false);
+      const { viewHosts } = controller as unknown as { viewHosts: Map<string, string> };
+      expect([...viewHosts.keys()]).toEqual([second.viewId]);
       expect(sessionLastOutputAt(first.sessionId!)).toBeNull();
       expect(sessionOutputRevision(first.sessionId!)).toBe(0);
       expect(useTerminalActivity.getState().sessions.has(first.sessionId!)).toBe(false);
@@ -886,6 +997,7 @@ describe("controller end-to-end (mock daemon)", () => {
       expect(sessionOutputRevision(second.sessionId!)).toBeGreaterThan(0);
 
       controller.dispose();
+      expect(viewHosts.size).toBe(0);
       expect(sessionLastOutputAt(second.sessionId!)).toBeNull();
       expect(sessionOutputRevision(second.sessionId!)).toBe(0);
       expect(useTerminalActivity.getState().sessions.has(second.sessionId!)).toBe(false);
@@ -1104,6 +1216,38 @@ describe("broadcast input (동기 입력)", () => {
       vi.unstubAllGlobals();
       controller.stop();
       mock.dispose();
+    }
+  });
+
+  it.each(["small", "backlog", "toggle"])("두 붙여넣기 사이의 연속 입력 순서와 동기 입력 대상을 지킨다 (%s)", async kind => {
+    const { mock, controller, registry, origin, sibling, terminalOf } = await twoLivePanes();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const input = vi.spyOn(mock, "sessionInput").mockImplementationOnce(async params => {
+      await gate;
+      return MockDaemonClient.prototype.sessionInput.call(mock, params);
+    });
+    try {
+      useWorkbenchStore.getState().toggleBroadcastInput(true);
+      const paste = kind === "small" ? "시작" : "a".repeat(65536 + 4096);
+      controller.pasteText(paste, origin.leafId);
+      for (const key of ["한", "글", "🙂"]) terminalOf(origin.viewId).dataCb?.(key);
+      controller.pasteText("끝", origin.leafId);
+      terminalOf(origin.viewId).dataCb?.("!");
+      if (kind === "toggle") {
+        controller.toggleBroadcast(false);
+        controller.toggleBroadcast(true);
+      }
+      release();
+      await vi.advanceTimersByTimeAsync(100);
+      for (const pane of [origin, sibling]) {
+        const text = inputsFor(input, pane.sessionId!).join("");
+        expect(text.slice(paste.length)).toBe(kind === "toggle" && pane === sibling ? "" : "한글🙂끝!");
+        expect(text.slice(0, paste.length)).toBe(paste);
+      }
+    } finally {
+      release();
+      controller.stop(); registry.disposeAll(); mock.dispose();
     }
   });
 

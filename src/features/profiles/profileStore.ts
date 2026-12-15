@@ -219,7 +219,12 @@ export function normalizeProfileShape(v: unknown): LaunchProfile | null {
 
 /** `keepValid`(저장본 복원): 형식에 어긋난 항목만 건너뛴다. 가져오기는 하나라도 어긋나면 거부한다. 전부 어긋나면 둘 다 거부. */
 export function parseEnvelope(text: string, keepValid = false): ProfileEnvelope {
-  const raw = JSON.parse(text) as { version?: unknown; profiles?: unknown };
+  let raw: { version?: unknown; profiles?: unknown };
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error(t("profile.error.invalidJson"));
+  }
   if (raw === null || typeof raw !== "object") throw new Error(t("profile.error.notObject"));
   if (raw.version !== PROFILES_EXPORT_VERSION) {
     throw new Error(
@@ -246,6 +251,8 @@ export function parseProfileImport(text: string): LaunchProfile[] {
   const { profiles } = parseEnvelope(text);
   const labels = new Set<string>();
   for (const profile of profiles) {
+    profile.label = profile.label.trim();
+    if (!profile.label) throw new Error(t("profile.error.labelRequired"));
     if (labels.has(profile.label)) throw new Error(t("profile.error.importDuplicate", { label: profile.label }));
     labels.add(profile.label);
   }
@@ -271,13 +278,20 @@ function withUniqueProfileIds(profiles: LaunchProfile[], uuid: () => string): La
 // ------------------------------------------------------------------ 스토어
 
 export type ProfileMutationResult = { ok: true; id?: string } | { ok: false; error: string };
+type ProfileSaveMode = "persistent" | "allow-session";
+
+export function profileLabelError(profiles: readonly LaunchProfile[], label: string, editingId?: string): string | null {
+  if (!label) return t("profile.error.labelRequired");
+  if (profiles.some(p => p.id !== editingId && p.label === label)) return t("profile.error.duplicate", { label });
+  return null;
+}
 
 export interface ProfilesState {
   profiles: LaunchProfile[];
-  addProfile(input: Omit<LaunchProfile, "id"> & { id?: string }): ProfileMutationResult;
-  updateProfile(id: string, patch: Partial<Omit<LaunchProfile, "id">>): ProfileMutationResult;
+  addProfile(input: Omit<LaunchProfile, "id"> & { id?: string }, mode?: ProfileSaveMode): ProfileMutationResult;
+  updateProfile(id: string, patch: Partial<Omit<LaunchProfile, "id">>, mode?: ProfileSaveMode): ProfileMutationResult;
   removeProfile(id: string): boolean;
-  resetToDefaults(): void;
+  resetToDefaults(): ProfileMutationResult;
   exportJson(): string;
   importJson(text: string): ProfileMutationResult;
   profileById(id: string | null): LaunchProfile | null;
@@ -290,10 +304,10 @@ export function createProfilesStore(
   getStorage: () => ProfilesStorage | null,
   uuid: () => string = defaultUuid,
 ) {
-  const persist = (profiles: LaunchProfile[]): boolean => {
+  const persist = (profiles: LaunchProfile[], mode: ProfileSaveMode = "persistent"): boolean => {
     try {
       const storage = getStorage();
-      if (!storage) return false;
+      if (!storage) return mode === "allow-session";
       storage.setItem(PROFILES_STORAGE_KEY, serializeProfiles(profiles));
       return true;
     } catch {
@@ -341,29 +355,25 @@ export function createProfilesStore(
   return create<ProfilesState>((set, get) => ({
     profiles: loadInitial(),
 
-    addProfile: (input) => {
+    addProfile: (input, mode = "allow-session") => {
       const label = input.label.trim();
-      if (!label) return { ok: false, error: t("profile.error.labelRequired") };
-      if (get().profiles.some((p) => p.label === label)) {
-        return { ok: false, error: t("profile.error.duplicate", { label }) };
-      }
+      const error = profileLabelError(get().profiles, label);
+      if (error) return { ok: false, error };
       const profile: LaunchProfile = { ...input, label, id: input.id ?? uuid() };
       const profiles = withUniqueProfileIds([...get().profiles, profile], uuid);
-      if (getStorage() && !persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
+      if (!persist(profiles, mode)) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
       return { ok: true, id: profiles[profiles.length - 1].id };
     },
 
-    updateProfile: (id, patch) => {
+    updateProfile: (id, patch, mode = "allow-session") => {
       const current = get().profiles.find((p) => p.id === id);
       if (!current) return { ok: false, error: t("profile.error.notFound") };
       const label = (patch.label ?? current.label).trim();
-      if (!label) return { ok: false, error: t("profile.error.labelRequired") };
-      if (get().profiles.some((p) => p.id !== id && p.label === label)) {
-        return { ok: false, error: t("profile.error.duplicate", { label }) };
-      }
+      const error = profileLabelError(get().profiles, label, id);
+      if (error) return { ok: false, error };
       const profiles = get().profiles.map((p) => (p.id === id ? { ...p, ...patch, label, id } : p));
-      if (getStorage() && !persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
+      if (!persist(profiles, mode)) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
       return { ok: true, id };
     },
@@ -371,16 +381,17 @@ export function createProfilesStore(
     removeProfile: (id) => {
       if (!get().profiles.some((p) => p.id === id)) return false;
       const profiles = get().profiles.filter((p) => p.id !== id);
+      if (getStorage() && !persist(profiles)) return false;
       set({ profiles });
-      persist(profiles);
       return true;
     },
 
     resetToDefaults: () => {
       const profiles = seedProfiles(uuid);
+      if (!persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
-      persist(profiles);
       markAllSeeded();
+      return { ok: true };
     },
 
     exportJson: () => serializeProfiles(get().profiles),

@@ -94,22 +94,21 @@ export function sessionDisplayLabel(title: string | null | undefined, sessionId:
 
 /**
  * 끝난 채 "이어서 열기"를 기다리는 pane — 같은 호스트의 같은 대화는 첫 것만 센다.
- * 이미 시작 줄에서 차례를 기다리는 pane은 뺀다.
+ * 한 pane이라도 시작 줄에서 기다리면 같은 대화의 다른 pane도 뺀다.
  */
 export function panesAwaitingResume<P extends { phase: string; resume?: AgentResumeInfo | null; pendingStart?: unknown; hostId?: string }>(
   panes: Iterable<P>,
 ): Array<P & { resume: AgentResumeInfo }> {
-  const seen = new Set<string>();
-  const waiting: Array<P & { resume: AgentResumeInfo }> = [];
+  type Candidate = P & { resume: AgentResumeInfo };
+  const waiting = new Map<string, Candidate | null>();
   for (const pane of panes) {
     const { resume } = pane;
-    if (pane.phase !== "exited" || !resume || pane.pendingStart) continue;
+    if (pane.phase !== "exited" || !resume) continue;
     const key = JSON.stringify([normalizeHostId(pane.hostId), resume.agent, resume.agentSessionId]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    waiting.push({ ...pane, resume });
+    if (pane.pendingStart) waiting.set(key, null);
+    else if (!waiting.has(key)) waiting.set(key, { ...pane, resume });
   }
-  return waiting;
+  return Array.from(waiting.values()).filter((pane): pane is Candidate => pane !== null);
 }
 
 /** CLI가 문서화한 재개 명령 — 복사해 셸에 넣어도 안전한 ID만 표시한다. */

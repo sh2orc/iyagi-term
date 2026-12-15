@@ -98,6 +98,38 @@ test("arrow keys move through a scrolled notification panel with a visible, uncl
   await expect(bell).toBeFocused();
 });
 
+test("자동 재개 중단 알림을 Tab으로 순회할 때 터미널 이동 버튼의 이름으로 대상을 구별한다", async ({ page }) => {
+  await page.evaluate(async () => {
+    const load = (path: string) => import(path);
+    const { useNotificationStore } = await load("/src/features/notifications/notificationStore.ts");
+    (await load("/src/i18n/index.ts")).useI18nStore.setState({ language: "ko" });
+    for (const title of ["build", "test"]) {
+      useNotificationStore.getState().push({
+        id: title, kind: "intervention", notificationType: "quota_auto_resume_stale", title, sessionId: title,
+        at: new Date().toISOString(), detail: null, acknowledged: false,
+      });
+    }
+  });
+  const bell = page.locator(".notif-bell");
+  await bell.press("Enter");
+  const panel = page.getByRole("dialog", { name: "알림 센터" });
+  await page.keyboard.press("Tab");
+  await expect(panel.getByRole("button", { name: "모두 지우기" })).toBeFocused();
+  for (const title of ["test", "build"]) {
+    await page.keyboard.press("Tab");
+    await expect(panel.locator(".notif-item > button:focus")).toHaveAccessibleName(new RegExp(title));
+    await page.keyboard.press("Tab");
+    await expect(panel.locator(".notif-action:focus")).toHaveAccessibleName(`터미널로 이동 · ${title}`);
+  }
+  await page.keyboard.press("Tab");
+  await expect(bell).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(panel.getByRole("button", { name: "터미널로 이동 · build" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(bell).toBeFocused();
+});
+
 test("알림 패널과 벨 사이에서 Tab을 순환하고 도움말을 닫으면 원래 동작으로 돌아온다", async ({ page }) => {
   await page.evaluate(async () => {
     const path = "/src/features/notifications/notificationStore.ts";
@@ -160,6 +192,25 @@ test("Escape closes a mouse-opened panel after a click inside it left focus nowh
   await expect(panel).toBeVisible();
 });
 
+test("긴 알림 상세를 키보드로 펼쳐도 초점이 있는 접기 버튼과 본문 시작이 함께 보인다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await page.evaluate(async () => {
+    const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+    useNotificationStore.getState().push({
+      id: "long-detail", kind: "workload-finished", title: "Build log", detail: "build output\n".repeat(50),
+      at: new Date().toISOString(), sessionId: null, acknowledged: false,
+    });
+  });
+  await page.locator(".notif-bell").press("Enter");
+  const toggle = page.locator(".notif-detail button").first();
+  await toggle.press("Enter");
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toBeInViewport({ ratio: 1, timeout: 1500 });
+  await expect(page.locator(".notif-detail p")).toBeInViewport();
+  await toggle.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+});
+
 test("Details opened on the bottom row of a scrolled panel come into view", async ({ page }) => {
   // The opened text sat below the panel's scroll edge (about 10% showed) — also when a refused draft copy opened it and selected
   // the draft there, so the person was told the text was selected without seeing it.
@@ -181,6 +232,27 @@ test("Details opened on the bottom row of a scrolled panel come into view", asyn
   await expect(last.locator(".notif-detail p")).toBeInViewport({ ratio: 0.99 });
   // The row's own title is still in view too: the text was revealed, not scrolled to the top of the list.
   await expect(last.locator(":scope > button")).toBeInViewport();
+});
+
+test("키보드로 알림을 이동하며 제목 끝에 있는 작업 번호를 확인한다", async ({ page }) => {
+  await page.evaluate(async () => {
+    const path = "/src/features/notifications/notificationStore.ts";
+    const { useNotificationStore }: typeof import("../../src/features/notifications/notificationStore") = await import(path);
+    for (const id of ["102", "101"]) {
+      useNotificationStore.getState().push({
+        id, kind: "workload-finished", title: "Nightly integration build for the desktop terminal application · release candidate #" + id,
+        detail: null, at: new Date().toISOString(), sessionId: null, acknowledged: false,
+      });
+    }
+  });
+  await page.locator(".notif-bell").press("Enter");
+  for (const id of ["101", "102"]) {
+    await page.keyboard.press("ArrowDown");
+    const title = page.locator(".notif-item > button:focus .notif-title");
+    await expect(title).toContainText("#" + id);
+    await expect(title).toBeInViewport({ ratio: 1 });
+    expect(await title.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  }
 });
 
 test("an English notice from another day keeps its whole title readable next to the date", async ({ page }) => {

@@ -25,9 +25,8 @@ export interface DraftStoreOptions {
 export function createDraftStore(persistence: DraftPersistence, { retryMs = { first: 1_000, max: 30_000 } }: DraftStoreOptions = {}) {
   /** Keys edited before the restore finished: the edit wins over what was stored. */
   const touched = new Set<string>();
-  /** Unsaved keys: edit time (newer edits win across windows) and a change counter. */
-  const dirty = new Map<string, { at: number; version: number }>();
-  let version = 0;
+  /** One mark per edit. Keep its reserved order even when a write is retried. */
+  const dirty = new Map<string, { at: number; revision?: Promise<number | null> }>();
   let lastAt = 0;
   let loaded = false;
   let writing: Promise<void> | null = null;
@@ -79,8 +78,10 @@ export function createDraftStore(persistence: DraftPersistence, { retryMs = { fi
 
   function changed(key: string) {
     if (!loaded) touched.add(key);
-    lastAt = Math.max(Date.now(), lastAt + 1);
-    dirty.set(key, { at: lastAt, version: ++version });
+    lastAt = Math.max(Date.now(), lastAt);
+    // 앞선 쓰기를 기다리기 전에 순번을 예약한다. 저장 재시도에도 같은 순번을 쓴다.
+    const revision = loaded ? persistence.reserveRevision?.().catch(() => null) : undefined;
+    dirty.set(key, { at: lastAt, revision });
     persist();
   }
 
@@ -88,17 +89,29 @@ export function createDraftStore(persistence: DraftPersistence, { retryMs = { fi
   function persist() {
     if (!loaded || writing || retryTimer !== null || dirty.size === 0) return;
     writing = (async () => {
-      try {
-        for (const [key, mark] of dirty) {
+      let failed = false;
+      for (const [key, mark] of dirty) {
+        try {
           const { drafts, origins } = store.getState();
           const entry = key in drafts ? { text: drafts[key], ...(origins[key] ? { origin: origins[key] } : {}) } : null;
-          await persistence.save(key, entry, mark.at);
+          mark.revision ??= persistence.reserveRevision?.().catch(() => null);
+          const revision = await mark.revision;
+          if (revision === null) {
+            mark.revision = undefined;
+            throw new Error("Draft revision reservation failed");
+          }
+          await persistence.save(key, entry, mark.at, revision);
           // An edit made during the write stays dirty for the next pass.
-          if (dirty.get(key)?.version === mark.version) dirty.delete(key);
+          if (dirty.get(key) === mark) dirty.delete(key);
+        } catch {
+          // 한 초안의 용량 초과가 다른 세션의 저장이나 삭제를 막지 않게 한다.
+          failed = true;
         }
+      }
+      if (!failed) {
         saveDelay = retryMs.first;
         if (store.getState().storage !== "ready") store.setState({ storage: "ready" });
-      } catch {
+      } else {
         store.setState({ storage: "error" });
         retryTimer = setTimeout(() => {
           retryTimer = null;
@@ -114,9 +127,8 @@ export function createDraftStore(persistence: DraftPersistence, { retryMs = { fi
 
   persistence.load().then((saved) => {
     loaded = true;
-    // Edits made in this run are newer than anything stored, whatever the clock says.
     lastAt = Math.max(lastAt, saved.latestAt);
-    for (const mark of dirty.values()) mark.at = ++lastAt;
+    for (const mark of dirty.values()) mark.at = Math.max(mark.at, saved.latestAt);
     store.setState((state) => {
       const drafts = { ...saved.drafts };
       const origins = { ...saved.origins };
@@ -163,6 +175,15 @@ export function draftStorageMessage({ storage, lost }: Pick<DraftState, "storage
 
 /** Encrypted local recovery shared by desktop and mobile; never writes to a PTY. */
 export const useDraftStore = createDraftStore(encryptedDraftPersistence());
+
+/** Editing keeps the origin object, but clearing or staging a new suggestion replaces it. */
+export function draftSendGuard(hostId: string | undefined, sessionId: string, text: string, origin: DraftOrigin | undefined) {
+  const key = scopedSessionKey(hostId, sessionId);
+  return () => {
+    const current = useDraftStore.getState();
+    return (current.drafts[key] ?? "") === text && current.origins[key] === origin;
+  };
+}
 
 // A phone may kill a backgrounded app: retry an unsaved draft before that.
 if (typeof document !== "undefined") {

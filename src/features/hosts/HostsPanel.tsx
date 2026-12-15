@@ -1,8 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCompositionKeys } from "../../app/useCompositionKeys";
 import { useI18n } from "../../i18n";
 import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
 import type { DaemonClient } from "../daemon/client";
-import { hostErrorText } from "./hostErrors";
+import { hostErrorText, isPairingError } from "./hostErrors";
 import { JoinHostCard } from "./JoinHostCard";
 import { InviteDeviceCard } from "./InviteDeviceCard";
 import { HostDiagnostics } from "./HostDiagnostics";
@@ -46,13 +47,16 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
       {connecting && <p role="status">{t("hosts.connecting")}</p>}
 
       <div className="hosts-setup">
-        <JoinHostCard busy={busy} localId={allowLocalRemote ? localId : undefined}
-          add={(input, reset) => void run(async () => {
+        <JoinHostCard busy={busy} localId={allowLocalRemote ? localId : undefined} retryKey={manager}
+          add={(input, reset, onPairingRejected) => void run(async () => {
             setConnecting(true);
             try {
               await manager.add(input);
               reset();
               setNotice(t("hosts.added"));
+            } catch (cause) {
+              if (isPairingError(cause)) onPairingRejected?.();
+              throw cause;
             } finally {
               setConnecting(false);
             }
@@ -70,6 +74,8 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
         {hosts.map((host) => {
           const status = statuses.find((item) => item.hostId === host.host_id);
           const live = status ? status.controlAlive && status.dataAlive : host.control_alive && host.data_alive;
+          const confirming = confirmRemove === host.host_id;
+          const actionLabel = t(confirming ? "settings.cancel" : "hosts.remove");
           return (
             <div className="host-row" key={host.host_id} data-host-id={host.host_id}>
               <span className="host-color" style={{ backgroundColor: host.color }} aria-hidden="true" />
@@ -84,18 +90,15 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
               <span className="host-state" data-active={live && !status?.daemonOutdated}>
                 {t(status?.daemonOutdated ? "hosts.updateRequired" : live ? "hosts.connected" : "hosts.notConnected")}
               </span>
-              {confirmRemove !== host.host_id && <HostDiagnostics key={host.direct_addr} manager={manager} host={host} disabled={busy} />}
-              {confirmRemove === host.host_id ? (
-                <>
-                  <small>{t("hosts.removeLocalNotice")}</small>
-                  <button type="button" disabled={busy} aria-label={`${t("settings.cancel")}: ${host.name} — ${host.direct_addr}`} onClick={() => setConfirmRemove(null)}>{t("settings.cancel")}</button>
-                  <button type="button" disabled={busy} className="danger" aria-label={`${t("hosts.confirmRemove")}: ${host.name} — ${host.direct_addr}`} onClick={() => void run(async () => {
-                    await manager.remove(host.host_id);
-                    setConfirmRemove(null);
-                  })}>{t("hosts.confirmRemove")}</button>
-                </>
-              ) : (
-                <button type="button" disabled={busy} aria-label={`${t("hosts.remove")}: ${host.name} — ${host.direct_addr}`} onClick={() => setConfirmRemove(host.host_id)}>{t("hosts.remove")}</button>
+              {confirming ? <small>{t("hosts.removeLocalNotice")}</small>
+                : <HostDiagnostics key={host.direct_addr} manager={manager} host={host} disabled={busy} />}
+              <button type="button" disabled={busy} aria-label={`${actionLabel}: ${host.name} — ${host.direct_addr}`}
+                onClick={() => setConfirmRemove(confirming ? null : host.host_id)}>{actionLabel}</button>
+              {confirming && (
+                <button type="button" disabled={busy} className="danger" aria-label={`${t("hosts.confirmRemove")}: ${host.name} — ${host.direct_addr}`} onClick={() => void run(async () => {
+                  await manager.remove(host.host_id);
+                  setConfirmRemove(null);
+                })}>{t("hosts.confirmRemove")}</button>
               )}
             </div>
           );
@@ -108,6 +111,7 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
 
 function HostNameInput({ host, disabled, onRename }: { host: HostDescriptor; disabled: boolean; onRename(name: string): void }): JSX.Element {
   const { t } = useI18n();
+  const compositionKeys = useCompositionKeys();
   const [value, setValue] = useState(host.name);
   useEffect(() => setValue(host.name), [host.name]);
   const commit = () => {
@@ -120,13 +124,17 @@ function HostNameInput({ host, disabled, onRename }: { host: HostDescriptor; dis
   };
   return (
     <input
+      {...compositionKeys}
       aria-label={t("hosts.nameFor", { name: host.name })}
       value={value}
       disabled={disabled}
       maxLength={64}
       onChange={(event) => setValue(event.target.value)}
       onBlur={commit}
-      onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        event.currentTarget.blur();
+      }}
     />
   );
 }

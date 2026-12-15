@@ -61,7 +61,7 @@ export async function openNewMissionFrom(mission: Mission, source: NewMissionSou
     if (cancelPendingOpen === cancel) {
       openMissionCreate(path, {
         goal: newMissionGoalDraft(mission, source, goal),
-        followUpOf: source === "follow-up" ? mission.id : null,
+        ...(source === "follow-up" ? { followUpOf: mission.id } : { sameGoalOf: mission.id }),
       });
     }
   } finally {

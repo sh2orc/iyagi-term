@@ -22,10 +22,11 @@ export function MissionCreateSidebar(): JSX.Element | null {
   return (
     <aside className="mission-create-sidebar" aria-label={t("missions.create.title")} data-testid="mission-create-sidebar">
       <MissionCreate
-        key={`${request.repositoryPath ?? ""}\u0000${request.goal ?? ""}\u0000${request.followUpOf ?? ""}`}
+        key={JSON.stringify([request.repositoryPath, request.goal, request.followUpOf, request.sameGoalOf])}
         initialRepositoryPath={request.repositoryPath ?? null}
         initialGoal={request.goal ?? null}
         followUpOf={request.followUpOf ?? null}
+        sameGoalOf={request.sameGoalOf ?? null}
         onClose={() => {
           // A previous asynchronous submission must not dismiss a newer draft.
           const current = useWorkbenchStore.getState().missionCreate;

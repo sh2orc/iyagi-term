@@ -6,7 +6,9 @@ test("clicking a printed URL opens the address under that terminal cell", async 
   const second = "https://example.test/b";
   const third = "http://example.test/c";
   await page.goto("/");
-  const grid = await page.evaluate(async ({ first, second, third }) => {
+  const local = "http://localhost:5173";
+  const nested = "https://example.test/문서（개정）";
+  const grid = await page.evaluate(async ({ first, second, third, local, nested }) => {
     const load = (path: string) => import(path);
     const { createDefaultTerminalFactory } = await load("/src/features/terminal/xtermSetup.ts");
     const host = document.createElement("div");
@@ -21,10 +23,11 @@ test("clicking a printed URL opens the address under that terminal cell", async 
       host.dataset.opened = JSON.stringify(opened);
       return null;
     };
-    await new Promise<void>(resolve => term.write(`문서 ${first}\r\ne\u0301 ${second}  ${third}`, resolve));
+    const text = `문서 ${first}\r\ne\u0301 ${second}  ${third}\r\n（${local}）（${nested}）`;
+    await new Promise<void>(resolve => term.write(text, resolve));
     const bounds = host.querySelector(".xterm-screen")!.getBoundingClientRect();
     return { left: bounds.left, top: bounds.top, width: bounds.width / term.cols, height: bounds.height / term.rows };
-  }, { first, second, third });
+  }, { first, second, third, local, nested });
 
   const clickCell = (x: number, y: number) =>
     page.mouse.click(grid.left + (x - 0.5) * grid.width, grid.top + (y - 0.5) * grid.height);
@@ -40,4 +43,10 @@ test("clicking a printed URL opens the address under that terminal cell", async 
   await clickCell(3, 2); // e + combining accent occupy one cell, followed by a space.
   await clickCell(2 + second.length + 2 + 1, 2);
   await expectOpened(first, first, second, third);
+  await clickCell(2 + local.length, 3); // 전각 여는 괄호 두 칸 뒤 주소의 마지막 숫자
+  await expectOpened(first, first, second, third, local);
+  await clickCell(3 + local.length, 3); // 닫는 괄호
+  await expectOpened(first, first, second, third, local);
+  await clickCell(7 + local.length, 3); // 바로 이어지는 주소 안의 괄호는 보존한다.
+  await expectOpened(first, first, second, third, local, nested);
 });

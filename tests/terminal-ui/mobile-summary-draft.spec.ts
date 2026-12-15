@@ -1,7 +1,5 @@
 import { expect, test } from "@playwright/test";
-
-type Probe = { unguarded: string[]; guarded: { text: string; outcome: string }[] };
-const probe = (page: import("@playwright/test").Page) => page.evaluate(() => (window as unknown as { __draftProbe: Probe }).__draftProbe);
+import { editDuringSummaryRefresh, probe, type Probe } from "./summaryDraft";
 
 test("phone: an AI draft is shown, edited and sent only by the person through the guarded send", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -55,8 +53,9 @@ test("phone: an AI draft is shown, edited and sent only by the person through th
   await expect(editor).toHaveValue("echo safe");
   expect(await probe(page)).toEqual({ unguarded: [], guarded: [] });
 
-  await editor.fill("echo reviewed");
-  await page.getByRole("button", { name: "전송", exact: true }).click();
+  const send = page.getByRole("button", { name: "전송", exact: true });
+  await test.step("editing during refresh cancels the pending send", () => editDuringSummaryRefresh(page, editor, send));
+  await send.click();
   await expect(editor).toHaveValue("");
   expect(await probe(page)).toEqual({ unguarded: [], guarded: [{ text: "echo reviewed\r", outcome: "sent" }] });
 

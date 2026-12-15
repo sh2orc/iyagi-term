@@ -750,7 +750,10 @@ fn remember(usage: ProviderUsage) -> ProviderUsage {
     }
     if usage.reason_code == Some("kimi_login_stale") {
         if let Some(previous) = last.as_ref() {
-            return previous.clone();
+            return ProviderUsage {
+                reason_code: usage.reason_code,
+                ..previous.clone()
+            };
         }
     }
     if usage.status == "notConfigured" {
@@ -1436,6 +1439,9 @@ base_url = "https://example.invalid"
         let shown = remember(unavailable("kimi_login_stale"));
         assert_eq!(shown.status, "ready");
         assert_eq!(shown.windows[0].used_percent, 25.0);
+        assert_eq!(shown.observed_at, ready.observed_at);
+        assert_eq!(shown.reason_code, Some("kimi_login_stale"));
+        assert_eq!(remember(ready).reason_code, None);
         // Other failures are reported as they are.
         assert_eq!(
             remember(error("network_error")).reason_code,

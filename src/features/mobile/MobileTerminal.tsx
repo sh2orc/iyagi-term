@@ -9,10 +9,11 @@ import { serializeTerminalState } from "../terminal/xtermSetup";
 import { panePhaseText } from "../monitor/statusStrings";
 import { auxiliaryInput, BRIEF_ABSENCE_MS, mobileSubmission, onForeground, type MobileAuxKey } from "./mobileInput";
 import { showMobileForegroundNotification } from "./notifications";
-import { draftStorageMessage, useDraftStore } from "../summary/draftStore";
+import { draftSendGuard, draftStorageMessage, useDraftStore } from "../summary/draftStore";
 import { scopedSessionKey } from "../bridge/hostKeys";
 import { refreshSummary, summaryFor, summarySendGuard, useSummaryStore } from "../summary/summaryStore";
 import { submitReviewedDraft } from "../summary/draftSubmission";
+import { sanitizePasteText } from "../security/paste";
 import { CommandEditor, CommandLibrary, safeCommand, type LibraryView } from "../../app/CommandLibrary";
 import { confirmationKeys, dismissConfirmation } from "../../app/dialogFocus";
 import { useCompositionKeys } from "../../app/useCompositionKeys";
@@ -58,8 +59,9 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   const pipelineRef = useRef<SessionPipeline | null>(null);
   const submittingRef = useRef(false);
   const accessRef = useRef<"writer" | "reader">(writer ? "writer" : "reader");
-  const takingControl = useRef(false);
+  const takingControl = useRef<{ resumeOnDisconnect: boolean } | null>(null);
   const reconnecting = useRef(false);
+  const retryNow = useRef<(() => void) | null>(null);
   // This view is, or may be, no longer attached on the host: attach it again.
   const lost = useRef(false);
   const ownerVersion = useRef(0);
@@ -70,7 +72,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   const library = useRef<HTMLDialogElement>(null);
   const libraryOpener = useRef<HTMLElement | null>(null);
   const compositionKeys = useCompositionKeys();
-  const [libraryView, navigate] = useState<LibraryView>();
+  const [libraryView, setLibraryView] = useState<LibraryView>();
   useLayoutEffect(() => {
     const dialog = library.current;
     if (libraryView && dialog && !dialog.open) {
@@ -80,11 +82,6 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   }, [libraryView]);
   const canUseAuxiliaryKeys = canWrite && phase !== "exited";
 
-  useEffect(() => {
-    const options = registry.get(viewId)?.terminal.options as { disableStdin?: boolean } | undefined;
-    if (options) options.disableStdin = inputMode || !canWrite || phase === "exited";
-  }, [registry, viewId, inputMode, canWrite, phase]);
-
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -92,6 +89,17 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     entry.mount(host);
     return () => entry.unmount();
   }, [registry, viewId]);
+
+  const previousInputMode = useRef(inputMode);
+  useLayoutEffect(() => {
+    const terminal = registry.get(viewId)?.terminal;
+    const options = terminal?.options as { disableStdin?: boolean } | undefined;
+    const direct = !inputMode && canWrite && phase !== "exited";
+    if (options) options.disableStdin = !direct;
+    // 직접 입력으로 전환한 순간에만 초점을 옮긴다. 재접속으로 권한이 돌아올 때는 그대로 둔다.
+    if (previousInputMode.current && direct) terminal?.focus?.();
+    previousInputMode.current = inputMode;
+  }, [registry, viewId, inputMode, canWrite, phase]);
 
   useEffect(() => {
     const entry = registry.acquire(viewId);
@@ -101,6 +109,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     reconnecting.current = false;
     // The connection may be dead although it looks alive: redial before use.
     let suspect = false;
+    let sessionGone = false;
     // This view had the input when it was cut off, and no other view took it since.
     let resumeControl = false;
     let generation: number | null = null;
@@ -117,9 +126,26 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       lost.current = true;
       void check();
     };
+    const suspendInput = () => {
+      // A delayed grant belongs to the previous connection. Only automatic recovery can be retried.
+      if (accessRef.current === "writer" || takingControl.current?.resumeOnDisconnect) resumeControl = true;
+      if (takingControl.current) {
+        takingControl.current = null;
+        setControlPending(false);
+      }
+      accessRef.current = "reader";
+      ownerVersion.current += 1;
+      pipeline.setReadOnly(true, false);
+      setReadOnly(true);
+      currentOwner.current = undefined;
+      setOwnerViewId(undefined);
+      setOwnerLabel(null);
+    };
     const retryLater = (cause: unknown) => {
       if (!active) return;
       lost.current = true;
+      // A failed status check or initial attach can reach backoff before recover runs.
+      if (accessRef.current === "writer" || takingControl.current) suspendInput();
       failures += 1;
       retryAt = performance.now() + Math.min(RECONNECT_MAX_DELAY_MS, 1000 * 2 ** (failures - 1));
       setOffline({ reason: hostErrorText(cause) });
@@ -130,6 +156,11 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       if (!active) return;
       lost.current = false;
       resumeControl = false;
+      if (cause.message === "session not found") {
+        sessionGone = true;
+        setPhase("exited");
+        setReadOnly(true);
+      }
       setOffline(null);
       setError(hostErrorText(cause));
     };
@@ -158,7 +189,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       },
       onInputDelivered: () => { if (active) setError(null); },
       onInputOwnershipLost: () => {
-        if (active) setError(t(reconnecting.current ? "terminal.input.discardedOnReconnect" : "terminal.input.ownershipLost"));
+        if (active) setError(t(lost.current ? "terminal.input.discardedOnReconnect" : "terminal.input.ownershipLost"));
       },
       onReplayStalled: reattach,
     });
@@ -190,6 +221,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       .catch(attachFailed);
     };
     const subscription = client.events.subscribe((event) => {
+      if (sessionGone) return;
       if (event.kind === "session.output" && event.payload.session_id === sessionId) pipeline.handleOutput(event.payload);
       if (event.kind === "session.resize_applied" && event.payload.session_id === sessionId) pipeline.handleResizeApplied(event.payload);
       if (event.kind === "session.exited" && event.payload.session_id === sessionId) pipeline.handleExit(event.payload);
@@ -197,8 +229,11 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
         ownerEvents += 1;
         ownerVersion.current += 1;
         currentOwner.current = event.payload.owner_view_id;
-        if (event.payload.owner_view_id && event.payload.owner_view_id !== viewId) resumeControl = false;
-        const observing = event.payload.owner_view_id !== viewId || accessRef.current === "reader" || takingControl.current;
+        if (event.payload.owner_view_id && event.payload.owner_view_id !== viewId) {
+          resumeControl = false;
+          if (takingControl.current) takingControl.current.resumeOnDisconnect = false;
+        }
+        const observing = event.payload.owner_view_id !== viewId || accessRef.current === "reader" || !!takingControl.current;
         if (event.payload.owner_view_id !== viewId) accessRef.current = "reader";
         pipeline.setReadOnly(observing, false);
         setReadOnly(observing);
@@ -211,16 +246,8 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     });
     const recover = async (redial: boolean) => {
       lost.current = true;
-      setOffline((current) => current ?? { reason: null });
-      // Another device may take the input meanwhile: come back as a reader.
-      if (accessRef.current === "writer") resumeControl = true;
-      accessRef.current = "reader";
-      ownerVersion.current += 1;
-      pipeline.setReadOnly(true, false);
-      setReadOnly(true);
-      currentOwner.current = undefined;
-      setOwnerViewId(undefined);
-      setOwnerLabel(null);
+      setOffline({ reason: null });
+      suspendInput();
       try {
         if (redial) await client.reconnectTransport?.();
         suspect = false;
@@ -237,15 +264,15 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     // in front. Any other call of this client can also replace the connection.
     let checking = false;
     const check = async () => {
-      if (!active || checking || document.hidden || pipeline.isAttachPending
+      if (!active || sessionGone || checking || document.hidden || pipeline.isAttachPending
         || pipeline.currentMode === "exited" || performance.now() < retryAt) return;
       checking = true;
       try {
         const status = await client.transportStatus?.();
-        if (!active || takingControl.current || pipeline.isAttachPending) return;
+        if (!active || pipeline.isAttachPending) return;
         const dead = suspect || (!!status && !(status.controlAlive && status.dataAlive));
         const replaced = !!status && generation !== null && status.generation !== generation;
-        if (dead || replaced || lost.current) {
+        if (dead || replaced || (lost.current && !takingControl.current)) {
           reconnecting.current = true;
           await recover(dead);
         } else if (status) {
@@ -261,13 +288,17 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     };
     void attach().then(check);
     const timer = setInterval(() => void check(), CONNECTION_CHECK_MS);
-    const stopForeground = onForeground((awayMs) => {
-      if (awayMs > BRIEF_ABSENCE_MS) suspect = true;
+    retryNow.current = () => {
       retryAt = 0;
       void check();
+    };
+    const stopForeground = onForeground((awayMs) => {
+      if (awayMs > BRIEF_ABSENCE_MS) suspect = true;
+      retryNow.current?.();
     });
     return () => {
       active = false;
+      retryNow.current = null;
       clearInterval(timer);
       stopForeground();
       subscription.dispose();
@@ -283,7 +314,9 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   const takeControl = async (resuming = false) => {
     const pipeline = pipelineRef.current;
     if (!pipeline || takingControl.current || reconnecting.current || pipeline.isAttachPending) return;
-    takingControl.current = true;
+    const attempt = { resumeOnDisconnect: resuming };
+    takingControl.current = attempt;
+    const isCurrent = () => takingControl.current === attempt && pipelineRef.current === pipeline;
     setControlPending(true);
     if (!resuming) setError(null);
     const before = ownerVersion.current;
@@ -291,6 +324,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       const owner = currentOwner.current === viewId ? viewId : (await client.sessionTakeControl({
         session_id: sessionId, view_id: viewId, expected_owner: currentOwner.current ?? null,
       })).owner_view_id;
+      if (!isCurrent()) return;
       // take_control rotates the daemon's epoch; obtain a matching replay
       // epoch before allowing input on this view.
       const entry = registry.get(viewId);
@@ -298,7 +332,8 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       const serialized = seq === null || !entry ? null : serializeTerminalState(entry.terminal);
       const snapshot = seq !== null && serialized ? { seq, ...serialized, clearMark: pipeline.clearMark } : null;
       const attached = await pipeline.attach(true, snapshot, { access: "writer", requireCurrentOwner: true });
-      if (pipelineRef.current !== pipeline || (attached.owner_view_id != null && attached.owner_view_id !== viewId)
+      if (!isCurrent()) return;
+      if ((attached.owner_view_id != null && attached.owner_view_id !== viewId)
         || (ownerVersion.current !== before && currentOwner.current !== viewId)) throw new Error(t("terminal.session.attachFailed"));
       accessRef.current = "writer";
       currentOwner.current = owner;
@@ -308,13 +343,16 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       setOwnerLabel(null);
       if (!resuming) registry.get(viewId)?.terminal.focus?.();
     } catch (cause) {
+      if (!isCurrent()) return;
       // The host may have changed this view's epoch or owner before it failed.
       lost.current = true;
       // Nobody asked for a resume: when it fails, the button is there again.
       if (!resuming) setError(hostErrorText(cause));
     } finally {
-      takingControl.current = false;
-      setControlPending(false);
+      if (takingControl.current === attempt) {
+        takingControl.current = null;
+        setControlPending(false);
+      }
     }
   };
 
@@ -339,16 +377,20 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   };
 
   const librarySession = canWrite && !offline && phase === "live" ? sessionId : undefined;
+  // 저장 응답이 늦게 와도 팔레트를 다시 열거나 새로 고른 화면을 덮지 않는다.
+  const navigate = (next: LibraryView) => {
+    setLibraryView(current => current === libraryView ? next : current);
+  };
   const libraryProps = libraryView && { client, session: librarySession, target: safeCommand(hostName + " · " + title),
     view: libraryView, navigate, libraryOnly: true };
   const openLibrary = (opener: HTMLElement) => {
     libraryOpener.current = opener;
-    navigate({ scope: "templates" });
+    setLibraryView({ scope: "templates" });
   };
   const closeLibrary = () => {
     dismissConfirmation(library.current, libraryOpener.current);
     libraryOpener.current = null;
-    navigate(undefined);
+    setLibraryView(undefined);
   };
   const staleDraft = summary && origin && draft &&
     (summary.stale || summary.source_seq !== origin.sourceSeq || summary.updated_at_ms !== origin.updatedAtMs);
@@ -366,13 +408,13 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     }}>
       {libraryProps && <dialog ref={library} id={id + "-library"} className="modal mobile-library" data-kind="palette"
         {...compositionKeys} {...confirmationKeys(closeLibrary)}
-        aria-label={t("palette.aria")} onClose={() => navigate(undefined)} onTouchStart={e => e.stopPropagation()}>
+        aria-label={t("palette.aria")} onClose={() => setLibraryView(undefined)} onTouchStart={e => e.stopPropagation()}>
         <button type="button" aria-keyshortcuts="Escape" onClick={closeLibrary}>{t("mobile.back")}</button>
-        {libraryProps.view.edit ? <CommandEditor key={librarySession} {...libraryProps} /> :
+        {libraryProps.view.edit ? <CommandEditor key={JSON.stringify([hostId, sessionId])} {...libraryProps} /> :
           <CommandLibrary key={libraryProps.view.scope} {...libraryProps} />}
       </dialog>}
       <header className="mobile-terminal-header">
-        <button type="button" aria-label={t("mobile.back")} onClick={onClose}>‹</button>
+        <button type="button" autoFocus={!writer} aria-label={t("mobile.back")} onClick={onClose}>‹</button>
         <div><strong>{title}</strong><small>{hostName} · {panePhaseText(offline && phase !== "exited" ? "detached" : phase === "replay" ? "replaying" : phase)}</small></div>
         <button type="button" aria-label={t("palette.aria")} aria-haspopup="dialog" aria-expanded={!!libraryView}
           aria-controls={libraryView ? id + "-library" : undefined} title={t("palette.aria")}
@@ -382,6 +424,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
       {offline && phase !== "exited" ? (
         <div className="mobile-owner" role="status">
           <span>{t("mobile.reconnecting")}{offline.reason ? ` ${offline.reason}` : ""}</span>
+          {offline.reason && <button type="button" onClick={() => retryNow.current?.()}>{t("terminal.overlay.retry")}</button>}
         </div>
       ) : !canWrite && phase !== "exited" ? (
         <div className="mobile-owner" role="status">
@@ -410,6 +453,10 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
         <form className="mobile-input" onSubmit={(event) => {
           event.preventDefault();
           if (submittingRef.current) return;
+          if (sanitizePasteText(draft) !== draft) {
+            setError(t("mobile.inputControlChars"));
+            return;
+          }
           submittingRef.current = true;
           setSubmitting(true);
           setError(null);
@@ -418,14 +465,17 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
             try {
               if (origin) {
                 // An AI draft goes only through the guarded send, never session.input.
+                const sameDraft = draftSendGuard(hostId, sessionId, value, origin);
                 const before = summaryFor(hostId, sessionId);
                 const latest = await refreshSummary(client, hostId, sessionId);
+                if (!sameDraft()) throw new Error(t("summary.draftChanged"));
                 if (latest.stale && !before?.stale) throw new Error(t("summary.stale"));
                 if (!before || latest.updated_at_ms !== before.updated_at_ms || latest.source_seq !== before.source_seq) throw new Error(t("summary.changed"));
                 const pipeline = pipelineRef.current;
                 if (!pipeline || !canWrite || phase === "exited") throw new Error(t("summary.sendNotReady"));
-                await submitReviewedDraft(pipeline, value, origin.sourceSeq, summarySendGuard(hostId, sessionId));
-                useDraftStore.getState().clearIfUnchanged(hostId, sessionId, value);
+                const sameScreen = summarySendGuard(hostId, sessionId);
+                await submitReviewedDraft(pipeline, value, origin.sourceSeq, () => sameDraft() && sameScreen());
+                if (sameDraft()) useDraftStore.getState().clearIfUnchanged(hostId, sessionId, value);
               } else if (await send(mobileSubmission(value), true)) {
                 useDraftStore.getState().clearIfUnchanged(hostId, sessionId, value);
               }

@@ -35,6 +35,7 @@ export function QuotaGauges({ gauges }: { gauges: QuotaGauge[] }): JSX.Element {
 export function SubscriptionUsageIndicator(): JSX.Element {
   const { language, t } = useI18n();
   const [providers, setProviders] = useState<ProviderUsage[]>([]);
+  const [gaugeNow, setGaugeNow] = useState(Date.now);
   const panelId = useId();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -61,6 +62,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       const result = await refreshSubscriptionUsage({ force });
       if (sequence !== refreshSequence.current) return;
       setProviders(result);
+      setGaugeNow(Date.now());
       setFailed(false);
     } catch {
       if (sequence !== refreshSequence.current) return;
@@ -108,6 +110,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
         useWorkbenchStore.getState().modal) return;
+      if (event.target !== document && event.target !== document.body && !root.current?.contains(event.target as Node)) return;
       event.preventDefault();
       setOpen(false);
     };
@@ -119,7 +122,24 @@ export function SubscriptionUsageIndicator(): JSX.Element {
     };
   }, [open]);
 
-  const gauges = useMemo(() => quotaGauges(providers), [providers]);
+  // 다른 한도의 소진 때문에 0%로 표시된 잔여율은 초기화 시각에 다시 계산한다.
+  // 공급자를 재조회하지 않고 가장 가까운 초기화에만 타이머 하나를 둔다.
+  useEffect(() => {
+    let nextReset = Infinity;
+    for (const provider of providers) {
+      if (provider.status !== "ready") continue;
+      for (const limit of provider.windows) {
+        if (limit.remainingPercent > 0 || limit.resetsAt === null) continue;
+        const reset = limit.resetsAt * 1000;
+        if (reset > gaugeNow) nextReset = Math.min(nextReset, reset);
+      }
+    }
+    if (!Number.isFinite(nextReset)) return;
+    const delay = Math.min(2_147_483_647, Math.max(0, Math.ceil(nextReset - Date.now())));
+    const timer = window.setTimeout(() => setGaugeNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [providers, gaugeNow]);
+  const gauges = useMemo(() => quotaGauges(providers, gaugeNow), [providers, gaugeNow]);
   const unavailable = providers.filter((provider) => !gauges.some((gauge) => gauge.provider === provider.provider));
   const unavailableLabel = (provider: ProviderUsage) => t(
     provider.status === "notConfigured" || provider.reasonCode === "not_configured"
@@ -181,9 +201,10 @@ export function SubscriptionUsageIndicator(): JSX.Element {
               </div>
               {provider.status === "ready" ? provider.windows.map((window) => (
                 <QuotaWindow key={window.id} provider={provider.displayName} window={window} />
-              )) : (
+              )) : null}
+              {provider.status !== "ready" || provider.reasonCode === "kimi_login_stale" ? (
                 <p className="muted">{reasonText(provider.reasonCode, t)}</p>
-              )}
+              ) : null}
               {provider.observedAt ? (
                 <small>{t("monitor.quota.updated", { time: formatTime(provider.observedAt, language) })}</small>
               ) : null}

@@ -98,31 +98,52 @@ fn scan_file(
     };
     let mut match_cap_hit = false;
     let mut screen = ScreenText::default();
+    let mut tail = String::new();
+    // 대소문자 변환 전에는 한 글자가 최대 4바이트다. 발췌에 필요한 문맥도 남긴다.
+    let tail_limit = lim::LINE_CONTEXT.max(needle.chars().count() * 4);
     // 손상(헤더·CRC·seq 틈)을 만나면 이 파일은 거기까지 — 다음 세그먼트는 본다.
     for record in stream.by_ref().map_while(Result::ok) {
         if record.kind != JournalRecordKind::Output {
             continue;
         }
-        let text = screen.record(&record.payload);
-        let haystack = if params.case_sensitive {
-            text.clone()
+        let (text, original_boundary) = screen.record(&record.payload, &tail);
+        let folded;
+        let (haystack, boundary) = if params.case_sensitive {
+            (text.as_str(), original_boundary)
         } else {
-            text.to_lowercase()
+            folded = text.to_lowercase();
+            let prefix = &text[..original_boundary];
+            let offset = if prefix.is_ascii() {
+                original_boundary
+            } else {
+                prefix.to_lowercase().len()
+            };
+            (folded.as_str(), offset)
         };
-        if let Some(at) = haystack.find(needle) {
+        // 이전 레코드 안에서 끝난 일치는 제외하고, 완성된 레코드에 한 번만 센다.
+        let start =
+            haystack.ceil_char_boundary(boundary.saturating_sub(needle.len().saturating_sub(1)));
+        if let Some(offset) = haystack[start..].find(needle) {
+            let at = start + offset;
             if outcome.matches.len() >= lim::MAX_MATCHES {
                 match_cap_hit = true;
                 break;
             }
-            let display: &str = if haystack.len() == text.len() {
+            let display: &str = if boundary == original_boundary && haystack.len() == text.len() {
                 &text
             } else {
-                &haystack
+                haystack
             };
-            outcome
-                .matches
-                .push((record.seq, context_line(display, at, needle.len())));
+            // 현재 레코드 안의 일치는 기존처럼 해당 레코드만 발췌한다.
+            let from = if at >= boundary { boundary } else { 0 };
+            outcome.matches.push((
+                record.seq,
+                context_line(&display[from..], at - from, needle.len()),
+            ));
         }
+        let suffix = &text[text.ceil_char_boundary(text.len().saturating_sub(tail_limit))..];
+        tail.clear();
+        tail.push_str(suffix.rsplit('\n').next().unwrap_or_default());
     }
     outcome.scanned_bytes += stream.bytes_read() + FILE_OPEN_COST;
     if match_cap_hit || stream.cap_reached() {
@@ -134,7 +155,7 @@ fn scan_file(
 
 /// 출력 바이트를 화면에 보이는 글자로 바꾼다(검색·발췌용). 이스케이프 시퀀스(색·모드·
 /// 제목·링크 주소·그림 데이터)와 제어 문자는 버린다. 줄바꿈·CR·세로 이동은 줄을, 가로 이동은
-/// 칸을 띄우고, 뒤로 가기(BS·CUB)는 그 레코드에서 쓴 글자를 지운다 — 줄 편집기가 다시 쓴 줄과
+/// 칸을 띄우고, 뒤로 가기(BS·CUB)는 남겨 둔 줄의 글자를 지운다 — 줄 편집기가 다시 쓴 줄과
 /// 진행 표시가 화면처럼 남는다. 레코드 경계에서 잘린 시퀀스와 UTF-8 글자는 다음 레코드로 잇는다.
 #[derive(Default)]
 struct ScreenText {
@@ -161,14 +182,19 @@ enum Escape {
 }
 
 impl ScreenText {
-    fn record(&mut self, payload: &[u8]) -> String {
-        let mut out = std::mem::take(&mut self.pending);
+    fn record(&mut self, payload: &[u8], tail: &str) -> (String, usize) {
+        let mut out = Vec::with_capacity(tail.len() + self.pending.len() + payload.len());
+        out.extend_from_slice(tail.as_bytes());
+        out.append(&mut self.pending);
+        let mut boundary = tail.len();
         for &byte in payload {
             self.byte(byte, &mut out);
+            // BS·CUB가 이전 레코드의 글자를 지웠으면 새 글자의 시작점도 당긴다.
+            boundary = boundary.min(out.len());
         }
         let complete = out.len() - incomplete_tail(&out);
         self.pending = out.split_off(complete);
-        String::from_utf8_lossy(&out).into_owned()
+        (String::from_utf8_lossy(&out).into_owned(), boundary)
     }
 
     fn byte(&mut self, byte: u8, out: &mut Vec<u8>) {
@@ -233,7 +259,7 @@ impl ScreenText {
     }
 }
 
-/// 이 레코드에서 쓴 글자를 뒤에서부터 지운다(줄 머리에서 멈춘다).
+/// 남겨 둔 글자를 뒤에서부터 지운다(줄 머리에서 멈춘다).
 fn erase(out: &mut Vec<u8>, chars: usize) {
     for _ in 0..chars {
         if matches!(out.last(), None | Some(b'\n')) {
@@ -527,6 +553,41 @@ mod tests {
         assert_eq!(lines, ["needle"]);
         let lines = search_outputs(&[&korean[..split], &korean[split..]], "needle");
         assert_eq!(lines, ["검색어 needle"]);
+    }
+
+    #[test]
+    fn search_terms_span_output_records_on_the_same_line() {
+        assert_eq!(
+            search_outputs(&[b"Build FA", b"ILED today\r\n"], "failed"),
+            ["Build FAILED today"]
+        );
+        assert_eq!(
+            search_outputs(&["작업이 완".as_bytes(), "료되었습니다".as_bytes()], "완료"),
+            ["작업이 완료되었습니다"]
+        );
+        assert_eq!(
+            search_outputs(&[b"mis\x1b[3", b"1m", b"match", b"\x1b[0med"], "mismatched"),
+            ["mismatched"]
+        );
+        assert_eq!(
+            search_outputs(&[b"ne", b"ed", b"le", b"!"], "needle"),
+            ["needle"]
+        );
+        assert_eq!(search_outputs(&[b"neex", b"\x08dle"], "needle"), ["needle"]);
+        assert!(search_outputs(&[b"nee", b"\x08dle"], "needle").is_empty());
+        assert_eq!(
+            search_outputs(&[b"nee", b"dle", b"needle"], "needle"),
+            ["needle", "needle"]
+        );
+    }
+
+    #[test]
+    fn search_terms_stop_at_line_breaks_and_cursor_moves() {
+        for separator in [b"\n".as_slice(), b"\r", b"\r\n", b"\x1b[2;1H"] {
+            assert!(search_outputs(&[b"nee", separator, b"dle"], "needle").is_empty());
+        }
+        assert!(search_outputs(&[b"nee", b"\ndle"], "needle").is_empty());
+        assert!(search_outputs(&[b"nee\n", b"dle"], "needle").is_empty());
     }
 
     /// 줄 편집기와 진행 표시는 커서를 뒤로 옮겨 다시 쓴다 — 발췌는 다시 쓴 뒤의 화면이고,

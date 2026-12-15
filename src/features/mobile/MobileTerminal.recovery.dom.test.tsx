@@ -7,6 +7,7 @@ import { RpcClientError, type DaemonClient, type DaemonEvent } from "../daemon/c
 import type { AttachParams } from "../../generated/AttachParams";
 import type { InputParams } from "../../generated/InputParams";
 import { useDraftStore } from "../summary/draftStore";
+import { panePhaseText } from "../monitor/statusStrings";
 import { t } from "../../i18n";
 
 /** A host as the phone sees it: one connection, one input owner per terminal. */
@@ -61,8 +62,8 @@ const canType = () => !container.querySelector("textarea")!.disabled;
 const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
 const banner = () => container.querySelector(".mobile-owner")?.textContent ?? "";
 
-async function open(host: ReturnType<typeof fakeHost>) {
-  const registry = new TerminalRegistry({ createTerminal: terminalLike, createDom: () => document.createElement("div") });
+async function open(host: ReturnType<typeof fakeHost>, terminal = terminalLike()) {
+  const registry = new TerminalRegistry({ createTerminal: () => terminal, createDom: () => document.createElement("div") });
   await act(async () => {
     root.render(<MobileTerminal client={host.client} hostName="server" title="sh" sessionId="session" writer registry={registry} onClose={() => undefined} />);
     await vi.advanceTimersByTimeAsync(0);
@@ -106,6 +107,102 @@ it("rejoins by itself when the connection drops, and takes back the input nobody
   await pass(30_000);
   expect(host.reconnect).toHaveBeenCalledTimes(1);
   expect(host.attach).toHaveBeenCalledTimes(3);
+});
+
+it("blocks input after a failed connection check until retry restores the writer", async () => {
+  const host = fakeHost();
+  const terminal = terminalLike();
+  let emitData!: (text: string) => void;
+  terminal.onData = (listener) => {
+    emitData = listener;
+    return { dispose: () => undefined };
+  };
+  useDraftStore.setState({ drafts: { session: "pwd" } });
+  await open(host, terminal);
+  const send = container.querySelector<HTMLButtonElement>(".mobile-input button[type=submit]")!;
+  const esc = [...container.querySelectorAll<HTMLButtonElement>(".mobile-aux button")]
+    .find((button) => button.textContent === "Esc")!;
+  host.client.transportStatus = vi.fn(async () => ({ ...host.status })).mockRejectedValueOnce(unreachable());
+  await pass(2000);
+  expect(banner()).toContain(t("mobile.reconnecting"));
+  expect(banner()).toContain(t("hosts.errorUnreachable"));
+  expect(container.querySelector(".mobile-terminal-header")?.textContent).toContain(panePhaseText("detached"));
+  await act(async () => {
+    esc.click();
+    send.click();
+    emitData("x");
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(host.input).not.toHaveBeenCalled();
+  expect(canType()).toBe(false);
+  expect(send.disabled).toBe(true);
+  expect(esc.disabled).toBe(true);
+
+  await pass(2000);
+  expect(host.attach.mock.calls.map(([params]) => params.access)).toEqual(["writer", "reader", "writer"]);
+  expect(banner()).toBe("");
+  expect(container.querySelector(".mobile-terminal-header")?.textContent).toContain(panePhaseText("live"));
+  expect(canType()).toBe(true);
+  expect(container.querySelector("textarea")?.value).toBe("pwd");
+  expect(send.disabled).toBe(false);
+  expect(esc.disabled).toBe(false);
+  expect(host.input).not.toHaveBeenCalled();
+  await act(async () => { send.click(); await vi.advanceTimersByTimeAsync(0); });
+  expect(host.input).toHaveBeenCalledTimes(1);
+  expect(atob(host.input.mock.calls[0][0].data_b64)).toBe("pwd\r");
+});
+
+async function disconnectWithPendingGrant() {
+  const host = fakeHost();
+  await open(host);
+  // The host granted control, but the reply is still in transit.
+  const grant = host.takeControl.getMockImplementation()!;
+  let deliver!: () => void;
+  host.takeControl.mockImplementationOnce(async (params) => {
+    const reply = await grant(params);
+    await new Promise<void>((resolve) => { deliver = resolve; });
+    return reply;
+  });
+  host.status.dataAlive = false;
+  await pass(2000);
+  expect(banner()).toContain(t("hosts.takingControl"));
+  expect(canType()).toBe(false);
+  return { host, deliver: () => act(async () => { deliver(); await vi.advanceTimersByTimeAsync(0); }) };
+}
+
+it("ignores a late control grant after a second disconnect and restores input only on the next retry", async () => {
+  const { host, deliver } = await disconnectWithPendingGrant();
+  host.client.transportStatus = vi.fn(async () => ({ ...host.status })).mockRejectedValueOnce(unreachable());
+  await pass(2000);
+  expect(banner()).toContain(t("mobile.reconnecting"));
+  await deliver();
+  expect(banner()).toContain(t("hosts.errorUnreachable"));
+  expect(canType()).toBe(false);
+  const send = container.querySelector<HTMLButtonElement>(".mobile-input button[type=submit]")!;
+  expect(send.disabled).toBe(true);
+  expect(host.attach.mock.calls.map(([params]) => params.access)).toEqual(["writer", "reader"]);
+
+  await pass(2000);
+  expect(host.attach.mock.calls.map(([params]) => params.access)).toEqual(["writer", "reader", "reader", "writer"]);
+  expect(banner()).toBe("");
+  expect(canType()).toBe(true);
+  expect(send.disabled).toBe(false);
+});
+
+it("ignores a late control grant after a second disconnect when the newer grant arrives first", async () => {
+  const { host, deliver } = await disconnectWithPendingGrant();
+  host.status.controlAlive = false;
+  await pass(2000);
+  expect(host.reconnect).toHaveBeenCalledTimes(2);
+  expect(host.takeControl).toHaveBeenCalledTimes(2);
+  expect(canType()).toBe(true);
+
+  await deliver();
+  await pass(2000);
+  expect(host.attach.mock.calls.map(([params]) => params.access)).toEqual(["writer", "reader", "reader", "writer"]);
+  expect(banner()).toBe("");
+  expect(alertText()).toBeNull();
+  expect(canType()).toBe(true);
 });
 
 it("takes the input back from a host whose older daemon still names this view as its owner", async () => {
@@ -192,6 +289,40 @@ it("says why it cannot connect, slows down, and tries at once when the app is op
   expect(canType()).toBe(true);
 });
 
+it("retries immediately during backoff without changing sessions or sending the draft", async () => {
+  const host = fakeHost();
+  useDraftStore.setState({ drafts: { session: "pwd" } });
+  await open(host);
+  const original = host.attach.mock.calls[0][0];
+  host.status.dataAlive = false;
+  host.reconnect.mockRejectedValue(unreachable());
+  await pass(30_000);
+  const attempts = host.reconnect.mock.calls.length;
+  expect(attempts).toBeGreaterThanOrEqual(5);
+  expect(canType()).toBe(false);
+  expect(banner()).toContain(t("hosts.errorUnreachable"));
+  const retry = container.querySelector<HTMLButtonElement>(".mobile-owner button");
+  expect(retry?.textContent).toBe(t("terminal.overlay.retry"));
+
+  let finish!: () => void;
+  host.reconnect.mockImplementationOnce(() => new Promise<void>(resolve => {
+    finish = () => { host.status.dataAlive = true; host.status.generation++; resolve(); };
+  }));
+  await act(async () => { retry!.click(); retry!.click(); });
+  expect(host.reconnect).toHaveBeenCalledTimes(attempts + 1);
+  expect(container.querySelector(".mobile-owner button")).toBeNull();
+  expect(banner()).toContain(t("mobile.reconnecting"));
+  expect(canType()).toBe(false);
+  await act(async () => { finish(); await vi.advanceTimersByTimeAsync(0); });
+  expect(banner()).toBe("");
+  expect(canType()).toBe(true);
+  expect(container.querySelector("textarea")?.value).toBe("pwd");
+  expect(host.input).not.toHaveBeenCalled();
+  expect(host.attach.mock.calls.at(-1)?.[0]).toMatchObject({
+    session_id: original.session_id, view_id: original.view_id, access: "writer",
+  });
+});
+
 it("attaches again when another call replaced the connection or the host dropped the view", async () => {
   const host = fakeHost();
   await open(host);
@@ -235,7 +366,12 @@ it("stops asking when the host answers that the terminal is gone", async () => {
   host.attach.mockRejectedValue(new RpcClientError("INVALID_ARGUMENT", "session not found"));
   await pass(2000);
   expect(alertText()).toBe(t("hosts.errorSessionGone"));
+  expect(banner()).toBe("");
+  expect(container.querySelector(".mobile-terminal-header")?.textContent).toContain(panePhaseText("exited"));
+  expect(canType()).toBe(false);
+  expect(container.querySelector(".mobile-terminal-header button")?.getAttribute("aria-label")).toBe(t("mobile.back"));
   const attempts = host.attach.mock.calls.length;
+  host.status.generation += 1;
   await pass(30_000);
   expect(host.attach).toHaveBeenCalledTimes(attempts);
 });

@@ -11,7 +11,8 @@ let probe: SystemProbe | null = null;
 let cache = new Map<Platform, ShellProfile[] | Promise<ShellProfile[]>>();
 let placementCache = new Map<Platform, Promise<ShellProfile[]>>();
 const expiredProbes = new WeakSet<Promise<ShellProfile[]>>();
-const failedProfiles = new WeakSet<ShellProfile[]>();
+const FALLBACK_RETRY_MS = 5_000;
+const retryAfter = new WeakMap<ShellProfile[], number>();
 
 export function setShellProbe(next: SystemProbe | null): void {
   if (probe !== next) {
@@ -23,7 +24,7 @@ export function setShellProbe(next: SystemProbe | null): void {
 
 function fallbackProfiles(platform: Platform): ShellProfile[] {
   const profiles = builtinProfiles(platform, []);
-  failedProfiles.add(profiles);
+  retryAfter.set(profiles, performance.now() + FALLBACK_RETRY_MS);
   return profiles;
 }
 
@@ -41,7 +42,11 @@ export async function detectShellProfiles(platform: Platform): Promise<ShellProf
   // 탐지 도중 probe가 바뀌면 이전 결과는 요청이 시작된 캐시에만 기록한다.
   const probeCache = cache;
   const cached = probeCache.get(platform);
-  if (cached) return cached;
+  // 시작 직후 겹치는 조회는 기본 목록을 공유하되, 실패한 목록만 다음 조회에서 다시 탐지한다.
+  if (cached) {
+    const retryAt = Array.isArray(cached) ? retryAfter.get(cached) : undefined;
+    if (retryAt === undefined || performance.now() < retryAt) return cached;
+  }
   const pending = loadBuiltinProfiles(platform, probe);
   probeCache.set(platform, pending);
   const profiles = await pending;
@@ -70,7 +75,7 @@ export function detectPlacementShellProfiles(platform: Platform): Promise<ShellP
     void raw.then(
       (profiles) => {
         clearTimeout(timer);
-        if (failedProfiles.has(profiles)) {
+        if (retryAfter.has(profiles)) {
           // Manual launches may use a fallback; placement requires discovery.
           if (probeCache.get(platform) === profiles) probeCache.delete(platform);
           reject(new Error("Local shell discovery failed"));

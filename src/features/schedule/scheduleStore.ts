@@ -26,12 +26,14 @@ interface ScheduleState {
   loaded: boolean;
   /** 마지막 조회 실패. 기존 목록은 남기되 오래되었을 수 있음을 알린다. */
   loadError: boolean;
+  failedPage: { cursor: string; previous: string[] } | null;
   paginationSupported: boolean;
   pageCursor: string;
   nextCursor: string | null;
   previousCursors: string[];
   pageLoading: boolean;
   refresh(client: ScheduleClient): Promise<void>;
+  retry(client: ScheduleClient): Promise<void>;
   firstPage(client: ScheduleClient): Promise<void>;
   nextPage(client: ScheduleClient): Promise<void>;
   previousPage(client: ScheduleClient): Promise<void>;
@@ -62,14 +64,16 @@ export const useScheduleStore = create<ScheduleState>((set, get) => {
       const current = get().items;
       const unchanged = current.length === page.items.length && page.items.every((item, i) => shallow(item, current[i]));
       set({
-        items: unchanged ? current : page.items, loaded: true, loadError: false, pageLoading: false,
+        items: unchanged ? current : page.items, loaded: true, loadError: false, failedPage: null, pageLoading: false,
         paginationSupported: page.paginationSupported, pageCursor: cursor,
         nextCursor: page.nextCursor, previousCursors: previous,
       });
     } catch {
       // 연결 실패와 구 데몬(schedule.* 없음)을 빈 예약 목록으로 표시하면
       // 실제로 남아 있는 예약을 놓칠 수 있다. 마지막 목록을 보존한다.
-      if (sequence === refreshSequence) set({ loaded: true, loadError: true, pageLoading: false });
+      if (sequence === refreshSequence) set({
+        loaded: true, loadError: true, failedPage: { cursor, previous }, pageLoading: false,
+      });
     }
   };
   const navigate = (client: ScheduleClient, cursor: string, previous: string[]): Promise<void> => {
@@ -101,9 +105,14 @@ export const useScheduleStore = create<ScheduleState>((set, get) => {
     return deferredRefresh;
   };
   return {
-    items: [], loaded: false, loadError: false, paginationSupported: false,
+    items: [], loaded: false, loadError: false, failedPage: null, paginationSupported: false,
     pageCursor: "", nextCursor: null, previousCursors: [], pageLoading: false,
     refresh,
+    retry: (client) => {
+      const { failedPage, pageLoading } = get();
+      if (pageLoading) return Promise.resolve();
+      return failedPage ? navigate(client, failedPage.cursor, failedPage.previous) : refresh(client);
+    },
     firstPage: (client) => navigate(client, "", []),
     nextPage: (client) => {
       const state = get();
@@ -135,7 +144,7 @@ export function startScheduleSync(client: DaemonClient): () => void {
     if (!observation.connected && wasConnected !== false) {
       // 끊기기 전 시작된 조회가 나중에 성공해도 현재 목록인 것처럼 보이지 않게 한다.
       refreshSequence += 1;
-      useScheduleStore.setState({ loaded: true, loadError: true, pageLoading: false });
+      useScheduleStore.setState({ loaded: true, loadError: true, failedPage: null, pageLoading: false });
     } else if (observation.connected && (wasConnected === false || generationChanged)) {
       // 끊김이 두 점검 사이에 끝나면 connected는 그대로지만 generation은 바뀐다.
       // 재연결 뒤에는 예전 정렬 위치를 버리고 첫 페이지부터 다시 확인한다.

@@ -2,13 +2,14 @@
 import { useContext, useEffect, useId, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ControllerContext } from "../../app/controllerContext";
+import { automationPageEvents } from "../../app/pageRoutes";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
 import { automationFailureCauseText, automationLoopStatus } from "./automationLoopStatus";
 import { globalAutomationSummary } from "./automationSpec";
 import { useAutomationStore, confirmProviderPause } from "./automationStore";
-import "./automation.css";
+import "./automationBadge.css";
 
 /** 루프 상태(AI 오류·자동 재시도·남은 호출) 문구 — 규칙 화면을 열지 않고 상단 바에서 읽는다. */
 const loopLabels = {
@@ -99,6 +100,7 @@ export function AutomationButton(): JSX.Element {
         type="button"
         aria-describedby={hasStatus ? countId : undefined}
         className={`automation-button icon-button${attention ? " attention" : ""}`}
+        {...automationPageEvents}
         aria-label={t(attention ? "automation.openAttention" : "automation.open")}
         title={[t(attention ? "automation.openAttention" : "automation.openHint"), description].filter(Boolean).join("\n")}
         onClick={() => useWorkbenchStore.getState().openAutomation()}

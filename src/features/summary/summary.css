@@ -19,6 +19,7 @@
 .mobile-summary button { justify-self: start; }
 .mobile-session { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
 .mobile-session-open { width: 100%; border: 0; }
+.mobile-session-open strong { overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .summary-panel { width: 100vw; padding: 12px; }
 }

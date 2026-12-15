@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
-test("검색 밖의 AI 대상도 작성·검토·중단·Enter 전송을 초점 이동 없이 알린다", async ({ page }) => {
+test("검색 밖의 AI 대상도 대기·작성·실패·검토·중단·Enter 전송을 초점 이동 없이 알린다", async ({ page }) => {
   await prepare(page);
   const panes = page.locator('.pane-body[data-phase="live"]');
   await expect(panes).toHaveCount(1);
@@ -23,6 +23,7 @@ test("검색 밖의 AI 대상도 작성·검토·중단·Enter 전송을 초점 
     } });
     const calls: string[] = [];
     const [first, second] = rule.targets;
+    Object.assign(second, { phase: "watching", reason_code: "writer-queued" });
     Object.assign(client, {
       automationList: async () => structuredClone({ rules: [rule], history: [] }),
       automationUpdate: async ({ action }: { action: string }) => {
@@ -33,7 +34,9 @@ test("검색 밖의 AI 대상도 작성·검토·중단·Enter 전송을 초점 
       },
     });
     return { calls, update: async (phase: string) => {
-      if (phase === "start") Object.assign(first, { reason_code: "ai-writing", in_flight: true });
+      if (phase === "queued") Object.assign(first, { phase: "watching", reason_code: "writer-queued" });
+      if (phase === "start") Object.assign(first, { phase: "watching", reason_code: "ai-writing", in_flight: true });
+      if (phase === "failed") Object.assign(first, { phase: "paused", reason_code: "ai-auth", in_flight: false });
       if (phase === "cancelled") Object.assign(first, { reason_code: "ai-cancelled", in_flight: false });
       if (phase === "second") {
         rule.status = "active";
@@ -59,8 +62,28 @@ test("검색 밖의 AI 대상도 작성·검토·중단·Enter 전송을 초점 
   await expect(live).toHaveAttribute("aria-live", "polite");
   await expect(live).toHaveAttribute("aria-atomic", "true");
   const original = await live.elementHandle();
+  await expect(live).toContainText(`검증 · ${second} · AI 작성 순서를 기다리는 중`);
+  await update("queued");
+  const waiting = `검증 · ${first} · AI 작성 순서를 기다리는 중`;
+  await expect(live).toContainText(waiting);
+  expect(await live.ariaSnapshot()).toContain(waiting);
+  await expect(search).toBeFocused();
+  await search.fill("");
+  const phases = page.locator(".automation-target .automation-phase").filter({ hasText: "AI 작성 순서를 기다리는 중" });
+  await expect(phases).toHaveCount(2);
+  await expect(phases.and(page.locator("[aria-live]"))).toHaveCount(0);
+  await search.fill("unmatched");
   await update("start");
   await expect(live).toContainText(`검증 · ${first} · AI가 다음 지시를 쓰는 중`);
+  await update("failed");
+  const failure = page.locator('.automation-recovery [aria-live="polite"] [aria-atomic="true"]');
+  await expect(failure).toContainText(first);
+  expect(await failure.ariaSnapshot()).toContain("AI 작성 실패");
+  await expect(live).toBeEmpty();
+  await expect(search).toBeFocused();
+  await update("start");
+  await expect(live).toContainText(`검증 · ${first} · AI가 다음 지시를 쓰는 중`);
+  await expect(failure).toHaveCount(0);
   await expect(search).toBeFocused();
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -92,6 +115,7 @@ test("검색 밖의 AI 대상도 작성·검토·중단·Enter 전송을 초점 
   const delivered = page.locator(".automation-delivery [aria-live=polite][aria-relevant=additions]");
   await expect(delivered.locator('[aria-atomic="true"]')).toContainText(second);
   await expect(delivered).toContainText("AI 입력 완료 · Enter 전송됨");
+  expect(await delivered.ariaSnapshot()).toContain("AI 입력 완료 · Enter 전송됨");
   await expect(delivered).not.toContainText(first);
   await expect(search).toBeFocused();
   expect(await original.evaluate(node => node.isConnected)).toBe(true);

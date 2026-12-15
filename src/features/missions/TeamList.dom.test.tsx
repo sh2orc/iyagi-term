@@ -3,7 +3,7 @@
  * happy-dom( *.dom.test.tsx 환경)에서 상호작용까지 확인한다.
  */
 
-import { act } from "react";
+import { act, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamList, type TeamListProps } from "./TeamList";
 import {
@@ -99,6 +99,34 @@ describe("TeamList 상태 렌더링", () => {
 });
 
 describe("TeamList 필터와 검색", () => {
+  it("빈 목록과 조건 불일치를 구분하고 검색과 필터를 초기화하면 전체 목록을 복구한다", () => {
+    function SearchableTeam() {
+      const [filter, setFilter] = useState<TeamListProps["filter"]>("running");
+      const [search, setSearch] = useState("문서화");
+      return <TeamList missionId={MISSION_ID} selectedTaskId={null} onSelectTask={() => undefined}
+        filter={filter} search={search} onFilterChange={setFilter} onSearchChange={setSearch} />;
+    }
+    const { container, unmount } = renderUi(<SearchableTeam />);
+    const notice = () => container.querySelector(".mission-team-empty");
+    try {
+      expect(notice()?.textContent).toBe(t("missions.team.empty"));
+      expect(notice()?.querySelector("button")).toBeNull();
+      act(() => { seedTeam(); });
+      expect(notice()?.textContent).not.toContain(t("missions.team.empty"));
+      expect(notice()?.textContent).toContain(t("missions.team.noMatch"));
+      const reset = notice()!.querySelector("button");
+      expect(reset?.textContent).toBe(t("missions.team.resetFilters"));
+      click(reset);
+      const input = container.querySelector<HTMLInputElement>(".mission-team-search");
+      expect(input?.value).toBe("");
+      expect(document.activeElement).toBe(input);
+      expect(container.querySelector('[data-testid="filter-all"]')?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(6);
+    } finally {
+      unmount();
+    }
+  });
+
   it("새 시도가 도착하거나 사라지면 모델 검색 결과와 시도 이력을 갱신한다", () => {
     const mission = fakeMission({ id: MISSION_ID });
     const task = fakeTask(MISSION_ID, "failed");

@@ -49,7 +49,7 @@ function pane(leafId: string, viewId: string): PaneMeta {
 }
 
 /** leaf-1(view-1, 괄호 모드 꺼짐, 초점)·leaf-2(view-2, 괄호 모드 켜짐)와 pane별 전송 기록. */
-function setup() {
+function setup(savePasteImage?: { save: () => Promise<string> }) {
   const terminals = [fakeTerminal(false), fakeTerminal(true)];
   const registry = new TerminalRegistry({
     createTerminal: () => terminals.shift() ?? fakeTerminal(false),
@@ -63,7 +63,7 @@ function setup() {
     modal: null,
     broadcastInput: false,
   });
-  const controller = new SessionController({ client: {} as unknown as DaemonClient, registry, platform: "darwin" });
+  const controller = new SessionController({ client: {} as unknown as DaemonClient, registry, platform: "darwin", savePasteImage });
   const sent: Record<string, string[]> = { "view-1": [], "view-2": [] };
   const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
   for (const viewId of Object.keys(sent)) {
@@ -187,6 +187,60 @@ describe("SessionController paste", () => {
     vi.stubGlobal("navigator", { clipboard: { readText: vi.fn(async () => "pwd") } });
     await controller.pasteFromClipboard();
     expect(sent["view-1"]).toEqual(["pwd"]);
+  });
+
+  it("pastes the original multiline clipboard item even if the clipboard changes before a second read", async () => {
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const readText = vi.fn(async () => "echo replacement\n");
+    const item = {
+      types: ["image/png", "text/plain"],
+      getType: async (type: string) => new Blob(["first\r\nsecond"], { type }),
+    };
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item], readText } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual(["first\rsecond"]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("빈 text/plain 항목이 있어도 같은 클립보드의 이미지를 붙여 넣는다", async () => {
+    const { controller, sent } = setup({ save: async () => "/tmp/empty-text-image.png" });
+    const readText = vi.fn(async () => "");
+    const item = {
+      types: ["text/plain", "image/png"],
+      getType: async (type: string) => new Blob([type === "text/plain" ? "" : Uint8Array.of(1)], { type }),
+    };
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item], readText } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual(["/tmp/empty-text-image.png"]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("빈 원본 텍스트를 나중에 다시 읽은 새 명령으로 바꾸지 않는다", async () => {
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const readText = vi.fn(async () => "echo replacement\n");
+    const item = { types: ["text/plain"], getType: async () => new Blob([""], { type: "text/plain" }) };
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item], readText } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual([]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("does not substitute newer clipboard text if the original item becomes unreadable", async () => {
+    vi.useFakeTimers();
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const item = { types: ["text/plain"], getType: async () => { throw new Error("clipboard changed"); } };
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item], readText: async () => "new command\n" } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.readFailed"));
   });
 
   it("does not send a pending clipboard read to newly enabled broadcast recipients", async () => {
@@ -334,8 +388,7 @@ describe("SessionController paste", () => {
     },
   );
 
-  it("with broadcast input on, a sibling that is also replaying gets the paste once, not twice", async () => {
-    const { controller, pipelines, sent } = setup();
+  function enableBroadcast() {
     useWorkbenchStore.setState({
       broadcastInput: true,
       activeTabId: "tab-1",
@@ -350,6 +403,33 @@ describe("SessionController paste", () => {
         },
       }],
     });
+  }
+
+  it.each(["drop", "image"])("limits %s paths to the source host while still broadcasting text", async kind => {
+    const { controller, sent } = setup({ save: async () => "/tmp/private.png" });
+    enableBroadcast();
+    useWorkbenchStore.setState(({ panes }) => ({
+      panes: { ...panes, "leaf-2": { ...panes["leaf-2"], hostId: "remote" } },
+    }));
+    if (kind === "drop") controller.pasteDroppedPaths(["/tmp/private.png"], "leaf-1");
+    else await controller.pasteImage({ type: "image/png", arrayBuffer: async () => Uint8Array.of(1).buffer });
+    expect(sent["view-1"]).toEqual([kind === "drop" ? "/tmp/private.png " : "/tmp/private.png"]);
+    expect(sent["view-2"]).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.input.broadcastPathSkipped"));
+    controller.pasteText("pwd");
+    expect(sent["view-2"]).toEqual(["\x1b[200~pwd\x1b[201~"]);
+  });
+
+  it("broadcasts dropped paths to panes on the same host", () => {
+    const { controller, sent } = setup();
+    enableBroadcast();
+    controller.pasteDroppedPaths(["/tmp/shared.png"], "leaf-1");
+    expect(sent["view-2"]).toEqual(["\x1b[200~/tmp/shared.png \x1b[201~"]);
+  });
+
+  it("with broadcast input on, a sibling that is also replaying gets the paste once, not twice", async () => {
+    const { controller, pipelines, sent } = setup();
+    enableBroadcast();
     const origin = replayingPipeline("view-1", false, sent);
     const sibling = replayingPipeline("view-2", true, sent);
     pipelines.set("view-1", origin);

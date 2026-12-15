@@ -159,21 +159,27 @@ function ClaudeUsagePanel(): JSX.Element {
     <section className="integration-block" data-setting-id="claudeUsage">
       <h2>{t("settings.item.claudeUsage.label")}</h2>
       <p>{t("settings.item.claudeUsage.description")}</p>
-      {!available ? <p className="muted">{t("settings.usage.desktopOnly")}</p> : status?.active ? (
+      {!available ? (
+        <p className="muted">{t("settings.usage.desktopOnly")}</p>
+      ) : status === null ? (
+        error === null
+          ? <p className="muted" role="status">{t("settings.hooks.busy")}</p>
+          : <button type="button" onClick={() => void refresh()}>{t("settings.hooks.refresh")}</button>
+      ) : status.active ? (
         <>
           <p role="status">{t("settings.claudeUsage.active")}</p>
           <button type="button" disabled={busy} onClick={() => void run("remove")}>{t("settings.claudeUsage.remove")}</button>
         </>
       ) : (
         <>
-          {status?.proposed ? (
+          {status.proposed ? (
             <>
               <p>{t("settings.claudeUsage.preview")}</p>
               <pre className="hooks-diff">{addedLines("claude", status.proposed).map((line) => `+ ${line}`).join("\n")}</pre>
             </>
           ) : null}
           <p className="muted">{t("settings.claudeUsage.consent")}</p>
-          <button type="button" className="primary" disabled={busy || status === null} onClick={() => void run("apply")}>
+          <button type="button" className="primary" disabled={busy} onClick={() => void run("apply")}>
             {t("settings.claudeUsage.apply")}
           </button>
         </>
@@ -192,6 +198,16 @@ const ZAI_MODEL_LABELS: Readonly<Record<string, string>> = {
 
 /** 주 모델 `<select>`의 "직접 입력" 항목 값(모델 id는 `glm`으로 시작하므로 겹치지 않는다). */
 const ZAI_CUSTOM_MODEL = "__custom__";
+
+function KeyCheckFailed({ error, retry }: { error: string; retry: () => void }): JSX.Element {
+  const { t } = useI18n();
+  return (
+    <div className="integration-actions">
+      <p className="setting-error" role="alert">{t("settings.usage.error", { message: keySaveErrorText(t, error) })}</p>
+      <button type="button" onClick={retry}>{t("settings.apiKey.retry")}</button>
+    </div>
+  );
+}
 
 /**
  * Z.ai Coding Plan 카드: 키 등록/교체/삭제 + Claude Code 라우팅 스위치.
@@ -219,9 +235,12 @@ function ZaiPanel(): JSX.Element {
   const routingCapability = useWorkbenchStore((s) => s.claudeProviderRouting);
   const [configured, setConfigured] = useState(false);
   const [keyLoaded, setKeyLoaded] = useState(false);
+  const [keyCheck, setKeyCheck] = useState(0);
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const entryActions = useRef<HTMLDivElement>(null);
+  const [focusEdit, setFocusEdit] = useState(false);
   const [saved, setSaved] = useState(false);
   const [editing, setEditing] = useState(false);
   const presetModel = ZAI_MAIN_MODELS.includes(zaiMainModel);
@@ -234,6 +253,7 @@ function ZaiPanel(): JSX.Element {
   const modelLocked = busy || routingLocked || !routed;
   const normalizedDraft = normalizeZaiMainModel(modelDraft);
   const draftValid = isValidZaiMainModel(normalizedDraft);
+  const modelErrorId = normalizedDraft && !draftValid ? modelId + "-error" : undefined;
   const draftPending = customModel && normalizedDraft !== zaiMainModel;
 
   // 저장된 모델이 바뀌면(적용·설정 되돌리기·다른 창) 선택 상태를 그 값에 맞춘다:
@@ -253,6 +273,7 @@ function ZaiPanel(): JSX.Element {
   useEffect(() => {
     if (!available) return;
     let active = true;
+    setError(null);
     void getZaiKeyStatus().then(
       (status) => {
         if (active) {
@@ -261,14 +282,11 @@ function ZaiPanel(): JSX.Element {
         }
       },
       (value) => {
-        if (active) {
-          setError(errorText(value));
-          setKeyLoaded(true);
-        }
+        if (active) setError(errorText(value));
       },
     );
     return () => { active = false; };
-  }, [available]);
+  }, [available, keyCheck]);
 
   const save = async () => {
     setBusy(true);
@@ -277,15 +295,19 @@ function ZaiPanel(): JSX.Element {
     try {
       const status = await saveZaiKey(apiKey);
       setConfigured(status.configured);
-      // 키를 등록했다는 건 GLM으로 돌리겠다는 뜻 — 라우팅을 켠다. 단 구 데몬이면
-      // 켜자마자 모든 Claude 실행이 거절되므로 스위치와 같은 조건에서만 켠다.
-      if (status.configured && routingCapability) setClaudeProvider("zai-coding-plan");
+      // 최초 등록만 자동 전환한다. 키 교체나 저장 중 변경한 제공자 선택은 유지한다.
+      if (!configured && status.configured && claudeProvider === "anthropic" &&
+          usePreferences.getState().claudeProvider === "anthropic" &&
+          useWorkbenchStore.getState().claudeProviderRouting) {
+        setClaudeProvider("zai-coding-plan");
+      }
       setKeyLoaded(true);
       setApiKey("");
+      setFocusEdit(entryActions.current?.contains(document.activeElement) ?? false);
       setSaved(true);
       setEditing(false);
       refreshUsageSoon();
-    } catch (value) { setError(errorText(value)); }
+    } catch (value) { setError(keySaveErrorText(t, value)); }
     finally { setBusy(false); }
   };
 
@@ -312,11 +334,13 @@ function ZaiPanel(): JSX.Element {
       <p>{t("settings.item.zaiCodingPlan.description")}</p>
       {!available ? <p className="muted">{t("settings.usage.desktopOnly")}</p> : (
         <>
-          {!keyLoaded ? <p role="status">{t("settings.zai.checking")}</p> : configured && !editing ? (
+          {!keyLoaded && error !== null ? (
+            <KeyCheckFailed error={error} retry={() => setKeyCheck(n => n + 1)} />
+          ) : !keyLoaded ? <p role="status">{t("settings.zai.checking")}</p> : configured && !editing ? (
             <>
               <p role="status">{saved ? t("settings.zai.saved") : t("settings.zai.configured")}</p>
               <div className="integration-actions">
-                <button
+                <button autoFocus={saved && focusEdit}
                   type="button"
                   disabled={busy}
                   onClick={() => {
@@ -333,24 +357,9 @@ function ZaiPanel(): JSX.Element {
           ) : (
             <>
               <p role="status">{busy ? t("settings.zai.saving") : configured ? t("settings.zai.editing") : t("settings.zai.notConfigured")}</p>
-              <div className="integration-actions">
-                <input
-                  className="integration-key-field"
-                  type="password"
-                  value={apiKey}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-label={t("settings.zai.apiKey")}
-                  placeholder={configured ? t("settings.zai.replacePlaceholder") : t("settings.zai.placeholder")}
-                  onChange={(event) => setApiKey(event.target.value)}
-                  // 붙여 넣고 Enter로 저장한다 — 저장 단추가 켜지는 조건과 같다.
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && apiKey.trim().length >= 8) void save();
-                  }}
-                />
-                <button type="button" className="primary" disabled={busy || apiKey.trim().length < 8} onClick={() => void save()}>
-                  {t("settings.zai.save")}
-                </button>
+              <div className="integration-actions" ref={entryActions}>
+                <ApiKeyEntry provider="zai" configured={configured} busy={busy}
+                  value={apiKey} onChange={setApiKey} save={save} />
                 {configured ? (
                   <button
                     type="button"
@@ -423,13 +432,14 @@ function ZaiPanel(): JSX.Element {
                     className="integration-key-field"
                     type="text"
                     value={modelDraft}
-                    maxLength={ZAI_MAIN_MODEL_MAX_LENGTH}
                     autoComplete="off"
                     autoCapitalize="off"
                     spellCheck={false}
                     placeholder="glm-5.4[1m]"
                     aria-label={t("settings.zai.route.customModel")}
-                    aria-invalid={modelDraft.trim() !== "" && !draftValid}
+                    aria-invalid={!!modelErrorId}
+                    aria-describedby={modelErrorId}
+                    aria-errormessage={modelErrorId}
                     disabled={modelLocked}
                     onChange={(event) => setModelDraft(event.target.value)}
                     onKeyDown={(event) => {
@@ -445,8 +455,8 @@ function ZaiPanel(): JSX.Element {
                     {t("settings.zai.route.customApply")}
                   </button>
                 </div>
-                {modelDraft.trim() !== "" && !draftValid ? (
-                  <p className="setting-error">{t("settings.zai.route.customInvalid", { max: ZAI_MAIN_MODEL_MAX_LENGTH })}</p>
+                {modelErrorId ? (
+                  <p id={modelErrorId} className="setting-error" role="alert">{t("settings.zai.route.customInvalid", { max: ZAI_MAIN_MODEL_MAX_LENGTH })}</p>
                 ) : null}
                 <p className="muted">{t("settings.zai.route.customHint", { model: zaiMainModel })}</p>
               </>
@@ -460,8 +470,56 @@ function ZaiPanel(): JSX.Element {
           </div>
         </>
       )}
-      {error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
+      {keyLoaded && error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
     </section>
+  );
+}
+
+function ApiKeyEntry({ provider, configured, busy, value, onChange, save }: {
+  provider: "zai" | "kimi" | "minimax";
+  configured: boolean;
+  busy: boolean;
+  value: string;
+  onChange: (value: string) => void;
+  save: () => Promise<void>;
+}): JSX.Element {
+  const { t } = useI18n();
+  const input = useRef<HTMLInputElement>(null);
+  const errorId = useId();
+  const [attempted, setAttempted] = useState(false);
+  const tooShort = value.trim().length < 8;
+  const invalid = attempted && tooShort;
+  return (
+    <>
+      <input
+        ref={input}
+        className="integration-key-field"
+        type="password"
+        required
+        readOnly={busy}
+        value={value}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={t(`settings.${provider}.apiKey`)}
+        aria-invalid={invalid || undefined}
+        aria-describedby={invalid ? errorId : undefined}
+        placeholder={t(`settings.${provider}.${configured ? "replacePlaceholder" : "placeholder"}`)}
+        onChange={event => onChange(event.target.value)}
+        onBlur={() => { if (value && tooShort) setAttempted(true); }}
+        onKeyDown={event => {
+          if (event.key !== "Enter" || busy || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          if (tooShort) setAttempted(true);
+          else void save();
+        }}
+      />
+      <button type="button" className="primary" disabled={busy || tooShort} onClick={event => {
+        if (document.activeElement === event.currentTarget) input.current?.focus();
+        void save();
+      }}>
+        {t(`settings.${provider}.save`)}
+      </button>
+      {invalid && <span className="setting-error" id={errorId} role="alert">{t("settings.apiKey.tooShort")}</span>}
+    </>
   );
 }
 
@@ -530,9 +588,12 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
   const available = isTauri();
   const [configured, setConfigured] = useState(false);
   const [keyLoaded, setKeyLoaded] = useState(false);
+  const [keyCheck, setKeyCheck] = useState(0);
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const entryActions = useRef<HTMLDivElement>(null);
+  const [focusEdit, setFocusEdit] = useState(false);
   const [saved, setSaved] = useState(false);
   const [editing, setEditing] = useState(false);
 
@@ -552,14 +613,11 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
         }
       },
       (value) => {
-        if (active) {
-          setError(errorText(value));
-          setKeyLoaded(true);
-        }
+        if (active) setError(errorText(value));
       },
     );
     return () => { active = false; };
-  }, [available, getStatus]);
+  }, [available, getStatus, keyCheck]);
 
   const save = async () => {
     setBusy(true);
@@ -570,10 +628,11 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
       setConfigured(status.configured);
       setKeyLoaded(true);
       setApiKey("");
+      setFocusEdit(entryActions.current?.contains(document.activeElement) ?? false);
       setSaved(true);
       setEditing(false);
       refreshUsageSoon();
-    } catch (value) { setError(errorText(value)); }
+    } catch (value) { setError(keySaveErrorText(t, value)); }
     finally { setBusy(false); }
   };
 
@@ -600,11 +659,13 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
       {!available ? <p className="muted">{t("settings.usage.desktopOnly")}</p> : (
         <>
           <p className="muted">{t(`settings.${id}.loginHint`)}</p>
-          {!keyLoaded ? <p role="status">{t(`settings.${id}.checking`)}</p> : configured && !editing ? (
+          {!keyLoaded && error !== null ? (
+            <KeyCheckFailed error={error} retry={() => setKeyCheck(n => n + 1)} />
+          ) : !keyLoaded ? <p role="status">{t(`settings.${id}.checking`)}</p> : configured && !editing ? (
             <>
               <p role="status">{saved ? t(`settings.${id}.saved`) : t(`settings.${id}.configured`)}</p>
               <div className="integration-actions">
-                <button type="button" disabled={busy} onClick={() => {
+                <button autoFocus={saved && focusEdit} type="button" disabled={busy} onClick={() => {
                   setSaved(false);
                   setError(null);
                   setEditing(true);
@@ -614,24 +675,10 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
             </>
           ) : (
             <>
-              <p role="status">{configured ? t(`settings.${id}.editing`) : t(`settings.${id}.notConfigured`)}</p>
-              <div className="integration-actions">
-                <input
-                  className="integration-key-field"
-                  type="password"
-                  value={apiKey}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-label={t(`settings.${id}.apiKey`)}
-                  placeholder={configured ? t(`settings.${id}.replacePlaceholder`) : t(`settings.${id}.placeholder`)}
-                  onChange={(event) => setApiKey(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && apiKey.trim().length >= 8) void save();
-                  }}
-                />
-                <button type="button" className="primary" disabled={busy || apiKey.trim().length < 8} onClick={() => void save()}>
-                  {t(`settings.${id}.save`)}
-                </button>
+              <p role="status">{busy ? t("settings.zai.saving") : configured ? t(`settings.${id}.editing`) : t(`settings.${id}.notConfigured`)}</p>
+              <div className="integration-actions" ref={entryActions}>
+                <ApiKeyEntry provider={id} configured={configured} busy={busy}
+                  value={apiKey} onChange={setApiKey} save={save} />
                 {configured ? (
                   <button type="button" disabled={busy} onClick={() => {
                     setApiKey("");
@@ -646,7 +693,7 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
           {children?.({ configured, keyLoaded, busy })}
         </>
       )}
-      {error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
+      {keyLoaded && error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
     </section>
   );
 }
@@ -715,7 +762,7 @@ function HooksPanel({
       <p className="muted">{tp("description")}</p>
       {!available ? (
         <div className="hooks-fallback"><p>{tp("notTauri")}</p><pre className="hooks-snippet">{manualSnippet(cli, fallbackCommand)}</pre></div>
-      ) : !loaded && error === null ? (
+      ) : !loaded || (!status && busy) ? (
         <p className="muted" role="status">{tp("busy")}</p>
       ) : view.kind === "unavailable" ? (
         <p className="setting-error" role="alert">{tp("error", { message: error ?? view.message ?? "" })}</p>
@@ -748,8 +795,10 @@ function HooksPanel({
           )}
           {busy ? <p className="muted" role="status">{tp("busy")}</p> : null}
           {error ? <p className="setting-error" role="alert">{tp("error", { message: error })}</p> : null}
-          <button type="button" disabled={busy} onClick={() => void refresh()}>{tp("refresh")}</button>
         </>
+      )}
+      {available && loaded && (
+        <button type="button" disabled={busy} onClick={() => void refresh()}>{tp("refresh")}</button>
       )}
     </section>
   );
@@ -1000,6 +1049,11 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
 
 /** 백엔드 풀 저장소의 별명 상한(바이트, term-secrets pool). */
 const KEY_POOL_LABEL_MAX_BYTES = 64;
+
+function keySaveErrorText(t: ReturnType<typeof useI18n>["t"], value: unknown): string {
+  const message = errorText(value);
+  return message === "credential_store_error" ? t("settings.keyPool.error.store") : message;
+}
 
 /** 브리지가 그대로 넘기는 풀 오류 코드 → 안내 문구 키. 그 밖의 문구는 원문대로. */
 const KEY_POOL_ERROR_KEYS: Record<string, string> = {

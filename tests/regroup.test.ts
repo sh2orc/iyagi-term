@@ -203,6 +203,30 @@ describe("planRegroup", () => {
     ]);
   });
 
+  it("상한을 넘어 나눈 프로젝트를 다시 묶어도 탭과 직접 지정한 이름을 유지한다", () => {
+    const ids = Array.from({ length: 11 }, (_, i) => `p${i}`);
+    const tabs: TabState[] = [
+      { kind: "terminal", id: "t1", title: "탭 1", root: gridOf(ids.slice(0, 6)) },
+      { kind: "terminal", id: "t2", title: "탭 2", root: gridOf(ids.slice(6)) },
+    ];
+    const panes = Object.fromEntries(ids.map(id => [id, pane(id, { cwd: "/big" })]));
+    const input = { tabs, panes, activeTabId: "t2", focusedLeafId: "p10" };
+    const first = applyRegroupPlan(input, planRegroup(input, opts), makeId)!;
+    expect(first.tabs.map(tab => tab.title)).toEqual(["big", "big-2"]);
+    const grouped = { ...first, panes };
+    expect(planRegroup(grouped, opts).changed).toBe(false);
+
+    const renamed = { ...first.tabs[1], title: "검토용", titleEdited: true };
+    const edited = { ...grouped, tabs: [first.tabs[0], renamed] };
+    const plan = planRegroup(edited, opts);
+    expect(plan.changed).toBe(false);
+    const result = applyRegroupPlan(edited, plan, makeId)!;
+    expect(result.tabs[0]).toBe(first.tabs[0]);
+    expect(result.tabs[1]).toBe(renamed);
+    expect(result.activeTabId).toBe(renamed.id);
+    expect(result.focusedLeafId).toBe("p10");
+  });
+
   it("keeps empty tabs where they are as their own untouched group", () => {
     const tabs: TabState[] = [
       { kind: "terminal", id: "t1", title: "탭 1", root: rowOf(["a"]) },

@@ -15,6 +15,7 @@ import type { Run } from "../../generated/Run";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import { newBinding } from "./configuration";
+import * as manifestModule from "./manifest";
 import { RunDetail } from "./RunDetail";
 import { useMissionStore } from "./store";
 import {
@@ -213,6 +214,99 @@ describe("RunDetail 탭", () => {
     ui.unmount();
   });
 
+  it.each(["offline", "missing entries"])("변경 목록을 읽는 중이거나 실패했을 때 0개로 표시하지 않고 같은 탭에서 재시도한다 (%s)", async failure => {
+    const client = installMockClient();
+    const ref = await uploadMockText(client, JSON.stringify({ entries: [{ path: "src/data.ts", change: "modified" }] }));
+    const mission = fakeMission({ phase: "validating" });
+    const task = fakeTask(mission.id, "succeeded");
+    const run = fakeRun(mission.id, task, "succeeded");
+    const candidate = fakeCandidate(mission.id, { manifest_ref: ref, source_run_ids: [run.id] });
+    mission.candidate_id = candidate.id;
+    seedStore({ missions: [mission], tasks: [task], runs: [run], candidates: [candidate] });
+    const original = client.artifactRead.bind(client);
+    const read = vi.spyOn(client, "artifactRead").mockImplementationOnce(async params => {
+      if (failure === "offline") throw new Error("offline");
+      return { ...await original(params), data_b64: btoa("{}".padEnd(Number(ref.bytes))) };
+    });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    const panel = ui.container.querySelector("#mission-detail-panel-changes")!;
+    const state = () => panel.querySelector("[data-testid=changes-state]")!;
+    const commit = candidate.commit_oid.slice(0, 10);
+    try {
+      expect(state().textContent).toBe(t("missions.result.changesLoading", { commit }));
+      await flushAsync();
+      expect(state().getAttribute("role")).toBe("alert");
+      expect(state().textContent).toBe(t("missions.result.changesUnreadable", { commit }));
+      expect(panel.textContent).toContain(t("missions.detail.changes.taskIncluded"));
+      expect(panel.textContent).not.toContain(t("missions.detail.changesCaptured", { count: 0 }));
+      const retry = panel.querySelector("button")!;
+      expect(retry.textContent).toBe(t("missions.common.retry"));
+      retry.focus();
+      click(retry);
+      expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=detail-tab-changes]"));
+      expect(state().textContent).toBe(t("missions.result.changesLoading", { commit }));
+      await flushAsync();
+      expect(read.mock.calls.map(([params]) => params.artifact_id)).toEqual([ref.id, ref.id]);
+      expect(panel.querySelector("[role=alert], button")).toBeNull();
+      expect(state().textContent).toBe(t("missions.detail.changesCaptured", { count: 1 }));
+      expect(panel.querySelector("[data-testid=changes-entry]")?.textContent).toContain("src/data.ts");
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("실제로 빈 변경 목록을 읽으면 파일 0개로 표시한다", async () => {
+    const client = installMockClient();
+    const ref = await uploadMockText(client, JSON.stringify({ entries: [] }));
+    const mission = fakeMission({ phase: "validating" });
+    const task = fakeTask(mission.id, "succeeded");
+    const candidate = fakeCandidate(mission.id, { manifest_ref: ref });
+    mission.candidate_id = candidate.id;
+    seedStore({ missions: [mission], tasks: [task], candidates: [candidate] });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      const panel = ui.container.querySelector("#mission-detail-panel-changes")!;
+      expect(panel.querySelector("[data-testid=changes-state]")?.textContent)
+        .toBe(t("missions.detail.changesCaptured", { count: 0 }));
+      expect(panel.querySelector("[role=alert], button, [data-testid=changes-entry]")).toBeNull();
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("변경 탭은 같은 결과를 다시 파싱하지 않고 할 일 범위가 바뀌면 파일을 다시 분류한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ phase: "validating" });
+    const task = fakeTask(mission.id, "succeeded");
+    task.contract.allowed_paths = ["src/**"];
+    const entries = ["src/a", "docs/b", "src/c", "src-old/d"].map(path => ({ path, change: "modified" }));
+    const ref = await uploadMockText(client, JSON.stringify({ entries }));
+    const candidate = fakeCandidate(mission.id, { manifest_ref: ref });
+    mission.candidate_id = candidate.id;
+    seedStore({ missions: [mission], tasks: [task], candidates: [candidate] });
+    const detail = (current: typeof task) =>
+      <RunDetail mission={mission} task={current} detailTab="changes" onDetailTabChange={noop} />;
+    const ui = renderUi(detail(task));
+    const parse = vi.spyOn(manifestModule, "parseCandidateManifest");
+    try {
+      await flushAsync();
+      const paths = (section: string) => [...ui.container.querySelectorAll(`[data-testid=changes-${section}] li`)]
+        .map(item => item.textContent);
+      expect(paths("task-scope")).toEqual(["~ src/a", "~ src/c"]);
+      parse.mockClear();
+      ui.rerender(detail({ ...task }));
+      expect(parse).not.toHaveBeenCalled();
+      ui.rerender(detail({ ...task, contract: { ...task.contract, allowed_paths: ["docs"] } }));
+      expect(paths("task-scope")).toEqual(["~ docs/b"]);
+      expect(paths("other")).toEqual(["~ src/a", "~ src/c", "~ src-old/d"]);
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+      ui.unmount();
+    }
+  });
+
   it("변경 파일은 할 일 범위와 그 밖의 목록을 독립적으로 펼치고 다른 할 일에서 처음부터 보여 준다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ phase: "validating" });
@@ -288,6 +382,31 @@ describe("RunDetail 활동", () => {
     Object.defineProperty(document, "hidden", { configurable: true, value });
     await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
   }
+
+  it.each([
+    { count: 200, newline: false },
+    { count: 200, newline: true },
+    { count: 201, newline: false },
+    { count: 201, newline: true },
+  ])("활동 기록의 마지막 200줄을 보존한다 (전체 $count줄, 끝 개행 $newline)", async ({ count, newline }) => {
+    const client = installMockClient();
+    const lines = Array.from({ length: count }, (_, index) => index === 100 ? "" : `기록 ${index + 1}`);
+    const body = await uploadMockText(client, lines.join("\n"));
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: body, next_offset: body.bytes, complete: !newline });
+    if (newline) {
+      // 마지막 개행만 다음 페이지에 도착해도 앞의 한 줄을 더 버리지 않는다.
+      const end = await uploadMockText(client, "\n");
+      activity.mockResolvedValueOnce({ body_ref: end, next_offset: String(Number(body.bytes) + 1), complete: true });
+    }
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent)
+        .toBe(lines.slice(-200).join("\n") + (newline ? "\n" : ""));
+      expect(ui.container.querySelector("[data-testid=activity-truncated]") !== null).toBe(count > 200);
+    } finally { ui.unmount(); }
+  });
 
   it.each(["display limit", "daemon tail"])("알려지지 않은 활동 앞부분이 생략되면 안내한다: %s", async (kind) => {
     const client = installMockClient();
@@ -387,10 +506,11 @@ describe("RunDetail 활동", () => {
     const task = fakeTask(mission.id, "running");
     const run = fakeRun(mission.id, task, "running");
     seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    let resume!: (page: MissionActivityResult) => void;
     const activity = vi.spyOn(client, "missionActivity")
       .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
       .mockRejectedValueOnce(new Error("disconnected"))
-      .mockResolvedValueOnce({ body_ref: second, next_offset: "13", complete: true });
+      .mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
     const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
     try {
       await flushAsync();
@@ -407,6 +527,16 @@ describe("RunDetail 활동", () => {
       click(retry);
       await flushAsync();
       expect(activity.mock.calls.map(([params]) => params.after_offset)).toEqual(["0", first.bytes, first.bytes]);
+      const loading = () => ui.container.querySelector("[data-testid=activity-loading]");
+      expect(loading()?.getAttribute("role")).toBe("status");
+      expect(loading()?.textContent).toBe(t("missions.detail.activityLoading"));
+      expect(ui.container.textContent).not.toContain(t("missions.detail.activityError"));
+      expect(log?.textContent).toBe("first\n");
+      expect(log?.scrollTop).toBe(100);
+
+      await act(async () => resume({ body_ref: second, next_offset: "13", complete: true }));
+      await flushAsync();
+      expect(loading()).toBeNull();
       expect(ui.container.querySelector("[data-testid=activity-log]")).toBe(log);
       expect(log?.textContent).toBe("first\nsecond\n");
       expect(log?.scrollTop).toBe(100);

@@ -304,7 +304,10 @@ function tabHoldingLeaf(tabs: readonly TabState[], leafId: string): TerminalTab 
 export function layoutTabName(tabs: readonly TabState[], tabId: string): string {
   const index = tabs.findIndex((tab) => tab.id === tabId);
   const tab = tabs[index];
-  if (!tab) return "";
+  return tab ? layoutTabNameAt(tab, index) : "";
+}
+
+export function layoutTabNameAt(tab: TabState, index: number): string {
   if (!tab.title) return t("app.tabTitle", { index: index + 1 });
   return tab.kind === "terminal" ? terminalDisplayTitle(tab.title) : tab.title;
 }

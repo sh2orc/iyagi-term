@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { formatDuration } from "../schedule/scheduleText";
 import { UsageLimitBadge } from "./UsageLimitBadge";
+import { USAGE_LIMIT_EXPIRY_GRACE_MS } from "./agentUsage";
+import { NOW_TICK_MS } from "./lastOutput";
 
 let host: HTMLElement;
 let root: Root;
@@ -30,6 +32,24 @@ function spokenText(node: Node): string {
 }
 
 describe("UsageLimitBadge", () => {
+  it("리셋 시각부터 유예가 끝날 때까지 0초 대신 예정 시각이 지났음을 알린다", () => {
+    const reset = Date.now() + NOW_TICK_MS;
+    act(() => root.render(<UsageLimitBadge resetsAtMs={reset} variant="pane" onHandoff={() => {}} />));
+    expect(host.textContent).toContain(formatDuration(NOW_TICK_MS, t));
+    act(() => { vi.advanceTimersByTime(NOW_TICK_MS); });
+    const button = host.querySelector("button")!;
+    expect(button.textContent).not.toContain(formatDuration(0, t));
+    const elapsed = t("app.usageLimitResetPassed");
+    expect(button.textContent).toContain(elapsed);
+    expect(button.title).toBe(elapsed);
+    expect(button.getAttribute("aria-label")).toBe(`${elapsed} · ${t("handoff.title")}`);
+    act(() => root.render(<UsageLimitBadge resetsAtMs={reset} variant="tab" />));
+    act(() => { vi.advanceTimersByTime(USAGE_LIMIT_EXPIRY_GRACE_MS); });
+    expect(host.querySelector(".tab-badge-usage-limit")?.getAttribute("title")).toBe(elapsed);
+    act(() => { vi.advanceTimersByTime(NOW_TICK_MS); });
+    expect(host.textContent).toBe("");
+  });
+
   // The hourglass is decoration: sighted users still see it, a screen reader
   // hears the time and the action instead of "hourglass not done" first.
   it("keeps the hourglass visible but out of the spoken name", () => {

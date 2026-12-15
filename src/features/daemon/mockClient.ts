@@ -1150,7 +1150,8 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async interventionList(): Promise<InterventionNotice[]> {
-    return [...this.interventionRing];
+    // 데몬의 intervention.list는 오래된 항목부터 반환한다.
+    return [...this.interventionRing].reverse();
   }
 
   /** 기록된 에이전트 세션(01 §6) — 시험이 seedAgentSessions로 심는다. */
@@ -1643,6 +1644,13 @@ export class MockDaemonClient implements DaemonClient {
 
   async automationContext(request: AutomationContextRequest): Promise<AutomationContextResult> {
     const stale = () => new RpcClientError("INVALID_STATE", "preview expired", false, { reason_code: "context_stale" });
+    // 지정한 터미널은 종료 후에도 규칙 목록에 남는다. 종료 요청 직후에는 exited 이벤트도 아직 오지 않는다.
+    const running = (id: string) => {
+      const session = this.sessions.get(id);
+      if (!session || session.exited) return false;
+      const workload = this.workloads.get(session.workloadId);
+      return workload?.state === "RUNNING" && workload.sessionId === id;
+    };
     if (request.action === "preview") {
       // Yield before reading live state. Recheck order and eligibility after the yield.
       const session = request.output ? this.requireSession(request.session_id) : undefined;
@@ -1651,7 +1659,7 @@ export class MockDaemonClient implements DaemonClient {
       const config = this.automationAi;
       if (!rule || !config || !rule.spec.writer || rule.spec.trigger.kind !== "manual_context" ||
           !rule.spec.protected || rule.rule_revision !== request.revision || this.providers.paused ||
-          !rule.targets.some(t => t.session_id === request.session_id)) throw stale();
+          !running(request.session_id) || !rule.targets.some(t => t.session_id === request.session_id)) throw stale();
       if (request.documents.length || request.files.length) {
         throw new RpcClientError("INVALID_ARGUMENT", "local files require the daemon", false, { reason_code: "context_source" });
       }
@@ -1685,7 +1693,7 @@ export class MockDaemonClient implements DaemonClient {
     if (item.status === "ready") {
       if (request.action === "cancel") item.status = "cancelled";
       else if (item.expires < Date.now() || item.config !== this.automationAi || rule.rule_revision !== item.revision ||
-        !this.automationRules.includes(rule) || this.providers.paused || rule.status !== "active" ||
+        !this.automationRules.includes(rule) || this.providers.paused || rule.status !== "active" || !running(session) ||
         (item.outputSeq !== undefined && (this.requireSession(session).lastOutputSeq ?? 0) !== item.outputSeq)) item.status = "expired";
       else if (request.action === "approve") {
         const target = rule.targets.find(t => t.session_id === session && canFireTargetNow(t));
@@ -1976,7 +1984,7 @@ export class MockDaemonClient implements DaemonClient {
     const target = rule.targets.find((candidate) => candidate.session_id === params.session_id);
     const connectionFailure = target?.phase === "paused" && ["ai-auth", "ai-rejected", "ai-max-tokens", "ai-quota"].includes(target.reason_code ?? "");
     const transientFailure = target && target.phase !== "paused" && target.phase !== "done" &&
-      ["ai-error", "ai-rate-limited", "ai-not-configured", "cli-not-reading", "input-blocked", "write-failed"]
+      ["ai-error", "ai-empty-reply", "ai-rate-limited", "ai-not-configured", "cli-not-reading", "input-blocked", "write-failed"]
         .includes(target.reason_code ?? "");
     if (!target || target.in_flight || (!connectionFailure && !transientFailure)) {
       throw new RpcClientError("INVALID_STATE", "target is no longer waiting to retry");

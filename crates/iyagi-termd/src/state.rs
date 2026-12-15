@@ -807,7 +807,23 @@ impl DaemonState {
         self.connections
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(handle.conn_id.clone(), handle);
+            .insert(handle.conn_id.clone(), Arc::clone(&handle));
+        // attach가 데이터 연결보다 빨랐다면 대기 중인 펌프가 다음 재시도까지
+        // 기다리지 않도록 한다. 뷰를 조회하기 전에 레지스트리 잠금을 놓는다.
+        if let Some(control) = &handle.linked_control {
+            let sessions: Vec<_> = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for session in sessions {
+                if !Self::views_for_conn(&session, control).is_empty() {
+                    session.wake();
+                }
+            }
+        }
         if remote {
             self.notify_remote_changed();
         }

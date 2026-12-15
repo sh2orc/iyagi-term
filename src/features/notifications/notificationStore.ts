@@ -102,7 +102,14 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     }
   },
   push: (item) => {
-    if (get().items.some((existing) => existing.id === item.id)) return false;
+    const { items } = get();
+    if (items.some((existing) => existing.id === item.id)) return false;
+    // 시작 시 읽음으로 복원되는 개입 알림은 최신순으로 들어온다. 조회 중 받은 실시간 알림 뒤에만 채운다.
+    if (item.kind === "intervention" && item.acknowledged) {
+      if (items.length >= MAX_ITEMS) return false;
+      set({ items: [...items, item] });
+      return true;
+    }
     set((s) => ({ items: [item, ...s.items].slice(0, MAX_ITEMS) }));
     return true;
   },
@@ -186,6 +193,8 @@ export function requestDesktopPermission(): void {
 
 // 한 데몬의 방송을 탭마다 받는다. 각 탭의 알림 센터는 유지하고 OS 알림만 공유한다.
 const DESKTOP_CLAIMS = "iyagi.desktop-notices.v1";
+// 공유 저장소에 쓰지 못한 경우에도 이 창에서 성공한 알림은 반복하지 않는다.
+let unsavedClaims: string[] = [];
 
 function previousClaims(): string[] {
   try {
@@ -203,7 +212,7 @@ async function notifyOnce(id: string, show: () => boolean): Promise<void> {
   let db: IDBDatabase | undefined;
   let displayed: string[] | undefined;
   function claim(recent: string[]) {
-    if (recent.includes(id) || !show()) return;
+    if (recent.includes(id) || unsavedClaims.includes(id) || !show()) return;
     displayed = [...recent.slice(-999), id];
   }
   try {
@@ -234,7 +243,21 @@ async function notifyOnce(id: string, show: () => boolean): Promise<void> {
   try {
     if (displayed) localStorage.setItem(DESKTOP_CLAIMS, JSON.stringify(displayed));
   } catch {
-    // 이미 표시한 알림을 다시 보내지 않는다.
+    unsavedClaims = [...unsavedClaims.slice(-999), id];
+  }
+}
+
+async function notifyWithLock(id: string, show: () => boolean): Promise<void> {
+  let started = false;
+  try {
+    await navigator.locks.request(DESKTOP_CLAIMS, () => {
+      started = true;
+      return notifyOnce(id, show);
+    });
+  } catch {
+    // 잠금 자체가 거절되면 IndexedDB 트랜잭션으로 중복을 확인한다.
+    // 이미 표시를 시도한 콜백의 실패로 같은 요청을 반복하지 않는다.
+    if (!started) await notifyOnce(id, show);
   }
 }
 
@@ -253,9 +276,9 @@ export function maybeDesktopNotify(title: string, body: string, eventId?: string
         return false;
       }
     };
-    if (eventId && typeof navigator !== "undefined" && navigator.locks) {
+    if (eventId && typeof navigator !== "undefined" && "locks" in navigator) {
       // 조회·표시·기록을 같은 배타 잠금 안에서 끝낸다. 표시 실패는 다음 탭을 막지 않는다.
-      void navigator.locks.request(DESKTOP_CLAIMS, () => notifyOnce(eventId, show)).catch(() => undefined);
+      void notifyWithLock(eventId, show).catch(() => undefined);
     } else {
       show();
     }

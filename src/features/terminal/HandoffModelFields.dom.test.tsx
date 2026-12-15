@@ -4,7 +4,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { DaemonClient } from "../daemon/client";
 import { setManagedRunDeps } from "../workloads/managedRunDeps";
-import { HandoffModelFields } from "./HandoffModelFields";
+import { HandoffModelFields, HandoffModelSettings, routeNames } from "./HandoffModelFields";
+import { sanitizePreferences, usePreferences, validHandoffModel } from "../../store/preferences";
+import { handoffModelArgv } from "./handoff";
 
 let host: HTMLElement;
 let root: Root;
@@ -21,6 +23,47 @@ afterEach(() => {
   host.remove();
   setManagedRunDeps(null);
   vi.unstubAllGlobals();
+});
+
+it("MiniMax 인계 모델을 직접 입력하면 프리셋 밖의 유효한 ID도 저장하고 다시 불러온다", async () => {
+  const { handoffModels } = usePreferences.getState();
+  try {
+    act(() => root.render(<HandoffModelSettings />));
+    const details = host.querySelector("details")!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    const fields = [...host.querySelectorAll("fieldset")].find(field => field.querySelector("legend")?.textContent === routeNames.minimax)!;
+    const select = fields.querySelector("select")!;
+    act(() => {
+      select.value = "<typed>";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const input = fields.querySelector("input")!;
+    const edit = (model: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, model);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    edit("MiniMax-M4");
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
+    const saved = sanitizePreferences(usePreferences.getState()).handoffModels.minimax;
+    expect(saved).toEqual({ model: "MiniMax-M4", effort: "" });
+    expect(handoffModelArgv("minimax", saved!)).toEqual(["--model", "sonnet"]);
+    edit("MiniMax M4");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(usePreferences.getState().handoffModels.minimax).toEqual(saved);
+  } finally {
+    act(() => usePreferences.setState({ handoffModels }));
+  }
+});
+
+it("MiniMax 인계 모델의 길이와 허용 문자를 데몬과 동일하게 검증한다", () => {
+  const valid = (model: string) => validHandoffModel("minimax", { model, effort: "" });
+  expect(valid("MiniMax" + "A".repeat(57))).toBe(true);
+  for (const model of ["MiniMax" + "A".repeat(58), "minimax-m4", "MiniMax-M4;x", "MiniMax/M4", "glm-5.4"]) {
+    expect(valid(model)).toBe(false);
+  }
 });
 
 it("제공자마다 모델·추론 강도 라벨을 구분하고 잘못된 직접 입력 칸에만 오류를 연결한다", () => {
@@ -52,6 +95,65 @@ it("제공자마다 모델·추론 강도 라벨을 구분하고 잘못된 직�
   render("custom-model", "custom");
   expect(effort.hasAttribute("aria-describedby")).toBe(false);
   expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+it.each(["constructor", "hasOwnProperty"])("Codex 모델 ID %s를 복원할 때 기본 추론 강도 목록을 표시한다", model => {
+  const selection = sanitizePreferences({ handoffModels: { codex: { model, effort: "high" } } }).handoffModels.codex!;
+  expect(selection).toEqual({ model, effort: "high" });
+  act(() => root.render(<HandoffModelFields provider="codex" value={selection} onChange={vi.fn()} />));
+  expect(host.querySelector("input")?.value).toBe(model);
+  const effort = host.querySelector<HTMLSelectElement>('select[id$="-effort"]')!;
+  expect(effort.value).toBe("high");
+  expect([...effort.options].map(option => option.value)).toEqual(["", "low", "medium", "high", "xhigh", "<typed>"]);
+  expect(handoffModelArgv("codex", selection)).toEqual(["--model", model, "-c", 'model_reasoning_effort="high"']);
+});
+
+it.each(["model", "effort"] as const)("저장한 직접 입력 %s 값을 지우고 다시 써도 초점과 입력란을 유지한다", async field => {
+  const { handoffModels } = usePreferences.getState();
+  const initial = { model: "custom-model", effort: "custom" };
+  usePreferences.setState({ handoffModels: { codex: initial } });
+  try {
+    act(() => root.render(<HandoffModelSettings />));
+    const details = host.querySelector("details")!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    const fields = [...host.querySelectorAll("fieldset")].find(el => el.querySelector("legend")?.textContent === routeNames.codex)!;
+    const input = fields.querySelector<HTMLInputElement>(`input[id$="-${field}-text"]`)!;
+    const edit = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => input.focus());
+    edit("");
+    expect(document.activeElement === input).toBe(true);
+    edit(field === "model" ? "custom-next" : "high");
+    expect(document.activeElement === input).toBe(true);
+    const saved = usePreferences.getState().handoffModels.codex!;
+    expect(handoffModelArgv("codex", saved)).toEqual(field === "model"
+      ? ["--model", "custom-next"]
+      : ["--model", initial.model, "-c", 'model_reasoning_effort="high"']);
+  } finally {
+    act(() => usePreferences.setState({ handoffModels }));
+  }
+});
+
+it("Kimi 모델 목록이 늦게 도착해도 편집 중인 직접 입력란을 유지한다", async () => {
+  let finish!: () => void;
+  const handoffRoutes = () => new Promise(resolve => { finish = () => resolve({ kimi_catalog: ["kimi-k3"] }); });
+  setManagedRunDeps({ client: { handoffRoutes } as unknown as DaemonClient, probe: null });
+  await act(async () => root.render(<HandoffModelFields provider="kimi" value={{ model: "kimi-k3", effort: "" }} onChange={vi.fn()} />));
+  const input = host.querySelector("input")!;
+  act(() => input.focus());
+  await act(async () => finish());
+  expect(document.activeElement === input).toBe(true);
+  const select = host.querySelector("select")!;
+  act(() => {
+    select.value = "kimi-k3";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(host.querySelector("input")).toBeNull();
 });
 
 it("목록 다시 불러오기를 누르면 끝난 뒤 초점을 돌려준다 — 조회 동안 단추가 사라져 초점이 문서 맨 앞으로 빠졌다", async () => {

@@ -148,3 +148,35 @@ test("기본 셸의 이름이 길면 모자란 만큼만 말줄임으로 줄어�
   await page.setViewportSize({ width: 1440, height: 600 });
   expect(await cut()).toBe(false);
 });
+
+test("좁은 영어 작성 패널에서 미확인 비용 처리 방식을 가로 스크롤 없이 변경한다", async ({ page }) => {
+  await open(page, 640, "en");
+  await page.getByTestId("new-mission-button").press("Enter");
+  const form = page.getByTestId("mission-create");
+  const settings = form.getByTestId("create-run-settings");
+  await settings.locator("summary").press("Enter");
+  const policy = settings.getByRole("combobox", { name: "When cost cannot be established" });
+  await expect(policy).toBeVisible();
+  const overhang = await policy.evaluate(select =>
+    select.getBoundingClientRect().right - select.closest("details")!.getBoundingClientRect().right);
+  expect(overhang).toBeLessThanOrEqual(1);
+  expect(await form.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await policy.selectOption("allow_with_notice");
+  await expect(policy).toHaveValue("allow_with_notice");
+});
+
+test("좁은 창에서 작업 작성 사이드바를 Tab으로 이동하면 하단 버튼이 초점을 가리지 않는다", async ({ page }) => {
+  await open(page, 640, "ko");
+  await page.getByTestId("new-mission-button").press("Enter");
+  await expect(page.getByTestId("create-goal")).toBeFocused();
+  const model = page.getByTestId("quick-setup-model").nth(1);
+  await expect(model).toBeVisible();
+  for (let i = 0; i < 12 && !(await model.evaluate(el => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(model).toBeFocused();
+  await expect.poll(() => model.evaluate(el => {
+    const actions = el.closest(".mission-create")!.querySelector(".mission-create-actions")!;
+    return el.getBoundingClientRect().bottom - actions.getBoundingClientRect().top;
+  }), { timeout: 1500 }).toBeLessThanOrEqual(0);
+});

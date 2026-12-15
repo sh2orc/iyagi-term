@@ -61,6 +61,7 @@ it("keeps mobile terminals available after returning home and switches between t
     )!;
     act(() => remove.click());
     expect(container.querySelectorAll(".mobile-open-terminal")).toHaveLength(1);
+    expect(document.activeElement).toBe(container.querySelector(".mobile-open-terminal"));
     expect(container.querySelector(".mobile-open-tabs")?.textContent).toContain("two");
     expect(container.querySelectorAll(".mobile-session-open")).toHaveLength(2);
   } finally {
@@ -99,6 +100,16 @@ it("closes the terminals of a removed host instead of going blank", async () => 
     expect(container.querySelector('[data-testid="terminal"]')).toBeNull();
     const open = [...container.querySelectorAll(".mobile-open-terminal")].map((button) => button.textContent);
     expect(open).toEqual(["kept · here"]);
+    const kept = container.querySelector(".mobile-open-terminal");
+    expect(document.activeElement).toBe(kept);
+    await act(async () => {
+      clients.set("removed", remote("gone"));
+      hosts = [host("removed"), host("kept")];
+      changed();
+    });
+    expect(container.querySelector('[data-testid="terminal"]')).toBeNull();
+    expect(container.querySelectorAll(".mobile-open-terminal")).toHaveLength(1);
+    expect(document.activeElement).toBe(kept);
   } finally {
     await act(async () => { root.unmount(); });
     local.dispose();

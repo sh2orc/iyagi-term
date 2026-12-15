@@ -89,6 +89,40 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("takePaneControl", () => {
+  it.each(["stay", "pane", "input", "modal"])("입력 권한을 기다리는 동안 옮긴 초점을 빼앗지 않는다 (%s)", async target => {
+    const { controller } = setup();
+    const { page, modal } = useWorkbenchStore.getState();
+    // 권한은 이미 받았고 쓰기 연결만 재시도하는 경우.
+    useWorkbenchStore.setState(s => ({
+      page: "terminal", modal: null,
+      panes: { ...s.panes, a: { ...s.panes.a, readOnly: true, ownerViewId: "view-a" } },
+    }));
+    let finish!: () => void;
+    const attached = new Promise<void>(resolve => { finish = resolve; });
+    const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
+    pipelines.set("view-a", {
+      attach: async () => { await attached; return { owner_view_id: "view-a" }; },
+      setReadOnly: vi.fn(),
+    });
+    try {
+      host.appendChild(document.createElement("button")).focus();
+      const pending = controller.takePaneControl("a");
+      if (target === "pane") useWorkbenchStore.getState().focusPane("b");
+      if (target === "input") host.appendChild(document.createElement("input")).focus();
+      if (target === "modal") useWorkbenchStore.getState().openModal({ kind: "palette" });
+      finish();
+      await pending;
+      expect(useWorkbenchStore.getState().panes.a.readOnly).toBe(false);
+      expect(focused).toEqual(target === "stay" ? ["a"] : []);
+    } finally {
+      pipelines.delete("view-a");
+      controller.dispose();
+      useWorkbenchStore.setState({ page, modal });
+    }
+  });
+});
+
 describe("focusPaneInDirection", () => {
   it("초점 pane이 그 방향의 이웃 창으로 가고, 그 창의 터미널이 키보드 초점을 받는다", () => {
     const { controller } = setup();

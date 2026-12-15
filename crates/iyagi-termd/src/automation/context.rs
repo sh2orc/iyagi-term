@@ -23,6 +23,7 @@ const QUOTA_EXHAUSTED: u8 = 9;
 const REQUEST_REJECTED: u8 = 10;
 const BUDGET_EXHAUSTED: u8 = 11;
 const MAX_TOKENS_REJECTED: u8 = 12;
+const EMPTY_REPLY: u8 = 13;
 const TTL: u64 = 120_000;
 const FILE_LIMIT: usize = 8192;
 const TOTAL: usize = 16384;
@@ -95,6 +96,7 @@ impl Ticket {
                 QUOTA_EXHAUSTED => Some(AI_QUOTA.into()),
                 BUDGET_EXHAUSTED => Some(AI_BUDGET.into()),
                 REQUEST_REJECTED => Some(AI_REJECTED.into()),
+                EMPTY_REPLY => Some(AI_EMPTY_REPLY.into()),
                 MAX_TOKENS_REJECTED => Some(AI_MAX_TOKENS.into()),
                 _ => None,
             },
@@ -109,6 +111,7 @@ impl Ticket {
             Some(AI_QUOTA) => QUOTA_EXHAUSTED,
             Some(AI_BUDGET) => BUDGET_EXHAUSTED,
             Some(AI_REJECTED) => REQUEST_REJECTED,
+            Some(AI_EMPTY_REPLY) => EMPTY_REPLY,
             Some(AI_MAX_TOKENS) => MAX_TOKENS_REJECTED,
             _ => FAILED,
         };
@@ -824,8 +827,8 @@ mod tests {
     }
 
     #[test]
-    fn rejected_preview_status_preserves_the_safe_max_tokens_cause() {
-        for reason in [AI_REJECTED, AI_MAX_TOKENS] {
+    fn failed_preview_status_preserves_the_safe_cause() {
+        for reason in [AI_REJECTED, AI_MAX_TOKENS, AI_EMPTY_REPLY] {
             let ticket = Ticket {
                 rule: AutomationId::generate(),
                 session: SessionId::generate(),

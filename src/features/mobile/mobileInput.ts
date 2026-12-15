@@ -71,6 +71,7 @@ export function followVisibleArea(app: HTMLElement): (() => void) | undefined {
   const apply = () => {
     if (viewport.scale !== 1) return; // a pinch zoom, not the keyboard
     app.style.setProperty("--visible-height", `${viewport.height}px`);
+    app.style.setProperty("--visible-top", `${viewport.offsetTop}px`);
     app.style.marginTop = `${viewport.offsetTop}px`;
   };
   apply();

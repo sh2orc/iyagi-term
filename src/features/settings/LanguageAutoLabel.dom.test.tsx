@@ -9,7 +9,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { useI18nStore } from "../../i18n";
+import { createI18nStore, resolveLanguage, t, translate, useI18nStore } from "../../i18n";
 import { GeneralPanel } from "./GeneralPanel";
 
 let root: Root | null = null;
@@ -49,5 +49,50 @@ describe("언어 자동 선택지", () => {
     systemLanguages(["ko-KR"]);
     useI18nStore.setState({ language: null });
     expect(await autoLabel()).toBe("자동 (한국어)");
+  });
+
+  it("자동 모드에서 시스템 언어가 바뀌면 열린 설정과 새 메시지가 새로고침 없이 같은 언어로 바뀐다", async () => {
+    systemLanguages(["ko-KR"]);
+    useI18nStore.getState().setLanguage(null);
+    expect(await autoLabel()).toBe("자동 (한국어)");
+    const row = container!.querySelector('[data-setting-id="language"]')!;
+    const select = row.querySelector("select")!;
+    systemLanguages(["fr-FR", "en-US"]);
+    act(() => { window.dispatchEvent(new Event("languagechange")); });
+
+    expect(t("settings.item.language.label")).toBe("Language");
+    expect(row.querySelector("label")?.textContent).toBe(t("settings.item.language.label"));
+    expect(select.value).toBe("auto");
+    expect(select.querySelector('[value="auto"]')?.textContent).toBe("Automatic (English)");
+    expect(createI18nStore(localStorage).getState().language).toBeNull();
+  });
+
+  it("직접 고른 언어는 시스템 언어 변경과 저장소 재로드 뒤에도 유지하고 자동 선택지만 갱신한다", async () => {
+    systemLanguages(["ko-KR"]);
+    useI18nStore.getState().setLanguage(null);
+    await autoLabel();
+    const row = container!.querySelector('[data-setting-id="language"]')!;
+    const select = row.querySelector("select")!;
+    const choose = (value: string) => act(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    choose("en");
+    expect(row.querySelector("label")?.textContent).toBe("Language");
+    expect(select.querySelector('[value="auto"]')?.textContent).toBe("Automatic (한국어)");
+    systemLanguages(["en-GB"]);
+    act(() => { window.dispatchEvent(new Event("languagechange")); });
+    expect(select.querySelector('[value="auto"]')?.textContent).toBe("Automatic (English)");
+    systemLanguages(["ko-KR"]);
+    act(() => { window.dispatchEvent(new Event("languagechange")); });
+    expect(select.value).toBe("en");
+    expect(row.querySelector("label")?.textContent).toBe("Language");
+    const restored = createI18nStore(localStorage).getState().language;
+    expect(restored).toBe("en");
+    expect(translate(resolveLanguage(restored), "settings.item.language.label")).toBe(row.querySelector("label")?.textContent);
+
+    choose("auto");
+    expect(row.querySelector("label")?.textContent).toBe("언어");
+    expect(createI18nStore(localStorage).getState().language).toBeNull();
   });
 });

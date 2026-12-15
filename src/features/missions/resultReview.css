@@ -192,6 +192,12 @@
   width: 1.2em;
 }
 
+/* 공백 없는 파일명이나 검증 명령이 표의 최소 너비를 키우지 않게 한다. */
+.mission-req-text,
+.result-review-req-commands {
+  overflow-wrap: anywhere;
+}
+
 .result-review-req-commands {
   list-style: none;
   margin: 0;

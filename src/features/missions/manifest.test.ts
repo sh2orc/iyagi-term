@@ -81,8 +81,8 @@ describe("parseCandidateManifest — 데몬 계약", () => {
   });
 
   it("읽을 수 없는 본문·잘못된 항목은 안전하게 버린다", () => {
-    for (const text of [null, "", "not json", "[]", "null", "42"]) {
-      expect(parseCandidateManifest(text)).toEqual({ baseOid: null, commitOid: null, entries: [] });
+    for (const text of [null, "", "not json", "[]", "null", "42", "{}", '{"entries":[null]}']) {
+      expect(parseCandidateManifest(text)).toEqual({ baseOid: null, commitOid: null, entries: [], unreadable: true });
     }
     const manifest = parseCandidateManifest(JSON.stringify({
       base_oid: "",

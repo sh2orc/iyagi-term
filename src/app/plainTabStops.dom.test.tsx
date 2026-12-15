@@ -70,6 +70,23 @@ it("나중에 그려진 단추와 빠진 tabindex도 다시 맞춘다", async ()
   expect(page.querySelector("button")!.getAttribute("tabindex")).toBe("0");
 });
 
+it("새 하위 영역과 조작 대상이 된 요소만 맞추고 이미 빠진 단추는 건드리지 않는다", async () => {
+  const page = render('<input type="text"><a>도움말</a>');
+  const stop = keepTabStops(page);
+  const group = document.createElement("div");
+  group.innerHTML = '<label><input type="checkbox"></label><button tabindex="-1">검토</button>';
+  const removed = document.createElement("button");
+  page.append(group, removed);
+  removed.remove();
+  page.querySelector("input")!.type = "radio";
+  page.querySelector("a")!.href = "#help";
+  await Promise.resolve();
+  expect([...page.querySelectorAll("input, a, button")].map(node => node.getAttribute("tabindex")))
+    .toEqual(["0", "0", "0", "-1"]);
+  expect(removed.hasAttribute("tabindex")).toBe(false);
+  stop();
+});
+
 it("돌려받은 함수를 부르면 더 맞추지 않는다", async () => {
   const page = render(`<button id="one">하나</button>`);
   const stop = keepTabStops(page);

@@ -14,7 +14,7 @@
  *   정리 버튼(확인창) 또는 막힌 이유를 둔다. 사용량 조회 실패는 조용히 숨긴다.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { MAX_MISSION_TABS, useWorkbenchStore } from "../../store/workbenchStore";
@@ -34,7 +34,7 @@ import { listAllMissions, openMissionTabAndSync, upsertMissionSummaries, useMiss
 import { formatClock, newRequestId } from "./viewUtils";
 import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import { WorkspaceCleanup, useWorkspaceUsage } from "./WorkspaceCleanup";
-import { formatStorageSize, workspaceUsageEntry } from "./workspaceUsage";
+import { formatStorageSize } from "./workspaceUsage";
 import "./missionList.css";
 
 export type MissionListFilter = "all" | MissionListGroup;
@@ -51,8 +51,13 @@ export const MISSION_LIST_FILTERS: readonly MissionListFilter[] = [
 
 /** "전체"에서 보이는 묶음(보관됨은 따로 고른다). */
 const ALL_GROUPS: readonly MissionListGroup[] = ["decision", "acceptance", "active", "finished"];
+const RETAIN_ROWS_ABOVE = 100;
+// 일부만 일치하던 묶음이 숨겨질 때 복원할 행 수를 제한한다.
+const ROW_BLOCK_SIZE = 25;
+type ListRow = { mission: Mission; element: JSX.Element };
 
 type ListKind = "active" | "archived";
+type RestoreState = { busy: true; error?: never } | { busy?: never; error: MissionUiError };
 
 /** 마지막 갱신 표기: 오늘이면 HH:MM, 올해면 MM-DD HH:MM, 그 밖은 YYYY-MM-DD HH:MM. */
 export function formatMissionUpdatedAt(iso: string, now: Date = new Date()): string {
@@ -70,21 +75,22 @@ export function formatMissionUpdatedAt(iso: string, now: Date = new Date()): str
 // macOS가 만든 한글 폴더 이름은 자모가 풀린 NFD로 오기도 한다 — 입력기 검색어(NFC)와 같은 글자인데 찾지 못했다.
 const fold = (text: string): string => text.normalize("NFC").toLowerCase();
 
-export function missionMatchesQuery(mission: Pick<Mission, "title" | "repository_path">, query: string): boolean {
+type SearchableMission = Pick<Mission, "title" | "repository_path">;
+
+function searchFields({ title, repository_path }: SearchableMission): string[] {
+  return [fold(title), fold(repository_path), fold(repositoryName(repository_path))];
+}
+
+export function missionMatchesQuery(mission: SearchableMission, query: string): boolean {
   const needle = fold(query.trim());
-  if (needle.length === 0) return true;
-  return (
-    fold(mission.title).includes(needle) ||
-    fold(mission.repository_path).includes(needle) ||
-    fold(repositoryName(mission.repository_path)).includes(needle)
-  );
+  return !needle || searchFields(mission).some(field => field.includes(needle));
 }
 
 function filterLabelKey(filter: MissionListFilter): string {
   return filter === "all" ? "missions.list.filter.all" : `missions.list.group.${filter}`;
 }
 
-export function MissionList(props: { onClose: () => void }): JSX.Element {
+export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   const { t } = useI18n();
   const storeMissions = useMissionStore((s) => s.missions);
   const openMissionIds = useWorkbenchStore((s) =>
@@ -96,15 +102,30 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   const searchRef = useRef<HTMLInputElement>(null);
   const [lists, setLists] = useState<Record<ListKind, Mission[] | null>>({ active: null, archived: null });
   const [loading, setLoading] = useState<Record<ListKind, boolean>>({ active: false, archived: false });
-  const [loadError, setLoadError] = useState<{ which: ListKind; error: MissionUiError } | null>(null);
-  const [actionError, setActionError] = useState<{ missionId: string; error: MissionUiError } | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [loadErrors, setLoadErrors] = useState<Record<ListKind, MissionUiError | null>>({ active: null, archived: null });
+  const [restores, setRestores] = useState(new Map<string, RestoreState>());
+  const setRestore = useCallback((id: string, state: RestoreState | null) => {
+    setRestores(current => {
+      const next = new Map(current);
+      if (state) next.set(id, state);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
   const [tabLimit, setTabLimit] = useState(false);
   const mounted = useRef(true);
   const requestSeq = useRef<Record<ListKind, number>>({ active: 0, archived: 0 });
   const workspace = useWorkspaceUsage(null);
-  // useI18n의 t는 렌더마다 새 함수다 — load를 t에 묶으면 load가 매번 바뀌어 아래 보관됨 effect가
-  // 렌더마다 다시 돈다. 최신 t는 ref로 읽고 load 자체는 한 번만 만든다.
+  // 검색할 때 행마다 사용량 전체를 훑지 않는다. 같은 ID가 있으면 기존 find처럼 첫 항목을 쓴다.
+  const usageById = useMemo(() => {
+    const entries = new Map<string, WorkspaceUsageEntry>();
+    for (const entry of workspace.usage?.missions ?? []) {
+      const id = entry.mission_id;
+      if (!entries.has(id)) entries.set(id, entry);
+    }
+    return entries;
+  }, [workspace.usage]);
+  // 언어가 바뀌어도 목록을 다시 읽지 않도록 load에서 최신 t를 ref로 읽는다.
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -113,26 +134,24 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
       const t = tRef.current;
       const seq = ++requestSeq.current[which];
       const current = () => mounted.current && requestSeq.current[which] === seq;
+      const setError = (error: MissionUiError | null) => setLoadErrors(previous => ({ ...previous, [which]: error }));
       const client = getMissionClient();
       if (!client) {
         if (current()) {
-          setLoadError({
-            which,
-            error: { code: null, reasonCode: null, message: t("missions.sync.noClient"), detail: null, action: null },
-          });
+          setError({ code: null, reasonCode: null, message: t("missions.sync.noClient"), detail: null, action: null });
           setLoading((previous) => ({ ...previous, [which]: false }));
         }
         return;
       }
       setLoading((previous) => ({ ...previous, [which]: true }));
-      setLoadError((previous) => (previous?.which === which ? null : previous));
+      setError(null);
       try {
         const items = await listAllMissions(client, which === "archived");
         if (!current()) return;
         upsertMissionSummaries(items);
         setLists((previous) => ({ ...previous, [which]: items }));
       } catch (cause) {
-        if (current()) setLoadError({ which, error: missionError(tRef.current, cause) });
+        if (current()) setError(missionError(tRef.current, cause));
       } finally {
         if (current()) setLoading((previous) => ({ ...previous, [which]: false }));
       }
@@ -151,24 +170,32 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
 
   // 보관됨은 고를 때만 읽는다(평소 목록을 가볍게).
   useEffect(() => {
-    if (filter === "archived" && lists.archived === null && !loading.archived && loadError?.which !== "archived") {
+    if (filter === "archived" && lists.archived === null && !loading.archived && !loadErrors.archived) {
       void load("archived");
     }
-  }, [filter, lists.archived, loading.archived, loadError, load]);
+  }, [filter, lists.archived, loading.archived, loadErrors.archived, load]);
 
   const openIds = useMemo(() => new Set(openMissionIds ? openMissionIds.split("\n") : []), [openMissionIds]);
 
-  const rows = useMemo(() => {
+  // 검색어가 바뀌어도 작업 간 순서는 같으므로 목록과 요약이 바뀔 때만 병합·정렬한다.
+  const fieldsByMission = useMemo(() => new WeakMap<Mission, string[]>(), []);
+  const sortedRows = useMemo(() => {
     const byId = new Map<string, Mission>();
     for (const mission of [...(lists.active ?? []), ...(lists.archived ?? [])]) {
       byId.set(mission.id, storeMissions[mission.id] ?? mission);
     }
-    return [...byId.values()]
-      .filter((mission) => missionMatchesQuery(mission, query))
-      .sort((a, b) =>
-        a.updated_at !== b.updated_at ? (a.updated_at < b.updated_at ? 1 : -1) : a.id < b.id ? -1 : 1,
-      );
-  }, [lists, storeMissions, query]);
+    // 요약이 교체된 작업만 검색용 문자열을 다시 정규화한다.
+    return [...byId.values()].sort((a, b) =>
+      a.updated_at !== b.updated_at ? (a.updated_at < b.updated_at ? 1 : -1) : a.id < b.id ? -1 : 1,
+    ).map(mission => {
+      let fields = fieldsByMission.get(mission);
+      if (!fields) {
+        fields = searchFields(mission);
+        fieldsByMission.set(mission, fields);
+      }
+      return { mission, fields };
+    });
+  }, [lists, storeMissions, fieldsByMission]);
 
   const grouped = useMemo(() => {
     const groups: Record<MissionListGroup, Mission[]> = {
@@ -178,11 +205,14 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
       finished: [],
       archived: [],
     };
-    for (const mission of rows) groups[missionListGroup(mission)].push(mission);
+    const needle = fold(query.trim());
+    for (const { mission, fields } of sortedRows) {
+      if (!needle || fields.some(field => field.includes(needle))) groups[missionListGroup(mission)].push(mission);
+    }
     return groups;
-  }, [rows]);
+  }, [sortedRows, query]);
 
-  const openMission = (mission: Mission): void => {
+  const openMission = useCallback((mission: Mission): void => {
     const tabId = openMissionTabAndSync(mission.id, mission.title);
     if (tabId === null) {
       // store가 띄운 상한 토스트 대신 이 대화상자 안에서 안내한다.
@@ -191,20 +221,18 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
       setTabLimit(true);
       return;
     }
-    props.onClose();
-  };
+    onClose();
+  }, [onClose, t]);
 
-  const unarchive = async (mission: Mission): Promise<void> => {
+  const unarchive = useCallback(async (mission: Mission): Promise<void> => {
     const client = getMissionClient();
     if (!client) {
-      setActionError({
-        missionId: mission.id,
+      setRestore(mission.id, {
         error: { code: null, reasonCode: null, message: t("missions.sync.noClient"), detail: null, action: null },
       });
       return;
     }
-    setBusyId(mission.id);
-    setActionError(null);
+    setRestore(mission.id, { busy: true });
     try {
       await mutateWithResync(mission.id, (latest) =>
         latest.archived_at === null
@@ -218,21 +246,20 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
       );
       if (!mounted.current) return;
       await Promise.all([load("active"), load("archived")]);
+      if (mounted.current) setRestore(mission.id, null);
     } catch (cause) {
-      if (mounted.current) setActionError({ missionId: mission.id, error: missionError(t, cause) });
-    } finally {
-      if (mounted.current) setBusyId(null);
+      if (mounted.current) setRestore(mission.id, { error: missionError(t, cause) });
     }
-  };
+  }, [load, setRestore, t]);
 
-  const onRowErrorAction = (mission: Mission, action: MissionErrorAction): void => {
+  const onRowErrorAction = useCallback((mission: Mission, action: MissionErrorAction): void => {
     if (action === "retry") {
       void unarchive(mission);
       return;
     }
-    setActionError(null);
+    setRestore(mission.id, null);
     void Promise.all([load("active"), load("archived")]);
-  };
+  }, [load, setRestore, unarchive]);
 
   const newMission = (): void => {
     // 새 대화상자가 이 목록을 대신한다(modal은 하나).
@@ -240,12 +267,8 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   };
 
   const activeLoaded = lists.active !== null;
-  const nothingAtAll =
-    activeLoaded &&
-    (lists.active ?? []).length === 0 &&
-    (lists.archived ?? []).length === 0 &&
-    query.trim().length === 0 &&
-    filter !== "archived";
+  const allCount = ALL_GROUPS.reduce((sum, group) => sum + grouped[group].length, 0);
+  const showEmptyList = activeLoaded && filter === "all" && !query.trim() && allCount === 0;
   const reason = entry.reasonKey ? t(entry.reasonKey) : undefined;
   const newMissionButton = entry.hidden ? null : (
     <button
@@ -261,32 +284,43 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   );
 
   const countFor = (candidate: MissionListFilter): number | null => {
-    if (candidate === "all") return ALL_GROUPS.reduce((sum, group) => sum + grouped[group].length, 0);
-    if (candidate === "archived" && lists.archived === null) return null;
+    if (candidate === "archived" ? lists.archived === null : !activeLoaded) return null;
+    if (candidate === "all") return allCount;
     return grouped[candidate].length;
   };
 
-  const renderRows = (missions: readonly Mission[]): JSX.Element => (
-    <ul className="mission-list-rows">
-      {missions.map((mission) => (
+  // 자정을 넘긴 뒤 다시 그리면 같은 작업도 날짜 표기를 갱신한다.
+  const dayStart = new Date().setHours(0, 0, 0, 0);
+  // 검색어가 바뀌어도 같은 작업의 React 요소는 재사용한다.
+  const rowGroups = useMemo(() => {
+    const groups: Record<MissionListGroup, ListRow[]> = {
+      decision: [], acceptance: [], active: [], finished: [], archived: [],
+    };
+    for (const { mission } of sortedRows) {
+      const element = (
         <MissionListRow
           key={mission.id}
+          t={t}
           mission={mission}
+          dayStart={dayStart}
           tabOpen={openIds.has(mission.id)}
-          busy={busyId === mission.id}
-          error={actionError?.missionId === mission.id ? actionError.error : null}
+          busy={restores.get(mission.id)?.busy ?? false}
+          error={restores.get(mission.id)?.error ?? null}
           onOpen={openMission}
-          onUnarchive={(target) => void unarchive(target)}
+          onUnarchive={unarchive}
           onErrorAction={onRowErrorAction}
-          workspaceEntry={workspaceUsageEntry(workspace.usage, mission.id)}
+          workspaceEntry={usageById.get(mission.id)}
           onWorkspaceRefresh={workspace.refresh}
         />
-      ))}
-    </ul>
-  );
+      );
+      groups[missionListGroup(mission)].push({ mission, element });
+    }
+    return groups;
+  }, [sortedRows, t, dayStart, openIds, restores, openMission, unarchive, onRowErrorAction, usageById, workspace.refresh]);
 
-  let body: JSX.Element | null;
-  if (nothingAtAll) {
+  const resultCount = showEmptyList ? null : countFor(filter);
+  let body: JSX.Element | JSX.Element[] | null;
+  if (showEmptyList) {
     body = (
       <div className="mission-list-empty" data-testid="mission-list-empty">
         <p className="mission-list-empty-title">{t("missions.list.empty")}</p>
@@ -294,36 +328,28 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
         {newMissionButton}
       </div>
     );
-  } else if (filter === "all") {
-    const sections = ALL_GROUPS.filter((group) => grouped[group].length > 0);
-    body =
-      !activeLoaded ? null : sections.length === 0 ? (
-        <p className="muted mission-list-none" role="status">{t("missions.list.noMatch")}</p>
-      ) : (
-        <>
-          {sections.map((group) => (
-            <section key={group} className={`mission-list-section group-${group}`} data-testid={`mission-list-group-${group}`}>
-              <h3>
-                {t(`missions.list.group.${group}`)} <span className="mission-list-count">{grouped[group].length}</span>
-              </h3>
-              {renderRows(grouped[group])}
-            </section>
-          ))}
-        </>
-      );
+  } else if (resultCount === null) {
+    body = null;
   } else {
-    const list = grouped[filter];
-    const pending = filter === "archived" ? lists.archived === null : !activeLoaded;
-    body = pending ? null : list.length === 0 ? (
-      <p className="muted mission-list-none" role="status">{t("missions.list.noMatch")}</p>
-    ) : (
-      <section className={`mission-list-section group-${filter}`} data-testid={`mission-list-group-${filter}`}>
-        {renderRows(list)}
+    // 전체와 개별 필터에서 같은 그룹 키와 행 위치를 유지해 공통 행을 다시 만들지 않는다.
+    const sections = filter === "all"
+      ? ALL_GROUPS.filter(group => grouped[group].length || rowGroups[group].length > RETAIN_ROWS_ABOVE)
+      : [filter];
+    body = sections.map(group => (
+      <section key={group} hidden={!grouped[group].length} className={`mission-list-section group-${group}`} data-testid={`mission-list-group-${group}`}>
+        {filter === "all" && (
+          <h3>
+            {t(`missions.list.group.${group}`)} <span className="mission-list-count">{grouped[group].length}</span>
+          </h3>
+        )}
+        <MissionRows rows={rowGroups[group]} matches={grouped[group]} />
       </section>
-    );
+    ));
   }
 
-  const showLoading = filter === "archived" ? loading.archived && lists.archived === null : loading.active && !activeLoaded;
+  const listKind = filter === "archived" ? "archived" : "active";
+  const loadError = loadErrors[listKind];
+  const showLoading = loading[listKind] && lists[listKind] === null;
 
   return (
     <div
@@ -331,16 +357,21 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
       data-testid="mission-list"
       onKeyDown={(event) => {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        const modified = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
         if (event.key === "Escape") {
           event.preventDefault();
-          props.onClose();
+          // 검색을 지우거나 정리 확인창에서 돌아온 뒤 Esc를 계속 눌러도 목록은 유지한다.
+          if (event.repeat) return;
+          if (!modified && event.target === searchRef.current && query) setQuery("");
+          else onClose();
           return;
         }
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (modified) return;
 
+        const targets = ".mission-list-rows:not([hidden]) .mission-list-open, .mission-list-empty button:enabled";
         if (event.target === searchRef.current) {
-          const first = event.currentTarget.querySelector<HTMLButtonElement>(".mission-list-open");
+          const first = event.currentTarget.querySelector<HTMLButtonElement>(targets);
           if (event.key === "ArrowDown" && first) {
             event.preventDefault();
             first.focus();
@@ -348,7 +379,7 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
           return;
         }
         if (!(event.target instanceof HTMLButtonElement)) return;
-        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".mission-list-open"));
+        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(targets));
         const index = buttons.indexOf(event.target);
         if (index < 0) return;
         event.preventDefault();
@@ -365,7 +396,7 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
             </span>
           ) : null}
         </div>
-        {nothingAtAll ? null : newMissionButton}
+        {showEmptyList ? null : newMissionButton}
       </header>
       <input
         ref={searchRef}
@@ -379,7 +410,9 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
         onChange={(event) => setQuery(event.target.value)}
         data-testid="mission-list-search"
       />
-      <small className="muted" id="mission-list-keyboard-hint">{t("missions.list.keyboardHint")}</small>
+      <small className="muted" id="mission-list-keyboard-hint">
+        {showEmptyList && entry.enabled && !entry.hidden ? t("missions.list.emptyKeyboardHint") : t("missions.list.keyboardHint")}
+      </small>
       <div className="mission-list-filters" role="group" aria-label={t("missions.list.filterAria")}>
         {MISSION_LIST_FILTERS.map((candidate) => {
           const count = countFor(candidate);
@@ -403,11 +436,12 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
           {t("missions.list.tabLimit", { count: MAX_MISSION_TABS })}
         </div>
       ) : null}
-      {loadError && (filter === "archived") === (loadError.which === "archived") ? (
+      {loadError ? (
         <MissionErrorNotice
-          error={loadError.error}
-          onRetry={() => void load(loadError.which)}
-          onAction={() => void load(loadError.which)}
+          key={listKind}
+          error={loadError}
+          onRetry={() => void load(listKind)}
+          onAction={() => void load(listKind)}
         />
       ) : null}
       {showLoading ? (
@@ -415,9 +449,16 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
           {t("missions.list.loading")}
         </p>
       ) : null}
-      <div className="mission-list-body">{body}</div>
+      <div className="mission-list-body">
+        <p role="status" className={resultCount === 0 ? "muted mission-list-none" : "mission-list-result-count"}>
+          {resultCount === null ? null : resultCount === 0
+            ? t("missions.list.noMatch")
+            : t("missions.list.resultCount", { count: resultCount })}
+        </p>
+        {body}
+      </div>
       <div className="modal-actions">
-        <button type="button" onClick={props.onClose}>
+        <button type="button" onClick={onClose}>
           {t("missions.common.close")}
         </button>
       </div>
@@ -425,8 +466,38 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   );
 }
 
-function MissionListRow(props: {
+function MissionRows({ rows, matches }: { rows: ListRow[]; matches: Mission[] }): JSX.Element {
+  // 검색어만 바뀌면 전체 표시·숨김 묶음은 그대로 쓰고 일부만 일치하는 묶음만 다시 그린다.
+  const blocks = useMemo(() => {
+    const result = [];
+    const retain = rows.length > RETAIN_ROWS_ABOVE;
+    const size = retain ? ROW_BLOCK_SIZE : RETAIN_ROWS_ABOVE;
+    for (let i = 0; i < rows.length; i += size) {
+      const block = rows.slice(i, i + size);
+      const children = block.map(row => row.element);
+      result.push({
+        key: i,
+        rows: block,
+        full: <ul key={i} className="mission-list-rows">{children}</ul>,
+        hidden: retain ? <ul key={i} className="mission-list-rows" hidden>{children}</ul> : null,
+      });
+    }
+    return result;
+  }, [rows]);
+  const selected = matches.length === rows.length ? null : new Set(matches);
+  return <>{blocks.map(block => {
+    if (!selected) return block.full;
+    const visible = block.rows.filter(row => selected.has(row.mission));
+    if (!visible.length) return block.hidden;
+    if (visible.length === block.rows.length) return block.full;
+    return <ul key={block.key} className="mission-list-rows">{visible.map(row => row.element)}</ul>;
+  })}</>;
+}
+
+const MissionListRow = memo(function MissionListRow(props: {
+  t: ReturnType<typeof useI18n>["t"];
   mission: Mission;
+  dayStart: number;
   tabOpen: boolean;
   busy: boolean;
   error: MissionUiError | null;
@@ -437,8 +508,7 @@ function MissionListRow(props: {
   workspaceEntry?: WorkspaceUsageEntry | null;
   onWorkspaceRefresh?: () => void;
 }): JSX.Element {
-  const { t } = useI18n();
-  const { mission } = props;
+  const { mission, t } = props;
   const group = missionListGroup(mission);
   const finished = isFinishedMissionState(mission.state);
   return (
@@ -461,7 +531,7 @@ function MissionListRow(props: {
             ) : null}
             {props.tabOpen ? <span className="mission-list-tab-open">{t("missions.list.tabOpen")}</span> : null}
             <span className="mission-list-updated" title={mission.updated_at}>
-              {t("missions.list.updated", { time: formatMissionUpdatedAt(mission.updated_at) })}
+              {t("missions.list.updated", { time: formatMissionUpdatedAt(mission.updated_at, new Date(props.dayStart)) })}
             </span>
           </span>
         </button>
@@ -495,4 +565,4 @@ function MissionListRow(props: {
       ) : null}
     </li>
   );
-}
+});

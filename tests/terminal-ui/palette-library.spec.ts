@@ -17,6 +17,71 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
 });
 
+test("전역 검색에서 최근 실행 조회를 재시도한 뒤 바로 검색어를 이어 쓴다", async ({ page }) => {
+  await page.evaluate(() => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const send = client.terminalPalette.bind(client);
+    let offline = true;
+    client.terminalPalette = async req => {
+      if (offline && req.action === "search" && req.scope === "recent" && req.query) {
+        offline = false;
+        throw new Error("offline");
+      }
+      return send(req);
+    };
+  });
+  const dialog = await open(page);
+  const input = dialog.getByRole("combobox");
+  await input.fill("missing-command-987");
+  await expect(dialog.getByRole("alert")).toContainText("최근 실행");
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("button", { name: "다시 시도" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("status")).toContainText("일치하는 항목이 없습니다");
+  await expect(input).toBeFocused();
+  await page.keyboard.type("654");
+  await expect(input).toHaveValue("missing-command-987654");
+});
+
+test("검색 결과가 없을 때 팔레트 입력으로 돌아오면 안내를 읽고 검색을 다시 시작할 수 있다", async ({ page }) => {
+  const dialog = await open(page);
+  const input = dialog.getByRole("combobox");
+  await input.fill("missing-command-987654");
+  const status = dialog.getByRole("status");
+  await expect(status).toContainText("일치하는 항목이 없습니다");
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  await expect(input).toBeFocused();
+  await expect(input).not.toHaveAttribute("aria-activedescendant");
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.locator(".library-add")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveAccessibleDescription(await status.innerText());
+  await input.fill("");
+  await expect(input).toHaveAccessibleDescription("");
+  await expect(dialog.locator('[role="option"][aria-selected="true"]')).toHaveCount(1);
+});
+
+test("한글 템플릿 이름의 바이트 초과를 저장 전에 알리고 한도에 맞게 고치면 저장한다", async ({ page }) => {
+  const dialog = await open(page);
+  await dialog.getByRole("button", { name: "+ 새 명령" }).click();
+  const name = dialog.getByLabel("템플릿 이름");
+  const save = dialog.getByRole("button", { name: "템플릿 저장" });
+  await dialog.getByLabel("명령 또는 실행 흐름").fill("git status");
+  await name.fill("한".repeat(54));
+  await expect(save).toBeDisabled();
+  await expect(name).toBeFocused();
+  await expect(name).toHaveAccessibleDescription(/160바이트.*162바이트/);
+
+  const corrected = "한".repeat(53) + "a";
+  await name.fill(corrected);
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(save).toBeEnabled();
+  await save.press("Enter");
+  await expect(dialog.getByRole("option")).toContainText(corrected);
+});
+
 test("팔레트에서 고정 흐름을 찾아 변수 미리보기와 위험 확인을 거친 뒤 한 번만 실행한다", async ({ page }) => {
   const dialog = await open(page);
   const button = (name: string) => dialog.getByRole("button", { name, exact: true });
@@ -62,6 +127,31 @@ test("팔레트에서 고정 흐름을 찾아 변수 미리보기와 위험 확�
   await expect(arg).toHaveValue("");
 });
 
+test("최근 실행 검색어를 Shift+Home·End로 선택할 때 목록의 선택 행을 유지한다", async ({ page }) => {
+  await page.evaluate(() => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    client.palette.recent = [1, 2, 3].map(i => ({ id: String(i), name: "기록 " + i,
+      pattern: "echo " + i, pinned: false, at_ms: Date.now() - i, outcome: "sent" as const }));
+  });
+  const dialog = await open(page);
+  await dialog.getByRole("button", { name: "최근 실행" }).press("Enter");
+  const input = dialog.getByRole("combobox");
+  await input.fill("echo");
+  await expect(dialog.getByRole("option")).toHaveCount(3);
+  const selected = dialog.getByRole("option", { selected: true });
+  await input.press("ArrowDown");
+  await expect(selected).toHaveAttribute("aria-posinset", "2");
+  for (const key of ["Home", "End"]) {
+    await input.evaluate((el: HTMLInputElement) => el.setSelectionRange(2, 2));
+    await input.press("Shift+" + key);
+    await expect(selected).toHaveAttribute("aria-posinset", "2");
+  }
+  await input.press("End");
+  await expect(selected).toHaveAttribute("aria-posinset", "3");
+  await input.press("Home");
+  await expect(selected).toHaveAttribute("aria-posinset", "1");
+});
+
 test("최근 실행 5천 건을 가상화하고 마지막 행과 검색·빈 상태를 키보드로 탐색한다", async ({ page }) => {
   const queries = await page.evaluateHandle(() => {
     const client = window.__mockDaemon!.client as MockDaemonClient;
@@ -80,8 +170,15 @@ test("최근 실행 5천 건을 가상화하고 마지막 행과 검색·빈 상
   const input = dialog.getByRole("combobox");
   await expect(dialog.getByRole("status")).toContainText("5000건");
   expect(await dialog.getByRole("option").count()).toBeLessThan(25);
-  await input.press("End");
   const selected = dialog.locator('[role="option"][aria-selected="true"]');
+  // 한 행을 정확히 스크롤하면 첫 행은 완전히 가려져 Enter의 대상에서 빠져야 한다.
+  await dialog.getByRole("listbox").evaluate(list => {
+    list.scrollTop = list.querySelector<HTMLElement>('[role="option"]')!.offsetHeight;
+  });
+  await expect(selected).toHaveAttribute("aria-posinset", "2");
+  await expect(selected).toBeInViewport();
+  await expect(input).toHaveAttribute("aria-activedescendant", await selected.evaluate(el => el.id));
+  await input.press("End");
   await expect(selected).toHaveAttribute("aria-posinset", "5000");
   await expect(selected).toHaveAttribute("aria-setsize", "5000");
   await expect(selected).toContainText("기록 4999");
@@ -151,6 +248,56 @@ test("모바일 터미널은 읽기 상태에서 템플릿을 열어도 실행�
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
 });
+
+for (const reopen of [false, true]) {
+  test(`모바일 팔레트에서 늦은 고정 응답이 ${reopen ? "다시 선택한 최근 실행을 덮지 않는다" : "닫은 창을 다시 열지 않는다"}`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator(".mobile-session-list button").first().click();
+    const pending = await page.evaluateHandle(async () => {
+      const client = window.__mockDaemon!.client as MockDaemonClient;
+      const send = client.terminalPalette.bind(client);
+      await send({ action: "save", name: "작업 확인", pattern: "pwd", pinned: false });
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      client.terminalPalette = async req => {
+        if (req.action === "pin") await gate;
+        return send(req);
+      };
+      return release;
+    });
+
+    const opener = page.getByRole("button", { name: "명령 팔레트" });
+    const dialog = page.getByRole("dialog", { name: "명령 팔레트" });
+    await opener.click();
+    await dialog.getByRole("option", { name: /작업 확인/ }).click();
+    const pin = dialog.getByRole("button", { name: "고정", exact: true });
+    await pin.click();
+    await expect(pin).toBeDisabled();
+    await dialog.locator('button[aria-keyshortcuts="Escape"]').click();
+    await expect(dialog).toHaveCount(0);
+    await expect(opener).toBeFocused();
+    if (reopen) {
+      await opener.click();
+      await dialog.getByRole("button", { name: "최근 실행" }).click();
+      await dialog.getByRole("combobox").fill("다음 작업");
+    }
+
+    await pending.evaluate(async release => {
+      release();
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    if (reopen) {
+      await expect(dialog.getByRole("button", { name: "최근 실행" })).toHaveAttribute("aria-pressed", "true");
+      await expect(dialog.getByRole("combobox")).toHaveValue("다음 작업");
+      await page.keyboard.press("Escape");
+    }
+    await expect(dialog).toHaveCount(0);
+    await expect(opener).toBeFocused();
+    await opener.click();
+    await expect(dialog.getByRole("option", { name: /작업 확인/ })).toContainText("고정됨");
+  });
+}
 
 test("자동 입력 화면에서도 명령 팔레트로 이름을 검색해 다른 탭으로 이동한다", async ({ page }) => {
   await page.evaluate(async () => {

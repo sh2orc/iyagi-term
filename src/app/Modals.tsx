@@ -15,7 +15,7 @@ import { usePreferences } from "../store/preferences";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ShortcutTable } from "../features/settings/ShortcutTable";
-import { useWorkbenchStore, type ModalState } from "../store/workbenchStore";
+import { closeTargetKey, useWorkbenchStore, type ModalState } from "../store/workbenchStore";
 import { useController } from "./controllerContext";
 import { pasteTooLargeText } from "../features/monitor/statusStrings";
 import { PASTE_MAX_BYTES } from "../features/security/paste";
@@ -44,6 +44,7 @@ import { useAutomationStore } from "../features/automation/automationStore";
  * 순환해 TS7023이 난다.
  */
 export interface PaletteCommand {
+  resultId?: string;
   keepOpen?: boolean;
   label: string;
   run: () => void;
@@ -53,6 +54,11 @@ export interface PaletteCommand {
   keywords?: readonly string[];
   /** 이 명령과 같은 앱 단축키 — 있으면 행에 조합을 함께 보여 준다. */
   shortcut?: ShortcutAction;
+}
+
+// 앞에 명령이 추가돼도 같은 결과를 선택하고, 이름이 같은 탭과 저장 항목은 구별한다.
+function paletteResultKey(command: PaletteCommand): string {
+  return command.resultId ?? (command.shortcut ? "shortcut:" + command.shortcut : "command:" + command.label);
 }
 
 /** AI 작업 명령의 검색어 — "미션"·"agent"·"팀"으로 찾아도 나온다. */
@@ -208,7 +214,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
           const cycleAll = modal.kind === "shortcut-help" || modal.kind === "memory-diagnostics" ||
             modal.kind === "close-panes" || modal.kind === "quit" || modal.kind === "projects" || modal.kind === "handoff" ||
             modal.kind === "shell-select" || modal.kind === "move-pane" || modal.kind === "merge-tab" ||
-            (modal.kind === "palette" && event.key === "Tab" && !!event.currentTarget.querySelector(".library-editor"));
+            modal.kind === "resume-agents" || modal.kind === "palette" || modal.kind === "mission-list";
           keepTabInModal(event, event.currentTarget, pointedRef.current, cycleAll);
           // 내부에서 발생한 Esc만 QuitDialog가 직접 처리한다.
           if (modal.kind === "quit" && event.target !== event.currentTarget) return;
@@ -290,7 +296,8 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   );
   const missionProtocol = useWorkbenchStore((s) => s.missionProtocol);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useState<string | null>(null);
+  const queryRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
   // 데몬이 mission_protocol을 선언하지 않으면 AI 작업 명령은 비활성 + 사유(개발 빌드),
@@ -402,7 +409,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
       },
       { label: t("palette.regroup"), run: () => controller.regroupByProject() },
       { label: t("palette.layoutEditor"), run: () => useWorkbenchStore.getState().setPage("layout"), shortcut: "layout-editor" },
-      { label: t("palette.broadcast"), run: () => controller.toggleBroadcast(), shortcut: "broadcast-toggle" },
+      { label: t("palette.broadcast"), run: runOnTerminalPage(() => controller.toggleBroadcast()), shortcut: "broadcast-toggle" },
       { label: t("palette.memoryDiagnostics"), run: () => controller.copyMemoryDiagnostics() },
       { label: t("palette.quit"), run: () => controller.requestQuit() },
     ],
@@ -420,33 +427,37 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   const global = view.scope === "all" && !view.edit;
   const search = usePaletteSearch(global ? client : undefined, "all", query);
   const editor = { client, session, target, view, navigate };
-  if (view.edit) return <CommandEditor key={JSON.stringify([pane?.hostId, session])} {...editor} />;
+  if (view.edit) return <CommandEditor key={JSON.stringify([pane?.hostId, pane?.sessionId])} {...editor} />;
   if (!global) return <CommandLibrary key={view.scope + ":" + pane?.hostId} {...editor} />;
   const sensitive = query === "[redacted]";
   const filtered = sensitive ? [] : commands.filter((c) => paletteCommandMatches(c, query));
   if (!sensitive && query.trim()) {
     for (const tab of tabs) {
       if (tab.kind !== "terminal" || !paletteCommandMatches({ label: safeCommand(tab.title) }, query)) continue;
-      filtered.push({ label: t("library.tab", { name: safeCommand(tab.title) }),
+      filtered.push({ resultId: "tab:" + tab.id, label: t("library.tab", { name: safeCommand(tab.title) }),
         run: runOnTerminalPage(() => useWorkbenchStore.getState().setActiveTab(tab.id)) });
     }
     for (const entry of search.page?.entries ?? []) {
       if (!entry.pattern) continue;
       const scope = entry.outcome ? "recent" : "templates";
-      filtered.push({ label: t("library." + scope) + " · " + entry.name + " · " + entry.pattern,
+      filtered.push({ resultId: scope + ":" + entry.id, label: t("library." + scope) + " · " + entry.name + " · " + entry.pattern,
         keepOpen: true, run: () => navigate({ scope, edit: entry }) });
     }
   }
   const enabled = navigableMenuIndexes(filtered);
-  const position = Math.max(0, enabled.indexOf(selected));
+  const position = selected === null ? 0 : Math.max(0, enabled.findIndex(index => paletteResultKey(filtered[index]) === selected));
   const activeIndex = enabled[position] ?? -1;
+  const updateReason = missionEntry.availability === "update-app" && activeIndex < 0
+    ? filtered[0]?.disabledReason : undefined;
+  const searchStatus = !sensitive && !(search.failed && client) && !filtered.length
+    ? t(client && !search.page ? "library.loading" : "library.none") : undefined;
   const reveal = (index: number) => {
     listRef.current?.children[index]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
   const moveSelection = (step: 1 | -1) => {
     const next = enabled[position + step] ?? activeIndex;
     if (next < 0) return;
-    setSelected(next);
+    setSelected(paletteResultKey(filtered[next]));
     reveal(next);
   };
   const runCommand = (index: number): void => {
@@ -458,7 +469,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   const handlePaletteKey = (event: KeyboardEvent<HTMLDivElement>) => {
     // 한글 후보 창의 키는 입력기가 처리한다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-    if (event.key === "Escape") {
+    if (escapeCloses(event.key, event.defaultPrevented, event.nativeEvent)) {
       event.preventDefault();
       event.stopPropagation();
       closeModal();
@@ -489,20 +500,22 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
       <label className="palette-query-label" htmlFor="palette-query">{t("palette.aria")}</label>
       <input
         id="palette-query"
+        ref={queryRef}
         className="palette-input"
         autoFocus
         placeholder={t("palette.placeholder")}
         value={query}
         aria-invalid={sensitive || undefined}
         aria-errormessage={sensitive ? "palette-query-error" : undefined}
-        aria-describedby={sensitive ? "palette-query-error" : undefined}
+        aria-describedby={sensitive ? "palette-query-error" : updateReason ? "palette-update-reason"
+          : searchStatus ? "palette-search-status" : undefined}
         role="combobox"
         aria-expanded="true"
         aria-controls="palette-listbox"
         aria-activedescendant={activeIndex >= 0 ? `palette-option-${activeIndex}` : undefined}
         onChange={(e) => {
           setQuery(safeCommand(e.target.value));
-          setSelected(0);
+          setSelected(null);
           if (listRef.current) listRef.current.scrollTop = 0;
         }}
       />
@@ -513,14 +526,21 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
         </button>)}
       </div>}
       {sensitive ? <p role="alert" id="palette-query-error">{t("library.palette_sensitive")}</p> :
-        search.failed && client ? <p role="alert">{t("library.error")} <button type="button" onClick={search.reload}>{t("library.retry")}</button></p>
-          : !filtered.length && <p role="status">{t(client && !search.page ? "library.loading" : "library.none")}</p>}
+        search.failed && client ? <p role="alert">
+          {search.failedScope ? t("library.partialError", { scope: t("library." + search.failedScope) }) : t("library.error")}{" "}
+          <button type="button" onClick={() => {
+            queryRef.current?.focus();
+            search.reload();
+          }}>{t("library.retry")}</button>
+        </p>
+          : searchStatus && <p role="status" id="palette-search-status">{searchStatus}</p>}
+      {updateReason && <p role="status" id="palette-update-reason">{updateReason}</p>}
       <ul ref={listRef} className="palette-list" id="palette-listbox" role="listbox" aria-label={t("palette.aria")}>
         {filtered.map((cmd, index) => {
           const shortcut = paletteShortcut(cmd, platform, overrides);
           return (
             <li
-              key={index + "-" + cmd.label}
+              key={paletteResultKey(cmd)}
               role="option"
               aria-selected={index === activeIndex}
               aria-disabled={cmd.disabled || undefined}
@@ -534,7 +554,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
                 title={cmd.disabledReason}
                 // 조합은 kbd에만 보이고, 보조기술에는 이 속성으로 알린다 — 접근 이름이 두 번 읽히지 않게.
                 aria-keyshortcuts={shortcut?.aria}
-                onMouseMove={() => { if (!cmd.disabled) setSelected(index); }}
+                onMouseMove={() => { if (!cmd.disabled) setSelected(paletteResultKey(cmd)); }}
                 onClick={() => runCommand(index)}
               >
                 {cmd.label}
@@ -572,9 +592,11 @@ function SearchDialog(): JSX.Element {
   const journalRequest = useRef<object | null>(null);
   const journalResults = feedback?.kind === "results" ? feedback.result : null;
   const invalidRegex = feedback?.kind === "message" && feedback.key === "search.invalidRegex";
+  const resultMessage = journalResults && journalSearchStatus(journalResults);
   const status = feedback?.kind === "pending" ? t("search.journal.searching")
     : feedback?.kind === "message" ? t(feedback.key)
-      : feedback?.kind === "position" ? t("search.position", { index: feedback.index, count: feedback.count }) : null;
+      : feedback?.kind === "position" ? t("search.position", { index: feedback.index, count: feedback.count })
+        : resultMessage ? t(resultMessage) : null;
   const journalStatus = scope === "journal" && status ? "terminal-search-status" : undefined;
   // 닫으면 스크롤백에 남긴 일치 항목 강조를 지운다.
   useEffect(() => () => controller.clearSearchHighlights(), [controller]);
@@ -583,6 +605,8 @@ function SearchDialog(): JSX.Element {
     setScope(next);
     setFeedback(null);
     controller.clearSearchHighlights();
+    typed.current = "";
+    if (next === "scrollback") searchAsTyped(query, flags);
   };
   const changeFlag = (flag: keyof SearchFlags, on: boolean) => {
     const next = { ...flags, [flag]: on };
@@ -608,6 +632,7 @@ function SearchDialog(): JSX.Element {
       : null;
   };
   const run = (direction: "next" | "previous") => {
+    if (!query) return;
     // 가려진 채 다시 찾으면 반대쪽으로 — 누른 사람이 고른 자리다.
     if (execute(query, direction, flags)) setBelow((current) => !current);
   };
@@ -661,7 +686,9 @@ function SearchDialog(): JSX.Element {
           controller.clearSearchHighlights();
           // 조합 중(한글 등)에는 찾지 않는다 — 조합이 끝난 글자로 한 번만.
           const composing = e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing;
-          if (scope === "scrollback" && !composing) searchAsTyped(e.target.value, flags);
+          // 조합을 취소해 원래 검색어로 돌아와도 방금 지운 강조를 다시 그린다.
+          if (composing) typed.current = "";
+          else if (scope === "scrollback") searchAsTyped(e.target.value, flags);
         }}
         onCompositionEnd={(e) => {
           // WebKit은 조합이 끝난 마지막 input도 조합 중으로 알린다.
@@ -709,10 +736,10 @@ function SearchDialog(): JSX.Element {
       <div className="modal-actions">
         {scope === "scrollback" ? (
           <>
-            <button type="button" onClick={() => run("previous")}>
+            <button type="button" disabled={!query} onClick={() => run("previous")}>
               {t("search.prev")}
             </button>
-            <button type="button" onClick={() => run("next")}>
+            <button type="button" disabled={!query} onClick={() => run("next")}>
               {t("search.next")}
             </button>
           </>
@@ -725,27 +752,39 @@ function SearchDialog(): JSX.Element {
         )}
       </div>
       {status ? <p id="terminal-search-status" className="muted" role="status">{status}</p> : null}
-      {scope === "journal" && journalResults ? <JournalSearchResults result={journalResults} /> : null}
+      {scope === "journal" && journalResults ? <JournalSearchResults result={journalResults} term={query.trim()} /> : null}
     </div>
   );
 }
 
-function JournalSearchResults({ result }: { result: SessionSearchResult }): JSX.Element {
+function journalSearchStatus(result: SessionSearchResult) {
+  const empty = result.matches.length === 0;
+  if (result.truncated) return empty ? "search.journal.truncatedEmpty" : "search.journal.truncated";
+  return empty ? "search.none" : null;
+}
+
+function JournalSearchResults({ result, term }: { result: SessionSearchResult; term: string }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const id = useId();
   const openSessions = useWorkbenchStore(useShallow((s) => new Set(Object.values(s.panes).map((pane) => pane.sessionId))));
+  // 기록 검색은 대소문자를 구분하지 않는 문자열 검색이다. 캡처로 원문 표기를 보존한다.
+  const literal = term.replace(/[.*+?^${}()[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(${literal})`, "iu");
   return (
     <div className="search-journal-results">
-      {result.matches.length === 0 ? <p className="muted" role="status">{t("search.none")}</p> : (
+      {result.matches.length > 0 && (
         <ul>
           {result.matches.map((match, index) => {
             const lineId = `${id}-line-${index}`;
             const excerpt = (
               <>
                 <span className="search-journal-session" title={match.session_id}>{match.session_id.slice(0, 8)}</span>
-                <span className="search-journal-line" id={lineId}>{match.line}</span>
+                <span className="search-journal-line" id={lineId}>
+                  {match.line.split(pattern).map((part, position) =>
+                    position % 2 === 1 ? <mark key={position}>{part}</mark> : part)}
+                </span>
               </>
             );
             return (
@@ -764,7 +803,6 @@ function JournalSearchResults({ result }: { result: SessionSearchResult }): JSX.
           })}
         </ul>
       )}
-      {result.truncated ? <p className="muted">{t("search.journal.truncated")}</p> : null}
     </div>
   );
 }
@@ -882,8 +920,6 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
 function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
-  const cancelButton = useRef<HTMLButtonElement>(null);
-  const resumeButton = useRef<HTMLButtonElement>(null);
   const workloadById = useWorkbenchStore((s) => s.workloadById);
   const panes = useWorkbenchStore((s) => s.panes);
   const workloadMemory = useWorkbenchStore((s) => s.workloadMemory);
@@ -904,7 +940,9 @@ function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Ele
     <div className="close-panes-dialog">
       <h2 id="resume-agents-title">{t("queue.resumeAll.title")}</h2>
       <p id="resume-agents-description">{t("queue.resumeAll.description", { n: workloadIds.length })}</p>
-      <ul className="resume-agents-list">
+      <ul className="resume-agents-list" aria-labelledby="resume-agents-title" ref={list => {
+        if (list) list.tabIndex = list.scrollHeight > list.clientHeight ? 0 : -1;
+      }}>
         {names.map((entry) => (
           <li key={entry.id}>
             {entry.agent ? <AgentIcon agent={entry.agent} /> : null}
@@ -912,17 +950,11 @@ function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Ele
           </li>
         ))}
       </ul>
-      <div className="overlay-actions" onKeyDown={event => {
-        if (event.key !== "Tab" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-        // 이 확인창에는 두 동작만 있어 Tab과 Shift+Tab 모두 반대쪽 버튼으로 간다.
-        event.preventDefault();
-        const next = event.target === cancelButton.current ? resumeButton : cancelButton;
-        next.current?.focus();
-      }}>
-        <button ref={cancelButton} type="button" autoFocus onClick={() => useWorkbenchStore.getState().closeModal()}>
+      <div className="overlay-actions">
+        <button type="button" autoFocus onClick={() => useWorkbenchStore.getState().closeModal()}>
           {t("terminal.close.cancel")}
         </button>
-        <button ref={resumeButton} type="button" onClick={start}>
+        <button type="button" onClick={start}>
           {t("queue.resumeAll.confirm")}
         </button>
       </div>
@@ -933,16 +965,18 @@ function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Ele
 function ClosePanesDialog({
   leafIds,
   tabId,
+  targetKey,
   closeAllTabs = false,
-}: {
-  leafIds: string[];
-  tabId?: string;
-  closeAllTabs?: boolean;
-}): JSX.Element {
+}: Extract<ModalState, { kind: "close-panes" }>): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const [remember, setRemember] = useState(false);
   const close = (terminate: boolean) => {
+    const state = useWorkbenchStore.getState();
+    if (targetKey !== closeTargetKey(leafIds, state.panes)) {
+      state.openModal({ kind: "notice", message: t("terminal.close.targetChanged") });
+      return;
+    }
     if (!closeAllTabs && terminate && remember) usePreferences.getState().setTerminateOnClose(true);
     useWorkbenchStore.getState().closeModal();
     void controller.confirmClosePanes(leafIds, terminate, tabId, closeAllTabs);

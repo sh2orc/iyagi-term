@@ -53,6 +53,28 @@ function key(target: Element, init: KeyboardEventInit): void {
 }
 
 describe("ModalHost", () => {
+  it("프로젝트별 다시 묶기에서 취소 다음 Tab으로 긴 미리보기 목록에 진입하고 Shift+Tab으로 돌아온다", () => {
+    const applyRegroup = vi.fn();
+    render({ applyRegroup });
+    const groups = Array.from({ length: 20 }, (_, index) => ({
+      key: String(index), title: `project-${index}`, leafIds: [`pane-${index}`], fromTabIds: ["src"],
+      keepTabId: null, relayout: false, renamed: false,
+    }));
+    act(() => useWorkbenchStore.getState().openModal({ kind: "regroup", plan: {
+      options: { noProjectTitle: "기타" }, groups, changed: true, tabsBefore: 1, tabsAfter: groups.length,
+    } }));
+    const list = host.querySelector<HTMLElement>(".regroup-list")!;
+    const [apply, cancel] = host.querySelectorAll<HTMLButtonElement>(".regroup-dialog button");
+    expect(document.activeElement).toBe(apply);
+    cancel.focus();
+    key(cancel, { key: "Tab" });
+    expect(document.activeElement).toBe(list);
+    expect(document.getElementById(list.getAttribute("aria-labelledby")!)).toBe(host.querySelector(".regroup-summary"));
+    key(list, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(cancel);
+    expect(applyRegroup).not.toHaveBeenCalled();
+  });
+
   it.each(["merge-tab", "move-pane"] as const)("%s 목록과 취소 사이에서 초점을 순환하고 Esc로 호출 위치에 돌아간다", kind => {
     const { tabs } = useWorkbenchStore.getState();
     const opener = document.body.appendChild(document.createElement("button"));
@@ -184,6 +206,129 @@ describe("ModalHost", () => {
     }
   });
 
+  it.each(["create", "copy"])("프로젝트가 16개면 %s 요청을 막고 새로고침 후 이름을 유지해 다시 시도한다", async action => {
+    const rows = Array.from({ length: 16 }, (_, i) => ({
+      id: i ? String(i) : "default", name: i ? "Work " + i : "Default", revision: "1", tabs: 1, bytes: 512, updated_ms: 0,
+    }));
+    const projects = {
+      id: "default", name: "Default", failed: () => action === "copy", subscribe: () => () => undefined,
+      list: async () => [...rows], open: vi.fn(), save: vi.fn(),
+    };
+    render({ projects: projects as unknown as SessionController["projects"] });
+    await act(async () => { useWorkbenchStore.getState().openModal({ kind: "projects" }); });
+    const input = host.querySelector<HTMLInputElement>("#project-name")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "새 작업");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const button = (key: string) => [...host.querySelectorAll("button")].find(el => el.textContent === t(key))!;
+    const launch = button("project." + action);
+    await act(async () => launch.click());
+    expect(projects.open).not.toHaveBeenCalled();
+    expect(launch.disabled).toBe(true);
+    expect(button("project.save").disabled).toBe(false);
+    expect(document.getElementById(launch.getAttribute("aria-describedby")!)?.textContent).toBe(t("project.full", { max: 16 }));
+
+    rows.pop();
+    await act(async () => button("project.refresh").click());
+    expect(input.value).toBe("새 작업");
+    expect(launch.disabled).toBe(false);
+    expect(launch.hasAttribute("aria-describedby")).toBe(false);
+    await act(async () => launch.click());
+    expect(projects.open.mock.calls).toEqual([[expect.anything(), "새 작업", ...(action === "copy" ? [true] : [])]]);
+  });
+
+  it.each(["이름", "언어"])("프로젝트 저장 중 %s 변경 후 이전 요청의 완료 안내를 표시하지 않는다", async field => {
+    const { panes, focusedLeafId } = useWorkbenchStore.getState();
+    const projects = {
+      id: "default", name: "Default", failed: () => false, subscribe: () => () => undefined,
+      list: vi.fn().mockResolvedValue([]), save: vi.fn().mockResolvedValue(undefined),
+    };
+    try {
+      useWorkbenchStore.setState({ focusedLeafId: "a", panes: { a: {
+        leafId: "a", viewId: "v", sessionId: "s", workloadId: null, title: "sh",
+        cwd: null, phase: "live", error: null, usage: null, flowBlocked: false,
+      } } });
+      render({ projects: projects as unknown as SessionController["projects"] });
+      await act(async () => { useWorkbenchStore.getState().openModal({ kind: "projects" }); });
+      const save = [...host.querySelectorAll("button")].find(button => button.textContent === t("project.save"))!;
+      const status = host.querySelector("#project-save-status")!;
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      if (field === "이름") projects.save.mockReturnValueOnce(pending);
+      else projects.list.mockReturnValueOnce(pending.then(() => []));
+
+      await act(async () => { save.click(); });
+      expect(status.textContent).toBe(t("project.loading"));
+      const input = host.querySelector<HTMLInputElement>("#project-name")!;
+      const locale = host.querySelector<HTMLSelectElement>("#project-locale")!;
+      act(() => {
+        if (field === "이름") {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Next");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        } else {
+          locale.value = "ko_KR.UTF-8";
+          locale.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      });
+      await act(async () => { finish(); });
+      expect(field === "이름" ? input.value : locale.value).toBe(field === "이름" ? "Next" : "ko_KR.UTF-8");
+      expect(status.textContent).toBe("");
+      expect(save.disabled).toBe(false);
+      expect(projects.save).toHaveBeenCalledOnce();
+
+      await act(async () => { save.click(); });
+      expect(status.textContent).toBe(t("project.saved"));
+      if (field === "이름") expect(projects.save.mock.calls[1][1]).toBe("Next");
+      else expect(projects.save.mock.calls[1][0].panes.a.environment.LANG).toBe("ko_KR.UTF-8");
+    } finally {
+      act(() => useWorkbenchStore.setState({ panes, focusedLeafId }));
+    }
+  });
+
+  it("터미널 시작 전에는 프로젝트 저장·생성·복원을 막고 시작 후 저장할 수 있다", async () => {
+    const { panes, focusedLeafId } = useWorkbenchStore.getState();
+    const projects = {
+      id: "default", name: "Default", failed: () => false, subscribe: () => () => undefined,
+      list: async () => [{ id: "work", name: "Work", revision: "1", tabs: 1, bytes: 1024, updated_ms: 0 }],
+      open: vi.fn(), save: vi.fn(), remove: vi.fn(),
+    };
+    try {
+      useWorkbenchStore.setState({ focusedLeafId: "a", panes: { a: {
+        leafId: "a", viewId: "v", sessionId: "s", workloadId: null, title: "sh",
+        cwd: null, phase: "starting", error: null, usage: null, flowBlocked: false,
+      } } });
+      render({ projects: projects as unknown as SessionController["projects"] });
+      await act(async () => { useWorkbenchStore.getState().openModal({ kind: "projects" }); });
+      const input = host.querySelector<HTMLInputElement>("#project-name")!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Next");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const action = (key: string) => [...host.querySelectorAll("button")].find(button => button.textContent === t(key))!;
+      const save = action("project.save");
+      const create = action("project.create");
+      expect(save.disabled).toBe(true);
+      expect(create.disabled).toBe(true);
+      expect(save.getAttribute("aria-describedby")).toBe("project-save-status");
+      expect(document.getElementById("project-save-status")?.textContent).toBe(t("project.starting"));
+
+      act(() => host.querySelector<HTMLButtonElement>(`[aria-label="${t("project.restore")} Work"]`)!.click());
+      const restore = action("project.restore");
+      expect(restore.disabled).toBe(true);
+      expect(projects.open).not.toHaveBeenCalled();
+      act(() => action("terminal.close.cancel").click());
+
+      act(() => useWorkbenchStore.getState().panePhase("a", "live"));
+      expect(save.disabled).toBe(false);
+      expect(create.disabled).toBe(false);
+      await act(async () => save.click());
+      expect(projects.save).toHaveBeenCalledOnce();
+    } finally {
+      act(() => useWorkbenchStore.setState({ panes, focusedLeafId }));
+    }
+  });
+
   it("프로젝트 이름이 UTF-8 128바이트를 넘으면 사유를 알리고 줄이면 복구한다", async () => {
     const projects = {
       id: "default", name: "Default", failed: () => false, subscribe: () => () => undefined,
@@ -250,6 +395,30 @@ describe("ModalHost", () => {
     }
   });
 
+  it("팔레트에서 양방향 Tab을 순환하고 반복 Esc는 무시한 뒤 새 Esc로 닫아 호출 위치를 복원한다", () => {
+    render();
+    const trigger = document.body.appendChild(document.createElement("button"));
+    try {
+      trigger.focus();
+      act(() => useWorkbenchStore.getState().openModal({ kind: "palette" }));
+      const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+      expect(document.activeElement).toBe(input);
+      key(input, { key: "Tab", shiftKey: true });
+      const add = host.querySelector<HTMLButtonElement>(".library-add")!;
+      expect(document.activeElement).toBe(add);
+      key(add, { key: "Tab" });
+      expect(document.activeElement).toBe(input);
+      key(input, { key: "Escape", repeat: true });
+      expect(useWorkbenchStore.getState().modal?.kind).toBe("palette");
+      expect(document.activeElement).toBe(input);
+      key(input, { key: "Escape" });
+      expect(useWorkbenchStore.getState().modal).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
+
   it("팔레트에서 ?로 도움말을 열고 닫으면 팔레트를 처음 호출한 버튼으로 돌아간다", () => {
     render();
     const trigger = document.body.appendChild(document.createElement("button"));
@@ -264,6 +433,35 @@ describe("ModalHost", () => {
       key(input, { key: "Enter" });
       const close = host.querySelector<HTMLButtonElement>('[data-kind="shortcut-help"] button')!;
       expect(document.activeElement).toBe(close);
+      key(close, { key: "Escape" });
+      expect(useWorkbenchStore.getState().modal).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
+
+  it("앱 정보는 조합·반복 Esc를 무시하고 일반 Esc로 닫아 호출 위치로 돌아간다", () => {
+    render();
+    const trigger = document.body.appendChild(document.createElement("button"));
+    try {
+      trigger.focus();
+      act(() => useWorkbenchStore.getState().openModal({ kind: "about", version: "1.2.3" }));
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      const close = dialog.querySelector<HTMLButtonElement>("footer button")!;
+      const copy = dialog.querySelector<HTMLButtonElement>(".about-version")!;
+      expect(document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent).toBe(t("app.name"));
+      expect(document.activeElement).toBe(close);
+      key(close, { key: "Tab" });
+      expect(document.activeElement).toBe(copy);
+      expect(copy.getAttribute("aria-label")).toContain("v1.2.3");
+      for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+        key(copy, { key: "Escape", ...flags });
+        expect(document.activeElement).toBe(copy);
+      }
+      key(copy, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(close);
+      expect(close.getAttribute("aria-keyshortcuts")).toBe("Escape");
       key(close, { key: "Escape" });
       expect(useWorkbenchStore.getState().modal).toBeNull();
       expect(document.activeElement).toBe(trigger);
@@ -405,6 +603,35 @@ describe("ModalHost", () => {
 
 
 describe("닫기 확인창의 파괴적 선택 표시", () => {
+  it.each(["detach", "terminate"])("탭 닫기 확인 중 같은 자리에 연결된 새 세션은 닫지 않는다 (%s)", action => {
+    const { panes } = useWorkbenchStore.getState();
+    const confirmClosePanes = vi.fn();
+    const pane = {
+      leafId: "a", viewId: "view", sessionId: "old", workloadId: "work", title: "sh",
+      cwd: null, phase: "live" as const, error: null, usage: null, flowBlocked: false,
+    };
+    try {
+      render({ confirmClosePanes });
+      act(() => {
+        useWorkbenchStore.setState({ panes: { a: pane } });
+        useWorkbenchStore.getState().openModal({ kind: "close-panes", tabId: "tab", leafIds: ["a"] });
+      });
+      const buttons = host.querySelectorAll<HTMLButtonElement>(".close-panes-dialog .overlay-actions button");
+      act(() => useWorkbenchStore.setState({ panes: { a: {
+        ...pane, viewId: "replacement", sessionId: "new", workloadId: "other",
+      } } }));
+      act(() => buttons[action === "detach" ? 1 : 2].click());
+      expect(confirmClosePanes).not.toHaveBeenCalled();
+      expect(host.querySelector('[role="alert"] #notice-message')?.textContent).toBe(t("terminal.close.targetChanged"));
+      act(() => useWorkbenchStore.getState().openModal({ kind: "close-panes", tabId: "tab", leafIds: ["a"] }));
+      const fresh = host.querySelectorAll<HTMLButtonElement>(".close-panes-dialog .overlay-actions button");
+      act(() => fresh[action === "detach" ? 1 : 2].click());
+      expect(confirmClosePanes.mock.calls).toEqual([[["a"], action === "terminate", "tab", false]]);
+    } finally {
+      act(() => useWorkbenchStore.setState({ panes }));
+    }
+  });
+
   it.each<[string, ModalState]>([
     ["pane 닫기", { kind: "close-panes", leafIds: ["a"] }],
     ["모든 탭 닫기", { kind: "close-panes", leafIds: ["a"], closeAllTabs: true }],

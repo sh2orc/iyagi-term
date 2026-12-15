@@ -22,8 +22,11 @@ export class TerminalProjects {
   private revision: string | null = null;
   private blocked = false;
   private stopped = false;
+  private openSequence = 0;
+  private pendingCreation?: { id: string; name: string; raw: string; revision?: string };
   private issue = false;
   private previous?: string;
+  private autoSaveVersion = 0;
   private pending?: string;
   private saving?: Promise<void>;
   private unsubscribe?: () => void;
@@ -134,13 +137,16 @@ export class TerminalProjects {
 
   watch(state: SavedWorkspace) {
     if (this.stopped || !this.client.terminalProject || this.unsubscribe) return;
-    this.unsubscribe = onWorkspaceSaved(raw => { void this.enqueue(raw).catch(() => this.report(true)); });
+    this.unsubscribe = onWorkspaceSaved(raw => {
+      if (!this.blocked) this.autoSaveVersion++;
+      void this.enqueue(raw).catch(() => this.report(true));
+    });
     if (!this.blocked && state.tabs.length) {
       try { void this.enqueue(encodeWorkspace(state)).catch(() => this.report(true)); }
       catch { this.report(true); }
     }
   }
-  private async enqueue(raw: string) {
+  private async enqueue(raw: string, name?: string) {
     if (this.stopped || this.blocked) throw Error("blocked");
     if (this.saving) {
       this.pending = raw;
@@ -150,51 +156,91 @@ export class TerminalProjects {
       return;
     }
     this.pending = raw;
-    this.saving = this.drain().finally(() => { this.saving = undefined; });
+    this.saving = this.drain(name).finally(() => { this.saving = undefined; });
     return this.saving;
   }
-  private async drain() {
+  private async drain(name = this.name) {
     while (this.pending && !this.stopped) {
       const raw = this.pending;
       this.pending = undefined;
-      if (raw === this.previous) { this.report(false); continue; }
+      if (raw === this.previous && name === this.name) { this.report(false); continue; }
       const active = currentProject();
       if (active.id !== this.id || active.revision !== this.revision) throw Error("switched");
-      const revision = await this.write(this.id, this.name, this.revision, raw);
+      const revision = await this.write(this.id, name, this.revision, raw);
       const digest = await fingerprint(raw);
       if (this.stopped) return;
       const latest = currentProject();
       if (latest.id !== this.id || latest.revision !== this.revision) throw Error("switched");
+      // 실패한 이름을 다음 자동 저장이나 프로젝트 전환에서 다시 쓰지 않는다.
+      this.name = name;
       this.revision = revision;
       localStorage.setItem(PROJECT_POINTER, JSON.stringify({ id: this.id, revision, fingerprint: digest }));
       this.previous = raw;
       this.report(false);
     }
   }
-  async save(state: SavedWorkspace, name = this.name) {
+  async save(state: SavedWorkspace, name?: string) {
     flushWorkspaceSave();
+    const version = this.autoSaveVersion;
     if (getWorkspaceSaveIssue() || Object.values(state.panes).some(p => p.phase === "starting")) throw Error("busy");
     if (this.blocked) {
       const remote = (await this.list()).find(p => p.id === this.id);
       if ((remote?.revision ?? null) !== this.revision) throw Error("conflict");
+      // 최초 조회가 실패하면 this.name은 아직 "Default"다. 전환 전 자동 저장에는 확인한 이름을 쓴다.
+      if (remote) this.name = remote.name;
       this.blocked = false;
     }
-    if (this.saving) await this.saving;
-    if (name !== this.name) {
-      this.name = name;
-      this.previous = undefined;
+    // 이름 변경은 진행 중인 배치 자동 저장에 합치지 않고 별도로 보낸다.
+    while (this.saving) await this.saving;
+    // 기다리는 동안 더 새 배치가 저장됐으면 그 배치에 이름만 반영한다.
+    try {
+      const raw = version !== this.autoSaveVersion && this.previous !== undefined ? this.previous : encodeWorkspace(state);
+      await this.enqueue(raw, name);
     }
-    try { await this.enqueue(encodeWorkspace(state)); }
     catch (error) { this.report(true); throw error; }
   }
+  private async create(name: string, raw: string) {
+    // 쓰기 응답이나 후속 목록 조회만 실패했다면 같은 요청의 저장본을 다시 연다.
+    const pending = this.pendingCreation;
+    let id: string = crypto.randomUUID();
+    if (pending && pending.name === name && pending.raw === raw) {
+      const row = (await this.list()).find(project => project.id === pending.id);
+      if (row) {
+        const matches = pending.revision !== undefined
+          ? row.revision === pending.revision
+          : encodeWorkspace(await this.read(row)) === raw;
+        if (row.name !== name || !matches) throw Error("switched");
+        return row;
+      }
+      // 응답을 잃은 첫 요청이 아직 처리 중이어도 같은 ID로 두 번 생성할 수 없다.
+      if (pending.revision === undefined) id = pending.id;
+    }
+    const creation: NonNullable<typeof this.pendingCreation> = { id, name, raw };
+    this.pendingCreation = creation;
+    const revision = await this.write(id, name, null, raw);
+    creation.revision = revision;
+    return { id, revision };
+  }
   async open(state: SavedWorkspace, target: TerminalProject | string, copy = false) {
+    // 복원 도중 창을 다시 열어 다른 프로젝트를 선택해도 마지막 요청만 전환한다.
+    const sequence = ++this.openSequence;
     const same = typeof target !== "string" && target.id === this.id;
     if (!same && !copy) await this.save(state);
+    if (this.stopped || sequence !== this.openSequence) return;
+    // 현재 배치 저장 이후, 복원본 조회나 새 프로젝트 쓰기 도중 다른 창이 갱신한 선택은 보존한다.
+    const beforeTransfer = currentProject();
     const raw = encodeWorkspace(typeof target === "string" ? copy ? state : empty : await this.read(target));
-    const id = typeof target === "string" ? crypto.randomUUID() : target.id;
-    const revision = typeof target === "string" ? await this.write(id, target, null, raw) : target.revision;
+    const { id, revision } = typeof target === "string" ? await this.create(target, raw) : target;
     const digest = await fingerprint(raw);
-    if (this.stopped) return;
+    if (this.stopped || sequence !== this.openSequence) return;
+    // 새 저장본은 쓰기 응답 전에 다른 창의 목록에 나타나 삭제될 수 있다.
+    if (typeof target === "string") {
+      const rows = await this.list();
+      if (this.stopped || sequence !== this.openSequence) return;
+      if (!rows.some(row => row.id === id && row.revision === revision)) throw Error("switched");
+    }
+    const latest = currentProject();
+    if (latest.id !== beforeTransfer.id || latest.revision !== beforeTransfer.revision) throw Error("switched");
     switchWorkspace(raw, id, revision, digest);
     // Keep only the active named cache and the legacy default. The previous
     // named checkpoint was acknowledged before switching. Never purge drafts.
@@ -208,10 +254,11 @@ export class TerminalProjects {
     location.reload();
   }
   async remove(project: TerminalProject) {
-    if (project.id === this.id || project.id === "default") throw Error("active");
+    if (project.id === this.id || project.id === "default" || project.id === currentProject().id) throw Error("active");
     const result = await this.call({ action: "delete", id: project.id, revision: project.revision });
     if (result.kind !== "deleted") throw Error("delete");
-    localStorage.removeItem(projectKey(project.id));
+    try { localStorage.removeItem(projectKey(project.id)); }
+    catch { /* The daemon already deleted the canonical checkpoint. */ }
   }
   dispose() {
     this.stopped = true;

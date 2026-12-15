@@ -39,6 +39,27 @@ async function open(page: Page, width: number, language: "ko" | "en"): Promise<v
   await expect(page.locator(".strip-segment").first()).not.toContainText("CPU —");
 }
 
+test("640×400에서 그래프를 열어도 터미널 하단과 그래프 조작부가 보인다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await prepare(page);
+  const screen = page.locator('.pane-body[data-phase="live"] .xterm-screen:not(.terminal-zoom-preview *)');
+  await expect(screen).toBeVisible();
+  await page.locator(".strip-metrics").click();
+  const drawer = page.locator(".graph-drawer");
+  const lastValue = drawer.locator(".graph-cell").last().locator("small");
+  await expect(lastValue).toBeVisible();
+  await expect(screen).toBeInViewport({ ratio: 1, timeout: 2000 });
+
+  await drawer.locator(".graph-cell").first().hover();
+  await page.mouse.wheel(0, 500);
+  await expect(lastValue).toBeInViewport({ ratio: 1 });
+  const header = drawer.locator(".drawer-header");
+  await expect(header).toBeInViewport({ ratio: 1 });
+  await header.getByRole("checkbox").uncheck();
+  await header.getByRole("button").click();
+  await expect(drawer).toHaveCount(0);
+});
+
 test("900px: 들어가지 않는 NET은 잘리지 않고 통째로 빠진다", async ({ page }) => {
   await open(page, 900, "ko");
   await expect.poll(async () => (await segments(page)).filter((s) => s.state === "cut")).toEqual([]);

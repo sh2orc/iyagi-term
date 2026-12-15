@@ -617,6 +617,31 @@ describe("LeadConversation 계획 카드와 빈 상태", () => {
 });
 
 describe("스트리밍 대화 렌더링", () => {
+  it("미션 revision만 바뀌면 메시지 256개의 연결 정보를 다시 읽지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const body_ref = await uploadMockText(client, "대화 내용");
+    let reads = 0;
+    const messages = Array.from({ length: 256 }, () => ({
+      ...fakeMessage(mission.id, "agent", { body_ref }),
+      get supersedes_message_id() { reads++; return null; },
+    }));
+    seedStore({ missions: [mission], messages });
+    const view = (revision: string) => <LeadConversation mission={{ ...mission, revision }}
+      onOpenRun={() => undefined} onStartFollowUp={() => undefined} />;
+    const handle = renderUi(view("1"));
+    try {
+      await flushAsync(6);
+      expect(handle.container.querySelectorAll(".mission-msg")).toHaveLength(256);
+      expect(reads).toBeGreaterThan(0);
+      reads = 0;
+      for (let i = 2; i <= 11; i++) handle.rerender(view(String(i)));
+      expect(reads).toBe(0);
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("다른 메시지와 미션 revision이 바뀌어도 기존 메시지는 다시 렌더하지 않는다", async () => {
     const client = installMockClient();
     const mission = fakeMission();
@@ -657,6 +682,41 @@ describe("스트리밍 대화 렌더링", () => {
       handle.unmount();
     }
   });
+});
+
+it("긴 대화에서 결정 목록이 바뀌면 모든 답변 카드가 한 번의 순회를 공유한다", async () => {
+  const mission = fakeMission();
+  const messages = Array.from({ length: 256 }, () => fakeMessage(mission.id, "system"));
+  const decisions = messages.map(message => fakeDecision(mission.id, {
+    state: "answered", selected_option_id: "keep", answer_message_id: message.id,
+  }));
+  seedStore({ missions: [mission], messages, decisions });
+  const handle = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+  try {
+    await flushAsync(6);
+    const cards = () => handle.container.querySelectorAll('[data-testid="decision-answer-card"]').length;
+    expect(cards()).toBe(messages.length);
+    const times = Array.from({ length: 9 }, (_, i) => {
+      const start = performance.now();
+      act(() => useMissionStore.setState({ listLoading: i % 2 === 0 }));
+      return performance.now() - start;
+    });
+    console.info(`[decision-cards] median update=${times.sort((a, b) => a - b)[4].toFixed(2)}ms`);
+    let scans = 0;
+    const next = { ...useMissionStore.getState().decisions };
+    delete next[decisions[0].id];
+    const snapshot = new Proxy(next, {
+      ownKeys(target) {
+        scans++;
+        return Reflect.ownKeys(target);
+      },
+    });
+    act(() => useMissionStore.setState({ decisions: snapshot }));
+    expect(cards()).toBe(messages.length - 1);
+    expect(scans).toBe(1);
+  } finally {
+    handle.unmount();
+  }
 });
 
 describe("긴 대화 첫 입력 성능", () => {

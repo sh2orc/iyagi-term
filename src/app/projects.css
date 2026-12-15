@@ -4,6 +4,7 @@
   min-width: 0;
   max-height: 85dvh;
   overflow-y: auto;
+  scroll-padding-block: 6px; /* 키보드 초점 테두리와 간격까지 스크롤 영역 안에 둔다. */
 }
 .projects { overflow-wrap: anywhere; }
 .projects :is(header, label, li), .project-actions {
@@ -29,7 +30,17 @@
   max-width: 100%;
   box-sizing: border-box;
 }
-.projects :is(input, select) { flex: 1; }
+.projects input { flex: 1 1 18em; }
+/* LANG 값과 화살표가 들어갈 폭이 없으면 선택 칸을 다음 줄로 보낸다. */
+.projects select { flex: 1 1 auto; }
 .projects :is(input, select, button):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .projects button:disabled { opacity: .6; }
 .projects button:not(:disabled):hover { text-decoration: underline; }
+@media (any-pointer: coarse) {
+  /* WebKit의 기본 선택 칸은 min-height만 지정하면 21px로 남는다. */
+  .projects select { height: 44px; }
+  .projects :is(input, select, button) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

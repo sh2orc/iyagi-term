@@ -113,12 +113,15 @@ export function startMissionNotifications(
       const before: SeenMission = previous ?? { state: "draft", phase: "planning", openDecisions: 0 };
       const finished = FINISHED.has(mission.state);
       const snapshotBacked = hasSnapshot(state, mission.id);
+      const known = seenDecisions.get(mission.id);
 
+      // 첫 상세 동기화까지는 이전 결정 ID를 모르므로 요약에서 이미 알린 수와 비교한다.
+      if ((!snapshotBacked || !known) && !baselineOnly && !finished && mission.open_decision_count > before.openDecisions) {
+        notify(mission, "decision", `r${mission.revision}`);
+      }
       if (snapshotBacked) {
         const open = openDecisionsOf(mission.id);
-        const known = seenDecisions.get(mission.id);
         if (!known) {
-          // 결정 id를 처음 알게 된 순간은 기준선이다 — 요약 경로가 이미 알렸을 수 있다.
           seenDecisions.set(mission.id, new Set(open.map((decision) => decision.id)));
         } else {
           for (const decision of open) {
@@ -139,8 +142,6 @@ export function startMissionNotifications(
             if (!baselineOnly && !finished) notify(mission, "deliveryFailed", messageId, answerDetail(decision));
           }
         }
-      } else if (!baselineOnly && !finished && mission.open_decision_count > before.openDecisions) {
-        notify(mission, "decision", `r${mission.revision}`);
       }
 
       if (!baselineOnly && !finished && mission.phase === "awaiting_acceptance" && before.phase !== "awaiting_acceptance") {
@@ -214,6 +215,6 @@ function notify(
   });
   // 사용자의 손이 필요한 사건만 기존 데스크톱 알림 게이트로 보낸다(실패·전달 실패는 알림 센터만).
   if (added && (event === "decision" || event === "acceptance")) {
-    maybeDesktopNotify(t(missionNotificationKindKey(event)), title);
+    maybeDesktopNotify(t(missionNotificationKindKey(event)), title, missionNotificationId(mission.id, event, key));
   }
 }

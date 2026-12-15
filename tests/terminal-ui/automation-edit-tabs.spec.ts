@@ -4,6 +4,58 @@ import type { AutomationRule } from "../../src/generated/AutomationRule";
 import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdateParams";
 import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
+for (const steps of [false, true]) {
+  test(`텍스트 규칙 편집 중 뒤로 갔다가 돌아와 다른 규칙을 열 때 ${steps ? "단계별" : "반복"} 입력을 보호한다`, async ({ page }) => {
+    await prepare(page);
+    const terminal = page.locator('.pane-body[data-phase="live"]');
+    await expect(terminal).toBeVisible();
+    await page.evaluate(async steps => {
+      const client = window.__mockDaemon!.client;
+      const common = {
+        target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+        submit: true, pause_on_user_input: true,
+      } as const;
+      await client.automationCreate({ spec: {
+        ...common, name: "원본", text: steps ? "" : "원래 지시", steps: steps ? ["준비", "원래 지시"] : null,
+      } });
+      await client.automationCreate({ spec: { ...common, name: "다음", text: "다음 지시" } });
+    }, steps);
+    await page.locator(".automation-button").click();
+    const open = async (name: string) => {
+      const card = page.locator(".automation-rule").filter({ has: page.locator(".automation-rule-title", { hasText: name }) });
+      await expandRuleCard(card);
+      await card.getByRole("button", { name: `편집 · ${name}` }).click();
+    };
+    await open("원본");
+    const input = steps ? page.getByRole("textbox", { name: "2단계" }) : page.locator("#automation-text");
+    await expect(input).toHaveValue("원래 지시");
+    await input.fill("저장 전 수정");
+    await page.goBack();
+    await expect(terminal).toBeVisible();
+    await page.goForward();
+    await expect(input).toHaveValue("저장 전 수정");
+
+    await open("다음");
+    await expect(input).toHaveValue("저장 전 수정", { timeout: 1000 });
+    const dialog = page.getByRole("dialog", { name: /다음/ });
+    await expect(dialog).toHaveAccessibleDescription(/저장하지 않은 입력 내용/);
+    const keep = dialog.getByRole("button", { name: "초안 유지" });
+    await expect(keep).toBeFocused();
+    await keep.click();
+    await expect(input).toHaveValue("저장 전 수정");
+    await open("다음");
+    await dialog.getByRole("button", { name: "초안 버리고 규칙 열기" }).click();
+    const next = page.locator("#automation-text");
+    await expect(next).toHaveValue("다음 지시");
+
+    // 원래 값으로 되돌리면 확인 없이 이동하고, 버린 수정은 저장되지 않는다.
+    await next.fill("임시 수정");
+    await next.fill("다음 지시");
+    await open("원본");
+    await expect(input).toHaveValue("원래 지시");
+  });
+}
+
 test("두 탭의 AI 규칙 편집이 겹쳐도 먼저 저장한 목표와 다른 탭의 초안을 모두 보존한다", async ({ page, context }) => {
   const rule: AutomationRule = {
     rule_id: "shared", status: "active", created_at_ms: 1, updated_at_ms: 1,

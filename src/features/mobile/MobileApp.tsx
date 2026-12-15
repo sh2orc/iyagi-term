@@ -29,6 +29,12 @@ interface MobileTarget {
   writer: boolean;
 }
 
+type SessionPosition = { hostId: string; key: string; top: number };
+
+function revealOpenTab(button: Element | null): void {
+  button?.closest(".mobile-open-tab")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
 export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Element {
   const { t } = useI18n();
   const remoteHosts = useSyncExternalStore((listener) => manager.subscribe(listener), () => manager.hosts());
@@ -41,7 +47,8 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   const targets = openTargets.filter((target) => hosts.some((host) => host.host_id === target.hostId));
   const [selected, setSelected] = useState<string | null>(null);
   const returnFocus = useRef<string | null>(null);
-  const [touchStart, setTouchStart] = useState<{ x: number; y: number } | null>(null);
+  const sessionPosition = useRef<SessionPosition | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const [foregroundRevision, setForegroundRevision] = useState(0);
   const registry = useMemo(() => new TerminalRegistry({
     createTerminal: createDefaultTerminalFactory({ platform: "android" }),
@@ -54,6 +61,11 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   useEffect(() => () => registry.disposeAll(), [registry]);
   const appRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => followVisibleArea(appRef.current!), []);
+  useEffect(() => {
+    const reveal = () => revealOpenTab(document.activeElement);
+    window.addEventListener("resize", reveal);
+    return () => window.removeEventListener("resize", reveal);
+  }, []);
   useEffect(() => startSummarySync(manager.local, manager), [manager]);
 
   const open = (target: MobileTarget) => {
@@ -65,12 +77,34 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   const current = index >= 0 ? targets[index] : null;
 
   useLayoutEffect(() => {
+    if (targets.length !== openTargets.length) {
+      // 삭제된 호스트가 같은 ID로 다시 등록돼도 이전 터미널을 열지 않는다.
+      setTargets(targets);
+      if (selected !== null && !current) {
+        setSelected(null);
+        const position = openTargets.findIndex(item => `${item.hostId}:${item.sessionId}` === selected);
+        const remaining = new Set(targets);
+        const next = openTargets.find((item, i) => i > position && remaining.has(item)) ?? targets.at(-1);
+        returnFocus.current = next ? `${next.hostId}:${next.sessionId}` : selected;
+      }
+    }
     const key = returnFocus.current;
     if (current || key === null) return;
     returnFocus.current = null;
+    const app = appRef.current;
+    if (!app) return;
     const target = targets.findIndex(item => `${item.hostId}:${item.sessionId}` === key);
-    appRef.current?.querySelectorAll<HTMLButtonElement>(".mobile-open-terminal")[target]?.focus();
-  }, [current, targets]);
+    if (target >= 0) {
+      const button = app.querySelectorAll<HTMLButtonElement>(".mobile-open-terminal")[target];
+      button.focus({ preventScroll: true });
+      revealOpenTab(button);
+      return;
+    }
+    // 마지막 항목을 목록에서 지워도 세션은 홈에 남는다.
+    const session = [...app.querySelectorAll<HTMLButtonElement>(".mobile-session-open")]
+      .find(button => button.dataset.sessionKey === key);
+    (session ?? app.querySelector<HTMLButtonElement>(".mobile-home > button"))?.focus();
+  }, [current, targets, openTargets, selected]);
 
   useEffect(() => onForeground((awayMs) => {
     setForegroundRevision((revision) => revision + 1);
@@ -85,16 +119,17 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   return (
     <main className="mobile-app" ref={appRef}
       onTouchStart={(event) => {
-        // The key row scrolls sideways itself: sliding it must not switch terminals.
-        const touch = (event.target as Element).closest(".mobile-aux") ? undefined : event.changedTouches[0];
-        setTouchStart(touch ? { x: touch.clientX, y: touch.clientY ?? 0 } : null);
+        // 보조 키 스크롤과 입력란 안의 편집 동작은 세션 전환으로 처리하지 않는다.
+        const touch = (event.target as Element).closest(".mobile-aux, .mobile-input textarea") ? undefined : event.changedTouches[0];
+        touchStartRef.current = touch ? { x: touch.clientX, y: touch.clientY ?? 0 } : null;
       }}
       onTouchEnd={(event) => {
+        const touchStart = touchStartRef.current;
+        touchStartRef.current = null;
         if (touchStart === null || targets.length < 2) return;
         const touch = event.changedTouches[0];
         const delta = (touch?.clientX ?? touchStart.x) - touchStart.x;
         const vertical = (touch?.clientY ?? touchStart.y) - touchStart.y;
-        setTouchStart(null);
         if (Math.abs(delta) < 60 || Math.abs(delta) <= Math.abs(vertical) || index < 0) return;
         const next = delta < 0 ? Math.min(targets.length - 1, index + 1) : Math.max(0, index - 1);
         if (next !== index) {
@@ -104,7 +139,7 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
         }
         setSelected(`${targets[next].hostId}:${targets[next].sessionId}`);
       }}
-      onTouchCancel={() => setTouchStart(null)}>
+      onTouchCancel={() => { touchStartRef.current = null; }}>
       {current ? (
         <MobileTerminal
           key={`${current.hostId}:${current.sessionId}`}
@@ -128,20 +163,35 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
       ) : (
         <>
           <header className="mobile-home-header"><h1>IYAGI</h1><span>{t("mobile.homeHint")}</span></header>
-          <MobileHome manager={manager} hosts={hosts} onOpen={open} foregroundRevision={foregroundRevision} />
+          <MobileHome manager={manager} hosts={hosts} onOpen={open} foregroundRevision={foregroundRevision}
+            sessionPosition={sessionPosition} />
           {targets.length > 0 ? (
-            <nav className="mobile-open-tabs" aria-label={t("mobile.openTerminals")}>
-              {targets.map((target) => (
-                <span className="mobile-open-tab" key={`${target.hostId}:${target.sessionId}`}>
-                  <button type="button" className="mobile-open-terminal" onClick={() => setSelected(`${target.hostId}:${target.sessionId}`)}>
-                    {target.hostName} · {target.title}
-                  </button>
-                  <button type="button" aria-label={t("mobile.removeOpenTerminal", { name: `${target.hostName} · ${target.title}` })}
-                    onClick={() => setTargets((items) => items.filter((item) => item.sessionId !== target.sessionId || item.hostId !== target.hostId))}>
-                    ×
-                  </button>
-                </span>
-              ))}
+            <nav className="mobile-open-tabs" aria-label={t("mobile.openTerminals")}
+              onFocus={event => {
+                // 포인터 누름과 놓기 사이에 제거 단추가 이동하면 클릭이 취소된다.
+                if (event.target.matches(":focus-visible")) revealOpenTab(event.target);
+              }}>
+              {targets.map((target, position) => {
+                const key = `${target.hostId}:${target.sessionId}`;
+                const name = `${target.hostName} · ${target.title}`;
+                return (
+                  <span className="mobile-open-tab" key={key}>
+                    <button type="button" tabIndex={0} className="mobile-open-terminal" title={name} onClick={() => setSelected(key)}>
+                      {name}
+                    </button>
+                    <button type="button" tabIndex={0} aria-label={t("mobile.removeOpenTerminal", { name })}
+                      onClick={event => {
+                        if (event.currentTarget.parentElement?.contains(document.activeElement)) {
+                          const next = targets[position + 1] ?? targets[position - 1];
+                          returnFocus.current = next ? `${next.hostId}:${next.sessionId}` : key;
+                        }
+                        setTargets(items => items.filter(item => item.sessionId !== target.sessionId || item.hostId !== target.hostId));
+                      }}>
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
             </nav>
           ) : null}
         </>
@@ -150,9 +200,17 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   );
 }
 
+type HostWaitEntry = { wait: HostWait | null; host: HostSample | null };
+
 /** 데스크톱 팀 목록의 실행 대기 줄과 같은 사유 문구 — 이 화면에는 AI 작업 목록이 없어 무엇의 대기인지 앞에 붙인다. */
-function MobileHostWait({ entry }: { entry: { wait: HostWait | null; host: HostSample | null } | undefined }): JSX.Element | null {
+function MobileHostWait({ request }: { request?: Promise<HostWaitEntry> }): JSX.Element | null {
   const { t } = useI18n();
+  const [entry, setEntry] = useState<HostWaitEntry | null>(null);
+  useEffect(() => {
+    let active = true;
+    void request?.then(value => { if (active) setEntry(value); });
+    return () => { active = false; };
+  }, [request]);
   const reason = entry ? hostWaitText(entry.wait, entry.host) : null;
   return reason ? <p className="muted" role="status" data-testid="mobile-host-wait">{t("mobile.missionWait", { reason })}</p> : null;
 }
@@ -253,50 +311,82 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
   );
 }
 
-function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
+function MobileHome({ manager, hosts, onOpen, foregroundRevision, sessionPosition }: {
   manager: HostClientManager;
   hosts: HostDescriptor[];
   onOpen(target: MobileTarget): void;
   foregroundRevision: number;
+  sessionPosition: { current: SessionPosition | null };
 }): JSX.Element {
   const { t } = useI18n();
   const [sessions, setSessions] = useState<Record<string, WorkloadSummary[]>>({});
-  const summaryRecords = useSummaryStore((state) => state.records);
+  const home = useRef<HTMLDivElement>(null);
+  // 목록이 다시 로드된 뒤 한 번만 복원한다. 기다리는 동안 사용자가 스크롤했다면 그대로 둔다.
+  useLayoutEffect(() => {
+    const position = sessionPosition.current;
+    const list = home.current;
+    if (!position || !list || !sessions[position.hostId]) return;
+    sessionPosition.current = null;
+    if (list.scrollTop) return;
+    const row = [...list.querySelectorAll<HTMLButtonElement>(".mobile-session-open")]
+      .find(button => button.dataset.sessionKey === position.key);
+    if (row) list.scrollTop = row.getBoundingClientRect().top - position.top;
+  }, [sessions, sessionPosition]);
   const draftStorage = useDraftStore((state) => state.storage);
-  const [hostWaits, setHostWaits] = useState<Record<string, { wait: HostWait | null; host: HostSample | null }>>({});
+  // 다른 제안을 고르거나 홈을 떠나면 앞선 조회로 초안을 넣고 세션을 열지 않는다.
+  const insertGeneration = useRef(0);
+  const beginInsert = (button: HTMLButtonElement) => {
+    const id = ++insertGeneration.current;
+    return () => id === insertGeneration.current && button.isConnected;
+  };
+  const [hostWaits, setHostWaits] = useState<Record<string, Promise<HostWaitEntry>>>({});
   const [snapshotErrors, setSnapshotErrors] = useState<Record<string, string>>({});
-  const [snapshotRetry, setSnapshotRetry] = useState(0);
+  const retrySnapshot = useRef<((host: HostDescriptor) => void) | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const launchPending = useRef(false);
   const [showManager, setShowManager] = useState(false);
 
   useEffect(() => {
     let active = true;
-    void manager.ready.then(async () => {
-      await Promise.all(hosts.map(async (host) => {
-        try {
-          const client = manager.get(host.host_id);
-          const snapshot = await client.systemSnapshot();
-          const available = snapshot.workloads.filter((workload) => workload.session_id);
-          if (active) setSessions((current) => ({ ...current, [host.host_id]: available }));
-          if (active) setSnapshotErrors((current) => ({ ...current, [host.host_id]: "" }));
-          // AI 작업이 이 호스트의 자리를 기다리는 사유(host.info) — 못 읽어도 세션 목록은 그대로 둔다.
-          void client.hostInfo?.().then(hostWaitOf, () => null).then((wait) => {
-            if (active) setHostWaits((current) => ({ ...current, [host.host_id]: { wait, host: snapshot.host ?? null } }));
-          });
-          if (client.summaryList) {
-            await loadHostSummaries(client, host.host_id, available.flatMap((workload) => workload.session_id ? [workload.session_id] : [])).catch(() => undefined);
-          }
-        } catch (cause) {
-          if (active) setSnapshotErrors((current) => ({ ...current, [host.host_id]: hostErrorText(cause) }));
+    const loading = new Set<string>();
+    const loadHost = async (host: HostDescriptor) => {
+      if (loading.has(host.host_id)) return;
+      loading.add(host.host_id);
+      try {
+        await manager.ready;
+        if (!active) return;
+        const client = manager.get(host.host_id);
+        const snapshot = await client.systemSnapshot();
+        const available = snapshot.workloads.filter((workload) => workload.session_id);
+        if (active) setSessions((current) => ({ ...current, [host.host_id]: available }));
+        if (active) setSnapshotErrors((current) => ({ ...current, [host.host_id]: "" }));
+        // 늦게 도착한 host.info는 대기 안내만 갱신하고 세션 행은 다시 그리지 않는다.
+        if (active && client.hostInfo) {
+          const request = client.hostInfo().then(hostWaitOf, () => null)
+            .then(wait => ({ wait, host: snapshot.host ?? null }));
+          setHostWaits(current => ({ ...current, [host.host_id]: request }));
         }
-      }));
-    });
-    return () => { active = false; };
-  }, [manager, hosts, foregroundRevision, snapshotRetry]);
+        if (client.summaryList) {
+          await loadHostSummaries(client, host.host_id, available.flatMap((workload) => workload.session_id ? [workload.session_id] : [])).catch(() => undefined);
+        }
+      } catch (cause) {
+        if (active) setSnapshotErrors((current) => ({ ...current, [host.host_id]: hostErrorText(cause) }));
+      } finally {
+        loading.delete(host.host_id);
+      }
+    };
+    retrySnapshot.current = loadHost;
+    for (const host of hosts) void loadHost(host);
+    return () => {
+      active = false;
+      retrySnapshot.current = null;
+    };
+  }, [manager, hosts, foregroundRevision]);
 
   const launch = async (host: HostDescriptor) => {
-    if (busy) return;
+    if (launchPending.current) return;
+    launchPending.current = true;
     setBusy(host.host_id);
     setErrors((current) => ({ ...current, [host.host_id]: "" }));
     try {
@@ -319,76 +409,111 @@ function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
     } catch (cause) {
       setErrors((current) => ({ ...current, [host.host_id]: hostErrorText(cause) }));
     } finally {
+      launchPending.current = false;
       setBusy(null);
     }
   };
 
   return (
-    <div className="mobile-home">
+    <div className="mobile-home" ref={home}>
       {hosts.length === 0 ? <p className="muted">{t("mobile.noHosts")}</p> : null}
       {hosts.map((host) => (
         <section className="mobile-host-card" key={host.host_id} style={{ borderColor: host.color }}>
-          <header><h2>{host.name}</h2><small>{host.direct_addr}</small></header>
-          <MobileHostWait entry={hostWaits[host.host_id]} />
+          <header><h2 tabIndex={-1}>{host.name}</h2><small>{host.direct_addr}</small></header>
+          <MobileHostWait request={hostWaits[host.host_id]} />
           {snapshotErrors[host.host_id] ? <p role="alert">{snapshotErrors[host.host_id]}</p> : null}
           {errors[host.host_id] ? <p role="alert">{errors[host.host_id]}</p> : null}
-          <button type="button" className="primary" disabled={busy !== null} aria-busy={busy === host.host_id} onClick={() => void launch(host)}>
+          {/* 실행한 버튼은 실패 후에도 초점을 유지한다. 중복 실행은 launchPending이 차단한다. */}
+          <button type="button" tabIndex={0} className="primary" disabled={busy !== null && busy !== host.host_id}
+            aria-disabled={busy !== null} aria-busy={busy === host.host_id} onClick={() => void launch(host)}>
             {t(busy === host.host_id ? "mobile.creatingTerminal" : "mobile.newTerminal")}
           </button>
-          {snapshotErrors[host.host_id] ? <button type="button" onClick={() => {
+          {snapshotErrors[host.host_id] ? <button type="button" tabIndex={0} onClick={event => {
+            if (document.activeElement === event.currentTarget) {
+              event.currentTarget.closest(".mobile-host-card")?.querySelector("h2")?.focus();
+            }
             setSnapshotErrors((current) => ({ ...current, [host.host_id]: "" }));
-            setSnapshotRetry((revision) => revision + 1);
+            retrySnapshot.current?.(host);
           }}>{t("terminal.overlay.retry")}</button> : null}
           <MobileAutomationControl client={manager.get(host.host_id)} hostName={host.name} foregroundRevision={foregroundRevision} />
           <div className="mobile-session-list">
             {(sessions[host.host_id] ?? []).map((workload) => {
               const sessionId = workload.session_id!;
-              const summary = summaryRecords[scopedSessionKey(host.host_id, sessionId)];
+              const key = `${host.host_id}:${sessionId}`;
               const target = { hostId: host.host_id, hostName: host.name, sessionId, title: workload.title, writer: false };
               return (
                 <div className="mobile-session" key={workload.workload_id}>
-                  <button type="button" className="mobile-session-open" onClick={() => onOpen(target)}>
+                  <button type="button" className="mobile-session-open" data-session-key={key}
+                    onClick={({ currentTarget }) => {
+                      sessionPosition.current = { hostId: host.host_id, key, top: currentTarget.getBoundingClientRect().top };
+                      onOpen(target);
+                    }}>
                     <strong>{workload.title}</strong>
                     <small>{workload.agent?.agent ?? "shell"} · {workloadStateText(workload.state)}</small>
                   </button>
-                  {summary?.summary || summary?.error ? (
-                    <div className="mobile-summary">
-                      <small>{t(`summary.status.${summary.status}`)}{summary.needs_attention ? ` · ${t("summary.attentionTitle")}` : ""}</small>
-                      {summary.summary ? <p>{summary.summary}</p> : null}
-                      {summary.error ? <small role="status">{summaryErrorText(summary.error)}</small> : null}
-                      {summary.stale ? <small role="status">{t("summary.stale")}</small> : null}
-                      {summary.suggested_input ? (
-                        <button type="button" disabled={draftStorage === "loading"} onClick={() => void (async () => {
-                          try {
-                            const latest = await refreshSummary(manager.get(host.host_id), host.host_id, sessionId);
-                            if ((latest.stale && !summary.stale) || latest.updated_at_ms !== summary.updated_at_ms || latest.source_seq !== summary.source_seq) return;
-                            if (!latest.suggested_input || !useDraftStore.getState().stage(host.host_id, sessionId, latest.suggested_input, {
-                              sourceSeq: latest.source_seq, updatedAtMs: latest.updated_at_ms,
-                            })) throw new Error(t("summary.draftExists"));
-                            // The draft and its origin are in the draft store; the terminal reads them there.
-                            onOpen(target);
-                          } catch (cause) {
-                            setErrors((current) => ({ ...current, [host.host_id]: hostErrorText(cause) }));
-                          }
-                        })()}>
-                          {t("summary.insertDraft")}
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  <MobileSessionSummary
+                    manager={manager}
+                    target={target}
+                    draftLoading={draftStorage === "loading"}
+                    beginInsert={beginInsert}
+                    onOpen={onOpen}
+                    onError={message => setErrors(current => ({ ...current, [host.host_id]: message }))}
+                  />
                 </div>
               );
             })}
             {!snapshotErrors[host.host_id] && sessions[host.host_id] === undefined ? (
               <p className="muted" role="status">{t("mobile.loadingSessions")}</p>
             ) : !snapshotErrors[host.host_id] && sessions[host.host_id]?.length === 0 ? (
-              <p className="muted">{t("mobile.noSessions")}</p>
+              <p className="muted" role="status">{t("mobile.noSessions")}</p>
             ) : null}
           </div>
         </section>
       ))}
       <button type="button" onClick={() => setShowManager((value) => !value)}>{showManager ? t("mobile.hideHosts") : t("mobile.manageHosts")}</button>
       {showManager || hosts.length === 0 ? <HostsPanel manager={manager} client={manager.local} allowLocalRemote={false} /> : null}
+    </div>
+  );
+}
+
+function MobileSessionSummary({ manager, target, draftLoading, beginInsert, onOpen, onError }: {
+  manager: HostClientManager;
+  target: MobileTarget;
+  draftLoading: boolean;
+  beginInsert(button: HTMLButtonElement): () => boolean;
+  onOpen(target: MobileTarget): void;
+  onError(message: string): void;
+}): JSX.Element | null {
+  const { t } = useI18n();
+  const { hostId, sessionId } = target;
+  const key = scopedSessionKey(hostId, sessionId);
+  const summary = useSummaryStore(state => state.records[key]);
+  if (!summary?.summary && !summary?.error) return null;
+  return (
+    <div className="mobile-summary">
+      <small>{t(`summary.status.${summary.status}`)}{summary.needs_attention ? ` · ${t("summary.attentionTitle")}` : ""}</small>
+      {summary.summary ? <p>{summary.summary}</p> : null}
+      {summary.error ? <small role="status">{summaryErrorText(summary.error)}</small> : null}
+      {summary.stale ? <small role="status">{t("summary.stale")}</small> : null}
+      {summary.suggested_input ? (
+        <button type="button" disabled={draftLoading} onClick={event => void (async () => {
+          const isCurrent = beginInsert(event.currentTarget);
+          try {
+            const latest = await refreshSummary(manager.get(hostId), hostId, sessionId);
+            if (!isCurrent()) return;
+            if ((latest.stale && !summary.stale) || latest.updated_at_ms !== summary.updated_at_ms || latest.source_seq !== summary.source_seq) return;
+            if (!latest.suggested_input || !useDraftStore.getState().stage(hostId, sessionId, latest.suggested_input, {
+              sourceSeq: latest.source_seq, updatedAtMs: latest.updated_at_ms,
+            })) throw new Error(t("summary.draftExists"));
+            // The draft and its origin are in the draft store; the terminal reads them there.
+            onOpen(target);
+          } catch (cause) {
+            if (isCurrent()) onError(hostErrorText(cause));
+          }
+        })()}>
+          {t("summary.insertDraft")}
+        </button>
+      ) : null}
     </div>
   );
 }

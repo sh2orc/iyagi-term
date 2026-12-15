@@ -10,7 +10,7 @@ import { useDraftStore } from "./draftStore";
 import { useSummaryStore } from "./summaryStore";
 import { SummaryPanel } from "./SummaryPanel";
 
-it("keeps the editable suggestion when the guarded send is refused", async () => {
+it("sends only on plain Enter after IME confirmation and keeps the draft on refusal", async () => {
   const record = { session_id: "session", enabled: true, status: "working" as const, summary: "progress", needs_attention: false, suggested_input: "echo safe", source_seq: "2", updated_at_ms: 2, stale: false };
   let stale = false;
   const client = {
@@ -42,9 +42,23 @@ it("keeps the editable suggestion when the guarded send is refused", async () =>
     expect(insertDraft).not.toHaveBeenCalled();
     expect(container.textContent).toContain(t("summary.stale"));
     await act(async () => insert.click());
-    expect(container.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("echo safe");
+    const draft = container.querySelector("textarea")!;
+    expect(draft.value).toBe("echo safe");
+    const pressEnter = async (options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options });
+      if (options.keyCode === 229) Object.defineProperty(event, "keyCode", { value: 229 });
+      await act(async () => { draft.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(await pressEnter({ shiftKey: true })).toBe(false);
+    expect(await pressEnter({ isComposing: true })).toBe(false);
+    act(() => { draft.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); });
+    expect.soft(await pressEnter()).toBe(false);
+    act(() => { draft.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
+    expect.soft(await pressEnter({ keyCode: 229 })).toBe(false);
     expect(sendDraft).not.toHaveBeenCalled();
-    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(await pressEnter()).toBe(true);
+    expect(sendDraft).toHaveBeenCalledTimes(1);
     expect(container.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("echo safe");
     expect(container.textContent).toContain(t("summary.safeSendUnavailable"));
     // The daemon checks output after the draft's own seq, not the refreshed summary's.

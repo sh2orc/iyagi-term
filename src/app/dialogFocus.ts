@@ -11,11 +11,14 @@ export const MODAL_TAB_STOPS = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
-export function modalControls(dialog: HTMLElement): HTMLElement[] {
-  return Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS)).filter(control =>
-    control.tabIndex >= 0 && !control.matches(':disabled, input[type="hidden"]') &&
+function isTabStop(control: HTMLElement): boolean {
+  return control.tabIndex >= 0 && !control.matches(':disabled, input[type="hidden"]') &&
     !control.closest('[hidden], [inert], [aria-hidden="true"]') &&
-    (control.checkVisibility?.({ visibilityProperty: true }) ?? true));
+    (control.checkVisibility?.({ visibilityProperty: true }) ?? true);
+}
+
+export function modalControls(dialog: HTMLElement): HTMLElement[] {
+  return Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS)).filter(isTabStop);
 }
 
 type TabKeyEvent = Pick<globalThis.KeyboardEvent, "key" | "shiftKey" | "defaultPrevented" | "preventDefault">;
@@ -26,32 +29,24 @@ type TabKeyEvent = Pick<globalThis.KeyboardEvent, "key" | "shiftKey" | "defaultP
  */
 export function keepTabInModal(event: TabKeyEvent, dialog: HTMLElement, pointed: Element | null = null, cycleAll = false): void {
   if (event.key !== "Tab" || event.defaultPrevented) return;
-  const controls = modalControls(dialog);
-  if (controls.length === 0) {
-    event.preventDefault();
-    dialog.focus();
-    return;
-  }
-  const count = controls.length;
-  const first = controls[0];
-  const last = controls[count - 1];
-  const active = document.activeElement;
-  // Tab을 대신하는 이동이라 링을 보인다 — WebKit은 그냥 focus()면 직전 마우스 조작을 따라 링을 감췄다.
-  // lib.dom(TS 5.9)에는 아직 focusVisible이 없다.
-  const asKeyboard = { focusVisible: true } as FocusOptions;
-  const index = controls.indexOf(active as HTMLElement);
-  if (index < 0 || cycleAll) {
-    // WebKit은 기본 탭 이동에서 버튼을 건너뛸 수 있어 작은 패널은 두 방향을 직접 순환한다.
-    const at = index < 0 ? controls.indexOf(pointed as HTMLElement) : index;
-    event.preventDefault();
-    controls[at < 0 ? (event.shiftKey ? count - 1 : 0) : (at + (event.shiftKey ? count - 1 : 1)) % count].focus(asKeyboard);
-  } else if (event.shiftKey && active === first) {
-    event.preventDefault();
-    last.focus(asKeyboard);
-  } else if (!event.shiftKey && active === last) {
-    event.preventDefault();
-    first.focus(asKeyboard);
-  }
+  // 긴 세션 목록에서도 현재 위치와 이동 방향의 다음 후보까지만 표시 여부를 확인한다.
+  const candidates = Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS));
+  if (event.shiftKey) candidates.reverse();
+  const indexOfStop = (element: Element | null) => {
+    const index = candidates.indexOf(element as HTMLElement);
+    return index >= 0 && isTabStop(candidates[index]) ? index : -1;
+  };
+  const active = indexOfStop(document.activeElement);
+  const from = active < 0 ? indexOfStop(pointed) : active;
+  const next = candidates.find((control, index) => index > from && isTabStop(control));
+
+  // 일반 모달 내부는 브라우저의 Tab 이동을 유지하고, 경계에서만 반대쪽으로 순환한다.
+  if (next && active >= 0 && !cycleAll) return;
+  event.preventDefault();
+  const target = next ?? (from >= 0 ? candidates.find(isTabStop) : undefined);
+  // WebKit에서도 키보드 초점 링을 보인다. lib.dom(TS 5.9)에는 아직 focusVisible이 없다.
+  if (target) target.focus({ focusVisible: true } as FocusOptions);
+  else dialog.focus();
 }
 
 /** 패널 바깥에 초점이 있는 경우(마우스로 연 알림 등) 터미널 키를 가로채지 않는다. */

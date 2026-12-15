@@ -7,6 +7,7 @@ import { newRequestId } from "./viewUtils";
 
 /** Daemon policy ceiling for one run's time limit; larger mission policies are rejected. */
 export const RUN_TIME_LIMIT_CEILING_MS: number = defaults.policy_ceiling.run_time_limit_ms;
+export const MAX_ATTEMPTS_PER_TASK = defaults.policy_ceiling.max_attempts_per_task;
 
 export function missionPolicy(bindingIds: string[] = []): Policy {
   return { max_parallel_runs: defaults.max_parallel_runs_per_mission, max_attempts_per_task: defaults.max_attempts_per_task,

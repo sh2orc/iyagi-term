@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFERENCES, sanitizePreferences, usePreferences, validHandoffModel } from "../../store/preferences";
-import { handoffCandidates, handoffModelArgv, handoffQuota, supportsHandoffReservation, withHandoffModel, type HandoffCandidate } from "./handoff";
+import { handoffCandidates, handoffModelArgv, handoffQuota, kimiPromptReady, supportsHandoffReservation, withHandoffModel, type HandoffCandidate } from "./handoff";
 import * as subscriptions from "../subscriptions/client";
 import { setManagedRunDeps } from "../workloads/managedRunDeps";
 import * as autoDiscovery from "../profiles/autoDiscovery";
@@ -19,8 +19,23 @@ describe("handoff model settings", () => {
     expect(validHandoffModel("zai", { model: "MiniMax-M4[1m]", effort: "" })).toBe(false);
     expect(handoffModelArgv("opencode", { model: "openai/example", effort: "high" }))
       .toEqual(["run", "--interactive", "--model", "openai/example", "--variant", "high"]);
-    expect(handoffModelArgv("kimi", { model: "kimi-code/k3", effort: "high" })).toEqual(["--model", "kimi-code/k3", "--prompt"]);
+    expect(handoffModelArgv("kimi", { model: "kimi-code/k3", effort: "high" })).toEqual(["--model", "kimi-code/k3"]);
+    expect(handoffModelArgv("kimi", { model: "", effort: "" })).toEqual([]);
     expect(handoffModelArgv("codex", { model: "", effort: "" })).toEqual([]);
+  });
+
+  it("recognizes only an empty Kimi chat editor at the active cursor", () => {
+    const frame = "  ╭────────╮\n  │ >      │\n  ╰────────╯";
+    const ready = (text: string, cursorY = 1) => kimiPromptReady("normal\n" + text, cursorY);
+    expect(ready(frame)).toBe(true);
+    expect(ready(frame.replace("╭", "├").replace("╮", "┤"))).toBe(true);
+    expect(ready("Welcome to Kimi Code!\n" + frame + "\nfooter", 2)).toBe(true);
+    expect(ready("Run /login or /provider to get started.\n" + frame, 2)).toBe(false);
+    expect(ready(frame.replace(">", "!"))).toBe(false);
+    expect(ready(frame.replace(">  ", "> a"))).toBe(false);
+    expect(ready(frame + "\nTrust this workspace?\n> Yes", 4)).toBe(false);
+    expect(ready(frame + "\n" + frame.replace(">  ", "> a"), 4)).toBe(false);
+    expect(kimiPromptReady("alternate\n" + frame, undefined)).toBe(false);
   });
 
   it("restores each provider independently and rejects option-shaped input", () => {

@@ -5,6 +5,7 @@
   flex-direction: column;
   gap: 8px;
   width: min(600px, 86vw);
+  max-width: 100%;
 }
 
 .mission-list-header {
@@ -76,7 +77,7 @@
   color: var(--warn);
 }
 
-.mission-list-rows {
+.mission-list-rows:not([hidden]) {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -85,12 +86,29 @@
   gap: 4px;
 }
 
+.mission-list-rows:not([hidden]) ~ .mission-list-rows:not([hidden]) {
+  margin-top: 4px;
+}
+
 .mission-list-row {
+  /* 화면 밖에서는 기본 두 줄 높이를 쓰고, 표시된 뒤에는 줄바꿈을 포함한 실측 높이를 기억한다. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 45px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   border: 1px solid var(--border);
   border-radius: 4px;
+}
+
+/* 꽉 찬 묶음만 한 번에 레이아웃한다. 25행 × (45px + 테두리 2px) + 간격 24개 × 4px. */
+.mission-list-rows:has(> li:nth-child(25):last-child) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 1271px;
+}
+
+.mission-list-rows:has(> li:nth-child(25):last-child) > .mission-list-row {
+  content-visibility: visible;
 }
 
 .mission-list-row.group-decision {
@@ -188,6 +206,16 @@
 
 .mission-list-empty-title {
   font-weight: 600;
+}
+
+.mission-list-result-count {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .mission-list-none {

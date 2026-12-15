@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionController } from "./sessionController";
+import * as activity from "./activity";
 import { TerminalRegistry, type RegistryDom, type TerminalLike } from "./registry";
 import type { DaemonClient } from "../daemon/client";
 import { HostClientManager, type HostDescriptor } from "../bridge/hostClients";
@@ -428,6 +429,39 @@ describe("SessionController multi-host routing", () => {
       await flush();
       expect(resources).toHaveBeenCalledTimes(1);
       expect(ordinary).not.toHaveBeenCalled();
+    } finally { controller.dispose(); }
+  });
+
+  it.each(["rejected", "unconfirmed"] as const)("keeps an ordinary terminal attached when termination is %s and closes it on retry", async outcome => {
+    const cancel = vi.fn();
+    if (outcome === "rejected") cancel.mockRejectedValueOnce(new Error("offline"));
+    else cancel.mockResolvedValueOnce({ state: "RUNNING" });
+    cancel.mockResolvedValueOnce({ state: "STOPPING" });
+    const detach = vi.fn(async () => undefined);
+    const unsubscribe = vi.fn();
+    const client = { workloadCancel: cancel, sessionDetach: detach, sessionUnsubscribe: unsubscribe } as unknown as DaemonClient;
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin", uuid: () => "cancel-request" });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "terminal", root: makeLeaf("leaf", "view", "session", "local") }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", sessionId: "session", workloadId: "workload",
+        title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false } },
+      activeTabId: "tab", focusedLeafId: "leaf", toast: null,
+    });
+    try {
+      await controller.confirmClosePanes(["leaf"], true, "tab");
+      expect(useWorkbenchStore.getState().panes.leaf).toMatchObject({ viewId: "view", phase: "live" });
+      expect(useWorkbenchStore.getState().activeTabId).toBe("tab");
+      expect(useWorkbenchStore.getState().toast).toContain(t("terminal.close.unconfirmed"));
+      if (outcome === "rejected") expect(useWorkbenchStore.getState().toast).toContain("offline");
+      expect(detach).not.toHaveBeenCalled();
+      expect(unsubscribe).not.toHaveBeenCalled();
+
+      await controller.confirmClosePanes(["leaf"], true, "tab");
+      expect(cancel).toHaveBeenCalledTimes(2);
+      expect(detach).toHaveBeenCalledOnce();
+      expect(unsubscribe).toHaveBeenCalledOnce();
+      expect(useWorkbenchStore.getState().panes.leaf).toBeUndefined();
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
     } finally { controller.dispose(); }
   });
 
@@ -1291,6 +1325,28 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); useWorkbenchStore.setState(previous); }
   });
 
+  it("attaches the selected host instead of another host's recovered pane for the same workload ID", async () => {
+    const previous = useWorkbenchStore.getState();
+    const controller = new SessionController({ client: {} as DaemonClient, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as { recoveredWorkloadPanes: Map<string, string>; focusLeaf(leafId: string): void };
+    const focus = vi.spyOn(internal, "focusLeaf");
+    const attach = vi.spyOn(controller, "attachSessionToNewPane").mockImplementation((sessionId, workloadId, hostId) => {
+      useWorkbenchStore.setState(state => ({ panes: { ...state.panes, remote: {
+        leafId: "remote", viewId: "view-remote", hostId, sessionId, workloadId, title: "remote", cwd: "/work", phase: "live", error: null, usage: null, flowBlocked: false,
+      } } }));
+    });
+    const workload = (hostId: string) => ({ workload_id: "shared", hostId, session_id: `session-${hostId}`, state: "RUNNING", mode: "shell", usage: null }) as unknown as WorkloadSummary;
+    try {
+      useWorkbenchStore.setState({ workloads: [workload("local"), workload("remote")], panes: { local: {
+        leafId: "local", viewId: "view-local", hostId: "local", sessionId: "session-local", workloadId: "shared", title: "local", cwd: "/work", phase: "live", error: null, usage: null, flowBlocked: false,
+      } } });
+      internal.recoveredWorkloadPanes.set("shared", "local");
+      await expect(controller.attachWorkloadTerminal("shared", { expectedHostId: "remote" })).resolves.toBe(true);
+      expect(attach).toHaveBeenCalledWith("session-remote", "shared", "remote");
+      expect(focus).not.toHaveBeenCalledWith("local");
+    } finally { controller.dispose(); useWorkbenchStore.setState(previous); }
+  });
+
   it("passes the remote workload host to attachment without a registered session route", async () => {
     const previous = useWorkbenchStore.getState();
     const controller = new SessionController({ client: {} as DaemonClient, registry: registry(), platform: "darwin" });
@@ -1313,6 +1369,37 @@ describe("SessionController multi-host routing", () => {
       expect(focus).not.toHaveBeenCalled();
       expect(Object.keys(useWorkbenchStore.getState().panes)).toEqual(["local"]);
     } finally { controller.dispose(); useWorkbenchStore.setState(previous); }
+  });
+
+  it("reuses the remote activity key across a burst of live output", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = {
+      sessionAttach: async () => ({ epoch: "e", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+      sessionAck: vi.fn(),
+      sessionUnsubscribe: vi.fn(),
+      sessionDetach: async () => ({ detached: true }),
+    };
+    const hosts = { get: () => remote } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const key = activity.activitySessionKey("remote", "burst");
+    const encode = vi.spyOn(activity, "activitySessionKey");
+    try {
+      controller.attachSessionToNewPane("burst", null, "remote");
+      await flush();
+      encode.mockClear();
+      for (let seq = 1; seq <= 1000; seq++) {
+        controller.handleEvent({ kind: "session.output", payload: {
+          session_id: "burst", epoch: "e", seq: String(seq), kind: "output", data_b64: "QQ==", raw_len: 1,
+        } }, "remote");
+      }
+      expect(activity.useTerminalActivity.getState().sessions.has(key)).toBe(true);
+      expect(encode).toHaveBeenCalledTimes(0);
+    } finally {
+      encode.mockRestore();
+      controller.dispose();
+      activity.clearTerminalActivity(key);
+      local.dispose();
+    }
   });
 
   it("does not route another host's matching session events to the local pane", () => {

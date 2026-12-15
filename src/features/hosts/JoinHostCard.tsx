@@ -6,11 +6,26 @@ import { allowedAddress, parseInvitation, readInvitationClipboard, readInvitatio
 
 type AddHost = Parameters<HostClientManager["add"]>[0];
 
-export function JoinHostCard({ busy, add, localId }: {
+function checkInvitation(text: string, now: number, localId?: string) {
+  const invite = parseInvitation(text);
+  let problem = "";
+  if (invite) {
+    if (invite.expires_at_ms <= now) problem = "hosts.expired";
+    else if (invite.host_id === localId) problem = "hosts.sameHost";
+  } else if (text.trim()) {
+    problem = /^[a-z2-7]{8}$/i.test(text.trim()) ? "hosts.shortCode" : "hosts.invalidInvite";
+  }
+  return { invite, problem };
+}
+
+interface JoinHostProps {
   busy: boolean;
-  add: (input: AddHost, reset: () => void) => void;
+  add: (input: AddHost, reset: () => void, onPairingRejected?: () => void) => void;
   localId?: string;
-}): JSX.Element {
+  retryKey?: HostClientManager;
+}
+
+export function JoinHostCard({ busy, add, localId, retryKey }: JoinHostProps): JSX.Element {
   const { t } = useI18n();
   const [raw, setRaw] = useState("");
   const [reading, setReading] = useState(false);
@@ -18,8 +33,9 @@ export function JoinHostCard({ busy, add, localId }: {
   const input = useRef<HTMLInputElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
-  const invite = useMemo(() => parseInvitation(raw), [raw]);
   const [now, setNow] = useState(Date.now);
+  const { invite, problem: inputProblem } = useMemo(() => checkInvitation(raw, now, localId), [raw, now, localId]);
+  const problem = issue || inputProblem;
   const disabled = busy || reading;
   const android = currentPlatform() === "android";
 
@@ -39,10 +55,18 @@ export function JoinHostCard({ busy, add, localId }: {
   };
   const read = async (source: File | "clipboard") => {
     setReading(true);
-    receive("");
+    setIssue("");
     try {
       const text = source === "clipboard" ? await readInvitationClipboard() : await readInvitationImage(source);
       if (!text.trim() || text.length > 4096) throw new Error();
+      // 작성 중인 코드는 이미지에서 사용 가능한 초대를 확인한 뒤에만 교체한다.
+      if (raw && source !== "clipboard") {
+        const result = checkInvitation(text, Date.now(), localId);
+        if (result.problem) {
+          setIssue(result.problem);
+          return;
+        }
+      }
       receive(text);
     } catch {
       setIssue(source === "clipboard" ? "hosts.clipboardFailed" : "hosts.qrFailed");
@@ -50,9 +74,6 @@ export function JoinHostCard({ busy, add, localId }: {
       setReading(false);
     }
   };
-  const problem = issue || (invite
-    ? invite.expires_at_ms <= now ? "hosts.expired" : invite.host_id === localId ? "hosts.sameHost" : ""
-    : raw.trim() ? (/^[a-z2-7]{8}$/i.test(raw.trim()) ? "hosts.shortCode" : "hosts.invalidInvite") : "");
 
   const connect = () => {
     if (!invite || disabled || problem) return;
@@ -101,8 +122,8 @@ export function JoinHostCard({ busy, add, localId }: {
           <button type="button" disabled={disabled} onClick={() => void read("clipboard")}>{t("hosts.paste")}</button>
         )}
       </div>
-      {problem && <p role="alert">{t(problem)}</p>}
-      {invite && !problem ? (
+      {!reading && problem && <p role="alert">{t(problem)}</p>}
+      {!reading && invite && !problem ? (
         <>
           <div className="host-preview">
             <strong>{invite.direct_addr}</strong>
@@ -113,7 +134,8 @@ export function JoinHostCard({ busy, add, localId }: {
       ) : (
         <div className="host-actions">
           {android && <button type="button" className="primary" disabled={disabled} onClick={() => camera.current?.click()}>{t("hosts.capture")}</button>}
-          <button type="button" disabled={disabled} onClick={() => file.current?.click()}>
+          <button type="button" disabled={busy} aria-disabled={reading || undefined}
+            onClick={() => { if (!disabled) file.current?.click(); }}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4m-7 1v3h3m4 0h.01M21 14h.01" /></svg>
             {t("hosts.qrFile")}
           </button>
@@ -124,18 +146,43 @@ export function JoinHostCard({ busy, add, localId }: {
       {android && <input type="file" hidden ref={camera} accept="image/*" capture="environment" onChange={(event) => selectImage(event.target)} />}
       <details>
         <summary>{t("hosts.manual")}</summary>
-        <ManualHostForm busy={disabled} add={add} />
+        <ManualHostForm busy={disabled} add={add} localId={localId} retryKey={retryKey} />
       </details>
     </section>
   );
 }
 
-function ManualHostForm({ busy, add }: { busy: boolean; add: (input: AddHost, reset: () => void) => void }): JSX.Element {
+// 새 코드를 받으러 터미널에 다녀올 수 있도록 짝짓기가 거절된 대상만 메모리에 둔다.
+// 일회용 코드와 전체 초대 문자열은 화면을 벗어나면 폐기한다.
+const manualRetries = new WeakMap<HostClientManager, { hostId: string; address: string; name: string }>();
+
+function ManualHostForm({ busy, add, localId, retryKey }: JoinHostProps): JSX.Element {
   const { t } = useI18n();
-  const [hostId, setHostId] = useState("");
-  const [address, setAddress] = useState("");
+  const retry = retryKey && manualRetries.get(retryKey);
+  const [hostId, setHostId] = useState(retry?.hostId ?? "");
+  const [address, setAddress] = useState(retry?.address ?? "");
   const [code, setCode] = useState("");
-  const [name, setName] = useState("");
+  const [name, setName] = useState(retry?.name ?? "");
+  useEffect(() => {
+    if (!retryKey || !manualRetries.has(retryKey)) return;
+    if (hostId || address || name) manualRetries.set(retryKey, { hostId, address, name });
+    else manualRetries.delete(retryKey);
+  }, [retryKey, hostId, address, name]);
+  const connect = () => {
+    const input = {
+      host_id: hostId.trim(),
+      direct_addr: address.trim(),
+      pairing_code: code.trim().toUpperCase(),
+      ...(name.trim() ? { name: name.trim() } : {}),
+    };
+    const reset = () => {
+      if (retryKey) manualRetries.delete(retryKey);
+      setHostId(""); setAddress(""); setCode(""); setName("");
+    };
+    if (!retryKey) return add(input, reset);
+    add(input, reset, () => manualRetries.set(retryKey, { hostId, address, name }));
+  };
+  const sameHost = !!localId && hostId.trim().toLowerCase() === localId.toLowerCase();
   const invalidAddress = !!address.trim() && !allowedAddress(address.trim().toLowerCase());
   const invalidCode = !!code.trim() && !/^[a-z2-7]{8}$/i.test(code.trim());
   return (
@@ -144,14 +191,10 @@ function ManualHostForm({ busy, add }: { busy: boolean; add: (input: AddHost, re
       <label>{t("hosts.directAddress")}<input disabled={busy} value={address} onChange={(event) => setAddress(event.target.value)} placeholder="100.x.y.z:47391" autoComplete="off" /></label>
       <label>{t("hosts.pairingCode")}<input disabled={busy} value={code} onChange={(event) => setCode(event.target.value)} maxLength={8} autoComplete="off" /></label>
       <label>{t("hosts.optionalName")}<input disabled={busy} value={name} onChange={(event) => setName(event.target.value)} maxLength={64} /></label>
+      {sameHost && <p role="alert">{t("hosts.sameHost")}</p>}
       {invalidAddress && <p role="alert">{t("hosts.invalidAddress")}</p>}
       {invalidCode && <p role="alert">{t("hosts.invalidCode")}</p>}
-      <button type="button" className="primary" disabled={busy || invalidAddress || invalidCode || !hostId.trim() || !address.trim()} onClick={() => add({
-        host_id: hostId.trim(),
-        direct_addr: address.trim(),
-        pairing_code: code.trim().toUpperCase(),
-        ...(name.trim() ? { name: name.trim() } : {}),
-      }, () => { setHostId(""); setAddress(""); setCode(""); setName(""); })}>
+      <button type="button" className="primary" disabled={busy || sameHost || invalidAddress || invalidCode || !hostId.trim() || !address.trim()} onClick={connect}>
         {t("hosts.add")}
       </button>
     </div>

@@ -7,6 +7,30 @@ import { t } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { Workbench } from "./Workbench";
 
+it("빈 상태의 빠른 실행 카드를 관리 실행으로 구분해 낭독한다", async () => {
+  const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+  const previousDeps = getManagedRunDeps();
+  const previousState = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    setManagedRunDeps({ client, probe: {
+      listClis: async () => [{ kind: "codex", program: "/tools/codex", resolvedTarget: null, installForm: "native" }],
+      queryVersion: async () => null,
+    } });
+    useWorkbenchStore.getState().addTab("empty", "Empty");
+    await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
+    const card = host.querySelector<HTMLButtonElement>(".empty-cli-card")!;
+    expect(card.getAttribute("aria-label")).toBe(t("app.empty.cliRun", { name: "codex" }));
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    client.dispose();
+    setManagedRunDeps(previousDeps);
+    useWorkbenchStore.setState(previousState);
+  }
+});
+
 it("submits a quick start once while pending and allows another launch after failure", async () => {
   const client = new MockDaemonClient({ resourceIntervalMs: 0 });
   const previousDeps = getManagedRunDeps();

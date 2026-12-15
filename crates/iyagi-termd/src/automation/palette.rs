@@ -277,7 +277,7 @@ fn deliver(state: &DaemonState, p: &Preview) -> Outcome {
             Outcome::Sent
         }
         Err(TypeError::LeftUnsent | TypeError::SubmitTimeout) => Outcome::Unsent,
-        Err(TypeError::Failed) => Outcome::Uncertain,
+        Err(TypeError::Failed | TypeError::Unconfirmed) => Outcome::Uncertain,
         Err(_) => Outcome::Blocked,
     }
 }

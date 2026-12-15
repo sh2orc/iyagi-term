@@ -30,7 +30,7 @@ import { automationDraftNeedsReview, endTimeText } from "../automation/automatio
 import { isAutomationDraftStale } from "../automation/draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
 import { useAutomationStore } from "../automation/automationStore";
-import { useNow } from "../terminal/lastOutput";
+import { subscribeNow } from "../terminal/lastOutput";
 import { liveTerminals, terminalLabels } from "../automation/automationForm";
 import { RpcClientError } from "../daemon/client";
 
@@ -77,7 +77,8 @@ export function NotificationBell(): JSX.Element | null {
   // 그 변화에서 아직 안 읽었던 항목을 기억해 패널이 열려 있는 동안 표시한다. 스토어 구독이라 메뉴로 열어도 같다.
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => useNotificationStore.subscribe((state, prev) => {
-    if (state.panelOpen && !prev.panelOpen) setFresh(new Set(state.items.filter((item) => !item.acknowledged).map((item) => item.id)));
+    if (!state.items.length && prev.items.length) setFresh(new Set());
+    else if (state.panelOpen && !prev.panelOpen) setFresh(new Set(state.items.filter((item) => !item.acknowledged).map((item) => item.id)));
   }), []);
   if (items.length === 0 && !open) return null;
 
@@ -142,7 +143,7 @@ export function NotificationBell(): JSX.Element | null {
 }
 
 /** 데몬이 `reason_code`로 알린 재생성 거절 — 자동 입력 화면(ruleRequestErrorText)처럼 영어 원문 대신 풀어 쓴다. */
-const REGENERATE_REJECTIONS = new Set(["automation_draft_changed", "automation_rule_missing", "automation_rule_not_running",
+const REGENERATE_REJECTIONS = new Set(["automation_draft_changed", "automation_draft_current", "automation_rule_missing", "automation_rule_not_running",
   "automation_paused", "automation_not_ai_writer"]);
 
 function regenerateErrorText(error: unknown, t: ReturnType<typeof useI18n>["t"]): string {
@@ -153,9 +154,9 @@ function regenerateErrorText(error: unknown, t: ReturnType<typeof useI18n>["t"])
 
 // 오늘이면 지금처럼 시각만, 아니면 날짜를 붙인다(올해면 "12월 7일 오후 11:59", 다른 해면 연도까지) — 오래 켜 둔 앱에서
 // 어제 알림이 한 시간 전 알림과 똑같은 "오전 12:59:00"으로 보였다. missions/errors.ts의 한도 시각과 같은 규칙.
-function noticeTime(at: string, language: string): string {
+function noticeTime(at: string, language: string, today: string): string {
   const date = new Date(at);
-  return date.toDateString() === new Date().toDateString()
+  return date.toDateString() === today
     ? date.toLocaleTimeString(language)
     : endTimeText(date.getTime(), Date.now(), language);
 }
@@ -163,15 +164,24 @@ function noticeTime(at: string, language: string): string {
 // 펼친 상세 내용을 패널 스크롤 안으로 — 아래쪽 항목은 글이 10%쯤만 보였다(복사 실패로 골라 둔 초안도). 모듈 함수라 ref가
 // 안정적이어서 펼칠 때 한 번만 부르고, 다시 그릴 때 사람이 옮긴 스크롤을 되돌리지 않는다. jsdom에는 scrollIntoView가 없다.
 function revealDetail(el: HTMLElement | null): void {
-  el?.scrollIntoView?.({ block: "nearest" });
+  // 본문이 패널보다 길어도 초점이 있는 상세 버튼을 함께 보이게 한다.
+  el?.closest(".notif-detail")?.scrollIntoView?.({ block: "nearest" });
 }
 
 function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onClose: () => void }): JSX.Element {
   const { t, language } = useI18n();
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [reviewedDraft, setReviewedDraft] = useState<{ id: string; text: string | undefined; stale: boolean; revision: number } | null>(null);
+  // 메뉴로 지운 직후 같은 ID가 다시 들어와도 이전 알림의 검토를 이어받지 않는다.
+  useEffect(() => useNotificationStore.subscribe((state, prev) => {
+    if (state.items.length || !prev.items.length) return;
+    setExpandedId(null);
+    setReviewedDraft(null);
+  }), []);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const items = useNotificationStore((s) => s.items);
+  const today = new Date().toDateString();
+  const times = useMemo(() => items.map(item => noticeTime(item.at, language, today)), [items, language, today]);
   // 초점이 있던 항목의 단추가 사라지면(재생성 성공으로 단추가 빠짐, 같은 규칙·터미널의 새 초안이 알림을 새 id로 대신함)
   // 초점이 body로 떨어져 Esc·화살표가 패널에 닿지 않았다 — 같은 항목, 없으면 그 새 초안, 그것도 없으면 같은 자리의
   // 항목으로 옮긴다(동작 단추에 있었으면 마지막 동작 단추 = 복사). 사람이 초점을 옮긴 것(단추가 남아 있음)은 두고 간다.
@@ -194,11 +204,17 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     (onAction ? actions[actions.length - 1] : row?.querySelector<HTMLElement>(":scope > button"))?.focus();
   });
   const rules = useAutomationStore((s) => s.rules);
-  const tabs = useWorkbenchStore((s) => s.tabs);
-  const panes = useWorkbenchStore((s) => s.panes);
-  const targetLabels = useMemo(() => terminalLabels(liveTerminals(tabs, panes)), [tabs, panes]);
+  // 터미널 이름이 필요한 알림이 있을 때만 창 변경을 구독한다.
+  const hasDraft = items.some(item => item.draftText !== undefined && item.sessionId !== null);
+  const tabs = useWorkbenchStore((s) => hasDraft ? s.tabs : null);
+  const panes = useWorkbenchStore((s) => hasDraft ? s.panes : null);
+  const targetLabels = useMemo(() => tabs && panes ? terminalLabels(liveTerminals(tabs, panes)) : null, [tabs, panes]);
   // 마지막 출력 시각은 고빈도 구독 없이 읽고, 패널이 열린 동안 공유 틱으로 신선도를 다시 계산한다.
-  useNow();
+  // 초안이 없으면 날짜가 바뀔 때만 시각 표시를 갱신한다.
+  const [, refresh] = useState(0);
+  useEffect(() => subscribeNow(() => {
+    if (hasDraft || new Date().toDateString() !== today) refresh(tick => tick + 1);
+  }), [hasDraft, today]);
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const focusPane = useWorkbenchStore((s) => s.focusPane);
   const controller = useController();
@@ -206,8 +222,8 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
   // AI 작업 알림은 그 작업 탭을 연다(이미 열려 있으면 이동, 상한이면 store가 안내한다).
   const openItem = (item: NotificationItem): void => {
     if (item.kind === "mission" && item.missionId) {
+      if (openMissionTabAndSync(item.missionId, item.title) === null) return;
       useNotificationStore.getState().acknowledge(item.id);
-      openMissionTabAndSync(item.missionId, item.title);
       // 전달 실패 배지는 대화(Lead)의 그 답변 카드에 있다 — 대화로 가서 카드를 가운데로(없으면 대화만).
       if (item.missionEvent === "deliveryFailed") {
         useMissionUiStore.getState().patchUi(item.missionId, { rightPane: "lead", focusMessageId: item.messageId ?? null });
@@ -218,6 +234,7 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     // 자동 입력 알림 가운데 갈 터미널이 없는 것(규칙이 끝난·대상 터미널이 닫힌 알림)은
     // 규칙과 기록이 있는 자동 입력 화면으로 간다 — 눌러도 아무 일이 없는 항목이 되지 않게.
     if (item.kind === "automation" && !sessionPane(item.sessionId)) {
+      useNotificationStore.getState().acknowledge(item.id);
       useWorkbenchStore.getState().openAutomation();
       props.onClose();
       return;
@@ -280,7 +297,7 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     return "notifications.action.copyDraft";
   };
   const draftActionLabel = (action: string, item: NotificationItem): string => {
-    const terminal = item.sessionId === null ? null : targetLabels.get(item.sessionId) ?? item.sessionId;
+    const terminal = item.sessionId === null ? null : targetLabels?.get(item.sessionId) ?? item.sessionId;
     return t("automation.draft.actionFor", {
       action,
       target: terminal === null ? item.title : `${item.title} · ${terminal}`,
@@ -360,7 +377,7 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
                 </span>
                 {/* 두 줄을 넘는 제목은 잘린다(workbench.css) — 마우스로도 전부 읽게 툴팁. 화면 낭독은 단추 내용으로 이미 전부 읽는다. */}
                 <span className="notif-title" title={item.title}>{item.title}</span>
-                <span className="notif-at">{noticeTime(item.at, language)}</span>
+                <span className="notif-at">{times[index]}</span>
               </button>
               {/* quota 재개 포기(stale): pane이 살아 있을 때만 그 터미널로 데려간다 — Enter는 사람이 친다
                   (그새 AI CLI가 끝났으면 셸이 받는다). */}
@@ -369,6 +386,7 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
                   <button
                     type="button"
                     className="notif-action"
+                    aria-label={`${t("notifications.action.resume")} · ${item.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       useNotificationStore.getState().acknowledge(item.id);

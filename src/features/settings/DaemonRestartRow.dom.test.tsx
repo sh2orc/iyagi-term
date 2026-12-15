@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t, useI18nStore } from "../../i18n";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { Platform } from "../terminal/shortcuts";
 import type { DaemonClient, LoginAgentStatus } from "../daemon/client";
 import { GeneralPanel } from "./GeneralPanel";
@@ -69,6 +70,39 @@ afterEach(() => {
 });
 
 describe("DaemonRestartRow", () => {
+  it("재시작 확인 중 현재 창에 연결된 로컬 세션만 중복 없이 세고 연결 변화를 반영한다", async () => {
+    const previous = useWorkbenchStore.getState().panes;
+    const pane = (id: string, sessionId: string | null, phase: PaneMeta["phase"], hostId?: string): PaneMeta => ({
+      leafId: id, viewId: id, hostId, sessionId, phase, workloadId: null, title: id,
+      cwd: null, error: null, usage: null, flowBlocked: false,
+    });
+    const restartDaemon = vi.fn(async () => {});
+    const connected = (count: number) => t("settings.item.daemonRestart.connected", { count });
+    try {
+      useWorkbenchStore.setState({ panes: {
+        a: pane("a", "s1", "live"),
+        b: pane("b", "s1", "live", "local"),
+        c: pane("c", "s2", "replaying"),
+        d: pane("d", "s3", "live", "remote"),
+        e: pane("e", "s4", "exited"),
+        f: pane("f", "s5", "detached"),
+        g: pane("g", null, "starting"),
+      } });
+      const el = await render(fakeClient({ restartDaemon }));
+      expect(el.textContent).not.toContain(connected(2));
+      await click(el.querySelector("[data-testid='daemon-restart']"));
+      expect(el.textContent).toContain(connected(2));
+      act(() => useWorkbenchStore.setState({ panes: {} }));
+      expect(el.textContent).toContain(connected(0));
+      expect(el.textContent).toContain(t("settings.item.daemonRestart.confirm"));
+      await click([...el.querySelectorAll("button")].find(b => b.textContent === t("settings.cancel")) ?? null);
+      expect(el.textContent).not.toContain(connected(0));
+      expect(restartDaemon).not.toHaveBeenCalled();
+    } finally {
+      act(() => useWorkbenchStore.setState({ panes: previous }));
+    }
+  });
+
   it("오래된 데몬을 알리고, 확인을 거쳐 강제 재시작한다", async () => {
     let outdated = true;
     const transportStatus = vi.fn(async () => ({
@@ -98,6 +132,24 @@ describe("DaemonRestartRow", () => {
     expect(status(el)).toBe(t("settings.item.daemonRestart.done"));
     // 재시작 뒤 상태를 다시 읽는다.
     expect(transportStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("재시작 실패로 제어 연결이 끊기면 설치된 버전으로 실행 중이라고 표시하지 않는다", async () => {
+    let connected = true;
+    const el = await render(fakeClient({
+      transportStatus: async () => ({
+        controlAlive: connected, dataAlive: false, generation: 0, daemonOutdated: false,
+      }),
+      restartDaemon: async () => {
+        connected = false;
+        throw new Error("reconnect timed out");
+      },
+    }));
+    expect(status(el)).toBe(t("settings.item.daemonRestart.current"));
+    await click(el.querySelector("[data-testid='daemon-restart']"));
+    await click(el.querySelector("[data-testid='daemon-restart-confirm']"));
+    expect(el.querySelector("[role='alert']")?.textContent).toBe(t("settings.item.daemonRestart.failed"));
+    expect(status(el)).toBeUndefined();
   });
 
   it("최신 데몬도 재시작할 수 있고, 실패하면 오류를 보인다", async () => {

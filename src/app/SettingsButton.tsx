@@ -1,11 +1,13 @@
 import { useI18n } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
+import { settingsPageEvents } from "./pageRoutes";
 
 /** 상단 도구 모음의 설정 버튼. */
 export function SettingsButton(): JSX.Element {
   const { t } = useI18n();
   return (
     <button type="button" className="icon-button" aria-label={t("settings.title")} title={t("settings.title")}
+      {...settingsPageEvents}
       onClick={() => useWorkbenchStore.getState().openSettings("general")}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3" />

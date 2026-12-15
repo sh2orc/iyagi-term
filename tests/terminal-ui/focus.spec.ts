@@ -380,6 +380,23 @@ test("the broadcast and language toggles leave the keyboard focus in the termina
   await expect(broadcast).toHaveAttribute("aria-pressed", "false");
 });
 
+test("키보드로 작업 대기 사이드바에 들어가 Esc로 닫으면 호출 버튼으로 돌아온다", async ({ page, browserName }) => {
+  const trigger = page.locator(".strip-managed");
+  const drawer = page.locator(".queue-drawer");
+  await trigger.press("Enter");
+  await expect(drawer).toBeVisible();
+  await expect(trigger).toBeFocused();
+  for (let i = 0; i < 12 && !await drawer.evaluate(el => el.contains(document.activeElement)); i++) {
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
+  }
+  await expect(drawer.locator(":focus")).toHaveCount(1);
+  await drawer.locator(":focus").dispatchEvent("keydown", { key: "Escape", repeat: true });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0, { timeout: 1500 });
+  await expect(trigger).toBeFocused();
+});
+
 test("strip panels keep the terminal's focus; the quota popover and the shell menu hand it back when they close", async ({ page }) => {
   // Panels you keep working alongside: the terminal keeps the focus while they are open and after they close.
   const queue = page.locator(".strip-managed");

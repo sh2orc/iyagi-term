@@ -13,6 +13,8 @@ import { HandoffModelFields, routeNames } from "./HandoffModelFields";
 import { handoffTargetName } from "./agentNames";
 import { abbreviateHome } from "./displayPath";
 import { syncHandoffs, useHandoffRules } from "./autoHandoff";
+import { drivingRule } from "./handoffRule";
+import { useAutomationStore } from "../automation/automationStore";
 import { withHandoffModel, handoffCandidates, supportsHandoffReservation, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
 
 export function HandoffDialog({ source, automationRuleId }: { source: HandoffSource; automationRuleId?: string }): JSX.Element {
@@ -24,6 +26,8 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const [drafts, setDrafts] = useState(() => usePreferences.getState().handoffModels);
   const rememberModel = usePreferences(s => s.setHandoffModel);
   const armed = useHandoffRules(s => s.rules[source.sessionId]);
+  // A one-shot launch leaves this terminal's auto-input rule behind; only the rule's own switch carries it.
+  const driving = useAutomationStore(s => drivingRule(s.rules, source.sessionId));
   const [data, setData] = useState<{ context: HandoffContext; choices: HandoffCandidate[] } | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -106,8 +110,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
     setSubmitting(true);
     setError("");
     try {
-      if (armed) await cancel();
-      else {
+      if (!armed) {
         // Resolve a pending offline transfer before issuing a separate manual launch.
         const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" })).catch(err => {
           if (err instanceof RpcClientError && /unknown method|not allowed through the bridge/.test(err.message)) return [];
@@ -118,27 +121,37 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       // A transport retry of this choice must refer to the same launch.
       const key = JSON.stringify([choice.provider, choice.program, choice.selection]);
       let attempt = attempts.current.get(key);
-      if (!attempt) {
-        const choices = await handoffCandidates(source);
+      if (!attempt || armed) {
+        // Replacing a reservation needs a fresh login check, even if the preview was cached.
+        const choices = await handoffCandidates(source, Boolean(armed));
         if (!mounted.current) return;
         const current = choices.find(c => c.program === choice.program && c.provider === choice.provider);
         if (!current) throw new Error(t("handoff.changed"));
         const target = withHandoffModel(current, choice.selection);
-        if (target.quota === "login" || target.quota === "blocked") throw new Error(t("handoff.unavailable"));
-        const preview = data.context;
-        setSummarizing(Boolean(preview.summary_available && preview.recent.trim() && !preview.brief));
-        const latest = await controller.readHandoff(source, preview.brief ? undefined : preview);
-        if (!mounted.current) return;
-        setSummarizing(false);
-        if (latest.cwd !== data.context.cwd || BigInt(latest.first_seq) > BigInt(data.context.first_seq)) {
-          setData({ context: latest, choices });
-          throw new Error(t("handoff.previewChanged"));
+        if (target.quota === "login" || target.quota === "blocked") {
+          setData({ context: data.context, choices });
+          throw new Error(t(target.quota === "login" ? "handoff.loginRequired" : "handoff.unavailable"));
         }
-        const context = { ...preview, children: latest.children, brief: preview.brief ?? latest.brief };
-        setData({ context, choices });
-        attempt = { id: crypto.randomUUID(), context, target };
-        attempts.current.set(key, attempt);
+        if (!attempt) {
+          const preview = data.context;
+          setSummarizing(Boolean(preview.summary_available && preview.recent.trim() && !preview.brief));
+          const latest = await controller.readHandoff(source, preview.brief ? undefined : preview);
+          if (!mounted.current) return;
+          setSummarizing(false);
+          if (latest.cwd !== preview.cwd || BigInt(latest.first_seq) > BigInt(preview.first_seq)) {
+            setData({ context: latest, choices });
+            throw new Error(t("handoff.previewChanged"));
+          }
+          const context = { ...preview, children: latest.children, brief: preview.brief ?? latest.brief };
+          setData({ context, choices });
+          attempt = { id: crypto.randomUUID(), context, target };
+        }
       }
+      if (armed) {
+        await cancel();
+        if (!mounted.current) return;
+      }
+      attempts.current.set(key, attempt);
       try {
         await controller.launchHandoff(source, attempt.target, attempt.context, attempt.id);
       } catch (err) {
@@ -173,6 +186,15 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       <h2 id="handoff-title">{t(automationRuleId ? "automation.handoff.choose" : "handoff.title")}</h2>
       {automationRuleId && <p>{t("automation.handoff.help")}</p>}
       <p id="handoff-folder" title={cwd}>{t("handoff.folder", { cwd: abbreviateHome(cwd, homeDir) })}</p>
+      {driving && !automationRuleId && <>
+        <p>{t("handoff.drivingRule")}</p>
+        <div className="modal-actions">
+          <button type="button" disabled={stale} onClick={() =>
+            useWorkbenchStore.getState().openModal({ kind: "handoff", source, automationRuleId: driving.rule_id })}>
+            {t("handoff.withRule")}
+          </button>
+        </div>
+      </>}
       {!data && !error && <p role="status">{t("handoff.loading")}</p>}
       {data && <>
         <details>

@@ -41,6 +41,9 @@ it("prevents duplicate forget requests while allowing a retry after failure", as
 
     await act(async () => forget.click());
     expect(client.agentSessionForget).toHaveBeenCalledTimes(2);
+    expect(forget.getAttribute("aria-busy")).toBe("true");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector(".agent-session-row")).not.toBeNull();
     await act(async () => finish({ forgotten: true }));
     expect(host.querySelector(".agent-session-row")).toBeNull();
   } finally {

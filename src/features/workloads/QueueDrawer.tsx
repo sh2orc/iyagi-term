@@ -10,11 +10,12 @@ import { isFinishedWorkload } from "../../store/workloadState";
 import { workloadListAgent, workloadListTitle } from "./workloadTitle";
 import { syncHandoffs, useHandoffRules } from "../terminal/autoHandoff";
 import { AgentIcon } from "../terminal/AgentIcon";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, useSyncExternalStore } from "react";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { rememberedWorkload, workloadHostId } from "../../store/workloadMemory";
 import { useController } from "../../app/controllerContext";
+import { formatHostLabel } from "../hosts/HostSelect";
 import { useI18n } from "../../i18n";
 import {
   detachedRunningText,
@@ -26,7 +27,7 @@ import {
   workloadStateText,
 } from "../monitor/statusStrings";
 import { displayMetric, formatCores, formatGiB, parseU64 } from "../monitor/format";
-import { queueMatchesWorkload, queueWaitContext } from "../monitor/queueContext";
+import { queueRows } from "../monitor/queueContext";
 
 const ATTACH_ALL_CONCURRENCY = 3;
 
@@ -78,12 +79,22 @@ function QueueDrawerContent(): JSX.Element {
   const host = useWorkbenchStore((s) => s.host);
   const remoteHosts = useWorkbenchStore((s) => s.remoteHostSamples);
   const controller = useController();
+  const manager = controller.hostManager;
+  const readHosts = () => manager?.hosts();
+  const hosts = useSyncExternalStore(
+    listener => manager?.subscribe(listener) ?? (() => undefined), readHosts, readHosts,
+  ) ?? [];
 
-  const queueWorkload = (entry: typeof queue[number]) => {
-    const matches = allWorkloads.filter((workload) => workload.workload_id === entry.workload_id && queueMatchesWorkload(entry, workload));
-    return matches.length === 1 && !isFinishedWorkload(matches[0].state) ? matches[0] : undefined;
+  const rows = queueRows(queue, allWorkloads, host, remoteHosts);
+  const queueHosts = rows.map(({ workload }) => workload && !isFinishedWorkload(workload.state) ? workload : undefined);
+  // 순번은 호스트별로 매겨진다. 취소 요청에 쓰는 호스트를 그대로 표시하고, 모호한 행은 추정하지 않는다.
+  const showHosts = hosts.length > 0 || workloads.some(w => workloadHostId(w) !== "local");
+  const queueHostLabel = (id: string) => {
+    const localLabel = t("hosts.local");
+    if (id === "local") return localLabel;
+    const remote = hosts.find(host => host.host_id === id);
+    return remote ? formatHostLabel(remote, hosts, [localLabel]) : id;
   };
-  const queueHosts = queue.map(queueWorkload);
   const queuePositions: number[] | null = queueHosts.every((workload) => workload !== undefined) &&
     new Set(queue.map((entry, index) => JSON.stringify([workloadHostId(queueHosts[index]), entry.workload_id]))).size === queue.length
     ? (() => {
@@ -115,7 +126,7 @@ function QueueDrawerContent(): JSX.Element {
       const results = await settleWithConcurrency(
         attachable,
         ATTACH_ALL_CONCURRENCY,
-        (workload) => controller.attachWorkloadTerminal(workload.workload_id),
+        (workload) => controller.attachWorkloadTerminal(workload.workload_id, { expectedHostId: workloadHostId(workload) }),
       );
       const failed = results.filter((result) => result.status === "rejected" || !result.value).length;
       controller.toast(t(failed > 0 ? "queue.attachAll.partial" : "queue.attachAll.done", {
@@ -130,10 +141,17 @@ function QueueDrawerContent(): JSX.Element {
   const suspended = workloads.filter((w) => w.guard?.kind === "SUSPENDED");
 
   return (
-    <aside className="queue-drawer" aria-label={t("queue.aria.drawer")}>
+    <aside className="queue-drawer" aria-label={t("queue.aria.drawer")}
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.repeat ||
+            event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        toggle(false);
+      }}>
       <header className="drawer-header">
         <span>{t("queue.title")}</span>
-        <button type="button" aria-label={t("queue.close")} onClick={() => toggle(false)}>
+        <button type="button" aria-label={t("queue.close")} aria-keyshortcuts="Escape" onClick={() => toggle(false)}>
           ×
         </button>
       </header>
@@ -172,21 +190,33 @@ function QueueDrawerContent(): JSX.Element {
         {queue.length === 0 ? <p className="muted">{t("queue.empty")}</p> : null}
         <ol>
           {queue.map((entry, index) => {
-            const workload = queueWorkload(entry) ?? null;
-            const wait = queueWaitText(entry.wait_reason ?? workload?.queue_reason ?? null,
-              queueWaitContext(entry, allWorkloads, host, remoteHosts));
+            const workload = queueHosts[index];
+            const title = workload ? workloadListTitle(workload, panes, workloadMemory) : entry.workload_id.slice(0, 8);
+            const hostId = workload ? workloadHostId(workload) : null;
+            const hostLabel = showHosts && hostId ? queueHostLabel(hostId) : null;
+            const wait = queueWaitText(entry.wait_reason ?? workload?.queue_reason ?? null, rows[index].context);
             return (
-              <li key={JSON.stringify([entry.workload_id, entry.request_id, index])} className="queue-entry">
+              <li key={JSON.stringify([hostId, entry.workload_id, entry.request_id, index])} className="queue-entry">
                 <div className="queue-entry-head">
                   {queuePositions ? <span className="queue-order">#{queuePositions[index]}</span> : null}
-                  <span className="queue-title">{workload ? workloadListTitle(workload, panes, workloadMemory) : entry.workload_id.slice(0, 8)}</span>
+                  <span className="queue-title">{title}</span>
                   <span className="queue-priority" title={t("queue.requestedPriority", { level: priorityText(entry.priority) })}>
                     {priorityText(entry.effective_priority)}
                   </span>
                 </div>
+                {hostLabel ? <div className="workload-meta" style={{ overflowWrap: "anywhere" }}>{hostLabel}</div> : null}
                 {wait ? <div className="queue-wait">{wait}</div> : <div className="queue-wait muted">{t("queue.pendingEval")}</div>}
                 <div className="queue-entry-actions">
-                  <button type="button" disabled={!workload} title={!workload ? t("queue.hostUnknown") : undefined} onClick={() => { if (workload) void controller.cancelWorkload(entry.workload_id, workloadHostId(workload)); }}>
+                  <button
+                    type="button"
+                    disabled={!hostId}
+                    title={!hostId ? t("queue.hostUnknown") : undefined}
+                    aria-label={t("queue.workloadAction", {
+                      title: hostLabel ? `${hostLabel} · ${title}` : title,
+                      id: entry.workload_id, action: t("queue.cancel"),
+                    })}
+                    onClick={() => { if (hostId) void controller.cancelWorkload(entry.workload_id, hostId); }}
+                  >
                     {t("queue.cancel")}
                   </button>
                 </div>
@@ -217,7 +247,11 @@ function QueueDrawerContent(): JSX.Element {
         </div>
         <ul>
           {workloads.map((w) => (
-            <WorkloadRow key={JSON.stringify([workloadHostId(w), w.workload_id])} workload={w} />
+            <WorkloadRow
+              key={JSON.stringify([workloadHostId(w), w.workload_id])}
+              workload={w}
+              hostLabel={showHosts ? queueHostLabel(workloadHostId(w)) : null}
+            />
           ))}
         </ul>
         {workloads.length === 0 ? <p className="muted">{t("queue.noWorkloads")}</p> : null}
@@ -258,7 +292,7 @@ function QueueDrawerContent(): JSX.Element {
                   {reason ? <span className="finished-reason">{reason}</span> : null}
                   <button
                     type="button"
-                    onClick={() => void controller.attachWorkloadTerminal(workload.workload_id)}
+                    onClick={() => void controller.attachWorkloadTerminal(workload.workload_id, { expectedHostId: workloadHostId(workload) })}
                   >
                     {t("queue.attach")}
                   </button>
@@ -306,8 +340,8 @@ function ReliefPolicyToggle(): JSX.Element {
 
 const TERMINATE_CONFIRM_MS = 4_000;
 
-function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
-  const { workload } = props;
+const WorkloadRow = memo(function WorkloadRow(props: { workload: WorkloadSummary; hostLabel: string | null }): JSX.Element {
+  const { workload, hostLabel } = props;
   const { t } = useI18n();
   const controller = useController();
   const daemonPlatform = useWorkbenchStore((s) => s.daemonPlatform);
@@ -335,10 +369,11 @@ function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
 
   const sessionAttach = () => {
     // 살아 있는 세션만 pane으로 연결할 수 있다(queued는 session이 없다 — U14).
-    void controller.attachWorkloadTerminal(workload.workload_id);
+    void controller.attachWorkloadTerminal(workload.workload_id, { expectedHostId: workloadHostId(workload) });
   };
-  // 제목이 같은 작업도 구별할 수 있게 버튼의 접근성 이름에 작업 ID를 함께 담는다.
-  const actionLabel = (action: string) => t("queue.workloadAction", { title, id: workload.workload_id, action });
+  const actionLabel = (action: string) => t("queue.workloadAction", {
+    title: hostLabel ? `${hostLabel} · ${title}` : title, id: workload.workload_id, action,
+  });
 
   return (
     <li className={`workload-row state-${workload.state.toLowerCase()}`}>
@@ -353,6 +388,7 @@ function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
         {workload.cancel_requested ? <span className="badge">{t("queue.cancelRequested")}</span> : null}
       </div>
       <div className="workload-meta">
+        {hostLabel && <span style={{ overflowWrap: "anywhere" }}>{hostLabel}</span>}
         <span>{t("queue.priority", { level: priorityText(workload.priority) })}</span>
         <span>{t("queue.reservation", { size: formatGiB(parseU64(workload.reservation_bytes) ?? null) })}</span>
         <span>{t("queue.cpuSlots", { n: workload.cpu_slots })}</span>
@@ -400,7 +436,7 @@ function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
       </div>
     </li>
   );
-}
+});
 
 function hasSession(workload: WorkloadSummary): boolean {
   return workload.connection === "attached" || workload.connection === "detached";

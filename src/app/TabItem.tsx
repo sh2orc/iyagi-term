@@ -14,9 +14,8 @@ import { useI18n } from "../i18n";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "./ActionMenu";
 import { ControllerContext } from "./controllerContext";
 import { refocusActiveTerminal } from "./focusTerminal";
-import { flashToast, useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
-import { workloadHostId } from "../store/workloadMemory";
-import type { WorkloadSummary } from "../generated/WorkloadSummary";
+import { useCompositionKeys } from "./useCompositionKeys";
+import { flashToast, paneWorkload, useWorkbenchStore, type TabState } from "../store/workbenchStore";
 import type { SplitNode } from "../features/terminal/splitTree";
 import { listLeaves } from "../features/terminal/splitTree";
 import { isFinishedWorkload } from "../store/workloadState";
@@ -113,17 +112,6 @@ type TerminalTab = TabState & { kind: "terminal" };
 
 /** 탭의 자동 개입 표식 종류. */
 export type TabAutoRelief = "suspended" | "yielded";
-
-function paneWorkload(workloads: readonly WorkloadSummary[], pane: PaneMeta): WorkloadSummary | undefined {
-  if (!pane.workloadId) return undefined;
-  let match: WorkloadSummary | undefined;
-  for (const workload of workloads) {
-    if (workload.workload_id !== pane.workloadId || workloadHostId(workload) !== workloadHostId(pane)) continue;
-    if (match) return undefined;
-    match = workload;
-  }
-  return match;
-}
 
 /**
  * 이 탭의 창 중 자원 가드가 스스로(manual=false) 일시정지했거나 자동 양보 중인 것이
@@ -417,7 +405,7 @@ export function TabItem({
   const tabTooltip = !active && unreadOutput
     ? t("app.tabUnreadOutput")
     : activityLabel ?? (showRunningDot ? t("app.tabRunning") : undefined);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; keyboardOpener?: HTMLElement } | null>(null);
   /**
    * 탭 메뉴(04-ui §2-5): 이름 → 자리 옮기기 → 합치기 → 닫기 순서다. 지금
    * 할 수 없는 자리(맨 왼쪽에서 더 왼쪽으로, 탭이 하나뿐인데 합치기)는
@@ -429,11 +417,28 @@ export function TabItem({
     ...(canRename ? [{ label: t("app.tabMenu.rename"), onSelect: onRenameStart }] : []),
     { label: t("app.tabMenu.moveLeft"), onSelect: onMoveLeft, disabled: index <= 0 },
     { label: t("app.tabMenu.moveRight"), onSelect: onMoveRight, disabled: index >= tabCount - 1 },
-    { label: t("app.tabMenu.mergeInto"), onSelect: onMergeInto, disabled: tab.kind !== "terminal" || terminalTabCount <= 1 },
+    {
+      label: t("app.tabMenu.mergeInto"),
+      disabled: tab.kind !== "terminal" || terminalTabCount <= 1,
+      onSelect: () => {
+        // 모달이 호출 위치를 기록하기 전에 곧 사라질 메뉴 항목에서 원래 탭으로 돌아간다.
+        contextMenu?.keyboardOpener?.focus({ preventScroll: true });
+        onMergeInto();
+      },
+    },
     { label: t("app.tabMenu.regroup"), onSelect: onRegroup, disabled: terminalTabCount <= 1 },
     { label: t("app.tabMenu.close"), onSelect: onClose },
     { label: t("app.tabMenu.closeAll"), onSelect: onCloseAll, danger: true },
   ];
+
+  function openTabMenu(x: number, y: number, keyboardOpener?: HTMLElement) {
+    onSelect();
+    const position = actionMenuPosition(x, y, menuItems.length, {
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    setContextMenu({ ...position, keyboardOpener });
+  }
 
   return (
     <>
@@ -444,6 +449,7 @@ export function TabItem({
         data-tab-id={tab.id}
         aria-controls={`tabpanel-${tab.id}`}
         aria-selected={active}
+        aria-haspopup={renaming ? undefined : "menu"}
         title={tabTooltip}
         // 로빙 tabIndex: 탭 막대의 Tab 정지점은 활성 탭 하나다(좌우 화살표·Home/End는 Workbench의 tablist가 옮긴다).
         tabIndex={renaming || !active ? -1 : 0}
@@ -460,18 +466,20 @@ export function TabItem({
         }}
         onContextMenu={renaming ? undefined : (event) => {
           event.preventDefault();
-          onSelect();
-          setContextMenu(actionMenuPosition(event.clientX, event.clientY, menuItems.length, {
-            width: window.innerWidth,
-            height: window.innerHeight,
-          }));
+          openTabMenu(event.clientX, event.clientY);
         }}
         onKeyDown={
           renaming
             ? undefined
             : (e) => {
               if (e.target !== e.currentTarget) return;
-              if (e.key === "Enter" || e.key === " ") {
+              if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing &&
+                  (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
+                e.preventDefault();
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                openTabMenu(rect.left, rect.bottom, e.currentTarget);
+              } else if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
                 onSelect();
               } else if (e.key === "F2" && canRename) {
@@ -568,6 +576,7 @@ export function TabItem({
             <button
               type="button"
               className="tab-close"
+              tabIndex={0}
               aria-label={t("app.closeTab", { title })}
               onClick={(e) => {
                 e.stopPropagation();
@@ -607,11 +616,13 @@ interface TabTitleEditorProps {
 
 function TabTitleEditor({ value, label, onCommit, onCancel }: TabTitleEditorProps): JSX.Element {
   const [draft, setDraft] = useState(value);
+  const compositionKeys = useCompositionKeys();
   const inputRef = useRef<HTMLInputElement>(null);
   // 편집을 시작하면 기존 이름을 통째로 선택해 바로 덮어쓸 수 있게 한다.
   useEffect(() => inputRef.current?.select(), []);
   return (
     <input
+      {...compositionKeys}
       ref={inputRef}
       className="tab-title-input"
       autoFocus

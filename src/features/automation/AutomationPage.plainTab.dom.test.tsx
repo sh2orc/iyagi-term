@@ -16,6 +16,7 @@ import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import { useAutomationStore } from "./automationStore";
+import { defaultForm } from "./automationForm";
 import type { AutomationPageClient } from "./AutomationPage";
 import { AutomationPagePlainTab } from "./AutomationPagePlainTab";
 
@@ -80,6 +81,22 @@ afterEach(() => {
     providerPaused: false, providerRevision: null, ruleQuery: "", ruleStatusFilter: "all", ruleSort: "priority", terminalQuery: "", openDraft: null, listScrollTop: 0 });
   useScheduleStore.setState({ items: [], loaded: false, loadError: false });
   vi.unstubAllGlobals();
+});
+
+it("AI 초안으로 진입할 때 Tab 대상 전체를 한 번만 탐색한다", async () => {
+  useAutomationStore.setState({ draft: { ...defaultForm(null, Date.now()), textMode: "ai", goal: "작업 확인" } });
+  const query = vi.spyOn(Element.prototype, "querySelectorAll");
+  try {
+    const page = await render([]);
+    const main = page.querySelector("main.automation-page");
+    expect(page.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("작업 확인");
+    expect(unmarked(page)).toEqual([]);
+    const scans = query.mock.calls.filter(([selector], index) =>
+      query.mock.contexts[index] === main && selector === SKIPPED_BY_WEBKIT);
+    expect(scans).toHaveLength(1);
+  } finally {
+    query.mockRestore();
+  }
 });
 
 it("화면의 단추·체크 상자·라디오가 모두 tabindex를 가진다 — 입력 칸·선택란·summary는 그대로", async () => {

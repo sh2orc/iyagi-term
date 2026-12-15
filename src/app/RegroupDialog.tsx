@@ -66,10 +66,10 @@ export function RegroupDialog({ plan }: { plan: RegroupPlan }): JSX.Element {
         </>
       ) : (
         <>
-          <p className="regroup-summary">
+          <p id="regroup-summary" className="regroup-summary">
             {t("regroup.summary", { before: plan.tabsBefore, after: plan.tabsAfter })}
           </p>
-          <ul className="regroup-list">
+          <ul className="regroup-list" tabIndex={0} aria-labelledby="regroup-summary">
             {plan.groups.map((group, index) => (
               <li className="regroup-group" key={group.keepTabId ?? `group-${index}`}>
                 <span className="regroup-group-head">

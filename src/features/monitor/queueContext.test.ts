@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { HostSample } from "../../generated/HostSample";
 import type { QueueEntry } from "../../generated/QueueEntry";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
-import { queueWaitContext } from "./queueContext";
+import { queueRows, queueWaitContext } from "./queueContext";
 import { queueWaitText } from "./statusStrings";
 
 const GiB = 1024 ** 3;
@@ -56,6 +56,10 @@ describe("queue wait context across hosts", () => {
       runningManaged: 1, needBytes: 2 * GiB, safeAvailableBytes: 4 * GiB,
     });
     expect(queueWaitContext(localEntry, shared, host, { remote }).safeAvailableBytes).toBe(GiB);
+    const entries = [remoteEntry, localEntry, entry("same"), entry("missing")];
+    const rows = queueRows(entries, shared, host, { remote });
+    expect(rows.map(row => row.workload)).toEqual([shared[1], shared[0], undefined, undefined]);
+    expect(rows.map(row => row.context)).toEqual(entries.map(item => queueWaitContext(item, shared, host, { remote })));
   });
 
   it("uses only the matching remote host sample when it is available", () => {

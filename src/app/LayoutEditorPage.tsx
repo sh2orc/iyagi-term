@@ -15,6 +15,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -46,6 +47,7 @@ export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Elem
   const [highlighted, setHighlighted] = useState<string | null>(null);
   // 이름을 고치고 있는 그룹 — "+ 새 그룹"을 누르면 새 그룹이 곧바로 이름 칸을 연다.
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [moveNotice, setMoveNotice] = useState("");
   const endRename = useCallback(() => setRenamingGroupId(null), []);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const hint = shortcutHint("layout-editor", platform, overrides);
@@ -77,11 +79,13 @@ export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Elem
       </header>
       <div className="layout-editor-body">
         <section className="layout-board" aria-label={t("layoutEditor.groups")}>
-          {tabs.map((tab) => (
+          {tabs.map((tab, index) => (
             <LayoutGroupCard
               key={tab.id}
               tab={tab}
               tabs={tabs}
+              index={index}
+              onMoved={setMoveNotice}
               current={tab.id === activeTabId}
               highlighted={highlighted}
               renaming={renamingGroupId === tab.id}
@@ -101,6 +105,7 @@ export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Elem
         </section>
         <LayoutRosterPanel onHighlight={setHighlighted} />
       </div>
+      <span className="layout-move-notice" role="status">{moveNotice}</span>
     </main>
   );
 }
@@ -108,6 +113,8 @@ export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Elem
 interface GroupCardProps {
   tab: TabState;
   tabs: readonly TabState[];
+  index: number;
+  onMoved: (notice: string) => void;
   /** 터미널 화면에서 보고 있는 탭. */
   current: boolean;
   highlighted: string | null;
@@ -120,6 +127,8 @@ interface GroupCardProps {
 const LayoutGroupCard = memo(function LayoutGroupCard({
   tab,
   tabs,
+  index,
+  onMoved,
   current,
   highlighted,
   renaming,
@@ -129,6 +138,47 @@ const LayoutGroupCard = memo(function LayoutGroupCard({
   const { t } = useI18n();
   const controller = useController();
   const name = layoutTabName(tabs, tab.id);
+  const total = tabs.length;
+  const moveButton = useRef<HTMLButtonElement | null>(null);
+  const renameButton = useRef<HTMLButtonElement | null>(null);
+  const restoreRenameFocus = useRef(false);
+  useEffect(() => {
+    if (renaming || !restoreRenameFocus.current) return;
+    restoreRenameFocus.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    renameButton.current?.focus({ preventScroll: true });
+  }, [renaming]);
+  const endRename = () => {
+    restoreRenameFocus.current = true;
+    onRenameEnd();
+  };
+  useLayoutEffect(() => {
+    const button = moveButton.current;
+    if (!button) return;
+    moveButton.current = null;
+    // 끝에 닿으면 같은 카드에서 계속 쓸 수 있는 반대쪽 버튼으로 옮긴다.
+    const target = button.disabled ? button.parentElement?.querySelector<HTMLButtonElement>("button:enabled") : button;
+    target?.focus({ preventScroll: true });
+    button.closest("article")?.scrollIntoView({ block: "nearest" });
+  }, [index]);
+
+  const move = (button: HTMLButtonElement, toIndex: number) => {
+    if (!controller.applyLayoutDrop({ kind: "reorder-tab", tabId: tab.id, toIndex })) return;
+    moveButton.current = button;
+    onMoved(t("layoutEditor.group.moved", { name, position: toIndex + 1, total }));
+  };
+  const earlier = t("layoutEditor.group.earlier", { name });
+  const later = t("layoutEditor.group.later", { name });
+  const order = total > 1 && (
+    <div className="layout-group-order">
+      <button type="button" disabled={index === 0} aria-label={earlier} title={earlier}
+        onClick={event => move(event.currentTarget, index - 1)}>←</button>
+      <span>{index + 1} / {total}</span>
+      <button type="button" disabled={index === total - 1} aria-label={later} title={later}
+        onClick={event => move(event.currentTarget, index + 1)}>→</button>
+    </div>
+  );
   const startCardDrag = (event: ReactPointerEvent<HTMLElement>) =>
     startLayoutDrag(event, { kind: "tab", tabId: tab.id }, controller, "editor");
   const open = () => {
@@ -151,6 +201,7 @@ const LayoutGroupCard = memo(function LayoutGroupCard({
           </button>
         </header>
         <p className="layout-group-note">{t("layoutEditor.group.mission")}</p>
+        {order}
       </article>
     );
   }
@@ -171,9 +222,9 @@ const LayoutGroupCard = memo(function LayoutGroupCard({
             onCommit={(title) => {
               // 공백뿐인 이름은 store가 거절해 원래 이름을 지킨다(탭 이름 편집과 같다).
               useWorkbenchStore.getState().renameTab(tab.id, title);
-              onRenameEnd();
+              endRename();
             }}
-            onCancel={onRenameEnd}
+            onCancel={endRename}
           />
         ) : (
           <span className="layout-group-name">
@@ -181,6 +232,7 @@ const LayoutGroupCard = memo(function LayoutGroupCard({
               {name}
             </span>
             <button
+              ref={renameButton}
               type="button"
               className="layout-group-rename"
               aria-label={t("layoutEditor.group.renameButton")}
@@ -215,6 +267,7 @@ const LayoutGroupCard = memo(function LayoutGroupCard({
           <p className="layout-group-empty">{t("layoutEditor.group.empty")}</p>
         )}
       </div>
+      {order}
     </article>
   );
 });
@@ -312,7 +365,8 @@ export function LayoutBlockView({ leafId, pane, focused, highlighted, onPointerD
   );
 }
 
-function LayoutRosterPanel({ onHighlight }: { onHighlight: (leafId: string | null) => void }): JSX.Element {
+// 보드의 강조만 바뀔 때 목록 전체를 다시 그리지 않는다.
+const LayoutRosterPanel = memo(function LayoutRosterPanel({ onHighlight }: { onHighlight: (leafId: string | null) => void }): JSX.Element {
   const controller = useController();
   const tabs = useWorkbenchStore((s) => s.tabs);
   const panes = useWorkbenchStore((s) => s.panes);
@@ -339,7 +393,7 @@ function LayoutRosterPanel({ onHighlight }: { onHighlight: (leafId: string | nul
       }}
     />
   );
-}
+});
 
 export interface LayoutRosterViewProps {
   roster: LayoutRoster;
@@ -361,12 +415,15 @@ export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onU
   // macOS가 만든 한글 폴더 이름(cwd·제목)은 자모가 풀린 NFD로 온다 — 입력기 검색어(NFC)와 같은 글자인데 못 찾았다.
   const query = filter.trim().normalize("NFC").toLowerCase();
   const matches = (text: string | null) => text?.normalize("NFC").toLowerCase().includes(query);
+  // 축약 경로는 Windows에서도 …/폴더/이름으로 보인다. 표시할 때 추가되는 문자만 별도로 확인한다.
+  const checkShortPath = query.includes("/") || query.includes("…");
+  const matchesPath = (path: string | null) => matches(path) || (checkShortPath && path !== null && matches(tailPath(path)));
   const placed = query
     ? roster.placed.filter((item) =>
-      matches(item.title) || matches(item.cwd) || matches(item.tabTitle) || matches(panePhaseText(item.phase)))
+      matches(item.title) || matchesPath(item.cwd) || matches(item.tabTitle) || matches(panePhaseText(item.phase)))
     : roster.placed;
   const unplaced = query
-    ? roster.unplaced.filter((item) => matches(item.title) || matches(item.cwd) || matches(workloadStateText(item.state)))
+    ? roster.unplaced.filter((item) => matches(item.title) || matchesPath(item.cwd) || matches(workloadStateText(item.state)))
     : roster.unplaced;
   return (
     <aside className="layout-roster" aria-label={t("layoutEditor.roster.title")}>
@@ -487,6 +544,8 @@ interface GroupNameEditorProps {
 
 /** 그룹(탭) 이름 편집 칸 — 탭 바의 이름 편집과 같은 규칙(전체 선택·Enter 확정·Esc 취소). */
 function GroupNameEditor({ value, label, onCommit, onCancel }: GroupNameEditorProps): JSX.Element {
+  // 표시명은 원본 셸 명령을 줄인 값일 수 있다. 그대로 닫으면 직접 지정한 이름으로 저장하지 않는다.
+  const initialName = useRef(value);
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<HTMLInputElement>(null);
   // 확정·취소 뒤 칸이 사라지며 오는 blur가 이름을 다시 확정하지 않게 한다.
@@ -495,7 +554,7 @@ function GroupNameEditor({ value, label, onCommit, onCancel }: GroupNameEditorPr
   const settle = (commit: boolean) => {
     if (settledRef.current) return;
     settledRef.current = true;
-    if (commit) onCommit(draft);
+    if (commit && draft.trim() !== initialName.current.trim()) onCommit(draft);
     else onCancel();
   };
   return (
@@ -510,9 +569,9 @@ function GroupNameEditor({ value, label, onCommit, onCancel }: GroupNameEditorPr
       onKeyDown={(event) => {
         // 창 단축키(Esc = 터미널로 돌아가기)로 새지 않게 막는다.
         event.stopPropagation();
-        // 한글 조합을 확정하는 Enter는 이름 확정이 아니다(04 §3 IME 규칙). WebKit은 후보를 고르는
-        // Enter를 compositionend 뒤에 keyCode 229로 보내므로 그것도 조합으로 본다.
-        if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) settle(true);
+        // 조합 확정·취소는 IME에 맡긴다. WebKit은 compositionend 뒤에 229를 보낼 수 있다.
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (event.key === "Enter") settle(true);
         else if (event.key === "Escape") settle(false);
       }}
     />

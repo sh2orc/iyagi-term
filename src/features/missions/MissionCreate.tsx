@@ -52,6 +52,7 @@ import { QuickSetup } from "./QuickSetup";
 import { bindingSupportsRole, isExperimentalBinding, roleTaskKind } from "./bindingSupport";
 import {
   dollarsToMicros,
+  MAX_ATTEMPTS_PER_TASK,
   missionRoleBindings,
   policyWithReviewMode,
   requiredMissionRoles,
@@ -107,6 +108,16 @@ function clampMinutes(text: string): number | null {
   if (!Number.isFinite(minutes) || minutes < 1) return null;
   return Math.min(MAX_TIME_LIMIT_MINUTES, minutes);
 }
+
+function clampAttempts(value: number): number {
+  return Math.min(MAX_ATTEMPTS_PER_TASK, Math.max(1, Math.trunc(value) || 1));
+}
+
+/** 비운 상한은 null, 금액 형식이 잘못된 경우는 undefined. */
+function parseCostCap(text: string): string | null | undefined {
+  try { return dollarsToMicros(text); } catch { return undefined; }
+}
+
 /** 기본 완료 조건에 싣는 목표 첫 줄의 최대 글자 수. */
 const DEFAULT_REQUIREMENT_GOAL_CHARS = 200;
 
@@ -146,6 +157,8 @@ export interface MissionCreateProps {
   initialGoal?: string | null;
   /** 이 작업의 확정 결과 위에서 시작하는 후속 작업(계약 E). */
   followUpOf?: string | null;
+  /** 같은 목표로 새 작업을 열 때 초안을 원본별로 분리한다. */
+  sameGoalOf?: string | null;
 }
 
 export function MissionCreate(props: MissionCreateProps): JSX.Element {
@@ -153,7 +166,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const workbenchPage = useWorkbenchStore((state) => state.page);
   const initialRepositoryPath = props.initialRepositoryPath?.trim() ? props.initialRepositoryPath : "";
   const followUpOf = props.followUpOf?.trim() ? props.followUpOf.trim() : null;
-  const draftKey = JSON.stringify([initialRepositoryPath, props.initialGoal ?? null, followUpOf]);
+  const draftKey = JSON.stringify([initialRepositoryPath, props.initialGoal ?? null, followUpOf, props.sameGoalOf ?? null]);
   const [draftOwner] = useState(nextMissionCreateDraftOwner);
   const [restoredDraft] = useState(() => useMissionCreateDraftStore.getState().claim(draftKey, draftOwner));
   const [repositoryPath, setRepositoryPath] = useState(restoredDraft?.repositoryPath ?? initialRepositoryPath);
@@ -172,6 +185,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   /** 확인(버튼·자동) 번호 — 진행 표시와 오류는 마지막 확인의 것만 남긴다. */
   const checkSeq = useRef(0);
   const [goal, setGoal] = useState(() => restoredDraft?.goal ?? props.initialGoal ?? "");
+  const goalInput = useRef<HTMLTextAreaElement>(null);
+  const goalErrorId = useId();
+  const goalBytes = useMemo(() => new TextEncoder().encode(goal).byteLength, [goal]);
+  const goalProblem = !goal.trim() ? "missions.create.goalEmpty"
+    : goalBytes > MISSION_TEXT_MAX_BYTES ? "missions.create.goalTooBig" : null;
   const composing = useRef(false);
   const [templates, setTemplates] = useState<TeamTemplate[] | null>(null);
   const [templateRefresh, setTemplateRefresh] = useState(0);
@@ -187,6 +205,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   /** 리뷰 포함(true)/생략(false). null이면 고른 팀을 따른다. */
   const [reviewChoice, setReviewChoice] = useState<boolean | null>(restoredDraft?.reviewChoice ?? null);
   const submitReasonId = useId();
+  const requirementsSection = useRef<HTMLDetailsElement>(null);
+  const pendingRequirementFocus = useRef<number | null>(null);
+  const verificationErrorId = useId();
   const reviewGroupName = useId();
   /** 검토 방식 라디오를 화살표로 옮겼다(포인터를 누르면 풀린다) — WebKit은 이때 :focus-visible을 주지 않는다. */
   const [reviewArrowed, setReviewArrowed] = useState(false);
@@ -203,18 +224,37 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     return restoredDraft.requirements;
   });
   const [maxParallel, setMaxParallel] = useState(restoredDraft?.maxParallel ?? 4);
-  const [maxAttempts, setMaxAttempts] = useState(restoredDraft?.maxAttempts ?? 2);
+  const [maxAttempts, setMaxAttempts] = useState(() => clampAttempts(restoredDraft?.maxAttempts ?? 2));
   const [timeLimitMs, setTimeLimitMs] = useState(restoredDraft?.timeLimitMs ?? DEFAULT_TIME_LIMIT_MS);
   /** 분 입력의 편집 중 문자열 — 지우고 다시 쓰는 동안 값을 강제로 되돌리지 않는다. */
   const [timeLimitText, setTimeLimitText] = useState(restoredDraft?.timeLimitText ?? String(DEFAULT_TIME_LIMIT_MS / MINUTE_MS));
   const [costCap, setCostCap] = useState(restoredDraft?.costCap ?? "");
+  const cost = parseCostCap(costCap);
+  const costInput = useRef<HTMLInputElement>(null);
+  const costErrorId = useId();
   const [unknownCost, setUnknownCost] = useState<"block" | "allow_with_notice" | null>(restoredDraft?.unknownCost ?? null);
   const [allowNetwork, setAllowNetwork] = useState(restoredDraft?.allowNetwork ?? false);
   const [autoPlan, setAutoPlan] = useState(restoredDraft?.autoPlan ?? true);
   const [submitting, setSubmitting] = useState(false);
+  const createInFlight = useRef(false);
   /** 제출 중인 일이 이미 만든 작업의 다시 시작인가(버튼 문구). */
   const [restarting, setRestarting] = useState(false);
-  const [validationError, setValidationError] = useState<MissionUiError | null>(null);
+  const [validationError, setValidationError] = useState<(MissionUiError & { field?: "costCap" }) | { field: "goal" } | null>(null);
+  const goalError = validationError?.field === "goal" ? goalProblem : null;
+  const costError = validationError?.field === "costCap" ? validationError : null;
+  useEffect(() => {
+    if (validationError?.field !== "goal") return;
+    if (goalError) goalInput.current?.focus();
+    else setValidationError(null);
+  }, [validationError, goalError]);
+  // 오류 설명이 연결된 뒤 접힌 실행 설정을 열고, 같은 값으로 다시 제출해도 해당 칸으로 돌아간다.
+  useEffect(() => {
+    if (!costError) return;
+    const field = costInput.current;
+    const section = field?.closest("details");
+    if (section) section.open = true;
+    field?.focus();
+  }, [costError]);
   const [startError, setStartError] = useState<MissionUiError | null>(null);
   /** create는 성공했고 start만 남은 상태(재시도 대상) — 이 동안 새 작업을 만들지 않는다. */
   const [createdMission, setCreatedMission] = useState<CreatedMissionDraft | null>(restoredDraft?.createdMission ?? null);
@@ -409,8 +449,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     selectedTemplate !== null && !selectedTemplate.role_bindings.some((entry) => entry.role === "integrator");
   const bindingReady = selectedTemplate !== null && configuredBindings !== null && bindingError === null;
 
-  const goalBytes = useMemo(() => new TextEncoder().encode(goal).byteLength, [goal]);
   const verificationSupported = repository?.verification_supported !== false;
+  // Keep a missing selection visible so it can be cleared even if the new repository has no commands.
+  const unavailableVerifications = new Set(
+    repository && verificationSupported
+      ? requirements.map(item => item.verificationId).filter(id => id && !commands.some(command => command.id === id))
+      : [],
+  );
 
   // 이 OS에서 검증 명령을 실행할 수 없는 저장소를 새로 확인하면 조건을 사용자 확인으로 바꿔 둔다.
   const verificationDefaultsFor = useRef<string | null>(null);
@@ -457,7 +502,17 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const teamSelect = useRef<HTMLSelectElement>(null);
+  const focusFirstTeam = useRef(false);
+  useEffect(() => {
+    if (!focusFirstTeam.current) return;
+    focusFirstTeam.current = false;
+    // 첫 팀을 만들면 빠른 설정 버튼이 사라진다. 사용자가 다른 곳으로 옮긴 초점은 유지한다.
+    if (document.activeElement === document.body) teamSelect.current?.focus();
+  }, [templates]);
+
   const onTeamCreated = (template: TeamTemplate) => {
+    focusFirstTeam.current = templates?.length === 0;
     setTemplates((list) => {
       const current = list ?? [];
       return current.some((candidate) => candidate.id === template.id)
@@ -485,16 +540,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   };
 
   const submit = async () => {
-    // 이미 만든 작업이 시작을 기다리면 새로 만들지 않는다(중복 생성 방지).
-    if (createdRef.current) return;
+    // 버튼이 비활성화되기 전 연속 클릭과 이미 생성된 작업의 중복 제출을 막는다.
+    if (createInFlight.current || createdRef.current) return;
     setValidationError(null);
     setStartError(null);
-    if (goal.trim().length === 0) {
-      setValidationError(inputError(t("missions.create.goalEmpty")));
-      return;
-    }
-    if (goalBytes > MISSION_TEXT_MAX_BYTES) {
-      setValidationError(inputError(t("missions.create.goalTooBig")));
+    if (goalProblem) {
+      setValidationError({ field: "goal" });
       return;
     }
     const client = getMissionClient();
@@ -502,12 +553,15 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       setValidationError(inputError(t("missions.sync.noClient")));
       return;
     }
+    createInFlight.current = true;
     setSubmitting(true);
     try {
       if (!selectedTemplate || !bindingReady || missingRoles.length) throw new CreateInputError(t("missions.create.teamRequired"));
       if (followUp.kind === "loading") throw new CreateInputError(t("missions.create.submitReason.followUpChecking"));
-      let cost: string | null;
-      try { cost = dollarsToMicros(costCap); } catch { throw new CreateInputError(t("missions.create.costInvalid")); }
+      if (cost === undefined) {
+        setValidationError({ ...inputError(t("missions.create.costInvalid")), field: "costCap" });
+        return;
+      }
       // 제출이 저장소를 직접 다시 확인한다 — 앞서 떠 있던 확인(입력을 벗어날 때 등)의 진행·오류 표시는 버린다.
       checkSeq.current += 1;
       setCheckingRepository(false);
@@ -520,7 +574,6 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       if (dirtyBase && !includeUncommitted) throw new CreateInputError(t("missions.create.repoDirty"));
       const canVerify = inspected.info.verification_supported !== false;
       const templatePolicy = selectedTemplate.policy;
-      const goalRef = await uploadTextArtifact(client, goal);
       const writtenRequirements: Requirement[] = requirements
         .filter((requirement) => requirement.text.trim().length > 0)
         .map((requirement) => ({
@@ -544,8 +597,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
               },
             ];
       if (requirementList.some(requirement => requirement.verification_ids.some(id => !inspected.commands.some(command => command.id === id)))) {
-        throw new CreateInputError(t("missions.create.verificationInvalid"));
+        const section = requirementsSection.current;
+        if (section) {
+          section.open = true;
+          section.scrollIntoView?.({ block: "start" });
+        }
+        return;
       }
+      const goalRef = await uploadTextArtifact(client, goal);
       const title = goal.trim().split(/\r?\n/)[0].slice(0, 48) || t("missions.tabTitle");
       const created: MutationResult = await client.missionCreate({
         request_id: newRequestId(),
@@ -611,6 +670,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     } catch (cause) {
       setValidationError(describeError(t, cause));
     } finally {
+      createInFlight.current = false;
       setSubmitting(false);
     }
   };
@@ -696,14 +756,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   // 팀이 하나도 없거나 고른 팀의 역할 연결이 모자라면 이 자리에서 바로 팀을 만들게 한다.
   const showQuickSetup =
     quickSetupClient !== null && templateError === null && templates !== null && (templates.length === 0 || missingRoles.length > 0);
-  let costSummary: string;
-  try {
-    costSummary = dollarsToMicros(costCap) === null
+  const costSummary = cost === undefined
+    ? t("missions.create.costCapInvalidSummary")
+    : cost === null
       ? t("missions.create.costCapNone")
       : t("missions.create.costCapSummary", { cap: costCap.trim().replace(/^\$\s*/, "") });
-  } catch {
-    costSummary = t("missions.create.costCapInvalidSummary");
-  }
   const runSettingsSummary = t("missions.create.runSettingsSummary", {
     parallel: maxParallel,
     attempts: maxAttempts,
@@ -765,12 +822,15 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       <label className="mission-create-field">
         <span>{t("missions.create.taskPrompt")}</span>
         <textarea
+          ref={goalInput}
           autoFocus
           rows={5}
           value={goal}
           disabled={submitting}
           placeholder={t("missions.create.goalPlaceholder")}
           data-testid="create-goal"
+          aria-invalid={goalError ? true : undefined}
+          aria-describedby={goalError ? goalErrorId : undefined}
           onChange={(e) => setGoal(e.target.value)}
         />
         {goalBytes >= MISSION_TEXT_MAX_BYTES * GOAL_BYTES_WARNING_RATIO ? (
@@ -779,6 +839,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           </small>
         ) : null}
       </label>
+      {goalError ? (
+        <div className="mission-create-notice" data-testid="create-error" id={goalErrorId}>
+          <MissionErrorNotice error={inputError(t(goalError))} />
+        </div>
+      ) : null}
 
       <details className="mission-create-section mission-create-location" open={locationOpen} onToggle={(event) => setLocationOpen(event.currentTarget.open)} data-testid="create-location">
         <summary>{t("missions.create.repo")} · {repositoryPath || t("missions.create.chooseFolder")}</summary>
@@ -899,6 +964,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           <p className="muted">{t("missions.create.teamEmpty")}</p>
         ) : (
           <select
+            ref={teamSelect}
             aria-label={t("missions.create.team")}
             value={templateId ?? ""}
             disabled={submitting}
@@ -958,13 +1024,18 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         ) : null}
       </div>
 
-      <details className="mission-create-section" data-testid="create-requirements">
+      <details ref={requirementsSection} className="mission-create-section" data-testid="create-requirements">
         <summary>
           {t("missions.create.requirements")}{" "}
           <span className="muted mission-create-section-values">{t("missions.create.optional")}</span>
         </summary>
         <p className="muted" data-testid="create-goal-hint">{t("missions.create.goalRequirementHint")}</p>
         <div className="mission-create-field">
+          {unavailableVerifications.size > 0 ? (
+            <p id={verificationErrorId} className="mission-create-warning" role="alert">
+              {t("missions.create.verificationInvalid")}
+            </p>
+          ) : null}
           {!verificationSupported ? (
             <p className="mission-create-warning" role="status" data-testid="create-verification-unsupported">
               {t("missions.create.verificationUnsupportedOs")}
@@ -975,6 +1046,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
               <input
                 type="text"
                 className="mission-requirement-text"
+                ref={field => {
+                  if (!field || pendingRequirementFocus.current !== requirement.key) return;
+                  pendingRequirementFocus.current = null;
+                  field.focus();
+                }}
                 placeholder={t("missions.create.requirementText")}
                 value={requirement.text}
                 disabled={submitting}
@@ -991,10 +1067,17 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
                 value={verificationSupported ? requirement.verificationId : ""}
                 disabled={submitting || !repository || !verificationSupported}
                 aria-label={`${t("missions.create.requirementVerification")} ${index + 1}`}
+                aria-invalid={unavailableVerifications.has(requirement.verificationId) || undefined}
+                aria-describedby={unavailableVerifications.has(requirement.verificationId) ? verificationErrorId : undefined}
                 data-testid={`create-req-verification-${index}`}
                 onChange={(e) => setRequirements(list => list.map(item => item.key === requirement.key ? {...item, verificationId: e.target.value} : item))}
               >
-                <option value="">{t("missions.create.noVerification")}</option>
+                {unavailableVerifications.has(requirement.verificationId) ? (
+                  <>
+                    <option value={requirement.verificationId} disabled>{t("missions.create.verificationUnavailable")}</option>
+                    <option value="">{t("missions.create.clearVerification")}</option>
+                  </>
+                ) : <option value="">{t("missions.create.noVerification")}</option>}
                 {verificationSupported ? commands.map(command => <option key={command.id} value={command.id}>{command.title}</option>) : null}
               </select>
               <label className="mission-requirement-human">
@@ -1016,12 +1099,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           <button
             type="button"
             disabled={submitting}
-            onClick={() =>
+            onClick={() => {
+              const key = requirementKeySeed++;
+              pendingRequirementFocus.current = key;
               setRequirements((list) => [
                 ...list,
-                { key: requirementKeySeed++, text: "", verificationId: "", human: !verificationSupported },
-              ])
-            }
+                { key, text: "", verificationId: "", human: !verificationSupported },
+              ]);
+            }}
             data-testid="create-add-req"
           >
             {t("missions.create.addRequirement")}
@@ -1086,10 +1171,10 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             <input
               type="number"
               min={1}
-              max={10}
+              max={MAX_ATTEMPTS_PER_TASK}
               value={maxAttempts}
               disabled={submitting}
-              onChange={(e) => setMaxAttempts(Math.max(1, Number(e.target.value) || 1))}
+              onChange={(e) => setMaxAttempts(clampAttempts(Number(e.target.value)))}
             />
           </label>
           <label>
@@ -1121,12 +1206,18 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           <label>
             <span>{t("missions.create.costCap")}</span>
             <input
+              ref={costInput}
               type="text"
               value={costCap}
               disabled={submitting}
               placeholder="5.00"
               data-testid="create-cost-cap"
-              onChange={(e) => setCostCap(e.target.value)}
+              aria-invalid={costError ? true : undefined}
+              aria-describedby={costError ? costErrorId : undefined}
+              onChange={(e) => {
+                setCostCap(e.target.value);
+                if (costError && parseCostCap(e.target.value) !== undefined) setValidationError(null);
+              }}
             />
           </label>
           <label>
@@ -1159,8 +1250,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
 
       </details>
 
-      {validationError ? (
-        <div className="mission-create-notice" data-testid="create-error">
+      {validationError && validationError.field !== "goal" ? (
+        <div className="mission-create-notice" data-testid="create-error" id={costError ? costErrorId : undefined}>
           <MissionErrorNotice error={withSupportedActions(validationError, DIALOG_ACTIONS)} onAction={onErrorAction} />
         </div>
       ) : null}

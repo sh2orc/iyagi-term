@@ -17,10 +17,10 @@ export interface ArtifactTextState {
 }
 
 /**
- * artifact 본문을 화면 수명 캐시(bodyCache)로 읽는다. ref가 바뀌면 다시
- * 읽는다 — 캐시가 같은 artifact의 재읽기를 흡수한다(05 §4).
+ * artifact 본문을 화면 수명 캐시(bodyCache)로 읽는다. 같은 본문을 읽다가
+ * 실패하면 호출부에서 retryKey를 바꿔 다시 요청할 수 있다.
  */
-export function useArtifactText(ref: ArtifactRef | null): ArtifactTextState {
+export function useArtifactText(ref: ArtifactRef | null, retryKey = 0): ArtifactTextState {
   const artifactId = ref?.id ?? null;
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
   const [result, setResult] = useState<{ id: string; client: NonNullable<typeof client>; value: ArtifactTextState } | null>(null);
@@ -42,7 +42,7 @@ export function useArtifactText(ref: ArtifactRef | null): ArtifactTextState {
     };
     // bytes는 같은 artifact에서 변하지 않는다. 다른 client의 같은 ID는 별도 본문이다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifactId, client]);
+  }, [artifactId, client, retryKey]);
 
   if (result && result.id === artifactId && result.client === client) return result.value;
   return { text: artifactId === null ? "" : null, error: artifactId !== null && client === null };

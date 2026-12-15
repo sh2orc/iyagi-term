@@ -71,20 +71,22 @@ export function RolloutStatus({ book, labelFor, busy, run, paused }: {
   const decision = book.history.find(item => item.version === pilot.candidate)?.decision;
   const stopReason = reason && ["manual", "restart", "errors", "rejections"].includes(reason)
     ? t(`automation.roll.${reason}`) : "";
-  const deadline = new Date(pilot.started_at_ms + plan.observe_seconds * 1000).toLocaleString(language);
+  // 서머타임 종료로 현지 시각이 반복될 수 있어 각 시점의 UTC 오프셋을 함께 표시한다.
+  const formatTime = (ms: number) => new Date(ms).toLocaleString(language, { timeZoneName: "longOffset" });
+  const deadline = pilot.started_at_ms + plan.observe_seconds * 1000;
   return <section className="automation-rollout" aria-label={t("automation.roll.title")}>
     <h3>{t("automation.roll.title")} · v{pilot.stable} → v{pilot.candidate}</h3>
     <p aria-live="polite" aria-atomic="true">
       <strong>{t(`automation.roll.${phase}`)}</strong> {stopReason}
       {observing && paused && t("automation.roll.paused")}
-      {observing && !plan.auto && (pilot.ready ? t("automation.roll.ready") : t("automation.roll.wait", { time: deadline }))}
+      {observing && !plan.auto && (pilot.ready ? t("automation.roll.ready") : t("automation.roll.wait", { time: formatTime(deadline) }))}
     </p>
     {book.candidate_policy && <p>v{pilot.candidate} · {auditText(book.candidate_policy.model)}
       {" · "}{/[@?#]/.test(book.candidate_policy.base_url) ? "[redacted]" : auditText(book.candidate_policy.base_url)}
       {" · "}{t(`automation.ver.value.${book.candidate_policy.threshold}`)}</p>}
     {book.candidate_policy?.safety && <p>{policySummary(book.candidate_policy.safety, t)}</p>}
     <p>{t("automation.roll.cohort")} · {plan.sessions.map(id => auditText(labelFor(id)) + " · " + auditText(id).slice(-8)).join(", ")}</p>
-    <p>{t("automation.roll.changed", { time: new Date(pilot.changed_at_ms).toLocaleString(language) })}</p>
+    <p>{t("automation.roll.changed", { time: formatTime(pilot.changed_at_ms) })}</p>
     <p>{t("automation.roll.guard", { errors: plan.max_errors, rejects: plan.max_rejections, seconds: plan.observe_seconds })}</p>
     {observing && <button type="button" disabled={busy} onClick={() => run("stop")}>{t("automation.roll.stop")}</button>}
     {decision && <DecisionReport live={observing} decision={decision} />}

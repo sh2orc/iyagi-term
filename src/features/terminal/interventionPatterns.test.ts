@@ -7,6 +7,21 @@ import {
 } from "./interventionPatterns";
 
 describe("detectInterventionPattern", () => {
+  it("긴 출력에 승인 단어가 반복돼도 같은 줄의 물음표만 승인 요청으로 본다", () => {
+    const log = '{"action":"allow","result":"승인"},'.repeat(1800);
+    expect(detectInterventionPattern(log)).toBeNull();
+    expect(detectInterventionPattern(log + "\n?")).toBeNull();
+    expect(detectInterventionPattern(log + "\nAllow access?")).toBe("permission");
+    expect(detectInterventionPattern(log + "\n허용할까요?")).toBe("permission");
+  });
+
+  it("URL 뒤의 반복 로그는 무시하고 같은 줄에서 승인 단어 뒤에 오는 물음표만 감지한다", () => {
+    const log = 'GET /rules?limit=200\n' + '{"action":"allow","result":"승인"},'.repeat(150);
+    expect(detectInterventionPattern(log + "\r?\u2028허용\u2029?")).toBeNull();
+    expect(detectInterventionPattern("? " + log.replace("\n", " "))).toBeNull();
+    expect(detectInterventionPattern(log + "\nRetry? Allow access?")).toBe("permission");
+  });
+
   it("승인 문구를 permission으로 분류한다", () => {
     expect(detectInterventionPattern("Do you want to proceed? (y/n)")).toBe("permission");
     expect(detectInterventionPattern("Claude needs your permission to use Bash")).toBe("permission");

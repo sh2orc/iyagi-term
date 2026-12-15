@@ -116,6 +116,7 @@ export function reportsMcodeStatusProtocol(raw: string): boolean {
  * 잘린 보고는 읽지 않는다 — 다음 청크에서 꼬리와 이어져 읽힌다.
  */
 export function parseMcodeProgramStatus(raw: string): McodeProgramStatus | null {
+  if (!raw.includes("\u001b]7501;")) return null;
   /* eslint-disable no-control-regex -- Terminal protocol parsing requires literal control byte ranges. */
   const reports = raw.matchAll(/\u001b\]7501;([^\u0007\u001b]*)(?:\u0007|\u001b\\)/g);
   /* eslint-enable no-control-regex */
@@ -146,7 +147,8 @@ export function parseMcodeProgramStatus(raw: string): McodeProgramStatus | null 
  * 확정한다. 잘린 값은 다음 청크에서 이어 붙어 다시 보인다.
  */
 export function parseMcodeStatusLine(raw: string, options: McodeStatusOptions = {}): McodeStatus | null {
-  if (!raw.includes(MODEL_MARK)) return null;
+  // 확인되지 않은 pane은 구분자 없는 한 줄을 상태줄로 인정하지 않는다 — ANSI 정규화 전에 거른다.
+  if (!raw.includes(MODEL_MARK) || (options.trusted !== true && !raw.includes(SEGMENT_JOIN))) return null;
   const marked = raw.replace(ANSI, (match) => (SGR.test(match) ? INLINE : BOUNDARY));
   const at = marked.lastIndexOf(MODEL_MARK);
   if (at < 0) return null;

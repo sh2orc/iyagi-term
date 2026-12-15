@@ -106,6 +106,18 @@
   margin: 4px 0;
 }
 
+.profile-form .env-editor .env-row input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.env-error {
+  width: 100%;
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .env-secret-note {
   width: 100%;
   margin: 0;
@@ -159,6 +171,8 @@
   margin: 2px 0;
 }
 
-.managed-cwd-hint {
+.managed-cwd-hint,
+.argv-fixed pre,
+.argv-editor code {
   overflow-wrap: anywhere;
 }

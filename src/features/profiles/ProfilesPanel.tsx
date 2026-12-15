@@ -6,7 +6,7 @@
  *   <ProfilesPanel probe={probe} capabilities={snapshot.capabilities} />
  */
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useI18n } from "../../i18n";
 import type { SystemProbe } from "./probeTypes";
@@ -28,6 +28,33 @@ export interface ProfilesPanelProps {
 
 const DELETE_CONFIRM_MS = 4_000;
 
+const ProfileRow = memo(function ProfileRow({ profile: p, confirming, t, onEdit, onDelete }: {
+  profile: LaunchProfile;
+  confirming: boolean;
+  t: ReturnType<typeof useI18n>["t"];
+  onEdit: (id: string) => void;
+  onDelete: (profile: LaunchProfile, confirming: boolean) => void;
+}) {
+  return (
+    <li className="profile-list-item">
+      <span className="workload-title">{p.label}</span>
+      <span className="muted">{CLI_KIND_LABELS[p.descriptor.kind]}</span>
+      <code title={p.descriptor.program}>{p.descriptor.program || t("profile.programUnset")}</code>
+      <span className="muted">{versionProbeText(p.descriptor.detected_version === null ? { status: "unavailable", value: null } : { status: "value", value: p.descriptor.detected_version })}</span>
+      <button type="button" aria-label={t("profile.editAria", { label: p.label })} onClick={() => onEdit(p.id)}>
+        {t("profile.edit")}
+      </button>
+      <button
+        type="button"
+        aria-label={t(confirming ? "profile.deleteConfirmAria" : "profile.deleteAria", { label: p.label })}
+        onClick={() => onDelete(p, confirming)}
+      >
+        {t(confirming ? "profile.deleteConfirm" : "profile.delete")}
+      </button>
+    </li>
+  );
+});
+
 export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   const { t } = useI18n();
   const profiles = useProfilesStore((s) => s.profiles);
@@ -38,6 +65,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   // 한 번 눌러 바로 지우면 경로·환경 변수·정책이 확인도 되돌리기도 없이 사라졌다(바로 옆이 "편집") —
   // 자동 입력 규칙처럼 한 번 더 눌러야 지운다. 잠시 뒤 원래대로 돌아간다.
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [failedDelete, setFailedDelete] = useState<LaunchProfile | null>(null);
   useEffect(() => {
     if (confirmDelete === null) return;
     const timer = setTimeout(() => setConfirmDelete(null), DELETE_CONFIRM_MS);
@@ -45,6 +73,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   }, [confirmDelete]);
   const [creating, setCreating] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [exportFailed, setExportFailed] = useState(false);
   const [appliedImport, setAppliedImport] = useState<{ filename: string; count: number } | null>(null);
   const [preview, setPreview] = useState<{ filename: string; count: number; text: string } | null>(null);
   const latestFile = useRef(0);
@@ -53,6 +82,24 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   const editing: LaunchProfile | null = useProfilesStore((s) =>
     editingId ? s.profileById(editingId) : null,
   );
+
+  const edit = useCallback((id: string) => {
+    setCreating(false);
+    setEditingId(id);
+  }, []);
+  const handleDelete = useCallback((profile: LaunchProfile, confirming: boolean) => {
+    if (!confirming) {
+      setConfirmDelete(profile.id);
+      return;
+    }
+    setConfirmDelete(null);
+    if (!removeProfile(profile.id)) {
+      setFailedDelete(profile);
+      return;
+    }
+    setFailedDelete(null);
+    setEditingId(current => current === profile.id ? null : current);
+  }, [removeProfile]);
 
   const onImportFile = async (file: File | null): Promise<void> => {
     if (!file) return;
@@ -69,6 +116,14 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
     }
   };
 
+  const restoreDefaults = (): void => {
+    const store = useProfilesStore.getState();
+    if (store.profiles.length > 0) return;
+    const result = store.resetToDefaults();
+    setAppliedImport(null);
+    setImportError(result.ok ? null : result.error);
+  };
+
   const applyImport = (): void => {
     if (!preview) return;
     const result = importJson(preview.text);
@@ -79,22 +134,26 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
     setImportError(null);
     setAppliedImport({ filename: preview.filename, count: preview.count });
     setPreview(null);
+    // 백업에 같은 ID가 있어도 교체 전의 삭제 확인을 이어받지 않는다.
+    setConfirmDelete(null);
     setEditingId(null);
     setCreating(false);
   };
 
   const onExport = (): void => {
-    const text = exportJson();
+    let url: string | undefined;
     try {
-      const blob = new Blob([text], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
+      const blob = new Blob([exportJson()], { type: "application/json" });
+      url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
       a.download = "iyagi.profiles.v1.json";
       a.click();
-      URL.revokeObjectURL(url);
+      setExportFailed(false);
     } catch {
-      // 브라우저가 아닌 환경(테스트)에서는 다운로드를 건너뛴다.
+      setExportFailed(true);
+    } finally {
+      if (url) URL.revokeObjectURL(url);
     }
   };
 
@@ -103,36 +162,23 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
       <h2>{t("profile.panel.title")}</h2>
       <ul className="profile-list">
         {profiles.map((p) => (
-          <li key={p.id} className="profile-list-item">
-            <span className="workload-title">{p.label}</span>
-            <span className="muted">{CLI_KIND_LABELS[p.descriptor.kind]}</span>
-            <code title={p.descriptor.program}>{p.descriptor.program || t("profile.programUnset")}</code>
-            <span className="muted">{versionProbeText(p.descriptor.detected_version === null ? { status: "unavailable", value: null } : { status: "value", value: p.descriptor.detected_version })}</span>
-            <button type="button" aria-label={t("profile.editAria", { label: p.label })} onClick={() => { setCreating(false); setEditingId(p.id); }}>
-              {t("profile.edit")}
-            </button>
-            <button
-              type="button"
-              aria-label={t(confirmDelete === p.id ? "profile.deleteConfirmAria" : "profile.deleteAria", { label: p.label })}
-              onClick={() => {
-                if (confirmDelete !== p.id) {
-                  setConfirmDelete(p.id);
-                  return;
-                }
-                setConfirmDelete(null);
-                if (removeProfile(p.id) && editingId === p.id) setEditingId(null);
-              }}
-            >
-              {t(confirmDelete === p.id ? "profile.deleteConfirm" : "profile.delete")}
-            </button>
-          </li>
+          <ProfileRow key={p.id} profile={p} confirming={confirmDelete === p.id}
+            t={t} onEdit={edit} onDelete={handleDelete} />
         ))}
         {profiles.length === 0 ? <li className="muted">{t("profile.empty")}</li> : null}
       </ul>
+      {failedDelete && profiles.includes(failedDelete) && (
+        <p className="workload-notice notice-warn" role="alert">{t("profile.error.importSave")}</p>
+      )}
       <div className="modal-actions">
         <button type="button" onClick={() => { setEditingId(null); setCreating(true); }}>
           {t("profile.new")}
         </button>
+        {profiles.length === 0 && !creating && !preview ? (
+          <button type="button" onClick={restoreDefaults}>
+            {t("profile.restoreDefaults")}
+          </button>
+        ) : null}
         <button type="button" onClick={onExport}>
           {t("profile.exportJson")}
         </button>
@@ -151,6 +197,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
           }}
         />
       </div>
+      {exportFailed && <p className="workload-notice notice-warn" role="alert">{t("profile.error.exportFailed")}</p>}
       {preview ? (
         <div className="workload-notice notice-warn" role="group" aria-label={t("profile.importJson")}>
           <p role="status">{t("profile.importPreview", { file: preview.filename, current: profiles.length, incoming: preview.count })}</p>

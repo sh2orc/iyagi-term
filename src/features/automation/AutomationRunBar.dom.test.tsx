@@ -36,6 +36,25 @@ function mount() {
   return { host, render, heading, onStop, onReview };
 }
 
+it("현재 작성 중인 터미널만 세고 한 곳만 남으면 이전 개수를 지운다", () => {
+  const { host, render } = mount();
+  const current = rule("batch");
+  const target = current.targets[0];
+  const status = () => host.querySelector(".automation-run-status strong")?.textContent;
+  render([{ ...current, targets: [
+    target,
+    { ...target, session_id: "second" },
+    { ...target, session_id: "finished", phase: "done" },
+    { ...target, session_id: "idle", in_flight: false },
+    { ...target, session_id: "other", reason_code: "other" },
+  ] }]);
+  expect(status()).toBe("AI 작성 중 · 터미널 2개");
+  act(() => useI18nStore.setState({ language: "en" }));
+  expect(status()).toBe("AI writing · 2 terminals");
+  render([current]);
+  expect(status()).toBe("AI writing");
+});
+
 it("선택한 규칙을 목록 순서와 무관하게 유지하고 표시된 버전으로만 검토 전환한다", () => {
   const { host, render, heading, onStop, onReview } = mount();
   const a = rule("first");

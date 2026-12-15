@@ -3,7 +3,7 @@ import type { Finding } from "../../generated/Finding";
 import { FindingReview } from "./FindingReview";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
-import { click, fakeMission, fakeRef, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue } from "./testSupport";
+import { click, fakeMission, fakeRef, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue, uploadMockText } from "./testSupport";
 
 vi.mock("./artifactUpload", async original => ({ ...await original<typeof import("./artifactUpload")>(), uploadTextArtifact: vi.fn() }));
 
@@ -21,6 +21,133 @@ function setup() {
   const props = { mission, finding, disabled: false, onRefresh };
   return { client, props, reference, resolve };
 }
+
+it("리뷰 지적 본문 조회가 다시 실패해도 해제 사유를 유지하고 재시도로 근거를 복구한다", async () => {
+  const { client, props, resolve } = setup();
+  const evidence = await uploadMockText(client, "응답 필드가 누락됩니다.");
+  const finding = { ...props.finding, evidence_ref: evidence };
+  const read = vi.spyOn(client, "artifactRead")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new Error("timeout"));
+  const ui = renderUi(<FindingReview {...props} finding={finding} />);
+  const retry = () => [...ui.container.querySelectorAll("button")].find(button => button.textContent === t("missions.finding.retryEvidence"));
+  const body = () => ui.container.querySelector(".mission-finding-body")!;
+  const field = () => ui.container.querySelector("textarea")!;
+  try {
+    await flushAsync();
+    expect(body().textContent).toBe(t("missions.finding.bodyError"));
+    setValue(field(), "작성 중인 해제 사유");
+    ui.rerender(<FindingReview {...props} mission={{ ...props.mission, revision: "6" }} finding={{ ...finding }} />);
+    await flushAsync();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(retry()).toBeDefined();
+    retry()!.focus();
+    click(retry()!);
+    expect(retry()).toBeUndefined();
+    expect(body().getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=finding-review]"));
+    await flushAsync();
+    expect(body().textContent).toBe(t("missions.finding.bodyError"));
+    expect(field().value).toBe("작성 중인 해제 사유");
+
+    click(retry()!);
+    await flushAsync();
+    expect(read.mock.calls.map(([params]) => params.artifact_id)).toEqual([evidence.id, evidence.id, evidence.id]);
+    expect(body().textContent).toBe("응답 필드가 누락됩니다.");
+    expect(retry()).toBeUndefined();
+    expect(field().value).toBe("작성 중인 해제 사유");
+    expect(uploadTextArtifact).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(props.onRefresh).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it.each(["ko", "en"] as const)("%s 리뷰 지적 본문 중 선택한 해제 사유만 다시 조회한다", async language => {
+  useI18nStore.setState({ language });
+  const { client, props } = setup();
+  const evidence = await uploadMockText(client, "검토 근거");
+  const reason = await uploadMockText(client, "이전 버전에서만 발생합니다.");
+  const read = vi.spyOn(client, "artifactRead")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new Error("offline"));
+  const finding: Finding = { ...props.finding, resolution: "dismissed", evidence_ref: evidence, resolution_ref: reason };
+  const ui = renderUi(<FindingReview {...props} finding={finding} />);
+  try {
+    await flushAsync();
+    const buttons = [...ui.container.querySelectorAll("button")];
+    expect(buttons.map(button => button.textContent)).toEqual([t("missions.finding.retryEvidence"), t("missions.finding.retryReason")]);
+    click(buttons.find(button => button.textContent === t("missions.finding.retryReason"))!);
+    await flushAsync();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read.mock.calls[2][0].artifact_id).toBe(reason.id);
+    expect([...ui.container.querySelectorAll(".mission-finding-body")].map(node => node.textContent))
+      .toEqual([t("missions.finding.bodyError"), "이전 버전에서만 발생합니다."]);
+  } finally { ui.unmount(); }
+});
+
+it("결과 화면을 나갔다 돌아오면 해당 지적의 해제 사유 초안만 복원하고 직접 지운 내용은 되살리지 않는다", () => {
+  const { props, resolve } = setup();
+  const ui = renderUi(<FindingReview {...props} />);
+  const field = () => ui.container.querySelector<HTMLTextAreaElement>('[data-testid="finding-reason"]')!;
+  const draft = "  첫 줄의 근거\n두 번째 줄은 작성 중  ";
+  setValue(field(), draft);
+  for (const other of [
+    { ...props, finding: { ...props.finding, id: "another-finding" } },
+    { ...props, mission: { ...props.mission, candidate_id: "other-candidate" }, finding: { ...props.finding, candidate_id: "other-candidate" } },
+    { ...props, mission: { ...props.mission, id: "other-mission" }, finding: { ...props.finding, mission_id: "other-mission" } },
+  ]) {
+    ui.rerender(<div />);
+    ui.rerender(<FindingReview {...other} />);
+    expect(field().value).toBe("");
+  }
+  ui.rerender(<div />);
+  ui.rerender(<FindingReview {...props} mission={{ ...props.mission, revision: "6" }} />);
+  expect(field().value).toBe(draft);
+  setValue(field(), "");
+  ui.rerender(<div />);
+  ui.rerender(<FindingReview {...props} />);
+  expect(field().value).toBe("");
+  expect(uploadTextArtifact).not.toHaveBeenCalled();
+  expect(resolve).not.toHaveBeenCalled();
+  ui.unmount();
+});
+
+it("해제 사유 저장 중 화면을 다시 열어도 중복 전송을 막고 실패한 초안은 재시도 성공 후에만 비운다", async () => {
+  const { props, resolve } = setup();
+  let fail!: (error: Error) => void;
+  resolve.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+  const ui = renderUi(<FindingReview {...props} />);
+  const field = () => ui.container.querySelector<HTMLTextAreaElement>('[data-testid="finding-reason"]')!;
+  const button = () => ui.container.querySelector<HTMLButtonElement>('[data-testid="finding-dismiss"]')!;
+  const reopen = () => {
+    ui.rerender(<div />);
+    ui.rerender(<FindingReview {...props} />);
+  };
+  setValue(field(), "확인한 근거");
+  click(button());
+  await flushAsync();
+  reopen();
+  expect(field().disabled).toBe(true);
+  expect(button().disabled).toBe(true);
+  fail(new Error("receipt unavailable"));
+  await flushAsync();
+  expect(field().value).toBe("확인한 근거");
+  expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("receipt unavailable");
+  expect(button().disabled).toBe(false);
+  reopen();
+  click(button());
+  await flushAsync();
+  expect(resolve).toHaveBeenCalledTimes(2);
+  expect(resolve.mock.calls[1][0]).toEqual(resolve.mock.calls[0][0]);
+  expect(uploadTextArtifact).toHaveBeenCalledTimes(1);
+  reopen();
+  expect(ui.container.querySelector('[data-testid="finding-saved"]')).not.toBeNull();
+  expect(ui.container.querySelector('[data-testid="finding-reason"]')).toBeNull();
+  ui.rerender(<FindingReview {...props} finding={{ ...props.finding, resolution: "dismissed" }} />);
+  reopen();
+  expect(field().value).toBe("");
+  ui.unmount();
+});
 
 it.each(["ko", "en"] as const)("%s 근거를 같은 미션에 저장한 뒤 현재 지적을 해제한다", async language => {
   useI18nStore.setState({ language });

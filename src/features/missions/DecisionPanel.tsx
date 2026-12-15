@@ -193,7 +193,9 @@ const answerDrafts = new Map<string, string>();
 export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const { t, language } = useI18n();
   const decision = props.decision;
-  const question = useArtifactText(decision.question_ref);
+  const [questionRetry, setQuestionRetry] = useState(0);
+  const question = useArtifactText(decision.question_ref, questionRetry);
+  const productQuestionUnavailable = decision.kind === "product" && question.text === null;
   const approval = decision.kind === "approval" ? approvalText(question.text)?.trim() : null;
   const fileChange = fileChangeRequest(approval);
   const approvalUnavailable = decision.kind === "approval" && (!approval || fileChange?.details_available === false);
@@ -253,6 +255,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     : null;
   const trimmed = text.trim();
   const tooLarge = new TextEncoder().encode(trimmed).byteLength > DECISION_ANSWER_MAX_BYTES;
+  const freeAnswerDisabled = busy || closed || productQuestionUnavailable || !trimmed || tooLarge;
   const failureCode = failure ? run?.failure_code ?? null : null;
   const canChangeModel = !closed && task !== null && task.kind !== "verify"
     && (hasOption("change_model") || (failureCode !== null && MODEL_FAILURES.includes(failureCode)));
@@ -325,7 +328,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
 
   // ---------------------------------------------------------------- 전송
   const answer = async (optionId: string | null, withText: boolean) => {
-    if (optionId === "accept" && approvalUnavailable) return;
+    if (optionId === null && freeAnswerDisabled) return;
+    if (productQuestionUnavailable || (optionId === "accept" && approvalUnavailable)) return;
     lastAnswer.current = { optionId, withText };
     const client = getMissionClient();
     if (!client) {
@@ -384,7 +388,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   };
 
   const optionDisabled = (option: DecisionOption) =>
-    busy || closed
+    busy || closed || productQuestionUnavailable
     || (option.id === "accept" && approvalUnavailable)
     || (["revise", "retry_with_instruction", "replan", "change_model"].includes(option.id) && tooLarge)
     || (option.id === "change_model" && !task);
@@ -423,6 +427,14 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       <p id={`decision-question-${decision.id}`} className="mission-decision-situation" data-testid="decision-question">
         {situation}
       </p>
+      {productQuestionUnavailable && question.error && !closed ? (
+        <div className="mission-error-actions">
+          <button type="button" aria-describedby={`decision-question-${decision.id}`} data-testid="decision-question-retry"
+            onClick={() => setQuestionRetry((attempt) => attempt + 1)}>
+            {t("missions.error.action.retry")}
+          </button>
+        </div>
+      ) : null}
 
       {failure && failureLine ? (
         <p className="mission-decision-failure-line" data-testid="decision-failure-message">
@@ -555,7 +567,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           {tooLarge ? <span className="mission-area-error">{t("missions.error.reason.answerTooLarge")}</span> : null}
           {textMode === "answer" ? (
             <span>
-              <button type="button" className="primary" disabled={busy || !trimmed || tooLarge} onClick={() => void answer(null, true)} data-testid="decision-text-send">
+              <button type="button" className="primary" disabled={freeAnswerDisabled} onClick={() => void answer(null, true)} data-testid="decision-text-send">
                 {t(busy ? "missions.decision.pending" : "missions.decision.text.send")}
               </button>
               {!trimmed ? <span className="muted"> {t("missions.decision.text.required")}</span> : null}
@@ -630,7 +642,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         ) : null}
         {error ? (
           <MissionErrorNotice
-            error={withSupportedActions(error, task ? ["resync", "open_settings", "retry", "change_model"] : ["resync", "open_settings", "retry"])}
+            error={error.action === "retry" && noOptions && freeAnswerDisabled
+              ? { ...error, action: null }
+              : withSupportedActions(error, task ? ["resync", "open_settings", "retry", "change_model"] : ["resync", "open_settings", "retry"])}
             onRetry={() => {
               const last = lastAnswer.current;
               if (last) void answer(last.optionId, last.withText);

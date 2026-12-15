@@ -84,6 +84,31 @@
   border-color: var(--accent-strong);
 }
 
+.layout-group-order {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 10px 10px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.layout-group-order button {
+  min-width: 36px;
+  min-height: 26px;
+  padding: 0 8px;
+}
+
+.layout-move-notice {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .layout-group-head {
   display: flex;
   align-items: center;

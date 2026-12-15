@@ -60,6 +60,48 @@ function press(input: HTMLElement, key: string, init: KeyboardEventInit = {}) {
 
 const enter = (input: HTMLInputElement, init: KeyboardEventInit = {}) => press(input, "Enter", init);
 
+it("저장 공간 부족으로 설정 쓰기가 실패해도 입력을 유지하고 재입력 없이 다시 저장한다", async () => {
+  useWorkbenchStore.setState({ page: "settings" });
+  await mount("terminal");
+  const font = container.querySelector<HTMLInputElement>('[data-setting-id="fontFamily"] input')!;
+  const key = "iyagi.terminal-preferences.v1";
+  const original = localStorage;
+  let full = true;
+  const write = vi.fn((name: string, value: string) => {
+    if (name === key && full) throw new DOMException("full", "QuotaExceededError");
+    original.setItem(name, value);
+  });
+  vi.stubGlobal("localStorage", { getItem: original.getItem.bind(original), setItem: write });
+  try {
+    act(() => {
+      font.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(font, "Consolas");
+      font.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => font.blur());
+    expect(write).toHaveBeenCalledWith(key, expect.any(String));
+    expect(font.value).toBe("Consolas");
+    const header = container.querySelector(".settings-header")!;
+    expect(header.querySelector('[role="alert"]')).not.toBeNull();
+    expect(header.textContent).not.toContain(t("settings.applied"));
+    const retry = header.querySelector<HTMLButtonElement>('[role="alert"] button')!;
+    retry.focus();
+    act(() => retry.click());
+    expect(header.querySelector('[role="alert"]')).not.toBeNull();
+    expect(document.activeElement).toBe(retry);
+    full = false;
+    act(() => retry.click());
+    expect(header.querySelector('[role="alert"]')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(key)!).state.fontFamily).toBe("Consolas");
+    expect(document.activeElement?.id).toBe("settings-title");
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => { document.activeElement!.dispatchEvent(escape); });
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+  } finally {
+    vi.stubGlobal("localStorage", original);
+  }
+});
+
 it("여러 검색 결과에서 고른 설정에 초점을 옮기고, 같은 항목을 다시 골라도 바로 편집할 수 있다", async () => {
   await mount("general");
   await searchSettings("a");
@@ -134,6 +176,34 @@ it("사용법 검색은 접힌 안내의 제목에 초점을 두고, 클라이�
   expect(guide.open).toBe(false);
 });
 
+it("호환성 조회 실패 후 기본 표를 유지하며 같은 화면에서 현재 환경을 다시 불러온다", async () => {
+  const data = await client.systemSnapshot();
+  let resolve!: (value: typeof data) => void;
+  const pending = new Promise<typeof data>(done => { resolve = done; });
+  const snapshot = vi.spyOn(client, "systemSnapshot")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValueOnce(pending);
+  await mount("compatibility");
+  await openGroup("general");
+  await openGroup("compatibility");
+  const panel = container.querySelector(".settings-panel:not([hidden])")!;
+  expect(panel.textContent).toContain(t("settings.capabilitiesError"));
+  expect(panel.querySelectorAll("tbody tr")).toHaveLength(3);
+  const retry = [...panel.querySelectorAll("button")].find(b => b.textContent === t("settings.capabilitiesRetry"));
+  expect(retry).toBeDefined();
+  retry!.focus();
+  await act(async () => retry!.click());
+  expect(panel.textContent).toContain(t("settings.capabilitiesLoading"));
+  expect(panel.textContent).not.toContain(t("settings.capabilitiesError"));
+  act(() => retry!.click());
+  expect(snapshot).toHaveBeenCalledTimes(2);
+  await act(async () => resolve(data));
+  expect(panel.querySelectorAll("tbody tr")).toHaveLength(4);
+  expect(panel.textContent).not.toContain(t("settings.capabilitiesLoading"));
+  expect(panel.textContent).not.toContain(t("settings.capabilitiesError"));
+  expect(document.activeElement).toBe(panel.querySelector("h2"));
+});
+
 it("일반 설정에서는 다른 그룹의 조회를 시작하지 않고, AI 작업은 첫 방문에 한 번 조회한다", async () => {
   const snapshot = vi.spyOn(client, "systemSnapshot");
   const bindings = vi.spyOn(client, "bindingList");
@@ -151,6 +221,21 @@ it("일반 설정에서는 다른 그룹의 조회를 시작하지 않고, AI �
   await openGroup("missions");
   expect(bindings).toHaveBeenCalledTimes(1);
   expect(templates).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["managed.editProfile", "profiles"],
+  ["managed.compatMatrix", "compatibility"],
+] as const)("관리 실행에서 %s 링크로 이동한 뒤 설정을 다시 열어도 마지막 그룹을 유지한다", async (key, group) => {
+  await mount("run");
+  const link = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === t(key))!;
+  await act(async () => link.click());
+  expect(useWorkbenchStore.getState().settingsGroup).toBe(group);
+
+  act(() => root.unmount());
+  root = createRoot(container);
+  await act(async () => root.render(<SettingsPage client={client} platform="darwin" />));
+  expect(container.querySelector(".settings-panel:not([hidden])")?.getAttribute("aria-label")).toBe(t(`settings.${group}`));
 });
 
 it("관리 실행으로 바로 진입해도 그룹을 왕복하면 실행 인수와 최초 조회 결과를 유지한다", async () => {

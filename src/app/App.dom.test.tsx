@@ -49,6 +49,37 @@ it("retries a failed native home lookup and opens the workbench with the recover
   }
 });
 
+it("홈 폴더 조회가 지연되면 재시도를 제공하고 이전 요청의 늦은 응답은 무시한다", async () => {
+  vi.useFakeTimers();
+  let finishFirst!: (path: string) => void;
+  let finishRetry!: (path: string) => void;
+  vi.mocked(homeDir).mockClear()
+    .mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve; }))
+    .mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<App />));
+    expect(container.querySelector("button")).toBeNull();
+    act(() => { vi.advanceTimersByTime(5_000); });
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(t("app.startup.slowHome"));
+    const retry = container.querySelector("button");
+    expect(retry?.textContent).toBe(t("app.startup.retry"));
+    expect(homeDir).toHaveBeenCalledTimes(1);
+    await act(async () => retry!.click());
+    expect(homeDir).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("button")).toBeNull();
+    await act(async () => finishFirst("/home/stale"));
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(t("app.startup.loadingHome"));
+    await act(async () => finishRetry("/home/current"));
+    expect(container.querySelector("main")?.textContent).toBe("/home/current");
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  }
+});
+
 it("keeps the open automation workbench through portrait rotation until the user leaves", async () => {
   const oldWidth = window.innerWidth;
   const state = useWorkbenchStore.getState();

@@ -3,7 +3,7 @@
  * 프로필 클릭 = 그 셸로 새 터미널, "기본으로 설정" = 저장된 기본 프로필.
  */
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { useSurfaceFocus } from "../../app/focusTerminal";
@@ -25,22 +25,29 @@ export interface ShellPickerProps {
   placementRequirements?: Readonly<PlacementRequirements>;
 }
 
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
+
 type CustomResources = { cpu: string; memory: string; gpu: boolean; disk: string };
-function customPlacementRequirements(value: CustomResources): PlacementRequirements | null {
+type ResourceField = "cpu" | "memory" | "disk";
+type ResourceError = { field: ResourceField; message: "hosts.resourceInvalid" | "hosts.resourceTooLarge" };
+function customPlacementRequirements(value: CustomResources): PlacementRequirements | ResourceError {
   const cpuSlots = /^\d+$/.test(value.cpu) ? Number(value.cpu) : NaN;
-  const gib = (text: string): number | null => {
+  const gib = (text: string): number | ResourceError["message"] => {
     // Convert decimal GiB exactly: Number(text) can round a request down
     // before the bytes are rounded up. Bound input before BigInt conversion.
-    if (text.length > 128 || !/^\d+(?:\.\d+)?$/.test(text)) return null;
+    if (text.length > 128 || !/^\d+(?:\.\d+)?$/.test(text)) return "hosts.resourceInvalid";
     const [whole, fraction = ""] = text.split(".");
     const scale = 10n ** BigInt(fraction.length);
     const numerator = (BigInt(whole) * scale + BigInt(fraction || "0")) * 1073741824n;
     const bytes = (numerator + scale - 1n) / scale;
-    return bytes > 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : null;
+    if (bytes === 0n) return "hosts.resourceInvalid";
+    return bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : "hosts.resourceTooLarge";
   };
   const memoryBytes = gib(value.memory);
   const diskBytes = value.disk === "" ? undefined : gib(value.disk);
-  if (!Number.isInteger(cpuSlots) || cpuSlots < 1 || cpuSlots > 1024 || memoryBytes === null || diskBytes === null) return null;
+  if (!Number.isInteger(cpuSlots) || cpuSlots < 1 || cpuSlots > 1024) return { field: "cpu", message: "hosts.resourceInvalid" };
+  if (typeof memoryBytes === "string") return { field: "memory", message: memoryBytes };
+  if (typeof diskBytes === "string") return { field: "disk", message: diskBytes };
   return { cpuSlots, memoryBytes, requireGpu: value.gpu, diskBytes };
 }
 
@@ -54,7 +61,11 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [placing, setPlacing] = useState(false);
-  const [placementNotice, setPlacementNotice] = useState<string | null>(null);
+  const [placementNotice, setPlacementNotice] = useState<string | ResourceError | null>(null);
+  const noticeId = useId();
+  const invalidResource = typeof placementNotice === "string" ? null : placementNotice;
+  const validationProps = (field: ResourceField) => invalidResource?.field === field
+    ? { "aria-invalid": true, "aria-describedby": noticeId } : {};
   const [customResources, setCustomResources] = useState<CustomResources>({ cpu: "1", memory: "2", gpu: false, disk: "" });
   const [hostId, setHostId] = useState(() => {
     const state = useWorkbenchStore.getState();
@@ -155,13 +166,38 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
+    // Tab의 도착점이 정해진 뒤 닫아야 메뉴의 초점 복원이 이동을 가로채지 않는다.
+    const onFocus = (event: FocusEvent) => {
+      if (event.target instanceof Node && event.target !== toggle.current && !menu.current?.contains(event.target)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("focusin", onFocus);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
     return () => {
+      window.removeEventListener("focusin", onFocus);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
   }, [open]);
+
+  const navigateShells = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (!menu.current || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+        event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    // 방향키는 셸 사이를 이동하고 각 행의 기본값 설정 단추는 Tab으로 접근한다.
+    const items = Array.from(menu.current.querySelectorAll<HTMLButtonElement>(".shell-picker-start"));
+    if (!items.length) return;
+    const current = items.findIndex(item => item.parentElement?.contains(event.target as Node));
+    let next = 0;
+    if (event.key === "End") next = items.length - 1;
+    if (event.key === "ArrowUp") next = current <= 0 ? items.length - 1 : current - 1;
+    if (event.key === "ArrowDown") next = (current + 1) % items.length;
+    event.preventDefault();
+    event.stopPropagation();
+    items[next].focus();
+  };
 
   const startWith = (profile: ShellProfile) => {
     setOpen(false);
@@ -184,19 +220,33 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       else props.onNewTerminal(shell, hostId, true, architecture ?? undefined);
       return;
     }
-    if (hostId === "local") props.onNewTerminal(shell);
-    else props.onNewTerminal(shell, hostId);
+    // 호스트를 생략하면 분할할 때 초점 창의 원격 호스트를 상속한다.
+    props.onNewTerminal(shell, hostId);
   };
+
+  // 오류 설명이 DOM에 연결된 뒤 첫 오류 입력으로 초점을 옮긴다.
+  usePrePaintEffect(() => {
+    if (!invalidResource) return;
+    const settings = wrapRef.current?.querySelector<HTMLDetailsElement>(".shell-resource-settings");
+    if (!settings) return;
+    settings.open = true;
+    settings.querySelector<HTMLInputElement>(`input[name="${invalidResource.field}"]`)?.focus();
+  }, [invalidResource]);
 
   const startAutomatically = async () => {
     const manager = props.hosts;
     if (!manager || placingRef.current) return;
+    const custom = hostId === AUTO_CUSTOM_HOST_ID ? customPlacementRequirements(customResources) : undefined;
+    if (custom && "field" in custom) {
+      setPlacementNotice(custom);
+      controller?.toast(t(custom.message));
+      return;
+    }
     placingRef.current = true;
     const generation = placementGeneration.current;
     const configuredSupported = requirementsSupported;
     const configured = configuredSupported ? { ...props.placementRequirements } : {};
     const selectedArchitecture = automaticArchitecture(hostId);
-    const custom = hostId === AUTO_CUSTOM_HOST_ID ? customPlacementRequirements(customResources) : undefined;
     const selectedCpuSlots = custom?.cpuSlots ?? automaticCpuSlots(hostId);
     const selectedGpu = custom?.requireGpu ?? automaticGpu(hostId);
     const selectedMemory = custom?.memoryBytes ?? automaticMemoryBytes(hostId);
@@ -258,7 +308,6 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       return { hostId: assessment.hostId, generation: typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : null };
     };
     try {
-      if (custom === null) { failureMessage = t("hosts.resourceInvalid"); throw new Error("invalid custom resources"); }
       if (selectedArchitecture && configured.architecture !== undefined && architectureKey(configured.architecture) !== selectedArchitecture) {
         failureMessage = t("hosts.resourceConflict");
         throw new Error("conflicting architecture requirements");
@@ -359,9 +408,9 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         <details className="shell-resource-settings" open>
           <summary aria-label={t("hosts.customResources")} title={t("hosts.customResources")} />
           <div className="shell-resource-fields">
-            <label>{t("hosts.resourceCpu")}<input type="text" inputMode="numeric" value={customResources.cpu} onChange={(event) => updateCustom({ cpu: event.target.value })} /></label>
-            <label>{t("hosts.resourceMemory")}<input type="text" inputMode="decimal" value={customResources.memory} onChange={(event) => updateCustom({ memory: event.target.value })} /></label>
-            <label>{t("hosts.resourceDisk")}<input type="text" inputMode="decimal" value={customResources.disk} onChange={(event) => updateCustom({ disk: event.target.value })} /></label>
+            <label>{t("hosts.resourceCpu")}<input name="cpu" type="text" required {...validationProps("cpu")} inputMode="numeric" value={customResources.cpu} onChange={(event) => updateCustom({ cpu: event.target.value })} /></label>
+            <label>{t("hosts.resourceMemory")}<input name="memory" type="text" required {...validationProps("memory")} inputMode="decimal" value={customResources.memory} onChange={(event) => updateCustom({ memory: event.target.value })} /></label>
+            <label>{t("hosts.resourceDisk")}<input name="disk" type="text" {...validationProps("disk")} inputMode="decimal" value={customResources.disk} onChange={(event) => updateCustom({ disk: event.target.value })} /></label>
             <label><input type="checkbox" checked={customResources.gpu} onChange={(event) => updateCustom({ gpu: event.target.checked })} /> {t("hosts.resourceGpu")}</label>
           </div>
         </details>
@@ -384,7 +433,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
           <>+ <span className="toolbar-label-full">{t("terminal.newTerminal")}</span></>
         )}
       </button>
-      {placementNotice ? <span role="status">{placementNotice}</span> : null}
+      {placementNotice ? <span id={noticeId} role="status">{typeof placementNotice === "string" ? placementNotice : t(placementNotice.message)}</span> : null}
       <button
         ref={toggle}
         type="button"
@@ -394,6 +443,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label={t("terminal.choose")}
+        onKeyDown={navigateShells}
         onClick={() => setOpen((v) => !v)}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 단추·벨과 같은 규칙) — 메뉴를
         // 열고 닫은 뒤에도 터미널이 입력을 그대로 받는다. 키보드로 여는 길은 그대로다.
@@ -405,7 +455,8 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         // tabIndex={-1}: "기본으로 저장"을 누르면 그 단추가 표시로 바뀌며 사라진다 — 초점을
         // 메뉴 틀로 옮겨 Esc(닫기)와 Tab(처음 항목부터)이 이어지게 한다. 항목에 두지 않는다:
         // Enter에 다른 셸이 뜨지 않게.
-        <div ref={menu} className="shell-picker-menu" role="menu" aria-label={t("terminal.menu")} tabIndex={-1}>
+        <div ref={menu} className="shell-picker-menu" role="menu" aria-label={t("terminal.menu")} tabIndex={-1}
+          onKeyDown={navigateShells}>
           {profiles.length === 0 ? (
             <p className="shell-picker-empty">{t("terminal.noneDetected")}</p>
           ) : (

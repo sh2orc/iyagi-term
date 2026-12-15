@@ -105,3 +105,23 @@ test("나눈 탭의 흐린 창에서도 ⋯는 3:1 넘게 보이고, 머리에 �
     expect((await menuLook(menu(0))).opacity, `${theme} 머리 hover`).toBeGreaterThan(resting.opacity);
   }
 });
+
+test("분할선의 접근성 범위가 키보드로 도달하는 최소·최대 크기와 일치한다", async ({ page }) => {
+  await prepare(page);
+  const darwin = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  await page.locator(".terminal-view").first().click();
+  await page.keyboard.press(darwin ? "Meta+d" : "Control+Shift+d");
+  const divider = page.locator(".divider-row");
+  await divider.focus();
+  for (const [key, bound] of [["ArrowLeft", "min"], ["ArrowRight", "max"]]) {
+    await page.keyboard.press("Enter");
+    for (let i = 0; i < 5; i++) await page.keyboard.press("Shift+" + key);
+    await expect(divider).toBeFocused();
+    const value = Number(await divider.getAttribute("aria-valuenow"));
+    expect(value).toBeGreaterThan(0);
+    expect(value).toBeLessThan(100);
+    expect(bound === "min" ? value : 100 - value).toBeLessThan(50);
+    await expect(divider).toHaveAttribute("aria-value" + bound, String(value));
+  }
+});

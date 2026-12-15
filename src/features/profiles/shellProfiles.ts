@@ -167,7 +167,7 @@ const BLOCK_BEGIN_MARKER = "# >>> Iyagi claude profiles (ccd/ccg) >>>";
 const BLOCK_END_MARKER = "# <<< Iyagi claude profiles (ccd/ccg) <<<";
 
 /** Rust `shell_quote`와 같은 POSIX 홑따옴표 인용(표시용). */
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 

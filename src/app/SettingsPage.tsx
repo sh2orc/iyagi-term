@@ -34,10 +34,10 @@ import {
   type SettingsGroupId,
   type SettingsItemDef,
 } from "../features/settings/schema";
-import { SETTINGS_RESET_KEYS, usePreferences } from "../store/preferences";
+import { retryPreferenceSave, SETTINGS_RESET_KEYS, usePreferenceSaveFailed, usePreferences } from "../store/preferences";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
-import { useI18n, useI18nStore } from "../i18n";
+import { useI18n, useI18nStore, useLanguageSaveFailed } from "../i18n";
 import "./settings.css";
 
 /**
@@ -54,6 +54,8 @@ function resetDeclarativeSettings(): void {
 
 export function SettingsPage({ client, platform, hosts }: { client: DaemonClient; platform: Platform; hosts?: HostClientManager }): JSX.Element {
   const { t, language } = useI18n();
+  const preferenceSaveFailed = usePreferenceSaveFailed();
+  const languageSaveFailed = useLanguageSaveFailed();
   // 관리 실행 진입점(팔레트·빈 프로젝트)은 "run" 그룹을 요청한다 — 페이지가
   // 이미 떠 있어도 요청이 바뀌면 그 그룹으로 옮긴다.
   const requestedGroup = useWorkbenchStore((s) => s.settingsGroup);
@@ -70,9 +72,12 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   const [activeResult, setActiveResult] = useState(0);
   const resultsRef = useRef<HTMLUListElement>(null);
   const [highlight, setHighlight] = useState<{ id: string } | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetStep, setResetStep] = useState<"initial" | "confirm" | "closed">("initial");
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [capabilityAttempt, retryCapabilities] = useReducer((n: number) => n + 1, 0);
+  const compatibilityHeading = useRef<HTMLHeadingElement>(null);
+  const capabilityRetry = useRef<HTMLButtonElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const probe = getManagedRunDeps()?.probe ?? null;
@@ -108,19 +113,31 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, language, hasLoginAgent, hasDaemonRestart, platform]);
 
+  const selectGroup = (next: SettingsGroupId) => {
+    setGroup(next);
+    useWorkbenchStore.getState().openSettings(next);
+  };
   const openResult = (item: SettingsItemDef) => {
-    setGroup(item.group);
+    selectGroup(item.group);
     setHighlight({ id: item.id });
   };
   const active = Math.min(activeResult, matchedItems.length - 1);
 
-  // 검색으로 현재 그룹이 목록에서 빠지면 첫 결과로 옮겨 준다(빈 화면 방지).
+  const previousRequest = useRef(requestedGroup);
   useEffect(() => {
+    if (previousRequest.current !== requestedGroup) {
+      previousRequest.current = requestedGroup;
+      if (requestedGroup !== null) {
+        // 뒤로 가기나 메뉴가 요청한 그룹을 검색어가 가리면 필터를 푼다.
+        if (!visibleGroups.some(entry => entry.id === requestedGroup)) setQuery("");
+        setGroup(requestedGroup);
+        return;
+      }
+    }
+    // 검색 중 첫 결과를 미리 보여 줄 때는 이동 기록을 남기지 않는다.
     if (visibleGroups.length === 0) return;
     if (!visibleGroups.some((entry) => entry.id === group)) setGroup(visibleGroups[0].id);
-  }, [visibleGroups, group]);
-
-  useEffect(() => { if (requestedGroup !== null) setGroup(requestedGroup); }, [requestedGroup]);
+  }, [visibleGroups, group, requestedGroup]);
 
   useEffect(() => { contentRef.current?.scrollTo(0, 0); }, [group]);
 
@@ -154,12 +171,18 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   useEffect(() => {
     if (!needsCapabilities) return;
     let active = true;
+    setCapabilities(null);
+    setLoadError(false);
     void client.systemSnapshot().then(
-      snapshot => { if (active) setCapabilities(snapshot.capabilities); },
+      snapshot => {
+        if (!active) return;
+        if (document.activeElement === capabilityRetry.current) compatibilityHeading.current?.focus();
+        setCapabilities(snapshot.capabilities);
+      },
       () => { if (active) setLoadError(true); },
     );
     return () => { active = false; };
-  }, [client, needsCapabilities]);
+  }, [client, needsCapabilities, capabilityAttempt]);
 
   const panel = (id: SettingsGroupId, body: JSX.Element): JSX.Element => (
     <section className="settings-panel" hidden={group !== id} aria-label={t(groupById(id).titleKey)}>
@@ -172,7 +195,16 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
       <header className="settings-header">
         <div>
           <h1 id="settings-title" ref={headingRef} tabIndex={-1}>{t("settings.title")}</h1>
-          <p>{t("settings.description")} <span className="muted">{t(group === "missions" ? "missions.settings.saveHint" : "settings.applied")}</span></p>
+          <p>{t("settings.description")} {preferenceSaveFailed || languageSaveFailed ? (
+            <span className="setting-error" role="alert">
+              {t("settings.saveFailed")} <button type="button" onClick={event => {
+                const focused = document.activeElement === event.currentTarget;
+                if (preferenceSaveFailed) retryPreferenceSave();
+                if (languageSaveFailed) useI18nStore.setState(state => state);
+                if (focused && !usePreferenceSaveFailed.getState() && !useLanguageSaveFailed.getState()) headingRef.current?.focus();
+              }}>{t("settings.retrySave")}</button>
+            </span>
+          ) : <span className="muted">{t(group === "missions" ? "missions.settings.saveHint" : "settings.applied")}</span>}</p>
         </div>
         <button type="button" className="settings-return" onClick={returnToTerminal}>{t("settings.return")}</button>
       </header>
@@ -184,7 +216,13 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
             value={query}
             placeholder={t("settings.searchPlaceholder")}
             aria-label={t("settings.search")}
-            onChange={(event) => { setQuery(event.target.value); setActiveResult(0); }}
+            onChange={(event) => {
+              const value = event.target.value;
+              setQuery(value);
+              setActiveResult(0);
+              // 미리보기를 끝내면 새 방문을 기록하지 않고 마지막 선택으로 돌아간다.
+              if (!value.trim()) setGroup(requestedGroup ?? "general");
+            }}
             role="combobox"
             aria-autocomplete="list"
             aria-expanded={matchedItems.length > 0}
@@ -211,7 +249,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
               key={entry.id}
               type="button"
               aria-current={group === entry.id ? "page" : undefined}
-              onClick={() => setGroup(entry.id)}
+              onClick={() => selectGroup(entry.id)}
             >
               <span>{t(entry.titleKey)}</span>
               <small>{t(entry.hintKey)}</small>
@@ -238,21 +276,23 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
             </div>
           ) : null}
           <div className="settings-nav-footer">
-            {confirmReset ? (
+            {resetStep === "confirm" ? (
               <>
-                <p className="muted">{t("settings.resetAllConfirm")}</p>
+                <p className="muted" id="settings-reset-description">{t("settings.resetAllConfirm")}</p>
                 <div className="settings-reset-actions">
-                  <button type="button" onClick={() => setConfirmReset(false)}>{t("settings.cancel")}</button>
+                  <button type="button" autoFocus aria-describedby="settings-reset-description"
+                    onClick={() => setResetStep("closed")}>{t("settings.cancel")}</button>
                   <button
                     type="button"
-                    onClick={() => { resetDeclarativeSettings(); setConfirmReset(false); }}
+                    aria-describedby="settings-reset-description"
+                    onClick={() => { resetDeclarativeSettings(); setResetStep("closed"); }}
                   >
                     {t("settings.resetAllConfirmButton")}
                   </button>
                 </div>
               </>
             ) : (
-              <button type="button" className="settings-reset-all" onClick={() => setConfirmReset(true)}>
+              <button type="button" className="settings-reset-all" autoFocus={resetStep === "closed"} onClick={() => setResetStep("confirm")}>
                 {t("settings.resetAll")}
               </button>
             )}
@@ -265,7 +305,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
           {panel("trackpad", <TrackpadPanel />)}
           {panel("run", (
             <ManagedRunDialog client={client} hosts={hosts} probe={probe} platform={platform} capabilities={capabilities}
-              onClose={returnToTerminal} onOpenProfiles={() => setGroup("profiles")} onOpenCompatibility={() => setGroup("compatibility")} />
+              onClose={returnToTerminal} onOpenProfiles={() => selectGroup("profiles")} onOpenCompatibility={() => selectGroup("compatibility")} />
           ))}
           {panel("profiles", (
             <ProfilesPanel probe={probe} platform={platform === "windows" ? "windows" : "other"} capabilities={capabilities} showCompatibility={false} />
@@ -276,9 +316,17 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
           {panel("missions", <MissionSettings client={client} />)}
           {panel("compatibility", (
             <>
-              <h2>{t("settings.compatibility")}</h2>
+              <h2 ref={compatibilityHeading} tabIndex={-1}>{t("settings.compatibility")}</h2>
               <p className="muted">{t("settings.compatibilityHint")}</p>
-              {loadError ? <p role="status">{t("settings.capabilitiesError")}</p> : null}
+              {!capabilities && <p>
+                <span role="status">{t(loadError ? "settings.capabilitiesError" : "settings.capabilitiesLoading")}</span>{" "}
+                {(loadError || capabilityAttempt > 0) && (
+                  <button type="button" ref={capabilityRetry} aria-disabled={!loadError}
+                    onClick={() => { if (loadError) retryCapabilities(); }}>
+                    {t("settings.capabilitiesRetry")}
+                  </button>
+                )}
+              </p>}
               <CompatibilityMatrix capabilities={capabilities} />
             </>
           ))}

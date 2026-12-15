@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { useI18nStore } from "../../i18n";
 import type { IpcAdapter } from "../bridge/ipc";
 import {
   createImeToggle,
@@ -290,6 +291,28 @@ describe("showImeBalloon", () => {
       expect(balloon.title).toBe("boom");
       expect(helpers.querySelectorAll(".ime-mode-balloon")).toHaveLength(1);
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows switch failures in the current UI language and keeps the native reason", () => {
+    const previousLanguage = useI18nStore.getState().language;
+    vi.stubGlobal("document", { createElement: () => makeEl() });
+    try {
+      const element = makeEl("xterm");
+      const unavailable = { available: false, native: null, family: null, sourceId: null, reason: null };
+      const balloon = () => element.querySelector(".ime-mode-balloon");
+      for (const [language, label] of [["en", "Switch failed"], ["ko", "전환 ✕"]] as const) {
+        useI18nStore.setState({ language });
+        showImeBalloon({ element }, { error: "boom" });
+        expect(balloon()).toMatchObject({ textContent: label, title: "boom" });
+        showImeBalloon({ element }, { ...unavailable, reason: "no foreground window" });
+        expect(balloon()).toMatchObject({ textContent: label, title: "no foreground window" });
+        showImeBalloon({ element }, unavailable);
+        expect(balloon()).toMatchObject({ textContent: label, title: label });
+      }
+    } finally {
+      useI18nStore.setState({ language: previousLanguage });
       vi.unstubAllGlobals();
     }
   });

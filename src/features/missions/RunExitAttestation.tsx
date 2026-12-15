@@ -13,7 +13,7 @@
  *   정리됨 · 외부 영향 미확인"으로 구분한다. 낭독 영역은 만들지 않는다.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
@@ -35,10 +35,16 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
+  const activeRunId = useRef(runId);
+  const pendingRuns = useRef(new Set<string>());
 
-  useEffect(() => {
-    setOpen(false);
-    setChecked(false);
+  // 여러 실행이 같은 상세 화면을 쓴다. 이미 제출한 실행으로 돌아왔을 때만 대기 상태를 복원한다.
+  useLayoutEffect(() => {
+    activeRunId.current = runId;
+    const pending = runId !== null && pendingRuns.current.has(runId);
+    setOpen(pending);
+    setChecked(pending);
+    setBusy(pending);
     setError(null);
   }, [runId]);
   // 여는 단추·취소는 누르면 사라진다 — 열면 체크 상자(autoFocus)로, 취소하면 여는 단추로 초점을 옮긴다.
@@ -72,13 +78,14 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
   }
 
   const submit = async () => {
-    if (!checked || busy) return;
+    if (!checked || pendingRuns.current.has(run.id)) return;
     const client = getMissionClient();
     if (!client) {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
     const targetRunId = run.id;
+    pendingRuns.current.add(targetRunId);
     setBusy(true);
     setError(null);
     try {
@@ -96,12 +103,14 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
           attestation: PROCESS_ABSENT_ATTESTATION,
         });
       });
+      if (activeRunId.current !== targetRunId) return;
       setOpen(false);
       setChecked(false);
     } catch (cause) {
-      setError(missionError(t, cause));
+      if (activeRunId.current === targetRunId) setError(missionError(t, cause));
     } finally {
-      setBusy(false);
+      pendingRuns.current.delete(targetRunId);
+      if (activeRunId.current === targetRunId) setBusy(false);
     }
   };
 

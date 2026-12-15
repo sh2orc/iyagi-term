@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { invitationText, parseInvitation } from "./invitation";
+import { expect, it, vi } from "vitest";
+import { invitationText, parseInvitation, readInvitationClipboard } from "./invitation";
 
 const host_id = "ab12".repeat(16);
 const offer = { host_id, host_name: "server", listen: "", code: "ABCDEF23", expires_at_ms: 1800000000000 };
@@ -20,6 +20,21 @@ it.each(["", "127.0.0.1:0", "100.64.1.1:65536", "100.63.1.1:23", "100.128.1.1:23
   "rejects an unusable or disallowed socket %s",
   (address) => expect(parseInvitation(invitationText(offer, address))).toBeNull(),
 );
+
+it("prefers a text invitation across clipboard items before trying to decode an image", async () => {
+  const imageGetType = vi.fn();
+  const text = invitationText(offer, "127.0.0.1:12345");
+  vi.stubGlobal("navigator", { clipboard: { read: async () => [
+    { types: ["image/png"], getType: imageGetType },
+    { types: ["text/plain"], getType: async () => new Blob([text], { type: "text/plain" }) },
+  ] } });
+  try {
+    await expect(readInvitationClipboard()).resolves.toBe(text);
+    expect(imageGetType).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it("rejects partial, malformed and unrecognized invitations", () => {
   const invite = invitationText(offer, "100.64.0.2:47391");

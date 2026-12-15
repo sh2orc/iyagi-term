@@ -66,6 +66,8 @@ const AFTER_PATH = new RegExp(`^(https?://[^/?#]*(?:/|[/?#].*[a-z0-9)\\]]))(?:${
 /** 여는 마크다운이 바로 앞에 있을 때의 닫는 기호(조사는 뒤에 올 수 있다). */
 const MARKDOWN_END = new RegExp(`(?:\\*\\*|__|[*_])(?=(?:${PARTICLE})?$)`);
 
+const CLOSING_QUOTES: Record<string, string> = { "“": "”", "‘": "’", "「": "」", "『": "』" };
+
 /** https/http URL 후보 추출(링크 provider용). */
 export function findUrls(text: string): Array<{ start: number; end: number; url: string }> {
   const results: Array<{ start: number; end: number; url: string }> = [];
@@ -74,10 +76,22 @@ export function findUrls(text: string): Array<{ start: number; end: number; url:
   while ((match = pattern.exec(text)) !== null) {
     // URL 안의 짝이 맞는 괄호(IPv6 대괄호 포함)는 보존하고 바깥 닫는 괄호는 제외한다.
     let depth = 0;
+    let fullwidthDepth = 0;
     let bracketDepth = 0;
     let end = match[0].length;
+    const openingQuote = text.charAt(match.index - 1);
+    const closingQuote = CLOSING_QUOTES[openingQuote];
+    // ‘it’s’의 아포스트로피와 구분한다. 다음 인용 링크의 여는 기호는 넘지 않는다.
+    const quoteEnd = closingQuote ? match[0].split(openingQuote, 1)[0].lastIndexOf(closingQuote) : -1;
     for (let i = 0; i < match[0].length; i++) {
-      if (match[0][i] === "(") depth++;
+      if (i === quoteEnd || (openingQuote === "（" && match[0][i] === "）" && fullwidthDepth === 0)) {
+        end = i;
+        pattern.lastIndex = match.index + i + 1;
+        break;
+      }
+      if (match[0][i] === "（") fullwidthDepth++;
+      else if (match[0][i] === "）" && fullwidthDepth > 0) fullwidthDepth--;
+      else if (match[0][i] === "(") depth++;
       else if (match[0][i] === "[") bracketDepth++;
       else if (match[0][i] === "]") {
         if (bracketDepth === 0) {

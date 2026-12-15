@@ -200,6 +200,41 @@ it("초안에서 End는 한 줄의 끝으로 이동하고 조합·선택 확장�
   expect(update).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["   ", "공백 외에"],
+  ["가😀\n나", "3번째 문자가 줄바꿈"],
+  ["가\u2028나", "2번째 문자가 줄바꿈"],
+  ["가😀\t나", "3번째 문자는 제어 문자(U+0009)"],
+  ["abc\u2066def", "4번째 문자는 제어 문자(U+2066)"],
+])("초안 편집 오류를 구분하고 고치면 적용을 허용한다 (%s)", (text, reason) => {
+  const { host, button, update } = setup();
+  const editor = host.querySelector("textarea")!;
+  edit(editor, text);
+  const error = document.getElementById(editor.getAttribute("aria-errormessage")!);
+  expect(error?.textContent).toContain(reason);
+  expect(button("입력줄에 적용").disabled).toBe(true);
+  edit(editor, "수정 완료");
+  expect(editor.hasAttribute("aria-errormessage")).toBe(false);
+  expect(button("입력줄에 적용").disabled).toBe(false);
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("한글 초안의 UTF-8 초과 바이트를 알리고 4,096바이트까지 허용한다", () => {
+  const { host, button, update } = setup();
+  const editor = host.querySelector("textarea")!;
+  const limit = "가".repeat(1365) + "a";
+  edit(editor, limit + "한");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("3바이트 이상 줄이세요");
+  expect(button("입력줄에 적용").disabled).toBe(true);
+  act(() => useI18nStore.setState({ language: "en" }));
+  edit(editor, limit + "b");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("4,096-byte limit by 1 byte.");
+  edit(editor, limit);
+  expect(editor.getAttribute("aria-invalid")).toBe("false");
+  expect(button("Insert into input line").disabled).toBe(false);
+  expect(update).not.toHaveBeenCalled();
+});
+
 it("민감한 터미널 줄과 편집값은 숨기고 원본을 복원하기 전에는 적용을 막는다", () => {
   const { host, button, update, rule, target } = setup("password=private-line");
   const editor = host.querySelector("textarea")!;
@@ -211,6 +246,7 @@ it("민감한 터미널 줄과 편집값은 숨기고 원본을 복원하기 전
   expect(host.querySelector('[role="status"]')?.textContent).toContain("민감한 값");
   expect(button("입력줄에 적용").disabled).toBe(true);
   act(() => { button("원본으로 되돌리기").click(); });
+  expect(button("직전 수정본으로 돌아가기")).toBeUndefined();
   expect(editor.value).toBe("original");
   expect(document.activeElement).toBe(editor);
   expect(button("입력줄에 적용").disabled).toBe(false);
@@ -280,6 +316,37 @@ it("검토는 같은 호스트의 커서 줄과 원본을 표시하고 새 초�
   expect(update).not.toHaveBeenCalled();
 });
 
+it("원본 복원 직후 수정본으로 돌아가면 비교와 편집 초점을 복구하고 위험 확인을 다시 요구한다", () => {
+  const { host, button, update } = setup();
+  const editor = host.querySelector("textarea")!;
+  edit(editor, "git reset --hard");
+  act(() => button("원본으로 되돌리기").click());
+  expect(editor.value).toBe("original");
+  const restore = button("직전 수정본으로 돌아가기");
+  expect(restore.getAttribute("aria-controls")).toBe(editor.id);
+  restore.focus();
+  act(() => restore.click());
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe("git reset --hard");
+  expect(host.querySelector("ins")?.textContent).toBe(editor.value);
+  expect(button("직전 수정본으로 돌아가기")).toBeUndefined();
+  act(() => button("입력줄에 적용").click());
+  expect(host.querySelector('[role="alertdialog"]')).not.toBeNull();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("원본 복원 뒤 새로 편집하면 이전 수정본을 지우고 수동으로 원문을 입력해도 되살리지 않는다", () => {
+  const { host, button, update } = setup();
+  const editor = host.querySelector("textarea")!;
+  edit(editor, "이전 수정");
+  act(() => button("원본으로 되돌리기").click());
+  edit(editor, "새 수정");
+  expect(button("직전 수정본으로 돌아가기")).toBeUndefined();
+  edit(editor, "original");
+  expect(button("직전 수정본으로 돌아가기")).toBeUndefined();
+  expect(update).not.toHaveBeenCalled();
+});
+
 it("수정 전후를 비교하고 원본 복원 후 다시 편집한 한 줄만 한 번 적용한다", async () => {
   const { host, button, update } = setup();
   const editor = host.querySelector("textarea")!;
@@ -312,6 +379,55 @@ it("버리기는 선택한 초안 ID만 한 번 보내고 본문을 전달하지
   }]]);
   expect(host.querySelector('[role="status"]')?.textContent).toContain("입력하지 않았습니다");
   expect(document.activeElement).toBe(host.querySelector('[role="status"]'));
+});
+
+it.each([
+  ["입력줄에 적용", "apply_draft"],
+  ["초안 버리기", "discard_draft"],
+])("%s 전 규칙 조회가 실패하면 수정값을 보존하고 직접 재시도할 수 있다", async (label, action) => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  update.mockRejectedValueOnce({ code: "BUSY", details: { reason_code: "automation_restore_failed" } });
+  await act(async () => { button(label).click(); });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("저장소에서 읽지 못해 요청을 처리하지 않았습니다");
+  expect(editor.value).toBe("edited command");
+  expect(editor.readOnly).toBe(false);
+  expect(button("적용 기록만 확인")).toBeUndefined();
+  expect(update).toHaveBeenCalledTimes(1);
+  edit(editor, "revised");
+  const retry = button(label);
+  await act(async () => { retry.click(); retry.click(); });
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1][0]).toEqual({
+    rule_id: "r", session_id: "s", draft_id: "one", expected_rule_revision: "v", action,
+    ...(action === "apply_draft" ? { draft_text: "revised" } : {}),
+  });
+});
+
+it("응답 유실 뒤 재시도 전 규칙 조회가 실패해도 최초 적용의 미확정 상태를 유지한다", async () => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  update.mockRejectedValueOnce({ code: "TIMEOUT" })
+    .mockRejectedValueOnce({ code: "BUSY", details: { reason_code: "automation_restore_failed" } });
+  await act(async () => { button("입력줄에 적용").click(); });
+  await act(async () => { button("같은 초안 적용 재시도").click(); });
+  expect(editor.readOnly).toBe(true);
+  expect(button("적용 기록만 확인")).toBeDefined();
+  expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
+});
+
+it("초안 버리기 응답 유실 시 터미널 입력과 구분해 목록에서 확인하도록 안내한다", async () => {
+  const { host, button, update } = setup();
+  const editor = host.querySelector("textarea")!;
+  edit(editor, "직접 수정");
+  update.mockRejectedValueOnce({ code: "TIMEOUT" });
+  await act(async () => { button("초안 버리기").click(); });
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("초안을 버렸는지 확인하지 못했습니다");
+  expect(status.textContent).toContain("자동 입력 목록");
+  expect(status.textContent).not.toContain("터미널을 확인");
+  expect(editor.value).toBe("직접 수정");
+  expect(update).toHaveBeenCalledTimes(1);
 });
 
 it("적용 응답 유실 시 재전송 없이 편집 내용을 남기고 터미널 확인을 안내한다", async () => {
@@ -426,6 +542,185 @@ it("낡은 초안에서도 편집 오류와 마스킹 사유를 알리고 고친
   expect(update).not.toHaveBeenCalled();
 });
 
+it("새 초안 요청 중·거절·재시도·접수 안내를 같은 스크린리더 상태 영역에서 갱신한다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  const editor = host.querySelector("textarea")!;
+  const status = host.querySelector('[role="status"]')!;
+  const expectLiveStatus = (message: string) => {
+    const regions = host.querySelectorAll('[role="status"]');
+    expect(regions).toHaveLength(1);
+    expect(regions[0]).toBe(status);
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.getAttribute("aria-atomic")).toBe("true");
+    expect(status.textContent).toContain(message);
+  };
+  edit(editor, "edited");
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  let refuse!: () => void;
+  let finish!: () => void;
+  update.mockReturnValueOnce(new Promise<void>((_, reject) => { refuse = () => reject({ code: "REVISION_CONFLICT" }); }))
+    .mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+
+  act(() => { button("새 초안 요청").click(); });
+  expectLiveStatus("새 초안을 요청하는 중");
+  await act(async () => { refuse(); });
+  expect(update).toHaveBeenCalledTimes(1);
+  expectLiveStatus("새 초안을 요청할 수 없습니다");
+  expect(status.textContent).toContain("‘새 초안 요청’을 다시");
+  const retry = button("새 초안 요청");
+  expect(retry.getAttribute("aria-describedby")?.split(" ")).toContain(status.id);
+
+  act(() => { retry.click(); retry.click(); });
+  expectLiveStatus("새 초안을 요청하는 중");
+  expect(status.textContent).not.toContain("요청할 수 없습니다");
+  expect(document.activeElement).toBe(status);
+  expect(editor.value).toBe("edited");
+  expect(editor.disabled).toBe(false);
+  expect(editor.readOnly).toBe(false);
+  expect(button("새 초안 요청")).toBeUndefined();
+  expect(button("초안 버리기").disabled).toBe(true);
+  pressTab();
+  expect(document.activeElement).toBe(editor);
+  edit(editor, "edited while waiting");
+
+  await act(async () => { finish(); });
+  expectLiveStatus("새 초안을 요청했습니다");
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe("edited while waiting");
+  expect(status.textContent).not.toContain("요청하는 중");
+  expect(button("닫기").disabled).toBe(false);
+  expect(button("새 초안 요청")).toBeUndefined();
+  const request = { action: "regenerate", rule_id: "r", session_id: "s", draft_id: "one", expected_rule_revision: "v" };
+  expect(update.mock.calls).toEqual([[request], [request]]);
+});
+
+it("재생성 대기 중 연결 재동기화가 필요해지면 로딩을 확인 불가로 끝내고 늦은 응답을 무시한다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  const status = host.querySelector('[role="status"]')!;
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  update.mockImplementationOnce(async () => { await pending; });
+  act(() => { button("새 초안 요청").click(); });
+  expect(status.textContent).toContain("새 초안을 요청하는 중");
+  act(() => useAutomationStore.setState({ reviewSyncRequired: true }));
+  expect(status.textContent).toContain("접수 여부를 확인하지 못했습니다");
+  expect(button("새 초안 요청")).toBeUndefined();
+  await act(async () => { finish(); });
+  expect(status.textContent).toContain("접수 여부를 확인하지 못했습니다");
+  expect(status.textContent).not.toContain("새 초안을 요청하는 중");
+  expect(update).toHaveBeenCalledTimes(1);
+  onTestFinished(() => { act(() => useAutomationStore.setState({ reviewSyncRequired: false })); });
+});
+
+it.each(["성공", "실패"])("새 초안이 먼저 도착하면 이전 요청이 늦게 %s해도 교체 안내를 유지한다", async outcome => {
+  const { host, button, update, render, rule, target } = setup();
+  const status = host.querySelector('[role="status"]')!;
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  update.mockImplementationOnce(async () => {
+    await pending;
+    if (outcome === "실패") throw new Error("timeout");
+  });
+  act(() => { button("새 초안 요청").click(); });
+  expect(status.textContent).toContain("새 초안을 요청하는 중");
+
+  render({ ...rule, targets: [{ ...target, draft_id: "two", draft_preview: "latest" }] });
+  const notice = status.textContent;
+  expect(notice).toContain("목록에서 최신 상태를 확인하세요");
+  expect(button("닫기").disabled).toBe(false);
+  await act(async () => { finish(); });
+  expect(status.textContent).toBe(notice);
+  expect(button("닫기").disabled).toBe(false);
+  expect(button("새 초안 요청")).toBeUndefined();
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["unsent-input", "보내지 않은 입력", "REVISION_CONFLICT"],
+  ["other-writer", "다른 규칙", "REVISION_CONFLICT"],
+  ["automation_restore_failed", "저장소에서 읽지 못해", "BUSY"],
+])("새 초안 요청이 %s로 거절되면 편집을 보존하고 원인에 맞게 다시 요청한다", async (reason, hint, code) => {
+  const { host, button, update, render, rule, target } = setup();
+  const editor = host.querySelector("textarea")!;
+  edit(editor, "직접 고친 내용");
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  update.mockRejectedValueOnce({ code, details: { reason_code: reason } });
+  await act(async () => { button("새 초안 요청").click(); });
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain(hint);
+  expect(editor.value).toBe("직접 고친 내용");
+  edit(editor, "계속 편집한 내용");
+  if (reason === "unsent-input") {
+    act(() => { button("복사할 내용 전체 선택").click(); });
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value.slice(editor.selectionStart, editor.selectionEnd)).toBe("계속 편집한 내용");
+  }
+  expect(update).toHaveBeenCalledTimes(1);
+  await act(async () => { button("새 초안 요청").click(); });
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1][0]).toEqual({
+    action: "regenerate", rule_id: "r", session_id: "s", draft_id: "one", expected_rule_revision: "v",
+  });
+  expect(status.textContent).toContain("새 초안을 요청했습니다");
+  expect(editor.value).toBe("계속 편집한 내용");
+  expect(button("복사할 내용 전체 선택")).toBeUndefined();
+});
+
+it.each([
+  { code: "TIMEOUT" },
+  { code: "BUSY", details: { reason_code: "rpc_deadline" } },
+])("재생성 접수 여부가 불분명해도 기존 내용을 계속 편집하고 추가 요청은 보내지 않는다 ($code)", async failure => {
+  const { host, button, update, render, rule, target } = setup();
+  const editor = host.querySelector("textarea")!;
+  edit(editor, "직접 수정");
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  update.mockRejectedValueOnce(failure);
+  await act(async () => { button("새 초안 요청").click(); });
+  expect(host.querySelector("textarea")).toBe(editor);
+  expect(editor.value).toBe("직접 수정");
+  expect(editor.readOnly).toBe(false);
+  expect(editor.disabled).toBe(false);
+  edit(editor, "계속 수정");
+  expect(host.querySelector("ins")?.textContent).toBe("계속 수정");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("접수 여부를 확인하지 못했습니다");
+  expect(button("새 초안 요청")).toBeUndefined();
+  expect(button("입력줄에 적용")).toBeUndefined();
+  expect(button("초안 버리기")).toBeUndefined();
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it("작성 중 초안 ID가 잠시 사라져도 접수 뒤와 새 초안 도착 뒤에 편집을 이어간다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  const status = host.querySelector('[role="status"]')!;
+  const editor = host.querySelector("textarea")!;
+  edit(editor, "기존 편집");
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  let finish!: () => void;
+  update.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+  act(() => { button("새 초안 요청").click(); });
+  render({ ...rule, targets: [{ session_id: "s", phase: "watching", reason_code: "ai-writing", fires: 0, in_flight: true }] });
+  expect(status.textContent).toContain("새 초안을 요청하는 중");
+  await act(async () => { finish(); });
+  expect(status.textContent).toContain("새 초안을 요청했습니다");
+  expect(host.querySelector("textarea")).toBe(editor);
+  expect(editor.value).toBe("기존 편집");
+  expect(editor.disabled).toBe(false);
+  expect(editor.readOnly).toBe(false);
+  edit(editor, "접수 뒤 수정");
+  expect(host.querySelector("ins")?.textContent).toBe("접수 뒤 수정");
+  expect(button("입력줄에 적용")).toBeUndefined();
+  expect(button("초안 버리기")).toBeUndefined();
+  expect(button("새 초안 요청")).toBeUndefined();
+  render({ ...rule, targets: [{ ...target, draft_id: "two", draft_preview: "새 원문" }] });
+  expect(host.querySelector("textarea")?.value).toBe("접수 뒤 수정");
+  expect(button("닫기").disabled).toBe(false);
+  expect(update.mock.calls).toEqual([[{
+    action: "regenerate", rule_id: "r", session_id: "s", draft_id: "one", expected_rule_revision: "v",
+  }]]);
+});
+
 it("재요청이 거부되면 기존 편집값을 보존하고 적용을 계속 막는다", async () => {
   const { host, button, update, render, rule, target } = setup();
   const editor = host.querySelector("textarea")!;
@@ -444,6 +739,7 @@ it("재요청이 거부되면 기존 편집값을 보존하고 적용을 계속 
   expect(document.activeElement).toBe(retry);
   render({ ...rule, targets: [{ ...target, draft_id: "replacement" }] });
   expect(retry.isConnected).toBe(false);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("목록에서 최신 상태를 확인하세요");
   expect(document.activeElement).toBe(host.querySelector('[role="status"]'));
   pressTab();
   expect(document.activeElement).toBe(editor);
@@ -562,6 +858,33 @@ it("명시적으로 확인한 최종 편집값만 한 번 적용한다", async (
   });
 });
 
+it("입력 이벤트 없이 표시값이 바뀌면 이전 초안을 보내지 않고 다시 검토한 값만 적용한다", async () => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "echo A");
+  editor.value = "echo B";
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(update).not.toHaveBeenCalled();
+  expect(editor.value).toBe("echo B");
+  expect(host.querySelector("ins")?.textContent).toBe("echo B");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("다시 확인");
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({ action: "apply_draft", draft_text: "echo B" }));
+});
+
+it("위험 확인 중 입력 이벤트 없이 바뀐 값에는 이전 확인을 사용하지 않는다", async () => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "rm -rf build");
+  act(() => { button("입력줄에 적용").click(); });
+  editor.value = "rm -rf dist";
+  await act(async () => { button("위험을 확인하고 입력").click(); });
+  expect(update).not.toHaveBeenCalled();
+  expect(editor.value).toBe("rm -rf dist");
+  act(() => { button("입력줄에 적용").click(); });
+  expect(host.querySelector('[role="alertdialog"]')?.textContent).toContain("rm -rf dist");
+  expect(update).not.toHaveBeenCalled();
+});
+
 it("안전하게 수정한 초안에는 이전 위험 확인값을 붙이지 않는다", async () => {
   const { host, button, update } = setup();
   setDraft(host, "rm -rf build");
@@ -573,6 +896,18 @@ it("안전하게 수정한 초안에는 이전 위험 확인값을 붙이지 않
     rule_id: "r", session_id: "s", expected_rule_revision: "v", draft_id: "one",
     action: "apply_draft", draft_text: "git status",
   }]]);
+});
+
+it("읽기 전용 초안의 표시값이 달라지면 전송 없이 최초 요청 내용을 복원한다", async () => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "echo A");
+  update.mockRejectedValueOnce({ code: "DAEMON_UNAVAILABLE" });
+  await act(async () => { button("입력줄에 적용").click(); });
+  editor.value = "echo B";
+  await act(async () => { button("같은 초안 적용 재시도").click(); });
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(editor.value).toBe("echo A");
+  expect(editor.readOnly).toBe(true);
 });
 
 it("전달 실패 시 편집값을 고정하고 같은 초안을 명시적으로 한 번만 재시도한다", async () => {
@@ -590,6 +925,73 @@ it("전달 실패 시 편집값을 고정하고 같은 초안을 명시적으로
   expect(update).toHaveBeenCalledTimes(2);
   expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
   expect(host.querySelector('[role="status"]')?.textContent).toContain("Enter를 보내지 않았습니다");
+});
+
+it.each([
+  { code: "BUSY", details: { reason_code: "automation_draft_pending" }, hint: "결과를 다시 확인" },
+  { code: "TIMEOUT", details: undefined, hint: "처리 결과를 확인하지 못했습니다" },
+])("초안 적용 $code 이후 입력을 다시 보내지 않고 적용 기록만 확인할 수 있다", async ({ code, details, hint }) => {
+  const { host, button, update } = setup();
+  setDraft(host, "edited command");
+  update.mockRejectedValueOnce({ code, details });
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain(hint);
+  const check = button("적용 기록만 확인");
+  expect(check).toBeDefined();
+  const key = sha256Hex(new TextEncoder().encode("apply_draft\0one\0edited command"));
+  update.mockResolvedValueOnce({ rule_id: "r", applied_draft_key: key });
+  await act(async () => { check.click(); check.click(); });
+  expect(update.mock.calls.slice(1)).toEqual([[{
+    action: "draft_status", draft_apply_key: key, draft_id: "one",
+    rule_id: "r", session_id: "s", expected_rule_revision: "v",
+  }]]);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("원래 터미널에 적용한 기록");
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+});
+
+it("적용 중인 초안의 기록 조회가 실패해도 수정값을 보존하고 명시적으로만 재시도한다", async () => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  let failLookup!: () => void;
+  update.mockRejectedValueOnce({ code: "BUSY", message: "draft insert pending" })
+    .mockImplementationOnce(() => new Promise<never>((_, reject) => {
+      failLookup = () => reject({ code: "TIMEOUT" });
+    }));
+  await act(async () => { button("입력줄에 적용").click(); });
+  button("적용 기록만 확인").focus();
+  await act(async () => { button("적용 기록만 확인").click(); });
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("적용 기록을 확인하는 중");
+  expect(document.activeElement).toBe(status);
+  await act(async () => { failLookup(); });
+  expect(status.textContent).toContain("적용 기록을 조회하지 못했습니다");
+  expect(status.textContent).toContain("다른 요청이 이미 적용");
+  expect(document.activeElement).toBe(status);
+  expect(update.mock.calls.map(([params]) => params.action)).toEqual(["apply_draft", "draft_status"]);
+  expect(editor.value).toBe("edited command");
+  expect(editor.readOnly).toBe(true);
+  expect(button("적용 기록만 확인").getAttribute("aria-describedby")).toBe(status.id);
+  await act(async () => { button("같은 초안 적용 재시도").click(); });
+  expect(status.textContent).not.toContain("적용 기록을 조회하지 못했습니다");
+  expect(update.mock.calls[2]).toEqual(update.mock.calls[0]);
+});
+
+it("응답 유실 후 출력 갱신 틱 전에 재시도해도 편집값을 잠그고 적용 기록만 조회한다", async () => {
+  vi.useFakeTimers();
+  onTestFinished(() => { clearTerminalActivity("s"); vi.useRealTimers(); });
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  update.mockRejectedValueOnce(new Error("reply lost"));
+  await act(async () => { button("입력줄에 적용").click(); });
+  recordSessionOutput("s");
+  await act(async () => { button("같은 초안 적용 재시도").click(); });
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(editor.readOnly).toBe(true);
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("확인하지 못했습니다");
+  await act(async () => { button("적용 기록만 확인").click(); });
+  expect(update.mock.calls[1][0].action).toBe("draft_status");
+  expect(update.mock.calls[1][0]).not.toHaveProperty("draft_text");
 });
 
 it("응답 유실 후 같은 초안과 편집값의 성공 기록만 인정하고 재전송하지 않는다", async () => {
@@ -639,6 +1041,26 @@ it.each(["INVALID_ARGUMENT", "INVALID_STATE", "STALE_EPOCH", "NOT_INPUT_OWNER", 
     expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
     expect(host.querySelector('[role="status"]')?.textContent).toContain("입력줄에 적용했습니다");
   });
+
+it.each(["편집", "원본 복원"])("확인 거절 뒤 %s하면 이전 문구의 오류를 지우고 새 문구는 직접 적용할 때만 보낸다", async mode => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  update.mockRejectedValueOnce({ code: "INVALID_ARGUMENT", details: { reason_code: "draft_confirmation_required" } });
+  await act(async () => { button("입력줄에 적용").click(); });
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("draft_confirmation_required");
+
+  if (mode === "원본 복원") act(() => button("원본으로 되돌리기").click());
+  else edit(editor, "new command");
+  expect(status.textContent).not.toContain("draft_confirmation_required");
+  expect(status.textContent).toContain("Enter는 보내지 않으며");
+  expect(update).toHaveBeenCalledTimes(1);
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1][0]).toMatchObject({
+    action: "apply_draft", draft_text: mode === "원본 복원" ? "original" : "new command",
+  });
+});
 
 it("확정 거절에 사유 코드가 없으면 오류 코드를 보여 준다", async () => {
   const { host, button, update } = setup();
@@ -732,6 +1154,42 @@ it.each([
   await act(async () => { button("입력줄에 적용").click(); });
   expect(update).toHaveBeenCalledTimes(2);
   expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
+});
+
+it("입력 대기열에 들어가지 못한 초안이 낡으면 편집을 보존하고 새 초안을 요청할 수 있다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  const editor = setDraft(host, "직접 수정");
+  update.mockRejectedValueOnce({ code: "BUSY", details: { reason_code: "automation_draft_not_queued" } });
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(button("같은 초안 적용 재시도")).toBeDefined();
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("터미널이나 초안이 바뀌어");
+  expect(button("적용 기록만 확인")).toBeUndefined();
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  expect(editor.readOnly).toBe(false);
+  await act(async () => { button("새 초안 요청").click(); });
+  expect(editor.value).toBe("직접 수정");
+  expect(update.mock.calls.map(([params]) => params.action)).toEqual(["apply_draft", "regenerate"]);
+});
+
+it("적용 거절 뒤 초안이 낡거나 교체되면 재시도 안내를 현재 가능한 행동으로 바꾼다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  update.mockRejectedValueOnce({ code: "REVISION_CONFLICT", details: { reason_code: "user-typing" } });
+  await act(async () => { button("입력줄에 적용").click(); });
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("같은 초안으로 다시 시도");
+
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  expect(status.textContent).toContain("터미널이나 초안이 바뀌어");
+  expect(status.textContent).not.toContain("같은 초안으로 다시 시도");
+  expect(button("입력줄에 적용").disabled).toBe(true);
+  expect(button("새 초안 요청").disabled).toBe(false);
+
+  render({ ...rule, targets: [{ ...target, draft_id: "replacement" }] });
+  expect(status.textContent).toContain("더 이상 이 규칙의 현재 초안이 아닙니다");
+  expect(status.textContent).not.toContain("같은 초안으로 다시 시도");
+  expect(button("새 초안 요청")).toBeUndefined();
+  expect(update).toHaveBeenCalledTimes(1);
 });
 
 it("가드 사유가 없는 REVISION_CONFLICT는 낡은 초안으로 알리고 새 초안 요청을 허용한다", async () => {

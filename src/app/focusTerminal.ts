@@ -20,18 +20,23 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import type { SessionController } from "../features/terminal/sessionController";
 import { findLeaf } from "../features/terminal/splitTree";
-import { useWorkbenchStore, type ModalState, type WorkbenchPage } from "../store/workbenchStore";
+import { useWorkbenchStore, type ModalState, type WorkbenchState } from "../store/workbenchStore";
 // 빈 탭에서 주는 초점이 보이도록 그 화면 단추의 초점 링(workbench.css에는 없다).
 
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 import "./emptyProject.css";
+
+// 한 프레임 안에 모달까지 닫히면 메뉴가 미리 예약한 초점 이동도 무효화해야 한다.
+let modalFocusRevision = 0;
 
 export function refocusActiveTerminal(
   controller: Pick<SessionController, "focusPaneTerminal">,
   anchor?: string,
 ): void {
   // DOM이 갖춰진 뒤(React가 바뀐 탭·pane을 그린 뒤) 본다.
+  const revision = modalFocusRevision;
   requestAnimationFrame(() => {
+    if (revision !== modalFocusRevision) return;
     const state = useWorkbenchStore.getState();
     const leafId = state.focusedLeafId;
     // 대화상자·이름 편집이 열려 있으면 그쪽 입력 칸의 것이다.
@@ -64,34 +69,48 @@ function focusIsLost(): boolean {
   return !active || active === document.body || !active.isConnected;
 }
 
+type ModalOrigin = Pick<WorkbenchState, "page" | "activeTabId" | "focusedLeafId" | "missionCreate"> & {
+  element: HTMLElement;
+  preserveOpener: boolean;
+};
+
 /** 지연 로딩이나 autoFocus 이전에 호출 위치를 기억한다. 팔레트에서 도움말로 이어져도 최초 호출 위치를 유지한다. */
 export function useModalFocusReturn(modal: ModalState | null) {
-  const origin = useRef<{ element: HTMLElement; page: WorkbenchPage; tab: string | null; leaf: string | null; help: boolean } | null>(null);
+  const origin = useRef<ModalOrigin | null>(null);
   const restored = useRef<HTMLElement | null>(null);
   usePrePaintEffect(() => useWorkbenchStore.subscribe((next, prev) => {
     if (prev.modal || !next.modal) return;
     const element = document.activeElement;
     if (!(element instanceof HTMLElement) || element.closest(".modal-backdrop")) return;
+    const { page, activeTabId, focusedLeafId, missionCreate } = prev;
     origin.current = element === document.body || element.closest(".xterm") ? null
-      : { element, page: prev.page, tab: prev.activeTabId, leaf: prev.focusedLeafId, help: false };
+      : { element, page, activeTabId, focusedLeafId, missionCreate, preserveOpener: false };
   }), []);
   usePrePaintEffect(() => {
     restored.current = null;
     if (modal) {
-      if (origin.current) origin.current.help = modal.kind === "shortcut-help";
+      // 탭 메뉴에서 합치기를 열거나 팔레트에서 다른 모달로 이어 가도 최초 호출 위치를 유지한다.
+      if (origin.current) {
+        origin.current.preserveOpener ||= modal.kind === "shortcut-help" || modal.kind === "palette" ||
+          modal.kind === "search" || modal.kind === "merge-tab";
+      }
       return;
     }
     const target = origin.current;
     origin.current = null;
     if (!target || !focusIsLost()) return;
-    const { element, page, tab, leaf } = target;
+    const { element, page, activeTabId, focusedLeafId, missionCreate } = target;
     const state = useWorkbenchStore.getState();
-    if (state.page !== page || state.activeTabId !== tab || state.focusedLeafId !== leaf ||
-      state.missionCreate || state.renamingTabId || !element.isConnected || element.matches(":disabled") ||
+    // 같은 작성 패널이 계속 열려 있으면 호출 위치로 복귀한다. 새 작성 요청의 초점은 가로채지 않는다.
+    if (state.page !== page || state.activeTabId !== activeTabId || state.focusedLeafId !== focusedLeafId ||
+      state.missionCreate !== missionCreate || state.renamingTabId || !element.isConnected || element.matches(":disabled") ||
       element.closest('[hidden], [inert], [aria-hidden="true"]')) return;
     element.focus({ preventScroll: true });
-    // 일반 탭 닫기 취소는 활성 터미널로 돌아간다. 도움말에서만 탭 막대의 호출 단추를 지킨다.
-    if (target.help && document.activeElement === element) restored.current = element;
+    // 복원한 초점을 다음 프레임의 터미널 이동에서 보호한다. 일반 탭 닫기 취소는 활성 터미널로 돌아간다.
+    if (target.preserveOpener && document.activeElement === element) {
+      modalFocusRevision++;
+      restored.current = element;
+    }
   }, [modal]);
   return restored;
 }

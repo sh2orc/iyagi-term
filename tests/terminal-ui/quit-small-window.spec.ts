@@ -22,7 +22,7 @@ async function insideModal(modal: Locator, part: Locator): Promise<boolean> {
 }
 
 for (const language of ["ko", "en"] as const) {
-  for (const height of [400, 480]) {
+  for (const height of [320, 400, 480]) {
     test(`낮은 창(640×${height}, ${language}): 종료 확인이 스크롤 없이 실행 개수·제목·두 선택지·취소를 함께 보인다`, async ({ page }) => {
       await page.setViewportSize({ width: 640, height });
       const modal = await openQuit(page, language);

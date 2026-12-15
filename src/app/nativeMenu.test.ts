@@ -395,6 +395,33 @@ describe("native menu bar", () => {
     expect(menu.menuBars).toHaveLength(1);
   });
 
+  it("follows system language changes in automatic mode and keeps an explicit menu language", async () => {
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("navigator", { languages: ["ko-KR"] });
+    const menu = setup();
+    try {
+      await menu.nativeMenu.flush();
+      expect(menu.find("iyagi-split-row")?.text).toBe("오른쪽으로 분할");
+      vi.stubGlobal("navigator", { languages: ["en-US"] });
+      window.dispatchEvent(new Event("languagechange"));
+      await menu.nativeMenu.flush();
+      expect(menu.find("iyagi-split-row")?.text).toBe("Split Right");
+      expect(menu.find("iyagi-language-en")?.checked).toBe(true);
+      expect(useI18nStore.getState().language).toBeNull();
+
+      useI18nStore.getState().setLanguage("en");
+      await menu.nativeMenu.flush();
+      vi.stubGlobal("navigator", { languages: ["ko-KR"] });
+      window.dispatchEvent(new Event("languagechange"));
+      await menu.nativeMenu.flush();
+      expect(menu.find("iyagi-split-row")?.text).toBe("Split Right");
+      expect(menu.find("iyagi-language-en")?.checked).toBe(true);
+    } finally {
+      menu.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("relabels in place when the language changes", async () => {
     const menu = setup();
     await menu.nativeMenu.flush();

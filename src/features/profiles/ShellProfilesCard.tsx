@@ -21,6 +21,7 @@ import {
   manualSnippet,
   rcBlock,
   removeShellProfiles,
+  shellQuote,
   type ShellProfileConflict,
   type ShellProfileTarget,
   type ShellProfilesReason,
@@ -224,7 +225,7 @@ export function ShellProfilesCard(): JSX.Element {
               <p role="status">{t("settings.shellProfiles.installed")}</p>
               <p className="muted">{t("settings.shellProfiles.applied", {
                 command: view.status.target === "zsh"
-                  ? `source ${view.status.rcPath}`
+                  ? `source ${shellQuote(view.status.rcPath)}`
                   : `. '${view.status.rcPath.replace(/'/g, "''")}'`,
               })}</p>
               <button type="button" disabled={busy} onClick={() => void run("remove")}>

@@ -193,26 +193,24 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
   let dummyCounter = 0;
   const dummyId = () => `dummy-${dummyCounter++}`;
   for (const bucket of buckets.values()) {
-    const fromTabIds = [...bucket.fromTabIds];
-    // 탭 하나가 통째로 이 묶음이면(그 탭의 leaf 집합 == 묶음) id·이름은 둔다.
-    const soleTab = fromTabIds.length === 1 ? input.tabs.find((t) => t.id === fromTabIds[0]) ?? null : null;
-    const wholeTab =
-      soleTab !== null &&
-      listLeaves(terminalRoot(soleTab)).length === bucket.leafIds.length &&
-      bucket.leafIds.length <= maxPerTab;
-    if (wholeTab && soleTab !== null) {
+    // 상한으로 나눈 결과도 기존 탭 전체와 일치하면 같은 탭으로 유지한다.
+    const keepWholeTab = (leafIds: string[], fromTabIds: string[]): boolean => {
+      if (fromTabIds.length !== 1 || leafIds.length > maxPerTab) return false;
+      const soleTab = input.tabs.find(t => t.id === fromTabIds[0]);
+      if (!soleTab) return false;
       // 배치가 이미 새 격자 모양이면(비율·split id는 무시) 트리는 손대지 않는다.
       // 다르면 id는 그대로, leaf의 지금 시각 순서로 트리만 새로 짠다
       // — agentsFirst로 순서를 바꾸지 않는다(사용자가 맞춰 둔 배치 존중).
       const currentRoot = terminalRoot(soleTab);
       const currentLeaves = listLeaves(currentRoot);
+      if (currentLeaves.length !== leafIds.length || currentLeaves.some((leaf, i) => leaf.id !== leafIds[i])) return false;
       const expectedShape = layoutShape(gridLayout(currentLeaves, dummyId));
       const relayout = layoutShape(currentRoot) !== expectedShape;
       groups.push({
         key: bucket.key,
         ...(bucket.hostId ? { hostId: bucket.hostId } : {}),
         title: soleTab.title,
-        leafIds: bucket.leafIds,
+        leafIds,
         fromTabIds,
         keepTabId: soleTab.id,
         relayout,
@@ -221,19 +219,22 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
       // 직접 바꾼 이름은 덮어쓰지 않는다.
       const edited = soleTab.kind === "terminal" && soleTab.titleEdited === true;
       baseTitles.push(bucket.key === null || edited ? null : projectTitle(bucket.key));
-      continue;
-    }
+      return true;
+    };
+    if (keepWholeTab(bucket.leafIds, [...bucket.fromTabIds])) continue;
     const ordered = agentsFirst(bucket.leafIds, input.panes);
     const baseTitle = bucket.key === null ? options.noProjectTitle : projectTitle(bucket.key);
     const chunks = Math.max(1, Math.ceil(ordered.length / maxPerTab));
     for (let i = 0; i < chunks; i += 1) {
       const leafIds = ordered.slice(i * maxPerTab, (i + 1) * maxPerTab);
+      const fromTabIds = [...new Set(leafIds.map((id) => leafTab.get(id)!))];
+      if (chunks > 1 && keepWholeTab(leafIds, fromTabIds)) continue;
       groups.push({
         key: bucket.key,
         ...(bucket.hostId ? { hostId: bucket.hostId } : {}),
         title: baseTitle,
         leafIds,
-        fromTabIds: [...new Set(leafIds.map((id) => leafTab.get(id)!))],
+        fromTabIds,
         keepTabId: null,
         relayout: false,
         renamed: false,

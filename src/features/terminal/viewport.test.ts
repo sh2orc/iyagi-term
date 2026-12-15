@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { Terminal } from "@xterm/xterm";
 import { preserveViewport, syncViewport, type ViewportTerminal } from "./viewport";
 
 function fixture(viewportY = 40) {
@@ -11,6 +12,22 @@ function fixture(viewportY = 40) {
 }
 
 describe("preserveViewport", () => {
+  it("keeps the last wide character in view when wrapped rows merge", async () => {
+    const terminal = new Terminal({ cols: 81, rows: 5, scrollback: 100, allowProposedApi: true });
+    try {
+      const text = "界".repeat(80) + "終";
+      await new Promise<void>(resolve => terminal.write(text + "\r\n" + "next\r\n".repeat(12), resolve));
+      terminal.scrollToLine(2);
+      const buffer = terminal.buffer.active;
+      const top = () => buffer.getLine(buffer.viewportY)?.translateToString(true);
+      expect(top()).toBe("終");
+      preserveViewport(terminal, () => terminal.resize(162, 5));
+      expect(top()).toBe(text);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
   it("synchronizes the scrollbar and cancels a stale scroll target before zoom is revealed", () => {
     const { buffer, terminal } = fixture(100);
     const viewport = { _sync: vi.fn(), scrollToLine: vi.fn() };
@@ -39,7 +56,11 @@ describe("preserveViewport", () => {
   it("anchors wrapped text at its first row so merging does not delete the marker", () => {
     const { buffer, marker, terminal } = fixture(42);
     buffer.getLine = (line) => ({ isWrapped: line === 41 || line === 42 });
-    preserveViewport(terminal, () => { terminal.cols = 160; marker.line = 25; });
+    preserveViewport(terminal, () => {
+      terminal.cols = 160;
+      marker.line = 25;
+      buffer.getLine = (line) => ({ isWrapped: line === 26 });
+    });
     expect(terminal.registerMarker).toHaveBeenCalledWith(-80);
     expect(terminal.scrollToLine).toHaveBeenCalledWith(26);
   });

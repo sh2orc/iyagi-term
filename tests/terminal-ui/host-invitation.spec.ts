@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,14 +6,34 @@ import { join } from "node:path";
 import { prepare } from "../mission-ui/helpers";
 import { rpc, startTestDaemon } from "./daemonRpc";
 
-test("호스트 진단은 응답과 채널 상태를 구분하고 끊긴 채널을 다시 확인한다", async ({ page }) => {
+async function openRegisteredHost(page: Page) {
   await prepare(page);
   await page.evaluate(async () => {
     window.__mockHosts!.add("ab".repeat(32), "Build");
     const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
     useWorkbenchStore.getState().openSettings("hosts");
   });
-  const row = page.locator(".host-row");
+  return page.locator(".host-row");
+}
+
+test("호스트 이름을 조합하는 동안 Enter와 Esc로 설정 입력 칸을 벗어나지 않는다", async ({ page }) => {
+  const row = await openRegisteredHost(page);
+  const name = row.getByRole("textbox", { name: "Build의 표시 이름" });
+  await name.fill("빌ㄷ");
+  await name.evaluate(input => input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+  for (const key of ["Enter", "Escape"]) {
+    await page.keyboard.press(key);
+    await expect(name).toBeFocused();
+    await expect(name).toHaveValue("빌ㄷ");
+  }
+  await name.evaluate(input => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+  await name.fill("Build");
+  await name.press("Enter");
+  await expect(name).not.toBeFocused();
+});
+
+test("호스트 진단은 응답과 채널 상태를 구분하고 끊긴 채널을 다시 확인한다", async ({ page }) => {
+  const row = await openRegisteredHost(page);
   await row.getByRole("button", { name: /연결 진단/ }).click();
   await expect(row.locator(".host-probe")).toContainText("데몬이 응답했습니다.");
   await page.evaluate(() => window.__mockHosts!.setConnected("ab".repeat(32), false));

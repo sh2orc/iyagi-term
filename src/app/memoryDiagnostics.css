@@ -1,0 +1,15 @@
+/* 낮은 창에서도 안내와 확인 버튼을 남기고 긴 보고서만 스크롤한다. */
+@media (max-height: 560px) {
+  .modal[data-kind="memory-diagnostics"] .notice-dialog {
+    max-height: calc(70vh - 26px); /* 모달의 위아래 패딩과 테두리 제외 */
+  }
+
+  #memory-diagnostics-title,
+  #memory-diagnostics-copy-hint {
+    margin: 0;
+  }
+
+  #memory-diagnostics-report {
+    min-height: 5em;
+  }
+}

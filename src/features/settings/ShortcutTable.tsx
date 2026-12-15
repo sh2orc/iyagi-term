@@ -1,12 +1,20 @@
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
 import { shortcutHint, type Platform, type ShortcutAction, type ShortcutOverrides } from "../terminal/shortcuts";
-import { shortcutHints } from "./shortcutHints";
+import { alternateShortcutKeys, shortcutHints, type ShortcutHint } from "./shortcutHints";
 import "./shortcutTable.css";
 
 // 재정의한 행도 기본 행·메뉴·툴팁과 같은 표기로 보인다(macOS는 ⇧⌘ 기호, 그 외는 Ctrl+Shift+…).
 export function shortcutBindingLabel(action: ShortcutAction, platform: Platform, overrides: ShortcutOverrides, fallback: string) {
-  return shortcutHint(action, platform, overrides) ?? fallback;
+  const label = shortcutHint(action, platform, overrides) ?? fallback;
+  const alternate = overrides[action] ? null : alternateShortcutKeys(action, platform);
+  return alternate ? `${label} / ${alternate.join(platform === "darwin" ? "" : "+")}` : label;
+}
+
+function defaultKeys(hint: ShortcutHint, platform: Platform) {
+  const alternate = alternateShortcutKeys(hint.action, platform);
+  const keycaps = (keys: readonly string[]) => <span>{keys.map(key => <kbd key={key}>{key}</kbd>)}</span>;
+  return <>{keycaps(hint.keys)}{alternate && <> / {keycaps(alternate)}</>}</>;
 }
 
 export function ShortcutTable({ platform }: { platform: Platform }) {
@@ -35,7 +43,9 @@ export function ShortcutTable({ platform }: { platform: Platform }) {
               ) : null}
             </th>
             <td>
-              {overrides[hint.action] ? shortcutBindingLabel(hint.action, platform, overrides, t("settings.shortcuts.passedThrough")) : hint.keys.map((key) => <kbd key={key}>{key}</kbd>)}
+              {overrides[hint.action]
+                ? shortcutBindingLabel(hint.action, platform, overrides, t("settings.shortcuts.passedThrough"))
+                : defaultKeys(hint, platform)}
             </td>
           </tr>
         ))}

@@ -1,7 +1,7 @@
 # AI mission details
 
 The short guide is [How AI missions work](USER_GUIDE.md). This document collects operational and internal details: authentication setup, recovery and reconciliation, message receipts, verification isolation, automatic integration, and where things are implemented.
-AI missions are a development-build feature. See [implementation status](IMPLEMENTATION_STATUS.md) for release evidence and remaining limitations.
+AI missions run in every build. See [implementation status](IMPLEMENTATION_STATUS.md) for release evidence and remaining limitations.
 
 Terms: a **mission** is the whole job for one goal, a **task** is a unit the Lead splits out, a **run** is one attempt at a task, a **result** is the combined change commit (called a candidate in the contracts), and **accepting** records a result as final.
 
@@ -19,7 +19,7 @@ OpenCode needs saved connection references, so Quick setup cannot create it. Fol
 
 The **New AI mission** button in the top bar (`Cmd/Ctrl+Shift+M`), the command palette, the menu bar, **New AI mission here…** in a terminal's right-click menu, and **Hand this repository to an AI team…** in the ⋯ menu of a pane running an agent all open the same dialog. The focused pane's Git top level (or its current folder) fills the repository path. Opening it from an agent pane does not carry over the current conversation.
 
-When the daemon does not advertise `mission_protocol` in its capabilities, development builds disable the entry points with a reason and production builds hide them. When the daemon's protocol revision is newer than the app's, the entry points are disabled with an update-the-app notice regardless of build type.
+The daemon advertises `mission_protocol` unless it is older than the app and still running after an update, or was started with `IYAGI_MISSION_PROTOCOL=0`. When it does not advertise `mission_protocol` in its capabilities, development builds disable the entry points with a reason and production builds hide them. An older daemon is updated by restarting it. When the daemon's protocol revision is newer than the app's, the entry points are disabled with an update-the-app notice regardless of build type.
 
 ## Manual configuration
 

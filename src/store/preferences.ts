@@ -114,7 +114,8 @@ export const CLI_MODEL_DEFAULT: HandoffModel = { model: "", effort: "" };
 
 export function validHandoffModel(provider: HandoffProvider, value: HandoffModel): boolean {
   const modelOK = !value.model || (provider === "zai" ? isValidZaiMainModel(value.model)
-    : provider === "minimax" ? MINIMAX_MAIN_MODELS.includes(value.model)
+    // 인계 화면은 직접 입력도 지원한다. term-contracts의 is_valid_minimax_main_model과 같은 형식이다.
+    : provider === "minimax" ? value.model.length <= ZAI_MAIN_MODEL_MAX_LENGTH && /^MiniMax[a-zA-Z0-9._[\]-]*$/.test(value.model)
     : /^[a-zA-Z0-9][a-zA-Z0-9._:/[\]-]{0,127}$/.test(value.model));
   if (provider === "opencode" && value.model && !/^[^/]+\/.+/.test(value.model)) return false;
   if (provider === "kimi" && value.effort && !["low", "medium", "high", "xhigh", "max"].includes(value.effort)) return false;
@@ -357,10 +358,13 @@ function normalizeFontStack(stack: string): string {
   return stack.replace(/['"\s]/g, "").toLowerCase();
 }
 
+/** 색조만 버전을 기록해 예전 기본색과 사용자가 새로 고른 같은 색을 구별한다. */
+type PersistedPreferences = PreferenceValues & { agentTintVersion: 1 };
+
 /** 저장된 값 → 유효한 설정. 모르는 값·타입은 기본값으로 떨어뜨린다. */
 export function sanitizePreferences(raw: unknown): PreferenceValues {
   const value = (typeof raw === "object" && raw !== null ? raw : {}) as Partial<
-    Record<keyof PreferenceValues, unknown>
+    Record<keyof PersistedPreferences, unknown>
   >;
   // 예전 키 이름(hangulToggle — imeToggle으로 개명) — 새 키가 없을 때 마이그레이션 원천.
   const legacy = value as Record<string, unknown>;
@@ -432,7 +436,7 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
       typeof value.agentBackgrounds === "boolean"
         ? value.agentBackgrounds
         : DEFAULT_PREFERENCES.agentBackgrounds,
-    agentBackgroundColors: sanitizeAgentBackgroundColors(value.agentBackgroundColors),
+    agentBackgroundColors: sanitizeAgentBackgroundColors(value.agentBackgroundColors, value.agentTintVersion !== 1),
     tabSwitchEffect:
       typeof value.tabSwitchEffect === "boolean"
         ? value.tabSwitchEffect
@@ -468,6 +472,10 @@ export function sanitizeTabSwipe(raw: unknown): TabSwipePrefs {
   };
 }
 
+export function isPersistableShortcutCode(code: unknown): code is string {
+  return typeof code === "string" && code.length > 0 && code.length <= 16;
+}
+
 /** 재정의 구조만 검증(예약·충돌은 플랫폼을 아는 설정 UI에서). */
 function sanitizeShortcutOverrides(raw: unknown): ShortcutOverrides {
   if (typeof raw !== "object" || raw === null) return {};
@@ -481,9 +489,7 @@ function sanitizeShortcutOverrides(raw: unknown): ShortcutOverrides {
     if (
       typeof value === "object" &&
       value !== null &&
-      typeof (value as KeyBinding).code === "string" &&
-      (value as KeyBinding).code.length > 0 &&
-      (value as KeyBinding).code.length <= 16 &&
+      isPersistableShortcutCode((value as KeyBinding).code) &&
       typeof (value as KeyBinding).ctrl === "boolean" &&
       typeof (value as KeyBinding).meta === "boolean" &&
       typeof (value as KeyBinding).shift === "boolean"
@@ -500,23 +506,15 @@ function sanitizeShortcutOverrides(raw: unknown): ShortcutOverrides {
   return result;
 }
 
-/**
- * 에이전트별 tint 색 정리 — 형식이 어긋난 항목은 기본값으로 되돌리고,
- * 옛 기본값 그대로 저장된 항목도 새 기본값으로 옮긴다(LEGACY_AGENT_TINTS).
- *
- * 뒤쪽이 없으면 기본색을 바꿔도 이미 앱을 켜 본 사용자에게는 반영되지
- * 않는다 — 첫 실행 때 그때의 기본값이 localStorage에 그대로 저장되고,
- * 저장값이 언제나 기본값을 이기기 때문이다. 직접 고른 색은 그대로 둔다
- * (옛 기본값과 똑같은 색을 일부러 고른 경우만 함께 옮겨진다).
- */
-function sanitizeAgentBackgroundColors(raw: unknown): Record<AgentTintKey, string> {
+/** 색조 버전이 없는 설정에는 직접 고르지 않은 옛 기본색도 저장되어 있다. */
+function sanitizeAgentBackgroundColors(raw: unknown, migrateLegacy: boolean): Record<AgentTintKey, string> {
   const out = { ...DEFAULT_PREFERENCES.agentBackgroundColors };
   if (typeof raw === "object" && raw !== null) {
     for (const key of AGENT_TINT_KEYS) {
       const value = (raw as Record<string, unknown>)[key];
       if (!isHexColor(value)) continue;
       const color = value.toLowerCase();
-      if (LEGACY_AGENT_TINTS[key].includes(color)) continue;
+      if (migrateLegacy && LEGACY_AGENT_TINTS[key].includes(color)) continue;
       out[key] = color;
     }
   }
@@ -578,6 +576,14 @@ export function isPreferenceChanged(state: PreferenceValues, key: keyof Preferen
   return state[key] !== DEFAULT_PREFERENCES[key];
 }
 
+// 저장 실패 자체가 다시 저장을 일으키지 않도록 영속화 대상과 분리한다.
+export const usePreferenceSaveFailed = create<boolean>(() => false);
+
+export function retryPreferenceSave(): void {
+  // persist는 같은 상태를 넘겨도 현재 설정 전체를 다시 쓴다.
+  usePreferences.setState(state => state);
+}
+
 const safeLocalStorage = {
   getItem: (key: string): string | null => {
     try {
@@ -589,8 +595,9 @@ const safeLocalStorage = {
   setItem: (key: string, value: string): void => {
     try {
       localStorage.setItem(key, value);
+      usePreferenceSaveFailed.setState(false);
     } catch {
-      /* Storage may be disabled. */
+      usePreferenceSaveFailed.setState(true);
     }
   },
   removeItem: (key: string): void => {
@@ -677,7 +684,7 @@ export const usePreferences = create<PreferencesState>()(
     {
       // 예전 이름 유지: 이미 저장된 terminateOnClose를 그대로 이어받는다.
       name: "iyagi.terminal-preferences.v1",
-      partialize: (state): PreferenceValues => ({
+      partialize: (state): PersistedPreferences => ({
         theme: state.theme,
         claudeFullAutonomy: state.claudeFullAutonomy,
         codexFullAutonomy: state.codexFullAutonomy,
@@ -704,6 +711,7 @@ export const usePreferences = create<PreferencesState>()(
         optionAsMeta: state.optionAsMeta,
         gpuRenderer: state.gpuRenderer,
         agentBackgrounds: state.agentBackgrounds,
+        agentTintVersion: 1,
         agentBackgroundColors: state.agentBackgroundColors,
         tabSwitchEffect: state.tabSwitchEffect,
         interventionTextBadge: state.interventionTextBadge,

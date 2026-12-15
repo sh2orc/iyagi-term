@@ -107,6 +107,29 @@ it("키보드로 열면 단추에 초점이 머물고, 안의 단추를 두고 E
   expect(focusPaneTerminal).not.toHaveBeenCalled();
 });
 
+it("팝오버 밖의 입력란에서 누른 Esc는 가로채지 않고 팝오버 안의 Esc만 처리한다", () => {
+  button().focus();
+  act(() => button().click());
+  const outside = document.body.appendChild(document.createElement("input"));
+  const pressEscape = (target: HTMLElement) => {
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  try {
+    outside.focus();
+    expect(pressEscape(outside)).toBe(false);
+    expect(popoverOpen()).toBe(true);
+    expect(document.activeElement).toBe(outside);
+    refreshButton()!.focus();
+    expect(pressEscape(refreshButton()!)).toBe(true);
+    expect(popoverOpen()).toBe(false);
+    expect(document.activeElement).toBe(button());
+  } finally {
+    outside.remove();
+  }
+});
+
 it("바깥을 눌러 닫아 초점이 다른 곳에 살아 있으면 건드리지 않는다", () => {
   act(() => button().click());
   const outside = document.createElement("input");

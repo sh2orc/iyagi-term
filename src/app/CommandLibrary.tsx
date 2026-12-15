@@ -1,10 +1,11 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { PaletteEntry } from "../generated/PaletteEntry";
 import type { PaletteScope } from "../generated/PaletteScope";
 import type { PaletteRequest } from "../generated/PaletteRequest";
 import type { PaletteResult } from "../generated/PaletteResult";
 import type { DaemonClient } from "../features/daemon/client";
 import { auditText } from "../features/automation/auditMask";
+import { utf8ByteLength } from "../features/schedule/scheduleText";
 import { useI18n } from "../i18n";
 import { cyclePanelTab } from "./dialogFocus";
 import "./commandLibrary.css";
@@ -23,6 +24,7 @@ type Props = {
   libraryOnly?: boolean;
 };
 
+const TEMPLATE_NAME_MAX_BYTES = 160;
 const masked = "[redacted]";
 export function safeCommand(value: string) {
   if (value.includes(masked) || (value.includes("://") && value.includes("@"))) return masked;
@@ -42,7 +44,7 @@ function safeEntry(row: PaletteEntry): PaletteEntry {
 export function usePaletteSearch(client: Client, scope: Scope, query: string, offset = 0) {
   const [revision, setRevision] = useState(0);
   const key = JSON.stringify([scope, query, offset, revision]);
-  const [result, setResult] = useState<{ key: string; client: Client; page?: Page }>();
+  const [result, setResult] = useState<{ key: string; client: Client; page?: Page; failedScope?: PaletteScope }>();
   useEffect(() => {
     if (!client?.terminalPalette || query === masked) return;
     let live = true;
@@ -54,16 +56,25 @@ export function usePaletteSearch(client: Client, scope: Scope, query: string, of
     };
     const timer = setTimeout(async () => {
       try {
+        if (scope === "all" && query.trim()) {
+          const [templates, recent] = await Promise.all([
+            read("templates").catch(() => undefined),
+            read("recent").catch(() => undefined),
+          ]);
+          if (!live) return;
+          const entries = [...(templates?.entries ?? []), ...(recent?.entries ?? [])];
+          setResult({
+            key, client,
+            page: templates || recent ? { kind: "page", entries: entries.map(safeEntry),
+              total: (templates?.total ?? 0) + (recent?.total ?? 0) } : undefined,
+            failedScope: templates && !recent ? "recent" : recent && !templates ? "templates" : undefined,
+          });
+          return;
+        }
         const page = await read(scope === "recent" ? "recent" : "templates");
         if (!live) return;
-        let entries = page.entries;
-        if (scope === "all") {
-          if (query.trim()) {
-            const recent = await read("recent");
-            entries = [...entries, ...recent.entries];
-          } else entries = entries.filter(e => e.pinned);
-        }
-        if (live) setResult({ key, client, page: { ...page, entries: entries.map(safeEntry) } });
+        const entries = scope === "all" ? page.entries.filter(e => e.pinned) : page.entries;
+        setResult({ key, client, page: { ...page, entries: entries.map(safeEntry) } });
       } catch {
         if (live) setResult({ key, client });
       }
@@ -73,7 +84,8 @@ export function usePaletteSearch(client: Client, scope: Scope, query: string, of
   const current = result?.key === key && result.client === client;
   return {
     page: current ? result.page : undefined,
-    failed: !client?.terminalPalette || (current && !result.page),
+    failed: !client?.terminalPalette || (current && (!result.page || !!result.failedScope)),
+    failedScope: current ? result.failedScope : undefined,
     reload: () => setRevision(n => n + 1),
   };
 }
@@ -117,6 +129,7 @@ export function CommandLibrary(props: Props) {
   };
   const keyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || !count) return;
+    if (e.shiftKey && (e.key === "Home" || e.key === "End")) return;
     const box = list.current!;
     const delta = Math.max(1, Math.floor(box.clientHeight / ROW));
     const keys: Record<string, number> = { ArrowDown: selected + 1, ArrowUp: selected - 1,
@@ -160,7 +173,7 @@ export function CommandLibrary(props: Props) {
       onScroll={e => {
         const { scrollTop, clientHeight } = e.currentTarget;
         setTop(scrollTop);
-        if (selected * ROW < scrollTop - ROW || selected * ROW >= scrollTop + clientHeight) {
+        if ((selected + 1) * ROW <= scrollTop || selected * ROW >= scrollTop + clientHeight) {
           setSelected(Math.ceil(scrollTop / ROW));
         }
       }}>
@@ -199,14 +212,26 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
   const previewRef = useRef<HTMLDivElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const doneRef = useRef<HTMLParagraphElement>(null);
+  // 같은 세션에서 입력 권한이 바뀌면 초안은 남기고 이전 확인과 늦게 도착한 미리보기만 폐기한다.
+  const accessRevision = useRef(0);
+  useLayoutEffect(() => {
+    accessRevision.current++;
+    setPreview(undefined);
+    setConfirmed(false);
+    setDeleting(false);
+  }, [session]);
   useEffect(() => { if (preview) previewRef.current?.focus(); }, [preview]);
   useEffect(() => { if (notice || error) doneRef.current?.focus(); }, [notice, error]);
   const keys = [...new Set([...pattern.matchAll(/\{\{([a-zA-Z_][a-zA-Z_0-9]{0,31})\}\}/g)].map(m => m[1]))];
   const hidden = [name, pattern, ...Object.values(values)].includes(masked);
   const invalid = keys.length > 12 || /\{\{|\}\}/.test(pattern.replace(/\{\{([a-zA-Z_][a-zA-Z_0-9]{0,31})\}\}/g, ""));
-  const ready = !!pattern.trim() && !hidden && !invalid;
+  const trimmedName = name.trim();
+  const nameBytes = utf8ByteLength(trimmedName);
+  const nameTooLong = nameBytes > TEMPLATE_NAME_MAX_BYTES;
+  const nameErrorId = name === masked ? id + "-sensitive" : nameTooLong ? id + "-name-length" : undefined;
+  const ready = !!pattern.trim() && !hidden && !invalid && !nameTooLong;
   const unchanged = entry && !entry.outcome && entry.name === name && entry.pattern === pattern;
-  const title = name.trim() || t("library.quick");
+  const title = trimmedName || t("library.quick");
   const reset = () => { setPreview(undefined); setConfirmed(false); setError(undefined); setNotice(undefined); setDeleting(false); };
   const cancelDelete = () => {
     if (running.current) return;
@@ -215,6 +240,7 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
   };
   async function send(request: PaletteRequest) {
     if (running.current) return;
+    const revision = accessRevision.current;
     running.current = true;
     setBusy(true);
     setError(undefined);
@@ -223,15 +249,17 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
       if (!client?.terminalPalette) throw new Error();
       const result = await client.terminalPalette(request);
       if (result.kind === "preview") {
+        if (revision !== accessRevision.current) return;
         if (safeCommand(result.command) === masked) { setError("palette_sensitive"); setValues({}); return; }
         setPreview(result);
       } else if (result.kind === "execution") {
-        if (result.outcome !== "unsent") setValues({});
+        if (result.outcome === "sent") setValues({});
         setNotice(result.outcome);
       } else if (result.kind === "saved") {
         navigate({ scope: "templates" });
       }
     } catch (e) {
+      if (request.action === "preview" && revision !== accessRevision.current) return;
       const code = (e as { details?: { reason_code?: string } })?.details?.reason_code;
       if (code === "palette_sensitive") setValues({});
       setError(code && ["palette_variables", "palette_sensitive", "palette_full", "palette_format",
@@ -257,11 +285,13 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
     <p id={id + "-target"}>{session ? t("library.target", { target }) : t("library.palette_session")}</p>
     <fieldset disabled={busy} aria-labelledby={id + "-editor"} aria-describedby={id + "-target"}>
       <label htmlFor={id + "-name"}>{t("library.name")}
-        <input id={id + "-name"} autoFocus={!entry} autoComplete="off" value={name} maxLength={160}
-          aria-invalid={name === masked || undefined} aria-describedby={name === masked ? id + "-sensitive" : undefined}
-          aria-errormessage={name === masked ? id + "-sensitive" : undefined}
+        <input id={id + "-name"} autoFocus={!entry} autoComplete="off" value={name} maxLength={TEMPLATE_NAME_MAX_BYTES}
+          aria-invalid={!!nameErrorId || undefined} aria-describedby={nameErrorId} aria-errormessage={nameErrorId}
           onChange={e => { reset(); setName(safeCommand(e.target.value)); }} />
       </label>
+      {nameTooLong && <p id={id + "-name-length"} role="alert">
+        {t("library.nameTooLong", { max: TEMPLATE_NAME_MAX_BYTES, bytes: nameBytes })}
+      </p>}
       <label htmlFor={id + "-pattern"}>{t("library.pattern")}
         <textarea id={id + "-pattern"} autoFocus={!!entry && keys.length === 0} rows={3} spellCheck={false} autoComplete="off" value={pattern}
           aria-invalid={pattern === masked || invalid || undefined}
@@ -285,7 +315,7 @@ export function CommandEditor({ client, target, session, view, navigate }: Props
             onClick={() => { reset(); setDeleting(!deleting); }}>{t("library.delete")}</button>
         </> : <>
           <label htmlFor={id + "-pin"}><input id={id + "-pin"} type="checkbox" checked={pinned} onChange={e => setPinned(e.target.checked)} />{t("library.pin")}</label>
-          <button type="button" disabled={!ready || !name.trim()} onClick={() => void send({ action: "save", name: title, pattern, pinned })}>
+          <button type="button" disabled={!ready || !trimmedName} onClick={() => void send({ action: "save", name: title, pattern, pinned })}>
             {t(entry ? "library.copy" : "library.save")}
           </button>
         </>}

@@ -238,6 +238,8 @@ p.mission-experimental-badge {
   padding: 14px;
   box-sizing: border-box;
   overscroll-behavior: contain;
+  /* Tab 이동 시 하단에 고정된 안내와 작업 버튼 위로 입력 칸을 드러낸다. */
+  scroll-padding-bottom: 6rem;
 }
 .mission-create-heading {
   display: flex;
@@ -261,6 +263,9 @@ p.mission-experimental-badge {
 .mission-create-actions button:disabled { opacity: 0.55; cursor: not-allowed; }
 .mission-create-sidebar .mission-create-section { flex-shrink: 0; }
 .mission-create-sidebar .mission-create-field { flex-shrink: 0; min-width: 0; }
+/* 비용 정책의 긴 라벨과 선택 칸이 한 줄에 안 들어가면 선택 칸을 다음 줄로 보낸다. */
+.mission-create-sidebar .mission-create-field > label:has(> select) { flex-wrap: wrap; }
+.mission-create-sidebar .mission-create-field > label > select { max-width: 100%; }
 .mission-create-sidebar textarea { min-height: 120px; }
 .mission-create-sidebar .mission-requirement-row { flex-wrap: wrap; }
 .mission-create-sidebar .mission-create-section-values { display: none; }

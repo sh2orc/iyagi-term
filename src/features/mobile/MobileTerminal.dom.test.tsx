@@ -205,6 +205,43 @@ describe("MobileTerminal draft", () => {
     }
   });
 
+  it("blocks hidden terminal controls and lets the user correct the draft before sending", async () => {
+    const input = vi.fn(async (params: InputParams) => ({ input_id: params.input_id, accepted_bytes: 1 }));
+    const client = {
+      events: { subscribe: () => ({ dispose: () => undefined }) },
+      sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+      sessionInput: input, sessionAck: vi.fn(), sessionUnsubscribe: vi.fn(),
+      sessionDetach: vi.fn(async () => ({ detached: true as const })),
+    } as unknown as DaemonClient;
+    const registry = new TerminalRegistry({ createTerminal: terminalLike, createDom: () => document.createElement("div") });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const submit = () => act(async () => {
+      host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    const draft = "echo \x03한글\x1b[201~";
+    useDraftStore.getState().set("local", "controls", draft);
+    try {
+      await act(async () => root.render(<MobileTerminal client={client} hostName="host" title="sh"
+        sessionId="controls" writer registry={registry} onClose={() => undefined} />));
+      await submit();
+      expect(input).not.toHaveBeenCalled();
+      const textarea = host.querySelector("textarea")!;
+      expect(textarea.value).toBe(draft);
+      const alert = host.querySelector('[role="alert"]')!;
+      expect(alert.textContent).toBe(t("mobile.inputControlChars"));
+      expect(textarea.getAttribute("aria-describedby")?.split(" ")).toContain(alert.id);
+      act(() => useDraftStore.getState().set("local", "controls", "echo 한글"));
+      await submit();
+      expect(input).toHaveBeenCalledTimes(1);
+      expect(new TextDecoder().decode(base64ToBytes(input.mock.calls[0][0].data_b64))).toBe("echo 한글\r");
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it("fills the native input without sending until the person submits", async () => {
     const inputs: InputParams[] = [];
     const client = {

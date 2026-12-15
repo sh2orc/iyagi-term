@@ -12,7 +12,7 @@
  * - Ratio clamp uses recursive leaf minimums only.
  */
 
-import { memo, useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useShallow } from "zustand/react/shallow";
@@ -166,6 +166,24 @@ interface DividerProps {
 function Divider(props: DividerProps): JSX.Element {
   const { axis, ratio, minFirst, minSecond, onCommit, onReset, onKeyDown } = props;
   const { t } = useI18n();
+  const dividerRef = useRef<HTMLDivElement>(null);
+  const [available, setAvailable] = useState(0);
+  useEffect(() => {
+    const parent = dividerRef.current?.parentElement;
+    if (!parent || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      setAvailable((axis === "row" ? width : height) - DIVIDER_PX);
+    });
+    observer.observe(parent);
+    return () => observer.disconnect();
+  }, [axis]);
+
+  // clampRatio처럼 두 창의 최소 크기를 확보할 수 없으면 현재 비율에 고정한다.
+  const canResize = available >= minFirst + minSecond;
+  const lower = canResize ? Math.min(ratio, minFirst / available) : ratio;
+  const upper = canResize ? Math.max(ratio, 1 - minSecond / available) : ratio;
+
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; startRatio: number } | null>(null);
   const rafRef = useRef<number | null>(null);
   const pendingRef = useRef<number | null>(null);
@@ -251,13 +269,14 @@ function Divider(props: DividerProps): JSX.Element {
 
   return (
     <div
+      ref={dividerRef}
       role="separator"
       tabIndex={0}
       className={`divider divider-${axis}`}
       aria-orientation={axis === "row" ? "vertical" : "horizontal"}
       aria-label={t(axis === "row" ? "terminal.divider.row" : "terminal.divider.column")}
-      aria-valuemin={0}
-      aria-valuemax={100}
+      aria-valuemin={Math.round(lower * 100)}
+      aria-valuemax={Math.round(upper * 100)}
       aria-valuenow={Math.round(ratio * 100)}
       aria-keyshortcuts="Enter"
       title={t("terminal.divider.reset")}

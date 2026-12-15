@@ -36,6 +36,67 @@ test("핵심 탭·창·상태줄 액션은 좁은 창에서도 24px 이상으로
   }
 });
 
+test("최소 창에서 셸 목록 끝까지 스크롤해 마지막 프로필로 터미널을 연다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  await page.evaluate(async () => {
+    const load = (path: string) => import(path);
+    const { customProfile } = await load("/src/features/terminal/shellProfiles.ts");
+    const { useShellProfileStore } = await load("/src/stores/shellProfileStore.ts");
+    for (let i = 1; i <= 12; i++) {
+      useShellProfileStore.getState().addCustom(customProfile(`Shell ${i}`, "/bin/zsh", []));
+    }
+  });
+  const panes = page.locator(".terminal-pane");
+  const before = await panes.count();
+  await page.locator(".shell-picker-toggle").click();
+  const last = page.locator(".shell-picker-start").filter({ hasText: "Shell 12" });
+  await page.locator(".shell-picker-start").first().hover();
+  await page.mouse.wheel(0, 1000);
+  await expect(last).toBeInViewport({ ratio: 1, timeout: 2000 });
+  await expect(page.locator(".shell-picker-toggle")).toBeInViewport();
+  await last.click();
+  await expect(panes).toHaveCount(before + 1);
+});
+
+test("좁은 상단 막대에서 셸 메뉴를 벗어나면 메뉴가 닫히고 Tab 순서를 유지한다", async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const toggle = page.locator(".shell-picker-toggle");
+  const menu = page.locator(".shell-picker-menu");
+  const items = menu.locator(".shell-picker-start");
+  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+  await toggle.press("Enter");
+  await page.keyboard.press(tab);
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(items.last()).toBeFocused();
+  await expect(items.last()).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("End");
+  if (await menu.locator(".shell-picker-item").last().locator(".shell-picker-setdefault").count()) {
+    await page.keyboard.press(tab);
+    await expect(menu.locator(".shell-picker-setdefault").last()).toBeFocused();
+  }
+  await page.keyboard.press(tab);
+  await expect(page.getByRole("button", { name: "설정", exact: true })).toBeFocused();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false", { timeout: 1000 });
+  await expect(menu).toHaveCount(0);
+  await page.keyboard.press("Shift+" + tab);
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Shift+" + tab);
+  await expect(page.locator(".shell-picker > button.primary:not(.shell-picker-toggle)")).toBeFocused();
+  await expect(menu).toHaveCount(0);
+});
+
 test("셸 메뉴의 기본값 지정 액션도 24px 이상이다", async ({ page }) => {
   await prepare(page);
   await page.locator(".shell-picker-toggle").click();

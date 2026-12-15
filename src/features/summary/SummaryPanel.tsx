@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useController } from "../../app/controllerContext";
 import { HostSelect } from "../hosts/HostSelect";
@@ -8,9 +8,16 @@ import type { SummaryConfig } from "../../generated/SummaryConfig";
 import type { SummaryRecord } from "../../generated/SummaryRecord";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { loadHostSummaries, refreshSummary, summaryErrorText, summaryFor, summarySendGuard, useSummaryStore } from "./summaryStore";
-import { draftStorageMessage, useDraftStore } from "./draftStore";
+import { loadHostSummaries, refreshSummary, useSummaryStore } from "./summaryStore";
+import { useDraftStore } from "./draftStore";
+import { SummaryItem } from "./SummaryItem";
 import "./summary.css";
+
+type SessionList =
+  | { hostId: string; workloads: WorkloadSummary[]; status: "loadingSummaries" | "ready" }
+  | { hostId: string; workloads: WorkloadSummary[] | null; status: "error"; message: string };
+
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
 export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.Element | null {
   const { t } = useI18n();
@@ -23,7 +30,9 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
   const storage = useDraftStore((state) => state.storage);
   const lost = useDraftStore((state) => state.lost);
   const [editingSession, setEditingSession] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<{ hostId: string; workloads: WorkloadSummary[] | null } | null>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const insertTrigger = useRef<HTMLButtonElement | null>(null);
+  const [snapshot, setSnapshot] = useState<SessionList | null>(null);
   const [configResult, setConfigResult] = useState<{ hostId: string; value: SummaryConfig | null; error?: string } | null>(null);
   const [configDrafts, setConfigDrafts] = useState<Record<string, SummaryConfig>>({});
   const [configAttempt, setConfigAttempt] = useState(0);
@@ -32,30 +41,53 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [configSaved, setConfigSaved] = useState(false);
+  usePrePaintEffect(() => {
+    const trigger = insertTrigger.current;
+    if (!trigger) return;
+    insertTrigger.current = null;
+    // 제안 확인 중 다른 입력 칸으로 옮긴 초점은 그대로 둔다.
+    const field = editor.current;
+    if (field && (document.activeElement === trigger || document.activeElement === document.body)) {
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    }
+  }, [editingSession, busy]);
+  const selectedSnapshot = snapshot?.hostId === hostId ? snapshot : null;
 
   useEffect(() => {
+    setSnapshot(null);
     if (!hostId || !manager) return;
     let active = true;
     const client = manager.get(hostId);
     const load = async () => {
-      let snapshotLoaded = false;
       try {
         const snapshot = await client.systemSnapshot();
-        const current = snapshot.workloads.filter((workload) => workload.session_id);
         if (!active) return;
-        snapshotLoaded = true;
-        setSnapshot({ hostId, workloads: current });
-        await loadHostSummaries(client, hostId, current.flatMap((workload) => workload.session_id ? [workload.session_id] : []));
+        const workloads = snapshot.workloads.filter((workload) => workload.session_id);
+        setSnapshot({ hostId, workloads, status: workloads.length ? "loadingSummaries" : "ready" });
       } catch (cause) {
-        if (active) {
-          if (!snapshotLoaded) setSnapshot({ hostId, workloads: null });
-          setError(cause instanceof Error ? cause.message : String(cause));
-        }
+        if (active) setSnapshot({ hostId, workloads: null, status: "error", message: cause instanceof Error ? cause.message : String(cause) });
       }
     };
     void load();
     return () => { active = false; };
   }, [hostId, manager, snapshotAttempt]);
+
+  // 세션 목록이 있으면 요약만 다시 읽는다. 실패해도 기존 행과 저장된 요약은 유지한다.
+  const pending = selectedSnapshot?.status === "loadingSummaries" ? selectedSnapshot : null;
+  useEffect(() => {
+    if (!pending || !manager) return;
+    let active = true;
+    const client = manager.get(pending.hostId);
+    const ids = pending.workloads.map(workload => workload.session_id!);
+    void loadHostSummaries(client, pending.hostId, ids).then(
+      () => { if (active) setSnapshot({ ...pending, status: "ready" }); },
+      cause => {
+        if (active) setSnapshot({ ...pending, status: "error", message: cause instanceof Error ? cause.message : String(cause) });
+      },
+    );
+    return () => { active = false; };
+  }, [manager, pending]);
 
   useEffect(() => {
     contextVersion.current += 1;
@@ -89,18 +121,16 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
     });
   }, [hostId, manager, close]);
 
-  if (!hostId || !manager) return null;
-  const client = manager.get(hostId);
-  const selectedSnapshot = snapshot?.hostId === hostId ? snapshot : null;
+  const client = hostId && manager ? manager.get(hostId) : null;
   const workloads = selectedSnapshot?.workloads ?? [];
   const selectedConfig = configResult?.hostId === hostId ? configResult : null;
-  const config = selectedConfig?.value ? configDrafts[hostId] ?? selectedConfig.value : null;
+  const config = selectedConfig?.value && hostId ? configDrafts[hostId] ?? selectedConfig.value : null;
   const updateConfig = (change: Partial<SummaryConfig>) => {
-    if (!config) return;
+    if (!config || !hostId) return;
     setConfigSaved(false);
     setConfigDrafts((drafts) => ({ ...drafts, [hostId]: { ...(drafts[hostId] ?? config), ...change } }));
   };
-  const run = async (key: string, action: (isCurrent: () => boolean) => Promise<void>) => {
+  const run = useCallback(async (key: string, action: (isCurrent: () => boolean) => Promise<void>) => {
     if (busy) return;
     const version = contextVersion.current;
     const isCurrent = () => contextVersion.current === version && useSummaryStore.getState().openHostId === hostId;
@@ -108,9 +138,9 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
     setError(null);
     try { await action(isCurrent); } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (isCurrent()) setBusy(null); }
-  };
-  const insert = (record: SummaryRecord) => run(`draft:${record.session_id}`, async (isCurrent) => {
-    if (!record.suggested_input) return;
+  }, [busy, client, controller, hostId]);
+  const insert = useCallback((record: SummaryRecord, trigger: HTMLButtonElement) => run(`draft:${record.session_id}`, async (isCurrent) => {
+    if (!hostId || !client || !record.suggested_input) return;
     const latest = await refreshSummary(client, hostId, record.session_id);
     if (!isCurrent()) return;
     if (latest.stale && !record.stale) throw new Error(t("summary.stale"));
@@ -122,9 +152,11 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
     if (!pane) throw new Error(t("summary.noPane"));
     if (!await controller.insertDraft(pane.leafId, record.suggested_input, { sourceSeq: record.source_seq, updatedAtMs: record.updated_at_ms })) throw new Error(t("summary.draftExists"));
     if (!isCurrent()) return;
+    insertTrigger.current = trigger;
     setEditingSession(record.session_id);
-  });
+  }), [run, client, controller, hostId, t]);
 
+  if (!hostId || !manager || !client) return null;
   return (
     <aside className="summary-panel" aria-label={t("summary.title")} onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
       <header>
@@ -132,13 +164,10 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
         <button type="button" aria-label={t("summary.close")} onClick={close}>×</button>
       </header>
       <HostSelect manager={manager} value={hostId} onChange={useSummaryStore.getState().open} />
-      {error ? <>
-        <p role="alert">{error}</p>
-        {selectedSnapshot?.workloads === null ? <button type="button" onClick={() => {
-          setSnapshot(null);
-          setError(null);
-          setSnapshotAttempt((attempt) => attempt + 1);
-        }}>{t("terminal.overlay.retry")}</button> : null}
+      {error ? <p role="alert">{error}</p> : null}
+      {selectedSnapshot?.status === "error" && selectedSnapshot.workloads === null ? <>
+        <p role="alert">{selectedSnapshot.message}</p>
+        <button type="button" onClick={() => setSnapshotAttempt(attempt => attempt + 1)}>{t("terminal.overlay.retry")}</button>
       </> : null}
       <section className="summary-config">
         <h3>{t("summary.config")}</h3>
@@ -161,81 +190,36 @@ export function SummaryPanel({ manager }: { manager?: HostClientManager }): JSX.
         {configSaved && config ? <small role="status">{t("summary.saved")}</small> : null}
       </section>
       <div className="summary-list">
+        {pending ? <p className="muted" role="status">{t("summary.loadingSummaries")}</p> : null}
+        {selectedSnapshot?.status === "error" && selectedSnapshot.workloads !== null ? <>
+          <p role="alert" className="summary-error">
+            {client.summaryList ? t("summary.loadFailed", { reason: selectedSnapshot.message }) : t("summary.unsupported")}
+          </p>
+          {client.summaryList ? <button type="button" onClick={() => setSnapshot({ hostId, workloads, status: "loadingSummaries" })}>
+            {t("summary.retrySummaries")}
+          </button> : null}
+        </> : null}
         {workloads.map((workload) => {
           const sessionId = workload.session_id!;
-          const record = records[scopedSessionKey(hostId, sessionId)];
-          return (
-            <article className="summary-item" key={`${hostId}:${sessionId}`} data-session-id={sessionId}>
-              <header><strong>{workload.title}</strong><span>{t(`summary.status.${record?.status ?? "idle"}`)}</span></header>
-              <label><input
-                type="checkbox"
-                checked={record?.enabled ?? false}
-                disabled={busy !== null}
-                onChange={(event) => void run(`set:${sessionId}`, async () => {
-                  if (!client.summarySet) throw new Error(t("summary.unsupported"));
-                  const next = await client.summarySet(sessionId, event.target.checked);
-                  useSummaryStore.getState().upsert(hostId, next);
-                })}
-              />{t("summary.enableTerminal")}</label>
-              {record?.summary ? <p className="summary-text">{record.summary}</p> : <p className="muted">{t("summary.empty")}</p>}
-              {record?.error ? <p role="status" className="summary-error">{summaryErrorText(record.error)}</p> : null}
-              <button type="button" disabled={busy !== null || !record?.enabled} onClick={() => void run(`run:${sessionId}`, async () => {
-                if (!client.summaryRunNow) throw new Error(t("summary.unsupported"));
-                const next = await client.summaryRunNow(sessionId);
-                useSummaryStore.getState().upsert(hostId, next);
-              })}>{t("summary.runNow")}</button>
-              {record?.suggested_input ? (
-                <div className="summary-draft">
-                  <pre>{record.suggested_input}</pre>
-                  {record.stale ? <p role="status">{t("summary.stale")}</p> : null}
-                  <button type="button" disabled={busy !== null || storage === "loading"} onClick={() => void insert(record)}>{t("summary.insertDraft")}</button>
-                </div>
-              ) : null}
-              {editingSession !== sessionId && drafts[scopedSessionKey(hostId, sessionId)] ? (
-                <button type="button" onClick={() => setEditingSession(sessionId)}>{t("summary.editDraft")}</button>
-              ) : null}
-              {editingSession === sessionId ? (
-                <form className="summary-draft" onSubmit={(event) => {
-                  event.preventDefault();
-                  const text = useDraftStore.getState().drafts[scopedSessionKey(hostId, sessionId)] ?? "";
-                  void run(`send:${sessionId}`, async (isCurrent) => {
-                    const before = summaryFor(hostId, sessionId);
-                    const latest = await refreshSummary(client, hostId, sessionId);
-                    if (!isCurrent()) return;
-                    if (latest.stale && !before?.stale) throw new Error(t("summary.stale"));
-                    if (before && (latest.updated_at_ms !== before.updated_at_ms || latest.source_seq !== before.source_seq)) {
-                      throw new Error(t("summary.changed"));
-                    }
-                    const pane = Object.values(useWorkbenchStore.getState().panes).find((item) =>
-                      item.sessionId === sessionId && normalizeHostId(item.hostId) === normalizeHostId(hostId));
-                    if (!pane) throw new Error(t("summary.noPane"));
-                    const guard = summarySendGuard(hostId, sessionId);
-                    // The draft was written for the screen at its origin seq; the daemon
-                    // refuses it if anything was printed after that.
-                    const origin = useDraftStore.getState().origins[scopedSessionKey(hostId, sessionId)];
-                    await controller.sendDraft(pane.leafId, text, guard, origin?.sourceSeq ?? latest.source_seq);
-                    useDraftStore.getState().clearIfUnchanged(hostId, sessionId, text);
-                    if (!isCurrent()) return;
-                    setEditingSession(null);
-                  });
-                }}>
-                  {record && origins[scopedSessionKey(hostId, sessionId)] &&
-                    (record.stale || origins[scopedSessionKey(hostId, sessionId)].sourceSeq !== record.source_seq || origins[scopedSessionKey(hostId, sessionId)].updatedAtMs !== record.updated_at_ms)
-                    ? <p role="status">{t("summary.stale")}</p> : null}
-                  <small role="status">{t(draftStorageMessage({ storage, lost }))}</small>
-                  <textarea aria-label={t("summary.draftInput")} value={drafts[scopedSessionKey(hostId, sessionId)] ?? ""}
-                    onChange={(event) => useDraftStore.getState().set(hostId, sessionId, event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                        event.preventDefault();
-                        event.currentTarget.form?.requestSubmit();
-                      }
-                    }} />
-                  <button type="submit" disabled={busy !== null}>{t("summary.sendDraft")}</button>
-                </form>
-              ) : null}
-            </article>
-          );
+          return <SummaryItem
+            key={`${hostId}:${sessionId}`}
+            hostId={hostId}
+            client={client}
+            controller={controller}
+            workload={workload}
+            record={records[scopedSessionKey(hostId, sessionId)]}
+            ready={selectedSnapshot?.status === "ready"}
+            busy={busy}
+            storage={storage}
+            lost={lost}
+            draft={drafts[scopedSessionKey(hostId, sessionId)]}
+            origin={origins[scopedSessionKey(hostId, sessionId)]}
+            editing={editingSession === sessionId}
+            editor={editor}
+            run={run}
+            insert={insert}
+            onEdit={setEditingSession}
+          />;
         })}
         {!selectedSnapshot ? <p className="muted" role="status">{t("summary.loadingSessions")}</p>
           : selectedSnapshot.workloads !== null && workloads.length === 0 ? <p className="muted">{t("summary.noSessions")}</p> : null}

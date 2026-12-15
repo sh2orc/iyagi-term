@@ -719,7 +719,7 @@ impl ArtifactStore {
         Ok(body)
     }
 
-    fn artifact_ref(&self, id: &Id) -> Result<ArtifactRef, ArtifactError> {
+    pub(crate) fn artifact_ref(&self, id: &Id) -> Result<ArtifactRef, ArtifactError> {
         let row = self
             .storage
             .mission_artifact(id)

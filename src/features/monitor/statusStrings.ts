@@ -158,8 +158,8 @@ export function isCleanExit(exit: ExitInfoLike): boolean {
 }
 
 /**
- * 종료 사유 한 줄(SOTA_GAP_REVIEW W1-1). 문구는 ExitReason enum에서만
- * 만들고, 기술 근거(detail)는 원문 그대로 붙인다 — 현지화하지 않는다.
+ * 종료 사유 한 줄(SOTA_GAP_REVIEW W1-1). 저널 중단은 데몬의 상세 코드로
+ * 원인을 구분하고, 기술 근거(detail)는 원문 그대로 붙인다.
  */
 export function exitReasonText(exit: ExitInfoLike): string {
   let base: string;
@@ -173,7 +173,9 @@ export function exitReasonText(exit: ExitInfoLike): string {
       base = t("monitor.exit.cancelled");
       break;
     case "journal_limit":
-      base = t("monitor.exit.journalLimit");
+      if (exit.detail === "DISK_FULL") base = t("monitor.exit.diskFull");
+      else if (exit.detail === "JOURNAL_LIMIT") base = t("monitor.exit.journalCap");
+      else base = t("monitor.exit.journalLimit");
       break;
     case "oom_kill":
       base = t("monitor.exit.oomKill");

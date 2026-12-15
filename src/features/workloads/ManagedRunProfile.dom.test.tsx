@@ -113,6 +113,28 @@ function focusTerminal(cwd: string) {
   act(() => useWorkbenchStore.setState({ panes: { p: pane }, focusedLeafId: pane.leafId }));
 }
 
+it("상대 경로 오류를 작업 디렉터리 칸에 연결하고 수정하면 실행할 수 있다", async () => {
+  const { launch, run } = await mount([makeProfile("agent", 1)]);
+  const input = container.querySelector<HTMLInputElement>(`input[aria-label="${t("managed.cwdAria")}"]`)!;
+  const edit = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  edit("project");
+  expect(run.disabled).toBe(true);
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  const error = document.getElementById(input.getAttribute("aria-describedby")!);
+  expect(error?.textContent).toBe(t("profile.error.cwdAbsolute"));
+  expect(launch).not.toHaveBeenCalled();
+  edit("/project");
+  expect(input.hasAttribute("aria-invalid")).toBe(false);
+  expect(input.hasAttribute("aria-describedby")).toBe(false);
+  expect(container.textContent).not.toContain(t("profile.error.cwdAbsolute"));
+  expect(run.disabled).toBe(false);
+  await act(async () => run.click());
+  expect(launch).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/project" }));
+});
+
 it.each([
   { source: "프로필", profileCwd: "/profile", draft: "", expected: "/profile" },
   { source: "터미널", profileCwd: "", draft: "   ", expected: "/terminal" },

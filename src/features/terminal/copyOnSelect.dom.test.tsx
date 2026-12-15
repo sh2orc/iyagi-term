@@ -35,6 +35,15 @@ it("누르고 끌어 고른 글을 뗄 때 복사한다 — 누를 때가 아니
   expect(writeText).toHaveBeenCalledTimes(1);
 });
 
+it("터미널 밖에서 다른 버튼을 먼저 떼도 왼쪽 버튼을 놓을 때의 선택만 복사한다", () => {
+  copySelectionOnRelease({ button: 0 }, terminal);
+  selection = "partial";
+  window.dispatchEvent(new MouseEvent("mouseup", { button: 1, buttons: 1 }));
+  selection = "complete";
+  release();
+  expect(writeText.mock.calls).toEqual([["complete"]]);
+});
+
 it("고른 것 없이 뗀 클릭·오른쪽 버튼·꺼진 설정은 클립보드를 건드리지 않는다", () => {
   copySelectionOnRelease({ button: 0 }, terminal);
   release();

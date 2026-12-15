@@ -14,6 +14,7 @@
  */
 
 import { isTauri, tauriIpcAdapter, type IpcAdapter } from "../bridge/ipc";
+import { t } from "../../i18n";
 import { usePreferences, type ImeToggleMode } from "../../store/preferences";
 
 /** 세션의 CJK 계열 — 풍선 글리프와 한국어 전용 경로(자모 복원·CapsLock 풍선) 게이팅. */
@@ -183,23 +184,22 @@ const NATIVE_GLYPH: Record<ImeFamily, string> = { ko: "한", zh: "中", ja: "あ
 
 /**
  * 캐럿 옆 전환 풍선 — xtermSetup의 CapsLock 풍선과 같은 CSS(.ime-mode-balloon)를
- * 쓴다. 실제 OS 상태를 그리며, 모르면 "?", 실패면 "전환 ✕"(툴팁에 이유).
+ * 쓴다. 실제 OS 상태를 그리며, 모르면 "?", 실패하면 앱 언어로 표시한다.
  */
 export function showImeBalloon(terminal: unknown, state: ImeHudState): void {
   if (typeof document === "undefined") return;
   const term = terminal as TerminalInternals;
   const parent = term.element?.querySelector<HTMLElement>(".xterm-helpers") ?? term.element ?? null;
   if (!parent) return;
-  const failed = "error" in state ? state.error : state.available ? null : state.reason ?? "unavailable";
+  const failureLabel = "error" in state || !state.available ? t("terminal.ime.switchFailed") : null;
   const native = "error" in state ? null : state.native;
   // 계열을 모르면 한국어 글리프(기존 동작) — 다른 계열을 추측해 그리지 않는다.
   const glyph = ("error" in state ? null : state.family) ?? "ko";
   parent.querySelector(".ime-mode-balloon")?.remove();
   const balloon = document.createElement("div");
   balloon.className = `ime-mode-balloon ime-mode-${native === true ? glyph : "en"}`;
-  balloon.textContent =
-    failed !== null ? "전환 ✕" : native === true ? NATIVE_GLYPH[glyph] : native === false ? "A" : "?";
-  balloon.title = failed ?? ("error" in state ? "" : state.reason ?? "");
+  balloon.textContent = failureLabel ?? (native === true ? NATIVE_GLYPH[glyph] : native === false ? "A" : "?");
+  balloon.title = ("error" in state ? state.error : state.reason) ?? failureLabel ?? "";
   const cell = term._core?._renderService?.dimensions?.css?.cell;
   const cursor = term.buffer?.active;
   if (cell && cursor) {

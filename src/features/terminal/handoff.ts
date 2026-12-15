@@ -144,8 +144,19 @@ export function handoffModelArgv(provider: HandoffProvider, selection: HandoffMo
     else if (provider === "opencode") args.push("--variant", selection.effort);
     else if (provider !== "kimi") args.push("--effort", selection.effort);
   }
-  if (provider === "kimi") args.push("--prompt");
   return args;
+}
+
+/** Kimi Code 2.x draws its empty chat editor as a single framed line.
+ * Startup, trust and login screens must never receive a pasted task or Enter. */
+export function kimiPromptReady(screen: string | null, cursorY: number | undefined): boolean {
+  if (!screen || cursorY === undefined || cursorY < 1 || /run \/login/i.test(screen)) return false;
+  // screenSignature starts with the buffer type. Only the frame around the
+  // current cursor can accept input, even if an older frame is still visible.
+  const [, ...rows] = screen.split("\n");
+  return /^ *(?:╭─+╮|├─+┤) *$/.test(rows[cursorY - 1])
+    && /^ *│ *> +│ *$/.test(rows[cursorY])
+    && /^ *╰─+╯ *$/.test(rows[cursorY + 1]);
 }
 
 export function handoffPrompt(context: HandoffContext, readerArgv = JSON.stringify(context.reader_argv)): string {

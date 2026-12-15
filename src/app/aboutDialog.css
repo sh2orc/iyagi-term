@@ -9,6 +9,19 @@
   padding-bottom: 0;
 }
 
+.about-header button.about-version {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--bg-raised);
+  cursor: pointer;
+}
+
+.about-manual-copy {
+  display: grid;
+  gap: 4px;
+  margin-top: 12px;
+}
+
 .modal.about-modal .about-footer {
   position: sticky;
   bottom: 0;

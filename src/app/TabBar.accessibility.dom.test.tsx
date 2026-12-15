@@ -16,9 +16,13 @@ let host: HTMLDivElement;
 let root: Root;
 let client: MockDaemonClient;
 let previous: ReturnType<typeof useWorkbenchStore.getState>;
+let previousHistoryState: unknown;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  // happy-dom은 테스트 간 방문 기록을 공유하므로 이전 탭 선택을 복원하지 않게 한다.
+  previousHistoryState = window.history.state;
+  window.history.replaceState(null, "");
   previous = useWorkbenchStore.getState();
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -27,6 +31,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  window.history.replaceState(previousHistoryState, "");
   host.remove();
   client.dispose();
   useWorkbenchStore.setState(previous);
@@ -51,6 +56,24 @@ function key(target: Element, init: KeyboardEventInit): KeyboardEvent {
 }
 
 describe("탭 막대 tablist", () => {
+  it("안내 문구가 바뀌어도 48개 탭의 제목을 다시 읽지 않고 이름 변경은 반영한다", async () => {
+    const tabs = await mountTabs(48);
+    expect(tabs).toHaveLength(48);
+    let reads = 0;
+    act(() => useWorkbenchStore.setState(state => ({
+      tabs: state.tabs.map(tab => ({ ...tab, get title() { reads++; return tab.title; } })),
+    })));
+    expect(reads).toBeGreaterThan(0);
+    reads = 0;
+    for (let i = 0; i < 10; i++) {
+      act(() => useWorkbenchStore.getState().setToast(`안내 ${i}`));
+    }
+    expect(host.textContent).toContain("안내 9");
+    expect(reads).toBe(0);
+    act(() => useWorkbenchStore.getState().renameTab("tab-48", "새 이름"));
+    expect(tabs[47].textContent).toContain("새 이름");
+  });
+
   it("탭만 tablist 안에 있고, 새 탭 단추와 복원 안내는 목록 밖에 있다", async () => {
     const tabs = await mountTabs(3);
     expect(tabs).toHaveLength(3);
@@ -119,6 +142,31 @@ describe("탭 막대 tablist", () => {
     expect(panel()?.getAttribute("aria-labelledby")).toBe(tabs[1].id);
   });
 
+  it("화살표로 탐색한 비활성 탭도 패널과 연결되고 Enter로 선택한 탭의 패널만 표시된다", async () => {
+    const tabs = await mountTabs(2);
+    const checkPanels = (selected: HTMLElement) => {
+      for (const tab of tabs) {
+        const id = tab.getAttribute("aria-controls");
+        const panels = host.querySelectorAll<HTMLElement>(`[id="${id}"]`);
+        expect(panels).toHaveLength(1);
+        const panel = panels[0];
+        expect(panel.getAttribute("role")).toBe("tabpanel");
+        expect(panel.getAttribute("aria-labelledby")).toBe(tab.id);
+        expect(tab.getAttribute("aria-selected")).toBe(String(tab === selected));
+        expect(panel.hidden).toBe(tab !== selected);
+        if (tab !== selected) expect(panel.childElementCount).toBe(0);
+      }
+    };
+
+    tabs[0].focus();
+    key(tabs[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tabs[1]);
+    checkPanels(tabs[0]);
+
+    key(tabs[1], { key: "Enter" });
+    checkPanels(tabs[1]);
+  });
+
   it("조합 키(⌘·Ctrl·Shift·Alt)가 붙은 화살표는 탭 이동이 아니다 — 앱 단축키 몫으로 남긴다", async () => {
     const tabs = await mountTabs(2);
     tabs[0].focus();
@@ -152,6 +200,27 @@ describe("탭 막대 tablist", () => {
     const title = saved ? "바뀐 이름" : "탭 1";
     expect(tab.textContent).toContain(title);
     expect(tab.querySelector(".tab-close")?.getAttribute("aria-label")).toBe(t("app.closeTab", { title }));
+  });
+
+  it.each(["Enter", "Escape"])("조합 표시가 빠진 %s도 조합 중에는 탭 이름 편집을 끝내지 않는다", async keyName => {
+    const [tab] = await mountTabs(1);
+    tab.focus();
+    key(tab, { key: "F2" });
+    const input = host.querySelector<HTMLInputElement>(".tab-title-input")!;
+    act(() => {
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "개발");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(key(input, { key: keyName }).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("개발");
+    expect(useWorkbenchStore.getState().tabs[0].title).toBe("탭 1");
+
+    act(() => { input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
+    key(input, { key: keyName });
+    expect(useWorkbenchStore.getState().renamingTabId).toBeNull();
+    expect(tab.textContent).toContain(keyName === "Enter" ? "개발" : "탭 1");
   });
 
   it.each(["isComposing", "keyCode"] as const)("IME %s 상태의 Escape는 이름 편집을 끝내지 않고 일반 Escape만 취소한다", async kind => {

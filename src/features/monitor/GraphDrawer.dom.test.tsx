@@ -1,9 +1,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { formatCores } from "./format";
 import { GraphDrawer } from "./GraphDrawer";
@@ -73,6 +73,46 @@ it("실시간 갱신을 끄면 곡선·수치·장치명이 고정되고 다시 
   expect(grid.textContent).not.toContain("en0");
   act(() => resourceHistory.push(sample(4, "en2")));
   expect(grid.textContent).toContain(cpuSummary(4, 8));
+});
+
+it("정지 중 언어를 바꾸면 표본과 장치는 그대로 두고 그래프 제목과 측정 불가 안내만 번역한다", () => {
+  const { language, setLanguage } = useI18nStore.getState();
+  onTestFinished(() => setLanguage(language));
+  act(() => {
+    setLanguage("ko");
+    resourceHistory.push({
+      ...sample(3),
+      interfaces: [],
+      disks: [{ mount: "/data", capacity_bytes: measured("4096"),
+        free_bytes: { value: null, source: "host", quality: "unavailable", reason: null } }],
+    });
+  });
+  const grid = host.querySelector(".graph-grid")!;
+  const toggle = liveUpdates();
+  act(() => toggle.click());
+  const curve = grid.querySelector("path")!.getAttribute("d");
+  const readCpu = vi.spyOn(resourceHistory.rings.cpuCores, "toArray");
+  expect(grid.textContent).toContain(t("monitor.graph.diskFreeMount", { mount: "/data" }));
+
+  act(() => resourceHistory.push(sample(7, "en2")));
+  act(() => setLanguage("en"));
+  expect(toggle.checked).toBe(false);
+  expect(readCpu).not.toHaveBeenCalled();
+  expect(grid.querySelector("path")!.getAttribute("d")).toBe(curve);
+  expect(grid.textContent).toContain(cpuSummary(3, 3));
+  expect(grid.textContent).toContain(t("monitor.graph.cpu"));
+  expect(grid.textContent).toContain(t("monitor.graph.ram"));
+  expect(grid.textContent).toContain(t("monitor.graph.diskFreeMount", { mount: "/data" }));
+  expect(grid.textContent).toContain(t("monitor.graph.noMetrics"));
+  const disk = grid.querySelector<HTMLElement>("figure:last-child .graph-source")!;
+  expect(disk.title).toBe(t("monitor.graph.cannotMeasure", { source: "host" }));
+  expect(disk.textContent).toContain(disk.title);
+
+  act(() => toggle.click());
+  expect(grid.textContent).toContain(cpuSummary(7, 7));
+  expect(grid.textContent).toContain("en2");
+  expect(grid.textContent).not.toContain("/data");
+  expect(grid.textContent).toContain(t("monitor.graph.diskFree"));
 });
 
 it("숨은 창에서는 그래프를 다시 읽지 않고 돌아오면 그동안의 표본까지 갱신한다", () => {

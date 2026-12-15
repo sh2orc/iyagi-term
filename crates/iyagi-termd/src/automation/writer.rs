@@ -37,7 +37,7 @@ use term_contracts::error::{ErrorCode, RpcError};
 use term_contracts::ids::AutomationId;
 
 use crate::connections::{
-    credential_failure, CredentialFailure, CredentialStore, OsCredentialStore,
+    credential_failure, CredentialError, CredentialFailure, CredentialStore, OsCredentialStore,
 };
 use crate::state::DaemonState;
 
@@ -192,15 +192,15 @@ pub(crate) struct AiStore {
 }
 
 impl AiStore {
-    pub(crate) fn open(root: &Path, credentials: Option<Arc<dyn CredentialStore>>) -> Self {
+    fn open(root: &Path, credentials: Option<Arc<dyn CredentialStore>>) -> Result<Self, RpcError> {
         let path = root.join(CONFIG_FILE);
-        let saved = read_config(&path).unwrap_or_default();
-        AiStore {
+        let saved = read_config(&path)?;
+        Ok(AiStore {
             path,
             credentials,
             saved,
             key: None,
-        }
+        })
     }
 
     pub(crate) fn config(&self) -> Option<AutomationAiConfig> {
@@ -472,22 +472,45 @@ fn save_failed() -> RpcError {
     )
 }
 
-fn read_config(path: &Path) -> Option<SavedConnections> {
-    let file = std::fs::File::open(path).ok()?;
+fn read_config(path: &Path) -> Result<SavedConnections, RpcError> {
+    // 파일이 없을 때만 빈 목록을 만든다. 읽기 실패나 손상은 재시도할 수 있도록 남긴다.
+    let failed = || RpcError::new(ErrorCode::DaemonUnavailable, "could not read saved AI connections");
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(_) => return Err(failed()),
+    };
     let mut bytes = Vec::new();
-    file.take(CONFIG_MAX + 1).read_to_end(&mut bytes).ok()?;
+    file.take(CONFIG_MAX + 1).read_to_end(&mut bytes).map_err(|_| failed())?;
     if bytes.len() as u64 > CONFIG_MAX {
-        return None;
+        return Err(failed());
     }
-    if let Ok(saved) = serde_json::from_slice::<SavedConnections>(&bytes) {
-        return Some(saved);
+    let saved = match serde_json::from_slice::<SavedConnections>(&bytes) {
+        Ok(saved) => saved,
+        Err(_) => {
+            // 기존 단일 연결은 키를 읽거나 옮기지 않고 다음 저장 때 목록 형식으로 전환한다.
+            let legacy = serde_json::from_slice::<StoredConfig>(&bytes).map_err(|_| failed())?;
+            SavedConnections {
+                active: Some(legacy.base_url.clone()),
+                endpoints: vec![legacy],
+            }
+        }
+    };
+    // 주소나 키 슬롯이 겹치면 한 항목의 키 교체·삭제가 다른 항목까지 바꿀 수 있다.
+    let mut urls = std::collections::HashSet::new();
+    let mut accounts = std::collections::HashSet::new();
+    for entry in &saved.endpoints {
+        if !urls.insert(&entry.base_url)
+            || (entry.has_key && !accounts.insert(entry.key_id))
+            || (!entry.has_key && entry.key_id.is_some())
+        {
+            return Err(failed());
+        }
     }
-    // 단일 연결 파일과 그 키를 그대로 읽고 다음 저장 때 목록 형식으로 전환한다.
-    let legacy = serde_json::from_slice::<StoredConfig>(&bytes).ok()?;
-    Some(SavedConnections {
-        active: Some(legacy.base_url.clone()),
-        endpoints: vec![legacy],
-    })
+    if saved.active.is_some() && saved.current().is_none() {
+        return Err(failed());
+    }
+    Ok(saved)
 }
 
 /// 소유자만 읽는 파일로 바꿔 쓴다(임시 파일 → 이름 바꾸기).
@@ -559,6 +582,13 @@ impl EncryptedCredentialFallback {
     fn local_error(error: &'static str) -> std::io::Error {
         std::io::Error::other(error)
     }
+
+    fn unavailable() -> std::io::Error {
+        std::io::Error::other(CredentialError {
+            failure: CredentialFailure::Unavailable,
+            os_status: None,
+        })
+    }
 }
 
 impl CredentialStore for EncryptedCredentialFallback {
@@ -580,7 +610,7 @@ impl CredentialStore for EncryptedCredentialFallback {
     }
 
     fn get(&self, account: &str) -> std::io::Result<Zeroizing<String>> {
-        if let Some(primary) = &self.primary {
+        let primary_error = if let Some(primary) = &self.primary {
             match primary.get(account) {
                 Ok(value) => return Ok(value),
                 Err(error)
@@ -589,41 +619,54 @@ impl CredentialStore for EncryptedCredentialFallback {
                             failure.failure,
                             CredentialFailure::Unavailable | CredentialFailure::Missing
                         )
-                    }) => {}
+                    }) => error,
                 Err(error) => return Err(error),
             }
-        }
+        } else {
+            Self::unavailable()
+        };
         self.local(account)?
             .read_zeroizing()
             .map_err(Self::local_error)?
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "credential_missing"))
+            .ok_or(primary_error)
     }
 
     fn delete(&self, account: &str) -> std::io::Result<()> {
-        if let Some(primary) = &self.primary {
+        let local = self.local(account)?;
+        let unavailable = if let Some(primary) = &self.primary {
             match primary.delete(account) {
-                Ok(()) => {}
+                Ok(()) => return local.remove().map_err(Self::local_error),
                 Err(error)
                     if credential_failure(&error).is_some_and(|failure| {
                         failure.failure == CredentialFailure::Unavailable
-                    }) => {}
+                    }) => error,
                 Err(error) => return Err(error),
             }
+        } else {
+            Self::unavailable()
+        };
+        // 키체인이 잠시 끊겼는데 로컬 키도 없으면 기존 계정의 삭제를 확인하지 못했다.
+        if local.remove_if_present().map_err(Self::local_error)? {
+            Ok(())
+        } else {
+            Err(unavailable)
         }
-        self.local(account)?.remove().map_err(Self::local_error)
     }
 }
 
 // ---------------------------------------------------------------------------
 // 데몬의 저장 목록과 활성 연결
 
-fn with_store<T>(state: &DaemonState, f: impl FnOnce(&mut AiStore) -> T) -> T {
+fn with_store<T>(
+    state: &DaemonState,
+    f: impl FnOnce(&mut AiStore) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
     // The path and credentials belong to the daemon that owns this lease.
     let mut guard = state
         .ai_store
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let store = guard.get_or_insert_with(|| {
+    if guard.is_none() {
         let root = state.paths.root();
         let credentials = match OsCredentialStore::for_automation(root) {
             Ok(store) => Some(Arc::new(store) as Arc<dyn CredentialStore>),
@@ -633,19 +676,20 @@ fn with_store<T>(state: &DaemonState, f: impl FnOnce(&mut AiStore) -> T) -> T {
             }
         };
         let credentials = Arc::new(EncryptedCredentialFallback::new(root, credentials));
-        AiStore::open(root, Some(credentials))
-    });
-    f(store)
+        *guard = Some(AiStore::open(root, Some(credentials))?);
+    }
+    f(guard.as_mut().expect("AI store was initialized"))
 }
 
 /// 저장된 연결이 있는가(AI가 쓰는 규칙을 만들 때 본다).
 pub(crate) fn configured(state: &DaemonState) -> bool {
-    with_store(state, |store| store.saved.current().is_some())
+    with_store(state, |store| Ok(store.saved.current().is_some())).unwrap_or(false)
 }
 
 /// 부를 곳(연결이 없으면 None).
 pub(crate) fn endpoint(state: &DaemonState) -> Result<Option<Endpoint>, String> {
-    let pending = with_store(state, |store| store.pending_endpoint(None));
+    let pending = with_store(state, |store| Ok(store.pending_endpoint(None)))
+        .map_err(|error| error.message)?;
     resolve_endpoint(state, pending)
 }
 
@@ -656,7 +700,10 @@ fn resolve_endpoint(
     let key_id = pending.config.as_ref().and_then(|config| config.key_id);
     let resolved = pending.resolve()?;
     if let Some(endpoint) = &resolved {
-        with_store(state, |store| store.remember_key(endpoint, key_id));
+        with_store(state, |store| {
+            store.remember_key(endpoint, key_id);
+            Ok(())
+        }).map_err(|error| error.message)?;
     }
     Ok(resolved)
 }
@@ -671,9 +718,8 @@ pub(super) fn endpoint_for(
         return endpoint(state);
     };
     let pending = with_store(state, |store| {
-        store.saved.current()?;
-        Some(store.pending_endpoint(Some(&policy.base_url)))
-    });
+        Ok(store.saved.current().map(|_| store.pending_endpoint(Some(&policy.base_url))))
+    }).map_err(|error| error.message)?;
     let Some(pending) = pending else {
         return Ok(None);
     };
@@ -686,8 +732,8 @@ pub(super) fn endpoint_for(
 }
 
 /// `automation.ai.get`.
-pub fn get(state: &DaemonState) -> AutomationAiConfigResult {
-    with_store(state, |store| store.result())
+pub fn get(state: &DaemonState) -> Result<AutomationAiConfigResult, RpcError> {
+    with_store(state, |store| Ok(store.result()))
 }
 
 /// `automation.ai.set`.
@@ -782,8 +828,10 @@ pub fn models(state: &DaemonState, params: &AutomationAiModelsParams) -> Automat
         Some("") => None,
         Some(key) => Some(Zeroizing::new(key.to_string())),
         None => {
-            let pending = with_store(state, |store| store.pending_endpoint(Some(&base_url)));
-            match resolve_endpoint(state, pending) {
+            let saved = with_store(state, |store| Ok(store.pending_endpoint(Some(&base_url))))
+                .map_err(|error| error.message)
+                .and_then(|pending| resolve_endpoint(state, pending));
+            match saved {
                 Ok(saved) => saved.and_then(|entry| entry.key),
                 Err(detail) => return failed(detail),
             }
@@ -852,13 +900,24 @@ fn probe(
         lease,
     )
     .map_err(|failure| failure.message)?;
-    let reply = reply_content(&answer).ok_or_else(|| {
-        if let Some(lease) = lease {
-            lease.outcome(CallOutcome::Invalid);
-            lease.discard_sample();
-        }
-        NO_CONTENT.to_string()
-    })?;
+    let reply = reply_content(&answer)
+        .map(|text| strip_thinking(&text))
+        .and_then(|reply| {
+            if unwrap_fence(reply.trim())
+                .chars()
+                .all(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(Failure::empty_reply());
+            }
+            Ok(reply)
+        })
+        .map_err(|failure| {
+            if let Some(lease) = lease {
+                lease.outcome(CallOutcome::Invalid);
+                lease.discard_sample();
+            }
+            failure.message
+        })?;
     if let Some(lease) = lease {
         lease.outcome(CallOutcome::Valid);
     }
@@ -1435,7 +1494,7 @@ fn hold_text(reason: Option<&str>) -> String {
 /// 없다 — 잠깐의 실패로 세고 쉬었다 다시 묻는다(다음 화면은 다를 수 있다). 출력 상한에
 /// 걸려 잘린 지시는 보내지 않는다(반쪽 지시가 터미널에 들어가지 않게).
 fn read_reply(answer: &Value) -> Result<Reply, Failure> {
-    let choice = answer.pointer("/choices/0");
+    let choice = answer.get("choices").and_then(|choices| choices.get(0));
     let message = choice.and_then(|choice| choice.get("message"));
     let finish = choice
         .and_then(|choice| choice.get("finish_reason"))
@@ -1488,7 +1547,24 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
             "the AI requested a tool call instead of returning a final answer",
         ));
     }
-    let Some(content) = reply_content(answer) else {
+    let content = reply_content(answer)?;
+    let reply = parse_reply(&content)?;
+    if finish == Some("length") && matches!(reply, Reply::Instruction(_) | Reply::Plan(_)) {
+        return Err(Failure::transient(
+            "the AI's answer was cut off at its output limit (finish_reason: length), so it was not sent",
+        ));
+    }
+    Ok(reply)
+}
+
+/// 조각 하나라도 읽지 못하면 나머지 글을 이어 붙여 지시나 DONE으로 해석하지 않는다.
+fn reply_content(answer: &Value) -> Result<String, Failure> {
+    let message = answer
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("message"));
+    let content = message.and_then(|m| m.get("content"));
+    let Some(content) = content.filter(|c| !c.is_null()) else {
         // 생각하는 모델이 생각만 하다 출력 상한에 닿으면 답 없이 생각만 돌아온다.
         let reasoned = message.is_some_and(|message| {
             ["reasoning_content", "reasoning"].iter().any(|field| {
@@ -1498,19 +1574,32 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
                     .is_some_and(|text| !text.trim().is_empty())
             })
         });
-        return Err(Failure::transient(if reasoned {
-            "the AI returned only its reasoning and no answer — try again or choose another model"
+        return Err(if reasoned {
+            Failure::new(
+                FailureKind::EmptyReply,
+                "the AI returned only its reasoning and no answer — try again or choose another model",
+            )
+        } else if content.is_some() {
+            Failure::empty_reply()
         } else {
-            NO_CONTENT
-        }));
+            Failure::transient(NO_CONTENT)
+        });
     };
-    let reply = parse_reply(&content).map_err(Failure::transient)?;
-    if finish == Some("length") && matches!(reply, Reply::Instruction(_) | Reply::Plan(_)) {
-        return Err(Failure::transient(
-            "the AI's answer was cut off at its output limit (finish_reason: length), so it was not sent",
-        ));
+    let invalid = || Failure::transient("the AI response contains an invalid text field");
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => {
+            let mut reply = String::new();
+            for part in parts {
+                if part.get("type").is_some_and(|kind| !matches!(kind.as_str(), Some("text" | "output_text"))) {
+                    return Err(invalid());
+                }
+                reply.push_str(part.get("text").and_then(Value::as_str).ok_or_else(invalid)?);
+            }
+            Ok(reply)
+        }
+        _ => Err(invalid()),
     }
-    Ok(reply)
 }
 
 fn agent_name(agent: Option<&str>) -> &str {
@@ -1964,7 +2053,7 @@ fn same_but_digits(a: &str, b: &str) -> bool {
 
 /// AI의 답을 가린다. 생각 블록(`<think>…</think>`)과 코드 울타리를 걷고, 첫 줄이
 /// `DONE`·`HOLD`·`NO_STEP`이면 그 뜻으로, 아니면 지시 글로 본다.
-pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
+pub(crate) fn parse_reply(raw: &str) -> Result<Reply, Failure> {
     let without_thinking = strip_thinking(raw);
     let text = unwrap_fence(without_thinking.trim());
     // Never let a partial plan or a provider's explanatory wrapper reach the PTY.
@@ -1980,7 +2069,7 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
     {
         return serde_json::from_str(text)
             .map(Reply::Plan)
-            .map_err(|_| "the AI returned an incomplete or invalid work plan".to_owned());
+            .map_err(|_| Failure::transient("the AI returned an incomplete or invalid work plan"));
     }
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default();
@@ -1997,7 +2086,7 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
     }
     let instruction = clean_instruction(text);
     if instruction.is_empty() {
-        return Err("the AI returned an empty reply".into());
+        return Err(Failure::empty_reply());
     }
     Ok(Reply::Instruction(instruction))
 }
@@ -2170,6 +2259,7 @@ pub(crate) struct Failure {
 pub(crate) enum FailureKind {
     /// 잠깐의 문제(연결·시간 초과·5xx·읽을 수 없는 답) — 쉬었다 다시 한다.
     Transient,
+    EmptyReply,
     /// 요청이 너무 잦다(429) — 서버가 알린 만큼(모르면 쉬는 시간만큼) 기다린다.
     RateLimited(Option<Duration>),
     /// The provider explicitly reported an exhausted quota. A linked CLI can take over.
@@ -2181,7 +2271,7 @@ pub(crate) enum FailureKind {
     /// 요청을 받지 않는다(주소·모델·결제 문제 — 400·402·404·422 …)
     /// — 사람이 연결을 고쳐야 한다.
     Rejected,
-    /// 제공자가 구조화된 응답에서 `max_tokens` 파라미터를 명시적으로 거절했다.
+    /// 제공자가 구조화된 응답에서 `max_tokens`·`max_completion_tokens` 파라미터를 명시적으로 거절했다.
     RejectedMaxTokens,
 }
 
@@ -2200,6 +2290,10 @@ impl Failure {
 
     pub(super) fn transient(message: impl Into<String>) -> Self {
         Self::new(FailureKind::Transient, message)
+    }
+
+    fn empty_reply() -> Self {
+        Self::new(FailureKind::EmptyReply, "the AI returned an empty reply")
     }
 
     pub(super) fn interrupted() -> Self {
@@ -2630,7 +2724,7 @@ fn rejects_max_tokens(body: &[u8]) -> bool {
         ["/error/param", "/param"]
             .iter()
             .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-            .any(|param| param == "max_tokens")
+            .any(|param| matches!(param, "max_tokens" | "max_completion_tokens"))
     })
 }
 
@@ -2807,21 +2901,6 @@ fn api_error(body: &[u8]) -> String {
     }
 }
 
-/// `choices[0].message.content` — 글 하나, 또는 글 조각 목록.
-fn reply_content(value: &Value) -> Option<String> {
-    match value.pointer("/choices/0/message/content")? {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(parts) => Some(
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(""),
-        ),
-        _ => None,
-    }
-}
-
 fn scrub_key(message: &str, endpoint: &Endpoint) -> String {
     let mut text = message.to_string();
     if let Some(key) = endpoint.key.as_ref().filter(|key| !key.is_empty()) {
@@ -2841,6 +2920,7 @@ mod tests {
     struct MemoryCredentials {
         items: Mutex<HashMap<String, String>>,
         reads: Mutex<u32>,
+        reject_delete: Mutex<Option<std::io::Error>>,
     }
 
     impl CredentialStore for MemoryCredentials {
@@ -2862,6 +2942,9 @@ mod tests {
                 .ok_or_else(|| std::io::Error::other("missing"))
         }
         fn delete(&self, account: &str) -> std::io::Result<()> {
+            if let Some(error) = self.reject_delete.lock().unwrap().take() {
+                return Err(error);
+            }
             self.items.lock().unwrap().remove(account);
             Ok(())
         }
@@ -2884,7 +2967,7 @@ mod tests {
         let mut store = AiStore::open(
             dir.path(),
             Some(credentials.clone() as Arc<dyn CredentialStore>),
-        );
+        ).unwrap();
         assert_eq!(store.config(), None);
         assert!(store.endpoint().unwrap().is_none());
 
@@ -2932,7 +3015,7 @@ mod tests {
         let mut reopened = AiStore::open(
             dir.path(),
             Some(credentials.clone() as Arc<dyn CredentialStore>),
-        );
+        ).unwrap();
         assert_eq!(reopened.config(), Some(saved.clone()));
         let endpoint = reopened.endpoint().unwrap().unwrap();
         assert_eq!(
@@ -2990,9 +3073,126 @@ mod tests {
     }
 
     #[test]
+    fn saved_connections_load_legacy_metadata_and_rotate_only_the_selected_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let first = "https://example.test/team-a/v1";
+        let second = "https://example.test/team-b/v1";
+        let legacy = json!({"base_url":first, "model":"m", "has_key":true}).to_string();
+        write_private(&path, legacy.as_bytes()).unwrap();
+        let keys = Arc::new(MemoryCredentials::default());
+        keys.put(KEY_ACCOUNT, "old-value").unwrap();
+        let open = || AiStore::open(dir.path(), Some(keys.clone())).unwrap();
+        let mut store = open();
+        let result = store.result();
+        assert_eq!(result.endpoints.unwrap(), [result.config.unwrap()]);
+        assert_eq!(*keys.reads.lock().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        assert_eq!(store.endpoint().unwrap().unwrap().key.unwrap().as_str(), "old-value");
+
+        let mut create = set_params(second, "n", Some("second-value"));
+        create.mode = Some(AutomationAiSetMode::Create);
+        create.label = Some("  두 번째  ".into());
+        store.set(&create).unwrap();
+        assert!(store.set(&create).is_err());
+        assert_eq!(store.config().unwrap().label.as_deref(), Some("두 번째"));
+        let mut store = open();
+        let pending = store.pending_endpoint(Some(first));
+        assert_eq!(pending.resolve().unwrap().unwrap().key.unwrap().as_str(), "old-value");
+        assert!(store.pending_endpoint(Some("https://example.test/other")).resolve().unwrap().is_none());
+        assert_eq!(store.endpoint().unwrap().unwrap().key.unwrap().as_str(), "second-value");
+        let mut select = set_params(first, "m", None);
+        select.mode = Some(AutomationAiSetMode::Select);
+        store.set(&select).unwrap();
+        assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "old-value");
+
+        let mut update = set_params(first, "m2", Some("replacement-value"));
+        update.mode = Some(AutomationAiSetMode::Update);
+        store.set(&update).unwrap();
+        assert!(!keys.items.lock().unwrap().contains_key(KEY_ACCOUNT));
+        assert_eq!(keys.items.lock().unwrap().len(), 2);
+        assert!(store.set(&select).is_err(), "stale model selection");
+        assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "replacement-value");
+        let public = serde_json::to_string(&store.result()).unwrap();
+        assert!(!public.contains("key_id") && !public.contains("-value"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("-value"));
+
+        update.api_key = Some(String::new());
+        store.set(&update).unwrap();
+        assert!(open().endpoint().unwrap().unwrap().key.is_none());
+        assert_eq!(keys.items.lock().unwrap().len(), 1);
+        select.base_url = second.into();
+        select.model = "n".into();
+        store.set(&select).unwrap();
+        store.clear(Some(first)).unwrap();
+        assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "second-value");
+        store.clear(Some(second)).unwrap();
+        assert!(!path.exists());
+        assert!(keys.items.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_connections_do_not_overwrite_unreadable_or_ambiguous_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let conflicting = json!({"active":null, "endpoints":[
+            {"base_url":"https://a.test/v1", "model":"a", "has_key":true},
+            {"base_url":"https://b.test/v1", "model":"b", "has_key":true}
+        ]});
+        for data in ["{".to_owned(), conflicting.to_string()] {
+            write_private(&path, data.as_bytes()).unwrap();
+            assert!(AiStore::open(dir.path(), None).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn saved_connections_undo_failed_key_replacement_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryCredentials::default());
+        let open = || AiStore::open(dir.path(), Some(keys.clone())).unwrap();
+        let mut store = open();
+        let url = "https://example.test/v1";
+        store.set(&set_params(url, "m", Some("original"))).unwrap();
+        let original = store.result();
+        for key in ["replacement", ""] {
+            refuse(&keys.reject_delete, refused(CredentialFailure::Denied, None));
+            assert!(store.set(&set_params(url, "changed", Some(key))).is_err());
+            assert_eq!(store.result(), original);
+            assert_eq!(open().result(), original);
+            assert_eq!(keys.items.lock().unwrap().len(), 1);
+            assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "original");
+        }
+        // 목록을 쓰지 못한 경우에도 새 계정이 남지 않아야 한다.
+        std::fs::create_dir(dir.path().join(CONFIG_FILE).with_extension("json.tmp")).unwrap();
+        assert!(store.set(&set_params(url, "new", Some("other"))).is_err());
+        assert_eq!(keys.items.lock().unwrap().len(), 1);
+        assert_eq!(open().result(), original);
+    }
+
+    #[test]
+    fn saved_connections_never_report_an_unreachable_keychain_key_as_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryCredentials::default());
+        let primary = Arc::new(EncryptedCredentialFallback::new(dir.path(), Some(keys.clone())));
+        let mut store = AiStore::open(dir.path(), Some(primary)).unwrap();
+        let url = "https://example.test/v1";
+        store.set(&set_params(url, "m", Some("original"))).unwrap();
+        let saved = store.result();
+        refuse(&keys.reject_delete, refused(CredentialFailure::Unavailable, None));
+        assert!(store.clear(Some(url)).is_err());
+        assert_eq!(store.result(), saved);
+        let local = Arc::new(EncryptedCredentialFallback::new(dir.path(), None));
+        let mut offline = AiStore::open(dir.path(), Some(local)).unwrap();
+        assert!(offline.set(&set_params(url, "m", Some("new"))).is_err());
+        assert_eq!(offline.result(), saved);
+        assert_eq!(keys.items.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn without_a_credential_store_only_keyless_connections_can_be_saved() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = AiStore::open(dir.path(), None);
+        let mut store = AiStore::open(dir.path(), None).unwrap();
         let error = store
             .set(&set_params("https://api.example.com/v1", "m", Some("sk")))
             .unwrap_err();
@@ -3052,7 +3252,7 @@ mod tests {
             &credentials.save,
             refused(CredentialFailure::Locked, Some(-25308)),
         );
-        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials))).unwrap();
         let error = store
             .set(&set_params(
                 "https://api.example.com/v1",
@@ -3078,7 +3278,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let credentials = refusing();
         refuse(&credentials.save, std::io::Error::other("boom"));
-        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials))).unwrap();
         let error = store
             .set(&set_params(
                 "https://api.example.com/v1",
@@ -3095,7 +3295,7 @@ mod tests {
     fn a_refused_key_delete_names_the_cause() {
         let dir = tempfile::tempdir().unwrap();
         let credentials = refusing();
-        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials))).unwrap();
         store
             .set(&set_params(
                 "https://api.example.com/v1",
@@ -3122,7 +3322,7 @@ mod tests {
     fn a_refused_key_read_names_the_cause_in_result_messages() {
         let dir = tempfile::tempdir().unwrap();
         let credentials = refusing();
-        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials))).unwrap();
         store
             .set(&set_params(
                 "https://api.example.com/v1",
@@ -3132,7 +3332,7 @@ mod tests {
             .unwrap();
 
         // 다시 연다 — 쓰기 직후에는 읽어 둔 키를 쓰므로 저장소를 다시 읽지 않는다.
-        let read = || match AiStore::open(dir.path(), Some(shared(&credentials))).endpoint() {
+        let read = || match AiStore::open(dir.path(), Some(shared(&credentials))).unwrap().endpoint() {
             Err(reason) => reason,
             Ok(_) => panic!("the refused read must fail"),
         };
@@ -3156,7 +3356,7 @@ mod tests {
             "the saved API key could not be read from the OS credential store (credential_failed)"
         );
         // 저장소 자체가 없으면 그렇게 말한다.
-        let without_store = match AiStore::open(dir.path(), None).endpoint() {
+        let without_store = match AiStore::open(dir.path(), None).unwrap().endpoint() {
             Err(reason) => reason,
             Ok(_) => panic!("reading without a credential store must fail"),
         };
@@ -3417,6 +3617,30 @@ Tests:  12 passed
     }
 
     #[test]
+    fn probe_requires_a_nonempty_well_formed_reply() {
+        let check = |content: Value| {
+            let answer = json!({"choices":[{"message":{"content":content}}]});
+            let (base, server) = serve_once("200 OK", &answer.to_string());
+            let result = probe(&endpoint_at(&base, None), &probe_messages(), TEST_TIMEOUT, None);
+            server.join().unwrap();
+            result
+        };
+        for content in [
+            json!(""),
+            json!(" \t\n"),
+            json!([]),
+            Value::Null,
+            json!("<think>reasoning only</think>"),
+        ] {
+            assert_eq!(check(content).unwrap_err(), "the AI returned an empty reply");
+        }
+        let broken = json!([{"type":"text","text":"OK"}, {"type":"text","text":null}]);
+        assert!(check(broken).unwrap_err().contains("invalid text field"));
+        let valid = json!([{"text":"O"},{"type":"text","text":"K"}]);
+        assert_eq!(check(valid).as_deref(), Ok("OK"));
+    }
+
+    #[test]
     fn probe_uses_max_completion_tokens_for_new_openai_models() {
         let (base, server) = serve_once("200 OK", r#"{"choices":[{"message":{"content":"OK"}}]}"#);
         let mut endpoint = endpoint_at(&base, None);
@@ -3454,6 +3678,11 @@ Tests:  12 passed
         for (body, kind, message) in [
             (
                 r#"{"error":{"param":"max_tokens","message":"unsupported parameter: private-detail"}}"#,
+                FailureKind::RejectedMaxTokens,
+                "provider rejected max_tokens",
+            ),
+            (
+                r#"{"error":{"param":"max_completion_tokens","message":"unsupported parameter: private-detail"}}"#,
                 FailureKind::RejectedMaxTokens,
                 "provider rejected max_tokens",
             ),
@@ -4267,7 +4496,7 @@ Tests:  12 passed
                 ..input("CSV quoting fixed\n", sent)
             };
             compose_using(&endpoint, &request, &|| true, |_| {
-                parse_reply(&plan.to_string()).map_err(Failure::transient)
+                parse_reply(&plan.to_string())
             }).unwrap()
         };
         assert!(decide(&plan, false, &sent).report.unwrap().commit_message.is_none());
@@ -4285,7 +4514,7 @@ Tests:  12 passed
         let revised = compose_using(&endpoint, &request, &|| true, |messages| {
             calls += 1;
             if calls == 1 {
-                return parse_reply(&plan.to_string()).map_err(Failure::transient);
+                return parse_reply(&plan.to_string());
             }
             let prompt = messages[1]["content"].as_str().unwrap();
             assert!(prompt.contains("Revision request"));
@@ -4318,7 +4547,7 @@ Tests:  12 passed
             compose_using(&endpoint, &request, &|| true, |messages| {
                 let system = messages[0]["content"].as_str().unwrap();
                 assert_eq!(system.contains("approve_commit_paths"), delegate);
-                parse_reply(&plan.to_string()).map_err(Failure::transient)
+                parse_reply(&plan.to_string())
             }).unwrap().report.unwrap()
         };
         let mut plan = json!({
@@ -4338,7 +4567,7 @@ Tests:  12 passed
         let revised = compose_using(&endpoint, &continuous, &|| true, |_| {
             calls += 1;
             if calls == 1 {
-                return parse_reply(&plan.to_string()).map_err(Failure::transient);
+                return parse_reply(&plan.to_string());
             }
             Ok(Reply::Instruction("Skip empty CSV rows".into()))
         }).unwrap();
@@ -4372,7 +4601,7 @@ Tests:  12 passed
         });
         let decide = |plan: &Value| {
             compose_using(&endpoint, &request, &|| true, |_| {
-                parse_reply(&plan.to_string()).map_err(Failure::transient)
+                parse_reply(&plan.to_string())
             })
         };
         let choice = decide(&plan).unwrap();
@@ -4642,6 +4871,31 @@ Tests:  12 passed
     }
 
     #[test]
+    fn object_shaped_choices_cannot_supply_an_instruction_or_complete_a_rule() {
+        for content in ["Run the tests.", "DONE", ""] {
+            let answer = json!({"choices":{"0":{"message":{"content":content}}}});
+            let failure = read_reply(&answer).expect_err("choices must be an array");
+            assert_eq!(failure.kind, FailureKind::Transient);
+        }
+    }
+
+    #[test]
+    fn malformed_content_cannot_be_spliced_into_done_or_an_instruction() {
+        for content in [
+            json!([{"text":"DO"}, {"type":"text","text":null}, {"text":"NE"}]),
+            json!([{"text":"Run "}, {"type":"text"}, {"text":"tests."}]),
+            json!([{"type":"text","text":42}]),
+            json!([{"type":"reasoning","text":"DONE"}]),
+        ] {
+            let answer = json!({"choices":[{"message":{"content":content}}]});
+            let failure = read_reply(&answer).expect_err("a partial reply must not be used");
+            assert_eq!(failure.kind, FailureKind::Transient, "{content}");
+        }
+        let answer = json!({"choices":[{"message":{"content":[{"text":"DO"},{"type":"text","text":"NE"}]}}]});
+        assert_eq!(read_reply(&answer), Ok(Reply::Done(None)));
+    }
+
+    #[test]
     fn content_refusal_cannot_become_a_draft_or_complete_a_rule() {
         for (text, refusal) in [
             (
@@ -4699,6 +4953,19 @@ Tests:  12 passed
     /// 거절·내용 거르개는 보낼 지시가 없다(잠깐의 실패 — 쉬었다 다시 묻는다). 출력 상한에
     /// 잘린 지시는 보내지 않는다(DONE은 잘려도 뜻이 같다). 생각만 돌아온 답은 그렇다고 알린다.
     #[test]
+    fn empty_ai_reply_is_distinct_from_invalid_responses_and_no_step() {
+        for content in [json!(""), json!("  "), json!("<think>only thinking"), json!([]), Value::Null] {
+            let answer = json!({"choices":[{"message":{"content":content}}]});
+            assert_eq!(read_reply(&answer).unwrap_err().kind, FailureKind::EmptyReply);
+        }
+        for answer in [json!({"choices":[]}), json!({"choices":[{"message":{"content":"{"}}]})] {
+            assert_eq!(read_reply(&answer).unwrap_err().kind, FailureKind::Transient);
+        }
+        let no_step = json!({"choices":[{"message":{"content":"NO_STEP"}}]});
+        assert_eq!(read_reply(&no_step), Ok(Reply::NoStep));
+    }
+
+    #[test]
     fn replies_that_are_refused_filtered_or_cut_off_are_not_typed() {
         let declined = read_reply(
             &json!({"choices":[{"message":{"content":null,"refusal":"I can't help with that."}}]}),
@@ -4729,6 +4996,7 @@ Tests:  12 passed
         );
         let reasoning = read_reply(&json!({"choices":[{"message":{"content":null,"reasoning_content":"Let me think…"},"finish_reason":"length"}]}))
             .unwrap_err();
+        assert_eq!(reasoning.kind, FailureKind::EmptyReply);
         assert!(
             reasoning.message.contains("only its reasoning"),
             "{reasoning:?}"

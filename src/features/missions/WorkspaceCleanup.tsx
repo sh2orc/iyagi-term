@@ -7,7 +7,7 @@
  *   mission revision과 무관한 요청이라 mutateWithResync를 쓰지 않는다.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { WorkspaceCleanupResult } from "../../generated/WorkspaceCleanupResult";
 import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import type { WorkspaceUsageResult } from "../../generated/WorkspaceUsageResult";
@@ -88,6 +88,15 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
   const [error, setError] = useState<MissionUiError | null>(null);
   const [result, setResult] = useState<WorkspaceCleanupResult | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
+  const resultRef = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (busy || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    (trigger.current ?? resultRef.current)?.focus();
+  }, [busy, error]);
   // 작업 취소 확인창(RunDetail)처럼 취소는 초점을 정리 단추로 돌려준다 — 누른 단추가 사라져 문서 맨 앞으로 빠졌다.
   const dismiss = () => {
     setConfirmOpen(false);
@@ -96,6 +105,7 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
   const titleId = `workspace-cleanup-title-${props.missionId}`;
 
   const cleanup = async () => {
+    restoreFocus.current = true;
     setConfirmOpen(false);
     const client = getMissionClient();
     if (!client) {
@@ -133,7 +143,7 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
   ) : null;
 
   const summary = result ? (
-    <div data-testid="workspace-cleanup-result">
+    <div ref={resultRef} tabIndex={-1} data-testid="workspace-cleanup-result">
       {/* 결과 버리기의 완료 문구처럼 알린다 — 확인창이 닫힌 뒤 화면 낭독기에는 아무 소식이 없었다. */}
       <p className="mission-workspace-cleanup-done" role="status">
         {t("missions.workspaceCleanup.done", { removed: result.removed, size: formatStorageSize(result.freed_bytes) })}
@@ -183,6 +193,13 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
             role="alertdialog"
             aria-labelledby={titleId}
             data-testid="workspace-cleanup-confirm"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || event.defaultPrevented ||
+                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!event.repeat) dismiss();
+            }}
           >
             <h4 id={titleId}>{t("missions.workspaceCleanup.confirmTitle")}</h4>
             <p>{t("missions.workspaceCleanup.confirmBody")}</p>
@@ -191,7 +208,7 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
                 {t("missions.workspaceCleanup.confirmOk")}
               </button>
               {/* 지우는 동작이라 열리면 안전한 쪽(취소)에 초점을 둔다. */}
-              <button type="button" autoFocus onClick={dismiss} data-testid="workspace-cleanup-cancel">
+              <button type="button" autoFocus aria-keyshortcuts="Escape" onClick={dismiss} data-testid="workspace-cleanup-cancel">
                 {t("missions.common.cancel")}
               </button>
             </div>

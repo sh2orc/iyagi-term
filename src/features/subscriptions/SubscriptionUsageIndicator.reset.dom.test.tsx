@@ -53,6 +53,51 @@ async function openUsage() {
   return trigger;
 }
 
+it("Kimi 로그인 갱신 실패 시 이전 사용량과 재로그인 안내를 함께 표시하고 복구하면 안내를 지운다", async () => {
+  const usage = {
+    provider: "kimi-code" as const, displayName: "Kimi Code", status: "ready" as const, plan: null, detail: null,
+    observedAt: start / 1000, windows: [usageWindow("5h", null)],
+  };
+  vi.mocked(refreshSubscriptionUsage)
+    .mockResolvedValueOnce([{ ...usage, reasonCode: "kimi_login_stale" }])
+    .mockResolvedValue([{ ...usage, reasonCode: null }]);
+  await openUsage();
+  const warning = t("monitor.quota.reason.kimi_login_stale");
+  expect(host.querySelector(".subscription-window")?.textContent).toContain("5h");
+  expect(host.querySelector(".subscription-provider")?.textContent).toContain(warning);
+  await act(async () => host.querySelector<HTMLButtonElement>(".subscription-popover header button")!.click());
+  expect(host.querySelector(".subscription-provider")?.textContent).not.toContain(warning);
+  expect(host.querySelector(".subscription-window")?.textContent).toContain("5h");
+});
+
+it("상태 표시줄은 소진된 보조 한도가 초기화될 때마다 추가 조회 없이 대표 잔여율을 다시 표시한다", async () => {
+  const limited = { ...usageWindow("5h", 60), windowDurationMinutes: 300, remainingPercent: 0, usedPercent: 100 };
+  const weekly = { ...usageWindow("7d", 86400), windowDurationMinutes: 10080, remainingPercent: 64, usedPercent: 36 };
+  vi.mocked(refreshSubscriptionUsage).mockResolvedValue([
+    { provider: "codex", displayName: "Codex", status: "ready", plan: null, detail: null,
+      observedAt: start / 1000, reasonCode: null, windows: [limited, weekly] },
+    { provider: "claude", displayName: "Claude", status: "ready", plan: null, detail: null,
+      observedAt: start / 1000, reasonCode: null, windows: [
+        { ...usageWindow("5h", 3600), windowDurationMinutes: 300, remainingPercent: 57, usedPercent: 43 },
+        { ...limited, id: "7d", label: "7d", windowDurationMinutes: 10080, resetsAt: start / 1000 + 90 },
+      ] },
+  ]);
+  await act(async () => root.render(<SubscriptionUsageIndicator />));
+  const strip = host.querySelector<HTMLButtonElement>(".strip-subscription-button")!;
+  const values = () => [...strip.querySelectorAll(".strip-quota-value")].map(el => el.textContent);
+  act(() => vi.advanceTimersByTime(59_999));
+  expect(values()).toEqual(["0%", "0%"]);
+  act(() => vi.advanceTimersByTime(1));
+  expect(values()).toEqual(["64%", "0%"]);
+  expect(strip.getAttribute("aria-label")).toBe("Codex 64% · Claude 0%");
+  expect(strip.querySelectorAll(".strip-quota-low")).toHaveLength(1);
+  act(() => vi.advanceTimersByTime(30_000));
+  expect(values()).toEqual(["64%", "57%"]);
+  expect(strip.title).toBe("Codex 64% · Claude 57%");
+  expect(strip.querySelector(".strip-quota-low")).toBeNull();
+  expect(refreshSubscriptionUsage).toHaveBeenCalledTimes(1);
+});
+
 it("각 한도의 초기화 시각과 남은 시간을 표시하고, 경과 후에는 갱신 전 잔여량을 유지한다", async () => {
   await openUsage();
   const [short, weekly, unknown] = host.querySelectorAll(".subscription-window");

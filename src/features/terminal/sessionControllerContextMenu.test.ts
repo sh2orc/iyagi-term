@@ -154,6 +154,20 @@ describe("SessionController pane context menu surface", () => {
     expect(textareaFocus).toHaveBeenCalledTimes(1);
   });
 
+  it("reports clipboard denial and a successful retry for selected terminal output", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(async (_text: string) => undefined).mockRejectedValueOnce(new Error("denied"));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const controller = setup(fakeTerminal({ hasSelection: () => true, getSelection: () => "output\n" }));
+    useWorkbenchStore.getState().focusPane("leaf-1");
+
+    await expect(controller.copySelection()).resolves.toBe(false);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.contextMenu.copyFailed"));
+    await expect(controller.copySelection()).resolves.toBe(true);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.contextMenu.copied"));
+    expect(writeText.mock.calls).toEqual([["output\n"], ["output\n"]]);
+  });
+
   it("copyText reports success and failure through the toast", async () => {
     vi.useFakeTimers();
     const writeText = vi.fn(async (_text: string) => undefined);

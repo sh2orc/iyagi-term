@@ -3,7 +3,7 @@
  * 청크 경계로 잘린 값은 확정하지 않는다.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseMcodeProgramStatus, parseMcodeStatusLine, reportsMcodeStatusProtocol, sameMcodeStatus } from "./mcodeStatus";
 
 const ACCENT = "\x1b[38;2;137;180;250m";
@@ -118,6 +118,21 @@ describe("parseMcodeStatusLine — 상태줄이 아닌 것", () => {
 
   it("대화 본문의 `✦`(글머리 기호)를 모델로 읽지 않는다", () => {
     expect(parseMcodeStatusLine("  ✦ item one\r\n  ✦ item two\r\n")).toBeNull();
+  });
+
+  it("구분자·보고가 없는 출력은 ANSI 정규화와 상태 보고 스캔을 건드리지 않는다", () => {
+    const replace = vi.spyOn(String.prototype, "replace");
+    const matchAll = vi.spyOn(String.prototype, "matchAll");
+    try {
+      const raw = `${ACCENT}✦ ordinary output${RESET}\r\n`.repeat(100);
+      expect(parseMcodeStatusLine(raw)).toBeNull();
+      expect(parseMcodeProgramStatus(raw)).toBeNull();
+      expect(replace).not.toHaveBeenCalled();
+      expect(matchAll).not.toHaveBeenCalled();
+    } finally {
+      replace.mockRestore();
+      matchAll.mockRestore();
+    }
   });
 
   it("본문 속 `│`(표 한 칸)는 색 묶음이 아니라서 구분자로 보지 않는다", () => {

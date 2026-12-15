@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { bytesToBase64 } from "../daemon/base64";
 import type { DaemonClient } from "../daemon/client";
-import { BODY_CACHE_MAX_BYTES, bodyCacheStats, readArtifactText, resetBodyCacheForTests } from "./bodyCache";
+import { BODY_CACHE_MAX_BYTES, BODY_CACHE_MAX_ENTRIES, bodyCacheStats, readArtifactText, resetBodyCacheForTests } from "./bodyCache";
 beforeEach(() => { resetBodyCacheForTests(); });
 it("decodes a multibyte character split across artifact pages", async () => {
   const bytes = new TextEncoder().encode("a\uAC00b");
@@ -57,6 +57,23 @@ it("keeps overlapping and cached reads from different daemon clients independent
   expect(await readBoth()).toEqual(["one", "two"]);
   expect(first.artifactRead).toHaveBeenCalledTimes(1);
   expect(second.artifactRead).toHaveBeenCalledTimes(1);
+});
+
+it.each(["", "a"])("bounds metadata for repeated visits to small bodies (%j) and keeps recently read entries", async text => {
+  const artifactRead = vi.fn<DaemonClient["artifactRead"]>().mockResolvedValue({
+    data_b64: btoa(text), next_offset: String(text.length), complete: true,
+  });
+  const client = { artifactRead };
+  const read = (id: number) => readArtifactText(client, String(id), text.length);
+  const limit = BODY_CACHE_MAX_ENTRIES;
+  for (let id = 0; id < limit; id++) await read(id);
+  await read(0);
+  await read(limit);
+  expect(bodyCacheStats()).toEqual({ entries: limit, bytes: limit * text.length });
+  artifactRead.mockClear();
+  expect(await read(0)).toBe(text);
+  expect(await read(1)).toBe(text);
+  expect(artifactRead.mock.calls.map(([params]) => params.artifact_id)).toEqual(["1"]);
 });
 
 it("keeps a body at the cache limit when two views open a larger body", async () => {

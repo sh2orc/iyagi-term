@@ -325,6 +325,9 @@ describe("SessionController transport recovery", () => {
       generation += 1;
     });
     const ended = () => (options.restarted || options.exitedWhileDisconnected) && generation > 0;
+    const transportStatus = vi.fn<NonNullable<DaemonClient["transportStatus"]>>(async () => ({
+      controlAlive: healthy, dataAlive: healthy, generation, daemonOutdated: false,
+    }));
     const agentSessionList = vi.fn(async () => options.agentRecord ? [options.agentRecord] : []);
     let attachCount = 0;
     let snapshotTimeouts = 0;
@@ -373,7 +376,7 @@ describe("SessionController transport recovery", () => {
       sessionResize: async () => ({ cols: 80, rows: 24 }),
       sessionAck: () => undefined,
       sessionFocus: async () => ({ focused_session_ids: [] }),
-      transportStatus: async () => ({ controlAlive: healthy, dataAlive: healthy, generation }),
+      transportStatus,
       reconnectTransport,
     } as unknown as DaemonClient;
     const registry = new TerminalRegistry({
@@ -404,7 +407,7 @@ describe("SessionController transport recovery", () => {
       await vi.advanceTimersByTimeAsync(2000);
       await flush(32);
     };
-    return { controller, dropTransport, reconnectTransport, agentSessionList };
+    return { controller, client, dropTransport, reconnectTransport, agentSessionList, transportStatus };
   }
 
   it("연결 단절 중 끝난 AI 터미널도 재접속 뒤 같은 pane에서 대화를 이어서 열 수 있다", async () => {
@@ -438,6 +441,75 @@ describe("SessionController transport recovery", () => {
       const pane = useWorkbenchStore.getState().panes["leaf-s-1"];
       expect(pane.phase).toBe("exited");
       expect(pane.error).toBe(t("terminal.session.daemonRestarted"));
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("데몬 재시작 후 이전 저널 연결 실패가 같은 자리에 다시 연 셸을 덮지 않는다", async () => {
+    const { controller, client, dropTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: true });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    let rejectOld!: (error: Error) => void;
+    const attach = vi.spyOn(client, "sessionAttach")
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+      .mockResolvedValueOnce({ epoch: "new", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const launch = vi.fn<DaemonClient["workloadLaunch"]>(async request => ({
+      session_id: "s-new", workload_id: "w-new", state: "RUNNING",
+      effective_policy: request.policy, missing_capabilities: [],
+    }));
+    client.workloadLaunch = launch;
+    try {
+      await dropTransport();
+      expect(pane().phase).toBe("exited");
+      expect(attach).toHaveBeenCalledTimes(1);
+      controller.retryPane("leaf-s-1", { newShell: true });
+      controller.retryPane("leaf-s-1", { newShell: true });
+      await flush(32);
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(attach).toHaveBeenCalledTimes(2);
+      expect(pane()).toMatchObject({ sessionId: "s-new", phase: "live" });
+      rejectOld(new Error("old journal unavailable"));
+      await flush(32);
+      expect(pane()).toMatchObject({ sessionId: "s-new", phase: "live", error: null });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(attach).toHaveBeenCalledTimes(2);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("연결 상태 조회만 실패했다 돌아오면 같은 세션을 다시 붙이지 않고 정상 표시를 복원한다", async () => {
+    const { controller, client, reconnectTransport, transportStatus } = await shellRestartHarness({ sessions: ["s-1"], restarted: false });
+    try {
+      const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(pane().phase).toBe("live");
+      const attach = vi.spyOn(client, "sessionAttach");
+      transportStatus.mockRejectedValueOnce(new Error("status timeout"));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(pane().phase).toBe("detached");
+      // 다음 점검 시점에 첫 입력은 응답 대기 중이고 두 번째 입력은 큐에 남아 있다.
+      await vi.advanceTimersByTimeAsync(1900);
+      let acknowledge!: () => void;
+      const pending = new Promise<void>(resolve => { acknowledge = resolve; });
+      const sent: string[] = [];
+      client.sessionInput = async params => {
+        const text = atob(params.data_b64);
+        sent.push(text);
+        await pending;
+        return { input_id: params.input_id, accepted_bytes: text.length };
+      };
+      controller.pasteText("a", "leaf-s-1");
+      await vi.advanceTimersByTimeAsync(40);
+      controller.pasteText("b", "leaf-s-1");
+      await vi.advanceTimersByTimeAsync(60);
+      expect(sent).toEqual(["a"]);
+      acknowledge();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sent).toEqual(["a", "b"]);
+      expect(pane()).toMatchObject({ phase: "live", error: null, sessionId: "s-1", viewId: "view-s-1" });
+      expect(reconnectTransport).not.toHaveBeenCalled();
+      expect(attach).not.toHaveBeenCalled();
     } finally {
       controller.dispose();
     }

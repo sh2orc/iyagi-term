@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use term_contracts::ids::SessionId;
-use term_pty::actor::{ActorError, SessionActorHandle};
-use term_pty::input::InputQueueError;
+use term_pty::actor::{ActorError, InputReply, SessionActorHandle};
+use term_pty::input::{InputOutcome, InputQueueError};
 
 use crate::state::DaemonState;
 
@@ -45,6 +45,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// 쓰기마다 새 input_id(actor의 멱등 dedup이 지난 쓰기를 재생하지 않게).
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(super) const DELIVERY_UNCONFIRMED: &str = "delivery-unconfirmed";
+
 /// 대신 입력하지 못한 까닭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeError {
@@ -52,6 +54,8 @@ pub enum TypeError {
     Blocked,
     /// 아무것도 닿지 않았다 — 쓰기가 실패했다(세션이 닫히는 중 등).
     Failed,
+    /// 쓰기가 대기 중이거나 일부만 닿았을 수 있다. 다시 보내거나 Enter를 덧붙이지 않는다.
+    Unconfirmed,
     /// 글자는 들어갔는데 Enter를 치지 않았다(그새 사람이 치기 시작했거나 Enter를 쓰지
     /// 못했다) — 보내지 않은 글자가 입력 줄에 남았다. 다시 치면 그 아래에 쌓이므로
     /// 다시 하지 않는다.
@@ -68,6 +72,7 @@ impl TypeError {
         match self {
             TypeError::Blocked => "input-blocked",
             TypeError::Failed => "write-failed",
+            TypeError::Unconfirmed => DELIVERY_UNCONFIRMED,
             TypeError::LeftUnsent => "left-unsent",
             TypeError::SubmitTimeout => "submit-timeout",
             TypeError::Guarded(reason) => reason,
@@ -143,7 +148,13 @@ pub(super) fn type_versioned(
         if let Some(reason) = block() {
             return Err(TypeError::Guarded(reason));
         }
-        write(actor, bytes, turn.as_ref())?;
+        if let Err(error) = write(actor, bytes, turn.as_ref()) {
+            if error == TypeError::Unconfirmed {
+                // 대기 중인 쓰기가 뒤늦게 도착해도 다음 자동 입력과 섞이지 않게 한다.
+                super::note_left_unsent(session_id);
+            }
+            return Err(error);
+        }
         // 방금 넣은 본문 한 건만 건너뛴다. 현재 값을 다시 읽으면 그새
         // 사용자가 바꾼 줄을 우리 줄로 잘못 인정하게 된다.
         if let Some(turn) = &mut turn {
@@ -172,7 +183,7 @@ pub(super) fn type_versioned(
     }
     if submit {
         if let Err(error) = write_allowed(b"\r") {
-            if typed {
+            if typed && error != TypeError::Unconfirmed {
                 super::note_left_unsent(session_id);
                 return Err(TypeError::LeftUnsent);
             }
@@ -277,31 +288,30 @@ fn write(
         std::process::id(),
         INPUT_SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    // Written·Queued·Replayed 모두 "입력이 받아들여졌다"다. Queued는 상한 안에 쓰기가
-    // 끝나지 않은 것(나중에 완료됨)이지 실패가 아니다(`session.input`와 같은 계약).
-    match turn {
+    let reply = match turn {
         Some(turn) => {
             let request = turn.lock_request().map_err(TypeError::Guarded)?;
             let owner = turn.lock_owner().map_err(TypeError::Guarded)?;
             let shell = turn.shell.clone();
             let pending = turn.request.clone();
-            actor.write_process_input_await(
+            actor.write_process_input_with_progress(
                 &input_id,
                 data,
                 turn.revision,
                 WRITE_TIMEOUT,
                 (owner, request),
-                move |pid| {
+                move |pid, written| {
+                    // 첫 바이트가 들어간 뒤에는 같은 붙여넣기의 에코도 새 출력이다.
+                    // 아직 한 바이트도 못 썼다면 대기 뒤에도 화면을 다시 확인한다.
                     shell.owns(pid)
                         && !pending.cancelled()
                         && !pending.input_changed()
-                        && !pending.output_changed()
+                        && (written > 0 || !pending.output_changed())
                 },
             )
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
     }
-    .map(|_| ())
     .map_err(|error| match error {
         ActorError::Refused(term_pty::input::GuardRefusal::NotAllowed)
             if turn.is_some_and(|turn| {
@@ -311,13 +321,24 @@ fn write(
             TypeError::Guarded(super::DEFERRED)
         }
         _ => classify(&error),
-    })
+    })?;
+    // Queued의 bytes는 요청 크기다. PTY에 전부 기록된 경우에만 다음 단계로 넘어간다.
+    match reply {
+        InputReply::Written { bytes }
+        | InputReply::Replayed { outcome: InputOutcome::Accepted(bytes) }
+            if bytes as usize == data.len() => Ok(()),
+        InputReply::Replayed { outcome: InputOutcome::Refused(reason) } => {
+            Err(classify(&ActorError::Refused(reason)))
+        }
+        _ => Err(TypeError::Unconfirmed),
+    }
 }
 
 /// 쓰기 오류의 갈래. 다시 해 볼 수 있는 것은 "아무것도 writer에 닿지 않은" 실패뿐이다 —
 /// 큐가 꽉 찼거나(try_enqueue 거부) PTY가 너무 오래 멈춰 있어 새 입력을 거부당했다.
 fn classify(error: &ActorError) -> TypeError {
     match error {
+        ActorError::InputOutcomeUnknown => TypeError::Unconfirmed,
         ActorError::Refused(term_pty::input::GuardRefusal::NotAllowed) => {
             TypeError::Guarded(super::AI_SHELL_CHANGED)
         }

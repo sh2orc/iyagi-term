@@ -101,7 +101,13 @@ export function preserveViewport(terminal: ViewportTerminal, change: () => void)
       if (anchor && (target === undefined || lineIdentity(buffer.getLine(target)) !== anchor)) {
         target = findAnchor(buffer, anchor, target);
       }
-      if (target !== undefined) scrollToAnchor(terminal, target + Math.floor(offset / (terminal.cols ?? 1)));
+      if (target !== undefined) {
+        // Wide characters can leave a padding cell at each wrap. The estimated
+        // offset must not carry the reader into the next logical line.
+        const rows = Math.floor(offset / (terminal.cols ?? 1));
+        for (let i = 0; i < rows && buffer.getLine(target + 1)?.isWrapped; i++) target++;
+        scrollToAnchor(terminal, target);
+      }
     }
   } finally {
     marker?.dispose();

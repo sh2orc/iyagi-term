@@ -101,6 +101,16 @@ describe("moveTargets — pane 이동", () => {
     expect(merge.map((row) => row.title)).toEqual(["출발", "api #2", "web"]);
   });
 
+  it("창 이동과 탭 합치기의 구분 번호가 사용자가 붙인 탭 이름과 겹치지 않는다", () => {
+    const tabs = [tab("src", "출발", 1), tab("a", "api", 1), tab("b", "api", 1), tab("c", "api #1", 1)];
+    const rows = moveTargets({ tabs }, { kind: "move-pane", leafId: "src-leaf-0" });
+    expect(rows.map(row => [row.tabId, row.title])).toEqual([
+      ["a", "api #2"], ["b", "api #3"], ["c", "api #1"],
+    ]);
+    const merge = moveTargets({ tabs }, { kind: "merge-tab", tabId: "c" });
+    expect(merge.map(row => row.title)).toEqual(["출발", "api #2", "api #3"]);
+  });
+
   it("탭 이름은 내부 런처(env …)를 벗겨 낸 표시 이름이다", () => {
     const launcher = tab("tab-9", "/usr/bin/env -u NO_COLOR -u FORCE_COLOR -u CLICOLOR -u CLICOLOR_FORCE /bin/zsh -l", 1);
     const rows = moveTargets({ tabs: [tab("src", "출발", 2), launcher] }, { kind: "move-pane", leafId: "src-leaf-0" });

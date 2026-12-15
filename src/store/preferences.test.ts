@@ -147,6 +147,15 @@ describe("sanitizePreferences", () => {
     expect(sanitizePreferences("nope")).toEqual(DEFAULT_PREFERENCES);
   });
 
+  it("새로 저장한 색은 옛 기본색과 같아도 유지하고 잘못된 색은 기본값으로 돌린다", () => {
+    const { agentBackgroundColors } = sanitizePreferences({
+      agentTintVersion: 1,
+      agentBackgroundColors: { codex: "#189A6C", claude: "invalid" },
+    });
+    expect(agentBackgroundColors.codex).toBe("#189a6c");
+    expect(agentBackgroundColors.claude).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.claude);
+  });
+
   it("옛 기본 tint로 저장된 색은 새 기본값으로 옮기고 직접 고른 색은 그대로 둔다", () => {
     const { agentBackgroundColors } = sanitizePreferences({
       agentBackgroundColors: {
@@ -263,6 +272,7 @@ describe("preferences store", () => {
       resourceGuardOverrides: { rss_limit_bytes: "3221225472", sustain_ms: "30000" },
       reliefAutoYield: false,
       agentBackgrounds: true,
+      agentTintVersion: 1,
       agentBackgroundColors: {
         claude: "#e0521f",
         codex: "#06a86b",

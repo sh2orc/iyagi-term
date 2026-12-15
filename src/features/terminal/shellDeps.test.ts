@@ -136,3 +136,32 @@ it("탐지가 실패해도 대기하던 호출은 함께 플랫폼 기본 목록
   expect(await detectShellProfiles("linux")).toEqual(first);
   expect(listShells).toHaveBeenCalledTimes(1);
 });
+
+it("일시적인 탐지 실패 후 다시 연 메뉴와 기본 셸 조회는 한 번만 재시도하고 복구한 목록을 공유한다", async () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  try {
+    const listShells = vi.fn()
+      .mockRejectedValueOnce(new Error("probe unavailable"))
+      .mockResolvedValue([{ kind: "wsl", distro: "Debian", program: "wsl.exe" }]);
+    setShellProbe({ ...mockSystemProbe(), listShells });
+    const first = await detectShellProfiles("windows");
+    expect(first.map(shell => shell.id)).toEqual(["powershell", "cmd"]);
+    expect(await detectShellProfiles("windows")).toBe(first);
+    expect(listShells).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const [menu, preferred] = await Promise.all([
+      detectShellProfiles("windows"),
+      resolveDefaultShell("windows", "wsl:Debian", []),
+    ]);
+    expect(listShells).toHaveBeenCalledTimes(2);
+    expect(preferred?.id).toBe("wsl:Debian");
+    expect(menu.some(shell => shell.id === preferred?.id)).toBe(true);
+    expect(cachedBuiltinProfiles("windows")).toBe(menu);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await detectShellProfiles("windows")).toBe(menu);
+    expect(listShells).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});

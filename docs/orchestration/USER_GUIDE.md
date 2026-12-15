@@ -1,7 +1,7 @@
 # How AI missions work
 
 In the app, **Settings → AI missions → How it works** and the bottom of the **New AI mission** dialog show the same basic flow.
-AI missions are a development-build preview. Operational and internal details — authentication setup, recovery and reconciliation, verification isolation, automatic integration — are in the [details document](USER_GUIDE_DETAILS.md); release evidence and remaining limitations are in [implementation status](IMPLEMENTATION_STATUS.md).
+AI missions are a preview available in every build. Operational and internal details — authentication setup, recovery and reconciliation, verification isolation, automatic integration — are in the [details document](USER_GUIDE_DETAILS.md); release evidence and remaining limitations are in [implementation status](IMPLEMENTATION_STATUS.md).
 
 ## Quick start
 

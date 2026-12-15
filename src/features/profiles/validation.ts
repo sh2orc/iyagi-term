@@ -85,38 +85,42 @@ export interface ProgramValidationInput {
  *   신원/버전 조회용이므로 shim이어도 실행되지 않는다(통과).
  * - Windows가 아니면 shim 확장자를 문제 삼지 않는다(shebang 실행).
  */
-export function validateProgram(input: ProgramValidationInput): ValidationResult {
+export function validateProgram(input: ProgramValidationInput): ValidationOk | (ValidationFailure & {
+  field: "program" | "interpreterExecutable" | "interpreterPrefixText";
+}) {
   const { program, platform, interpreter } = input;
   if (!program.trim()) {
-    return { ok: false, message: t("profile.error.programRequired") };
+    return { ok: false, field: "program", message: t("profile.error.programRequired") };
   }
   if (interpreter) {
     const exe = interpreter.executable.trim();
     if (!exe) {
-      return { ok: false, message: t("profile.error.interpreterRequired") };
+      return { ok: false, field: "interpreterExecutable", message: t("profile.error.interpreterRequired") };
     }
     if (platform === "windows" && isWindowsShellShim(exe)) {
       return {
         ok: false,
+        field: "interpreterExecutable",
         message: shimRejectionMessage(exe) + "\n" + t("profile.error.interpreterNative"),
       };
     }
     if (!isAbsolutePath(exe, platform)) {
-      return { ok: false, message: t("profile.error.interpreterAbsolute") };
+      return { ok: false, field: "interpreterExecutable", message: t("profile.error.interpreterAbsolute") };
     }
     if (interpreter.scriptArgvPrefix.length === 0 || interpreter.scriptArgvPrefix.every((a) => !a.trim())) {
       return {
         ok: false,
+        field: "interpreterPrefixText",
         message: t("profile.error.scriptPrefixRequired"),
       };
     }
     return { ok: true };
   }
   if (!isAbsolutePath(program, platform)) {
-    return { ok: false, message: t("profile.error.programAbsolute") };
+    return { ok: false, field: "program", message: t("profile.error.programAbsolute") };
   }
   if (platform === "windows" && isWindowsShellShim(program)) {
-    return { ok: false, message: shimRejectionMessage(program) };
+    return { ok: false, field: "program", message: shimRejectionMessage(program) };
   }
   return { ok: true };
 }
@@ -200,6 +204,7 @@ export function parseArgvText(text: string): string[] {
 export interface EnvValidationIssue {
   index: number;
   key: string;
+  field: keyof ProfileEnvEntry;
   message: string;
 }
 
@@ -220,29 +225,29 @@ export function validateEnvEntries(entries: readonly ProfileEnvEntry[]): EnvVali
   entries.forEach((entry, index) => {
     const key = entry.key;
     if (!key) {
-      issues.push({ index, key, message: t("profile.error.envKeyEmpty") });
+      issues.push({ index, key, field: "key", message: t("profile.error.envKeyEmpty") });
     } else if (key.includes("\0")) {
-      issues.push({ index, key, message: t("profile.error.envKeyNul") });
+      issues.push({ index, key, field: "key", message: t("profile.error.envKeyNul") });
     } else if (!ENV_KEY_RE.test(key)) {
-      issues.push({ index, key, message: t("profile.error.envKeyForm") });
+      issues.push({ index, key, field: "key", message: t("profile.error.envKeyForm") });
     }
     // A blank name already has its own message; "'' is duplicated" would only add noise.
     const prev = key ? seen.get(key) : undefined;
     if (prev !== undefined) {
-      issues.push({ index, key, message: t("profile.error.envDuplicate", { key, index: prev + 1 }) });
+      issues.push({ index, key, field: "key", message: t("profile.error.envDuplicate", { key, index: prev + 1 }) });
     } else {
       seen.set(key, index);
     }
     const hasValue = entry.value !== null && entry.value !== "";
     const hasSecret = entry.secretRef !== null && entry.secretRef.trim() !== "";
     if (!hasValue && !hasSecret) {
-      issues.push({ index, key, message: t("profile.error.envValueRequired") });
+      issues.push({ index, key, field: entry.secretRef === null ? "value" : "secretRef", message: t("profile.error.envValueRequired") });
     }
     if (entry.value !== null && entry.value.includes("\0")) {
-      issues.push({ index, key, message: t("profile.error.envValueNul") });
+      issues.push({ index, key, field: "value", message: t("profile.error.envValueNul") });
     }
     if (entry.secretRef !== null && entry.secretRef.includes("\0")) {
-      issues.push({ index, key, message: t("profile.error.envSecretNul") });
+      issues.push({ index, key, field: "secretRef", message: t("profile.error.envSecretNul") });
     }
   });
   return { ok: issues.length === 0, issues };

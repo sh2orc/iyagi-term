@@ -15,6 +15,7 @@ export function RoleInstructions({ mission, currentRole }: { mission: Mission; c
   const id = useId();
   const opener = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const roleSelect = useRef<HTMLSelectElement>(null);
   const [selected, select] = useState<Role | null>(null);
   const entries = mission.role_instructions;
   const active = entries?.find(item => item.role === selected);
@@ -40,7 +41,7 @@ export function RoleInstructions({ mission, currentRole }: { mission: Mission; c
         <button type="button" aria-keyshortcuts="Escape" onClick={close}>{t("missions.common.close")}</button>
       </header>
       <label>{t("missions.detail.role")}
-        <select value={active.role} onChange={event => select(event.target.value as Role)}>
+        <select ref={roleSelect} value={active.role} onChange={event => select(event.target.value as Role)}>
           {entries.map(item => <option key={item.role} value={item.role}>{roleLabel(t, item.role)}</option>)}
         </select>
       </label>
@@ -51,12 +52,13 @@ export function RoleInstructions({ mission, currentRole }: { mission: Mission; c
         <dt>Git blob</dt><dd><code>{active.blob_oid}</code></dd>
       </dl>
       <InstructionBody key={JSON.stringify([active.role, active.artifact.id, active.artifact.sha256,
-        active.artifact.bytes, active.artifact.media_type])} artifact={active.artifact} label={active.source_path} />
+        active.artifact.bytes, active.artifact.media_type])} artifact={active.artifact} label={active.source_path}
+        onRetry={() => roleSelect.current?.focus()} />
     </dialog>}
   </>;
 }
 
-function InstructionBody({ artifact, label }: { artifact: ArtifactRef; label: string }) {
+function InstructionBody({ artifact, label, onRetry }: { artifact: ArtifactRef; label: string; onRetry: () => void }) {
   const { t } = useI18n();
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
   const [result, setResult] = useState<{ client: typeof client; text: string | null }>();
@@ -77,7 +79,7 @@ function InstructionBody({ artifact, label }: { artifact: ArtifactRef; label: st
     return <div role="alert" className="mission-area-error">
       {t("missions.instructions.failed")}{" "}
       <button type="button" disabled={!client || media_type !== "text/markdown"}
-        onClick={() => { setResult(undefined); setAttempt(n => n + 1); }}>{t("missions.error.action.retry")}</button>
+        onClick={() => { onRetry(); setResult(undefined); setAttempt(n => n + 1); }}>{t("missions.error.action.retry")}</button>
     </div>;
   }
   if (result?.client !== client) return <p role="status">{t("missions.instructions.loading")}</p>;

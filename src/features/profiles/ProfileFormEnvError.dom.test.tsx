@@ -9,6 +9,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t, useI18nStore } from "../../i18n";
 import { ProfileForm } from "./ProfileForm";
+import { seedProfiles } from "./profileStore";
 
 let host: HTMLDivElement;
 let root: Root;
@@ -36,6 +37,25 @@ async function type(field: HTMLInputElement, value: string): Promise<void> {
 }
 
 const byLabel = (label: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+
+it("프로필 이름을 입력할 때 환경 변수 100행의 값을 다시 읽지 않는다", async () => {
+  const env = Array.from({ length: 100 }, (_, i) => ({ key: `KEY_${i}`, value: "old", secretRef: null }));
+  const profile = { ...seedProfiles()[0], env };
+  await act(async () => root.render(<ProfileForm key="large" profile={profile} platform="other" />));
+  const fields = [...host.querySelectorAll<HTMLInputElement>(".env-row input:not([type=checkbox])")];
+  expect(fields).toHaveLength(200);
+  const name = byLabel(t("profile.form.nameAria"));
+  const reads = fields.map(field => vi.spyOn(field, "value", "get"));
+  try {
+    for (const char of "abcdefghij") await type(name, name.value + char);
+    expect(reads.reduce((sum, spy) => sum + spy.mock.calls.length, 0)).toBe(0);
+  } finally {
+    reads.forEach(spy => spy.mockRestore());
+  }
+  await type(fields[1], "new");
+  expect(fields[1].value).toBe("new");
+  expect(name.value).toBe(profile.label + "abcdefghij");
+});
 
 it("환경 변수 오류 앞에 그 변수 이름을 붙이고, 이름이 빈 행은 문구만 보인다", async () => {
   await type(byLabel(t("profile.form.nameAria")), "테스트");

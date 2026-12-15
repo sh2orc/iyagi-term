@@ -635,7 +635,17 @@ class RegistryEntryImpl implements RegistryEntry {
       metrics.height !== this.cellBasis.height;
     // 기준은 지금 값으로 옮긴다 — 바뀌지 않은 이후 렌더가 다시 예약하지 않게.
     this.cellBasis = metrics;
-    if (changed) this.scheduleCellRefit();
+    if (!changed) return;
+    // xterm can remeasure the font during resize. Keep the current cover
+    // until the next frame's refit if this paint already has a stale grid.
+    const preview = zoomPreviewFor(this.terminal);
+    if (preview && this.fitHandler) {
+      const dims = this.measure();
+      if (dims && (dims.cols !== this.terminal.cols || dims.rows !== this.terminal.rows)) {
+        preview.expectResize(dims.cols, dims.rows);
+      }
+    }
+    this.scheduleCellRefit();
   }
 
   private scheduleCellRefit(): void {

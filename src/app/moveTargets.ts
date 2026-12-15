@@ -49,10 +49,18 @@ export function moveTargets(
   // 사용자가 두 탭에 같은 이름을 붙이면 행만으로는 어느 탭인지 모른다 — 같은 이름끼리 탭 막대 순서대로 #번호를 붙인다
   // (자동 입력 대상 이름과 같은 표기). 출발 탭도 세어 번호가 탭 막대의 순서와 맞는다.
   const titles = state.tabs.flatMap((tab) => (tab.kind === "terminal" ? [{ id: tab.id, title: terminalDisplayTitle(tab.title) }] : []));
-  const shownTitle = (tabId: string, title: string): string => {
-    const same = titles.filter((entry) => entry.title === title);
-    return same.length > 1 ? `${title} #${same.findIndex((entry) => entry.id === tabId) + 1}` : title;
-  };
+  const counts = new Map<string, number>();
+  for (const { title } of titles) counts.set(title, (counts.get(title) ?? 0) + 1);
+  const lastNumber = new Map<string, number>();
+  const shownTitles = new Map<string, string>();
+  for (const { id, title } of titles) {
+    if (counts.get(title) === 1) continue;
+    // 사용자가 직접 붙인 "api #1" 같은 이름은 구분 번호로 쓰지 않는다.
+    let n = (lastNumber.get(title) ?? 0) + 1;
+    while (counts.has(`${title} #${n}`)) n++;
+    lastNumber.set(title, n);
+    shownTitles.set(id, `${title} #${n}`);
+  }
   // 창이 혼자 쓰는 탭에서 "새 탭으로"는 제자리걸음이다 — 그 행은 아예 없다.
   if (modal.kind === "move-pane" && sourceCount > 1) {
     rows.push({ kind: "new", tabId: null, title: "", paneCount: null, disabled: false, reason: null });
@@ -69,7 +77,7 @@ export function moveTargets(
     rows.push({
       kind: "tab",
       tabId: tab.id,
-      title: shownTitle(tab.id, terminalDisplayTitle(tab.title)),
+      title: shownTitles.get(tab.id) ?? terminalDisplayTitle(tab.title),
       paneCount,
       disabled: reason !== null,
       reason,

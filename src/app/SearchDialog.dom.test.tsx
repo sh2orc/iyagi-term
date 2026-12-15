@@ -75,6 +75,26 @@ function result(line: string): SessionSearchResult {
 }
 
 describe("터미널 기록 검색", () => {
+  it.each([
+    { truncated: true, line: "", key: "search.journal.truncatedEmpty" },
+    { truncated: true, line: "build passed", key: "search.journal.truncated" },
+    { truncated: false, line: "", key: "search.none" },
+  ] as const)("검색 한도와 실제 일치 여부에 맞는 상태 하나를 알린다 ($key)", async ({ truncated, line, key }) => {
+    const request = pendingSearch();
+    edit("build");
+    enter();
+    await act(async () => request.resolve({
+      matches: line ? result(line).matches : [], truncated, sessions_scanned: 1,
+    }));
+    const statuses = host.querySelectorAll('[role="status"]');
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].textContent).toBe(t(key));
+    expect(input.getAttribute("aria-describedby")?.split(" ")).toContain(statuses[0].id);
+    expect(host.querySelector(".modal-actions button")?.getAttribute("aria-describedby")).toBe(statuses[0].id);
+    if (truncated) expect(host.textContent).not.toContain(t("search.none"));
+    if (line) expect(host.querySelector(".search-journal-line")?.textContent).toBe(line);
+  });
+
   it("기록 검색 중 단추에 초점을 유지하고 실패 안내를 입력칸과 재시도 단추에 연결한다", async () => {
     const request = pendingSearch();
     edit("build");
@@ -295,6 +315,26 @@ describe("입력하면서 찾기", () => {
     }
   };
 
+  it("검색어를 지운 뒤 Enter와 이전·다음으로 결과 없음 안내가 다시 나타나지 않는다", () => {
+    scope("scrollback");
+    plainFlags();
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>(".search-dialog .modal-actions button")];
+    expect(buttons).toHaveLength(2);
+    edit("missing");
+    expect(status()).toBe(t("search.none"));
+    edit("");
+    searchFocused.mockClear();
+    enter();
+    act(() => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true })); });
+    for (const button of buttons) act(() => button.click());
+    expect(status()).toBe("");
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(buttons.every(button => button.disabled)).toBe(true);
+    edit(" ");
+    expect(buttons.every(button => !button.disabled)).toBe(true);
+    expect(searchFocused).toHaveBeenCalledWith(" ", "next", plain);
+  });
+
   it("글자를 칠 때마다 바로 찾아 몇 개 중 몇 번째인지 알리고, Enter는 다음 일치로 간다", () => {
     scope("scrollback");
     plainFlags();
@@ -322,6 +362,20 @@ describe("입력하면서 찾기", () => {
     expect(searchFocused).toHaveBeenCalledTimes(1);
   });
 
+  it("기록에서 스크롤백으로 돌아오면 같은 검색어와 옵션으로 다시 찾는다", () => {
+    scope("scrollback");
+    plainFlags();
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 3 });
+    edit("alpha");
+    scope("journal");
+    expect(status()).toBe("");
+    searchFocused.mockReturnValue({ found: true, index: 2, count: 3 });
+    searchFocused.mockClear();
+    scope("scrollback");
+    expect(searchFocused.mock.calls).toEqual([["alpha", "next", plain]]);
+    expect(status()).toBe(t("search.position", { index: 2, count: 3 }));
+  });
+
   it("기록 범위에서는 단추로만 찾는다", () => {
     searchFocused.mockReturnValue({ found: true, index: 1, count: 1 });
     edit("build");
@@ -346,6 +400,27 @@ describe("입력하면서 찾기", () => {
     // Chromium: 그 뒤 같은 글자의 input이 한 번 더 온다 — 다음 일치로 넘어가지 않게 다시 찾지 않는다.
     edit("한글");
     expect(searchFocused).toHaveBeenCalledTimes(1);
+  });
+
+  it("한글 조합을 취소해 원래 검색어로 돌아오면 강조와 위치를 한 번만 복원한다", () => {
+    scope("scrollback");
+    plainFlags();
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 2 });
+    edit("한글");
+    searchFocused.mockClear();
+    act(() => input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    for (const value of ["한글ㄱ", "한글"]) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+      });
+    }
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(status()).toBe("");
+    act(() => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "" })));
+    edit("한글");
+    expect(searchFocused.mock.calls).toEqual([["한글", "next", plain]]);
+    expect(status()).toBe(t("search.position", { index: 1, count: 2 }));
   });
 
   it("찾기 옵션을 바꾸면 친 검색어를 그 옵션으로 바로 다시 찾는다", () => {

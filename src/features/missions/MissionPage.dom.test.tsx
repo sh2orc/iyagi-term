@@ -16,7 +16,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { MissionPage } from "./MissionPage";
 import { dismissArchiveUndoToast } from "./ArchiveUndoToast";
 import { applyConnection, resetMissionConnectionForTests, useMissionConnectionStore } from "./missionConnection";
-import { useMissionStore } from "./store";
+import { listAllMissions, startMissionSync, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import {
   click,
@@ -287,10 +287,14 @@ describe("결정 배너(05 §8)", () => {
     }
   });
 
-  it("같은 질문이 갱신되면 초안을 유지하고 다음 질문으로 이동하면 빈 답변으로 시작한다", () => {
+  it("같은 질문이 갱신되면 초안을 유지하고 다음 질문으로 이동하면 빈 답변으로 시작한다", async () => {
+    const client = installMockClient();
+    fakeSync();
     const mission = fakeMission();
-    const first = fakeDecision(mission.id, { options: [] });
-    const second = fakeDecision(mission.id, { options: [], created_at: "2026-09-13T01:05:00.000Z" });
+    const first = fakeDecision(mission.id, { options: [], question_ref: await uploadMockText(client, "어디에 배포할까요?") });
+    const second = fakeDecision(mission.id, {
+      options: [], question_ref: await uploadMockText(client, "기존 API는 어떻게 할까요?"), created_at: "2026-09-13T01:05:00.000Z",
+    });
     seedStore({ missions: [mission], decisions: [first, second] });
 
     const handle = renderUi(<MissionPage missionId={mission.id} />);
@@ -298,6 +302,7 @@ describe("결정 배너(05 §8)", () => {
     const send = () => handle.container.querySelector<HTMLButtonElement>("[data-testid=decision-text-send]")!;
     try {
       click(query(handle.container, "decision-banner-open")!);
+      await flushAsync();
       setValue(input(), "staging에 배포");
       act(() => seedStore({ decisions: [{ ...first, blocking: true }] }));
       expect(input().value).toBe("staging에 배포");
@@ -308,6 +313,8 @@ describe("결정 배너(05 §8)", () => {
       expect(input().value).toBe("");
       expect(send().disabled).toBe(true);
       setValue(input(), "기존 API 유지");
+      expect(send().disabled).toBe(true);
+      await flushAsync();
       expect(send().disabled).toBe(false);
     } finally {
       handle.unmount();
@@ -344,6 +351,63 @@ describe("결정 배너(05 §8)", () => {
 });
 
 describe("실행 제어 메뉴(05 §8)", () => {
+  function press(key: string, options: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it("방향키로 실행 제어 메뉴를 열고 항목을 순환하며 Esc로 메뉴 단추에 돌아온다", () => {
+    const mission = fakeMission({ state: "running" });
+    seedStore({ missions: [mission] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const trigger = query(handle.container, "mission-control")!;
+    try {
+      trigger.focus();
+      expect(press("ArrowDown", { altKey: true })).toBe(false);
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(press("ArrowDown")).toBe(true);
+      const first = query(handle.container, "mission-pause")!;
+      const last = query(handle.container, "mission-team")!;
+      expect(document.activeElement).toBe(first);
+      press("ArrowUp");
+      expect(document.activeElement).toBe(last);
+      press("ArrowDown");
+      expect(document.activeElement).toBe(first);
+      press("End");
+      expect(document.activeElement).toBe(last);
+      press("Home");
+      press("ArrowDown");
+      expect(document.activeElement).toBe(query(handle.container, "mission-cancel"));
+      expect(press("Escape", { isComposing: true })).toBe(false);
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(press("Escape")).toBe(true);
+      expect(document.activeElement).toBe(trigger);
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      press("ArrowUp");
+      expect(document.activeElement).toBe(query(handle.container, "mission-team"));
+      expect(press("Tab", { shiftKey: true })).toBe(false);
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("실행 제어 메뉴에 대기 안내만 있어도 Esc로 빠져나온다", () => {
+    const mission = fakeMission({ state: "stopping" });
+    seedStore({ missions: [mission] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const trigger = query(handle.container, "mission-control")!;
+    try {
+      click(trigger);
+      expect(document.activeElement).toBe(query(handle.container, "mission-control-menu"));
+      press("Escape");
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("멈추는 중에는 제어 대신 종료 확인을 기다리는 실행과 첫 실행 열기를 보인다", () => {
     const mission = fakeMission({ state: "stopping" });
     const task = fakeTask(mission.id, "running", { title: "멈추는 실행" });
@@ -353,6 +417,7 @@ describe("실행 제어 메뉴(05 §8)", () => {
     click(query(handle.container, "mission-control")!);
     const menu = query(handle.container, "mission-control-menu")!;
     expect(query(menu, "control-waiting")?.textContent).toBe(t("missions.control.waitingRuns", { count: 1 }));
+    expect(document.activeElement).toBe(query(menu, "control-open-first-run"));
     expect(query(menu, "mission-cancel")).toBeNull();
     expect(query(menu, "mission-pause")).toBeNull();
     click(query(menu, "control-open-first-run")!);
@@ -515,6 +580,45 @@ describe("보관(05 §2)", () => {
 });
 
 describe("기록 없음·연결 상태(05 §10)", () => {
+  it("미션 상세 첫 조회에서 커서가 반복되면 같은 탭에서 처음부터 다시 불러올 수 있다", async () => {
+    const mission = fakeMission();
+    openTab(mission);
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const page = {
+      mission_id: mission.id, snapshot_id: "partial", at_seq: "5", revision: mission.revision,
+      expires_at: mission.created_at, next_cursor: "stuck", entities: [{ kind: "mission" as const, value: mission }],
+    };
+    const snapshot = vi.spyOn(client, "missionSnapshot")
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce({ ...page, entities: [] })
+      .mockResolvedValueOnce({ ...page, snapshot_id: "fresh", next_cursor: null });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync(2);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(query(handle.container, "mission-page")).toBeNull();
+      const error = query(handle.container, "sync-error")!;
+      expect(error.textContent).toContain(t("missions.error.generic"));
+      expect(error.querySelector("details")?.textContent).toContain("Mission snapshot cursor repeated");
+      const retry = query(error, "mission-error-action");
+      expect(retry?.textContent).toBe(t("missions.error.action.retry"));
+
+      click(retry!);
+      expect(handle.container.textContent).toContain(t("missions.sync.loading"));
+      expect(query(handle.container, "sync-error")).toBeNull();
+      await flushAsync(2);
+      expect(snapshot).toHaveBeenCalledTimes(3);
+      expect(snapshot).toHaveBeenLastCalledWith({ mission_id: mission.id, snapshot_id: null, cursor: null });
+      expect(query(handle.container, "mission-page")?.querySelector("h2")?.textContent).toBe(mission.title);
+      expect(query(handle.container, "sync-error")).toBeNull();
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
   it("NOT_FOUND 작업 탭은 재시도 대신 탭 닫기를 권한다", async () => {
     const mission = fakeMission();
     openTab(mission);
@@ -646,6 +750,76 @@ describe("동기화 실패 재시도 간격(05 §10)", () => {
   });
 });
 
+describe("참여 작업 필터와 더 보기(05 §5)", () => {
+  it("긴 참여 작업 목록에서 선택을 바꿔도 나머지 행의 제목은 다시 읽지 않는다", () => {
+    const mission = fakeMission();
+    const reads = new Set<number>();
+    const tasks = Array.from({ length: 120 }, (_, i) => ({
+      ...fakeTask(mission.id, "succeeded", { ordinal: i }),
+      get title() { reads.add(i); return `작업 ${i}`; },
+    }));
+    seedStore({ missions: [mission], tasks });
+    useMissionUiStore.getState().selectTask(mission.id, tasks[119].id);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const rows = handle.container.querySelectorAll("[data-testid='team-row']");
+      expect(rows).toHaveLength(tasks.length);
+      click(rows[0]);
+      reads.clear();
+      const times = Array.from({ length: 9 }, (_, i) => {
+        const start = performance.now();
+        click(rows[(i + 1) % 2]);
+        return performance.now() - start;
+      });
+      console.info(`[team-selection] median=${times.sort((a, b) => a - b)[4].toFixed(2)}ms titles=${reads.size}`);
+      expect(rows[0].hasAttribute("aria-current")).toBe(false);
+      expect(rows[1].getAttribute("aria-current")).toBe("true");
+      expect(query(handle.container, "run-detail")?.textContent).toBe("작업 1");
+      expect(reads.size).toBe(2);
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("같은 조건을 다시 적용하면 펼친 행을 유지하고, 검색이나 상태를 초기화하면 첫 12행부터 보여 준다", () => {
+    const mission = fakeMission();
+    const running = Array.from({ length: 15 }, (_, i) => fakeTask(mission.id, "running", { title: `API 구현 ${i}` }));
+    const other = fakeTask(mission.id, "running", { title: "문서화" });
+    const done = fakeTask(mission.id, "succeeded", { title: "API 구현 완료" });
+    seedStore({ missions: [mission], tasks: [...running, other, done] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const rows = () => handle.container.querySelectorAll("[data-testid='team-row']");
+    const more = () => query(handle.container, "team-more");
+    const search = handle.container.querySelector<HTMLInputElement>("[data-testid='team-search']")!;
+    try {
+      click(query(handle.container, "filter-running")!);
+      setValue(search, "api 구현");
+      expect(rows()).toHaveLength(12);
+      click(more()!);
+      expect(rows()).toHaveLength(15);
+
+      click(query(handle.container, "filter-running")!);
+      expect(rows()).toHaveLength(15);
+      const equivalent = " API 구현 ".normalize("NFD");
+      setValue(search, equivalent);
+      expect(search.value).toBe(equivalent);
+      expect(rows()).toHaveLength(15);
+      expect(more()).toBeNull();
+
+      setValue(search, "");
+      expect(rows()).toHaveLength(12);
+      click(more()!);
+      expect(rows()).toHaveLength(16);
+      click(query(handle.container, "filter-all")!);
+      expect(rows()).toHaveLength(12);
+      click(more()!);
+      expect(rows()).toHaveLength(17);
+    } finally {
+      handle.unmount();
+    }
+  });
+});
+
 describe("빈 선택 자동 채우기(05 §5)", () => {
   it("선택이 없으면 실행 중인 Lead의 실행 내용을 본문에 바로 표시한다", () => {
     setViewportWidth(900);
@@ -711,6 +885,38 @@ describe("종료 확인 대기와 멈춘 실행(계약 C)", () => {
 });
 
 describe("초안 시작·삭제", () => {
+  it("할 일이 없는 초안은 시작을 안내하고 첫 계획이 도착하면 목록에서 선택할 수 있다", async () => {
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const control = vi.spyOn(client, "missionControl").mockResolvedValueOnce({
+      mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const empty = () => handle.container.querySelector(".mission-detail-empty")?.textContent;
+      const start = query(handle.container, "mission-start")!;
+      expect(query(handle.container, "team-list")).toBeNull();
+      expect(empty()).not.toBe(t("missions.detail.noSelection"));
+      expect(empty()).toContain(start.textContent);
+      expect(control).not.toHaveBeenCalled();
+
+      click(start);
+      await flushAsync(2);
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0]).toMatchObject({ mission_id: mission.id, action: "start" });
+      const plan = fakeTask(mission.id, "ready", { kind: "plan", role: "lead", title: "계획 수립" });
+      act(() => seedStore({ missions: [{ ...mission, state: "running", revision: "6" }], tasks: [plan] }));
+      expect(empty()).toBe(t("missions.detail.noSelection"));
+      click(handle.container.querySelector<HTMLButtonElement>(`button[data-task-id="${plan.id}"]`)!);
+      expect(query(handle.container, "run-detail")?.textContent).toBe(plan.title);
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
   it("시작은 최신 revision으로 start를 보내고, 기준 커밋이 바뀌어 거절되면 같은 목표로 새 작업을 연다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ state: "draft", phase: "planning", revision: "3" });
@@ -749,6 +955,64 @@ describe("초안 시작·삭제", () => {
     expect(query(handle.container, "mission-start")).toBeNull();
     expect(query(handle.container, "mission-draft-delete")).toBeNull();
     handle.unmount();
+  });
+
+  it("초안 삭제 확인 중 다른 곳에서 끝난 작업을 이전 확인창으로 보관할 수 없다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    fakeSync();
+    const control = vi.spyOn(client, "missionControl");
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-draft-delete")!);
+      expect(query(handle.container, "mission-draft-delete-confirm")).not.toBeNull();
+      act(() => seedStore({ missions: [{ ...mission, state: "completed", phase: "done", revision: "9" }] }));
+      const stale = query(handle.container, "mission-draft-delete-ok");
+      if (stale) click(stale);
+      await flushAsync();
+      expect(control).not.toHaveBeenCalled();
+      expect(query(handle.container, "mission-draft-delete-confirm")).toBeNull();
+      expect(query(handle.container, "mission-archive")).not.toBeNull();
+      expect(useWorkbenchStore.getState().activeTabId).toBe(TAB_ID);
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("초안 중단 후 보관만 실패하면 다시 확인하고 보관만 재시도해 목록을 옮긴다", async () => {
+    const client = installMockClient();
+    const template = fakeMission();
+    await client.missionCreate({
+      request_id: crypto.randomUUID(), title: template.title, repository_path: template.repository_path,
+      expected_base_oid: template.base_oid, goal_ref: template.goal_ref, requirements: template.requirements,
+      policy: template.policy, role_bindings: template.role_bindings,
+    });
+    const mission = client.missions[0];
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    fakeSync(() => seedStore({ missions: client.missions }));
+    const persist = client.missionControl.bind(client);
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(persist)
+      .mockRejectedValueOnce(new RpcClientError("INTERNAL", "archive failed"));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-draft-delete")!);
+      click(query(handle.container, "mission-draft-delete-ok")!);
+      await flushAsync();
+      expect(await listAllMissions(client, false)).toMatchObject([{ id: mission.id, state: "cancelled" }]);
+      click(query(handle.container, "mission-error-action")!);
+      expect(control).toHaveBeenCalledTimes(2);
+      click(query(handle.container, "mission-archive-ok")!);
+      await flushAsync();
+      expect(control.mock.calls.map(([params]) => params.action)).toEqual(["cancel", "archive", "archive"]);
+      expect(await listAllMissions(client, false)).toEqual([]);
+      expect(await listAllMissions(client, true)).toMatchObject([{ id: mission.id, state: "cancelled" }]);
+      expect(useWorkbenchStore.getState().tabs.some(tab => tab.id === TAB_ID)).toBe(false);
+    } finally {
+      handle.unmount();
+    }
   });
 
   it("초안 삭제는 확인 뒤 중단하고 보관해 탭을 닫고 되돌리기 토스트를 띄운다", async () => {

@@ -26,16 +26,27 @@ const sections: SectionMessages[] = [
   summarySection,
 ];
 
-// 두 언어의 선언 순서는 다를 수 있다. 같은 키 순서로 정렬한 뒤 키는 한 번만 담는다.
-const merged: SectionMessages = { ko: {}, en: {} };
-for (const section of sections) {
-  Object.assign(merged.ko, section.ko);
-  Object.assign(merged.en, section.en);
+// 두 언어의 전체 사본을 만들지 않고 키별 위치에 바로 쓴다.
+// 같은 키는 뒤쪽 섹션이 덮어쓰고 한쪽에만 있는 키도 폴백을 위해 남긴다.
+function mergeSections() {
+  const positions = new Map<string, number>();
+  const ko: string[] = [];
+  const en: string[] = [];
+  for (const section of sections) {
+    for (const lang of ["ko", "en"] as const) {
+      const messages = section[lang];
+      const values = lang === "ko" ? ko : en;
+      for (const key of Object.keys(messages)) {
+        let at = positions.get(key);
+        if (at === undefined) {
+          at = positions.size;
+          positions.set(key, at);
+        }
+        values[at] = messages[key];
+      }
+    }
+  }
+  return { keys: Array.from(positions.keys()), ko, en };
 }
-// 편집 도중 한 언어만 있더라도 translate의 기본 언어 폴백을 유지한다.
-const keys = [...new Set([...Object.keys(merged.ko), ...Object.keys(merged.en)])];
-export const catalog = {
-  keys,
-  ko: keys.map(key => merged.ko[key]),
-  en: keys.map(key => merged.en[key]),
-};
+
+export const catalog = mergeSections();

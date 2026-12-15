@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t, useI18nStore } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
 import { ModelReassignPicker, type ReassignAction } from "./ModelReassignPicker";
+import { RunDetail } from "./RunDetail";
 import { useMissionStore } from "./store";
 import {
   click, compatibleBinding, fakeMission, fakeTask, flushAsync, installMockClient,
@@ -67,6 +68,51 @@ it.each(["ko", "en"] as const)("%s 재연결 후 목록을 다시 읽고 허용�
     expect(list).toHaveBeenCalledTimes(1);
     expect(control).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("이전 할 일의 모델 배정이 늦게 끝나도 현재 할 일의 선택기와 초점을 유지한다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission({ state: "paused" });
+  const first = fakeTask(mission.id, "ready", { attempt_count: 0 });
+  const second = fakeTask(mission.id, "ready", { attempt_count: 0 });
+  const binding = compatibleBinding();
+  mission.policy.allowed_binding_ids = [binding.id];
+  seedStore({ missions: [mission], tasks: [first, second] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const control = vi.spyOn(client, "missionTaskControl").mockImplementation(async params => {
+    if (params.task_id === first.id) await pending;
+    return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [params.task_id] };
+  });
+  const detail = (task: typeof first) =>
+    <RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={() => undefined} />;
+  const ui = renderUi(detail(first));
+  const open = async () => {
+    click(ui.container.querySelector("[data-testid=task-reassign]"));
+    await flushAsync();
+    return ui.container.querySelector<HTMLButtonElement>("[data-testid=reassign-picker] button")!;
+  };
+  try {
+    click(await open());
+    expect(control).toHaveBeenCalledTimes(1);
+    ui.rerender(detail(second));
+    const choice = await open();
+    choice.focus();
+    await act(async () => finish());
+    expect(choice.isConnected).toBe(true);
+    expect(document.activeElement).toBe(choice);
+    expect(control).toHaveBeenCalledTimes(1);
+
+    click(choice);
+    await flushAsync();
+    expect(control.mock.calls.map(([p]) => [p.task_id, p.action, p.binding_id])).toEqual([
+      [first.id, "reassign", binding.id], [second.id, "reassign", binding.id],
+    ]);
+    expect(ui.container.querySelector("[data-testid=reassign-picker]")).toBeNull();
   } finally {
     ui.unmount();
   }

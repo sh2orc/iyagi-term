@@ -388,6 +388,28 @@ async function collectSnapshotPages(
   }
 }
 
+/** 불변 JSON 스냅샷의 중첩 필드까지 비교한다. 필드 순서는 무관하다. */
+function sameSnapshotValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  for (const key of keys) {
+    if (!Object.hasOwn(right, key) || !sameSnapshotValue(left[key], right[key])) return false;
+  }
+  return true;
+}
+
+// 대화 카드는 메시지와 연결된 실행을 함께 구독한다. IPC가 매번 새 객체를
+// 보내도 두 값이 그대로라면 다른 메시지의 전달 상태 갱신에 다시 그리지 않는다.
+function reuseUnchanged<T extends Message | Run>(previous: Record<string, T>, incoming: T): T {
+  const current = previous[incoming.id];
+  return sameSnapshotValue(current, incoming) ? current : incoming;
+}
+
 /** 모은 페이지를 한 번의 setState로 원자 적용한다 — mission의 entity 전체 교체. */
 function applySnapshotPages(
   set: (partial: Partial<MissionStoreState>) => void,
@@ -439,10 +461,10 @@ function applySnapshotPages(
           if (entity.value.id === missionId) missions[entity.value.id] = entity.value;
           break;
         case "task": tasks[entity.value.id] = entity.value; break;
-        case "run": runs[entity.value.id] = entity.value; break;
+        case "run": runs[entity.value.id] = reuseUnchanged(state.runs, entity.value); break;
         case "exec": execs[entity.value.id] = entity.value; break;
         case "decision": decisions[entity.value.id] = entity.value; break;
-        case "message": messages[entity.value.id] = entity.value; break;
+        case "message": messages[entity.value.id] = reuseUnchanged(state.messages, entity.value); break;
         case "candidate": candidates[entity.value.id] = entity.value; break;
         case "verification": verifications[entity.value.id] = entity.value; break;
         case "finding": findings[entity.value.id] = entity.value; break;

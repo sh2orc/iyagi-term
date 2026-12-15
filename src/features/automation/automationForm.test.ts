@@ -88,6 +88,13 @@ describe("liveTerminals", () => {
     expect(live[1].tabName).not.toBe("");
     expect(groupByTab(live).map((group) => group.items.length)).toEqual([1, 1]);
   });
+
+  it("같은 이름의 탭은 검색으로 하나만 남아도 기존 번호를 유지하고 직접 지은 이름을 피한다", () => {
+    const [first, second] = liveTerminals(tabs, panes);
+    const live = [first, { ...second, tabName: "api" }, { ...first, tabId: "other", tabName: "api #1" }];
+    expect(groupByTab(live).map(group => group.tabName)).toEqual(["api #2", "api #3", "api #1"]);
+    expect(groupByTab([live[1]], live)[0].tabName).toBe("api #3");
+  });
 });
 
 describe("resumedSessions — 데몬 재시작으로 끝난 대상을 이어서 열린 터미널으로", () => {

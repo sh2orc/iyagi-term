@@ -30,6 +30,7 @@ import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIn
 import { useTerminalActivity } from "../terminal/activity";
 import { summarizeAgents } from "./agentSummary";
 import { heavyTasks } from "./heavyTasks";
+import { journalDisk } from "./journalDisk";
 import { networkTotal } from "./networkTotal";
 import "./resourceStrip.css";
 
@@ -47,6 +48,7 @@ export const DISK_HEADROOM_FLOOR_BYTES = 2 * 1024 ** 3;
 export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const { t } = useI18n();
   const host = useWorkbenchStore((s) => s.host);
+  const journalMount = useWorkbenchStore((s) => s.journalDiskMount);
   const running = useWorkbenchStore((s) => s.workloads.filter((w) => w.mode === "managed" && (w.state === "RUNNING" || w.state === "STARTING")).length);
   const queued = useWorkbenchStore((s) => s.queue.length);
   // 터미널마다 감지한 에이전트 — 관리 실행이 아니어도(직접 친 claude·codex) 센다. 표시줄이
@@ -88,7 +90,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   useSurfaceFocus(graphDrawerOpen, controller, graphButton);
   useSurfaceFocus(queueDrawerOpen, controller, queueButton);
 
-  const segments = host ? buildSegments(host, t, yielded) : emptySegments(t);
+  const segments = host ? buildSegments(host, t, journalMount, yielded) : emptySegments(t);
   // 고정 aria-label이 버튼 안의 상태를 가리므로 같은 요약을 접근성 설명으로 연결한다.
   const agentCount = `AI ${agents.total}`;
   const queueSummary = [
@@ -178,7 +180,7 @@ interface StripSegment {
   quietExtra?: boolean;
 }
 
-function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] {
+function buildSegments(host: HostSample, t: TFunc, journalMount: string | null, yielded = 0): StripSegment[] {
   const cpu = displayMetric(host.cpu_cores_used, (v) => formatCoreNumber(v));
   const total = metricNumber(host.physical_total_bytes);
   const ramUsed = usedPhysicalMemory(host);
@@ -189,7 +191,7 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
   const netRx = displayMetric(net ? net.rx : absent, (v) => formatRate(v));
   const netTx = displayMetric(net ? net.tx : absent, (v) => formatRate(v));
 
-  const disk = host.disks[0] ?? null;
+  const disk = journalDisk(host.disks, journalMount);
   const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
   const diskFree = disk ? displayMetric(disk.free_bytes, (v) => formatGiB(parseU64(v) ?? null)) : unavailable(t("monitor.strip.noDisk"));
   // 여유가 하한 아래다 — 기록 저장·터미널 시작이 실패하기 전에 보이게 한다. 데몬은 이 상태를

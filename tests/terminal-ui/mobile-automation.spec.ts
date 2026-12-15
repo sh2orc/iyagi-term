@@ -41,11 +41,11 @@ test("phone: pauses and resumes all auto input once without duplicate taps", asy
     await card.getByRole("button", { name: "변경 중… · 이 컴퓨터" })
       .evaluate(button => { button.click(); button.click(); });
     await page.evaluate(() => (window as unknown as { __releaseAutomation: () => void }).__releaseAutomation());
-    await expect(card.getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
+    await expect(card.locator(".mobile-automation").getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
     const resume = card.getByRole("button", { name: "자동 입력 모두 재개 · 이 컴퓨터" });
     await expect(resume).toBeEnabled();
     await resume.tap();
-    await expect(card.getByRole("status")).toContainText("자동 전송 허용 중");
+    await expect(card.locator(".mobile-automation").getByRole("status")).toContainText("자동 전송 허용 중");
     expect((await requests.jsonValue()).filter(request => request.action !== "read")).toEqual([
       { action: "pause", revision: 0 },
       { action: "resume", revision: 1 },
@@ -65,9 +65,9 @@ test("phone: keeps the person's pause intent when another device paused first", 
   const pause = card.getByRole("button", { name: "자동 입력 모두 일시정지 · 이 컴퓨터" });
   await expect(pause).toBeEnabled();
   await page.evaluate(() => window.__mockDaemon!.client.automationProviders!({ action: "pause", revision: 0 }));
-  await expect(card.getByRole("status")).toContainText("자동 전송 허용 중");
+  await expect(card.locator(".mobile-automation").getByRole("status")).toContainText("자동 전송 허용 중");
   await pause.tap();
-  await expect(card.getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
+  await expect(card.locator(".mobile-automation").getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
   expect(await page.evaluate(() => window.__mockDaemon!.client.automationProviders!({ action: "read" }))).toMatchObject({
     paused: true, revision: 1,
   });
@@ -80,18 +80,22 @@ test("phone: offers an in-place retry when auto-input status cannot be read", as
       const original = client.automationProviders!.bind(client);
       let fail = true;
       client.automationProviders = async request => {
-        if (fail && request.action === "read") throw new Error("offline");
+        if (fail && request.action === "read") throw new Error("offline: " + "a".repeat(64) + ".example.org");
         return original(request);
       };
       (window as unknown as { __repairAutomation: () => void }).__repairAutomation = () => { fail = false; };
     }, { once: true });
   });
   const card = await openMobileHome(page);
+  await page.setViewportSize({ width: 320, height: 568 });
   await expect(card.locator(".mobile-automation [role=alert]")).toContainText("offline");
   const retry = card.getByRole("button", { name: "재시도 · 이 컴퓨터" });
   await expect(retry).toBeEnabled();
+  expect(await page.locator(".mobile-home").evaluate(home => home.scrollWidth - home.clientWidth)).toBe(0);
+  await expect(card.locator("button.primary")).toBeInViewport({ ratio: 1 });
+  await expect(retry).toBeInViewport({ ratio: 1 });
   await page.evaluate(() => (window as unknown as { __repairAutomation: () => void }).__repairAutomation());
   await retry.tap();
-  await expect(card.getByRole("status")).toContainText("자동 전송 허용 중");
+  await expect(card.locator(".mobile-automation").getByRole("status")).toContainText("자동 전송 허용 중");
   await expect(card.getByRole("button", { name: "자동 입력 모두 일시정지 · 이 컴퓨터" })).toBeEnabled();
 });

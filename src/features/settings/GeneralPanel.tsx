@@ -6,8 +6,9 @@
  * 재시작 행은 재시작 seam이 있는 클라이언트(Tauri)에서만 그린다.
  */
 
+import { useSyncExternalStore } from "react";
 import type { DaemonClient } from "../daemon/client";
-import { detectLanguage, useI18n, useI18nStore, type Language } from "../../i18n";
+import { detectLanguage, subscribeLanguage, useI18n, useI18nStore, type Language } from "../../i18n";
 import { usePreferences, type ThemePreference } from "../../store/preferences";
 import { SettingRow, SettingSelect } from "./controls";
 import { LoginAgentRow } from "./LoginAgentRow";
@@ -23,6 +24,7 @@ export function GeneralPanel({ client, platform }: { client?: DaemonClient; plat
   const { t } = useI18n();
   const stored = useI18nStore((s) => s.language);
   const setLanguage = useI18nStore((s) => s.setLanguage);
+  const systemLanguage = useSyncExternalStore(subscribeLanguage, detectLanguage, detectLanguage);
   const theme = usePreferences((s) => s.theme);
 
   return (
@@ -38,7 +40,7 @@ export function GeneralPanel({ client, platform }: { client?: DaemonClient; plat
             value={stored ?? "auto"}
             options={[
               // 자동이 고를 언어(시스템 언어)를 보인다 — 지금 고른 언어를 보이면 "자동 (한국어)"를 골랐는데 영어가 된다.
-              { value: "auto", label: t("settings.item.language.auto").replace("{language}", t(`settings.item.language.${detectLanguage()}`)) },
+              { value: "auto", label: t("settings.item.language.auto", { language: t(`settings.item.language.${systemLanguage}`) }) },
               { value: "ko", label: t("settings.item.language.ko") },
               { value: "en", label: t("settings.item.language.en") },
             ]}

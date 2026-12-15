@@ -63,6 +63,8 @@ export interface AutomationFormState {
   copiedFromRuleId?: string;
   /** 데몬 재시작으로 끝난 대상 대신 이어서 열린 터미널로 담은 세션 — 안내가 초안과 함께 남는다. */
   resumedSessionIds?: readonly string[];
+  /** 작성 중 선택한 뒤 종료돼 제외한 세션 — 남은 대상으로 저장하기 전에 알리고 초안과 함께 유지한다. */
+  endedSessionIds?: readonly string[];
   name: string;
   /** 같은 터미널에서 동시에 맞는 규칙의 실행 순서(작은 값이 먼저). */
   priority: string;
@@ -78,6 +80,8 @@ export interface AutomationFormState {
   phrase: string;
   /** `datetime-local` 값(로컬 시각). */
   onceAt: string;
+  /** 서머타임 종료로 같은 로컬 시각이 반복될 때 빠른 예약이 가리킨 실제 시각. */
+  onceAtMs?: number;
   text: string;
   textMode: TextMode;
   /** 차례대로 보낼 단계(빈 칸은 보낼 때 뺀다). */
@@ -192,7 +196,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     idleValue: "5",
     idleUnit: "m",
     phrase: "",
-    onceAt: toLocalInputValue(nowMs + DEFAULT_ONCE_LEAD_MS),
+    ...oncePreset(nowMs + DEFAULT_ONCE_LEAD_MS),
     text: "",
     textMode: "same",
     steps: ["", ""],
@@ -389,6 +393,16 @@ export interface OncePlan {
   fireAtMs: number;
 }
 
+export function oncePreset(ms: number) {
+  const onceAtMs = Math.ceil(ms / 1000) * 1000;
+  return { onceAt: toLocalInputValue(onceAtMs), onceAtMs };
+}
+
+export function onceFireTime(form: AutomationFormState): number {
+  return form.onceAtMs !== undefined && toLocalInputValue(form.onceAtMs) === form.onceAt
+    ? form.onceAtMs : fromLocalInputValue(form.onceAt);
+}
+
 /** 예약 폼 → 요청(또는 첫 문제의 i18n 키). "모든 터미널"은 지금 열린 터미널 전부다. */
 export function oncePlan(
   form: AutomationFormState,
@@ -411,7 +425,7 @@ export function oncePlan(
       return { error: "automation.error.onceControl" };
     }
   }
-  const fireAtMs = fromLocalInputValue(form.onceAt);
+  const fireAtMs = onceFireTime(form);
   if (!Number.isFinite(fireAtMs) || fireAtMs <= nowMs) return { error: "automation.error.past" };
   if (fireAtMs - nowMs > MAX_HORIZON_MS) return { error: "schedule.error.tooFar" };
   return { sessionIds, command: form.text, fireAtMs };

@@ -152,12 +152,57 @@ describe("resource strip disk space low", () => {
     };
     return host;
   }
-  function diskHtml(host: HostSample): string {
-    useWorkbenchStore.setState({ host });
+  function diskHtml(host: HostSample, journalDiskMount: string | null = null): string {
+    useWorkbenchStore.setState({ host, journalDiskMount });
     const html = renderToStaticMarkup(<ResourceStrip />);
     const chunk = html.split('<span class="strip-segment').slice(1).find((part) => part.includes('<span class="strip-label">Disk</span>'));
     return chunk ?? "";
   }
+
+  afterEach(() => useWorkbenchStore.setState({ journalDiskMount: null }));
+
+  function twoDisks(): HostSample {
+    const host = withDisk(40 * GiB);
+    host.disks.push({ ...withDisk(1.5 * GiB, 100 * GiB).disks[0], mount: "/home" });
+    return host;
+  }
+
+  it("저널이 두 번째 디스크 /home에 있으면 1.5 GiB 부족 경고와 그래프를 표시한다", () => {
+    const host = twoDisks();
+    const chunk = diskHtml(host, "/home");
+    expect(chunk).toContain("strip-segment-critical");
+    expect(chunk).toContain(t("monitor.strip.diskLowDetail", { floor: "2 GiB", free: "1.5 GiB" }));
+    const graph = new GraphCollector();
+    graph.push(host);
+    graph.refreshDisk(host, "/home");
+    expect(graph.rings.diskFreeGiB.toArray()).toEqual([1.5]);
+    expect(graph.rings.cpuCores.length).toBe(1);
+    graph.push(host, "/home");
+    expect(graph.rings.diskFreeGiB.toArray()).toEqual([1.5, 1.5]);
+    expect(graph.metrics()?.diskFreeGiB.scaleMax).toBe(100);
+    expect(graph.metrics()?.diskFreeGiB.label).toBe(t("monitor.graph.diskFreeMount", { mount: "/home" }));
+  });
+
+  it("디스크 순서가 반대이고 저널이 /에 있으면 40 GiB를 표시하고 경고하지 않는다", () => {
+    const host = twoDisks();
+    host.disks.reverse();
+    const chunk = diskHtml(host, "/");
+    expect(chunk).toContain("40 GiB");
+    expect(chunk).not.toContain("strip-segment-critical");
+    expect(chunk).not.toContain(t("monitor.strip.diskLow"));
+    const graph = new GraphCollector();
+    graph.push(host, "/");
+    expect(graph.rings.diskFreeGiB.last).toBe(40);
+    expect(graph.metrics()?.diskFreeGiB.scaleMax).toBe(500);
+  });
+
+  it.each([null, "", "/missing"])("저널 마운트 %s를 찾을 수 없으면 첫 디스크를 쓴다", (mount) => {
+    const host = twoDisks();
+    expect(diskHtml(host, mount)).toContain("40 GiB");
+    const graph = new GraphCollector();
+    graph.push(host, mount);
+    expect(graph.rings.diskFreeGiB.last).toBe(40);
+  });
 
   it("여유가 2 GiB 아래면 Disk 항목에 '디스크 공간 부족'을 위험색으로 붙이고 이유와 할 일을 tooltip에 적는다", () => {
     const free = 1.5 * GiB;

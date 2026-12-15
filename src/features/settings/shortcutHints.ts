@@ -88,6 +88,12 @@ const OTHER: readonly Combo[] = [
   { action: "zoom-reset", code: "Digit0", keyLabel: "0" },
 ];
 
+/** 팔레트의 두 기본 조합은 한 동작으로 함께 재정의된다. */
+export function alternateShortcutKeys(action: ShortcutAction, platform: Platform): readonly string[] | null {
+  if (action !== "palette") return null;
+  return platform === "darwin" ? ["⇧", "⌘", "P"] : ["Ctrl", "Shift", "P"];
+}
+
 export function shortcutHints(platform: Platform): ShortcutHint[] {
   const darwin = platform === "darwin";
   const combos = darwin ? DARWIN : OTHER;

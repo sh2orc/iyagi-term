@@ -391,6 +391,9 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
 
   const render=(message: Message)=>"text" in message ? message.text : t(message.key,message.params);
   const routes=setupRoutes(runtimes);
+  const emptyHintId=useId();
+  const noneFound=!loading && detectError===null && runtimes.every(runtime=>runtime.installation==="not_found");
+  const redetect=t("missions.quickSetup.redetect");
   return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
     {compact?null:<>
       <h3>{t("missions.quickSetup.title")}</h3>
@@ -398,7 +401,9 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
     </>}
     <div className="mission-quick-setup-toolbar">
       {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
-      <button type="button" disabled={loading || busy!==null} onClick={()=>{rememberFocus();readKeys();void detect();}}>{t("missions.quickSetup.redetect")}</button>
+      {noneFound?<span id={emptyHintId} role="status" className="muted">{t("missions.quickSetup.noneFound",{action:redetect})}</span>:null}
+      <button type="button" aria-describedby={noneFound?emptyHintId:undefined} disabled={loading || busy!==null}
+        onClick={()=>{rememberFocus();readKeys();void detect();}}>{redetect}</button>
     </div>
     {detectError?<p role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError})}</p>:null}
     {routes.length>0?<div className="mission-quick-setup-cards">

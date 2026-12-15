@@ -5,6 +5,7 @@ import { useI18n } from "../../i18n";
 import { fireOutcome } from "./fireRecovery";
 import { draftReviewSource } from "./AutomationDraftReview";
 import { contextFailureText, scheduledQuotaRetryAt } from "./automationSpec";
+import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
 import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRecovery.css";
 
@@ -38,6 +39,7 @@ function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQ
     case "write-failed":
       return "deliveryFailed";
     case "ai-rate-limited":
+    case "ai-empty-reply":
     case "ai-error":
       return target.phase === "watching" ? "waiting" : null;
     case "ai-not-configured":
@@ -107,7 +109,9 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
         : kind === "cancelled" ? t("automation.target.cancelled") : copy[kind];
       const reason = kind === "waiting"
         ? target.reason_code === "ai-rate-limited" ? copy.limit
-          : target.reason_code === "ai-error" ? copy.error : t(`automation.reason.${target.reason_code}`)
+          : target.reason_code === "ai-error"
+            ? automationFailureCauseText(automationFailureCause(target.detail), language) ?? copy.error
+            : t(`automation.reason.${target.reason_code}`)
         : kind === "failed" || kind === "deliveryFailed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
       const next = kind === "waiting" && (target.next_fire_at_ms == null
         ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);

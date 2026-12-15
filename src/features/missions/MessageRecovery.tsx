@@ -3,6 +3,7 @@ import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { useMissionStore } from "./store";
+import { selectDecisionByAnswerMessage } from "./selectors";
 import { messageExcessBytes, messageTargetAcceptsInput, restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
 
 type Props = { mission: Mission; message: Message; text: string | null; bodyError: boolean; original?: Message; replacement?: Message };
@@ -16,7 +17,8 @@ function jump(id: string): void {
 export function MessageRecovery(props: Props): JSX.Element | null {
   const { mission, message } = props;
   const { language, t } = useI18n();
-  const decisionAnswer = useMissionStore(s => Object.values(s.decisions).some(d => d.mission_id === mission.id && d.answer_message_id === message.id));
+  const decisionAnswer = useMissionStore(s => message.role === "user" &&
+    selectDecisionByAnswerMessage(s, mission.id, message.id) !== null);
   const target = useMissionStore(s => message.target_task_id ? s.tasks[message.target_task_id] : undefined);
   const { original, replacement } = props;
   const eligible = message.mission_id === mission.id && message.role === "user"

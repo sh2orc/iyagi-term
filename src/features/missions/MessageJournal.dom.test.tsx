@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { MessageComposer } from "./MessageComposer";
 import { MessageRecovery } from "./MessageRecovery";
 import { PendingMessages } from "./PendingMessages";
-import { getMessageJournal, messageScope, setMessageJournalForTests } from "./messageJournal";
+import { getMessageJournal, messageScope, readPendingMessageBody, setMessageJournalForTests } from "./messageJournal";
 import { resetMessageDraftsForTests } from "./messageSubmission";
 import { uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
@@ -167,6 +167,44 @@ it("다른 창의 본문을 읽지 못해도 이 창의 초안을 보이고 요�
   expect(send).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledWith(other);
   expect(s.input(ui).value).toBe("이 창의 새 초안"); expect(s.input(ui).disabled).toBe(false);
   ui.unmount();
+});
+
+it("본문을 읽지 못한 다른 창의 요청이 거절되면 새 전송에는 화면에 보이는 이 창의 초안만 사용한다", async () => {
+  const s = await setup(), journal = getMessageJournal();
+  const ui = await s.mount();
+  try {
+    const local = "이 창에서 작성한 지시";
+    setValue(s.input(ui), local);
+    const other = { request_id: crypto.randomUUID(), mission_id: s.mission.id, expected_revision: s.mission.revision,
+      target_task_id: null, body_ref: await uploadTextArtifact(s.client, "다른 창의 지시", { missionId: s.mission.id }) };
+    await journal.save(other);
+    vi.spyOn(s.client, "artifactRead").mockRejectedValueOnce(new Error("connection lost"));
+    const send = vi.spyOn(s.client, "missionMessage");
+    click(s.button(ui)); await flushAsync(12);
+    expect(send).not.toHaveBeenCalled();
+    expect(ui.container.textContent).toContain(t("missions.composer.bodyUnavailable"));
+    expect(s.input(ui).disabled).toBe(true);
+    expect(s.button(ui).textContent).toBe(t("missions.messageRecovery.checkReceipt"));
+
+    // 다른 창의 요청은 이전 리비전이므로 저장 확인 시 거절된다.
+    s.client.seedMissionEntities(s.mission.id, [{ kind: "mission", value: { ...s.mission } }]);
+    seedStore({ missions: [s.client.missions[0]] });
+    click(s.button(ui)); await flushAsync(12);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(other);
+    expect(await journal.load(s.scope)).toBeNull();
+    expect(s.input(ui).disabled).toBe(false);
+    expect(s.input(ui).value).toBe(local);
+    expect(s.button(ui).textContent).toBe(t("missions.lead.send"));
+
+    click(s.button(ui)); await flushAsync(12);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0].request_id).not.toBe(other.request_id);
+    const messages = (await s.snapshot()).entities.flatMap(e => e.kind === "message" ? [e.value] : []);
+    expect(messages).toHaveLength(1);
+    expect(await readPendingMessageBody(s.client, messages[0].body_ref)).toBe(local);
+    expect(s.input(ui).value).toBe("");
+  } finally { ui.unmount(); }
 });
 
 it("현재 미션의 수신자만 모으고, 다른 창의 요청 확인 뒤 이 창의 초안과 나머지 항목을 유지한다", async () => {

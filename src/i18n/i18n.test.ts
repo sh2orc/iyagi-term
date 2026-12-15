@@ -26,6 +26,7 @@ import { missionsSection } from "./sections/missions";
 import { scheduleSection } from "./sections/schedule";
 import { autoContinueSection } from "./sections/autoContinue";
 import { automationSection } from "./sections/automation";
+import { automationCatalog } from "./automationCatalog";
 
 describe("formatMessage", () => {
   it("substitutes {name} placeholders", () => {
@@ -144,9 +145,25 @@ describe("ko/en key parity (번역 누락 방지)", () => {
     summary: summarySection,
   };
 
-  it.each(["ko", "en"] as const)("%s 사전의 모든 키와 값이 섹션 병합 결과와 일치한다", lang => {
+  it("자동 입력 초기 사전은 터미널과 모바일 문구를 포함하고 화면 전용 문구를 제외한다", () => {
+    expect(automationCatalog.keys).toEqual(expect.arrayContaining([
+      "automation.open", "automation.form.submit", "automation.reason.ai-empty-reply", "automation.ops.loading",
+      "automation.form.trigger.manual_context", "automation.ai.error.url", "automation.ai.storeError.save",
+    ]));
+    for (const key of [
+      "automation.history.title", "automation.plan.label", "automation.ver.title",
+      "automation.form.guide", "automation.ai.title", "automation.quality.title",
+    ]) {
+      expect(automationCatalog.keys).not.toContain(key);
+    }
+  });
+
+  it.each(["ko", "en"] as const)("자동 입력 화면 로드 후 %s 사전의 모든 키와 값이 섹션 병합 결과와 일치한다", async lang => {
+    await import("../features/automation/AutomationPagePlainTab");
     const expected = Object.assign({}, ...Object.values(sections).map(section => section[lang]));
     expect(messagesSnapshot(lang)).toEqual(expected);
+    const translated = Object.fromEntries(Object.keys(expected).map(key => [key, translate(lang, key)]));
+    expect(translated).toEqual(expected);
   });
 
   it.each(Object.keys(sections))("%s 섹션의 ko/en 키 집합이 동일하다", (name) => {
@@ -188,6 +205,24 @@ describe("i18n store", () => {
     await vi.waitFor(() => {
       expect(store.getState().language).toBeNull();
     });
+  });
+
+  it("recovers from malformed persisted JSON and completes hydration", async () => {
+    const storage = new Map<string, string>([["iyagi.language.v1", "{broken"]]);
+    const setItem = vi.fn((k: string, v: string) => { storage.set(k, v); });
+    const store = createI18nStore({
+      getItem: (k) => storage.get(k) ?? null,
+      setItem,
+      removeItem: (k) => void storage.delete(k),
+    });
+    await vi.waitFor(() => {
+      expect(store.persist.hasHydrated()).toBe(true);
+    });
+    expect(store.getState().language).toBeNull();
+    store.getState().setLanguage("en");
+    expect(store.getState().language).toBe("en");
+    expect(setItem).toHaveBeenCalled();
+    expect(JSON.parse(storage.get("iyagi.language.v1")!).state.language).toBe("en");
   });
 
   it("accepts a valid persisted language", async () => {

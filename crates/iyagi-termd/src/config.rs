@@ -31,10 +31,10 @@ pub struct DaemonConfig {
     /// Where the override file came from, if any (diagnostics only).
     pub override_source: Option<PathBuf>,
     /// O1 mission orchestration feature gate. Declaration (`Capabilities.
-    /// mission_protocol`) follows this flag; development builds default to
-    /// on, release builds stay off until the O18 release gate. The env
-    /// override only ever turns it OFF in dev, or fails to turn it on in
-    /// release (O1 ticket O01).
+    /// mission_protocol`) follows this flag. On in every build profile since
+    /// 2026-12-15: release builds serve AI missions as a preview, while the
+    /// rest of the O18 release evidence stays open (IMPLEMENTATION_STATUS.md).
+    /// `IYAGI_MISSION_PROTOCOL=0` turns it OFF in any profile (O1 ticket O01).
     pub missions_enabled: bool,
     /// 네트워크 끊김 자동 continue(auto_continue.rs): 세션 출력의 API 연결
     /// 오류 문구를 감지해 회복되면 `continue`를 보낸다. 사용자가 주문한
@@ -392,18 +392,13 @@ impl OverrideFile {
     }
 }
 
-/// O1 feature gate default (ticket O01): development builds may run the
-/// mission engine; release builds advertise nothing until O18. `IYAGI_MISSION_
-/// PROTOCOL=0` forces the gate off (used to prove the off-state leaves R1
-/// untouched); `=1` cannot force it on in a release build.
+/// O1 feature gate (ticket O01): on in every build profile, so a release
+/// daemon serves the mission engine as a preview. `IYAGI_MISSION_PROTOCOL=0`
+/// forces the gate off (used to prove the off-state leaves R1 untouched).
 fn missions_gate_default() -> bool {
-    if cfg!(debug_assertions) {
-        std::env::var_os("IYAGI_MISSION_PROTOCOL")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    } else {
-        false
-    }
+    std::env::var_os("IYAGI_MISSION_PROTOCOL")
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 #[cfg(test)]

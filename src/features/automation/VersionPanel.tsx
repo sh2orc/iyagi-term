@@ -36,7 +36,8 @@ function fields(spec: AutomationSpec | null) {
   if (!spec) return {};
   const policy = spec.writer?.policy;
   return {
-    name: spec.name, target: spec.target.kind === "all" ? "all" : spec.target.session_ids.join(", "),
+    name: spec.name, priority: spec.priority ?? 0,
+    target: spec.target.kind === "all" ? "all" : spec.target.session_ids.join(", "),
     agents: spec.agents == null ? "any" : spec.agents.length ? spec.agents.join(", ") : "ai",
     trigger: JSON.stringify(spec.trigger), goal: spec.writer?.goal, provider: policy?.base_url,
     timeout: policy?.timeout_secs ?? 120, fallbackUrl: policy?.fallback?.base_url,

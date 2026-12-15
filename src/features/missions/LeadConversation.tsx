@@ -75,10 +75,20 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
     () => tasks.filter(isUserFacingTask).map((task) => ({ id: task.id, title: task.title })),
     [tasks],
   );
-  const messageLinks = useMemo(() => ({
-    byId: new Map(messages.map(message => [message.id, message])),
-    replacement: new Map(messages.filter(message => message.supersedes_message_id).map(message => [message.supersedes_message_id!, message])),
-  }), [messages]);
+  const messageRows = useMemo(() => {
+    const byId = new Map(messages.map(message => [message.id, message]));
+    const replacement = new Map(messages.filter(message => message.supersedes_message_id).map(message => [message.supersedes_message_id!, message]));
+    return messages.map((message) => (
+      <LeadMessage
+        key={message.id}
+        message={message}
+        mission={rowMission}
+        original={byId.get(message.supersedes_message_id ?? "")}
+        replacement={replacement.get(message.id)}
+        onOpenRun={openRun}
+      />
+    ));
+  }, [messages, rowMission, openRun]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   // follow 판정은 ref로 동기에 내린다 — 스크롤 이벤트와 메시지 effect가
@@ -165,14 +175,20 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
     rememberAnchor();
   };
 
-  const jumpToLatest = () => {
+  const jumpToLatest = (event: React.MouseEvent<HTMLButtonElement>) => {
     followRef.current = true;
     anchorRef.current = null;
     seenCountRef.current = messages.length;
     setPendingCount(0);
     setFollow(true);
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    // 키보드로 이동하면 사라지는 버튼에서 마지막 메시지로 초점을 넘겨 PageUp으로 계속 읽게 한다.
+    const latest = el.lastElementChild;
+    if (event.detail === 0 && latest instanceof HTMLElement) {
+      latest.focus({ preventScroll: true });
+    }
   };
 
   // 알림에서 온 이동 요청: 그 메시지 카드를 가운데로 가져와 초점을 두고, 위를 읽는 중으로 바꿔
@@ -223,16 +239,7 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
               <p className="mission-lead-empty muted">{t("missions.lead.empty")}</p>
             )
           ) : (
-            messages.map((message) => (
-              <LeadMessage
-                key={message.id}
-                message={message}
-                mission={rowMission}
-                original={messageLinks.byId.get(message.supersedes_message_id ?? "")}
-                replacement={messageLinks.replacement.get(message.id)}
-                onOpenRun={openRun}
-              />
-            ))
+            messageRows
           )}
         </div>
         {pendingCount > 0 && !follow ? (

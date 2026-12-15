@@ -14,7 +14,7 @@
  *   섹션별 ko/en 키 동일성은 i18n.test.ts가 강제한다.
  */
 
-import { useMemo } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { catalog } from "./catalog";
 import { automationCatalog } from "./automationCatalog";
 import { create } from "zustand";
@@ -98,21 +98,30 @@ export function formatMessage(template: string, params?: MessageParams): string 
 }
 
 // 키 색인으로 두 언어의 값을 찾는다. 언어 전환과 네이티브 메뉴 번역은 동기적으로 유지한다.
-const catalogs = [catalog, automationCatalog];
-const messageIndexes = catalogs.map(messages =>
-  new Map(messages.keys.map((key, index) => [key, index] as const)));
+type Catalog = typeof catalog;
+const catalogs = new Map<string, { messages: Catalog; index: Map<string, number> }>();
+
+export function registerCatalog(name: string, messages: Catalog): void {
+  const { keys } = messages;
+  // 첫 렌더 전에 키마다 임시 [key, index] 배열을 만들지 않는다.
+  const index = new Map<string, number>();
+  for (let i = 0; i < keys.length; i++) index.set(keys[i], i);
+  catalogs.set(name, { messages, index });
+}
+
+registerCatalog("base", catalog);
+registerCatalog("automation", automationCatalog);
 
 /** @internal 테스트/감사용 — 등록된 키의 언어별 사본. */
 export function messagesSnapshot(lang: Language): Messages {
-  return Object.assign({}, ...catalogs.map(messages =>
+  return Object.assign({}, ...Array.from(catalogs.values(), ({ messages }) =>
     Object.fromEntries(messages.keys.map((key, index) => [key, messages[lang][index]]))));
 }
 
 export function translate(lang: Language, key: string, params?: MessageParams): string {
-  for (const [index, messageIndex] of messageIndexes.entries()) {
-    const at = messageIndex.get(key);
+  for (const { messages, index } of catalogs.values()) {
+    const at = index.get(key);
     if (at === undefined) continue;
-    const messages = catalogs[index];
     return formatMessage(messages[lang][at] ?? messages[DEFAULT_LANGUAGE][at] ?? key, params);
   }
   return formatMessage(key, params);
@@ -141,8 +150,12 @@ export function createI18nStore(
         name: STORAGE_KEY,
         storage: {
           getItem: (name) => {
-            const raw = storage?.getItem(name);
-            return raw ? JSON.parse(raw) : null;
+            try {
+              const raw = storage?.getItem(name);
+              return raw ? JSON.parse(raw) : null;
+            } catch {
+              return null;
+            }
           },
           setItem: (name, value) => storage?.setItem(name, JSON.stringify(value)),
           removeItem: (name) => storage?.removeItem(name),
@@ -162,23 +175,53 @@ export function createI18nStore(
   );
 }
 
-export const useI18nStore = createI18nStore(
-  typeof localStorage !== "undefined" ? localStorage : undefined,
-);
+// 언어는 일반 설정과 다른 키에 저장하므로 쓰기 실패도 별도로 추적한다.
+export const useLanguageSaveFailed = create<boolean>(() => false);
+export const useI18nStore = createI18nStore(typeof window === "undefined" ? undefined : {
+  getItem: key => localStorage.getItem(key),
+  removeItem: key => localStorage.removeItem(key),
+  setItem: (key, value) => {
+    try {
+      localStorage.setItem(key, value);
+      useLanguageSaveFailed.setState(false);
+    } catch {
+      useLanguageSaveFailed.setState(true);
+    }
+  },
+});
 
 export function resolveLanguage(stored: Language | null): Language {
   return stored ?? detectLanguage();
 }
 
+// 시스템 변경은 저장한 선택을 바꾸지 않는다. 모든 화면과 네이티브 메뉴가 창 리스너 하나를 공유한다.
+const languageListeners = new Set<() => void>();
+const notifyLanguageChange = () => languageListeners.forEach(notify => notify());
+
+export function subscribeLanguage(notify: () => void): () => void {
+  const unsubscribe = useI18nStore.subscribe(notify);
+  if (typeof window === "undefined") return unsubscribe;
+  if (!languageListeners.size) window.addEventListener("languagechange", notifyLanguageChange);
+  languageListeners.add(notify);
+  return () => {
+    unsubscribe();
+    languageListeners.delete(notify);
+    if (!languageListeners.size) window.removeEventListener("languagechange", notifyLanguageChange);
+  };
+}
+
+function currentLanguage(): Language {
+  return resolveLanguage(useI18nStore.getState().language);
+}
+
 /** 호출 시점 언어로 번역(비-React 코드용). */
 export function t(key: string, params?: MessageParams): string {
-  return translate(resolveLanguage(useI18nStore.getState().language), key, params);
+  return translate(currentLanguage(), key, params);
 }
 
 /** 언어 구독 + 그 언어로 묶인 t(React 컴포넌트용). */
 export function useI18n(): { language: Language; t: (key: string, params?: MessageParams) => string } {
-  const stored = useI18nStore((s) => s.language);
-  const language = resolveLanguage(stored);
+  const language = useSyncExternalStore(subscribeLanguage, currentLanguage, currentLanguage);
   return useMemo(() => ({
     language,
     t: (key: string, params?: MessageParams) => translate(language, key, params),

@@ -124,6 +124,10 @@ function feedSyllable(state: { syllable: Syllable }, jamo: string): string | nul
   };
   if (isVowel(jamo)) {
     if (s.jung === null) {
+      // 단독으로 들어온 겹받침은 초성이 될 수 없으므로 그대로 확정한다.
+      if (s.cho !== null && !CHO_INDEX.has(s.cho)) {
+        return commitAndStart({ cho: null, jung: jamo, jong: null, history: [jamo] });
+      }
       // 빈 음절 또는 초성만 → 중성.
       s.jung = jamo;
       s.history.push(jamo);

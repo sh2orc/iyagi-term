@@ -12,13 +12,31 @@ const SKIPPED_WITHOUT_TABINDEX = "button, input:is([type=checkbox], [type=radio]
  */
 export function keepTabStops(root: ParentNode | null): () => void {
   if (!root) return () => undefined;
-  const mark = () => {
-    for (const control of root.querySelectorAll(SKIPPED_WITHOUT_TABINDEX)) {
+  const markDescendants = (scope: ParentNode) => {
+    for (const control of scope.querySelectorAll(SKIPPED_WITHOUT_TABINDEX)) {
       if (!control.hasAttribute("tabindex")) control.setAttribute("tabindex", "0");
     }
   };
-  mark();
-  const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(mark);
-  observer?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["tabindex"] });
+  const markControl = (control: Element) => {
+    if (!control.hasAttribute("tabindex") && control.matches(SKIPPED_WITHOUT_TABINDEX)) {
+      control.setAttribute("tabindex", "0");
+    }
+  };
+  markDescendants(root);
+  // 초기 조회로 일부만 바뀌거나 직접 쓴 tabindex가 다시 관찰돼도 화면 전체를 훑지 않는다.
+  const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(records => {
+    for (const { type, target, addedNodes } of records) {
+      if (type === "attributes") {
+        if (target !== root && target instanceof Element && root.contains(target)) markControl(target);
+        continue;
+      }
+      for (const node of addedNodes) {
+        if (!(node instanceof Element) || !root.contains(node)) continue;
+        markControl(node);
+        if (node.childElementCount) markDescendants(node);
+      }
+    }
+  });
+  observer?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["tabindex", "type", "href"] });
   return () => observer?.disconnect();
 }

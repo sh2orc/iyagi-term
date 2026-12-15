@@ -10,6 +10,7 @@ import { refreshReviewIfCurrent } from "./automationStore";
 
 type Preview = Extract<AutomationContextResult, { kind: "preview" }>;
 const documents = ["README.md", "README_KR.md", "AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md"];
+const maxRate = 10000;
 type Phase = ContextStatus | "idle" | "loading" | "unknown" | "source" | "limit" | "unsupported";
 type Review = { active?: AutomationContextRequest["action"]; ticket?: string };
 const canInterrupt = (action: Review["active"]) => action === "approve" || action === "status";
@@ -49,6 +50,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
   const busy = active !== undefined;
   const panel = useRef<HTMLDetailsElement>(null);
   const review = useRef<Review>({});
+  const previewSection = useRef<HTMLElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
   const previewButton = useRef<HTMLButtonElement>(null);
@@ -61,8 +63,12 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
   const retry = ["failed", "expired", "source", "limit"].includes(phase);
   const frozen = busy || pending || phase === "unknown";
   const files = paths.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const rateErrors = rates.map((rate, index) =>
+    rate && Number.isFinite(+rate) && +rate >= 0 && +rate <= maxRate
+      ? undefined : id + "-rate-error-" + index);
+  const rateErrorIds = rateErrors.filter(Boolean).join(" ");
   const disabled = blocked || !target || !!target.in_flight || target.phase === "done" || target.phase === "paused" ||
-    files.length + docs.length > 4 || rates.some(s => !s || !Number.isFinite(+s) || +s < 0 || +s > 10000);
+    files.length + docs.length > 4 || !!rateErrorIds;
 
   const retire = useCallback(() => {
     const previous = review.current;
@@ -139,7 +145,11 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
     if (!preview || phase !== "ready") return;
     const owner = review.current;
     const timer = setTimeout(() => {
-      if (owner === review.current && !owner.active && panel.current?.open) setPhase("expired");
+      if (owner !== review.current || owner.active || !panel.current?.open) return;
+      // 만료로 미리보기와 취소 버튼이 사라지기 전에 초점 위치를 확인한다.
+      const focused = document.activeElement;
+      if (previewSection.current?.contains(focused) || focused === cancelButton.current) restoreStatus.current = true;
+      setPhase("expired");
     }, preview.expires_in_seconds * 1000);
     return () => clearTimeout(timer);
   }, [preview, phase]);
@@ -240,18 +250,23 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
       <small id={id}>{t("context.limits")} ({docs.length + files.length}/4)</small>
       {files.length + docs.length > 4 && <div role="alert">{t("context.limit")}</div>}
       <details>
-        <summary>{t("context.rates")}</summary>
+        <summary aria-describedby={rateErrorIds || undefined}>{t("context.rates")}</summary>
         {rates.map((rate, i) => <label key={i}>{t(i ? "context.outRate" : "context.inRate")}
-          <input type="number" min="0" max="10000" step="any" value={rate}
+          <input type="number" min="0" max={maxRate} step="any" value={rate}
+            aria-invalid={rateErrors[i] ? true : undefined} aria-describedby={rateErrors[i]}
             onChange={e => setRates(rates.map((s, j) => i === j ? e.target.value : s))} />
         </label>)}
       </details>
-      <button ref={previewButton} type="button" disabled={disabled || phase === "unsupported"} aria-describedby={retry ? id + "-status" : undefined}
+      {rateErrors.map((errorId, i) => errorId && <div key={errorId} id={errorId} role="alert">
+        {t("context.rateError", { field: t(i ? "context.outRate" : "context.inRate"), max: maxRate })}
+      </div>)}
+      <button ref={previewButton} type="button" disabled={disabled || phase === "unsupported"}
+        aria-describedby={rateErrorIds || (retry ? id + "-status" : undefined)}
         onClick={() => void run("preview")}>
         {t(retry ? "context.retry" : "context.preview")}
       </button>
     </fieldset>
-    {preview && phase === "ready" && <section aria-labelledby={id + "-title"}>
+    {preview && phase === "ready" && <section ref={previewSection} aria-labelledby={id + "-title"}>
       <h4 tabIndex={-1} id={id + "-title"} ref={title}>{t("context.final")}</h4>
       <strong>{preview.provider} · {preview.model}</strong>
       <p>{t("context.estimate")} {preview.input_tokens} + {preview.output_tokens} ≈ {"$"}{preview.cost_usd.toFixed(6)}</p>

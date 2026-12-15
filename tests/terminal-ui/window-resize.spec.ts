@@ -20,6 +20,7 @@ for (const gpu of [false, true]) {
         createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
         createResizeObserver: setup.browserResizeObserverFactory,
       });
+      let redrawComplete = false;
       const panes = await Promise.all(["left", "right"].map(async (id) => {
         let seq = 0;
         let pipeline: InstanceType<typeof SessionPipeline>;
@@ -42,6 +43,13 @@ for (const gpu of [false, true]) {
             pipeline.handleOutput(event("resize", "", cols, rows));
             if (rebuildingCli) {
               stopPreliminaryFrames();
+              // A paint can change cell metrics and trigger another resize.
+              // After the scripted redraw, answer each correction with a
+              // complete frame for its grid instead of streaming status forever.
+              if (redrawComplete) {
+                pipeline.handleOutput(event("output", "\x1b[2J\x1b[3J\x1b[H\x1b[?2026hRESIZE_COMPLETE\x1b[?2026l"));
+                return { resize_id: "r", applied_seq: String(seq) };
+              }
               // The CLI responds to SIGWINCH independently of Playwright's
               // setViewportSize completion (which can await slow GPU work).
               // Keep sending preliminary frames until the history clear below.
@@ -118,6 +126,7 @@ for (const gpu of [false, true]) {
       const coverage: boolean[] = [];
       const heldUntilRedraw: boolean[] = [];
       for (const [width, height] of [[720, 480], [1440, 900]]) {
+        redrawComplete = false;
         await resizeWindow(width, height);
         await wait(60);
         await frames();
@@ -144,9 +153,10 @@ for (const gpu of [false, true]) {
           await wait(12);
         }
         coverage.push(...panes.map(({ term }) => !!term.element.querySelector(".terminal-zoom-preview")));
+        redrawComplete = true;
         for (const pane of panes) pane.pipeline.handleOutput(pane.event("output", "RESIZE_COMPLETE\x1b[?2026l"));
         await wait(60);
-        await frames();
+        await awaitPresentation();
       }
       const released = panes.every(({ term }) => !term.element.querySelector(".terminal-zoom-preview"));
       const followsBottom = panes.every(({ term }) => term.buffer.active.baseY === term.buffer.active.viewportY);

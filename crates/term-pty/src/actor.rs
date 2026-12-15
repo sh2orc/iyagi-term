@@ -426,8 +426,8 @@ fn write_guarded_chunk(
     // Process ownership does not require quiet output. Recheck on the
     // writer thread, not just before placing the chunk on the queue.
     if guard.process_only() {
-        return match pty.write_input_while(&chunk.bytes, || {
-            Instant::now() < guard.deadline() && guard.allowed()
+        return match pty.write_input_while(&chunk.bytes, |written| {
+            Instant::now() < guard.deadline() && guard.allowed_at(written)
         }) {
             Ok(n) if n == chunk.bytes.len() => InputOutcome::Accepted(n as u32),
             Ok(0) if Instant::now() >= guard.deadline() => {
@@ -760,13 +760,29 @@ impl SessionActorHandle {
         ownership: G,
         owns_process: impl Fn(u32) -> bool + Send + Sync + 'static,
     ) -> Result<InputReply, ActorError> {
+        self.write_process_input_with_progress(
+            input_id, data, expected, window, ownership, move |pid, _| owns_process(pid),
+        )
+    }
+
+    /// Recheck the foreground process on every write. The second argument to
+    /// `allowed` is the byte count already accepted from this chunk.
+    pub fn write_process_input_with_progress<G>(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        expected: u64,
+        window: Duration,
+        ownership: G,
+        allowed: impl Fn(u32, usize) -> bool + Send + Sync + 'static,
+    ) -> Result<InputReply, ActorError> {
         let pty = self.shared.pty.clone();
-        let allowed = move || {
+        let allowed = move |written| {
             let Some(pty) = pty.upgrade() else {
                 return false;
             };
             pty.input_process()
-                .is_some_and(|pid| owns_process(pid) && pty.input_process() == Some(pid))
+                .is_some_and(|pid| allowed(pid, written) && pty.input_process() == Some(pid))
         };
         let guard = ChunkGuard::with_condition(None, allowed, Instant::now() + window);
         self.enqueue_checked(input_id, data, guard, Some(expected), window, ownership)

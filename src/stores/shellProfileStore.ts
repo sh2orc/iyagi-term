@@ -33,23 +33,44 @@ function isProfile(value: unknown): value is ShellProfile {
 }
 
 export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">) {
-  return create<ShellProfileState>()(
+  // 다른 창에서 바뀐 목록에 이번 편집만 적용한다. 이 어댑터의 읽기와 수화는 동기식이다.
+  let lastRaw: string | null | undefined;
+  function refreshBeforeEdit(): void {
+    if (!storage) return;
+    try {
+      if (storage.getItem(STORAGE_KEY) !== lastRaw) void store.persist.rehydrate();
+    } catch {
+      // 읽을 수 없으면 메모리에서만 편집한다.
+    }
+  }
+
+  const store = create<ShellProfileState>()(
     persist(
       (set, get) => ({
         defaultProfileId: null,
         custom: [],
-        setDefault: (id) => set({ defaultProfileId: id }),
+        setDefault: (id) => {
+          refreshBeforeEdit();
+          set({ defaultProfileId: id });
+        },
         addCustom: (profile) => {
+          refreshBeforeEdit();
           if (get().custom.some((p) => p.id === profile.id)) return false;
           if (!isProfile(profile)) return false;
           set({ custom: [...get().custom, profile] });
           return true;
         },
-        removeCustom: (id) =>
+        removeCustom: (id) => {
+          const selected = get().custom.find((profile) => profile.id === id);
+          refreshBeforeEdit();
+          // ID는 이름에서 만들어지므로 다른 창에서 같은 이름으로 교체했을 수 있다.
+          const current = get().custom.find((profile) => profile.id === id);
+          if (!selected || !current || JSON.stringify(selected) !== JSON.stringify(current)) return;
           set({
             custom: get().custom.filter((p) => p.id !== id),
             defaultProfileId: get().defaultProfileId === id ? null : get().defaultProfileId,
-          }),
+          });
+        },
       }),
       {
         name: STORAGE_KEY,
@@ -57,10 +78,15 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
         // 어댑터가 실제 저장소에서 JSON 직렬화를 담당한다.
         storage: {
           getItem: (name) => {
-            const raw = storage?.getItem(name);
-            if (!raw) return null;
             try {
-              return JSON.parse(raw);
+              const raw = storage?.getItem(name) ?? null;
+              if (raw === null) {
+                lastRaw = null;
+                return { state: { defaultProfileId: null, custom: [] }, version: 0 };
+              }
+              const saved = JSON.parse(raw);
+              if (Array.isArray(saved?.state?.custom) && (saved.version ?? 0) === 0) lastRaw = raw;
+              return saved;
             } catch {
               return null;
             }
@@ -70,7 +96,10 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
           // in memory for this run instead, as the preferences store does.
           setItem: (name, value) => {
             try {
-              storage?.setItem(name, JSON.stringify(value));
+              if (!storage || storage.getItem(name) !== lastRaw) return;
+              const raw = JSON.stringify(value);
+              storage.setItem(name, raw);
+              lastRaw = raw;
             } catch {
               /* Storage may be full or disabled. */
             }
@@ -99,6 +128,7 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
       },
     ),
   );
+  return store;
 }
 
 export const useShellProfileStore = createShellProfileStore(

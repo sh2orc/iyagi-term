@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionController } from "../features/terminal/sessionController";
 import { gridLayout, makeLeaf, MAX_PANES_PER_TAB } from "../features/terminal/splitTree";
+import * as i18n from "../i18n";
 import { useWorkbenchStore, type TabState } from "../store/workbenchStore";
 import { ControllerContext } from "./controllerContext";
 import { MoveTargetDialog } from "./MoveTargetDialog";
@@ -46,10 +47,62 @@ describe("이동·합치기 대상 선택", () => {
     ));
   }
 
-  function press(key: string) {
+  function press(key: string, options: KeyboardEventInit = {}) {
     const list = host.querySelector('[role="listbox"]')!;
-    act(() => { list.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })); });
+    act(() => { list.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...options })); });
   }
+
+  it("대상 200개에서 방향키로 이동하면 이전·현재 행만 다시 그린다", () => {
+    // 대상 행을 그릴 때 한 번씩 계산하는 창 개수 문구로 렌더링 횟수를 센다.
+    let counts = 0;
+    const translate = vi.spyOn(i18n, "useI18n").mockReturnValue({
+      language: "ko",
+      t(key, params) {
+        if (key === "moveTarget.paneCount") counts++;
+        return i18n.t(key, params);
+      },
+    });
+    try {
+      const targets = Array.from({ length: 200 }, (_, i) => tab("target-" + i));
+      render({ kind: "merge-tab", tabId: "src" }, [tab("src"), ...targets]);
+      expect(counts).toBe(targets.length);
+      counts = 0;
+      for (let i = 0; i < 10; i++) press("ArrowDown");
+      expect(host.querySelector('[aria-selected="true"] .move-target-title')?.textContent).toBe("target-10");
+      expect(counts).toBe(20);
+      press("Enter");
+      expect(mergeTabs).toHaveBeenCalledWith("src", "target-10");
+    } finally {
+      translate.mockRestore();
+    }
+  });
+
+  it("초성으로 합칠 탭을 순환하며 가득 찬 탭은 건너뛰고 Enter로 확정한다", () => {
+    render({ kind: "merge-tab", tabId: "src" }, [
+      tab("src"), tab("작업"), tab("개발"), tab("기록", MAX_PANES_PER_TAB), tab("검토"),
+    ]);
+    const selected = () => host.querySelector('[aria-selected="true"] .move-target-title')?.textContent;
+    press("ㄱ");
+    expect(selected()).toBe("개발");
+    press("ㄱ");
+    expect(selected()).toBe("검토");
+    press("ㄱ");
+    expect(selected()).toBe("개발");
+    expect(mergeTabs).not.toHaveBeenCalled();
+    press("Enter");
+    expect(mergeTabs).toHaveBeenCalledWith("src", "개발");
+  });
+
+  it("창 이동에서 단축키와 조합 중 입력은 무시하고 영문 첫 글자는 대소문자 없이 찾는다", () => {
+    render({ kind: "move-pane", leafId: "src-0" }, [tab("src"), tab("first"), tab("Build")]);
+    press("b", { metaKey: true });
+    press("b", { isComposing: true });
+    expect(host.querySelector('[aria-selected="true"]')?.textContent).toContain("first");
+    press("b");
+    press("z");
+    press("Enter");
+    expect(movePaneToTab).toHaveBeenCalledWith("src-0", "Build");
+  });
 
   it("탭 순서가 바뀌어도 처음 고른 대상으로 합친다", () => {
     const tabs = [tab("src"), tab("first"), tab("chosen")];

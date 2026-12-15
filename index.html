@@ -4,6 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>IYAGI Terminal</title>
+    <!-- main.tsx가 첫 렌더 전에 기다리는 두 글꼴을 모듈과 함께 읽는다. -->
+    <link rel="preload" href="/fonts/NanumGothicCoding-Regular.ttf" as="font" type="font/ttf" crossorigin />
+    <link rel="preload" href="/fonts/NanumGothicCoding-Bold.ttf" as="font" type="font/ttf" crossorigin />
     <!-- 어느 화면에도 속하지 않는 바탕 규칙(명시도 0)이라 문서에서 불러온다. -->
     <link rel="stylesheet" href="/src/app/focusRing.css" />
   </head>

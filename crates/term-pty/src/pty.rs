@@ -743,15 +743,16 @@ impl PtyHandle {
     /// is never blocked behind it; the stall is published through
     /// [`PtyHandle::input_blocked_marker`] and `close()` aborts the chunk.
     pub fn write_input(&self, bytes: &[u8]) -> Result<usize, PtyError> {
-        self.write_input_while(bytes, || true)
+        self.write_input_while(bytes, |_| true)
     }
 
     /// A short count means ownership was lost. Check again on every retry,
-    /// including after backpressure and between partial writes.
+    /// including after backpressure and between partial writes. Pass the number
+    /// of bytes already written, which stays zero on a blocked first write.
     pub(crate) fn write_input_while(
         &self,
         bytes: &[u8],
-        allowed: impl Fn() -> bool,
+        allowed: impl Fn(usize) -> bool,
     ) -> Result<usize, PtyError> {
         let result = self.write_input_inner(bytes, allowed);
         self.input_blocked_since.store(0, Ordering::Release);
@@ -762,10 +763,10 @@ impl PtyHandle {
     fn write_input_inner(
         &self,
         bytes: &[u8],
-        allowed: impl Fn() -> bool,
+        allowed: impl Fn(usize) -> bool,
     ) -> Result<usize, PtyError> {
         let mut writer = self.lock_writer();
-        if !allowed() {
+        if !allowed(0) {
             return Ok(0);
         }
         writer
@@ -780,7 +781,7 @@ impl PtyHandle {
     fn write_input_inner(
         &self,
         bytes: &[u8],
-        allowed: impl Fn() -> bool,
+        allowed: impl Fn(usize) -> bool,
     ) -> Result<usize, PtyError> {
         let mut written = 0usize;
         let mut backoff_ms = INPUT_RETRY_MIN_MS;
@@ -790,7 +791,7 @@ impl PtyHandle {
             }
             let attempt = {
                 let mut writer = self.lock_writer();
-                if !allowed() {
+                if !allowed(written) {
                     return Ok(written);
                 }
                 match writer.as_mut() {

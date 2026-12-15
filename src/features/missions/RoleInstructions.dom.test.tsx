@@ -74,9 +74,16 @@ it("손상된 응답을 숨기고 같은 역할을 다시 읽을 수 있다", as
   await flushAsync();
   expect(s.container.querySelector('[role="alert"]')?.textContent).toContain(t("missions.instructions.failed"));
   expect(s.text()).toBeUndefined();
-  click(s.container.querySelector('[role="alert"] button')!);
+  const retry = s.container.querySelector<HTMLButtonElement>('[role="alert"] button')!;
+  retry.focus();
+  click(retry);
+  expect(document.activeElement).toBe(s.select());
   await flushAsync();
   expect(s.text()).toBe("Plan first");
+  expect(document.activeElement).toBe(s.select());
+  pressKey(document.activeElement!, "Escape");
+  expect(s.container.querySelector("dialog")).toBeNull();
+  expect(document.activeElement).toBe(s.trigger());
 });
 
 it("32 KiB 상한을 넘으면 읽지 않고 초기 초안 및 기록 없는 이전 미션에는 단추를 숨긴다", async () => {

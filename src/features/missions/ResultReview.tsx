@@ -13,7 +13,7 @@
  * - 원래 브랜치에는 자동 반영이 없다 — 가져오기 명령만 제공한다.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Candidate } from "../../generated/Candidate";
@@ -45,7 +45,7 @@ import {
   verificationStatusLabelKey,
 } from "./labels";
 import { newRequestId, useArtifactText } from "./viewUtils";
-import { readArtifactText } from "./bodyCache";
+import { discardArtifactText, readArtifactText } from "./bodyCache";
 import { UsageSummary } from "./UsageSummary";
 import { FindingReview } from "./FindingReview";
 import { ManifestFileList } from "./ManifestFileList";
@@ -452,7 +452,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     setDiscardPhase("archiving");
     try {
       await mutateWithResync(mission.id, (latest) =>
-        TERMINAL_STATES.has(latest.state) && latest.archived_at === null
+        TERMINAL_STATES.has(latest.state) && latest.accepted_at === null && latest.archived_at === null
           ? client.missionControl({
               request_id: newRequestId(),
               mission_id: latest.id,
@@ -513,6 +513,12 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
 
   // 중단 요청 후 종료(cancelled 등)가 확인되면 보관한다.
   useEffect(() => {
+    // 다른 창에서 먼저 확정한 결과는 버리기 확인과 중단 대기를 모두 끝낸다.
+    if (accepted) {
+      setDiscardPhase("idle");
+      setDiscardError(null);
+      return;
+    }
     if (discardPhase !== "waiting") return;
     if (!TERMINAL_STATES.has(mission.state)) return;
     if (mission.archived_at !== null) {
@@ -523,7 +529,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     void archive();
     // archive/props는 매 렌더 새로 만들어진다 — 상태 전이만 감시한다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [discardPhase, mission.state, mission.archived_at]);
+  }, [discardPhase, mission.state, mission.archived_at, accepted]);
 
   // ------------------------------------------------------------ 렌더
 
@@ -954,10 +960,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
           </table>
         </section>
 
-        <section className="mission-result-section">
-          <h4>{t("missions.result.changes")}</h4>
-          <CandidateChanges key={candidate?.manifest_ref.id} candidate={candidate} />
-        </section>
+        <CandidateChanges key={candidate?.manifest_ref.id} candidate={candidate} />
 
         <section className="mission-result-section">
           <h4>{t("missions.result.verification")}</h4>
@@ -1026,35 +1029,62 @@ function glyphFor(status: CommandStatus | "no_command"): string {
 }
 
 /** 후보 변경 목록 — 데몬 manifest(entries[])를 읽는다. */
-function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
+const CandidateChanges = memo(function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
   const { t } = useI18n();
-  const manifest = useArtifactText(props.candidate ? props.candidate.manifest_ref : null);
+  const [attempt, setAttempt] = useState(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const retry = () => {
+    heading.current?.focus({ preventScroll: true });
+    setAttempt(current => current + 1);
+  };
+  return (
+    <section className="mission-result-section">
+      <h4 ref={heading} tabIndex={-1}>{t("missions.result.changes")}</h4>
+      {props.candidate ? (
+        <CandidateFileList key={attempt} candidate={props.candidate} onRetry={retry} />
+      ) : <p className="muted">{t("missions.detail.noChanges")}</p>}
+    </section>
+  );
+});
+
+function CandidateFileList(props: { candidate: Candidate; onRetry: () => void }): JSX.Element {
+  const { t } = useI18n();
+  const manifest = useArtifactText(props.candidate.manifest_ref);
   const [changeType, setChangeType] = useState("");
-  const { entries, byChange } = useMemo(() => {
-    const { entries } = parseCandidateManifest(manifest.text);
+  const { entries, byChange, unreadable } = useMemo(() => {
+    const { entries, unreadable } = parseCandidateManifest(manifest.text);
     const byChange = new Map<string, ManifestEntry[]>();
     for (const entry of entries) {
       const group = byChange.get(entry.change);
       if (group) group.push(entry);
       else byChange.set(entry.change, [entry]);
     }
-    return { entries, byChange };
+    return { entries, byChange, unreadable };
   }, [manifest.text]);
-  if (!props.candidate) return <p className="muted">{t("missions.detail.noChanges")}</p>;
-  const loading = manifest.text === null && !manifest.error;
   const commit = props.candidate.commit_oid.slice(0, 10);
+  if (manifest.error || (manifest.text !== null && unreadable)) {
+    return (
+      <>
+        <p className="mission-area-error" role="alert" data-testid="result-diff-summary">
+          {t("missions.result.changesUnreadable", { commit })}
+        </p>
+        <button type="button" onClick={() => {
+          if (manifest.text !== null) discardArtifactText(getMissionClient(), props.candidate.manifest_ref.id, manifest.text);
+          props.onRetry();
+        }}>{t("missions.common.retry")}</button>
+      </>
+    );
+  }
   const changeLabel = (change: string) => {
     const key = manifestChangeLabelKey(change);
     return key ? t(key) : change;
   };
   return (
     <div>
-      <p data-testid="result-diff-summary">
-        {loading
+      <p role="status" data-testid="result-diff-summary">
+        {manifest.text === null
           ? t("missions.result.changesLoading", { commit })
-          : manifest.error
-            ? t("missions.result.changesUnreadable", { commit })
-            : t("missions.result.changesSummary", { count: entries.length, commit })}
+          : t("missions.result.changesSummary", { count: entries.length, commit })}
       </p>
       {byChange.size > 1 ? (
         <div className="result-review-change-filter" role="group" aria-label={t("missions.result.changeType")}>
@@ -1067,7 +1097,7 @@ function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
           ))}
         </div>
       ) : null}
-      <ManifestFileList key={changeType} entries={byChange.get(changeType) ?? entries}
+      <ManifestFileList filterKey={changeType} entries={byChange.get(changeType) ?? entries}
         className="mission-changes-list result-review-files">
         {(entry) => (
           <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
@@ -1109,6 +1139,12 @@ function VerificationItem(props: { verification: Verification; task: Task | null
 function VerificationLog(props: { logRef: ArtifactRef }): JSX.Element {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const summary = useRef<HTMLElement>(null);
+  const retry = () => {
+    summary.current?.focus({ preventScroll: true });
+    setAttempt(current => current + 1);
+  };
   const bytes = Number(props.logRef.bytes);
   return (
     <details
@@ -1116,17 +1152,22 @@ function VerificationLog(props: { logRef: ArtifactRef }): JSX.Element {
       onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}
       data-testid="verification-log"
     >
-      <summary>{t("missions.result.logOpen", { size: formatManifestBytes(Number.isFinite(bytes) ? bytes : 0) })}</summary>
-      {open ? <VerificationLogBody logRef={props.logRef} /> : null}
+      <summary ref={summary}>{t("missions.result.logOpen", { size: formatManifestBytes(Number.isFinite(bytes) ? bytes : 0) })}</summary>
+      {open ? <VerificationLogBody key={attempt} logRef={props.logRef} onRetry={retry} /> : null}
     </details>
   );
 }
 
-function VerificationLogBody(props: { logRef: ArtifactRef }): JSX.Element {
+function VerificationLogBody(props: { logRef: ArtifactRef; onRetry: () => void }): JSX.Element {
   const { t } = useI18n();
   const { excerpt, error } = useArtifactExcerpt(props.logRef);
-  if (error) return <p className="mission-area-error">{t("missions.result.logError")}</p>;
-  if (!excerpt) return <p className="muted">{t("missions.result.logLoading")}</p>;
+  if (error) return (
+    <>
+      <p className="mission-area-error" role="alert">{t("missions.result.logError")}</p>
+      <button type="button" onClick={props.onRetry}>{t("missions.common.retry")}</button>
+    </>
+  );
+  if (!excerpt) return <p className="muted" role="status">{t("missions.result.logLoading")}</p>;
   return (
     <>
       {excerpt.tail !== null ? (

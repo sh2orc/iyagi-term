@@ -21,6 +21,23 @@ interface Props {
   headingRef: RefObject<HTMLHeadingElement>;
 }
 
+// 접힌 카드와 실행 줄 모두 현재 작성 중인 대상만 센다. 구 데몬은 일반 작성 시 in_flight를 생략한다.
+export function writingProgress(rule: AutomationRuleSnapshot, draftsOnly: Props["draftsOnly"],
+  { t, language }: Pick<ReturnType<typeof useI18n>, "t" | "language">) {
+  if (!rule.spec.writer || rule.status === "ended") return null;
+  const writing = rule.targets.filter(target => target.phase !== "done"
+    && (target.in_flight ?? (target.reason_code === "ai-writing"))
+    && (target.reason_code === "ai-writing" || target.reason_code === "ai-review-writing"));
+  if (!writing.length) return null;
+  const reviewing = writing.some(target => target.reason_code === "ai-review-writing");
+  const stopping = rule.status === "paused" && !reviewing;
+  const draft = reviewing || draftsOnly(rule);
+  const state = stopping ? t("automation.target.cancelling") : draft ? labels[language].draft : labels[language].writing;
+  const count = writing.length > 1 ? ` · ${t("automation.list.targetsCount", { n: writing.length })}` : "";
+  const overview = stopping || draft ? state : t("automation.reason.ai-writing");
+  return { status: state + count, overview: overview + count, stopping, draft };
+}
+
 // 규칙 검색이나 목록 순서가 달라져도 선택한 규칙의 ID와 화면에 표시된 버전으로만 조작한다.
 export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, onReview, onStop, headingRef }: Props) {
   const { t, language } = useI18n();
@@ -30,25 +47,17 @@ export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, on
   const focusRecovery = useAutomationFocusRecovery(headingRef);
   const [selected, setSelected] = useState<string>();
   const running = useMemo(() => rules.flatMap(rule => {
-    if (!rule.spec.writer || rule.status === "ended") return [];
-    const writing = rule.targets.filter(target => target.phase !== "done"
-      && (target.in_flight ?? (target.reason_code === "ai-writing"))
-      && (target.reason_code === "ai-writing" || target.reason_code === "ai-review-writing"));
-    if (!writing.length) return [];
-    const reviewing = writing.some(target => target.reason_code === "ai-review-writing");
-    const stopping = rule.status === "paused" && !reviewing;
-    const draft = reviewing || draftsOnly(rule);
-    return [{ rule, draft, stopping, title: ruleTitle(rule.spec, t) }];
-  }), [rules, draftsOnly, t]);
+    const progress = writingProgress(rule, draftsOnly, { t, language });
+    return progress ? [{ rule, ...progress, title: ruleTitle(rule.spec, t) }] : [];
+  }), [rules, draftsOnly, t, language]);
   const current = running.find(item => item.rule.rule_id === selected) ?? running[0];
   // 첫 항목도 고정한다. 새 실행이 맨 앞에 추가돼도 중단 대상이 바뀌지 않는다.
   const currentId = current?.rule.rule_id;
   useEffect(() => { setSelected(currentId); }, [currentId]);
   if (!current) return null;
 
-  const { rule, draft, stopping, title } = current;
+  const { rule, draft, stopping, title, status } = current;
   const { rule_id: id, rule_revision: revision } = rule;
-  const status = stopping ? t("automation.target.cancelling") : draft ? copy.draft : copy.writing;
   const busy = disabled(id);
   const act = (action: () => void) => {
     // 응답으로 버튼이 사라져도 다음 Enter가 다른 규칙에 전달되지 않게 한다.

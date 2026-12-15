@@ -508,6 +508,31 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     expect(saved?.panes.a.title).toBe("step 8");
   });
 
+  it("pagehide saves the pending conversation for a fresh workbench store", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const page = new EventTarget();
+    vi.stubGlobal("window", page);
+    vi.resetModules();
+    const { useWorkbenchStore } = await import("./workbenchStore");
+    useWorkbenchStore.setState(workspace());
+    const resume = {
+      recordId: null, agent: "codex", agentSessionId: "last-thread", cwd: "/project", program: null, title: null,
+    } as const;
+    useWorkbenchStore.getState().paneResume("b", resume);
+    expect(readWorkspace()?.panes.b.resume).toBeNull();
+    page.dispatchEvent(new Event("pagehide"));
+
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    const restored = (await import("./workbenchStore")).useWorkbenchStore.getState();
+    expect(restored.activeTabId).toBe("tab");
+    expect(restored.focusedLeafId).toBe("b");
+    expect(restored.panes.b).toMatchObject({
+      sessionId: "session-b", workloadId: "workload-b", phase: "replaying", resume,
+    });
+  });
+
   it("flushWorkspaceSave writes the pending change immediately and leaves nothing for the timer", async () => {
     vi.useFakeTimers();
     stubLocalStorage();

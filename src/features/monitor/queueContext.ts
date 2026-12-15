@@ -12,25 +12,64 @@ export function queueMatchesWorkload(entry: QueueEntry, workload: WorkloadSummar
   return hostId === undefined || (typeof hostId === "string" && hostId.length > 0 && hostId === workloadHostId(workload));
 }
 
-/** Queue data is merged across daemons; local telemetry belongs only to the local host. */
+function runningManaged(workload: WorkloadSummary): boolean {
+  return workload.mode === "managed" && (workload.state === "RUNNING" || workload.state === "STARTING" ||
+    workload.state === "STOPPING" || workload.state === "DRAINING");
+}
+
+/** Resolve the drawer's rows together, retaining ID collisions for host checks. */
+export function queueRows(
+  entries: readonly QueueEntry[],
+  workloads: readonly WorkloadSummary[],
+  localHost: HostSample | null,
+  remoteHosts: Readonly<Record<string, HostSample>>,
+) {
+  if (!entries.length) return [];
+  const byId = new Map<string, WorkloadSummary[]>();
+  const running = new Map<string, number>();
+  for (const workload of workloads) {
+    const id = workload.workload_id;
+    const candidates = byId.get(id);
+    if (candidates) candidates.push(workload);
+    else byId.set(id, [workload]);
+    if (runningManaged(workload)) {
+      const hostId = workloadHostId(workload);
+      running.set(hostId, (running.get(hostId) ?? 0) + 1);
+    }
+  }
+  return entries.map(entry => queueRow(entry, byId.get(entry.workload_id) ?? [], localHost, remoteHosts, running));
+}
+
+/** The resource strip only needs one entry, so it can skip building the index. */
 export function queueWaitContext(
   entry: QueueEntry,
   workloads: readonly WorkloadSummary[],
   localHost: HostSample | null,
   remoteHosts: Readonly<Record<string, HostSample>> = {},
 ): QueueWaitContext {
+  return queueRow(entry, workloads, localHost, remoteHosts).context;
+}
+
+function queueRow(
+  entry: QueueEntry,
+  workloads: readonly WorkloadSummary[],
+  localHost: HostSample | null,
+  remoteHosts: Readonly<Record<string, HostSample>>,
+  running?: ReadonlyMap<string, number>,
+): { workload: WorkloadSummary | undefined; context: QueueWaitContext } {
   const matches = workloads.filter((workload) => workload.workload_id === entry.workload_id && queueMatchesWorkload(entry, workload));
   if (matches.length !== 1) {
-    return { runningManaged: null, needBytes: null, safeAvailableBytes: null };
+    return { workload: undefined, context: { runningManaged: null, needBytes: null, safeAvailableBytes: null } };
   }
   const workload = matches[0];
   const hostId = workloadHostId(workload);
   return {
-    runningManaged: workloads.filter((other) =>
-      workloadHostId(other) === hostId && other.mode === "managed" &&
-      (other.state === "RUNNING" || other.state === "STARTING" || other.state === "STOPPING" || other.state === "DRAINING"),
-    ).length,
-    needBytes: parseU64(workload.reservation_bytes),
-    safeAvailableBytes: safeAvailableBytes(hostId === "local" ? localHost : remoteHosts[hostId] ?? null),
+    workload,
+    context: {
+      runningManaged: running ? running.get(hostId) ?? 0
+        : workloads.filter(other => runningManaged(other) && workloadHostId(other) === hostId).length,
+      needBytes: parseU64(workload.reservation_bytes),
+      safeAvailableBytes: safeAvailableBytes(hostId === "local" ? localHost : remoteHosts[hostId] ?? null),
+    },
   };
 }

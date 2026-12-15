@@ -348,19 +348,34 @@ export class GlyphRenderer extends Disposable {
     this._activeBuffer = (this._activeBuffer + 1) % 2;
     const activeBuffer = this._vertices.attributesBuffers[this._activeBuffer];
 
-    // Copy data for each cell of each line up to its line length (the last non-whitespace cell)
-    // from the attributes buffer into activeBuffer, which is the one that gets bound to the GPU.
-    // The reasons for this are as follows:
-    // - So the active buffer can be alternated so we don't get blocked on rendering finishing
-    // - To copy either the normal attributes buffer or the selection attributes buffer when there
-    //   is a selection
-    // - So we don't send vertices for all the line-ending whitespace to the GPU
+    // Skip zero-area quads inside padded columns and wide characters too. Check a_size
+    // after rasterization so decorated spaces are retained. Each quad carries its own
+    // cell position; backgrounds and cursor rectangles are drawn separately.
     let bufferLength = 0;
+    const attributes = this._vertices.attributes;
     for (let y = 0; y < renderModel.lineLengths.length; y++) {
       const si = y * this._terminal.cols * INDICES_PER_CELL;
-      const sub = this._vertices.attributes.subarray(si, si + renderModel.lineLengths[y] * INDICES_PER_CELL);
-      activeBuffer.set(sub, bufferLength);
-      bufferLength += sub.length;
+      const end = si + renderModel.lineLengths[y] * INDICES_PER_CELL;
+      let i = si;
+      while (i < end) {
+        if (attributes[i + 2] === 0 || attributes[i + 3] === 0) {
+          i += INDICES_PER_CELL;
+          continue;
+        }
+        const start = i;
+        do {
+          i += INDICES_PER_CELL;
+        } while (i < end && attributes[i + 2] !== 0 && attributes[i + 3] !== 0);
+        // Batch longer runs, but avoid allocating a subarray view per short run.
+        if (i - start >= 8 * INDICES_PER_CELL) {
+          activeBuffer.set(attributes.subarray(start, i), bufferLength);
+          bufferLength += i - start;
+        } else {
+          for (let j = start; j < i; j++) {
+            activeBuffer[bufferLength++] = attributes[j];
+          }
+        }
+      }
     }
 
     // Bind the attributes buffer

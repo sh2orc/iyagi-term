@@ -37,7 +37,7 @@ import { imageFileOf, pastedText } from "../features/terminal/clipboardImage";
 import { leafIdAtPoint, markDropTarget, toCssPoint } from "../features/terminal/dropPaste";
 import { tauriPasteImagePort } from "../features/terminal/pasteImage";
 import { listenFileDrop } from "../features/app/fileDrop";
-import { useWorkbenchStore } from "../store/workbenchStore";
+import { setToastPaused, useWorkbenchStore } from "../store/workbenchStore";
 import { TerminalProjects } from "../store/terminalProjects";
 import { getWorkspaceSaveIssue, retryWorkspaceSave, subscribeWorkspaceSaveIssue } from "../store/workspaceStorage";
 import { ControllerContext, useController } from "./controllerContext";
@@ -48,6 +48,7 @@ import { installNativeMenu } from "./nativeMenu";
 import { requestCloseTab } from "./tabCommands";
 import { refocusActiveTerminal, useModalFocusReturn } from "./focusTerminal";
 import { syncNativeWindowTitle } from "./nativeWindowTitle";
+import { useWorkbenchHistory } from "./workbenchHistory";
 import { fontFamilyToApply } from "../features/terminal/defaultFont";
 import { LiveTabItem } from "./TabItem";
 import { LayoutDragLayer } from "./LayoutDragLayer";
@@ -58,7 +59,7 @@ import { HostStatusBar } from "../features/hosts/HostStatusBar";
 import { SummaryPanel } from "../features/summary/SummaryPanel";
 import { startSummarySync } from "../features/summary/summaryStore";
 import { useShellProfileStore } from "../stores/shellProfileStore";
-import { CMD_PATH, profileDisplayLabel, resolveProfile } from "../features/terminal/shellProfiles";
+import { CMD_PATH, profileDisplayLabel, resolveProfile, type ShellProfile } from "../features/terminal/shellProfiles";
 import { cachedBuiltinProfiles, detectShellProfiles } from "../features/terminal/shellDeps";
 import { t, useI18n, useI18nStore } from "../i18n";
 import type { Language } from "../i18n";
@@ -75,7 +76,7 @@ import { autonomyArgv, autonomyEnabled } from "../features/workloads/autonomy";
 import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor } from "../features/workloads/claudeProvider";
 import { AutonomyToggle } from "../features/workloads/AutonomyToggle";
 import { listenQuitRequested, tauriQuitPort } from "../features/app/quit";
-import { startMissionSync } from "../features/missions/store";
+import { startMissionSync, useMissionStore } from "../features/missions/store";
 import { startScheduleSync } from "../features/schedule/scheduleStore";
 import { startAutomationSync } from "../features/automation/automationStore";
 import { AutomationButton } from "../features/automation/AutomationButton";
@@ -84,14 +85,13 @@ import { setMissionClient } from "../features/missions/clientAccess";
 import { openMissionList, useMissionEntryState } from "../features/missions/entryPoints";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { SettingsButton } from "./SettingsButton";
+import { AutomationPage, SettingsPage } from "./pageRoutes";
 import "./workbench.css";
 
 const GraphDrawer = lazy(() => import("../features/monitor/GraphDrawer").then(m => ({ default: m.GraphDrawer })));
 const QueueDrawer = lazy(() => import("../features/workloads/QueueDrawer").then(m => ({ default: m.QueueDrawer })));
 const ModalHost = lazy(() => import("./Modals").then(m => ({ default: m.ModalHost })));
-const SettingsPage = lazy(() => import("./SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const LayoutEditorPage = lazy(() => import("./LayoutEditorPage").then((m) => ({ default: m.LayoutEditorPage })));
-const AutomationPage = lazy(() => import("../features/automation/AutomationPagePlainTab").then((m) => ({ default: m.AutomationPagePlainTab })));
 const MissionCreateSidebar = lazy(() => import("../features/missions/MissionCreateSidebar").then((m) => ({ default: m.MissionCreateSidebar })));
 const MissionPage = lazy(() => import("../features/missions/MissionPage").then((m) => ({ default: m.MissionPage })));
 const MissionAgentView = lazy(() => import("../features/missions/MissionAgentView").then((m) => ({ default: m.MissionAgentView })));
@@ -108,6 +108,11 @@ export interface WorkbenchProps {
   platform?: Platform;
   projectRoot?: string | null;
   home?: string;
+}
+
+function scrollTabBarTo(bar: HTMLElement, left: number): void {
+  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  bar.scrollTo({ left, behavior: reduced ? "instant" : "smooth" });
 }
 
 export function Workbench(props: WorkbenchProps): JSX.Element {
@@ -213,18 +218,17 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     [props.client, props.hosts, props.projectRoot, props.home, platform],
   );
 
+  const shellChoicePending = useRef(false);
+
   /**
    * 첫 터미널: 설정에 지정된 기본 프로필이면 그 셸로 전체 창 pane 1개를
-   * 바로 띄우고, 미지정이면 shell-select 대화상자로 물어본다.
+   * 바로 띄우고, 미지정이거나 탐지가 지연되면 사용자가 직접 고른다.
    */
-  const startFirstTerminal = () => {
+  const startFirstTerminal = (detected: ShellProfile[] | null) => {
     if (useWorkbenchStore.getState().tabs.length !== 0) return;
     const shellState = useShellProfileStore.getState();
-    const resolved = shellState.defaultProfileId
-      ? resolveProfile(
-          [...cachedBuiltinProfiles(platform), ...shellState.custom],
-          shellState.defaultProfileId,
-        )
+    const resolved = detected && shellState.defaultProfileId
+      ? resolveProfile([...detected, ...shellState.custom], shellState.defaultProfileId)
       : null;
     if (resolved) {
       controller.newTerminal({
@@ -233,9 +237,11 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         label: profileDisplayLabel(resolved, t),
       });
     } else {
-      useWorkbenchStore.getState().openModal({ kind: "shell-select" });
+      shellChoicePending.current = true;
     }
   };
+
+  useWorkbenchHistory();
 
   // macOS 메뉴 막대(04-ui §3-2): 앱 기능 전체를 싣고 상태·언어·단축키 재정의·셸 목록을 따라 고친다.
   // 종료는 앱의 확인 흐름을, 정보는 앱 대화상자를 연다.
@@ -248,7 +254,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         const store = useWorkbenchStore.getState();
         if (store.modal?.kind !== "quit") store.openModal({ kind: "about", version });
       },
-      onError: () => useWorkbenchStore.setState({ toast: t("app.nativeMenuFailed") }),
+      onError: () => useWorkbenchStore.getState().setToast(t("app.nativeMenuFailed")),
     });
   }, [platform, controller]);
 
@@ -296,23 +302,42 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     };
   }, [controller]);
 
-  const [restoring, setRestoring] = useState(true);
+  // 세션 복원을 재시도할 때 컨트롤러의 구독과 정책 적용은 유지한다.
   useEffect(() => {
-    setRestoring(true);
     controller.start();
+    return () => controller.scheduleDispose();
+  }, [controller]);
+
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const [restoreState, setRestoreState] = useState<"loading" | "ready" | "failed">("loading");
+  const restoring = restoreState === "loading";
+  useEffect(() => {
+    shellChoicePending.current = false;
+    setRestoreState("loading");
     let active = true;
+    let shellTimer: ReturnType<typeof setTimeout> | undefined;
     let stopHandoffs: (() => void) | undefined;
     void controller.restoreWorkspace().then(async () => {
       if (active) stopHandoffs = watchHandoffs(controller);
       if (!active || useWorkbenchStore.getState().tabs.length !== 0) return;
-      await detectShellProfiles(platform);
-      if (active) startFirstTerminal();
-    }).catch(() => { /* Controller reports discovery errors; never launch on failure. */ })
-      .finally(() => { if (active) setRestoring(false); });
-    return () => { active = false; stopHandoffs?.(); controller.scheduleDispose(); };
+      // 탐지가 늦어도 기본 후보로 선택을 시작한다. 선택 창은 같은 탐지 요청을 이어받는다.
+      const detected = await Promise.race([
+        detectShellProfiles(platform),
+        new Promise<null>(resolve => { shellTimer = setTimeout(() => resolve(null), 5_000); }),
+      ]);
+      if (active) startFirstTerminal(detected);
+    }).then(
+      () => { if (active) setRestoreState("ready"); },
+      () => { if (active) setRestoreState("failed"); },
+    ).finally(() => clearTimeout(shellTimer));
+    return () => {
+      active = false;
+      clearTimeout(shellTimer);
+      stopHandoffs?.();
+    };
     // startFirstTerminal은 StrictMode 2회 스케줄에 멱등이다(tabs 가드).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [controller, platform]);
+  }, [controller, platform, restoreAttempt]);
 
   // 잠자기·오래 가려짐 뒤에는 GPU에 올려 둔 글리프가 사라졌을 수 있다 — 다시 올린다.
   useEffect(() => watchRendererRecovery(() => controller.registry.refreshRenderers()), [controller]);
@@ -391,7 +416,17 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     const apply = (): void => {
       const state = useWorkbenchStore.getState();
       const pane = state.focusedLeafId ? state.panes[state.focusedLeafId] : null;
-      const title = pane ? terminalDisplayTitle(pane.title) : "";
+      let title = pane ? terminalDisplayTitle(pane.title) : "";
+      // AI 작업 탭에는 터미널이 없다. 배치 복원 시 비어 있는 탭 이름은 동기화한 화면 제목으로 채운다.
+      if (!pane) {
+        const tab = state.tabs.find(item => item.id === state.activeTabId);
+        const { missions, tasks } = useMissionStore.getState();
+        if (tab?.kind === "mission") title = missions[tab.missionId]?.title || tab.title;
+        if (tab?.kind === "agent-view") {
+          const task = tasks[tab.taskId];
+          title = task?.mission_id === tab.missionId ? task.title : tab.title;
+        }
+      }
       // 에이전트가 떠 있으면 provider 이름과 현재 모델·effort를 붙인다
       // (/model·/effort 즉시 반영. Kimi는 provider로 어떤 계정·모델인지도
       // 읽힌다 — "Kimi Code · K3.1 Pro · high"). mcode는 데몬이 모델을
@@ -416,9 +451,14 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     apply();
     const unsubscribeWorkbench = useWorkbenchStore.subscribe(apply);
     const unsubscribeActivity = useTerminalActivity.subscribe(apply);
+    const unsubscribeMission = useMissionStore.subscribe((state, prev) => {
+      if (state.missions === prev.missions && state.tasks === prev.tasks) return;
+      if (!useWorkbenchStore.getState().focusedLeafId) apply();
+    });
     return () => {
       unsubscribeWorkbench();
       unsubscribeActivity();
+      unsubscribeMission();
     };
   }, []);
 
@@ -493,13 +533,17 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         ctx,
       );
       if (action === null || (editingPage && action !== "palette")) return; // 터미널 입력 등 — 가로채지 않는다
+      // macOS 브라우저에서 검색할 터미널이 없으면 기본 ⌘F는 페이지 찾기에 맡긴다.
+      if (action === "search" && store.focusedLeafId === null && platform === "darwin" &&
+          !ctx.overrides?.search && !isTauri()) return;
+      // 터미널 창이 없는 탭에서는 ⌘+방향키·Ctrl+Shift+방향키로 커서를 옮기거나 글을 선택한다.
+      if (store.focusedLeafId === null && action.startsWith("focus-pane-") && event.code.startsWith("Arrow")) return;
       // 배치 편집 화면에서는 터미널이 숨어 있다 — 화면 전환·팔레트 말고는 터미널 단축키를 쓰지 않는다.
       if (store.page === "layout" && !layoutPageAllowsAction(action)) return;
-      // 기본 붙여넣기 조합은 막지 않는다: 웹뷰가 스스로 붙여넣기를 실행해 아래
-      // onPaste로 텍스트를 넘긴다. clipboard API로 읽으면 WebKit이 확인 말풍선을
-      // 띄운다(nativePaste.ts).
-      if (action === "paste" && isNativePasteKey(event, platform) && terminalLeafIdOf(event.target) !== null) {
-        return;
+      // 기본 붙여넣기는 입력 칸에서는 브라우저가, 터미널에서는 아래 onPaste가 처리한다.
+      if (action === "paste" && isNativePasteKey(event, platform)) {
+        const target = event.target;
+        if (terminalLeafIdOf(target) !== null || (target instanceof HTMLElement && target.matches(":read-write"))) return;
       }
       event.preventDefault();
       if (action === "select-tab") {
@@ -573,6 +617,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   }, [controller]);
 
   const tabs = useWorkbenchStore((s) => s.tabs);
+  // 복원 도중 연 빈 탭에는 세션별 재시도 화면이 없다.
+  const emptyWorkspace = tabs.every(tab => tab.kind === "terminal" && !tab.root);
 
   // 합치기·다시 묶기는 terminal 탭끼리의 일이다(05 §2) — mission 탭은 세지 않는다.
 
@@ -585,7 +631,14 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const startTabRename = useWorkbenchStore((s) => s.startTabRename);
   const renameTab = useWorkbenchStore((s) => s.renameTab);
   const toast = useWorkbenchStore((s) => s.toast);
-  const setToast = useWorkbenchStore((s) => s.setToast);
+  const toastCount = useWorkbenchStore((s) => s.toastCount);
+  const toastRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!toast) return;
+    // 같은 단추에서 안내만 바뀌면 포인터 진입·초점 이벤트가 다시 오지 않는다.
+    setToastPaused(!!toastRef.current?.matches(":hover, :focus-within"));
+    return () => setToastPaused(false);
+  }, [toast, toastCount]);
   useEffect(() => {
     if (!toast) return;
     let modalAtKeydown = false;
@@ -610,6 +663,17 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const page = useWorkbenchStore((s) => s.page);
   const modal = useWorkbenchStore((s) => s.modal);
   const restoredFocus = useModalFocusReturn(modal);
+
+  // 셸 탐지 중 연 다른 화면이나 대화상자를 덮지 않는다. 기다리는 사이 탭이 생기면 선택도 생략한다.
+  useEffect(() => {
+    if (restoring || !shellChoicePending.current) return;
+    const state = useWorkbenchStore.getState();
+    if (!state.tabs.length && (state.page !== "terminal" || state.modal)) return;
+    // 바로 Esc로 닫아도 다시 열리지 않도록 먼저 대기를 해제한다.
+    shellChoicePending.current = false;
+    if (!state.tabs.length) state.openModal({ kind: "shell-select" });
+  }, [restoring, page, modal, tabs.length]);
+
   const queueOpen = useWorkbenchStore((s) => s.queueDrawerOpen);
   const graphOpen = useWorkbenchStore((s) => s.graphDrawerOpen);
   const focusedLeafId = useWorkbenchStore((s) => s.focusedLeafId);
@@ -636,7 +700,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 입력 칸이 DOM에서 빠졌거나 대화상자가 닫혔기 때문이다. 초점이 아무 데도 없을 때만
   // 보고 있는 pane의 터미널로 돌려준다(focusTerminal.ts).
   useEffect(() => {
-    // 단축키 안내를 탭 막대에서 열었다면 일반 탭 전환의 초점 이동을 한 번 건너뛴다.
+    // 도움말·팔레트가 호출 위치에 초점을 복원했다면 일반 탭 전환의 초점 이동을 한 번 건너뛴다.
     const restored = restoredFocus.current;
     restoredFocus.current = null;
     if (pageOpen || modal !== null || renamingTabId !== null || (restored && restored === document.activeElement)) return;
@@ -676,10 +740,13 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     // 탭 목록이 그대로여도 폭은 바뀐다: 자원 수치·배지가 붙은 탭은 넓어지며 오른쪽의 활성 탭을 밀어내고, 막대는
     // 창 크기·호스트 칸·알림 종에 따라 좁아진다. 그때마다 다시 맞추되, 사용자가 다른 탭을 보려고 밀어 둔 막대는
     // 그대로 둔다 — 활성 탭이 다 보이거나 (아래의 부드러운 스크롤처럼) 그쪽으로 가는 동안만 따라간다.
+    // Tab으로 닫기 단추에 진입해도 그 단추가 속한 탭을 계속 보이게 한다.
+    const focusedTab = () => bar.querySelector("[data-tab-id]:focus-visible, .tab-close:focus-visible")
+      ?.closest<HTMLElement>("[data-tab-id]");
+    let trackedTab = tab;
     let following = true;
     let last = bar.scrollLeft;
     let revealTarget = (): number | null => null;
-    const scrollTo = (left: number) => bar.scrollTo({ left, behavior: "smooth" });
 
     // 탭을 고르고 첫 몇 프레임 안에 멀어지는 것은 사용자가 민 것이 아니라 앞 탭으로 가던 스크롤의 나머지다 —
     // 브라우저는 멈추라고 한 뒤에도 한두 프레임 더 간다. 시간이 아니라 프레임으로 세야 화면이 멈췄다 풀려도 맞다.
@@ -697,16 +764,24 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       last = bar.scrollLeft;
       if (left === null) following = true;
       else if (moved * (left - last) < 0) {
-        if (settling > 0) scrollTo(left);
+        // 탭 추가 직후에도 Home·End로 옮긴 초점을 이전 탭 쪽으로 되돌리지 않는다.
+        const focused = settling > 0 && focusedTab();
+        if (settling > 0 && (!focused || focused === trackedTab)) scrollTabBarTo(bar, left);
         else following = false;
       }
     };
     // 지켜보기 시작할 때 한 번, 그 뒤로는 폭이 바뀔 때마다 불린다.
     const observer = browserResizeObserverFactory(() => {
+      // 화살표·Home·End로 탐색하는 동안은 선택을 바꾸지 않고 초점이 있는 탭을 보이게 한다.
+      const target = focusedTab() ?? tab;
+      if (target !== trackedTab) {
+        trackedTab = target;
+        following = true;
+      }
       // offsetLeft의 기준은 offsetParent다 — .tab-bar가 정적 배치라 기준이
       // body가 되어 top-bar의 패딩만큼 어긋난다. rect 차이 + scrollLeft로
       // 막대 콘텐츠 좌표를 직접 잰다(스무스 스크롤 도중에도 불변인 값).
-      const tabRect = tab.getBoundingClientRect();
+      const tabRect = trackedTab.getBoundingClientRect();
       const offsetLeft = tabRect.left - bar.getBoundingClientRect().left + bar.scrollLeft;
       // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다 — 활성 탭이 그 밑에 숨지 않게.
       const clientWidth = bar.clientWidth - (bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0);
@@ -714,7 +789,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         revealTabScroll({ scrollLeft: bar.scrollLeft, clientWidth }, { offsetLeft, offsetWidth: tabRect.width });
       const left = revealTarget();
       if (left === null) following = true;
-      else if (following) scrollTo(left);
+      else if (following) scrollTabBarTo(bar, left);
     });
     bar.addEventListener("scroll", onScroll);
     for (const element of [bar, ...bar.querySelectorAll("[data-tab-id]")]) observer.observe(element);
@@ -742,8 +817,38 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     el.style.animation = "";
   }, [activeTabId, tabs, pageOpen]);
 
-  // 탭 × · 탭 메뉴 · 메뉴 막대가 같은 닫기 규칙을 쓴다(mission 계열 탭은 로컬 숨김 — 05 §8).
-  const closeTab = (tabId: string) => requestCloseTab(controller, tabId);
+  // 안내 문구 등 탭과 무관한 갱신에서는 각 탭의 요소와 콜백을 재사용한다.
+  const tabItems = useMemo(() => tabs.map((tab, index) => (
+    <LiveTabItem
+      key={tab.id}
+      tab={tab}
+      index={index}
+      tabCount={tabs.length}
+      terminalTabCount={terminalTabCount}
+      active={tab.id === activeTabId}
+      renaming={tab.id === renamingTabId}
+      onSelect={() => {
+        setActiveTab(tab.id);
+        // 누른 탭에 초점이 남으면(tabIndex=0) 치는 글이 아무 터미널에도 닿지 않는다.
+        // 우클릭 메뉴·이름 편집이 그 사이에 열리면 그쪽이 가진 초점을 그대로 둔다.
+        refocusActiveTerminal(controller);
+      }}
+      // 탭 × · 탭 메뉴 · 메뉴 막대가 같은 닫기 규칙을 쓴다(mission 계열 탭은 로컬 숨김 — 05 §8).
+      onClose={() => requestCloseTab(controller, tab.id)}
+      onCloseAll={() => controller.requestCloseAllTabs()}
+      onMoveLeft={() => controller.moveTab(tab.id, -1)}
+      onMoveRight={() => controller.moveTab(tab.id, 1)}
+      onMergeInto={() => openModal({ kind: "merge-tab", tabId: tab.id })}
+      onRegroup={() => controller.regroupByProject()}
+      onLayoutDragStart={(event) => startLayoutDrag(event, { kind: "tab", tabId: tab.id }, controller)}
+      onRenameStart={() => startTabRename(tab.id)}
+      onRenameCommit={(title) => {
+        renameTab(tab.id, title);
+        startTabRename(null);
+      }}
+      onRenameCancel={() => startTabRename(null)}
+    />
+  )), [tabs, terminalTabCount, activeTabId, renamingTabId, controller, setActiveTab, openModal, startTabRename, renameTab]);
 
   /** 초점이 옮겨 간 탭을 막대 안으로 최소한만 민다 — 활성 탭을 보이게 할 때(tabReveal)와 같은 계산. */
   const revealFocusedTab = (tab: HTMLElement) => {
@@ -755,7 +860,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다(활성 탭 공개와 같은 기준).
     const clientWidth = bar.clientWidth - (bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0);
     const left = revealTabScroll({ scrollLeft: bar.scrollLeft, clientWidth }, { offsetLeft, offsetWidth: tabRect.width });
-    if (left !== null) bar.scrollTo({ left, behavior: "smooth" });
+    if (left !== null) scrollTabBarTo(bar, left);
   };
 
   /**
@@ -786,38 +891,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           <nav className="tab-bar" aria-busy={restoring} ref={tabBarRef} aria-label={i18n.t("app.aria.tabs")}>
             {/* 탭만 tablist에 담는다 — 새 탭 단추(+)와 복원 안내(role="status")는 탭이 아니라 막대의 자식이다. */}
             <div className="tab-list" role="tablist" aria-label={i18n.t("app.aria.tabs")} onKeyDown={onTabListKeyDown}>
-              {tabs.map((tab, index) => (
-                <LiveTabItem
-                  key={tab.id}
-                  tab={tab}
-                  index={index}
-                  tabCount={tabs.length}
-                  terminalTabCount={terminalTabCount}
-                  active={tab.id === activeTabId}
-                  renaming={tab.id === renamingTabId}
-                  onSelect={() => {
-                    setActiveTab(tab.id);
-                    // 누른 탭에 초점이 남으면(tabIndex=0) 치는 글이 아무 터미널에도 닿지 않는다.
-                    // 우클릭 메뉴·이름 편집이 그 사이에 열리면 그쪽이 가진 초점을 그대로 둔다.
-                    refocusActiveTerminal(controller);
-                  }}
-                  onClose={() => closeTab(tab.id)}
-                  onCloseAll={() => controller.requestCloseAllTabs()}
-                  onMoveLeft={() => controller.moveTab(tab.id, -1)}
-                  onMoveRight={() => controller.moveTab(tab.id, 1)}
-                  onMergeInto={() => openModal({ kind: "merge-tab", tabId: tab.id })}
-                  onRegroup={() => controller.regroupByProject()}
-                  onLayoutDragStart={(event) => startLayoutDrag(event, { kind: "tab", tabId: tab.id }, controller)}
-                  onRenameStart={() => startTabRename(tab.id)}
-                  onRenameCommit={(title) => {
-                    renameTab(tab.id, title);
-                    startTabRename(null);
-                  }}
-                  onRenameCancel={() => startTabRename(null)}
-                />
-              ))}
+              {tabItems}
             </div>
-            {restoring && !tabs.length ? <span role="status" className="project-loading">{i18n.t("project.loading")}</span> : null}
+            {restoring && emptyWorkspace ? <span role="status" className="project-loading">{i18n.t("project.loading")}</span> : null}
             <NewTabButton onNewTerminal={() => controller.newTab()} />
           </nav>
           <div className="top-actions">
@@ -860,10 +936,15 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
               ) : activeTab && activeTab.kind === "agent-view" ? (
                 <MissionAgentView missionId={activeTab.missionId} taskId={activeTab.taskId} />
               ) : (
-                <EmptyProject />
+                <EmptyProject onRetryRestore={restoreState === "failed" && emptyWorkspace
+                  ? () => setRestoreAttempt(attempt => attempt + 1) : undefined} />
               )}
             </Suspense>
           </div>
+          {/* 화살표로 탐색하는 비활성 탭도 aria-controls 대상은 유지하고, 본문은 선택한 탭만 렌더링한다. */}
+          {tabs.map(tab => tab.id === activeTabId ? null : (
+            <div key={tab.id} role="tabpanel" id={`tabpanel-${tab.id}`} aria-labelledby={`tab-${tab.id}`} hidden />
+          ))}
           {queueOpen && <Suspense fallback={loading}><QueueDrawer /></Suspense>}
         </div>
         {graphOpen && <Suspense fallback={loading}><GraphDrawer /></Suspense>}
@@ -891,13 +972,17 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       ) : null}
       {page === "automation" ? <Suspense fallback={loading}><AutomationPage client={props.client} handoffController={controller} /></Suspense> : null}
       {/* 토스트는 워크벤치 밖에 둔다 — 설정·배치 편집 화면이 떠 있어도(워크벤치 숨김) 막힌 이유·삭제 안내가 보여야 한다. */}
-      {toast ? (
-        <div className="toast" role="status">
-          <button type="button" className="toast-dismiss" aria-label={i18n.t("app.toast.dismiss")} onClick={() => setToast(null)}>
-            {toast}
-          </button>
-        </div>
-      ) : null}
+      {/* 첫 알림도 라이브 영역의 내용 변경으로 전달되도록 빈 상태에서도 영역을 유지한다. */}
+      <div ref={toastRef} className={toast ? "toast" : undefined} role="status" aria-live="polite" aria-atomic="true"
+        onMouseEnter={() => setToastPaused(true)}
+        onMouseLeave={event => setToastPaused(event.currentTarget.contains(document.activeElement))}
+        onFocus={() => setToastPaused(true)}
+        onBlur={event => setToastPaused(event.currentTarget.matches(":hover"))}>
+        {toast && <ToastDismissButton message={toast} count={toastCount} />}
+        {toast && toastCount > 1 && (
+          <span className="toast-repeat">{i18n.t("app.toast.repeated", { count: toastCount })}</span>
+        )}
+      </div>
       {/* 워크벤치가 숨겨진(설정 페이지) 동안에도 종료 확인 등 모달은 보여야 한다. */}
       {modal && (
         <Suspense fallback={<ModalLoading />}>
@@ -907,6 +992,34 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       {/* 끌어 놓기 미리보기(04-ui §2-5) — 포털로 body 위에 그린다. */}
       <LayoutDragLayer />
     </ControllerContext.Provider>
+  );
+}
+
+/** 버튼은 초점을 유지하도록 재사용하되, 누를 때와 뗄 때 안내가 다르면 새 안내를 닫지 않는다. */
+function ToastDismissButton({ message, count }: { message: string; count: number }) {
+  const { t } = useI18n();
+  const notice = useMemo(() => ({ message, count }), [message, count]);
+  const pointer = useRef<typeof notice | null>(null);
+  const space = useRef<typeof notice | null>(null);
+  return (
+    <button type="button" className="toast-dismiss" aria-label={`${message} — ${t("app.toast.dismiss")}`}
+      onPointerDown={event => { if (event.button === 0) pointer.current = notice; }}
+      onPointerCancel={() => { pointer.current = null; }}
+      onKeyDown={event => {
+        if (event.key === " " && !event.repeat) space.current = notice;
+      }}
+      onBlur={() => { space.current = null; }}
+      onClick={event => {
+        // Enter와 보조기술의 직접 클릭은 앞선 포인터 조작과 독립적이다.
+        const press = event.detail > 0 ? pointer : space;
+        const start = press.current;
+        press.current = null;
+        if (start && start !== notice) return;
+        const state = useWorkbenchStore.getState();
+        if (state.toast === message && state.toastCount === count) state.setToast(null);
+      }}>
+      {message}
+    </button>
   );
 }
 
@@ -931,13 +1044,14 @@ function ModalLoading() {
   );
 }
 
-function EmptyProject(): JSX.Element {
+function EmptyProject({ onRetryRestore }: { onRetryRestore?: () => void }): JSX.Element {
   const controller = useController();
   const openModal = useWorkbenchStore((s) => s.openModal);
   const pendingQuickstarts = useWorkbenchStore((s) => s.pendingQuickstarts);
   const { t } = useI18n();
   const [programs, setPrograms] = useState<Map<CliKind, DetectedAgentProgram> | null>(null);
   const [discoveryFailed, setDiscoveryFailed] = useState(false);
+  const [discoverySlow, setDiscoverySlow] = useState(false);
   const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
 
   useEffect(() => {
@@ -947,11 +1061,12 @@ function EmptyProject(): JSX.Element {
       setPrograms(new Map());
       return;
     }
+    const timer = setTimeout(() => setDiscoverySlow(true), 5_000);
     void discoverAgentPrograms(probe).then(
       (found) => { if (active) setPrograms(found); },
       () => { if (active) { setDiscoveryFailed(true); setPrograms(new Map()); } },
-    );
-    return () => { active = false; };
+    ).finally(() => clearTimeout(timer));
+    return () => { active = false; clearTimeout(timer); };
   }, [discoveryAttempt]);
 
   const quickstart = useMemo(() => {
@@ -1003,6 +1118,14 @@ function EmptyProject(): JSX.Element {
   return (
     <div className="empty-project">
       <h2>{t("app.empty.title")}</h2>
+      {onRetryRestore && (
+        <>
+          <p id="workspace-restore-error" role="alert">{t("terminal.session.restoreFailed")}</p>
+          <button type="button" aria-describedby="workspace-restore-error" onClick={onRetryRestore}>
+            {t("app.startup.retry")}
+          </button>
+        </>
+      )}
       <p>{t("app.empty.body")}</p>
       <div className="empty-actions">
         <button type="button" className="primary" onClick={() => controller.newTerminal()}>
@@ -1015,19 +1138,17 @@ function EmptyProject(): JSX.Element {
       <div className="empty-quickstart">
         <h3>{t("app.empty.cliSection")}</h3>
         <p className="muted">{t("app.empty.cliHint")}</p>
-        {!quickstart ? (
-          <p className="muted" role="status">{t("app.empty.cliDetecting")}</p>
-        ) : discoveryFailed ? (
+        {!quickstart?.length ? (
           <div>
-            <p className="muted" role="status">{t("app.empty.cliDetectionFailed")}</p>
-            <button type="button" onClick={() => {
+            <p className="muted" role="status">{t(!quickstart ? "app.empty.cliDetecting"
+              : discoveryFailed ? "app.empty.cliDetectionFailed" : "app.empty.cliNone")}</p>
+            {(quickstart || discoverySlow) && getManagedRunDeps()?.probe && <button type="button" onClick={() => {
+              setDiscoverySlow(false);
               setDiscoveryFailed(false);
               setPrograms(null);
               setDiscoveryAttempt((attempt) => attempt + 1);
-            }}>{t("app.empty.cliRetry")}</button>
+            }}>{t("app.empty.cliRetry")}</button>}
           </div>
-        ) : quickstart.length === 0 ? (
-          <p className="muted" role="status">{t("app.empty.cliNone")}</p>
         ) : (
           <div className="empty-cli-list">
             {quickstart.map((candidate) => (
@@ -1035,6 +1156,7 @@ function EmptyProject(): JSX.Element {
                 <button
                   type="button"
                   className="empty-cli-card"
+                  aria-label={t("app.empty.cliRun", { name: candidate.kind })}
                   title={candidate.program}
                   disabled={pendingQuickstarts.includes(candidate.kind)}
                   onClick={() => void runQuickstart(candidate)}
@@ -1066,6 +1188,7 @@ function NewTabButton(props: { onNewTerminal: () => void }): JSX.Element {
     <button
       type="button"
       className="tab-add"
+      tabIndex={0}
       aria-label={t("app.newTab")}
       title={t("app.newTab")}
       data-testid="new-tab-button"

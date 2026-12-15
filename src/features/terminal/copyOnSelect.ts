@@ -30,7 +30,8 @@ export function copySelectionOnRelease(
     window.removeEventListener("mouseup", onMouseUp);
     window.removeEventListener("blur", cleanup);
   };
-  const onMouseUp = () => {
+  const onMouseUp = (release: MouseEvent) => {
+    if (release.button !== 0) return;
     cleanup();
     if (!terminal.hasSelection()) return;
     if (!navigator.clipboard) {

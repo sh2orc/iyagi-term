@@ -156,6 +156,42 @@ function edge(locator: Locator): Promise<number> {
 // 모드마다 페이지를 새로 연다: Playwright WebKit은 실행 중에 바꾼 대비 에뮬레이션을 matchMedia에만 반영하고,
 // 이미 그려진 요소의 계산 스타일은 다시 계산하지 않았다.
 for (const theme of ["dark", "light"] as const) {
+  test(`동시 입력 단추의 켜짐과 꺼짐이 구별되고 다시 끄면 원래 모습으로 돌아온다 (${theme})`, async ({ page, browserName }) => {
+    // Chromium에서 강제 색상을 재현하고, 이 모드를 지원하지 않는 WebKit에서는 기본 표시를 확인한다.
+    const forced = browserName === "chromium";
+    await page.emulateMedia({ colorScheme: theme, forcedColors: forced ? "active" : "none" });
+    await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+    expect(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)).toBe(forced);
+
+    const toggle = page.locator(".broadcast-toggle");
+    const appearance = async (pressed: boolean) => {
+      await page.mouse.move(0, 0);
+      await expect(toggle).toHaveAttribute("aria-pressed", String(pressed));
+      return toggle.screenshot();
+    };
+    const off = await appearance(false);
+    const box = await toggle.boundingBox();
+    await toggle.click();
+    expect((await appearance(true)).equals(off)).toBe(false);
+    expect(await toggle.boundingBox()).toEqual(box);
+
+    // 동시 입력은 켜 둔 채 강제 색상만 해제해 일반 테마의 테두리가 돌아오는지 확인한다.
+    if (forced) {
+      await expect(toggle).toHaveCSS("border-top-style", "double");
+      await expect(toggle).toHaveCSS("border-top-width", "3px");
+      await page.emulateMedia({ colorScheme: theme, forcedColors: "none" });
+    }
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveCSS("border-top-style", "solid");
+    await expect(toggle).toHaveCSS("border-top-width", "1px");
+
+    if (forced) await page.emulateMedia({ colorScheme: theme, forcedColors: "active" });
+    await toggle.click();
+    expect((await appearance(false)).equals(off)).toBe(true);
+  });
+
   for (const contrast of ["more", "no-preference"] as const) {
     const mode = contrast === "more" ? "대비 증가" : "기본";
     test(`${mode}: 컨트롤 테두리와 잔여량 막대 (${theme})`, async ({ page }) => {

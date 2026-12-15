@@ -1,3 +1,8 @@
+/* Distinct file names can differ only in the number of spaces. */
+.mission-file-approval strong code {
+  white-space: pre-wrap;
+}
+
 /* File-change approval diff lines. The +/- marks stay in the text, so colour is not the only cue. */
 .mission-file-approval .diff-add {
   color: var(--ok);

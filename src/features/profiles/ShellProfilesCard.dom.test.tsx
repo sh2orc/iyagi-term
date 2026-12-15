@@ -40,6 +40,26 @@ function button(key: string) {
   return [...host.querySelectorAll("button")].find(item => item.textContent === t(key));
 }
 
+it("zsh 명령 재적용 실패 후 다시 확인하고 성공하면 공백과 작은따옴표가 있는 경로를 인용한다", async () => {
+  const status: profiles.ShellProfilesStatus = {
+    ...preview("pwsh"), target: "zsh", availableTargets: ["zsh"], shell: "zsh",
+    rcPath: "/Users/Lee's Mac/.zshrc", scriptPath: "/opt/iyagi/iyagi.zsh",
+    daemonBinary: "/opt/iyagi/iyagi-termd", upToDate: false,
+  };
+  vi.spyOn(profiles, "getShellProfilesStatus").mockResolvedValue(status);
+  const apply = vi.spyOn(profiles, "applyShellProfiles")
+    .mockRejectedValueOnce(new Error("write failed"))
+    .mockResolvedValueOnce({ ...status, upToDate: true });
+  await act(async () => root.render(<ShellProfilesCard />));
+  await act(async () => button("settings.shellProfiles.reapply")!.click());
+  expect(host.querySelector("[role=alert]")?.textContent).toContain("write failed");
+  await act(async () => button("settings.shellProfiles.refresh")!.click());
+  await act(async () => button("settings.shellProfiles.reapply")!.click());
+  expect(apply).toHaveBeenCalledTimes(2);
+  expect(host.querySelector("[role=alert]")).toBeNull();
+  expect(host.textContent).toContain("source '/Users/Lee'\\''s Mac/.zshrc'");
+});
+
 it("대상 조회 실패 후에는 이전 미리보기로 제거할 수 없고, 다시 조회한 대상만 제거한다", async () => {
   const first = preview("pwsh");
   const second = preview("powershell");

@@ -15,12 +15,14 @@ import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { AgentResumeInfo } from "../agentSessions/types";
 import type { DaemonClient } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
+import { base64ToBytes } from "../daemon/base64";
 import { t } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
 import { makeLeaf } from "./splitTree";
-import { handoffSource } from "./handoff";
+import { handoffPrompt, handoffSource } from "./handoff";
+import { setInputIssue } from "./inputHealth";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 import type { HostClientManager } from "../bridge/hostClients";
 
@@ -120,9 +122,9 @@ function seed(pane: PaneMeta): void {
   });
 }
 
-function controllerFor(client: DaemonClient, hosts?: HostClientManager): SessionController {
+function controllerFor(client: DaemonClient, hosts?: HostClientManager, createTerminal: () => TerminalLike = fakeTerminal): SessionController {
   const registry = new TerminalRegistry({
-    createTerminal: () => fakeTerminal(),
+    createTerminal,
     createDom: () => ({ className: "", parentElement: null, remove: () => undefined }),
   });
   registry.acquire("view-1");
@@ -132,7 +134,8 @@ function controllerFor(client: DaemonClient, hosts?: HostClientManager): Session
 const pane = () => useWorkbenchStore.getState().panes["leaf-1"];
 
 beforeEach(() => {
-  useWorkbenchStore.setState({ tabs: [], panes: {}, workloads: [], toast: null, modal: null });
+  useWorkbenchStore.setState({ tabs: [], panes: {}, workloads: [], workloadById: new Map(),
+    workloadBySession: new Map(), toast: null, modal: null });
 });
 
 describe("최근 종료의 터미널 연결: 끝난 일반 터미널을 그 자리에서 잇기", () => {
@@ -148,6 +151,17 @@ describe("최근 종료의 터미널 연결: 끝난 일반 터미널을 그 자�
       expect(detaches).toEqual([{ session_id: "s-old", view_id: "view-1" }]);
       expect(pane().viewId).toBe("view-1"); // 보존한 화면 아래에서 잇는다
       expect(useWorkbenchStore.getState().toast).toBeNull();
+    } finally { controller.dispose(); }
+  });
+
+  it("이전 세션의 출력 흐름 제어 상태는 새 PTY로 잇기 전에 해제한다", async () => {
+    const { client } = probe();
+    seed(exitedPane({ flowBlocked: true }));
+    const controller = controllerFor(client);
+    try {
+      await controller.attachWorkloadTerminal("w-old");
+      expect(pane().phase).toBe("starting");
+      expect(pane().flowBlocked).toBe(false);
     } finally { controller.dispose(); }
   });
 
@@ -309,7 +323,7 @@ describe("handoff to a different coding CLI", () => {
     } finally { controller.dispose(); }
   });
 
-  it.each(["kimi", "opencode"] as const)("uses the same %s launch settings for manual and daemon reservations", async kind => {
+  it.each(["kimi", "opencode"] as const)("preserves %s model settings for manual switches and daemon reservations", async kind => {
     const { client, launches } = probe();
     const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });
     seed(meta);
@@ -323,15 +337,16 @@ describe("handoff to a different coding CLI", () => {
       const target = { kind, program: "/tools/" + kind, interpreter: null, provider: kind, quota: "available",
         selection: { model: "provider/example", effort: "high" } } as const;
       await controller.reserveHandoff(source, target, "reserved-id", kind === "kimi");
+      await controller.reserveHandoff(source, target, "automation-id", false, "rule-id");
       await controller.launchHandoff(source, target, context, "manual-id");
       const action = vi.mocked(client.handoffRules).mock.calls[0][0];
       if (action.action !== "arm") throw Error("missing reservation");
       const launch = launches[0];
-      expect(action.request).toEqual({ ...launch, request_id: "reserved-id", argv: launch.argv.slice(0, -1) });
-      await controller.reserveHandoff(source, target, "automation-id", false, "rule-id");
+      const reservedArgv = kind === "kimi" ? [...launch.argv, "--prompt"] : launch.argv.slice(0, -1);
+      expect(action.request).toEqual({ ...launch, request_id: "reserved-id", argv: reservedArgv });
       expect(vi.mocked(client.handoffRules).mock.lastCall?.[0]).toMatchObject({
         action: "arm_automation", rule_id: "rule-id", source_id: source.sessionId,
-        request: { request_id: "automation-id" },
+        request: { request_id: "automation-id", argv: reservedArgv },
       });
       expect(action.after_seq).toBe("5");
       expect(action.summary_language).toMatch(/^(ko|en)$/);
@@ -340,10 +355,147 @@ describe("handoff to a different coding CLI", () => {
       expect(action.prompt_header).toContain("{last_seq}");
       expect(action.prompt_header).toContain("{reader_argv}");
       expect(JSON.stringify(action)).not.toContain(context.recent);
-      expect(launch.argv.at(-1)).toContain(context.recent);
+      if (kind === "kimi") expect(launch.argv).toEqual(["--model", "provider/example"]);
+      else expect(launch.argv.at(-1)).toContain(context.recent);
       expect(launch.env_overrides).toEqual(kind === "kimi" ? { KIMI_MODEL_THINKING_EFFORT: "high" } : {});
     } finally { controller.dispose(); }
   });
+
+  const kimiScenarios = ["ready", "early agent", "typed", "pasted", "replaced", "timeout", "trust", "unknown"] as const;
+  it.each(kimiScenarios)("delivers the task only to the new, untouched Kimi editor (%s)", async scenario => {
+    const { client, launches } = probe();
+    const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1 } });
+    seed(meta);
+    useWorkbenchStore.setState({ page: "terminal" });
+    const agent = { agent: "kimi", pid: 101, detected_at_ms: 2 };
+    if (scenario === "early agent") {
+      const state = useWorkbenchStore.getState();
+      state.upsertWorkload({ ...state.workloads[0], workload_id: "w-1", session_id: "s-1",
+        program: "/tools/kimi", state: "RUNNING", root_exited: false, agent });
+    }
+    const lines = ["╭────────╮", "│ >      │", "╰────────╯", "Trust this workspace?", "> Yes"];
+    let cursorY = 4;
+    const events: { onUserInput?: () => void; onData?: (data: string) => void } = {};
+    const input: string[] = [];
+    client.sessionAttach = async () => ({ epoch: "e", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    client.sessionInput = async ({ input_id, session_id, data_b64 }) => {
+      const bytes = base64ToBytes(data_b64);
+      input.push(session_id + " " + new TextDecoder().decode(bytes));
+      if (scenario === "unknown") throw new RpcClientError("INPUT_OUTCOME_UNKNOWN", "lost reply", false);
+      return { input_id, accepted_bytes: bytes.length };
+    };
+    const controller = controllerFor(client, undefined, () => ({
+      ...fakeTerminal(), modes: { bracketedPasteMode: true },
+      onData: callback => { events.onData = callback; return { dispose: () => undefined }; },
+      _core: { coreService: { onUserInput: (callback: () => void) => {
+        events.onUserInput = callback;
+        return { dispose: () => undefined };
+      } } },
+      buffer: { active: { type: "normal", baseY: 0, viewportY: 0, get cursorY() { return cursorY; },
+        getLine: y => ({ isWrapped: false, translateToString: () => lines[y] ?? "" }) } },
+    }));
+    vi.useFakeTimers();
+    try {
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "1", last_seq: "8",
+        recent: "finish the task\n이전 기록", brief: "summary", reader_argv: ["/bin/iyagi-termd", "handoff-history"] };
+      const launch = (requestId: string) => controller.launchHandoff(handoffSource(meta)!, {
+        kind: "kimi", provider: "kimi", program: "/tools/kimi", interpreter: null, quota: "unknown",
+        selection: { model: "", effort: "" },
+      }, context, requestId);
+      if (scenario === "ready") {
+        const first = launch("manual-id");
+        await expect(launch("second-click")).rejects.toThrow(t("handoff.inFlight"));
+        await first;
+        expect(launches).toHaveLength(1);
+      } else await launch("manual-id");
+      expect(launches[0]).toMatchObject({ program: "/tools/kimi", cwd: LAST_CWD, argv: [] });
+      const store = useWorkbenchStore.getState();
+      const dest = Object.values(store.panes).find(p => p.sessionId === "s-1")!;
+      if (scenario !== "early agent") store.paneAgent(dest.leafId, agent);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(useWorkbenchStore.getState().panes[dest.leafId].phase).toBe("live");
+      expect(input).toEqual([]);
+      if (scenario === "trust") {
+        events.onUserInput!();
+        events.onData!("\r");
+        await vi.advanceTimersByTimeAsync(300);
+        const retry = controller.kimiHandoffRetries.getState().get(dest.viewId)!;
+        if (!retry.send) throw new Error("Expected a retry after trust input");
+        await retry.send(); // Still on the trust screen.
+        expect(controller.kimiHandoffRetries.getState().get(dest.viewId)).toBe(retry);
+        lines.splice(3);
+        cursorY = 1;
+        await vi.advanceTimersByTimeAsync(600);
+        expect(input).toEqual(["s-1 \r"]);
+        const sending = retry.send();
+        await retry.send(); // Second click during the readiness check.
+        await vi.advanceTimersByTimeAsync(300);
+        await sending;
+        await retry.send(); // A stale control cannot submit again.
+        expect(input).toEqual(["s-1 \r", "s-1 \x1b[200~" + handoffPrompt(context) + "\x1b[201~\r"]);
+        expect(launches).toHaveLength(1);
+        return;
+      }
+      if (scenario === "timeout") {
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(input).toEqual([]);
+        expect(controller.kimiHandoffRetries.getState().get(dest.viewId)).toMatchObject({
+          sessionId: dest.sessionId, workloadId: dest.workloadId,
+        });
+        controller.dismissKimiHandoff(dest.viewId);
+        expect(controller.kimiHandoffRetries.getState().has(dest.viewId)).toBe(false);
+        return;
+      }
+      lines.splice(3);
+      cursorY = 1;
+      await vi.advanceTimersByTimeAsync(150);
+      expect(input).toEqual([]);
+      if (scenario === "typed") {
+        events.onUserInput!();
+        events.onData!("x");
+      }
+      if (scenario === "early agent") events.onData!("\x1b[?1;2c"); // terminal reply, not user input
+      if (scenario === "pasted") controller.pasteText("my draft", dest.leafId);
+      if (scenario === "replaced") store.paneSessionAssigned(dest.leafId, "s-other", "w-other");
+      await vi.advanceTimersByTimeAsync(1200);
+      const task = "s-1 \x1b[200~" + handoffPrompt(context) + "\x1b[201~\r";
+      const expected = {
+        ready: [task], "early agent": ["s-1 \x1b[?1;2c", task],
+        typed: ["s-1 x"], pasted: ["s-1 \x1b[200~my draft\x1b[201~"], replaced: [], unknown: [task],
+      };
+      expect(input).toEqual(expected[scenario]);
+      if (scenario === "unknown") {
+        const notice = controller.kimiHandoffRetries.getState().get(dest.viewId);
+        expect(notice).toMatchObject({ sessionId: dest.sessionId, workloadId: dest.workloadId });
+        expect(notice?.send).toBeUndefined();
+      }
+      if (scenario === "replaced") {
+        expect(controller.kimiHandoffRetries.getState().has(dest.viewId)).toBe(false);
+      }
+      if (scenario === "typed") {
+        const retry = controller.kimiHandoffRetries.getState().get(dest.viewId)!;
+        if (!retry.send) throw new Error("Expected a retry after typing");
+        const pending = retry.send();
+        events.onUserInput!();
+        events.onData!("y");
+        await vi.advanceTimersByTimeAsync(300);
+        await pending;
+        expect(input).toEqual(["s-1 x", "s-1 y"]);
+        expect(controller.kimiHandoffRetries.getState().get(dest.viewId)).toBe(retry);
+
+        const resumed = retry.send();
+        await vi.advanceTimersByTimeAsync(300);
+        await resumed;
+        expect(input).toEqual(["s-1 x", "s-1 y", task]);
+        expect(controller.kimiHandoffRetries.getState().has(dest.viewId)).toBe(false);
+      }
+    } finally {
+      controller.dispose();
+      if (scenario === "unknown") setInputIssue("s-1", null);
+      vi.useRealTimers();
+    }
+  });
+
   it("hands off to Claude Code on the routed provider and stops when the routing changed meanwhile", async () => {
     const meta = exitedPane({ phase: "live", agent: { agent: "codex", pid: 42, detected_at_ms: 1, session_status: "idle" } });
     const reserve = async (claudeProvider: "anthropic" | "zai-coding-plan" | "minimax-m-plan", provider: "claude" | "zai" | "minimax", model = "") => {
@@ -379,8 +531,8 @@ describe("handoff to a different coding CLI", () => {
       useWorkbenchStore.setState({ claudeProviderRouting: false, claudeMinimaxRouting: false });
     }
   });
-  it("opens a new tab with the selected model, effort, same folder and journal excerpt", async () => {
-    const { client, launches } = probe();
+  it("opens the selected AI beside the source and closes the original pane", async () => {
+    const { client, launches, detaches } = probe();
     const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });
     seed(meta);
     const controller = controllerFor(client);
@@ -405,13 +557,35 @@ describe("handoff to a different coding CLI", () => {
       expect(launches[0].argv).toEqual(expect.arrayContaining(["--model", "example", 'model_reasoning_effort="high"']));
       expect(launches[0].argv.at(-1)).toContain(context.recent);
       expect(launches[0].argv.at(-1)).toContain(brief);
-      expect(useWorkbenchStore.getState().tabs).toHaveLength(2);
-      expect(pane().sessionId).toBe(source.sessionId);
+      const tabs = useWorkbenchStore.getState().tabs;
+      expect(tabs).toHaveLength(1);
+      expect(tabs[0].kind === "terminal" ? tabs[0].root?.kind : null).toBe("leaf");
+      expect(Object.values(useWorkbenchStore.getState().panes)).toHaveLength(1);
+      expect(Object.values(useWorkbenchStore.getState().panes)[0]).toMatchObject({ sessionId: "s-1", workloadId: "w-1" });
+      expect(pane()).toBeUndefined();
+      expect(detaches).toEqual([{ session_id: source.sessionId, view_id: source.viewId }]);
       seed({ ...meta, agent: { ...meta.agent!, session_status: "busy" } });
       await expect(controller.launchHandoff(source, target, context, "busy")).rejects.toThrow();
       seed({ ...meta, agent: { ...meta.agent!, pid: 43 } });
       await expect(controller.readHandoff(source)).rejects.toThrow();
       expect(launches).toHaveLength(1);
+    } finally { controller.dispose(); }
+  });
+
+  it("keeps the source pane when the handoff launch is rejected", async () => {
+    const { client, detaches } = probe({ failWith: new RpcClientError("INVALID_STATE", "launch rejected") });
+    const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });
+    seed(meta);
+    const controller = controllerFor(client);
+    try {
+      const source = handoffSource(meta)!;
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "1", last_seq: "8", recent: "finish the task", reader_argv: [] };
+      const target = { kind: "codex", program: "/tools/codex", interpreter: null, provider: "codex", quota: "available",
+        selection: { model: "example", effort: "high" } } as const;
+      await expect(controller.launchHandoff(source, target, context, "handoff-id")).rejects.toThrow("launch rejected");
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(1);
+      expect(pane()).toMatchObject({ sessionId: source.sessionId, viewId: source.viewId });
+      expect(detaches).toEqual([]);
     } finally { controller.dispose(); }
   });
 });

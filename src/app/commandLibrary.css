@@ -77,10 +77,15 @@
   .library-list small { max-width: 42vw; }
   .modal[data-kind="palette"] :is(button, .palette-input) { min-height: 40px; }
 }
-dialog.mobile-library {
+dialog.mobile-library[data-kind="palette"] {
   color: var(--fg);
-  max-height: calc(var(--visible-height, 100dvh) - 32px);
+  /* 모달은 최상위 레이어에 있어 앱의 margin-top을 따라가지 않는다. */
+  top: var(--visible-top, 0px);
+  bottom: calc(100% - var(--visible-top, 0px) - var(--visible-height, 100dvh));
+  max-height: min(78dvh, 720px, var(--visible-height, 100dvh) - 32px);
   overflow: auto;
 }
 dialog.mobile-library::backdrop { background: rgb(0 0 0 / 55%); }
 dialog.mobile-library > button { align-self: flex-end; margin-bottom: 6px; }
+/* 화면 키보드가 떠도 한 행은 남겨 대화상자를 스크롤해 선택할 수 있게 한다. */
+.mobile-library .library-list:has([role="option"]) { min-height: 66px; }

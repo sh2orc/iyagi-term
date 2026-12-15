@@ -22,6 +22,12 @@ function type(keys: string, automaton = new HangulAutomaton()): { stream: string
 }
 
 describe("HangulAutomaton — 두벌식 조합", () => {
+  it("단독 겹받침 뒤에 모음을 입력해도 겹받침을 ㄱ으로 바꾸지 않는다", () => {
+    expect(shell(type("ㄺㅏ").stream)).toBe("ㄺㅏ");
+    expect(shell(type("ㄺㅏ<").stream)).toBe("ㄺ");
+    expect(shell(type("ㄷㅏㄺㅏ").stream)).toBe("달가");
+  });
+
   it("자모 열을 음절로 조립한다(안녕하세요)", () => {
     const { stream } = type("ㅇㅏㄴㄴㅕㅇㅎㅏㅅㅔㅇㅛ");
     expect(shell(stream)).toBe("안녕하세요");

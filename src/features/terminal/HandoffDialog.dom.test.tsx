@@ -5,9 +5,11 @@ import { ControllerContext } from "../../app/controllerContext";
 import { useModalFocusReturn } from "../../app/focusTerminal";
 import { ModalHost } from "../../app/Modals";
 import { t } from "../../i18n";
+import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { HandoffContext, HandoffRule } from "../daemon/client";
 import type { SessionController } from "./sessionController";
+import * as handoff from "./handoff";
 import type { HandoffCandidate, HandoffSource } from "./handoff";
 import { HandoffDialog } from "./HandoffDialog";
 import { useHandoffRules } from "./autoHandoff";
@@ -41,6 +43,7 @@ afterEach(() => {
   useWorkbenchStore.setState({ homeDir: null });
   useHandoffRules.setState({ rules: {} });
   host.remove();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -95,6 +98,55 @@ describe("HandoffDialog", () => {
       act(() => useWorkbenchStore.getState().closeModal());
       opener.remove();
     }
+  });
+
+  it("keeps the reservation when Codex sign-in expires after preview and switches only after sign-in and retry", async () => {
+    const armed: HandoffRule = { source_id: source.sessionId, request_id: "reserve-1", status: "armed", provider: "kimi" };
+    useHandoffRules.setState({ rules: { [source.sessionId]: armed } });
+    vi.spyOn(handoff, "sourceStillOpen").mockReturnValue(true);
+    vi.spyOn(usePreferences.getState(), "setHandoffModel").mockImplementation(() => {});
+    const ready: HandoffCandidate = {
+      program: "/bin/codex", interpreter: null, kind: "codex", provider: "codex", selection: { model: "", effort: "" }, quota: "available",
+      usage: { provider: "codex", displayName: "Codex", status: "ready", reasonCode: null, detail: null, plan: null,
+        observedAt: Math.floor(Date.now() / 1000), windows: [{ id: "primary", label: "5h", remainingPercent: 80, usedPercent: 20,
+          used: null, limit: null, resetsAt: null, windowDurationMinutes: 300 }] },
+    };
+    const candidates = vi.spyOn(handoff, "handoffCandidates").mockResolvedValue([ready]);
+    const handoffRules = vi.fn().mockResolvedValue([]);
+    const launchHandoff = vi.fn().mockResolvedValue(undefined);
+    const readHandoff = vi.fn().mockResolvedValue({ ...context, recent: "work in progress" });
+    const local = { ...controller, readHandoff, handoffRules, launchHandoff } as unknown as SessionController;
+    await act(async () => {
+      root.render(<ControllerContext.Provider value={local}><HandoffDialog source={source} /></ControllerContext.Provider>);
+    });
+    const launch = () => host.querySelector<HTMLButtonElement>("button.primary")!;
+    expect(launch().disabled).toBe(false);
+    candidates.mockResolvedValueOnce([{ ...ready, quota: "login", usage: { ...ready.usage!, status: "error",
+      reasonCode: "subscription_login_required", observedAt: null, windows: [] } }]);
+    await act(async () => { launch().click(); });
+    expect(handoffRules).not.toHaveBeenCalled();
+    expect(useHandoffRules.getState().rules[source.sessionId]).toEqual(armed);
+    expect(launchHandoff).not.toHaveBeenCalled();
+    expect(readHandoff).toHaveBeenCalledOnce();
+    expect(candidates).toHaveBeenLastCalledWith(source, true);
+    expect(host.querySelector("pre")?.textContent).toBe("work in progress");
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("handoff.loginRequired"));
+    expect(host.textContent).toContain(t("handoff.quota.login"));
+    expect(launch().disabled).toBe(true);
+
+    const refresh = [...host.querySelectorAll("button")].find(button => button.textContent === t("handoff.refresh"))!;
+    await act(async () => { refresh.click(); });
+    expect(candidates).toHaveBeenLastCalledWith(source, true);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(launch().disabled).toBe(false);
+    expect(handoffRules).not.toHaveBeenCalled();
+    expect(launchHandoff).not.toHaveBeenCalled();
+    await act(async () => { launch().click(); });
+    expect(handoffRules).toHaveBeenCalledOnce();
+    expect(handoffRules).toHaveBeenCalledWith({ action: "cancel", source_id: source.sessionId, request_id: armed.request_id });
+    expect(launchHandoff).toHaveBeenCalledOnce();
+    expect(launchHandoff.mock.calls[0][2].recent).toBe("work in progress");
+    expect(handoffRules.mock.invocationCallOrder[0]).toBeLessThan(launchHandoff.mock.invocationCallOrder[0]);
   });
 
   it("prevents repeated cancellation while pending and allows retry after an error", async () => {

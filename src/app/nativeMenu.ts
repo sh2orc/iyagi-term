@@ -18,7 +18,7 @@
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu } from "@tauri-apps/api/menu";
 import { getVersion } from "@tauri-apps/api/app";
 import { version as bundledVersion } from "../../src-tauri/tauri.conf.json";
-import { resolveLanguage, translate, useI18nStore, type Language } from "../i18n";
+import { resolveLanguage, subscribeLanguage, translate, useI18nStore, type Language } from "../i18n";
 import { oldestAwaitingSession, useNotificationStore } from "../features/notifications/notificationStore";
 import { detectShellProfiles } from "../features/terminal/shellDeps";
 import { profileDisplayLabel, type ShellProfile } from "../features/terminal/shellProfiles";
@@ -480,7 +480,7 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
       const unsubscribes = [
         useWorkbenchStore.subscribe(schedule),
         usePreferences.subscribe(schedule),
-        useI18nStore.subscribe(schedule),
+        subscribeLanguage(schedule),
         useShellProfileStore.subscribe(schedule),
         useNotificationStore.subscribe(schedule),
       ];

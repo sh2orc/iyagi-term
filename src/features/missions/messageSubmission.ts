@@ -72,16 +72,18 @@ export function useMessageDraft(missionId: string, taskId: string | null, source
 
 async function adoptPending(key: string, params: MissionMessageParams, deferredText = ""): Promise<void> {
   const operation = newRequestId();
-  const attempt: Attempt = { text: "", uploadId: params.request_id, reference: params.body_ref, params };
+  // 저장 확인에는 원래 params를 쓰되, 새 전송에는 읽고 검증한 본문만 재사용한다.
+  let attempt: Attempt = { text: "", uploadId: params.request_id, params };
   useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...EMPTY, ready: true, busy: true, attempt, operation, deferredText } } }));
   let text = deferredText, error: string | null = null;
   try {
     const client = getMissionClient();
     if (!client) throw new Error(t("missions.sync.noClient"));
     text = await readPendingMessageBody(client, params.body_ref);
+    attempt = { ...attempt, text, reference: params.body_ref };
   } catch { error = t("missions.composer.bodyUnavailable"); }
   useDraftStore.setState(s => s.entries[key]?.operation === operation ? { entries: { ...s.entries,
-    [key]: { ...s.entries[key], text, attempt: { ...attempt, text }, busy: false, operation: undefined, error } } } : s);
+    [key]: { ...s.entries[key], text, attempt, busy: false, operation: undefined, error } } } : s);
 }
 
 export async function restoreMessageDraft(missionId: string, taskId: string | null, sourceId: string | null = null, recheck = false): Promise<void> {
@@ -195,12 +197,15 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       await client.missionMessage(attempt.params!);
       committed = true;
     } catch (cause) {
-      if (messageRequestRejected(cause)) {
-        await getMessageJournal().forget(attempt.params!);
-        attempt = { ...attempt, params: undefined };
-        void useMissionStore.getState().syncMission(mission.id);
-      }
-      throw cause;
+      if (!messageRequestRejected(cause)) throw cause;
+      await getMessageJournal().forget(attempt.params!);
+      void useMissionStore.getState().syncMission(mission.id);
+      // 복원에 실패했다면 화면에는 이미 이 창의 초안이 보인다. 다음 전송에서 다시 올린다.
+      const retry = attempt.reference
+        ? { attempt: { ...attempt, params: undefined } }
+        : { attempt: undefined, deferredText: undefined };
+      update({ ...retry, error: messageErrorText(cause) });
+      return;
     }
     // Retain the exact request if clearing the journal fails, even on success.
     await getMessageJournal().forget(attempt.params!);

@@ -102,6 +102,33 @@ it("flushes a pending save before quitting and reports what is still unsaved", a
   expect(disk.records.get("h:s")?.entry?.text).toBe("last words");
 });
 
+it("a quota failure for one draft does not lose other edits or restore sent drafts", async () => {
+  const disk = memoryDisk();
+  await disk.save("h:sent", { text: "already sent" }, 1);
+  const save = disk.save;
+  disk.save = async (key, entry, at) => {
+    if (key === "h:large" && entry?.text === "too large") {
+      throw new DOMException("Not enough space", "QuotaExceededError");
+    }
+    await save(key, entry, at);
+  };
+  const store = createDraftStore(disk, { retryMs: { first: 60_000, max: 60_000 } });
+  await vi.waitFor(() => expect(store.getState().storage).toBe("ready"));
+  store.getState().set("h", "large", "too large");
+  await vi.waitFor(() => expect(store.getState().storage).toBe("error"));
+  store.getState().set("h", "other", "keep me");
+  store.getState().clearIfUnchanged("h", "sent", "already sent");
+  expect(await store.flush(100)).toBe(false);
+  expect(store.getState().storage).toBe("error");
+  expect(store.getState().drafts["h:large"]).toBe("too large");
+  expect((await disk.load()).drafts).toEqual({ "h:other": "keep me" });
+
+  store.getState().set("h", "large", "short");
+  expect(await store.flush(100)).toBe(true);
+  expect(store.getState().storage).toBe("ready");
+  expect((await disk.load()).drafts).toEqual({ "h:other": "keep me", "h:large": "short" });
+});
+
 it("never overwrites stored drafts it could not read", async () => {
   const save = vi.fn(async (_key: string, _entry: DraftEntry | null, _at: number) => {});
   let reads = 0;
@@ -145,6 +172,34 @@ it("lets the newest edit win when two windows share the storage", async () => {
   a.getState().set("h", "a-only", "a");
   b.getState().set("h", "b-only", "b");
   await vi.waitFor(() => expect([disk.records.get("h:a-only")?.entry?.text, disk.records.get("h:b-only")?.entry?.text]).toEqual(["a", "b"]));
+});
+
+it("keeps a later edit in another window when rapid edits finish saving last", async () => {
+  const disk = memoryDisk();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const first = createDraftStore({
+    load: disk.load,
+    async save(key, entry, at) {
+      await pending;
+      await disk.save(key, entry, at);
+    },
+  });
+  const second = createDraftStore(disk);
+  await vi.waitFor(() => expect([first, second].map(s => s.getState().storage)).toEqual(["ready", "ready"]));
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+  try {
+    for (const text of ["ㅎ", "하", "한"]) first.getState().set("h", "s", text);
+    now.mockReturnValue(1_800_000_000_001);
+    second.getState().set("h", "s", "한글");
+    expect(await second.flush(100)).toBe(true);
+    release();
+    expect(await first.flush(100)).toBe(true);
+    expect((await disk.load()).drafts["h:s"]).toBe("한글");
+  } finally {
+    now.mockRestore();
+    release();
+  }
 });
 
 it("keeps saving new edits after the system clock went back", async () => {

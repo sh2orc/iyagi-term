@@ -60,7 +60,7 @@ function OpenGraphDrawer(): JSX.Element {
           ×
         </button>
       </header>
-      <div className="graph-grid">
+      <div className="graph-grid" tabIndex={0}>
         {graphs.map(({ key, meta, values }) => (
           <figure key={key} className="graph-cell">
             <figcaption>

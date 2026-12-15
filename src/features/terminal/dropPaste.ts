@@ -56,6 +56,10 @@ export function leafIdAtPoint(x: number, y: number, doc: Document): string | nul
   const target = doc.elementFromPoint(x, y);
   const terminal = terminalLeafIdOf(target);
   if (terminal !== null) return terminal;
+  // xterm 바깥의 본문 여백도 같은 터미널에 속한다. 내부 컨트롤까지 포함하지 않는다.
+  if (target?.matches(".terminal-view")) {
+    return target.closest(".terminal-pane[data-leaf-id]")?.getAttribute("data-leaf-id") ?? null;
+  }
   // 헤더 제목에 파일을 놓아도 그 pane을 가리킨다. 버튼·입력 칸은 제외한다.
   const header = target?.closest(".pane-header");
   if (!target || !header) return null;

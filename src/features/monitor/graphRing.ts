@@ -4,11 +4,13 @@
  * holds only the latest selected sample (04-ui.md §4).
  */
 
+import type { DiskSample } from "../../generated/DiskSample";
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
 import { t } from "../../i18n";
 import { metricNumber } from "./format";
 import { usedPhysicalMemory } from "./headroom";
+import { journalDisk } from "./journalDisk";
 import { networkTotal } from "./networkTotal";
 
 export const GRAPH_SAMPLES = 300;
@@ -76,52 +78,60 @@ export class GraphCollector {
     };
   }
 
-  push(sample: HostSample): void {
+  push(sample: HostSample, journalMount: string | null = null): void {
     const GiB = 1024 ** 3;
     const ramUsed = usedPhysicalMemory(sample);
 
     const net = networkTotal(sample.interfaces);
-    const disk = sample.disks[0];
     if (net && net.key !== this.interfaceKey) {
       this.rings.netRxBytesPerSec.clear();
       this.rings.netTxBytesPerSec.clear();
       this.interfaceKey = net.key;
     }
+    this.rings.cpuCores.push(metricNumber(sample.cpu_cores_used));
+    this.rings.ramUsedGiB.push(ramUsed.value !== null ? ramUsed.value / GiB : null);
+    this.rings.netRxBytesPerSec.push(net ? metricNumber(net.rx) : null);
+    this.rings.netTxBytesPerSec.push(net ? metricNumber(net.tx) : null);
+    const totalBytes = metricNumber(sample.physical_total_bytes);
+    this.meta = {
+      cpuCores: metricMeta(() => t("monitor.graph.cpu"), sample.cpu_cores_used, sample.logical_cpu_count),
+      ramUsedGiB: metricMeta(() => t("monitor.graph.ram"), ramUsed, totalBytes !== null ? totalBytes / GiB : null, "GiB"),
+      netRxBytesPerSec: net
+        ? metricMeta(`NET ↓ ${net.label ? `${net.label} ` : ""}(B/s)`, net.rx)
+        : metricMeta("NET ↓"),
+      netTxBytesPerSec: net
+        ? metricMeta(`NET ↑ ${net.label ? `${net.label} ` : ""}(B/s)`, net.tx)
+        : metricMeta("NET ↑"),
+      diskFreeGiB: this.recordDisk(journalDisk(sample.disks, journalMount)),
+    };
+    for (const listener of this.listeners) listener();
+  }
+
+  // Host information can arrive after the first sample. Switch only the disk series.
+  refreshDisk(sample: HostSample, journalMount: string | null): void {
+    const disk = journalDisk(sample.disks, journalMount);
+    if (!this.meta || !disk || disk.mount === this.diskMount) return;
+    this.meta = { ...this.meta, diskFreeGiB: this.recordDisk(disk) };
+    for (const listener of this.listeners) listener();
+  }
+
+  private recordDisk(disk: DiskSample | undefined): GraphMetricMeta {
+    const GiB = 1024 ** 3;
     if (disk && disk.mount !== this.diskMount) {
       this.rings.diskFreeGiB.clear();
       this.diskMount = disk.mount;
     }
 
-    this.rings.cpuCores.push(metricNumber(sample.cpu_cores_used));
-    this.rings.ramUsedGiB.push(ramUsed.value !== null ? ramUsed.value / GiB : null);
-    this.rings.netRxBytesPerSec.push(net ? metricNumber(net.rx) : null);
-    this.rings.netTxBytesPerSec.push(net ? metricNumber(net.tx) : null);
     const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
     this.rings.diskFreeGiB.push(diskFreeBytes !== null ? diskFreeBytes / GiB : null);
 
-    const totalBytes = metricNumber(sample.physical_total_bytes);
     const capacityBytes = disk ? metricNumber(disk.capacity_bytes) : null;
-    this.meta = {
-      cpuCores: metricMeta(t("monitor.graph.cpu"), sample.cpu_cores_used, sample.logical_cpu_count),
-      ramUsedGiB: {
-        ...metricMeta(t("monitor.graph.ram"), ramUsed, totalBytes !== null ? totalBytes / GiB : null),
-        unit: "GiB",
-      },
-      netRxBytesPerSec: net
-        ? metricMeta(`NET ↓ ${net.label ? `${net.label} ` : ""}(B/s)`, net.rx)
-        : unavailableMeta("NET ↓"),
-      netTxBytesPerSec: net
-        ? metricMeta(`NET ↑ ${net.label ? `${net.label} ` : ""}(B/s)`, net.tx)
-        : unavailableMeta("NET ↑"),
-      diskFreeGiB: sample.disks[0]
-        ? metricMeta(
-            t("monitor.graph.diskFreeMount", { mount: sample.disks[0].mount }),
-            sample.disks[0].free_bytes,
-            capacityBytes !== null ? capacityBytes / GiB : null,
-          )
-        : unavailableMeta(t("monitor.graph.diskFree")),
-    };
-    for (const listener of this.listeners) listener();
+    const mount = disk?.mount;
+    return metricMeta(
+      () => mount === undefined ? t("monitor.graph.diskFree") : t("monitor.graph.diskFreeMount", { mount }),
+      disk?.free_bytes,
+      capacityBytes !== null ? capacityBytes / GiB : null,
+    );
   }
 
   metrics(): Record<GraphMetricKey, GraphMetricMeta> | null {
@@ -134,26 +144,26 @@ export class GraphCollector {
   }
 }
 
-function metricMeta(label: string, metric: Metric<number | string>, scaleMax: number | null = null): GraphMetricMeta {
-  const unavailable = metric.value === null || metric.quality === "unavailable";
+// 정지한 그래프에서도 언어를 바꿀 수 있다. 표본 정보는 고정하고 문구는 읽을 때 번역한다.
+function metricMeta(
+  label: string | (() => string),
+  metric?: Metric<number | string>,
+  scaleMax: number | null = null,
+  unit = "",
+): GraphMetricMeta {
+  const source = metric?.source ?? null;
+  const reason = metric?.reason;
+  const unavailable = metric?.value === null || metric?.quality === "unavailable";
   return {
-    label,
-    unit: "",
-    source: metric.source,
-    quality: metric.quality,
-    unavailableReason: unavailable ? (metric.reason ?? t("monitor.graph.cannotMeasure", { source: metric.source })) : null,
+    get label() { return typeof label === "string" ? label : label(); },
+    unit,
+    source,
+    quality: metric?.quality ?? null,
+    get unavailableReason() {
+      if (source === null) return t("monitor.graph.noMetrics");
+      return unavailable ? (reason ?? t("monitor.graph.cannotMeasure", { source })) : null;
+    },
     scaleMax: scaleMax !== null && Number.isFinite(scaleMax) && scaleMax > 0 ? scaleMax : null,
-  };
-}
-
-function unavailableMeta(label: string): GraphMetricMeta {
-  return {
-    label,
-    unit: "",
-    source: null,
-    quality: null,
-    unavailableReason: t("monitor.graph.noMetrics"),
-    scaleMax: null,
   };
 }
 

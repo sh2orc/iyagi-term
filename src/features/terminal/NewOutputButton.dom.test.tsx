@@ -86,6 +86,20 @@ describe("NewOutputButton", () => {
     expect(button()).toBeNull();
   });
 
+  it("새 출력이 오면 상시 live region으로 알리고 맨 아래로 돌아오면 지운다", () => {
+    const live = host.querySelector<HTMLElement>('[role="status"]')!;
+    expect(live).not.toBeNull();
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    expect(live.textContent).toBe("");
+
+    active.viewportY = 10;
+    fire(write);
+    expect(live.textContent).toBe(t("terminal.newOutputBelow"));
+    active.viewportY = active.baseY;
+    fire(scroll);
+    expect(live.textContent).toBe("");
+  });
+
   it("누르면 맨 아래로 가고 키보드를 터미널에 돌려주며, 그 위에서 굴린 휠은 터미널로 간다", () => {
     active.viewportY = 10;
     fire(write);

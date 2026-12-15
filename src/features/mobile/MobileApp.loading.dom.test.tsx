@@ -36,11 +36,16 @@ it("distinguishes loading and failed host snapshots from an empty terminal list"
       expect(card.textContent).toContain(t("mobile.loadingSessions"));
       expect(card.textContent).not.toContain(t("mobile.noSessions"));
     }
+    const status = '.mobile-session-list [role="status"]';
+    const loading = cards[0].querySelector(status);
+    expect(loading?.textContent).toBe(t("mobile.loadingSessions"));
     await act(async () => {
       finish({ workloads: [] });
       fail(new Error("host offline"));
     });
-    expect(cards[0].textContent).toContain(t("mobile.noSessions"));
+    expect(cards[0].querySelector(status)).toBe(loading);
+    expect(loading?.textContent).toBe(t("mobile.noSessions"));
+    expect(cards[1].querySelector(status)).toBeNull();
     expect(cards[0].textContent).not.toContain(t("mobile.loadingSessions"));
     expect(cards[1].querySelector('[role="alert"]')?.textContent).toBe("host offline");
     expect(cards[1].textContent).not.toContain(t("mobile.noSessions"));

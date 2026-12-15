@@ -8,7 +8,7 @@ import { MissionSettings } from "./MissionSettings";
 import { newBinding } from "./configuration";
 import { useMissionStore } from "./store";
 import { useI18nStore, t } from "../../i18n";
-import { click, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
+import { click, fakeMission, fakeRef, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -25,6 +25,25 @@ it.each(["ko","en"] as const)("%s 사용량은 미확인 값을 0으로 합산�
   expect(ui.container.textContent).toContain(t("missions.cost.partial",{known:"2",count:2}));
   expect(ui.container.textContent).toContain(t("missions.cost.estimates",{amount:"$0.400000",count:1}));
   ui.unmount();
+});
+
+it("로컬 종료 증거만 추가되면 사용량의 제공자 보고액과 남은 예약액은 그대로다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "blocked");
+  const run = fakeRun(mission.id, task, "interrupted", {
+    binding_snapshot: { ...newBinding(), estimated_run_cost_usd_micros: "600000" },
+    usage: { input_tokens: "1000", output_tokens: "600", cost_usd_micros: "200000", cost_source: "provider" },
+  });
+  const ui = renderUi(<UsageSummary runs={[run]} />);
+  try {
+    const reservation = t("missions.cost.estimates", { amount: "$0.400000", count: 0 });
+    expect(ui.container.textContent).toContain(reservation);
+    ui.rerender(<UsageSummary runs={[{ ...run, reconciliation_ref: fakeRef() }]} />);
+    expect(ui.container.textContent).toContain(t("missions.cost.reported", { amount: "$0.200000" }));
+    expect(ui.container.textContent).toContain(reservation);
+  } finally {
+    ui.unmount();
+  }
 });
 
 it("비용 정책 저장은 최신 revision과 다른 정책 필드를 보존한다",async()=>{

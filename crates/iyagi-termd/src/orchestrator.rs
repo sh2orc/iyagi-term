@@ -6160,8 +6160,6 @@ mod running_commit_order_tests {
     #[cfg(unix)]
     #[test]
     fn a_launch_whose_session_actor_never_starts_never_reaches_running() {
-        use std::os::unix::fs::PermissionsExt;
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -6173,10 +6171,11 @@ mod running_commit_order_tests {
             Daemon::start(data_dir.clone(), runtime.handle().clone()).expect("daemon start");
         let state = &daemon.state;
 
-        // 세션 액터가 뜨지 못하는 상황: 저널을 열 수 없게 한다.
+        // A file at the journal directory path blocks creation even as root.
         let journals = state.paths.journals_dir();
-        std::fs::set_permissions(&journals, std::fs::Permissions::from_mode(0o500))
-            .expect("make the journals dir unwritable");
+        let saved_journals = journals.with_extension("saved");
+        std::fs::rename(&journals, &saved_journals).expect("move journals directory");
+        std::fs::File::create(&journals).expect("block journals directory");
 
         let request: LaunchRequest = serde_json::from_value(serde_json::json!({
             "request_id": RequestId::generate(), "profile_id": "iyagi-running-commit-order",
@@ -6188,9 +6187,8 @@ mod running_commit_order_tests {
         .expect("launch request");
 
         let error = launch(Arc::clone(state), request).expect_err("the actor cannot start");
-        // 임시 디렉터리 정리가 막히지 않게 권한을 되돌린다.
-        std::fs::set_permissions(&journals, std::fs::Permissions::from_mode(0o700))
-            .expect("restore the journals dir");
+        std::fs::remove_file(&journals).expect("remove journal blocker");
+        std::fs::rename(&saved_journals, &journals).expect("restore journals directory");
         assert_eq!(error.code, ErrorCode::JournalLimit, "{error:?}");
 
         let workloads: Vec<(WorkloadId, WorkloadState)> = state

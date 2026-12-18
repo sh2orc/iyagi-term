@@ -768,6 +768,24 @@ mod tests {
             .spawn()
             .unwrap();
         zombie.kill().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", zombie.id())).unwrap();
+                if stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with('Z'))
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child did not become a zombie"
+                );
+                std::thread::yield_now();
+            }
+        }
         assert!(
             !linux_confirmed_absent(&with_pid(zombie.id())),
             "a zombie is not gone"

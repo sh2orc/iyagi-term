@@ -3318,6 +3318,9 @@ var TextureAtlas = class _TextureAtlas {
     return this._getFromCacheMap(this._cacheMapCombined, chars, bg, fg, ext, restrictToCellHeight, domContainer);
   }
   getRasterizedGlyph(code, bg, fg, ext, restrictToCellHeight, domContainer) {
+    if (code === 32 && !(fg & (268435456 /* UNDERLINE */ | 2147483648 /* STRIKETHROUGH */)) && !(bg & (1073741824 /* OVERLINE */ | 268435456 /* HAS_EXTENDED */))) {
+      return NULL_RASTERIZED_GLYPH;
+    }
     return this._getFromCacheMap(this._cacheMap, code, bg, fg, ext, restrictToCellHeight, domContainer);
   }
   /**
@@ -4171,7 +4174,7 @@ var CursorBlinkStateManager = class {
     if (this.isPaused) {
       return;
     }
-    this._animationTimeRestarted = Date.now();
+    this._animationTimeRestarted = this._coreBrowserService.window.performance.now();
     this.isCursorVisible = true;
     if (!this._animationFrame) {
       this._animationFrame = this._coreBrowserService.window.requestAnimationFrame(() => {
@@ -4186,8 +4189,8 @@ var CursorBlinkStateManager = class {
       this._blinkInterval = void 0;
     }
     this._blinkStartTimeout = this._coreBrowserService.window.setTimeout(() => {
-      if (this._animationTimeRestarted) {
-        const time = BLINK_INTERVAL - (Date.now() - this._animationTimeRestarted);
+      if (this._animationTimeRestarted !== void 0) {
+        const time = BLINK_INTERVAL - (this._coreBrowserService.window.performance.now() - this._animationTimeRestarted);
         this._animationTimeRestarted = void 0;
         if (time > 0) {
           this._restartInterval(time);
@@ -4200,8 +4203,8 @@ var CursorBlinkStateManager = class {
         this._animationFrame = void 0;
       });
       this._blinkInterval = this._coreBrowserService.window.setInterval(() => {
-        if (this._animationTimeRestarted) {
-          const time = BLINK_INTERVAL - (Date.now() - this._animationTimeRestarted);
+        if (this._animationTimeRestarted !== void 0) {
+          const time = BLINK_INTERVAL - (this._coreBrowserService.window.performance.now() - this._animationTimeRestarted);
           this._animationTimeRestarted = void 0;
           this._restartInterval(time);
           return;
@@ -4690,10 +4693,14 @@ var GlyphRenderer = class extends Disposable {
     const activeBuffer = this._vertices.attributesBuffers[this._activeBuffer];
     let bufferLength = 0;
     const attributes = this._vertices.attributes;
-    for (let y = 0; y < renderModel.lineLengths.length; y++) {
-      const si = y * this._terminal.cols * INDICES_PER_CELL;
-      const end = si + renderModel.lineLengths[y] * INDICES_PER_CELL;
-      let i = si;
+    const { lineLengths } = renderModel;
+    const cols = this._terminal.cols;
+    for (let y = 0; y < lineLengths.length; y++) {
+      let i = y * cols * INDICES_PER_CELL;
+      while (lineLengths[y] === cols && y + 1 < lineLengths.length) {
+        y++;
+      }
+      const end = (y * cols + lineLengths[y]) * INDICES_PER_CELL;
       while (i < end) {
         if (attributes[i + 2] === 0 || attributes[i + 3] === 0) {
           i += INDICES_PER_CELL;
@@ -4954,12 +4961,15 @@ var RectangleRenderer = class extends Disposable {
     this._renderVertices(this._verticesCursor);
   }
   _renderVertices(vertices) {
+    if (vertices.count === 0) {
+      return;
+    }
     const gl = this._gl;
     gl.useProgram(this._program);
     gl.bindVertexArray(this._vertexArrayObject);
     gl.uniformMatrix4fv(this._projectionLocation, false, PROJECTION_MATRIX);
     gl.bindBuffer(gl.ARRAY_BUFFER, this._attributesBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, vertices.attributes, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices.attributes.subarray(0, vertices.count * INDICES_PER_RECTANGLE), gl.DYNAMIC_DRAW);
     gl.drawElementsInstanced(this._gl.TRIANGLE_STRIP, 4, gl.UNSIGNED_BYTE, 0, vertices.count);
   }
   handleResize() {
@@ -5326,7 +5336,7 @@ var LinkRenderLayer = class extends BaseRenderLayer {
   constructor(container, zIndex, terminal, linkifier2, coreBrowserService, optionsService, themeService) {
     super(terminal, container, "link", zIndex, true, coreBrowserService, optionsService, themeService);
     this._canvas.style.display = "none";
-    this._register(linkifier2.onShowLinkUnderline((e) => this._handleShowLinkUnderline(e)));
+    this._register(linkifier2.onShowLinkUnderline((e) => this._handleShowLinkUnderline(e, terminal)));
     this._register(linkifier2.onHideLinkUnderline((e) => this._handleHideLinkUnderline(e)));
   }
   resize(terminal, dim) {
@@ -5347,9 +5357,11 @@ var LinkRenderLayer = class extends BaseRenderLayer {
       this._state = void 0;
     }
   }
-  _handleShowLinkUnderline(e) {
+  _handleShowLinkUnderline(e, terminal) {
     this._canvas.style.display = "";
-    if (e.fg === INVERTED_DEFAULT_COLOR) {
+    const buffer = terminal.buffer.active;
+    const cell = e.fg === void 0 ? buffer.getLine(buffer.viewportY + e.y1)?.getCell(e.x1) : void 0;
+    if (e.fg === INVERTED_DEFAULT_COLOR || cell?.isInverse() && cell.isBgDefault()) {
       this._ctx.fillStyle = this._themeService.colors.background.css;
     } else if (e.fg !== void 0 && is256Color(e.fg)) {
       this._ctx.fillStyle = this._themeService.colors.ansi[e.fg].css;

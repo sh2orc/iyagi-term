@@ -2100,7 +2100,6 @@ mod completion_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             completions: Arc::new(WriteCompletions::new()),
             input_blocked: Arc::new(AtomicU64::new(0)),
-            #[cfg(unix)]
             pty: std::sync::Weak::new(),
             status: Mutex::new(SessionStatus {
                 session_id,

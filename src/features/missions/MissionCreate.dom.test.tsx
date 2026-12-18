@@ -46,6 +46,7 @@ import {
 import { RpcClientError } from "../daemon/client";
 import { RealDaemonClient } from "../bridge/realClient";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { loadedProjectId } from "../../store/workspaceStorage";
 import { t, useI18nStore } from "../../i18n";
 
 /** 빠른 설정(QuickSetup)은 자체 시험이 있다 — 여기서는 자리와 콜백만 본다. */
@@ -209,6 +210,30 @@ it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생�
 });
 
 describe("MissionCreate 제출 흐름", () => {
+  it("선택한 그룹에 생성된 작업만 추가하고 실행 요청에 그룹 정보를 싣지 않는다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const key = "iyagi.missionGroups.v1." + loadedProjectId();
+    const previous = localStorage.getItem(key);
+    const group = { id: "checkout", name: "결제", members: ["existing"] };
+    localStorage.setItem(key, JSON.stringify([group]));
+    const ui = renderUi(<MissionCreate initialGroupId={group.id} onClose={vi.fn()} />);
+    try {
+      expect(query<HTMLSelectElement>(ui, "create-group").value).toBe(group.id);
+      await fillAndSubmit(ui, "결제 확인 화면");
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).not.toHaveProperty("groupId");
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([
+        { ...group, members: ["existing", client.missions[0].id] },
+      ]);
+    } finally {
+      ui.unmount();
+      client.dispose();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
   it.each(["network", "unknownCost"])("새로고침에서 제외되는 %s 설정을 바꾸면 설정 화면 이동을 취소할 수 있다", async field => {
     const client = await configuredClient();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);

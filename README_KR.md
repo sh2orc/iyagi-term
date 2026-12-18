@@ -27,8 +27,8 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.43](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.43)** (2026-12-18) —
-새 AI 작업에서 역할마다 다른 CLI를 선택하고 팀 관제에서 진행 상황과 막힌 작업을 확인할 수 있습니다. macOS용으로 배포하며 Windows는 [v0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41)에 머뭅니다.
+**최신: [0.1.44](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.44)** (2026-12-18) —
+통합 관제에서 여러 저장소의 AI 작업을 그룹으로 묶고 작업을 눌러 진행 상황을 확인하세요. AI 자율 진행은 기술적인 문제로 막히면 설정한 한도 안에서 대안을 찾습니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
@@ -42,17 +42,17 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.43_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.43/IYAGI.Term_0.1.43_aarch64.dmg) | 32.1 MB | `b449854cbe6a8f0e7081af700065cb731407740f1a31f815a57321f10a9a6fd6` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.44_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.44/IYAGI.Term_0.1.44_aarch64.dmg) | 32.1 MB | `7655f00239cca8fc989b67806b831bec946528b7241a3114d4eced2ce742165b` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-Windows 설치 파일은 0.1.41이며, 0.1.43 설치 파일은 macOS용입니다.
+Windows 설치 파일은 0.1.41이며, 0.1.44 설치 파일은 macOS용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.43_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.44_aarch64.dmg
 ```
 
 ```powershell
@@ -549,7 +549,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - 목표를 AI 팀에 맡깁니다: Lead 대화, 할 일 목록, 실행 상세, 하나로 모인 결정 패널, 결과 확정.
   그 아래에는 계획 검증, DAG 스케줄링, 격리된 Git worktree, 예산 게이트와 복구를 갖춘 데몬 엔진과
   Codex·Claude Code·OpenCode 어댑터가 있습니다
-- **새 AI 작업**에서 **CLI 자동 배치**를 누르거나 역할마다 모델을 고릅니다. 팀을 미리 저장할 필요 없이 작업을 시작할 수 있습니다.
+- **새 AI 작업**의 넓은 작성 화면에서 목표를 입력하고 작업 그룹을 선택하거나 새로 만듭니다. 저장된 팀이 없으면 **AI 자율 진행**에서 로그인과 역할 지원을 확인한 CLI를 자동 배치합니다. 시작 전에 배치를 바꿀 수 있습니다.
+- **통합 관제 → 작업 지도 → 그룹별**에서 여러 저장소의 작업을 모아 봅니다. 그룹은 이 기기에 프로젝트별로 저장됩니다. 그룹을 삭제해도 실행 중인 작업은 계속됩니다.
 - **팀 관제**에서 역할을 선택하면 담당 작업과 선후 관계가 보입니다. 입력이나 결정이 필요한 항목은 **우선 확인**에서 처리합니다.
 - AI 작업은 릴리스 빌드에서도 기본으로 켜져 있습니다. macOS Codex 구독으로 실제 모델 전체 흐름이 종단 검증되었습니다
   ([증거](docs/orchestration/CODEX_MACOS_MISSION_01540.md), [사용법](docs/orchestration/USER_GUIDE_KR.md))
@@ -699,7 +700,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.43**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.44**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

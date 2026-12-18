@@ -3,7 +3,7 @@ import type { Language } from "../../i18n";
 
 const hints = {
   ko: {
-    codex: "터미널에서 `codex login`으로 로그인한 뒤 다시 시도하세요.",
+    codex: "터미널에서 `codex login status`로 ChatGPT 구독 로그인을 확인하세요. 이미 로그인했다면 앱과 터미널의 CODEX_HOME(기본 ~/.codex)이 같은지 확인하세요.",
     claude: "터미널에서 `claude`를 실행하고 /login으로 로그인한 뒤 다시 시도하세요.",
     apiKey: "이 실행은 API 키를 사용합니다. 모델 연결에 등록된 키를 확인한 뒤 다시 시도하세요.",
     token: "모델 연결에 등록된 구독 토큰이 유효한지 확인한 뒤 다시 시도하세요.",
@@ -13,7 +13,7 @@ const hints = {
     unknown: "모델 연결의 인증 방식을 확인하세요. API 키나 토큰을 사용한다면 등록된 값을 확인한 뒤 다시 시도하세요.",
   },
   en: {
-    codex: "Run `codex login` in a terminal, sign in and retry.",
+    codex: "Check your ChatGPT sign-in with `codex login status`. If signed in, verify that the app and terminal share CODEX_HOME (default ~/.codex).",
     claude: "Start `claude` in a terminal, sign in with /login and retry.",
     apiKey: "This run uses an API key. Check the key saved for the model connection, then retry.",
     token: "Check that the subscription token saved for the model connection is valid, then retry.",

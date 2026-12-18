@@ -34,6 +34,7 @@ export function focusedRepositoryHint(state: WorkbenchState): string | null {
 export interface OpenMissionCreateOptions {
   /** 설정에서 안내한 팀. 기존 초안의 선택이 우선한다. */
   templateId?: string;
+  groupId?: string;
   goal?: string | null;
   followUpOf?: string | null;
   /** 같은 목표로 여는 초안을 구분할 원본 ID. 후속 작업의 시작점으로 쓰지 않는다. */
@@ -49,6 +50,7 @@ export function openMissionCreate(repositoryPath?: string | null, options?: Open
   useWorkbenchStore.getState().openModal({
     kind: "mission-create",
     repositoryPath: path,
+    ...(options?.groupId !== undefined ? { groupId: options.groupId } : {}),
     ...(options?.templateId ? { templateId: options.templateId } : {}),
     ...(goal === null ? {} : { goal }),
     ...(followUpOf === null ? {} : { followUpOf }),

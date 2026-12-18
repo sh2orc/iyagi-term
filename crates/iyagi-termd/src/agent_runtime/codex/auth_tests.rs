@@ -113,7 +113,15 @@ impl ProtocolPeer for AuthPeer {
                 json!({"type":"apiKey"})
             }
             "account/read" => {
-                json!({"account":{"type":if self.fault=="account" {"wrong-auth"} else if self.scope.ephemeral {"apiKey"} else {"chatgpt"}},"requiresOpenaiAuth":self.fault!="no_auth"})
+                let refresh = message["params"]["refreshToken"] == true;
+                if refresh {
+                    assert!(!self.scope.ephemeral && matches!(self.fault, "refresh" | "missing"));
+                }
+                if self.fault == "missing" || (self.fault == "refresh" && !refresh) {
+                    json!({"account":null,"requiresOpenaiAuth":true})
+                } else {
+                    json!({"account":{"type":if self.fault=="account" {"wrong-auth"} else if self.scope.ephemeral {"apiKey"} else {"chatgpt"}},"requiresOpenaiAuth":self.fault!="no_auth"})
+                }
             }
             "model/list" => json!({"data":[{"id":"fake-model","model":"fake-model"}]}),
             "thread/start" => {
@@ -343,6 +351,20 @@ async fn auth_guards_block_keys_or_prompts_at_the_correct_boundary() {
             "config/read",
             false,
         ),
+        (
+            AuthRoute::Subscription,
+            "refresh",
+            None,
+            "turn/start",
+            false,
+        ),
+        (
+            AuthRoute::Subscription,
+            "missing",
+            Some(MissionErrorCode::AuthRequired),
+            "account/read",
+            false,
+        ),
         (AuthRoute::Subscription, "ok", None, "turn/start", false),
         (AuthRoute::ApiKey, "ok", None, "turn/start", true),
     ] {
@@ -386,6 +408,10 @@ async fn auth_guards_block_keys_or_prompts_at_the_correct_boundary() {
             }
             (None, AdapterEvent::Result { .. }) => {}
             (expected, event) => panic!("{fault}: expected {expected:?}, got {event:?}"),
+        }
+        if matches!(fault, "refresh" | "missing") {
+            let sent = peer.sent.lock().unwrap();
+            assert_eq!(sent.iter().filter(|m| *m == "account/read").count(), 2);
         }
         assert_eq!(
             peer.sent.lock().unwrap().last().map(String::as_str),
@@ -449,6 +475,11 @@ fn prepared_argv_isolates_the_run_from_the_shared_daemon() {
     let mut start = run(AuthRoute::Subscription);
     start.binding.program = supported.to_string_lossy().into();
     let launch = AuthLaunch::prepare(&start, None, dir.path()).unwrap();
+    assert!(std::env::split_paths(&launch.environment["PATH"]).any(|p| p == dir.path()));
+    assert_eq!(
+        crate::agent_runtime::detection::DetectionEnv::current().codex_dir(),
+        Some(launch.scope.home.clone())
+    );
     assert_eq!(launch.argv.first().map(String::as_str), Some("--no-daemon"));
     assert_eq!(launch.argv.get(1).map(String::as_str), Some("app-server"));
 

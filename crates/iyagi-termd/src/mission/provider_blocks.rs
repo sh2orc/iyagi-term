@@ -1,5 +1,6 @@
 //! A provider `blocked` result ends its Run successfully but leaves the Task
-//! waiting for a person. Every such Run gets one current Recovery decision so
+//! waiting for a resolution. Automatic missions may first send an implementation
+//! dead end to the Lead. Other blocks get one current Recovery decision so
 //! the mission never stalls silently. Answers reuse the existing retry,
 //! reassignment, and Lead planning paths; attempt, start, time, binding, and
 //! capability rules are checked again when the answer is committed.
@@ -238,6 +239,31 @@ impl MissionService {
         }
     }
 
+    // Never answer a user decision or enlarge a budget. The normal scheduler
+    // checks the Lead's capabilities and remaining cost again at dispatch.
+    fn automatic_replan_cycle(&self, snapshot: &MissionEntities) -> Option<u32> {
+        let mission = &snapshot.mission;
+        if mission.state != MissionState::Running
+            || mission.phase != Phase::Implementing
+            || !mission.policy.allow_automatic_plan_apply
+            || mission.automatic_start_count >= mission.policy.max_automatic_starts
+            || self.effective_active_time(mission) >= mission.policy.active_time_limit_ms
+            || snapshot
+                .decisions
+                .iter()
+                .any(|d| d.state == DecisionState::Open && d.blocking)
+        {
+            return None;
+        }
+        let cycle = snapshot
+            .tasks
+            .iter()
+            .map(|t| t.repair_cycle)
+            .max()
+            .unwrap_or(0);
+        (cycle < mission.policy.max_repair_cycles).then(|| cycle + 1)
+    }
+
     /// Durable projections decide, so a crash between the result commit and
     /// this decision recreates it. Repeated passes make no no-op revisions.
     pub(super) fn reconcile_provider_blocks(
@@ -288,6 +314,60 @@ impl MissionService {
                     continue;
                 }
                 let (code, report_ref) = self.blocked_report(snapshot, task, run);
+                if code == "implementation_dead_end"
+                    && matches!(
+                        task.kind,
+                        TaskKind::Implement | TaskKind::TestAuthor | TaskKind::Document
+                    )
+                    && report_ref.is_some()
+                {
+                    // Link the immutable result as a plan input. This survives a
+                    // restart and prevents replanning the same Run on every tick.
+                    let Some(result) = run.result_ref.as_ref() else {
+                        continue;
+                    };
+                    let previous = snapshot.tasks.iter().find(|plan| {
+                        plan.kind == TaskKind::Plan
+                            && plan.contract.input_artifact_ids.contains(&result.id)
+                    });
+                    // A stalled Lead has its own recovery path. Do not also
+                    // prompt the user for the original task while it owns it.
+                    if previous.is_some_and(|plan| !plan.state.is_terminal()) {
+                        continue;
+                    }
+                    if let Some(cycle) = self
+                        .automatic_replan_cycle(snapshot)
+                        .filter(|_| previous.is_none())
+                    {
+                        if lead_plan_in_progress(snapshot) {
+                            continue;
+                        }
+                        match self.prepare_alternative_plan(snapshot, task, run, None) {
+                            Ok(mut lead) => {
+                                lead.repair_cycle = cycle;
+                                lead.contract.input_artifact_ids.push(result.id.clone());
+                                entities.push(Entity::Task(Box::new(lead)));
+                                self.commit_actor(
+                                    mission,
+                                    "engine.automatic_replan",
+                                    entities,
+                                    vec![],
+                                )?;
+                                return Ok(true);
+                            }
+                            // If no safe plan can be scheduled, offer manual recovery.
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    MissionErrorCode::ModelUnavailable
+                                        | MissionErrorCode::PolicyDenied
+                                        | MissionErrorCode::CapabilityUnsupported
+                                        | MissionErrorCode::PlanLimit
+                                ) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
                 let document = json!({
                     "kind": "provider_blocked",
                     "version": 1,
@@ -400,87 +480,7 @@ impl MissionService {
                 Ok(ProviderBlockAnswer::Retry(Box::new(next)))
             }
             REPLAN if task.kind != TaskKind::Plan => {
-                let binding = snapshot
-                    .mission
-                    .role_bindings
-                    .iter()
-                    .find(|r| r.role == Role::Lead)
-                    .map(|r| r.primary_binding_id.clone())
-                    .ok_or_else(|| {
-                        reason(
-                            MissionErrorCode::ModelUnavailable,
-                            "lead_missing",
-                            "the mission has no Lead binding",
-                        )
-                    })?;
-                if lead_plan_in_progress(snapshot) {
-                    return Err(reason(
-                        MissionErrorCode::InvalidState,
-                        "lead_plan_in_progress",
-                        "the Lead is already planning; wait for that plan or send it a message",
-                    ));
-                }
-                if snapshot.tasks.len() >= self.limits.max_tasks_per_mission
-                    || snapshot.mission.plan_revision >= self.limits.max_plan_revisions
-                {
-                    return Err(reason(
-                        MissionErrorCode::PlanLimit,
-                        "plan_limit",
-                        "an alternative plan would exceed the mission's task or plan limit",
-                    ));
-                }
-                let (code, report_ref) = self.blocked_report(snapshot, task, run);
-                let report = report_ref
-                    .as_ref()
-                    .and_then(|reference| {
-                        self.artifacts
-                            .read_mission_body(
-                                &snapshot.mission.id,
-                                reference,
-                                self.limits.max_context_bytes,
-                            )
-                            .ok()
-                    })
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                let (report_text, report_truncated) = match report.as_deref() {
-                    Some(text) => {
-                        let (text, truncated) = bounded_text(text, MAX_EMBEDDED_BYTES / 2);
-                        (Some(text.to_string()), truncated)
-                    }
-                    None => (None, false),
-                };
-                let objective = workflow::store_artifact(
-                    &self.artifacts,
-                    &snapshot.mission.id,
-                    "application/json",
-                    json!({
-                        "kind": "provider_blocked_replan",
-                        "version": 1,
-                        "instruction": "An agent reported that the task below is blocked. Propose an alternative plan that still satisfies the original requirements: retire the blocked task with retire_task_ids and add replacement tasks linked with replacement_of, or return a question/blocked result if no safe alternative exists. Do not repeat the blocked approach unchanged. Stay within the mission's allowed roles, models, verification commands and workspace policy.",
-                        "blocked_task_id": task.id,
-                        "blocked_task_title": task.title,
-                        "blocked_run_id": run.id,
-                        "code": code,
-                        "report": report_text,
-                        "report_truncated": report_truncated,
-                        "user_instruction": instruction,
-                    })
-                    .to_string()
-                    .as_bytes(),
-                )?;
-                let mut lead = super::pipeline::task(
-                    &snapshot.mission,
-                    &snapshot.tasks,
-                    TaskKind::Plan,
-                    Some(Role::Lead),
-                    format!("Alternative plan for blocked task '{}'", task.title),
-                    objective,
-                    Some(binding.clone()),
-                );
-                lead.contract.verification_ids =
-                    snapshot.mission.policy.allowed_verification_ids.clone();
-                lead.state = TaskState::Ready;
-                self.validate_task_binding(&snapshot.mission, &lead, &binding)?;
+                let lead = self.prepare_alternative_plan(snapshot, task, run, instruction)?;
                 Ok(ProviderBlockAnswer::Replan(Box::new(lead)))
             }
             _ => Err(reason(
@@ -489,5 +489,95 @@ impl MissionService {
                 "choose one of the blocked task's recovery options",
             )),
         }
+    }
+
+    fn prepare_alternative_plan(
+        &self,
+        snapshot: &MissionEntities,
+        task: &Task,
+        run: &Run,
+        instruction: Option<&str>,
+    ) -> Result<Task, MissionRpcError> {
+        let binding = snapshot
+            .mission
+            .role_bindings
+            .iter()
+            .find(|r| r.role == Role::Lead)
+            .map(|r| r.primary_binding_id.clone())
+            .ok_or_else(|| {
+                reason(
+                    MissionErrorCode::ModelUnavailable,
+                    "lead_missing",
+                    "the mission has no Lead binding",
+                )
+            })?;
+        if lead_plan_in_progress(snapshot) {
+            return Err(reason(
+                MissionErrorCode::InvalidState,
+                "lead_plan_in_progress",
+                "the Lead is already planning; wait for that plan or send it a message",
+            ));
+        }
+        if snapshot.tasks.len() >= self.limits.max_tasks_per_mission
+            || snapshot.mission.plan_revision >= self.limits.max_plan_revisions
+        {
+            return Err(reason(
+                MissionErrorCode::PlanLimit,
+                "plan_limit",
+                "an alternative plan would exceed the mission's task or plan limit",
+            ));
+        }
+        let (code, report_ref) = self.blocked_report(snapshot, task, run);
+        let report = report_ref
+            .as_ref()
+            .and_then(|reference| {
+                self.artifacts
+                    .read_mission_body(
+                        &snapshot.mission.id,
+                        reference,
+                        self.limits.max_context_bytes,
+                    )
+                    .ok()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let (report_text, report_truncated) = match report.as_deref() {
+            Some(text) => {
+                let (text, truncated) = bounded_text(text, MAX_EMBEDDED_BYTES / 2);
+                (Some(text.to_string()), truncated)
+            }
+            None => (None, false),
+        };
+        let objective = workflow::store_artifact(
+            &self.artifacts,
+            &snapshot.mission.id,
+            "application/json",
+            json!({
+                "kind": "provider_blocked_replan",
+                "version": 1,
+                "instruction": "An agent reported that the task below is blocked. Propose an alternative plan that still satisfies the original requirements: retire the blocked task with retire_task_ids and add replacement tasks linked with replacement_of, or return a question/blocked result if no safe alternative exists. Do not repeat the blocked approach unchanged. Stay within the mission's allowed roles, models, verification commands and workspace policy.",
+                "blocked_task_id": task.id,
+                "blocked_task_title": task.title,
+                "blocked_run_id": run.id,
+                "code": code,
+                "report": report_text,
+                "report_truncated": report_truncated,
+                "user_instruction": instruction,
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        let mut lead = super::pipeline::task(
+            &snapshot.mission,
+            &snapshot.tasks,
+            TaskKind::Plan,
+            Some(Role::Lead),
+            format!("Alternative plan for blocked task '{}'", task.title),
+            objective,
+            Some(binding.clone()),
+        );
+        lead.contract.verification_ids = snapshot.mission.policy.allowed_verification_ids.clone();
+        lead.state = TaskState::Ready;
+        self.validate_task_binding(&snapshot.mission, &lead, &binding)?;
+        Ok(lead)
     }
 }

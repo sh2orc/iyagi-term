@@ -40,6 +40,7 @@ import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import { WorkspaceCleanup, useWorkspaceUsage } from "./WorkspaceCleanup";
 import { formatStorageSize } from "./workspaceUsage";
 import { FLEET_PAGE_SIZE, MissionFleet } from "./MissionFleet";
+import { MissionMap } from "./MissionMap";
 import { MissionBatch } from "./MissionBatch";
 import { useMissionUiStore } from "./uiStore";
 import "./missionList.css";
@@ -171,6 +172,9 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     setQuery(value);
     if (fleet) setFleetPage(0);
   };
+  // Page changes only replace the six live cards. Keep the all-pages map stable.
+  const currentPage = useRef(fleetPage);
+  useLayoutEffect(() => { currentPage.current = fleetPage; }, [fleetPage]);
   const criteria = useRef({ query, filter, sort });
   useLayoutEffect(() => { criteria.current = { query, filter, sort }; }, [query, filter, sort]);
   useLayoutEffect(() => {
@@ -502,6 +506,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   }, [grouped, fleet, refresh, reconnects]);
 
   const openMission = useCallback((mission: Mission): void => {
+    const fleetPage = currentPage.current;
     const source = useWorkbenchStore.getState().activeTabId;
     const scrollTop = searchRef.current?.closest('[role="dialog"]')?.scrollTop;
     const tabId = openMissionTabAndSync(mission.id, mission.title);
@@ -519,9 +524,11 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
       });
     }
     const { query, filter, sort } = criteria.current;
+    const workbench = useWorkbenchStore.getState();
+    if (workbench.missionCreate) workbench.closeMissionCreate();
     rememberMissionList(tabId, source, query, filter, fleetPage, sort, scrollTop);
     onClose();
-  }, [onClose, t, fleetPage]);
+  }, [onClose, t]);
 
   const archivedRows = useCallback(() => Array.from(searchRef.current?.closest(".mission-list-dialog")
     ?.querySelectorAll<HTMLElement>(".group-archived .mission-list-rows:not([hidden]) .mission-list-row:not([hidden])") ?? []), []);
@@ -631,6 +638,10 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     setRowState(mission.id, null);
     void Promise.all([load("active"), load("archived")]);
   }, [load, setRowState]);
+
+  const createInGroup = useCallback((groupId?: string, path?: string) => {
+    openMissionCreate(path ?? focusedRepositoryHint(useWorkbenchStore.getState()), { groupId: groupId ?? "" });
+  }, []);
 
   const newMission = (): void => {
     // 새 대화상자가 이 목록을 대신한다(modal은 하나).
@@ -881,6 +892,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   return (
     <div
       className="mission-list-dialog"
+      data-fleet={fleet || undefined}
       data-testid="mission-list"
       onFocusCapture={event => {
         const button = event.target;
@@ -1119,6 +1131,11 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
             searchRef.current?.focus();
           }}>{t(emptyArchive ? "missions.list.backToAll" : restoreArchived ? "missions.list.showArchived" : "missions.list.resetFilters")}</button>
         )}
+        {fleet && (
+          <MissionMap missions={fleetMissions} cliByBinding={cliByBinding} onOpen={openMission}
+            filtered={filter !== "all" || !!needle} onCreate={entry.enabled && !entry.hidden ? createInGroup : undefined} />
+        )}
+        {fleet && pageMissions.length > 0 && <strong className="mission-group-details">{t("missions.groups.details")}</strong>}
         {fleet && pageMissions.length > 0 && <div className="mission-list-filters">
           {(["pause", "resume"] as const).map(action => {
             const eligible = pageMissions.filter(m => canToggle(m, action));

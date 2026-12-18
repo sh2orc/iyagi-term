@@ -45,6 +45,8 @@ import type { Mission } from "../../generated/Mission";
 import type { RepositoryInspectResult } from "../../generated/RepositoryInspectResult";
 import type { VerificationCommand } from "../../generated/VerificationCommand";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
+import { useMissionGroups } from "./groupStorage";
+import { MissionGroupPicker } from "./MissionGroups";
 import { OutlineEditor } from "./OutlineEditor";
 import { goalWithSteps, isEmptyStep, outlineRequirements, type OutlineProposal, type OutlineStep } from "./outline";
 import { MissionGuide } from "./MissionGuide";
@@ -69,7 +71,7 @@ import {
 } from "./errors";
 import { useI18n } from "../../i18n";
 import { MAX_MISSION_TABS, useWorkbenchStore } from "../../store/workbenchStore";
-import { useMissionStore } from "./store";
+import { openMissionTabAndSync, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { getMissionClient } from "./clientAccess";
 import { microsToDollars } from "./costs";
@@ -190,6 +192,7 @@ export interface MissionCreateProps {
   initialRepositoryPath?: string | null;
   /** 목표 입력의 초기값(후속 작업 초안·같은 목표로 새 작업). */
   initialGoal?: string | null;
+  initialGroupId?: string;
   initialTemplateId?: string;
   /** 이 작업의 확정 결과 위에서 시작하는 후속 작업(계약 E). */
   followUpOf?: string | null;
@@ -213,6 +216,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   });
   const [restoredDraft] = useState(() => useMissionCreateDraftStore.getState().claim(draftKey, draftOwner)
     ?? (retrySource ? retryDraft(retrySource, props.initialGoal ?? "") : null));
+  const groupStore = useMissionGroups();
+  const [groupId, setGroupId] = useState(props.initialGroupId ?? restoredDraft?.groupId ?? "");
+  useEffect(() => {
+    if (props.initialGroupId !== undefined) setGroupId(props.initialGroupId);
+  }, [props.initialGroupId]);
+  const activeGroup = groupStore.groups.some(group => group.id === groupId) ? groupId : "";
   const [repositoryPath, setRepositoryPath] = useState(restoredDraft?.repositoryPath ?? initialRepositoryPath);
   const [repository, setRepository] = useState<RepositoryInspectResult | null>(null);
   const [locationOpen, setLocationOpen] = useState(restoredDraft?.locationOpen ?? !initialRepositoryPath);
@@ -395,6 +404,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       unknownCost,
       allowNetwork,
       autoPlan,
+      groupId: activeGroup || undefined,
       createdMission: created,
       pendingCreate: created ? null : pendingCreate,
     };
@@ -423,6 +433,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     unknownCost,
     allowNetwork,
     autoPlan,
+    activeGroup,
     createdMission,
     pendingCreate,
   ]);
@@ -725,7 +736,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   };
 
   /** 시작까지 마친 작업의 탭을 열고 대화상자를 닫는다. */
-  const finishStarted = (mission: { id: string; title: string }) => {
+  const finishStarted = (mission: { id: string; title: string }, groupFailed = false) => {
     rememberCreated(null);
     useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
     const openMissionTab = useWorkbenchStore.getState().openMissionTab;
@@ -737,9 +748,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     // 탭이 열리지 않아도 시작 응답으로 목록을 갱신한다. 변경 이벤트는 누락될 수 있다.
     else void useMissionStore.getState().refreshSummaries();
     // 탭 상한으로 못 열었으면 상한 안내를 "만들었습니다"로 덮지 않는다 — 생성됨과 목록에서 여는 길을 한 토스트로.
-    useWorkbenchStore
-      .getState()
-      .setToast(tabId !== null ? t("missions.create.created") : t("missions.create.createdTabLimit", { count: MAX_MISSION_TABS }));
+    const notice = tabId !== null ? t("missions.create.created")
+      : t("missions.create.createdTabLimit", { count: MAX_MISSION_TABS });
+    useWorkbenchStore.getState().setToast(groupFailed ? notice + " · " + t("missions.groups.attachFailed") : notice);
     closeAfterSubmit.current();
   };
 
@@ -935,13 +946,15 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       // create 성공 → start. start 실패는 재시도 가능 상태로 남긴다(05 §3).
       const mission = { id: created.mission_id, revision: created.revision, title };
       rememberCreated(mission);
+      const groupFailed = !!activeGroup && !groupStore.attach(activeGroup, mission.id);
       const tabId = useWorkbenchStore.getState().openMissionTab(mission.id, mission.title);
       if (tabId !== null) {
         useMissionUiStore.getState().patchUi(mission.id, { startRequested: true, rightPane: "board" });
         void syncMission(mission.id);
         rememberCreated(null);
         useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
-        useWorkbenchStore.getState().setToast(`${t("missions.create.created")} · ${mission.title}`);
+        const notice = `${t("missions.create.created")} · ${mission.title}`;
+        useWorkbenchStore.getState().setToast(groupFailed ? notice + " · " + t("missions.groups.attachFailed") : notice);
         closeAfterSubmit.current();
         return;
       }
@@ -957,7 +970,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         handleStartFailure(mission, cause);
         return;
       }
-      finishStarted(mission);
+      finishStarted(mission, groupFailed);
     } catch (cause) {
       const error = describeError(t, cause);
       if (error.reasonCode === "base_changed") {
@@ -1308,6 +1321,15 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         setup={() => { if (confirmNavigation()) useWorkbenchStore.getState().openAutomation(); }}
       />}
 
+      {!startPending && <MissionGroupPicker store={groupStore} value={activeGroup}
+        change={setGroupId} disabled={submitting} onOpen={mission => {
+          if (openMissionTabAndSync(mission.id, mission.title) === null) return;
+          useMissionUiStore.getState().patchUi(mission.id, {
+            rightPane: "board", sheetOpen: false, observedPhase: mission.phase,
+          });
+          props.onClose();
+        }} />}
+
       <fieldset className="mission-plan-choice" disabled={submitting || startPending} aria-describedby={planHintId}>
         <legend>{t("missions.create.planMode")}</legend>
         <div>
@@ -1577,6 +1599,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             {templates?.length === 0 && <p className="muted">{t("missions.start.setup")}</p>}
             <QuickSetup client={quickSetupClient} compact onTeamCreated={onTeamCreated} onOpenCodeSetup={openSettings}
               missionTeam={{ template: selectedTemplate, requireReview, disabled: submitting || startPending,
+                autoAssign: autoPlan && templates?.length === 0 && !retrySource,
                 prepare: prepareRoles, onReady: setRolesReady, onHint: setRoleHint, onSave: saveRoleTeam, saving: savingTeam }}
               onOpenSettings={openSettings} />
           </div>

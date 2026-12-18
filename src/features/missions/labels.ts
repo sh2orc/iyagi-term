@@ -262,6 +262,7 @@ const BLOCKED_KEYS: Record<string, string> = {
   provider_rate_limited: "missions.blocked.providerRateLimited",
   transient_retry: "missions.blocked.transientRetry",
   plan_format_repair: "missions.blocked.planFormatRepair",
+  "provider_blocked:implementation_dead_end": "missions.blocked.technical",
   binding_missing: "missions.blocked.bindingMissing",
   binding_unavailable: "missions.blocked.bindingUnavailable",
   // 저장된 연결의 resource_policy가 범위 밖(디스패치) — capability_ 접두사 문장보다 먼저 본다.

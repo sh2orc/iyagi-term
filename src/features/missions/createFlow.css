@@ -220,24 +220,36 @@ p.mission-experimental-badge {
   justify-self: start;
 }
 
-/* The composer is part of the terminal layout, with no backdrop or focus trap. */
+/* Preserve the terminal's geometry while the workbench shows the composer. */
+.workbench-main:has(> .mission-create-sidebar) { position: relative; }
+.workbench-main:has(> .mission-create-sidebar) > .split-scroll { visibility: hidden; }
 .mission-create-sidebar {
   container: mission-composer / size;
-  flex: 0 0 clamp(300px, 30vw, 380px);
-  min-width: 0;
-  max-width: 100%;
-  min-height: 0;
+  position: absolute;
+  inset: 0;
   display: flex;
-  border-right: 1px solid var(--border);
-  background: var(--bg-panel);
+  justify-content: center;
+  box-sizing: border-box;
+  padding: clamp(12px, 3vh, 32px) clamp(12px, 3vw, 40px);
+  background-color: var(--bg-panel);
+  background-image:
+    radial-gradient(ellipse at top, color-mix(in srgb, var(--accent) 10%, transparent), transparent 70%),
+    radial-gradient(color-mix(in srgb, var(--fg-muted) 16%, transparent) .8px, transparent 1px);
+  background-size: 100% 100%, 18px 18px;
 }
 .mission-create-sidebar .mission-create {
   width: 100%;
-  max-width: none;
+  max-width: 880px;
   max-height: none;
   min-height: 0;
-  padding: 14px;
+  min-width: 0;
+  gap: 16px;
+  padding: 20px;
   box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 16px 48px color-mix(in srgb, #000 12%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--bg-panel)), var(--bg-panel) 180px);
   overscroll-behavior: contain;
   /* Tab 이동 시 하단에 고정된 안내와 작업 버튼 위로 입력 칸을 드러낸다. */
   scroll-padding-bottom: 7rem;
@@ -298,17 +310,6 @@ p.mission-experimental-badge {
   min-width: 0;
 }
 
-/* Keep the composer visually distinct from the terminal while using the active theme. */
-.mission-create-sidebar {
-  flex-basis: clamp(320px, 32vw, 420px);
-  background: var(--bg-panel);
-  box-shadow: 8px 0 24px color-mix(in srgb, #000 10%, transparent);
-}
-.mission-create-sidebar .mission-create {
-  gap: 16px;
-  padding: 20px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--bg-panel)), var(--bg-panel) 180px);
-}
 .mission-create-sidebar .mission-create-heading {
   align-items: center;
   gap: 12px;
@@ -517,14 +518,8 @@ p.mission-experimental-badge {
   .mission-create-team-help > summary { min-height: 24px; padding-block: 5px; }
   .mission-create-team-help > button.link { min-height: 24px; margin-top: 4px; }
   .mission-create-sidebar .mission-create { scroll-padding-top: 8px; }
-  .workbench-main:has(> .mission-create-sidebar) { flex-wrap: wrap; }
-  .mission-create-sidebar {
-    flex-basis: 100%;
-    height: clamp(55%, 310px, 100%);
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .workbench-main:has(> .mission-create-sidebar) > .split-scroll { flex-basis: 100%; height: clamp(0px, 100% - 310px, 45%); }
+  .mission-create-sidebar { padding: 0; }
+  .mission-create-sidebar .mission-create { border: 0; border-radius: 0; }
 }
 
 /* Keep the role and the chosen CLI together even in a narrow creation sidebar. */
@@ -642,3 +637,20 @@ p.mission-experimental-badge {
 .mission-role-save input { flex: 1 1 120px; min-width: 0; }
 .mission-role-save button, .mission-role-save input { min-height: 34px; box-sizing: border-box; }
 .mission-role-save > p.muted { margin-block: 6px; }
+
+.mission-role-preview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 6px;
+}
+.mission-role-preview > div {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg));
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.mission-role-preview span { color: var(--fg-muted); }

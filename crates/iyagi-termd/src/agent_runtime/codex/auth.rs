@@ -125,6 +125,12 @@ impl AuthLaunch {
                 environment.insert(name.into(), value);
             }
         }
+        // Match the installation probe when a GUI launch omitted the CLI's
+        // Node installation from PATH. Do not import the shell's other variables.
+        if let Some(path) = term_integrations::system::path_env_for(Path::new(&run.binding.program))
+        {
+            environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+        }
         // Root flags must precede the subcommand: the isolation prefix keeps
         // this workload off the user's shared codex background daemon, so a
         // force stop can never take that daemon down with the run.
@@ -236,17 +242,21 @@ impl AuthLaunch {
                     return Err(invalid("Codex subscription uses its managed login; API connection references are not accepted"));
                 }
                 let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-                let user_home = std::env::var(home_key)
-                    .map_err(|_| invalid("Codex managed login home is unavailable"))?;
-                let home = std::env::var_os("CODEX_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| Path::new(&user_home).join(".codex"));
-                if !home.is_absolute() {
-                    return Err(invalid("Codex managed login home must be absolute"));
-                }
+                // Use the same non-empty overrides and platform home fallback as
+                // discovery, including GUI launches with only one home variable.
+                let detected = crate::agent_runtime::detection::DetectionEnv::current();
+                let home = detected
+                    .codex_dir()
+                    .ok_or_else(|| invalid("Codex managed login home must be absolute"))?;
+                let user_home = detected
+                    .home
+                    .as_deref()
+                    .filter(|path| path.is_absolute())
+                    .and_then(Path::to_str)
+                    .ok_or_else(|| invalid("Codex managed login home is unavailable"))?;
                 // Keep the official shared credential/cache location. We do
                 // not copy OAuth tokens or change the user's login method.
-                environment.insert(home_key.into(), user_home);
+                environment.insert(home_key.into(), user_home.to_owned());
                 if let Ok(value) = std::env::var(if cfg!(windows) { "HOME" } else { "USERPROFILE" })
                 {
                     environment.insert(

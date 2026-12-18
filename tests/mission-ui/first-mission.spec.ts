@@ -84,8 +84,9 @@ test("팀이 없는 첫 실행에서 작성 화면의 빠른 설정으로 팀을
   const goal = form.getByTestId("create-goal");
   const submit = form.getByTestId("create-submit");
   await goal.fill("첫 작업으로 검색 결과를 정렬해 주세요.");
-  await expect(form.getByTestId("create-submit-reason")).toHaveText("CLI 자동 배치 또는 역할별 선택을 완료하세요.");
-  await expect(submit).toBeDisabled();
+  await expect(form.getByTestId("auto-cli-team")).toContainText("Codex");
+  await expect(form.getByTestId("auto-cli-team")).toContainText("Claude Code");
+  await expect(submit).toBeEnabled();
   const location = form.getByTestId("create-location");
   if (!await location.evaluate(el => (el as HTMLDetailsElement).open)) await location.locator("summary").press("Enter");
   await form.getByTestId("create-repo").fill("/repo");
@@ -131,7 +132,7 @@ test("뒤로 가기와 새로고침 후 입력을 복원하고 생성한 작업�
     await expect(field("quick-setup")).toBeVisible();
   }
   await field("plan-auto").check();
-  await page.getByTestId("assign-clis").press("Enter");
+  await page.getByTestId("edit-cli-team").press("Enter");
   await expect(page.getByTestId("assign-lead").locator("option:checked")).toContainText("Codex");
   await expect(page.getByTestId("assign-builder").locator("option:checked")).toContainText("Claude Code");
   await expect(field("submit")).toBeEnabled();

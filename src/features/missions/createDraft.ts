@@ -34,6 +34,7 @@ export interface MissionCreateDraft {
   outlineTemplateName?: string;
   proposal?: OutlineProposal | null;
   undo?: OutlineUndo | null;
+  groupId?: string;
   templateId: string | null;
   reviewChoice: boolean | null;
   requirements: RequirementDraft[];
@@ -130,6 +131,7 @@ function reloadDraft(draft: MissionCreateDraft): MissionCreateDraft {
     goal: safeInput(draft.goal), steps, requirements,
     locationOpen: draft.locationOpen === true,
     includeUncommitted: draft.includeUncommitted === true,
+    groupId: safeInput(draft.groupId ?? "") || undefined,
     templateId: safeInput(draft.templateId ?? "") || null,
     reviewChoice: typeof draft.reviewChoice === "boolean" ? draft.reviewChoice : null,
     maxParallel: Number.isInteger(draft.maxParallel) ? draft.maxParallel : 4,

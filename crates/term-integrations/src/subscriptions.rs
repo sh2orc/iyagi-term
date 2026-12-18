@@ -172,7 +172,8 @@ const CODEX_FAILURE_TTL: Duration = Duration::from_secs(30 * 60);
 /// 파일로 보강하므로(매번 새로 읽는다) 길게 둘 필요가 없다.
 const CLAUDE_TTL: Duration = Duration::from_secs(5 * 60);
 
-static CODEX_USAGE: ProbeSlot<ProviderUsage> = tokio::sync::Mutex::const_new(None);
+static CODEX_USAGE: ProbeSlot<(ProviderUsage, Option<SystemTime>)> =
+    tokio::sync::Mutex::const_new(None);
 
 /// 캐시된 결과가 `ttl` 안이면 그대로, 아니면 `probe`를 돌려 새로 담는다.
 /// `force`는 캐시를 건너뛰지만, 이 호출이 잠금을 기다리는 동안 다른 호출이
@@ -209,11 +210,43 @@ fn codex_ttl(usage: &ProviderUsage) -> Duration {
     }
 }
 
+// A terminal login may land during the 30-minute negative cache window.
+// Observe the file timestamp only. The CLI remains the authority on login.
+fn codex_login_stamp() -> Option<SystemTime> {
+    let path = crate::codex_hooks::codex_hooks_path()
+        .ok()?
+        .with_file_name("auth.json");
+    if !path.is_absolute() {
+        return None;
+    }
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn codex_cache_ttl(
+    usage: &ProviderUsage,
+    saved: Option<SystemTime>,
+    current: Option<SystemTime>,
+) -> Duration {
+    if usage.reason_code == Some("subscription_login_required") && saved != current {
+        Duration::ZERO
+    } else {
+        codex_ttl(usage)
+    }
+}
+
 async fn read_codex(force: bool) -> ProviderUsage {
-    cached_probe(&CODEX_USAGE, force, codex_ttl, || async {
-        probe_codex(agent_program("codex", &CODEX_PATH).await).await
-    })
+    let stamp = codex_login_stamp();
+    cached_probe(
+        &CODEX_USAGE,
+        force,
+        |(usage, saved)| codex_cache_ttl(usage, *saved, stamp),
+        || async {
+            let usage = probe_codex(agent_program("codex", &CODEX_PATH).await).await;
+            (usage, stamp)
+        },
+    )
     .await
+    .0
 }
 
 async fn probe_codex(program: Option<String>) -> ProviderUsage {
@@ -1195,6 +1228,22 @@ mod tests {
     }
 
     /// Codex 실패(로그인 필요 등)는 성공보다 오래(30분) 재사용한다.
+    #[test]
+    fn terminal_login_invalidates_only_a_cached_missing_subscription() {
+        let login = ProviderUsage::error("codex", "Codex", "subscription_login_required");
+        let stamp = Some(UNIX_EPOCH);
+        assert_eq!(codex_cache_ttl(&login, None, stamp), Duration::ZERO);
+        assert_eq!(codex_cache_ttl(&login, stamp, stamp), CODEX_FAILURE_TTL);
+        assert_eq!(
+            codex_cache_ttl(&usage("ready"), None, stamp),
+            CODEX_READY_TTL
+        );
+        assert_eq!(
+            codex_cache_ttl(&usage("error"), None, stamp),
+            CODEX_FAILURE_TTL
+        );
+    }
+
     #[test]
     fn codex_failures_are_cached_longer_than_results() {
         assert_eq!(codex_ttl(&usage("ready")), Duration::from_secs(5 * 60));

@@ -108,7 +108,7 @@ impl DetectionEnv {
         }
     }
 
-    fn codex_dir(&self) -> Option<PathBuf> {
+    pub(super) fn codex_dir(&self) -> Option<PathBuf> {
         self.override_or_home(self.codex_home.as_deref(), ".codex")
     }
 

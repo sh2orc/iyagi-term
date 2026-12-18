@@ -82,6 +82,7 @@ interface ActionStatus { route: string; tone: Tone; message: Message }
 
 export type PrepareRoles = () => Promise<TeamTemplate["role_bindings"] | null>;
 interface MissionTeamProps {
+  autoAssign?: boolean;
   template?: TeamTemplate | null;
   requireReview: boolean;
   disabled: boolean;
@@ -498,7 +499,7 @@ type TeamOption = {
   source: { saved: Binding } | { route: SetupRoute; model: string; consent: string | null };
 };
 
-function MissionTeamPicker({ client, routes, keys, runtimes, template, requireReview, disabled, checking, prepare, onReady, onHint, onSave, saving }:
+function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssign, requireReview, disabled, checking, prepare, onReady, onHint, onSave, saving }:
   MissionTeamProps & { client: DaemonClient; routes: SetupRoute[]; keys: Record<KeyStore, boolean | null>;
     runtimes: DetectedRuntime[]; checking: boolean }) {
   const { t } = useI18n();
@@ -507,6 +508,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, requireRe
   const [teamName, setTeamName] = useState("");
   const saveButton = useRef<HTMLButtonElement>(null);
   const [picks, setPicks] = useState<Partial<Record<Role, string>>>({});
+  const [customizing, setCustomizing] = useState(false);
   const [previous, setPrevious] = useState<typeof picks | null>(null);
   const [consent, setConsent] = useState("");
   const [error, setError] = useState("");
@@ -580,9 +582,10 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, requireRe
     const next = selects.find(select => !select.value && select.required)
       ?? editor.current.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? selects[0];
     next?.focus();
-  }, [picks]);
+  }, [picks, customizing]);
   const update = (next: typeof picks, undo = false) => {
     restoreFocus.current = !!editor.current?.contains(document.activeElement);
+    setCustomizing(true);
     setPrevious(undo ? null : picks);
     setPicks(next);
     setConsent("");
@@ -609,17 +612,32 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, requireRe
   for (const { choice } of assignments) {
     if (choice) distribution.set(choice.runtime, (distribution.get(choice.runtime) ?? 0) + 1);
   }
-  const distribute = () => {
+  const distribute = (verifiedOnly: boolean) => {
     const next = { ...picks };
     const load = new Map(distribution);
-    for (const [role, candidates] of unassigned.sort((a, b) => a[1].length - b[1].length)) {
+    const eligible = unassigned.map(([role, options]) => [role, verifiedOnly
+      ? options.filter(({ source }) => "route" in source && !source.consent && source.route.detected.login === "found")
+      : options] as const);
+    for (const [role, candidates] of eligible.sort((a, b) => a[1].length - b[1].length)) {
+      if (!candidates.length) continue;
       const pick = candidates.reduce((best, option) =>
         (load.get(option.runtime) ?? 0) < (load.get(best.runtime) ?? 0) ? option : best);
       next[role] = pick.id;
       load.set(pick.runtime, (load.get(pick.runtime) ?? 0) + 1);
     }
-    update(next);
+    return next;
   };
+
+  // Suggest only complete, verified assignments. No network probe, binding write or
+  // template save happens here. A clear or manual edit always wins over detection.
+  useEffect(() => {
+    if (!autoAssign || template || checking || disabled || customizing || !canFill) return;
+    const next = distribute(true);
+    if (roles.every(role => role === "integrator" || next[role]) && roles.some(role => next[role] !== picks[role])) {
+      setPicks(next);
+    }
+  });
+  const compactTeam = autoAssign && !customizing && complete && !risks.length && !error;
 
   // Only the mission owns this mapping. A shared model is checked once, then checked for every assigned role.
   useImperativeHandle(prepare, () => !ready ? null : async () => {
@@ -669,15 +687,23 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, requireRe
   return <div ref={editor} className="mission-role-picker" data-testid="mission-role-picker">
     <div className="mission-role-picker-head">
       <strong>{t("missions.teamPicker.title")}</strong>
-      {(canFill || !hasPicks) && <button type="button" data-testid="assign-clis" disabled={locked || !canFill}
-        onClick={distribute}>{t(hasPicks ? "missions.teamPicker.fill" : "missions.teamPicker.auto")}</button>}
-      {!canFill && complete && <span>✓ {t("missions.teamPicker.assigned")}</span>}
+      {compactTeam && <button type="button" disabled={locked} data-testid="edit-cli-team"
+        onClick={() => { restoreFocus.current = true; setCustomizing(true); }}>{t("missions.teamPicker.edit")}</button>}
+      {!compactTeam && (canFill || !hasPicks) && <button type="button" data-testid="assign-clis" disabled={locked || !canFill}
+        onClick={() => update(distribute(false))}>{t(hasPicks ? "missions.teamPicker.fill" : "missions.teamPicker.auto")}</button>}
+      {!compactTeam && !canFill && complete && <span>✓ {t("missions.teamPicker.assigned")}</span>}
     </div>
     {template && !hasPicks && Object.keys(templatePicks).length > 0 &&
       <button type="button" className="mission-role-copy" disabled={locked} onClick={() => update(templatePicks)}>
         {t("missions.teamPicker.copy", { team: template.label })}
       </button>}
-    {(hasPicks || previous) && <div className="mission-role-mix">
+    {compactTeam && <div className="mission-role-preview" data-testid="auto-cli-team">
+      {selected.map(option => <div key={option.id}>
+        <strong>{option.label}</strong>
+        <span>{assignments.filter(item => item.choice === option).map(item => roleLabel(t, item.role)).join(" · ")}</span>
+      </div>)}
+    </div>}
+    {!compactTeam && (hasPicks || previous) && <div className="mission-role-mix">
       {[...distribution].map(([runtime, count]) =>
         <span key={runtime} data-cli={runtime}>{runtimeNames[runtime]} <b>× {count}</b></span>)}
       {hasPicks && <button type="button" className="link" disabled={locked} onClick={() => update({})}>
@@ -687,7 +713,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, requireRe
         {t("missions.teamPicker.undo")}
       </button>}
     </div>}
-    {roles.map(role => {
+    {!compactTeam && roles.map(role => {
       const options = available(role);
       const current = options.find(option => option.id === picks[role]);
       const shortcuts = defaults.get(role) ?? [];
@@ -717,7 +743,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, requireRe
         </select>
       </div>;
     })}
-    {!hint && <p className="muted" role="status">{selected.length
+    {!compactTeam && !hint && <p className="muted" role="status">{selected.length
       ? t("missions.teamPicker.summary")
       : t("missions.teamPicker.hint")}</p>}
     {risks.length > 0 && <div className="mission-quick-setup-experimental">

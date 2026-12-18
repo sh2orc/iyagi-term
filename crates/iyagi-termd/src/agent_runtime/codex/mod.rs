@@ -1457,11 +1457,27 @@ impl Engine {
             }
         }
 
-        // (3) account/read — auth stays codex-owned; we only observe.
+        // (3) account/read — credentials stay in the official CLI store.
         let account_id = self.shared.next_id();
-        let Some(response) = self.request(account_id, "account/read", json!({})) else {
+        let Some(mut response) = self.request(account_id, "account/read", json!({})) else {
             return false;
         };
+        // Ask the managed CLI to refresh once before declaring a missing login.
+        // Never refresh an API-key account or replay a submitted turn.
+        if self.cfg.auth_route == AuthRoute::Subscription
+            && self.peer.auth_scope().is_some_and(|scope| !scope.ephemeral)
+            && response.get("error").is_none()
+            && response["result"]["requiresOpenaiAuth"] == true
+            && response["result"].get("account") == Some(&Value::Null)
+        {
+            let refresh_id = self.shared.next_id();
+            let Some(refreshed) =
+                self.request(refresh_id, "account/read", json!({"refreshToken": true}))
+            else {
+                return false;
+            };
+            response = refreshed;
+        }
         if response.get("error").is_some() {
             self.fail(MissionErrorCode::AuthRequired, "account/read was rejected");
             return false;

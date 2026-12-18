@@ -1,0 +1,217 @@
+.mission-group-tools, .mission-group-buttons, .mission-group-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mission-group-tools { margin-bottom: 12px; }
+.mission-group-tools > span { flex: 1 1 220px; color: var(--fg-muted); line-height: 1.5; }
+.mission-group-tools button, .mission-group-buttons button, .mission-group-picker button {
+  min-height: 32px;
+  border-radius: 8px;
+}
+.mission-group-clusters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.mission-group-cluster {
+  --tint: var(--accent);
+  padding: 12px;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--tint) 28%, var(--border));
+  border-radius: 14px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--tint) 7%, var(--bg-panel)), var(--bg-panel) 75%);
+}
+.mission-group-cluster[data-attention] { --tint: var(--warn); }
+.mission-group-head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.mission-group-ring {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.mission-group-ring b {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: inherit;
+  background: var(--bg-panel);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.mission-group-head > div, .mission-group-tree button > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.mission-group-head strong { font-size: 14px; }
+.mission-group-cluster :is(strong, small), .mission-group-choices :is(span, small) {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.mission-group-cluster small, .mission-group-choices small {
+  margin-top: 3px;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.mission-group-head button { font-size: 12px; min-height: 30px; }
+.mission-group-tree {
+  padding: 0 4px 4px 40px;
+  max-height: clamp(200px, 38vh, 480px);
+  overflow: auto;
+}
+.mission-group-tree:empty { display: none; }
+.mission-group-tree button {
+  --signal: var(--fg-muted);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  width: 100%;
+  text-align: start;
+  padding: 9px 10px 9px 14px;
+  min-height: 42px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  font-size: 12px;
+  color: var(--fg);
+}
+.mission-group-tree button::before, .mission-group-tree button::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+.mission-group-tree button::before {
+  inset: -10px 100% -10px -21px;
+  border-left: 1px solid color-mix(in srgb, var(--tint) 46%, var(--border));
+  background: linear-gradient(var(--border), var(--border)) center / 100% 1px no-repeat;
+}
+.mission-group-tree button:last-child::before {
+  bottom: 50%;
+  border-bottom: 1px solid color-mix(in srgb, var(--tint) 46%, var(--border));
+  border-bottom-left-radius: 8px;
+  background: none;
+}
+.mission-group-tree button::after {
+  left: -5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--signal);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--signal) 14%, transparent);
+}
+.mission-group-tree button[data-state="running"] { --signal: var(--accent); }
+.mission-group-tree button[data-state="decision"], .mission-group-tree button[data-state="acceptance"] { --signal: var(--warn); }
+.mission-group-tree button[data-state="failed"] { --signal: var(--danger); }
+.mission-group-tree b {
+  max-width: 42%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--signal);
+}
+.mission-group-tree button:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--signal) 10%, var(--bg-raised));
+  border-color: var(--signal);
+}
+.mission-group-add {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  font-size: 12px;
+  min-height: 32px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 8px;
+  background: transparent;
+}
+.mission-group-picker {
+  flex: none;
+  margin: 0;
+  padding: 10px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  align-items: end;
+  font-size: 12px;
+}
+.mission-group-picker > label { flex: 1 1 200px; min-width: 0; font-weight: 600; }
+.mission-group-picker select { display: block; margin-top: 6px; }
+.mission-group-editor {
+  flex: 1 1 100%;
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  margin-bottom: 12px;
+  background: var(--bg-panel);
+  border-radius: 12px;
+  border: 1px solid var(--accent);
+}
+.mission-group-picker select, .mission-group-editor input[type="text"] {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+}
+.mission-group-editor p { margin: 0; }
+.mission-group-editor [role="alert"] { color: var(--danger); }
+.mission-group-buttons { justify-content: flex-end; }
+.mission-group-buttons .link { margin-right: auto; color: var(--danger); }
+.mission-group-choices {
+  display: grid;
+  gap: 4px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  max-height: 28vh;
+  overflow: auto;
+}
+.mission-group-choices label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px;
+  min-width: 0;
+  background: var(--bg-raised);
+  border-radius: 7px;
+  cursor: pointer;
+}
+.mission-group-choices label:has(:checked) { background: color-mix(in srgb, var(--accent) 14%, var(--bg-raised)); }
+.mission-group-choices small { margin: 0 0 0 auto; max-width: 40%; }
+.mission-group-details { margin-top: 6px; font-size: 13px; }
+.mission-group-picker .mission-group-clusters {
+  flex: 1 0 100%;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 8px;
+}
+.mission-group-picker .mission-group-cluster { padding: 8px; }
+.mission-group-picker .mission-group-tree { padding-left: 30px; }
+.mission-group-picker .mission-group-tree button::before { left: -11px; }
+.mission-group-picker .mission-group-tree button { min-height: 36px; padding-block: 6px; }
+.mission-group-tree small:empty { display: none; }
+@media (max-width: 620px) {
+  .mission-group-picker .mission-group-clusters {
+    display: flex;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+  }
+  .mission-group-picker .mission-group-cluster { flex: 1 0 80%; scroll-snap-align: start; }
+  .mission-group-tools button, .mission-group-add, .mission-group-picker button { min-height: 38px; }
+}

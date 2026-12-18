@@ -376,3 +376,72 @@ fn replan_waits_only_for_a_progressing_lead_plan_and_abandons_an_unfinished_inte
     assert_eq!(replanning, 1, "one new Lead plan");
     actor.shutdown();
 }
+
+#[test]
+fn automatic_technical_block_replans_once_and_reaches_verified_acceptance() {
+    let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+    let normal = factory(Arc::new(Mutex::new(vec![])));
+    let mut actor = rig.actor(Arc::new(move |run| {
+        let ctx = context(run);
+        let tasks = ctx["tasks"].as_array().unwrap();
+        if ctx["task_kind"] == "implement" && ctx["task_contract"]["allowed_paths"][0] == "api.txt"
+        {
+            let task = tasks.iter().find(|t| t["id"] == ctx["task_id"]).unwrap();
+            if task["replacement_of"].is_null() {
+                assert!(run.prompt_stdin.contains("implementation_dead_end"));
+                return Ok(scripted(script(ProviderResult::Blocked {
+                    code: "implementation_dead_end".into(),
+                    report_text: "The old helper is missing. Use the local parser.".into(),
+                })));
+            }
+        }
+        if ctx["task_kind"] == "plan" && ctx["plan_revision"] != 0 {
+            let objective: Value =
+                serde_json::from_str(ctx["objective"].as_str().unwrap()).unwrap();
+            assert_eq!(objective["kind"], "provider_blocked_replan");
+            assert!(objective["user_instruction"].is_null());
+            assert!(objective["report"]
+                .as_str()
+                .unwrap()
+                .contains("local parser"));
+            let old = tasks
+                .iter()
+                .find(|t| t["id"] == objective["blocked_task_id"])
+                .unwrap();
+            let replacement = serde_json::from_value(json!({
+                "local_key":"api_repair", "title":"Use the local parser",
+                "kind":old["kind"], "role":old["role"], "required":true,
+                "parent_key":null, "depends_on_keys":[], "objective_text":"Use the local parser.",
+                "requirement_ids":old["contract"]["requirement_ids"], "input_artifact_ids":[],
+                "allowed_paths":old["contract"]["allowed_paths"],
+                "expected_outputs":old["contract"]["expected_outputs"],
+                "verification_ids":old["contract"]["verification_ids"], "specialty":null,
+                "binding_id":old["binding_id"], "replacement_of":old["id"]
+            }))
+            .unwrap();
+            return Ok(scripted(script(ProviderResult::Plan {
+                based_on_plan_revision: ctx["plan_revision"].as_u64().unwrap() as u32,
+                tasks: vec![replacement],
+                retire_task_ids: vec![serde_json::from_value(old["id"].clone()).unwrap()],
+                rationale_text: "Use a local alternative within the existing scope.".into(),
+            })));
+        }
+        normal(run)
+    }));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.mission.open_decision_count, 0);
+    assert!(!snapshot.decisions.iter().any(is_blocked_decision));
+    assert_eq!(
+        snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.kind == TaskKind::Plan)
+            .count(),
+        2
+    );
+    assert!(snapshot.tasks.iter().any(|t| {
+        t.replacement_of.is_some() && t.repair_cycle == 1 && t.state == TaskState::Succeeded
+    }));
+    actor.shutdown();
+}

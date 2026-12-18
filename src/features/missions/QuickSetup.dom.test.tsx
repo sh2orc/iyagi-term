@@ -1228,7 +1228,7 @@ it("새 작업의 혼합 팀 저장을 재시도해도 팀 하나만 선택하�
     await flushAsync();
     const goal = ui.container.querySelector<HTMLTextAreaElement>("[data-testid=create-goal]")!;
     setValue(goal, "검색 오류 수정");
-    click(ui.container.querySelector("[data-testid=assign-clis]"));
+    expect(ui.container.querySelector("[data-testid=auto-cli-team]")).not.toBeNull();
     click(ui.container.querySelector(".mission-role-save summary"));
     const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=role-team-save]")!;
     expect(button.disabled).toBe(true);
@@ -1257,4 +1257,28 @@ it("새 작업의 혼합 팀 저장을 재시도해도 팀 하나만 선택하�
     client.dispose();
     useWorkbenchStore.setState(previous);
   }
+});
+
+it("자율 진행은 로그인 기록과 지원 역할이 있는 CLI만 제안하고 직접 비운 배치를 복원하지 않는다", async () => {
+  const { client, stub } = stubClient({ runtimes: [
+    detected({ runtime: "codex", configured_model_id: "gpt-5.5", verified_roles: allRoles }),
+    detected({ runtime: "claude", configured_model_id: "sonnet", grade: "verified_locally", login: "unknown" }),
+  ] });
+  const prepare: { current: PrepareRoles | null } = { current: null };
+  const handle = renderUi(<QuickSetup client={client} compact
+    missionTeam={{ autoAssign: true, requireReview: true, disabled: false, prepare, onReady: vi.fn() }} />);
+  try {
+    await flushAsync();
+    const preview = handle.container.querySelector("[data-testid=auto-cli-team]")!;
+    expect(preview.textContent).toContain("Codex");
+    expect(preview.textContent).not.toContain("Claude Code");
+    expect(prepare.current).not.toBeNull();
+    click(handle.container.querySelector("[data-testid=edit-cli-team]"));
+    click(button(handle.container, "missions.teamPicker.clear"));
+    await flushAsync();
+    expect(prepare.current).toBeNull();
+    expect(handle.container.querySelector<HTMLSelectElement>("[data-testid=assign-lead]")!.value).toBe("");
+    expect(stub.bindingSave).not.toHaveBeenCalled();
+    expect(stub.bindingProbe).not.toHaveBeenCalled();
+  } finally { handle.unmount(); }
 });

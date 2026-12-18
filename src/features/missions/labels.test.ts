@@ -62,10 +62,11 @@ describe("blockedReasonLabel", () => {
     ["cost_limit", "비용 한도 초과"],
     ["cost_something_new", "비용 정책 대기"],
     ["capability_scoped_write", "필요 기능 미검증"],
+    ["provider_blocked:implementation_dead_end", "다른 구현 방법 필요"],
     ["provider_blocked:needs_credentials", "AI가 진행 불가를 보고함"],
-    ["AuthRequired", "로그인 필요"],
+    ["AuthRequired", "모델 인증 확인"],
     ["Some(ProviderUnavailable)", "제공자 연결 불가"],
-    ["AUTH_REQUIRED", "로그인 필요"],
+    ["AUTH_REQUIRED", "모델 인증 확인"],
   ])("%s → %s", (code, label) => {
     expect(blockedReasonLabel(t, code)).toBe(label);
   });

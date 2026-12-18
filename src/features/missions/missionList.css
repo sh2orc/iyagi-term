@@ -365,3 +365,105 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   justify-content: center;
   gap: 12px;
 }
+
+/* The fleet has a cross-page map above the six live detail cards. */
+.modal[data-kind="mission-list"]:has(.mission-list-dialog[data-fleet]) {
+  width: min(1180px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: 90vh;
+  box-sizing: border-box;
+}
+.mission-list-dialog[data-fleet] { width: 100%; }
+.mission-list-dialog[data-fleet] .mission-fleet-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr));
+}
+.mission-map {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: radial-gradient(color-mix(in srgb, var(--fg-muted) 14%, transparent) .8px, transparent 1px)
+    0 0 / 14px 14px, var(--bg);
+  font-size: 12px;
+}
+.mission-map header, .mission-map-label, .mission-map-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mission-map header { flex-wrap: wrap; margin-bottom: 10px; }
+.mission-map header strong { font-size: 14px; }
+.mission-map header b { margin-inline-start: 5px; color: var(--accent); }
+.mission-map header div { display: flex; gap: 3px; }
+.mission-map header button { font-size: 12px; min-height: 28px; }
+.mission-map header button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+}
+.mission-map-clusters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 186px), 1fr));
+  gap: 8px;
+  max-height: max(148px, 32vh);
+  overflow: auto;
+  padding: 2px;
+}
+.mission-map [data-lane="action"] { --lane: var(--warn); }
+.mission-map [data-lane="working"] { --lane: var(--accent); }
+.mission-map [data-lane="waiting"] { --lane: var(--fg-muted); }
+.mission-map [data-lane="review"] { --lane: var(--ok); }
+.mission-map [data-lane="ended"], .mission-map [data-lane="repo"] { --lane: var(--fg-muted); }
+.mission-map-group {
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--lane) 40%, var(--border));
+  background: linear-gradient(155deg, color-mix(in srgb, var(--lane) 12%, var(--bg-panel)), var(--bg-panel));
+  border-radius: 10px;
+  padding: 8px;
+}
+.mission-map-label { color: var(--lane); margin: 0 3px 7px; }
+.mission-map-label b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.mission-map-nodes { display: flex; flex-wrap: wrap; gap: 4px; }
+.mission-map-nodes button {
+  display: flex;
+  flex: 1 1 144px;
+  min-width: 0;
+  min-height: 30px;
+  max-width: 100%;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 6px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 12px;
+}
+.mission-map-nodes i {
+  font: bold 10px/18px system-ui;
+  text-align: center;
+  flex: 0 0 18px;
+  color: var(--lane);
+  background: color-mix(in srgb, var(--lane) 16%, var(--bg));
+  border-radius: 50%;
+}
+.mission-map-nodes button:hover, .mission-map-nodes button:focus-visible {
+  outline: 2px solid var(--lane);
+  outline-offset: 0;
+}
+.mission-map-nodes button[data-lane="working"] i { box-shadow: 0 0 7px color-mix(in srgb, var(--lane) 42%, transparent); }
+.mission-map [data-dense] .mission-map-nodes button {
+  flex: 0 0 26px;
+  min-height: 26px;
+  padding: 3px;
+  border-radius: 50%;
+}
+.mission-map [data-dense] .mission-map-nodes span { display: none; }
+.mission-map-preview { flex-wrap: wrap; margin: 10px 3px 0; color: var(--fg-muted); }
+.mission-map-preview strong { color: var(--fg); }
+.mission-map-label strong, .mission-map-nodes span, .mission-map-preview > * {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}

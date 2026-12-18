@@ -250,7 +250,7 @@ export type ModalState =
    * repositoryPath는 패널을 연 자리의
    * 저장소 경로(초점 pane의 git 최상위 → cwd) — 있으면 입력을 채우고 곧바로 확인한다.
    */
-  | { kind: "mission-create"; templateId?: string; repositoryPath?: string | null; goal?: string | null; followUpOf?: string | null; sameGoalOf?: string | null }
+  | { kind: "mission-create"; groupId?: string; templateId?: string; repositoryPath?: string | null; goal?: string | null; followUpOf?: string | null; sameGoalOf?: string | null }
   /** AI 작업 목록(결정 필요·확정 대기·진행 중·끝남·보관됨) — 닫았던 작업 탭을 다시 연다. */
   | { kind: "mission-list" }
   | { kind: "notice"; message: string; detail?: string };
@@ -699,8 +699,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       // 단축키(붙여넣기·닫기·확대·분할)는 focusedLeafId를 따른다 — 이전 탭의
       // 숨은 pane을 계속 가리키면 입력이 보이지 않는 셸로 간다.
       const focusedLeafId = focusWithinTab(s.tabs, tabId, preferredLeafId ?? s.focusedLeafId);
-      if (s.activeTabId === tabId && focusedLeafId === s.focusedLeafId) return s;
-      return { activeTabId: tabId, focusedLeafId };
+      if (s.activeTabId === tabId && focusedLeafId === s.focusedLeafId && !s.missionCreate) return s;
+      // Explicit tab navigation leaves the full-width composer. Its draft is saved separately.
+      return { activeTabId: tabId, focusedLeafId, missionCreate: null };
     }),
 
   cycleTab: (delta, wrap) => {

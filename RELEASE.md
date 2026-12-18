@@ -5,6 +5,21 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.44 — 2026-12-18
+
+- **Mission overview** now groups missions across repositories. Each ring shows running missions and those needing attention. Select a mission to open **Team monitor**.
+- The wider **New AI mission** workspace lets you create a group or add a mission to an existing group. Groups are saved locally per project. Deleting a group leaves its missions running.
+- With no saved team, **Autonomous** mode suggests signed-in CLIs for the roles they support. When a technical approach fails, the team can request an alternative plan within the existing limits. You still control permission changes and final acceptance.
+- Improved detection of Codex sign-ins made in a terminal so the app can clear a stale login prompt.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals.
+On Linux, some mission controls or keyboard focus indicators can still fall outside small windows.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  32,072,379 bytes
+- SHA-256  `7655f00239cca8fc989b67806b831bec946528b7241a3114d4eced2ce742165b`
+
 ## 0.1.43 — 2026-12-18
 
 - Assign different AI CLIs to planning, implementation, review and conflict resolution in **New AI mission**. Start directly or save your choices as a reusable team.

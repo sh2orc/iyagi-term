@@ -5,7 +5,7 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
-## 0.1.42 — 2026-12-18
+## 0.1.42 — Unreleased
 
 - Improved terminal and automation workflows, including feedback after reopening the automation screen.
 - Improved the layout and accessibility of the workspace toolbar, terminal overview, and mission setup on smaller screens.

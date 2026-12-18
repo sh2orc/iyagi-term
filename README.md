@@ -28,8 +28,8 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.42](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.42)** (2026-12-18) —
-automation feedback, keyboard navigation and small-screen layouts have been improved. macOS only; Windows stays on [v0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+**Latest: [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41)** (2026-12-15).
+Version 0.1.42 is being prepared and is not yet available for download.
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,17 +43,15 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.42_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.42/IYAGI.Term_0.1.42_aarch64.dmg) | 30 MB | `f2743d28b721b0052067290436d4d73b9b47ec85440b19674520dc2ad561e6f9` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.41_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_aarch64.dmg) | 30 MB | `108f39f0c88047231e35b807c7447871234cbb7553e0dd6e2ce57be342115e99` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
-
-Windows installers remain on 0.1.41; the 0.1.42 installer is available for macOS.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.42_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.41_aarch64.dmg
 ```
 
 ```powershell
@@ -744,7 +742,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.42** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.41** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

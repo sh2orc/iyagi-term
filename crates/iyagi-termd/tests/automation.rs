@@ -3996,6 +3996,7 @@ fn diagnostics_bound_failed_requests_and_never_log_payloads() {
     }
 }
 
+#[cfg(unix)]
 fn version_step(
     c: &mut Client,
     book: &Value,
@@ -4008,6 +4009,7 @@ fn version_step(
     c.request("automation.versions", input)
 }
 
+#[cfg(unix)]
 fn approve_version(c: &mut Client, mut book: Value) -> Value {
     for action in ["validate", "compare", "approve"] {
         book = version_step(c, &book, action, json!({})).unwrap();

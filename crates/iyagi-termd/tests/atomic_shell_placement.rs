@@ -265,6 +265,7 @@ fn reserved_shell_starting_and_terminal_write_failures_release_resources() {
 /// A reserved shell can fail after its PTY exists (here: the ownership
 /// write). Only the root is killed, so a child that ignores the hang-up
 /// outlives the failed launch and the reservation must stay with it.
+#[cfg(unix)]
 #[test]
 fn reserved_shell_that_fails_after_spawn_keeps_its_reservation_until_its_session_is_empty() {
     let daemon = DaemonProc::spawn_placement_fixture(

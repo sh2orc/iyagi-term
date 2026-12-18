@@ -17,7 +17,7 @@ fn check_failure(response: Response) {
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let daemon = DaemonProc::spawn("ai-failures", Some(common::relaxed_admission(json!({}))));
-    let (mut client, hello) = Client::control(&daemon.endpoint, &daemon.token);
+    let (mut client, _hello) = Client::control(&daemon.endpoint, &daemon.token);
     let shell = client
         .request(
             "workload.launch",
@@ -155,7 +155,7 @@ fn check_failure(response: Response) {
     // send a marker: any prior input would precede it or share its frame.
     #[cfg(unix)]
     {
-        let mut data = Client::data(&daemon.endpoint, hello["data_token"].as_str().unwrap());
+        let mut data = Client::data(&daemon.endpoint, _hello["data_token"].as_str().unwrap());
         let view = common::uuid_v4();
         let session = &shell["session_id"];
         let attach = client

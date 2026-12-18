@@ -29,14 +29,14 @@ Tauri 2 + React + xterm.js.
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
 **Latest: [0.1.42](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.42)** (2026-12-18) —
-automation feedback, keyboard navigation and small-screen layouts have been improved. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
+automation feedback, keyboard navigation and small-screen layouts have been improved. macOS only; Windows stays on [v0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
   </a>
 </p>
@@ -44,11 +44,10 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.42_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.42/IYAGI.Term_0.1.42_aarch64.dmg) | 30 MB | `f2743d28b721b0052067290436d4d73b9b47ec85440b19674520dc2ad561e6f9` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
-0.1.29 through 0.1.42 are macOS-only until Windows catches up.
+Windows installers remain on 0.1.41; the 0.1.42 installer is available for macOS.
 
 Check the download before opening it:
 
@@ -59,7 +58,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.42_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.29_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.41_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
@@ -73,7 +72,7 @@ The Windows installers and the programs inside them are **not code-signed**. Sma
 the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
 (x64), and the app uses the WebView2 runtime.
 
-They were built on a Windows machine from the unmodified `v0.1.29` tag. The memory resource guard
+They were built on a Windows machine from the unmodified `v0.1.41` tag. The memory resource guard
 does not act on Windows yet (no per-process suspend or kernel memory-pressure signal). The
 installers and the app window have not been tested.
 </details>

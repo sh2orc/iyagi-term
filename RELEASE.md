@@ -5,13 +5,15 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
-## 0.1.42 — Unreleased
+## 0.1.42 — 2026-12-18
 
 - Improved terminal and automation workflows, including feedback after reopening the automation screen.
 - Improved the layout and accessibility of the workspace toolbar, terminal overview, and mission setup on smaller screens.
 - Updated automated checks for current keyboard navigation, accessible names, and browser recovery behavior.
 
-The macOS Apple Silicon DMG is Developer ID signed, notarized and stapled. SHA-256: `f2743d28b721b0052067290436d4d73b9b47ec85440b19674520dc2ad561e6f9`; size: 32,064,613 bytes. Windows remains on 0.1.41.
+Known issue: some mission screens can leave keyboard focus or controls out of view on Linux at small window sizes.
+
+The macOS Apple Silicon DMG is Developer ID signed, notarized and stapled. SHA-256: `10d8416d0e3f3dd37adda76ce97edb1ed32aec55131acdeb70b5cabc27afdc14`; size: 32,064,609 bytes. Windows remains on 0.1.41.
 
 ## 0.1.41 — 2026-12-15
 

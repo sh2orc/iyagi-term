@@ -11,7 +11,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionCreate } from "./entry";
 import { newMissionGoalDraft, openNewMissionFrom } from "./followUp";
 import { resetMissionClientForTests } from "./clientAccess";
-import { fakeMission, fakeRef, installMockClient } from "./testSupport";
+import { fakeMission, fakeRef, installMockClient, uploadMockText } from "./testSupport";
 
 beforeEach(() => {
   useI18nStore.setState({ language: "ko" });
@@ -51,6 +51,16 @@ describe("newMissionGoalDraft", () => {
   it("같은 목표로 새 작업은 원래 목표를 그대로 쓴다", () => {
     expect(newMissionGoalDraft({ title: "로그인 기능" }, "same-goal", "폼 검증을 추가한다")).toBe("폼 검증을 추가한다");
     expect(newMissionGoalDraft({ title: "로그인 기능" }, "same-goal", null)).toBeNull();
+  });
+
+  it("취소된 작업의 같은 목표로 다시 시작하면 첫 줄 들여쓰기와 끝 줄바꿈을 보존한다", async () => {
+    const client = installMockClient();
+    const goal = "    first()\n    second()\n";
+    const mission = fakeMission({ state: "cancelled", goal_ref: await uploadMockText(client, goal) });
+    await openNewMissionFrom(mission, "same-goal");
+    expect(useWorkbenchStore.getState().missionCreate).toStrictEqual({
+      kind: "mission-create", repositoryPath: mission.repository_path, sameGoalOf: mission.id, goal,
+    });
   });
 
   it("작업의 저장소로 대화상자를 연다(client가 없으면 목표 없이)", async () => {

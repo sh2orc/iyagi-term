@@ -92,9 +92,8 @@ fn cache_is_fresh(path: &Path, value: &Value) -> bool {
     };
     let observed = |value: &Value| value.get("observedAt").and_then(Value::as_u64);
     match (observed(&stored), observed(value)) {
-        (Some(then), Some(now)) => {
-            stored.get("rateLimits") == value.get("rateLimits")
-                && now.saturating_sub(then) < CACHE_REFRESH_SECS
+        (Some(then), Some(now)) if then <= now => {
+            stored.get("rateLimits") == value.get("rateLimits") && now - then < CACHE_REFRESH_SECS
         }
         _ => false,
     }
@@ -355,6 +354,21 @@ mod tests {
 
     /// 같은 사용량을 1분 안에 다시 관측하면 캐시를 다시 쓰지 않는다. 사용량이
     /// 바뀌었거나 저장된 관측이 1분을 넘었으면 다시 쓴다(원자적 rename).
+    #[test]
+    fn fresh_observation_repairs_invalid_future_timestamp_with_unchanged_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut usage = json!({
+            "observedAt": u64::MAX,
+            "rateLimits": { "five_hour": { "usedPercentage": 10.0, "resetsAt": null } },
+        });
+        write_cache(dir.path(), &usage).unwrap();
+        usage["observedAt"] = json!(1_700_000_000);
+        write_cache(dir.path(), &usage).unwrap();
+
+        let stored = std::fs::read(dir.path().join("data/subscription-claude.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&stored).unwrap(), usage);
+    }
+
     #[test]
     fn unchanged_usage_is_not_rewritten_within_a_minute() {
         let dir = tempfile::tempdir().expect("tempdir");

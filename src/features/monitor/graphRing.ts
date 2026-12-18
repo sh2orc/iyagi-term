@@ -14,6 +14,8 @@ import { journalDisk } from "./journalDisk";
 import { networkTotal } from "./networkTotal";
 
 export const GRAPH_SAMPLES = 300;
+// defaults.json timing_ms.telemetry — 그래프 한 칸은 기본 측정 주기 1초다.
+const SAMPLE_INTERVAL_MS = 1000;
 
 export class SampleRing {
   private readonly values: Array<number | null> = [];
@@ -34,6 +36,10 @@ export class SampleRing {
 
   clear(): void {
     this.values.length = 0;
+  }
+
+  keepLatest(count: number): void {
+    if (this.values.length > count) this.values.splice(0, this.values.length - count);
   }
 
   get length(): number {
@@ -66,8 +72,9 @@ export class GraphCollector {
   /** `NetworkTotal.key`: a new set of interfaces starts the NET lines anew. */
   private interfaceKey: string | null = null;
   private diskMount: string | null = null;
+  private readonly sampleTimes: number[] = [];
 
-  constructor(capacity = GRAPH_SAMPLES) {
+  constructor(private readonly capacity = GRAPH_SAMPLES) {
     const make = () => new SampleRing(capacity);
     this.rings = {
       cpuCores: make(),
@@ -79,10 +86,32 @@ export class GraphCollector {
   }
 
   push(sample: HostSample, journalMount: string | null = null): void {
+    // 작은 측정 지연은 반올림하고, 표본이 빠진 구간은 0으로 측정한 값과 구별한다.
+    const now = sample.monotonic_ms;
+    const elapsed = now - (this.sampleTimes.at(-1) ?? now);
+    const steps = Math.round(elapsed / SAMPLE_INTERVAL_MS);
+    const rings = Object.values(this.rings);
+    if (elapsed < 0 || steps >= this.capacity) {
+      this.sampleTimes.length = 0;
+      for (const ring of rings) ring.clear();
+    } else if (steps > 1) {
+      for (let i = steps - 1; i > 0; i--) {
+        this.sampleTimes.push(now - i * SAMPLE_INTERVAL_MS);
+        for (const ring of rings) ring.push(null);
+      }
+    }
+    // 측정 지연이 누적돼도 실제 보관 시간 밖의 값은 최고·최저 계산에서 제외한다.
+    const cutoff = now - this.capacity * SAMPLE_INTERVAL_MS;
+    while (this.sampleTimes.length && this.sampleTimes[0] <= cutoff) this.sampleTimes.shift();
+    for (const ring of rings) ring.keepLatest(this.sampleTimes.length);
+    this.sampleTimes.push(now);
+    if (this.sampleTimes.length > this.capacity) this.sampleTimes.shift();
+
     const GiB = 1024 ** 3;
     const ramUsed = usedPhysicalMemory(sample);
 
     const net = networkTotal(sample.interfaces);
+    const netLabel = net?.label ? `${net.label} ` : "";
     if (net && net.key !== this.interfaceKey) {
       this.rings.netRxBytesPerSec.clear();
       this.rings.netTxBytesPerSec.clear();
@@ -96,12 +125,8 @@ export class GraphCollector {
     this.meta = {
       cpuCores: metricMeta(() => t("monitor.graph.cpu"), sample.cpu_cores_used, sample.logical_cpu_count),
       ramUsedGiB: metricMeta(() => t("monitor.graph.ram"), ramUsed, totalBytes !== null ? totalBytes / GiB : null, "GiB"),
-      netRxBytesPerSec: net
-        ? metricMeta(`NET ↓ ${net.label ? `${net.label} ` : ""}(B/s)`, net.rx)
-        : metricMeta("NET ↓"),
-      netTxBytesPerSec: net
-        ? metricMeta(`NET ↑ ${net.label ? `${net.label} ` : ""}(B/s)`, net.tx)
-        : metricMeta("NET ↑"),
+      netRxBytesPerSec: metricMeta(`NET ↓ ${netLabel}(B/s)`, net?.rx),
+      netTxBytesPerSec: metricMeta(`NET ↑ ${netLabel}(B/s)`, net?.tx),
       diskFreeGiB: this.recordDisk(journalDisk(sample.disks, journalMount)),
     };
     for (const listener of this.listeners) listener();
@@ -152,8 +177,8 @@ function metricMeta(
   unit = "",
 ): GraphMetricMeta {
   const source = metric?.source ?? null;
-  const reason = metric?.reason;
-  const unavailable = metric?.value === null || metric?.quality === "unavailable";
+  const reason = metric?.reason?.trim() || null;
+  const unavailable = !metric || metricNumber(metric) === null;
   return {
     get label() { return typeof label === "string" ? label : label(); },
     unit,

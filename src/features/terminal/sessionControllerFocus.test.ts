@@ -13,6 +13,7 @@ import { RpcClientError } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
+import { gridLayout, makeLeaf } from "./splitTree";
 import { TerminalRegistry, type RegistryDom, type TerminalLike } from "./registry";
 
 function fakeTerminal(): TerminalLike {
@@ -93,6 +94,36 @@ afterEach(() => {
 });
 
 describe("SessionController focus reporting", () => {
+  it("호스트 등록 전 64개 창의 표시 보고에서 세션마다 전체 창을 다시 찾지 않는다", async () => {
+    const h = await harness();
+    active = h.controller;
+    const ids = Array.from({ length: 64 }, (_, i) => `s${i}`);
+    let reads = 0;
+    let split = 0;
+    const root = gridLayout(ids.map(id => makeLeaf(id, id)), () => `split-${++split}`)!;
+    const panes = Object.fromEntries(ids.map((id, i) => [id, {
+      leafId: id, viewId: id, title: id, phase: "live" as const, hostId: i % 2 ? "remote" : undefined,
+      get sessionId() { reads++; return id; },
+      workloadId: null, cwd: null, error: null, usage: null, flowBlocked: false,
+    }]));
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "grid", title: "grid", root }],
+      activeTabId: "grid", focusedLeafId: null, panes,
+    });
+    await flush();
+    expect(h.focusCalls).toEqual([{
+      session_id: null, visible_session_ids: ids.filter((_, i) => i % 2 === 0).sort(),
+    }]);
+    expect(reads).toBeLessThanOrEqual(ids.length * 2);
+
+    // 다음 보고에서는 호스트 변경을 반영하고 중복 세션은 첫 창의 호스트를 따른다.
+    useWorkbenchStore.setState({ panes: {
+      ...panes, s0: { ...panes.s0, hostId: "remote" }, s2: { ...panes.s2, sessionId: "s0" },
+    } });
+    await flush();
+    expect(h.focusCalls.at(-1)?.visible_session_ids).toEqual(ids.filter((_, i) => i > 2 && i % 2 === 0).sort());
+  });
+
   it("보고 값이 바뀔 때만 보낸다 — 세션 배정·중복 focus·focus 해제", async () => {
     const h = await harness();
     active = h.controller;
@@ -207,6 +238,20 @@ describe("SessionController focus reporting", () => {
     useWorkbenchStore.getState().setActiveTab(firstTab);
     await flush();
     expect(h.focusCalls.at(-1)?.visible_session_ids).toEqual(["s1", "s2"]);
+
+    // 다른 탭을 보는 동안 마지막 선택 창이 종료돼도 남아 있는 창의 표시 상태는 보고한다.
+    useWorkbenchStore.getState().cycleTab(1, true);
+    useWorkbenchStore.getState().panePhase(second, "exited");
+    await flush();
+    expect(h.focusCalls.at(-1)).toEqual({ session_id: null, visible_session_ids: [] });
+    useWorkbenchStore.getState().setActiveTab(firstTab);
+    await flush();
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe(second);
+    expect(h.focusCalls.at(-1)).toEqual({ session_id: null, visible_session_ids: ["s1"] });
+
+    useWorkbenchStore.getState().focusPane(first);
+    await flush();
+    expect(h.focusCalls.at(-1)).toEqual({ session_id: "s1", visible_session_ids: ["s1"] });
   });
 
   it("터미널 화면이 아니거나(설정) 창이 숨으면 아무것도 보고 있지 않다고 알리고, 돌아오면 다시 보고한다", async () => {

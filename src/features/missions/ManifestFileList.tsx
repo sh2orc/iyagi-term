@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ReactElement } from "react";
-import { useI18n } from "../../i18n";
+import { useI18n } from "./resultI18n";
 import { MANIFEST_VISIBLE_LIMIT, type ManifestEntry } from "./manifest";
 
 interface FileRowsProps {

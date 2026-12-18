@@ -1,3 +1,6 @@
+import { act } from "react";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import { missionListReturn } from "./entryPoints";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { BindingSaveParams } from "../../generated/BindingSaveParams";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
@@ -7,7 +10,7 @@ import type { MockDaemonClient } from "../daemon/mockClient";
 import { MissionSettings } from "./MissionSettings";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
 import { t, useI18nStore } from "../../i18n";
-import { click, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
+import { click, compatibleBinding, fakeMission, seedStore, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -66,7 +69,7 @@ it.each(["ko", "en"] as const)("%s 설치 실패를 활성화 설정과 구분�
     setValue(field("missions.settings.label"),saved.label);
     expect(button.disabled).toBe(false);
     click(button);await flushAsync();
-    expect(handle.container.querySelector("[data-testid=mission-settings-notice]")?.textContent).toBe(t("missions.settings.probeStatus.timed_out"));
+    expect(handle.container.querySelector('[data-testid=mission-settings-notice][role="alert"]')?.textContent).toBe(t("missions.settings.probeStatus.timed_out"));
     expect(handle.container.textContent).not.toContain("old-version");
     expect(button.disabled).toBe(false);
     // The new probe revision is used by subsequent saves, without disabling
@@ -76,6 +79,79 @@ it.each(["ko", "en"] as const)("%s 설치 실패를 활성화 설정과 구분�
     click([...handle.container.querySelectorAll("button")].find(button=>button.textContent===t("missions.settings.saveModel"))!);
     await flushAsync();
     expect(save.mock.calls[0][0]).toMatchObject({expected_revision:"2",binding:{enabled:true,label:"After probe"}});
+  } finally {handle.unmount();}
+});
+
+it("찾지 못한 CLI 경로에 검사 오류를 연결하고 수정·저장 후 재검사 성공을 구분한다", async () => {
+  const client=stubDetect(installMockClient());
+  const saved=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...newBinding(),label:"Codex",program:"/missing/codex",model_id:"model"}})).binding;
+  const probe=vi.spyOn(client,"bindingProbe").mockResolvedValueOnce({binding:saved,models:[],installation:"not_found"});
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const root=handle.container;
+    setValue(fieldIn(root,"missions.settings.savedModels"),saved.id);
+    const program=fieldIn(root,"missions.settings.program");
+    const check=buttonIn(root,"missions.settings.probeNow");
+    const notice=()=>root.querySelector("[data-testid=mission-settings-notice]");
+    click(check);
+    await flushAsync();
+    expect(notice()?.getAttribute("role")).toBe("alert");
+    expect(notice()?.classList.contains("mission-area-error")).toBe(true);
+    expect(notice()?.textContent).toBe(t("missions.settings.probeStatus.not_found"));
+    expect(program.getAttribute("aria-invalid")).toBe("true");
+    expect(document.getElementById(program.getAttribute("aria-describedby")!)).toBe(notice());
+    setValue(program,"/fixture/codex");
+    expect(program.hasAttribute("aria-invalid")).toBe(false);
+    expect(program.hasAttribute("aria-describedby")).toBe(false);
+    expect(notice()).toBeNull();
+    expect(check.disabled).toBe(true);
+    click(buttonIn(root,"missions.settings.saveModel"));
+    await flushAsync();
+    const [updated]=(await client.bindingList()).bindings;
+    expect(updated.program).toBe("/fixture/codex");
+    probe.mockResolvedValueOnce({binding:{...updated,runtime_version:"1.2.3"},models:[],installation:"verified"});
+    click(check);
+    await flushAsync();
+    expect(notice()?.getAttribute("role")).toBe("status");
+    expect(notice()?.textContent).toBe(t("missions.settings.probeStatus.verified"));
+  } finally {handle.unmount();}
+});
+
+it("CLI 경로를 편집하면 이전 설치 확인 결과를 숨기고 원래 경로에서만 버전과 신뢰도를 복원한다", async () => {
+  const client=stubDetect(installMockClient());
+  const saved=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...newBinding(),label:"Existing",program:"/fixture/cli",model_id:"model",enabled:true}})).binding;
+  const probe=vi.spyOn(client,"bindingProbe").mockResolvedValue({
+    binding:{...saved,revision:"2",runtime_version:"1.2.3"},models:[],installation:"verified",
+  });
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const root=handle.container;
+    setValue(fieldIn(root,"missions.settings.savedModels"),saved.id);
+    await flushAsync();
+    const check=buttonIn(root,"missions.settings.probeNow");
+    click(check);
+    await flushAsync();
+    const version=t("missions.settings.version",{version:"1.2.3"});
+    const trust=()=>root.querySelector("[data-testid=mission-binding-trust]");
+    expect(root.textContent).toContain(t("missions.settings.probeStatus.verified"));
+    expect(root.textContent).toContain(version);
+    expect(trust()).not.toBeNull();
+    const program=fieldIn(root,"missions.settings.program");
+    setValue(program,"/other/cli");
+    expect(root.textContent).not.toContain(t("missions.settings.probeStatus.verified"));
+    expect(root.textContent).not.toContain(version);
+    expect(trust()).toBeNull();
+    expect(root.textContent).toContain(t("missions.settings.probeSaveFirst"));
+    expect(check.disabled).toBe(true);
+    setValue(program,saved.program);
+    expect(root.textContent).toContain(version);
+    expect(trust()).not.toBeNull();
+    expect(check.disabled).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(1);
   } finally {handle.unmount();}
 });
 
@@ -133,6 +209,35 @@ it.each(["ko", "en"] as const)("%s 연결 확인이 돌려준 모델 목록으�
   } finally {handle.unmount();}
 });
 
+it("저장된 팀 100개의 역할마다 모델 목록을 다시 순회하지 않는다", async () => {
+  const client = stubDetect(installMockClient());
+  let reads = 0;
+  const bindings = Array.from({ length: 100 }, (_, i) => ({
+    ...newBinding(), get id() { reads++; return String(i); }, label: `Model ${i}`,
+  }));
+  const templates = Array.from({ length: 100 }, (_, i) => ({
+    id: `team-${i}`, revision: "1", label: `Team ${i}`, repository_id: null,
+    role_bindings: (["lead", "test_author"] as const).map(role => ({
+      role, fallback_binding_ids: [], primary_binding_id: role === "lead" ? String(i) : "missing",
+    })),
+    policy: missionPolicy([String(i)]),
+  }));
+  client.bindingList = vi.fn(async () => ({ bindings }));
+  client.templateList = vi.fn(async () => ({ templates }));
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    reads = 0;
+    setValue(fieldIn(ui.container, "missions.settings.teamName"), "New team");
+    const rows = ui.container.querySelectorAll(".mission-settings-roles li");
+    expect(rows).toHaveLength(200);
+    expect(rows[198].textContent).toContain("Model 99");
+    expect(rows[199].textContent).toContain("missing");
+    // 모델 선택란 등에서 모델당 12회 읽는다. 역할 200개마다 전체 목록을 찾으면 16,350회다.
+    expect(reads).toBeLessThanOrEqual(20 * bindings.length);
+  } finally { ui.unmount(); }
+});
+
 it.each(["ko", "en"] as const)("%s 저장된 팀의 역할은 slug·키 원문이 아니라 사람 이름으로 보인다(test_author 포함)", async language => {
   useI18nStore.setState({ language });
   const client = stubDetect(installMockClient());
@@ -173,6 +278,123 @@ it.each(["ko", "en"] as const)("%s 팀의 Integrator 기본 배정과 명시적 
   expect(save.mock.calls[1][0].template.role_bindings).toContainEqual({ role: "integrator", primary_binding_id: integrator.id, fallback_binding_ids: [] });
   expect(card.textContent).toContain(`${t("missions.role.integrator")}: Conflict model`);
   handle.unmount();
+});
+
+it("CLI를 찾지 못하면 빠른 설정에서 직접 입력을 펼치고 실행 경로에 초점을 둔다", async () => {
+  const client = stubDetect(installMockClient({ resourceIntervalMs: 0 }));
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const toolbar = ui.container.querySelector(".mission-quick-setup-toolbar")!;
+    const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    expect(form.open).toBe(false);
+    const open = buttonIn(toolbar, "missions.settings.advanced");
+    click(open);
+    expect(form.open).toBe(true);
+    const program = fieldIn(form, "missions.settings.program");
+    expect(document.activeElement === program).toBe(true);
+    setValue(program, "/custom/codex");
+    form.open = false;
+    click(open);
+    expect(form.open).toBe(true);
+    expect(program.value).toBe("/custom/codex");
+  } finally {
+    ui.unmount();
+    client.dispose();
+  }
+});
+
+it.each([false, true])("OpenCode 탐지 카드에서 직접 입력을 열고 기존 편집을 보존한다 (편집 중 %s)", async editing => {
+  const runtime = { ...detectedRuntime("opencode", []), program: "/home/test/.opencode/bin/opencode" };
+  const client = stubDetect(installMockClient(), [runtime]);
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector('[data-runtime="opencode"]')!;
+    const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    const field = (name: string) => fieldIn(form, "missions.settings." + name);
+    if (editing) {
+      form.open = true;
+      setValue(field("label"), "Custom");
+      setValue(field("program"), "/custom/codex");
+      form.open = false;
+    }
+    click(buttonIn(card, "missions.settings.advanced"));
+    expect(form.open).toBe(true);
+    expect(form.contains(document.activeElement)).toBe(true);
+    expect(client.runtimeDetect).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    if (editing) {
+      expect(field("runtime").value).toBe("codex");
+      expect(field("program").value).toBe("/custom/codex");
+      expect(field("label").value).toBe("Custom");
+      return;
+    }
+    expect(field("runtime").value).toBe("opencode");
+    expect(field("program").value).toBe(runtime.program);
+    expect(field("auth").value).toBe("api_key");
+    const id = crypto.randomUUID();
+    setValue(field("label"), "OpenCode");
+    setValue(field("model"), "fixture-model");
+    setValue(field("credentialRef"), "keyring:" + id);
+    setValue(field("endpointRef"), id);
+    click(buttonIn(form, "missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].binding).toMatchObject({
+      runtime: "opencode", program: runtime.program, credential_ref: "keyring:" + id, endpoint_ref: id,
+    });
+  } finally {
+    ui.unmount();
+    client.dispose();
+  }
+});
+
+it("직접 입력에는 실제 미션 어댑터와 실행 가능한 인증 방식만 표시한다", async () => {
+  const client = stubDetect(installMockClient());
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const form = ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+    const runtime = fieldIn(form, "missions.settings.runtime") as HTMLSelectElement;
+    expect([...runtime.options].map(option => option.value)).toEqual(["codex", "claude", "opencode", "gemini"]);
+    for (const kind of ["codex", "claude", "opencode", "gemini"]) {
+      setValue(runtime, kind);
+      const auth = fieldIn(form, "missions.settings.auth") as HTMLSelectElement;
+      expect([...auth.options].filter(option => !option.disabled).map(option => option.value), kind)
+        .toEqual(kind === "gemini" ? ["subscription"] : ["subscription", "api_key"]);
+    }
+    setValue(runtime, "claude");
+    setValue(fieldIn(form, "missions.settings.provider"), "minimax-m-plan");
+    expect(fieldIn(form, "missions.settings.auth").disabled).toBe(true);
+    expect(form.textContent).toContain(t("missions.settings.claudeMinimaxTeamHint"));
+    expect(form.textContent).not.toContain(t("missions.settings.credentialRef"));
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it.each(["codex", "claude", "opencode"])("%s API 키 연결은 두 참조를 모두 입력하기 전에는 저장하지 않는다", async kind => {
+  const client = stubDetect(installMockClient());
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const form = ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+    const field = (name: string) => fieldIn(form, "missions.settings." + name);
+    setValue(field("runtime"), kind);
+    setValue(field("label"), "Fixture");
+    setValue(field("program"), "/fixture/" + kind);
+    setValue(field("model"), "fixture-model");
+    setValue(field("auth"), "api_key");
+    for (const ref of ["", "keyring:" + crypto.randomUUID()]) {
+      setValue(field("credentialRef"), ref);
+      click(buttonIn(form, "missions.settings.saveModel"));
+      await flushAsync();
+      expect(save).not.toHaveBeenCalled();
+      expect(ui.container.querySelector("[data-testid=mission-settings-error]")?.textContent)
+        .toContain(t("missions.settings.connectionRequired"));
+    }
+  } finally { ui.unmount(); client.dispose(); }
 });
 
 it("rejects a raw key before RPC, then saves only the connection references", async () => {
@@ -226,6 +448,12 @@ it("saves Codex API references and clears them when switching to managed subscri
     setValue(field("모델 ID"),"exact-model-id");
     setValue(field("인증 방식"),"api_key");
     expect(handle.container.textContent).toContain("--preset codex-api");
+    setValue(field("제공자 ID"),"anthropic");
+    click(buttonIn(handle.container, "missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).not.toHaveBeenCalled();
+    expect(handle.container.textContent).toContain(t("missions.settings.providerRequired", { providers: "openai" }));
+    setValue(field("제공자 ID"),"openai");
     const id="11111111-1111-4111-8111-111111111111";
     setValue(field("저장된 인증 참조"),`keyring:${id}`);
     setValue(field("저장된 엔드포인트 ID"),id);
@@ -321,7 +549,42 @@ it.each(["ko", "en"] as const)("%s 모든 역할에 같은 모델을 한 번에 
   } finally { handle.unmount(); }
 });
 
-it.each(["기존 구성", "검토자 변경"] as const)("팀 저장 응답 유실 후 재시도 시 같은 구성만 기존 요청을 재사용한다 (%s)", async scenario => {
+it.each(["save", "discard"] as const)("설정 이탈 후 팀 이름과 역할을 복원하고 %s 뒤에는 초안을 남기지 않는다", async action => {
+  const client = stubDetect(installMockClient());
+  const first = { ...newBinding(), label: "First", model_id: "first" };
+  const second = { ...newBinding(), label: "Second", model_id: "second" };
+  client.bindingList = vi.fn(async () => ({ bindings: [first, second] }));
+  const save = vi.spyOn(client, "templateSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  const card = () => ui.container.querySelector("[data-setting-id=missionTeams]")!;
+  const name = () => fieldIn(card(), "missions.settings.teamName");
+  const reopen = async () => {
+    ui.rerender(<div />);
+    ui.rerender(<MissionSettings client={client} />);
+    await flushAsync();
+  };
+  try {
+    await flushAsync();
+    setValue(name(), "Release team");
+    setValue(fieldIn(card(), "missions.settings.allRoles"), first.id);
+    setValue(fieldIn(card(), "missions.role.reviewer"), second.id);
+    await reopen();
+    expect(name().value).toBe("Release team");
+    expect(fieldIn(card(), "missions.role.reviewer").value).toBe(second.id);
+    expect(fieldIn(card(), "missions.role.builder").value).toBe(first.id);
+    expect(save).not.toHaveBeenCalled();
+    expect(card().textContent).toContain(t("automation.ver.stage.editing"));
+    click(buttonIn(card(), action === "save" ? "missions.settings.saveTeam" : "automation.ver.reset"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(action === "save" ? 1 : 0);
+    expect(card().textContent).not.toContain(t("automation.ver.stage.editing"));
+    await reopen();
+    expect(name().value).toBe("");
+    expect(fieldIn(card(), "missions.role.reviewer").value).toBe("");
+  } finally { ui.unmount(); }
+});
+
+it.each(["기존 구성", "설정 재진입", "검토자 변경"] as const)("팀 저장 응답 유실 후 재시도 시 같은 구성만 기존 요청을 재사용한다 (%s)", async scenario => {
   const client = stubDetect(installMockClient());
   const first = { ...newBinding(), label: "First model", model_id: "first-id" };
   const second = { ...newBinding(), label: "Second model", model_id: "second-id" };
@@ -334,8 +597,8 @@ it.each(["기존 구성", "검토자 변경"] as const)("팀 저장 응답 유�
   const ui = renderUi(<MissionSettings client={client} />);
   try {
     await flushAsync();
-    const card = ui.container.querySelector("[data-setting-id=missionTeams]")!;
-    const name = fieldIn(card, "missions.settings.teamName");
+    let card = ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    let name = fieldIn(card, "missions.settings.teamName");
     setValue(fieldIn(card, "missions.settings.allRoles"), first.id);
     setValue(name, "Release team");
     click(buttonIn(card, "missions.settings.saveTeam"));
@@ -343,15 +606,23 @@ it.each(["기존 구성", "검토자 변경"] as const)("팀 저장 응답 유�
     expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("team save response lost");
     expect(name.value).toBe("Release team");
 
+    if (scenario === "설정 재진입") {
+      ui.rerender(<div />);
+      ui.rerender(<MissionSettings client={client} />);
+      await flushAsync();
+      card = ui.container.querySelector("[data-setting-id=missionTeams]")!;
+      name = fieldIn(card, "missions.settings.teamName");
+      expect(name.value).toBe("Release team");
+    }
     if (scenario === "검토자 변경") setValue(fieldIn(card, "missions.role.reviewer"), second.id);
     click(buttonIn(card, "missions.settings.saveTeam"));
     await flushAsync();
     expect(save).toHaveBeenCalledTimes(2);
     const { templates } = await client.templateList({ repository_id: null });
-    expect(templates).toHaveLength(scenario === "기존 구성" ? 1 : 2);
+    expect(templates).toHaveLength(scenario !== "검토자 변경" ? 1 : 2);
     expect(name.value).toBe("");
     const [[original], [retry]] = save.mock.calls;
-    if (scenario === "기존 구성") {
+    if (scenario !== "검토자 변경") {
       expect(retry).toEqual(original);
       expect(card.querySelectorAll(".mission-settings-list > li")).toHaveLength(1);
       expect(card.querySelector(".mission-settings-list strong")?.textContent).toBe("Release team");
@@ -362,6 +633,42 @@ it.each(["기존 구성", "검토자 변경"] as const)("팀 저장 응답 유�
       expect(saved?.role_bindings.find(entry => entry.role === "reviewer")?.primary_binding_id).toBe(second.id);
       expect(card.querySelector(".mission-settings-list")?.textContent).toContain(second.label);
     }
+  } finally { ui.unmount(); }
+});
+
+it.each(["commandTitle", "commandProgram", "commandArgs"])("검증 명령의 %s 오류를 해당 칸에 연결하고 수정 후에만 저장한다", async invalid => {
+  const client = stubDetect(installMockClient());
+  const save = vi.spyOn(client, "verificationSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector("[data-setting-id=missionVerification]")!;
+    setValue(fieldIn(card, "missions.create.repo"), "/repo");
+    click(buttonIn(card, "missions.create.inspect"));
+    await flushAsync();
+    const values = { commandTitle: "Lint", commandProgram: "npm", commandArgs: "run lint" };
+    const field = (key: string) => fieldIn(card, "missions.settings." + key);
+    for (const [key, value] of Object.entries(values)) setValue(field(key), value);
+    const input = field(invalid);
+    const bad = invalid === "commandArgs" ? 'run "lint' : "   ";
+    setValue(input, bad);
+    const submit = buttonIn(card, "missions.settings.saveCommand");
+    submit.focus();
+    click(submit);
+    await flushAsync();
+    expect(save).not.toHaveBeenCalled();
+    for (const [key, value] of Object.entries(values)) expect(field(key).value).toBe(key === invalid ? bad : value);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const alert = document.getElementById(input.getAttribute("aria-describedby")!)!;
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toBe(t(invalid === "commandArgs" ? "missions.settings.argsInvalid" : "missions.settings.commandRequired"));
+    expect(document.activeElement === input).toBe(true);
+    setValue(input, values[invalid as keyof typeof values]);
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    click(submit);
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].command).toMatchObject({ title: "Lint", program: "npm", argv: ["run", "lint"] });
   } finally { ui.unmount(); }
 });
 
@@ -398,6 +705,123 @@ it.each(["ko", "en"] as const)("%s 검증 명령 인수를 공백 구분이나 J
     expect(save).toHaveBeenCalledTimes(3);
     expect(handle.container.querySelector("[data-testid=mission-settings-error]")?.textContent).toBe(t("missions.settings.argsInvalid"));
   } finally { handle.unmount(); }
+});
+
+it("검증 명령 조회 대기와 실패를 빈 목록으로 표시하지 않고 같은 경로로 다시 조회한다", async () => {
+  const client = stubDetect(installMockClient());
+  let fail!: () => void;
+  const list = vi.spyOn(client, "verificationList")
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("offline")); }))
+    .mockResolvedValueOnce({ commands: [{
+      id: "lint", title: "Lint", program: "npm", argv: ["run", "lint"], revision: "1",
+      repository_id: "repo", cwd_relative: ".", timeout_ms: 60000, env_profile_ref: null, allowed_network: false,
+    }] })
+    .mockResolvedValueOnce({ commands: [] });
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector("[data-setting-id=missionVerification]")!;
+    const path = fieldIn(card, "missions.create.repo");
+    const inspect = buttonIn(card, "missions.create.inspect");
+    const empty = t("missions.settings.commandsEmpty");
+    const error = () => ui.container.querySelector('[data-testid="mission-settings-error"]');
+    setValue(path, "/repo");
+    click(inspect);
+    await flushAsync();
+    expect(inspect.disabled).toBe(true);
+    expect.soft(card.textContent).not.toContain(empty);
+    fail();
+    await flushAsync();
+    expect(error()?.textContent).toContain("offline");
+    expect.soft(card.textContent).not.toContain(empty);
+    expect(path.value).toBe("/repo");
+    expect(inspect.disabled).toBe(false);
+    click(inspect);
+    await flushAsync();
+    expect(list.mock.calls[1]).toEqual(list.mock.calls[0]);
+    expect(error()).toBeNull();
+    expect(card.querySelector(".mission-settings-list")?.textContent).toContain("Lint");
+    click(inspect);
+    await flushAsync();
+    expect(card.textContent).toContain(empty);
+  } finally { ui.unmount(); }
+});
+
+it("새 명령 제목 입력 중에는 저장된 검증 명령 40행을 다시 만들지 않고 저장 후 목록을 갱신한다", async () => {
+  const client = stubDetect(installMockClient());
+  let rows = 0;
+  const commands = Array.from({ length: 40 }, (_, index) => ({
+    id: `cmd-${index}`, title: `Test ${index}`, program: "npm",
+    get argv() { rows++; return ["test"]; },
+    revision: "1", repository_id: "repo", cwd_relative: ".", timeout_ms: 60000,
+    env_profile_ref: null, allowed_network: false,
+  }));
+  const filter = vi.spyOn(commands, "filter");
+  const sort = vi.spyOn(commands, "sort");
+  const list = vi.spyOn(client, "verificationList").mockResolvedValue({ commands });
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector("[data-setting-id=missionVerification]")!;
+    setValue(fieldIn(card, "missions.create.repo"), "/repo");
+    click(buttonIn(card, "missions.create.inspect"));
+    await flushAsync();
+    const items = () => card.querySelectorAll(".mission-settings-list li");
+    expect(items()).toHaveLength(40);
+    expect(rows).toBe(40);
+    rows = 0;
+    const title = fieldIn(card, "missions.settings.commandTitle");
+    for (const value of ["L", "Li", "Lin", "Lint"]) setValue(title, value);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(filter).not.toHaveBeenCalled();
+    expect(sort).not.toHaveBeenCalled();
+    expect(rows).toBe(0);
+    setValue(fieldIn(card, "missions.settings.commandProgram"), "eslint");
+    click(buttonIn(card, "missions.settings.saveCommand"));
+    await flushAsync();
+    expect(items()).toHaveLength(41);
+    expect(items()[40].textContent).toContain("Lint");
+  } finally { ui.unmount(); }
+});
+
+it("설정 이탈 후 미저장 검증 명령을 복원하고 저장 응답이 유실돼도 재진입 후 중복 등록하지 않는다", async () => {
+  const client = stubDetect(installMockClient());
+  const commit = client.verificationSave.bind(client);
+  const save = vi.spyOn(client, "verificationSave").mockImplementationOnce(async params => {
+    await commit(params);
+    throw new Error("save response lost");
+  });
+  const ui = renderUi(<MissionSettings client={client} />);
+  const card = () => ui.container.querySelector("[data-setting-id=missionVerification]")!;
+  const reopen = async () => {
+    ui.rerender(<div />);
+    ui.rerender(<MissionSettings client={client} />);
+    await flushAsync();
+  };
+  const fields = [
+    ["missions.create.repo", "/first"], ["missions.settings.commandTitle", "Unit tests"],
+    ["missions.settings.commandProgram", "npm"], ["missions.settings.commandArgs", "test"],
+    ["missions.settings.commandCwd", "web"],
+  ] as const;
+  try {
+    await flushAsync();
+    for (const [key, value] of fields) setValue(fieldIn(card(), key), value);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await reopen();
+      for (const [key, value] of fields) expect(fieldIn(card(), key).value).toBe(value);
+      expect(save).toHaveBeenCalledTimes(attempt);
+      expect(buttonIn(card(), "missions.settings.saveCommand").disabled).toBe(true);
+      click(buttonIn(card(), "missions.create.inspect"));
+      await flushAsync();
+      click(buttonIn(card(), "missions.settings.saveCommand"));
+      await flushAsync();
+    }
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0]).toEqual(save.mock.calls[0][0]);
+    expect(card().querySelectorAll(".mission-settings-list li")).toHaveLength(1);
+    await reopen();
+    expect(fieldIn(card(), "missions.settings.commandTitle").value).toBe("");
+  } finally { ui.unmount(); }
 });
 
 it.each(["unchanged", "new arguments", "different repository"] as const)(
@@ -453,6 +877,64 @@ it.each(["unchanged", "new arguments", "different repository"] as const)(
     }
   },
 );
+
+it.each([
+  ["codex", "openai", "gpt-5.6-luna", "/opt/AI Tools/bin/codex"],
+  ["claude", "anthropic", "claude-opus-5", "/home/test/.local/bin/claude"],
+] as const)("%s 카드의 탐지 경로를 빠른 설정과 저장된 연결 재편집 시 모두 유지한다", async (runtime, provider, model, program) => {
+  const client = stubDetect(installMockClient(), [{
+    ...detectedRuntime(runtime, []), program, grade: "verified", proven_model_id: model,
+    verified_roles: ["lead", "builder", "reviewer", "integrator"],
+  }]);
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector(`[data-runtime="${runtime}"][data-provider="${provider}"]`)!;
+    expect(card.querySelector(".mission-quick-setup-path")?.textContent).toBe(program);
+    click(buttonIn(card, "missions.quickSetup.create"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    const first = save.mock.calls[0][0].binding;
+    expect(first).toMatchObject({ runtime, provider_id: provider, model_id: model, program });
+
+    const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open = true;
+    setValue(fieldIn(form, "missions.settings.savedModels"), first.id);
+    expect(fieldIn(form, "missions.settings.program").value).toBe(program);
+    setValue(fieldIn(form, "missions.settings.label"), "Renamed");
+    click(buttonIn(form, "missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].binding).toMatchObject({ id: first.id, runtime, program, label: "Renamed" });
+  } finally {
+    ui.unmount();
+    client.dispose();
+  }
+});
+
+it("Gemini CLI 직접 입력은 감지한 경로와 Google 로그인 연결을 저장한다", async () => {
+  const cli = { ...detectedRuntime("gemini", []), program: "/opt/AI Tools/bin/gemini", suggested_provider_id: "google" };
+  const client = stubDetect(installMockClient(), [cli]);
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open = true;
+    setValue(fieldIn(form, "missions.settings.runtime"), "gemini");
+    expect(fieldIn(form, "missions.settings.program").value).toBe(cli.program);
+    expect(fieldIn(form, "missions.settings.auth").disabled).toBe(true);
+    expect(form.textContent).toContain(t("missions.quickSetup.login.gemini", { command: "gemini" }));
+    setValue(fieldIn(form, "missions.settings.label"), "Gemini CLI");
+    click(buttonIn(form, "missions.settings.saveModel"));
+    await flushAsync();
+    expect(save.mock.calls[0][0].binding).toMatchObject({
+      runtime: "gemini", program: cli.program, provider_id: "google", model_id: "auto",
+      auth_route: "subscription", credential_ref: null, endpoint_ref: null,
+    });
+  } finally { ui.unmount(); client.dispose(); }
+});
 
 it("shows the connection and team created by quick setup in the sections below", async () => {
   // The mock probe verifies this Codex subscription + gpt-5.6-luna combination like the daemon registry.
@@ -573,7 +1055,7 @@ it.each(["ko", "en"] as const)("%s 연결 하나에 신뢰 칩과 근거 한 줄
     expect(chip.textContent).toContain(t("missions.trust.local"));
     expect(chip.querySelector("[data-testid=mission-binding-trust-reason]")?.textContent).toBe([
       t("missions.trust.protocolOk"),
-      t("missions.trust.sandbox",{passed:12,total:12}),
+      language === "ko" ? "샌드박스 검사 12건 중 12건 통과" : "sandbox 12/12",
       t("missions.trust.runs",{count:3}),
       t("missions.trust.probedAt",{at:new Date("2026-09-19T00:00:00Z").toLocaleString(language)}),
     ].join(" · "));
@@ -1089,4 +1571,160 @@ it("MiniMax 모델은 제 그룹에만 나오고, 팀에 넣으려면 실험적 
     expect(save.mock.calls[0][0].binding).toMatchObject({runtime:"claude",provider_id:"minimax-m-plan",model_id:"MiniMax-M4[1m]",
       auth_route:"subscription",credential_ref:null,endpoint_ref:null,experimental_version:"2.1.271"});
   } finally { handle.unmount(); }
+});
+
+it("페이지 새로고침 후 새 클라이언트가 저장된 CLI 연결과 팀을 복원하고 같은 팀으로 작업 생성을 연다", async () => {
+  const previous = useWorkbenchStore.getState();
+  const settings = { page: "settings", settingsGroup: "missions", missionProtocol: 1, modal: null, missionCreate: null } as const;
+  useWorkbenchStore.setState(settings);
+  const client = stubDetect(installMockClient(), [{
+    ...detectedRuntime("codex", []), version: "0.154.0", proven_model_id: "gpt-5.6-luna",
+    grade: "verified", verified_roles: [...teamRoles],
+  }]);
+  try {
+    const first = renderUi(<MissionSettings client={client} />);
+    try {
+      await flushAsync();
+      click(buttonIn(first.container.querySelector("[data-testid=mission-quick-setup]")!, "missions.quickSetup.create"));
+      await flushAsync(8);
+    } finally { first.unmount(); }
+
+    // 새 클라이언트에는 데몬에 저장된 목록만 전달한다. 편집 세션과 감지 결과는 공유하지 않는다.
+    const saved = await client.bindingList();
+    const teams = await client.templateList({ repository_id: null });
+    expect(saved.bindings).toHaveLength(1);
+    expect(teams.templates).toHaveLength(1);
+    const [binding] = saved.bindings;
+    const [team] = teams.templates;
+    resetAllMissionState();
+    useWorkbenchStore.setState({ ...previous, ...settings });
+    const fresh = stubDetect(installMockClient());
+    fresh.bindingList = vi.fn(async () => saved);
+    fresh.templateList = vi.fn(async () => teams);
+    const save = vi.spyOn(fresh, "bindingSave");
+    const saveTeam = vi.spyOn(fresh, "templateSave");
+    const ui = renderUi(<MissionSettings client={fresh} />);
+    try {
+      await flushAsync();
+      expect(fresh.bindingList).toHaveBeenCalledTimes(1);
+      expect(fresh.templateList).toHaveBeenCalledWith({ repository_id: null });
+      setValue(fieldIn(ui.container, "missions.settings.savedModels"), binding.id);
+      expect(fieldIn(ui.container, "missions.settings.program").value).toBe(binding.program);
+      expect(fieldIn(ui.container, "missions.settings.model").value).toBe(binding.model_id);
+      const guide = ui.container.querySelector(".mission-start")!;
+      expect(guide.textContent).toContain(t("missions.start.team", { team: team.label }));
+      expect(guide.querySelector('[aria-current="step"]')?.textContent).toContain(t("missions.start.create"));
+      click(buttonIn(guide, "app.empty.missionNew"));
+      expect(useWorkbenchStore.getState().missionCreate?.templateId).toBe(team.id);
+      expect(save).not.toHaveBeenCalled();
+      expect(saveTeam).not.toHaveBeenCalled();
+    } finally { ui.unmount(); fresh.dispose(); }
+  } finally {
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it("설정 재진입 시 저장된 연결을 확인하는 동안 팀 생성을 안내하지 않고 확인 후 같은 팀으로 작성을 연다", async () => {
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ page: "settings", settingsGroup: "missions", missionProtocol: 1, modal: null, missionCreate: null });
+  const client = stubDetect(installMockClient());
+  const binding = compatibleBinding();
+  const team = {
+    id: "saved-team", revision: "1", label: "Saved team", repository_id: null, policy: missionPolicy([binding.id]),
+    role_bindings: teamRoles.map(role => ({ role, primary_binding_id: binding.id, fallback_binding_ids: [] })),
+  };
+  client.templateList = vi.fn(async () => ({ templates: [team] }));
+  client.bindingList = vi.fn(async () => ({ bindings: [binding] }));
+  const first = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    expect(first.container.querySelector(".mission-start")?.textContent).toContain(team.label);
+  } finally { first.unmount(); }
+
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  client.bindingList = vi.fn(async () => { await pending; return { bindings: [binding] }; });
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const guide = ui.container.querySelector(".mission-start")!;
+    expect(guide.textContent).not.toContain(t("missions.start.setup"));
+    expect(guide.querySelector("[role=status]")?.textContent).toBe(t("missions.create.submitReason.checking"));
+    expect(guide.querySelector('[aria-current="step"]')).toBeNull();
+    const create = buttonIn(guide, "app.empty.missionNew");
+    expect(create.disabled).toBe(true);
+    expect(create.getAttribute("aria-describedby")?.split(" ")).toContain(guide.querySelector("[role=status]")?.parentElement?.id);
+    expect(buttonIn(guide, "missions.fleet.title").disabled).toBe(false);
+    finish();
+    await flushAsync();
+    expect(guide.textContent).toContain(t("missions.start.team", { team: team.label }));
+    expect(guide.querySelector('[aria-current="step"]')?.textContent).toContain(t("missions.start.create"));
+    expect(create.disabled).toBe(false);
+    click(create);
+    expect(useWorkbenchStore.getState().missionCreate?.templateId).toBe(team.id);
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([true, false])("시작 안내는 필수 역할 지원 여부에 따라 다음 단계를 표시하고 작성 화면과 통합 관제를 연다 (지원 %s)", async supported => {
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ page: "settings", settingsGroup: "missions", missionProtocol: 1, modal: null, missionCreate: null });
+  const client = stubDetect(installMockClient());
+  const binding = { ...compatibleBinding(), enabled: supported };
+  client.bindingList = vi.fn(async () => ({ bindings: [binding] }));
+  client.templateList = vi.fn(async () => ({ templates: [{
+    id: "first", revision: "1", label: "Demo", repository_id: null, policy: missionPolicy([binding.id]),
+    role_bindings: teamRoles.map(role => ({ role, primary_binding_id: binding.id, fallback_binding_ids: [] })),
+  }] }));
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const guide = ui.container.querySelector(".mission-start")!;
+    const current = () => guide.querySelector('[aria-current="step"]')?.textContent;
+    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.setup"));
+    expect(guide.textContent?.includes("Demo")).toBe(supported);
+    if (!supported) {
+      const setup = buttonIn(guide, "missions.start.openSetup");
+      expect(setup.closest("li")?.getAttribute("aria-current")).toBe("step");
+      click(setup);
+      expect(document.activeElement).toBe(ui.container.querySelector(".mission-quick-setup h3"));
+      expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", missionCreate: null });
+    } else {
+      expect(guide.textContent).not.toContain(t("missions.start.openSetup"));
+    }
+    expect(client.runtimeDetect).toHaveBeenCalledTimes(1);
+    act(() => useWorkbenchStore.setState({ profileDirty: true }));
+    expect(buttonIn(guide, "app.empty.missionNew").disabled).toBe(true);
+    expect(buttonIn(guide, "missions.fleet.title").disabled).toBe(true);
+    act(() => useWorkbenchStore.setState({ profileDirty: false }));
+    const mission = fakeMission({ state: "draft" });
+    act(() => seedStore({ missions: [mission] }));
+    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.setup"));
+    for (const state of ["running", "pausing", "paused", "stopping"] as const) {
+      act(() => seedStore({ missions: [{ ...mission, state }] }));
+      expect(current(), state).toContain(t("missions.start.manage"));
+    }
+    click(buttonIn(guide, "missions.fleet.title"));
+    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(missionListReturn(useWorkbenchStore.getState())?.fleetPage).toBe(0);
+    act(() => useWorkbenchStore.getState().closeModal());
+    act(() => seedStore({ missions: [{ ...mission, state: "failed" }] }));
+    expect(current()).toContain(t("missions.start.recover"));
+    click(buttonIn(guide, "missions.fleet.title"));
+    expect(missionListReturn(useWorkbenchStore.getState())).toMatchObject({ filter: "failed", query: "", fleetPage: 0 });
+    act(() => useWorkbenchStore.getState().closeModal());
+    // 더 최근에 끝난 작업이 있으면 과거 실패 때문에 복구를 계속 권하지 않는다.
+    act(() => seedStore({ missions: [fakeMission({ state: "cancelled", updated_at: "2026-09-14T01:00:00.000Z" })] }));
+    expect(current()).toContain(t(supported ? "missions.start.create" : "missions.start.setup"));
+    click(buttonIn(guide, "app.empty.missionNew"));
+    expect(useWorkbenchStore.getState()).toMatchObject({ page: "terminal", missionCreate: { kind: "mission-create" } });
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
 });

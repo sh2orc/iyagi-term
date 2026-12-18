@@ -12,6 +12,11 @@
   color: var(--danger);
 }
 
+/* 어두운 테마의 결정 패널은 경고색이 섞여 기본 삭제색 대비가 낮아진다. */
+:root:not([data-theme="light"]) .mission-file-approval .diff-del {
+  color: #e87880;
+}
+
 .mission-file-approval .diff-hunk {
   color: var(--fg-muted);
 }

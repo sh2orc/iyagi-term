@@ -90,7 +90,11 @@ fn merge_config(existing: Option<&str>, plugin: &str) -> Option<String> {
         .entry("plugin")
         .or_insert_with(|| serde_json::json!([]))
         .as_array_mut()?;
-    if !plugins.iter().any(|value| value.as_str() == Some(plugin)) {
+    // Entries can be a plugin name or [name, options].
+    if !plugins
+        .iter()
+        .any(|value| value.get(0).unwrap_or(value).as_str() == Some(plugin))
+    {
         plugins.push(serde_json::Value::String(plugin.into()));
     }
     serde_json::to_string(&config).ok()
@@ -109,6 +113,20 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_existing_reporter_with_options_without_registering_it_twice() {
+        let plugin = "file:///iyagi/session.mjs";
+        let original = serde_json::json!({
+            "plugin": ["custom", [plugin, {"enabled": true}]],
+            "permission": "ask"
+        });
+        let merged = merge_config(Some(&original.to_string()), plugin).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&merged).unwrap(),
+            original
+        );
+    }
 
     #[test]
     fn preserves_config_permissions_and_plugins_without_duplicate_registration() {

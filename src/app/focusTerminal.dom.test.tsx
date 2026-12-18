@@ -70,6 +70,23 @@ it("탭 막대 항목에 초점이 남아 있어도 돌려준다 — 탭을 눌�
   expect(focus).toHaveBeenCalledWith("b");
 });
 
+it("복원 예약 뒤 다른 탭으로 키보드 초점을 옮기면 터미널이 가로채지 않는다", () => {
+  let frame!: FrameRequestCallback;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frame = callback; return 1; });
+  const bar = document.createElement("nav");
+  bar.className = "tab-bar";
+  const selected = document.createElement("button");
+  const next = document.createElement("button");
+  bar.append(selected, next);
+  document.body.appendChild(bar);
+  selected.focus();
+  run();
+  next.focus();
+  frame(0);
+  expect(document.activeElement).toBe(next);
+  expect(focus).not.toHaveBeenCalled();
+});
+
 it("다른 입력 칸·단추가 초점을 갖고 있으면 건드리지 않는다", () => {
   const input = document.createElement("input");
   document.body.appendChild(input);

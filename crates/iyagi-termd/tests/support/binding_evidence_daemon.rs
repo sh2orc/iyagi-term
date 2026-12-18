@@ -7,12 +7,10 @@ use std::sync::{
 use std::time::Duration;
 
 use iyagi_termd_lib::{
-    agent_runtime::{
-        capability_evidence, codex::CodexAdapter, fake::fake_binding, installation::ProbeFailure,
-    },
+    agent_runtime::{capability_evidence, fake::fake_binding, installation::ProbeFailure},
     exec::{gated::GateConfig, ExecSupervisor},
     mission::{
-        actor::{AdapterFactory, MissionActor},
+        actor::{cli_adapter_factory, MissionActor},
         artifacts::ArtifactStore,
         MissionService,
     },
@@ -30,18 +28,22 @@ pub struct EvidenceDaemon {
 
 impl EvidenceDaemon {
     pub fn spawn() -> Self {
+        Self::with_setup(Self::install_mission_fixture, None)
+    }
+
+    pub(super) fn with_setup(
+        setup: impl FnOnce(&mut iyagi_termd_lib::state::DaemonState),
+        connections: Option<Arc<iyagi_termd_lib::connections::ConnectionStore>>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        let daemon = Daemon::start_with_setup(
-            directory.path().into(),
-            runtime.handle().clone(),
-            Self::install_mission_fixture,
-        )
-        .unwrap();
+        let daemon =
+            Daemon::start_with_setup(directory.path().into(), runtime.handle().clone(), setup)
+                .unwrap();
         let state = daemon.state;
         let service = state.missions.as_ref().unwrap().clone();
         let supervisor = Arc::new(ExecSupervisor::persistent(
@@ -55,17 +57,11 @@ impl EvidenceDaemon {
                 timeout: state.config.gate_timeout(),
             },
         ));
-        let exec = supervisor.clone();
-        let handle = runtime.handle().clone();
-        let configs = state.paths.missions_dir().join("runtime/codex");
-        let factory: AdapterFactory = Arc::new(move |_| {
-            Ok(CodexAdapter::authenticated(
-                exec.clone(),
-                handle.clone(),
-                None,
-                configs.clone(),
-            ))
-        });
+        let factory = cli_adapter_factory(
+            &state,
+            supervisor.clone(),
+            connections.ok_or_else(|| std::io::Error::other("no fixture connections")),
+        );
         let mut actor = MissionActor::new(service.clone(), state.paths.missions_dir(), factory)
             .with_deterministic_exec(supervisor.clone(), runtime.handle().clone());
         let endpoint = state.paths.main_endpoint();

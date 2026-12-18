@@ -130,16 +130,17 @@ fn invalid_dependency_results_block_the_dependent_before_adapter_selection() {
             let result = match ctx["task_kind"].as_str().unwrap() {
                 "plan" => {
                     let requirement = &ctx["requirements"][0]["id"];
-                    let task = |key: &str, kind: &str, role: &str, deps: &[&str], paths: &[&str]| {
-                        serde_json::from_value(json!({"local_key":key,"title":key,"kind":kind,
+                    let task =
+                        |key: &str, kind: &str, role: &str, deps: &[&str], paths: &[&str]| {
+                            serde_json::from_value(json!({"local_key":key,"title":key,"kind":kind,
                             "role":role,"required":true,"parent_key":null,"depends_on_keys":deps,
                             "objective_text":key,"requirement_ids":[requirement],
                             "input_artifact_ids":[],"allowed_paths":paths,
                             "expected_outputs":[if paths.is_empty() { "report" } else { "patch" }],
                             "verification_ids":[],"specialty":null,"binding_id":null,
                             "replacement_of":null}))
-                        .unwrap()
-                    };
+                            .unwrap()
+                        };
                     ProviderResult::Plan {
                         based_on_plan_revision: 0,
                         tasks: vec![
@@ -259,9 +260,9 @@ fn invalid_dependency_results_block_the_dependent_before_adapter_selection() {
         actor.set_dispatch_permitted(true);
         rig.tick_until(&mut actor, |s| {
             dependent_calls.load(Ordering::SeqCst) > 0
-                || s.tasks.iter().any(|task| {
-                    task.id == dependent_id && task.state == TaskState::Failed
-                })
+                || s.tasks
+                    .iter()
+                    .any(|task| task.id == dependent_id && task.state == TaskState::Failed)
         });
         let after = rig.snapshot();
         actor.shutdown();

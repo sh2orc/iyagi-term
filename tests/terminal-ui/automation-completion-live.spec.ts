@@ -10,7 +10,7 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page,
     await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "fake" });
     const rule = await client.automationCreate({ spec: {
       name: "검토", target: { kind: "all" }, agents: [], trigger: { kind: "idle", quiet_ms: 300_000 },
-      text: "", writer: { goal: "private goal" }, submit: true, max_fires: 3, pause_on_user_input: true,
+      text: "", writer: { goal: "private goal" }, submit: true, max_fires: 4, pause_on_user_input: true,
     } });
     const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
     const target = rule.targets[0];
@@ -44,7 +44,7 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page,
   const card = page.locator(".automation-rule").first();
   const send = card.getByRole("button", { name: /^지금 보내기/ });
   const phase = card.locator(".automation-phase");
-  const live = card.locator(".automation-completion");
+  const live = page.locator(".automation-target-live");
   await send.press("Enter");
   await expect(phase).toContainText("AI가 다음 지시를 쓰는 중");
   // WebKit on macOS uses Option+Tab to include buttons in keyboard navigation.
@@ -69,6 +69,17 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page,
   await expect(live).toHaveText("검토 · zsh · AI 입력 완료 · 누적 2회");
   expect(await region.evaluate(node => node.isConnected)).toBe(true);
   expect(await focused.evaluate(node => node === document.activeElement)).toBe(true);
+
+  const search = page.locator('.automation-side input[type="search"]').first();
+  await search.fill("unmatched");
+  await expect(card).toHaveCount(0);
+  await finish.evaluate(run => run("ok"));
+  const completed = "검토 · zsh · AI 입력 완료 · 누적 3회";
+  await expect(page.getByRole("status").filter({ hasText: completed })).toHaveCount(1, { timeout: 2000 });
+  expect(await live.ariaSnapshot()).toContain(completed);
+  await expect(search).toBeFocused();
+  await search.fill("");
+  expect(await region.evaluate(node => node.isConnected)).toBe(true);
 
   await send.press("Enter");
   await expect(phase).toContainText("AI가 다음 지시를 쓰는 중");

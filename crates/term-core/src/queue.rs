@@ -85,6 +85,7 @@ fn size_dependent_wait(reason: QueueReason) -> bool {
 
 #[derive(Debug, Clone)]
 struct QueuedWorkload {
+    fifo_order: u64,
     workload_id: WorkloadId,
     request_id: RequestId,
     priority: Priority,
@@ -133,6 +134,7 @@ pub struct WorkloadQueue<C: Clock> {
 
 #[derive(Default)]
 struct QueueState {
+    next_fifo_order: u64,
     entries: Vec<QueuedWorkload>,
     // `true` means a scheduler-picked entry whose slot may be cancelled.
     pending: HashMap<WorkloadId, bool>,
@@ -152,7 +154,12 @@ impl<C: Clock> QueueSlot<'_, C> {
         if state.pending.remove(&entry.workload_id).is_none() {
             return false;
         }
-        state.entries.push(entry);
+        // Both snapshot and pick use vector order to break ties. A restored
+        // slot must keep its original position even if other slots changed.
+        let index = state
+            .entries
+            .partition_point(|other| other.fifo_order < entry.fifo_order);
+        state.entries.insert(index, entry);
         true
     }
 }
@@ -221,7 +228,10 @@ impl<C: Clock> WorkloadQueue<C> {
             return Err(CoreError::DuplicateQueueEntry { workload_id });
         }
         state.pending.insert(workload_id.clone(), false);
+        let fifo_order = state.next_fifo_order;
+        state.next_fifo_order += 1;
         let entry = QueuedWorkload {
+            fifo_order,
             workload_id,
             request_id,
             priority,
@@ -501,6 +511,23 @@ mod tests {
             q.enqueue(qid(3), rid(3), Priority(1)),
             Err(CoreError::QueueFull { .. })
         ));
+    }
+
+    #[test]
+    fn restored_slot_keeps_fifo_position_among_same_millisecond_requests() {
+        let clock = FakeClock::new();
+        let q = queue(&clock);
+        q.enqueue(qid(9), rid(9), Priority(1)).unwrap();
+        q.enqueue(qid(2), rid(2), Priority(1)).unwrap();
+        let (outcome, slot) = q.pick_next_with_slot(|_| QueueReason::Admit);
+        assert_eq!(outcome.picked.unwrap().workload_id, qid(9));
+        q.enqueue(qid(3), rid(3), Priority(1)).unwrap();
+
+        // The launch worker failed to start. The original request is still first.
+        assert!(slot.unwrap().commit());
+        assert_eq!(ids(&q.snapshot()), vec![qid(9), qid(2), qid(3)]);
+        let next = q.pick_next(|_| QueueReason::Admit);
+        assert_eq!(next.picked.unwrap().workload_id, qid(9));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 /* 자동 입력 화면(AutomationPage) — 배치 편집과 같은 머리, 왼쪽 폼 · 오른쪽 규칙 목록·예약·기록. */
 
 .automation-page {
+  container: automation-page / inline-size;
   --automation-gutter: clamp(14px, 1.55vw, 24px);
   --automation-tint: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
   height: 100%;
+  max-height: var(--visible-height, none);
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -51,7 +53,7 @@
   white-space: nowrap;
 }
 
-.automation-page :is(button, summary, [data-rule-status], h2):focus-visible {
+.automation-page :is(button, summary, [data-rule-status], h1, h2):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -340,10 +342,15 @@
   font-weight: 600;
 }
 
-@media (max-width: 900px) {
+@container automation-page (max-width: 900px) {
   .automation-body {
     grid-template-columns: minmax(0, 1fr);
     overflow: auto;
+  }
+
+  /* 진단 보고서가 펼쳐질 때 아래 폼을 기준으로 스크롤하면 초점과 결과 안내가 화면 밖으로 밀린다. */
+  .automation-body:has(.automation-diagnostics:focus-within) {
+    overflow-anchor: none;
   }
 
   /* 쌓으면 바깥(.automation-body)이 스크롤한다 — 기둥은 내용 높이대로. min-height: 0을
@@ -513,6 +520,22 @@
   border-color: var(--danger);
 }
 
+/* 진한 테두리와 키보드 초점은 별도 외곽선으로 구분한다. */
+.automation-page :is(
+  #automation-idle, #automation-idle-unit, #automation-text,
+  .automation-rule-sort, .automation-side .automation-search input
+) {
+  &:not(:focus):not([aria-invalid="true"]) { border-color: var(--fg-muted); }
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+}
+
+/* 오류 테두리는 유지하고 키보드 초점은 별도 외곽선으로 구분한다. */
+.automation-page input:not([type="checkbox"]):not([type="radio"])[aria-invalid="true"]:focus-visible,
+.automation-page textarea[aria-invalid="true"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .automation-page input::placeholder,
 .automation-page textarea::placeholder {
   color: var(--fg-muted);
@@ -565,6 +588,7 @@
 }
 
 .automation-segmented label {
+  position: relative;
   display: inline-flex;
   align-items: center;
   padding: 7px 11px;
@@ -659,7 +683,9 @@
 }
 
 .automation-completion,
+.automation-phrase-empty,
 .automation-run-label,
+#automation-submit-notice:empty,
 .automation-unit-label,
 .automation-step-status {
   position: absolute;
@@ -683,7 +709,8 @@
   }
 
   .automation-step-actions button,
-  .automation-steps .automation-presets button {
+  .automation-steps .automation-presets button,
+  #automation-once ~ .automation-presets button {
     min-width: 44px;
     min-height: 44px;
   }
@@ -831,7 +858,8 @@
   .automation-form-buttons button { padding-inline: 9px; }
 }
 
-.automation-page button:disabled {
+.automation-page button:disabled,
+.automation-form-buttons button[type="submit"][aria-disabled="true"] {
   cursor: not-allowed;
   background: var(--bg);
   border-color: var(--border);
@@ -844,9 +872,30 @@
   padding-inline: 8px;
 }
 
+/* 고정된 제출 영역의 긴 오류가 입력란을 덮지 않도록 오류 전문만 스크롤한다. */
+@container automation-form (width > 220px) {
+  .automation-form-actions .automation-error {
+    max-height: 20dvh;
+    overflow-y: auto;
+  }
+}
+
+/* 확대된 좁은 폼에서는 고정된 안내가 입력란을 덮지 않도록 본문과 함께 스크롤한다. */
+@container automation-form (max-width: 220px) {
+  .automation-form-actions { position: static; }
+  .automation-duration { grid-template-columns: minmax(0, 1fr) auto; }
+  .automation-duration > label:first-child { grid-column: 1 / -1; }
+}
+
 /* 대상 터미널 고르기: 탭별 묶음. */
 .automation-side-heading + .automation-search {
   margin-top: 8px;
+}
+
+/* 첫 조회 동안 필터·검색·빈 목록 안내 자리를 확보해 아래 예약 목록이 밀리지 않게 한다. */
+.automation-rules-loading {
+  margin: 10px 0 0;
+  min-height: 149px;
 }
 
 .automation-status-filters {
@@ -1061,11 +1110,11 @@
   border-color: var(--accent-strong);
 }
 
-.automation-creation-failure {
+.automation-creation-failure:not([data-pending]) {
   border-color: var(--danger);
 }
 
-.automation-creation-failure .automation-status {
+.automation-creation-failure:not([data-pending]) .automation-status {
   color: var(--danger);
   font-weight: 600;
 }
@@ -1108,7 +1157,7 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre;
 }
 
 .automation-rule-actions {
@@ -1197,6 +1246,8 @@
 }
 
 .automation-rule-text code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   padding: 0 4px;
   border-radius: 3px;
   background: var(--bg-elevated);
@@ -1213,8 +1264,6 @@
 .automation-rule-full > code {
   display: block;
   margin-top: 4px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
   user-select: text;
 }
 
@@ -1551,6 +1600,11 @@
   white-space: nowrap;
 }
 
+.automation-history-row:not(.collapsed) .automation-history-rule {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .automation-once-command {
   font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
 }
@@ -1706,6 +1760,7 @@
 
 .automation-ai-picker select {
   min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 
@@ -1895,7 +1950,7 @@
   color: var(--warn);
 }
 
-@media (max-width: 900px) {
+@container automation-page (max-width: 900px) {
   .automation-header {
     flex-wrap: wrap;
     gap: 6px 12px;
@@ -1965,6 +2020,18 @@
 }
 
 .automation-protection .automation-check { font-weight: 600; }
+@media (any-pointer: coarse) {
+  .automation-protection:not(.automation-full) {
+    /* 위쪽 여백은 라벨에 포함하고 터치 보정이 설명문까지 닿지 않게 한다. */
+    padding-block: 0 6px;
+    gap: 16px;
+  }
+  .automation-protection:not(.automation-full) > .automation-check {
+    min-width: 44px;
+    min-height: 44px;
+    align-items: center;
+  }
+}
 .automation-protection p { margin: 0; font-size: 12px; }
 .automation-protection[data-enabled] { border-color: var(--accent); background: var(--automation-tint); }
 .automation-full:is([data-enabled], [data-confirm]) {
@@ -1985,6 +2052,19 @@
   .automation-header-actions button { padding-inline: 6px; }
 }
 
+@media (max-width: 500px) and (any-pointer: coarse) {
+  .automation-form :is(
+    button, select, summary, input:not([type="checkbox"], [type="radio"]), .automation-check, .automation-segmented label
+  ) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* WebKit의 기본 선택 상자는 min-height만으로 터치 영역이 커지지 않는다. */
+  .automation-form select:not([multiple]) { height: max(44px, 2em); }
+  .automation-form .automation-check { align-items: center; }
+}
+
 @media (max-height: 510px) {
   .automation-header p { display: none; }
   .automation-header { padding-block: 6px; }
@@ -1993,7 +2073,8 @@
 }
 
 @media (any-pointer: coarse) {
-  .automation-page :is(.automation-selection, .automation-status-filters, .automation-form-actions) button,
+  .automation-page :is(.automation-selection, .automation-status-filters, .automation-form-actions, .automation-filter-empty) button,
+  .automation-basic-field .automation-search :is(input, button), .automation-picker-head button,
   .automation-history-link, .automation-picker-item, .automation-segmented label, .automation-ai-intro button {
     box-sizing: border-box;
     min-height: 44px;
@@ -2014,6 +2095,11 @@
 @media (max-width: 900px) {
   body:has(.automation-page) .toast {
     bottom: 76px;
+  }
+
+  body:has(.automation-page .automation-plan :focus-visible) .toast {
+    top: 16px;
+    bottom: auto;
   }
 
   /* 한 열에서는 알림을 옮겨도 검토 버튼을 덮는다. 알림 높이만큼 본문을 줄여
@@ -2094,6 +2180,7 @@
 .automation-audit-nav { justify-content: space-between; }
 .automation-audit-nav [aria-disabled="true"] { opacity: .6; cursor: default; }
 .automation-history-disclosure :is(button, select) { min-height: 34px; }
+.automation-history-disclosure :is(button, select, input, summary) { scroll-margin-block: 6px; }
 .automation-history-disclosure :is(button, select, input, summary):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -2105,6 +2192,7 @@
 .automation-feedback {
   display: flex;
   flex: 1 0 100%;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
@@ -2242,6 +2330,11 @@
 
 .automation-versions {
   min-width: 0;
+}
+
+/* 배포 설정을 펼칠 때 아래 내용에 스크롤이 고정되어 초점이 화면 밖으로 밀리지 않게 한다. */
+.automation-side:has(.automation-versions fieldset input[type="checkbox"]:focus-visible) {
+  overflow-anchor: none;
 }
 
 .automation-versions fieldset {
@@ -2390,11 +2483,17 @@
 }
 .automation-field-diff ul { margin: 0; padding: 0; list-style: none; }
 .automation-field-diff li { margin-top: 6px; }
-.automation-field-diff :is(del, ins) { white-space: pre-wrap; font-family: monospace; }
+.automation-fields :is(del, ins) { white-space: pre-wrap; font-family: monospace; }
 .automation-fields button { margin: 5px 6px 5px 0; }
 .automation-fields :is(button, select, label) { min-height: 34px; }
 .automation-fields label { display: flex; align-items: center; gap: 6px; }
 .automation-fields fieldset label { flex-direction: column; align-items: stretch; font-size: 12px; }
+.automation-fields > fieldset textarea:read-only:not(:focus),
+.automation-fields > fieldset > button:not(:hover),
+.automation-fields > fieldset ~ button:not(:hover) {
+  border-color: var(--fg-muted);
+}
+.automation-fields > fieldset textarea:read-only:focus-visible,
 .automation-fields :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .context-review {
@@ -2530,6 +2629,7 @@
   .automation-rule-run { padding-inline: 6px; }
   .automation-rule-summary { flex-wrap: wrap; gap: 2px 5px; }
   .automation-rule-summary > span + span { display: none; }
+  .automation-rules-loading { min-height: 180px; } /* 필터 두 번째 줄과 간격 */
   .automation-status-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .automation-status-filters button { padding-inline: 3px; }
   .automation-rule-sort { max-width: 110px; }
@@ -2539,6 +2639,12 @@
 .automation-target.collapsed,
 .automation-target.collapsed.attention {
   flex-wrap: nowrap;
+}
+
+@container automation-side (max-width: 220px) {
+  .automation-side .automation-target.collapsed {
+    flex-wrap: wrap;
+  }
 }
 
 .automation-target.collapsed > :not(.automation-target-name):not(.automation-phase):not(.automation-review-status):not(.automation-target-fires):not(.automation-collapse-toggle) {

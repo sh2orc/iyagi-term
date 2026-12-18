@@ -836,6 +836,45 @@ describe("입력 소스 홀드 창 — keyup 판정·자모 복원·투명 키 (
     expect(core.keyup(72, "h")).toEqual({ emit: "h" }); // e는 되돌려졌다
   });
 
+  it("전환 직후 키를 떼기 전에 Tab을 눌러도 자동 완성보다 앞서 입력한 글자를 보낸다", () => {
+    const core = new WebKitImeCore();
+    core.armInputSourceHold();
+    core.keydown(71, false, false, "g");
+    core.keydown(73, false, false, "i");
+    const tab = core.keydown(9, false, false, "Tab");
+    expect(tab.emit).toBe("gi");
+    expect(tab.block).toBeUndefined();
+    expect(tab.preventDefault).toBeUndefined();
+    expect(core.keyup(71, "g").emit).toBeUndefined();
+    expect(core.keyup(73, "i").emit).toBeUndefined();
+    expect(core.releaseHeldLatin().emit).toBeUndefined();
+  });
+
+  it("전환 직후 글자와 공백의 키 누름이 겹쳐도 명령 다음에 공백을 한 번만 보낸다", () => {
+    const core = new WebKitImeCore();
+    core.armInputSourceHold();
+    core.keydown(67, false, false, "c");
+    core.keydown(68, false, false, "d");
+    const space = core.keydown(32, false, false, " ");
+    expect(space.block).toBe(true);
+    expect(space.preventDefault).toBeUndefined();
+    core.beforeinput("insertText", "");
+    const input = core.input("insertText", " ", " ");
+    const actions = [space, input, core.keyup(67, "c"), core.keyup(68, "d"), core.releaseHeldLatin()];
+    expect(actions.map(action => action.emit).join("")).toBe("cd ");
+  });
+
+  it("한글로 판정된 보류 키는 Tab 전에 자모로 확정하고 다음 모음과 합치지 않는다", () => {
+    const core = new WebKitImeCore();
+    core.armInputSourceHold();
+    core.keydown(71, false, false, "g");
+    core.keyup(71, "ㅎ");
+    expect(core.keydown(9, false, false, "Tab").emit).toBe("ㅎ");
+    expect(core.automatonText).toBe("");
+    expect(core.keydown(75, false, false, "ㅏ").emit).toBe("ㅏ");
+    expect(core.releaseHeldLatin().emit).toBeUndefined();
+  });
+
   it("홀드 중 Space·Tab은 보류하지 않고 비인쇄 키는 보류를 먼저 해소한다", () => {
     const core = new WebKitImeCore();
     core.armInputSourceHold();

@@ -39,7 +39,9 @@ export function rememberClaudeProvider(status: AgentStatus): void {
   const display = agentDisplayId(status.agent, status.model);
   const provider = CLAUDE_PROVIDER_PREFERENCES.find((candidate) => CLAUDE_ROUTE_PROVIDERS[candidate] === display);
   const entries = readEntries();
-  if (!provider || entries.find(([id]) => id === status.session_id)?.[1] === provider) return;
+  // 같은 제공자라도 다시 사용한 대화는 보관 순서의 끝으로 옮긴다.
+  const latest = entries.at(-1);
+  if (!provider || (latest?.[0] === status.session_id && latest[1] === provider)) return;
   const kept = entries.filter(([id]) => id !== status.session_id);
   try {
     globalThis.localStorage?.setItem(

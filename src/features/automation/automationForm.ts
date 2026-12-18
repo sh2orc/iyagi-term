@@ -13,6 +13,7 @@ import type { PaneMeta, TabState, WorkbenchState } from "../../store/workbenchSt
 import { workloadHostId } from "../../store/workloadMemory";
 import { scopedWorkloadKey } from "../bridge/hostKeys";
 import { listLeaves } from "../terminal/splitTree";
+import { numberDuplicateLabels } from "../terminal/numberDuplicateLabels";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { layoutTabName } from "../terminal/layoutDrag";
 import { COMMAND_MAX_BYTES, MAX_HORIZON_MS, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
@@ -104,6 +105,8 @@ export interface AutomationFormState {
   stallLimit: string;
   /** 끝낼 시각(`datetime-local` 값, ""면 없음). */
   endAt: string;
+  /** 같은 현지 시각이 두 번 오는 날에도 바로 고른 종료 시점을 유지한다. */
+  endAtMs?: number;
   /** 화면에 없는 옛 설정 — 저장 호환 필드다. 저장된 값을 그대로 돌려보내 옛 규칙의 설정
    *  비교(고치면 다시 시작하는지)와 이전 데몬이 바뀌지 않게 한다. */
   pauseOnUserInput: boolean;
@@ -124,14 +127,19 @@ export interface LiveTerminal {
 }
 
 /** 탭에 놓인 pane 가운데 세션이 살아 있는 것 — 데몬이 받아 주는 대상만 고르게 한다. */
-export function liveTerminals(tabs: readonly TabState[], panes: Readonly<Record<string, PaneMeta>>): LiveTerminal[] {
+export function liveTerminals(
+  tabs: readonly TabState[],
+  panes: Readonly<Record<string, PaneMeta>>,
+  keepReconnecting?: readonly string[],
+): LiveTerminal[] {
   const out: LiveTerminal[] = [];
   for (const tab of tabs) {
     if (tab.kind !== "terminal" || !tab.root) continue;
     const tabName = layoutTabName(tabs, tab.id);
     for (const leaf of listLeaves(tab.root)) {
       const pane = panes[leaf.id];
-      if (!pane || pane.sessionId == null || pane.phase === "exited" || pane.phase === "failed") continue;
+      if (!pane || pane.sessionId == null || pane.phase === "exited") continue;
+      if (pane.phase === "failed" && !(pane.reconnecting && keepReconnecting?.includes(pane.sessionId))) continue;
       out.push({
         leafId: pane.leafId,
         sessionId: pane.sessionId,
@@ -211,6 +219,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     maxFires: "",
     stallLimit: "",
     endAt: "",
+    endAtMs: undefined,
     pauseOnUserInput: true,
     resumeAfterInput: String(AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS),
   };
@@ -276,6 +285,7 @@ export function formFromRule(
     maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
     stallLimit: spec.stall_limit != null ? String(spec.stall_limit) : "",
     endAt: spec.end_at_ms != null ? toLocalInputValue(spec.end_at_ms) : "",
+    endAtMs: spec.end_at_ms ?? undefined,
     pauseOnUserInput: spec.pause_on_user_input,
     resumeAfterInput: String(spec.resume_after_input_ms ?? AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS),
   };
@@ -332,6 +342,12 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const maxFires = form.maxFires.trim();
   const stallLimit = form.stallLimit.trim();
   const endAt = form.endAt.trim();
+  // 현지 시각 입력은 서머타임 중복 시각과 밀리초를 구분하지 못한다.
+  // 종료 시각을 그대로 둔 편집은 저장된 시점을 유지한다.
+  const savedEnd = form.endAtMs ?? form.editBase?.end_at_ms;
+  const endAtMs = endAt === "" ? null
+    : savedEnd != null && toLocalInputValue(savedEnd) === endAt ? savedEnd
+    : fromLocalInputValue(endAt);
   const stopPhrase = form.stopPhrase.trim();
   const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
   const continuous = form.textMode === "ai" && form.continuous;
@@ -358,7 +374,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
     max_fires: continuous || maxFires === "" ? null : Number(maxFires),
     stall_limit: stallLimit === "" ? null : Number(stallLimit),
-    end_at_ms: endAt === "" ? null : fromLocalInputValue(endAt),
+    end_at_ms: endAtMs,
     pause_on_user_input: form.pauseOnUserInput,
     resume_after_input_ms: Number(form.resumeAfterInput),
   };
@@ -391,6 +407,20 @@ export interface OncePlan {
   sessionIds: string[];
   command: string;
   fireAtMs: number;
+}
+
+/** 시계가 뒤로 돌아간 뒤 직접 입력한 시각은 현재 오프셋의 미래 시점으로 고정한다. */
+export function repeatedLocalTime(value: string, now = Date.now()): number | undefined {
+  const first = fromLocalInputValue(value);
+  if (!Number.isFinite(first) || first > now) return undefined;
+  const offsetChange = new Date(now).getTimezoneOffset() - new Date(first).getTimezoneOffset();
+  const later = first + offsetChange * 60_000;
+  return later > now && toLocalInputValue(later) === toLocalInputValue(first) ? later : undefined;
+}
+
+export function endPreset(ms: number) {
+  const endAtMs = Math.ceil(ms / 1000) * 1000;
+  return { endAt: toLocalInputValue(endAtMs), endAtMs };
 }
 
 export function oncePreset(ms: number) {
@@ -452,9 +482,11 @@ export function groupByTab(visible: readonly LiveTerminal[], live = visible): { 
 export function terminalLabels(live: readonly LiveTerminal[]): Map<string, string> {
   const byTitle = new Map<string, LiveTerminal[]>();
   for (const terminal of live) {
-    const group = byTitle.get(terminal.title);
+    // 화면과 접근성 이름에서 하나로 표시되는 공백은 중복 판정에서도 합친다.
+    const title = terminal.title.trim().replace(/\s+/g, " ");
+    const group = byTitle.get(title);
     if (group) group.push(terminal);
-    else byTitle.set(terminal.title, [terminal]);
+    else byTitle.set(title, [terminal]);
   }
   const labels = new Map<string, string>();
   for (const [title, group] of byTitle) {
@@ -479,22 +511,4 @@ export function terminalLabels(live: readonly LiveTerminal[]): Map<string, strin
     }
   }
   return numberDuplicateLabels(labels);
-}
-
-// 같은 표시 이름에만 번호를 붙인다. 사용자가 이미 붙인 번호는 건너뛴다.
-function numberDuplicateLabels(labels: Map<string, string>): Map<string, string> {
-  const counts = new Map<string, number>();
-  for (const label of labels.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
-  const reserved = new Set(labels.values());
-  const nextNumber = new Map<string, number>();
-  for (const [id, label] of labels) {
-    if ((counts.get(label) ?? 0) < 2) continue;
-    let n = nextNumber.get(label) ?? 1;
-    while (reserved.has(`${label} #${n}`)) n += 1;
-    const unique = `${label} #${n}`;
-    reserved.add(unique);
-    nextNumber.set(label, n + 1);
-    labels.set(id, unique);
-  }
-  return labels;
 }

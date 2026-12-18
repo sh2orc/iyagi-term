@@ -1,6 +1,6 @@
 import { t } from "../../i18n";
 import { validHandoffModel } from "../../store/preferences";
-import type { HandoffRule } from "../daemon/client";
+import { RpcClientError, type HandoffRule } from "../daemon/client";
 import { syncHandoffs } from "../terminal/autoHandoff";
 import { handoffCandidates, type HandoffCandidate, type HandoffSource, type HandoffTarget } from "../terminal/handoff";
 import type { SessionController } from "../terminal/sessionController";
@@ -65,6 +65,32 @@ export function planAutomaticHandoffs(controller: HandoffController, sources: Ha
   return planHandoffSwitches(controller, sources, "auto", labelFor, ruleId);
 }
 
+/**
+ * 데몬이 한도 전환 예약을 거절할 때 남기는 문장 → 할 일이 적힌 기존 문구와, 그 문구가 터미널
+ * 이름을 이미 들고 있는지. 예약 거절에는 reason code가 없어 문장으로 맞춘다(AI 실패 원인을
+ * 가리는 automationLoopStatus의 CAUSES와 같은 방식). 예전에는 "실행 등록 실패(INVALID_STATE):
+ * source already has a handoff"로 보였다 — 일어나지 않은 실행 등록이고 데몬의 영어 문장이라
+ * 다음에 할 일이 없었다.
+ */
+type ReserveRefusal = readonly [sentence: (terminal: string) => string, namesTerminal: boolean];
+
+const RESERVE_REFUSALS: ReadonlyMap<string, ReserveRefusal> = new Map<string, ReserveRefusal>([
+  ["source already has a handoff", [terminal => t("automation.handoff.conflict", { terminal }), true]],
+  ["AI automation rule is no longer active", [() => t("automation.handoff.needsActive"), false]],
+  ["AI automation target changed", [() => t("automation.error.rejected.automation_target_missing"), false]],
+]);
+
+/** 알려진 예약 거절 한 줄. 모르는 거절이면 null — 호출자가 터미널 이름과 원문을 보인다. */
+function reserveRefusalLine(error: unknown, terminal: string): string | null {
+  if (!(error instanceof RpcClientError) || error.code !== "INVALID_STATE") return null;
+  const refusal = RESERVE_REFUSALS.get(error.message.trim());
+  if (!refusal) return null;
+  const [sentence, namesTerminal] = refusal;
+  const text = sentence(terminal);
+  // 규칙 쪽 사정의 거절은 어느 터미널이 빠졌는지 이름 없이는 알 수 없다.
+  return namesTerminal ? text : `${terminal} · ${text}`;
+}
+
 /** Each daemon reservation is independent. Keep successes when another terminal closes. */
 export async function armHandoffs(controller: HandoffController, plan: PlannedSwitch[], ruleId: string, labelFor: (id: string) => string) {
   const failed: string[] = [];
@@ -77,7 +103,8 @@ export async function armHandoffs(controller: HandoffController, plan: PlannedSw
       const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" })).catch(() => []);
       if (rows.some(row => row.request_id === requestId && row.source_id === source.sessionId
         && row.automation_rule_id === ruleId && row.status !== "failed" && row.status !== "interrupted")) continue;
-      failed.push(`${labelFor(source.sessionId)} · ${formatLaunchError(err)}`);
+      const terminal = labelFor(source.sessionId);
+      failed.push(reserveRefusalLine(err, terminal) ?? `${terminal} · ${formatLaunchError(err)}`);
     }
   }
   if (failed.length) {

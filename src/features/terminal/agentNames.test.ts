@@ -49,8 +49,9 @@ describe("agentActivityLabel / isAgentBusy", () => {
     expect(agentActivityLabel("waiting", "codex")).toBe(
       t("terminal.agent.waiting", { name: t("terminal.agent.codex") }),
     );
+    expect(agentActivityLabel("working", "gemini")).toBe(t("terminal.agent.working", { name: "Gemini CLI" }));
     // 모르는 에이전트 id는 그대로 이름으로 쓴다(깨지지 않게).
-    expect(agentActivityLabel("working", "gemini")).toBe(t("terminal.agent.working", { name: "gemini" }));
+    expect(agentActivityLabel("working", "other-cli")).toBe(t("terminal.agent.working", { name: "other-cli" }));
   });
 
   it("isAgentBusy는 busy·shell만 참이다", () => {
@@ -90,6 +91,16 @@ describe("agentTitleLabel — 창 제목의 provider·모델 표시", () => {
 });
 
 describe("paneAgentLabel / paneStatusLabel — 상태줄에서 읽은 mcode 표시", () => {
+  it("상태줄이 no model을 보고하면 데몬에 남은 이전 모델과 effort를 다시 표시하지 않는다", () => {
+    const agent = { agent: "mcode", model: "M4", effort: "max", provider: null } as const;
+    const empty = { agent, mcodeStatus: { model: null, effort: null } };
+    expect(paneAgentLabel(empty)).toBe("MiniMax Code");
+    expect(paneStatusLabel(empty)).toBeNull();
+    const effortOnly = { agent, mcodeStatus: { model: null, effort: "high" } };
+    expect(paneAgentLabel(effortOnly)).toBe("MiniMax Code · high");
+    expect(paneStatusLabel(effortOnly)).toBe("MiniMax Code · high");
+  });
+
   it("감지되지 않은 mcode도 상태줄에서 읽은 모델·effort로 표시한다", () => {
     const pane = { agent: null, mcodeStatus: { model: "M4", effort: "max" } };
     expect(paneAgentLabel(pane)).toBe("MiniMax Code · M4 · max");

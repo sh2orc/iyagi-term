@@ -5,15 +5,16 @@ import { t, useI18nStore } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
 import { LeadConversation } from "./LeadConversation";
 import { MessageComposer } from "./MessageComposer";
+import { submitMessage } from "./messageSubmission";
 import { RunDetail } from "./RunDetail";
 import { MISSION_TEXT_MAX_BYTES } from "./artifactUpload";
-import { click, fakeMission, fakeTask, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
+import { click, fakeMission, fakeTask, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
 
 beforeEach(() => { resetAllMissionState(); usePreferences.setState({ missionEnterSend: true }); });
 
 async function setup(recipient: "lead" | "task") {
   const client = installMockClient();
-  const template = fakeMission();
+  const template = fakeMission({ goal_ref: await uploadMockText(client, "로그인 기능 구현") });
   await client.missionCreate({ request_id: crypto.randomUUID(), title: template.title, repository_path: template.repository_path,
     expected_base_oid: template.base_oid, goal_ref: template.goal_ref, requirements: template.requirements,
     policy: template.policy, role_bindings: template.role_bindings });
@@ -36,6 +37,83 @@ async function setup(recipient: "lead" | "task") {
   return { client, mission, task, render, mount, input, button, messages };
 }
 
+it.each(["ko", "en"] as const)("%s 작업 추가 후 언어를 바꿔도 안내 문구만 보내지 않는다", async language => {
+  const s = await setup("lead");
+  useI18nStore.setState({ language });
+  const ui = renderUi(s.render({ ...s.mission, state: "running" }));
+  await flushAsync();
+  click(ui.container.querySelector('[data-testid="lead-add-task"]'));
+  const input = s.input(ui);
+  const prefix = input.value;
+  expect(prefix.trim()).not.toBe("");
+  act(() => useI18nStore.setState({ language: language === "ko" ? "en" : "ko" }));
+  expect(input.value).toBe(prefix);
+  setValue(input, prefix + "  \n");
+  const hint = document.getElementById(input.getAttribute("aria-describedby")!);
+  expect(hint?.textContent).toBe(t("missions.composer.addTaskHint"));
+  expect(s.button(ui).disabled).toBe(true);
+  const upload = vi.spyOn(s.client, "artifactBegin");
+  pressKey(input, "Enter");
+  await act(async () => { await submitMessage(s.mission, null); });
+  expect(upload).not.toHaveBeenCalled();
+  expect(await s.messages()).toHaveLength(0);
+  setValue(input, prefix + "모바일 화면도 조정");
+  expect(hint!.isConnected).toBe(false);
+  expect(s.button(ui).disabled).toBe(false);
+  pressKey(input, "Enter");
+  await flushAsync(12);
+  expect(await s.messages()).toHaveLength(1);
+  ui.unmount();
+});
+
+it("작업 추가는 Lead에 보낼 초안만 준비하고 내용 입력을 기다린다", async () => {
+  const s = await setup("lead");
+  const ui = renderUi(s.render({ ...s.mission, state: "running" }));
+  await flushAsync();
+  click(ui.container.querySelector('[data-testid="lead-add-task"]'));
+  expect(s.input(ui).value).toContain("완료한 작업");
+  expect(s.button(ui).disabled).toBe(true);
+  expect(await s.messages()).toHaveLength(0);
+  setValue(s.input(ui), s.input(ui).value + "모바일 화면도 조정");
+  expect(s.button(ui).disabled).toBe(false);
+  expect(ui.container.querySelector('[data-testid="lead-add-task"]')).toBeNull();
+  ui.unmount();
+});
+
+it.each(["lead", "task"] as const)("%s 전송 버튼에서 Enter를 길게 눌러도 응답 손실 뒤 새로 눌러야 수신을 확인한다", async recipient => {
+  const s = await setup(recipient);
+  const send = vi.spyOn(s.client, "missionMessage").mockRejectedValueOnce(new Error("lost receipt"));
+  const ui = await s.mount();
+  try {
+    const enter = async (repeat: boolean) => {
+      const button = s.button(ui);
+      const key = new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+      act(() => {
+        // 브라우저는 취소되지 않은 Enter마다 버튼을 클릭한다.
+        if (button.dispatchEvent(key)) button.click();
+      });
+      await flushAsync(15);
+    };
+    setValue(s.input(ui), "이전 결과를 검토해 주세요.");
+    s.button(ui).focus();
+    await enter(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(s.button(ui).textContent).toBe(t("missions.messageRecovery.checkReceipt"));
+    expect(document.activeElement).toBe(s.button(ui));
+    await enter(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(s.input(ui).value).toBe("이전 결과를 검토해 주세요.");
+    await enter(false);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
+    expect(await s.messages()).toHaveLength(1);
+    expect(s.input(ui).value).toBe("");
+    expect(document.activeElement).toBe(s.input(ui));
+  } finally {
+    ui.unmount();
+  }
+});
+
 it.each(["lead", "task"] as const)("%s 저장 응답 손실 뒤 화면을 다시 열고 종료 상태에서도 같은 요청을 확인한다", async recipient => {
   const s = await setup(recipient);
   const actual = s.client.missionMessage.bind(s.client);
@@ -50,7 +128,8 @@ it.each(["lead", "task"] as const)("%s 저장 응답 손실 뒤 화면을 다시
   expect(send).toHaveBeenCalledTimes(1);
   expect(s.input(ui).disabled).toBe(true);
   expect(s.button(ui).textContent).toBe(t("missions.messageRecovery.checkReceipt"));
-  expect(ui.container.querySelector('[role="alert"]')?.textContent).toBe(t("missions.composer.receiptError", { message: "lost receipt" }));
+  expect(s.input(ui).closest('[role="group"]')?.querySelector('[role="alert"]')?.textContent)
+    .toBe(t("missions.composer.receiptError", { message: "lost receipt" }));
   expect((await s.messages()).length).toBe(1);
   ui.unmount();
   ui = await s.mount();
@@ -165,7 +244,9 @@ it.each(["lead", "task"] as const)("%s 업로드 중 종료되면 새 메시지�
   setValue(s.input(ui), "중단 후 실행하지 마세요."); click(s.button(ui)); await flushAsync(12);
   expect(send).not.toHaveBeenCalled();
   expect(s.input(ui).value).toBe("중단 후 실행하지 마세요.");
-  expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain(t("missions.composer.closed")); ui.unmount();
+  expect(s.input(ui).closest('[role="group"]')?.querySelector('[role="alert"]')?.textContent)
+    .toContain(t("missions.composer.closed"));
+  ui.unmount();
 });
 
 it("서로 다른 미션과 전체/개별 수신자의 초안을 섞지 않는다", async () => {
@@ -214,6 +295,24 @@ it("동시에 열린 같은 수신자의 입력창은 하나의 전송만 시작
   expect(s.input(first).value).toBe(""); expect(s.input(second).value).toBe(""); first.unmount(); second.unmount();
 });
 
+it("작성 중 미션이 완료되면 전송 없이 초안을 선택해 후속 작업에 복사할 수 있다", async () => {
+  const s = await setup("lead");
+  const ui = await s.mount();
+  const draft = "다음 작업에서\n로그인 오류도 확인해 주세요.";
+  setValue(s.input(ui), draft);
+  ui.rerender(s.render({ ...s.mission, state: "completed" }));
+  const input = s.input(ui);
+  expect(input.disabled).toBe(false);
+  expect(input.readOnly).toBe(true);
+  input.focus();
+  input.select();
+  expect(document.activeElement).toBe(input);
+  expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe(draft);
+  expect(s.button(ui).disabled).toBe(true);
+  expect(ui.container.querySelector('[data-testid="composer-follow-up"]')).not.toBeNull();
+  ui.unmount();
+});
+
 it("종료·보관·검증 작업과 다른 미션의 수신자는 새 전송을 막는다", async () => {
   const s = await setup("task");
   const send = vi.spyOn(s.client, "missionMessage");
@@ -229,7 +328,8 @@ it("종료·보관·검증 작업과 다른 미션의 수신자는 새 전송을
     [s.mission, { ...s.task, mission_id: "another-mission" }],
   ] as const) {
     ui.rerender(s.render(mission, task));
-    expect(s.input(ui).disabled).toBe(true);
+    expect(s.input(ui).disabled).toBe(false);
+    expect(s.input(ui).readOnly).toBe(true);
     expect(s.button(ui).disabled).toBe(true);
     expect(s.input(ui).value).toBe("보관된 초안");
   }
@@ -321,4 +421,35 @@ it("보내는 동안 입력창은 읽기 전용일 뿐 비활성이 되지 않�
   resolve({ mission_id: s.mission.id, revision: "2", event_seq: "1", entity_ids: [] }); await flushAsync();
   expect(input.value).toBe(""); expect(input.readOnly).toBe(false); expect(document.activeElement).toBe(input);
   ui.unmount();
+});
+
+it.each(["lead", "task"] as const)("%s 빠른 Enter와 클릭은 한 번만 전송하고 거절 후 키 반복으로 재전송하지 않는다", async recipient => {
+  const s = await setup(recipient);
+  const send = vi.spyOn(s.client, "missionMessage").mockRejectedValueOnce({ code: "REVISION_CONFLICT", message: "stale" });
+  const ui = await s.mount();
+  const input = s.input(ui);
+  const text = "  원본 초안\n두 번째 줄  ";
+  try {
+    setValue(input, text);
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      s.button(ui).click();
+    });
+    await flushAsync(15);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe(text);
+    const repeat = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+    act(() => { input.dispatchEvent(repeat); });
+    await flushAsync(15);
+    expect(repeat.defaultPrevented).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe(text);
+    pressKey(input, "Enter");
+    await flushAsync(15);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(await s.messages()).toHaveLength(1);
+    expect(input.value).toBe("");
+  } finally {
+    ui.unmount();
+  }
 });

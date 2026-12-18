@@ -11,8 +11,9 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import type { Candidate } from "../../generated/Candidate";
 import type { Mission } from "../../generated/Mission";
-import { useI18n } from "../../i18n";
+import { useI18n } from "./resultI18n";
 import { ControllerContext } from "../../app/controllerContext";
+import { copyText } from "../copyText";
 import { getMissionClient } from "./clientAccess";
 import {
   headRelation,
@@ -54,17 +55,6 @@ export function useRepositoryHead(path: string, reloadKey = 0): RepositoryHeadSt
   return state;
 }
 
-/** 클립보드 복사 — 실패하면 false(권한 거절·API 없음). */
-export async function copyText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") return false;
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function shortOid(oid: string): string {
   return oid.slice(0, 10);
 }
@@ -75,7 +65,7 @@ function useCopy(): { status: CopyStatus; copy: (key: string, text: string) => P
   const [status, setStatus] = useState<CopyStatus>(null);
   const latestCopy = useRef(0);
   useEffect(() => {
-    if (!status) return;
+    if (!status?.ok) return;
     const timer = setTimeout(() => setStatus(null), 2500);
     return () => clearTimeout(timer);
   }, [status]);
@@ -88,24 +78,44 @@ function useCopy(): { status: CopyStatus; copy: (key: string, text: string) => P
   return { status, copy };
 }
 
-function CopyButton(props: { copyKey: string; text: string; status: CopyStatus; onCopy: (key: string, text: string) => void }): JSX.Element {
+const commandLabels = {
+  merge: "missions.result.importMerge",
+  branch: "missions.result.importBranch",
+  diff: "missions.result.importDiff",
+} as const;
+
+function CopyButton(props: { copyKey: string; target: string; text: string; status: CopyStatus; onCopy: (key: string, text: string) => void }): JSX.Element {
   const { t } = useI18n();
   const mine = props.status?.key === props.copyKey && props.status.text === props.text ? props.status : null;
+  const button = useRef<HTMLButtonElement>(null);
+  const feedback = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (mine?.ok && document.activeElement === button.current) {
+      feedback.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [mine]);
   return (
     <>
       <button
+        ref={button}
         type="button"
         className="result-import-copy"
+        aria-label={`${t("missions.result.copy")} · ${props.target}`}
+        tabIndex={0}
         onClick={() => props.onCopy(props.copyKey, props.text)}
         data-testid={`copy-${props.copyKey}`}
       >
         {t("missions.result.copy")}
       </button>
       {mine ? (
-        <span className={mine.ok ? "result-import-copied" : "result-import-copy-failed"} role="status">
+        <span ref={feedback} className={mine.ok ? "result-import-copied" : "result-import-copy-failed"} role="status">
           {mine.ok ? t("missions.result.copied") : t("missions.result.copyFailed")}
         </span>
       ) : null}
+      {mine && !mine.ok && (
+        <input readOnly value={props.text} aria-label={t("missions.result.copyFailed")}
+          onFocus={event => event.currentTarget.select()} />
+      )}
     </>
   );
 }
@@ -157,7 +167,13 @@ export function ResultImportSummary(props: {
       {noChanges ? null : (
         <p className="result-import-line">
           <code className="result-import-command" data-testid="import-summary-command">{commands[kind]}</code>{" "}
-          <CopyButton copyKey={`summary-${kind}`} text={commands[kind]} status={status} onCopy={(key, text) => void copy(key, text)} />
+          <CopyButton
+            copyKey={`summary-${kind}`}
+            target={`${t("missions.result.importTitle")} · ${t(commandLabels[kind])}`}
+            text={commands[kind]}
+            status={status}
+            onCopy={(key, text) => void copy(key, text)}
+          />
         </p>
       )}
       <HeadNotice relation={relation} head={props.head} noChanges={noChanges} />
@@ -184,8 +200,10 @@ export function ResultImport(props: {
   const relation = headRelation(props.head.headOid, candidate);
   const noChanges = candidate.commit_oid === candidate.base_oid;
   const recommended = recommendedImport(relation);
-  const [selected, setSelected] = useState<ImportCommandKind | null>(null);
-  const chosen = selected ?? recommended;
+  // HEAD 재조회에는 선택을 유지하되 다른 결과에 이전 명령을 적용하지 않는다.
+  const [selected, setSelected] = useState<{ candidateId: string; kind: ImportCommandKind } | null>(null);
+  if (selected && selected.candidateId !== candidate.id) setSelected(null);
+  const chosen = selected?.candidateId === candidate.id ? selected.kind : recommended;
   const { status, copy } = useCopy();
   const [terminalNote, setTerminalNote] = useState<string | null>(null);
   const opening = useRef(false);
@@ -199,9 +217,9 @@ export function ResultImport(props: {
   }, [mission.id, mission.repository_path, candidate.id, commands[chosen], controller]);
 
   const rows: Array<{ kind: ImportCommandKind; label: string; help: string | null }> = [
-    { kind: "merge", label: t("missions.result.importMerge"), help: t("missions.result.importMergeHelp") },
-    { kind: "branch", label: t("missions.result.importBranch"), help: null },
-    { kind: "diff", label: t("missions.result.importDiff"), help: null },
+    { kind: "merge", label: t(commandLabels.merge), help: t("missions.result.importMergeHelp") },
+    { kind: "branch", label: t(commandLabels.branch), help: null },
+    { kind: "diff", label: t(commandLabels.diff), help: null },
   ];
 
   const openInTerminal = async () => {
@@ -234,17 +252,35 @@ export function ResultImport(props: {
         <dt>{t("missions.result.importCommit")}</dt>
         <dd>
           <code data-testid="import-commit">{candidate.commit_oid}</code>{" "}
-          <CopyButton copyKey="commit" text={candidate.commit_oid} status={status} onCopy={(key, text) => void copy(key, text)} />
+          <CopyButton
+            copyKey="commit"
+            target={t("missions.result.importCommit")}
+            text={candidate.commit_oid}
+            status={status}
+            onCopy={(key, text) => void copy(key, text)}
+          />
         </dd>
         <dt>{t("missions.result.importBase")}</dt>
         <dd>
           <code data-testid="import-base">{candidate.base_oid}</code>{" "}
-          <CopyButton copyKey="base" text={candidate.base_oid} status={status} onCopy={(key, text) => void copy(key, text)} />
+          <CopyButton
+            copyKey="base"
+            target={t("missions.result.importBase")}
+            text={candidate.base_oid}
+            status={status}
+            onCopy={(key, text) => void copy(key, text)}
+          />
         </dd>
         <dt>{t("missions.result.importRef")}</dt>
         <dd>
           <code data-testid="import-ref">{commands.refName}</code>{" "}
-          <CopyButton copyKey="ref" text={commands.refName} status={status} onCopy={(key, text) => void copy(key, text)} />
+          <CopyButton
+            copyKey="ref"
+            target={t("missions.result.importRef")}
+            text={commands.refName}
+            status={status}
+            onCopy={(key, text) => void copy(key, text)}
+          />
         </dd>
       </dl>
       <HeadNotice relation={relation} head={props.head} noChanges={noChanges} />
@@ -258,14 +294,20 @@ export function ResultImport(props: {
                     type="radio"
                     name={`import-command-${candidate.id}`}
                     checked={chosen === row.kind}
-                    onChange={() => setSelected(row.kind)}
+                    onChange={() => setSelected({ candidateId: candidate.id, kind: row.kind })}
                   />
                   {row.label}
                   {row.kind === recommended ? <span className="result-import-recommended">{t("missions.result.importRecommended")}</span> : null}
                 </label>
                 <div className="result-import-command-row">
                   <code className="result-import-command">{commands[row.kind]}</code>{" "}
-                  <CopyButton copyKey={row.kind} text={commands[row.kind]} status={status} onCopy={(key, text) => void copy(key, text)} />
+                  <CopyButton
+                    copyKey={row.kind}
+                    target={row.label}
+                    text={commands[row.kind]}
+                    status={status}
+                    onCopy={(key, text) => void copy(key, text)}
+                  />
                 </div>
                 {row.help ? <p className="muted result-import-help">{row.help}</p> : null}
               </li>

@@ -13,7 +13,7 @@ use super::connection::BridgeError;
 /// Daemon ready budget (02 §1-4: ready ≤ 10s), also reused as the overall
 /// connect budget in `state.rs`.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Poll cadence while waiting for the runtime files.
+/// Steady poll cadence for slow starts and connection retries.
 pub const READY_POLL: Duration = Duration::from_millis(100);
 
 /// `DETACHED_PROCESS` — no console inherited (`02-runner.md` §1.3).
@@ -95,10 +95,7 @@ pub async fn binary_build_version(binary: &Path) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next()?.trim();
-    let version = line.strip_prefix("iyagi-termd").unwrap_or(line).trim();
-    (!version.is_empty()).then(|| version.to_string())
+    term_client::launcher::parse_daemon_version(&String::from_utf8_lossy(&output.stdout))
 }
 
 // ---------------------------------------------------------------- AppImage
@@ -503,16 +500,30 @@ pub fn spawn_daemon_with(
         .map_err(|e| BridgeError::daemon_unavailable(format!("failed to spawn iyagi-termd: {e}")))
 }
 
+fn ready_poll_delay(start: Instant, now: Instant, deadline: Instant) -> Option<Duration> {
+    if now >= deadline {
+        return None;
+    }
+    // Check more often just after spawning, without increasing the steady retry rate.
+    let interval = if now.duration_since(start) < Duration::from_millis(250) {
+        Duration::from_millis(20)
+    } else {
+        READY_POLL
+    };
+    Some(interval.min(deadline - now))
+}
+
 /// Poll until the daemon's runtime files exist or the deadline passes.
 pub async fn wait_ready(data_dir: &Path, deadline: Instant) -> bool {
+    let start = Instant::now();
     loop {
         if endpoint_file(data_dir).is_file() && token_file(data_dir).is_file() {
             return true;
         }
-        if Instant::now() >= deadline {
+        let Some(delay) = ready_poll_delay(start, Instant::now(), deadline) else {
             return false;
-        }
-        tokio::time::sleep(READY_POLL).await;
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -530,6 +541,27 @@ mod tests {
             windows_detached_flags() | CREATE_BREAKAWAY_FROM_JOB_FLAG,
             0x0100_0208
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_uses_daemon_build_after_wrapper_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        use term_client::version::restart_would_update;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("iyagi-termd");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho 'warning: wrapper'\necho 'iyagi-termd 0.1.41 (new)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let disk = binary_build_version(&binary).await;
+        let old = "0.1.41 (old)";
+        let new = "0.1.41 (new)";
+        assert!(restart_would_update(old, disk.as_deref(), old));
+        assert!(!restart_would_update(old, disk.as_deref(), new));
     }
 
     #[test]
@@ -853,6 +885,28 @@ mod tests {
         // Expired deadline: one file check, no sleep.
         let ready = wait_ready(dir.path(), Instant::now()).await;
         assert!(!ready);
+    }
+
+    #[test]
+    fn ready_poll_switches_from_20_to_100_ms_at_250_ms() {
+        let start = Instant::now();
+        let deadline = start + READY_TIMEOUT;
+        let delay = |ms| ready_poll_delay(start, start + Duration::from_millis(ms), deadline);
+        assert_eq!(delay(0), Some(Duration::from_millis(20)));
+        assert_eq!(delay(249), Some(Duration::from_millis(20)));
+        assert_eq!(delay(250), Some(Duration::from_millis(100)));
+        assert_eq!(delay(9_900), Some(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn ready_poll_caps_final_sleep_at_the_ten_second_deadline() {
+        let start = Instant::now();
+        let deadline = start + READY_TIMEOUT;
+        assert_eq!(READY_TIMEOUT, Duration::from_secs(10));
+        let delay = |ms| ready_poll_delay(start, start + Duration::from_millis(ms), deadline);
+        assert_eq!(delay(9_960), Some(Duration::from_millis(40)));
+        assert_eq!(delay(10_000), None);
+        assert_eq!(delay(10_001), None);
     }
 
     #[test]

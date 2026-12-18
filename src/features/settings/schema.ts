@@ -90,7 +90,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "미션",
   ]),
   item("missionGuide", "missions", ["guide", "help", "사용법", "도움말", "how to", "AI 작업", "mission", "미션"]),
-  item("missionModels", "missions", ["orchestration", "오케스트레이션", "모델", "model", "codex", "claude", "opencode", "z.ai", "zai", "glm"]),
+  item("missionModels", "missions", ["orchestration", "오케스트레이션", "모델", "model", "codex", "claude", "opencode", "gemini", "z.ai", "zai", "glm"]),
   item("missionTeams", "missions", [
     "team",
     "팀",
@@ -333,17 +333,17 @@ export function groupById(id: SettingsGroupId): SettingsGroupDef {
 
 export type Translate = (key: string) => string;
 
-function normalize(value: string): string {
-  return value.trim().toLowerCase();
+export function normalizeSettingsSearch(value: string): string {
+  return value.trim().replace(/\s+/g, " ").normalize("NFC").toLowerCase();
 }
 
 function haystack(values: readonly string[]): string {
-  return normalize(values.join(" "));
+  return normalizeSettingsSearch(values.join(" "));
 }
 
 /** 항목 검색: 라벨·설명·키워드·소속 그룹 이름까지 본다. */
 export function searchItems(query: string, t: Translate, include: (entry: SettingsItemDef) => boolean = () => true): SettingsItemDef[] {
-  const needle = normalize(query);
+  const needle = normalizeSettingsSearch(query);
   if (needle.length === 0) return [];
   return SETTINGS_ITEMS.filter((entry) => include(entry) &&
     haystack([
@@ -362,7 +362,7 @@ export function searchItems(query: string, t: Translate, include: (entry: Settin
  * 항목 정의가 없으므로 이름·설명으로만 걸린다.
  */
 export function searchGroups(query: string, t: Translate, include?: (entry: SettingsItemDef) => boolean): SettingsGroupDef[] {
-  const needle = normalize(query);
+  const needle = normalizeSettingsSearch(query);
   if (needle.length === 0) return [...SETTINGS_GROUPS];
   const hit = new Set(searchItems(query, t, include).map((entry) => entry.group));
   return SETTINGS_GROUPS.filter(

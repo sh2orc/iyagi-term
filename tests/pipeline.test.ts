@@ -1261,7 +1261,7 @@ describe("InputQueue — 연결 예산 재시도(PENDING_BUDGET)", () => {
         first = false;
         return new Promise((_resolve, reject) => { rejectFirst = reject; });
       }
-      return Promise.resolve({ input_id: params.input_id, accepted_bytes: 0 });
+      return Promise.resolve({ input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length });
     });
     const a = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal: new FakeTerm(), uuid });
     const b = new SessionPipeline({ client, sessionId: "s2", viewId: "v2", terminal: new FakeTerm(), uuid });

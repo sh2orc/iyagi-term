@@ -14,7 +14,9 @@ test("실제 데몬에서 규칙을 멈춰도 초안은 보존하고 다른 규�
   const dir = await mkdtemp(join(tmpdir(), "iyagi-pause-lifecycle-"));
   const daemon = startTestDaemon(dir);
   const exited = once(daemon, "exit");
-  const replies = ["first-review", "continue-after-recovery"];
+  // Keep the marker in the PTY echo only, never in a command-not-found error.
+  const approved = "true continue-after-recovery";
+  const replies = ["first-review", approved];
   const ai = createServer(async (req, res) => {
     for await (const _chunk of req) { /* drain the local request */ }
     res.setHeader("Content-Type", "application/json");
@@ -75,7 +77,7 @@ test("실제 데몬에서 규칙을 멈춰도 초안은 보존하고 다른 규�
     await expect(first.locator(".automation-status")).toHaveText("멈춤");
     await expect(first.locator(".automation-review-text")).toHaveText("first-review");
     await second.getByRole("button", { name: "지금 작성 · run-second", exact: true }).press("Enter");
-    await expect(second.locator(".automation-review-text")).toHaveText("continue-after-recovery");
+    await expect(second.locator(".automation-review-text")).toHaveText(approved);
     await second.getByRole("button", { name: /^승인하고 전송/ }).press("Enter");
     const matches = async (query: string) =>
       (await call("session.search", { session_id: sessionId, query })).matches.length;

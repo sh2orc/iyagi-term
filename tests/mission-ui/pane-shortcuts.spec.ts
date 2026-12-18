@@ -19,6 +19,23 @@ test("미션 메시지를 편집할 때 분할 창 이동 단축키가 브라우
     .toEqual(mac ? [0, 0] : [6, 11]);
 });
 
+test("메인 대화에서 키보드로 보내기 버튼을 누르면 입력칸으로 돌아와 이어 쓸 수 있다", async ({ page, browserName }) => {
+  await prepare(page);
+  await seedAndOpen(page, { agents: 1 });
+  await page.getByTestId("toggle-lead").click();
+  const composer = page.getByTestId("lead-composer");
+  await composer.fill("진행 상황을 알려 주세요");
+  const send = page.getByTestId("lead-send");
+  await expect(send).toBeEnabled();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(send).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(composer).toHaveValue("");
+  await expect(composer).toBeFocused();
+  await page.keyboard.insertText("다음 요청");
+  await expect(composer).toHaveValue("다음 요청");
+});
+
 test("미션 입력칸의 붙여넣기 단축키는 브라우저의 paste 이벤트를 한 번 전달한다", async ({ page }) => {
   await prepare(page);
   await seedAndOpen(page, { agents: 1 });

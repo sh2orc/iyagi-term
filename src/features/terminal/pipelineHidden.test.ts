@@ -117,6 +117,31 @@ describe("SessionPipeline 숨은 view paint throttle", () => {
     expect(writtenText(hidden.terminal)).toBe("h1h2h3h4");
   });
 
+  it("숨은 탭에서 resize 뒤 출력 4096건의 타이머를 재사용하고 표시할 때 한 번만 쓴다", async () => {
+    const { pipeline, terminal, epoch } = await makeLivePipeline(16);
+    pipeline.setHidden(true);
+    pipeline.handleOutput({ ...outputEvent(epoch, 1, ""), kind: "resize", cols: 100, rows: 30 });
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const chunks = Array.from({ length: 4096 }, (_, i) => `line ${i}\n`);
+      chunks.forEach((text, i) => {
+        if (i % 256 === 0) vi.advanceTimersByTime(4);
+        pipeline.handleOutput(outputEvent(epoch, i + 2, text));
+      });
+      const scheduled = timers.mock.calls.filter(([, ms]) => ms === 300).length;
+      expect(terminal.writes).toHaveLength(0);
+      pipeline.setHidden(false);
+      expect(writtenText(terminal)).toBe(chunks.join(""));
+      expect(pipeline.ackedThrough).toBe(4097);
+      vi.advanceTimersByTime(350);
+      expect(terminal.writes).toHaveLength(1);
+      expect(scheduled).toBeLessThanOrEqual(1);
+    } finally {
+      timers.mockRestore();
+      pipeline.dispose();
+    }
+  });
+
   it("다시 보이면 밀린 출력을 즉시 흘리고 빠른 창을 되돌린다(유실 없음)", async () => {
     const { pipeline, terminal, epoch } = await makeLivePipeline();
     pipeline.setHidden(true);

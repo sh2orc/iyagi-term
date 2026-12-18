@@ -5,7 +5,7 @@ test("상태 조회만 실패하면 연결 해제로 단정하지 않고 같은 
   await prepare(page);
   const live = page.locator('.pane-body[data-phase="live"]');
   await expect(live).toHaveCount(1);
-  const editor = page.locator(".pane-body").getByRole("textbox", { name: "Terminal input" });
+  const editor = page.locator(".pane-body").getByRole("textbox", { name: "터미널 입력", exact: true });
   await expect(editor).toHaveCount(1);
   await expect(editor).toBeFocused();
   const probe = await page.evaluateHandle(() => {
@@ -93,12 +93,17 @@ test("연결 복구와 세션 재부착 중 입력한 키를 같은 세션에 �
     const { panes, focusedLeafId } = useWorkbenchStore.getState();
     return focusedLeafId && panes[focusedLeafId]?.heldInput;
   })).toBe(true);
+  const held = page.locator(".pane-body").getByRole("status").filter({ hasText: "입력 보관 중" });
+  await expect(held).toBeVisible();
+  await expect(page.locator(".pane-body .xterm-helper-textarea")).toBeFocused();
   await page.evaluate(() => window.dispatchEvent(new Event("release-transport")));
   await expect.poll(() => probe.evaluate(state => state.attaching)).toBe(true);
   await page.keyboard.type("c");
+  await expect(held).toBeVisible();
   expect(await received()).toBe("a");
   await page.evaluate(() => window.dispatchEvent(new Event("release-attach")));
   await expect.poll(received).toBe("abc");
+  await expect(held).toHaveCount(0);
   await page.keyboard.type("d");
   await expect.poll(received).toBe("abcd");
   expect(await probe.evaluate(state => state.sessions.size)).toBe(1);
@@ -154,4 +159,42 @@ test("보관한 키 전달 중 재단절되면 미전송 키만 다음 연결에
   await page.keyboard.type("e");
   await expect.poll(received).toBe("abcde");
   expect(await probe.evaluate(state => [state.attempted, state.sessions.size])).toEqual(["abcde", 1]);
+});
+
+test("연결 복구 중에는 기록 재생과 구분해 안내하고 수동 재시도 뒤 안내를 걷는다", async ({ page }) => {
+  await page.clock.install();
+  await prepare(page);
+  const pane = page.locator(".pane-body");
+  await expect(pane).toHaveAttribute("data-phase", "live");
+  const probe = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const state = { connected: false, attempts: 0, available: false };
+    client.transportStatus = async () => ({
+      controlAlive: state.connected, dataAlive: true, generation: state.connected ? 2 : 1, daemonOutdated: false,
+    });
+    client.reconnectTransport = async () => {
+      state.attempts++;
+      if (!state.available) throw new Error(state.attempts === 7 ? "connection refused" : "mock offline");
+      state.connected = true;
+    };
+    return state;
+  });
+  await page.clock.fastForward(3000);
+  await expect(pane.locator('.pane-overlay[role="status"]')).toContainText("다시 연결 중");
+  for (const delay of [3000, 5000, 9000, 17000, 33000]) {
+    await page.clock.fastForward(delay);
+  }
+  const retry = pane.getByRole("button", { name: "재시도" });
+  await expect(retry).toHaveAccessibleDescription("세션에 연결하지 못했습니다: mock offline");
+  await retry.press("Enter");
+  await expect(pane.getByRole("alert")).toContainText("connection refused");
+  await expect(retry).toBeFocused();
+  await expect(retry).toHaveAccessibleDescription("세션에 연결하지 못했습니다: connection refused");
+  expect(await probe.evaluate(state => state.attempts)).toBe(7);
+  await probe.evaluate(state => { state.available = true; });
+  await retry.press("Enter");
+  await expect(pane).toHaveAttribute("data-phase", "live");
+  await expect(pane.locator(".pane-overlay")).toHaveCount(0);
+  await expect(pane.locator(".xterm-helper-textarea")).toBeFocused();
+  expect(await probe.evaluate(state => state.attempts)).toBe(8);
 });

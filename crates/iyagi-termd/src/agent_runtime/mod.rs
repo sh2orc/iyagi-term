@@ -17,6 +17,7 @@ pub mod claude;
 pub mod codex;
 pub mod detection;
 pub mod fake;
+pub mod gemini;
 pub mod installation;
 pub mod installation_identity;
 pub mod local_probe;

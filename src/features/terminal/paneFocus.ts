@@ -66,8 +66,9 @@ export function neighborPane(panes: readonly PaneBox[], from: string, direction:
     const gap = forward ? start(pane) - currentEnd : currentStart - (start(pane) + length(pane));
     if (gap < -EDGE_TOLERANCE_PX) continue; // 그 방향에 있지 않다
     const off = Math.abs(crossCenter(pane) - center);
-    const overlaps = crossStart(pane) < crossStart(current) + crossLength(current) &&
-      crossStart(current) < crossStart(pane) + crossLength(pane);
+    const overlap = Math.min(crossStart(current) + crossLength(current), crossStart(pane) + crossLength(pane))
+      - Math.max(crossStart(current), crossStart(pane));
+    const overlaps = overlap > EDGE_TOLERANCE_PX;
     const nearer =
       best === null ||
       (overlaps && !best.overlaps) ||

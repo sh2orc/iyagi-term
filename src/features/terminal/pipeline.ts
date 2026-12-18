@@ -32,7 +32,7 @@ import type { PipelineClient } from "../daemon/client";
 import { base64ToBytes, bytesToBase64 } from "../daemon/base64";
 import { MAX_SEQUENCE, parseSequence, sequenceValue, type SequenceValue } from "./sequence";
 import { bracketedPaste } from "../security/paste";
-import { INPUT_REJECTION_REASONS } from "./inputHealth";
+import { classifyInputRejection, INPUT_REJECTION_REASONS } from "./inputHealth";
 import { ScreenOutputDetector } from "./screenOutput";
 import { preserveViewport, type ViewportTerminal } from "./viewport";
 import { cancelZoomPreview, zoomPreviewFor } from "./zoomPreview";
@@ -351,6 +351,7 @@ export class SessionPipeline {
   private lastLargeWriteAt = -Infinity;
   /** 지금 묶음 창이 열린 시각 — 프레임 붙잡기 상한(FRAME_HOLD_MAX_MS)의 기준. */
   private batchStartedAt = 0;
+  private batchStartedHidden = false;
   private resizeRedrawPending = false;
   private resizeRedrawTimer: unknown = null;
   private readonly outputCoalesceMs: number;
@@ -418,14 +419,23 @@ export class SessionPipeline {
     this.input = new InputQueue(
       async (bytes) => {
         if (this.epoch === null) throw new Error("not attached");
-        // 응답(InputResult)을 그대로 돌려준다 — InputQueue가 Queued(아직 안
-        // 쓰였음)를 가려 '전달' 신호를 조건화한다.
-        return deps.client.sessionInput({
+        const inputId = uuid();
+        const result = await deps.client.sessionInput({
           session_id: this.sessionId,
           epoch: this.epoch,
-          input_id: uuid(),
+          input_id: inputId,
           data_b64: bytesToBase64(bytes),
         });
+        // 대기 중인 입력 외에는 전체 기록을 확인해야 뒤따르는 Enter를 보낼 수 있다.
+        // 구형 데몬은 queued를 생략한다.
+        if (result?.input_id !== inputId || !Number.isSafeInteger(result.accepted_bytes) ||
+            (result.queued !== true && result.accepted_bytes !== bytes.length) ||
+            (result.queued !== undefined && typeof result.queued !== "boolean")) {
+          throw Object.assign(new Error("Input delivery was not confirmed"), {
+            code: "INPUT_OUTCOME_UNKNOWN", retryable: false,
+          });
+        }
+        return result;
       },
       (error) => this.callbacks.onInputError?.(toError(error)),
       () => this.callbacks.onInputDelivered?.(),
@@ -979,7 +989,7 @@ export class SessionPipeline {
     if (seq === null || seq === 0n) return;
     // A retransmit can also duplicate an out-of-order record still waiting
     // for a gap. Keep the first record and do not decode the duplicate.
-    if (seq < this.nextSeq || this.received.has(seq)) return;
+    if (seq < this.nextSeq || (this.received.size > 0 && this.received.has(seq))) return;
     const record: AppliedRecord = {
       seq,
       kind: event.kind,
@@ -995,7 +1005,13 @@ export class SessionPipeline {
       event.data_b64 === this.keyEcho.data && seq === this.nextSeq &&
       this.received.size === 0 && this.pendingHead === this.pending.length;
     this.clearKeyEcho();
-    this.received.set(seq, record);
+    // 순서대로 온 출력은 재정렬용 Map을 거치지 않고 쓰기 대기열에 바로 넣는다.
+    if (seq === this.nextSeq && record.kind === "output") {
+      this.nextSeq++;
+      this.enqueuePending(record);
+    } else {
+      this.received.set(seq, record);
+    }
     // Activity is advisory: a failing UI subscriber must not lose the output
     // record and leave every later sequence waiting for a gap that never fills.
     if (!this.exited && seq > this.replayTargetSeq && event.kind === "output" && event.raw_len > 0) {
@@ -1006,7 +1022,7 @@ export class SessionPipeline {
       }
     }
     zoomPreviewFor(this.terminal)?.outputPending();
-    this.drainReceived();
+    if (this.received.size) this.drainReceived();
     // 크기 레코드는 FIFO 장벽이라 앞선 출력의 묶음 창(16ms, Windows 32ms)을 닫는다.
     // 보이는 탭에 출력이 다시 쌓였을 때도 창을 닫아 흐름 제어가 풀릴 때마다 한
     // 프레임씩 잃지 않는다. 작은 갱신과 크기 변경 직후의 다시 그리기는 계속 묶는다.
@@ -1019,6 +1035,9 @@ export class SessionPipeline {
       return;
     }
     if (this.resizeRedrawPending && !zoomPreviewFor(this.terminal) && this.outputTimer !== null) {
+      // 숨김 중 예약한 300ms 타이머보다 다시 그리기 상한(100ms)이 먼저 온다.
+      // 표시 중 시작한 짧은 타이머만 숨김 전환 뒤 한 번 연장한다.
+      if (this.hidden ? this.batchStartedHidden : this.batchStartedAt === Date.now()) return;
       // Wait for the burst to go quiet, with a fixed maximum below.
       this.clearOutputTimer();
     }
@@ -1091,9 +1110,13 @@ export class SessionPipeline {
           this.renewResizeHold();
         }
       }
-      this.pendingOutputBytes += rec.bytes?.length ?? 0;
-      this.pending.push(rec);
+      this.enqueuePending(rec);
     }
+  }
+
+  private enqueuePending(record: AppliedRecord): void {
+    this.pendingOutputBytes += record.bytes?.length ?? 0;
+    this.pending.push(record);
   }
 
   /**
@@ -1203,6 +1226,7 @@ export class SessionPipeline {
         }, RESIZE_REDRAW_MAX_MS);
       }
       this.batchStartedAt = Date.now();
+      this.batchStartedHidden = this.hidden;
       this.outputTimer = this.timers.setTimeout(() => {
         this.outputTimer = null;
         this.pump(true);
@@ -1223,7 +1247,7 @@ export class SessionPipeline {
       this.outputTimer = this.timers.setTimeout(() => {
         this.outputTimer = null;
         this.pump(true);
-      }, coalesceMs);
+      }, Math.min(coalesceMs, FRAME_HOLD_MAX_MS - frameHoldElapsed));
       return;
     }
     const record = this.shiftPending();
@@ -1267,6 +1291,8 @@ export class SessionPipeline {
         for (const next of records) {
           bytes.set(next.bytes!, offset);
           offset += next.bytes!.length;
+          // 합친 버퍼가 출력을 소유한다. 쓰기 완료 후 ACK에는 레코드 메타데이터만 필요하다.
+          next.bytes = undefined;
         }
       }
       this.applying = true;
@@ -1345,21 +1371,23 @@ export class SessionPipeline {
    * 묶음이 가득 찼거나 다음 레코드가 들어갈 수 없으면 더 기다려도 합칠 수 없다.
    */
   private pendingFrameOpen(): boolean {
-    let length = 0;
-    let end = this.pendingHead;
-    while (end < this.pending.length) {
-      const next = this.pending[end];
-      if (next.kind !== "output" || !next.bytes) break;
-      if (length + next.bytes.length > ACK_BATCH_BYTES) return false;
-      length += next.bytes.length;
-      end += 1;
-      if (length === ACK_BATCH_BYTES) return false;
-    }
+    // pump는 대기 중인 resize가 없을 때만 호출하므로 전체 출력량이 곧 묶음 크기다.
+    if (this.pendingOutputBytes >= ACK_BATCH_BYTES) return false;
     let matched = 0;
     let verdict: "hidden" | "shown" | null = null;
-    for (let i = end - 1; i >= this.pendingHead; i -= 1) {
+    for (let i = this.pending.length - 1; i >= this.pendingHead; i -= 1) {
       const bytes = this.pending[i].bytes!;
-      for (let j = bytes.length - 1; j >= 0; j -= 1) {
+      let lengthToScan = bytes.length;
+      // 색상 코드에도 ESC가 있지만 커서 명령에는 '?'까지 필요하다.
+      // 다음 레코드에서 이미 명령 일부를 읽었다면 '?'가 그쪽에 있을 수 있다.
+      if (bytes.length >= 256 && (!bytes.includes(CURSOR_HIDE[0]) ||
+        (matched === 0 && !bytes.includes(CURSOR_HIDE[2])))) {
+        if (i === this.pendingHead) return false;
+        matched = 0;
+        // 이전 레코드에서 시작한 명령의 나머지(최대 5바이트)만 확인한다.
+        lengthToScan = CURSOR_HIDE.length - 1;
+      }
+      for (let j = lengthToScan - 1; j >= 0; j -= 1) {
         const byte = bytes[j];
         if (matched > 0 && byte === CURSOR_HIDE[5 - matched]) {
           matched += 1;
@@ -1618,17 +1646,28 @@ export class SessionPipeline {
     const bytes = new TextEncoder().encode(data);
     const reviewed = parseSequence(reviewedSeq);
     if (bytes.length === 0 || bytes.length > INPUT_CHUNK_BYTES || reviewed === null || !this.acceptsInputNow()) return false;
+    // Output rendered while waiting for earlier input was not part of the review.
+    const expectedOutputSeq = reviewed < this.throughSeq ? reviewed : this.throughSeq;
+    const sameConnection = this.client.draftConnectionGuard?.();
     const sent = await this.input.exclusive(this.input.discardGeneration, async () => {
-      if (!this.acceptsInputNow() || !beforeSend()) return false;
+      if (!this.acceptsInputNow() || sameConnection?.() === false || !beforeSend()) return false;
       this.inputRevision++;
       this.screen.inputSent();
-      await sendDraft({
+      const inputId = this.uuidFn();
+      const result = await sendDraft({
         session_id: this.sessionId,
         epoch: this.epoch!,
-        input_id: this.uuidFn(),
+        input_id: inputId,
         data_b64: bytesToBase64(bytes),
-        expected_output_seq: String(reviewed < this.throughSeq ? reviewed : this.throughSeq),
+        expected_output_seq: String(expectedOutputSeq),
       });
+      // Older InputResult replies omit queued. Only a complete write confirms delivery.
+      if (result?.input_id !== inputId || result.accepted_bytes !== bytes.length ||
+          (result.queued !== undefined && result.queued !== false)) {
+        throw Object.assign(new Error("Draft delivery was not confirmed"), {
+          code: "INPUT_OUTCOME_UNKNOWN", retryable: false,
+        });
+      }
       this.callbacks.onInputDelivered?.();
       return true;
     });
@@ -1655,8 +1694,10 @@ export class SessionPipeline {
     // 재생·재접속 중에는 화면을 덮지 않는다: 이 fit이 방금 시작한 줌 프리뷰는
     // 막 초기화된(빈) 캔버스를 복사해 재생이 끝나고 크기 기록이 적용될 때까지
     // 그 빈 화면을 보여 준다 — "기록 재생 중…" 배지 아래로 재생이 비쳐야 한다.
-    // 프리뷰는 live에서의 대화식 크기 변경(창 끌기·줌)에만 뜻이 있다.
-    if (this.mode !== "live") cancelZoomPreview(this.terminal);
+    // 프리뷰는 live에서의 대화식 크기 변경(창 끌기·줌)에만 뜻이 있다. 읽기 전용
+    // view(다른 기기가 입력을 쥔 세션)도 크기를 바꾸지 않는다 — 기다릴 다시 그리기가
+    // 오지 않으니 덮개를 걷지 않으면 출력이 멈추거나 건드릴 때까지 옛 화면을 가린다.
+    if (this.mode !== "live" || this.readOnly) cancelZoomPreview(this.terminal);
     if (this.lastSentResize && (this.lastSentResize.cols !== cols || this.lastSentResize.rows !== rows)) {
       // Zooming straight back can match the current xterm grid while the
       // previous resize is still in transit. Wait for the final journal size,
@@ -1791,6 +1832,8 @@ export class InputQueue {
   private largeInputWaiters: Array<() => void> = [];
   /** 큐를 폐기하면 이전 용량 대기자도 남은 입력을 중단한다. */
   private discardCount = 0;
+  // 대기 중이거나 결과가 불명확한 입력 뒤에는 다음 입력의 기록이 확인돼야 초안의 Enter를 허용한다.
+  private awaitingWrite = false;
   /** 예산 재시도 예약 — 해제(dispose)하거나 다음 drain이 대신 흘리면 끊는다. */
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1841,7 +1884,7 @@ export class InputQueue {
         (this.inFlight || this.chunks.length > 0 || this.retryTimer !== null)) {
         await this.waitForCapacity();
       }
-      if (this.disposed || this.discardCount !== generation) return null;
+      if (this.disposed || this.discardCount !== generation || this.awaitingWrite) return null;
       return await work();
     } finally {
       const next = this.largeInputWaiters.shift();
@@ -1978,12 +2021,27 @@ export class InputQueue {
           this.notifyCapacity();
           // 750 ms 상한의 Queued는 받아들여졌을 뿐 아직 쓰이지 않았다 — 막힘
           // 배지를 끄는 '전달' 신호로 세지 않는다(간헐적 진행에서 배지 진동 방지).
-          if (!this.disposed && discardCount === this.discardCount &&
-              (reply as { queued?: unknown } | void)?.queued !== true) {
-            this.onDelivered?.();
+          if (!this.disposed) {
+            // 권한을 넘기기 전에 보낸 입력도 미완성 줄을 남길 수 있다.
+            // 이전 응답은 초안을 막을 수만 있고 새 입력의 전달을 확인할 수는 없다.
+            const result = reply as { queued?: unknown; accepted_bytes?: unknown } | undefined;
+            if (result?.queued === true || (result?.accepted_bytes !== undefined && result.accepted_bytes !== chunk.length)) {
+              this.awaitingWrite = true;
+            } else if (discardCount === this.discardCount) {
+              this.awaitingWrite = false;
+              this.onDelivered?.();
+            }
           }
         } catch (error) {
           this.inFlightBytes = 0;
+          const failure = toError(error) as Error & { code?: unknown };
+          // 브리지 전송 후 응답 대기 중 끊기면 재접속해도 이전 입력의 기록 여부는 알 수 없다.
+          // term-client는 대기 채널이 폐기된 경우와 읽기 루프가 종료된 경우를 구분한다.
+          const lostReply = failure.code === "DAEMON_UNAVAILABLE" &&
+            (failure.message === "connection closed during rpc" || failure.message === "daemon connection closed");
+          // RPC 오류 코드가 없는 IPC 실패도 이전 입력이 쓰이지 않았다는 보장이 없다.
+          const missingCode = typeof failure.code !== "string" || !failure.code.trim();
+          if (missingCode || lostReply || classifyInputRejection(failure) === "unknown") this.awaitingWrite = true;
           if (discardCount !== this.discardCount) continue;
           const backoff = backpressureRetryOf(error);
           if (backoff !== null && head.retries < INPUT_BACKPRESSURE_RETRIES && !this.disposed) {

@@ -7,7 +7,7 @@
  * 그 판정을 그리기만 한다.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge/ipc";
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
@@ -67,7 +67,7 @@ function ConflictList({ conflicts }: { conflicts: ShellProfileConflict[] }): JSX
   );
 }
 
-export function ShellProfilesCard(): JSX.Element {
+export const ShellProfilesCard = memo(function ShellProfilesCard(): JSX.Element {
   const { t } = useI18n();
   const available = isTauri();
   // ccg가 쓸 주 모델 = Z.ai 라우팅 설정과 같은 값. 바뀌면 다시 조회해
@@ -83,6 +83,7 @@ export function ShellProfilesCard(): JSX.Element {
   const pendingWrite = useRef<Promise<ShellProfilesStatus> | null>(null);
   // 조회·적용 동안 비활성이 된 단추·대상 선택에서 브라우저가 초점을 뺀다 — 끝나면 그 자리로 돌려준다(Enter로 다시).
   const sectionRef = useRef<HTMLElement>(null);
+  const refreshRef = useRef<HTMLButtonElement>(null);
   const busyFocus = useRef<HTMLElement | null>(null);
   const rememberFocus = (): void => {
     const active = document.activeElement;
@@ -92,8 +93,11 @@ export function ShellProfilesCard(): JSX.Element {
     const target = busyFocus.current;
     if (busy || !target) return;
     busyFocus.current = null;
-    if ((document.activeElement === null || document.activeElement === document.body) && target.isConnected) target.focus();
-  }, [busy]);
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (target.isConnected) target.focus();
+    // 쓰기 실패로 미리보기와 실행 단추가 사라지면 다시 조회할 수 있는 곳으로 이동한다.
+    else if (error !== null) refreshRef.current?.focus();
+  }, [busy, error]);
 
   /** `keepShown`: the refresh button keeps the card's content while it re-reads, so the page does not collapse and jump. */
   const refresh = useCallback(async (keepShown = false) => {
@@ -242,7 +246,7 @@ export function ShellProfilesCard(): JSX.Element {
                   {/* 교체: 사용자의 줄은 그대로 두고 블록을 rc 맨 끝에 붙여 우리 정의가 이기게 한다. */}
                   <p>{t("settings.shellProfiles.replacePreview")}</p>
                   <pre className="hooks-diff">
-                    {addedLines(view.status.proposedBlock ?? rcBlock(view.status.scriptPath))
+                    {addedLines(view.status.proposedBlock ?? rcBlock(view.status.scriptPath, view.status.target))
                       .map((line) => `+ ${line}`)
                       .join("\n")}
                   </pre>
@@ -308,10 +312,10 @@ export function ShellProfilesCard(): JSX.Element {
         </>
       )}
       {available ? (
-        <button type="button" disabled={busy} onClick={() => void refresh(true)}>
+        <button ref={refreshRef} type="button" disabled={busy} onClick={() => void refresh(true)}>
           {t("settings.shellProfiles.refresh")}
         </button>
       ) : null}
     </section>
   );
-}
+});

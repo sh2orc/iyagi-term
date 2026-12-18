@@ -107,6 +107,63 @@ fn a_memory_wait_does_not_consume_the_only_mission_slot() {
 }
 
 #[test]
+fn mission_queue_positions_follow_retained_tickets_across_rotating_scans() {
+    let rig = Rig::new();
+    let facts = host(16 * GIB, 14 * GIB);
+    let (supervisor, mut gate) = admission(1, facts);
+    let busy = Id::generate();
+    supervisor
+        .ledger()
+        .try_admit_and_reserve(
+            &facts,
+            &busy,
+            AdmissionRequest {
+                reservation_bytes: 1,
+                cpu_slots: 1,
+            },
+        )
+        .unwrap();
+    let mut ids = [
+        rig.seed(MissionState::Running, 1, 64),
+        rig.seed(MissionState::Running, 1, 64),
+    ];
+    ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let tasks = ids.each_ref().map(|id| {
+        workflow::load_entities(&rig.storage, id).unwrap().tasks[0]
+            .id
+            .clone()
+    });
+    let rank = |i: usize| {
+        rig.service
+            .host_queue_position(ids[i].as_str(), tasks[i].as_str())
+    };
+    for _ in 0..3 {
+        assert_eq!(rig.service.dispatch_tick_with(Some(&mut gate)).unwrap(), 0);
+        assert_eq!(rank(0), Some((1, 2)));
+        assert_eq!(rank(1), Some((2, 2)));
+        assert_eq!(
+            rig.service
+                .host_queue_position(ids[0].as_str(), tasks[1].as_str()),
+            None
+        );
+    }
+    assert!(supervisor.ledger().release(&busy));
+    assert_eq!(rig.service.dispatch_tick_with(Some(&mut gate)).unwrap(), 1);
+    assert_eq!(
+        workflow::load_entities(&rig.storage, &ids[0])
+            .unwrap()
+            .runs
+            .len(),
+        1
+    );
+    assert_eq!(rank(0), None);
+    assert_eq!(rank(1), Some((1, 1)));
+    control(&rig, &ids[1], "cancel");
+    rig.service.dispatch_tick_with(Some(&mut gate)).unwrap();
+    assert_eq!(rank(1), None);
+}
+
+#[test]
 fn a_full_host_keeps_tasks_ready_without_spending_an_attempt() {
     let rig = Rig::new();
     let id = rig.seed(MissionState::Running, 2, 64);

@@ -110,8 +110,8 @@ fn fingerprint(top: &Path, status: &[u8], deadline: Instant) -> Option<u64> {
     }
     let mut hasher = DefaultHasher::new();
     status.hash(&mut hasher);
-    for (i, path) in paths.into_iter().enumerate() {
-        if i % 64 == 63 && Instant::now() >= deadline {
+    for path in paths {
+        if Instant::now() >= deadline {
             return None;
         }
         match std::fs::symlink_metadata(top.join(path)) {
@@ -127,7 +127,8 @@ fn fingerprint(top: &Path, status: &[u8], deadline: Instant) -> Option<u64> {
             Err(_) => u8::MAX.hash(&mut hasher),
         }
     }
-    Some(hasher.finish())
+    // 마지막 파일 조회 중에도 기한을 넘길 수 있다.
+    (Instant::now() < deadline).then(|| hasher.finish())
 }
 
 /// `status --porcelain=v2 -z`에서 바뀐 파일 경로(저장소 최상위 기준).
@@ -208,6 +209,20 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.txt\0\
             .map(PathBuf::from)
             .to_vec()
         );
+    }
+
+    #[test]
+    fn expired_small_scan_cannot_stop_automation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("work.txt"), "work").unwrap();
+        for status in [b"".as_slice(), b"? work.txt\0"] {
+            let last = fingerprint(dir.path(), status, Instant::now() + GIT_TIMEOUT).unwrap();
+            let expired = fingerprint(dir.path(), status, Instant::now());
+            let result = probe(Some(last), 1).judge(expired);
+            assert!(!result.stalled_out);
+            assert_eq!(result.stalls, 1);
+            assert_eq!(result.fingerprint, None);
+        }
     }
 
     #[test]

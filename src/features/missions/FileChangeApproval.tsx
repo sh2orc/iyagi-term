@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useI18n } from "../../i18n";
 import "./fileChangeApproval.css";
 
@@ -23,9 +24,9 @@ export function fileChangeRequest(text: string | null | undefined): FileChangeRe
     const metadataValid = (value.reason === null || typeof value.reason === "string")
       && (value.grant_root === null || typeof value.grant_root === "string");
     const complete = metadataValid && value.details_available === true && Array.isArray(value.changes) && value.changes.length > 0
-      && value.changes.every((c: Change) => c && typeof c.path === "string" && typeof c.diff === "string"
+      && value.changes.every((c: Change) => c && typeof c.path === "string" && c.path.trim() !== "" && typeof c.diff === "string"
         && c.kind && ["add", "delete", "update"].includes(c.kind.type)
-        && (c.kind.move_path == null || typeof c.kind.move_path === "string"));
+        && (c.kind.move_path == null || (typeof c.kind.move_path === "string" && c.kind.move_path.trim() !== "")));
     return { reason: typeof value.reason === "string" ? value.reason : null,
       grant_root: typeof value.grant_root === "string" ? value.grant_root : null,
       details_available: complete, changes: complete ? value.changes : null };
@@ -61,19 +62,25 @@ function diffSpans(kind: Change["kind"]["type"], diff: string): DiffPart[] {
   return spans;
 }
 
+// 승인 요청을 다시 파싱해도 유형과 본문이 같으면 줄 분석과 렌더링을 건너뛴다.
+const FileDiff = memo(function FileDiff({ type, diff }: { type: Change["kind"]["type"]; diff: string }) {
+  return <pre>{diffSpans(type, diff).map((span, index) => (
+    <span key={index} className={span.tone ? `diff-${span.tone}` : undefined}>{index > 0 ? "\n" : ""}{span.text}</span>
+  ))}</pre>;
+});
+
 export function FileChangeApproval({ request }: { request: FileChangeRequest }): JSX.Element {
   const { t } = useI18n();
   // 긴 diff는 이 상자 안에서 넘어간다(28em). 안에 초점 받을 것이 없어 WebKit(macOS 앱)에서는 키보드로 끝까지 볼 수 없었다 — 상자가 Tab을 받는다.
-  return <div className="mission-file-approval" data-testid="file-change-approval" tabIndex={0}>
+  return <div className="mission-file-approval" data-testid="file-change-approval" tabIndex={0}
+    role="region" aria-label={t("missions.decision.fileChangeDetails")}>
     {request.reason ? <p>{request.reason}</p> : null}
     {request.grant_root != null ? <p className="mission-area-error">{t("missions.decision.grantRoot", { path: request.grant_root })}</p> : null}
     {!request.details_available ? <p className="mission-area-error">{t("missions.decision.fileDetailsMissing")}</p> : null}
     {request.changes?.map((change, index) => <div key={index}>
       <strong>{t(`missions.decision.file.${change.kind.type}`)}: <code>{change.path}</code></strong>
       {change.kind.move_path != null ? <p>{t("missions.decision.moveTo", { path: change.kind.move_path })}</p> : null}
-      <pre>{diffSpans(change.kind.type, change.diff).map((span, spanIndex) => (
-        <span key={spanIndex} className={span.tone ? `diff-${span.tone}` : undefined}>{spanIndex > 0 ? "\n" : ""}{span.text}</span>
-      ))}</pre>
+      <FileDiff type={change.kind.type} diff={change.diff} />
     </div>)}
   </div>;
 }

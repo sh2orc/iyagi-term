@@ -158,9 +158,13 @@ fn prepare_entry(
     host_id: String,
     direct_addr: String,
     name: Option<String>,
-) -> Result<(HostEntry, Vec<HostEntry>, bool), RpcError> {
+) -> Result<(usize, Vec<HostEntry>, bool), RpcError> {
     let mut entries = read_entries(path)?;
-    let existing = entries.iter().find(|item| item.host_id == host_id);
+    let index = entries
+        .iter()
+        .position(|item| item.host_id == host_id)
+        .unwrap_or(entries.len());
+    let existing = entries.get(index);
     let supplied = name
         .filter(|value| !value.trim().is_empty())
         .or_else(|| existing.map(|item| item.name.clone()));
@@ -172,11 +176,16 @@ fn prepare_entry(
         direct_addr,
     };
     validate(&entry)?;
-    entries.retain(|current| current.host_id != entry.host_id);
-    if entries.len() >= 64 {
-        return Err(invalid("host limit reached"));
+    // Match the host picker's insertion order across invitation renewals and reloads.
+    if let Some(current) = entries.get_mut(index) {
+        *current = entry;
+    } else {
+        if entries.len() >= 64 {
+            return Err(invalid("host limit reached"));
+        }
+        entries.push(entry);
     }
-    Ok((entry, entries, has_name))
+    Ok((index, entries, has_name))
 }
 
 async fn view(state: &BridgeState, host: HostEntry) -> HostView {
@@ -235,7 +244,8 @@ pub async fn hosts_add(
 ) -> Result<HostView, RpcError> {
     let _guard = state.hosts_file.lock().await;
     let path = hosts_path(&state)?;
-    let (mut entry, mut entries, has_name) = prepare_entry(&path, host_id, direct_addr, name)?;
+    let (index, mut entries, has_name) = prepare_entry(&path, host_id, direct_addr, name)?;
+    let entry = &mut entries[index];
     let addr = entry
         .direct_addr
         .parse::<std::net::SocketAddr>()
@@ -268,7 +278,7 @@ pub async fn hosts_add(
             entry.name = name;
         }
     }
-    entries.push(entry.clone());
+    let entry = entry.clone();
     write_entries(&path, &entries)?;
     state
         .insert_remote(entry.host_id.clone(), transport)
@@ -385,9 +395,8 @@ mod tests {
         let existing = entry();
         write_entries(&path, std::slice::from_ref(&existing)).unwrap();
         let next = entry();
-        let (prepared, mut entries, _) =
+        let (_, entries, _) =
             prepare_entry(&path, next.host_id.clone(), next.direct_addr.clone(), None).unwrap();
-        entries.push(prepared);
         // Simulate the destination changing after preflight and remote pairing.
         let backup = dir.path().join("hosts.backup");
         std::fs::rename(&path, &backup).unwrap();
@@ -396,12 +405,29 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
         assert_eq!(read_entries(&path).unwrap(), vec![existing.clone()]);
-        let (prepared, mut entries, _) =
-            prepare_entry(&path, next.host_id, next.direct_addr, None).unwrap();
-        entries.push(prepared);
+        let (_, entries, _) = prepare_entry(&path, next.host_id, next.direct_addr, None).unwrap();
         write_entries(&path, &entries).unwrap();
         assert_eq!(read_entries(&path).unwrap().len(), 2);
         assert!(read_entries(&path).unwrap().contains(&existing));
+    }
+
+    #[test]
+    fn renewing_an_invitation_keeps_the_host_in_place_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let mut hosts = vec![entry(), entry(), entry()];
+        write_entries(&path, &hosts).unwrap();
+        hosts[1].direct_addr = "100.64.1.2:47391".into();
+        let (index, entries, _) = prepare_entry(
+            &path,
+            hosts[1].host_id.clone(),
+            hosts[1].direct_addr.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(index, 1);
+        write_entries(&path, &entries).unwrap();
+        assert_eq!(read_entries(&path).unwrap(), hosts);
     }
 
     #[test]
@@ -410,9 +436,11 @@ mod tests {
         let path = dir.path().join("hosts.json");
         let original = entry();
         write_entries(&path, std::slice::from_ref(&original)).unwrap();
-        let (next, others, keep_name) =
+        let (index, entries, keep_name) =
             prepare_entry(&path, original.host_id, "100.64.1.2:47391".into(), None).unwrap();
-        assert!(keep_name && others.is_empty());
+        assert!(keep_name);
+        assert_eq!(entries.len(), 1);
+        let next = &entries[index];
         assert_eq!(next.name, original.name);
         assert_eq!(next.color, original.color);
         assert_eq!(next.direct_addr, "100.64.1.2:47391");

@@ -86,10 +86,7 @@ pub fn remove(path: &Path, data_dir: &Path, command: &str) -> Result<Status, Err
 }
 
 fn inject(settings: &mut Value, command: &str) {
-    if !settings.is_object() {
-        *settings = json!({});
-    }
-    settings.as_object_mut().expect("object").insert(
+    settings.as_object_mut().expect("settings object").insert(
         "statusLine".to_string(),
         json!({ "type": "command", "command": command, "refreshInterval": 60 }),
     );
@@ -121,9 +118,14 @@ pub fn is_our_command(command: &str) -> bool {
 fn read_settings(path: &Path) -> Result<Option<Value>, Error> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(None),
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|error| Error::InvalidJson(error.to_string())),
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|error| Error::InvalidJson(error.to_string()))?;
+            if !value.is_object() {
+                return Err(Error::InvalidJson("settings root must be an object".into()));
+            }
+            Ok(Some(value))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::Read(error.to_string())),
     }
@@ -170,6 +172,35 @@ fn write_private_json(path: &Path, value: &Value) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_object_settings_before_replacing_user_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let command = "iyagi-termd claude-usage";
+        let original = json!({"model": "sonnet", "statusLine": {"command": "my-line"}});
+        let text = pretty(&original);
+        std::fs::write(&path, &text).unwrap();
+        assert!(status(&path, command).unwrap().proposed.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!backup_path(dir.path()).exists());
+
+        // The file can change between preview and consent.
+        for edited in [r#"[{"command":"custom"}]"#, "null", r#""custom""#] {
+            std::fs::write(&path, edited).unwrap();
+            let result = apply(&path, dir.path(), command);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+            assert!(matches!(result, Err(Error::InvalidJson(_))));
+            assert!(matches!(status(&path, command), Err(Error::InvalidJson(_))));
+            assert!(!backup_path(dir.path()).exists());
+            assert!(!path.with_extension("json.iyagi.bak").exists());
+        }
+
+        std::fs::write(&path, text).unwrap();
+        assert!(apply(&path, dir.path(), command).unwrap().active);
+        assert!(!remove(&path, dir.path(), command).unwrap().active);
+        assert_eq!(read_settings(&path).unwrap(), Some(original));
+    }
 
     #[test]
     fn restores_exact_user_statusline() {

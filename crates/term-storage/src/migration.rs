@@ -13,9 +13,8 @@
 //! `INSERT INTO schema_migrations`, and the runner's extra `INSERT OR IGNORE`
 //! inside the same transaction preserves that row's `applied_at`.
 //!
-//! Application layout per migration: statements before the first
-//! `CREATE` (the PRAGMA header; later migrations have none) run in autocommit,
-//! where SQLite permits PRAGMA changes. Everything after runs inside one
+//! Only 0001's PRAGMA header runs in autocommit, where SQLite permits
+//! PRAGMA changes. All remaining statements of each migration run inside one
 //! `BEGIN IMMEDIATE` transaction **together with the version-row insert**, so
 //! the schema and its version record commit or roll back as a unit — a crash
 //! or fault mid-migration leaves version N unrecorded and no half schema
@@ -185,9 +184,12 @@ fn created_tables(sql: &str) -> Vec<&str> {
 }
 
 fn apply(conn: &mut Connection, version: i64, sql: &str) -> StorageResult<()> {
-    // Index-only migrations must keep their DDL inside the same transaction
-    // as the version row, just like table migrations.
-    let split = sql.find("CREATE ").unwrap_or(0);
+    // Later migrations can start with ALTER TABLE before their first CREATE.
+    let split = if version == 1 {
+        sql.find("CREATE TABLE").unwrap_or(0)
+    } else {
+        0
+    };
     let (head, body) = sql.split_at(split);
 
     let fail = |error: rusqlite::Error| StorageError::MigrationFailed {
@@ -315,6 +317,27 @@ mod tests {
             versions(&conn),
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
+    }
+
+    #[test]
+    fn retention_migration_can_retry_after_version_write_fails() {
+        let mut conn = memory();
+        for &(version, sql) in &MIGRATIONS[..5] {
+            apply(&mut conn, version, sql).unwrap();
+        }
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_version BEFORE INSERT ON schema_migrations
+             WHEN NEW.version = 6 BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+        )
+        .unwrap();
+        assert!(migrate(&mut conn).is_err());
+        assert!(!is_applied(&conn, 6).unwrap());
+        assert!(!object_exists(&conn, "orch_requests_scan"));
+
+        conn.execute_batch("DROP TRIGGER fail_version").unwrap();
+        migrate(&mut conn).unwrap();
+        assert!(is_applied(&conn, 6).unwrap());
+        assert!(object_exists(&conn, "orch_requests_scan"));
     }
 
     #[test]

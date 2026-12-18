@@ -1975,8 +1975,17 @@ impl Engine {
                 true
             }
             "turn/completed" => {
-                let turn = params.get("turn").cloned().unwrap_or(Value::Null);
-                self.handle_turn_completed(&turn)
+                let turn = &params["turn"];
+                if let Some((thread_id, turn_id)) = current_thread_and_turn(&self.shared) {
+                    if params["threadId"]
+                        .as_str()
+                        .is_some_and(|id| id != thread_id)
+                        || turn["id"].as_str().is_some_and(|id| id != turn_id)
+                    {
+                        return true;
+                    }
+                }
+                self.handle_turn_completed(turn)
             }
             "item/agentMessage/delta" => {
                 let Some(delta) = params.get("delta").and_then(Value::as_str) else {

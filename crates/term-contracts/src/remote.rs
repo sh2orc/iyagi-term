@@ -82,7 +82,7 @@ impl RemoteHostConfig {
         if path.starts_with('/') && path.contains('\\') {
             return Err("runner_path must not contain a backslash on a POSIX host");
         }
-        if self.label.is_empty() {
+        if self.label.trim().is_empty() {
             return Err("label must not be empty");
         }
         Ok(())
@@ -221,6 +221,22 @@ pub struct RemoteResultManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_label_requires_non_whitespace_text() {
+        let mut host = RemoteHostConfig {
+            id: "host-1".into(),
+            ssh_config_alias: "buildbox".into(),
+            label: "개발 서버".into(),
+            runner_path: "/usr/local/bin/iyagi-termd".into(),
+            protocol_version: 1,
+        };
+        assert!(host.validate().is_ok());
+        for label in ["", "   ", "\t\n", "\u{3000}"] {
+            host.label = label.into();
+            assert_eq!(host.validate(), Err("label must not be empty"));
+        }
+    }
 
     #[test]
     fn alias_validation_rejects_metacharacters_and_dashes() {

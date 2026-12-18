@@ -130,6 +130,8 @@ enum Stop {
     Graceful,
     /// SIGKILL: a crash.
     Crash,
+    /// SIGKILL with no proactive retry until the old connection reports closure.
+    CrashWaitForNotice,
 }
 
 /// What one restart took.
@@ -145,6 +147,8 @@ struct Restart {
     /// From the listener's opening until the phone was connected again
     /// through the transport it already had, retrying as the app does.
     reconnected: Duration,
+    /// From the stop through a successful RPC on the recovered phone connection.
+    recovered: Duration,
     attempts: u32,
     /// Why the last failed attempt failed.
     last_error: String,
@@ -221,7 +225,7 @@ async fn restart_under_a_paired_phone(stop: Stop) -> Restart {
                 .expect("kill");
             assert!(sent.success(), "SIGTERM was not sent");
         }
-        Stop::Crash => first.child.kill().expect("SIGKILL"),
+        Stop::Crash | Stop::CrashWaitForNotice => first.child.kill().expect("SIGKILL"),
     }
     let exit = common::wait_exit(&mut first.child, Duration::from_secs(30)).expect("stops");
     let exited = stopped.elapsed();
@@ -253,6 +257,16 @@ async fn restart_under_a_paired_phone(stop: Stop) -> Restart {
             .expect("the tablet keeps its pairing");
     let fresh = open_at.elapsed();
 
+    // The existing proactive retry can finish before the old connection closes.
+    // Also exercise a phone that learns of the crash only from its event stream.
+    let mut watcher = Some(watcher);
+    let mut noticed = None;
+    if matches!(stop, Stop::CrashWaitForNotice) {
+        noticed = watcher.take().unwrap().await.expect("watcher");
+        assert!(noticed.is_some(), "phone never noticed the crash");
+        // Allow a full foreground poll interval before the app discovers closure.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     // The phone reconnects through the transport it already had, retrying.
     let mut attempts = 0;
     let mut last_error = String::new();
@@ -271,8 +285,11 @@ async fn restart_under_a_paired_phone(stop: Stop) -> Restart {
     };
     let reconnected = open_at.elapsed();
     call(&connection.control, "host.info", json!({})).await;
+    let recovered = stopped.elapsed();
     connection.close();
-    let noticed = watcher.await.expect("watcher");
+    if let Some(watcher) = watcher {
+        noticed = watcher.await.expect("watcher");
+    }
 
     // The terminal from before the restart is over.
     let snapshot = call(&tablet.control, "system.snapshot", json!({})).await;
@@ -310,7 +327,7 @@ async fn restart_under_a_paired_phone(stop: Stop) -> Restart {
     eprintln!(
         "{stop:?}: first daemon {exit} after {exited:?}; listener open {reopened:?} after \
          ready; tablet in {fresh:?}; phone noticed {noticed:?}, back in {reconnected:?} \
-         after {attempts} attempts (last error: {last_error}); WARN lines {} then {}",
+         after {attempts} attempts (last error: {last_error}); stop to host.info {recovered:?}; WARN lines {} then {}",
         first_log.matches(" WARN ").count(),
         second_log.matches(" WARN ").count(),
     );
@@ -324,9 +341,23 @@ async fn restart_under_a_paired_phone(stop: Stop) -> Restart {
         fresh,
         noticed,
         reconnected,
+        recovered,
         attempts,
         last_error,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_waiting_for_disconnect_recovers_within_twenty_seconds_of_crash() {
+    let restart = restart_under_a_paired_phone(Stop::CrashWaitForNotice).await;
+    assert!(
+        restart.recovered <= Duration::from_secs(20),
+        "SIGKILL to host.info took {:?}, disconnect noticed at {:?}, attempts: {}, last error: {}",
+        restart.recovered,
+        restart.noticed,
+        restart.attempts,
+        restart.last_error
+    );
 }
 
 fn assert_devices_get_back_in(restart: &Restart) {

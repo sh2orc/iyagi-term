@@ -350,39 +350,30 @@ pub(crate) fn list_agent_sessions(
     pty_session_id: Option<&SessionId>,
 ) -> StorageResult<Vec<AgentSessionRecord>> {
     let mut stmt = conn.prepare(
-        "WITH filtered AS (
-            SELECT id, workload_id, pty_session_id, agent, agent_session_id, cwd,
-                   title, program, source, first_seen_at, last_seen_at, ended_at, end_reason
-            FROM agent_sessions
-            WHERE (?2 IS NULL OR cwd = ?2)
-              AND ((?3 IS NULL AND ?4 IS NULL) OR workload_id = ?3 OR pty_session_id = ?4)
-         )
-         SELECT a.id, a.workload_id, a.pty_session_id, a.agent, a.agent_session_id, a.cwd,
-                a.title, a.program, a.source, a.first_seen_at, a.last_seen_at,
-                a.ended_at, a.end_reason
-         FROM filtered a
-         WHERE NOT EXISTS (
-            SELECT 1 FROM filtered b
-            WHERE b.agent = a.agent
-              AND b.agent_session_id = a.agent_session_id
-              AND (b.last_seen_at > a.last_seen_at
-                   OR (b.last_seen_at = a.last_seen_at AND b.id > a.id))
-         )
-         ORDER BY a.last_seen_at DESC, a.id DESC
-         LIMIT ?1",
+        "SELECT id, workload_id, pty_session_id, agent, agent_session_id, cwd,
+                title, program, source, first_seen_at, last_seen_at, ended_at, end_reason
+         FROM agent_sessions
+         WHERE (?1 IS NULL OR cwd = ?1)
+           AND ((?2 IS NULL AND ?3 IS NULL) OR workload_id = ?2 OR pty_session_id = ?3)
+         ORDER BY last_seen_at DESC, id DESC",
     )?;
-    let rows = stmt
-        .query_map(
-            params![
-                limit,
-                cwd,
-                workload_id.map(WorkloadId::as_str),
-                pty_session_id.map(SessionId::as_str)
-            ],
-            agent_session_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut rows = stmt.query(params![
+        cwd,
+        workload_id.map(WorkloadId::as_str),
+        pty_session_id.map(SessionId::as_str)
+    ])?;
+    // 최신순으로 각 대화의 첫 관찰만 취한다. 중복을 제외한 뒤 한도에
+    // 도달하면 더 오래된 이력은 읽지 않는다.
+    let mut seen = std::collections::HashSet::new();
+    let mut records = Vec::new();
+    while records.len() < limit as usize {
+        let Some(row) = rows.next()? else { break };
+        let key = (row.get::<_, String>(3)?, row.get::<_, String>(4)?);
+        if seen.insert(key) {
+            records.push(agent_session_row(row)?);
+        }
+    }
+    Ok(records)
 }
 
 /// `agent_sessions` 행 → 계약 레코드. 열 순서는 위 SELECT와 같다.

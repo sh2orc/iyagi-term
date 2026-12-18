@@ -13,7 +13,7 @@ import { FourKeyMap } from 'common/MultiKeyMap';
 import { IdleTaskQueue } from 'common/TaskQueue';
 import { IColor } from 'common/Types';
 import { AttributeData } from 'common/buffer/AttributeData';
-import { Attributes, DEFAULT_COLOR, DEFAULT_EXT, UnderlineStyle } from 'common/buffer/Constants';
+import { Attributes, BgFlags, DEFAULT_COLOR, DEFAULT_EXT, FgFlags, UnderlineStyle } from 'common/buffer/Constants';
 import { IUnicodeService } from 'common/services/Services';
 import { Emitter } from 'vs/base/common/event';
 
@@ -342,6 +342,10 @@ export class TextureAtlas implements ITextureAtlas {
   }
 
   public getRasterizedGlyph(code: number, bg: number, fg: number, ext: number, restrictToCellHeight: boolean, domContainer: HTMLElement | undefined): IRasterizedGlyph {
+    // Backgrounds are drawn separately. Extended attributes may carry an underline.
+    if (code === 32 && !(fg & (FgFlags.UNDERLINE | FgFlags.STRIKETHROUGH)) && !(bg & (BgFlags.OVERLINE | BgFlags.HAS_EXTENDED))) {
+      return NULL_RASTERIZED_GLYPH;
+    }
     return this._getFromCacheMap(this._cacheMap, code, bg, fg, ext, restrictToCellHeight, domContainer);
   }
 

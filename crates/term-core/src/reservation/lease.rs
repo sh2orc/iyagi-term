@@ -150,6 +150,25 @@ pub struct ResourceLease {
 }
 
 impl ReservationLedger {
+    /// First-refusal order for a subset of this ledger's waiters. This is
+    /// queue position, not a forecast: admission also checks priority and fit.
+    pub fn queued_keys<'a, K>(&self, waiters: &'a HashMap<K, ResourceWaiter>) -> Vec<&'a K> {
+        if waiters.is_empty() {
+            return Vec::new();
+        }
+        let keys: HashMap<_, _> = waiters
+            .iter()
+            .filter(|(_, waiter)| Arc::ptr_eq(&self.state, &waiter.ledger.state))
+            .map(|(key, waiter)| (waiter.id, key))
+            .collect();
+        self.lock()
+            .resources
+            .queue
+            .iter()
+            .filter_map(|entry| keys.get(&entry.id).copied())
+            .collect()
+    }
+
     pub fn waiter(&self) -> ResourceWaiter {
         ResourceWaiter {
             failover: false,

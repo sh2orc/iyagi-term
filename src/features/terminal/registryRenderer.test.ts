@@ -561,6 +561,28 @@ describe("TerminalRegistry 렌더러 예산 — 오래 숨은 pane(RENDERER_HIDD
     registry.disposeAll();
   });
 
+  it("터미널 100개를 일괄 폐기할 때 남은 렌더러를 매번 재검사하지 않는다", () => {
+    const { registry, renderers } = budgetRegistry();
+    const entries = Array.from({ length: 100 }, (_, i) => registry.acquire(String(i)));
+    for (const entry of entries) {
+      entry.mount(makeParent());
+      entry.unmount();
+    }
+    const checks = vi.spyOn(Object.getPrototypeOf(entries[0]), "hasLiveRenderer");
+    const visibility = vi.fn();
+    registry.setVisibilityListener(visibility);
+    try {
+      registry.disposeAll();
+      expect(registry.liveCount).toBe(0);
+      expect(renderers.disposedIds).toHaveLength(renderers.createdCount());
+      expect(visibility).toHaveBeenCalledTimes(entries.length);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(checks.mock.calls.length).toBe(0);
+    } finally {
+      checks.mockRestore();
+    }
+  });
+
   it("disposeAll과 렌더러 끄기는 회수 타이머를 남기지 않는다", () => {
     const { registry } = budgetRegistry();
     for (const id of ["a", "b"]) {

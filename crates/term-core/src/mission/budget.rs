@@ -26,10 +26,8 @@ pub fn summarize_cost(runs: &[Run]) -> CostSummary {
         let Some(binding) = &run.binding_snapshot else {
             continue;
         }; // deterministic work
-           // Local termination reconciliation cannot settle an unknown provider bill.
-        let owned = run.state.holds_execution_slot();
-        if run.dispatch_state == RunDispatchState::Unsent && !owned {
-            continue; // a cancelled, never-sent reservation costs nothing
+        if run.dispatch_state == RunDispatchState::Unsent && !run.holds_execution_slot() {
+            continue; // no active reservation and no request sent
         }
         let observed = run
             .usage
@@ -48,7 +46,8 @@ pub fn summarize_cost(runs: &[Run]) -> CostSummary {
                 total.estimated_micros += cost;
             }
         }
-        if owned || observed.is_none() {
+        // Local termination cannot settle a potentially dispatched provider bill.
+        if run.state.holds_execution_slot() || observed.is_none() {
             match estimate {
                 Some(estimate) => {
                     total.estimated_micros += estimate.saturating_sub(observed.unwrap_or(0))

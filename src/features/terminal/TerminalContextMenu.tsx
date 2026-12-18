@@ -23,11 +23,12 @@ import { runPaneMenuAction } from "./paneMenuActions";
 import { currentPlatform } from "./shortcuts";
 import { canAddPane, findLeaf, leafCount } from "./splitTree";
 
-/** 메뉴를 연 자리(viewport 좌표)와 그때 가리킨 링크·AI 대화. */
+/** 메뉴를 연 자리(viewport 좌표)와 그때의 링크·작업 경로·AI 대화. */
 export interface PaneMenuAnchor {
   x: number;
   y: number;
   link: string | null;
+  cwd: string | null;
   handoff: { source: HandoffSource; atLimit: boolean } | null;
 }
 
@@ -54,7 +55,16 @@ export function TerminalContextMenu(props: {
     const tab = s.tabs.find((candidate) => candidate.kind === "terminal" && findLeaf(candidate.root, leafId) !== null);
     return tab?.kind === "terminal" ? leafCount(tab.root) > 1 : false;
   });
-  const canMoveToTab = useWorkbenchStore((s) => s.tabs.filter((t) => t.kind === "terminal").length > 1);
+  const moveTarget = useWorkbenchStore((s) => {
+    let hasOther = false;
+    for (const tab of s.tabs) {
+      if (tab.kind !== "terminal" || findLeaf(tab.root, leafId)) continue;
+      // 분할 창은 대상 목록에서 새 탭으로도 분리할 수 있다.
+      if (canDetach || canAddPane(tab.root)) return "available";
+      hasOther = true;
+    }
+    return hasOther ? "full" : "none";
+  });
   const missionProtocol = useWorkbenchStore((s) => s.missionProtocol);
   const overrides = usePreferences((s) => s.shortcutOverrides);
   const baseFontSize = usePreferences((s) => s.baseFontSize);
@@ -63,7 +73,7 @@ export function TerminalContextMenu(props: {
   // 메뉴가 보여 준 값 그대로 동작한다(열린 사이 cwd·에이전트가 바뀌어도).
   const values = {
     link: anchor.link,
-    cwd: pane.cwd,
+    cwd: anchor.cwd,
     repository: paneRepositoryHint(pane),
     resumeCommand: paneResumeCommand(pane),
     handoffSource: anchor.handoff?.source ?? null,
@@ -84,7 +94,8 @@ export function TerminalContextMenu(props: {
     broadcast,
     canSplit,
     canDetach,
-    canMoveToTab,
+    canMoveToTab: moveTarget === "available",
+    moveTargetsFull: moveTarget === "full",
     fontSize: controller.paneFontSize(leafId),
     baseFontSize,
     resumeCommand: values.resumeCommand,

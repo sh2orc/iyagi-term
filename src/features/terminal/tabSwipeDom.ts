@@ -48,10 +48,19 @@ export interface TabSwipeDeps {
 
 const ELEMENT_NODE = 1;
 
+// 원본은 워크벤치의 캡처 단계에서 이미 처리했다. 복사본은 터미널에만 전달한다.
+const forwardedWheels = new WeakSet<WheelEvent>();
+export function forwardTerminalWheel(screen: Element, original: WheelEvent): void {
+  const wheel = new WheelEvent("wheel", original);
+  forwardedWheels.add(wheel);
+  screen.dispatchEvent(wheel);
+}
+
 export function attachTabSwipe(root: HTMLElement, deps: TabSwipeDeps): () => void {
   const recognizer = new TabSwipeRecognizer();
 
   const onWheel = (event: WheelEvent): void => {
+    if (forwardedWheels.has(event)) return;
     const prefs = deps.prefs();
     // Chromium/WebView2 reports trackpad pinch zoom as Ctrl+wheel. It must not
     // be counted as a tab swipe, including any preceding partial gesture.
@@ -60,6 +69,11 @@ export function attachTabSwipe(root: HTMLElement, deps: TabSwipeDeps): () => voi
       return;
     }
     const target = elementOf(event.target);
+    // 스크롤백을 드래그해 선택하는 동안에는 가로로 기운 휠도 xterm에 맡긴다.
+    if ((event.buttons & 1) !== 0 && target?.closest(".xterm")) {
+      recognizer.reset();
+      return;
+    }
     if (target !== null && scrollsHorizontally(target, root)) {
       // 진짜 가로 스크롤되는 조상(탭 바 넘침·가로 목록)이 임자다.
       recognizer.reset();

@@ -10,8 +10,10 @@
  */
 
 import { create } from "zustand";
+import { parseU64 } from "../monitor/format";
 import type { CliKind, LaunchProfile, ProfileEnvEntry, ProfileInterpreter } from "./types";
-import { DEFAULT_CPU_SLOTS, DEFAULT_RESERVATION_BYTES, defaultCliCapabilities, defaultProfilePolicy } from "./types";
+import { DEFAULT_CPU_SLOTS, DEFAULT_RESERVATION_BYTES, defaultCliCapabilities, defaultProfilePolicy, effectiveCommand } from "./types";
+import { argvBudgetMessage, validateArgvBudget, validateEnvEntries } from "./validation";
 import { t } from "../../i18n";
 
 export const PROFILES_STORAGE_KEY = "iyagi.profiles.v1";
@@ -31,11 +33,11 @@ export interface ProfileEnvelope {
   profiles: LaunchProfile[];
 }
 
-const CLI_KINDS = ["codex", "claude", "opencode", "kimi", "mcode", "custom"] as const;
+const CLI_KINDS = ["codex", "claude", "opencode", "kimi", "mcode", "gemini", "custom"] as const;
 
 type SeedKind = Exclude<CliKind, "custom">;
 /** 기본 시드 순서. 새 CLI는 끝에 붙인다. */
-export const SEED_KINDS: readonly SeedKind[] = ["codex", "claude", "opencode", "kimi", "mcode"];
+export const SEED_KINDS: readonly SeedKind[] = ["codex", "claude", "opencode", "kimi", "mcode", "gemini"];
 /** 시드 기록 키가 생기기 전(0.1.8 이하) 스토어가 받은 시드. */
 const LEGACY_SEEDED_KINDS: readonly SeedKind[] = ["codex", "claude", "opencode"];
 
@@ -155,10 +157,11 @@ function normalizeInterpreter(v: unknown): { ok: true; value: ProfileInterpreter
  * 있는데 타입이 다르면(env 값이 숫자, interpreter가 빈 객체 등) null —
  * 렌더 중 `.trim()`/`.includes()` 예외로 실행 패널이 죽지 않게 한다.
  */
-export function normalizeProfileShape(v: unknown): LaunchProfile | null {
+export function normalizeProfileShape(v: unknown, strictImport = false): LaunchProfile | null {
   if (!isValidProfileShape(v)) return null;
   const p = v as unknown as Record<string, unknown>;
   const d = p.descriptor as Record<string, unknown>;
+  if (strictImport && d.transport !== undefined && d.transport !== "pty") return null;
   const policy = p.policy as Record<string, unknown>;
   const cwd = p.cwd ?? "";
   const notes = p.notes ?? "";
@@ -172,6 +175,11 @@ export function normalizeProfileShape(v: unknown): LaunchProfile | null {
   const caps = d.capabilities ?? defaultCliCapabilities();
   if (caps === null || typeof caps !== "object") return null;
   const c = caps as Record<string, unknown>;
+  // 가져오기에서는 잘못된 값을 false로 바꿔 저장하지 않는다. 누락된 항목은 기본값을 유지한다.
+  if (strictImport && (Array.isArray(caps) || [c.turn_events, c.resume, c.concurrency_control]
+    .some(value => value !== undefined && typeof value !== "boolean"))) return null;
+  // 백업에서 생략한 정책값만 기본값으로 보충하고 명시적으로 넣은 null은 거부한다.
+  if (strictImport && (policy.reservation_bytes === null || policy.cpu_slots === null)) return null;
   const reservation = policy.reservation_bytes ?? DEFAULT_RESERVATION_BYTES;
   const cpuSlots = policy.cpu_slots ?? DEFAULT_CPU_SLOTS;
   const memoryMax = policy.memory_max_bytes ?? null;
@@ -219,13 +227,21 @@ export function normalizeProfileShape(v: unknown): LaunchProfile | null {
 
 /** `keepValid`(저장본 복원): 형식에 어긋난 항목만 건너뛴다. 가져오기는 하나라도 어긋나면 거부한다. 전부 어긋나면 둘 다 거부. */
 export function parseEnvelope(text: string, keepValid = false): ProfileEnvelope {
+  return readEnvelope(text, keepValid ? [] : undefined);
+}
+
+type SkippedProfile = { index: number; value: unknown };
+
+function readEnvelope(text: string, skipped?: SkippedProfile[]): ProfileEnvelope {
   let raw: { version?: unknown; profiles?: unknown };
   try {
     raw = JSON.parse(text);
   } catch {
     throw new Error(t("profile.error.invalidJson"));
   }
-  if (raw === null || typeof raw !== "object") throw new Error(t("profile.error.notObject"));
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error(t("profile.error.notObject"));
+  if (raw.version === undefined) throw new Error(t("profile.error.missingVersion", { expected: PROFILES_EXPORT_VERSION }));
+  if (!Number.isSafeInteger(raw.version)) throw new Error(t("profile.error.invalidVersion", { expected: PROFILES_EXPORT_VERSION }));
   if (raw.version !== PROFILES_EXPORT_VERSION) {
     throw new Error(
       t("profile.error.unsupportedVersion", { actual: String(raw.version), expected: PROFILES_EXPORT_VERSION }),
@@ -233,10 +249,11 @@ export function parseEnvelope(text: string, keepValid = false): ProfileEnvelope 
   }
   if (!Array.isArray(raw.profiles)) throw new Error(t("profile.error.noProfilesArray"));
   const profiles: LaunchProfile[] = [];
-  for (const p of raw.profiles) {
-    const normalized = normalizeProfileShape(p);
+  for (const [index, p] of raw.profiles.entries()) {
+    const normalized = normalizeProfileShape(p, !skipped);
     if (normalized) profiles.push(normalized);
-    else if (!keepValid) throw new Error(t("profile.error.badShape"));
+    else if (skipped) skipped.push({ index, value: p });
+    else throw new Error(t("profile.error.invalidEntry", { position: index + 1 }));
   }
   if (profiles.length === 0 && raw.profiles.length > 0) throw new Error(t("profile.error.badShape"));
   return { version: PROFILES_EXPORT_VERSION, profiles };
@@ -250,11 +267,39 @@ export function serializeProfiles(profiles: LaunchProfile[]): string {
 export function parseProfileImport(text: string): LaunchProfile[] {
   const { profiles } = parseEnvelope(text);
   const labels = new Set<string>();
-  for (const profile of profiles) {
+  for (const [index, profile] of profiles.entries()) {
     profile.label = profile.label.trim();
     if (!profile.label) throw new Error(t("profile.error.labelRequired"));
     if (labels.has(profile.label)) throw new Error(t("profile.error.importDuplicate", { label: profile.label }));
     labels.add(profile.label);
+    const interpreter = profile.interpreter;
+    if (interpreter && (!interpreter.executable.trim() || !interpreter.scriptArgvPrefix.some(arg => arg.trim()))) {
+      const reason = !interpreter.executable.trim() ? "profile.error.interpreterRequired" : "profile.error.scriptPrefixRequired";
+      throw new Error(`${t("profile.error.invalidEntry", { position: index + 1 })} ${t(reason)}`);
+    }
+    const argvError = argvBudgetMessage(validateArgvBudget(effectiveCommand(profile).argv));
+    if (argvError) throw new Error(`${t("profile.error.invalidEntry", { position: index + 1 })} ${argvError}`);
+    for (const field of ["reservation_bytes", "memory_max_bytes"] as const) {
+      const bytes = profile.policy[field];
+      if (bytes !== null && !parseU64(bytes)) {
+        throw new Error(`${t("profile.error.invalidEntry", { position: index + 1 })} (policy.${field})`);
+      }
+    }
+    // 형식 검증을 통과한 CPU 값도 실행 계약의 허용 범위에 있어야 한다.
+    for (const field of ["cpu_slots", "cpu_max_cores"] as const) {
+      const value = profile.policy[field];
+      if (value !== null && (value <= 0 || value > 1024)) {
+        throw new Error(`${t("profile.error.invalidEntry", { position: index + 1 })} (policy.${field})`);
+      }
+    }
+    // 실행 계약에서 pids_max는 지정된 경우 양의 u32여야 한다.
+    const pids = profile.policy.pids_max;
+    if (pids !== null && (!Number.isInteger(pids) || pids < 1 || pids > 0xffff_ffff)) {
+      throw new Error(`${t("profile.error.invalidEntry", { position: index + 1 })} (policy.pids_max)`);
+    }
+    // 전체 교체 전에 실행 단계와 같은 환경 변수 검증을 거친다.
+    const [issue] = validateEnvEntries(profile.env).issues;
+    if (issue) throw new Error(`${t("profile.error.invalidEntry", { position: index + 1 })} ${issue.message}`);
   }
   return profiles;
 }
@@ -304,11 +349,34 @@ export function createProfilesStore(
   getStorage: () => ProfilesStorage | null,
   uuid: () => string = defaultUuid,
 ) {
-  const persist = (profiles: LaunchProfile[], mode: ProfileSaveMode = "persistent"): boolean => {
+  // 읽지 못한 항목은 로컬 저장본에만 보존한다. 실행 목록과 내보내기에는 넣지 않는다.
+  const skipped: SkippedProfile[] = [];
+  const persist = (profiles: LaunchProfile[], mode: ProfileSaveMode | "replace" = "persistent"): boolean => {
     try {
       const storage = getStorage();
       if (!storage) return mode === "allow-session";
-      storage.setItem(PROFILES_STORAGE_KEY, serializeProfiles(profiles));
+      if (mode === "replace") {
+        // 시작 때 저장소가 막혔어도 전체 교체에서 제외한 기본 프로필을 다음 실행에 추가하지 않는다.
+        const previous = storage.getItem?.(PROFILES_SEEDED_KEY) ?? null;
+        const seeded = JSON.stringify(SEED_KINDS);
+        if (previous !== seeded) storage.setItem(PROFILES_SEEDED_KEY, seeded);
+        try {
+          storage.setItem(PROFILES_STORAGE_KEY, serializeProfiles(profiles));
+        } catch (error) {
+          if (previous !== seeded && storage.getItem(PROFILES_SEEDED_KEY) === seeded) {
+            if (previous === null) storage.removeItem(PROFILES_SEEDED_KEY);
+            else storage.setItem(PROFILES_SEEDED_KEY, previous);
+          }
+          throw error;
+        }
+        skipped.length = 0;
+      } else if (!skipped.length) {
+        storage.setItem(PROFILES_STORAGE_KEY, serializeProfiles(profiles));
+      } else {
+        const entries: unknown[] = [...profiles];
+        for (const { index, value } of skipped) entries.splice(index, 0, value);
+        storage.setItem(PROFILES_STORAGE_KEY, JSON.stringify({ version: PROFILES_EXPORT_VERSION, profiles: entries }, null, 2));
+      }
       return true;
     } catch {
       return false;
@@ -338,8 +406,7 @@ export function createProfilesStore(
       if (raw === null) return freshSeed();
       // 한 항목을 이 버전이 읽지 못해도(다른 버전이 쓴 CLI 종류·손상) 나머지 사용자 프로필은 살린다 — 예전에는 전부
       // 기본 프로필로 바뀌고 다음 저장이 덮어써 사라졌다.
-      // shortcut: 읽지 못한 항목은 다음 저장 때 빠진다 — 버전 간 왕복까지 지켜야 하면 원본 항목을 따로 보존한다.
-      const { profiles } = parseEnvelope(raw, true);
+      const { profiles } = readEnvelope(raw, skipped);
       const seeded = readSeededKinds(storage);
       const needsSeeds = SEED_KINDS.some((kind) => !seeded.includes(kind));
       const migrated = needsSeeds ? addUnseededProfiles(profiles, seeded, uuid) : profiles;
@@ -381,16 +448,15 @@ export function createProfilesStore(
     removeProfile: (id) => {
       if (!get().profiles.some((p) => p.id === id)) return false;
       const profiles = get().profiles.filter((p) => p.id !== id);
-      if (getStorage() && !persist(profiles)) return false;
+      if (!persist(profiles)) return false;
       set({ profiles });
       return true;
     },
 
     resetToDefaults: () => {
       const profiles = seedProfiles(uuid);
-      if (!persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
+      if (!persist(profiles, "replace")) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
-      markAllSeeded();
       return { ok: true };
     },
 
@@ -403,7 +469,7 @@ export function createProfilesStore(
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : t("profile.error.importFailed") };
       }
-      if (!persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
+      if (!persist(profiles, "replace")) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
       return { ok: true };
     },

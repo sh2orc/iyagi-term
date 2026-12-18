@@ -5,7 +5,7 @@ use iyagi_termd_lib::agent_runtime::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use term_contracts::mission::types::{AuthRoute, Binding, Id, RuntimeCapabilities, Support};
 use term_contracts::mission::MissionErrorCode;
@@ -20,6 +20,7 @@ struct RecordedTransport {
     events: Vec<Value>,
     event_calls: AtomicUsize,
     closes: AtomicUsize,
+    exited: AtomicBool,
 }
 impl RecordedTransport {
     fn new(events: Vec<Value>, saved: Value) -> Self {
@@ -35,6 +36,7 @@ impl RecordedTransport {
             events,
             event_calls: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
+            exited: AtomicBool::new(false),
         }
     }
     fn posted(&self, route: &str) -> Option<Value> {
@@ -102,6 +104,13 @@ impl OpencodeTransport for RecordedTransport {
     }
     fn close(&self) {
         self.closes.fetch_add(1, Ordering::SeqCst);
+    }
+    fn process_probe(&self) -> RunProbe {
+        if self.exited.load(Ordering::Acquire) {
+            RunProbe::Finished { exit: None }
+        } else {
+            RunProbe::Unknown
+        }
     }
 }
 fn binding() -> Binding {
@@ -698,10 +707,46 @@ fn provider_errors_are_normalized_and_raw_secrets_never_enter_events() {
 }
 
 #[test]
+fn observed_model_requires_an_owned_assistant_and_is_emitted_once() {
+    let mut stale = assistant("msg_stale", None);
+    stale["parentID"] = json!("msg_old");
+    let (_, _, _, events) = execute(vec![connected(), update(stale)], saved());
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AdapterEvent::ModelObserved { .. })));
+
+    let (_, _, id, events) = execute(
+        vec![
+            connected(),
+            update(assistant("msg_final", None)),
+            update(assistant("msg_final", Some("stop"))),
+            idle(),
+        ],
+        saved(),
+    );
+    let observations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::ModelObserved {
+                run_id,
+                fencing_token,
+                model,
+            } => Some((run_id, *fencing_token, model.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observations, vec![(&id, 7, "glm-5.3")]);
+    assert!(matches!(events.last(), Some(AdapterEvent::Result { .. })));
+}
+
+#[test]
 fn observed_model_mismatch_cannot_fall_back_to_default() {
     let mut info = assistant("msg_final", Some("stop"));
     info["providerID"] = json!("zai-general");
     let (_, _, _, out) = execute(vec![connected(), update(info)], saved());
+    assert!(!out
+        .iter()
+        .any(|e| matches!(e, AdapterEvent::ModelObserved { .. })));
     assert!(matches!(
         out.last(),
         Some(AdapterEvent::Failed {
@@ -893,6 +938,41 @@ fn await_closed(adapter: &dyn iyagi_termd_lib::agent_runtime::AgentAdapter, id: 
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+#[test]
+fn runtime_posts_the_run_prompt_as_session_text() {
+    use iyagi_termd_lib::agent_runtime::opencode::runtime::OpenCodeRuntimeAdapter;
+    use iyagi_termd_lib::agent_runtime::AgentAdapter;
+    let transport = Arc::new(RecordedTransport::new(
+        vec![
+            connected(),
+            connected(),
+            idle(),
+            update(assistant("msg_final", Some("stop"))),
+            idle(),
+        ],
+        saved(),
+    ));
+    let peer = transport.clone();
+    let adapter = OpenCodeRuntimeAdapter::with_factory(Arc::new(move |_, _| Ok(peer.clone())));
+    let mut start = run_start();
+    start.prompt_stdin = "로그인 점검\n두 번째 줄: \"--model\"".into();
+    adapter.start(start.clone()).unwrap();
+    // Calling adapter.close before the POST would cancel the turn. Wait for
+    // the worker to finish the exchange, then simulate the owned child exit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while transport.closes.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "turn did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    transport.exited.store(true, Ordering::Release);
+    await_closed(adapter.as_ref(), &start.run_id);
+    let body = transport.posted("/session/ses_owned/prompt_async").unwrap();
+    assert_eq!(
+        body["parts"],
+        json!([{"type":"text","text":start.prompt_stdin}])
+    );
 }
 
 #[test]

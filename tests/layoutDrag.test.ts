@@ -285,6 +285,26 @@ describe("layoutDropText — 배치 편집은 그룹이라 부른다", () => {
     blocked: null,
   });
 
+  it("세션 목록처럼 빈 그룹도 세고 미션과 직접 붙인 번호를 구분해 이동 대상을 알린다", () => {
+    const groups: TabState[] = [
+      { kind: "terminal", id: "empty", title: "api", root: null },
+      { kind: "mission", id: "m", title: "api", missionId: "m1" },
+      { kind: "terminal", id: "live", title: "api", root: leaf("a") },
+      { kind: "terminal", id: "named", title: "api #1", root: leaf("b") },
+    ];
+    const hint = (tabId: string) => layoutDropText(groups, resolveLayoutDrop(groups,
+      { kind: "session", sessionId: "detached", workloadId: null }, { kind: "tab", tabId }), "group");
+    expect(hint("empty")).toBe(t("app.drag.group.attachTab", { title: "api #2" }));
+    expect(hint("live")).toBe(t("app.drag.group.attachTab", { title: "api #3" }));
+    expect(hint("named")).toBe(t("app.drag.group.attachTab", { title: "api #1" }));
+    const move = resolveLayoutDrop(groups, { kind: "pane", leafId: "b" }, { kind: "tab", tabId: "live" });
+    expect(layoutDropText(groups, move, "group")).toBe(t("app.drag.group.movePane", { title: "api #3" }));
+    const merge = resolveLayoutDrop(groups, { kind: "tab", tabId: "named" }, { kind: "tab", tabId: "live" });
+    expect(layoutDropText(groups, merge, "group")).toBe(t("app.drag.group.mergeTab", { title: "api #3" }));
+    expect(layoutDropText(groups, merge, "tab")).toBe(t("app.drag.mergeTab", { title: "api" }));
+    expect(layoutTabName(groups, "live")).toBe("api");
+  });
+
   it("switches the unit word and names where a detached terminal will go", () => {
     expect(
       layoutDropText(tabs, { action: { kind: "move-pane-to-tab", leafId: "a", targetTabId: "t2" }, blocked: null }, "group"),

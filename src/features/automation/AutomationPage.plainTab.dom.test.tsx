@@ -119,6 +119,32 @@ it("화면의 단추·체크 상자·라디오가 모두 tabindex를 가진다 �
   }
 });
 
+it.each([true, false])("FULL ACCESS 확인 단추가 사라지면 체크박스에서 탐색을 이어간다 (켜기=%s)", async enable => {
+  const page = await render([]);
+  const checkbox = page.querySelector<HTMLInputElement>("#automation-full-access")!;
+  checkbox.focus();
+  await act(async () => checkbox.click());
+  const buttons = page.querySelectorAll<HTMLButtonElement>(".automation-full[data-confirm] button");
+  const choice = buttons[enable ? 0 : 1];
+  choice.focus();
+  expect(document.activeElement).toBe(choice);
+  await act(async () => choice.click());
+  expect(choice.isConnected).toBe(false);
+  expect(checkbox.checked).toBe(enable);
+  expect(document.activeElement).toBe(checkbox);
+});
+
+it("FULL ACCESS 확인 단추 밖에 있는 초점은 옮기지 않는다", async () => {
+  const page = await render([]);
+  await act(async () => page.querySelector<HTMLInputElement>("#automation-full-access")!.click());
+  const other = page.querySelector<HTMLButtonElement>(".automation-header button")!;
+  other.focus();
+  const cancel = page.querySelectorAll<HTMLButtonElement>(".automation-full[data-confirm] button")[1];
+  await act(async () => cancel.click());
+  expect(cancel.isConnected).toBe(false);
+  expect(document.activeElement).toBe(other);
+});
+
 it("조회로 새로 그려진 규칙의 단추에도 적힌다", async () => {
   const page = await render([rule(1)]);
   const before = page.querySelectorAll("main.automation-page button[tabindex]").length;

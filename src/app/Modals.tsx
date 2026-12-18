@@ -6,38 +6,44 @@
 
 import { CommandEditor, CommandLibrary, LibraryNav, safeCommand, usePaletteSearch, type LibraryView } from "./CommandLibrary";
 import { runOnTerminalPage } from "./layoutPage";
+import { confirmPageNavigation } from "./pageRoutes";
 import { MODAL_TAB_STOPS, keepTabInModal, modalControls } from "./dialogFocus";
 import { useCompositionKeys } from "./useCompositionKeys";
-import { ProjectDialog } from "./ProjectDialog";
 import { AboutDialog } from "./AboutDialog";
 import { navigableMenuIndexes } from "./ActionMenu";
 import { usePreferences } from "../store/preferences";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ShortcutTable } from "../features/settings/ShortcutTable";
 import { closeTargetKey, useWorkbenchStore, type ModalState } from "../store/workbenchStore";
 import { useController } from "./controllerContext";
+import { normalizeHostId } from "../features/bridge/hostKeys";
 import { pasteTooLargeText } from "../features/monitor/statusStrings";
 import { PASTE_MAX_BYTES } from "../features/security/paste";
-import { ManagedRunDialog as ManagedRunDialogFeature } from "../features/workloads/ManagedRunDialog";
 import type { SessionSearchResult } from "../generated/SessionSearchResult";
 import { HandoffDialog } from "../features/terminal/HandoffDialog";
 import { ShellSelectDialog } from "../features/terminal/ShellSelectDialog";
 import { AgentSessionsDialog } from "../features/agentSessions/AgentSessionsDialog";
+import { TerminalOverview } from "./TerminalOverview";
 import { AgentIcon } from "../features/terminal/AgentIcon";
 import { workloadListAgent, workloadListTitle } from "../features/workloads/workloadTitle";
 import { MoveTargetDialog } from "./MoveTargetDialog";
 import { RegroupDialog } from "./RegroupDialog";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { profileDisplayLabel } from "../features/terminal/shellProfiles";
+import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
 import { useI18n } from "../i18n";
-import { effectiveBinding, shortcutHint, type KeyBinding, type Platform, type ShortcutAction, type ShortcutOverrides } from "../features/terminal/shortcuts";
+import { effectiveBinding, shortcutCharacter, shortcutHint, type KeyBinding, type Platform, type ShortcutAction, type ShortcutOverrides } from "../features/terminal/shortcuts";
 import { PLAIN_SEARCH, type SearchFlags } from "../features/terminal/terminalSearch";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { missionEntryState } from "../features/missions/capability";
-import { openMissionList } from "../features/missions/entryPoints";
-import { MissionList } from "../features/missions/MissionList";
+import { openMissionFleet, openMissionList } from "../features/missions/entryPoints";
 import { useAutomationStore } from "../features/automation/automationStore";
+
+// 첫 실행의 셸 선택 창에는 프로젝트 편집기, 관리 실행 폼과 작업 목록이 필요하지 않다.
+const ProjectDialog = lazy(() => import("./ProjectDialog").then(m => ({ default: m.ProjectDialog })));
+const ManagedRunDialogFeature = lazy(() => import("../features/workloads/ManagedRunDialog").then(m => ({ default: m.ManagedRunDialog })));
+const MissionList = lazy(() => import("../features/missions/MissionList").then(m => ({ default: m.MissionList })));
 
 /**
  * 팔레트 명령 하나. run의 반환 타입을 고정한다 — 배열 원소 형이 섞이면(비활성 항목) 추론이
@@ -93,9 +99,7 @@ function paletteShortcut(
 
 /** ARIA 규격의 키 이름 — 표시용 힌트의 기호(⌘·⇧)와 달리 낭독기가 읽는 형식이다. */
 function ariaShortcutKey(code: string): string {
-  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
-  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
-  return code.replace(/^Numpad/, "");
+  return shortcutCharacter(code) ?? code.replace(/^Numpad/, "");
 }
 
 function ariaKeyshortcuts(binding: KeyBinding): string {
@@ -112,12 +116,15 @@ const modalTitles: Partial<Record<ModalState["kind"], string>> = {
   "move-pane": "move-target-title", "merge-tab": "move-target-title",
   "managed-run": "managed-run-title", "shell-select": "shell-select-title",
   "agent-sessions": "agent-sessions-title", "shortcut-help": "shortcut-help-title",
+  "terminal-overview": "terminal-overview-title",
+  "ai-office": "ai-office-title",
   "memory-diagnostics": "memory-diagnostics-title", "mission-list": "mission-list-title",
   projects: "projects-title", handoff: "handoff-title", quit: "quit-title",
   about: "about-title", regroup: "regroup-title", search: "search-title",
 };
 
 const modalDescriptions: Partial<Record<ModalState["kind"], string>> = {
+  about: "about-summary",
   "move-pane": "move-target-hint", "merge-tab": "move-target-hint",
   "shell-select": "shell-select-hint",
   "agent-sessions": "agent-sessions-hint",
@@ -136,8 +143,9 @@ function escapeCloses(key: string, prevented: boolean, native: globalThis.Keyboa
   return key === "Escape" && !prevented && !native.repeat && !native.isComposing && native.keyCode !== 229;
 }
 
-export function ModalHost(props: { platform: Platform }): JSX.Element | null {
+export function ModalHost(props: { platform: Platform; restoring?: boolean; onRetryRestore?: () => void }): JSX.Element | null {
   const modal = useWorkbenchStore((s) => s.modal);
+  const listTabId = useWorkbenchStore(s => s.modal?.kind === "mission-list" ? s.activeTabId : null);
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const controller = useController();
   const { t } = useI18n();
@@ -150,26 +158,47 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
     if (!dialog) return;
     pointedRef.current = null;
     let lastInside: HTMLElement | null = null;
+    // Option+Tab 자체는 가로채지 않고 브라우저가 모달 밖으로 이동한 경우에만 순환한다.
+    let nativeTab: "forward" | "backward" | null = null;
+    const trackTab = (event: globalThis.KeyboardEvent) => {
+      nativeTab = event.type === "keydown" && !event.defaultPrevented && event.key === "Tab" && event.altKey && !event.ctrlKey && !event.metaKey
+        ? event.shiftKey ? "backward" : "forward"
+        : null;
+    };
     const containFocus = () => {
       if (useWorkbenchStore.getState().modal !== modal) return;
       const active = document.activeElement;
+      const direction = nativeTab;
+      nativeTab = null;
       if (active instanceof HTMLElement && dialog.contains(active)) {
         lastInside = active;
         return;
       }
       const controls = modalControls(dialog);
+      if (direction && controls.length) {
+        controls[direction === "backward" ? controls.length - 1 : 0].focus();
+        return;
+      }
       const target = lastInside && controls.includes(lastInside) ? lastInside : controls[0] ?? dialog;
       target.focus({ preventScroll: true });
     };
+    document.addEventListener("keydown", trackTab);
+    document.addEventListener("keyup", trackTab);
     document.addEventListener("focusin", containFocus);
     containFocus();
-    return () => document.removeEventListener("focusin", containFocus);
+    return () => {
+      document.removeEventListener("keydown", trackTab);
+      document.removeEventListener("keyup", trackTab);
+      document.removeEventListener("focusin", containFocus);
+    };
   }, [modal]);
   // 종료 확인은 Rust 쪽 대기 상태와 짝이라, 바깥 클릭으로 닫아도 취소를 알린다.
   const dismiss =
     modal?.kind === "quit"
       ? () => { if (!controller.quitPending) controller.cancelQuit(); }
-      : closeModal;
+      : modal?.kind === "palette" ? () => {
+        if (!dialogRef.current?.querySelector("[data-unsaved-command]") || window.confirm(t("library.discardChanges"))) closeModal();
+      } : closeModal;
   // WebKit은 단추·체크박스를 눌러도 초점을 주지 않아 body에 남는다(빈 곳을 누르면 어느 엔진이든) — 그때의 키는
   // 대화상자의 onKeyDown을 거치지 않아 Tab은 뒤의 화면(상태 막대 단추)이나 body로 빠지고 Esc는 닫지 못했다.
   // 대화상자 밖에서 눌린 Tab·Esc도 여기서 같은 규칙으로 다룬다.
@@ -211,10 +240,11 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         }}
         onKeyDown={(event) => {
           // WebKit은 체크박스를 클릭하면 모달 컨테이너에 초점을 둘 수 있다.
-          const cycleAll = modal.kind === "shortcut-help" || modal.kind === "memory-diagnostics" ||
+          const cycleAll = modal.kind === "shortcut-help" || modal.kind === "memory-diagnostics" || modal.kind === "search" ||
             modal.kind === "close-panes" || modal.kind === "quit" || modal.kind === "projects" || modal.kind === "handoff" ||
             modal.kind === "shell-select" || modal.kind === "move-pane" || modal.kind === "merge-tab" ||
-            modal.kind === "resume-agents" || modal.kind === "palette" || modal.kind === "mission-list";
+            modal.kind === "regroup" || modal.kind === "resume-agents" || modal.kind === "palette" || modal.kind === "mission-list" ||
+            modal.kind === "terminal-overview" || modal.kind === "ai-office";
           keepTabInModal(event, event.currentTarget, pointedRef.current, cycleAll);
           // 내부에서 발생한 Esc만 QuitDialog가 직접 처리한다.
           if (modal.kind === "quit" && event.target !== event.currentTarget) return;
@@ -224,7 +254,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         }}
       >
         {modal.kind === "close-panes" ? <ClosePanesDialog {...modal} /> : null}
-        {modal.kind === "about" ? <AboutDialog version={modal.version} onClose={closeModal} /> : null}
+        {modal.kind === "about" ? <AboutDialog key={modal.version} version={modal.version} onClose={closeModal} /> : null}
         {modal.kind === "memory-diagnostics" ? <MemoryDiagnosticsDialog report={modal.report} onClose={closeModal} /> : null}
         {modal.kind === "quit" ? <QuitDialog sessions={modal.sessions} /> : null}
         {modal.kind === "projects" ? <ProjectDialog /> : null}
@@ -244,13 +274,15 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         {modal.kind === "managed-run" ? <ManagedRunDialogFeature /> : null}
         {modal.kind === "shell-select" ? <ShellSelectModal platform={props.platform} /> : null}
         {modal.kind === "agent-sessions" ? <AgentSessionsDialog /> : null}
+        {modal.kind === "terminal-overview" ? <TerminalOverview restoring={props.restoring} onRetryRestore={props.onRetryRestore} /> : null}
+        {modal.kind === "ai-office" ? <TerminalOverview office={modal} /> : null}
         {modal.kind === "resume-agents" ? <ResumeAgentsDialog workloadIds={modal.workloadIds} /> : null}
         {/* 재배치(04-ui §2-5): pane 이동과 탭 합치기는 같은 "대상 탭 고르기" 화면이다. */}
         {modal.kind === "move-pane" || modal.kind === "merge-tab" ? <MoveTargetDialog modal={modal} /> : null}
         {modal.kind === "regroup" ? <RegroupDialog plan={modal.plan} /> : null}
-        {modal.kind === "mission-list" ? <MissionList onClose={closeModal} /> : null}
+        {modal.kind === "mission-list" ? <MissionList key={listTabId} onClose={closeModal} /> : null}
         {modal.kind === "notice" ? (
-          <NoticeDialog message={modal.kind === "notice" ? modal.message : ""} />
+          <NoticeDialog message={modal.message} detail={modal.detail} />
         ) : null}
       </div>
     </div>
@@ -268,7 +300,9 @@ function ShellSelectModal(props: { platform: Platform }): JSX.Element {
       onCancel={closeModal}
       onPick={(profile, saveDefault) => {
         closeModal();
-        if (saveDefault) useShellProfileStore.getState().setDefault(profile.id);
+        if (saveDefault && !useShellProfileStore.getState().setDefault(profile.id)) {
+          useWorkbenchStore.getState().setToast(t("terminal.select.saveFailed"));
+        }
         controller.newTerminal({
           program: profile.program,
           argv: profile.argv,
@@ -284,6 +318,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   const controller = useController();
   // 사용자가 바꾼 단축키를 반영한다 — 팔레트가 옛 조합을 보여 주면 재정의가 아니다.
   const overrides = usePreferences((s) => s.shortcutOverrides);
+  const inLayout = useWorkbenchStore((s) => s.page === "layout");
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const toggleQueueDrawer = useWorkbenchStore((s) => s.toggleQueueDrawer);
   const setGraphDrawer = useWorkbenchStore((s) => s.setGraphDrawer);
@@ -299,6 +334,19 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   const [selected, setSelected] = useState<string | null>(null);
   const queryRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const focusedOption = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    const option = focusedOption.current;
+    if (!option || (option.isConnected && !option.disabled)) return;
+    focusedOption.current = null;
+    if (document.activeElement === document.body || document.activeElement === option) queryRef.current?.focus();
+  });
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const remember = (event: MouseEvent) => { pointer.current = { x: event.clientX, y: event.clientY }; };
+    window.addEventListener("mousemove", remember);
+    return () => window.removeEventListener("mousemove", remember);
+  }, []);
 
   // 데몬이 mission_protocol을 선언하지 않으면 AI 작업 명령은 비활성 + 사유(개발 빌드),
   // 프로덕션 빌드에서는 숨긴다. 데몬이 앱보다 새로우면 앱 업데이트를 안내한다.
@@ -314,10 +362,22 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
       { label: t("palette.closePane"), run: () => controller.dispatchShortcut("close-pane"), shortcut: "close-pane" },
       { label: t("palette.paste"), run: runOnTerminalPage(() => controller.dispatchShortcut("paste")), shortcut: "paste" },
       { label: t("palette.search"), run: runOnTerminalPage(() => openModal({ kind: "search" })), shortcut: "search" },
-      { label: t("project.title"), keywords: ["workspace", "project", "restore", "작업 공간", "복원", "워크스페이스"], run: () => openModal({ kind: "projects" }) },
-      { label: t("menu.native.shortcuts"), keywords: ["?", "help", "도움말"], run: () => openModal({ kind: "shortcut-help" }) },
+      { label: t("project.title"), run: () => openModal({ kind: "projects" }),
+        keywords: [t("project.create"), "workspace", "project", "create", "restore", "작업 공간", "생성", "복원", "워크스페이스"] },
+      {
+        label: t("settings.title"),
+        keywords: ["settings", "설정"],
+        keepOpen: true,
+        run: () => {
+          if (confirmPageNavigation()) useWorkbenchStore.getState().openSettings("general");
+        },
+      },
+      { label: t("menu.native.shortcuts"), keywords: ["?", "help", "도움말", "keyboard shortcuts", "키보드 단축키"],
+        run: () => openModal({ kind: "shortcut-help" }) },
       { label: t("palette.managedRun"), run: () => openModal({ kind: "managed-run" }) },
       { label: t("palette.agentSessions"), run: () => openModal({ kind: "agent-sessions" }) },
+      { label: t("terminalOverview.title"), run: () => openModal({ kind: "terminal-overview" }) },
+      { label: t("missions.office.title"), keywords: ["3D", "office", "오케스트레이션"], run: () => openModal({ kind: "ai-office" }) },
       {
         label: t("palette.automation"),
         // 대상은 화면에서 고른다 — 패널 메뉴와 달리 여기는 초점 pane 기본값만 준다.
@@ -356,6 +416,13 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
               keywords: MISSION_PALETTE_KEYWORDS,
             },
             {
+              label: t("missions.fleet.title"),
+              run: openMissionFleet,
+              disabled: !missionEntry.enabled,
+              disabledReason: missionReason,
+              keywords: [...MISSION_PALETTE_KEYWORDS, "통합 관제", "실행 현황", "mission overview", "fleet"],
+            },
+            {
               label: t("palette.missionSettings"),
               run: () => useWorkbenchStore.getState().openSettings("missions"),
               keywords: [...MISSION_PALETTE_KEYWORDS, "settings", "설정", "빠른 설정", "quick setup"],
@@ -368,7 +435,7 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
           ]),
       { label: t("palette.openQueue"), run: runOnTerminalPage(() => toggleQueueDrawer(true)), shortcut: "queue-toggle" },
       { label: t("palette.openGraph"), run: runOnTerminalPage(() => setGraphDrawer(true)) },
-      { label: t("palette.newTab"), run: () => controller.newTab(), shortcut: "new-tab" },
+      { label: t("palette.newTab"), run: runOnTerminalPage(() => controller.newTab()), shortcut: "new-tab" },
       {
         label: t("palette.renameTab"),
         // 붙여넣기·찾기·탭 이름·패널은 터미널 화면의 일이다 — 배치 편집에서 고르면 먼저 돌아간다.
@@ -408,14 +475,23 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
         },
       },
       { label: t("palette.regroup"), run: () => controller.regroupByProject() },
-      { label: t("palette.layoutEditor"), run: () => useWorkbenchStore.getState().setPage("layout"), shortcut: "layout-editor" },
+      {
+        label: t(inLayout ? "layoutEditor.return" : "palette.layoutEditor"),
+        keywords: [t("layoutEditor.title")],
+        run: () => {
+          const store = useWorkbenchStore.getState();
+          if (store.page === "settings" && store.profileDirty && !window.confirm(t("profile.leaveUnsaved"))) return;
+          store.setPage(inLayout ? "terminal" : "layout");
+        },
+        shortcut: "layout-editor",
+      },
       { label: t("palette.broadcast"), run: runOnTerminalPage(() => controller.toggleBroadcast()), shortcut: "broadcast-toggle" },
       { label: t("palette.memoryDiagnostics"), run: () => controller.copyMemoryDiagnostics() },
       { label: t("palette.quit"), run: () => controller.requestQuit() },
     ],
     // t는 언어가 바뀌면 새로 바인딩돼 라벨도 다시 계산된다.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- missionEntry는 protocol에서 파생된다.
-    [controller, openModal, toggleQueueDrawer, setGraphDrawer, startTabRename, activeTabId, focusedLeafId, t, missionProtocol, runningAutomation],
+    [controller, openModal, toggleQueueDrawer, setGraphDrawer, startTabRename, activeTabId, focusedLeafId, inLayout, t, missionProtocol, runningAutomation],
   );
 
   const tabs = useWorkbenchStore(s => s.tabs);
@@ -426,15 +502,32 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   const [view, navigate] = useState<LibraryView>({ scope: "all" });
   const global = view.scope === "all" && !view.edit;
   const search = usePaletteSearch(global ? client : undefined, "all", query);
+  const searchTabs = global && query.trim() ? tabs : null;
+  useLayoutEffect(() => {
+    // 조회 결과가 늘거나 선택한 탭이 닫혀도 Enter로 실행할 항목을 보여 준다.
+    if ((search.page || searchTabs) && document.activeElement === queryRef.current) {
+      listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [search.page, searchTabs]);
   const editor = { client, session, target, view, navigate };
   if (view.edit) return <CommandEditor key={JSON.stringify([pane?.hostId, pane?.sessionId])} {...editor} />;
   if (!global) return <CommandLibrary key={view.scope + ":" + pane?.hostId} {...editor} />;
   const sensitive = query === "[redacted]";
   const filtered = sensitive ? [] : commands.filter((c) => paletteCommandMatches(c, query));
   if (!sensitive && query.trim()) {
-    for (const tab of tabs) {
-      if (tab.kind !== "terminal" || !paletteCommandMatches({ label: safeCommand(tab.title) }, query)) continue;
-      filtered.push({ resultId: "tab:" + tab.id, label: t("library.tab", { name: safeCommand(tab.title) }),
+    const nameCounts = new Map<string, number>();
+    const matches = tabs.flatMap((tab, index) => {
+      if (tab.kind !== "terminal") return [];
+      const name = safeCommand(tab.title);
+      if (!paletteCommandMatches({ label: name }, query)) return [];
+      // 자모 조합 방식만 다른 동명 탭에도 번호를 붙이되 표시할 제목은 그대로 둔다.
+      const nameKey = name.normalize("NFC");
+      nameCounts.set(nameKey, (nameCounts.get(nameKey) ?? 0) + 1);
+      return [{ tab, name, nameKey, index }];
+    });
+    for (const { tab, name, nameKey, index } of matches) {
+      const label = (nameCounts.get(nameKey) ?? 0) > 1 ? `${name} · ${t("app.tabTitle", { index: index + 1 })}` : name;
+      filtered.push({ resultId: "tab:" + tab.id, label: t("library.tab", { name: label }),
         run: runOnTerminalPage(() => useWorkbenchStore.getState().setActiveTab(tab.id)) });
     }
     for (const entry of search.page?.entries ?? []) {
@@ -449,16 +542,43 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   const activeIndex = enabled[position] ?? -1;
   const updateReason = missionEntry.availability === "update-app" && activeIndex < 0
     ? filtered[0]?.disabledReason : undefined;
-  const searchStatus = !sensitive && !(search.failed && client) && !filtered.length
-    ? t(client && !search.page ? "library.loading" : "library.none") : undefined;
-  const reveal = (index: number) => {
-    listRef.current?.children[index]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  // 호스트를 찾지 못해 조회를 시작하지 못한 검색도 다시 시도할 수 있어야 한다.
+  const queryError = sensitive ? t("library.palette_sensitive") : search.invalidQuery ? t("library.searchLimit") : undefined;
+  const searchFailed = !queryError && search.failed && (!!client || !!query.trim());
+  const searchStatus = !queryError && !searchFailed && !filtered.length
+    ? (client && !search.page ? "library.loading" : "library.none") : undefined;
+  const changeQuery = (value: string) => {
+    setQuery(safeCommand(value));
+    setSelected(null);
+    if (listRef.current) listRef.current.scrollTop = 0;
   };
-  const moveSelection = (step: 1 | -1) => {
-    const next = enabled[position + step] ?? activeIndex;
+  const clearSearch = <button type="button" onClick={() => {
+    changeQuery("");
+    queryRef.current?.focus();
+  }}>{t("library.clearSearch")}</button>;
+  const selectAndReveal = (index: number) => {
+    setSelected(paletteResultKey(filtered[index]));
+    const list = listRef.current;
+    const row = list?.children[index];
+    // Tab으로 결과에 진입한 뒤에는 Enter가 실행할 버튼으로 초점도 옮긴다.
+    if (list?.contains(document.activeElement)) row?.querySelector("button")?.focus({ preventScroll: true });
+    row?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+  const moveSelection = (step: 1 | -1, page = false) => {
+    let next = enabled[position + step] ?? activeIndex;
     if (next < 0) return;
-    setSelected(paletteResultKey(filtered[next]));
-    reveal(next);
+    const list = page ? listRef.current : null;
+    const height = list?.clientHeight ?? 0;
+    if (list && height > 0) {
+      // 긴 명령은 여러 줄로 접힌다. 실제 행 위치로 한 화면을 재고 최소 한 항목은 이동한다.
+      const startTop = (list.children[activeIndex] as HTMLElement).offsetTop;
+      for (let i = position + 2 * step; i >= 0 && i < enabled.length; i += step) {
+        const row = list.children[enabled[i]] as HTMLElement;
+        if (Math.abs(row.offsetTop - startTop) > height) break;
+        next = enabled[i];
+      }
+    }
+    selectAndReveal(next);
   };
   const runCommand = (index: number): void => {
     const command = filtered[index];
@@ -475,8 +595,12 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
       closeModal();
       return;
     }
-    // 결과 버튼에 초점이 있으면 브라우저의 기본 키보드 동작으로 실행한다.
-    if (!(event.target instanceof HTMLInputElement)) return;
+    const onResult = event.target instanceof HTMLButtonElement && listRef.current?.contains(event.target);
+    if (!(event.target instanceof HTMLInputElement) && !onResult) return;
+    // 결과 버튼의 Enter·Space 실행은 브라우저에 맡긴다.
+    if (onResult && (event.key === "Enter" || event.altKey || event.ctrlKey || event.metaKey)) return;
+    // Shift+방향키는 검색어의 선택 범위를 늘리거나 줄인다.
+    if (event.shiftKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) return;
     switch (event.key) {
       case "ArrowDown":
         moveSelection(1);
@@ -484,8 +608,17 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
       case "ArrowUp":
         moveSelection(-1);
         break;
+      case "PageDown":
+      case "PageUp":
+      case "Home":
+      case "End":
+        if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || activeIndex < 0) return;
+        if (event.key === "Home") selectAndReveal(enabled[0]);
+        else if (event.key === "End") selectAndReveal(enabled[enabled.length - 1]);
+        else moveSelection(event.key === "PageDown" ? 1 : -1, true);
+        break;
       case "Enter":
-        runCommand(activeIndex);
+        if (!event.repeat) runCommand(activeIndex);
         break;
       default:
         return;
@@ -505,19 +638,19 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
         autoFocus
         placeholder={t("palette.placeholder")}
         value={query}
-        aria-invalid={sensitive || undefined}
-        aria-errormessage={sensitive ? "palette-query-error" : undefined}
-        aria-describedby={sensitive ? "palette-query-error" : updateReason ? "palette-update-reason"
-          : searchStatus ? "palette-search-status" : undefined}
+        aria-invalid={!!queryError || undefined}
+        aria-errormessage={queryError ? "palette-query-error" : undefined}
+        aria-describedby={queryError ? "palette-query-error" : [
+          updateReason && "palette-update-reason",
+          searchFailed && "palette-search-error",
+          searchStatus && "palette-search-status",
+        ].filter(Boolean).join(" ") || undefined}
         role="combobox"
+        aria-autocomplete="list"
         aria-expanded="true"
         aria-controls="palette-listbox"
         aria-activedescendant={activeIndex >= 0 ? `palette-option-${activeIndex}` : undefined}
-        onChange={(e) => {
-          setQuery(safeCommand(e.target.value));
-          setSelected(null);
-          if (listRef.current) listRef.current.scrollTop = 0;
-        }}
+        onChange={e => changeQuery(e.target.value)}
       />
       {!query.trim() && !!search.page?.entries.length && <div className="library-pins">
         {search.page.entries.map(entry => <button type="button" key={entry.id} disabled={!entry.pattern}
@@ -525,15 +658,20 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
           {t("library.pinned")} · {entry.name}
         </button>)}
       </div>}
-      {sensitive ? <p role="alert" id="palette-query-error">{t("library.palette_sensitive")}</p> :
-        search.failed && client ? <p role="alert">
-          {search.failedScope ? t("library.partialError", { scope: t("library." + search.failedScope) }) : t("library.error")}{" "}
+      {queryError ? <p role="alert" id="palette-query-error">{queryError}{search.invalidQuery && <> {clearSearch}</>}</p> :
+        searchFailed ? <p role="alert">
+          <span id="palette-search-error">
+            {search.failedScope ? t("library.partialError", { scope: t("library." + search.failedScope) }) : t("library.error")}
+          </span>{" "}
           <button type="button" onClick={() => {
             queryRef.current?.focus();
             search.reload();
           }}>{t("library.retry")}</button>
         </p>
-          : searchStatus && <p role="status" id="palette-search-status">{searchStatus}</p>}
+          : searchStatus && <p>
+            <span role="status" id="palette-search-status">{t(searchStatus)}</span>
+            {searchStatus === "library.none" && query.trim() && <> {clearSearch}</>}
+          </p>}
       {updateReason && <p role="status" id="palette-update-reason">{updateReason}</p>}
       <ul ref={listRef} className="palette-list" id="palette-listbox" role="listbox" aria-label={t("palette.aria")}>
         {filtered.map((cmd, index) => {
@@ -554,7 +692,17 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
                 title={cmd.disabledReason}
                 // 조합은 kbd에만 보이고, 보조기술에는 이 속성으로 알린다 — 접근 이름이 두 번 읽히지 않게.
                 aria-keyshortcuts={shortcut?.aria}
-                onMouseMove={() => { if (!cmd.disabled) setSelected(paletteResultKey(cmd)); }}
+                onFocus={event => {
+                  focusedOption.current = event.currentTarget;
+                  setSelected(paletteResultKey(cmd));
+                }}
+                onMouseMove={event => {
+                  // 결과 버튼에 초점이 있으면 Enter는 그 버튼을 실행한다.
+                  if (listRef.current?.contains(document.activeElement)) return;
+                  // WebKit은 결과가 스크롤될 때 움직이지 않은 포인터에도 mousemove를 보낸다.
+                  if (pointer.current?.x === event.clientX && pointer.current.y === event.clientY) return;
+                  if (!cmd.disabled) setSelected(paletteResultKey(cmd));
+                }}
                 onClick={() => runCommand(index)}
               >
                 {cmd.label}
@@ -568,6 +716,9 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
   );
 }
 
+// term_contracts::session::search_limits::QUERY_MAX — 데몬은 trim 후 UTF-8 바이트를 센다.
+const JOURNAL_QUERY_MAX_BYTES = 256;
+
 type SearchFeedback =
   | { kind: "pending" }
   | { kind: "message"; key: "search.found" | "search.none" | "search.journal.failed" | "search.invalidRegex" }
@@ -580,7 +731,17 @@ let lastSearchFlags: SearchFlags = PLAIN_SEARCH;
 function SearchDialog(): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(() => {
+    // 선택한 출력이 정규식으로 해석되거나 여러 줄이 한 줄로 합쳐지지 않게 한다.
+    if (lastSearchFlags.regex) return "";
+    const text = controller.focusedSelectionText?.() ?? "";
+    return text.length <= 512 && !/[\r\n]/.test(text) && text.trim() ? text : "";
+  });
+  const queryRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    // 열 때만 전체 선택한다. Enter를 누르기 전에는 터미널의 선택과 스크롤을 유지한다.
+    if (queryRef.current?.value) queryRef.current.select();
+  }, []);
   const [scope, setScope] = useState<"scrollback" | "journal">("scrollback");
   const [flags, setFlags] = useState<SearchFlags>(lastSearchFlags);
   const [feedback, setFeedback] = useState<SearchFeedback | null>(null);
@@ -589,14 +750,20 @@ function SearchDialog(): JSX.Element {
   const dialogRef = useRef<HTMLDivElement>(null);
   // 입력으로 찾은 마지막 검색어 — 조합이 끝난 같은 글자가 두 번 들어와도 다음 일치로 넘어가지 않게.
   const typed = useRef("");
+  const composingQuery = useRef(false);
   const journalRequest = useRef<object | null>(null);
   const journalResults = feedback?.kind === "results" ? feedback.result : null;
   const invalidRegex = feedback?.kind === "message" && feedback.key === "search.invalidRegex";
-  const resultMessage = journalResults && journalSearchStatus(journalResults);
-  const status = feedback?.kind === "pending" ? t("search.journal.searching")
+  const noMatches = feedback?.kind === "message" && feedback.key === "search.none";
+  const journalTerm = scope === "journal" ? query.trim() : "";
+  const journalBytes = journalTerm ? new TextEncoder().encode(journalTerm).length : 0;
+  const tooLong = journalBytes > JOURNAL_QUERY_MAX_BYTES;
+  const canSearchJournal = journalBytes > 0 && !tooLong;
+  const status = tooLong ? t("search.journal.tooLong", { bytes: journalBytes, limit: JOURNAL_QUERY_MAX_BYTES })
+    : feedback?.kind === "pending" ? t("search.journal.searching")
     : feedback?.kind === "message" ? t(feedback.key)
       : feedback?.kind === "position" ? t("search.position", { index: feedback.index, count: feedback.count })
-        : resultMessage ? t(resultMessage) : null;
+        : journalResults ? t(journalSearchStatus(journalResults), { count: journalResults.matches.length }) : null;
   const journalStatus = scope === "journal" && status ? "terminal-search-status" : undefined;
   // 닫으면 스크롤백에 남긴 일치 항목 강조를 지운다.
   useEffect(() => () => controller.clearSearchHighlights(), [controller]);
@@ -649,14 +816,13 @@ function SearchDialog(): JSX.Element {
     if (covered) setBelow(covered.top < window.innerHeight / 2);
   };
   const runJournal = async () => {
-    const term = query.trim();
-    if (!term || journalRequest.current || feedback?.kind === "pending") return;
+    if (!canSearchJournal || journalRequest.current || feedback?.kind === "pending") return;
     const request = { kind: "pending" } as const;
     journalRequest.current = request;
     setFeedback(request);
     let next: SearchFeedback;
     try {
-      next = { kind: "results", result: await controller.searchJournals(term) };
+      next = { kind: "results", result: await controller.searchJournals(journalTerm) };
     } catch {
       next = { kind: "message", key: "search.journal.failed" };
     }
@@ -664,40 +830,78 @@ function SearchDialog(): JSX.Element {
     setFeedback((current) => current === request ? next : current);
     if (journalRequest.current === request) journalRequest.current = null;
   };
+  const navigateResults = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented ||
+        (event.key !== "ArrowDown" && event.key !== "ArrowUp") ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        composingQuery.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+
+    const down = event.key === "ArrowDown";
+    if (scope === "scrollback") {
+      if (event.target !== queryRef.current || !query) return;
+      event.preventDefault();
+      run(down ? "next" : "previous");
+      return;
+    }
+    if (!journalResults?.matches.length) return;
+    let row: Element | null;
+    if (event.target === queryRef.current ||
+        (event.target instanceof HTMLButtonElement && event.target.matches(".modal-actions button"))) {
+      const list = event.currentTarget.querySelector(".search-journal-results ul");
+      row = (down ? list?.firstElementChild : list?.lastElementChild) ?? null;
+    } else {
+      if (!(event.target instanceof HTMLButtonElement)) return;
+      const current = event.target.closest(".search-journal-results li");
+      if (!current) return;
+      row = down ? current.nextElementSibling : current.previousElementSibling;
+    }
+    // 열린 세션은 이동 단추, 종료된 세션은 복사 단추가 첫 동작이다.
+    event.preventDefault();
+    (row?.querySelector("button") ?? queryRef.current)?.focus();
+  };
   return (
-    <div ref={dialogRef} className={`search-dialog${below ? " below" : ""}`}>
+    <div ref={dialogRef} className={`search-dialog${below ? " below" : ""}`} onKeyDown={navigateResults}>
       <h2 id="search-title"><label htmlFor="terminal-search-query">{t("search.title")}</label></h2>
       <p id="terminal-search-hint" className="muted">{t(scope === "journal" ? "search.journal.hint" : "search.hint")}</p>
       <input
         id="terminal-search-query"
+        ref={queryRef}
         autoFocus
         className="palette-input"
         value={query}
         placeholder={t("search.placeholder")}
         aria-label={t("search.aria")}
-        aria-describedby={invalidRegex || journalStatus ? "terminal-search-hint terminal-search-status" : "terminal-search-hint"}
-        aria-invalid={invalidRegex || undefined}
-        aria-errormessage={invalidRegex ? "terminal-search-status" : undefined}
+        aria-describedby={invalidRegex || noMatches || journalStatus ? "terminal-search-hint terminal-search-status" : "terminal-search-hint"}
+        aria-invalid={invalidRegex || tooLong || undefined}
+        aria-errormessage={invalidRegex || tooLong ? "terminal-search-status" : undefined}
         onChange={(e) => {
-          journalRequest.current = null;
           setQuery(e.target.value);
+          // 기록 검색은 앞뒤 공백을 제외한 검색어가 같으면 진행 중인 요청과 결과를 유지한다.
+          if (scope === "journal" && e.target.value.trim() === journalTerm) return;
+          // 조합 종료에서 이미 찾은 확정 글자의 후속 input은 안내와 강조를 유지한다.
+          if (scope === "scrollback" && e.target.value && e.target.value === typed.current) return;
+          journalRequest.current = null;
           setFeedback(null);
           // 바뀐 검색어에 지난 검색어의 강조가 남지 않게 한다.
-          controller.clearSearchHighlights();
+          controller.clearSearchHighlights(scope === "scrollback" && !e.target.value);
           // 조합 중(한글 등)에는 찾지 않는다 — 조합이 끝난 글자로 한 번만.
-          const composing = e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing;
+          const composing = composingQuery.current || (e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing);
           // 조합을 취소해 원래 검색어로 돌아와도 방금 지운 강조를 다시 그린다.
           if (composing) typed.current = "";
           else if (scope === "scrollback") searchAsTyped(e.target.value, flags);
         }}
+        onCompositionStart={() => { composingQuery.current = true; }}
+        onBlur={() => { composingQuery.current = false; }}
         onCompositionEnd={(e) => {
+          composingQuery.current = false;
           // WebKit은 조합이 끝난 마지막 input도 조합 중으로 알린다.
           if (scope === "scrollback") searchAsTyped(e.currentTarget.value, flags);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
-            if (scope === "journal") void runJournal();
-            else run(e.shiftKey ? "previous" : "next");
+            if (scope === "journal") {
+              if (!e.repeat) void runJournal();
+            } else run(e.shiftKey ? "previous" : "next");
           }
         }}
       />
@@ -707,6 +911,7 @@ function SearchDialog(): JSX.Element {
             type="radio"
             name="search-scope"
             checked={scope === "scrollback"}
+            tabIndex={scope === "scrollback" ? 0 : -1}
             onChange={() => changeScope("scrollback")}
           />
           {t("search.scope.scrollback")}
@@ -716,6 +921,7 @@ function SearchDialog(): JSX.Element {
             type="radio"
             name="search-scope"
             checked={scope === "journal"}
+            tabIndex={scope === "journal" ? 0 : -1}
             onChange={() => changeScope("journal")}
           />
           {t("search.scope.journal")}
@@ -733,7 +939,11 @@ function SearchDialog(): JSX.Element {
           </label>
         </div>
       ) : null}
-      <div className="modal-actions">
+      <div className="modal-actions" onMouseDown={event => {
+        // 결과 이동을 클릭한 직후에도 검색어 편집과 ↑↓ 탐색을 이어 간다. Tab으로 옮긴 초점은 유지한다.
+        if (scope === "scrollback" && event.button === 0 && document.activeElement === queryRef.current &&
+            event.target instanceof HTMLButtonElement) event.preventDefault();
+      }}>
         {scope === "scrollback" ? (
           <>
             <button type="button" disabled={!query} onClick={() => run("previous")}>
@@ -744,15 +954,16 @@ function SearchDialog(): JSX.Element {
             </button>
           </>
         ) : (
-          <button type="button" onClick={() => void runJournal()} disabled={!query.trim()}
+          <button type="button" onClick={() => void runJournal()} disabled={!canSearchJournal}
+            onKeyDown={(e) => { if (e.key === "Enter" && e.repeat) e.preventDefault(); }}
             aria-describedby={journalStatus} aria-busy={feedback?.kind === "pending"}
-            aria-disabled={!query.trim() || feedback?.kind === "pending"}>
+            aria-disabled={!canSearchJournal || feedback?.kind === "pending"}>
             {t("search.journal.run")}
           </button>
         )}
       </div>
       {status ? <p id="terminal-search-status" className="muted" role="status">{status}</p> : null}
-      {scope === "journal" && journalResults ? <JournalSearchResults result={journalResults} term={query.trim()} /> : null}
+      {scope === "journal" && journalResults ? <JournalSearchResults result={journalResults} term={journalTerm} /> : null}
     </div>
   );
 }
@@ -760,7 +971,7 @@ function SearchDialog(): JSX.Element {
 function journalSearchStatus(result: SessionSearchResult) {
   const empty = result.matches.length === 0;
   if (result.truncated) return empty ? "search.journal.truncatedEmpty" : "search.journal.truncated";
-  return empty ? "search.none" : null;
+  return empty ? "search.none" : "search.journal.resultCount";
 }
 
 function JournalSearchResults({ result, term }: { result: SessionSearchResult; term: string }): JSX.Element {
@@ -768,12 +979,30 @@ function JournalSearchResults({ result, term }: { result: SessionSearchResult; t
   const controller = useController();
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const id = useId();
-  const openSessions = useWorkbenchStore(useShallow((s) => new Set(Object.values(s.panes).map((pane) => pane.sessionId))));
+  const copyRequest = useRef(0);
+  const [jumpFailed, setJumpFailed] = useState(false);
+  const [manual, setManual] = useState<{ lineId: string; button: HTMLButtonElement } | null>(null);
+  const manualField = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    if (manual && document.activeElement === manual.button) manualField.current?.focus();
+  }, [manual]);
+  // 기록은 로컬 데몬에서만 조회하므로 같은 ID의 원격 창은 이동 대상이 아니다.
+  const openSessions = useWorkbenchStore(useShallow((s) => new Set(Object.values(s.panes)
+    .filter(pane => normalizeHostId(pane.hostId) === "local").map(pane => pane.sessionId))));
+  const focusedResult = useRef<{ jump: HTMLButtonElement; row: HTMLLIElement } | null>(null);
+  useLayoutEffect(() => {
+    const last = focusedResult.current;
+    if (!last || last.jump.isConnected) return;
+    focusedResult.current = null;
+    // 세션 종료로 이동 단추가 사라져 초점을 잃었을 때만 같은 행의 복사 단추로 이어간다.
+    if (document.activeElement === document.body) last.row.querySelector("button")?.focus();
+  }, [openSessions]);
   // 기록 검색은 대소문자를 구분하지 않는 문자열 검색이다. 캡처로 원문 표기를 보존한다.
   const literal = term.replace(/[.*+?^${}()[\]\\]/g, "\\$&");
   const pattern = new RegExp(`(${literal})`, "iu");
   return (
     <div className="search-journal-results">
+      {jumpFailed && <p role="alert">{t("search.journal.gotoFailed")}</p>}
       {result.matches.length > 0 && (
         <ul>
           {result.matches.map((match, index) => {
@@ -791,13 +1020,36 @@ function JournalSearchResults({ result, term }: { result: SessionSearchResult; t
               <li key={`${match.session_id}:${match.seq}`}>
                 {openSessions.has(match.session_id) ? (
                   <button type="button" className="search-journal-excerpt" title={t("search.journal.goto")}
-                    tabIndex={0} onClick={() => { if (controller.focusSessionPane(match.session_id)) closeModal(); }}>
+                    onFocus={({ currentTarget: jump }) => {
+                      const row = jump.closest("li");
+                      if (row) focusedResult.current = { jump, row };
+                    }}
+                    tabIndex={0} onClick={() => {
+                      if (controller.focusSessionPane(match.session_id, "local")) closeModal();
+                      else setJumpFailed(true);
+                    }}>
                     {excerpt}
                   </button>
                 ) : <div className="search-journal-excerpt">{excerpt}</div>}
-                <button type="button" tabIndex={0} aria-describedby={lineId} onClick={() => void controller.copyText(match.line)}>
+                <button type="button" tabIndex={0} aria-describedby={lineId} onClick={async event => {
+                  const button = event.currentTarget;
+                  const request = ++copyRequest.current;
+                  const copied = await controller.copyText(match.line);
+                  if (request !== copyRequest.current) return;
+                  // 다른 행의 복사 실패로도 기존 수동 복사 칸이 사라질 수 있다.
+                  if (manual && (copied || manual.lineId !== lineId) && document.activeElement === manualField.current) {
+                    manual.button.focus();
+                  }
+                  setManual(copied ? null : { lineId, button });
+                }}>
                   {t("search.journal.copyExcerpt")}
                 </button>
+                {manual?.lineId === lineId && (
+                  <label className="search-journal-manual">
+                    <span role="alert">{t("search.journal.manualCopy")}</span>
+                    <textarea ref={manualField} readOnly value={match.line} onFocus={event => event.currentTarget.select()} />
+                  </label>
+                )}
               </li>
             );
           })}
@@ -831,12 +1083,16 @@ function MemoryDiagnosticsDialog({ report, onClose }: { report: string; onClose:
   );
 }
 
-function NoticeDialog(props: { message: string }): JSX.Element {
+function NoticeDialog(props: { message: string; detail?: string }): JSX.Element {
   const { t } = useI18n();
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   return (
     <div className="notice-dialog" role="alert">
       <p id="notice-message">{props.message || pasteTooLargeText(PASTE_MAX_BYTES)}</p>
+      {props.detail && (
+        <textarea className="palette-input" readOnly autoFocus aria-labelledby="notice-message"
+          value={props.detail} onFocus={event => event.currentTarget.select()} />
+      )}
       <div className="modal-actions">
         <button type="button" onClick={closeModal}>
           {t("notice.confirm")}
@@ -855,16 +1111,31 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const [remember, setRemember] = useState(false);
-  const [busy, setBusy] = useState<"keep" | "terminate" | null>(null);
+  const [phase, setPhase] = useState<"keep" | "terminate" | "failed" | null>(null);
+  const busy = phase === "failed" ? null : phase;
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const cancel = cancelRef.current;
+    if (!cancel) return;
+    const dialog = cancel.closest<HTMLElement>('[role="dialog"]');
+    // 요청 중에는 모든 버튼이 비활성화된다. 대화상자에 초점을 두고 실패하면 취소로 돌려준다.
+    if (busy) {
+      dialog?.focus({ preventScroll: true });
+    } else if (document.activeElement === document.body || document.activeElement === dialog) {
+      cancel.focus();
+    }
+  }, [busy]);
   const decide = (terminate: boolean) => {
     if (busy) return;
-    setBusy(terminate ? "terminate" : "keep");
-    void controller.confirmQuit(terminate, { remember }).finally(() => setBusy(null));
+    setPhase(terminate ? "terminate" : "keep");
+    void controller.confirmQuit(terminate, { remember }).finally(() => {
+      // 성공하면 컨트롤러가 모달을 닫는다. 실패하면 모달 안에도 안내를 남긴다.
+      if (useWorkbenchStore.getState().modal?.kind === "quit") setPhase("failed");
+    });
   };
   return (
     <div
       className="quit-dialog"
-      aria-busy={busy !== null}
       onKeyDown={(e) => {
         if (escapeCloses(e.key, e.defaultPrevented, e.nativeEvent)) {
           e.preventDefault();
@@ -882,14 +1153,17 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
         <span className="quit-count"><span aria-hidden="true" />{t("quit.running", { n: sessions })}</span>
       </header>
       <h2 id="quit-title">{t("quit.title")}</h2>
-      <p id="quit-description" className="quit-description">{t("quit.description", { n: sessions })}</p>
-      <div className="quit-choices">
+      <p id="quit-description" className="quit-description" role="status" aria-atomic="true">
+        {phase === "keep" ? t("quit.keeping") : phase === "terminate" ? t("quit.terminating")
+          : phase === "failed" ? t("quit.exitFailed") : t("quit.description", { n: sessions })}
+      </p>
+      <div className="quit-choices" aria-busy={busy !== null}>
         <button className="quit-choice" type="button" disabled={busy !== null} onClick={() => decide(false)}>
           <span className="quit-choice-copy">
-            <strong>{t("quit.keep")}</strong>
+            <strong>{t(busy === "keep" ? "quit.keeping" : "quit.keep")}</strong>
             <span>{t("quit.keepHint")}</span>
           </span>
-          <span className="quit-choice-arrow" aria-hidden="true">→</span>
+          <span className="quit-choice-arrow" aria-hidden="true">{busy === "keep" ? "…" : "→"}</span>
         </button>
         <button className="quit-choice quit-choice-danger" type="button" disabled={busy !== null} onClick={() => decide(true)}>
           <span className="quit-choice-copy">
@@ -904,7 +1178,7 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
           <input type="checkbox" id="quit-remember" aria-describedby="quit-description" checked={remember} disabled={busy !== null} onChange={(e) => setRemember(e.target.checked)} />
           <span>{t("quit.remember")}</span>
         </label>
-        <button className="quit-cancel" type="button" aria-keyshortcuts="Escape" autoFocus disabled={busy !== null} onClick={() => controller.cancelQuit()}>
+        <button ref={cancelRef} className="quit-cancel" type="button" aria-keyshortcuts="Escape" autoFocus disabled={busy !== null} onClick={() => controller.cancelQuit()}>
           {t("quit.cancel")}
         </button>
       </footer>
@@ -920,6 +1194,20 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
 function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
+  const listRef = useRef<HTMLUListElement>(null);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const updateTabStop = () => {
+      list.tabIndex = list.scrollHeight > list.clientHeight || list.scrollWidth > list.clientWidth ? 0 : -1;
+    };
+    updateTabStop();
+    // 창 크기나 글자 배율이 바뀌면 렌더 없이도 목록에 스크롤이 생길 수 있다.
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateTabStop);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
   const workloadById = useWorkbenchStore((s) => s.workloadById);
   const panes = useWorkbenchStore((s) => s.panes);
   const workloadMemory = useWorkbenchStore((s) => s.workloadMemory);
@@ -940,9 +1228,7 @@ function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Ele
     <div className="close-panes-dialog">
       <h2 id="resume-agents-title">{t("queue.resumeAll.title")}</h2>
       <p id="resume-agents-description">{t("queue.resumeAll.description", { n: workloadIds.length })}</p>
-      <ul className="resume-agents-list" aria-labelledby="resume-agents-title" ref={list => {
-        if (list) list.tabIndex = list.scrollHeight > list.clientHeight ? 0 : -1;
-      }}>
+      <ul className="resume-agents-list" aria-labelledby="resume-agents-title" ref={listRef}>
         {names.map((entry) => (
           <li key={entry.id}>
             {entry.agent ? <AgentIcon agent={entry.agent} /> : null}
@@ -970,10 +1256,12 @@ function ClosePanesDialog({
 }: Extract<ModalState, { kind: "close-panes" }>): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
+  const tabTitle = useWorkbenchStore(state =>
+    tabId && !closeAllTabs ? state.tabs.find(tab => tab.id === tabId)?.title : undefined);
   const [remember, setRemember] = useState(false);
   const close = (terminate: boolean) => {
     const state = useWorkbenchStore.getState();
-    if (targetKey !== closeTargetKey(leafIds, state.panes)) {
+    if (targetKey !== closeTargetKey(leafIds, state, tabId)) {
       state.openModal({ kind: "notice", message: t("terminal.close.targetChanged") });
       return;
     }
@@ -983,7 +1271,12 @@ function ClosePanesDialog({
   };
   return <div className="close-panes-dialog">
     <h2 id="close-panes-title">{t(closeAllTabs ? "terminal.closeAll.title" : "terminal.close.title")}</h2>
-    <p id="close-panes-description">{t(closeAllTabs ? "terminal.closeAll.description" : "terminal.close.description", { n: leafIds.length })}</p>
+    <p id="close-panes-description">
+      {tabTitle && <strong style={{ display: "block", overflowWrap: "anywhere" }}>
+        {t("app.closeTab", { title: terminalDisplayTitle(tabTitle) })}
+      </strong>}
+      {t(closeAllTabs ? "terminal.closeAll.description" : "terminal.close.description", { n: leafIds.length })}
+    </p>
     {!closeAllTabs ? <label htmlFor="close-panes-remember">
       <input id="close-panes-remember" type="checkbox" aria-describedby="close-panes-description"
         checked={remember} onChange={e => setRemember(e.target.checked)} /> {t("terminal.close.remember")}

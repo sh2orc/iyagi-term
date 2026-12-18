@@ -2,6 +2,49 @@ import { expect, it, vi } from "vitest";
 import { bytesToBase64 } from "../daemon/base64";
 import { SessionPipeline, type PipelineTerminal } from "./pipeline";
 
+it("작은 출력 4096개를 합친 뒤 xterm 완료를 기다리는 동안 원본 버퍼를 중복 보관하지 않는다", async () => {
+  const writes: Uint8Array[] = [];
+  let finish!: () => void;
+  const terminal: PipelineTerminal = {
+    write(bytes, callback) { writes.push(bytes); finish = callback!; },
+    resize() {},
+    onData: () => ({ dispose() {} }),
+  };
+  const client = {
+    sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+    sessionInput: async () => ({ input_id: "input", accepted_bytes: 0 }),
+    sessionResize: async () => ({ resize_id: "resize", applied_seq: "0" }),
+    sessionAck: vi.fn(),
+  };
+  const pipeline = new SessionPipeline({ client, terminal, sessionId: "session", viewId: "view", outputCoalesceMs: 16 });
+  try {
+    await pipeline.attach();
+    const data = bytesToBase64(new Uint8Array(16).fill(65));
+    const { pending, received } = pipeline as unknown as {
+      pending: { bytes?: Uint8Array }[];
+      received: Map<bigint, unknown>;
+    };
+    const buffered = vi.spyOn(received, "set");
+    for (let seq = 1; seq <= 4096; seq++) {
+      pipeline.handleOutput({
+        session_id: "session", epoch: "epoch", seq: String(seq), kind: "output", data_b64: data, raw_len: 16,
+      });
+    }
+    expect(writes).toHaveLength(1);
+    expect(new TextDecoder().decode(writes[0])).toBe("A".repeat(65536));
+    expect(pipeline.ackedThrough).toBe(0);
+    expect(client.sessionAck).not.toHaveBeenCalled();
+    expect(pending).toHaveLength(4096);
+    expect(pending.reduce((sum, r) => sum + (r.bytes?.byteLength ?? 0), 0)).toBe(0);
+    finish();
+    expect(pipeline.ackedThrough).toBe(4096);
+    // 순서대로 도착한 출력은 누락된 레코드를 기다리는 버퍼를 거칠 필요가 없다.
+    expect(buffered.mock.calls.length).toBe(0);
+  } finally {
+    pipeline.dispose();
+  }
+});
+
 it("지속 출력에서 대기열이 비기 전에도 렌더링을 마친 바이트를 놓는다", async () => {
   const size = 16 * 1024;
   const callbacks: Array<() => void> = [];

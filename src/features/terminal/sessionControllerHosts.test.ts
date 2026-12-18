@@ -58,19 +58,24 @@ describe("SessionController multi-host routing", () => {
     vi.unstubAllGlobals();
   });
 
-  it("does not send a reserved launch to a replacement host after host information was requested", async () => {
+  it.each([
+    ["replacement", true], ["re-registration", true],
+    ["replacement", false], ["re-registration", false],
+  ] as const)("does not send a launch after %s during host lookup (reserved: %s)", async (change, reserved) => {
     let finish!: (value: { os: string; home_dir: string }) => void;
     const info = new Promise<{ os: string; home_dir: string }>((resolve) => { finish = resolve; });
     const oldLaunch = vi.fn();
     const newLaunch = vi.fn();
-    const oldClient = { hostInfo: () => info, workloadLaunchReservedShell: oldLaunch } as unknown as DaemonClient;
-    const replacement = { workloadLaunchReservedShell: newLaunch } as unknown as DaemonClient;
+    const oldClient = { hostInfo: () => info, workloadLaunch: oldLaunch, workloadLaunchReservedShell: oldLaunch } as unknown as DaemonClient;
+    const replacement = { workloadLaunch: newLaunch, workloadLaunchReservedShell: newLaunch } as unknown as DaemonClient;
     let current = oldClient;
-    const hosts = { get: () => current } as unknown as HostClientManager;
+    let registration = Symbol();
+    const hosts = { get: () => current, registrationToken: () => registration } as unknown as HostClientManager;
     const controller = new SessionController({ client: new MockDaemonClient({ resourceIntervalMs: 0 }), hosts, registry: registry(), platform: "darwin" });
     try {
-      controller.newTerminal({ program: "/bin/bash", argv: [], label: "bash" }, "remote", true);
-      current = replacement;
+      controller.newTerminal({ program: "/bin/bash", argv: [], label: "bash" }, "remote", reserved);
+      if (change === "replacement") current = replacement;
+      else registration = Symbol();
       finish({ os: "linux", home_dir: "/home/remote" });
       await flush();
       expect(oldLaunch).not.toHaveBeenCalled();
@@ -81,21 +86,48 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); }
   });
 
-  it("marks an in-flight reserved launch uncertain if its host client is replaced", async () => {
+  it.each(["replacement", "re-registration"])("does not attach a late ordinary shell to a new host after %s", async change => {
+    let finish!: () => void;
+    const launch = vi.fn(() => new Promise(resolve => {
+      finish = () => resolve({ workload_id: "old-workload", session_id: "old-session", state: "RUNNING" });
+    }));
+    const attach = vi.fn();
+    let current = { hostInfo: async () => ({ os: "linux", home_dir: "/remote" }),
+      workloadLaunch: launch, sessionAttach: attach } as unknown as DaemonClient;
+    let registration = Symbol();
+    const hosts = { get: () => current, registrationToken: () => registration } as unknown as HostClientManager;
+    const controller = new SessionController({ client: new MockDaemonClient({ resourceIntervalMs: 0 }), hosts, registry: registry(), platform: "darwin" });
+    try {
+      controller.newTerminal({ program: "/bin/bash", argv: [], label: "bash" }, "remote");
+      await flush();
+      expect(launch).toHaveBeenCalledTimes(1);
+      if (change === "replacement") current = { sessionAttach: attach } as unknown as DaemonClient;
+      else registration = Symbol();
+      finish();
+      await flush();
+      expect(attach).not.toHaveBeenCalled();
+      expect(Object.values(useWorkbenchStore.getState().panes)[0]).toMatchObject({ phase: "failed", sessionId: null });
+    } finally { controller.dispose(); }
+  });
+
+  it.each(["replacement", "re-registration"])("marks an in-flight reserved launch uncertain on %s", async change => {
     let finish!: (value: unknown) => void;
     const pending = new Promise<unknown>((resolve) => { finish = resolve; });
     const launch = vi.fn(() => pending);
     const cancelReplacement = vi.fn();
-    const oldClient = { hostInfo: async () => ({ os: "linux", home_dir: "/home/remote" }), workloadLaunchReservedShell: launch } as unknown as DaemonClient;
+    const oldClient = { hostInfo: async () => ({ os: "linux", home_dir: "/home/remote" }),
+      workloadLaunchReservedShell: launch, workloadCancel: cancelReplacement } as unknown as DaemonClient;
     const replacement = { workloadCancel: cancelReplacement } as unknown as DaemonClient;
     let current = oldClient;
-    const hosts = { get: () => current } as unknown as HostClientManager;
+    let registration = Symbol();
+    const hosts = { get: () => current, registrationToken: () => registration } as unknown as HostClientManager;
     const controller = new SessionController({ client: new MockDaemonClient({ resourceIntervalMs: 0 }), hosts, registry: registry(), platform: "darwin" });
     try {
       controller.newTerminal({ program: "/bin/bash", argv: [], label: "bash" }, "remote", true);
       await flush();
       expect(launch).toHaveBeenCalledTimes(1);
-      current = replacement;
+      if (change === "replacement") current = replacement;
+      else registration = Symbol();
       finish({ workload_id: "w", session_id: "s", state: "RUNNING", effective_policy: { reservation_bytes: "0", cpu_slots: 0 } });
       await flush();
       const pane = Object.values(useWorkbenchStore.getState().panes)[0];
@@ -279,19 +311,23 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); }
   });
 
-  it("does not replay a lost combined reservation on a replacement host client", async () => {
+  it.each(["replacement", "re-registration"])("does not replay a lost combined reservation after %s", async change => {
     let reject!: (reason: unknown) => void;
     const resources = vi.fn(() => new Promise<never>((_resolve, fail) => { reject = fail; }));
     const replacementResources = vi.fn();
-    const remote = { hostInfo: async () => ({ os: "linux", home_dir: "/tmp" }), workloadLaunchReservedShellResources: resources } as unknown as DaemonClient;
+    const remote = { hostInfo: async () => ({ os: "linux", home_dir: "/tmp" }),
+      transportStatus: async () => ({ controlAlive: true, dataAlive: true, daemonOutdated: false, generation: 1 }),
+      workloadLaunchReservedShellResources: resources } as unknown as DaemonClient;
     let current = remote;
-    const hosts = { get: () => current } as unknown as HostClientManager;
+    let registration = Symbol();
+    const hosts = { get: () => current, registrationToken: () => registration } as unknown as HostClientManager;
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
     const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
     try {
-      controller.newTerminal({ program: "/bin/sh", argv: [], label: "sh" }, "remote", true, undefined, 2, false, 4 * 1024 ** 3, 1024 ** 3);
+      controller.newTerminal({ program: "/bin/sh", argv: [], label: "sh" }, "remote", true, undefined, 2, false, 4 * 1024 ** 3, 1024 ** 3, 1);
       await flush();
-      current = { workloadLaunchReservedShellResources: replacementResources } as unknown as DaemonClient;
+      if (change === "replacement") current = { workloadLaunchReservedShellResources: replacementResources } as unknown as DaemonClient;
+      else registration = Symbol();
       reject(new RpcClientError("DAEMON_UNAVAILABLE", "reply lost", true));
       await flush();
       expect(resources).toHaveBeenCalledTimes(1);
@@ -572,14 +608,20 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); }
   });
 
-  it("cancels a resources launch whose returned disk reservation differs", async () => {
+  it.each([
+    { mount: "/journal", bytes: "1" },
+    { mount: "   ", bytes: String(1024 ** 3) },
+    { mount: "/journal\0other", bytes: String(1024 ** 3) },
+  ])("cancels a resources launch whose returned disk reservation differs or has an invalid mount (%j)", async diskReservation => {
     const cancel = vi.fn(async () => ({ state: "STOPPING" as const }));
-    const resources = vi.fn(async (request: LaunchRequest) => ({ workload_id: "w", session_id: "s", state: "RUNNING" as const, effective_policy: request.policy, missing_capabilities: [], disk_reservation: { mount: "/journal", bytes: "1" } }));
+    const resources = vi.fn(async (request: LaunchRequest) => ({ workload_id: "w", session_id: "s", state: "RUNNING" as const, effective_policy: request.policy, missing_capabilities: [], disk_reservation: diskReservation }));
     const client = { workloadLaunchReservedShellResources: resources, workloadCancel: cancel } as unknown as DaemonClient;
     const controller = new SessionController({ client, registry: registry(), platform: "darwin", config: { home: "/tmp" } });
     try {
       controller.newTerminal({ program: "/bin/sh", argv: [], label: "sh" }, "local", true, undefined, undefined, false, undefined, 1024 ** 3);
       await flush();
+      expect(resources).toHaveBeenCalledOnce();
+      expect(cancel).toHaveBeenCalledOnce();
       expect(cancel).toHaveBeenCalledWith(expect.objectContaining({ workload_id: "w" }));
       expect(Object.values(useWorkbenchStore.getState().panes)[0].reservedLaunchUncertain).toBe(true);
     } finally { controller.dispose(); }
@@ -640,14 +682,16 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); }
   });
 
-  it("cancels a GPU launch if the response omits the reserved device", async () => {
+  it.each([undefined, "", "   ", "gpu\0other"])("cancels a GPU launch if the reserved device ID is unusable (%j)", async deviceId => {
     const cancel = vi.fn(async () => ({ state: "STOPPING" as const }));
-    const gpu = vi.fn(async (request: LaunchRequest) => ({ workload_id: "w", session_id: "s", state: "RUNNING" as const, effective_policy: request.policy, missing_capabilities: [] }));
+    const gpu = vi.fn(async (request: LaunchRequest) => ({ workload_id: "w", session_id: "s", state: "RUNNING" as const, effective_policy: request.policy, missing_capabilities: [], gpu_device_id: deviceId }));
     const client = { workloadLaunchReservedShellGpu: gpu, workloadCancel: cancel } as unknown as DaemonClient;
     const controller = new SessionController({ client, registry: registry(), platform: "darwin", config: { home: "/tmp" } });
     try {
       controller.newTerminal({ program: "/bin/sh", argv: [], label: "sh" }, "local", true, undefined, undefined, true);
       await flush();
+      expect(gpu).toHaveBeenCalledOnce();
+      expect(cancel).toHaveBeenCalledOnce();
       expect(cancel).toHaveBeenCalledWith(expect.objectContaining({ workload_id: "w" }));
       const pane = Object.values(useWorkbenchStore.getState().panes)[0];
       expect(pane.phase).toBe("failed");
@@ -1047,6 +1091,60 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); client.dispose(); useWorkbenchStore.setState(previous); }
   });
 
+  it.each(["DAEMON_UNAVAILABLE", "BUSY"] as const)("연속 생성 중 첫 셸의 응답이 유실돼도 재시도는 기존 세션만 연결한다 (%s)", async code => {
+    const previous = useWorkbenchStore.getState();
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+    const launch = client.workloadLaunch.bind(client);
+    const requests = vi.spyOn(client, "workloadLaunch").mockImplementationOnce(async request => {
+      await launch(request);
+      throw new RpcClientError(code, "reply lost", true, code === "BUSY" ? { reason_code: "rpc_deadline" } : undefined);
+    });
+    const panes = () => Object.values(useWorkbenchStore.getState().panes);
+    try {
+      expect(controller.newTerminal()).toBe(true);
+      expect(controller.newTerminal()).toBe(true);
+      await flush();
+      const failed = panes().find(p => p.phase === "failed")!;
+      const before = (await client.systemSnapshot()).workloads.map(w => w.session_id).sort();
+      expect(new Set(before).size).toBe(2);
+      controller.retryPane(failed.leafId);
+      controller.retryPane(failed.leafId);
+      await flush();
+      expect(requests).toHaveBeenCalledTimes(3);
+      expect((await client.systemSnapshot()).workloads.map(w => w.session_id).sort()).toEqual(before);
+      expect(panes().map(p => p.sessionId).sort()).toEqual(before);
+      expect(requests.mock.calls[2][0]).toEqual(requests.mock.calls[0][0]);
+    } finally { controller.dispose(); client.dispose(); useWorkbenchStore.setState(previous); }
+  });
+
+  it("재생 재시도 시 다른 호스트의 동명 작업이 종료돼도 기존 세션에 다시 붙는다", async () => {
+    const previous = useWorkbenchStore.getState();
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+    const launch = vi.spyOn(client, "workloadLaunch");
+    const attach = vi.spyOn(client, "sessionAttach");
+    try {
+      controller.newTerminal({ program: "/bin/sh", argv: [], label: "sh" }, "local");
+      await flush();
+      const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+      expect(pane.sessionId).toBeTruthy();
+      const local = (await client.systemSnapshot()).workloads.find(w => w.workload_id === pane.workloadId)!;
+      const remote = { ...local, hostId: "remote", session_id: "remote-session", state: "SUCCEEDED" as const };
+      useWorkbenchStore.setState({ workloads: [remote, local] });
+      useWorkbenchStore.getState().panePhase(pane.leafId, "replaying");
+      launch.mockClear();
+      attach.mockClear();
+      controller.retryPane(pane.leafId);
+      await flush();
+      expect(launch).not.toHaveBeenCalled();
+      expect(attach).toHaveBeenCalledTimes(1);
+      expect(useWorkbenchStore.getState().panes[pane.leafId]).toMatchObject({
+        sessionId: pane.sessionId, workloadId: pane.workloadId,
+      });
+    } finally { controller.dispose(); client.dispose(); useWorkbenchStore.setState(previous); }
+  });
+
   it("matches duplicate workload IDs by event host without changing another host", async () => {
     const previous = useWorkbenchStore.getState();
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
@@ -1087,6 +1185,39 @@ describe("SessionController multi-host routing", () => {
       expect(useWorkbenchStore.getState().workloads.map((item) => item.usage)).toEqual([null, null, null]);
     } finally {
       useWorkbenchStore.setState({ workloads: prior.workloads, workloadById: prior.workloadById, workloadBySession: prior.workloadBySession });
+    }
+  });
+
+  it.each([
+    { os: "linux", cwd: "/srv/작업 폴더", expected: "/srv/작업 폴더" },
+    { os: "windows", cwd: "D:/work/app", expected: "D:\\work\\app" },
+    { os: "linux", cwd: "D:/work/app", expected: "/home/remote" },
+    { os: "linux", cwd: "/srv/app", hostId: "other", expected: "/home/remote" },
+    { os: "linux", cwd: "/srv/app", override: "/opt/tools", expected: "/opt/tools" },
+  ])("launches a remote split in $expected ($os, source $cwd)", async ({ os, cwd, hostId, override, expected }) => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const launch = vi.fn(async (request: LaunchRequest) => ({
+      workload_id: "w", session_id: "s", state: "RUNNING" as const, effective_policy: request.policy, missing_capabilities: [],
+    }));
+    const remote = {
+      hostInfo: async () => ({ os, home_dir: os === "windows" ? "C:\\Users\\remote" : "/home/remote" }),
+      workloadLaunch: launch,
+      sessionAttach: async () => ({ epoch: "e", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+    };
+    const hosts = { get: (id: string) => id === (hostId ?? "remote") ? remote : undefined } as unknown as HostClientManager;
+    const controller = new SessionController({ client, hosts, registry: registry(), platform: "darwin" });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "tab", root: makeLeaf("leaf", "view", "session", "remote") }],
+      activeTabId: "tab", focusedLeafId: "leaf",
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: null, title: "remote", cwd, phase: "live", error: null, usage: null, flowBlocked: false } },
+    });
+    try {
+      expect(controller.splitFocused("row", override, { hostId })).toBe(true);
+      await flush();
+      expect(launch.mock.calls.map(([request]) => request.cwd)).toEqual([expected]);
+    } finally {
+      controller.dispose();
+      client.dispose();
     }
   });
 
@@ -1466,7 +1597,7 @@ describe("SessionController multi-host routing", () => {
     }
   });
 
-  it.each(["host", "client"] as const)("does not send a queued resume to a changed %s", async (change) => {
+  it.each(["host", "client", "registration"] as const)("does not send a queued resume to a changed %s", async (change) => {
     const previous = useWorkbenchStore.getState();
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
@@ -1475,7 +1606,9 @@ describe("SessionController multi-host routing", () => {
     const old = { workloadSuspend: vi.fn(() => pending), workloadResume: oldResume } as unknown as DaemonClient;
     const replacement = { workloadResume: replacementResume } as unknown as DaemonClient;
     let firstClient = old;
-    const hosts = { get: (id: string) => id === "first" ? firstClient : replacement } as unknown as HostClientManager;
+    let registration = Symbol();
+    const hosts = { get: (id: string) => id === "first" ? firstClient : replacement,
+      registrationToken: () => registration } as unknown as HostClientManager;
     const controller = new SessionController({ client: {} as DaemonClient, hosts, registry: registry(), platform: "darwin" });
     const workload = (hostId: string) => ({ workload_id: "shared", hostId, mode: "managed", state: "RUNNING", title: "task" }) as unknown as WorkloadSummary;
     try {
@@ -1485,11 +1618,50 @@ describe("SessionController multi-host routing", () => {
       expect(old.workloadSuspend).toHaveBeenCalledTimes(1);
       const resume = controller.resumeWorkload("shared");
       if (change === "host") useWorkbenchStore.setState({ workloads: [workload("second")] });
+      else if (change === "registration") registration = Symbol();
       else firstClient = replacement;
       finish();
       await Promise.all([suspend, resume]);
       expect(oldResume).not.toHaveBeenCalled();
       expect(replacementResume).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      controller.dispose();
+      useWorkbenchStore.setState(previous);
+    }
+  });
+
+  it.each(["suspend", "resume"] as const)("starts a fresh %s without waiting for the previous host registration", async action => {
+    const previous = useWorkbenchStore.getState();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const suspend = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({});
+    const resume = vi.fn().mockResolvedValue({});
+    const client = { workloadSuspend: suspend, workloadResume: resume } as unknown as DaemonClient;
+    let registration = Symbol();
+    const hosts = { get: () => client, registrationToken: () => registration } as unknown as HostClientManager;
+    const controller = new SessionController({ client: {} as DaemonClient, hosts, registry: registry(), platform: "darwin" });
+    try {
+      const workload: WorkloadSummary & { hostId: string } = {
+        workload_id: "shared", hostId: "remote", state: "RUNNING", mode: "managed",
+        priority: 0, title: "shared", cwd: "/", program: "sh",
+        reservation_bytes: "0", cpu_slots: 1, enforcement: "observe",
+        root_exited: false, cancel_requested: false, connection: "detached",
+        relief: { kind: "NONE" }, protected: false, guard: { kind: "NONE" },
+      };
+      useWorkbenchStore.setState({ panes: {}, workloads: [workload] });
+      const first = controller.suspendWorkload("shared", "remote");
+      await flush();
+      expect(suspend).toHaveBeenCalledTimes(1);
+      registration = Symbol();
+      const send = () => action === "suspend" ? controller.suspendWorkload("shared", "remote") : controller.resumeWorkload("shared", "remote");
+      const second = send();
+      const duplicate = send();
+      await flush();
+      expect(suspend).toHaveBeenCalledTimes(action === "suspend" ? 2 : 1);
+      expect(resume).toHaveBeenCalledTimes(action === "resume" ? 1 : 0);
+      finish();
+      await Promise.all([first, second, duplicate]);
     } finally {
       finish();
       controller.dispose();
@@ -2177,6 +2349,423 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); local.dispose(); useWorkbenchStore.setState(previous); }
   });
 
+  it.each(["success", "failure"])("continues remote recovery after a closed pane's late attach %s", async outcome => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    let connected = true;
+    const remote = Object.assign(new MockDaemonClient({ resourceIntervalMs: 0 }), {
+      transportStatus: async () => ({ controlAlive: connected, dataAlive: connected, generation: 1, daemonOutdated: false }),
+      reconnectTransport: async () => { connected = true; },
+    });
+    const hosts = { hostIds: () => ["local", "remote"], has: () => true, get: () => remote } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as { eventSub: { dispose(): void }; checkRemoteTransports(): void };
+    try {
+      for (const label of ["first", "second"]) {
+        controller.newTerminal({ program: "/bin/sh", argv: [], label }, "remote");
+        await flush();
+      }
+      const [first, second] = Object.values(useWorkbenchStore.getState().panes);
+      expect(first.sessionId).toBeTruthy();
+      expect(second.sessionId).toBeTruthy();
+      const original = remote.sessionAttach.bind(remote);
+      let release!: () => void;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      const attach = vi.spyOn(remote, "sessionAttach").mockImplementationOnce(async params => {
+        const reply = await original(params);
+        await wait;
+        if (outcome === "failure") throw new Error("view detached");
+        return reply;
+      });
+      internal.eventSub = { dispose: () => undefined };
+      connected = false;
+      internal.checkRemoteTransports();
+      await flush();
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: first.viewId, access: "reader" }));
+      await controller.closePane(first.leafId, false);
+      release();
+      await flush();
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: second.viewId, access: "reader" }));
+      expect(useWorkbenchStore.getState().panes[first.leafId]).toBeUndefined();
+      expect(useWorkbenchStore.getState().panes[second.leafId]).toMatchObject({ readOnly: true, reconnecting: false });
+    } finally {
+      controller.dispose();
+      remote.dispose();
+      local.dispose();
+    }
+  });
+
+  it.each([
+    ["remote", "ready"], ["remote", "BUSY"], ["remote", "INVALID_ARGUMENT"],
+    ["other", "ready"], ["other", "BUSY"], ["other", "INVALID_ARGUMENT"],
+  ] as const)("isolates re-registration of %s during prepareTerminal (%s)", async (changed, outcome) => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const other = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const descriptors = ["remote", "other"].map(host_id => ({
+      host_id, name: host_id, direct_addr: "127.0.0.1:47391", color: "#5b8def",
+      control_alive: true, data_alive: true,
+    }));
+    const hosts = new HostClientManager(local, {
+      invoke: async <T>(command: string) => {
+        if (command === "hosts_list") return descriptors as T;
+        if (command === "hosts_add") return descriptors.find(host => host.host_id === changed) as T;
+        throw new Error(`unexpected IPC: ${command}`);
+      },
+      channel: () => { throw new Error("unused"); },
+    }, id => id === "remote" ? remote : other);
+    await hosts.ready;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const prepare = vi.fn(async () => {
+      await pending;
+      if (outcome !== "ready") throw new RpcClientError(outcome, "delayed preparation failure");
+    });
+    const terminals = registry();
+    vi.spyOn(terminals, "prepareTerminal", "get").mockReturnValue(prepare);
+    const controller = new SessionController({ client: local, hosts, registry: terminals, platform: "darwin" });
+    const internal = controller as unknown as {
+      attachPane(leafId: string, sessionId: string): Promise<void>;
+      attachRetries: Map<string, unknown>;
+    };
+    const info = vi.spyOn(remote, "hostInfo");
+    const attach = vi.spyOn(remote, "sessionAttach").mockResolvedValue({
+      epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24,
+    });
+    try {
+      useWorkbenchStore.setState({ panes: { leaf: {
+        leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: null,
+        title: "shell", cwd: "/", phase: "failed", error: "offline", usage: null, flowBlocked: false,
+      } } });
+      const request = internal.attachPane("leaf", "session");
+      expect(prepare).toHaveBeenCalledOnce();
+      await hosts.add({ host_id: changed, direct_addr: "127.0.0.1:47391", pairing_code: "123456" });
+      expect(hosts.get("remote")).toBe(remote);
+      const before = useWorkbenchStore.getState().panes.leaf;
+      release();
+      await request;
+      const pane = useWorkbenchStore.getState().panes.leaf;
+      const connects = changed === "other" && outcome === "ready";
+      expect(info).toHaveBeenCalledTimes(connects ? 1 : 0);
+      expect(attach).toHaveBeenCalledTimes(connects ? 1 : 0);
+      expect(internal.attachRetries.has("leaf")).toBe(changed === "other" && outcome === "BUSY");
+      if (changed === "remote") expect(pane).toEqual(before);
+      else if (outcome === "ready") expect(pane.phase).toBe("live");
+      else if (outcome === "BUSY") expect(pane.phase).toBe("replaying");
+      else expect(pane.error).toContain("delayed preparation failure");
+    } finally {
+      release();
+      controller.dispose();
+      hosts.dispose();
+      local.dispose();
+    }
+  });
+
+  it("ignores a late hostInfo reply after same-client re-registration during pane attach", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const descriptor: HostDescriptor = {
+      host_id: "remote", name: "remote", direct_addr: "127.0.0.1:47391", color: "#5b8def",
+      control_alive: true, data_alive: true,
+    };
+    const hosts = new HostClientManager(local, {
+      invoke: async <T>(command: string) => {
+        if (command === "hosts_list") return [descriptor] as T;
+        if (command === "hosts_add") return descriptor as T;
+        throw new Error(`unexpected IPC: ${command}`);
+      },
+      channel: () => { throw new Error("unused"); },
+    }, () => remote);
+    await hosts.ready;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      attachPane(leafId: string, sessionId: string): Promise<void>;
+      hostPlatforms: Map<string, string>;
+    };
+    const info = await remote.hostInfo();
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const hostInfo = vi.spyOn(remote, "hostInfo").mockImplementationOnce(async () => {
+      await pending;
+      return { ...info, os: "windows", home_dir: "C:\\old" };
+    }).mockResolvedValue({ ...info, os: "linux", home_dir: "/home/new" });
+    vi.spyOn(remote, "sessionAttach").mockResolvedValue({
+      epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24,
+    });
+    const pane = (id: string) => ({
+      leafId: id, viewId: `view-${id}`, sessionId: id, hostId: "remote", workloadId: null,
+      title: id, cwd: "", phase: "replaying" as const, error: null, usage: null, flowBlocked: false,
+    });
+    try {
+      useWorkbenchStore.setState({ panes: { first: pane("first"), second: pane("second") } });
+      await internal.attachPane("first", "first");
+      expect(hostInfo).toHaveBeenCalledOnce();
+      await hosts.add({ host_id: "remote", direct_addr: descriptor.direct_addr, pairing_code: "123456" });
+      expect(hosts.get("remote")).toBe(remote);
+      await internal.attachPane("second", "second");
+      expect(useWorkbenchStore.getState().panes.second.homeDir).toBe("/home/new");
+      release();
+      await flush();
+      const { first, second } = useWorkbenchStore.getState().panes;
+      expect([first.homeDir, second.homeDir, internal.hostPlatforms.get("remote")])
+        .toEqual([undefined, "/home/new", "linux"]);
+    } finally {
+      release();
+      controller.dispose();
+      hosts.dispose();
+      local.dispose();
+    }
+  });
+
+  it.each(["remote", "other"])("checks the host registration before attaching after a pending detach (%s re-registered)", async changed => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const tokens = new Map([["remote", Symbol()], ["other", Symbol()]]);
+    const hosts = {
+      hostIds: () => ["local", ...tokens.keys()], has: (id: string) => tokens.has(id),
+      get: () => remote, registrationToken: (id: string) => tokens.get(id),
+    } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      eventSub: { dispose(): void };
+      viewHosts: Map<string, string>;
+      detachView(sessionId: string, viewId: string): Promise<void>;
+      recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void>;
+    };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(remote, "sessionDetach").mockImplementationOnce(async () => {
+      await pending;
+      return { detached: true as const };
+    });
+    const attach = vi.spyOn(remote, "sessionAttach").mockResolvedValue({
+      epoch: "fresh", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24,
+    });
+    const info = vi.spyOn(remote, "hostInfo");
+    try {
+      useWorkbenchStore.setState({ panes: { leaf: {
+        leafId: "leaf", viewId: "view", sessionId: "session", hostId: "remote", workloadId: null,
+        title: "shell", cwd: "/", phase: "failed", error: "offline", usage: null, flowBlocked: false,
+      } } });
+      internal.eventSub = { dispose() {} };
+      internal.viewHosts.set("old-view", "remote");
+      const detach = internal.detachView("session", "old-view");
+      const recovery = internal.recoverRemoteHost("remote", remote);
+      await flush();
+      expect(info).toHaveBeenCalledOnce();
+      expect(attach).not.toHaveBeenCalled();
+      tokens.set(changed, Symbol());
+      release();
+      await Promise.all([detach, recovery]);
+      if (changed === "remote") {
+        expect(attach).not.toHaveBeenCalled();
+        await internal.recoverRemoteHost("remote", remote);
+      }
+      expect(attach).toHaveBeenCalledOnce();
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: "view", access: "reader" }));
+      expect(useWorkbenchStore.getState().panes.leaf).toMatchObject({ phase: "live", readOnly: true });
+    } finally {
+      release();
+      controller.dispose();
+      remote.dispose();
+      local.dispose();
+    }
+  });
+
+  it("ignores a stale reader owner after same-client re-registration during recovery without a pipeline", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    let registration = Symbol();
+    const hosts = {
+      hostIds: () => ["local", "remote"], has: () => true, get: () => remote,
+      registrationToken: () => registration,
+    } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      eventSub: { dispose(): void };
+      recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void>;
+    };
+    const reply = { epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const attach = vi.spyOn(remote, "sessionAttach").mockImplementationOnce(async () => {
+      await pending;
+      return { ...reply, owner_view_id: "old", owner_label: "old device" };
+    }).mockResolvedValue({ ...reply, epoch: "next", owner_view_id: "new", owner_label: "new device" });
+    const pane = () => useWorkbenchStore.getState().panes.leaf;
+    try {
+      useWorkbenchStore.setState({ panes: { leaf: {
+        leafId: "leaf", viewId: "view", sessionId: "session", hostId: "remote", workloadId: null,
+        title: "shell", cwd: "/", phase: "failed", error: "offline", usage: null, flowBlocked: false,
+      } } });
+      internal.eventSub = { dispose() {} };
+      const recovery = internal.recoverRemoteHost("remote", remote);
+      await flush();
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: "view", access: "reader" }));
+      registration = Symbol();
+      release();
+      await recovery;
+      expect(pane()).toMatchObject({ ownerViewId: null, ownerLabel: null, readOnly: true });
+      await internal.recoverRemoteHost("remote", remote);
+      expect(pane()).toMatchObject({ ownerViewId: "new", ownerLabel: "new device", readOnly: true });
+    } finally {
+      release();
+      controller.dispose();
+      remote.dispose();
+      local.dispose();
+    }
+  });
+
+  it.each([
+    ["re-registered", "BUSY"], ["re-registered", "INVALID_ARGUMENT"],
+    ["current", "BUSY"], ["current", "INVALID_ARGUMENT"],
+  ] as const)("isolates delayed reader attach failures (%s, %s)", async (registrationState, code) => {
+    vi.useFakeTimers();
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    let registration = Symbol();
+    const hosts = {
+      hostIds: () => ["local", "remote"], has: () => true, get: () => remote,
+      registrationToken: () => registration,
+    } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      eventSub: { dispose(): void };
+      attachRetries: Map<string, unknown>;
+      recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void>;
+    };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const attach = vi.spyOn(remote, "sessionAttach").mockImplementationOnce(async () => {
+      await pending;
+      throw new RpcClientError(code, "delayed rejection");
+    }).mockResolvedValue({ epoch: "fresh", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const pane = () => useWorkbenchStore.getState().panes.leaf;
+    try {
+      useWorkbenchStore.setState({ panes: { leaf: {
+        leafId: "leaf", viewId: "view", sessionId: "session", hostId: "remote", workloadId: null,
+        title: "shell", cwd: "/", phase: "failed", error: "offline", usage: null, flowBlocked: false,
+      } } });
+      internal.eventSub = { dispose() {} };
+      const recovery = internal.recoverRemoteHost("remote", remote);
+      await flush();
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: "view", access: "reader" }));
+      if (registrationState === "re-registered") registration = Symbol();
+      const before = pane();
+      release();
+      await recovery;
+      const retry = registrationState === "current" && code === "BUSY";
+      expect(internal.attachRetries.has("leaf")).toBe(retry);
+      if (registrationState === "re-registered") expect(pane()).toEqual(before);
+      else if (retry) expect(pane().phase).toBe("replaying");
+      else expect(pane()).toMatchObject({ phase: "failed", error: expect.stringContaining("delayed rejection") });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(attach).toHaveBeenCalledTimes(retry ? 2 : 1);
+      if (retry) expect(pane()).toMatchObject({ phase: "live", readOnly: true });
+    } finally {
+      release();
+      controller.dispose();
+      remote.dispose();
+      local.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops remote recovery on same-client re-registration during pipeline attach", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    let registration = Symbol();
+    const hosts = {
+      hostIds: () => ["local", "remote"], has: () => true, get: () => remote,
+      registrationToken: () => registration,
+    } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      eventSub: { dispose(): void };
+      recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void>;
+    };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    try {
+      for (const label of ["first", "second"]) {
+        controller.newTerminal({ program: "/bin/sh", argv: [], label }, "remote");
+        await flush();
+      }
+      const [first, second] = Object.values(useWorkbenchStore.getState().panes);
+      const original = remote.sessionAttach.bind(remote);
+      const attach = vi.spyOn(remote, "sessionAttach").mockImplementationOnce(async params => {
+        const reply = await original(params);
+        await pending;
+        return { ...reply, owner_view_id: "old-owner", owner_label: "old device" };
+      });
+      internal.eventSub = { dispose() {} };
+      const recovery = internal.recoverRemoteHost("remote", remote);
+      await flush();
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: first.viewId, access: "reader" }));
+      registration = Symbol();
+      release();
+      await recovery;
+      const views = () => attach.mock.calls.map(([params]) => params.view_id);
+      const current = useWorkbenchStore.getState().panes[first.leafId];
+      expect({ owner: current.ownerViewId, label: current.ownerLabel, views: views() })
+        .toEqual({ owner: first.ownerViewId, label: first.ownerLabel, views: [first.viewId] });
+
+      await internal.recoverRemoteHost("remote", remote);
+      expect(views()).toEqual([first.viewId, first.viewId, second.viewId]);
+      for (const pane of [first, second]) {
+        expect(useWorkbenchStore.getState().panes[pane.leafId].readOnly).toBe(true);
+      }
+    } finally {
+      release();
+      controller.dispose();
+      remote.dispose();
+      local.dispose();
+    }
+  });
+
+  it("skips a remote session that exited while the preceding pane was reattaching", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    let connected = true;
+    const remote = Object.assign(new MockDaemonClient({ resourceIntervalMs: 0 }), {
+      transportStatus: async () => ({ controlAlive: connected, dataAlive: connected, generation: 1, daemonOutdated: false }),
+      reconnectTransport: async () => { connected = true; },
+    });
+    const hosts = { hostIds: () => ["local", "remote"], has: () => true, get: () => remote } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      eventSub: { dispose(): void };
+      checkRemoteTransports(): void;
+      handleEventForHost(event: unknown, hostId: string): void;
+    };
+    try {
+      for (const label of ["first", "second"]) {
+        controller.newTerminal({ program: "/bin/sh", argv: [], label }, "remote");
+        await flush();
+      }
+      const [first, second] = Object.values(useWorkbenchStore.getState().panes);
+      const original = remote.sessionAttach.bind(remote);
+      const attach = vi.spyOn(remote, "sessionAttach").mockImplementationOnce(async params => {
+        const reply = await original(params);
+        internal.handleEventForHost({ kind: "session.exited", payload: {
+          session_id: second.sessionId, exit_code: 1, reason: "error",
+        } }, "remote");
+        return reply;
+      }).mockRejectedValueOnce(new Error("session not found"));
+      internal.eventSub = { dispose: () => undefined };
+      connected = false;
+      internal.checkRemoteTransports();
+      await flush();
+      const panes = useWorkbenchStore.getState().panes;
+      expect(panes[second.leafId]).toMatchObject({ phase: "exited", exit: { code: 1 } });
+      expect(panes[first.leafId]).toMatchObject({ readOnly: true, reconnecting: false });
+      expect(attach).toHaveBeenCalledTimes(1);
+      expect(attach).toHaveBeenCalledWith(expect.objectContaining({ view_id: first.viewId, access: "reader" }));
+    } finally {
+      controller.dispose();
+      remote.dispose();
+      local.dispose();
+    }
+  });
+
   it("discards a reconnect snapshot from a replaced host client", async () => {
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
     const snapshot = await local.systemSnapshot();
@@ -2198,27 +2787,110 @@ describe("SessionController multi-host routing", () => {
     } finally { controller.dispose(); local.dispose(); }
   });
 
-  it.each(["queue", "workload"] as const)("does not apply a stale remote recovery snapshot after a %s event", async (changed) => {
+  it.each(["queue", "workload", "registration"] as const)("does not apply a stale remote recovery snapshot after a %s event", async (changed) => {
     const previous = useWorkbenchStore.getState();
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
     const snapshot = await local.systemSnapshot();
     let finish!: (value: typeof snapshot) => void;
     const remote = { systemSnapshot: () => new Promise<typeof snapshot>((resolve) => { finish = resolve; }) } as unknown as DaemonClient;
-    const hosts = { hostIds: () => ["local", "remote"], has: () => true, get: () => remote } as unknown as HostClientManager;
+    let registration = Symbol();
+    const hosts = { hostIds: () => ["local", "remote"], has: () => true, get: () => remote, registrationToken: () => registration } as unknown as HostClientManager;
     const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
     const internal = controller as unknown as { eventSub: { dispose(): void } | null; handleEventForHost(event: unknown, hostId: string): void; recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void> };
     try {
       useWorkbenchStore.setState({ queue: [] });
       internal.eventSub = { dispose: () => undefined };
-      if (changed === "workload") internal.handleEventForHost({ kind: "queue.changed", payload: { revision: 8, queue: [{ workload_id: "new" }] } }, "remote");
+      if (changed !== "queue") internal.handleEventForHost({ kind: "queue.changed", payload: { revision: 8, queue: [{ workload_id: "new" }] } }, "remote");
       const recovery = internal.recoverRemoteHost("remote", remote);
       await flush();
       if (changed === "queue") internal.handleEventForHost({ kind: "queue.changed", payload: { revision: 9, queue: [{ workload_id: "new" }] } }, "remote");
+      else if (changed === "registration") registration = Symbol();
       else internal.handleEventForHost({ kind: "workload.changed", payload: { workload_id: "task", mode: "managed", state: "RUNNING", usage: null } }, "remote");
       finish({ ...snapshot, revision: 8, queue: [{ workload_id: "old" }] as typeof snapshot.queue });
       await expect(recovery).rejects.toThrow("Host state changed during recovery");
       expect(useWorkbenchStore.getState().queue.map((item) => item.workload_id)).toEqual(["new"]);
     } finally { controller.dispose(); local.dispose(); useWorkbenchStore.setState(previous); }
+  });
+
+  it.each(["disconnected", "error", "pending"])("isolates the previous transport check after same-client re-registration (%s)", async outcome => {
+    const previous = useWorkbenchStore.getState();
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const healthy = { controlAlive: true, dataAlive: true, generation: 1, daemonOutdated: false };
+    let registration = Symbol();
+    let finish!: () => void;
+    const pending = new Promise<typeof healthy>((resolve, reject) => {
+      finish = () => outcome === "error" ? reject(new Error("old connection")) : resolve({ ...healthy, dataAlive: false });
+    });
+    const remote = {
+      transportStatus: vi.fn().mockReturnValueOnce(pending).mockResolvedValue(healthy),
+      reconnectTransport: vi.fn(),
+    };
+    const hosts = { hostIds: () => ["local", "remote"], get: () => remote, registrationToken: () => registration } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as { eventSub: { dispose(): void }; checkRemoteTransports(): void };
+    try {
+      useWorkbenchStore.setState({ panes: { leaf: {
+        leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "workload",
+        title: "remote", cwd: "/remote", phase: "live", readOnly: false, error: null, usage: null, flowBlocked: false,
+      } } });
+      internal.eventSub = { dispose() {} };
+      internal.checkRemoteTransports();
+      await flush();
+      expect(remote.transportStatus).toHaveBeenCalledOnce();
+      registration = Symbol();
+      if (outcome !== "pending") { finish(); await flush(); }
+      internal.checkRemoteTransports();
+      await flush();
+      expect(remote.transportStatus).toHaveBeenCalledTimes(2);
+      finish();
+      await flush();
+      expect(remote.reconnectTransport).not.toHaveBeenCalled();
+      expect(useWorkbenchStore.getState().panes.leaf).toMatchObject({ phase: "live", readOnly: false, error: null });
+    } finally {
+      finish();
+      controller.dispose();
+      local.dispose();
+      useWorkbenchStore.setState(previous);
+    }
+  });
+
+  it.each([
+    ["데이터 단절", true, false],
+    ["잘못된 제어 상태", "false", true],
+    ["잘못된 데이터 상태", true, 1],
+  ] as const)("원격 재연결 후 두 채널을 확인할 수 없으면 복구 안내를 표시하고 즉시 재시도할 수 있다 (%s)", async (_reason, controlAlive, dataAlive) => {
+    const previous = useWorkbenchStore.getState();
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = {
+      transportStatus: async () => ({ controlAlive, dataAlive, generation: 1, daemonOutdated: false }),
+      reconnectTransport: vi.fn(async () => undefined),
+      systemSnapshot: vi.fn(),
+    };
+    const hosts = { hostIds: () => ["local", "remote"], get: () => remote } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as { eventSub: { dispose(): void }; checkRemoteTransports(): void };
+    vi.useFakeTimers();
+    try {
+      useWorkbenchStore.setState({ panes: { leaf: {
+        leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "workload",
+        title: "remote", cwd: "/remote", phase: "live", error: null, usage: null, flowBlocked: false,
+      } } });
+      internal.eventSub = { dispose: () => undefined };
+      const pane = () => useWorkbenchStore.getState().panes.leaf;
+      for (const delay of [0, 2000, 4000, 8000, 16000, 32000]) {
+        vi.advanceTimersByTime(delay);
+        internal.checkRemoteTransports();
+        await flush();
+      }
+      expect(remote.reconnectTransport).toHaveBeenCalledTimes(6);
+      expect(pane()).toMatchObject({ phase: "failed", reconnecting: true, error: t("hosts.errorUnreachable") });
+      controller.retryPane("leaf");
+      expect(pane()).toMatchObject({ phase: "replaying", error: null });
+      await flush();
+      expect(remote.reconnectTransport).toHaveBeenCalledTimes(7);
+      expect(remote.systemSnapshot).not.toHaveBeenCalled();
+      expect(pane()).toMatchObject({ phase: "failed", error: t("hosts.errorUnreachable") });
+    } finally { controller.dispose(); local.dispose(); useWorkbenchStore.setState(previous); vi.useRealTimers(); }
   });
 
   it("retries remote recovery after rejecting a snapshot that raced a queue event", async () => {
@@ -2319,6 +2991,88 @@ describe("SessionController multi-host routing", () => {
       expect(state.queue.map((item) => item.workload_id)).toEqual(["local-queue", "remote-queue"]);
       expect(internal.reattachWithFreshView).toHaveBeenCalledOnce();
     } finally { controller.dispose(); local.dispose(); useWorkbenchStore.setState({ host: oldHost }); }
+  });
+
+  it("isolates a pending remote retry snapshot from recovery after same-client re-registration", async () => {
+    const previous = useWorkbenchStore.getState();
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const base = await local.systemSnapshot();
+    const snapshot = (id: string) => ({ ...base, queue: [{ workload_id: id }] as typeof base.queue });
+    let finish!: (value: typeof base) => void;
+    const pending = new Promise<typeof base>(resolve => { finish = resolve; });
+    const read = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(snapshot("fresh"));
+    const remote = { systemSnapshot: read, sessionFocus: async () => ({ focused_session_ids: [] }) } as unknown as DaemonClient;
+    let registration = Symbol();
+    const hosts = { hostIds: () => ["local", "remote"], get: () => remote, has: () => true, registrationToken: () => registration } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as {
+      eventSub: { dispose(): void };
+      recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void>;
+      attachPane: ReturnType<typeof vi.fn>;
+    };
+    try {
+      internal.eventSub = { dispose() {} };
+      internal.attachPane = vi.fn(async () => useWorkbenchStore.getState().panePhase("leaf", "live"));
+      useWorkbenchStore.setState({ queue: [], panes: { leaf: {
+        leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "workload",
+        title: "remote", cwd: "/remote", phase: "failed", error: "offline", usage: null, flowBlocked: false,
+      } } });
+      controller.retryPane("leaf");
+      await flush();
+      expect(read).toHaveBeenCalledOnce();
+      registration = Symbol();
+      const recovery = internal.recoverRemoteHost("remote", remote);
+      await flush();
+      expect(read).toHaveBeenCalledTimes(2);
+      await recovery;
+      const queue = () => useWorkbenchStore.getState().queue.map(item => item.workload_id);
+      expect(queue()).toEqual(["fresh"]);
+      finish(snapshot("old"));
+      await flush();
+      expect(queue()).toEqual(["fresh"]);
+      expect(useWorkbenchStore.getState().panes.leaf.phase).toBe("live");
+      expect(internal.attachPane).toHaveBeenCalledOnce();
+    } finally {
+      finish(base);
+      controller.dispose();
+      local.dispose();
+      useWorkbenchStore.setState(previous);
+    }
+  });
+
+  it.each(["성공", "실패"])("재연결 확인 중 종료된 프로세스는 늦은 조회 %s 뒤에도 종료 화면을 유지한다", async outcome => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const hosts = { hostIds: () => ["local", "remote"], has: () => true, get: () => remote } as unknown as HostClientManager;
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    const internal = controller as unknown as { handleEventForHost(event: unknown, hostId: string): void };
+    try {
+      controller.newTerminal({ program: "/bin/sh", argv: [], label: "remote" }, "remote");
+      await flush();
+      const [pane] = Object.values(useWorkbenchStore.getState().panes);
+      const current = () => useWorkbenchStore.getState().panes[pane.leafId];
+      const snapshot = await remote.systemSnapshot();
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      vi.spyOn(remote, "systemSnapshot").mockImplementationOnce(async () => {
+        await pending;
+        if (outcome === "실패") throw new Error("offline");
+        return snapshot;
+      });
+      const attach = vi.spyOn(remote, "sessionAttach");
+      useWorkbenchStore.getState().panePhase(pane.leafId, "failed", "offline");
+      controller.retryPane(pane.leafId);
+      await flush();
+      expect(current().checkingSession).toBe(true);
+      internal.handleEventForHost({ kind: "session.exited", payload: {
+        session_id: pane.sessionId, exit_code: 1, reason: "error",
+      } }, "remote");
+      expect(current().phase).toBe("exited");
+      finish();
+      await flush();
+      expect(current()).toMatchObject({ phase: "exited", exit: { code: 1 }, viewId: pane.viewId });
+      expect(attach).not.toHaveBeenCalled();
+    } finally { controller.dispose(); remote.dispose(); local.dispose(); }
   });
 
   it("rejects a remote retry snapshot if the host client changes while it is pending", async () => {
@@ -2470,7 +3224,7 @@ describe("SessionController multi-host routing", () => {
     remote.dispose();
   });
 
-  it("recovers a disconnected host as reader without reattaching another host", async () => {
+  it.each(["disconnected", "removed and re-added"] as const)("recovers a %s host as reader without reattaching another host", async (scenario) => {
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
     const baseSnapshot = await local.systemSnapshot();
     const connected: Record<string, boolean> = { a: true, b: true };
@@ -2491,11 +3245,12 @@ describe("SessionController multi-host routing", () => {
       } as unknown as DaemonClient;
       return { client, attach };
     };
-    const a = makeRemote("a");
+    let a = makeRemote("a");
     const b = makeRemote("b");
+    let ids = ["local", "a", "b"];
     const hosts = {
-      hostIds: () => ["local", "a", "b"],
-      has: (id: string) => id === "a" || id === "b",
+      hostIds: () => ids,
+      has: (id: string) => ids.includes(id),
       get: (id: string) => id === "a" ? a.client : b.client,
     } as unknown as HostClientManager;
     const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin", uuid: () => crypto.randomUUID() });
@@ -2507,9 +3262,29 @@ describe("SessionController multi-host routing", () => {
     internals.eventSub = { dispose: () => undefined };
     internals.checkRemoteTransports();
     await flush();
-    connected.a = false;
+    const original = a;
+    const saved = Object.values(useWorkbenchStore.getState().panes).find((pane) => pane.hostId === "a")!;
+    if (scenario === "removed and re-added") {
+      ids = ["local", "b"];
+      internals.checkRemoteTransports();
+      await flush();
+      expect(useWorkbenchStore.getState().panes[saved.leafId]).toMatchObject({
+        viewId: saved.viewId, sessionId: saved.sessionId, phase: "failed", readOnly: true, ownerViewId: null,
+      });
+      a = makeRemote("a");
+      ids = ["local", "a", "b"];
+    } else {
+      connected.a = false;
+    }
     internals.checkRemoteTransports();
     await flush();
+    if (scenario === "removed and re-added") {
+      await flush();
+      expect(original.attach).toHaveBeenCalledTimes(1);
+      expect(a.attach).toHaveBeenCalledTimes(1);
+      expect(a.attach).toHaveBeenCalledWith(expect.objectContaining({ session_id: saved.sessionId, view_id: saved.viewId }));
+      expect(useWorkbenchStore.getState().panes[saved.leafId].phase).toBe("live");
+    }
     const paneA = Object.values(useWorkbenchStore.getState().panes).find((pane) => pane.hostId === "a");
     const paneB = Object.values(useWorkbenchStore.getState().panes).find((pane) => pane.hostId === "b");
     expect(a.attach).toHaveBeenLastCalledWith(expect.objectContaining({ access: "reader" }));

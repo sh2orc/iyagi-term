@@ -115,6 +115,18 @@ describe("neighborPane", () => {
     expect(neighborPane(panes, "down", "up")).toBe("current");
   });
 
+  it("분할선 위치가 소수 픽셀만큼 달라도 바로 옆 세션으로 이동한다", () => {
+    // 오른쪽 아래 창은 중심이 더 가깝지만 현재 창과 0.48px만 겹친다.
+    const panes = [
+      box("top", 0, 0, 498, 417.2),
+      box("current", 0, 421.2, 498, 178.8),
+      box("bottom", 0, 604, 498, 200),
+      box("right", 502, 0, 498, 595.52),
+      box("diagonal", 502, 599.52, 498, 204.48),
+    ];
+    expect(neighborPane(panes, "current", "right")).toBe("right");
+  });
+
   it("방향에 겹치는 창이 없으면 가장 가까운 대각선 창을 고른다", () => {
     const panes = [box("current", 0, 0, 500, 400), box("near", 500, 400, 500, 400), box("far", 1000, 400, 500, 400)];
     expect(neighborPane(panes, "current", "right")).toBe("near");

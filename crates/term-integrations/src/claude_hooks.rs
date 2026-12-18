@@ -247,6 +247,26 @@ mod tests {
     }
 
     #[test]
+    fn removing_notification_registration_preserves_user_command_chain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        let custom = json!({
+            "type": "command",
+            "command": "iyagi-termd hook && echo user-notification"
+        });
+        let original = json!({"hooks": {"Notification": [{"hooks": [custom]}]}});
+        std::fs::write(&path, original.to_string()).unwrap();
+        let command = "iyagi-termd hook";
+        assert_eq!(
+            apply(&path, command).unwrap().managed_entries,
+            EXPECTED_ENTRIES
+        );
+        assert_eq!(remove(&path, command).unwrap().managed_entries, 0);
+        assert_eq!(hooks_json::read_settings(&path).unwrap(), Some(original));
+        assert_eq!(status(&path, command).unwrap().managed_entries, 0);
+    }
+
+    #[test]
     fn file_roundtrip_with_backup_and_full_removal() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("settings.json");

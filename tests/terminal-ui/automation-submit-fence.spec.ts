@@ -79,7 +79,7 @@ for (const delay of ["저장 응답", "탭 알림"]) {
     await expect(runner.locator(".toast")).toBeVisible();
     if (delay === "탭 알림") {
       await expect.poll(read).toEqual({ calls: ["edit", "fire_now"], goal: "새 목표", fires: 1 });
-      await expect(runner.locator(".toast")).toContainText("지금 전송합니다");
+      await expect(runner.locator(".toast")).toContainText("이전 요청 처리가 완료됐습니다");
       await expect(goal).toHaveCount(0);
       await expect(card).toContainText("새 목표");
       await expect(send).toBeEnabled();

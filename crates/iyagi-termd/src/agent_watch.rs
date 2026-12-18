@@ -1,5 +1,5 @@
 //! AI 코딩 에이전트 감시(자동 감지 베이스): 셸 세션의 PTY 루트(셸)에서
-//! 프로세스 트리를 주기적으로 관찰해 claude/codex/opencode/kimi/mcode 실행을 알아낸다.
+//! 프로세스 트리를 주기적으로 관찰해 claude/codex/opencode/kimi/mcode/gemini 실행을 알아낸다.
 //!
 //! 감지는 출력 스캐닝이 아니라 프로세스 관찰로 한다 — 테마·버전·언어와
 //! 무관하게 동작한다. 결과는 `WorkloadSummary.agent`에 실려 기존
@@ -55,6 +55,11 @@ struct AgentSignature {
 
 /// 감지 대상 서명 테이블. 새 에이전트는 여기 한 줄만 추가하면 된다.
 const SIGNATURES: &[AgentSignature] = &[
+    AgentSignature {
+        id: "gemini",
+        binaries: &["gemini"],
+        path_markers: &["@google/gemini-cli/"],
+    },
     AgentSignature {
         id: "claude",
         binaries: &["claude"],
@@ -748,7 +753,10 @@ fn tick(
             continue;
         };
         let key = (agent.clone(), session_id.clone());
-        let resolved = watch.resolved.as_ref().filter(|r| r.session_id == session_id);
+        let resolved = watch
+            .resolved
+            .as_ref()
+            .filter(|r| r.session_id == session_id);
         let title = resolved.and_then(|r| r.title.as_deref());
         if !needs_persist(
             watch.persisted.as_ref(),
@@ -860,12 +868,21 @@ mod tests {
             );
             assert_eq!(session_id_from_argv(agent, &argv(&["--continue"])), None);
             assert_eq!(session_id_from_argv(agent, &argv(&["--session"])), None);
-            assert_eq!(session_id_from_argv(agent, &argv(&["--session", "-x"])), None);
-            assert_eq!(session_id_from_argv(agent, &argv(&["--", "--session", id])), None);
+            assert_eq!(
+                session_id_from_argv(agent, &argv(&["--session", "-x"])),
+                None
+            );
+            assert_eq!(
+                session_id_from_argv(agent, &argv(&["--", "--session", id])),
+                None
+            );
         }
         for flag in ["-S", "--resume", "-r"] {
             let args = argv(&[flag, "session_kimi"]);
-            assert_eq!(session_id_from_argv("kimi", &args).as_deref(), Some("session_kimi"));
+            assert_eq!(
+                session_id_from_argv("kimi", &args).as_deref(),
+                Some("session_kimi")
+            );
             assert_eq!(session_id_from_argv("mcode", &args), None);
         }
     }
@@ -1202,6 +1219,11 @@ mod tests {
 
     #[test]
     fn command_matching_covers_bare_name_and_path() {
+        assert_eq!(detect_agent_in_command("/bin/gemini", &[]), Some("gemini"));
+        assert_eq!(
+            detect_agent_in_command("node", &["/tools/@google/gemini-cli/dist/index.js".into()]),
+            Some("gemini")
+        );
         assert_eq!(
             detect_agent_in_command("claude", &["--continue".into()]),
             Some("claude")

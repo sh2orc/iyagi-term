@@ -594,9 +594,24 @@ impl ArtifactStore {
                 ))
             }
         }
+        let body_error = |operation: &str, error: std::io::Error| {
+            // Let the next activity poll rebuild a missing or truncated window from the tail.
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+            ) {
+                self.activity_windows
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .retain(|_, reference| reference.id != params.artifact_id);
+            }
+            (
+                MissionErrorCode::Internal,
+                format!("body {operation}: {error}"),
+            )
+        };
         let path = self.root.join(&row.relative_path);
-        let mut file = std::fs::File::open(&path)
-            .map_err(|e| (MissionErrorCode::Internal, format!("body open: {e}")))?;
+        let mut file = std::fs::File::open(&path).map_err(|e| body_error("open", e))?;
         let offset = params.offset.get();
         if offset > row.bytes as u64 {
             return Err((
@@ -609,7 +624,7 @@ impl ArtifactStore {
         let mut buffer = vec![0u8; wanted as usize];
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(&mut buffer))
-            .map_err(|e| (MissionErrorCode::Internal, format!("body read: {e}")))?;
+            .map_err(|e| body_error("read", e))?;
         let next_offset = offset + buffer.len() as u64;
         Ok(ArtifactReadResult {
             data_b64: base64::engine::general_purpose::STANDARD.encode(&buffer),

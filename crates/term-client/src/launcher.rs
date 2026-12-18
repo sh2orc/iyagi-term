@@ -122,10 +122,16 @@ pub async fn binary_build_version(binary: &Path) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next()?.trim();
-    let version = line.strip_prefix("iyagi-termd").unwrap_or(line).trim();
-    (!version.is_empty()).then(|| version.to_string())
+    parse_daemon_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// A wrapper can print diagnostics before the daemon's own version line.
+pub fn parse_daemon_version(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .map(|line| line.strip_prefix("iyagi-termd ").unwrap_or(line).trim())
+        .find(|line| crate::version::is_version_line(line))
+        .map(str::to_owned)
 }
 
 /// `DETACHED_PROCESS` / `CREATE_NEW_PROCESS_GROUP`(Windows 분리 실행).

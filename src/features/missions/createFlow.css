@@ -57,7 +57,7 @@ p.mission-create-follow-up:not(.mission-create-warning):not(.muted) {
   min-width: 0;
 }
 
-.mission-create-start-lead {
+.mission-create-start-error .mission-error-notice > strong {
   margin: 0;
   font-size: 12px;
   font-weight: 600;
@@ -222,6 +222,7 @@ p.mission-experimental-badge {
 
 /* The composer is part of the terminal layout, with no backdrop or focus trap. */
 .mission-create-sidebar {
+  container: mission-composer / size;
   flex: 0 0 clamp(300px, 30vw, 380px);
   min-width: 0;
   max-width: 100%;
@@ -239,7 +240,11 @@ p.mission-experimental-badge {
   box-sizing: border-box;
   overscroll-behavior: contain;
   /* Tab 이동 시 하단에 고정된 안내와 작업 버튼 위로 입력 칸을 드러낸다. */
-  scroll-padding-bottom: 6rem;
+  scroll-padding-bottom: 7rem;
+}
+@media (max-width: 620px), (any-pointer: coarse) {
+  /* 하단 터치 버튼 위로 초점이 있는 입력란을 드러낸다. */
+  .mission-create-sidebar .mission-create { scroll-padding-bottom: 8rem; }
 }
 .mission-create-heading {
   display: flex;
@@ -257,6 +262,16 @@ p.mission-experimental-badge {
   z-index: 1;
 }
 .mission-create-sidebar .mission-create-actions .primary { flex: 1; }
+/* 상단 제목·설명까지 포함해 목표 입력란과 하단 버튼이 겹치는 높이에서는 고정을 해제한다. */
+@container mission-composer (max-height: 270px) {
+  .mission-create-sidebar .mission-create { scroll-padding-bottom: 0; }
+  .mission-create-sidebar .mission-create-actions { position: static; }
+}
+@media (max-width: 620px) and (max-height: 500px) {
+  @container mission-composer (min-height: 271px) and (max-height: 330px) {
+    .mission-create-sidebar .mission-create-actions { position: static; }
+  }
+}
 /* 시작할 수 없을 때: 이유는 단추 위 한 줄, 단추는 흐리게 — 예전에는 비활성 "작업 시작"이 활성과 똑같이 보였다. */
 .mission-create-actions { flex-wrap: wrap; }
 .mission-create-actions .mission-create-submit-reason { flex-basis: 100%; }
@@ -267,16 +282,130 @@ p.mission-experimental-badge {
 .mission-create-sidebar .mission-create-field > label:has(> select) { flex-wrap: wrap; }
 .mission-create-sidebar .mission-create-field > label > select { max-width: 100%; }
 .mission-create-sidebar textarea { min-height: 120px; }
+.mission-create-sidebar :is(textarea, select, input[type="text"], input[type="number"]):enabled {
+  border-color: var(--fg-muted);
+}
+:root:not([data-theme="light"]) .mission-create-sidebar :is(textarea, input):enabled::placeholder {
+  color: var(--fg-muted);
+}
 .mission-create-sidebar .mission-requirement-row { flex-wrap: wrap; }
-.mission-create-sidebar .mission-create-section-values { display: none; }
-.mission-create-sidebar .mission-create-section[open] .mission-create-section-values { display: inline; }
+.mission-create-sidebar .mission-create-section-values {
+  font-size: 11px;
+  line-height: 1.5;
+}
+.mission-create-sidebar .mission-create-team > select {
+  width: 100%;
+  min-width: 0;
+}
+.mission-plan-choice {
+  flex: none;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 12px;
+}
+.mission-plan-choice legend {
+  padding: 0;
+  margin-bottom: 5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+.mission-plan-choice > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 116px), 1fr));
+  gap: 6px;
+}
+.mission-plan-choice label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.mission-plan-choice input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.mission-plan-choice label:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-weight: 600;
+}
+.mission-plan-choice label:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mission-plan-choice p {
+  margin: 5px 0 0;
+  line-height: 1.5;
+}
+.mission-create-team-help {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.mission-create-team-help summary { cursor: pointer; }
+.mission-team-preview {
+  margin: 6px 0;
+  display: grid;
+  gap: 4px;
+}
+.mission-team-preview > div {
+  display: grid;
+  grid-template-columns: 35% 1fr;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.mission-team-preview dd { margin: 0; color: var(--fg); }
+@media (max-width: 620px), (any-pointer: coarse) {
+  .outline-preview > .outline-actions > button,
+  .mission-create .mission-requirement-row > button,
+  .mission-create .mission-requirement-row + button,
+  .mission-create > .mission-create-heading > button,
+  .mission-create > .mission-create-actions > button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  /* 부제 위의 실제 간격(10px - 6px)까지만 닫기 버튼을 확장한다. */
+  .mission-create:not(:has(.outline-preview)) > .mission-create-heading > button {
+    margin-block: -10px -4px;
+  }
+}
 @media (max-width: 620px) {
+  /* 버튼만 고정될 때는 목표 입력란에 초점을 둬도 상단 닫기 버튼이 잘리지 않게 한다. */
+  @container mission-composer (min-height: 271px) {
+    .mission-create-sidebar .mission-create:not(:has(.mission-create-submit-reason)) {
+      scroll-padding-bottom: 6rem;
+    }
+  }
+  /* 키보드가 올라온 뒤에도 입력란과 두 버튼을 함께 표시할 공간을 남긴다. */
+  @container mission-composer (min-height: 150px) and (max-height: 270px) {
+    .mission-create-sidebar .mission-create:not(:has(.mission-create-submit-reason)) {
+      scroll-padding-bottom: 64px;
+    }
+    .mission-create-sidebar .mission-create-actions:not(:has(.mission-create-submit-reason)) {
+      position: sticky;
+      padding-block: 6px;
+    }
+    .mission-create-sidebar textarea {
+      min-height: 0;
+      max-height: calc(100cqh - 80px);
+    }
+  }
+  .mission-create-section > summary,
+  .mission-create-team-help > summary { min-height: 24px; padding-block: 5px; }
+  .mission-create-team-help > button.link { min-height: 24px; margin-top: 4px; }
+  .mission-create-sidebar .mission-create { scroll-padding-top: 8px; }
   .workbench-main:has(> .mission-create-sidebar) { flex-wrap: wrap; }
   .mission-create-sidebar {
     flex-basis: 100%;
-    height: 55%;
+    height: clamp(55%, 310px, 100%);
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
-  .workbench-main:has(> .mission-create-sidebar) > .split-scroll { flex-basis: 100%; height: 45%; }
+  .workbench-main:has(> .mission-create-sidebar) > .split-scroll { flex-basis: 100%; height: clamp(0px, 100% - 310px, 45%); }
 }

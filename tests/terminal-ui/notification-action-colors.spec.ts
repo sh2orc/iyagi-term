@@ -12,8 +12,8 @@ const DESIGN = {
   light: { background: "rgba(31, 92, 176, 0.1)", border: "rgb(31, 92, 176)", text: "rgb(31, 92, 176)" },
 } as const;
 
-/** 본문 단추(첫째)와 "상세 내용"을 뺀 나머지 — 항목 안에서의 자리에 기대지 않는다. */
-const ACTIONS = ".notif-item button:not(.notif-item > :first-child, .notif-detail button)";
+/** 본문, 상세 내용, 개별 지우기를 제외한 동작 단추. */
+const ACTIONS = ".notif-item button:not(.notif-item > :first-child, .notif-detail button, .notif-dismiss)";
 
 /**
  * 동작 단추가 있는 알림을 종류마다 하나씩(단추 6개), 이미 읽은 것으로 올리고 패널을 연다.

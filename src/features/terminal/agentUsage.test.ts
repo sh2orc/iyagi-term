@@ -80,6 +80,19 @@ describe("usageLimitVisible", () => {
 });
 
 describe("tabUsageLimitResetsAt", () => {
+  it("중첩 분할에서 가장 이른 한도가 풀리면 다음 시각과 정적 배지를 차례로 표시한다", () => {
+    const root = makeRoot(["missing", "static", "later", "earlier"]);
+    const panes = {
+      static: { agent: agent(limits([100, null])) },
+      later: { agent: agent(limits([100, 300_000])) },
+      earlier: { agent: agent(limits([100, 100_000])) },
+    };
+    expect(tabUsageLimitResetsAt(panes, null, 0)).toBeUndefined();
+    expect(tabUsageLimitResetsAt(panes, root, 0)).toBe(100_000);
+    expect(tabUsageLimitResetsAt(panes, root, 220_001)).toBe(300_000);
+    expect(tabUsageLimitResetsAt(panes, root, 420_001)).toBeNull();
+  });
+
   it("탭 전체에서 가장 이른 리셋을 고르고 없음/정적을 구분한다", () => {
     const panes: Record<string, PaneLike | undefined> = {
       a: { agent: agent(limits([100, 900])) },

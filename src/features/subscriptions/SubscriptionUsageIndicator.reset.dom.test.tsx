@@ -59,15 +59,53 @@ it("Kimi 로그인 갱신 실패 시 이전 사용량과 재로그인 안내를 
     observedAt: start / 1000, windows: [usageWindow("5h", null)],
   };
   vi.mocked(refreshSubscriptionUsage)
+    .mockResolvedValueOnce([{ ...usage, reasonCode: null }])
     .mockResolvedValueOnce([{ ...usage, reasonCode: "kimi_login_stale" }])
     .mockResolvedValue([{ ...usage, reasonCode: null }]);
   await openUsage();
   const warning = t("monitor.quota.reason.kimi_login_stale");
+  const refresh = host.querySelector<HTMLButtonElement>(".subscription-popover header button")!;
+  refresh.focus();
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  await act(async () => refresh.click());
   expect(host.querySelector(".subscription-window")?.textContent).toContain("5h");
-  expect(host.querySelector(".subscription-provider")?.textContent).toContain(warning);
-  await act(async () => host.querySelector<HTMLButtonElement>(".subscription-popover header button")!.click());
+  expect(host.querySelector('.subscription-provider [role="alert"]')?.textContent).toBe(warning);
+  expect(document.activeElement).toBe(refresh);
+  await act(async () => refresh.click());
+  expect(host.querySelector('[role="alert"]')).toBeNull();
   expect(host.querySelector(".subscription-provider")?.textContent).not.toContain(warning);
   expect(host.querySelector(".subscription-window")?.textContent).toContain("5h");
+});
+
+it("표시줄과 접근성 이름에서 1% 미만의 잔여량을 소진된 한도와 구분한다", async () => {
+  vi.mocked(refreshSubscriptionUsage).mockResolvedValue([{
+    provider: "claude", displayName: "Claude", status: "ready", plan: null, detail: null,
+    observedAt: start / 1000, reasonCode: null, windows: [
+      { ...usageWindow("5h", 120), windowDurationMinutes: 300, usedPercent: 99.75, remainingPercent: 0.25 },
+      { ...usageWindow("model-scoped:Fable", 120), usedPercent: 99.2, remainingPercent: 0.8 },
+      { ...usageWindow("model-scoped:Opus", 120), usedPercent: 100, remainingPercent: 0 },
+    ],
+  }]);
+  const trigger = await openUsage();
+  expect(host.querySelector(".subscription-window")?.textContent).toContain("0.25%");
+  expect(Array.from(trigger.querySelectorAll(".strip-quota-value"), el => el.textContent)).toEqual(["<1%", "<1%", "0%"]);
+  expect(trigger.getAttribute("aria-label")).toBe("Claude <1% · Fable <1% · Opus 0%");
+  expect(trigger.title).toBe(trigger.getAttribute("aria-label"));
+});
+
+it("상세 사용률과 잔여율은 소수점 두 자리까지 표시하고 합계 100%를 유지한다", async () => {
+  vi.mocked(refreshSubscriptionUsage).mockResolvedValue([{
+    provider: "minimax", displayName: "MiniMax", status: "ready", plan: null, detail: null,
+    observedAt: start / 1000, reasonCode: null, windows: [
+      { ...usageWindow("7d", null), windowDurationMinutes: 10080, usedPercent: 41.5, remainingPercent: 58.5 },
+      { ...usageWindow("5h", null), windowDurationMinutes: 300, usedPercent: 99.875, remainingPercent: 0.125 },
+    ],
+  }]);
+  const trigger = await openUsage();
+  const percentages = () => [...host.querySelectorAll(".subscription-window strong")].map(el => el.textContent);
+  expect(percentages()).toEqual(["41.5% 사용 · 58.5% 남음", "99.87% 사용 · 0.13% 남음"]);
+  expect(host.querySelectorAll<HTMLProgressElement>(".subscription-window progress")[1].value).toBe(0.125);
+  expect(trigger.title).toBe("MiniMax 59%");
 });
 
 it("상태 표시줄은 소진된 보조 한도가 초기화될 때마다 추가 조회 없이 대표 잔여율을 다시 표시한다", async () => {

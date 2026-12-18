@@ -7,6 +7,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { t } from "../../i18n";
+import { UsageLimitBadge } from "./UsageLimitBadge";
 import { NOW_TICK_MS, subscribeNow, useNow } from "./lastOutput";
 
 let hidden = false;
@@ -124,6 +126,18 @@ describe("useNow", () => {
   function Clock(): JSX.Element {
     return <span>{useNow()}</span>;
   }
+
+  it("다음 틱 전에 받은 한도 초기화 시각이 이미 지났으면 즉시 반영한다", () => {
+    container = document.createElement("div");
+    root = createRoot(container);
+    act(() => root?.render(<UsageLimitBadge variant="pane" resetsAtMs={null} />));
+    expect(container.textContent).toContain(t("app.usageLimitNoReset"));
+
+    const reset = Date.now() + 1000;
+    act(() => { vi.advanceTimersByTime(2000); });
+    act(() => root?.render(<UsageLimitBadge variant="pane" resetsAtMs={reset} />));
+    expect(container.textContent).toBe(`⏳ ${t("app.usageLimitResetPassed")}`);
+  });
 
   it("공유 티커가 돌 때 다시 그리고, 숨은 동안에는 그대로 둔다", () => {
     container = document.createElement("div");

@@ -1,6 +1,7 @@
 /* ---- 결과 확인·확정(ResultReview) ------------------------------------------
  * 상단 요약은 고정, 상세는 아래에서 스크롤한다. 요약이 영역보다 길면(좁은 창·
- * 200% 확대) 요약이 줄어들며(최대 65%) 자체 스크롤한다 — 상세는 최소 8rem을 남긴다.
+ * 200% 확대) 요약이 줄어들며(최대 65%) 자체 스크롤한다. 낮은 창에서는 상세의
+ * 최소 높이를 패널 절반으로 제한해 요약의 버튼도 온전히 보이게 한다.
  */
 
 .mission-result.result-review {
@@ -25,7 +26,7 @@
 
 .result-review-details {
   flex: 1 1 0;
-  min-height: 8rem;
+  min-height: min(8rem, 50%);
   overflow-y: auto;
   display: flex;
   flex-direction: column;

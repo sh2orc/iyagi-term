@@ -7,8 +7,8 @@ import { prepare } from "../mission-ui/helpers";
  * 안내 글이 들어가, 제목이 사라지고 단추와 안내 글이 서로 겹쳤다.
  */
 
-/** 본문 단추(첫째)와 "상세 내용"을 뺀 나머지 — 항목 안에서의 자리에 기대지 않는다. */
-const ACTIONS = ".notif-item button:not(.notif-item > :first-child, .notif-detail button)";
+/** 본문, 상세 내용, 개별 지우기를 제외한 동작 단추. */
+const ACTIONS = ".notif-item button:not(.notif-item > :first-child, .notif-detail button, .notif-dismiss)";
 
 /** 동작 단추가 있는 알림을 종류마다 하나씩, 이미 읽은 것으로 올리고 패널을 연다. 오래된 초안이 맨 위다. */
 async function openPanel(page: Page, theme: "dark" | "light", language: "ko" | "en"): Promise<void> {
@@ -48,6 +48,13 @@ async function openPanel(page: Page, theme: "dark" | "light", language: "ko" | "
   await page.locator(".notif-bell").click();
   await expect(page.locator(ACTIONS)).toHaveCount(6);
 }
+
+test("지우기 단추를 클릭하면 해당 알림만 사라지고 패널은 열린 채로 남는다", async ({ page }) => {
+  await openPanel(page, "dark", "ko");
+  await page.getByRole("button", { name: "Claude Code · iyagi-term 알림 지우기", exact: true }).click();
+  await expect(page.locator(".notif-panel")).toBeVisible();
+  await expect(page.locator(".notif-title")).toHaveText(["driver · zsh", "deploy · zsh", "cargo build"]);
+});
 
 for (const theme of ["dark", "light"] as const) {
   test(`${theme}: 읽은 알림의 동작 단추에도 바탕과 테두리가 있다`, async ({ page }) => {

@@ -103,7 +103,7 @@ export const CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY = "settings.zai.launch.daemonOu
 export function claudeProviderErrorMessage(error: unknown): string | null {
   if (!(error instanceof RpcClientError)) return null;
   const code = error.details?.reason_code;
-  if (typeof code !== "string") return null;
+  if (typeof code !== "string" || !Object.hasOwn(REASON_MESSAGE_KEYS, code)) return null;
   const key = REASON_MESSAGE_KEYS[code];
   return key ? t(key) : null;
 }

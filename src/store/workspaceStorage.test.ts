@@ -58,6 +58,27 @@ afterEach(() => {
 });
 
 describe("saved workspace", () => {
+  it("제목이 빈 창 하나 때문에 분할 탭과 선택한 세션이 사라지지 않는다", () => {
+    const before = withTitle(workspace(), "");
+    const encoded = encodeWorkspace(before);
+    const restored = decodeWorkspace(encoded)!;
+    expect(restored.tabs).toEqual(before.tabs);
+    expect(restored.focusedLeafId).toBe("b");
+    expect(restored.panes.a.sessionId).toBe("session-a");
+    expect(restored.panes.b.sessionId).toBe("session-b");
+    expect(JSON.parse(encoded).panes.a.title).not.toBe("");
+  });
+
+  it("기존 저장본의 빈 창 제목은 대체하고 잘못된 자료형은 계속 격리한다", () => {
+    const saved = JSON.parse(encodeWorkspace(workspace()));
+    saved.panes.a.title = "";
+    const restored = decodeWorkspace(JSON.stringify(saved))!;
+    expect(restored.panes.a?.title).toBeTruthy();
+    expect(restored.panes.b?.title).toBe("zsh");
+    saved.panes.a.title = null;
+    expect(decodeWorkspace(JSON.stringify(saved))?.tabs).toEqual([]);
+  });
+
   it.each([undefined, "x86_64"] as const)("retains an unresolved reserved launch without a session across restart (architecture: %s)", (architecture) => {
     const before = workspace();
     before.panes.a = { ...before.panes.a, sessionId: null, workloadId: null, reservedPlacement: true, ...(architecture ? { reservedArchitecture: architecture } : {}), reservedLaunchUncertain: true, phase: "failed" };
@@ -309,6 +330,47 @@ describe("saved workspace", () => {
     expect(root).toMatchObject({kind: "leaf", id: "b"});
     expect(Object.keys(restored.panes)).toEqual(["b"]);
   });
+  it.each([false, true])("실행 실패한 활성 탭을 저장에서 제외하면 탭을 닫을 때처럼 이웃 세션을 복원한다 (마지막 탭 %s)", last => {
+    const state = workspace();
+    const root = state.tabs[0].kind === "terminal" ? state.tabs[0].root : null;
+    if (root?.kind !== "split") throw new Error("expected split");
+    const failed = manyPaneWorkspace(1);
+    state.panes["pane-0"] = { ...failed.panes["pane-0"], phase: "failed", sessionId: null, workloadId: null };
+    state.tabs = [
+      { kind: "terminal", id: "first", title: "First", root: null },
+      { kind: "terminal", id: "left", title: "Left", root: root.first },
+      { kind: "terminal", id: "right", title: "Right", root: root.second },
+    ];
+    state.tabs.splice(last ? 3 : 2, 0, failed.tabs[0]);
+    state.activeTabId = failed.activeTabId;
+    state.focusedLeafId = failed.focusedLeafId;
+
+    const restored = decodeWorkspace(encodeWorkspace(state))!;
+    expect(restored.tabs.map(tab => tab.id)).toEqual(["first", "left", "right"]);
+    expect(restored.activeTabId).toBe("right");
+    expect(restored.focusedLeafId).toBe("b");
+  });
+
+  it.each([false, true])("복원 중 활성 탭이 격리되면 오른쪽 세션을 우선하고 없으면 왼쪽 세션을 연다 (마지막 탭 %s)", last => {
+    const saved = JSON.parse(encodeWorkspace(workspace()));
+    const { first, second } = saved.tabs[0].root;
+    const broken = { kind: "terminal", id: "broken", title: "Broken", root: { kind: "leaf", id: "missing" } };
+    saved.tabs = [
+      { kind: "terminal", id: "left", title: "Left", root: first },
+      { kind: "terminal", id: "right", title: "Right", root: second },
+    ];
+    saved.tabs.splice(last ? 2 : 1, 0, broken);
+    if (!last) saved.tabs.push({ kind: "terminal", id: "extra", title: "Extra", root: null });
+    saved.activeTabId = broken.id;
+    saved.focusedLeafId = "missing";
+
+    const restored = decodeWorkspace(JSON.stringify(saved))!;
+    expect(restored.tabs.map(tab => tab.id)).toEqual(last ? ["left", "right"] : ["left", "right", "extra"]);
+    expect(restored.activeTabId).toBe("right");
+    expect(restored.focusedLeafId).toBe("b");
+    expect(restored.panes.b.sessionId).toBe("session-b");
+  });
+
   it("rejects corrupt, unsupported and duplicate session layouts", () => {
     expect(decodeWorkspace("{broken")).toBeNull();
     expect(decodeWorkspace('{"version":1}')).toBeNull(); // v1 페이로드는 v2 decoder가 거절
@@ -486,6 +548,29 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     expect(mod.readWorkspace()?.panes.a.reservedArchitecture).toBe("aarch64");
   });
 
+  it.each([-3_600_000, 3_600_000, -100_000_000_000])(
+    "keeps the save interval and latest layout when the system clock shifts by %i ms",
+    async shift => {
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+      stubLocalStorage();
+      const setItem = vi.spyOn(globalThis.localStorage, "setItem");
+      const mod = await freshModule();
+      const base = workspace();
+      mod.scheduleWorkspaceSave(withTitle(base, "initial"));
+      const elapsed = 250;
+      vi.advanceTimersByTime(elapsed);
+      vi.setSystemTime(Date.now() + shift);
+      mod.scheduleWorkspaceSave(withTitle(base, "intermediate"));
+      mod.scheduleWorkspaceSave(withTitle(base, "latest"));
+
+      vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS - elapsed - 1);
+      expect(setItem).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(setItem).toHaveBeenCalledTimes(2);
+      expect(mod.readWorkspace()?.panes.a.title).toBe("latest");
+    },
+  );
+
   it("writes the first change at once, then coalesces rapid title churn into one trailing write", async () => {
     vi.useFakeTimers();
     const storage = stubLocalStorage();
@@ -506,6 +591,33 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     expect(setItem).toHaveBeenCalledTimes(2);
     const saved = mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V3) ?? null);
     expect(saved?.panes.a.title).toBe("step 8");
+  });
+
+  it("retries a failed pane swap on pagehide before restoring the workbench", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const page = new EventTarget();
+    vi.stubGlobal("window", page);
+    const mod = await freshModule();
+    const { useWorkbenchStore } = await import("./workbenchStore");
+    const { resolveLayoutDrop } = await import("../features/terminal/layoutDrag");
+    useWorkbenchStore.setState(workspace());
+    const state = useWorkbenchStore.getState();
+    const { action } = resolveLayoutDrop(state.tabs, { kind: "pane", leafId: "a" },
+      { kind: "pane", leafId: "b", zone: "center" });
+    if (action?.kind !== "swap-panes") throw new Error("Expected a pane swap");
+    vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new Error("storage unavailable"); });
+    expect(state.swapPanes(action.leafId, action.targetLeafId)).toBe(true);
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS);
+    expect(mod.getWorkspaceSaveIssue()).toBe("unavailable");
+    expect(mod.readWorkspace()?.tabs).toEqual(state.tabs);
+
+    page.dispatchEvent(new Event("pagehide"));
+    vi.stubGlobal("window", new EventTarget());
+    vi.resetModules();
+    const restored = (await import("./workbenchStore")).useWorkbenchStore.getState();
+    expect(restored.tabs).toEqual(useWorkbenchStore.getState().tabs);
+    expect(restored.focusedLeafId).toBe("a");
   });
 
   it("pagehide saves the pending conversation for a fresh workbench store", async () => {

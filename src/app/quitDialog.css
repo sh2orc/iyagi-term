@@ -22,3 +22,9 @@
   .modal.quit-modal .quit-description { margin-bottom: 6px; }
   .modal.quit-modal .quit-footer { margin-top: 6px; padding-top: 6px; }
 }
+
+/* 가로로 긴 작은 창에서는 실행 개수를 제목 옆에 두고 두 선택지의 순서는 유지한다. */
+@media (min-width: 600px) and (max-height: 290px) {
+  .modal.quit-modal .quit-header { float: right; margin: 6px 0 0 12px; }
+  .modal.quit-modal .quit-choice { padding-block: 6px; }
+}

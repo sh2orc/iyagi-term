@@ -19,7 +19,7 @@ export default defineConfig({
     { name: "webkit", use: { browserName: "webkit" } },
   ],
   webServer: {
-    command: `npm run dev:frontend -- --port ${port} --strictPort`,
+    command: `npm run dev:frontend -- --config scripts/vite.webgl.config.mjs --port ${port} --strictPort`,
     url: baseURL,
     reuseExistingServer: false,
   },

@@ -83,7 +83,7 @@ jobs:
       - name: Install host deps
         run: >
           apt-get update -qq && apt-get install -y -qq
-          nodejs npm python3
+          nodejs npm python3 dbus-daemon dbus-bin gnome-keyring
           libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
           librsvg2-dev patchelf
       - uses: actions/cache@v4
@@ -103,6 +103,43 @@ jobs:
       - name: Stage the sidecar binary the Tauri build script requires
         run: node scripts/prepare-bundle.mjs --profile debug
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Clippy has populated the Cargo cache, including test dependencies.
+      - name: Test term-client offline on Linux
+        run: cargo test --locked --offline -j 1 -p term-client
+      # The workspace covers the missing-bus fallback. This ignored smoke
+      # requires a working Secret Service and must never use a user's keyring.
+      - name: Verify native Linux keyring storage and revocation
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sandbox=$(mktemp -d)
+          trap 'rm -rf "$sandbox"' EXIT
+          cargo test --locked --offline -j 1 -p iyagi-termd --test mission_connections \
+            --no-run --message-format=json > "$sandbox/build.jsonl"
+          test_bin=$(python3 - "$sandbox/build.jsonl" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              artifacts = map(json.loads, stream)
+              binary, = (a["executable"] for a in artifacts
+                         if a["reason"] == "compiler-artifact" and a.get("executable")
+                         and a["target"]["name"] == "mission_connections" and a["profile"]["test"])
+          print(binary)
+          PY
+          )
+          mkdir -m 700 "$sandbox/home" "$sandbox/runtime"
+          env -i PATH="$PATH" HOME="$sandbox/home" XDG_RUNTIME_DIR="$sandbox/runtime" \
+            dbus-run-session -- bash -euo pipefail -s -- "$test_bin" <<'SH'
+          export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
+          tr -d '\n' < /proc/sys/kernel/random/uuid | gnome-keyring-daemon --unlock >/dev/null
+          gnome-keyring-daemon --start --components=secrets >/dev/null
+          dbus-send --session --print-reply --dest=org.freedesktop.secrets \
+            /org/freedesktop/secrets org.freedesktop.Secret.Service.SetAlias \
+            string:default objpath:/org/freedesktop/secrets/collection/login
+          smoke=host_credential_store_resolves_and_revokes_an_owned_test_key
+          "$1" --ignored --exact "$smoke" --format=pretty | tee "$HOME/result"
+          grep -Fxq "test $smoke ... ok" "$HOME/result"
+          SH
       - run: cargo test --workspace --locked
       # `git status` also catches newly exported types that were never committed.
       # The container user differs from the checkout owner; without this git
@@ -134,9 +171,16 @@ jobs:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
       - uses: actions/checkout@v5
-      - name: Install the aarch64 cross linker
-        if: matrix.arch == 'aarch64'
-        run: apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu
+      - name: Install package verification tools and the aarch64 cross toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(python3)
+          if [[ "${{ matrix.arch }}" == aarch64 ]]; then
+            packages+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
+          fi
+          apt-get update -qq
+          apt-get install -y -qq "${packages[@]}"
       - run: rustup target add "${{ matrix.target }}"
       - uses: actions/cache@v4
         with:
@@ -145,20 +189,105 @@ jobs:
             .cargo/registry/
             target/
       - run: cargo build --release -p iyagi-termd --locked --target "${{ matrix.target }}"
-      - name: Package the standalone daemon
+      - name: Package and verify the standalone daemon
+        shell: bash
         run: |
           set -euo pipefail
+          export LC_ALL=C
           archive="iyagi-termd-linux-${{ matrix.arch }}.tar.gz"
+          binary="target/${{ matrix.target }}/release/iyagi-termd"
           staging="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/iyagi-termd" "$staging/iyagi-termd"
-          mkdir -p dist
+          trap 'rm -rf -- "$staging"' EXIT
+          mkdir -p dist "$staging/unpacked"
+          install -m 0755 "$binary" "$staging/iyagi-termd"
           tar -C "$staging" -czf "dist/$archive" iyagi-termd
-          tar -tzf "dist/$archive"
+          entries="$(tar -tzf "dist/$archive")"
+          if [[ "$entries" != iyagi-termd ]]; then
+            echo "Unexpected archive contents: $entries" >&2
+            exit 1
+          fi
+          tar -C "$staging/unpacked" --same-permissions -xzf "dist/$archive"
+          daemon="$staging/unpacked/iyagi-termd"
+          [[ -f "$daemon" && ! -L "$daemon" && -x "$daemon" ]]
+          [[ "$(stat -c '%a' "$daemon")" == 755 ]]
+          cmp "$binary" "$daemon"
+          # Inspect both native and cross-built executables without running them.
+          case "${{ matrix.arch }}" in
+            x86_64) machine="Advanced Micro Devices X86-64" ;;
+            aarch64) machine="AArch64" ;;
+            *) exit 1 ;;
+          esac
+          readelf -h "$daemon" > "$staging/header"
+          cat "$staging/header"
+          grep -Eq '^ *Class: +ELF64$' "$staging/header"
+          grep -Eq '^ *Data: +.*little endian$' "$staging/header"
+          grep -Eq "^ *Machine: +${machine}$" "$staging/header"
       - uses: actions/upload-artifact@v4
         with:
           name: iyagi-termd-linux-${{ matrix.arch }}
-          path: dist/iyagi-termd-linux-*.tar.gz
+          path: dist/iyagi-termd-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
           retention-days: 7
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: iyagi-termd-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/downloaded-daemon
+      - name: Verify the uploaded daemon matches this build
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="iyagi-termd-linux-${{ matrix.arch }}.tar.gz"
+          downloaded="$RUNNER_TEMP/downloaded-daemon/$archive"
+          cmp "dist/$archive" "$downloaded"
+          sha256sum "$downloaded"
+      - name: Verify service installation from the downloaded daemon
+        shell: bash
+        env:
+          DAEMON_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d)"
+          trap 'rm -rf -- "$staging"' EXIT
+          export HOME="$staging/home" XDG_CONFIG_HOME="$staging/config"
+          mkdir -p "$HOME/.local/bin"
+          archive="$RUNNER_TEMP/downloaded-daemon/iyagi-termd-linux-$DAEMON_ARCH.tar.gz"
+          tar -C "$HOME/.local/bin" -xzf "$archive"
+          daemon="$HOME/.local/bin/iyagi-termd"
+          case "$DAEMON_ARCH" in
+            x86_64) cmd=("$daemon") ;;
+            aarch64) cmd=(qemu-aarch64 -L /usr/aarch64-linux-gnu "$daemon") ;;
+            *) exit 1 ;;
+          esac
+          # Only generate the unit in the temporary config directory. Never start it.
+          for pass in first second; do
+            "${cmd[@]}" service install > "$staging/$pass.json"
+            python3 - "$staging/$pass.json" "$pass" <<'PY'
+          import configparser, json, os, pathlib, sys
+
+          unit = pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user/iyagi-termd.service"
+          result = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result["path"] != str(unit) or result["changed"] is not (sys.argv[2] == "first"):
+              raise SystemExit(f"Unexpected service install response: {result}")
+          config = configparser.ConfigParser(interpolation=None)
+          config.optionxform = str
+          config.read_string(unit.read_text())
+          expected = {
+              "Service": {"ExecStart": "%h/.local/bin/iyagi-termd --no-idle-exit",
+                          "Delegate": "yes", "Restart": "always"},
+              "Install": {"WantedBy": "default.target"},
+          }
+          for section, settings in expected.items():
+              for key, value in settings.items():
+                  if config[section][key] != value:
+                      raise SystemExit(f"Unexpected {section}.{key}: {config[section][key]}")
+          PY
+            unit="$XDG_CONFIG_HOME/systemd/user/iyagi-termd.service"
+            if [[ "$pass" == first ]]; then
+              cp "$unit" "$staging/first.service"
+            else
+              cmp "$staging/first.service" "$unit"
+            fi
+          done
 
   # Linux cgroup delegation tests on a dedicated self-hosted runner label.
   # They self-skip without a delegated subtree; IYAGI_CGROUP_REQUIRE_DELEGATION

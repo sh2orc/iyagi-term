@@ -15,6 +15,68 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
 });
 
+test("모두 지우기에서 Enter를 누른 채 새 알림이 와도 다시 누르기 전까지 남는다", async ({ page }) => {
+  const push = (id: string) => page.evaluate(async id => {
+    const path = "/src/features/notifications/notificationStore.ts";
+    const { useNotificationStore } = await import(path);
+    useNotificationStore.getState().push({
+      id, kind: "workload-finished", title: id, detail: null,
+      at: new Date().toISOString(), sessionId: null, acknowledged: false,
+    });
+  }, id);
+  await push("first");
+  await page.locator(".notif-bell").press("Enter");
+  const clear = page.locator(".notif-clear");
+  const titles = page.locator(".notif-item .notif-title");
+  await clear.focus();
+  const empty = page.locator('.notif-panel [aria-live="polite"]');
+  await expect(empty).toBeEmpty();
+  await page.keyboard.down("Enter");
+  await expect(titles).toHaveCount(0);
+  await expect(clear).toBeFocused();
+  await expect(empty).toHaveText(/^(알림이 없습니다|No notifications)$/, { timeout: 1500 });
+  await push("new arrival");
+  await expect(titles).toHaveText("new arrival");
+  await expect(empty).toBeEmpty();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(titles).toHaveText("new arrival", { timeout: 1500 });
+  await page.keyboard.press("Enter");
+  await expect(titles).toHaveCount(0);
+});
+
+test("알림 패널을 열지 않아도 새 상태와 실패를 구분해 알리고 초점은 유지한다", async ({ page }) => {
+  const status = page.locator(".notif-announcements").getByRole("status");
+  const alert = page.locator(".notif-announcements").getByRole("alert");
+  const input = await page.locator('.pane-body[data-phase="live"] .xterm-helper-textarea:focus').elementHandle();
+  await expect(status).toBeEmpty();
+  await expect(alert).toBeEmpty();
+  const push = (id: string, kind: string, title: string, missionEvent?: string, acknowledged = false) =>
+    page.evaluate(async item => {
+      const load = (path: string) => import(path);
+      const { useNotificationStore } = await load("/src/features/notifications/notificationStore.ts");
+      useNotificationStore.getState().push({
+        ...item, at: new Date().toISOString(), sessionId: null, detail: "private detail", draftText: "private draft",
+      });
+    }, { id, kind, title, missionEvent, acknowledged });
+
+  await push("old", "intervention", "restored", undefined, true);
+  await push("auto", "automation", "already toasted");
+  await expect(status).toBeEmpty();
+  await push("done", "workload-finished", "Build complete");
+  await expect(status).toHaveText(/^(작업 종료|Workload finished) · Build complete$/);
+  await expect(alert).toBeEmpty();
+  await push("failed", "mission", "Publish", "failed");
+  await expect(alert).toHaveText(/^(AI 작업 실패|AI mission failed) · Publish$/);
+  await push("delivery", "mission", "Reply", "deliveryFailed");
+  await expect(alert).toHaveText(/^(전달 실패|Delivery failed) · Reply$/);
+  expect(await input.evaluate(el => document.activeElement === el)).toBe(true);
+  await expect(page.locator(".notif-panel")).toHaveCount(0);
+  await page.locator(".notif-bell").click();
+  await expect(status).toBeEmpty();
+  await expect(alert).toBeEmpty();
+});
+
 test("arrow keys move through a scrolled notification panel with a visible, unclipped focus ring", async ({ page }) => {
   await page.evaluate(async () => {
     const load = (path: string) => import(path);
@@ -208,6 +270,15 @@ test("긴 알림 상세를 키보드로 펼쳐도 초점이 있는 접기 버튼
   await expect(toggle).toBeInViewport({ ratio: 1, timeout: 1500 });
   await expect(page.locator(".notif-detail p")).toBeInViewport();
   await toggle.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  const title = page.locator(".notif-item > button").first();
+  await title.press("ArrowRight");
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".notif-detail p")).toBeInViewport();
+  await page.keyboard.press("ArrowLeft");
+  await expect(title).toBeFocused();
+  await expect(title).toBeInViewport({ ratio: 1 });
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
 });
 

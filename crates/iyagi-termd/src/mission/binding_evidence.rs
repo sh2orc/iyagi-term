@@ -107,7 +107,7 @@ pub(super) fn list_models(
         RuntimeKind::Claude => {
             model_catalog::claude_models(request.env.claude_dir().as_deref(), request.provider_id)
         }
-        RuntimeKind::Fake => Vec::new(),
+        RuntimeKind::Gemini | RuntimeKind::Fake => Vec::new(),
     }
 }
 

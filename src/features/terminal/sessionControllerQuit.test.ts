@@ -139,10 +139,11 @@ describe("quit confirmation", () => {
     // The window is revealed only when there is a dialog to look at.
     expect(quit.calls).toEqual(["ack", "reveal"]);
     expect(useWorkbenchStore.getState().modal).toEqual({ kind: "quit", sessions: 2 });
-    // A second request (tray clicked again) keeps the same dialog.
+    // After hiding the window, a second tray request must reveal the same dialog.
+    const dialog = useWorkbenchStore.getState().modal;
     controller.requestQuit();
-    expect(useWorkbenchStore.getState().modal).toEqual({ kind: "quit", sessions: 2 });
-    expect(quit.calls).toEqual(["ack", "reveal", "ack"]);
+    expect(useWorkbenchStore.getState().modal).toBe(dialog);
+    expect(quit.calls).toEqual(["ack", "reveal", "ack", "reveal"]);
     controller.stop();
   });
 
@@ -210,11 +211,19 @@ describe("quit confirmation", () => {
     const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
     const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
     useWorkbenchStore.setState({
+      workloads: ["local", "remote"].map((hostId): WorkbenchState["workloads"][number] & { hostId: string } => ({
+        hostId, workload_id: "shared", title: "shell", cwd: "/tmp", program: "zsh", state: "RUNNING", mode: "shell",
+        priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe", root_exited: false,
+        cancel_requested: false, connection: hostId === "local" ? "detached" : "attached",
+        relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+      })),
       tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
       panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "shared", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
       activeTabId: "tab", focusedLeafId: "leaf",
     });
     try {
+      controller.requestQuit();
+      expect(useWorkbenchStore.getState().modal).toEqual({ kind: "quit", sessions: 2 });
       await controller.confirmQuit(true);
       expect(localCancel).toHaveBeenCalledTimes(1);
       expect(remoteCancel).toHaveBeenCalledTimes(1);
@@ -489,6 +498,32 @@ describe("quit confirmation", () => {
     expect(cancel).toHaveBeenCalledOnce();
     expect(useWorkbenchStore.getState().panes).toEqual({});
     controller.stop();
+  });
+
+  it("offers a one-time keep option when automatic termination fails", async () => {
+    const { controller, quit, cancel } = makeStack();
+    usePreferences.getState().setQuitBehavior("terminate");
+    controller.start();
+    try {
+      await liveTerminal(controller);
+      cancel.mockRejectedValue(new Error("connection lost"));
+      controller.requestQuit();
+      await vi.waitFor(() => expect(controller.quitPending).toBe(false));
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(useWorkbenchStore.getState().modal).toEqual({ kind: "quit", sessions: 1 });
+      expect(quit.calls).toEqual(["ack", "reveal"]);
+
+      // A second native quit request must leave the recovery choice to the user.
+      controller.requestQuit();
+      expect(controller.quitPending).toBe(false);
+      await controller.confirmQuit(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(quit.calls).toEqual(["ack", "reveal", "ack", "reveal", "exit"]);
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(1);
+      expect(usePreferences.getState().quitBehavior).toBe("terminate");
+    } finally {
+      controller.stop();
+    }
   });
 
   it("counts detached (pane-less) running workloads too", async () => {

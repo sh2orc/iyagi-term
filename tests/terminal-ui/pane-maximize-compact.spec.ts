@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
+test.use({ hasTouch: true });
+
 test("narrow maximized pane keeps its controls reachable alongside resource usage", async ({ page }) => {
   await prepare(page);
   const panes = page.locator(".terminal-pane");
@@ -28,9 +30,11 @@ test("narrow maximized pane keeps its controls reachable alongside resource usag
     const button = header.locator(selector);
     const box = await button.boundingBox();
     expect(box, selector).not.toBeNull();
+    expect(box!.width, selector).toBeGreaterThanOrEqual(24);
+    expect(box!.height, selector).toBeGreaterThanOrEqual(24);
     expect(box!.x + box!.width, selector).toBeLessThanOrEqual(headerBox!.x + headerBox!.width);
   }
 
-  await header.locator(".pane-show-all").click();
+  await header.locator(".pane-show-all").tap();
   await expect(panes).toHaveCount(2);
 });

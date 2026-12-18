@@ -532,6 +532,8 @@ pub(crate) fn reconcile_crashed_workloads(
 /// (`ended_at`/`end_reason`)를 지운다: 다시 관찰됐다는 것은 살아 있다는 뜻
 /// 이므로, 데몬 재시작 정리가 닫아 둔 행이 되살아난다.
 ///
+/// 새 워크로드에서 제목 없이 재개하면 같은 폴더의 같은 대화에서 마지막으로 알려진
+/// 제목을 이어받는다. 목록은 대화별 최신 행만 보여 주므로 이전 제목도 검색할 수 있어야 한다.
 /// `title`/`program`/`pty_session_id`는 `COALESCE(new, old)`다 — 늦게
 /// 도착한 hook 보고(제목을 모른다)가 프로세스 관찰이 채운 제목을 지우지
 /// 않게 한다. `cwd`는 최초 관찰값을 유지한다.
@@ -553,10 +555,14 @@ pub(crate) fn upsert_agent_session(
         "INSERT INTO agent_sessions (
             id, workload_id, pty_session_id, agent, agent_session_id, cwd,
             title, program, source, first_seen_at, last_seen_at, ended_at, end_reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, NULL, NULL)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, (
+            SELECT title FROM agent_sessions
+            WHERE agent = ?4 AND agent_session_id = ?5 AND cwd = ?6 AND title IS NOT NULL
+            ORDER BY last_seen_at DESC, id DESC LIMIT 1
+         )), ?8, ?9, ?10, ?10, NULL, NULL)
          ON CONFLICT(workload_id, agent, agent_session_id) DO UPDATE SET
             last_seen_at = excluded.last_seen_at,
-            title = COALESCE(excluded.title, agent_sessions.title),
+            title = COALESCE(?7, agent_sessions.title),
             program = COALESCE(excluded.program, agent_sessions.program),
             source = excluded.source,
             pty_session_id = COALESCE(excluded.pty_session_id, agent_sessions.pty_session_id),

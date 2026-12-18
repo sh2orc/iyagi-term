@@ -18,13 +18,14 @@ import type { KeyEventLike, Platform } from "./shortcuts";
 
 /**
  * 웹뷰가 스스로 붙여넣기를 실행하는 기본 조합인가. 웹뷰는 조합을 글쇠 문자로
- * 맞추므로, 물리 V 자리가 다른 라틴 글자를 내는 배열(Dvorak 등)은 아니다 —
- * 그때는 앱이 클립보드를 직접 읽는다. 한글 같은 비라틴 문자는 OS가 단축키를
+ * 맞추므로, 물리 V 자리가 다른 라틴 글자나 기호를 내면 앱이 클립보드를
+ * 직접 읽는다. 한글 같은 비라틴 문자는 OS가 단축키를
  * 영문 배열로 맞추므로 V로 본다.
  */
 export function isNativePasteKey(event: KeyEventLike, platform: Platform): boolean {
   if (event.code !== "KeyV" || event.altKey) return false;
-  if (/^[a-z]$/i.test(event.key) && event.key.toLowerCase() !== "v") return false;
+  const nonLatinLetter = /^\p{Letter}$/u.test(event.key) && !/\p{Script=Latin}/u.test(event.key);
+  if (event.key !== "v" && event.key !== "V" && !nonLatinLetter) return false;
   return platform === "darwin"
     ? event.metaKey && !event.ctrlKey && !event.shiftKey
     : event.ctrlKey && event.shiftKey && !event.metaKey;

@@ -26,10 +26,11 @@
 //! Every lookup is best effort: a missing home, an unreadable directory or a
 //! half-written transcript line yields fewer candidates, never an error.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde_json::Value;
+use serde::Deserialize;
 use term_contracts::mission::rpc::ProbeModel;
 
 use crate::agent_model;
@@ -153,10 +154,13 @@ pub fn observed_claude_models(claude_dir: &Path) -> Vec<ProbeModel> {
             let Some(id) = transcript_model_id(line) else {
                 continue;
             };
-            if seen.contains(&id) {
+            let Some(id) = clean_model_id(&id) else {
+                continue;
+            };
+            if seen.iter().any(|known| known == id) {
                 continue;
             }
-            seen.push(id);
+            seen.push(id.to_owned());
             if seen.len() >= MAX_OBSERVED {
                 break 'walk;
             }
@@ -295,21 +299,32 @@ fn recent_transcripts(claude_dir: &Path) -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
-/// `message.model` of one transcript line, when it is a usable id.
-fn transcript_model_id(line: &str) -> Option<String> {
-    let entry: Value = serde_json::from_str(line).ok()?;
-    clean_model_id(entry.get("message")?.get("model")?.as_str()?)
+/// Read only `message.model` from one transcript line.
+fn transcript_model_id(line: &str) -> Option<Cow<'_, str>> {
+    // Skip content and usage, borrowing unescaped ids until we know they're new.
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        #[serde(borrow)]
+        message: Message<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow)]
+        model: Cow<'a, str>,
+    }
+    let entry: Entry<'_> = serde_json::from_str(line).ok()?;
+    Some(entry.message.model)
 }
 
 /// A model id fit for a picker: trimmed, non-empty, bounded, free of control
 /// characters, and never the synthetic-message placeholder.
-fn clean_model_id(raw: &str) -> Option<String> {
+fn clean_model_id(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()
         && trimmed.len() <= MAX_MODEL_ID_BYTES
         && trimmed != SYNTHETIC_MODEL
         && !trimmed.chars().any(char::is_control))
-    .then(|| trimmed.to_owned())
+    .then_some(trimmed)
 }
 
 #[cfg(test)]
@@ -329,6 +344,23 @@ mod tests {
 
     fn ids(models: &[ProbeModel]) -> Vec<&str> {
         models.iter().map(|model| model.id.as_str()).collect()
+    }
+
+    #[test]
+    fn transcript_scan_borrows_repeated_ids_and_skips_nested_content() {
+        let line = r#"{"message":{"content":[{"model":"ignore"}],"model":"claude-opus-5"}}"#;
+        assert!(matches!(
+            transcript_model_id(line),
+            Some(Cow::Borrowed("claude-opus-5"))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = vec![line; 1_000];
+        lines.push(r#"{"message":{"model":" claude-sonnet-\u0035 "}}"#);
+        transcript(dir.path(), "project", "session", &lines);
+        assert_eq!(
+            ids(&observed_claude_models(dir.path())),
+            ["claude-sonnet-5", "claude-opus-5"]
+        );
     }
 
     #[test]

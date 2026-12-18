@@ -85,6 +85,32 @@ it("스피너 프레임만 바뀌면(panes 객체는 바뀌어도) 에이전트 
   }
 });
 
+it("제목만 바뀔 때는 작업 목록을 다시 읽지 않고 새 목록의 표시값이 달라질 때만 그린다", () => {
+  let reads = 0;
+  const workloads = Array.from({ length: 100 }, (_, index) => ({
+    workload_id: String(index),
+    get mode() { reads++; return "managed" as const; },
+    state: "RUNNING",
+    heavy_task: "cargo",
+  } as WorkloadSummary));
+  act(() => useWorkbenchStore.setState({ workloads }));
+  expect(managed().title).toContain(t("monitor.strip.managed", { running: 100, queued: 0 }));
+  expect(managed().title).toContain("cargo");
+  const renders = probe.renders;
+  reads = 0;
+  for (let i = 0; i < 10; i++) {
+    act(() => useWorkbenchStore.getState().paneTerminalTitle("a", "Build " + i));
+  }
+  expect(reads).toBe(0);
+  act(() => useWorkbenchStore.setState({ workloads: [...workloads] }));
+  expect(reads).toBe(100);
+  expect(probe.renders).toBe(renders);
+  act(() => useWorkbenchStore.setState({ workloads: [] }));
+  expect(probe.renders).toBe(renders + 1);
+  expect(managed().title).not.toContain("cargo");
+  expect(managed().title).not.toContain(t("monitor.strip.managed", { running: 100, queued: 0 }));
+});
+
 it("에이전트 감지가 바뀌면 다시 그린다", () => {
   const renders = probe.renders;
   act(() => { useWorkbenchStore.getState().paneAgent("a", null); });
@@ -111,6 +137,27 @@ it("에이전트가 사라졌다가 돌아오면 표시도 따라 돌아온다",
   act(() => { useWorkbenchStore.getState().paneAgent("a", claude); });
   expect(managed().textContent).toBe("AI 1");
   expect(managed().title).toContain("Claude Code 1");
+});
+
+it("고정된 CPU 슬롯 대기 안내는 다른 상태가 바뀌어도 전체 작업을 조회하지 않는다", () => {
+  let reads = 0;
+  const workloads = Array.from({ length: 1000 }, (_, i): WorkloadSummary => ({
+    get workload_id() { reads++; return String(i); },
+    title: "build", cwd: "/work", program: "make", mode: "managed", state: i ? "RUNNING" : "QUEUED",
+    priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe",
+    root_exited: false, cancel_requested: false, connection: "detached", relief: { kind: "NONE" },
+    protected: false, guard: { kind: "NONE" },
+  }));
+  const entry = { workload_id: "0", request_id: "r", priority: 1, effective_priority: 1, queued_at_ms: 1 };
+  act(() => useWorkbenchStore.setState({ workloads, queue: [{ ...entry, wait_reason: "WAIT_CPU_SLOTS" }] }));
+  expect(managed().title).toContain(t("monitor.queue.cpuSlots"));
+  reads = 0;
+  for (let i = 0; i < 10; i++) {
+    act(() => useWorkbenchStore.getState().paneTerminalTitle("a", `build ${i}`));
+  }
+  expect(reads).toBe(0);
+  act(() => useWorkbenchStore.setState({ queue: [{ ...entry, wait_reason: "WAIT_CONCURRENCY" }] }));
+  expect(managed().title).toContain(t("monitor.queue.concurrency", { count: 999 }));
 });
 
 it("작업 대기열 단추에서 에이전트·대기·일시정지 상태와 패널 열림을 읽을 수 있다", () => {
@@ -140,7 +187,7 @@ it("작업 대기열 단추에서 에이전트·대기·일시정지 상태와 �
   expect(managed().getAttribute("aria-expanded")).toBe("true");
 });
 
-it("자원 수치 단추는 대기열 단추처럼 다시 누르면 그래프를 닫는다", () => {
+it("자원 수치 단추는 그래프의 펼침 상태와 다음 동작을 알리고 다시 누르면 닫는다", () => {
   // 예전에는 열기만 해서, 초점이 터미널에 있으면 패널의 작은 "×"로만 닫을 수 있었다.
   // 닫히면 초점 복귀 훅이 컨트롤러를 부른다 — 그 자리만 채운다.
   const controller = { focusPaneTerminal: vi.fn() } as unknown as SessionController;
@@ -152,6 +199,10 @@ it("자원 수치 단추는 대기열 단추처럼 다시 누르면 그래프를
   const metrics = host!.querySelector<HTMLButtonElement>(".strip-metrics")!;
   act(() => metrics.click());
   expect(useWorkbenchStore.getState().graphDrawerOpen).toBe(true);
+  expect(metrics.getAttribute("aria-label")).toBe(t("monitor.graph.close"));
+  expect(metrics.getAttribute("aria-expanded")).toBe("true");
   act(() => metrics.click());
   expect(useWorkbenchStore.getState().graphDrawerOpen).toBe(false);
+  expect(metrics.getAttribute("aria-label")).toBe(t("monitor.strip.openGraph"));
+  expect(metrics.getAttribute("aria-expanded")).toBe("false");
 });

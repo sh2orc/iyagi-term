@@ -13,6 +13,7 @@
 
 import { useWorkbenchStore, type WorkbenchPage } from "../store/workbenchStore";
 import type { ShortcutAction } from "../features/terminal/shortcuts";
+import "./toastFocus";
 
 /**
  * 이 keydown이 배치 편집 화면을 닫고 터미널로 돌아가는가. modalOpen은 "누른 순간 모달이 떠 있었는가"다

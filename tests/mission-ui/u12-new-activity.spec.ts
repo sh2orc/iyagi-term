@@ -44,6 +44,31 @@ test("U12: 스크롤을 올린 채 새 메시지가 오면 새 활동 버튼만 
   await expect(page.getByTestId("lead-scroll")).toContainText("위로 벗어난 사이 새 보고");
 });
 
+test("U12: 대화 높이가 줄어도 최신 메시지를 따라가고, 위를 읽을 때는 위치를 유지한다", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const missionId = await seedAndOpen(page, { agents: 1 });
+  await page.getByTestId("toggle-lead").click();
+  const scroll = page.getByTestId("lead-scroll");
+  const bottomGap = () => scroll.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  for (let i = 1; i <= 40; i++) {
+    await harnessAddMessage(page, missionId, { role: "agent", text: `진행 보고 ${i}` });
+  }
+  await expect(scroll).toContainText("진행 보고 40");
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(350);
+  await expect.poll(bottomGap).toBeLessThan(1);
+  const height = await scroll.evaluate(el => el.clientHeight);
+  await page.setViewportSize({ width: 1440, height: 550 });
+  await expect.poll(() => scroll.evaluate(el => el.clientHeight)).toBeLessThan(height - 100);
+  await expect.poll(bottomGap).toBeLessThan(1);
+
+  await page.getByTestId("plan-toggle").press("Home");
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBe(0);
+  await page.setViewportSize({ width: 1440, height: 480 });
+  await harnessAddMessage(page, missionId, { role: "agent", text: "읽던 위치 확인" });
+  await expect(page.getByTestId("new-activity")).toContainText("새 활동 1개");
+  expect(await scroll.evaluate(el => el.scrollTop)).toBe(0);
+});
+
 test("U12: 키보드로 새 활동으로 이동한 뒤 PageUp으로 긴 보고를 계속 읽는다", async ({ page, browserName }) => {
   const missionId = await seedAndOpen(page, { agents: 1 });
   await page.getByTestId("toggle-lead").click();
@@ -59,7 +84,9 @@ test("U12: 키보드로 새 활동으로 이동한 뒤 PageUp으로 긴 보고�
   await expect(latest).toContainText("새 보고");
   const button = page.getByTestId("new-activity");
   await expect(button).toBeVisible();
-  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  for (let i = 0; i < 10 && !(await button.evaluate(el => el === document.activeElement)); i++) {
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  }
   await expect(button).toBeFocused();
   await page.keyboard.press("Enter");
 

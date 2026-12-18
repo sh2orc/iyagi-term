@@ -31,6 +31,11 @@ describe("compactModelLabel", () => {
 });
 
 describe("agentModelLabel", () => {
+  it("모델 ID에 1M 문맥 표시가 붙어도 헤더에서 버전과 effort를 짧게 표시한다", () => {
+    expect(agentModelLabel({ model: "claude-opus-5.1-20260514 (1M context)", effort: "high" }))
+      .toBe("Opus 5.1 (1M) · high");
+  });
+
   it("모델과 effort를 가운뎃점으로 잇고, 아는 것만 보인다", () => {
     expect(agentModelLabel({ model: "Opus 5 (1M context)", effort: "xhigh" })).toBe("Opus 5 (1M) · xhigh");
     expect(agentModelLabel({ model: "gpt-5.6-sol", effort: null })).toBe("gpt-5.6-sol");

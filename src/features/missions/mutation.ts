@@ -8,6 +8,7 @@
  */
 
 import type { Mission } from "../../generated/Mission";
+import { getMissionClient } from "./clientAccess";
 import { useMissionStore } from "./store";
 import { StaleActionError, isRevisionConflict } from "./errors";
 
@@ -24,6 +25,7 @@ export async function mutateWithResync<T>(
   missionId: string,
   attempt: (mission: Mission) => Promise<T> | null,
 ): Promise<T> {
+  const client = getMissionClient();
   const first = latestMission(missionId);
   const pending = first ? attempt(first) : null;
   if (pending === null) throw new StaleActionError();
@@ -31,7 +33,10 @@ export async function mutateWithResync<T>(
     return await pending;
   } catch (error) {
     if (!isRevisionConflict(error)) throw error;
+    // attempt는 처음 선택한 연결을 사용하므로 다른 연결의 revision으로 재전송하지 않는다.
+    if (getMissionClient() !== client) throw new StaleActionError();
     await useMissionStore.getState().syncMission(missionId);
+    if (getMissionClient() !== client) throw new StaleActionError();
     // syncMission은 오류를 던지는 대신 상태에 기록한다. 다른 연결의 동기화가
     // 진행 중이거나 새 이벤트를 아직 반영하지 못한 경우에도 재시도하면 안 된다.
     const status = useMissionStore.getState().sync[missionId];

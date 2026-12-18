@@ -62,7 +62,12 @@ pub fn resolve_data_dir(override_dir: Option<&str>) -> Result<PathBuf, Discovery
 
 /// 루트를 무너뜨리지 않는 trailing separator 정리.
 fn trim_trailing_separators(dir: &str) -> &str {
-    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let trimmed = if cfg!(unix) && dir.starts_with('/') {
+        // Unix 절대 경로에서 역슬래시는 디렉터리 이름의 일부다.
+        dir.trim_end_matches('/')
+    } else {
+        dir.trim_end_matches(['/', '\\'])
+    };
     if trimmed.len() < dir.len() && (trimmed.is_empty() || trimmed.ends_with(':')) {
         &dir[..trimmed.len() + 1]
     } else {
@@ -105,6 +110,13 @@ mod tests {
 
     #[test]
     fn trailing_separator_trim_keeps_roots() {
+        #[cfg(unix)]
+        for dir in [r"/tmp/Iyagi\", r"/tmp/Iyagi\//"] {
+            assert_eq!(
+                resolve_data_dir(Some(dir)).unwrap(),
+                Path::new(r"/tmp/Iyagi\")
+            );
+        }
         assert_eq!(trim_trailing_separators(r"C:\"), r"C:\");
         assert_eq!(trim_trailing_separators(r"C:\\"), r"C:\");
         assert_eq!(trim_trailing_separators("/"), "/");

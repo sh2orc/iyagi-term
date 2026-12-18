@@ -46,6 +46,7 @@ pub(crate) fn load(
     let mut first_seq = 0;
     let mut last_seq = 0;
     let mut retained_bytes = 0;
+    let mut size = (record.initial_cols, record.initial_rows);
     for (position, (index, path)) in files.iter().enumerate() {
         if *index != first_index + position as u64 {
             return Err(unavailable());
@@ -64,6 +65,7 @@ pub(crate) fn load(
             }
             last_seq = reader.last_seq();
         }
+        size = reader.last_size().unwrap_or(size);
         retained_bytes += reader.journal_bytes();
     }
     let session = Arc::new(SessionEntry {
@@ -96,7 +98,7 @@ pub(crate) fn load(
         pump_stop: AtomicBool::new(false),
         pump_alive: AtomicBool::new(false),
         pump_ctl: Mutex::new(()),
-        size: Mutex::new((record.initial_cols, record.initial_rows)),
+        size: Mutex::new(size),
         actor_finalized: AtomicBool::new(true),
     });
     let session = state

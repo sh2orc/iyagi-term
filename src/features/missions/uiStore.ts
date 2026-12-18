@@ -1,34 +1,65 @@
 /**
  * missionUiStore(05-ui §2): mission별 화면 상태.
  *
- * selectedTaskId/selectedRunId/detailTab/필터/검색/분할 비율을 mission
- * 키로 저장한다. 실행 상태·대화 원문은 절대 넣지 않고(05 §2) localStorage
- * 에도 persist하지 않는다 — 탭을 다시 열면 선택 없음 상태에서 시작해도
- * 계약상 문제없다(빈 상태 구분만 정확하면 된다).
+ * 미션별 보드 검색어와 상태 필터만 localStorage에 저장한다.
+ * 선택·편집 등 나머지 화면 상태는 메모리에만 유지한다.
  */
 
 import { create } from "zustand";
+import type { Role } from "../../generated/Role";
+import type { Mission } from "../../generated/Mission";
+import type { UnknownCostPolicy } from "../../generated/UnknownCostPolicy";
+import type { MissionUiError } from "./errors";
+import type { TaskStatusDisplay } from "./labels";
 import type { Phase } from "../../generated/Phase";
 
 export type TeamFilter = "all" | "running" | "awaiting" | "waiting" | "done";
+export type BoardFilter = "all" | "missions.board.hideCompleted" | TaskStatusDisplay["labelKey"];
 export type DetailTab = "activity" | "exec" | "changes" | "verification";
 /** <760px 단일 영역 탐색(05 §7): 현재 보여 주는 영역. */
 export type NarrowView = "lead" | "team" | "result";
-export type RightPane = "lead" | "detail" | "result";
+export type RightPane = "lead" | "detail" | "result" | "board";
+
+export type TeamEdits = Partial<Record<Role, { previous: string | null; value: string | null }>>;
 
 export interface MissionUiState {
+  limitsDraft?: {
+    active?: string;
+    unit?: "minutes" | "hours";
+    starts?: string;
+    repair?: string;
+    attempts?: string;
+    parallel?: string;
+    cost?: string;
+    unknown?: UnknownCostPolicy;
+  };
+  /** 저장소 검사 결과는 복원하지 않고 직접 입력한 경로만 보관한다. */
+  repositoryDraft?: { base: string; path: string };
+  /** 편집기를 닫거나 다른 미션으로 이동해도 저장 전 배정을 메모리에 보관한다. */
+  teamEdits?: TeamEdits;
+  /** 편집기를 다시 열어도 같은 배정을 중복 전송하지 않고 저장 결과를 이어받는다. */
+  teamSave?: {
+    status: "editing" | "pending" | "saved" | "failed";
+    confirmed?: Pick<Mission, "id" | "revision" | "policy" | "role_bindings">;
+    error?: MissionUiError;
+  };
   /** Consumed once by the mounted mission header after creation. */
   startRequested: boolean;
   selectedTaskId: string | null;
   selectedRunId: string | null;
+  decisionPanelId: string | null;
   /**
    * 선택을 사용자가 직접 했는가. 자동 선택(실행 중인 Lead·첫 실행 중 할 일)은
    * 사용자 선택을 덮지 않고, 사용자가 고른 뒤에는 자동 선택이 끼어들지 않는다.
    */
   selectedByUser: boolean;
   detailTab: DetailTab;
+  /** 별도 실행 보기의 선택은 미션 본문과 분리해 할 일별로 기억한다. */
+  agentDetailTabs: Record<string, DetailTab>;
   filter: TeamFilter;
   search: string;
+  boardFilter: BoardFilter;
+  boardQuery: string;
   /** Lead pane 비율(0.45..0.7, 기본 0.6 — 05 §1/§7). */
   leadWidthRatio: number;
   /** 오른쪽 목록:상세 높이 비율(기본 0.4 — 05 §7). */
@@ -95,10 +126,14 @@ export function defaultMissionUi(): MissionUiState {
     startRequested: false,
     selectedTaskId: null,
     selectedRunId: null,
+    decisionPanelId: null,
     selectedByUser: false,
     detailTab: "activity",
+    agentDetailTabs: {},
     filter: "all",
     search: "",
+    boardFilter: "all",
+    boardQuery: "",
     leadWidthRatio: LEAD_RATIO_DEFAULT,
     teamListHeightRatio: 0.4,
     narrowView: "lead",
@@ -108,6 +143,37 @@ export function defaultMissionUi(): MissionUiState {
     resultAcks: null,
     focusMessageId: null,
   };
+}
+
+const boardFilters: readonly BoardFilter[] = [
+  "all", "missions.board.hideCompleted", "missions.runState.stopping",
+  "missions.taskStatus.planned", "missions.taskStatus.ready", "missions.taskStatus.starting",
+  "missions.taskStatus.running", "missions.taskStatus.awaitingInput", "missions.taskStatus.awaitingReview",
+  "missions.taskStatus.blocked", "missions.taskStatus.succeeded", "missions.taskStatus.failed",
+  "missions.taskStatus.cancelled", "missions.taskStatus.superseded",
+];
+
+const boardKey = (missionId: string) => `iyagi.mission-board.v1.${missionId}`;
+
+function initialMissionUi(missionId: string): MissionUiState {
+  const ui = defaultMissionUi();
+  try {
+    const raw = localStorage.getItem(boardKey(missionId));
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (typeof saved?.boardQuery === "string") ui.boardQuery = saved.boardQuery;
+      ui.boardFilter = boardFilters.find(filter => filter === saved?.boardFilter) ?? "all";
+    }
+  } catch { /* 저장소 접근 제한 또는 손상된 값은 기본값으로 처리한다. */ }
+  return ui;
+}
+
+function saveBoardView(missionId: string, { boardQuery, boardFilter }: MissionUiState) {
+  try {
+    const key = boardKey(missionId);
+    if (!boardQuery && boardFilter === "all") localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify({ boardQuery, boardFilter }));
+  } catch { /* 저장할 수 없어도 현재 화면의 검색과 필터는 유지한다. */ }
 }
 
 export function clampLeadRatio(ratio: number): number {
@@ -123,19 +189,27 @@ export function defaultRightPane(phase: Phase, missionState: string): RightPane 
 export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   perMission: {},
 
-  getUi: (missionId) => get().perMission[missionId] ?? defaultMissionUi(),
+  getUi: (missionId) => get().perMission[missionId] ?? initialMissionUi(missionId),
 
   patchUi: (missionId, patch) =>
     set((s) => {
-      const current = s.perMission[missionId] ?? defaultMissionUi();
-      return { perMission: { ...s.perMission, [missionId]: { ...current, ...patch } } };
+      const current = s.getUi(missionId);
+      const next = { ...current, ...patch };
+      if (next.boardQuery !== current.boardQuery || next.boardFilter !== current.boardFilter) {
+        saveBoardView(missionId, next);
+      }
+      return { perMission: { ...s.perMission, [missionId]: next } };
     }),
 
   selectTask: (missionId, taskId) => {
-    const current = get().perMission[missionId] ?? defaultMissionUi();
+    const current = get().getUi(missionId);
     // 이미 같은 task가 선택돼 있으면 상태를 그대로 둔다(불필요한 리렌더·
     // 스크럽 방지). 다른 작업을 고르면 실행 기록부터 보여 준다.
-    if (current.selectedTaskId === taskId && current.sheetOpen && current.selectedByUser && current.rightPane === "detail") return;
+    if (current.selectedTaskId === taskId && current.selectedByUser && current.rightPane === "detail") {
+      // 좁은 화면에서 목록을 거쳐 같은 작업으로 돌아오면 보던 상세 탭을 유지한다.
+      if (!current.sheetOpen) get().patchUi(missionId, { sheetOpen: true });
+      return;
+    }
     set({
       perMission: {
         ...get().perMission,
@@ -154,7 +228,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   },
 
   autoSelectTask: (missionId, taskId) => {
-    const current = get().perMission[missionId] ?? defaultMissionUi();
+    const current = get().getUi(missionId);
     if (current.selectedTaskId !== null) return;
     set({
       perMission: {
@@ -165,7 +239,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   },
 
   openTaskDetail: (missionId, taskId) => {
-    const current = get().perMission[missionId] ?? defaultMissionUi();
+    const current = get().getUi(missionId);
     set({
       perMission: {
         ...get().perMission,
@@ -184,13 +258,13 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   },
 
   chooseRightPane: (missionId, pane) => {
-    const current = get().perMission[missionId] ?? defaultMissionUi();
+    const current = get().getUi(missionId);
     if (current.rightPane === pane) return;
     set({ perMission: { ...get().perMission, [missionId]: { ...current, rightPane: pane } } });
   },
 
   observePhase: (missionId, phase) => {
-    const current = get().perMission[missionId] ?? defaultMissionUi();
+    const current = get().getUi(missionId);
     if (current.observedPhase === phase) return;
     const next: MissionUiState = { ...current, observedPhase: phase };
     if (phase === "awaiting_acceptance") {

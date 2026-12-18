@@ -256,19 +256,24 @@ impl Plan {
         report: &mut Report,
         input: &ComposeInput<'_>,
     ) -> Result<Reply, &'static str> {
+        let fields = [
+            &self.completed,
+            &self.remaining,
+            &self.blocker,
+            &self.basis,
+            &self.task,
+            &self.next,
+            &self.evidence,
+        ];
+        if fields.iter().any(|s| s.chars().count() >= 140) {
+            return Err("work plan fields must be under 140 characters");
+        }
         if let Some(key) = key.filter(|s| !s.is_empty()) {
-            if [
-                &self.completed,
-                &self.remaining,
-                &self.blocker,
-                &self.basis,
-                &self.task,
-                &self.next,
-                &self.evidence,
-            ]
-            .iter()
-            .any(|s| s.contains(key))
-                || self.commit_message.as_deref().is_some_and(|s| s.contains(key))
+            if fields.iter().any(|s| s.contains(key))
+                || self
+                    .commit_message
+                    .as_deref()
+                    .is_some_and(|s| s.contains(key))
             {
                 return Err("provider echoed a credential");
             }
@@ -330,14 +335,18 @@ impl Plan {
             && observation.failure.is_none()
             && self.blocker.trim().is_empty()
             && !summary(&self.completed).is_empty()
-            && matches!(reply, Reply::Instruction(_) | Reply::Done(_) | Reply::NoStep)
+            && matches!(
+                reply,
+                Reply::Instruction(_) | Reply::Done(_) | Reply::NoStep
+            )
         {
             let subject = self.commit_message.as_deref().unwrap_or("").trim();
             if crate::automation::commit::valid_message(subject) {
                 report.commit_message = Some(subject.to_owned());
                 if input.full_access && observation.outcome != Outcome::Partial {
                     report.approved_paths = crate::automation::commit::evidenced_paths(
-                        &self.approve_commit_paths, &observation.fresh,
+                        &self.approve_commit_paths,
+                        &observation.fresh,
                     );
                 }
             } else if matches!(reply, Reply::Done(_))

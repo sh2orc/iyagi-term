@@ -10,7 +10,7 @@ import { t } from "../../i18n";
 import { agentModelLabel, isAgentModelProvisional } from "./agentModel";
 import type { McodeStatus } from "./mcodeStatus";
 
-const KNOWN_AGENTS = new Set(["claude", "codex", "opencode", "kimi", "mcode"]);
+const KNOWN_AGENTS = new Set(["claude", "codex", "opencode", "kimi", "mcode", "gemini"]);
 
 /** 서명 테이블이 아는 에이전트 id인가(claude/codex/opencode/kimi/mcode). */
 export function isKnownAgent(id: string): boolean {
@@ -75,9 +75,9 @@ export function paneAgentLabel(
   if (!agent && !status?.model && !status?.effort) return null;
   return agentTitleLabel({
     agent: agent?.agent ?? "mcode",
-    // mcode는 화면에 보이는 값이 정본이다 — 데몬이 아는 값보다 먼저 쓴다.
-    model: status?.model ?? agent?.model ?? null,
-    effort: status?.effort ?? agent?.effort ?? null,
+    // 상태줄의 명시적인 no model은 이전 모델과 effort를 지운다.
+    model: status ? status.model : agent?.model ?? null,
+    effort: status?.model === null ? status.effort : status?.effort ?? agent?.effort ?? null,
     provider: agent?.provider ?? null,
   });
 }
@@ -96,6 +96,7 @@ export function paneStatusLabel(
   // 다른 에이전트가 감지된 pane은 그 에이전트의 배지가 정본이다.
   if (agent && agent.agent !== "mcode") return null;
   const status = pane.mcodeStatus;
+  if (status?.model === null && !status.effort) return null;
   // 화면 상태줄에 값이 없을 때(좁은 pane이라 상태줄이 minimal로 줄었을 때)는 데몬이
   // mcode 자신의 기록에서 읽은 모델·effort로 대신한다 — 추측이 아니라 mcode가 남긴 값이다.
   if (!status?.model && !status?.effort && !agent?.model && !agent?.effort) return null;

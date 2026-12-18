@@ -45,3 +45,48 @@ for (const layout of ["700", "zoom200"] as const) {
     await expect(source.getByTestId("message-replace-open")).toHaveCount(0);
   });
 }
+
+test("후속 지시 저장 응답이 유실돼도 키보드로 같은 요청을 확인하고 저장 안내에서 탐색을 이어간다", async ({ page }) => {
+  await prepare(page);
+  const missionId = await seedAndOpen(page, { agents: 1 });
+  const sourceId = await harnessAddMessage(page, missionId, { role: "user", delivery: "unknown", text: "원래 지시" });
+  const attempts = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const send = client.missionMessage.bind(client);
+    const calls: Parameters<typeof send>[0][] = [];
+    client.missionMessage = async params => {
+      calls.push(structuredClone(params));
+      const result = await send(params);
+      if (calls.length === 1) throw new Error("저장 응답 유실");
+      return result;
+    };
+    return calls;
+  });
+  await page.setViewportSize({ width: 320, height: 667 });
+  await page.getByTestId("toggle-lead").press("Enter");
+  const source = page.locator(`[id="mission-message-${sourceId}"]`);
+  const open = source.getByTestId("message-replace-open");
+  await expect(open).toBeEnabled();
+  await open.press("Enter");
+  const input = source.getByTestId("message-replacement-body");
+  await expect(input).toBeFocused();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText("기록 검토 후 진행");
+  await page.keyboard.press("Tab");
+  const send = source.getByTestId("message-replacement-send");
+  await expect(send).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(source.getByRole("alert")).toContainText("저장 응답 확인 필요");
+  await expect(input).toHaveValue("기록 검토 후 진행");
+  await expect(input).toBeDisabled();
+  await expect(send).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(source.getByTestId("message-replacement-saved")).toBeFocused();
+  await expect(source.getByRole("alert")).toHaveCount(0);
+  const calls = await attempts.jsonValue();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual(calls[0]);
+  await expect(page.getByTestId("message-original-link")).toHaveCount(1);
+  await page.keyboard.press("Shift+Tab");
+  await expect(source.getByTestId("message-replacement-link")).toBeFocused();
+});

@@ -28,6 +28,7 @@ import type { AutoContinueState } from "../../generated/AutoContinueState";
 import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { MissionOutline, OutlineRequest } from "../missions/outline";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
 import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
 import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
@@ -160,6 +161,10 @@ export type { AutomationRuleSnapshot, AutomationListResult as AutomationRuleList
  * missing fields.
  */
 export interface RpcErrorDetails {
+  /** Required limits rejected before managed workload admission. */
+  missing?: ("memory_max_bytes" | "cpu_max_cores" | "pids_max")[];
+  /** The remote host is temporarily refusing this device's hello. */
+  temporarily_blocked?: boolean;
   /** Present on REVISION_CONFLICT: the current revision. */
   current_revision?: string;
   /** Machine-readable reason slug (e.g. unsupported capability reason). */
@@ -170,6 +175,12 @@ export interface RpcErrorDetails {
   decision_id?: string;
   /** Present on `credential_*` reasons: the OS status code the credential store returned. */
   os_status?: number;
+}
+
+/** Only for errors returned by automation.ai.outline. */
+export function isOutlineUnsupportedError(error: { code: string; message: string }): boolean {
+  return error.code === "METHOD_NOT_FOUND" || (error.code === "INVALID_ARGUMENT" &&
+    (error.message === 'unknown method "automation.ai.outline"' || error.message === "unknown method automation.ai.outline"));
 }
 
 /**
@@ -478,7 +489,14 @@ export interface PairingOffer {
   host_name: string;
 }
 
+export interface MissionQueueTarget {
+  mission_id: string;
+  task_id: string;
+}
+
 export interface HostInfo {
+  /** Last dispatch pass, one-based among queued mission tasks. Absent without a ticket. */
+  mission_queue_v1?: { position: number; total: number };
   host_name: string;
   os: string;
   arch: string;
@@ -491,7 +509,16 @@ export interface HostInfo {
   /** Ledger commitments, including reservations held by surviving descendants. */
   /** `active`/`concurrency`: the daemon's managed_concurrency check (newer daemons). */
   /** `cpu_slot_capacity`: its CPU slot limit, from the CPUs it may use (newer daemons). */
-  reservation_placement_v1?: { reservation_bytes: string; cpu_slots: number; active?: number; concurrency?: number; cpu_slot_capacity?: number };
+  reservation_placement_v1?: {
+    reservation_bytes: string;
+    cpu_slots: number;
+    active?: number;
+    concurrency?: number;
+    cpu_slot_capacity?: number;
+    /** Reported together when host.info has a total memory sample. */
+    host_reserve_bytes?: string;
+    managed_budget_bytes?: string;
+  };
 }
 
 export interface DaemonClient {
@@ -523,7 +550,7 @@ export interface DaemonClient {
   remotePairCancel?(expiresAtMs: number): Promise<void>;
   remoteDevices?(): Promise<RemoteDevice[]>;
   remoteRevoke?(deviceId: string): Promise<boolean>;
-  hostInfo?(): Promise<HostInfo>;
+  hostInfo?(target?: MissionQueueTarget): Promise<HostInfo>;
   hostListShells?(): Promise<DetectedShell[]>;
   hostLocateProgram?(name: string): Promise<string | null>;
   hostGitBranch?(cwd: string): Promise<{ name: string; detached: boolean; top_level?: string | null } | null>;
@@ -660,6 +687,9 @@ export interface DaemonClient {
   automationAiClear(params?: AutomationAiClearParams): Promise<AutomationAiConfigResult>;
   /** 저장된 연결로 짧게 불러 본다(`automation.ai.test` — 최대 30초쯤 걸린다). */
   automationAiTest(): Promise<AutomationAiTestResult>;
+  /** 현재 데몬이 개요 RPC를 명시적으로 거부했을 때만 참이다. */
+  readonly outlineUnsupported?: boolean;
+  missionOutline?(params: OutlineRequest, signal?: AbortSignal): Promise<MissionOutline>;
   /**
    * 이 주소에서 고를 수 있는 모델(`automation.ai.models` — OpenAI 호환 `/models`). 저장하지
    * 않는다. `api_key`가 없으면 같은 API 주소의 키를 쓰고, ""면 키 없이 부른다.
@@ -680,7 +710,7 @@ export interface DaemonClient {
   gatewaySetPolicy(params: GatewayPolicyParams): Promise<GatewayPolicy>;
   summaryList?(params?: SummaryListParams): Promise<SummaryListResult>;
   summarySet?(sessionId: string, enabled: boolean): Promise<SummaryRecord>;
-  summaryRunNow?(sessionId: string): Promise<SummaryRecord>;
+  summaryRunNow?(sessionId: string, signal?: AbortSignal): Promise<SummaryRecord>;
   /**
    * A person's reviewed draft, written only while the terminal shows nothing
    * newer than `expected_output_seq`. Every error except INPUT_OUTCOME_UNKNOWN
@@ -760,6 +790,8 @@ export interface DaemonClient {
 
 /** Narrow client surface the session pipeline depends on (test seam). */
 export interface PipelineClient {
+  /** Pin the reviewed connection while a draft waits for earlier terminal input. */
+  draftConnectionGuard?(): () => boolean;
   sessionAttach(params: AttachParams): Promise<AttachResult>;
   sessionInput(params: InputParams): Promise<InputResult>;
   summaryDraftSend?(params: SummaryDraftSendParams): Promise<InputResult>;

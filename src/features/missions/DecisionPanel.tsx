@@ -12,7 +12,8 @@
  * - 낭독(aria-live)은 배너가 맡는다 — 패널은 낭독 영역을 만들지 않는다.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Decision } from "../../generated/Decision";
@@ -22,6 +23,7 @@ import type { Role } from "../../generated/Role";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
+import { authRecoveryHint } from "./authRecovery";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { uploadTextArtifact } from "./artifactUpload";
 import { getMissionClient } from "./clientAccess";
@@ -43,6 +45,7 @@ export interface DecisionPanelProps {
   /** obsolete 안내의 이동 대상(현재 open decision). */
   currentDecisionId: string | null;
   onJumpToCurrent: () => void;
+  onAnsweredFocus?: () => void;
   /** 영향 작업 제목을 누르면 해당 할 일을 연다(MissionPage가 연결). */
   onOpenTask?: (taskId: string) => void;
 }
@@ -187,8 +190,25 @@ function firstLine(text: string | null): string | null {
 
 type TextMode = "answer" | "revise" | "instruction" | null;
 
-// 보내기 전 답변 초안(결정별, 메모리만) — 배너를 접거나 앱 탭을 오가 패널이 다시 그려져도 친 글이 남는다.
-const answerDrafts = new Map<string, string>();
+// 패널을 닫았다 다시 열어도 결정별 초안과 진행 중인 전송 결과를 함께 유지한다.
+type AnswerState = {
+  text: string;
+  busy: boolean;
+  error: MissionUiError | null;
+  lastAnswer: { optionId: string | null; withText: boolean } | null;
+};
+const emptyAnswer: AnswerState = { text: "", busy: false, error: null, lastAnswer: null };
+const useAnswers = create<Map<string, AnswerState>>(() => new Map());
+
+function updateAnswer(id: string, patch: Partial<AnswerState>) {
+  useAnswers.setState((current) => {
+    const entry = { ...(current.get(id) ?? emptyAnswer), ...patch };
+    const next = new Map(current);
+    if (entry.busy || entry.text || entry.error) next.set(id, entry);
+    else next.delete(id);
+    return next;
+  }, true);
+}
 
 export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const { t, language } = useI18n();
@@ -199,23 +219,17 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const approval = decision.kind === "approval" ? approvalText(question.text)?.trim() : null;
   const fileChange = fileChangeRequest(approval);
   const approvalUnavailable = decision.kind === "approval" && (!approval || fileChange?.details_available === false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<MissionUiError | null>(null);
-  const [text, setTextState] = useState(() => answerDrafts.get(decision.id) ?? "");
-  const setText = (value: string) => {
-    if (value) answerDrafts.set(decision.id, value);
-    else answerDrafts.delete(decision.id);
-    setTextState(value);
-  };
+  const { text, busy, error, lastAnswer } = useAnswers((state) => state.get(decision.id) ?? emptyAnswer);
   /** option = change_model 선택지(재배정 후 답변), remedy = 실패 결정의 모델 변경(재배정+재시도). */
   const [pickerMode, setPickerMode] = useState<"option" | "remedy" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const composingRef = useRef(false);
+  const limitsTrigger = useRef<HTMLButtonElement>(null);
   const limitsRef = useRef<HTMLDivElement | null>(null);
-  const lastAnswer = useRef<{ optionId: string | null; withText: boolean } | null>(null);
   // 보내는 동안 보내기·선택지 단추가 비활성이 되어 브라우저가 초점을 뺀다 — 끝나고 단추가 남아 있으면(실패) 그리로 돌려준다.
   const answerFocus = useRef<HTMLElement | null>(null);
+  const conflictProgress = useRef<HTMLSpanElement>(null);
   const panelRef = useRef<HTMLElement | null>(null);
 
   const obsolete = decision.state === "obsolete";
@@ -234,7 +248,19 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const run: Run | null = useMissionStore((s) => (decision.requesting_run_id ? s.runs[decision.requesting_run_id] ?? null : null));
   const integrationRecovery = reconciled && task != null && isInternalIntegration(task);
   const limitCode = decisionLimitCode(decision, affected, question.text);
-  const proposal = plan ? parsePlanProposal(question.text) : null;
+  const proposal = useMemo(() => plan ? parsePlanProposal(question.text) : null, [plan, question.text]);
+  const planTitles = useMemo(() => {
+    if (!proposal || (!proposal.retire.length && !proposal.tasks.some(task => task.dependsOn.length))) return null;
+    const titles = new Map<string, string>();
+    // 선행·제외 작업은 제안에 나온 첫 제목을 우선하고 나머지만 현재 작업에서 찾는다.
+    for (const { id, title } of proposal.tasks) {
+      if (!titles.has(id)) titles.set(id, title);
+    }
+    for (const { id, title } of storeTasks) {
+      if (!titles.has(id)) titles.set(id, title);
+    }
+    return titles;
+  }, [proposal, storeTasks]);
   const rationale = useArtifactText(proposal?.rationaleRef ?? null);
   const failureResult = useArtifactText(failure && run ? run.result_ref : null);
   const failureLine = failure ? firstLine(failureResult.text) : null;
@@ -256,13 +282,17 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const trimmed = text.trim();
   const tooLarge = new TextEncoder().encode(trimmed).byteLength > DECISION_ANSWER_MAX_BYTES;
   const freeAnswerDisabled = busy || closed || productQuestionUnavailable || !trimmed || tooLarge;
+  const retryDisabled = (noOptions && freeAnswerDisabled) || (lastAnswer?.withText && tooLarge);
   const failureCode = failure ? run?.failure_code ?? null : null;
   const canChangeModel = !closed && task !== null && task.kind !== "verify"
     && (hasOption("change_model") || (failureCode !== null && MODEL_FAILURES.includes(failureCode)));
   const pickerAction = task?.state === "failed" || task?.state === "cancelled" ? "retry" : "reassign";
 
   useEffect(() => {
-    if (limitsOpen) limitsRef.current?.scrollIntoView?.({ block: "nearest" });
+    if (!limitsOpen) return;
+    limitsRef.current?.scrollIntoView?.({ block: "nearest" });
+    // 편집기가 여는 버튼보다 앞에 있어 Tab으로 건너뛰지 않도록 한다.
+    limitsRef.current?.querySelector<HTMLElement>("input:enabled, button:enabled")?.focus();
   }, [limitsOpen]);
 
   // ---------------------------------------------------------------- 상황 1문장
@@ -328,17 +358,17 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
 
   // ---------------------------------------------------------------- 전송
   const answer = async (optionId: string | null, withText: boolean) => {
-    if (optionId === null && freeAnswerDisabled) return;
+    if ((optionId === null && freeAnswerDisabled) || (withText && tooLarge)) return;
     if (productQuestionUnavailable || (optionId === "accept" && approvalUnavailable)) return;
-    lastAnswer.current = { optionId, withText };
+    if (useAnswers.getState().get(decision.id)?.busy) return;
+    const attempt = { optionId, withText };
     const client = getMissionClient();
     if (!client) {
-      setError(missionError(t, new Error(t("missions.sync.noClient"))));
+      updateAnswer(decision.id, { error: missionError(t, new Error(t("missions.sync.noClient"))), lastAnswer: attempt });
       return;
     }
     answerFocus.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-    setBusy(true);
-    setError(null);
+    updateAnswer(decision.id, { busy: true, error: null, lastAnswer: null });
     try {
       // 본문은 한 번만 올린다 — CAS 재시도는 같은 불변 artifact를 다시 가리킨다.
       const answerRef = withText && trimmed ? await uploadTextArtifact(client, trimmed, { missionId: props.mission.id }) : null;
@@ -354,23 +384,33 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           answer_ref: answerRef,
         });
       });
-      if (withText) setText("");
+      updateAnswer(decision.id, { busy: false, ...(withText ? { text: "" } : {}) });
     } catch (cause) {
-      setError(missionError(t, cause));
-    } finally {
-      setBusy(false);
+      updateAnswer(decision.id, { busy: false, error: missionError(t, cause), lastAnswer: attempt });
     }
   };
 
   useEffect(() => {
     const target = answerFocus.current;
-    if (busy || !target) return;
+    if (!target) return;
+    if (decision.state === "answered") {
+      answerFocus.current = null;
+      if (document.activeElement === document.body || panelRef.current?.contains(document.activeElement)) {
+        props.onAnsweredFocus?.();
+      }
+      return;
+    }
+    if (busy) {
+      if (document.activeElement === document.body || document.activeElement === target) conflictProgress.current?.focus();
+      return;
+    }
+    if (!error) return;
     answerFocus.current = null;
     if (document.activeElement !== null && document.activeElement !== document.body) return;
     // 오류 알림의 다시 시도는 보내는 동안 알림째 사라진다 — 또 실패하면 새 알림의 행동 단추로 옮긴다.
     (target.isConnected ? target
       : panelRef.current?.querySelector<HTMLElement>('[data-testid="decision-footer"] > [data-testid="mission-error"] [data-testid="mission-error-action"]'))?.focus();
-  }, [busy]);
+  }, [busy, error, decision.state, props.onAnsweredFocus]);
 
   const chooseOption = (option: DecisionOption) => {
     if (option.id === "change_model" && task) {
@@ -406,8 +446,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   };
 
   const openSettings = () => useWorkbenchStore.getState().openSettings("missions");
-  const titleOf = (id: string) => proposal?.tasks.find((candidate) => candidate.id === id)?.title
-    ?? storeTasks.find((candidate) => candidate.id === id)?.title ?? null;
+  const titleOf = (id: string) => planTitles?.get(id) ?? null;
   const resetAt = run?.rate_limit ? new Date(Number(run.rate_limit.resets_at_unix_ms)) : null;
   const resetText = resetAt && Number.isFinite(resetAt.getTime()) ? resetAt.toLocaleString(language) : t("missions.quota.unknownReset");
 
@@ -463,7 +502,11 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           ) : null}
         </div>
       ) : null}
-      {loginOpen ? <p className="muted" data-testid="decision-login-text">{t("missions.error.loginHelp")}</p> : null}
+      {loginOpen ? (
+        <p className="muted" data-testid="decision-login-text">
+          {run?.binding_snapshot ? authRecoveryHint(run.binding_snapshot, language) : t("missions.error.loginHelp")}
+        </p>
+      ) : null}
 
       {providerBlocked && blockedInfo ? (
         <div data-testid="decision-blocked">
@@ -480,7 +523,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       {reconciled ? <RecoveryCoverageNotice run={run} /> : null}
       {fileChange ? <FileChangeApproval request={fileChange} /> : null}
       {paths.length > 0 ? (
-        <div className="mission-conflict-paths" data-testid="integration-conflict-paths">
+        <div className="mission-conflict-paths" data-testid="integration-conflict-paths"
+          tabIndex={0} role="region" aria-label={t("missions.integration.paths")}>
           <strong>{t("missions.integration.paths")}</strong>
           <ul>{paths.map((path, index) => <li key={index}><code>{path}</code></li>)}</ul>
         </div>
@@ -543,16 +587,18 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       ) : null}
 
       {textMode ? (
-        <label className="mission-decision-text">
-          <span>{t(textMode === "answer" ? "missions.decision.text.answer" : textMode === "instruction" ? "missions.decision.text.instruction" : "missions.decision.text.revise")}</span>
+        <div className="mission-decision-text">
+          <label htmlFor={`decision-text-${decision.id}`}>{t(textMode === "answer" ? "missions.decision.text.answer" : textMode === "instruction" ? "missions.decision.text.instruction" : "missions.decision.text.revise")}</label>
           <textarea
+            id={`decision-text-${decision.id}`}
+            aria-describedby={tooLarge || (textMode === "answer" && !trimmed) ? `decision-hint-${decision.id}` : undefined}
             value={text}
             rows={3}
             // 보내는 동안은 읽기 전용만 — disabled면 브라우저가 초점을 빼서 Ctrl+Enter로 보낸 뒤 이어 쓰거나 다시 보낼 수 없었다.
             readOnly={busy}
             placeholder={t("missions.decision.text.placeholder")}
             data-testid="decision-text"
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => updateAnswer(decision.id, { text: event.target.value })}
             onCompositionStart={() => { composingRef.current = true; }}
             onCompositionEnd={() => { composingRef.current = false; }}
             onBlur={() => { composingRef.current = false; }}
@@ -561,19 +607,19 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
               if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
               if (composingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               event.preventDefault();
-              submitText();
+              if (!event.repeat) submitText();
             }}
           />
-          {tooLarge ? <span className="mission-area-error">{t("missions.error.reason.answerTooLarge")}</span> : null}
+          {tooLarge ? <span id={`decision-hint-${decision.id}`} className="mission-area-error">{t("missions.error.reason.answerTooLarge")}</span> : null}
           {textMode === "answer" ? (
             <span>
               <button type="button" className="primary" disabled={freeAnswerDisabled} onClick={() => void answer(null, true)} data-testid="decision-text-send">
                 {t(busy ? "missions.decision.pending" : "missions.decision.text.send")}
               </button>
-              {!trimmed ? <span className="muted"> {t("missions.decision.text.required")}</span> : null}
+              {!trimmed ? <span id={`decision-hint-${decision.id}`} className="muted"> {t("missions.decision.text.required")}</span> : null}
             </span>
           ) : null}
-        </label>
+        </div>
       ) : null}
 
       {pickerMode !== null && task ? (
@@ -587,11 +633,17 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       ) : null}
       {limitsOpen && !closed ? (
         <div ref={limitsRef}>
-          <PolicyLimitsEditor key={decision.id} mission={props.mission} onClose={() => setLimitsOpen(false)} />
+          <PolicyLimitsEditor key={decision.id} mission={props.mission} onClose={() => {
+            setLimitsOpen(false);
+            limitsTrigger.current?.focus();
+          }} />
         </div>
       ) : null}
 
       <div className="mission-decision-footer" data-testid="decision-footer">
+        {integrationConflict && busy && (
+          <span ref={conflictProgress} role="status" tabIndex={-1}>{t("missions.decision.pending")}</span>
+        )}
         {decision.options.length > 0 || (limitDecision && !hasAdjustOption && !closed) ? (
           <div className="mission-decision-options">
             {decision.options.map((option) => {
@@ -600,6 +652,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
                 <div className="mission-decision-option" key={option.id}>
                   <button
                     type="button"
+                    ref={option.id === "adjust_limits" ? limitsTrigger : undefined}
                     disabled={optionDisabled(option)}
                     aria-describedby={effectId}
                     data-testid="decision-option"
@@ -616,6 +669,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
               <div className="mission-decision-option">
                 <button
                   type="button"
+                  ref={limitsTrigger}
                   aria-expanded={limitsOpen}
                   aria-describedby={`decision-effect-${decision.id}-limits`}
                   data-testid="decision-adjust-limits"
@@ -640,14 +694,13 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             ) : null}
           </p>
         ) : null}
-        {error ? (
+        {error && !closed ? (
           <MissionErrorNotice
-            error={error.action === "retry" && noOptions && freeAnswerDisabled
+            error={error.action === "retry" && retryDisabled
               ? { ...error, action: null }
               : withSupportedActions(error, task ? ["resync", "open_settings", "retry", "change_model"] : ["resync", "open_settings", "retry"])}
-            onRetry={() => {
-              const last = lastAnswer.current;
-              if (last) void answer(last.optionId, last.withText);
+            onRetry={retryDisabled ? undefined : () => {
+              if (lastAnswer) void answer(lastAnswer.optionId, lastAnswer.withText);
             }}
             onAction={(action) => {
               if (action === "resync") void useMissionStore.getState().syncMission(props.mission.id);

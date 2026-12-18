@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MockDaemonClient } from "../src/features/daemon/mockClient";
 import { TerminalRegistry, type FitAddonLike, type RegistryDom, type TerminalLike } from "../src/features/terminal/registry";
 import { encodeWorkspace, decodeWorkspace } from "../src/store/workspaceStorage";
+import { TerminalProjects } from "../src/store/terminalProjects";
 import { SessionController, groupOrphansByCwd } from "../src/features/terminal/sessionController";
 import { inputIssueOf, setInputIssue } from "../src/features/terminal/inputHealth";
 import { leafCount } from "../src/features/terminal/splitTree";
@@ -514,6 +515,31 @@ describe("controller end-to-end (mock daemon)", () => {
     }
   });
 
+  it("일괄 종료를 기다리는 같은 view에 새 세션이 배정되면 새 작업을 종료하지 않는다", async () => {
+    const { mock, controller, registry, detachSpy } = makeStack();
+    const cancel = vi.spyOn(mock, "workloadCancel");
+    try {
+      controller.start();
+      for (let i = 0; i < 4; i++) controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes).filter(p => p.phase === "live")).toHaveLength(4));
+      const panes = Object.values(useWorkbenchStore.getState().panes);
+      const fourth = panes[3];
+      const closing = controller.confirmClosePanes(panes.map(p => p.leafId), true);
+      // 앞의 세 창이 종료 중인 동안 같은 화면에 다른 작업이 연결된다.
+      vi.spyOn(mock, "sessionFocus").mockResolvedValue({ focused_session_ids: ["new-session"] });
+      useWorkbenchStore.getState().paneSessionAssigned(fourth.leafId, "new-session", "new-work");
+      await closing;
+
+      expect(cancel.mock.calls.map(([params]) => params.workload_id)).toEqual(panes.slice(0, 3).map(p => p.workloadId));
+      expect(detachSpy.mock.calls.map(([params]) => params.session_id)).not.toContain("new-session");
+      expect(useWorkbenchStore.getState().panes[fourth.leafId]).toMatchObject({
+        viewId: fourth.viewId, sessionId: "new-session", workloadId: "new-work",
+      });
+    } finally {
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
   it("일괄 종료에 같은 pane이 중복되어도 작업 종료 요청은 한 번만 보낸다", async () => {
     const { mock, controller, registry, detachSpy } = makeStack();
     const cancel = vi.spyOn(mock, "workloadCancel");
@@ -526,6 +552,39 @@ describe("controller end-to-end (mock daemon)", () => {
       expect(detachSpy).toHaveBeenCalledTimes(1);
       expect(cancel).toHaveBeenCalledTimes(1);
     } finally {
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it("closes the actual last-pane tab when a terminating pane moves to a new tab", async () => {
+    const { mock, controller, registry } = makeStack();
+    const { started, release } = holdNextDetach(mock);
+    let closing: Promise<void> | undefined;
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const original = useWorkbenchStore.getState();
+      const survivor = original.panes[original.focusedLeafId!];
+      expect(controller.splitFocused("row")).toBe(true);
+      const target = useWorkbenchStore.getState().focusedLeafId!;
+      await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[target]?.phase).toBe("live"));
+      closing = controller.confirmClosePanes([target], true);
+      await started;
+      expect(controller.detachPaneToNewTab(target)).toBe(true);
+      expect(useWorkbenchStore.getState().activeTabId).not.toBe(original.activeTabId);
+      release();
+      await closing;
+
+      const state = useWorkbenchStore.getState();
+      expect(state.tabs.map(tab => tab.id)).toEqual([original.activeTabId]);
+      expect(state.activeTabId).toBe(original.activeTabId);
+      expect(state.focusedLeafId).toBe(survivor.leafId);
+      expect(state.panes[target]).toBeUndefined();
+      expect(state.panes[survivor.leafId]).toMatchObject({ phase: "live", sessionId: survivor.sessionId });
+    } finally {
+      release();
+      await closing;
       controller.stop(); registry.disposeAll(); mock.dispose();
     }
   });
@@ -620,6 +679,33 @@ describe("controller end-to-end (mock daemon)", () => {
       controller.stop(); registry.disposeAll(); mock.dispose();
     }
   });
+
+  it.each([{ workloadId: "replacement" }, { hostId: "another-host" }])(
+    "연결 해제 응답을 기다리다 종료 대상이 바뀌면 화면을 유지한다 (%j)", async change => {
+      const { mock, controller, registry, terminals } = makeStack();
+      controller.start();
+      const { started, release } = holdNextDetach(mock);
+      let closing: Promise<void> | undefined;
+      try {
+        controller.newTerminal();
+        await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+        const [pane] = Object.values(useWorkbenchStore.getState().panes);
+        closing = controller.closePane(pane.leafId, true);
+        await started;
+        useWorkbenchStore.setState(state => ({
+          panes: { ...state.panes, [pane.leafId]: { ...state.panes[pane.leafId], ...change } },
+        }));
+        release();
+        await closing;
+        expect(useWorkbenchStore.getState().panes[pane.leafId]).toMatchObject({ viewId: pane.viewId, ...change });
+        expect(terminals[0].disposed).toBe(false);
+      } finally {
+        release();
+        await closing;
+        controller.stop(); registry.disposeAll(); mock.dispose();
+      }
+    },
+  );
 
   it("keeps a pane reattached while an earlier terminating close is pending", async () => {
     const { mock, controller, registry, detachSpy } = makeStack();
@@ -951,6 +1037,41 @@ describe("controller end-to-end (mock daemon)", () => {
     expect(["STARTING", "RUNNING"]).toContain(survivor?.state);
 
     mock.dispose();
+  });
+
+  it.each([true, false])("honors a tab close during launch when another host shares the workload ID (terminate: %s)", async terminate => {
+    const { mock, controller, registry, launchSpy } = makeStack();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    launchSpy.mockImplementationOnce(async request => {
+      const result = await MockDaemonClient.prototype.workloadLaunch.call(mock, request);
+      await gate;
+      return result;
+    });
+    try {
+      controller.newTerminal();
+      await vi.waitFor(() => expect(launchSpy).toHaveBeenCalledOnce());
+      const [local] = (await mock.systemSnapshot()).workloads;
+      const remote = { ...local, hostId: "remote", session_id: "other-session" };
+      useWorkbenchStore.setState({ workloads: [remote, local] });
+      const { panes, activeTabId } = useWorkbenchStore.getState();
+      await controller.confirmClosePanes(Object.keys(panes), terminate, activeTabId!);
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      release();
+      if (!terminate) {
+        const state = controller as unknown as { workloadSession: Map<string, string> };
+        await vi.waitFor(() => expect(state.workloadSession.get(local.workload_id)).toBe(local.session_id));
+      }
+      await vi.waitFor(async () => {
+        const [workload] = (await mock.systemSnapshot()).workloads;
+        expect(workload.state).toBe(terminate ? "CANCELLED" : "RUNNING");
+      });
+    } finally {
+      release();
+      controller.dispose();
+      registry.disposeAll();
+      mock.dispose();
+    }
   });
 
   it("keeps a pending launch alive when closing only its pane", async () => {
@@ -1548,6 +1669,87 @@ describe("복원 시 고아 세션 cwd별 묶기(04-ui §2-5)", () => {
     mock.dispose();
   });
 
+  it.each([true, false])("프로젝트 복원 중 선택한 탭과 입력 대상은 새 배치에 남아 있을 때만 유지한다 (존재: %s)", async retained => {
+    const { mock, registry, controller: seed } = makeStack();
+    const projects = new TerminalProjects(mock);
+    const controller = new SessionController({ client: mock, registry, platform: "windows", projects });
+    vi.spyOn(projects, "watch").mockImplementation(() => {});
+    try {
+      seed.start();
+      const selected = seed.newTab();
+      seed.newTerminal();
+      const leaf = useWorkbenchStore.getState().focusedLeafId!;
+      await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[leaf].phase).toBe("live"));
+      const original = seed.newTab();
+      seed.stop();
+      const recovered = decodeWorkspace(encodeWorkspace(useWorkbenchStore.getState()))!;
+      recovered.tabs.find(tab => tab.id === original)!.title = "복원된 배치";
+      if (!retained) {
+        recovered.tabs = recovered.tabs.filter(tab => tab.id !== selected);
+        delete recovered.panes[leaf];
+        // 빠진 세션은 다른 프로젝트가 사용하므로 이 배치에 다시 붙이지 않는다.
+        vi.spyOn(projects, "unclaimed").mockResolvedValue(new Set<string>());
+      }
+      vi.spyOn(projects, "prepare").mockResolvedValue(recovered);
+      controller.start();
+      const restore = controller.restoreWorkspace();
+      useWorkbenchStore.getState().setActiveTab(selected);
+      await restore;
+      const state = useWorkbenchStore.getState();
+      expect(state.tabs.find(tab => tab.id === original)?.title).toBe("복원된 배치");
+      expect(state.activeTabId).toBe(retained ? selected : original);
+      expect(state.focusedLeafId).toBe(retained ? leaf : null);
+    } finally {
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it.each(["empty", "live"])("프로젝트 확인 중 이전 탭을 닫아도 새 탭과 입력 대상을 유지한다 (%s)", async kind => {
+    const { mock, registry, controller: seed, launchSpy } = makeStack();
+    const projects = new TerminalProjects(mock);
+    const controller = new SessionController({ client: mock, registry, platform: "windows", projects });
+    vi.spyOn(projects, "prepare").mockResolvedValue(undefined);
+    vi.spyOn(projects, "watch").mockImplementation(() => {});
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const lookup = vi.spyOn(projects, "unclaimed").mockImplementation(async keys => {
+      await gate;
+      return new Set(keys);
+    });
+    try {
+      seed.start();
+      seed.newTerminal();
+      const leaf = useWorkbenchStore.getState().focusedLeafId!;
+      await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[leaf].phase).toBe("live"));
+      const detachedSession = useWorkbenchStore.getState().panes[leaf].sessionId;
+      seed.stop();
+      resetStore();
+      controller.start();
+      const previous = controller.newTab();
+      const restore = controller.restoreWorkspace();
+      await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+      const selected = controller.newTab();
+      if (kind === "live") expect(controller.newTerminal()).toBe(true);
+      const focused = useWorkbenchStore.getState().focusedLeafId;
+      if (focused) await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[focused].phase).toBe("live"));
+      const selectedSession = focused ? useWorkbenchStore.getState().panes[focused].sessionId : null;
+      await controller.confirmClosePanes([], false, previous);
+      release();
+      await restore;
+
+      const state = useWorkbenchStore.getState();
+      expect(state.tabs.map(tab => tab.id)).not.toContain(previous);
+      expect(state.activeTabId).toBe(selected);
+      expect(state.focusedLeafId).toBe(focused);
+      if (focused) expect(state.panes[focused]).toMatchObject({ phase: "live", sessionId: selectedSession });
+      expect(Object.values(state.panes).find(p => p.sessionId === detachedSession)?.phase).toBe("live");
+      expect(launchSpy).toHaveBeenCalledTimes(kind === "live" ? 2 : 1);
+    } finally {
+      release();
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
   it("does not adopt a terminal opened during startup restore as a second pane", async () => {
     const { mock, registry, controller, launchSpy } = makeStack();
     // The daemon starts the shell and reports it at once; the pane learns its
@@ -1584,6 +1786,8 @@ describe("복원 시 고아 세션 cwd별 묶기(04-ui §2-5)", () => {
 });
 
 describe("attach to an already-attached session", () => {
+  beforeEach(resetStore);
+
   it("focuses the existing pane instead of opening a second view that would freeze the first", async () => {
     const { mock, controller, registry } = makeStack();
     controller.start(); controller.newTerminal();

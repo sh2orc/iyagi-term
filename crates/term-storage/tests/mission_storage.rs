@@ -763,14 +763,22 @@ fn mission_list_paginates_by_updated_at_desc() {
                 adopt_staged_artifacts: Vec::new(),
             })
             .unwrap();
+        if ids.len() == 2 {
+            let (full, next) = storage.mission_list(None, 2, false).unwrap();
+            assert_eq!(full.len(), 2);
+            assert!(next.is_none(), "a full final page has no continuation");
+        }
     }
     let (page1, next) = storage.mission_list(None, 2, false).unwrap();
     assert_eq!(page1.len(), 2);
     assert!(next.is_some());
     // newest first: updated_at 00:00:02 before 00:00:01
     assert!(page1[0].updated_at > page1[1].updated_at);
+    assert_eq!(page1[0].id, ids[2]);
+    assert_eq!(page1[1].id, ids[1]);
     let (page2, next2) = storage.mission_list(next, 2, false).unwrap();
     assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].id, ids[0]);
     assert!(next2.is_none());
     assert_ne!(page2[0].id, page1[0].id);
     assert_ne!(page2[0].id, page1[1].id);

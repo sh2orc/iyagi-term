@@ -16,6 +16,14 @@ describe("shell color environment", () => {
     expect(terminalDisplayTitle(`${prefix}/Users/A User/bin/zsh -l`)).toBe("zsh");
     expect(terminalDisplayTitle("/bin/bash /tmp/jobs/start.sh")).toBe("/bin/bash /tmp/jobs/start.sh");
   });
+  it("shows the shell found on PATH instead of its script argument", () => {
+    const launch = cleanShellCommand("darwin", { program: "bash", argv: ["/tmp/jobs/start.sh"] });
+    expect(terminalDisplayTitle([launch.program, ...launch.argv].join(" "))).toBe("bash");
+    const prefix = "env -u NO_COLOR -u FORCE_COLOR -u CLICOLOR -u CLICOLOR_FORCE ";
+    expect(terminalDisplayTitle(prefix + "zsh init.zsh")).toBe("zsh");
+    expect(terminalDisplayTitle(prefix + "bash-tools/bin/custom -i")).toBe("custom");
+    expect(terminalDisplayTitle("bash /tmp/jobs/start.sh")).toBe("bash /tmp/jobs/start.sh");
+  });
   it.skipIf(process.platform === "win32")("removes conflicting colors even when an older daemon passes them on", () => {
     const command = cleanShellCommand("darwin", { program: process.execPath, argv: ["-e", "console.log(JSON.stringify([process.env.NO_COLOR,process.env.FORCE_COLOR,process.env.CLICOLOR,process.env.CLICOLOR_FORCE]))"] });
     const output = execFileSync(command.program, command.argv, {

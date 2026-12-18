@@ -18,7 +18,7 @@ export interface ShortcutHint {
   keys: readonly string[];
   /** 이 조합을 눌렀을 때의 이벤트 — 시험이 mapShortcut으로 되짚는다. */
   event: KeyEventLike;
-  /** macOS Cmd+C처럼 선택이 있어야 발동하는 동작. */
+  /** 키 조합이 인식되어도 실제 동작에 선택 영역이 필요한 경우. */
   requiresSelection?: boolean;
 }
 
@@ -80,7 +80,7 @@ const OTHER: readonly Combo[] = [
   { action: "new-mission", code: "KeyM", keyLabel: "M", shift: true },
   { action: "resume-all", code: "KeyR", keyLabel: "R", shift: true },
   { action: "next-awaiting", code: "KeyJ", keyLabel: "J", shift: true },
-  { action: "copy", code: "KeyC", keyLabel: "C", shift: true },
+  { action: "copy", code: "KeyC", keyLabel: "C", shift: true, requiresSelection: true },
   { action: "paste", code: "KeyV", keyLabel: "V", shift: true },
   { action: "search", code: "KeyF", keyLabel: "F", shift: true },
   { action: "zoom-in", code: "Equal", keyLabel: "=" },

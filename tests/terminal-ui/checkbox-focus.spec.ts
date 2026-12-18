@@ -24,7 +24,7 @@ async function seedAndOpenFromList(page: Page, title: string, stage: (missionId:
   const missionId = await page.evaluate((title) => window.__mockDaemon!.seedMission({ title, agents: 1 }), title);
   await stage(missionId);
   await page.getByTestId("mission-list-button").click();
-  await page.getByRole("dialog", { name: "AI 작업 목록" }).getByRole("button", { name: new RegExp(title) }).click();
+  await page.getByRole("dialog", { name: "AI 작업 목록" }).locator(".mission-list-open").filter({ hasText: title }).click();
   await expect(page.getByTestId("mission-page").getByRole("heading", { name: title })).toBeVisible();
 }
 

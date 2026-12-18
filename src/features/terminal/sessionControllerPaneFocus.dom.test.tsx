@@ -5,6 +5,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
+import type { HostClientManager } from "../bridge/hostClients";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type TerminalLike } from "./registry";
@@ -42,7 +43,7 @@ function pane(leafId: string): PaneMeta {
 let host: HTMLElement;
 const focused: string[] = [];
 
-function setup() {
+function setup(client = pendingClient(), hosts?: HostClientManager) {
   focused.length = 0;
   // 화면에 그려진 창들 — 사각형은 브라우저처럼 요소에서 읽는다.
   host = document.body.appendChild(document.createElement("div"));
@@ -78,7 +79,7 @@ function setup() {
     activeTabId: "tab-1",
     focusedLeafId: "a",
   });
-  const controller = new SessionController({ client: pendingClient(), registry, platform: "darwin" });
+  const controller = new SessionController({ client, hosts, registry, platform: "darwin" });
   return { controller, registry };
 }
 
@@ -90,6 +91,143 @@ afterEach(() => {
 });
 
 describe("takePaneControl", () => {
+  it.each([
+    {}, { owner_view_id: null },
+    { owner_view_id: "phone", owner_label: "Phone" },
+    { owner_view_id: "tablet" },
+  ])("쓰기 연결에서 소유자가 바뀌면 읽기 전용을 유지하고 현재 소유자를 기준으로 다시 요청한다 (%j)", async reply => {
+    const remote = pendingClient();
+    remote.sessionTakeControl = vi.fn(async () => ({ owner_view_id: "view-a", epoch: "epoch-2" }));
+    const hosts = { get: () => remote } as unknown as HostClientManager;
+    const { controller } = setup(pendingClient(), hosts);
+    vi.spyOn(controller, "toast").mockImplementation(() => {});
+    const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
+    const attach = vi.fn().mockResolvedValueOnce(reply).mockResolvedValue({ owner_view_id: "view-a" });
+    const setReadOnly = vi.fn();
+    pipelines.set("view-a", { attach, setReadOnly });
+    useWorkbenchStore.setState(s => ({
+      panes: { ...s.panes, a: { ...s.panes.a, hostId: "remote", readOnly: true, ownerViewId: "other", ownerLabel: "Other" } },
+    }));
+    try {
+      await controller.takePaneControl("a");
+      expect(setReadOnly).not.toHaveBeenCalledWith(false);
+      expect.soft(useWorkbenchStore.getState().panes.a).toMatchObject({
+        readOnly: true, ownerViewId: reply.owner_view_id ?? null, ownerLabel: reply.owner_label ?? null,
+      });
+      await controller.takePaneControl("a");
+      expect(remote.sessionTakeControl).toHaveBeenCalledTimes(2);
+      expect(remote.sessionTakeControl).toHaveBeenLastCalledWith({
+        session_id: "s-a", view_id: "view-a", expected_owner: reply.owner_view_id ?? null,
+      });
+      expect(useWorkbenchStore.getState().panes.a).toMatchObject({ readOnly: false, ownerViewId: "view-a" });
+    } finally {
+      pipelines.delete("view-a");
+      controller.dispose();
+    }
+  });
+
+  it.each([
+    ["grant", "registration"], ["attach", "registration"],
+    ["grant", "recovering"], ["attach", "recovering"],
+    ["grant", "reconnected"], ["attach", "reconnected"],
+    ["grant", "exited"], ["attach", "exited"],
+  ])("원격 연결 변경 전의 입력 권한 응답을 무시한다 (%s, %s)", async (stage, change) => {
+    const remote = pendingClient();
+    let registration = Symbol();
+    const hosts = { get: () => remote, registrationToken: () => registration } as unknown as HostClientManager;
+    const { controller } = setup(pendingClient(), hosts);
+    vi.spyOn(controller, "toast").mockImplementation(() => {});
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    remote.sessionTakeControl = vi.fn(async () => {
+      if (stage === "grant") await pending;
+      return { owner_view_id: "view-a", epoch: "epoch-2" };
+    });
+    const attach = vi.fn(async () => {
+      if (stage === "attach") await pending;
+      return { owner_view_id: "view-a" };
+    });
+    const setReadOnly = vi.fn();
+    const { pipelines, remoteHealth } = controller as unknown as {
+      pipelines: Map<string, unknown>;
+      remoteHealth: Map<string, { pending: boolean; generation: number }>;
+    };
+    const health = { pending: false, generation: 1 };
+    remoteHealth.set("remote", health);
+    const pipeline = { attach, setReadOnly, sessionEnded: false };
+    pipelines.set("view-a", pipeline);
+    useWorkbenchStore.setState(s => ({
+      panes: { ...s.panes, a: { ...s.panes.a, hostId: "remote", readOnly: true, ownerViewId: "other" } },
+    }));
+    try {
+      const request = controller.takePaneControl("a");
+      await Promise.resolve();
+      const started = stage === "attach" ? 1 : 0;
+      expect(attach).toHaveBeenCalledTimes(started);
+      if (change === "registration") registration = Symbol();
+      else if (change === "recovering") health.pending = true;
+      else if (change === "exited") {
+        // Replay can still be finishing when the pipeline learns the session ended.
+        pipeline.sessionEnded = true;
+        useWorkbenchStore.getState().panePhase("a", stage === "grant" ? "exited" : "replaying");
+      }
+      else health.generation++;
+      release();
+      await request;
+      expect(attach).toHaveBeenCalledTimes(started);
+      expect(setReadOnly).not.toHaveBeenCalledWith(false);
+      expect(useWorkbenchStore.getState().panes.a).toMatchObject({ readOnly: true, ownerViewId: "other" });
+      if (change === "exited") {
+        await controller.takePaneControl("a");
+        expect(remote.sessionTakeControl).toHaveBeenCalledOnce();
+        expect(attach).toHaveBeenCalledTimes(started);
+        return;
+      }
+      health.pending = false;
+      await controller.takePaneControl("a");
+      expect(attach).toHaveBeenCalledTimes(started + 1);
+      expect(useWorkbenchStore.getState().panes.a).toMatchObject({ readOnly: false, ownerViewId: "view-a" });
+    } finally {
+      pipelines.delete("view-a");
+      controller.dispose();
+    }
+  });
+
+  it("입력 권한 거절 뒤 재시도 중 다시 눌러도 연결 실패를 알리지 않고 쓰기 권한을 복구한다", async () => {
+    const client = pendingClient();
+    let grant!: () => void;
+    const retry = new Promise<void>(resolve => { grant = resolve; });
+    client.sessionTakeControl = vi.fn(async () => {
+      await retry;
+      return { owner_view_id: "view-a", epoch: "epoch-2" };
+    }).mockRejectedValueOnce(new Error("Permission denied"));
+    const { controller } = setup(client);
+    const toast = vi.spyOn(controller, "toast").mockImplementation(() => {});
+    const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
+    const attach = vi.fn(async () => ({ owner_view_id: "view-a" }));
+    pipelines.set("view-a", { attach, setReadOnly: vi.fn() });
+    useWorkbenchStore.setState(s => ({
+      panes: { ...s.panes, a: { ...s.panes.a, readOnly: true, ownerViewId: "other" } },
+    }));
+    try {
+      await controller.takePaneControl("a");
+      expect(toast).toHaveBeenCalledWith("Permission denied");
+      expect(useWorkbenchStore.getState().panes.a.readOnly).toBe(true);
+      expect(attach).not.toHaveBeenCalled();
+      const pending = controller.takePaneControl("a");
+      const repeated = controller.takePaneControl("a");
+      grant();
+      await Promise.all([pending, repeated]);
+      expect(client.sessionTakeControl).toHaveBeenCalledTimes(2);
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(attach).toHaveBeenCalledOnce();
+      expect(useWorkbenchStore.getState().panes.a).toMatchObject({ readOnly: false, ownerViewId: "view-a" });
+    } finally {
+      pipelines.delete("view-a");
+      controller.dispose();
+    }
+  });
+
   it.each(["stay", "pane", "input", "modal"])("입력 권한을 기다리는 동안 옮긴 초점을 빼앗지 않는다 (%s)", async target => {
     const { controller } = setup();
     const { page, modal } = useWorkbenchStore.getState();

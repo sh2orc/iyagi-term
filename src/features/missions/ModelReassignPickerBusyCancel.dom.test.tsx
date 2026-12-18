@@ -31,6 +31,9 @@ it("요청이 가는 동안 취소는 눌리지 않는다", async () => {
   click(button("Verified"));
   await flushAsync();
   expect(button(t("missions.common.cancel")).disabled).toBe(true);
+  ui.container.querySelector("[data-testid=reassign-picker]")!.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+  );
   click(button(t("missions.common.cancel")));
   expect(onClose).not.toHaveBeenCalled();
 

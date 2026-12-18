@@ -145,7 +145,7 @@ fn resolve_socket_dir(
 fn fallback_base(root_hash: &str, xdg_runtime: Option<&Path>) -> PathBuf {
     // Same length as the drawn names (`iyagi-<16 hex>-<8 hex>`).
     let probe = format!("iyagi-{root_hash}-00000000");
-    if let Some(xdg) = xdg_runtime {
+    if let Some(xdg) = xdg_runtime.filter(|dir| dir.is_absolute()) {
         if fits_sun_path(&xdg.join(&probe)) {
             return xdg.to_path_buf();
         }
@@ -242,6 +242,9 @@ impl Paths {
         let hash = root_hash(&root);
         #[cfg(unix)]
         let sock_dir = {
+            // Clients and launch helpers may run in a different directory.
+            // Check the socket length using the full address they will use.
+            let runtime_dir = std::path::absolute(&runtime_dir)?;
             let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
             resolve_socket_dir(&runtime_dir, &hash, xdg.as_deref())?
         };
@@ -702,6 +705,10 @@ mod tests {
         // An absurdly long XDG_RUNTIME_DIR is skipped too.
         let long_xdg = PathBuf::from(format!("/run/{}", "x".repeat(120)));
         assert_eq!(fallback_base(hash, Some(&long_xdg)), PathBuf::from("/tmp"));
+        assert_eq!(
+            fallback_base(hash, Some(Path::new("relative"))),
+            PathBuf::from("/tmp")
+        );
         assert_eq!(fallback_base(hash, None), PathBuf::from("/tmp"));
     }
 
@@ -779,6 +786,30 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(paths.main_endpoint()).expect("bind");
         drop(listener);
         let _ = std::fs::remove_dir_all(paths.socket_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_data_dir_publishes_an_endpoint_reachable_from_another_directory() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let paths = Paths::init(dir.path().file_name().unwrap()).unwrap();
+        let endpoint = paths.main_endpoint();
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        paths.write_endpoint(&endpoint).unwrap();
+
+        // Resolve the published address from a different working directory
+        // without changing the process-wide cwd of other tests.
+        let client_dir = tempfile::tempdir().unwrap();
+        let target = client_dir.path().join(paths.published_endpoint().unwrap());
+        UnixStream::connect(target).expect("client should reach the running daemon");
+        assert!(Path::new(&paths.gate_endpoint("12345678")).is_absolute());
+        drop(listener);
+        fs::remove_file(endpoint).unwrap();
+        if paths.socket_dir() != std::path::absolute(paths.runtime_dir()).unwrap() {
+            fs::remove_dir(paths.socket_dir()).unwrap();
+        }
     }
 
     #[test]

@@ -7,3 +7,6 @@ TS_RS_EXPORT_DIR = { value = "src/generated", relative = true }
 # `number`, never BigInt. All wire u64 fields stay far below 2^53 (SQLite signed
 # INTEGER bound), so `number` is both truthful and lossless here.
 TS_RS_LARGE_INT = "number"
+
+# Limit concurrent tests per binary while allowing explicit overrides.
+RUST_TEST_THREADS = "4"

@@ -19,6 +19,40 @@ function firstSession(page: Page): Promise<string | null> {
     })`);
 }
 
+test("강조 상한을 전체 결과 수로 안내하지 않고 이전·다음 일치로 이동한다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const sessionId = (await firstSession(page))!;
+  const darwin = await page.evaluate(async id => {
+    const text = "build marker\r\n".repeat(1200) + "output-ready\r\n";
+    (window.__mockDaemon!.client as MockDaemonClient).emitProgramOutput(id, new TextEncoder().encode(text));
+    return (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin";
+  }, sessionId);
+  await page.keyboard.press(darwin ? "Meta+f" : "Control+Shift+f");
+  const input = page.locator(".search-dialog .palette-input");
+  const status = page.locator('.search-dialog [role="status"]');
+  await expect(async () => {
+    await input.fill("output-ready");
+    await input.press("Enter");
+    await expect(status).toHaveText("1개 중 1번째", { timeout: 500 });
+  }).toPass();
+  await input.fill("marker");
+  await expect(status).toHaveText("일치 항목으로 이동했습니다.");
+  // 현재 일치에는 일반 강조와 선택 강조가 한 줄에 겹친다.
+  const selectedTop = () => page.locator(".xterm-find-result-decoration").evaluateAll(elements => {
+    const tops = elements.map(el => el.getBoundingClientRect().top);
+    return tops.find((top, i) => tops.indexOf(top) !== i);
+  });
+  await expect.poll(selectedTop).toBeDefined();
+  const first = await selectedTop();
+  await input.press("Enter");
+  await expect.poll(selectedTop).toBeGreaterThan(first!);
+  await expect(status).toHaveText("일치 항목으로 이동했습니다.");
+  await input.press("Shift+Enter");
+  await expect.poll(selectedTop).toBe(first);
+  await expect(status).toHaveText("일치 항목으로 이동했습니다.");
+});
+
 test("검색이 몇 개 중 몇 번째인지 알리고 모든 일치를 강조하며, 닫으면 강조를 지운다", async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 700 });
   await prepare(page);
@@ -52,6 +86,17 @@ test("검색이 몇 개 중 몇 번째인지 알리고 모든 일치를 강조�
   await expect(status).toHaveText(`6개 중 ${first === 6 ? 1 : first + 1}번째`);
   await input.press("Shift+Enter");
   await expect(status).toHaveText(`6개 중 ${first}번째`);
+  // 결과 단추를 클릭한 뒤 검색창을 다시 누르지 않고 방향키로 되돌아간다.
+  for (const [button, key, index] of [
+    ["다음 결과", "ArrowUp", first === 6 ? 1 : first + 1],
+    ["이전 결과", "ArrowDown", first === 1 ? 6 : first - 1],
+  ] as const) {
+    await page.getByRole("button", { name: button, exact: true }).click();
+    await expect(status).toHaveText(`6개 중 ${index}번째`);
+    await page.keyboard.press(key);
+    await expect(status).toHaveText(`6개 중 ${first}번째`, { timeout: 1000 });
+    await expect(input).toBeFocused();
+  }
   // 여섯 줄 모두 강조되고, 그중 하나(지금 일치)만 다른 색 테두리가 겹친다.
   await expect.poll(async () => {
     const all = await marks();
@@ -72,4 +117,5 @@ test("검색이 몇 개 중 몇 번째인지 알리고 모든 일치를 강조�
   await page.keyboard.press("Escape");
   await expect(page.locator(".search-dialog")).toHaveCount(0);
   await expect(highlights).toHaveCount(0);
+  await expect(page.locator('.pane-body[data-phase="live"]').getByRole("textbox", { name: "터미널 입력" })).toBeFocused();
 });

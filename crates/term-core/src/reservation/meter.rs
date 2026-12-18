@@ -339,7 +339,8 @@ impl History {
             reserved,
             usage.peak_bytes,
             sample.cpu_ms,
-            usage.wall_time,
+            // CPU counters cover only this attempt, as in Meter::active.
+            usage.wall_time.saturating_sub(meter.carried),
         );
     }
 }
@@ -481,6 +482,30 @@ mod tests {
             2
         );
         assert!(!history.forecasts.contains_key(&ResourceClass::Summary));
+    }
+
+    #[test]
+    fn resumed_work_learns_cpu_slots_from_the_current_attempt() {
+        let class = ResourceClass::Summary;
+        let mut meter = Meter::new(ReservationOptions {
+            class,
+            ..Default::default()
+        });
+        meter.carried = Duration::from_secs(30);
+        meter.started = Instant::now() - Duration::from_secs(1);
+        meter.record(Some(UsageSample {
+            cpu_ms: 1650,
+            resident_bytes: 8 << 20,
+        }));
+        let active = meter.active(AdmissionRequest {
+            reservation_bytes: COLD_CALL_BYTES,
+            cpu_slots: 1,
+        });
+        assert_eq!(active.cpu_slots, 2);
+        let mut history = History::default();
+        history.finish(meter, COLD_CALL_BYTES, 0, DispatchSlo::default());
+        assert_eq!(history.forecasts[&class].estimate.unwrap().cpu_slots, 2);
+        assert!(history.last[&class].wall_time >= Duration::from_secs(31));
     }
 
     #[test]

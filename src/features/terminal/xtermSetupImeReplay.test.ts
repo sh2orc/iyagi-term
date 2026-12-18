@@ -1,6 +1,15 @@
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { attachWebKitImeBridge } from "./xtermSetup";
+import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDefaultTerminalFactory, attachWebKitImeBridge } from "./xtermSetup";
+
+beforeAll(async () => {
+  vi.stubGlobal("navigator", { vendor: "Apple Computer, Inc.", userAgent: "Safari" });
+  try {
+    await createDefaultTerminalFactory().prepare!();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 /**
  * 실기 트레이스 리플레이 — macOS WKWebView(두벌식) 실사용 세션에서 브리지의
@@ -229,7 +238,10 @@ function shellLines(stream: string): string[] {
 }
 
 function replayFixture(name: string): { pty: string; events: number; textarea: { value: string } } {
-  const fixture = readFileSync(new URL(`./__fixtures__/${name}`, import.meta.url), "utf8");
+  return replayTrace(readFileSync(new URL(`./__fixtures__/${name}`, import.meta.url), "utf8"));
+}
+
+function replayTrace(fixture: string) {
   const textarea = { value: "" };
   const host = new FakeHost(textarea);
   let pty = "";
@@ -318,6 +330,24 @@ describe("attachWebKitImeBridge — 실기 WebKit 트레이스 리플레이", ()
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("input으로 먼저 보낸 c 다음 Ctrl+C를 전달하고 다음 명령은 한 번만 제출한다", () => {
+    const { pty } = replayTrace([
+      '0\tbi\tinsertText\t"c"',
+      '0\tinp\tinsertText\t"c"\t0\t"c"',
+      '20\tkd\t17\t"Control"\t0\t1',
+      '30\tkd\t67\t"c"\t0\t1',
+      '40\tku\t67\t"c"',
+      '50\tku\t17\t"Control"',
+      '70\tkd\t88\t"x"\t0\t0',
+      '71\tkp\t120\t"x"',
+      '80\tku\t88\t"x"',
+      '90\tkd\t13\t"Enter"\t0\t0',
+      '91\tkp\t13\t"Enter"',
+      '95\tku\t13\t"Enter"',
+    ].join("\n"));
+    expect(pty).toBe("c\x03x\r");
   });
 
   it("실사용 세션(한글 문장·마침표·Backspace 수정·스페이스·한/영 전환)이 PTY에 그대로 도달한다", () => {

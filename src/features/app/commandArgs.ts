@@ -38,6 +38,8 @@ export function parseCommandArgs(text: string): string[] {
     if (quote !== null) {
       if (char === quote) quote = null;
       else current += char;
+    } else if (char === "\u201d") {
+      throw new Error("invalid_args");
     } else if (char === "'" || char === '"' || char === "\u201c") {
       quote = char === "\u201c" ? "\u201d" : char;
       started = true;

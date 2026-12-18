@@ -295,22 +295,27 @@ mod platform {
         id
     }
 
-    /// 다음 네이티브 전환 목표의 계열: 마지막으로 쓴 CJK 소스(아직 켜져
-    /// 있으면) → enabled 순서상 첫 CJK의 계열.
+    /// 마지막 입력 소스가 꺼진 경우에도 실제 전환과 같은 우선순위를 쓴다.
     fn next_native_family(ids: &[String]) -> Option<ImeFamily> {
-        let last = LAST_NATIVE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(found) = last
-            .as_deref()
-            .and_then(|last| ids.iter().find(|id| *id == last))
-        {
-            return cjk_family(found);
-        }
-        ids.iter()
-            .find(|id| cjk_family(id).is_some())
-            .and_then(|id| cjk_family(id))
+        let last = LAST_NATIVE.lock().unwrap_or_else(|p| p.into_inner());
+        pick_native_source(ids, last.as_deref()).and_then(cjk_family)
+    }
+
+    #[test]
+    fn latin_state_matches_toggle_after_removing_the_last_native_source() {
+        let ids = [
+            "com.apple.keylayout.ABC",
+            "com.apple.inputmethod.Kotoeri.Japanese",
+            "com.apple.inputmethod.Korean.2SetKorean",
+        ]
+        .map(String::from);
+        let removed = "com.apple.inputmethod.Korean.3SetKorean";
+        let previous = LAST_NATIVE.lock().unwrap().replace(removed.into());
+        let state = state_from(Some(ids[0].clone()), &ids);
+        *LAST_NATIVE.lock().unwrap() = previous;
+        let next = pick_native_source(&ids, Some(removed)).unwrap();
+        assert_eq!(next, ids[2]);
+        assert_eq!(state.family, cjk_family(next));
     }
 
     fn state_from(current: Option<String>, ids: &[String]) -> ImeState {

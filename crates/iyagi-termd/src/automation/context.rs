@@ -4,8 +4,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU8;
 use term_contracts::automation_context::{
-    AutomationContextRequest as Request, AutomationContextResult as Response, ContextSource,
-    ContextStatus as Status,
+    AutomationContextRequest as Request, AutomationContextResult as Response, ContextEditorFile,
+    ContextSource, ContextStatus as Status,
 };
 
 const READY: u8 = 0;
@@ -171,7 +171,46 @@ struct Selection {
     output: bool,
     documents: Vec<String>,
     files: Vec<String>,
+    editor: Option<EditorSnapshot>,
 }
+
+// Keep only the masked snapshot for the ticket. Never resolve its label on disk.
+struct EditorSnapshot {
+    label: String,
+    text: String,
+    masked: bool,
+}
+
+fn editor_snapshot(
+    file: ContextEditorFile,
+    endpoint: &writer::Endpoint,
+) -> Result<EditorSnapshot, RpcError> {
+    let name = file.name.trim();
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || !safe_text(name)
+        || sensitive_name(name)
+        || mask(name, endpoint) != name
+    {
+        return Err(denied());
+    }
+    if file.text.len() > FILE_LIMIT {
+        return Err(limit());
+    }
+    if !safe_text(&file.text) {
+        return Err(denied());
+    }
+    let text = mask(&file.text, endpoint);
+    Ok(EditorSnapshot {
+        label: format!("editor: {name}"),
+        masked: text != file.text,
+        text,
+    })
+}
+
 struct Built {
     digest: [u8; 32],
     sources: Vec<ContextSource>,
@@ -188,7 +227,6 @@ fn safe_path(path: &str, document: bool) -> bool {
         );
     }
     let parts: Vec<_> = path.split('/').collect();
-    let lower = path.to_ascii_lowercase();
     path.len() <= 120
         && parts.len() <= 5
         && (parts.len() == 1 || matches!(parts[0], "src" | "docs" | "tests" | "lib"))
@@ -198,20 +236,7 @@ fn safe_path(path: &str, document: bool) -> bool {
                 && p.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
         })
-        && ![
-            "secret",
-            "token",
-            "passwd",
-            "password",
-            "credential",
-            "private",
-            "auth",
-            "key",
-            ".env",
-            "config",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
+        && !sensitive_name(path)
         && !safe_path(path, true)
         && !history::sensitive(path)
         && parts.last().unwrap().contains('.')
@@ -233,6 +258,24 @@ fn safe_path(path: &str, document: bool) -> bool {
                     | "swift"
             )
         )
+}
+
+fn sensitive_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "passwd",
+        "password",
+        "credential",
+        "private",
+        "auth",
+        "key",
+        ".env",
+        "config",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
 }
 
 // Open relative to directory descriptors. No symlink following even if a
@@ -339,18 +382,22 @@ fn read_file(root: &std::path::Path, path: &str) -> Result<String, RpcError> {
     if raw.len() > FILE_LIMIT {
         return Err(limit());
     }
-    if raw.chars().any(|c| {
-        matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            || c.is_control() && !matches!(c, '\r' | '\n' | '\t')
-    }) {
+    if !safe_text(&raw) {
         return Err(denied());
     }
     Ok(raw)
 }
 
+fn safe_text(raw: &str) -> bool {
+    !raw.chars().any(|c| {
+        matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            || c.is_control() && !matches!(c, '\r' | '\n' | '\t')
+    })
+}
+
 fn mask(raw: &str, endpoint: &writer::Endpoint) -> String {
     let plain = raw.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], "");
-    let mut clean = mask_secrets(&plain);
+    let mut clean = writer::mask_prompt(&plain);
     if let Some(key) = endpoint.key.as_ref().filter(|s| !s.is_empty()) {
         clean = clean.replace(key.as_str(), "[redacted]");
     }
@@ -452,7 +499,7 @@ impl Selection {
         endpoint: &writer::Endpoint,
     ) -> Result<Built, RpcError> {
         let paths = self.documents.iter().chain(&self.files);
-        if paths.clone().count() > 4
+        if paths.clone().count() + usize::from(self.editor.is_some()) > 4
             || paths.clone().collect::<HashSet<_>>().len() != paths.clone().count()
             || self.documents.iter().any(|p| !safe_path(p, true))
             || self.files.iter().any(|p| !safe_path(p, false))
@@ -492,6 +539,9 @@ impl Selection {
             };
             let summary = output.summary(endpoint);
             add("session", &summary.text, summary.masked, summary.truncated)?;
+        }
+        if let Some(editor) = &self.editor {
+            add(&editor.label, &editor.text, editor.masked, false)?;
         }
         if !self.files.is_empty() || !self.documents.is_empty() {
             let entry = state.workload_entry(workload).ok_or_else(stale)?;
@@ -638,6 +688,7 @@ pub(crate) fn request(state: &Arc<DaemonState>, req: Request) -> Result<Response
             output,
             documents,
             files,
+            editor,
             input_rate,
             output_rate,
         } => {
@@ -676,6 +727,9 @@ pub(crate) fn request(state: &Arc<DaemonState>, req: Request) -> Result<Response
                 output,
                 documents,
                 files,
+                editor: editor
+                    .map(|file| editor_snapshot(file, &endpoint))
+                    .transpose()?,
             };
             let built = selection.build(
                 state,
@@ -842,6 +896,7 @@ mod tests {
                     output: false,
                     documents: vec![],
                     files: vec![],
+                    editor: None,
                 },
                 digest: [0; 32],
                 phase: AtomicU8::new(QUEUED),
@@ -912,6 +967,10 @@ mod tests {
             &endpoint,
         );
         assert!(text.starts_with("ok\n") && text.ends_with("\nend"));
+        assert_eq!(
+            mask("client -p Private123", &endpoint),
+            "client -p [redacted]"
+        );
         for secret in ["literal-private-value", "hidden-value", "never-copy"] {
             assert!(!text.contains(secret));
         }

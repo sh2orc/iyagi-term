@@ -8,12 +8,12 @@ export function terminalDisplayTitle(title: string): string {
   const normalized = title.startsWith("/usr/bin/env ") ? title.slice("/usr/bin/".length) : title;
   if (!normalized.startsWith(prefix)) return title;
   const program = normalized.slice(prefix.length).split(/\s+-/)[0];
-  // Legacy titles join argv without quoting. Recognize standard shell paths
+  // Legacy titles join argv without quoting. Recognize shells by name or standard path
   // before looking for the basename, so a positional script path does not
   // become the pane title. Preserve the old fallback for ambiguous paths.
-  const standardShell = program.match(/^\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/(?:bash|zsh|fish|sh|dash|ksh|nu|elvish)(?=\s|$)/)?.[0];
-  const executable = standardShell ?? program;
-  return executable.slice(executable.lastIndexOf("/") + 1) || title;
+  const standardShell = program.match(/^(?:\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/)?(bash|zsh|fish|sh|dash|ksh|nu|elvish)(?=\s|$)/);
+  if (standardShell) return standardShell[1];
+  return program.slice(program.lastIndexOf("/") + 1) || title;
 }
 
 /** Also isolates shells launched by an already-running, older daemon. */

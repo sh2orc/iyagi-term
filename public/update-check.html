@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IYAGI Term</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
+    body { max-width: 36rem; margin: auto; padding: 24px; }
+    h1 { margin: 0; font-size: 1.35rem; }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; }
+    dd { margin: 0; text-align: right; font-weight: 600; overflow-wrap: anywhere; }
+    p { margin: 12px 0; }
+    #notice { font-size: 0.92rem; }
+    button { font: inherit; padding: 6px 14px; cursor: pointer; }
+  </style>
+  <script type="module" src="./update-check.js"></script>
+</head>
+<body>
+  <main>
+    <h1>IYAGI Term</h1>
+    <dl>
+      <dt id="current-label"></dt><dd id="current"></dd>
+      <dt id="latest-label"></dt><dd id="latest">—</dd>
+    </dl>
+    <p id="notice"></p>
+    <button type="button" id="check" autofocus></button>
+    <p role="status" aria-live="polite" id="result"></p>
+  </main>
+</body>
+</html>

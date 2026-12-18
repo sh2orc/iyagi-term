@@ -179,11 +179,22 @@ fn looks_like_secret_prompt(screen: &str) -> bool {
     let Some(last) = screen.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
         return false;
     };
-    if !(last.ends_with(':') || last.ends_with('：')) {
+    let Some(prompt) = last.strip_suffix([':', '：']) else {
         return false;
-    }
-    let lower = last.to_ascii_lowercase();
+    };
+    let lower = prompt.trim_end().to_ascii_lowercase();
     if lower.contains("암호") || lower.contains("비밀번호") {
+        return true;
+    }
+    // 인증 코드에 관한 일반 출력까지 막지 않도록 질문 끝의 문구만 확인한다.
+    if lower.ends_with("verification code") || lower.ends_with("authentication code") {
+        return true;
+    }
+    let label = lower.strip_suffix("입력").unwrap_or(&lower).trim_end();
+    if ["인증번호", "인증 번호", "인증코드", "인증 코드"]
+        .iter()
+        .any(|suffix| label.ends_with(suffix))
+    {
         return true;
     }
     lower
@@ -266,6 +277,27 @@ mod tests {
         // 비밀번호 이야기가 지나간 뒤 다른 줄이 마지막이면 아니다.
         assert_eq!(screen_block("Password: ********\nLogged in.\n$"), None);
         assert_eq!(screen_block("Spinning: done"), None);
+    }
+
+    #[test]
+    fn verification_code_prompts_hold_only_while_waiting_for_the_code() {
+        for prompt in [
+            "Verification code:",
+            "Enter your authentication code: ",
+            "Two-factor authentication\n인증번호：\n",
+            "인증 번호 입력:",
+            "인증 코드:",
+        ] {
+            assert_eq!(screen_block(prompt), Some("secret-prompt"), "{prompt}");
+        }
+        for screen in [
+            "Verification code: ******\nLogged in.\n$",
+            "인증번호 전송 완료\n다음 작업:",
+            "Verification code examples:",
+            "Source code:",
+        ] {
+            assert_eq!(screen_block(screen), None, "{screen}");
+        }
     }
 
     #[test]

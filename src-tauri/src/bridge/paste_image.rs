@@ -209,7 +209,9 @@ pub fn write_paste_file(
         .map(|since| since.as_millis())
         .unwrap_or(0);
     let id = Uuid::new_v4().simple().to_string();
-    let path = dir.join(file_name(ext, millis, &id[..8]));
+    // TMPDIR이 상대 경로여도 터미널은 앱과 다른 작업 폴더에서 경로를 읽을 수 있다.
+    let path = std::path::absolute(dir.join(file_name(ext, millis, &id[..8])))
+        .map_err(|error| io_failed("resolve paste path", &error))?;
     write_exclusive(&path, bytes)?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -278,6 +280,27 @@ mod tests {
         let path = write_paste_file(dir.path(), b"png-bytes", "png", SystemTime::now()).unwrap();
         assert!(path.ends_with(".png"), "{path}");
         assert_eq!(std::fs::read(&path).unwrap(), b"png-bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_temp_root_returns_absolute_paste_path() {
+        // 다른 테스트의 TMPDIR과 작업 폴더를 바꾸지 않도록 자식에서만 재현한다.
+        if std::env::var_os("IYAGI_TEST_RELATIVE_TMPDIR").is_none() {
+            let cwd = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("relative_temp_root_returns_absolute_paste_path")
+                .current_dir(cwd.path())
+                .env("TMPDIR", "tmp")
+                .env("IYAGI_TEST_RELATIVE_TMPDIR", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let path = write_paste_file(&paste_dir(), b"png", "png", SystemTime::now()).unwrap();
+        assert!(Path::new(&path).is_absolute(), "{path}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
     }
 
     /// 파일은 만들어진 순간부터 그룹/다른 사용자에게 보이지 않는다 —

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import type { AutomationRuleUpdate, DaemonClient, RpcClientError } from "../../src/features/daemon/client";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 import { rpc, startTestDaemon } from "./daemonRpc";
 
@@ -167,7 +167,7 @@ test("좁은 화면에서 승인 알림이 되돌리기를 가리지 않고 재�
       await fields.getByLabel("2번 입력 수정").fill(edited);
       await fields.getByRole("button", { name: "선택 검증" }).press("Enter");
       await expect(fields.locator("pre")).toHaveText(edited);
-      await fields.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
+      await fields.getByRole("button", { name: /^선택 적용(?: ·|$)/ }).press("Enter");
       await expect(draft).toHaveText(edited);
     };
     await apply();
@@ -794,7 +794,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const first = runner.locator(".automation-rule").filter({ hasText: "기존 목표" });
       const second = page.locator(".automation-rule").filter({ hasText: "두 번째 목표" });
       const fire = (card: typeof first) => card.getByRole("button", { name: /^지금 보내기/ });
-      await page.getByRole("button", { name: "편집 · 검토" }).click();
+      await page.getByRole("button", { name: "펼치기 · 검토", exact: true }).press("Enter");
+      await page.getByRole("button", { name: "편집 · 검토" }).press("Enter");
       const draft = page.locator("#automation-goal");
       await draft.fill("보존할 사용자 편집");
       await expect(fire(second)).toBeEnabled();
@@ -858,6 +859,11 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       return;
     }
     const card = runner.locator(".automation-rule");
+    const openRuleDetails = async (view: typeof card) => {
+      const toggle = view.locator(".automation-rule-toggle");
+      await expect(toggle).toBeVisible();
+      if (await toggle.getAttribute("aria-expanded") === "false") await toggle.press("Enter");
+    };
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표", { timeout: 15_000 });
     const checkForeground = async () => {
@@ -1142,14 +1148,14 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       try {
         const { epoch } = await request("session.attach", { session_id, view_id: randomUUID(), access: "writer" });
         let accepted = "";
-        await page.exposeFunction("writeTerminal", async (data_b64: string) => {
-          const result = await request("session.input", { session_id, epoch, input_id: randomUUID(), data_b64 });
+        await page.exposeFunction("writeTerminal", async ({ input_id, data_b64 }: Parameters<DaemonClient["sessionInput"]>[0]) => {
+          const result = await request("session.input", { session_id, epoch, input_id, data_b64 });
           if (manualCommand) accepted += Buffer.from(data_b64, "base64").toString();
           return result;
         });
         await page.evaluate(() => {
-          const bridge = window as unknown as { writeTerminal: (data: string) => ReturnType<DaemonClient["sessionInput"]> };
-          window.__mockDaemon!.client.sessionInput = params => bridge.writeTerminal(params.data_b64);
+          const bridge = window as unknown as { writeTerminal: DaemonClient["sessionInput"] };
+          window.__mockDaemon!.client.sessionInput = params => bridge.writeTerminal(params);
         });
         await page.locator(".terminal-view").first().click();
         if (recovery === "queuedSubmit") {
@@ -1257,6 +1263,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           expect(JSON.stringify(snapshot)).not.toContain("review-ok-");
           await connect(page);
           for (const view of [page.locator(".automation-rule"), card]) {
+            await openRuleDetails(view);
             await expect(view.getByRole("alert")).toContainText("터미널에서 AI 작성을 취소");
             await expect(view.getByRole("button", { name: /^재개/ })).toBeEnabled();
           }
@@ -1323,6 +1330,10 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       return;
     }
     if (race) {
+      if (recovery === "typed" || recovery === "late" || recovery === "submitted") {
+        await openRuleDetails(page.locator(".automation-rule"));
+        await openRuleDetails(card);
+      }
       release();
       const peer = page.locator(".automation-rule");
       const current = async () => (await rpc(dir, "automation.list", {})).result;
@@ -1354,6 +1365,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         return;
       }
       if (recovery === "manualOnly") {
+        await openRuleDetails(peer);
+        await openRuleDetails(card);
         const stale = await rpc(dir, "automation.update", {
           rule_id: created.result.rule.rule_id, action: "pause_for_review", expected_rule_revision: "outdated",
         });
@@ -1656,6 +1669,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await expect.poll(() => disconnected, { timeout: 2000 }).toBe(true);
       acknowledge();
       for (const view of [peer, card]) {
+        await openRuleDetails(view);
+        await view.locator('.automation-target .automation-collapse-toggle[aria-expanded="false"]').press("Enter");
         await expect(view.getByRole("status").filter({ hasText: "AI 작성 취소됨" })).toBeVisible();
         await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");
         await expect(view.getByRole("button", { name: /^재개/ })).toBeEnabled();
@@ -1686,6 +1701,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await runner.getByRole("button", { name: "편집 · 검토" }).click();
       const draft = runner.locator("#automation-goal");
       await draft.fill("보존할 미저장 초안");
+      await expandRuleCard(page);
       await page.getByRole("button", { name: "편집 · 검토" }).click();
       if (recovery !== "goal") await page.locator("#automation-name").fill("이름 수정");
       else await page.locator("#automation-goal").fill("최신 목표");
@@ -2410,7 +2426,7 @@ for (const outcome of ["submitted", "expired", "reconnected", "reload", "stale-f
         await fields.getByLabel("1번 입력 수정").fill(edited);
         await fields.getByRole("button", { name: "선택 검증" }).press("Enter");
         await expect(fields.locator("pre")).toHaveText(edited);
-        await fields.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
+        await fields.getByRole("button", { name: /^선택 적용(?: ·|$)/ }).press("Enter");
         await expect(peer.card.locator(".automation-review-text")).toHaveText(edited);
         const latest = await read();
         const input = latest.targets[0];

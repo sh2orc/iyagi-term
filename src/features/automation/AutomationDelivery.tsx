@@ -2,6 +2,7 @@ import { memo, useEffect, useId, useRef, useState, type RefObject } from "react"
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { useI18n } from "../../i18n";
+import { aiConnectionPauseReason, scheduledQuotaRetryAt } from "./automationSpec";
 import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationDelivery.css";
 
@@ -47,6 +48,10 @@ export function targetAnnouncement(status: AutomationRuleSnapshot["status"], tar
     return "automation.target.cancelled";
   } else if (target.reason_code === "cli-draft" && target.phase === "paused") {
     return target.draft_stale ? "automation.target.promptChanged" : "automation.target.draftReady";
+  } else if (status === "paused" && (aiConnectionPauseReason(target)
+    || (target.phase === "watching" && scheduledQuotaRetryAt(target) !== null))) {
+    // 검토용 초안은 규칙이 멈춘 상태라 활성 규칙의 복구 안내에서 빠진다.
+    return "automation.target.aiFailed";
   }
   return null;
 }
@@ -66,15 +71,18 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
   const deliveryId = useId();
   const focusRecovery = useAutomationFocusRecovery(headingRef);
   const previous = useRef<readonly AutomationRuleSnapshot[]>([]);
+  const noticeLanguage = useRef(language);
   const [notice, setNotice] = useState("");
   const [visible, setVisible] = useState<Set<string>>(() => new Set());
   useEffect(() => {
-    if (previous.current === rules) return;
+    const languageChanged = noticeLanguage.current !== language;
+    noticeLanguage.current = language;
+    if (previous.current === rules && !languageChanged) return;
     const prior = new Map(previous.current.map(rule => [rule.rule_id, rule]));
     previous.current = rules;
     const next = new Set<string>();
     const messages: string[] = [];
-    let changed = prior.size !== rules.length;
+    let changed = languageChanged || prior.size !== rules.length;
     for (const rule of rules) {
       if (!rule.spec.writer) continue;
       const old = prior.get(rule.rule_id);
@@ -85,12 +93,22 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
         const before = targets.get(target.session_id);
         const phase = targetAnnouncement(rule.status, target);
         const previousPhase = before && old ? targetAnnouncement(old.status, before) : null;
-        if (phase !== previousPhase) {
+        const ongoing = inFlight(target) || phase === "automation.reason.writer-queued";
+        if (phase !== previousPhase || (languageChanged && ongoing)) {
           changed = true;
-          // 첫 조회에서는 대기 중이거나 진행 중인 작업만 읽는다. 지난 완료·취소·초안은 다시 읽지 않는다.
-          if (phase && (inFlight(target) || phase === "automation.reason.writer-queued" || (sameRevision && before))) {
+          // 첫 조회와 언어 변경 때는 대기·진행 중인 작업만 다시 읽는다.
+          if (phase && (ongoing || (sameRevision && before))) {
             messages.push([rule.spec.name.trim(), labelFor(target.session_id), t(phase)].filter(Boolean).join(" · "));
           }
+        }
+        // 구 데몬은 조회 사이에 입력을 끝내면 횟수만 바뀐다. 검색으로 카드가 사라져도 여기서 알린다.
+        if (sameRevision && before && target.fires > before.fires && target.reason_code !== "cli-draft" &&
+            typeof target.last_pty_submitted !== "boolean") {
+          changed = true;
+          messages.push(t("automation.list.aiComplete", {
+            target: [rule.spec.name.trim(), labelFor(target.session_id)].filter(Boolean).join(" · "),
+            n: target.fires,
+          }));
         }
         // PTY 도착은 아래 결과 행에서만 알린다.
         if (!sameRevision || !before || !deliveryLabel(target, language)) continue;

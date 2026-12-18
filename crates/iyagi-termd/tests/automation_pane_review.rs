@@ -302,4 +302,33 @@ fn exercise_writer(rate_limited: bool, transfer: bool) {
     assert!(resolved.get("draft_id").is_none());
     assert!(resolved.get("draft_preview").is_none());
     assert_eq!(after["rules"][0]["status"], "paused");
+
+    let mut undo = json!({
+        "action":"undo", "session_id":session, "rule_id":rule["rule_id"],
+        "expected_rule_revision":action["expected_rule_revision"],
+        "draft_id":action["draft_id"], "draft_apply_key":first["applied_draft_key"],
+        "draft_output_seq":"0"
+    });
+    assert!(control.request("automation.update", undo.clone()).is_err());
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let found = control
+            .request(
+                "session.search",
+                json!({"session_id":session,"query":"edited line"}),
+            )
+            .unwrap();
+        if found["matches"][0]["seq"].is_string() {
+            undo["draft_output_seq"] = found["matches"][0]["seq"].clone();
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{found}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let undone = control.request("automation.update", undo.clone()).unwrap();
+    assert_eq!(
+        undone["rule"]["targets"][0]["reason_code"],
+        "ai-draft-undo-sent"
+    );
+    assert!(control.request("automation.update", undo).is_err());
 }

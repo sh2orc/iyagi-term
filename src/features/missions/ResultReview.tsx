@@ -13,8 +13,9 @@
  * - 원래 브랜치에는 자동 반영이 없다 — 가져오기 명령만 제공한다.
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { cyclePanelTab } from "../../app/dialogFocus";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Candidate } from "../../generated/Candidate";
 import type { Finding } from "../../generated/Finding";
@@ -23,7 +24,7 @@ import type { MissionState } from "../../generated/MissionState";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import type { Verification } from "../../generated/Verification";
-import { useI18n } from "../../i18n";
+import { useI18n } from "./resultI18n";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import {
@@ -65,6 +66,7 @@ import {
 } from "./acceptanceChecklist";
 import { MissionErrorNotice, StaleActionError, missionError, type MissionErrorAction, type MissionUiError } from "./errors";
 import { mutateWithResync } from "./mutation";
+import { copyText } from "../copyText";
 import { ResultImport, ResultImportSummary, useRepositoryHead } from "./ResultImport";
 import { useArtifactExcerpt } from "./artifactExcerpt";
 import { RunAttestedLabel } from "./RunExitAttestation";
@@ -201,6 +203,15 @@ function useReviewedCandidates(tasks: readonly Task[], runs: readonly Run[]): Re
   return known;
 }
 
+function handleConfirmKey(event: KeyboardEvent<HTMLDivElement>, cancel: () => void) {
+  if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+  if (event.key === "Tab") return cyclePanelTab(event);
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!event.repeat) cancel();
+}
+
 export function ResultReview(props: ResultReviewProps): JSX.Element {
   const { t } = useI18n();
   const { mission } = props;
@@ -252,17 +263,26 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   const workspace = useWorkspaceUsage(mission.id, accepted);
 
   const [busy, setBusy] = useState(false);
+  const accepting = useRef(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [acceptError, setAcceptError] = useState<MissionUiError | null>(null);
+  const acceptErrorRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLDivElement | null>(null);
   const acceptButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelAccept = () => {
+    setConfirmOpen(false);
+    acceptButtonRef.current?.focus();
+  };
   const confirmOkRef = useRef<HTMLButtonElement | null>(null);
-  // 확정하는 동안 비활성이 된 확인 단추에서 브라우저가 초점을 뺀다 — 실패해 확인창이 남으면 확인 단추로 돌려준다.
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  // 확정 중 초점이 사라지면 실패 시 확인 단추로, 성공 시 결과 제목으로 돌려준다.
   const refocusOk = useRef(false);
   useEffect(() => {
     if (busy || !refocusOk.current) return;
     refocusOk.current = false;
-    if (document.activeElement === null || document.activeElement === document.body) confirmOkRef.current?.focus();
+    if (document.activeElement === null || document.activeElement === document.body) {
+      (confirmOkRef.current ?? resultHeading.current)?.focus();
+    }
   }, [busy]);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const importRef = useRef<HTMLElement | null>(null);
@@ -271,6 +291,13 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   useEffect(() => {
     if (confirmOpen) confirmRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [confirmOpen]);
+  useEffect(() => {
+    const focus = document.activeElement;
+    if (!acceptError || !focus || !confirmRef.current?.contains(focus)) return;
+    // 좁은 요약 영역에서도 오류를 보여 주되, 긴 안내가 현재 단추를 밀어내지 않게 한다.
+    acceptErrorRef.current?.scrollIntoView?.({ block: "nearest" });
+    focus.scrollIntoView?.({ block: "nearest" });
+  }, [acceptError]);
 
   // ------------------------------------------------------------ 문구 도우미
 
@@ -387,7 +414,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   // ------------------------------------------------------------ 확정
 
   const accept = async () => {
-    if (busy) return;
+    if (accepting.current) return;
     const client = getMissionClient();
     if (!client) {
       setAcceptError(missionError(t, new Error(t("missions.sync.noClient"))));
@@ -395,10 +422,18 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     }
     const bound = boundCandidateIdRef.current;
     if (bound === null || candidateChanged || acceptBlocked) return;
+    // 실패 후 확인창을 닫았다면 오류 안내의 재시도도 다시 확인을 거친다.
+    if (!confirmOpen) {
+      setAcceptError(null);
+      setConfirmOpen(true);
+      return;
+    }
     const expected = payload;
     const ackState = acks;
     const reviewedNow = reviewed;
     refocusOk.current = true;
+    accepting.current = true;
+    let submitted = false;
     setBusy(true);
     setAcceptError(null);
     try {
@@ -417,6 +452,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
         ) {
           return null;
         }
+        submitted = true;
         return client.missionAccept({
           request_id: newRequestId(),
           mission_id: latest.id,
@@ -430,8 +466,19 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
       setConfirmOpen(false);
       props.onRefresh();
     } catch (cause) {
+      // 확정은 끝나고 응답만 유실됐을 수 있다. 재시도를 안내하기 전에 완료 여부를 확인한다.
+      if (submitted && client === getMissionClient()) {
+        const { missions, syncMission } = useMissionStore.getState();
+        if (missions[mission.id]?.state === "running") await syncMission(mission.id);
+        const current = useMissionStore.getState().missions[mission.id];
+        if (client === getMissionClient() && current?.state === "completed" && current.accepted_at !== null) {
+          setConfirmOpen(false);
+          return;
+        }
+      }
       setAcceptError(missionError(t, cause));
     } finally {
+      accepting.current = false;
       setBusy(false);
     }
   };
@@ -439,7 +486,16 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   // ------------------------------------------------------------ 버리기
 
   const [discardPhase, setDiscardPhase] = useState<DiscardPhase>("idle");
+  const discardButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelDiscard = () => {
+    setDiscardPhase("idle");
+    discardButtonRef.current?.focus();
+  };
   const [discardError, setDiscardError] = useState<MissionUiError | null>(null);
+  const discardErrorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (discardError && document.activeElement === document.body) discardErrorRef.current?.focus();
+  }, [discardError]);
   const discardBusy = discardPhase === "cancelling" || discardPhase === "archiving";
 
   const archive = async () => {
@@ -484,6 +540,11 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
       return;
     }
     const current = useMissionStore.getState().missions[mission.id] ?? mission;
+    // 화면 갱신 직전의 확인 클릭을 이 창에서 보관한 것으로 처리하지 않는다.
+    if (current.archived_at !== null) {
+      setDiscardPhase("idle");
+      return;
+    }
     if (CANCELLABLE_STATES.has(current.state)) {
       setDiscardPhase("cancelling");
       try {
@@ -514,7 +575,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   // 중단 요청 후 종료(cancelled 등)가 확인되면 보관한다.
   useEffect(() => {
     // 다른 창에서 먼저 확정한 결과는 버리기 확인과 중단 대기를 모두 끝낸다.
-    if (accepted) {
+    if (accepted || (discardPhase === "confirm" && mission.archived_at !== null)) {
       setDiscardPhase("idle");
       setDiscardError(null);
       return;
@@ -604,7 +665,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     <section className="mission-result result-review" data-testid="result-review">
       <div className="result-review-summary" data-testid="result-summary">
         <header className="mission-result-header">
-          <h3>{t("missions.result.title")}</h3>
+          <h3 ref={resultHeading} tabIndex={-1}>{t("missions.result.title")}</h3>
           <span className={`mission-result-status result-review-status tone-${status.tone}`} data-testid="result-status">
             {status.text}
           </span>
@@ -728,6 +789,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
             aria-labelledby={`accept-title-${mission.id}`}
             data-testid="accept-confirm"
             ref={confirmRef}
+            onKeyDown={event => handleConfirmKey(event, cancelAccept)}
           >
             <h4 id={`accept-title-${mission.id}`}>{t("missions.result.acceptConfirmTitle")}</h4>
             <p>
@@ -751,10 +813,8 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
               <button
                 type="button"
                 autoFocus
-                onClick={() => {
-                  setConfirmOpen(false);
-                  acceptButtonRef.current?.focus();
-                }}
+                aria-keyshortcuts="Escape"
+                onClick={cancelAccept}
                 data-testid="accept-confirm-cancel"
               >
                 {t("missions.common.cancel")}
@@ -762,7 +822,11 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
             </div>
           </div>
         ) : null}
-        {acceptError ? <MissionErrorNotice error={acceptError} onAction={onErrorAction} onRetry={() => void accept()} /> : null}
+        {acceptError && !accepted ? (
+          <div ref={acceptErrorRef}>
+            <MissionErrorNotice error={acceptError} onAction={onErrorAction} onRetry={() => void accept()} />
+          </div>
+        ) : null}
 
         {accepted ? null : (
           <div className="result-review-actions">
@@ -779,6 +843,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
                   setDiscardError(null);
                   setDiscardPhase("confirm");
                 }}
+                ref={discardButtonRef}
                 data-testid="discard-button"
               >
                 {t("missions.result.discard")}
@@ -791,15 +856,17 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
             className="mission-inline-confirm result-review-confirm"
             role="alertdialog"
             aria-labelledby={`discard-title-${mission.id}`}
+            aria-describedby={`discard-body-${mission.id}`}
             data-testid="discard-confirm"
+            onKeyDown={event => handleConfirmKey(event, cancelDiscard)}
           >
             <h4 id={`discard-title-${mission.id}`}>{t("missions.result.discardTitle")}</h4>
-            <p>{t("missions.result.discardBody")}</p>
+            <p id={`discard-body-${mission.id}`}>{t("missions.result.discardBody")}</p>
             <div className="result-review-confirm-actions">
               <button type="button" className="danger" onClick={() => void discard()} data-testid="discard-confirm-ok">
                 {t("missions.result.discardAction")}
               </button>
-              <button type="button" onClick={() => setDiscardPhase("idle")} data-testid="discard-confirm-cancel">
+              <button type="button" autoFocus aria-keyshortcuts="Escape" onClick={cancelDiscard} data-testid="discard-confirm-cancel">
                 {t("missions.common.cancel")}
               </button>
             </div>
@@ -815,7 +882,11 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
             {t("missions.result.discardDone")}
           </p>
         ) : null}
-        {discardError ? <MissionErrorNotice error={discardError} onAction={onErrorAction} onRetry={() => void discard()} /> : null}
+        {discardError ? (
+          <div ref={discardErrorRef} tabIndex={-1}>
+            <MissionErrorNotice error={discardError} onAction={onErrorAction} onRetry={() => void discard()} />
+          </div>
+        ) : null}
 
         {candidate ? (
           <ResultImportSummary mission={mission} candidate={candidate} head={head} accepted={accepted} onShowDetails={showImport} />
@@ -1047,6 +1118,32 @@ const CandidateChanges = memo(function CandidateChanges(props: { candidate: Cand
   );
 });
 
+function CopyFilePaths({ entries }: { entries: readonly ManifestEntry[] }): JSX.Element {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<"idle" | "pending" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (status !== "copied") return;
+    const timer = setTimeout(() => setStatus("idle"), 2500);
+    return () => clearTimeout(timer);
+  }, [status]);
+  const paths = () => entries.map(entry => entry.path).join("\n");
+  const label = `${t("terminal.contextMenu.copyCwd")} (${entries.length})`;
+  return (
+    <div>
+      <button type="button" className="result-import-copy" data-testid="copy-result-paths"
+        disabled={status === "pending"} onClick={async () => {
+          setStatus("pending");
+          setStatus(await copyText(paths()) ? "copied" : "failed");
+        }}>{label}</button>
+      {status === "copied" && <span className="result-import-copied" role="status">{t("missions.result.copied")}</span>}
+      {status === "failed" && <>
+        <span className="result-import-copy-failed" role="status">{t("missions.result.copyFailed")}</span>
+        <textarea readOnly aria-label={label} rows={4} value={paths()} onFocus={event => event.currentTarget.select()} />
+      </>}
+    </div>
+  );
+}
+
 function CandidateFileList(props: { candidate: Candidate; onRetry: () => void }): JSX.Element {
   const { t } = useI18n();
   const manifest = useArtifactText(props.candidate.manifest_ref);
@@ -1061,6 +1158,18 @@ function CandidateFileList(props: { candidate: Candidate; onRetry: () => void })
     }
     return { entries, byChange, unreadable };
   }, [manifest.text]);
+  const changeLabel = useCallback((change: string) => {
+    const key = manifestChangeLabelKey(change);
+    return key ? t(key) : change;
+  }, [t]);
+  // 후보 정보만 바뀌면 ManifestFileList가 이미 펼친 파일 묶음을 재사용할 수 있게 한다.
+  const renderFile = useCallback((entry: ManifestEntry) => (
+    <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
+      <span className="result-review-change">{changeLabel(entry.change)}</span>{" "}
+      <span className="result-review-path">{entry.path}</span>
+      {entry.bytes !== null ? <span className="muted"> · {formatManifestBytes(entry.bytes)}</span> : null}
+    </li>
+  ), [changeLabel]);
   const commit = props.candidate.commit_oid.slice(0, 10);
   if (manifest.error || (manifest.text !== null && unreadable)) {
     return (
@@ -1075,16 +1184,14 @@ function CandidateFileList(props: { candidate: Candidate; onRetry: () => void })
       </>
     );
   }
-  const changeLabel = (change: string) => {
-    const key = manifestChangeLabelKey(change);
-    return key ? t(key) : change;
-  };
+  const selectedEntries = byChange.get(changeType) ?? entries;
   return (
     <div>
       <p role="status" data-testid="result-diff-summary">
         {manifest.text === null
           ? t("missions.result.changesLoading", { commit })
           : t("missions.result.changesSummary", { count: entries.length, commit })}
+        {changeType && byChange.has(changeType) && ` · ${changeLabel(changeType)} (${selectedEntries.length})`}
       </p>
       {byChange.size > 1 ? (
         <div className="result-review-change-filter" role="group" aria-label={t("missions.result.changeType")}>
@@ -1097,15 +1204,12 @@ function CandidateFileList(props: { candidate: Candidate; onRetry: () => void })
           ))}
         </div>
       ) : null}
-      <ManifestFileList filterKey={changeType} entries={byChange.get(changeType) ?? entries}
+      {selectedEntries.length > 0 && (
+        <CopyFilePaths key={JSON.stringify([props.candidate.manifest_ref.id, changeType])} entries={selectedEntries} />
+      )}
+      <ManifestFileList filterKey={changeType} entries={selectedEntries}
         className="mission-changes-list result-review-files">
-        {(entry) => (
-          <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
-            <span className="result-review-change">{changeLabel(entry.change)}</span>{" "}
-            <span className="result-review-path">{entry.path}</span>
-            {entry.bytes !== null ? <span className="muted"> · {formatManifestBytes(entry.bytes)}</span> : null}
-          </li>
-        )}
+        {renderFile}
       </ManifestFileList>
     </div>
   );
@@ -1114,9 +1218,12 @@ function CandidateFileList(props: { candidate: Candidate; onRetry: () => void })
 function VerificationItem(props: { verification: Verification; task: Task | null }): JSX.Element {
   const { t } = useI18n();
   const { verification, task } = props;
-  const snapshot = useArtifactText(task ? null : verification.command_snapshot_ref);
+  const [attempt, setAttempt] = useState(0);
+  const snapshot = useArtifactText(task ? null : verification.command_snapshot_ref, attempt);
   const name = task
     ? verifyCommandTitle(task.title)
+    : snapshot.error ? <span role="alert">{t("missions.result.verificationNameError")}</span>
+    : snapshot.text === null ? <span role="status">{t("missions.result.verificationNameLoading")}</span>
     : commandTitleFromSnapshot(snapshot.text) ?? t("missions.result.verificationUnnamed");
   return (
     <li
@@ -1131,6 +1238,10 @@ function VerificationItem(props: { verification: Verification; task: Task | null
       {verification.status === "passed" ? (
         <span className="muted"> · {t(inputIntegrityNoteKey(verification.input_integrity))}</span>
       ) : null}
+      {!task && snapshot.error ? <button type="button" onClick={event => {
+        event.currentTarget.closest("li")?.focus({ preventScroll: true });
+        setAttempt(value => value + 1);
+      }}>{t("missions.common.retry")}</button> : null}
       <VerificationLog logRef={verification.log_ref} />
     </li>
   );

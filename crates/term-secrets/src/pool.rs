@@ -206,13 +206,7 @@ impl KeyPoolStore {
         if envelope_len > POOL_LIMIT as usize {
             return Err("key_pool_full");
         }
-        fs::create_dir_all(&self.directory).map_err(|_| "credential_store_error")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700))
-                .map_err(|_| "credential_store_error")?;
-        }
+        crate::prepare_directory(&self.directory)?;
         crate::ensure_master_key(&self.directory)?;
         let master = crate::load_master_key(&self.directory)?;
         let mut nonce = [0u8; 12];

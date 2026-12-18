@@ -15,12 +15,15 @@ test("검색한 AI 규칙이 삭제 확인 중 바뀌면 다시 확인하고 목
     await create("Docs");
     const remove = client.automationDelete.bind(client);
     const deletions: string[] = [];
-    client.automationDelete = params => {
+    let finishDelete!: () => void;
+    const pending = new Promise<void>(resolve => { finishDelete = resolve; });
+    client.automationDelete = async params => {
       deletions.push(params.rule_id);
+      await pending;
       return remove(params);
     };
     return {
-      id: rule.rule_id, deletions,
+      id: rule.rule_id, deletions, finishDelete,
       async edit() {
         await client.automationUpdate({
           rule_id: rule.rule_id, spec: { ...rule.spec, name: "Release v2", writer: { goal: "새 분석" } },
@@ -52,7 +55,11 @@ test("검색한 AI 규칙이 삭제 확인 중 바뀌면 다시 확인하고 목
   expect(await probe.evaluate(p => p.deletions)).toEqual([]);
 
   await page.keyboard.press("Enter");
+  await expect.poll(() => probe.evaluate(p => p.deletions)).toEqual([id]);
+  await expect(remove).toBeDisabled();
+  await probe.evaluate(p => p.finishDelete());
   await expect(card).toHaveCount(0);
+  await expect(search).toBeFocused();
   expect(await probe.evaluate(p => p.deletions)).toEqual([id]);
   await expect(search).toHaveValue("분석 release");
   await expect(page.getByText("검색어와 일치하는 규칙이 없습니다.")).toBeVisible();

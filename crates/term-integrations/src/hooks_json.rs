@@ -177,21 +177,6 @@ fn program_is_daemon(program: &str) -> bool {
     stem.eq_ignore_ascii_case(DAEMON_PROGRAM)
 }
 
-/// `--agent <x>` / `--agent=<x>`에 적힌 등록 주체. 옵션이 없으면 None,
-/// 값이 빠진 채 끊긴 옵션은 빈 문자열("알 수 없는 주체" — 아무도 자기
-/// 것으로 세지 않아 지우지도 않는다).
-fn declared_agent(args: &[String]) -> Option<&str> {
-    for (index, arg) in args.iter().enumerate() {
-        if let Some(value) = arg.strip_prefix("--agent=") {
-            return Some(value);
-        }
-        if arg == "--agent" {
-            return Some(args.get(index + 1).map(String::as_str).unwrap_or(""));
-        }
-    }
-    None
-}
-
 /// 이 `command`가 우리가 등록한 hook인가. `agent`는 호출하는 CLI 어댑터가
 /// 기대하는 주체다 — Claude는 `None`(옵션 없음 또는 `claude`), Codex는
 /// `Some("codex")`. 판정은 argv 기준이라 경로 인용·`.exe`·`--agent=` 형태를
@@ -209,12 +194,12 @@ pub fn is_managed_command(command: &str, agent: Option<&str>) -> bool {
         return false;
     }
     let expected = agent.unwrap_or(CLAUDE_AGENT);
-    match declared_agent(&argv[2..]) {
-        // 주체 이름은 우리가 쓰는 그대로(소문자) 비교한다 — 데몬의 인자
-        // 파서도 값을 그대로 받으므로, 다른 표기는 우리 등록이 아니다.
-        Some(found) => found == expected,
-        // 옵션이 없으면 Claude 등록(구버전 호환). Codex는 반드시 명시한다.
-        None => expected == CLAUDE_AGENT,
+    // 앱이 등록하는 단독 명령만 관리한다. 뒤에 이어진 사용자 명령까지 지우면 안 된다.
+    match &argv[2..] {
+        [] => expected == CLAUDE_AGENT,
+        [arg] => arg.strip_prefix("--agent=") == Some(expected),
+        [flag, value] => flag == "--agent" && value == expected,
+        _ => false,
     }
 }
 
@@ -400,8 +385,21 @@ pub fn write_settings_file(path: &Path, content: &str) -> Result<(), HooksError>
         std::fs::create_dir_all(parent).map_err(|e| HooksError::Write(e.to_string()))?;
     }
     let backup = sidecar(path, BACKUP_SUFFIX);
-    if path.exists() && !backup.exists() {
-        std::fs::copy(path, &backup).map_err(|e| HooksError::Write(format!("backup: {e}")))?;
+    if path.exists() {
+        match std::fs::metadata(&backup) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(HooksError::Write(format!(
+                    "backup path is not a regular file: {}. Move it aside and retry.",
+                    backup.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::copy(path, &backup)
+                    .map_err(|e| HooksError::Write(format!("backup: {e}")))?;
+            }
+            Err(e) => return Err(HooksError::Write(format!("backup: {e}"))),
+        }
     }
     let tmp = sidecar(path, &format!(".iyagi.{}.tmp", std::process::id()));
     if let Err(error) = write_durable(&tmp, content, path) {
@@ -657,6 +655,26 @@ mod tests {
         );
         assert_eq!(remove_managed(&mut settings, &claude_spec()), 2);
         assert_eq!(count_managed(&settings, &codex_spec()), 1);
+    }
+
+    #[test]
+    fn backup_directory_blocks_write_until_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let backup = path.with_extension("json.iyagi.bak");
+        let original = r#"{"hooks":{}}"#;
+        std::fs::write(&path, original).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+
+        let error = write_settings_file(&path, "{}").unwrap_err();
+        assert_eq!(error.code(), "WRITE_FAILED");
+        assert!(error.to_string().contains("hooks.json.iyagi.bak"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        std::fs::remove_dir(&backup).unwrap();
+        write_settings_file(&path, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
     /// 백업은 "최초 적용 전 원본" 한 번만 — 두 번째 쓰기가 원본 백업을

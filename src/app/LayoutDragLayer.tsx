@@ -52,6 +52,7 @@ export function LayoutDragSurface({ view }: { view: LayoutDragView }): JSX.Eleme
   const flipX = viewport !== null && view.x + GHOST_OFFSET_PX + GHOST_FLIP_WIDTH_PX > viewport.width;
   const flipY = viewport !== null && view.y + GHOST_OFFSET_PX + GHOST_FLIP_HEIGHT_PX > viewport.height;
   const ghostStyle: CSSProperties = {
+    overflowWrap: "anywhere",
     left: flipX ? view.x - GHOST_OFFSET_PX : view.x + GHOST_OFFSET_PX,
     top: flipY ? view.y - GHOST_OFFSET_PX : view.y + GHOST_OFFSET_PX,
     transform: `translate(${flipX ? "-100%" : "0"}, ${flipY ? "-100%" : "0"})`,

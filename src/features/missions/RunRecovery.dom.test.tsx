@@ -10,6 +10,41 @@ import { click, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, instal
 
 beforeEach(resetAllMissionState);
 
+it("실패한 작업의 재시도 요청 중 중복을 막고 미션이 실패하면 오류의 재시도도 거둔다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission({ state: "running", phase: "implementing" });
+  const task = fakeTask(mission.id, "failed", { active_run_id: null });
+  seedStore({ missions: [mission], tasks: [task] });
+  let reject!: (cause: unknown) => void;
+  const control = vi.spyOn(client, "missionTaskControl")
+    .mockImplementationOnce(() => new Promise<never>((_, fail) => { reject = fail; }))
+    .mockRejectedValue({ code: "DAEMON_UNAVAILABLE", message: "timeout" });
+  const view = (current: typeof mission) =>
+    <RunDetail mission={current} task={task} detailTab="activity" onDetailTabChange={() => undefined} />;
+  const ui = renderUi(view(mission));
+  const retry = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=task-retry]")!;
+  const errorRetry = () => ui.container.querySelector<HTMLButtonElement>('[data-testid=mission-error-action][data-action="retry"]');
+  try {
+    expect(retry().disabled).toBe(false);
+    click(retry());
+    expect(retry().disabled).toBe(true);
+    click(retry());
+    expect(control).toHaveBeenCalledTimes(1);
+    await act(async () => reject({ code: "DAEMON_UNAVAILABLE", message: "timeout" }));
+    expect(retry().disabled).toBe(false);
+    expect(errorRetry()).not.toBeNull();
+
+    const failed = { ...mission, state: "failed" as const, revision: "6" };
+    act(() => seedStore({ missions: [failed] }));
+    ui.rerender(view(failed));
+    expect(retry().disabled).toBe(true);
+    const stale = errorRetry();
+    if (stale) click(stale);
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(stale).toBeNull();
+  } finally { ui.unmount(); }
+});
+
 it.each(["cancel", "retry"] as const)("%s 요청 실패 후 다시 시도는 같은 실행에만 적용된다", async action => {
   const client = installMockClient();
   const mission = fakeMission({ phase: "implementing" });
@@ -32,7 +67,17 @@ it.each(["cancel", "retry"] as const)("%s 요청 실패 후 다시 시도는 같
   const retry = () => ui.container.querySelector('[data-testid=mission-error-action][data-action="retry"]');
   try {
     issue();
+    const status = () => ui.container.querySelector('.mission-task-actions [role="status"]')?.textContent;
+    expect(status()).toBe(t(action === "cancel" ? "missions.control.cancelPending" : "missions.detail.retryPending"));
     await flushAsync();
+    expect(status()).toBeFalsy();
+    expect(retry()).not.toBeNull();
+    const label = t(action === "cancel" ? "missions.detail.actionCancel" : "missions.detail.actionRetry");
+    const alert = retry()!.closest('[role="alert"]')!;
+    expect(alert.textContent).toContain(t("missions.detail.controlFailed", { task: task.title, action: label }));
+    expect(alert.textContent).toContain(t("missions.error.code.connection"));
+    expect(retry()!.getAttribute("aria-label")).toContain(task.title);
+    expect(retry()!.getAttribute("aria-label")).toContain(label);
     // 다른 할 일의 변경으로 미션 버전만 올랐다면 원래 요청을 다시 보낼 수 있다.
     act(() => seedStore({ missions: [{ ...mission, revision: "6" }] }));
     click(retry());
@@ -245,6 +290,39 @@ it("종료 미확인 안내를 표시하고 확인된 실행에서만 모델을 
   await flushAsync();
   expect(control.mock.calls[0][0]).toMatchObject({ action: "reassign", binding_id: binding.id });
   handle.unmount();
+});
+
+it.each(["model", "default"])("모델 선택과 기본 재시도를 연달아 눌러도 첫 요청만 보낸다 (%s 먼저)", async first => {
+  const client = installMockClient();
+  const binding = compatibleBinding();
+  const mission = fakeMission();
+  mission.policy.allowed_binding_ids = [binding.id];
+  const task = fakeTask(mission.id, "failed");
+  seedStore({ missions: [mission], tasks: [task] });
+  client.bindingList = vi.fn(async () => ({ bindings: [binding] }));
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const control = vi.spyOn(client, "missionTaskControl").mockImplementation(async () => {
+    await pending;
+    return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [task.id] };
+  });
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={() => {}} />);
+  try {
+    click(ui.container.querySelector("[data-testid=task-reassign]"));
+    await flushAsync();
+    const model = ui.container.querySelector<HTMLButtonElement>("[data-testid=reassign-picker] button")!;
+    const retry = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-retry]")!;
+    const [start, other] = first === "model" ? [model, retry] : [retry, model];
+    click(start);
+    click(other);
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control.mock.calls[0][0]).toMatchObject({ action: "retry", binding_id: first === "model" ? binding.id : null });
+    expect(other.disabled).toBe(true);
+    await act(async () => finish());
+    expect(retry.disabled).toBe(false);
+  } finally {
+    ui.unmount();
+  }
 });
 
 it("모델 변경 후 재시도는 허용된 모델만 표시하고 한 요청으로 저장한다", async () => {

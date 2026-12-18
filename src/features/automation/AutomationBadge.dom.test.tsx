@@ -17,6 +17,14 @@ import { submitReview, useAutomationStore } from "./automationStore";
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 
+function fieldReport(text: string) {
+  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  const rows = text.split("\n").map(line => ({
+    bytes: bytes(line), issue: null, confidence: 50, accepted: 0, misses: 0,
+  }));
+  return { rows, text, bytes: bytes(text), limit: 4000, submit: true, issue: null, confirmation: false };
+}
+
 afterEach(() => {
   act(() => root?.unmount());
   root = null;
@@ -90,7 +98,7 @@ it("AI 작성·검토·초안 상태를 현재 터미널에만 알리고 전환 
   const status = () => host!.querySelector('[role="status"]')?.textContent;
   show(rule);
   expect(host.querySelectorAll(".pane-automation")).toHaveLength(1);
-  expect(status()).toContain("build · AI 작성 중 · 입력 후 Enter");
+  expect(status()).toContain("build · AI 작성 중 · 터미널 입력 후 Enter");
   const live = host.querySelector<HTMLElement>(".pane-detached-announcement[role=status]")!;
   expect(live.getAttribute("aria-live")).toBe("polite");
   expect(live.getAttribute("aria-atomic")).toBe("true");
@@ -105,7 +113,7 @@ it("AI 작성·검토·초안 상태를 현재 터미널에만 알리고 전환 
   expect(status()).toBe("build · 초안 작성 중");
   expect(review()).toBeNull();
   show({ ...rule, spec: { ...protectedSpec, full_access: true, submit: false } });
-  expect(status()).toContain("build · AI 작성 중 · 입력 후 Enter");
+  expect(status()).toContain("build · AI 작성 중 · 터미널 입력 후 Enter");
   expect(review()).toBeNull();
   show({ ...rule, status: "paused", targets: [{ ...rule.targets[0], reason_code: "ai-review-writing" }] });
   expect(host.querySelector(".pane-detached-announcement[role=status]")).toBe(live);
@@ -309,7 +317,7 @@ it("pane에서 대기 원문을 확인하고 고쳐 적용한 뒤 승인한다",
       } else if (request.action === "undo") {
         current = { ...current, targets: [{ ...current.targets[0], review_id: "review-3", pending_text: text, fields_applied: false }] };
       }
-      return { rows: [], text, bytes: new TextEncoder().encode(text).length, limit: 4000, submit: true, issue: null, confirmation: false };
+      return fieldReport(text);
     });
     const update = vi.fn(async () => {
       current = { ...current, targets: [{ ...current.targets[0], phase: "watching", reason_code: "approved", review_status: "approved" }] };
@@ -419,7 +427,24 @@ it("초안만 받기 요청이 거절된 것과 전환을 확인하지 못한 �
   };
 
   // 버전 충돌 — 데몬이 거절했다.
-  await again(new RpcClientError("REVISION_CONFLICT", "automation rule changed", false, { reason_code: "automation_rule_changed" }));
+  const live = host.querySelector('[role="status"][aria-live="polite"][aria-atomic="true"]')!;
+  const writing = live.textContent;
+  let refuse!: (error: Error) => void;
+  update.mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+  review().focus();
+  await click(review());
+  expect(review().disabled).toBe(true);
+  expect(review().textContent).toBe("전환 중");
+  expect(host.querySelector('[role="status"][aria-live="polite"][aria-atomic="true"]')).toBe(live);
+  expect(live.textContent).toBe(`${writing} · 초안만 받기 · 전환 중`);
+  expect(review().getAttribute("aria-label")).toBe("초안만 받기 · build · 전환 중");
+  await act(async () => {
+    refuse(new RpcClientError("REVISION_CONFLICT", "automation rule changed", false, { reason_code: "automation_rule_changed" }));
+  });
+  expect(live.isConnected).toBe(true);
+  expect(live.textContent).toBe(writing);
+  expect(review().disabled).toBe(false);
+  expect(review().getAttribute("aria-label")).not.toContain("전환 중");
   expect(toast()).toContain("규칙이 그 사이 바뀌어 초안 전환 요청이 거절됐습니다");
   expect(toast()).not.toContain("확인하지 못했습니다");
 
@@ -436,6 +461,18 @@ it("초안만 받기 요청이 거절된 것과 전환을 확인하지 못한 �
   await again(new Error("socket closed"));
   expect(toast()).toContain("닿았는지 확인하지 못했습니다");
   expect(toast()).not.toContain("거절");
+
+  for (const failure of [
+    new RpcClientError("BUSY", "rpc timed out", true, { reason_code: "rpc_deadline" }),
+    new RpcClientError("BUSY", "rpc timed out", true),
+    new RpcClientError("PROTOCOL_MISMATCH", "connection changed", true),
+    new RpcClientError("OUTCOME_UNKNOWN", "lost reply", false),
+    new RpcClientError("INPUT_OUTCOME_UNKNOWN", "partial write", false),
+  ]) {
+    await again(failure);
+    expect(toast()).toContain("닿았는지 확인하지 못했습니다");
+    expect(toast()).not.toContain("거절");
+  }
 
   // 응답은 받았지만 전환이 확인되지 않았다.
   useWorkbenchStore.setState({ toast: null });
@@ -480,18 +517,17 @@ function resetAutomation() {
   });
 }
 
-async function openEditableReview() {
+async function openEditableReview(rule = pendingReview()) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useI18nStore.setState({ language: "ko" });
   useWorkbenchStore.setState({ page: "terminal", automationLeafId: null, toast: null });
   resetAutomation();
   onTestFinished(stubDialog());
-  const rule = pendingReview();
   let current = rule;
   const fields = vi.fn(async ({ choices }: { choices: AutomationFieldChoice[] }) => {
     const source = current.targets[0].pending_text!.split("\n");
     const text = choices.map((choice, i) => choice.kind === "edit" ? choice.text : source[i]).join("\n");
-    return { rows: [], text, bytes: new TextEncoder().encode(text).length, limit: 4000, submit: true, issue: null, confirmation: false };
+    return fieldReport(text);
   });
   const update = vi.fn();
   const client = {
@@ -517,8 +553,151 @@ async function openEditableReview() {
     }] };
     await refresh();
   };
-  return { fields, update, button, input, replace };
+  return { fields, update, button, input, replace, client };
 }
+
+it.each([
+  [undefined, true, true],
+  [undefined, false, false],
+  [false, true, false],
+] as const)("검토본 Enter 설정 %s와 규칙 설정 %s에 맞게 승인 동작을 표시한다", async (pending, configured, enter) => {
+  const rule = pendingReview();
+  rule.spec.submit = configured;
+  rule.targets[0].pending_submit = pending;
+  const { button, update } = await openEditableReview(rule);
+  expect(host!.querySelector("dialog")?.textContent).toContain(enter
+    ? "승인하면 입력하고 Enter까지 보냅니다." : "승인하면 입력만 하고 Enter는 보내지 않습니다.");
+  expect(button(enter ? "승인" : "승인(입력만)")).toBeDefined();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("Escape로 닫고 같은 제안을 다시 열면 수동 수정만 복구하고 새 제안에는 넘기지 않는다", async () => {
+  const { button, fields, input, replace, update } = await openEditableReview();
+  const reopen = () => click(host!.querySelector<HTMLButtonElement>(".pane-review-open")!);
+  edit(input(), "make test");
+  await click(button("검증"));
+  expect(button("수정 적용").disabled).toBe(false);
+  await press(input(), "Escape");
+  expect(host!.querySelector("dialog")).toBeNull();
+  await reopen();
+  expect(input().value).toBe("make test");
+  expect(host!.querySelector("dialog pre")?.textContent).toBe("make");
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(button("승인").disabled).toBe(true);
+  expect(fields).toHaveBeenCalledTimes(1);
+  await click(button("검증"));
+  expect(button("수정 적용").disabled).toBe(false);
+  await press(input(), "Escape");
+  await replace("review-2", "make");
+  await reopen();
+  expect(input().value).toBe("make");
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("다시 연 제안에서 원문으로 되돌리거나 민감값으로 바꾸면 이전 수정본을 남기지 않는다", async () => {
+  const { input, button, fields, update } = await openEditableReview();
+  const reopen = () => click(host!.querySelector<HTMLButtonElement>(".pane-review-open")!);
+  for (const value of ["make", "token=private-example"]) {
+    edit(input(), "make test");
+    await click(button("닫기"));
+    await reopen();
+    expect(input().value).toBe("make test");
+    edit(input(), value);
+    await press(input(), "Escape");
+    await reopen();
+    expect(input().value).toBe("make");
+  }
+  expect(fields).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it.each(["text", "submit", "confirmation"])("수정 적용 응답의 %s가 검증과 맞지 않으면 결과 미확인을 알리고 중복 전송 없이 닫는다", async field => {
+  const { fields, button, input, update } = await openEditableReview();
+  edit(input(), "make test");
+  await click(button("검증"));
+  const reply = fieldReport(field === "text" ? "make lint" : "make test");
+  if (field === "submit") reply.submit = false;
+  if (field === "confirmation") Reflect.set(reply, "confirmation", "false");
+  fields.mockResolvedValueOnce(reply);
+  await click(button("수정 적용"));
+  const status = host!.querySelector("dialog [role=status]")!;
+  expect(status.getAttribute("data-outcome")).toBe("unconfirmed");
+  expect(status.textContent).toContain("처리 결과를 확인하지 못했습니다");
+  expect(input().value).toBe("make test");
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(button("닫기").closest("footer")?.getAttribute("aria-busy")).toBe("false");
+  expect(button("닫기").disabled).toBe(false);
+  await click(button("닫기"));
+  expect(host!.querySelector("dialog")).toBeNull();
+  expect(fields).toHaveBeenCalledTimes(2);
+  expect(update).not.toHaveBeenCalled();
+});
+
+it.each(["누락", "잘못된 바이트 수"])("AI 검증 행 %s 시 편집값과 기존 줄을 유지하고 재검증 후에만 적용한다", async issue => {
+  const rule = pendingReview();
+  rule.targets[0].pending_text = "원문\n기존 값";
+  const { fields, button, input, update } = await openEditableReview(rule);
+  edit(input(), "직접 수정");
+  const invalid = fieldReport("직접 수정\n기존 값");
+  if (issue === "누락") invalid.rows.pop();
+  else invalid.rows[1].bytes++;
+  fields.mockResolvedValueOnce(invalid);
+  await click(button("검증"));
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(host!.querySelector("dialog [role=status]")?.textContent).toContain("응답을 이해하지 못해");
+  expect([...host!.querySelectorAll<HTMLTextAreaElement>("dialog textarea")].map(row => row.value))
+    .toEqual(["직접 수정", "기존 값"]);
+  await click(button("검증"));
+  expect(fields).toHaveBeenCalledTimes(2);
+  expect(fields.mock.calls[0][0]).toMatchObject({
+    action: "preview", choices: [{ kind: "edit", text: "직접 수정" }, { kind: "accept" }],
+  });
+  expect(fields.mock.calls[1]).toEqual(fields.mock.calls[0]);
+  expect(host!.querySelector("dialog [role=status]")?.textContent).toContain("검증을 통과했습니다");
+  expect(button("수정 적용").disabled).toBe(false);
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("보이지 않는 제안 줄은 빈칸을 차지하지 않고 다음 제안의 표시 가능한 내용만 채운다", async () => {
+  const rule = pendingReview();
+  rule.targets[0].pending_text = "원문\n\n끝";
+  const { input, replace } = await openEditableReview(rule);
+  const values = () => Array.from(host!.querySelectorAll<HTMLTextAreaElement>("dialog textarea"), field => field.value);
+  edit(input(), "직접 수정");
+  await replace("review-2", "새 원문\n \u200b\u2060 \n끝");
+  expect(values()).toEqual(["직접 수정", "", "끝"]);
+  await replace("review-3", "다음 원문\n  확인 👩‍💻\n끝");
+  expect(values()).toEqual(["직접 수정", "  확인 👩‍💻", "끝"]);
+});
+
+it("AI 제안 조회 중 직접 고친 줄과 기존 값은 유지하고 손대지 않은 빈 줄만 채운다", async () => {
+  const rule = pendingReview();
+  rule.targets[0].pending_text = "원문\n\n기존 값\n지울 값";
+  const { client, button, fields, update, replace } = await openEditableReview(rule);
+  const inputs = () => [...host!.querySelectorAll<HTMLTextAreaElement>("dialog textarea")];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const next = pendingReview();
+  Object.assign(next.targets[0], { review_id: "review-2", pending_text: "새 원문\n빈칸 제안\n다른 값\n복원하지 않음" });
+  vi.spyOn(client, "automationList").mockImplementationOnce(async () => {
+    await gate;
+    return { rules: [next], history: [] };
+  });
+  const pending = useAutomationStore.getState().refresh(client);
+  edit(inputs()[0], "직접 수정");
+  edit(inputs()[3], "");
+  await act(async () => { release(); await pending; });
+
+  const expected = ["직접 수정", "빈칸 제안", "기존 값", ""];
+  expect(inputs().map(field => field.value)).toEqual(expected);
+  await replace("review-3", "다음 원문\n다음 제안\n다른 값\n마지막 줄");
+  expect(inputs().map(field => field.value)).toEqual(expected);
+  expect(button("승인").disabled).toBe(true);
+  await click(button("취소"));
+  expect(inputs().map(field => field.value)).toEqual(expected);
+  expect(fields).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
 
 it.each(["새 제안 적용", "취소"])("AI 입력 검토에서 새 제안을 받으면 직접 고친 줄을 보존한다 · %s", async decision => {
   const { fields, update, button, input, replace } = await openEditableReview();
@@ -546,6 +725,55 @@ it.each(["새 제안 적용", "취소"])("AI 입력 검토에서 새 제안을 �
     }));
     expect(button("수정 적용").disabled).toBe(false);
   }
+});
+
+it("검증 실패 뒤 새 제안을 다시 볼 때 교체 안내를 표시하고 취소하면 수동 입력으로 재시도한다", async () => {
+  const { fields, update, button, input, replace } = await openEditableReview();
+  edit(input(), "manual edit");
+  await replace("review-2", "new proposal");
+  await click(button("취소"));
+  fields.mockRejectedValueOnce(new Error("offline"));
+  await click(button("검증"));
+  const status = () => host!.querySelector("dialog [role=status]")!.textContent;
+  expect(status()).toContain("처리 결과를 확인하지 못했습니다");
+  expect(input().value).toBe("manual edit");
+  await click(button("새 제안 다시 보기"));
+  expect(status()).toContain("처리 결과를 확인하지 못했습니다");
+  expect(status()).toContain("적용하면 편집 중인 내용이 새 원문으로 바뀝니다");
+  expect(input().value).toBe("manual edit");
+  await click(button("취소"));
+  await click(button("검증"));
+  expect(status()).toContain("검증을 통과했습니다");
+  expect(fields).toHaveBeenCalledTimes(2);
+  expect(fields).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "preview", review_id: "review-2", choices: [{ kind: "edit", text: "manual edit" }],
+  }));
+  expect(button("수정 적용").disabled).toBe(false);
+  await click(button("새 제안 다시 보기"));
+  await click(button("새 제안 적용"));
+  expect(input().value).toBe("new proposal");
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("줄 수가 같은 새 제안도 취소 후 다시 적용할 수 있고 이전 수정의 검증은 남지 않는다", async () => {
+  const { fields, update, button, input, replace } = await openEditableReview();
+  edit(input(), "make test");
+  await replace("review-2", "make check");
+  await click(button("취소"));
+  edit(input(), "make test-all");
+  await click(button("검증"));
+  expect(button("수정 적용").disabled).toBe(false);
+  expect(button("새 제안 다시 보기")).toBeDefined();
+  await click(button("새 제안 다시 보기"));
+  expect(input().value).toBe("make test-all");
+  expect(button("승인").disabled).toBe(true);
+  await click(button("새 제안 적용"));
+  expect(input().value).toBe("make check");
+  expect(button("수정 적용").disabled).toBe(true);
+  expect(button("새 제안 다시 보기")).toBeUndefined();
+  expect(fields).toHaveBeenCalledTimes(1);
+  expect(update).not.toHaveBeenCalled();
 });
 
 it("AI 입력 검토에서 줄 수가 달라져도 직접 비운 줄을 남기고 재검토하면 최신 제안만 적용한다", async () => {
@@ -647,7 +875,8 @@ it.each([
   { scenario: "Escape로 닫은 뒤 승인 안내를 다시 띄우지 않는다", dismiss: true, reopen: false },
   { scenario: "Escape로 닫고 다시 연 검토 창에 영향을 주지 않는다", dismiss: true, reopen: true },
   { scenario: "승인으로 자동으로 닫혔다면 정상 결과를 알린다", dismiss: false, reopen: false },
-])("승인 후속 조회가 늦어져도 $scenario", async ({ dismiss, reopen }) => {
+  { scenario: "같은 창에서 편집 중인 다음 제안을 닫지 않는다", dismiss: false, reopen: false, editNext: true },
+])("승인 후속 조회가 늦어져도 $scenario", async ({ dismiss, reopen, editNext }) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useI18nStore.setState({ language: "ko" });
   useWorkbenchStore.setState({ page: "terminal", automationLeafId: null, toast: null });
@@ -666,9 +895,9 @@ it.each([
     });
     const list = vi.fn(async () => {
       if (first.targets[0].review_status === "approved") await gate;
-      return { rules: dismiss ? [first, next] : [first], history: [] };
+      return { rules: dismiss || editNext ? [first, next] : [first], history: [] };
     });
-    const client = { automationList: list, automationUpdate: update } as unknown as DaemonClient;
+    const client = { automationList: list, automationUpdate: update, automationFields: editNext ? vi.fn() : undefined } as unknown as DaemonClient;
     const controller = { hostManager: { local: client } } as SessionController;
     host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
@@ -684,6 +913,19 @@ it.each([
     await press(dialog()!, "Enter");
     expect(update).toHaveBeenCalledWith(expect.objectContaining({ action: "approve", review_id: "review-1" }));
     expect(list).toHaveBeenCalledTimes(2);
+    if (editNext) {
+      const input = dialog()!.querySelector("textarea")!;
+      expect(input.value).toBe("make check");
+      act(() => input.focus());
+      edit(input, "make check-all");
+      await act(async () => { release(); await gate; });
+      expect(dialog()?.querySelector("textarea")).toBe(input);
+      expect(input.value).toBe("make check-all");
+      expect(document.activeElement).toBe(input);
+      expect(useWorkbenchStore.getState().toast).toBeNull();
+      expect(update).toHaveBeenCalledTimes(1);
+      return;
+    }
     if (dismiss) {
       // 첫 승인의 후속 조회 중에 같은 터미널의 다음 검토본을 닫는다.
       expect(dialog()?.querySelector("pre")?.textContent).toBe("make check");
@@ -1240,6 +1482,7 @@ it("거절 처리 중에는 다시 들어갈 수 없고 대기 상태를 알린�
     // 거절을 같은 틱에 두 번 눌러도 요청은 한 번만 나간다.
     await act(async () => {
       const reject = button("거절");
+      reject.focus();
       reject.click();
       reject.click();
       await new Promise(resolve => setTimeout(resolve, 0));
@@ -1249,6 +1492,12 @@ it("거절 처리 중에는 다시 들어갈 수 없고 대기 상태를 알린�
     expect(status().textContent).toContain("거절 요청을 처리하는 중입니다");
     expect(button("승인").disabled).toBe(true);
     expect(button("거절").disabled).toBe(true);
+
+    expect(document.activeElement).toBe(dialog());
+    await press(dialog(), "Tab");
+    expect(document.activeElement).toBe(dialog());
+    await press(dialog(), "Escape");
+    expect(document.activeElement).toBe(dialog());
 
     // 처리 중에는 Enter로 승인이 섞이지 않는다.
     await press(dialog(), "Enter");
@@ -1424,4 +1673,60 @@ it("다른 화면이 먼저 보낸 결정은 거절이 아니라 처리 중으�
   } finally {
     restore();
   }
+});
+
+it.each(["검증", "승인", "수정 적용"])("입력 이벤트 없이 바뀐 제안은 이전 값으로 %s하지 않고 다시 검증한다", async action => {
+  const { fields, update, button, input, replace } = await openEditableReview();
+  await replace("review-2", "make check");
+  if (action === "수정 적용") {
+    edit(input(), "make test");
+    await click(button("검증"));
+    fields.mockClear();
+  }
+  expect(button(action).disabled).toBe(false);
+  input().setRangeText("make all", 0, input().value.length);
+  await click(button(action));
+  expect(update).not.toHaveBeenCalled();
+  expect(fields).not.toHaveBeenCalled();
+  expect(input().value).toBe("make all");
+  expect(button("승인").disabled).toBe(true);
+  expect(button("수정 적용").disabled).toBe(true);
+
+  fields.mockRejectedValueOnce(new Error("offline"));
+  await click(button("검증"));
+  expect(input().value).toBe("make all");
+  expect(button("수정 적용").disabled).toBe(true);
+  await click(button("검증"));
+  await click(button("수정 적용"));
+  expect(fields).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "apply", review_id: "review-2", choices: [{ kind: "edit", text: "make all" }],
+  }));
+});
+
+it("AI 제안 조회 응답 직전 input 없이 바뀐 편집값도 교체를 확인할 때까지 유지한다", async () => {
+  const { client, input, button, fields, update, replace } = await openEditableReview();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const next = pendingReview();
+  Object.assign(next.targets[0], { review_id: "review-2", pending_text: "second" });
+  vi.spyOn(client, "automationList").mockImplementationOnce(async () => {
+    await gate;
+    return { rules: [next], history: [] };
+  });
+  const pending = useAutomationStore.getState().refresh(client);
+  input().focus();
+  input().setRangeText("during", 0, input().value.length);
+  await act(async () => { release(); await pending; });
+  expect(input().value).toBe("during");
+  expect(button("승인").disabled).toBe(true);
+  await click(button("취소"));
+  expect(input().value).toBe("during");
+
+  edit(input(), "after");
+  await replace("review-3", "third");
+  expect(input().value).toBe("after");
+  await click(button("새 제안 적용"));
+  expect(input().value).toBe("third");
+  expect(fields).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
 });

@@ -149,7 +149,12 @@ export function parseMcodeProgramStatus(raw: string): McodeProgramStatus | null 
 export function parseMcodeStatusLine(raw: string, options: McodeStatusOptions = {}): McodeStatus | null {
   // 확인되지 않은 pane은 구분자 없는 한 줄을 상태줄로 인정하지 않는다 — ANSI 정규화 전에 거른다.
   if (!raw.includes(MODEL_MARK) || (options.trusted !== true && !raw.includes(SEGMENT_JOIN))) return null;
-  const marked = raw.replace(ANSI, (match) => (SGR.test(match) ? INLINE : BOUNDARY));
+  // 마지막 ✦ 앞의 줄바꿈은 유지한다. OSC·DCS 등은 여러 줄에 걸쳐 ✦를
+  // 가릴 수 있으므로 그런 출력은 처음부터 해석한다.
+  const start = raw.length > MCODE_STATUS_TAIL ? raw.lastIndexOf("\n", raw.lastIndexOf(MODEL_MARK)) : -1;
+  const skip = start > MCODE_STATUS_TAIL && !/(?:\u001b[\]P^_]|\u009d)/.test(raw);
+  const normalize = (match: string) => SGR.test(match) ? INLINE : BOUNDARY;
+  const marked = (skip ? raw.slice(start) : raw).replace(ANSI, normalize);
   const at = marked.lastIndexOf(MODEL_MARK);
   if (at < 0) return null;
   const after = marked.slice(at + 1);
@@ -166,7 +171,8 @@ export function parseMcodeStatusLine(raw: string, options: McodeStatusOptions = 
   // (`…row \`│ ✦ foo`) 한 색 묶음 안의 글자라서 이 서명이 걸리지 않는다 —
   // 그래서 `│ ✦ foo` 같은 본문이 모델로 읽히지 않는다. 색이 없으면 구분할
   // 근거가 없으니 단순히 `│`가 붙어 있는지만 본다.
-  const colored = marked.includes(INLINE);
+  // 마지막 줄에 색이 없을 때만 앞선 출력의 색상 여부가 필요하다.
+  const colored = marked.includes(INLINE) || (skip && raw.slice(0, start).replace(ANSI, normalize).includes(INLINE));
   const separator = colored ? /\u0000+ \u2502 \u0000+$/ : /\u2502[ ]*$/;
   const sepBefore = separator.test(before);
   // 뒤쪽 구분자는 `│` 뒤의 공백과 색 이스케이프까지 봐야 하므로 창을 조금 더 넓힌다.

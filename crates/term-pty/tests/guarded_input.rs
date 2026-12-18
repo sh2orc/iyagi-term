@@ -400,6 +400,21 @@ fn a_retried_draft_replays_after_ordinary_typing() {
             .expect("ordinary input");
     }
 
+    // Even enough later draft requests to wrap the old guarded ring must
+    // leave the original result intact. Refuse each one before any write.
+    for i in 0..INPUT_DEDUP_ENTRIES {
+        assert!(matches!(
+            handle.write_input_guarded_await(
+                &format!("later-{i}"),
+                b"x",
+                u64::MAX,
+                || false,
+                WINDOW,
+            ),
+            Err(ActorError::Refused(GuardRefusal::NotAllowed))
+        ));
+    }
+
     // The answer never arrived and the client sends the same id again.
     let replay = handle
         .write_input_guarded_await("draft-1", b"hello\r", u64::MAX, || true, WINDOW)

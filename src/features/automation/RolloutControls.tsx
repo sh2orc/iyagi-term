@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type { AutomationRolloutPlan as Plan } from "../../generated/AutomationRolloutPlan";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationVersions as Book } from "../../generated/AutomationVersions";
@@ -13,36 +13,44 @@ export function RolloutEditor({ targets, rule, labelFor, busy, start }: {
 }) {
   const { t } = useI18n();
   const [plan, setPlan] = useState<Plan>({ sessions: [], observe_seconds: 300, max_errors: 1, max_rejections: 1 });
+  const [savedPolicy, setSavedPolicy] = useState(defaultPolicy);
   const [confirmed, confirm] = useState(false);
-  const change = (patch: Partial<Plan>) => {
-    setPlan({ ...plan, ...patch });
+  const change = useCallback((patch: Partial<Plan>) => {
+    setPlan(current => ({ ...current, ...patch }));
     confirm(false);
-  };
+  }, []);
   const limit = Math.min(3, targets.length - 1);
+  const { sessions } = plan;
+  const targetRows = useMemo(() => targets.map(id => <label key={id}>
+      <input type="checkbox" checked={sessions.includes(id)}
+        disabled={sessions.length >= limit && !sessions.includes(id)}
+        onChange={e => change({ sessions: e.target.checked ? [...sessions, id] : sessions.filter(s => s !== id) })} />
+      {auditText(labelFor(id))} · {auditText(id).slice(-8)}
+    </label>), [targets, sessions, limit, change, labelFor]);
   const cap = rule?.spec.writer?.continuous ? null : rule?.spec.max_fires;
   const remaining = (candidate: boolean) => rule?.targets.reduce((total, target) =>
     target.phase !== "done" && plan.sessions.includes(target.session_id) === candidate
       ? total + Math.max(0, (cap ?? 0) - target.fires) : total, 0) ?? 0;
   const bounds = { observe_seconds: 86400, max_errors: 20, max_rejections: 20 };
   const keys = Object.keys(bounds) as (keyof typeof bounds)[];
+  const inRange = (key: keyof typeof bounds) => Number.isInteger(plan[key]) && plan[key] >= 1 && plan[key] <= bounds[key];
   const valid = (!plan.auto || validPolicy(plan.auto)) && plan.sessions.length > 0 && plan.sessions.length <= limit && plan.sessions.every(id => targets.includes(id)) &&
-    keys.every(key => Number.isInteger(plan[key]) && plan[key] >= 1 && plan[key] <= bounds[key]);
+    keys.every(inRange);
   return <fieldset disabled={busy}>
     <legend>{t("automation.roll.plan")}</legend>
     <p>{t("automation.roll.scope", { n: limit })}</p>
-    {targets.map(id => <label key={id}>
-      <input type="checkbox" checked={plan.sessions.includes(id)}
-        disabled={plan.sessions.length >= limit && !plan.sessions.includes(id)}
-        onChange={e => change({ sessions: e.target.checked ? [...plan.sessions, id] : plan.sessions.filter(s => s !== id) })} />
-      {auditText(labelFor(id))} · {auditText(id).slice(-8)}
-    </label>)}
+    {targetRows}
     {keys.map(key => <label key={key}>{t(`automation.roll.${key}`)}
       <input type="number" min={1} max={bounds[key]} step={1} value={plan[key] || ""}
+        aria-describedby="automation-rollout-limits" aria-invalid={!inRange(key) || undefined}
         onChange={e => change({ [key]: Number(e.target.value) })} />
     </label>)}
-    <p>{t("automation.roll.limits")}</p>
+    <p id="automation-rollout-limits">{t("automation.roll.limits")}</p>
     <label><input type="checkbox" checked={!!plan.auto}
-      onChange={event => change({ auto: event.target.checked ? defaultPolicy : undefined })} />
+      onChange={event => {
+        if (plan.auto) setSavedPolicy(plan.auto);
+        change({ auto: event.target.checked ? savedPolicy : undefined });
+      }} />
       {t("automation.auto.enable")}</label>
     {plan.auto && <PolicyFields policy={plan.auto} change={auto => change({auto})} />}
     {plan.auto && cap != null && plan.sessions.length > 0 &&
@@ -64,6 +72,10 @@ export function RolloutStatus({ book, labelFor, busy, run, paused }: {
   const ask = (action: "promote" | "revert", button: HTMLButtonElement) => {
     origin.current = button;
     setConfirm(action);
+  };
+  const cancel = () => {
+    setConfirm(undefined);
+    origin.current?.focus();
   };
   const pilot = book.rollout!;
   const { phase, plan, stop_reason: reason } = pilot;
@@ -96,8 +108,13 @@ export function RolloutStatus({ book, labelFor, busy, run, paused }: {
         {t("automation.roll.promote")}</button>}
       <button type="button" disabled={busy} onClick={event => ask("revert", event.currentTarget)}>
         {t("automation.roll.revert", { n: pilot.stable })}</button>
-      {confirm && <div role="group" aria-label={t("automation.roll.confirmChange")}>
-        <button autoFocus type="button" onClick={() => { setConfirm(undefined); origin.current?.focus(); }}>{t("automation.roll.cancel")}</button>
+      {confirm && <div role="group" aria-label={t("automation.roll.confirmChange")} onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) cancel();
+      }}>
+        <button autoFocus type="button" aria-keyshortcuts="Escape" onClick={cancel}>{t("automation.roll.cancel")}</button>
         <button type="button" disabled={busy || (confirm === "promote" && !pilot.ready)}
           onClick={() => { setConfirm(undefined); run(confirm); }}>{t(`automation.roll.accept_${confirm}`)}</button>
       </div>}

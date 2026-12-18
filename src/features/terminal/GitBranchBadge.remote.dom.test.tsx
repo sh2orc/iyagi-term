@@ -5,7 +5,7 @@ import { ControllerContext } from "../../app/controllerContext";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { GitBranchBadge } from "./GitBranchBadge";
 import type { GitBranchInfo } from "./gitBranch";
-import type { SessionController } from "./sessionController";
+import { SessionController, type ControllerDeps } from "./sessionController";
 
 let host: HTMLElement;
 let root: Root;
@@ -49,6 +49,74 @@ function deferred() {
   const promise = new Promise<GitBranchInfo | null>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+it("원격 브랜치 조회 실패 직후 같은 폴더를 열면 즉시 재조회해 두 창의 배지를 복구한다", async () => {
+  const hostGitBranch = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(branch("main"));
+  const controller = new SessionController({
+    client: {} as ControllerDeps["client"],
+    hosts: { get: () => ({ hostGitBranch }) } as unknown as ControllerDeps["hosts"],
+    registry: { setVisibilityListener: vi.fn() } as unknown as ControllerDeps["registry"],
+    platform: "darwin",
+  });
+  const pane = useWorkbenchStore.getState().panes.remote;
+  useWorkbenchStore.setState({ panes: { remote: pane, second: { ...pane, leafId: "second", viewId: "second" } } });
+  const show = (second: boolean) => act(async () => root.render(
+    <ControllerContext.Provider value={controller}>
+      <GitBranchBadge leafId="remote" cwd="/repo" />
+      {second && <GitBranchBadge leafId="second" cwd="/repo" />}
+    </ControllerContext.Provider>,
+  ));
+  await show(false);
+  expect(hostGitBranch).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toBe("");
+  await show(true);
+  expect(hostGitBranch).toHaveBeenCalledTimes(2);
+  expect(host.textContent).toBe("git:maingit:main");
+});
+
+it("같은 원격 저장소의 배지 12개가 최초 조회와 4초 주기 폴링을 공유한다", async () => {
+  const ids = Array.from({ length: 12 }, (_, i) => `leaf-${i}`);
+  const pane = useWorkbenchStore.getState().panes.remote;
+  useWorkbenchStore.setState({ panes: Object.fromEntries(ids.map(leafId => [leafId, { ...pane, leafId }])) });
+  lookup.mockResolvedValue(branch("main"));
+  const controller = { gitBranchForPane: lookup } as unknown as SessionController;
+  const show = (visible: string[]) => act(async () => root.render(
+    <ControllerContext.Provider value={controller}>
+      {visible.map(id => <GitBranchBadge key={id} leafId={id} cwd="/repo" />)}
+    </ControllerContext.Provider>,
+  ));
+  await show(ids);
+  expect(host.querySelectorAll(".pane-git-branch")).toHaveLength(12);
+  lookup.mockResolvedValue(branch("next"));
+  await act(async () => vi.advanceTimersByTimeAsync(8000));
+  expect(host.textContent).toBe("git:next".repeat(12));
+  expect(lookup).toHaveBeenCalledTimes(3);
+  await show(ids.slice(1));
+  await act(async () => vi.advanceTimersByTimeAsync(4000));
+  expect(lookup).toHaveBeenLastCalledWith(ids[1], "/repo");
+  await show([]);
+  await act(async () => vi.advanceTimersByTimeAsync(4000));
+  expect(lookup).toHaveBeenCalledTimes(4);
+});
+
+it("다른 원격 호스트나 폴더의 브랜치 조회는 공유하지 않는다", async () => {
+  const pane = useWorkbenchStore.getState().panes.remote;
+  useWorkbenchStore.setState({ panes: {
+    remote: pane,
+    other: { ...pane, leafId: "other", hostId: "another-server" },
+    sub: { ...pane, leafId: "sub", cwd: "/repo/sub" },
+  } });
+  lookup.mockImplementation(async id => branch(id));
+  await act(async () => root.render(
+    <ControllerContext.Provider value={{ gitBranchForPane: lookup } as unknown as SessionController}>
+      <GitBranchBadge leafId="remote" cwd="/repo" />
+      <GitBranchBadge leafId="other" cwd="/repo" />
+      <GitBranchBadge leafId="sub" cwd="/repo/sub" />
+    </ControllerContext.Provider>,
+  ));
+  expect(lookup).toHaveBeenCalledTimes(3);
+  expect(host.textContent).toBe("git:remotegit:othergit:sub");
+});
 
 it("원격 조회가 오래 걸려도 중복 요청 없이 완료 후 다음 폴링을 시작한다", async () => {
   const slow = deferred();

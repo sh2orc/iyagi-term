@@ -44,6 +44,11 @@ test("같은 저장소와 목표를 가진 미션도 원본별로 새 작업을 
   await goal.fill("중단한 작업에서만 편집");
   await openFrom("failed");
   await expect(goal).toHaveValue(edited);
+  const verification = page.locator(".mission-requirement-verification[aria-invalid=true]");
+  if (await verification.count()) {
+    await page.getByTestId("create-requirements").locator("summary").click();
+    await verification.first().selectOption("");
+  }
   await page.getByTestId("create-submit").click();
   await expect(goal).toBeHidden();
   await showLead();

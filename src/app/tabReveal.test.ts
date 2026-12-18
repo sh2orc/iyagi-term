@@ -27,6 +27,16 @@ describe("tabReveal", () => {
     expect(revealTabScroll(bar(5), tab(0, 100))).toBe(0);
   });
 
+  it.each([176, 180])("표시 폭 180px에 들어가는 %ipx 탭은 양쪽에서 이동해도 한 번에 전부 보인다", (width) => {
+    const active = tab(200, width);
+    for (const start of [100, 300]) {
+      const target = revealTabScroll(bar(start, 180), active)!;
+      expect(target).toBeLessThanOrEqual(active.offsetLeft);
+      expect(target + 180).toBeGreaterThanOrEqual(active.offsetLeft + width);
+      expect(revealTabScroll(bar(target, 180), active)).toBeNull();
+    }
+  });
+
   it("탭이 창보다 넓으면 오른쪽 끝을 맞춘다(왼쪽 일부는 계속 가려진다)", () => {
     // 창 [0,300], 탭 [0,400] → 400-300+6 = 106
     expect(revealTabScroll(bar(0), tab(0, 400))).toBe(106);

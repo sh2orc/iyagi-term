@@ -67,3 +67,52 @@ test("AI 규칙을 두 터미널에서 하나로 좁힐 때 저장 전에는 보
   await expect.poll(() => probe.evaluate(p => p.targets())).toEqual([[selectedId, 1]]);
   expect(await probe.evaluate(p => p.calls)).toEqual(["save", "save", "fire_now"]);
 });
+
+test("AI 목표를 고친 뒤 저장이 실패해도 이전 목표로 즉시 실행하지 않는다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
+  const probe = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client;
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const update = client.automationUpdate.bind(client);
+    const goals: string[] = [];
+    let failSave = true;
+    client.automationUpdate = async params => {
+      if (params.spec && failSave) {
+        failSave = false;
+        throw new Error("save offline");
+      }
+      if (params.action === "fire_now") {
+        const { rules } = await client.automationList();
+        goals.push(rules.find(rule => rule.rule_id === params.rule_id)!.spec.writer!.goal);
+      }
+      return update(params);
+    };
+    return goals;
+  });
+  const sentGoals = () => probe.evaluate(goals => [...goals]);
+  await page.locator(".automation-button").click();
+  await page.locator(".automation-ai-intro button").click();
+  const goal = page.locator("#automation-goal");
+  const submit = page.locator('.automation-form button[type="submit"]');
+  await goal.fill("기존 목표");
+  await submit.click();
+  const card = page.locator(".automation-rule");
+  const send = card.getByRole("button", { name: /^지금 보내기/ });
+  await card.getByRole("button", { name: /^편집/ }).click();
+  await goal.fill("새 목표");
+  await expect(send).toBeDisabled();
+  await expect(send).toHaveAccessibleDescription(/목표.*저장/);
+  await goal.fill("기존 목표");
+  await expect(send).toBeEnabled();
+  await goal.fill("새 목표");
+  await submit.click();
+  await expect(page.locator("#automation-form-error")).toContainText("save offline");
+  await send.evaluate(button => (button as HTMLButtonElement).click());
+  await expect(send).toBeDisabled();
+  expect(await sentGoals()).toEqual([]);
+  await submit.click();
+  await expect(send).toBeEnabled();
+  await send.press("Enter");
+  await expect.poll(sentGoals).toEqual(["새 목표"]);
+});

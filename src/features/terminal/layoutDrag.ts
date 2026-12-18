@@ -14,6 +14,7 @@
 
 import { t, type MessageParams } from "../../i18n";
 import type { TabState } from "../../store/workbenchStore";
+import { numberDuplicateLabels } from "./numberDuplicateLabels";
 import { terminalDisplayTitle } from "./shellEnvironment";
 import { dockLeaf, findLeaf, leafCount, MAX_PANES_PER_TAB, type PaneEdge } from "./splitTree";
 
@@ -326,13 +327,22 @@ export function layoutDropText(
   if (!action) return null;
   const phrase = (key: string, params?: MessageParams) =>
     t(unit === "group" ? `app.drag.group.${key}` : `app.drag.${key}`, params);
+  const destination = (id: string) => {
+    if (unit === "tab") return layoutTabName(tabs, id);
+    // 세션 목록과 같은 순서로 빈 그룹까지 번호를 매긴다. 편집할 원래 이름은 유지한다.
+    const names = new Map<string, string>();
+    tabs.forEach((tab, index) => {
+      if (tab.kind === "terminal") names.set(tab.id, layoutTabNameAt(tab, index));
+    });
+    return numberDuplicateLabels(names).get(id) ?? "";
+  };
   switch (action.kind) {
     case "reorder-tab":
       return phrase("reorderTab");
     case "merge-tab":
-      return phrase("mergeTab", { title: layoutTabName(tabs, action.targetTabId) });
+      return phrase("mergeTab", { title: destination(action.targetTabId) });
     case "move-pane-to-tab":
-      return phrase("movePane", { title: layoutTabName(tabs, action.targetTabId) });
+      return phrase("movePane", { title: destination(action.targetTabId) });
     case "detach-pane":
       return phrase("detachPane");
     case "dock-pane":
@@ -342,7 +352,7 @@ export function layoutDropText(
     case "attach-session":
       if (action.placement.kind === "beside") return t(`app.drag.dock.${action.placement.edge}`);
       if (action.placement.kind === "new-tab") return phrase("attachNewTab");
-      return phrase("attachTab", { title: layoutTabName(tabs, action.placement.tabId) });
+      return phrase("attachTab", { title: destination(action.placement.tabId) });
   }
 }
 

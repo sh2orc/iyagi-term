@@ -1,0 +1,5 @@
+@media (any-pointer: coarse) {
+  [data-testid="plan-repair-notice"] .mission-status-notice-details > summary {
+    line-height: 44px;
+  }
+}

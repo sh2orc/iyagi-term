@@ -22,6 +22,24 @@ async function emit(page: Page, sessionId: string, text: string): Promise<void> 
   }, { sessionId, text });
 }
 
+test("화면을 지우면 이전 출력의 전체 선택이 해제되고 복사가 비활성화된다", async ({ page }) => {
+  await prepare(page);
+  const pane = page.locator('.pane-body[data-phase="live"]');
+  await expect(pane).toBeVisible();
+  await emit(page, (await firstSession(page))!, "old output\r\nprompt> ");
+  // 우클릭의 단어 선택이 검사 대상인 기존 선택을 바꾸지 않게 한다.
+  const openMenu = () => page.locator(".pane-header .pane-title").click({ button: "right" });
+  const menu = page.getByRole("menu");
+  const copy = menu.locator('[data-id="copy"]');
+  await openMenu();
+  await menu.locator('[data-id="select-all"]').click();
+  await openMenu();
+  await expect(copy).toBeEnabled();
+  await menu.locator('[data-id="clear"]').click();
+  await openMenu();
+  await expect(copy).toBeDisabled();
+});
+
 test("Cmd+Shift+K는 초점 창의 스크롤백을 지우고 셸에는 아무것도 보내지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 700 });
   await prepare(page);

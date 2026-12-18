@@ -30,6 +30,7 @@ import { createKeyEchoFilter, type EchoKeyEvent } from "./menuKeyEcho";
 import { runNativeMenuCommand, type NativeMenuController } from "./nativeMenuCommands";
 import {
   buildNativeMenu,
+  NATIVE_MENU_FIELDS,
   nativeMenuItemId,
   nativeMenuSnapshot,
   type NativeMenuEntrySpec,
@@ -179,6 +180,7 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
   let built: { version: string; roots: MenuNode<H>[] } | null = null;
   let pending: Promise<void> = Promise.resolve();
   let scheduled = false;
+  let lastInput: { leafId: string; fontSize: number; hasSelection: boolean } | null = null;
   /** 마지막으로 끝까지 반영한 상태 — 같으면 네이티브를 건드리지 않는다. */
   let appliedKey: string | null = null;
   /** 반영에 실패한 상태 — 같은 상태로는 다시 시도하지 않는다. */
@@ -222,6 +224,14 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
     if (scheduled) return;
     scheduled = true;
     pending = pending.then(run);
+  };
+
+  // 키·마우스를 뗄 때는 스토어 구독으로 알 수 없는 두 값만 먼저 확인한다.
+  const onSettle = (): void => {
+    if (!options || scheduled || !lastInput) return;
+    const { leafId, fontSize, hasSelection } = lastInput;
+    if (options.controller.paneFontSize(leafId) !== fontSize ||
+        options.controller.paneHasSelection(leafId) !== hasSelection) schedule();
   };
 
   const activate = (id: string): void => {
@@ -428,6 +438,7 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
       const notifications = useNotificationStore.getState();
       const workbench = useWorkbenchStore.getState();
       const panes = Object.values(workbench.panes);
+      let fontSize: number | undefined;
       const snapshot = nativeMenuSnapshot(workbench, {
         platform: current.platform,
         language,
@@ -444,9 +455,12 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
           open: notifications.panelOpen,
           awaiting: oldestAwaitingSession(notifications.items, (id) => panes.some((pane) => pane.sessionId === id)) !== null,
         },
-        paneFontSize: (leafId) => current.controller.paneFontSize(leafId),
+        paneFontSize: (leafId) => (fontSize = current.controller.paneFontSize(leafId)),
         paneHasSelection: (leafId) => current.controller.paneHasSelection(leafId),
       });
+      lastInput = snapshot.focusedPane && workbench.focusedLeafId !== null && fontSize !== undefined
+        ? { leafId: workbench.focusedLeafId, fontSize, hasSelection: snapshot.focusedPane.hasSelection }
+        : null;
       // 워크벤치 상태는 자주 바뀐다(자원 사용량·출력 활동) — 메뉴에 닿는 값이 같으면 네이티브를 건드리지 않는다.
       key = JSON.stringify(snapshot);
       if (built !== null && key === appliedKey) return;
@@ -476,9 +490,11 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
       failedKey = null;
       failing = false;
       const stopKeys = (next.keydowns ?? windowKeydowns)((event) => echo.record(event));
-      const stopSettles = (next.settles ?? windowSettles)(schedule);
+      const stopSettles = (next.settles ?? windowSettles)(onSettle);
       const unsubscribes = [
-        useWorkbenchStore.subscribe(schedule),
+        useWorkbenchStore.subscribe((state, previous) => {
+          if (NATIVE_MENU_FIELDS.some(field => state[field] !== previous[field])) schedule();
+        }),
         usePreferences.subscribe(schedule),
         subscribeLanguage(schedule),
         useShellProfileStore.subscribe(schedule),

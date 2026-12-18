@@ -22,6 +22,7 @@ import {
   taskKeySet,
   selectFirstMission,
   selectLiveRunCount,
+  selectMissionRuns,
   selectMissionTitle,
   selectOpenDecisionCount,
   selectPrimaryRun,
@@ -75,6 +76,32 @@ beforeEach(() => {
 });
 
 describe("mission selectors — 05 §5 label 규칙", () => {
+  it("실행 이력 1000건은 결정만 갱신될 때 다시 필터링하거나 정렬하지 않는다", () => {
+    let filters = 0;
+    let sortReads = 0;
+    const runs: Record<string, Run> = {};
+    for (let i = 1000; i > 0; i--) {
+      const id = "r" + i;
+      runs[id] = {
+        ...run(id, "m-1", "succeeded"),
+        get mission_id() { filters++; return i === 1000 ? "m-2" : "m-1"; },
+        get started_at() { sortReads++; return String(i).padStart(4, "0"); },
+      };
+    }
+    const state = { ...useMissionStore.getState(), runs };
+    const history = selectMissionRuns(state, "m-1");
+    expect(history).toHaveLength(999);
+    expect(history[0].id).toBe("r1");
+    filters = sortReads = 0;
+    for (let i = 0; i < 5; i++) {
+      selectMissionRuns({ ...state, decisions: { ...state.decisions } }, "m-1");
+    }
+    expect({ filters, sortReads }).toEqual({ filters: 0, sortReads: 0 });
+    expect(selectMissionRuns(state, "m-2")).toEqual([runs.r1000]);
+    const updated = { ...runs, r1: run("r1", "m-2", "succeeded") };
+    expect(selectMissionRuns({ ...state, runs: updated }, "m-1")[0].id).toBe("r2");
+  });
+
   it("여러 할 일의 이력과 대표 실행을 찾을 때 같은 실행 목록을 한 번만 순회한다", () => {
     const tasks = Array.from({ length: 24 }, (_, index) => task(`t-${index}`, "m-1", index, "succeeded"));
     const records = tasks.map((item, index) => ({
@@ -138,6 +165,21 @@ describe("mission selectors — 05 §5 label 규칙", () => {
     expect(selectSucceededTaskCount(state, "m-1")).toBe(1);
     expect(selectSucceededTaskCount(state, "m-2")).toBe(1);
     expect(selectSucceededTaskCount(state, "nope")).toBe(0);
+  });
+
+  it("동기화 알림에는 완료 수를 다시 세지 않고 작업 목록이 바뀌면 갱신한다", () => {
+    const state = useMissionStore.getState();
+    let scans = 0;
+    const tasks = new Proxy(state.tasks, {
+      ownKeys(target) { scans++; return Reflect.ownKeys(target); },
+    });
+    for (let i = 0; i < 10; i++) {
+      expect(selectSucceededTaskCount({ ...state, tasks, sync: { ...state.sync } }, "m-1")).toBe(1);
+    }
+    expect(selectSucceededTaskCount({ ...state, tasks }, "m-2")).toBe(1);
+    expect(scans).toBe(1);
+    const updated = { ...tasks, "t-3": task("t-3", "m-1", 3, "succeeded") };
+    expect(selectSucceededTaskCount({ ...state, tasks: updated }, "m-1")).toBe(2);
   });
 
   it("selectMissionTitle: snapshot을 뽑지 않았거나 사라진 mission이면 null", () => {

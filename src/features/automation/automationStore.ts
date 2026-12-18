@@ -8,7 +8,7 @@
  */
 import { create } from "zustand";
 import { maskEntry, maskReview } from "./auditMask";
-import { needsApprovalConfirmation, restoreReviewDraft, saveReviewReload, takeReviewReload } from "./reviewReload";
+import { isRestorableAiDraft, needsApprovalConfirmation, restoreReviewDraft, saveReviewReload, takeReviewReload } from "./reviewReload";
 import { RpcClientError, type AutomationRuleSnapshot, type DaemonClient } from "../daemon/client";
 import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
@@ -18,8 +18,9 @@ import type { AutomationUpdateParams } from "../../generated/AutomationUpdatePar
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { isAwaitingAnswer, maybeDesktopNotify, useNotificationStore, type NotificationItem } from "../notifications/notificationStore";
-import { t } from "../../i18n";
-import { automationReasonText, holdNeedsAttention, isLiveRule } from "./automationSpec";
+import { resolveLanguage, t, useI18nStore } from "../../i18n";
+import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
+import { automationReasonText, contextFailureText, holdNeedsAttention, isLiveRule } from "./automationSpec";
 import { liveTerminals, terminalLabels, type AutomationFormState } from "./automationForm";
 
 /** 스토어가 쓰는 클라이언트 계약(시험 주입용 좁힘). */
@@ -27,7 +28,19 @@ export type AutomationListClient = Pick<DaemonClient, "automationList">;
 export type AutomationPauseClient = Pick<DaemonClient, "automationUpdate">;
 
 /** 다음 목록 응답까지 표시할 접수 상태. 데몬이 실제 작성을 시작했는지는 in_flight로 구분한다. */
-export type CachedTarget = AutomationTargetState & { retryQueued?: true };
+export type CachedTarget = AutomationTargetState & { retryQueued?: true; retryUnconfirmed?: true };
+
+// 상단 버튼과 워크벤치 동기화가 함께 마운트될 때만 조회를 공유한다.
+// 응답이 늦어도 다음 이벤트나 재연결의 조회는 기다리지 않는다.
+const initialProviderReads = new WeakMap<DaemonClient, Promise<AutomationProviderReport>>();
+export function readInitialProviders(client: DaemonClient): Promise<AutomationProviderReport> {
+  const pending = initialProviderReads.get(client);
+  if (pending) return pending;
+  const request = client.automationProviders!({ action: "read" });
+  initialProviderReads.set(client, request);
+  queueMicrotask(() => initialProviderReads.delete(client));
+  return request;
+}
 
 /** 같은 데몬의 최신 전체 실행 제어 응답만 반영한다. */
 export function confirmProviderPause(report: Pick<AutomationProviderReport, "paused" | "revision">): void {
@@ -43,7 +56,8 @@ export async function changeRuleStatus(client: AutomationPauseClient, ruleId: st
   const updated = await client.automationUpdate({ rule_id: ruleId, action,
     ...(before?.execution_revision != null ? { expected_execution_revision: before.execution_revision } : {}),
   });
-  if (!before || !Object.is(client, refreshClient) || updated.rule_id !== ruleId) return;
+  if (!before || !Object.is(client, refreshClient)) return;
+  if (updated?.rule_id !== ruleId) throw new Error(t("automation.provider.invalid_response"));
   const { rules } = useAutomationStore.getState();
   const index = rules.findIndex(rule => rule.rule_id === ruleId);
   const current = rules[index];
@@ -168,6 +182,12 @@ export async function submitReview(client: AutomationPauseClient & AutomationLis
   const remaining = current.reviewRequests.filter(item => item !== entry);
   const currentRule: AutomationRuleSnapshot | undefined = current.rules.find(item => item.rule_id === rule_id);
   const latest = currentRule?.targets.find(item => item.session_id === session_id);
+  // 부분 입력을 되돌린 뒤에도 데몬은 같은 검토 ID를 유지한다.
+  if (action === "undo" && result === "unconfirmed" && latest?.review_id === review_id &&
+      latest.review_status === "undone" && latest.reason_code === "undone") {
+    useAutomationStore.setState({ reviewRequests: remaining });
+    return "confirmed";
+  }
   if (plan && (!latest || latest.reason_code === "session-exited" ||
     latest.reason_code === "ai-session-ended" || latest.draft_stale)) {
     useAutomationStore.setState({ reviewRequests: remaining });
@@ -218,9 +238,28 @@ function confirmReview(request: ReviewCommand, before: AutomationTargetState, up
   return "confirmed";
 }
 
+function markRetryUnconfirmed(ruleId: string, sessionId: string, before: AutomationTargetState): void {
+  const { rules } = useAutomationStore.getState();
+  const index = rules.findIndex(rule => rule.rule_id === ruleId);
+  const current: AutomationRuleSnapshot | undefined = rules[index];
+  const targetIndex = current?.targets.findIndex(target => target.session_id === sessionId) ?? -1;
+  if (!current || targetIndex < 0 || current.targets[targetIndex] !== before) return;
+  const targets: CachedTarget[] = current.targets.slice();
+  targets[targetIndex] = { ...before, retryUnconfirmed: true };
+  confirmRule(rules, index, { ...current, targets });
+}
+
+function retryReplyUnconfirmed(error: unknown): boolean {
+  // 검토 변경으로 거절된 BUSY는 재시도할 수 있지만 이번 요청은 접수되지 않았다.
+  if (error instanceof RpcClientError && error.code === "BUSY" && error.details?.reason_code === "automation_review_changed") return false;
+  if (error instanceof RpcClientError) return error.retryable;
+  return !error || typeof error !== "object" || !("code" in error);
+}
+
 export async function retryTarget(client: AutomationPauseClient, ruleId: string, sessionId: string): Promise<"accepted" | "changed" | "superseded" | "unconfirmed"> {
-  const before = useAutomationStore.getState().rules.find(rule => rule.rule_id === ruleId)
-    ?.targets.find(target => target.session_id === sessionId);
+  const getRule = () => useAutomationStore.getState().rules.find(rule => rule.rule_id === ruleId);
+  const initial = getRule();
+  const before = initial?.targets.find(target => target.session_id === sessionId);
   if (!refreshClient || !Object.is(client, refreshClient)) return "superseded";
   if (!before) return "changed";
   const isCurrent = automationConnectionGuard(refreshClient);
@@ -229,21 +268,32 @@ export async function retryTarget(client: AutomationPauseClient, ruleId: string,
     updated = await client.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
   } catch (error) {
     // 이전 연결의 실패를 같은 ID를 쓰는 새 규칙의 오류로 표시하지 않는다.
-    if (!isCurrent()) return "superseded";
-    throw error;
+    if (!isCurrent() || !untouchedSince(initial, getRule())) return "superseded";
+    if (!retryReplyUnconfirmed(error)) throw error;
+    markRetryUnconfirmed(ruleId, sessionId, before);
+    return "unconfirmed";
   }
   if (!isCurrent()) return "superseded";
-  if (updated.rule_id !== ruleId) return "unconfirmed";
   const { rules } = useAutomationStore.getState();
   const index = rules.findIndex(rule => rule.rule_id === ruleId);
   const current: AutomationRuleSnapshot | undefined = rules[index];
-  if (current?.status !== "active" || updated.status !== "active") return "changed";
+  if (current?.status !== "active") return "changed";
+  // 멈춤·재개나 편집 뒤에도 같은 대상 객체가 재사용될 수 있다.
+  if (!untouchedSince(initial, current)) return "superseded";
+  if (updated?.rule_id !== ruleId || !Array.isArray(updated.targets)) {
+    markRetryUnconfirmed(ruleId, sessionId, before);
+    return "unconfirmed";
+  }
+  if (updated.status !== "active") return "changed";
   // 다른 터미널의 결과는 보존한다. 요청 뒤에 온 목록이 같은 대상을 바꿨다면 응답보다 새 상태이므로
   // 덮어쓰지 않는다. 성공 응답은 재시도가 접수됐다는 뜻이므로 거절로 알리지 않는다.
   const targetIndex = current.targets.findIndex(item => item.session_id === sessionId);
   const target = updated.targets.find(item => item.session_id === sessionId);
   if (targetIndex < 0) return "changed";
-  if (!target) return "unconfirmed";
+  if (!target) {
+    markRetryUnconfirmed(ruleId, sessionId, before);
+    return "unconfirmed";
+  }
   if (current.targets[targetIndex] !== before) {
     // 알림은 이 목록이 보이는 행과 맞아야 한다. 실행 중으로 바뀌었으면 접수로 알리고, 재시도가 이미
     // 끝났거나(다시 실패·보냄) 아직 실행 전이면 "다시 시도합니다"라고 알리지 않는다.
@@ -391,6 +441,7 @@ type Regeneration = {
   sessionId: string;
   reviewId: string;
   phase: "requesting" | "accepted" | "failed";
+  failureReason?: "automation_paused";
 };
 
 /**
@@ -406,10 +457,17 @@ export interface AutomationReviewDraft {
   line: string | undefined;
   output: number;
   text?: string;
+  /** 화면을 떠나도 같은 검토창의 재생성 요청과 응답을 이어 받는다. */
+  renewal?: {
+    client: AutomationListClient;
+    phase: "renewing" | "requested" | "refused" | "renewUnknown";
+    reason?: string;
+  };
 }
 
 interface AutomationState {
-  rules: AutomationRule[];
+  rules: AutomationRuleSnapshot[];
+  draftReadFailed: boolean;
   reviewSyncRequired: boolean;
   reviewRequests: readonly ReviewRequest[];
   fieldMutations: readonly FieldMutation[];
@@ -449,7 +507,7 @@ interface AutomationState {
   openDraft: AutomationReviewDraft | null;
   /** 규칙 목록(.automation-side)의 스크롤 위치. */
   listScrollTop: number;
-  refresh(client: AutomationListClient): Promise<void>;
+  refresh(client: AutomationListClient, signal?: AbortSignal): Promise<void>;
   refreshAfterDelete(client: AutomationListClient, confirmedId?: string): Promise<boolean>;
 }
 
@@ -486,6 +544,19 @@ function olderExecution(current: AutomationRuleSnapshot, incoming: AutomationRul
   return b.length === a.length ? b < a : b.length < a.length;
 }
 
+// 폴링으로 받은 규칙은 JSON 값이다. 긴 단계 본문까지 매번 문자열로 복사하지 않고 비교한다.
+function sameRuleValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((value, i) => sameRuleValue(value, b[i]));
+  }
+  if (Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key =>
+    Object.hasOwn(b, key) && sameRuleValue(Reflect.get(a, key), Reflect.get(b, key)));
+}
+
 function reuseRules(previous: AutomationRule[], incoming: AutomationRuleSnapshot[], seq: number, recovering: boolean): AutomationRule[] | undefined {
   const oldById = new Map(previous.map((rule) => [rule.rule_id, rule]));
   let incomplete = false;
@@ -502,14 +573,14 @@ function reuseRules(previous: AutomationRule[], incoming: AutomationRuleSnapshot
       if (recovering) incomplete = true;
       return old;
     }
-    if (sameJson(old, rule)) return old;
+    if (sameRuleValue(old, rule)) return old;
     const oldTargets = new Map(old.targets.map((target) => [target.session_id, target]));
     return {
       ...rule,
-      spec: sameJson(old.spec, rule.spec) ? old.spec : rule.spec,
+      spec: sameRuleValue(old.spec, rule.spec) ? old.spec : rule.spec,
       targets: rule.targets.map((target) => {
         const oldTarget = oldTargets.get(target.session_id);
-        return oldTarget && sameJson(oldTarget, target) ? oldTarget : target;
+        return oldTarget && sameRuleValue(oldTarget, target) ? oldTarget : target;
       }),
     };
   });
@@ -549,6 +620,7 @@ function reuseHistory(previous: AutomationChangedPayload[], incoming: Automation
 
 export const useAutomationStore = create<AutomationState>((set, get) => ({
   rules: [],
+  draftReadFailed: false,
   reviewSyncRequired: false,
   reviewRequests: [],
   fieldMutations: [],
@@ -588,29 +660,30 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
     await useAutomationStore.getState().refresh(client);
     return client === refreshClient;
   },
-  refresh: async (client) => {
+  refresh: async (client, signal) => {
     const seq = ++refreshSeq;
     if (client !== refreshClient) {
       refreshClient = client;
       connectionSeq = seq;
-      reload = takeReviewReload();
+      let draftReadFailed = false;
+      reload = takeReviewReload(() => { draftReadFailed = true; });
       // 클라이언트 교체 전에 시작된 조회는 새 목록을 기다리는 동안에도 반영하지 않는다.
       appliedRefreshSeq = seq - 1;
       // 이전 데몬의 대상과 재시도 상태를 새 데몬에 대한 결과처럼 표시하지 않는다.
       // 사용자가 작성 중인 폼 초안은 연결 전환과 별개로 보존한다.
-      set({ rules: [], reviewSyncRequired: !!reload || lastTransportStatus()?.connected === false,
+      set({ rules: [], draftReadFailed, reviewSyncRequired: !!reload || lastTransportStatus()?.connected === false,
         reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), providerPaused: false, providerRevision: null, history: [], historyRevision: undefined, historyTotal: undefined, loaded: false, unsupported: false, error: null });
     }
     if (lastTransportStatus()?.connected === false) return;
     let update: Partial<AutomationState>;
     try {
       let result = await client.automationList();
-      if (seq <= appliedRefreshSeq) return;
+      if (signal?.aborted || seq <= appliedRefreshSeq) return;
       if (reload && needsApprovalConfirmation(reload, result.rules)) {
         // 목록 하나에 같은 엔진 잠금으로 읽은 버전·실행 영수증·승인 이력이 들어 있다.
         // 첫 응답과 섞지 않고 새 목록 전체를 한 번에 반영한다.
         result = await client.automationList();
-        if (seq <= appliedRefreshSeq) return;
+        if (signal?.aborted || seq <= appliedRefreshSeq) return;
       }
       const previous = get();
       const rules = reuseRules(previous.rules, result.rules, seq, previous.reviewSyncRequired);
@@ -633,7 +706,7 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
         : { error: err instanceof Error ? err.message : String(err) };
     }
     // 다음 폴링이 시작됐어도 이 응답을 표시한다. 더 최근 결과를 이미 표시했으면 건너뛴다.
-    if (seq <= appliedRefreshSeq) return;
+    if (signal?.aborted || seq <= appliedRefreshSeq) return;
     appliedRefreshSeq = seq;
     const current = get();
     if (current.reviewSyncRequired && update.rules && lastTransportStatus()?.connected !== false) {
@@ -693,18 +766,22 @@ export async function regenerateReview(client: AutomationListClient & Automation
   const others = state.regenerations.filter(item => item.ruleId !== ruleId || item.sessionId !== sessionId);
   useAutomationStore.setState({ regenerations: [...others, request] });
   let accepted = false;
+  let failureReason: Regeneration["failureReason"];
   try {
     const updated = await client.automationUpdate({ rule_id: ruleId, action: "regenerate", session_id: sessionId, review_id: reviewId });
     accepted = updated.rule_id === ruleId && updated.targets.some(target =>
       target.session_id === sessionId && target.review_id !== reviewId);
-  } catch {
-    // 응답 유실도 가능하므로 목록을 확인한다. 원문 오류나 이전 제안은 저장하지 않는다.
+  } catch (error) {
+    // 전체 일시정지로 거절된 경우만 구분한다. 원문 오류나 이전 제안은 저장하지 않는다.
+    if (error instanceof RpcClientError && error.code === "INVALID_STATE" && error.details?.reason_code === "automation_paused") {
+      failureReason = "automation_paused";
+    }
   }
   if (!useAutomationStore.getState().regenerations.includes(request)) return;
   await refreshReviewIfCurrent(client);
   useAutomationStore.setState(current => {
     if (!current.regenerations.includes(request)) return current;
-    const result: Regeneration = { ...request, phase: accepted ? "accepted" : "failed" };
+    const result: Regeneration = { ...request, phase: accepted ? "accepted" : "failed", failureReason };
     return { regenerations: current.regenerations.map(item => item === request ? result : item) };
   });
 }
@@ -738,16 +815,31 @@ export function beginFieldMutation(client: AutomationListClient, ruleId: string,
   };
 }
 
+const reviewRefreshes = new WeakMap<AutomationListClient, Promise<void>>();
+
 /** 늦게 끝난 적용·되돌리기로 조회 연결을 이전 데몬으로 되돌리지 않는다. */
 export async function refreshReviewIfCurrent(client: AutomationListClient): Promise<void> {
   if (client !== refreshClient) return;
-  await useAutomationStore.getState().refresh(client);
+  const pending = reviewRefreshes.get(client);
+  if (pending) return pending;
+  const request = useAutomationStore.getState().refresh(client);
+  reviewRefreshes.set(client, request);
+  try {
+    await request;
+  } finally {
+    if (reviewRefreshes.get(client) === request) reviewRefreshes.delete(client);
+  }
 }
 
 /** 복구 직후 캐시가 비어 있어도, 같은 연결에서 조회가 성공해야 새 규칙을 만든다. */
-export async function rulesBeforeCreate(client: AutomationListClient): Promise<AutomationRule[] | null> {
+export async function rulesBeforeCreate(client: AutomationListClient, signal: AbortSignal): Promise<AutomationRule[] | null> {
   if (client !== refreshClient) return null;
-  await useAutomationStore.getState().refresh(client);
+  // 목록 RPC 자체는 취소할 수 없어 폼의 대기만 끝내고 늦은 응답은 refresh에서 버린다.
+  await Promise.race([
+    useAutomationStore.getState().refresh(client, signal),
+    new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
+  ]);
+  if (signal.aborted) return null;
   const state = useAutomationStore.getState();
   if (client !== refreshClient || !state.loaded || state.unsupported || state.error !== null) return null;
   return state.rules;
@@ -843,6 +935,40 @@ function draftText(payload: AutomationChangedPayload): string | null {
   const rule = useAutomationStore.getState().rules.find((r) => r.rule_id === payload.rule_id);
   if (text === null || rule?.spec.submit !== true) return text;
   return text === "" ? t("automation.draft.enterOnly") : t("automation.draft.enter", { text });
+}
+
+// 실행 이벤트와 패널의 상태 조회는 어느 쪽이 먼저 도착할지 알 수 없다.
+const rateLimitPanels = new Set<{ ruleId: string; sessionId: string }>();
+
+export function registerRateLimitPanel(ruleId: string, sessionId: string) {
+  const panel = { ruleId, sessionId };
+  rateLimitPanels.add(panel);
+  return () => { rateLimitPanels.delete(panel); };
+}
+
+function showAutomationToast(payload: AutomationChangedPayload, title: string) {
+  if (payload.change === "failed" && payload.reason_code === "ai-rate-limited") {
+    for (const panel of rateLimitPanels) {
+      if (panel.ruleId === payload.rule_id && panel.sessionId === payload.session_id) return;
+    }
+  }
+  flashToast(title);
+}
+
+function noticeReason(payload: AutomationChangedPayload): string {
+  if (payload.change === "failed") {
+    const rule = useAutomationStore.getState().rules.find(item => item.rule_id === payload.rule_id);
+    if (rule?.spec.trigger?.kind === "manual_context") {
+      const reason = contextFailureText(payload.reason_code, t);
+      if (reason) return reason;
+    }
+  }
+  const reason = automationReasonText(payload.reason_code, t) ?? "";
+  const language = resolveLanguage(useI18nStore.getState().language);
+  const detail = payload.detail == null
+    ? (payload.reason_code === "cli-draft" ? draftText(payload) : null)
+    : automationFailureCauseText(automationFailureCause(payload.detail), language) ?? payload.detail;
+  return [reason, detail].filter(Boolean).join(": ");
 }
 
 // 문서를 다시 열면 구독의 seenChanges도 사라진다. 이미 알린 완료만 이 탭에
@@ -982,9 +1108,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const payload = maskEntry(entry);
     const key = repeatsFailure(payload) ? null : claimNoticeKey(payload);
     if (key === null || waitAlreadyNoticed(payload)) return;
-    const reasonText = automationReasonText(payload.reason_code, t) ?? "";
-    const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
-    const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
+    const reason = noticeReason(payload);
     if (payload.reason_code === "cli-draft" && !acceptDraft(payload, reason)) return;
     if (joinsBurst(payload)) return;
     const label = noticeLabel(payload);
@@ -1001,10 +1125,10 @@ export function startAutomationSync(client: DaemonClient): () => void {
       acknowledged: false,
     });
     if (!added) return;
-    flashToast(title);
+    showAutomationToast(payload, title);
     maybeDesktopNotify(t("automation.title"), title, changeId(payload));
   };
-  const refresh = (): void => {
+  const refresh = (initial = false): void => {
     if (stopped || suspended) return;
     if (inFlight) {
       stale = true;
@@ -1013,7 +1137,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const read = Symbol();
     inFlight = read;
     const providerRead = client.automationProviders && useWorkbenchStore.getState().page !== "automation"
-      ? client.automationProviders({ action: "read" })
+      ? (initial ? readInitialProviders(client) : client.automationProviders({ action: "read" }))
         .then(report => { if (client === refreshClient) confirmProviderPause(report); })
         .catch(() => undefined)
       : Promise.resolve();
@@ -1048,7 +1172,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   // 같은 연결에서만 요청을 합친다. 끊긴 연결의 응답은 끝내 오지 않을 수 있다.
   const poll = () => { if (!inFlight) refresh(); };
   polls.set(client, poll);
-  refresh();
+  refresh(true);
   // 목록이 늦는 사이 새 문서에서 입력 후 초기화한 경우에도 예전 초안을 되살리지 않는다.
   const stopDraft = useAutomationStore.subscribe((state, previous) => {
     if (reload && client === refreshClient && state.draft !== previous.draft) reload.draft = null;
@@ -1059,12 +1183,30 @@ export function startAutomationSync(client: DaemonClient): () => void {
     appliedRefreshSeq = refreshSeq;
     useAutomationStore.setState({ reviewSyncRequired: true, reviewRequests: [], regenerations: [], providerPaused: false, providerRevision: null });
   };
+  const save = ({ rules, draft, reviewRequests }: AutomationState) =>
+    saveReviewReload(rules, draft, reload, reviewRequests.filter(item =>
+      item.phase === "pending" && item.action === "approve"));
+  // pagehide에서는 이탈을 취소할 수 없다. 저장에 성공한 동일 상태는 다시 쓰지 않는다.
+  let saved: AutomationState | undefined;
+  const warn = (event: BeforeUnloadEvent) => {
+    if (client !== refreshClient || suspended) return;
+    const state = useAutomationStore.getState();
+    saved = undefined;
+    if (!isRestorableAiDraft(state.draft)) return;
+    if (save(state)) {
+      saved = state;
+      return;
+    }
+    event.preventDefault();
+    event.returnValue = true;
+    flashToast(t("automation.form.reloadSaveFailed"), 10000);
+  };
   const hide = () => {
     if (client !== refreshClient || suspended) return;
     suspended = true;
-    const { rules, draft, reviewRequests } = useAutomationStore.getState();
-    saveReviewReload(rules, draft, reload, reviewRequests.filter(item =>
-      item.phase === "pending" && item.action === "approve"));
+    const state = useAutomationStore.getState();
+    if (state !== saved) save(state);
+    saved = undefined;
     invalidate();
   };
   const show = () => {
@@ -1075,6 +1217,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     refresh();
   };
   if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", warn);
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", show);
   }
@@ -1088,7 +1231,8 @@ export function startAutomationSync(client: DaemonClient): () => void {
     previous = observation;
     if (stopped || suspended || client !== refreshClient) return;
     if (disconnected || reconnected) {
-      // 이전 연결의 승인 응답과 진행 중이던 목록 조회 모두 새 연결을 확정할 수 없다.
+      // 같은 클라이언트로 다시 연결해도 이전 연결에서 시작한 요청은 만료한다.
+      connectionSeq = ++refreshSeq;
       invalidate();
     }
     if (reconnected) refresh();
@@ -1127,16 +1271,12 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const payload = maskEntry(event.payload);
     const key = repeatsFailure(payload) ? null : claimNoticeKey(payload);
     if (key === null) return;
-    // AI가 멈춘 이유·부르지 못한 원인처럼 풀어 쓴 한 줄이 있으면 함께 보인다.
-    const reasonText = automationReasonText(payload.reason_code, t) ?? "";
-    // 보낼 글(초안)은 사람이 보낸다 — 알림에 그 글을 싣는다.
-    const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
-    const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
+    const reason = noticeReason(payload);
     if (payload.reason_code === "cli-draft" && !acceptDraft(payload, reason)) return;
     if (joinsBurst(payload)) return;
     const label = noticeLabel(payload);
     const title = t(key, { rule: label, reason });
-    flashToast(title);
+    showAutomationToast(payload, title);
     // 토스트는 그대로 보인다 — "지금 보내기"를 누른 사람에게는 그것이 답이다.
     if (waitAlreadyNoticed(payload)) return;
     useNotificationStore.getState().push({
@@ -1182,6 +1322,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     subscription.dispose();
     clearInterval(timer);
     if (typeof window !== "undefined") {
+      window.removeEventListener("beforeunload", warn);
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", show);
     }

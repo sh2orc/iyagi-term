@@ -35,6 +35,44 @@ async function openFields(page: Page, submit: boolean, confirmOriginal = false) 
   return form;
 }
 
+test("줄별 검토에서 Home과 End로 양끝에 덧붙인 내용을 미리보고 그대로 적용한다", async ({ page }) => {
+  const form = await openFields(page, false);
+  await form.getByLabel("2번 입력 처리").selectOption("reject");
+  await form.getByLabel("3번 입력 처리").selectOption("edit");
+  const edit = form.getByLabel("3번 입력 수정");
+  await edit.fill("검토");
+  await edit.press("Home");
+  await page.keyboard.insertText("먼저 ");
+  await edit.press("End");
+  await page.keyboard.insertText(" 후 보고");
+  await expect(edit).toHaveValue("먼저 검토 후 보고", { timeout: 1000 });
+  const apply = form.getByRole("button", { name: "선택 적용 · 선택 확인 · zsh", exact: true });
+  await expect(apply).toBeDisabled();
+  await form.getByRole("button", { name: "선택 검증" }).press("Enter");
+  const expected = "첫 지시\n먼저 검토 후 보고";
+  await expect(form.locator("pre")).toHaveText(expected);
+  await apply.press("Enter");
+  await expect(page.locator(".automation-review-text")).toHaveText(expected);
+});
+
+test("긴 예상 입력은 키보드로 끝까지 읽고 선택 검증으로 돌아간다", async ({ page, browserName }) => {
+  await seedReviews(page, false, [Array.from({ length: 32 }, (_, i) => `지시 ${i + 1}`).join("\n")]);
+  const form = page.getByRole("region", { name: /줄별 검토 및 수정/ });
+  await form.getByRole("button", { name: "줄별 검토 및 수정" }).press("Enter");
+  const preview = form.getByRole("status").locator("pre");
+  await expect(preview).toContainText("지시 32");
+  expect(await preview.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  const check = form.getByRole("button", { name: "선택 검증" });
+  await check.focus();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
+  await expect(preview).toBeFocused();
+  await expect(preview).toHaveAccessibleName(/예상 입력/);
+  await page.keyboard.press("End");
+  await expect.poll(() => preview.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(1);
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(check).toBeFocused();
+});
+
 test("제안 8건의 256개 필드에서 입력한 줄만 갱신하고 32줄 전체를 검증한다", async ({ page }) => {
   const instructions = Array.from({ length: 8 }, (_, i) =>
     Array.from({ length: 32 }, (_, j) => `review ${i} line ${j + 1}`).join("\n"));
@@ -76,15 +114,13 @@ test("제안 8건의 256개 필드에서 입력한 줄만 갱신하고 32줄 전
 
 test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤 재승인한 내용만 한 번 전송한다", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 1040, height: 760 });
-  // 네이티브 select의 키보드 문자 탐색으로 Edit와 Reject를 고른다.
-  await page.addInitScript(() => {
-    localStorage.setItem("iyagi.shellprofiles.v1", JSON.stringify({ state: { custom: [], defaultProfileId: "powershell" }, version: 0 }));
-    localStorage.setItem("iyagi.language.v1", JSON.stringify({ state: { language: "en" }, version: 0 }));
-  });
-  await page.goto("/");
+  await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
   const original = "first line\nsecond line\nthird line";
   const mac = await page.evaluate(async text => {
+    // 네이티브 select의 키보드 문자 탐색으로 Edit와 Reject를 고른다.
+    const language = "/src/i18n/index.ts";
+    (await import(language)).useI18nStore.setState({ language: "en" });
     const client = window.__mockDaemon!.client as MockDaemonClient;
     await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
     client.mockNextInstruction = text;
@@ -94,9 +130,24 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
   const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
   const press = (key: string) => page.keyboard.press(key);
   // locator.press는 대상을 직접 포커스하므로 실제 탭 경로를 검사할 수 없다.
-  const tabTo = async (target: Locator, key = tab, limit = 40) => {
+  const tabTo = async (target: Locator, key = tab) => {
     await expect(target).toBeVisible();
-    for (let i = 0; i < limit && !await target.evaluate(el => el === document.activeElement); i++) await press(key);
+    // 중간 단추 수가 달라져도 화면을 벗어나거나 같은 요소로 순환하면 실패한다.
+    const visited = await page.evaluateHandle(() => new Set<Element>());
+    try {
+      while (!await target.evaluate(el => el === document.activeElement)) {
+        const advanced = await visited.evaluate(seen => {
+          const active = document.activeElement;
+          if (!active?.closest(".automation-page") || seen.has(active)) return false;
+          seen.add(active);
+          return true;
+        });
+        expect(advanced, `${key}로 ${target}까지 자동 입력 화면 안에서 이동`).toBe(true);
+        await press(key);
+      }
+    } finally {
+      await visited.dispose();
+    }
     await expect(target).toBeFocused();
   };
   await press(mac ? "Meta+k" : "Control+k");
@@ -108,9 +159,10 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
   await press("Shift+?");
   const help = page.getByRole("dialog");
   await expect(help.getByRole("button")).toBeFocused();
-  await press(tab);
+  // 도움말의 keepTabInModal은 Alt 없이 누른 Tab을 직접 순환시킨다.
+  await press("Tab");
   await expect(help.locator(".shortcut-help-list")).toBeFocused();
-  await press(tab);
+  await press("Tab");
   await expect(help.getByRole("button")).toBeFocused();
   await press("Escape");
   await expect(page.locator("#automation-title")).toBeFocused();
@@ -132,8 +184,7 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
   const badge = page.locator(".automation-review-status");
   await expect(draft).toBeFocused();
   await expect(badge).toHaveAttribute("aria-live", "polite");
-  // 초안 본문에서 머리말의 검토 바로가기까지는 43번이다(대상 행 1 · 규칙 카드 6 · 목록 열 12 · 폼 21 · 머리말 3).
-  await tabTo(page.locator(".automation-review-jump"), browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab", 43);
+  await tabTo(page.locator(".automation-review-jump"), browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
   await press("Enter");
   await expect(draft).toBeFocused();
 
@@ -150,11 +201,17 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
     await expect(form.locator("select").first()).toBeFocused();
     await press("e");
     await press(tab);
-    await expect(form.locator("textarea")).toBeFocused();
-    await press(mac ? "Meta+a" : "Control+a");
+    await expect(form.getByRole("textbox", { name: "Edit input 1", exact: true })).toBeFocused();
+    await press("ControlOrMeta+a");
     await page.keyboard.insertText("reviewed");
     await tabTo(form.locator("select").nth(1));
     await press("r");
+    for (const [index, decision] of ["Edit", "Reject", "Accept"].entries()) {
+      const choice = form.getByRole("combobox", { name: `Decision for input ${index + 1}`, exact: true });
+      await expect(choice.getByRole("option", { name: decision, selected: true })).toHaveCount(1);
+    }
+    await expect(form.getByRole("status").filter({ hasText: "Accepted 1 · Edited 1 · Excluded 1" }))
+      .toHaveAttribute("aria-atomic", "true");
     const validate = form.getByRole("button", { name: "Validate selection" });
     await tabTo(validate);
     await press("Enter");
@@ -162,7 +219,7 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
     await expect(validate).toBeFocused();
     await expect(validate).toBeInViewport({ ratio: 1 });
     await press(tab);
-    await expect(form.getByRole("button", { name: "Apply selection", exact: true })).toBeFocused();
+    await expect(form.getByRole("button", { name: /^Apply selection · .+/ })).toBeFocused();
     await press("Enter");
     await expect(draft).toHaveText("reviewed\nthird line");
     await expect(draft).toBeFocused();
@@ -188,7 +245,7 @@ test("키보드로 제안을 검증해도 초점이 보이고 적용·복원 뒤
 test("줄별 선택을 적용하고 전송 없이 되돌린 뒤 선택한 내용만 한 번 승인한다", async ({ page }) => {
   const form = await openFields(page, true);
   const original = page.locator(".automation-review-text");
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: "선택 적용 · 선택 확인 · zsh", exact: true });
   const select = async () => {
     await form.getByLabel("2번 입력 처리").selectOption("reject");
     await form.getByLabel("3번 입력 처리").selectOption("edit");
@@ -258,7 +315,7 @@ test("검증 요청 후 바뀐 줄은 느린 응답이 덮지 못하고 새 미�
   await form.getByLabel("2번 입력 처리").selectOption("reject");
   const edit = form.getByLabel("1번 입력 수정");
   const preview = form.getByRole("button", { name: "선택 검증" });
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: "선택 적용 · 선택 확인 · zsh", exact: true });
   await edit.fill("초안 A");
   await preview.press("Enter");
   await expect(form.getByText("검토본 확인 중…")).toBeVisible();
@@ -302,7 +359,7 @@ test("검증 뒤 직접 교체한 줄은 이전 제안으로 덮지 않고 미�
     return actions;
   });
   const validate = form.getByRole("button", { name: "선택 검증" });
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: "선택 적용 · 선택 확인 · zsh", exact: true });
   const second = form.getByLabel("2번 입력 처리");
   await second.selectOption("reject");
   await form.getByLabel("3번 입력 처리").selectOption("edit");
@@ -361,7 +418,7 @@ test("검증된 차이에서 한 줄만 복원하면 나머지 선택은 유지�
   await expect(diff.locator("del")).toHaveText("수정할 지시");
   await expect(diff.locator("ins")).toHaveText("변경 유지");
   await expect(form.locator("pre")).toHaveCount(0);
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
   await expect(apply).toBeDisabled();
   await validate.press("Enter");
   await expect(form.locator("pre")).toHaveText("첫 지시\n빼야 할 지시\n변경 유지");
@@ -429,7 +486,36 @@ test("375px로 줄여도 검토 중인 수정 칸과 선택 영역이 보이고 
   const undo = review.getByRole("button", { name: "1번 입력 변경 되돌리기" });
   await expect(undo).toBeFocused();
   await expect(undo).toBeInViewport({ ratio: 1 });
-  await expect(review.getByRole("button", { name: "선택 적용", exact: true })).toBeDisabled();
+  await expect(review.getByRole("button", { name: /^선택 적용(?: ·|$)/ })).toBeDisabled();
+});
+
+test.describe("터치 화면의 보호 모드", () => {
+  test.use({ isMobile: true, hasTouch: true });
+
+  test("390×844에서 보호 모드 라벨의 위아래 가장자리를 탭해 켜고 끈다", async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    await prepare(page);
+    await page.locator(".automation-button").tap();
+    await expect(page.locator(".automation-form")).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).tap();
+    const checkbox = page.getByRole("checkbox", { name: "보호 모드", exact: true });
+    const label = page.locator("label").filter({ has: checkbox });
+    await expect(checkbox).not.toBeChecked();
+    for (const enable of [true, false]) {
+      await label.scrollIntoViewIfNeeded();
+      const box = (await label.boundingBox())!;
+      expect(box.width).toBeGreaterThanOrEqual(44);
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      const note = page.locator("#automation-protection-note");
+      expect(box.y + box.height).toBeLessThanOrEqual((await note.boundingBox())!.y);
+      await note.tap({ position: { x: 30, y: 2 } });
+      await expect(checkbox).toBeChecked({ checked: !enable });
+      await label.tap({ position: { x: box.width / 2, y: enable ? 2 : box.height - 2 } });
+      await expect(checkbox).toBeChecked({ checked: enable });
+    }
+    expect(await page.locator(".automation-body").evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  });
 });
 
 test("375px에서 만들기 막대 뒤로 Tab 초점이 사라지지 않고 긴 제안을 가로 스크롤 없이 검토한다", async ({ page, browserName }) => {
@@ -479,7 +565,7 @@ test("375px에서 만들기 막대 뒤로 Tab 초점이 사라지지 않고 긴 
   await review.getByLabel("1번 입력 수정").fill(edited);
   await review.getByRole("button", { name: "선택 검증" }).click();
   await expect(review.locator("pre")).toHaveText(edited + "\n다음 지시");
-  const apply = review.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = review.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
   await apply.scrollIntoViewIfNeeded();
   await expect(apply).toBeEnabled();
   expect(await unobscured(apply)).toBe(true);
@@ -494,7 +580,7 @@ test("좁은 화면에서 합계 한도를 넘긴 수정 칸으로 돌아가 다
   await page.setViewportSize({ width: 680, height: 540 });
   const form = await openFields(page, true);
   const preview = form.getByRole("button", { name: "선택 검증" });
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
   const first = "가".repeat(1000);
   await form.getByLabel("1번 입력 처리").selectOption("edit");
   await form.getByLabel("1번 입력 수정").fill(first);
@@ -532,7 +618,7 @@ test("민감값은 숨기고 형식·교차 규칙 오류는 검증 후 수정�
   await form.getByLabel("1번 입력 처리").selectOption("edit");
   const input = form.getByLabel("1번 입력 수정");
   const validate = form.getByRole("button", { name: "선택 검증" });
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
   await input.fill("token=hidden-example");
   await expect(input).toHaveValue("");
   await expect(form.getByRole("alert")).toContainText("민감한 값");
@@ -571,15 +657,19 @@ test("빈 결과와 손상된 민감값 응답을 버리고 같은 편집본을 
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   const form = await openFields(page, false);
-  const faults = ["empty", "type", "missing"];
+  const faults = ["empty", "type", "missing", "invalidJson", "wrongSubmit", "missingText", "disconnect"];
   const requests = await page.evaluateHandle(queue => {
     const client = window.__mockDaemon!.client as MockDaemonClient;
     const fields = client.automationFields.bind(client);
     const actions: string[] = [];
     client.automationFields = async req => {
       actions.push(req.action);
-      const report = await fields(req);
       const fault = queue.shift();
+      if (fault === "disconnect") throw new Error("connection closed");
+      const report = await fields(req);
+      if (fault === "invalidJson") return JSON.parse('{"rows":[');
+      if (fault === "wrongSubmit") Object.assign(report, { submit: "false" });
+      if (fault === "missingText") Reflect.deleteProperty(report, "text");
       if (fault === "empty") report.text = "";
       if (fault === "type" || fault === "missing") {
         report.issue = "sensitive";
@@ -594,13 +684,17 @@ test("빈 결과와 손상된 민감값 응답을 버리고 같은 편집본을 
   const second = form.getByLabel("2번 입력 처리");
   const third = form.getByLabel("3번 입력 수정");
   const validate = form.getByRole("button", { name: "선택 검증" });
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
   await second.selectOption("reject");
   await form.getByLabel("3번 입력 처리").selectOption("edit");
   await third.fill("보존할 수정");
   for (const fault of faults) {
     await validate.press("Enter");
-    await expect(form.getByRole("alert")).toContainText("적용을 막았습니다");
+    const alert = form.getByRole("alert");
+    const failed = fault === "invalidJson" || fault === "disconnect";
+    await expect(alert).toContainText(failed ? "다시 시도하세요" : "적용을 막았습니다");
+    await expect(alert).toContainText("선택 검증");
+    await expect(validate).toBeEnabled();
     await expect(apply).toBeDisabled();
     await expect(form.locator("pre")).toHaveCount(0);
     await expect(form.locator(".automation-field-diff del")).toHaveText(["빼야 할 지시", "수정할 지시"]);
@@ -622,7 +716,7 @@ test("빈 결과와 손상된 민감값 응답을 버리고 같은 편집본을 
   await expect(form.locator("pre")).toHaveText("첫 지시\n보존할 수정");
   await apply.press("Enter");
   await expect(page.locator(".automation-review-text")).toHaveText("첫 지시\n보존할 수정");
-  expect(await requests.evaluate(actions => actions)).toEqual(["preview", "preview", "preview", "preview", "apply"]);
+  expect(await requests.evaluate(actions => actions)).toEqual([...faults.map(() => "preview"), "preview", "apply"]);
   expect(errors).toEqual([]);
 });
 
@@ -643,7 +737,7 @@ test("한 줄의 검증 상태가 빠지면 적용을 막고 제외·수정을 �
   const second = form.getByLabel("2번 입력 처리");
   const third = form.getByLabel("3번 입력 수정");
   const validate = form.getByRole("button", { name: "선택 검증" });
-  const apply = form.getByRole("button", { name: "선택 적용", exact: true });
+  const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
   await second.selectOption("reject");
   await form.getByLabel("3번 입력 처리").selectOption("edit");
   await third.fill("수정한 지시");
@@ -663,6 +757,37 @@ test("한 줄의 검증 상태가 빠지면 적용을 막고 제외·수정을 �
   await apply.press("Enter");
   await expect(page.locator(".automation-review-text")).toHaveText("첫 지시\n수정한 지시");
   expect(await requests.evaluate(actions => actions)).toEqual(["preview", "preview", "apply"]);
+});
+
+test("선택 적용 실패 안내가 적용 버튼에도 연결되고 재검증하면 해제된다", async ({ page }) => {
+  await seedReviews(page, false, ["첫 지시\n둘째 지시"]);
+  const form = page.getByRole("region", { name: /줄별 검토 및 수정/ });
+  await form.getByRole("button", { name: "줄별 검토 및 수정" }).press("Enter");
+  await form.getByLabel("2번 입력 처리").selectOption("reject");
+  const validate = form.getByRole("button", { name: "선택 검증" });
+  const apply = form.getByRole("button", { name: /^선택 적용/ });
+  await validate.press("Enter");
+  await expect(apply).toBeEnabled();
+  await page.evaluate(() => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const send = client.automationFields.bind(client);
+    client.automationFields = async request => {
+      if (request.action === "apply") throw new Error("offline");
+      return send(request);
+    };
+  });
+  await apply.press("Enter");
+  const alert = form.getByRole("alert");
+  const failure = /검토 상태를 확인할 수 없습니다.*선택 검증을 눌러/;
+  await expect(alert).toBeVisible();
+  await expect(alert).toContainText(failure);
+  await expect(validate).toHaveAccessibleDescription(failure);
+  await expect(apply).toBeDisabled();
+  await expect(apply).toHaveAccessibleDescription(failure, { timeout: 1500 });
+  await validate.press("Enter");
+  await expect(apply).toBeEnabled();
+  await expect(alert).toHaveCount(0);
+  await expect(apply).not.toHaveAccessibleDescription(/검토 상태를 확인할 수 없습니다/);
 });
 
 test("검색으로 카드를 다시 열어도 적용과 복원 중에는 중복 요청을 막고 실패한 복원만 재시도한다", async ({ page }) => {
@@ -706,9 +831,10 @@ test("검색으로 카드를 다시 열어도 적용과 복원 중에는 중복 
     await control.evaluate(button => (button as HTMLButtonElement).click());
     await requests.evaluate(r => r.resume());
   };
-  await form.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
-  await checkPending(open, "선택 적용 중…");
+  await form.getByRole("button", { name: /^선택 적용(?: ·|$)/ }).press("Enter");
+  await checkPending(form.getByRole("button", { name: "편집 취소" }), "선택 적용 중…");
   await expect(draft).toHaveText("직접 수정\n수정할 지시");
+  await expect(page.getByText(/편집 중에 제안이 바뀌어/)).toHaveCount(0);
   await undo.press("Enter");
   await expect(form.getByRole("alert")).toBeVisible();
   await expect(draft).toHaveText("직접 수정\n수정할 지시");
@@ -747,8 +873,8 @@ test("적용 응답 유실 시 목록과 동기화하고 위험 확인을 새 �
   await form.getByLabel("3번 입력 처리").selectOption("reject");
   await form.getByRole("button", { name: "선택 검증" }).press("Enter");
   await expect(form).toContainText("위험 확인이 필요합니다");
-  await expect(form.getByRole("button", { name: "선택 적용", exact: true })).toHaveAccessibleDescription(/위험 확인이 필요합니다/);
-  await form.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
+  await expect(form.getByRole("button", { name: /^선택 적용(?: ·|$)/ })).toHaveAccessibleDescription(/위험 확인이 필요합니다/);
+  await form.getByRole("button", { name: /^선택 적용(?: ·|$)/ }).press("Enter");
   await expect(page.locator(".automation-review-text")).toHaveText("deploy changes");
   await expect(confirmation).not.toBeChecked();
   await expect(page.getByRole("button", { name: /^승인하고 전송/ })).toBeDisabled();
@@ -766,7 +892,7 @@ test("수정한 한 줄만 승인한 뒤 부분 입력을 복구하면 목록 �
   await form.getByLabel("3번 입력 처리").selectOption("reject");
   await form.getByRole("button", { name: "선택 검증" }).press("Enter");
   await expect(form.locator("pre")).toHaveText("manual review");
-  await form.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
+  await form.getByRole("button", { name: /^선택 적용(?: ·|$)/ }).press("Enter");
   await expect(page.locator(".automation-review-text")).toHaveText("manual review");
   const trace = await page.evaluateHandle(async () => {
     const client = window.__mockDaemon!.client as MockDaemonClient;
@@ -814,6 +940,25 @@ test("수정한 한 줄만 승인한 뒤 부분 입력을 복구하면 목록 �
   });
 });
 
+test("줄별 새 제안 비교에서 기존 수정과 새 제안의 연속 공백을 구분한다", async ({ page }) => {
+  const form = await openFields(page, false);
+  await form.getByLabel("1번 입력 처리").selectOption("edit");
+  await form.getByLabel("1번 입력 수정").fill('echo "a  b"');
+  await page.evaluate(async () => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const path = "/src/features/automation/automationStore.ts";
+    const { useAutomationStore } = await import(path);
+    const { rules, history } = await client.automationList();
+    Object.assign(rules[0].targets[0], { pending_text: 'echo "a   b"\n둘\n셋', review_id: "spacing-review" });
+    client.seedAutomationRules(rules, history);
+    await useAutomationStore.getState().refresh(client);
+  });
+  const comparison = form.getByRole("group", { name: "줄별로 새 제안 선택" });
+  await expect(comparison).toBeVisible();
+  expect(await comparison.locator("del").first().innerText()).toBe('echo "a  b"');
+  expect(await comparison.locator("ins").first().innerText()).toBe('echo "a   b"');
+});
+
 test("제안 조회 중 직접 수정하면 충돌을 알리고 이전 수정을 새 검토본에 옮기지 않는다", async ({ page }) => {
   const form = await openFields(page, false);
   const replacement = await page.evaluateHandle(async () => {
@@ -859,6 +1004,11 @@ test("제안 조회 중 직접 수정하면 충돌을 알리고 이전 수정을
   const compare = form.getByRole("button", { name: "새 제안 다시 보기" });
   await expect(compare).toBeFocused();
   await compare.press("Enter");
+  // 다시 보기 직후 이어진 Enter가 기존 수정을 지우는 전체 적용으로 이어지지 않는다.
+  await page.keyboard.press("Enter");
+  await expect(previous).toBeFocused({ timeout: 1500 });
+  await expect(previous).toHaveValue("이전 제안의 수정값");
+  await expect(warning).toBeVisible();
   await form.getByRole("button", { name: "새 제안 적용" }).press("Enter");
   await expect(previous).toHaveCount(0);
   await expect(page.locator(".automation-target")).not.toContainText("이전 제안의 수정값");
@@ -908,7 +1058,7 @@ test("검증 중 Esc로 편집을 취소하면 늦은 응답이 다시 연 검�
   expect(await requests.evaluate(r => r.actions)).toEqual(["preview", "preview"]);
   await expect(form.locator("pre")).toHaveText(original);
   await expect(form.getByLabel("2번 입력 처리")).toHaveValue("accept");
-  await expect(form.getByRole("button", { name: "선택 적용", exact: true })).toHaveAccessibleDescription(/승인 3개 · 수정 0개 · 제외 0개/);
+  await expect(form.getByRole("button", { name: /^선택 적용(?: ·|$)/ })).toHaveAccessibleDescription(/승인 3개 · 수정 0개 · 제외 0개/);
   await expect(page.getByRole("button", { name: /^입력만 승인/ })).toBeDisabled();
   await expect(page.locator(".automation-review-text")).toHaveText(original);
 });

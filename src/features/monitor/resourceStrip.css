@@ -31,3 +31,15 @@
     font-size: 11px;
   }
 }
+
+/* 작업 화면을 연 채 폭을 줄여도 그래프 버튼의 CPU·Disk 라벨과 클릭 영역을 남긴다. */
+@media (max-width: 600px) {
+  .resource-strip .strip-metrics {
+    min-width: max(24px, 4ch);
+  }
+
+  .resource-strip .strip-subscriptions {
+    /* 대기열 최대 32%와 두 간격(8px씩)을 제외하고 남는 폭까지만 사용한다. */
+    max-width: min(60%, calc(68% - 16px - max(24px, 4ch)));
+  }
+}

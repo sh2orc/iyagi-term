@@ -44,7 +44,8 @@ it("distinguishes loading and failed host snapshots from an empty terminal list"
       fail(new Error("host offline"));
     });
     expect(cards[0].querySelector(status)).toBe(loading);
-    expect(loading?.textContent).toBe(t("mobile.noSessions"));
+    expect(loading?.textContent).toContain(t("mobile.noSessions"));
+    expect(loading?.textContent).toContain(t("mobile.newTerminal"));
     expect(cards[1].querySelector(status)).toBeNull();
     expect(cards[0].textContent).not.toContain(t("mobile.loadingSessions"));
     expect(cards[1].querySelector('[role="alert"]')?.textContent).toBe("host offline");

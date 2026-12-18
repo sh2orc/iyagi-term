@@ -19,6 +19,7 @@
  */
 
 import type { KeyBinding } from "../features/terminal/shortcuts";
+import { menuAccelerator } from "./nativeMenuModel";
 
 /**
  * 되울림이 도착하기를 기다리는 시간 — 넘으면 그 keydown과 무관한 선택으로 본다. 웹뷰가 바쁘면 되울림이
@@ -84,6 +85,8 @@ export function createKeyEchoFilter(now: () => number = defaultNow): KeyEchoFilt
       if (records.length > MAX_RECORDS) records.splice(0, records.length - MAX_RECORDS);
     },
     consumeEcho(binding) {
+      // 메뉴에 등록되지 않은 조합은 키보드로 메뉴 항목을 호출할 수 없다.
+      if (menuAccelerator(binding, "darwin") === null) return false;
       prune(now());
       const character = acceleratorCharacter(binding.code);
       const compareShift = /^Key[A-Z]$/.test(binding.code);

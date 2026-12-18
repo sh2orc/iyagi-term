@@ -16,7 +16,7 @@ async function scrollToFirstLine(page: Page, pane: Locator) {
   }).toPass({ timeout: 12_000, intervals: [50] });
 }
 
-test("finished terminal keeps history visible and scrollable, and connecting it continues below that history", async ({ page }) => {
+async function finishWithHistory(page: Page) {
   // This test reads xterm's DOM rows. Select that renderer before the registry is created.
   await page.addInitScript(() => {
     localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { gpuRenderer: false }, version: 0 }));
@@ -42,6 +42,11 @@ test("finished terminal keeps history visible and scrollable, and connecting it 
   // The pane that just finished: its history stays above the exit actions and scrolls.
   const finished = page.locator('.pane-body[data-phase="exited"]').first();
   await expect(finished.locator(".pane-overlay-exited")).toBeVisible();
+  return finished;
+}
+
+test("finished terminal keeps history visible and scrollable, and connecting it continues below that history", async ({ page }) => {
+  const finished = await finishWithHistory(page);
   await expect.poll(async () => {
     const screen = await finished.locator(".terminal-view").boundingBox();
     const actions = await finished.locator(".pane-overlay-exited").boundingBox();
@@ -61,4 +66,40 @@ test("finished terminal keeps history visible and scrollable, and connecting it 
   await expect(page.locator(".finished-row")).toHaveCount(0);
   await scrollToFirstLine(page, continued);
   await page.screenshot({ path: "node_modules/.cache/terminal-ui/finished-history-continued.png" });
+});
+
+test("retrying a failed shell launch keeps the replayed output of a finished terminal", async ({ page, browserName }) => {
+  await finishWithHistory(page);
+  await page.locator(".pane-close").first().press("Enter");
+  await page.getByRole("button", { name: "Open workload queue" }).press("Enter");
+  const launches = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const launch = client.workloadLaunch.bind(client);
+    let count = 0;
+    client.workloadLaunch = async request => {
+      if (++count === 1) throw new Error("mock launch failed");
+      return launch(request);
+    };
+    return () => count;
+  });
+
+  const connect = page.locator(".finished-row button");
+  await connect.press("Enter");
+  const failed = page.locator('.pane-body[data-phase="failed"]');
+  await expect(failed.getByRole("alert")).toContainText("mock launch failed");
+  await expect(failed.locator(".xterm-rows")).toContainText("history line 79");
+  await expect(connect).toBeVisible();
+  const retry = failed.getByRole("button", { name: /Retry|재시도|다시 시도/ });
+  for (let i = 0; i < 30 && !await retry.evaluate(el => el.matches(":focus")); i++) {
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
+  }
+  await expect(retry).toBeFocused();
+  await page.keyboard.press("Enter");
+
+  const continued = page.locator('.pane-body[data-phase="live"]');
+  await expect(continued.locator(".xterm-rows")).toContainText(SEPARATOR);
+  await expect(continued.locator(".xterm-helper-textarea")).toBeFocused();
+  await expect(page.locator(".finished-row")).toHaveCount(0);
+  expect(await launches.evaluate(count => count())).toBe(2);
+  await scrollToFirstLine(page, continued);
 });

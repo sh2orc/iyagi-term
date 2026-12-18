@@ -16,22 +16,20 @@
  *   없거나 컨텍스트를 잃으면 DOM 렌더러로 물러난다.
  */
 
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
-import { SerializeAddon } from "@xterm/addon-serialize";
-import { Unicode11Addon } from "@xterm/addon-unicode11";
+import type { SearchAddon, SerializeAddon } from "./xtermRuntime";
 import type { ILink, ILinkProvider, Terminal as ITerminal } from "@xterm/xterm";
 import type { FitAddonFactory, FitAddonLike, RegistryDeps, TerminalFactory, TerminalLike } from "./registry";
 import { DEFAULT_FONT_SIZE } from "./zoom";
 import { lineHeightForFont, resolveDefaultFontFamily } from "./defaultFont";
-import { WebKitImeCore, detectImeEngine, normalizeImeText, type ImeAction, type ImeEngine } from "./imeBridge";
+import type { ImeAction } from "./imeBridge";
+import { detectImeEngine, type ImeEngine } from "./imeEngine";
 import { currentPlatform, type Platform } from "./shortcuts";
 import { defaultImeToggle, isImeToggleChord, type ImeToggle } from "./imeToggle";
 import { findUrls, openExternal, sanitizeUrl } from "../security/linkOpener";
 import { setHoveredLink } from "./linkHover";
 import { base64ToBytes } from "../daemon/base64";
 import { usePreferences } from "../../store/preferences";
+import { subscribeLanguage, t } from "../../i18n";
 import { resolveTheme, systemPrefersLight } from "../../app/theme";
 import { cwdFromOsc7, sanitizeOscTitle } from "./osc";
 
@@ -68,7 +66,7 @@ export function resetSearchAddon(terminal: unknown): void {
   const previous = getSearchAddon(terminal);
   if (!previous) return;
   previous.dispose();
-  const fresh = new SearchAddon();
+  const fresh = new runtime.SearchAddon();
   (terminal as { loadAddon(addon: SearchAddon): void }).loadAddon(fresh);
   searchAddons.set(terminal as object, fresh);
 }
@@ -168,13 +166,37 @@ export function shiftEnterAction(
   return null;
 }
 
+// 화면 마운트와 백그라운드 세션 복원이 같은 모듈을 기다린다.
+let runtime: typeof import("./xtermRuntime");
+let webkitIme: typeof import("./imeBridge") | undefined;
+let loading: Promise<void> | undefined;
+let loadError: Error | undefined;
+
+function prepareXterm() {
+  if (runtime) return;
+  if (loadError) throw loadError;
+  // 첫 입력 전에 브리지가 준비되도록 xterm과 병렬로 읽고, 다른 엔진에서는 요청하지 않는다.
+  return loading ??= Promise.all([
+    import("./xtermRuntime"),
+    detectImeEngine() === "webkit" ? import("./imeBridge") : undefined,
+  ]).then(([module, ime]) => {
+    webkitIme = ime;
+    runtime = module;
+  }, (error: Error) => {
+    loadError = error;
+    throw error;
+  });
+}
+
+const composingInputs = new WeakSet<HTMLTextAreaElement>();
+
 export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {}): TerminalFactory {
-  return () => {
+  const create = () => {
     const prefs = usePreferences.getState();
     const windowsPty = windowsPtyOption(options.platform ?? currentPlatform());
     const fontFamily = prefs.fontFamily ?? resolveDefaultFontFamily();
     const reducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
-    const term = new Terminal({
+    const term = new runtime.Terminal({
       ...(windowsPty ? { windowsPty } : {}),
       fontSize: prefs.baseFontSize ?? DEFAULT_FONT_SIZE,
       // 글자 높이가 낮은 글꼴(내장 Nanum Gothic Coding 등)도 행 높이가 같게.
@@ -210,15 +232,15 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       hover: (_event, text) => showHoveredLink(term, /^https?:\/\//i.test(text) ? text : null),
       leave: () => showHoveredLink(term, null),
     };
-    const search = new SearchAddon();
+    const search = new runtime.SearchAddon();
     term.loadAddon(search);
     searchAddons.set(term, search);
-    const serialize = new SerializeAddon();
+    const serialize = new runtime.SerializeAddon();
     term.loadAddon(serialize);
     serializeAddons.set(term, serialize);
 
     // Unicode 11 width tables — 한글 자소 조합·이모지 폭 정확도(W1-7).
-    const unicode11 = new Unicode11Addon();
+    const unicode11 = new runtime.Unicode11Addon();
     term.loadAddon(unicode11);
     try {
       term.unicode.activeVersion = "11";
@@ -232,6 +254,9 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
     const imeToggle = defaultImeToggle();
     // 앱 단축키 조합은 xterm이 소비하지 않게 한다(전역 handler가 처리).
     term.attachCustomKeyEventHandler((event) => {
+      // 조합 확정 Enter에 isComposing과 229가 모두 빠져도 CR/LF를 보내지 않는다.
+      if ((event.key === "Enter" || event.keyCode === 13) &&
+          (event.isComposing || event.keyCode === 229 || (term.textarea && composingInputs.has(term.textarea)))) return false;
       // 켜져 있으면 PTY에 공백을 보내지 않고 OS 입력기를 바꾼다. WebKit(macOS)에서는
       // IME 브리지의 capture 리스너가 Space를 xterm보다 먼저 가지므로 거기서 먼저
       // 판정한다(attachWebKitImeBridge) — 이 경로는 브리지가 없는 엔진(WebView2 등)과
@@ -253,8 +278,9 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       if (!osc52Enabled) return true; // swallow = deny
       const base64 = data.split(";").pop() ?? "";
       try {
-        const text = new TextDecoder().decode(base64ToBytes(base64));
-        if (text.length > OSC52_MAX_TEXT_BYTES) return true; // 상한 초과는 거절
+        const bytes = base64ToBytes(base64);
+        if (bytes.byteLength > OSC52_MAX_TEXT_BYTES) return true; // 상한 초과는 거절
+        const text = new TextDecoder().decode(bytes);
         void navigator.clipboard?.writeText(text).catch(() => undefined);
       } catch {
         // 잘못된 인코딩은 무시한다.
@@ -265,9 +291,19 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
     term.registerLinkProvider(makeUrlLinkProvider(term));
     return term as unknown as TerminalLike;
   };
+  return Object.assign(create, { prepare: prepareXterm });
 }
 
-export const createDefaultFitAddon: FitAddonFactory = () => new FitAddon() as unknown as FitAddonLike;
+export const createDefaultFitAddon: FitAddonFactory = () => new runtime.FitAddon() as unknown as FitAddonLike;
+
+/** xterm은 open 시점에만 입력란 이름을 지정한다. 숨겨 둔 터미널도 폐기 전까지 언어를 따라간다. */
+export function attachTerminalInputLabel(terminal: TerminalLike): () => void {
+  const input = (terminal as unknown as ITerminal).textarea;
+  if (!input) return () => undefined;
+  const update = () => input.setAttribute("aria-label", t("terminal.input.label"));
+  update();
+  return subscribeLanguage(update);
+}
 
 /** xterm 내부 표면 — IME 조정기가 쓰는 최소 부분만(없으면 no-op). */
 interface XtermInternals {
@@ -300,7 +336,7 @@ interface XtermInternals {
  * 구동한다 — 조합 이벤트가 없어도 커서 위치에 밑줄 텍스트로 즉시
  * 피드백을 주고, 셸은 확정 시점에만 갱신된다(네이티브 터미널과 동일).
  *
- * WebKit 전용이다(imeBridge.ts detectImeEngine): Chromium 계열(WebView2·
+ * WebKit 전용이다(imeEngine.ts detectImeEngine): Chromium 계열(WebView2·
  * Chrome·Edge)에서는 아무 리스너도 붙이지 않고 xterm 네이티브 조합기에
  * 맡긴다 — CapsLock 한/영 풍선도 함께 꺼진다(Windows는 CapsLock이 대소문자
  * 전환이고 한/영은 별도 키 `HangulMode`다). `options.engine`은 시험 주입용.
@@ -321,6 +357,8 @@ export function attachWebKitImeBridge(
   const trigger = internals?.coreService?.triggerDataEvent?.bind(internals.coreService);
   const textarea = host.querySelector<HTMLTextAreaElement>("textarea");
   if (!internals || !trigger || !textarea) return () => undefined;
+  const webkit = (options.engine ?? detectImeEngine()) === "webkit";
+  if (webkit && !webkitIme) throw new Error("WebKit IME must be prepared before opening the terminal");
   const compositionHelper = internals._compositionHelper;
   // xterm은 compositionend 다음 태스크에서 확정 글자를 읽지만 blur 때 즉시
   // textarea를 비운다. 그 사이 초점이 옮겨지면 남은 글자를 먼저 한 번만 보낸다.
@@ -333,11 +371,31 @@ export function attachWebKitImeBridge(
     compositionHelper._isSendingComposition = false;
     compositionHelper._coreService.triggerDataEvent(text, true);
   };
-  if (compositionHelper?._compositionPosition) textarea.addEventListener("blur", flushCommittedText, true);
-  const detachFlush = () => {
-    if (compositionHelper?._compositionPosition) textarea.removeEventListener("blur", flushCommittedText, true);
+  // WebKit은 한/영 전환만으로 compositionstart가 올 수 있어 실제 조합 갱신부터 추적한다.
+  const markComposing = () => composingInputs.add(textarea);
+  const clearComposing = () => composingInputs.delete(textarea);
+  // xterm의 키 처리를 건너뛰어도 브라우저가 조합 문자열에 개행을 덧붙일 수 있다.
+  const preventComposingBreak = (event: InputEvent) => {
+    if (event.inputType === "insertLineBreak" && composingInputs.has(textarea)) event.preventDefault();
   };
-  if ((options.engine ?? detectImeEngine()) !== "webkit") return detachFlush;
+  if (compositionHelper?._compositionPosition) {
+    textarea.addEventListener("beforeinput", preventComposingBreak);
+    textarea.addEventListener("compositionupdate", markComposing);
+    textarea.addEventListener("compositionend", clearComposing);
+    textarea.addEventListener("blur", clearComposing, true);
+    textarea.addEventListener("blur", flushCommittedText, true);
+  }
+  const detachComposition = () => {
+    if (!compositionHelper?._compositionPosition) return;
+    clearComposing();
+    textarea.removeEventListener("beforeinput", preventComposingBreak);
+    textarea.removeEventListener("compositionupdate", markComposing);
+    textarea.removeEventListener("compositionend", clearComposing);
+    textarea.removeEventListener("blur", clearComposing, true);
+    textarea.removeEventListener("blur", flushCommittedText, true);
+  };
+  if (!webkit || !webkitIme) return detachComposition;
+  const { WebKitImeCore, normalizeImeText } = webkitIme;
 
   // 표준 composition 이벤트는 폴백 코어를 우회한다. xterm 조합기가
   // 지연 전송하는 문자열에도 같은 NBSP 보정을 적용한다. 조합기 전용
@@ -739,7 +797,7 @@ export function attachWebKitImeBridge(
   host.addEventListener("compositionend", onCompositionEnd, true);
   host.addEventListener("blur", onBlur, true);
   return () => {
-    detachFlush();
+    detachComposition();
     if (compositionHelper && compositionHelper._coreService === normalizedCompositionService) {
       compositionHelper._coreService = compositionService;
     }

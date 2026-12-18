@@ -35,8 +35,14 @@
   }
 }
 
-/* 강제 색상에서는 동시 입력 단추의 두 상태가 같은 색이 되고 그림자도 사라진다. */
+/* 강제 색상에서는 그림자가 사라져 초점이 이동해도 남는 선택 표시가 필요하다. */
 @media (forced-colors: active) {
+  .tab-list [role="tab"][aria-selected="true"] .tab-title,
+  .mission-team-filters button[aria-pressed="true"] {
+    text-decoration: underline 2px;
+    text-underline-offset: 2px;
+  }
+
   .broadcast-toggle[aria-pressed="true"] {
     border-style: double;
     border-width: 3px;

@@ -18,7 +18,13 @@ it("터미널 제목이 바뀌면 해당 작업만 다시 그리고 이후 작�
     enforcement: "observe", root_exited: false, cancel_requested: false,
     connection: "attached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
   }));
-  const panes: Record<string, PaneMeta> = {};
+  let scans = 0;
+  const panes = new Proxy<Record<string, PaneMeta>>({}, {
+    ownKeys(target) {
+      scans++;
+      return Reflect.ownKeys(target);
+    },
+  });
   for (const [i, workload] of workloads.entries()) {
     const leafId = `pane-${i}`;
     panes[leafId] = {
@@ -31,6 +37,7 @@ it("터미널 제목이 바뀌면 해당 작업만 다시 그리고 이후 작�
   const root = createRoot(host);
   try {
     useWorkbenchStore.setState({ queueDrawerOpen: true, workloads, panes, queue: [], workloadMemory: {} });
+    scans = 0;
     act(() => root.render(
       <ControllerContext.Provider value={{} as SessionController}>
         <QueueDrawer />
@@ -38,6 +45,11 @@ it("터미널 제목이 바뀌면 해당 작업만 다시 그리고 이후 작�
     ));
     expect(rendered.size).toBe(workloads.length);
     rendered.clear();
+    const initialScans = scans;
+    scans = 0;
+    act(() => useWorkbenchStore.getState().setGraphDrawer(!previous.graphDrawerOpen));
+    expect({ initialScans, unrelatedScans: scans }).toEqual({ initialScans: 1, unrelatedScans: 0 });
+    expect(rendered.size).toBe(0);
 
     act(() => useWorkbenchStore.getState().paneTerminalTitle("pane-7", "build 42%"));
     const rows = host.querySelectorAll(".workload-row");

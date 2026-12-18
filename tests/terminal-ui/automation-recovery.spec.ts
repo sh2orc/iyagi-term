@@ -9,7 +9,7 @@ test("좁은 화면에서 검색 밖의 실패·대기·초안·취소를 확인
     const client = window.__mockDaemon!.client;
     await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
     const rule = await client.automationCreate({ spec: {
-      name: "점검", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      name: "점검-production-environment-deployment-verification-pipeline", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "private" }, submit: true, pause_on_user_input: true,
     } });
     const first = rule.targets[0];
@@ -46,6 +46,10 @@ test("좁은 화면에서 검색 밖의 실패·대기·초안·취소를 확인
   await expect(retry).toBeInViewport({ ratio: 1 });
   await expect(retry).toHaveAccessibleDescription(/자동 재시도 대기.*요청이 너무 잦습니다.*다음 시도 예상/);
   await expect(recovery.locator('[aria-live="polite"]')).toContainText(name);
+  // 터치 화면에서도 긴 규칙 이름 뒤의 대상 터미널을 툴팁 없이 구별할 수 있어야 한다.
+  const label = recovery.locator(".automation-recovery-row span[title]");
+  await expect(label).toContainText(name);
+  expect(await label.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
   await expect(recovery).not.toContainText("private");
   await expect(search).toBeFocused();
   await retry.press("Enter");

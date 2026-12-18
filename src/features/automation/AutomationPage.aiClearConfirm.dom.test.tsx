@@ -106,6 +106,22 @@ afterEach(() => {
 });
 
 describe("AI 연결 지우기 확인", () => {
+  it("Esc로 지우기를 취소한 뒤 Enter를 누르면 삭제하지 않고 새 확인을 시작한다", async () => {
+    const h = await open();
+    const button = h.clearButton();
+    await h.click(button);
+    expect(label(button)).toBe(t("automation.ai.clearConfirm"));
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    expect(document.activeElement).toBe(button);
+    act(() => { document.activeElement!.dispatchEvent(escape); });
+    expect(label(button)).toBe(t("automation.ai.clear"));
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    expect(document.activeElement).toBe(button);
+    await h.enter(button);
+    expect(h.cleared()).toBe(0);
+    expect(label(button)).toBe(t("automation.ai.clearConfirm"));
+  });
+
   it("두 번 누르기의 둘째 누름으로 지우지 않는다 — 문구를 보고 다시 누른 누름만 지운다", async () => {
     const h = await open();
     const button = h.clearButton();

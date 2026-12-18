@@ -77,6 +77,21 @@ it("재시도 중 새 제목이 오면 재시도 완료 뒤 최신 제목을 보
   expect(setTitle).toHaveBeenCalledTimes(3);
 });
 
+it.each([false, true])("전송 중 원래 화면으로 돌아오면 성공한 제목을 다시 보내지 않는다 (재시도: %s)", async retry => {
+  if (retry) setTitle.mockRejectedValueOnce(new Error("temporary IPC failure"));
+  let finish!: () => void;
+  setTitle.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }))
+    .mockResolvedValue(undefined);
+  const attempts = retry ? 2 : 1;
+  syncNativeWindowTitle("설정");
+  await vi.waitFor(() => expect(setTitle).toHaveBeenCalledTimes(attempts));
+  syncNativeWindowTitle("터미널");
+  syncNativeWindowTitle("설정");
+  finish();
+  await settle();
+  expect(setTitle).toHaveBeenCalledTimes(attempts);
+});
+
 it("계속 실패해도 재시도는 한 번으로 제한한다", async () => {
   setTitle.mockRejectedValue(new Error("unavailable"));
   syncNativeWindowTitle("active terminal");

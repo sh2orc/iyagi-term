@@ -529,6 +529,7 @@ impl crate::client::Client {
                 expected_revision: term_contracts::U64String::new(expected_revision)
                     .expect("revision fits the contract range"),
                 policy,
+                repository_change: None,
                 role_bindings,
             })
             .expect("mission policy params serialize");

@@ -5,7 +5,8 @@ import { AgentIcon } from "./AgentIcon";
  */
 
 import { memo, useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
-import { TerminalContextMenu, type PaneMenuAnchor } from "./TerminalContextMenu";
+import type { PaneMenuAnchor } from "./TerminalContextMenu";
+import { retryablePageImport } from "../../app/pageRoutes";
 import { rightClickRouting } from "./paneContextMenu";
 import { reliefMenuItems } from "./reliefMenu";
 import { useI18n } from "../../i18n";
@@ -16,7 +17,7 @@ import { withoutStatusGlyph as stripStatusGlyph } from "./osc";
 import { useController } from "../../app/controllerContext";
 import { formatCores, formatGiB } from "../monitor/format";
 import { exitReasonText, isAbnormalExit, panePhaseText } from "../monitor/statusStrings";
-import { findLeaf, leafCount, PANE_HEADER_PX } from "./splitTree";
+import { listLeaves, PANE_HEADER_PX } from "./splitTree";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "../../app/ActionMenu";
 import { startLayoutDrag } from "../../app/layoutDragSession";
 import { TerminalView } from "./TerminalView";
@@ -54,7 +55,7 @@ import { AutomationBadge } from "../automation/AutomationBadge";
 import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
 import "../hosts/hosts.css";
 import { useSummaryStore } from "../summary/summaryStore";
-import { scopedSessionKey } from "../bridge/hostKeys";
+import { normalizeHostId, scopedSessionKey } from "../bridge/hostKeys";
 
 interface PaneProps {
   leafId: string;
@@ -63,6 +64,12 @@ interface PaneProps {
 }
 
 const NO_HOSTS: HostDescriptor[] = [];
+const loadTerminalContextMenu = retryablePageImport(
+  () => import("./TerminalContextMenu"),
+  /\/(TerminalContextMenu(?:-[\w-]+\.js|\.tsx))(?:\?[^\s]*)?$/,
+  "../features/terminal/",
+);
+const focusPendingMenu = (node: HTMLDivElement | null) => node?.focus({ preventScroll: true });
 
 // 제목 스피너와 흐름 제어는 각 표시가 직접 구독한다. 저장·복원용 스크롤 위치도
 // 창 전체의 렌더링에서 제외하고, 보정이 필요할 때만 한 번 복사한다.
@@ -106,14 +113,6 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   // 동기 입력은 렌더링 중인 pane(= 활성 탭) 전부에 적용된다.
   const broadcasting = useWorkbenchStore((s) => s.broadcastInput);
   const openModal = useWorkbenchStore((s) => s.openModal);
-  // pane 메뉴(04-ui §2-5)의 두 조건 — 객체가 아니라 boolean으로 구독해야
-  // 탭 배열이 새로 만들어질 때마다 모든 pane이 다시 그려지지 않는다.
-  // pane은 terminal 탭 사이에서만 옮긴다(05 §2) — mission/agent-view 탭은 트리가 없다.
-  const aloneInTab = useWorkbenchStore((s) => {
-    const tab = s.tabs.find((t) => t.kind === "terminal" && findLeaf(t.root, leafId) !== null);
-    return tab?.kind === "terminal" ? leafCount(tab.root) === 1 : false;
-  });
-  const hasOtherTab = useWorkbenchStore((s) => s.tabs.filter((t) => t.kind === "terminal").length > 1);
   // 완화 메뉴의 가용성(08 §2) — 되돌릴 수 없는 플랫폼은 항목을 흐리게 두고
   // 데몬이 준 사유를 툴팁에 싣는다. 객체 참조는 snapshot마다 새로 오므로
   // 두 원시값으로만 구독한다(헤더가 초마다 다시 그려지지 않게).
@@ -123,6 +122,14 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   // 에이전트 pane의 "AI 팀에 맡기기" 항목 가용성(숨김·비활성·사유) — 원시값만 구독한다.
   const missionProtocol = useWorkbenchStore((s) => s.missionProtocol);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // 메뉴가 닫혀 있을 때는 제목 등 잦은 상태 변경마다 탭을 훑지 않는다.
+  const menuRoot = useWorkbenchStore((s) => {
+    if (!menu) return null;
+    const tab = s.tabs.find(tab => tab.id === s.activeTabId);
+    return tab?.kind === "terminal" ? tab.root : null;
+  });
+  const aloneInTab = menuRoot?.kind === "leaf";
+  const hasOtherTab = useWorkbenchStore((s) => menu !== null && s.tabs.filter((tab) => tab.kind === "terminal").length > 1);
   // ⋯ 메뉴를 키보드로 열었는가 — 연 순간 단추가 초점을 갖고 있었다(마우스로 열면 초점은 터미널에 남는다).
   const menuFromKeyboardRef = useRef(false);
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -159,6 +166,37 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   );
   // 오른쪽 클릭 메뉴가 열린 자리(닫혀 있으면 null) — pane 안의 UI 상태라 store에 두지 않는다.
   const [menuAnchor, setMenuAnchor] = useState<PaneMenuAnchor | null>(null);
+  const [TerminalContextMenu, setContextMenu] = useState<typeof import("./TerminalContextMenu").TerminalContextMenu>();
+  useEffect(() => {
+    if (!menuAnchor || TerminalContextMenu) return;
+    // 첫 로드 중 메뉴를 닫거나 다른 창으로 옮겼다면 늦은 응답이 초점을 가져가지 않는다.
+    const pending = new AbortController();
+    const cancel = () => {
+      pending.abort();
+      setMenuAnchor(null);
+    };
+    const options = { capture: true, signal: pending.signal };
+    for (const event of ["mousedown", "wheel", "resize"]) window.addEventListener(event, cancel, options);
+    window.addEventListener("blur", cancel, { signal: pending.signal });
+    window.addEventListener("keydown", event => {
+      if (event.key !== "Escape" && event.key !== "Tab") return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+      controller.focusPaneTerminal(leafId);
+    }, options);
+    void loadTerminalContextMenu().then(module => {
+      if (pending.signal.aborted) return;
+      pending.abort();
+      setContextMenu(() => module.TerminalContextMenu);
+    }, () => {
+      if (pending.signal.aborted) return;
+      cancel();
+      controller.toast(t("app.pageLoadFailed"));
+      controller.focusPaneTerminal(leafId);
+    });
+    return () => pending.abort();
+  }, [menuAnchor, TerminalContextMenu, controller, leafId, t]);
   const summary = useSummaryStore((state) => pane?.sessionId
     ? state.records[scopedSessionKey(pane.hostId, pane.sessionId)]
     : undefined);
@@ -166,7 +204,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
 
   if (!pane) return <section className="terminal-pane pane-empty" />;
 
-  const phaseLabel = pane.phase === "detached" && pane.error ? pane.error : panePhaseText(pane.phase);
+  const phaseLabel = pane.phase === "replaying" && pane.recoveringTransport ? t("terminal.overlay.reconnecting")
+    : pane.phase === "detached" && pane.error ? pane.error : panePhaseText(pane.phase);
   const onFocus = () => {
     useWorkbenchStore.getState().focusPane(leafId);
     // 사용자가 이 pane을 보고 있다 — 패턴 배지를 끈다(W3-5).
@@ -181,6 +220,22 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   const hasUsageLimit = () => pane.phase === "live" && paneUsageLimitResetsAt(pane.agent) !== undefined;
   const source = handoffSource(pane);
   const openHandoff = () => { if (source) openModal({ kind: "handoff", source }); };
+  const leaves = listLeaves(menuRoot);
+  const index = leaves.findIndex(leaf => leaf.id === leafId);
+  const swapItem = (offset: -1 | 1): ActionMenuItem => {
+    const target = index < 0 ? undefined : leaves[index + offset];
+    return {
+      label: t(offset < 0 ? "app.paneMenu.swapPrevious" : "app.paneMenu.swapNext"),
+      disabled: !target,
+      onSelect: () => {
+        if (target && controller.applyLayoutDrop({ kind: "swap-panes", leafId, targetLeafId: target.id })) {
+          // 창이 다시 붙을 때도 메뉴 단추 대신 옮긴 세션으로 입력을 돌린다.
+          menuFromKeyboardRef.current = false;
+          controller.focusPaneTerminal(leafId);
+        }
+      },
+    };
+  };
   const menuItems: ActionMenuItem[] = [
     ...(source ? [{ label: t("handoff.title"), onSelect: openHandoff }] : []),
     ...(controller.hostManager ? [{ label: t("summary.open"), onSelect: () => openSummary(pane.hostId ?? "local") }] : []),
@@ -194,6 +249,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
     },
     { label: t("app.paneMenu.detach"), onSelect: () => controller.detachPaneToNewTab(leafId), disabled: aloneInTab },
     { label: t("app.paneMenu.moveTo"), onSelect: () => openModal({ kind: "move-pane", leafId }), disabled: !hasOtherTab },
+    swapItem(-1),
+    swapItem(1),
     { label: t("terminal.pane.close"), onSelect: onClose },
   ];
   const openMenuAt = (x: number, y: number) =>
@@ -252,6 +309,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
     onFocus();
     setMenuAnchor({
       x: event.clientX, y: event.clientY, link: controller.paneHoveredLink(leafId),
+      cwd: pane.cwd,
       // 메뉴가 열린 사이 같은 pane에서 새 대화가 시작되어도 우클릭한 대화만 넘긴다.
       handoff: source ? { source, atLimit: hasUsageLimit() } : null,
     });
@@ -261,6 +319,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
     <section
       className={`terminal-pane${focused ? " focused" : ""}${broadcasting ? " broadcasting" : ""}`}
       data-leaf-id={leafId}
+      data-local-host={normalizeHostId(pane.hostId) === "local" || undefined}
+      data-file-drop-disabled={normalizeHostId(pane.hostId) !== "local" || pane.readOnly || undefined}
       onMouseDown={onFocus}
       // 입력 칸이 키보드로 초점을 받으면(Tab 이동 등) 보고 있는 pane도 따라간다 — 초점과
       // focusedLeafId가 어긋나면 Cmd+W·붙여넣기·확대가 다른 pane에 닿는다.
@@ -386,10 +446,11 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
           ×
         </button>
       </header>
-      {pane.readOnly || (pane.ownerViewId && pane.ownerViewId !== pane.viewId) ? (
+      {pane.phase !== "exited" && (pane.readOnly || (pane.ownerViewId && pane.ownerViewId !== pane.viewId)) ? (
         <div className="pane-owner" role="status">
-          <span>{pane.ownerViewId && pane.ownerViewId !== pane.viewId ? t("hosts.owner", { name: pane.ownerLabel ?? pane.ownerViewId }) : t("hosts.noOwner")}</span>
-          <button type="button" onClick={() => void controller.takePaneControl(leafId)}>{t("hosts.takeControl")}</button>
+          <span>{pane.reconnecting ? t(pane.phase === "failed" ? "hosts.notConnected" : "hosts.reconnecting")
+            : pane.ownerViewId && pane.ownerViewId !== pane.viewId ? t("hosts.owner", { name: pane.ownerLabel ?? pane.ownerViewId }) : t("hosts.noOwner")}</span>
+          <button type="button" disabled={pane.reconnecting} onClick={() => void controller.takePaneControl(leafId)}>{t("hosts.takeControl")}</button>
         </div>
       ) : null}
       {controller.kimiHandoffRetries && pane.phase === "live" && !pane.readOnly &&
@@ -411,9 +472,15 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
           onStartNow={onStartNow}
         />
       </div>
-      {menuAnchor ? (
+      {menuAnchor && (TerminalContextMenu ? (
         <TerminalContextMenu leafId={leafId} anchor={menuAnchor} onClose={() => setMenuAnchor(null)} />
-      ) : null}
+      ) : (
+        <div ref={focusPendingMenu} tabIndex={-1} className="context-menu" role="status"
+          style={{ left: Math.max(0, Math.min(menuAnchor.x, window.innerWidth - 228)),
+            top: Math.max(0, Math.min(menuAnchor.y, window.innerHeight - 48)) }}
+          onBlur={event => { if (event.relatedTarget) setMenuAnchor(null); }}
+        >{t("library.loading")}</div>
+      ))}
     </section>
   );
 });
@@ -821,7 +888,9 @@ function PaneOverlay(props: {
       </div>
     );
   }
-  if (pane.phase === "replaying") {
+  // 연결 복구 중에는 세션 재부착이 시작되기 전부터 입력이 보관될 수 있다.
+  if (pane.phase === "replaying" && pane.reconnecting && !pane.heldInput) return null;
+  if (pane.phase === "replaying" || (pane.heldInput && (pane.phase === "live" || pane.phase === "detached"))) {
     // 재생 중에는 터미널을 가리지 않고 위에 반투명 배지만 얹는다 — 이전 화면이
     // 비치므로 재생이 살아 보이고(tmux attach), 화면을 숨겼다 드러내는 깜빡임도 없다.
     return (
@@ -830,8 +899,12 @@ function PaneOverlay(props: {
           className="pane-replay-badge"
           title={pane.heldInput ? t("terminal.overlay.replayingHeldDetail") : undefined}
         >
-          {pane.checkingSession ? t("terminal.overlay.checkingSession") : t("terminal.overlay.replaying")}
-          {pane.heldInput ? ` · ${t("terminal.overlay.replayingHeld")}` : ""}
+          {pane.phase === "replaying" && (
+            pane.recoveringTransport ? t("terminal.overlay.reconnecting")
+              : pane.checkingSession ? t("terminal.overlay.checkingSession") : t("terminal.overlay.replaying")
+          )}
+          {pane.phase === "replaying" && pane.heldInput ? " · " : ""}
+          {pane.heldInput && t("terminal.overlay.replayingHeld")}
         </span>
       </div>
     );
@@ -845,10 +918,12 @@ function PaneOverlay(props: {
       <div className="pane-overlay pane-overlay-error" role="alert">
         <p id={failureId} title={error !== pane.error ? pane.error ?? undefined : undefined}>{error ?? t("terminal.overlay.failed")}</p>
         <div className="overlay-actions">
-          {!uncertain && <button type="button" ref={actionRef} aria-describedby={failureId} onClick={onRetry}>
+          {!uncertain && <button type="button" ref={actionRef} aria-describedby={failureId}
+            onKeyDown={event => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}
+            onClick={onRetry}>
             {t("terminal.overlay.retry")}
           </button>}
-          {!uncertain && (pane.resume || pane.sessionId) ? (
+          {!uncertain && !pane.reconnecting && (pane.resume || pane.sessionId) ? (
             <button type="button" onClick={onNewShell}>
               {t("terminal.resume.newShell")}
             </button>

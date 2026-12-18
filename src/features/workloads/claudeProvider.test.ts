@@ -121,6 +121,7 @@ describe("claudeProviderErrorMessage", () => {
 
   it("다른 오류·다른 reason_code·비문자열 reason은 null", () => {
     expect(claudeProviderErrorMessage(rpc("claude_transcript_missing"))).toBeNull();
+    expect(claudeProviderErrorMessage(rpc("constructor"))).toBeNull();
     expect(claudeProviderErrorMessage(rpc(42))).toBeNull();
     expect(claudeProviderErrorMessage(new RpcClientError("INTERNAL", "boom", false))).toBeNull();
     expect(claudeProviderErrorMessage(new Error("plain"))).toBeNull();

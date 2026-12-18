@@ -99,6 +99,7 @@ pub fn evidence_provider_id(runtime: RuntimeKind) -> Option<&'static str> {
     match runtime {
         RuntimeKind::Codex => Some("openai"),
         RuntimeKind::Claude => Some("anthropic"),
+        RuntimeKind::Gemini => Some("google"),
         RuntimeKind::Opencode => Some("zai-coding-plan"),
         RuntimeKind::Fake => None,
     }
@@ -251,7 +252,7 @@ fn run_capabilities(runs: &LocalRunEvidence) -> RuntimeCapabilities {
 /// fixture nor its version line, because nobody ran that route live.
 fn shipped_route_matches(binding: &Binding) -> bool {
     let references_match = match binding.runtime {
-        RuntimeKind::Codex | RuntimeKind::Claude => {
+        RuntimeKind::Codex | RuntimeKind::Claude | RuntimeKind::Gemini => {
             binding.credential_ref.is_none() && binding.endpoint_ref.is_none()
         }
         RuntimeKind::Opencode => binding.credential_ref.is_some() && binding.endpoint_ref.is_some(),
@@ -310,6 +311,11 @@ pub fn adapter_supports_route(binding: &Binding) -> bool {
                     AuthRoute::ApiKey => refs == (true, true),
                     AuthRoute::Local | AuthRoute::Custom => false,
                 }
+        }
+        RuntimeKind::Gemini => {
+            binding.provider_id == "google"
+                && binding.auth_route == AuthRoute::Subscription
+                && refs == (false, false)
         }
         // Key store only, and only the models the endpoint accepts.
         RuntimeKind::Claude
@@ -378,6 +384,20 @@ pub fn adapter_capabilities(runtime: RuntimeKind) -> RuntimeCapabilities {
             scoped_write: yes(),
             model_listing: missing(),
             usage: yes(),
+            native_terminal_attach: missing(),
+        },
+        // Headless stream-json. Only enabled by explicit experimental consent.
+        RuntimeKind::Gemini => RuntimeCapabilities {
+            structured_result: yes(),
+            events: yes(),
+            cancel: yes(),
+            read_only: yes(),
+            scoped_write: yes(),
+            usage: yes(),
+            resume: missing(),
+            steer: missing(),
+            approval_reply: missing(),
+            model_listing: missing(),
             native_terminal_attach: missing(),
         },
         // server: json_schema format, SSE, abort + owned process close,

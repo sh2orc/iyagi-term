@@ -14,10 +14,13 @@ import type { MutationResult } from "../../generated/MutationResult";
 import type { Run } from "../../generated/Run";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { newBinding } from "./configuration";
 import * as manifestModule from "./manifest";
+import { HOST_WAIT_POLL_MS } from "./hostWait";
+import { useMissionConnectionStore } from "./missionConnection";
 import { RunDetail } from "./RunDetail";
-import { useMissionStore } from "./store";
+import { startMissionSync, useMissionStore } from "./store";
 import {
   click,
   compatibleBinding,
@@ -32,6 +35,7 @@ import {
   renderUi,
   resetAllMissionState,
   seedStore,
+  setValue,
   uploadMockText,
 } from "./testSupport";
 
@@ -40,7 +44,180 @@ beforeEach(resetAllMissionState);
 const result = (mission: Mission) => ({ mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] });
 const noop = () => undefined;
 
+it.each(["succeeded", "failed"] as const)("활동 탭에서 %s 할 일의 마지막 실행 결과만 요청해 원문을 확인한다", async state => {
+  const client = installMockClient();
+  const mission = fakeMission({ state: state === "succeeded" ? "completed" : "failed", phase: "done" });
+  const task = fakeTask(mission.id, state, { attempt_count: 2 });
+  const previous = fakeRun(mission.id, task, "failed", { attempt: 1, result_ref: await uploadMockText(client, "이전 결과") });
+  const result = await uploadMockText(client, "최종 실행 보고");
+  const run = fakeRun(mission.id, task, state, { attempt: 2, result_ref: result });
+  task.active_run_id = null;
+  seedStore({ missions: [mission], tasks: [task], runs: [previous, run] });
+  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: true });
+  const read = vi.spyOn(client, "artifactRead");
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+  try {
+    await flushAsync();
+    const panel = ui.container.querySelector("#mission-detail-panel-activity")!;
+    const button = [...panel.querySelectorAll("button")].find(b => b.textContent === t("missions.board.runResult"));
+    expect(button?.getAttribute("aria-expanded")).toBe("false");
+    expect(read).not.toHaveBeenCalled();
+    click(button!);
+    await flushAsync();
+    expect(read).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ artifact_id: result.id }));
+    expect(panel.querySelector("pre[role=region]")?.textContent).toBe("최종 실행 보고");
+    click(button!);
+    expect(panel.querySelector("pre[role=region]")).toBeNull();
+  } finally { ui.unmount(); }
+});
+
 describe("RunDetail 헤더", () => {
+  it("계획과 별개로 데몬의 자원 대기 순위를 갱신하고 잘못된 순위와 이전 할 일의 순위를 숨긴다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const host = await client.hostInfo();
+    const mission = fakeMission();
+    const first = fakeTask(mission.id, "ready", { ordinal: 8 });
+    const next = fakeTask(mission.id, "ready");
+    seedStore({ missions: [mission], tasks: [first, next] });
+    const page = (position: number, total: number) => ({ ...host, mission_queue_v1: { position, total } });
+    const info = vi.spyOn(client, "hostInfo")
+      .mockResolvedValueOnce(page(2, 3))
+      .mockResolvedValueOnce(page(1, 2))
+      .mockResolvedValueOnce(page(3, 2))
+      .mockResolvedValueOnce(page(1, 1))
+      .mockResolvedValue(host);
+    const view = (task: typeof first) => <RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />;
+    vi.useFakeTimers();
+    const ui = renderUi(view(first));
+    const rank = () => ui.container.querySelector('[data-testid="detail-queue-position"][role="status"]')?.textContent;
+    const advance = async (ms = HOST_WAIT_POLL_MS) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    try {
+      await advance(0);
+      expect(info).toHaveBeenCalledWith({ mission_id: mission.id, task_id: first.id });
+      expect(ui.container.textContent).toContain(t("missions.board.planOrder", { position: 9 }));
+      expect(rank()).toBe(t("missions.detail.queuePosition", { position: 2, total: 3 }));
+      await advance();
+      expect(rank()).toBe(t("missions.detail.queuePosition", { position: 1, total: 2 }));
+      await advance();
+      expect(rank()).toBeUndefined();
+      await advance();
+      expect(rank()).toBe(t("missions.detail.queuePosition", { position: 1, total: 1 }));
+      ui.rerender(view({ ...first, state: "running" }));
+      expect(rank()).toBeUndefined();
+      ui.rerender(view(next));
+      await advance(0);
+      expect(info).toHaveBeenLastCalledWith({ mission_id: mission.id, task_id: next.id });
+      expect(rank()).toBeUndefined();
+    } finally {
+      ui.unmount();
+      vi.useRealTimers();
+      client.dispose();
+    }
+  });
+
+  it("계획 순서와 남은 선행 작업을 표시하고 실행 대기·일시정지·시작에 맞춰 안내를 바꾼다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const host = await client.hostInfo();
+    const info = vi.spyOn(client, "hostInfo").mockResolvedValue({
+      ...host, mission_wait_v1: { reason: "WAIT_CONCURRENCY", active: 2, need_bytes: "1" },
+    });
+    const mission = fakeMission();
+    const done = fakeTask(mission.id, "succeeded");
+    const parent = fakeTask(mission.id, "running");
+    const task = fakeTask(mission.id, "planned", { ordinal: 3, depends_on: [done.id, parent.id] });
+    seedStore({ missions: [mission], tasks: [done, parent, task] });
+    const view = (state: typeof task.state, owner = mission) =>
+      <RunDetail mission={owner} task={{ ...task, state }} detailTab="activity" onDetailTabChange={noop} />;
+    const ui = renderUi(view("planned"));
+    const notice = () => ui.container.querySelector("[data-testid=detail-waiting]")?.textContent;
+    const order = t("missions.board.planOrder", { position: 4 });
+    try {
+      expect(notice()).toContain(order);
+      expect(notice()).toContain(parent.title);
+      expect(notice()).not.toContain(done.title);
+      expect(info).not.toHaveBeenCalled();
+      act(() => seedStore({ tasks: [{ ...parent, state: "succeeded" }] }));
+      ui.rerender(view("ready"));
+      await flushAsync();
+      expect(notice()).toContain(order);
+      expect(notice()).not.toContain(parent.title);
+      expect(notice()).toContain(t("missions.detail.hostWait", { reason: t("monitor.queue.concurrency", { count: 2 }) }));
+      ui.rerender(view("ready", { ...mission, state: "paused" }));
+      expect(notice()).toContain(t("missions.team.pausedReady"));
+      expect(notice()).not.toContain(t("monitor.queue.concurrency", { count: 2 }));
+      ui.rerender(view("running"));
+      expect(notice()).toBeUndefined();
+    } finally {
+      ui.unmount();
+      client.dispose();
+    }
+  });
+
+  it.each(["codex", "claude", "opencode", "gemini"] as const)("%s 실행 실패 시 실행 파일과 확인할 설정을 안내하고 미전송 증거를 구분한다", runtime => {
+    const previous = useWorkbenchStore.getState();
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "failed");
+    const binding = { ...newBinding(runtime), program: `/tools/${runtime}` };
+    const run = fakeRun(mission.id, task, "failed", {
+      binding_snapshot: binding, failure_code: "PROVIDER_UNAVAILABLE",
+      retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    });
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    const notice = () => ui.container.querySelector('[data-testid="cli-failure"]');
+    try {
+      expect(notice()?.textContent).toContain(binding.program);
+      expect(notice()?.textContent).toContain(t("missions.notice.cliNotSent"));
+      act(() => seedStore({ runs: [{ ...run, retry_evidence: null }] }));
+      expect(notice()?.textContent).not.toContain(t("missions.notice.cliNotSent"));
+      const guidance = notice()!.textContent!;
+      expect(guidance).toContain(t("missions.notice.cliCheck"));
+      expect(guidance).toContain(t("missions.settings.savedModels"));
+      expect(guidance).toContain(t("missions.settings.saveModel"));
+      expect(guidance.indexOf(t("missions.settings.probeNow"))).toBeGreaterThan(guidance.indexOf(t("missions.settings.saveModel")));
+      click(notice()!.querySelector("button"));
+      expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "missions" });
+      act(() => seedStore({ runs: [{ ...run, binding_snapshot: null }] }));
+      expect(notice()).toBeNull();
+      act(() => seedStore({ runs: [{ ...run, failure_code: "AUTH_REQUIRED" }] }));
+      expect(notice()).toBeNull();
+      expect(ui.container.querySelector('[data-testid="run-auth-required"]')).not.toBeNull();
+    } finally {
+      ui.unmount();
+      useWorkbenchStore.setState(previous);
+    }
+  });
+
+  it("할 일을 전환하면 이전 수신자의 입력 초점을 넘기지 않고 돌아오면 초안을 복원한다", async () => {
+    installMockClient();
+    const mission = fakeMission();
+    const first = fakeTask(mission.id, "ready");
+    const second = fakeTask(mission.id, "ready");
+    seedStore({ missions: [mission], tasks: [first, second] });
+    const detail = (task: typeof first) =>
+      <RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />;
+    const ui = renderUi(detail(first));
+    const input = () => ui.container.querySelector<HTMLTextAreaElement>('[data-testid="task-composer-input"]')!;
+    try {
+      click(ui.container.querySelector('[data-testid="instruct-toggle"]')!);
+      await flushAsync(3);
+      input().focus();
+      setValue(input(), "첫 담당에게만 보낼 지시");
+      ui.rerender(detail({ ...first }));
+      expect(document.activeElement).toBe(input());
+
+      ui.rerender(detail(second));
+      await flushAsync(3);
+      expect(input().value).toBe("");
+      expect(document.activeElement).not.toBe(input());
+      ui.rerender(detail(first));
+      expect(input().value).toBe("첫 담당에게만 보낼 지시");
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("역할·실행 상태를 사람 문구로 보여 주고 원문 상태·실행 id와 낭독 영역을 노출하지 않는다", () => {
     const mission = fakeMission();
     const task = fakeTask(mission.id, "running", { role: "test_author", attempt_count: 2 });
@@ -58,6 +235,39 @@ describe("RunDetail 헤더", () => {
     expect(note.getAttribute("aria-label")).toContain(t("missions.time.savedNote"));
     expect(ui.container.querySelector("[role=status], [aria-live]")).toBeNull();
     ui.unmount();
+  });
+
+  it.each(["결과", "보고 본문"])("대기 중인 실행의 %s 조회 실패를 알리고 같은 화면에서 AI 보고를 다시 읽는다", async stage => {
+    const client = installMockClient();
+    const report = await uploadMockText(client, "배포 권한이 필요합니다.");
+    const result = await uploadMockText(client, JSON.stringify({ kind: "blocked", report_ref: report }));
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "blocked", { blocked_code: "provider_blocked:needs_credentials" });
+    const run = fakeRun(mission.id, task, "succeeded", { result_ref: result });
+    task.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const read = client.artifactRead.bind(client);
+    const failedId = stage === "결과" ? result.id : report.id;
+    let attempts = 0;
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === failedId && ++attempts === 1) throw new Error("offline");
+      return read(params);
+    });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      const reason = ui.container.querySelector("[data-testid=blocked-reason]")!;
+      expect(attempts).toBe(1);
+      expect(reason.querySelector('[role="alert"]')?.textContent).toBe(t("missions.detail.blockedReportError"));
+      const retry = reason.querySelector("button")!;
+      expect(retry.textContent).toBe(t("missions.common.retry"));
+      click(retry);
+      expect(reason.querySelector('[role="status"]')?.textContent).toBe(t("missions.detail.blockedReportLoading"));
+      await flushAsync();
+      expect(attempts).toBe(2);
+      expect(reason.querySelector('[role="alert"], [role="status"], button')).toBeNull();
+      expect(reason.querySelector("[data-testid=blocked-report]")?.textContent).toBe("배포 권한이 필요합니다.");
+    } finally { ui.unmount(); }
   });
 
   it("대기 중인 할 일은 이유와 담당 AI 보고 본문을 보여 주고, 전용 안내가 있으면 이유를 겹치지 않는다", async () => {
@@ -91,6 +301,48 @@ describe("RunDetail 헤더", () => {
     expect(ui.container.querySelector("[data-testid=rate-limit-notice]")).not.toBeNull();
     expect(ui.container.querySelector("[role=status], [aria-live]")).toBeNull();
     ui.unmount();
+  });
+
+  it("활동 탭에 미션 전체 오류 대신 선택한 실행의 실패 원인과 로그를 함께 표시한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "failed", failure_code: "PROVIDER_UNAVAILABLE" });
+    const task = fakeTask(mission.id, "failed", { active_run_id: null, attempt_count: 1 });
+    const run = fakeRun(mission.id, task, "failed", { failure_code: "MODEL_UNAVAILABLE" });
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const body = await uploadMockText(client, "model_not_found");
+    const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({
+      body_ref: body, next_offset: body.bytes, complete: true,
+    });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      expect(activity).toHaveBeenCalledWith(expect.objectContaining({ mission_id: mission.id, run_id: run.id }));
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("model_not_found");
+      expect(ui.container.textContent).toContain(t("missions.error.code.modelUnavailable"));
+      expect(ui.container.textContent).not.toContain(t("missions.error.code.providerUnavailable"));
+    } finally { ui.unmount(); }
+  });
+
+  it("실행 실패 원인과 로그인 방법을 보여 주고 재시도 대기 시 이전 오류를 지운다", () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "failed", { blocked_code: "AuthRequired", attempt_count: 1 });
+    const run = fakeRun(mission.id, task, "failed", { failure_code: "AUTH_REQUIRED" });
+    task.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const detail = (current: typeof task) =>
+      <RunDetail mission={mission} task={current} detailTab="changes" onDetailTabChange={noop} />;
+    const ui = renderUi(detail(task));
+    try {
+      expect(ui.container.querySelector('[data-testid="run-auth-required-line"]')?.textContent)
+        .toBe(t("missions.error.code.authRequired"));
+      expect(ui.container.querySelector('[data-testid="run-auth-required"] details')?.textContent)
+        .toContain(t("missions.error.loginHelp"));
+      ui.rerender(detail({ ...task, state: "ready", blocked_code: null }));
+      expect(ui.container.textContent).not.toContain(t("missions.error.code.authRequired"));
+      expect(ui.container.textContent).not.toContain(t("missions.error.loginHelp"));
+    } finally {
+      ui.unmount();
+    }
   });
 
   it("실패 작업을 전환하면 새 진단을 읽는 동안 이전 작업의 실패 원인을 표시하지 않는다", async () => {
@@ -159,6 +411,38 @@ describe("RunDetail 헤더", () => {
 describe("RunDetail 탭", () => {
   beforeEach(() => { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); });
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("초점이 있던 실행 탭이 사라지면 선택된 활동 탭에서 키보드 탐색을 이어간다", () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running", { binding_snapshot: compatibleBinding() });
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const onTab = vi.fn();
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="exec" onDetailTabChange={onTab} />);
+    try {
+      const selected = () => ui.container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!;
+      expect(selected().id).toBe("mission-detail-tab-exec");
+      selected().focus();
+      act(() => seedStore({ runs: [{ ...run, binding_snapshot: newBinding() }] }));
+      const activity = selected();
+      expect(activity.id).toBe("mission-detail-tab-activity");
+      expect(activity.tabIndex).toBe(0);
+      const panel = document.getElementById(activity.getAttribute("aria-controls")!)!;
+      expect(panel.hidden).toBe(false);
+      expect(panel.getAttribute("aria-labelledby")).toBe(activity.id);
+      expect(document.activeElement === activity).toBe(true);
+      dispatch(activity, new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      expect(onTab).toHaveBeenCalledWith("changes");
+
+      act(() => seedStore({ runs: [run] }));
+      const note = ui.container.querySelector<HTMLElement>('[data-testid="detail-saved-note"]')!;
+      note.focus();
+      act(() => seedStore({ runs: [{ ...run, binding_snapshot: newBinding() }] }));
+      expect(document.activeElement === note).toBe(true);
+    } finally {
+      ui.unmount();
+    }
+  });
 
   it("검증된 native attach가 없으면 실행 탭을 숨기고 방향키 탐색도 건너뛴다", () => {
     const mission = fakeMission();
@@ -255,22 +539,44 @@ describe("RunDetail 탭", () => {
     }
   });
 
-  it("실제로 빈 변경 목록을 읽으면 파일 0개로 표시한다", async () => {
+  it("변경 목록을 전환하면 빈 결과를 상태 영역에 알리고 이전 목록의 늦은 응답을 무시한다", async () => {
     const client = installMockClient();
+    const oldRef = await uploadMockText(client, JSON.stringify({ entries: [{ path: "old.ts", change: "added" }] }));
     const ref = await uploadMockText(client, JSON.stringify({ entries: [] }));
     const mission = fakeMission({ phase: "validating" });
     const task = fakeTask(mission.id, "succeeded");
+    const previous = fakeCandidate(mission.id, { manifest_ref: oldRef });
     const candidate = fakeCandidate(mission.id, { manifest_ref: ref });
     mission.candidate_id = candidate.id;
-    seedStore({ missions: [mission], tasks: [task], candidates: [candidate] });
-    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    seedStore({ missions: [mission], tasks: [task], candidates: [previous, candidate] });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const read = client.artifactRead.bind(client);
+    const reads = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === oldRef.id) await pending;
+      return read(params);
+    });
+    const view = (id: string) =>
+      <RunDetail mission={{ ...mission, candidate_id: id }} task={task} detailTab="changes" onDetailTabChange={noop} />;
+    const ui = renderUi(view(previous.id));
     try {
       await flushAsync();
+      ui.rerender(view(candidate.id));
       const panel = ui.container.querySelector("#mission-detail-panel-changes")!;
-      expect(panel.querySelector("[data-testid=changes-state]")?.textContent)
-        .toBe(t("missions.detail.changesCaptured", { count: 0 }));
+      const status = panel.querySelector("[data-testid=changes-state]")!;
+      expect(status.getAttribute("role")).toBe("status");
+      expect(status.textContent).toBe(t("missions.result.changesLoading", { commit: candidate.commit_oid.slice(0, 10) }));
+      await flushAsync();
+      expect(reads.mock.calls.map(([params]) => params.artifact_id)).toEqual([oldRef.id, ref.id]);
+      expect(status.textContent).toBe(t("missions.detail.changesCaptured", { count: 0 }));
+      release();
+      await flushAsync();
+      expect(panel.querySelector("[data-testid=changes-state]")).toBe(status);
+      expect(status.textContent).toBe(t("missions.detail.changesCaptured", { count: 0 }));
       expect(panel.querySelector("[role=alert], button, [data-testid=changes-entry]")).toBeNull();
+      expect(status.getAttribute("role")).toBe("status");
     } finally {
+      release();
       ui.unmount();
     }
   });
@@ -383,6 +689,65 @@ describe("RunDetail 활동", () => {
     await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
   }
 
+  it("상세를 열어 둔 채 mission.changed로 실행 상태와 경과 시간을 갱신하고 새 로그를 이어 읽는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ revision: "5" });
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "starting", { active_time_ms: "0" });
+    const first = await uploadMockText(client, "준비\n");
+    const next = await uploadMockText(client, "작업 중\n");
+    const offset = String(Number(first.bytes) + Number(next.bytes));
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: next, next_offset: offset, complete: false })
+      .mockResolvedValue({ body_ref: null, next_offset: offset, complete: false });
+    const page = (revision: string, value: Run) => ({
+      mission_id: mission.id, snapshot_id: revision, revision, at_seq: revision,
+      expires_at: mission.created_at, next_cursor: null,
+      entities: [
+        { kind: "mission" as const, value: { ...mission, revision } },
+        { kind: "task" as const, value: task }, { kind: "run" as const, value },
+      ],
+    });
+    const snapshot = vi.spyOn(client, "missionSnapshot")
+      .mockResolvedValueOnce(page("5", run))
+      .mockResolvedValue(page("6", { ...run, state: "running", active_time_ms: "65000" }));
+    const subscribe = vi.spyOn(client.events, "subscribe");
+    const stop = startMissionSync(client);
+    await useMissionStore.getState().syncMission(mission.id);
+    vi.useFakeTimers();
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    const find = (id: string) => ui.container.querySelector(`[data-testid="${id}"]`);
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const log = find("activity-log");
+      expect(log?.textContent).toBe("준비\n");
+      expect(log?.getAttribute("role")).toBe("log");
+      expect(log?.getAttribute("aria-label")).toBe(t("missions.detail.tab.activity"));
+      expect(log?.getAttribute("aria-live")).toBe("polite");
+      expect(log?.getAttribute("aria-atomic")).toBe("false");
+      expect(find("detail-run-state")?.textContent).toBe(t("missions.runState.starting"));
+      expect(find("detail-elapsed")?.textContent).toBe("0:00:00");
+      await act(async () => {
+        subscribe.mock.calls[0][0]({ kind: "mission.changed", payload: { mission_id: mission.id, latest_seq: "6" } });
+      });
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(find("detail-run-state")?.textContent).toBe(t("missions.runState.running"));
+      expect(find("detail-elapsed")?.textContent).toBe("0:01:05");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(activity).toHaveBeenNthCalledWith(3, expect.objectContaining({ run_id: run.id, after_offset: first.bytes }));
+      expect(find("activity-log")).toBe(log);
+      expect(log?.textContent).toBe("준비\n작업 중\n");
+      expect(log?.getAttribute("aria-live")).toBe("polite");
+    } finally {
+      ui.unmount();
+      stop();
+      vi.useRealTimers();
+      client.dispose();
+    }
+  });
+
   it.each([
     { count: 200, newline: false },
     { count: 200, newline: true },
@@ -405,6 +770,46 @@ describe("RunDetail 활동", () => {
       expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent)
         .toBe(lines.slice(-200).join("\n") + (newline ? "\n" : ""));
       expect(ui.container.querySelector("[data-testid=activity-truncated]") !== null).toBe(count > 200);
+    } finally { ui.unmount(); }
+  });
+
+  it("64KiB 출력 네 페이지에서 마지막 200줄의 빈 줄과 끝 개행을 그대로 표시한다", async () => {
+    const client = installMockClient();
+    const page = await uploadMockText(client, "log\n".repeat(16384));
+    const tail = "end\n".repeat(198) + "\nOK\n";
+    const last = await uploadMockText(client, "log\n".repeat(16384 - 199) + tail);
+    const activity = vi.spyOn(client, "missionActivity");
+    for (let i = 1; i <= 4; i++) {
+      activity.mockResolvedValueOnce({ body_ref: i === 4 ? last : page, next_offset: String(i * 65536), complete: i === 4 });
+    }
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      expect(activity).toHaveBeenCalledTimes(4);
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe(tail);
+      expect(ui.container.querySelector("[data-testid=activity-truncated]")).not.toBeNull();
+    } finally { ui.unmount(); }
+  });
+
+  it.each([0, 100])("활동 페이지 사이에 빠진 구간만 생략 표시로 구분한다 (누락 %i바이트)", async gap => {
+    const client = installMockClient();
+    const first = await uploadMockText(client, "검사 ");
+    const last = await uploadMockText(client, "완료");
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({
+        body_ref: last, next_offset: String(Number(first.bytes) + gap + Number(last.bytes)), complete: true,
+      });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes]);
+      const separator = gap ? `\n${t("missions.result.logOmitted")}\n` : "";
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe(`검사 ${separator}완료`);
     } finally { ui.unmount(); }
   });
 
@@ -455,6 +860,8 @@ describe("RunDetail 활동", () => {
       expect(activity).not.toHaveBeenCalled();
       await setWindowHidden(false);
       expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("first\n");
+      const status = () => ui.container.querySelector('[data-testid=activity-status][role="status"]')?.textContent;
+      expect(status()).toBe(t("missions.detail.activityUpdating"));
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       expect(activity).toHaveBeenCalledTimes(3);
       await setWindowHidden(true);
@@ -463,6 +870,8 @@ describe("RunDetail 활동", () => {
       await setWindowHidden(false);
       expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, first.bytes, first.bytes]);
       expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("first\nlast\n");
+      expect(status()).toBe(t("missions.detail.activityFinished"));
+      expect(ui.container.textContent).not.toContain(t("missions.detail.activityUpdating"));
       await setWindowHidden(true);
       await setWindowHidden(false);
       await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
@@ -471,6 +880,44 @@ describe("RunDetail 활동", () => {
       ui.unmount();
       Reflect.deleteProperty(document, "hidden");
       vi.useRealTimers();
+    }
+  });
+
+  it.each(["다음 조회 대기", "응답 대기"])("상세 화면 이탈 시 로그 타이머와 창 이벤트를 정리하고 조회를 재개하지 않는다 (%s)", async phase => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const body = await uploadMockText(client, "late output");
+    const read = vi.spyOn(client, "artifactRead");
+    let finish!: (page: MissionActivityResult) => void;
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    vi.useFakeTimers();
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const ui = openRunningActivity();
+    try {
+      const listener = add.mock.calls.find(([type]) => type === "visibilitychange")?.[1];
+      expect(listener).toBeDefined();
+      if (phase === "다음 조회 대기") {
+        await act(async () => finish({ body_ref: null, next_offset: "0", complete: false }));
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+      }
+      ui.unmount();
+      expect(remove).toHaveBeenCalledWith("visibilitychange", listener);
+      expect(vi.getTimerCount()).toBe(0);
+      if (phase === "응답 대기") {
+        await act(async () => finish({ body_ref: body, next_offset: body.bytes, complete: false }));
+      }
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(activity).toHaveBeenCalledTimes(1);
+      expect(read).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      if (ui.container.isConnected) ui.unmount();
+      add.mockRestore();
+      remove.mockRestore();
+      vi.useRealTimers();
+      client.dispose();
     }
   });
 
@@ -498,6 +945,37 @@ describe("RunDetail 활동", () => {
     }
   });
 
+  it("데몬이 활동 위치를 거부하면 재조회 중 기존 로그를 유지하고 복원한 로그로 교체한다", async () => {
+    const client = installMockClient();
+    const first = await uploadMockText(client, "오래된 출력");
+    const fresh = await uploadMockText(client, "새 출력");
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    let finish!: (page: MissionActivityResult) => void;
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockRejectedValueOnce(new RpcClientError("INVALID_ARGUMENT", "activity offset is outside the available stream or splits a character"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    const log = () => ui.container.querySelector("[data-testid=activity-log]")?.textContent;
+    try {
+      await flushAsync();
+      const panel = ui.container.querySelector("#mission-detail-panel-activity")!;
+      expect(panel.querySelector('[role="alert"]')?.textContent).toBe(t("missions.detail.activityOffsetError"));
+      click(panel.querySelector("button"));
+      await flushAsync();
+      expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, "0"]);
+      expect(panel.querySelector('[role="status"]')?.textContent).toBe(t("missions.detail.activityLoading"));
+      expect(log()).toBe("오래된 출력");
+      await act(async () => finish({ body_ref: fresh, next_offset: fresh.bytes, complete: true }));
+      await flushAsync();
+      expect(log()).toBe("새 출력");
+      expect(panel.querySelector('[role="alert"], [data-testid=activity-loading]')).toBeNull();
+    } finally { ui.unmount(); }
+  });
+
   it("다음 페이지 조회가 실패해도 읽던 로그를 유지하고 마지막 위치부터 이어 받는다", async () => {
     const client = installMockClient();
     const first = await uploadMockText(client, "first\n");
@@ -519,17 +997,23 @@ describe("RunDetail 활동", () => {
       const streamError = [...ui.container.querySelectorAll("p")]
         .find(node => node.textContent === t("missions.detail.activityError"));
       expect(streamError?.getAttribute("role")).toBe("alert");
+      expect(ui.container.querySelector("[data-testid=activity-status]")).toBeNull();
       Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
       log!.scrollTop = 100;
       dispatch(log!, new Event("scroll"));
       const retry = [...ui.container.querySelectorAll("button")]
         .find(button => button.textContent === t("missions.detail.activityRefresh"))!;
-      click(retry);
+      // 로딩 표시로 버튼이 교체되기 전에 두 번 눌러도 같은 위치에서 한 번만 읽는다.
+      act(() => {
+        retry.click();
+        retry.click();
+      });
       await flushAsync();
       expect(activity.mock.calls.map(([params]) => params.after_offset)).toEqual(["0", first.bytes, first.bytes]);
       const loading = () => ui.container.querySelector("[data-testid=activity-loading]");
       expect(loading()?.getAttribute("role")).toBe("status");
       expect(loading()?.textContent).toBe(t("missions.detail.activityLoading"));
+      expect(ui.container.querySelector("[data-testid=activity-status]")).toBeNull();
       expect(ui.container.textContent).not.toContain(t("missions.detail.activityError"));
       expect(log?.textContent).toBe("first\n");
       expect(log?.scrollTop).toBe(100);
@@ -539,10 +1023,70 @@ describe("RunDetail 활동", () => {
       expect(loading()).toBeNull();
       expect(ui.container.querySelector("[data-testid=activity-log]")).toBe(log);
       expect(log?.textContent).toBe("first\nsecond\n");
+      expect(ui.container.querySelector("[data-testid=activity-status]")?.textContent).toBe(t("missions.detail.activityFinished"));
       expect(log?.scrollTop).toBe(100);
+      expect(log?.getAttribute("aria-live")).toBe("off");
       expect(ui.container.textContent).not.toContain(t("missions.detail.activityError"));
     } finally {
       ui.unmount();
+    }
+  });
+
+  it("연결이 끊긴 상태에서 다른 상세 탭을 다녀와도 로그와 읽던 위치를 유지하고 재연결 시 이어 읽는다", async () => {
+    const client = installMockClient();
+    const lines = "시작\n".repeat(80);
+    const first = await uploadMockText(client, lines);
+    const next = await uploadMockText(client, "완료\n");
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: false })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ body_ref: next, next_offset: String(Number(first.bytes) + Number(next.bytes)), complete: true });
+    const view = (tab: "activity" | "changes") =>
+      <RunDetail mission={mission} task={task} detailTab={tab} onDetailTabChange={noop} />;
+    const connection = useMissionConnectionStore.getState();
+    const ui = renderUi(view("activity"));
+    const log = () => ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+    try {
+      await flushAsync();
+      expect(log().textContent).toBe(lines);
+      const updating = t("missions.detail.activityUpdating");
+      expect(ui.container.textContent).toContain(updating);
+      ui.rerender(view("changes"));
+      expect(ui.container.textContent).not.toContain(updating);
+      ui.rerender(view("activity"));
+      await flushAsync();
+      expect(ui.container.textContent).toContain(t("missions.detail.activityError"));
+      expect(ui.container.textContent).not.toContain(updating);
+      Object.defineProperty(log(), "scrollHeight", { configurable: true, value: 1600 });
+      Object.defineProperty(log(), "clientHeight", { configurable: true, value: 200 });
+      log().scrollTop = 320;
+      dispatch(log(), new Event("scroll"));
+      log().scrollTop = 180;
+      dispatch(log(), new Event("scroll"));
+      ui.rerender(view("changes"));
+      await flushAsync();
+      expect(activity).toHaveBeenCalledTimes(3);
+      ui.rerender(view("activity"));
+      await flushAsync();
+      expect(log().textContent).toBe(lines);
+      expect(log().scrollTop).toBe(180);
+      expect(ui.container.querySelector("[data-testid=activity-latest]")).not.toBeNull();
+      expect(ui.container.textContent).toContain(t("missions.detail.activityError"));
+      act(() => useMissionConnectionStore.setState({ reconnects: connection.reconnects + 1 }));
+      await flushAsync();
+      expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, first.bytes, first.bytes, first.bytes]);
+      expect(log().textContent).toBe(lines + "완료\n");
+      expect(log().scrollTop).toBe(180);
+      expect(ui.container.textContent).not.toContain(t("missions.detail.activityError"));
+    } finally {
+      ui.unmount();
+      useMissionConnectionStore.setState(connection);
     }
   });
 
@@ -589,7 +1133,7 @@ describe("RunDetail 활동", () => {
     let ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
     expect(ui.container.querySelector("[data-testid=activity-loading]")?.textContent).toBe(t("missions.detail.activityLoading"));
     await act(async () => {
-      resolve({ body_ref: null, next_offset: "0", complete: true });
+      resolve({ body_ref: null, next_offset: "0", complete: false });
     });
     await flushAsync();
     expect(ui.container.querySelector("[data-testid=activity-loading]")).toBeNull();
@@ -601,6 +1145,48 @@ describe("RunDetail 활동", () => {
     ui = renderUi(<RunDetail mission={mission} task={idle} detailTab="activity" onDetailTabChange={noop} />);
     expect(ui.container.querySelector("[data-testid=activity-empty]")?.textContent).toBe(t("missions.detail.activityNoRun"));
     ui.unmount();
+  });
+
+  it.each(["succeeded", "failed", "cancelled"] as const)("%s 실행 기록을 열면 종료 상태와 마지막 출력 수신 안내를 함께 표시한다", async state => {
+    const client = installMockClient();
+    const body = await uploadMockText(client, "마지막 출력");
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, state);
+    const run = fakeRun(mission.id, task, state, { ended_at: "2026-09-13T02:00:00.000Z" });
+    task.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: body, next_offset: body.bytes, complete: true });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=detail-run-state]")?.textContent).toBe(t(`missions.runState.${state}`));
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("마지막 출력");
+      expect(ui.container.querySelector('[data-testid=activity-status][role="status"]')?.textContent).toBe(t("missions.detail.activityFinished"));
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("출력 없이 종료되면 활동 대기 안내를 종료 안내로 바꾸고 조회를 멈춘다", async () => {
+    const client = installMockClient();
+    const empty = { body_ref: null, next_offset: "0" };
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ ...empty, complete: false })
+      .mockResolvedValue({ ...empty, complete: true });
+    vi.useFakeTimers();
+    const ui = openRunningActivity();
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const notice = () => ui.container.querySelector("[data-testid=activity-empty]")?.textContent;
+      expect(notice()).toBe(t("missions.detail.activityEmpty"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(notice()).toBe(t("missions.detail.activityFinishedEmpty"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(activity).toHaveBeenCalledTimes(2);
+    } finally {
+      ui.unmount();
+      vi.useRealTimers();
+    }
   });
 
   it("새 출력을 따라가다 사용자가 위로 스크롤하면 멈추고 최신으로 버튼을 보여 준다", async () => {
@@ -621,11 +1207,18 @@ describe("RunDetail 활동", () => {
     Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
     Object.defineProperty(log, "scrollTop", { configurable: true, writable: true, value: 100 });
     dispatch(log, new Event("scroll"));
-    const latest = ui.container.querySelector("[data-testid=activity-latest]")!;
+    const latest = ui.container.querySelector<HTMLButtonElement>("[data-testid=activity-latest]")!;
+    expect(log.getAttribute("aria-live")).toBe("off");
     expect(latest.textContent).toBe(t("missions.detail.activityLatest"));
+    latest.focus();
+    expect(document.activeElement).toBe(latest);
     click(latest);
     expect(log.scrollTop).toBe(1000);
     expect(ui.container.querySelector("[data-testid=activity-latest]")).toBeNull();
+    expect(document.activeElement === log).toBe(true);
+    expect(log.getAttribute("role")).toBe("log");
+    expect(log.getAttribute("aria-live")).toBe("polite");
+    expect(log.getAttribute("aria-label")).toBe(t("missions.detail.tab.activity"));
     ui.unmount();
   });
 });
@@ -645,7 +1238,8 @@ describe("RunDetail 제어", () => {
       ui.rerender(detail(second));
       expect(ui.container.querySelector("[role=alertdialog]")).toBeNull();
       click(ui.container.querySelector("[data-testid=task-cancel]")!);
-      expect(ui.container.querySelector("[role=alertdialog]")?.getAttribute("aria-label")).toContain(second.title);
+      const dialog = ui.container.querySelector("[role=alertdialog]")!;
+      expect(document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent).toContain(second.title);
     } finally {
       ui.unmount();
     }
@@ -804,6 +1398,32 @@ describe("RunDetail 제어", () => {
 });
 
 describe("RunDetail 제어 전제(자동 재전송)", () => {
+  it.each(["cancel", "retry"] as const)("충돌 뒤 미션이 실패로 끝나면 같은 할 일에도 %s 요청을 재전송하지 않는다", async action => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "running", revision: "5" });
+    const task = fakeTask(mission.id, "failed", { active_run_id: null });
+    seedStore({ missions: [mission], tasks: [task] });
+    const original = useMissionStore.getState().syncMission;
+    const failed = { ...mission, revision: "6", state: "failed" as const };
+    useMissionStore.setState({ syncMission: async () => seedStore({ missions: [failed] }) });
+    const control = vi.spyOn(client, "missionTaskControl")
+      .mockRejectedValueOnce(new RpcClientError("REVISION_CONFLICT", "moved"))
+      .mockResolvedValue(result(mission));
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    try {
+      click(ui.container.querySelector(`[data-testid=task-${action}]`));
+      if (action === "cancel") click(ui.container.querySelector("[data-testid=task-cancel-confirm] button.danger"));
+      await flushAsync();
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0]).toMatchObject({ action, expected_revision: "5", task_id: task.id });
+      expect(ui.container.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t("missions.error.stale"));
+    } finally {
+      ui.unmount();
+      useMissionStore.setState({ syncMission: original });
+      client.dispose();
+    }
+  });
+
   it("충돌 뒤 재동기화에서 할 일 상태·시도 수가 바뀌었으면 다시 시도를 재전송하지 않고 상태가 바뀌었다고 알린다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ revision: "5" });

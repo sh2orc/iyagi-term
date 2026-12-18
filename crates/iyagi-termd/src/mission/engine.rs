@@ -42,7 +42,7 @@ pub struct HostAdmission {
     pub(super) supervisor: Arc<crate::exec::ExecSupervisor>,
     disk: Option<DiskProbe>,
     waiting: Option<WaitReason>,
-    waiters: HashMap<Id, ResourceWaiter>,
+    waiters: HashMap<(Id, Id), ResourceWaiter>,
     pub(super) deferred_runs: HashSet<Id>,
 }
 
@@ -120,8 +120,8 @@ impl HostWait {
 
 struct HostGate {
     supervisor: Arc<crate::exec::ExecSupervisor>,
-    previous: HashMap<Id, ResourceWaiter>,
-    waiting: HashMap<Id, ResourceWaiter>,
+    previous: HashMap<(Id, Id), ResourceWaiter>,
+    waiting: HashMap<(Id, Id), ResourceWaiter>,
     disk_short: Option<(u64, u64)>,
     held: Option<HostWait>,
 }
@@ -163,6 +163,7 @@ impl HostGate {
     // visible failure path at spawn, where no lease can be granted either.
     fn acquire(
         &mut self,
+        mission: &Id,
         task: &Id,
         request: AdmissionRequest,
         max_duration_ms: u64,
@@ -172,9 +173,10 @@ impl HostGate {
         let (reason, need_bytes) = match self.disk_short {
             Some((free_bytes, floor)) => (WaitReason::Disk { free_bytes }, floor),
             None => {
+                let key = (mission.clone(), task.clone());
                 let mut waiter = self
                     .previous
-                    .remove(task)
+                    .remove(&key)
                     .unwrap_or_else(|| resources.waiter());
                 waiter.set_options(term_core::reservation::ReservationOptions {
                     max_duration: Some(std::time::Duration::from_millis(max_duration_ms)),
@@ -187,7 +189,7 @@ impl HostGate {
                     }
                     Err(QueueReason::ResourceUnschedulable) => return Ok(None),
                     Err(reason) => {
-                        self.waiting.insert(task.clone(), waiter);
+                        self.waiting.insert(key, waiter);
                         (WaitReason::Exec(reason), request.reservation_bytes)
                     }
                 }
@@ -581,6 +583,7 @@ impl MissionService {
                     continue;
                 }
                 match gate.acquire(
+                    &run.mission_id,
                     &run.task_id,
                     admission_request(run.binding_snapshot.as_ref()),
                     limit,
@@ -616,12 +619,32 @@ impl MissionService {
                     }
                     other => other,
                 }
+            })
+            .inspect_err(|_| {
+                // An aborted pass drops the in-flight tickets.
+                if gate.is_some() {
+                    self.host_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clear();
+                }
             })?;
         if let Some(host) = host {
             let wait = gate.and_then(|gate| {
                 host.waiters = gate.waiting;
                 gate.held
             });
+            // The scan rotates every pass. Only retained reservation tickets
+            // have a position; skipped tasks and disk/SLO holds have none.
+            let queue = host
+                .supervisor
+                .ledger()
+                .resources()
+                .queued_keys(&host.waiters)
+                .into_iter()
+                .cloned()
+                .collect();
+            *self.host_queue.lock().unwrap_or_else(|p| p.into_inner()) = queue;
             *self.host_wait.lock().unwrap_or_else(|p| p.into_inner()) = wait;
             // A host wait is no mission event: log each change of reason once.
             let held = wait.map(|wait| wait.reason);
@@ -636,6 +659,15 @@ impl MissionService {
             }
         }
         Ok(dispatched)
+    }
+
+    /// One-based position among mission tasks in the last host admission queue.
+    pub fn host_queue_position(&self, mission: &str, task: &str) -> Option<(usize, usize)> {
+        let queue = self.host_queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue
+            .iter()
+            .position(|(m, t)| m.as_str() == mission && t.as_str() == task)
+            .map(|index| (index + 1, queue.len()))
     }
 
     /// Why mission work is held off the host, if it is: what the last dispatch pass
@@ -768,6 +800,7 @@ impl MissionService {
                     }
                 }
                 match gate.acquire(
+                    &mission.id,
                     &task.id,
                     demand,
                     mission.policy.run_time_limit_ms.get(),

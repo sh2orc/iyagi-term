@@ -209,7 +209,19 @@ fn run_git_bytes_within(
     args: &[&str],
     timeout: Duration,
 ) -> Option<GitResult<Vec<u8>>> {
+    run_git_bytes_until(cwd, args, timeout, None)
+}
+
+fn run_git_bytes_until(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    wanted: Option<&dyn Fn() -> bool>,
+) -> Option<GitResult<Vec<u8>>> {
     use std::io::Read;
+    if wanted.is_some_and(|check| !check()) {
+        return None;
+    }
     let deadline = Instant::now() + timeout;
     // Same repository view as `run_git_bytes` (e.g. `status_entries`).
     let mut child = match git_command()
@@ -242,12 +254,25 @@ fn run_git_bytes_within(
         let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
         let _ = sender.send(result);
     });
-    let output = match receiver.recv_timeout(timeout) {
-        Ok(output) => output,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+    let output = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = if wanted.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        match receiver.recv_timeout(wait) {
+            Ok(output) => break output,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if wait < remaining && wanted.is_some_and(|check| check()) =>
+            {
+                continue
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     };
     loop {
@@ -259,7 +284,7 @@ fn run_git_bytes_within(
                     stderr: format!("git exited with {status}"),
                 }));
             }
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if Instant::now() < deadline && wanted.is_none_or(|check| check()) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(None) => {
@@ -274,6 +299,31 @@ fn run_git_bytes_within(
             }
         }
     }
+}
+
+/// Top-level names only, from the inspected commit. No working tree contents.
+pub(crate) fn outline_names(
+    root: &Path,
+    oid: &str,
+    wanted: &dyn Fn() -> bool,
+) -> Option<Vec<String>> {
+    validate_oid(oid).ok()?;
+    let bytes = run_git_bytes_until(
+        root,
+        &["ls-tree", "-z", "--name-only", oid],
+        Duration::from_secs(3),
+        Some(wanted),
+    )?
+    .ok()?;
+    Some(
+        bytes
+            .split(|b| *b == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty() && !name.starts_with('.') && name.len() <= 120)
+            .take(64)
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// Resolve and validate a repository. `expected_base_oid`, when given, must

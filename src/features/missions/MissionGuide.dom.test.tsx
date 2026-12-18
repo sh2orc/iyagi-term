@@ -3,12 +3,43 @@
  * 나머지 안내는 접힌 `문제가 생겼을 때` 안에 둔다. 개발자 식별자는 사용자 문구에 없다.
  */
 
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { t, useI18nStore } from "../../i18n";
 import { MISSION_GUIDE_STEPS, MISSION_GUIDE_TROUBLE, MissionGuide } from "./MissionGuide";
-import { renderUi } from "./testSupport";
+import { MissionCreate } from "./MissionCreate";
+import { flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState } from "./testSupport";
 
 afterEach(() => useI18nStore.setState({ language: null }));
+
+it("작성 중 Esc는 열린 안내만 한 단계씩 접고 해당 제목에 초점을 둔다", async () => {
+  resetAllMissionState();
+  installMockClient();
+  const close = vi.fn();
+  const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={close} />);
+  try {
+    await flushAsync();
+    const guide = ui.container.querySelector<HTMLDetailsElement>(".mission-guide")!;
+    const trouble = guide.querySelector("details")!;
+    const summary = trouble.querySelector("summary")!;
+    guide.parentElement!.closest("details")!.open = true;
+    guide.open = trouble.open = true;
+    summary.focus();
+    pressKey(summary, "Escape");
+    expect(close).not.toHaveBeenCalled();
+    expect(trouble.open).toBe(false);
+    expect(guide.open).toBe(true);
+    expect(document.activeElement).toBe(summary);
+    pressKey(summary, "Escape");
+    expect(close).not.toHaveBeenCalled();
+    expect(guide.open).toBe(false);
+    expect(document.activeElement).toBe(guide.querySelector("summary"));
+    pressKey(document.activeElement!, "Escape");
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally {
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
 
 it.each(["ko", "en"] as const)("%s 기본 흐름은 다섯 줄이고 나머지는 접힌 문제 해결 안에 있다", (language) => {
   useI18nStore.setState({ language });

@@ -32,6 +32,17 @@ function spokenText(node: Node): string {
 }
 
 describe("UsageLimitBadge", () => {
+  it("탭에 남은 시간의 의미를 제공하고 한도가 풀리면 안내를 제거한다", () => {
+    const remaining = 2 * 3_600_000;
+    act(() => root.render(<UsageLimitBadge variant="tab" resetsAtMs={Date.now() + remaining} />));
+    const badge = host.querySelector(".tab-badge-usage-limit")!;
+    expect(badge.getAttribute("role")).toBe("img");
+    expect(badge.getAttribute("aria-label")).toBe(`${t("app.usageLimitBadge")} ${formatDuration(remaining, t)}`);
+    expect(badge.textContent).toBe(`⏳ ${formatDuration(remaining, t)}`);
+    act(() => root.render(<UsageLimitBadge variant="tab" resetsAtMs={undefined} />));
+    expect(host.childElementCount).toBe(0);
+  });
+
   it("리셋 시각부터 유예가 끝날 때까지 0초 대신 예정 시각이 지났음을 알린다", () => {
     const reset = Date.now() + NOW_TICK_MS;
     act(() => root.render(<UsageLimitBadge resetsAtMs={reset} variant="pane" onHandoff={() => {}} />));

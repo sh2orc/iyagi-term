@@ -45,6 +45,14 @@ describe("imageExtension", () => {
 });
 
 describe("pickImageType", () => {
+  it("keeps the offered type for getType when choosing a parameterized PNG over JPEG", () => {
+    const png = "image/png; charset=binary";
+    const types = ["image/jpeg", png];
+    const selected = pickImageType(types);
+    expect(selected).toBe(png);
+    expect(imageExtension(selected!)).toBe("png");
+  });
+
   it("prefers the lossless format when several are offered", () => {
     expect(pickImageType(["image/jpeg", "image/png"])).toBe("image/png");
     expect(pickImageType(["text/html", "image/jpeg"])).toBe("image/jpeg");

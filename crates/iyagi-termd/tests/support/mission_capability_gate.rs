@@ -9,6 +9,14 @@ struct Counted {
     inner: Arc<dyn AgentAdapter>,
     starts: Arc<AtomicUsize>,
 }
+
+pub(super) fn counted_script(starts: Arc<AtomicUsize>, steps: FakeScript) -> Arc<dyn AgentAdapter> {
+    Arc::new(Counted {
+        inner: scripted(steps),
+        starts,
+    })
+}
+
 impl AgentAdapter for Counted {
     fn name(&self) -> &'static str {
         "counted-fixture"

@@ -287,7 +287,9 @@ async fn happy_path_full_sequence_and_explicit_thread_params() {
     let recorded = Recorded::new("handshake_success.jsonl");
     let adapter = &recorded.adapter;
     let mut stream = adapter.subscribe();
-    let start = run_start(binding(false));
+    let workspace = tempfile::tempdir().unwrap();
+    let mut start = run_start(binding(false));
+    start.workspace = Some(workspace.path().into());
     let run_id = start.run_id.clone();
     adapter.start(start).expect("start");
 
@@ -352,7 +354,7 @@ async fn happy_path_full_sequence_and_explicit_thread_params() {
     assert_eq!(thread_params["model"], "gpt-5.1-codex");
     assert_eq!(thread_params["approvalPolicy"], "never");
     assert_eq!(thread_params["sandbox"], "read-only");
-    assert!(thread_params.get("cwd").and_then(|c| c.as_str()).is_some());
+    assert_eq!(thread_params["cwd"], serde_json::json!(workspace.path()));
     // 03 §2: turn/start carries the dedicated ProviderResult outputSchema.
     let turn_params = sent_with_method(&peer, "turn/start")["params"].clone();
     assert_eq!(turn_params["threadId"], TID);
@@ -707,6 +709,46 @@ async fn interrupt_is_accepted_then_terminal_without_a_final() {
         adapter.close(&run_id),
         CancelReceipt::Confirmed { exit: None }
     );
+}
+
+#[tokio::test]
+async fn unrelated_turn_completions_do_not_end_the_active_run_before_cancel() {
+    use codex::TranscriptLine;
+    let mut lines = codex::load_transcript(&fixture("interrupted.jsonl")).unwrap();
+    let index = lines
+        .iter()
+        .position(|line| {
+            matches!(line, TranscriptLine::S { msg } if msg["method"] == "item/agentMessage/delta")
+        })
+        .unwrap();
+    for (thread, turn) in [(TID, "previous-turn"), ("other-thread", UID)] {
+        lines.insert(
+            index,
+            TranscriptLine::S {
+                msg: serde_json::json!({
+                    "method": "turn/completed",
+                    "params": {"threadId": thread, "turn": {"id": turn, "status": "interrupted"}}
+                }),
+            },
+        );
+    }
+    let peer = RecordedPeer::new(lines);
+    let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| Ok(peer.clone())));
+    let mut stream = adapter.subscribe();
+    let start = run_start(binding(false));
+    let id = start.run_id.clone();
+    adapter.start(start).unwrap();
+    assert!(matches!(
+        next_event(&mut stream).await,
+        AdapterEvent::Started { .. }
+    ));
+    let event = next_event(&mut stream).await;
+    assert!(matches!(event, AdapterEvent::Activity { .. }), "{event:?}");
+    assert_eq!(adapter.interrupt(&id), CancelReceipt::Accepted);
+    wait_not_running(&adapter, &id);
+    assert_eq!(adapter.inspect(&id), RunProbe::Finished { exit: None });
+    assert!(stream.try_next().is_none());
+    adapter.close(&id);
 }
 
 #[tokio::test]

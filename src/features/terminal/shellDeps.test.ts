@@ -137,6 +137,28 @@ it("탐지가 실패해도 대기하던 호출은 함께 플랫폼 기본 목록
   expect(listShells).toHaveBeenCalledTimes(1);
 });
 
+it("첫 실행 탐지 결과가 비어도 다음 조회에서 새로 발견된 셸을 선택할 수 있다", async () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  try {
+    const listShells = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([
+      { kind: "unix", program: "/opt/bin/fish", distro: null, isDefault: true },
+    ]);
+    setShellProbe({ ...mockSystemProbe(), listShells });
+    const initial = await detectShellProfiles("linux");
+    expect(initial.map(shell => shell.program)).toEqual(["/bin/bash"]);
+    expect(await detectShellProfiles("linux")).toBe(initial);
+    expect(listShells).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const shell = await resolveDefaultShell("linux", null, []);
+    expect(shell?.program).toBe("/opt/bin/fish");
+    expect(cachedBuiltinProfiles("linux")[0]).toBe(shell);
+    expect(listShells).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("일시적인 탐지 실패 후 다시 연 메뉴와 기본 셸 조회는 한 번만 재시도하고 복구한 목록을 공유한다", async () => {
   vi.useFakeTimers({ toFake: ["performance"] });
   try {

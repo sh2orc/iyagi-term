@@ -6,6 +6,10 @@
  */
 
 import type { WorkloadState } from "../generated/WorkloadState";
+import type { WorkloadSummary } from "../generated/WorkloadSummary";
+
+export const isStartingRecoveryPending = (workload: WorkloadSummary): boolean =>
+  workload.state === "QUEUED" && !workload.cancel_requested && workload.last_error_code === "STARTING_RECOVERY_PENDING";
 
 export const isFinishedWorkload = (state: WorkloadState): boolean =>
   ["SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(state);

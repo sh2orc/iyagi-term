@@ -2,6 +2,8 @@ import type { PaletteEntry } from "../../generated/PaletteEntry";
 import type { PaletteRequest } from "../../generated/PaletteRequest";
 import type { PaletteResult } from "../../generated/PaletteResult";
 import { auditText } from "../automation/auditMask";
+import { AUTOMATION_LIMITS } from "../automation/automationSpec";
+import { utf8ByteLength } from "../schedule/scheduleText";
 import { RpcClientError } from "./client";
 
 // In-browser fixture. The desktop uses the daemon's guarded PTY writer.
@@ -48,6 +50,7 @@ export class MockPalette {
       return { kind: "saved", id: old?.id ?? entry.id };
     }
     const command = pattern.replace(/\{\{(\w+)\}\}/g, (_, key: string) => req.values[key] || fail("palette_variables"));
+    if (utf8ByteLength(command) > AUTOMATION_LIMITS.TEXT_MAX_BYTES) fail("palette_format");
     if (auditText(command) === "[redacted]") fail("palette_sensitive");
     const high = /[;&|<>`$]|\b(rm|sudo|deploy|push|reset|delete|drop|curl|wget|publish|shutdown|mv)\b|배포|삭제/i.test(command);
     this.previews.set(entry.id, { session: req.session_id, entry, high, expires: Date.now() + 90000 });

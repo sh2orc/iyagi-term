@@ -22,6 +22,43 @@ function terminalLike(): TerminalLike {
 }
 
 describe("MobileTerminal draft", () => {
+  it("uses the current paste mode for multiline drafts and submits outside the paste", async () => {
+    const input = vi.fn(async (params: InputParams) => ({
+      input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length,
+    }));
+    const client = {
+      events: { subscribe: () => ({ dispose: () => undefined }) },
+      sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+      sessionInput: input, sessionAck: vi.fn(), sessionUnsubscribe: vi.fn(),
+      sessionDetach: vi.fn(async () => ({ detached: true })),
+    } as unknown as DaemonClient;
+    const modes = { bracketedPasteMode: false };
+    const registry = new TerminalRegistry({
+      createTerminal: () => ({ ...terminalLike(), modes }), createDom: () => document.createElement("div"),
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const draft = "첫 줄\n\t둘째 줄";
+    try {
+      await act(async () => root.render(<MobileTerminal client={client} hostName="host" title="sh"
+        sessionId="paste-mode" writer registry={registry} onClose={() => undefined} />));
+      for (const enabled of [true, false]) {
+        act(() => useDraftStore.getState().set("local", "paste-mode", draft));
+        modes.bracketedPasteMode = enabled;
+        await act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+        expect(input).toHaveBeenCalledTimes(1);
+        expect(new TextDecoder().decode(base64ToBytes(input.mock.calls[0][0].data_b64)))
+          .toBe(enabled ? "\x1b[200~첫 줄\r\t둘째 줄\x1b[201~\r" : draft + "\r");
+        expect(host.querySelector("textarea")?.value).toBe("");
+        input.mockClear();
+      }
+    } finally {
+      await act(async () => root.unmount());
+      useDraftStore.getState().clearIfUnchanged("local", "paste-mode", draft);
+      host.remove();
+    }
+  });
+
   it("명령 모달에서 Tab을 순환하고 Esc나 뒤로 가기로 닫으면 실제 호출 위치로 돌아간다", async () => {
     const client = {
       events: { subscribe: () => ({ dispose: () => undefined }) },
@@ -115,7 +152,7 @@ describe("MobileTerminal draft", () => {
     useDraftStore.setState({ drafts: {}, origins: {}, storage: "ready" });
     let accept!: () => void;
     const input = vi.fn((params: InputParams) => new Promise<{ input_id: string; accepted_bytes: number }>((resolve) => {
-      accept = () => resolve({ input_id: params.input_id, accepted_bytes: 1 });
+      accept = () => resolve({ input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length });
     }));
     const client = {
       events: { subscribe: () => ({ dispose: () => undefined }) },
@@ -133,17 +170,38 @@ describe("MobileTerminal draft", () => {
       const submit = () => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
       await act(async () => { submit(); submit(); });
       expect(input).toHaveBeenCalledTimes(1);
-      expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+      const send = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      expect(send.getAttribute("aria-disabled")).toBe("true");
+      expect(send.getAttribute("aria-busy")).toBe("true");
       await act(async () => { accept(); for (let i = 0; i < 20; i += 1) await Promise.resolve(); });
       expect(input).toHaveBeenCalledTimes(1);
       expect(new TextDecoder().decode(base64ToBytes(input.mock.calls[0][0].data_b64))).toBe("check the tests\r");
-      expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+      expect(send.disabled).toBe(false);
+      expect(send.hasAttribute("aria-disabled")).toBe(false);
+      expect(send.getAttribute("aria-busy")).toBe("false");
       expect(host.querySelector("textarea")?.value).toBe("");
       await act(async () => { useDraftStore.getState().set("local", "session", "next prompt"); });
       await act(async () => { submit(); });
       expect(input).toHaveBeenCalledTimes(2);
       expect(new TextDecoder().decode(base64ToBytes(input.mock.calls[1][0].data_b64))).toBe("next prompt\r");
       await act(async () => { accept(); for (let i = 0; i < 20; i += 1) await Promise.resolve(); });
+
+      // 수락을 기다리는 동안 다시 작성한 같은 내용은 다음 전송을 위한 초안이다.
+      const field = host.querySelector<HTMLTextAreaElement>(".mobile-input textarea")!;
+      const edit = (value: string) => act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const multiline = "  first line\nsecond line  ";
+      edit(multiline);
+      await act(async () => { submit(); });
+      expect(new TextDecoder().decode(base64ToBytes(input.mock.calls[2][0].data_b64))).toBe(multiline + "\r");
+      edit("");
+      edit(multiline);
+      expect(field.value).toBe(multiline);
+      await act(async () => { accept(); for (let i = 0; i < 20; i += 1) await Promise.resolve(); });
+      expect(input).toHaveBeenCalledTimes(3);
+      expect(field.value).toBe(multiline);
     } finally {
       await act(async () => root.unmount());
       useDraftStore.setState({ drafts: {}, origins: {} });
@@ -153,12 +211,29 @@ describe("MobileTerminal draft", () => {
 
   it.each([
     ["refused", "summary.sendOutputChanged"],
+    ["deadline", "summary.sendUnknown"],
+    ["wrong-id", "summary.sendUnknown"],
+    ["partial", "summary.sendUnknown"],
+    ["queued", "summary.sendUnknown"],
+    ["sent during IME composition", null],
+    ["sent after reopening during IME composition", null],
+    ["sent after reopening without edits", null],
     ["sent", null],
   ] as const)("sends an AI draft only through the guarded RPC (%s)", async (outcome, message) => {
     const input = vi.fn();
+    let accept!: () => void;
+    const reopen = outcome.startsWith("sent after reopening");
+    const composing = outcome.endsWith("during IME composition");
     const guarded = vi.fn(async (params: { input_id: string; data_b64: string }) => {
+      if (reopen || composing) await new Promise<void>(resolve => { accept = resolve; });
       if (outcome === "refused") throw new RpcClientError("INVALID_STATE", "changed", false, { reason_code: "OUTPUT_CHANGED" });
-      return { input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length, queued: false };
+      if (outcome === "deadline") throw new RpcClientError("BUSY", "rpc timed out", true, { reason_code: "rpc_deadline" });
+      const bytes = base64ToBytes(params.data_b64).length;
+      return {
+        input_id: outcome === "wrong-id" ? "another-input" : params.input_id,
+        accepted_bytes: outcome === "partial" ? bytes - 1 : bytes,
+        queued: outcome === "queued",
+      };
     });
     const record = { session_id: "session", enabled: true, status: "working" as const, summary: "review", needs_attention: false, suggested_input: "do something", source_seq: "2", updated_at_ms: 3, stale: false };
     useDraftStore.setState({ drafts: { session: "do something" }, origins: { session: { sourceSeq: "2", updatedAtMs: 3 } }, storage: "ready" });
@@ -167,7 +242,7 @@ describe("MobileTerminal draft", () => {
     const client = {
       events: { subscribe: () => ({ dispose: () => undefined }) },
       sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
-      sessionInput: input, summaryDraftSend: guarded, summaryList: async () => ({ items: [record] }),
+      sessionInput: input, summaryDraftSend: guarded, summaryList: vi.fn(async () => ({ items: [record] })),
       sessionAck: vi.fn(), sessionUnsubscribe: vi.fn(), sessionDetach: vi.fn(async () => ({ detached: true as const })),
     } as unknown as DaemonClient;
     const registry = new TerminalRegistry({ createTerminal: () => terminalLike(), createDom: () => document.createElement("div") });
@@ -175,22 +250,54 @@ describe("MobileTerminal draft", () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     try {
-      await act(async () => root.render(<MobileTerminal client={client} hostName="host" title="sh" sessionId="session" writer registry={registry} onClose={() => undefined} />));
+      const open = () => act(async () => root.render(<MobileTerminal client={client} hostName="host" title="sh" sessionId="session" writer registry={registry} onClose={() => undefined} />));
+      await open();
+      const form = host.querySelector<HTMLFormElement>("form.mobile-input")!;
+      if (outcome === "sent") {
+        form.addEventListener("submit", event => event.preventDefault(), { capture: true, once: true });
+        await act(async () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+        expect(guarded).not.toHaveBeenCalled();
+        expect(input).not.toHaveBeenCalled();
+        expect(client.summaryList).not.toHaveBeenCalled();
+        expect(form.querySelector("textarea")?.value).toBe("do something");
+        expect(useDraftStore.getState().origins.session).toEqual({ sourceSeq: "2", updatedAtMs: 3 });
+      }
       await act(async () => {
-        host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
         for (let i = 0; i < 20; i += 1) await Promise.resolve();
       });
       expect(guarded).toHaveBeenCalledTimes(1);
       expect(guarded.mock.calls[0][0]).toMatchObject({ session_id: "session", epoch: "epoch", expected_output_seq: "0" });
       expect(new TextDecoder().decode(base64ToBytes(guarded.mock.calls[0][0].data_b64))).toBe("do something\r");
       expect(input).not.toHaveBeenCalled();
-      if (message) {
+      if (reopen) {
+        await act(async () => root.render(null));
+        await open();
+        expect(form.isConnected).toBe(false);
+        expect(host.querySelector("textarea")?.value).toBe("do something");
+        if (!composing) await act(async () => accept());
+      }
+      if (composing) {
+        const field = host.querySelector("textarea")!;
+        // The IME starts a new edit before it emits the first changed value.
+        await act(async () => {
+          field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+          accept();
+        });
+        expect(field.value).toBe("do something");
+        expect(useDraftStore.getState().drafts.session).toBe("do something");
+        expect(useDraftStore.getState().origins.session).toEqual({ sourceSeq: "2", updatedAtMs: 3 });
+        expect(guarded).toHaveBeenCalledTimes(1);
+        expect(input).not.toHaveBeenCalled();
+      } else if (message) {
         const alert = host.querySelector('[role="alert"]')!;
         expect(alert.textContent).toBe(t(message));
         for (const control of host.querySelectorAll('.mobile-input textarea, .mobile-input button[type="submit"]')) {
           expect(control.getAttribute("aria-describedby")!.split(" ")).toContain(alert.id);
         }
         expect(host.querySelector("textarea")?.value).toBe("do something");
+        expect(useDraftStore.getState().drafts.session).toBe("do something");
+        expect(useDraftStore.getState().origins.session).toEqual({ sourceSeq: "2", updatedAtMs: 3 });
       } else {
         expect(host.querySelector('[role="alert"]')).toBeNull();
         expect(useDraftStore.getState().drafts.session).toBeUndefined();
@@ -206,7 +313,7 @@ describe("MobileTerminal draft", () => {
   });
 
   it("blocks hidden terminal controls and lets the user correct the draft before sending", async () => {
-    const input = vi.fn(async (params: InputParams) => ({ input_id: params.input_id, accepted_bytes: 1 }));
+    const input = vi.fn(async (params: InputParams) => ({ input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length }));
     const client = {
       events: { subscribe: () => ({ dispose: () => undefined }) },
       sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
@@ -247,7 +354,7 @@ describe("MobileTerminal draft", () => {
     const client = {
       events: { subscribe: () => ({ dispose: () => undefined }) },
       sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
-      sessionInput: async (params: InputParams) => { inputs.push(params); return { input_id: params.input_id, accepted_bytes: 1 }; },
+      sessionInput: async (params: InputParams) => { inputs.push(params); return { input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length }; },
       sessionAck: vi.fn(), sessionUnsubscribe: vi.fn(),
       sessionDetach: vi.fn(async () => ({ detached: true as const })),
     } as unknown as DaemonClient;

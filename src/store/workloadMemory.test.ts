@@ -147,6 +147,15 @@ describe("workload memory codec", () => {
 });
 
 describe("shell exit titles", () => {
+  it("명령 끝에 세미콜론을 붙여 종료해도 최근 종료 목록에 직전 제목을 보존한다", () => {
+    const memory = rememberWorkloadTitle({}, "w-1", "~/project");
+    for (const command of ["exit;", "exit 0 ;", "logout;"]) {
+      const next = rememberWorkloadTitle(memory, "w-1", command);
+      expect(decodeWorkloadMemory(encodeWorkloadMemory(next))["w-1"].title).toBe("~/project");
+    }
+    expect(isShellExitTitle("exit; echo done")).toBe(false);
+  });
+
   it("recognizes only the commands that end the shell", () => {
     for (const title of ["exit", "exit 1", "exit -1", " logout ", "bye"]) expect(isShellExitTitle(title)).toBe(true);
     for (const title of ["exit now", "exiting", "git commit -m exit", "Exit", "vim exit.txt", ""]) {

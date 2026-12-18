@@ -276,12 +276,9 @@ pub async fn pair(
         rpc::methods::HELLO,
         serde_json::to_value(params).expect("pair hello serializes"),
     );
-    codec::write_frame(
-        &mut write_half,
-        &serde_json::to_value(request).expect("pair request serializes"),
-    )
-    .await?;
+    let value = serde_json::to_value(request).expect("pair request serializes");
     let response = timeout(HELLO_TIMEOUT, async {
+        codec::write_frame(&mut write_half, &value).await?;
         loop {
             let value = codec::read_frame(&mut read_half).await?;
             if let Ok(Frame::Response(response)) = Frame::from_json(value) {
@@ -363,8 +360,6 @@ impl Connection {
         .map_err(|e| BridgeError::Frame(FrameError::InvalidJson(e.to_string())))?;
         let request = RpcRequest::new(hello_id.clone(), rpc::methods::HELLO, params);
         let value = serde_json::to_value(&request).expect("rpc request serializes");
-        codec::write_frame(&mut write_half, &value).await?;
-
         enum HelloOutcome {
             Typed(RpcResponse),
             Lenient {
@@ -373,6 +368,7 @@ impl Connection {
             },
         }
         let response = timeout(HELLO_TIMEOUT, async {
+            codec::write_frame(&mut write_half, &value).await?;
             loop {
                 let value = codec::read_frame(&mut read_half).await?;
                 if let Ok(resp) = Frame::from_json(value.clone()) {
@@ -781,6 +777,41 @@ mod tests {
         let bytes = term_contracts::rpc::encode_frame(&value).unwrap();
         use tokio::io::AsyncWriteExt;
         stream.write_all(&bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_hello_writes_return_retryable_errors_and_allow_a_fresh_connection() {
+        // The peer stays connected but never reads even the frame header.
+        let (client, _peer) = duplex(1);
+        let (pair_client, _pair_peer) = duplex(1);
+        let (control, pairing) = timeout(HELLO_TIMEOUT + Duration::from_secs(1), async {
+            tokio::join!(
+                Connection::open(Box::new(client), SECRET_TOKEN, HelloRole::Control),
+                pair(Box::new(pair_client), "123456", "device"),
+            )
+        })
+        .await
+        .expect("the hello deadline must include writing the request");
+        for error in [control.err().unwrap(), pairing.err().unwrap()] {
+            let rpc = error.into_rpc();
+            assert_eq!(rpc.code, ErrorCode::DaemonUnavailable);
+            assert!(rpc.retryable);
+        }
+
+        let (client, mut daemon) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            let request = read_request(&mut daemon).await;
+            write_value(
+                &mut daemon,
+                json!({"v": 1, "id": request["id"], "result": hello_result_json(DATA_TOKEN)}),
+            )
+            .await;
+        });
+        let (_, hello, _) = Connection::open(Box::new(client), SECRET_TOKEN, HelloRole::Control)
+            .await
+            .unwrap();
+        assert_eq!(hello.unwrap().data_token, DATA_TOKEN);
+        peer.await.unwrap();
     }
 
     #[tokio::test]

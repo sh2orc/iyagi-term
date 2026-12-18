@@ -17,6 +17,8 @@
 }
 
 .new-output-below:focus-visible {
+  /* 창 배경이 강조색과 같아도 초점 테두리를 구분할 수 있게 한다. */
+  box-shadow: 0 0 0 2px #fff, 0 2px 8px rgb(0 0 0 / 25%);
   outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }

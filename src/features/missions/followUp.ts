@@ -31,8 +31,8 @@ async function readGoalText(mission: Mission): Promise<string | null> {
 
 /** 새 작업 대화상자에 넣을 목표 초안. */
 export function newMissionGoalDraft(mission: Pick<Mission, "title">, source: NewMissionSource, goal: string | null): string | null {
-  const original = goal?.trim() ? goal.trim() : null;
-  if (source === "same-goal") return original;
+  const original = goal?.trim() || null;
+  if (source === "same-goal") return original === null ? null : goal;
   return original !== null
     ? t("missions.followUp.goalDraft", { title: mission.title, goal: original })
     : t("missions.followUp.goalDraftNoGoal", { title: mission.title });

@@ -120,6 +120,39 @@ describe("networkTotal", () => {
   });
 });
 
+it("상위 인터페이스와 VLAN이 함께 보고되어도 NET 전송량과 그래프 기록을 유지한다", () => {
+  const parent = link("eth0", 8192, 4096);
+  const vlan = link("eth0.100", 8192, 4096);
+  const before = host([parent]);
+  const after = host([vlan, parent]);
+  expect(netSegment(after)).toBe(netSegment(before));
+
+  const graph = new GraphCollector();
+  graph.push(before);
+  graph.push(after);
+  expect(graph.rings.netRxBytesPerSec.toArray()).toEqual([8192, 8192]);
+  expect(graph.rings.netTxBytesPerSec.toArray()).toEqual([4096, 4096]);
+});
+
+it("상위 인터페이스가 없는 VLAN과 별도 회선은 합산한다", () => {
+  const total = networkTotal([link("eth0.100", 300, 100), link("eth1", 40, 20)])!;
+  expect([total.rx.value, total.tx.value, total.label]).toEqual([340, 120, "eth0.100 +1"]);
+});
+
+it("본딩 인터페이스만 있는 경우에도 여러 VLAN의 트래픽을 다시 더하지 않는다", () => {
+  const total = networkTotal([link("bond0", 600, 120), link("bond0.10", 300, 80), link("bond0.20", 200, 40)])!;
+  expect([total.rx.value, total.tx.value, total.label]).toEqual([600, 120, "bond0"]);
+});
+
+it("keeps the NET label stable when equally busy interfaces arrive in a different order", () => {
+  const a = link("en0", 300, 100);
+  const b = link("en1", 100, 300);
+  const first = netSegment(host([a, b]));
+  expect(first).toContain("en0 +1");
+  expect(netSegment(host([b, a]))).toBe(first);
+  expect(netSegment(host([a, link("en1", 100, 301)]))).toContain("en1 +1");
+});
+
 it("the status strip shows the host's network rate, not the first listed interface's", () => {
   const physical = `NET ↓ ${formatGiB(7916.5)}/s ↑ ${formatGiB(20946.3)}/s · en0`;
   expect(netSegment(host(macInterfaces()))).toBe(physical);

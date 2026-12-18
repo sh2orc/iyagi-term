@@ -11,10 +11,10 @@ fn invalid(message: &str) -> GitError {
 
 const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
-type CandidateFiles = BTreeMap<String, (String, String)>;
+type CandidateFiles = BTreeMap<String, (String, String, Option<u64>)>;
 
 pub fn create(repo: &Path, commit: &str, destination: &Path) -> GitResult<()> {
-    let entries = candidate_files(repo, commit)?;
+    let entries = candidate_files(repo, commit, true)?;
     // Never invoke checkout conversion: conditional/worktree-local config can
     // introduce filters that were not visible when examining the source repo.
     // Hook/fsmonitor/submodule neutralization comes from git_command() (via
@@ -40,10 +40,8 @@ pub fn create(repo: &Path, commit: &str, destination: &Path) -> GitResult<()> {
     // Populate only the index; omitting -u prevents worktree checkout/filtering.
     run_git(destination, &["read-tree", "--reset", commit])?;
     let mut total = 0u64;
-    for (name, (mode, oid)) in entries {
-        let size = run_git(repo, &["cat-file", "-s", &oid])?
-            .parse::<u64>()
-            .map_err(|_| invalid("invalid verification blob size"))?;
+    for (name, (mode, oid, size)) in entries {
+        let size = size.ok_or_else(|| invalid("missing verification blob size"))?;
         total = total
             .checked_add(size)
             .ok_or_else(|| invalid("verification input size overflow"))?;
@@ -93,11 +91,15 @@ pub fn create(repo: &Path, commit: &str, destination: &Path) -> GitResult<()> {
     validate(destination, commit)
 }
 
-fn candidate_files(root: &Path, commit: &str) -> GitResult<CandidateFiles> {
-    let tree = run_git_bytes(root, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
-    if tree.len() > 8 * 1024 * 1024 {
-        return Err(invalid("verification input tree exceeds limit"));
+fn candidate_files(root: &Path, commit: &str, include_sizes: bool) -> GitResult<CandidateFiles> {
+    // Fetch all sizes in one listing for creation. Validation only needs IDs and modes.
+    let mut args = vec!["ls-tree", "-r", "-z", "--full-tree"];
+    if include_sizes {
+        args.push("-l");
     }
+    args.push(commit);
+    let tree = run_git_bytes(root, &args)?;
+    let mut tree_bytes = 0;
     let mut expected = BTreeMap::new();
     for record in tree.split(|b| *b == 0).filter(|b| !b.is_empty()) {
         let tab = record
@@ -106,11 +108,11 @@ fn candidate_files(root: &Path, commit: &str) -> GitResult<CandidateFiles> {
             .ok_or_else(|| invalid("invalid candidate tree entry"))?;
         let fields = std::str::from_utf8(&record[..tab])
             .map_err(|_| invalid("invalid tree metadata"))?
-            .split(' ')
+            .split_ascii_whitespace()
             .collect::<Vec<_>>();
         let name = std::str::from_utf8(&record[tab + 1..])
             .map_err(|_| invalid("non-UTF-8 verification input path"))?;
-        if fields.len() != 3
+        if fields.len() != 3 + usize::from(include_sizes)
             || fields[1] != "blob"
             || !matches!(fields[0], "100644" | "100755" | "120000")
             || term_contracts::mission::validation::validate_allowed_path(name).is_err()
@@ -120,10 +122,20 @@ fn candidate_files(root: &Path, commit: &str) -> GitResult<CandidateFiles> {
         {
             return Err(invalid("unsupported verification input entry"));
         }
+        // Keep the 8 MiB limit in short-format bytes, excluding the padded size column.
+        tree_bytes += fields[0].len() + fields[1].len() + fields[2].len() + name.len() + 4;
+        if tree_bytes > 8 * 1024 * 1024 {
+            return Err(invalid("verification input tree exceeds limit"));
+        }
+        let size = fields
+            .get(3)
+            .map(|value| value.parse::<u64>())
+            .transpose()
+            .map_err(|_| invalid("invalid verification blob size"))?;
         if expected
             .insert(
                 name.to_owned(),
-                (fields[0].to_owned(), fields[2].to_owned()),
+                (fields[0].to_owned(), fields[2].to_owned(), size),
             )
             .is_some()
         {
@@ -137,7 +149,7 @@ pub fn validate(root: &Path, commit: &str) -> GitResult<()> {
     if run_git(root, &["rev-parse", "HEAD"])? != commit {
         return Err(invalid("verification HEAD differs from candidate"));
     }
-    let expected = candidate_files(root, commit)?;
+    let expected = candidate_files(root, commit, false)?;
     // Inspect every physical entry, including ignored/untracked files. Do not
     // ask Git's clean filters whether modified bytes should count as clean.
     let mut pending = vec![root.to_path_buf()];
@@ -161,7 +173,7 @@ pub fn validate(root: &Path, commit: &str) -> GitResult<()> {
                 pending.push(path);
                 continue;
             }
-            let Some((mode, oid)) = expected.get(&name) else {
+            let Some((mode, oid, _)) = expected.get(&name) else {
                 return Err(invalid("untracked verification input"));
             };
             seen += 1;
@@ -230,6 +242,19 @@ mod tests {
         run_git(root, &["add", "."]).unwrap();
         run_git(root, &["commit", "-qm", "candidate"]).unwrap();
         run_git(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn one_tree_listing_supplies_raw_sizes_for_all_candidate_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let commit = repo(root);
+        let entries = candidate_files(root, &commit, true).unwrap();
+        assert_eq!(entries.len(), 5);
+        for (name, (_, _, size)) in entries {
+            let bytes = std::fs::symlink_metadata(root.join(name)).unwrap().len();
+            assert_eq!(size, Some(bytes));
+        }
     }
 
     #[test]

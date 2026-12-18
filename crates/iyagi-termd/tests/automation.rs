@@ -24,7 +24,6 @@ use common::{b64, uuid_v4, Client, DaemonProc};
 
 const SETTLE: Duration = Duration::from_secs(30);
 /// AI CLI가 끝난 뒤의 셸 대신: 읽은 줄마다 `LINE[…]`을 찍는다(입력 모드와 무관하게 줄 단위로 읽는다).
-#[cfg(unix)]
 const LINE_SHELL: &str =
     "exec /bin/sh -c 'while IFS= read -r l; do printf \"LINE[%s]\\n\" \"$l\"; done'";
 
@@ -737,26 +736,40 @@ fn saved_ai_connections_are_queryable_across_restart_and_clear_by_address() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("automation-ai.json");
     let first = json!({"base_url":"https://example.test/a", "model":"original", "has_key":false});
-    let second = json!({"base_url":"https://example.test/b", "model":"other", "has_key":false, "label":"B"});
+    let second =
+        json!({"base_url":"https://example.test/b", "model":"other", "has_key":false, "label":"B"});
     let config = Some(common::relaxed_admission(json!({})));
     std::fs::write(&path, b"{").unwrap();
     {
-        let mut daemon = DaemonProc::spawn_on(dir.path().to_owned(), "ai-settings-1", config.clone());
+        let mut daemon =
+            DaemonProc::spawn_on(dir.path().to_owned(), "ai-settings-1", config.clone());
         let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
-        client.request("automation.ai.get", json!({})).expect_err("not an empty list");
+        client
+            .request("automation.ai.get", json!({}))
+            .expect_err("not an empty list");
         std::fs::write(&path, first.to_string()).unwrap();
         let old = client.request("automation.ai.get", json!({})).unwrap();
         assert_eq!(old["config"], first);
         assert_eq!(old["endpoints"], json!([first]));
-        let created = client.request("automation.ai.set", json!({
-            "mode":"create", "base_url":"https://example.test/b/chat/completions/",
-            "model":"other", "label":"B"
-        })).unwrap();
+        let created = client
+            .request(
+                "automation.ai.set",
+                json!({
+                    "mode":"create", "base_url":"https://example.test/b/chat/completions/",
+                    "model":"other", "label":"B"
+                }),
+            )
+            .unwrap();
         assert_eq!(created["config"], second);
         assert_eq!(created["endpoints"], json!([first, second]));
-        client.request("automation.ai.set", json!({
-            "mode":"select", "base_url":first["base_url"], "model":"original"
-        })).unwrap();
+        client
+            .request(
+                "automation.ai.set",
+                json!({
+                    "mode":"select", "base_url":first["base_url"], "model":"original"
+                }),
+            )
+            .unwrap();
         daemon.kill();
     }
     let daemon = DaemonProc::spawn_on(dir.path().to_owned(), "ai-settings-2", config);
@@ -764,12 +777,68 @@ fn saved_ai_connections_are_queryable_across_restart_and_clear_by_address() {
     let loaded = client.request("automation.ai.get", json!({})).unwrap();
     assert_eq!(loaded["config"], first);
     assert_eq!(loaded["endpoints"], json!([first, second]));
-    let result = client.request("automation.ai.clear", json!({"base_url":second["base_url"]})).unwrap();
+    let result = client
+        .request(
+            "automation.ai.clear",
+            json!({"base_url":second["base_url"]}),
+        )
+        .unwrap();
     assert_eq!(result["config"], first);
     assert_eq!(result["endpoints"], json!([first]));
     let empty = client.request("automation.ai.clear", json!({})).unwrap();
     assert_eq!(empty["config"], Value::Null);
     assert_eq!(empty["endpoints"], json!([]));
+}
+
+#[test]
+fn automation_ai_outline_accepts_the_editor_request_and_checks_dependencies_before_sending() {
+    let proposal = json!({
+        "goal": "검색 기능 개선",
+        "steps": [{"text":"검색 구현","after":[]}, {"text":"결과 확인","after":[1]}],
+        "requirements": ["검색 결과에 제목 표시"],
+        "advice": "기존 설정 유지"
+    });
+    let ai = fake_ai(&[&proposal.to_string()]);
+    let daemon = spawn("automation-ai-outline");
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    client
+        .request(
+            "automation.ai.set",
+            json!({"base_url": ai.base_url, "model": "local"}),
+        )
+        .unwrap();
+    let settings = client.request("automation.ai.get", json!({})).unwrap();
+    assert_eq!(settings["supports_outline_generation"], true);
+    let request = json!({
+        "current": {"goal":"검색 기능 개선", "steps":[], "requirements":[]},
+        "instruction": "검증 단계 추가",
+        "language": "ko",
+        "model": settings["config"]["model"],
+        "base_url": settings["config"]["base_url"],
+        "repository": null,
+        "generation": "f15f6702-82a9-45c2-a127-9c5227a22e8e"
+    });
+    let mut invalid = request.clone();
+    invalid["current"]["steps"] = json!([{"text":"검색 구현","after":[1]}]);
+    let error = client
+        .request("automation.ai.outline", invalid)
+        .unwrap_err();
+    assert_eq!(error["code"], "INVALID_ARGUMENT");
+    assert!(ai.requests.lock().unwrap().is_empty());
+
+    let result = client
+        .request("automation.ai.outline", request.clone())
+        .unwrap();
+    assert_eq!(result, proposal);
+    let calls = ai.requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let body = &calls[0].1;
+    assert_eq!(body["model"], request["model"]);
+    let input: Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(input["current"], request["current"]);
+    assert_eq!(input["requested_change"], request["instruction"]);
+    assert!(input.get("generation").is_none());
 }
 
 /// AI 작성기: 연결이 없으면 규칙을 만들지 않는다. 연결하면 정한 때마다 목표와 그
@@ -905,15 +974,20 @@ fn ai_prompts_keep_terminal_context_and_history_separate() {
     fn prompt(body: &Value) -> &str {
         body["messages"][1]["content"].as_str().unwrap()
     }
-    let plan = |name: &str| format!(
-        r#"{{"outcome":"success","evidence":"{name}-context passed","completed":"{name}-complete","remaining":"{name}-remaining","blocker":"","basis":"{name}-basis","task":"{name}-task","next":"{name}-step"}}"#
-    );
+    let plan = |name: &str| {
+        format!(
+            r#"{{"outcome":"success","evidence":"{name}-context passed","completed":"{name}-complete","remaining":"{name}-remaining","blocker":"","basis":"{name}-basis","task":"{name}-task","next":"{name}-step"}}"#
+        )
+    };
     let ai = fake_ai(&[&plan("alpha"), &plan("beta"), "DONE", "DONE"]);
     let daemon = spawn("automation-ai-context-isolation");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let alpha = live_echo_shell(&mut control);
     let beta = live_echo_shell(&mut control);
-    for (session, marker) in [(&alpha, "alpha-context passed"), (&beta, "beta-context passed")] {
+    for (session, marker) in [
+        (&alpha, "alpha-context passed"),
+        (&beta, "beta-context passed"),
+    ] {
         let (view, epoch) = attach_writer(&mut control, session);
         send_input(&mut control, session, &epoch, &view, &format!("{marker}\r"));
         wait_journal(&mut control, session, marker);
@@ -943,7 +1017,11 @@ fn ai_prompts_keep_terminal_context_and_history_separate() {
     let wait_for_calls = |count| {
         let deadline = Instant::now() + SETTLE;
         while ai.requests.lock().unwrap().len() < count {
-            assert!(Instant::now() < deadline, "only {} AI calls arrived", ai.requests.lock().unwrap().len());
+            assert!(
+                Instant::now() < deadline,
+                "only {} AI calls arrived",
+                ai.requests.lock().unwrap().len()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     };
@@ -957,10 +1035,20 @@ fn ai_prompts_keep_terminal_context_and_history_separate() {
         let is_alpha = text.contains("alpha-context passed");
         let is_beta = text.contains("beta-context passed");
         assert_ne!(is_alpha, is_beta, "initial prompt mixes sessions: {text}");
-        assert!(text.contains("(none yet)"), "unexpected initial history: {text}");
-        let step = if index == 0 { "alpha-step" } else { "beta-step" };
+        assert!(
+            text.contains("(none yet)"),
+            "unexpected initial history: {text}"
+        );
+        let step = if index == 0 {
+            "alpha-step"
+        } else {
+            "beta-step"
+        };
         if is_alpha {
-            assert!(alpha_step.replace(step).is_none(), "duplicate alpha context");
+            assert!(
+                alpha_step.replace(step).is_none(),
+                "duplicate alpha context"
+            );
         } else {
             assert!(beta_step.replace(step).is_none(), "duplicate beta context");
         }
@@ -972,7 +1060,12 @@ fn ai_prompts_keep_terminal_context_and_history_separate() {
     let deadline = Instant::now() + SETTLE;
     loop {
         let list = control.request("automation.list", json!({})).unwrap();
-        if list["rules"][0]["targets"].as_array().unwrap().iter().all(|target| target["in_flight"] != true) {
+        if list["rules"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| target["in_flight"] != true)
+        {
             break;
         }
         assert!(Instant::now() < deadline, "first writes did not finish");
@@ -991,9 +1084,16 @@ fn ai_prompts_keep_terminal_context_and_history_separate() {
         });
     wait_for_calls(4);
     let requests = ai.requests.lock().unwrap();
-    for (name, own_step, other_step) in [("alpha", alpha_step, beta_step), ("beta", beta_step, alpha_step)] {
+    for (name, own_step, other_step) in [
+        ("alpha", alpha_step, beta_step),
+        ("beta", beta_step, alpha_step),
+    ] {
         let own_marker = format!("{name}-context passed");
-        let other_marker = if name == "alpha" { "beta-context passed" } else { "alpha-context passed" };
+        let other_marker = if name == "alpha" {
+            "beta-context passed"
+        } else {
+            "alpha-context passed"
+        };
         let matching: Vec<_> = requests[2..]
             .iter()
             .filter(|(_, body)| {
@@ -1012,16 +1112,27 @@ fn ai_prompts_keep_terminal_context_and_history_separate() {
             expected.push(format!("{name}-complete"));
         }
         for expected in &expected {
-            assert!(text.contains(expected.as_str()), "{name} prompt lost its own context: {text}");
+            assert!(
+                text.contains(expected.as_str()),
+                "{name} prompt lost its own context: {text}"
+            );
         }
-        for unexpected in [other_step, &format!("{other_plan}-complete"), &format!("{other_plan}-remaining")] {
-            assert!(!text.contains(unexpected), "{name} prompt includes the other session: {text}");
+        for unexpected in [
+            other_step,
+            &format!("{other_plan}-complete"),
+            &format!("{other_plan}-remaining"),
+        ] {
+            assert!(
+                !text.contains(unexpected),
+                "{name} prompt includes the other session: {text}"
+            );
         }
     }
 }
 
 #[test]
 fn retry_one_failed_ai_target_leaves_the_other_sent_target_untouched() {
+    let saved_goal = "Review both terminals";
     let ai = fake_ai(&["first-pane-draft", "HOLD", "HOLD", "second-pane-draft"]);
     let daemon = spawn("automation-ai-retry-target");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -1038,7 +1149,7 @@ fn retry_one_failed_ai_target_leaves_the_other_sent_target_untouched() {
         json!({
             "target": { "kind": "sessions", "session_ids": [first, second] },
             "trigger": { "kind": "every", "interval_ms": 3_600_000 },
-            "text": "", "writer": { "goal": "Review both terminals" }, "submit": true
+            "text": "", "writer": { "goal": saved_goal }, "submit": true
         }),
     )
     .unwrap();
@@ -1097,6 +1208,8 @@ fn retry_one_failed_ai_target_leaves_the_other_sent_target_untouched() {
             .is_err(),
         "an existing draft is not retryable"
     );
+    let before_retry = ai.requests.lock().unwrap().len();
+    assert_eq!(before_retry, 3);
     control
         .request(
             "automation.update",
@@ -1130,7 +1243,17 @@ fn retry_one_failed_ai_target_leaves_the_other_sent_target_untouched() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(ai.requests.lock().unwrap().len(), 4);
+    {
+        let requests = ai.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let message = &requests[before_retry].1["messages"][1];
+        assert_eq!(message["role"], "user");
+        let prompt = message["content"].as_str().unwrap();
+        assert_eq!(
+            prompt.split_once("\n\n").unwrap().0,
+            format!("Goal from the user:\n{saved_goal}")
+        );
+    }
     assert!(records(&mut control, &ready, "first-pane-draft") >= 1);
     assert!(records(&mut control, &failed, "second-pane-draft") >= 1);
 }
@@ -1958,18 +2081,32 @@ fn full_access_recomposes_after_input_and_submits_exactly_one_fresh_line() {
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let session = live_line_shell(&mut control);
     let (view, epoch) = attach_writer(&mut control, &session);
-    control.request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "fake" })).unwrap();
-    let rule = create(&mut control, json!({
-        "target": { "kind": "sessions", "session_ids": [session] },
-        "trigger": { "kind": "every", "interval_ms": 3_600_000 },
-        "text": "", "writer": { "goal": "Continue" },
-        "full_access": true, "protected": true, "submit": false
-    })).unwrap();
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Continue" },
+            "full_access": true, "protected": true, "submit": false
+        }),
+    )
+    .unwrap();
     let request = uuid_v4();
-    control.request("automation.update", json!({
-        "action": "fire_now", "rule_id": rule["rule_id"], "request_id": request,
-        "expected_rule_revision": rule["rule_revision"], "expected_session_ids": [session]
-    })).unwrap();
+    control
+        .request(
+            "automation.update",
+            json!({
+                "action": "fire_now", "rule_id": rule["rule_id"], "request_id": request,
+                "expected_rule_revision": rule["rule_revision"], "expected_session_ids": [session]
+            }),
+        )
+        .unwrap();
     writing.recv_timeout(SETTLE).unwrap();
     send_input(&mut control, &session, &epoch, &view, "my-edits\r");
     wait_journal(&mut control, &session, "LINE[my-edits]");
@@ -1978,7 +2115,10 @@ fn full_access_recomposes_after_input_and_submits_exactly_one_fresh_line() {
     assert_eq!(fired["text"], "fresh-instruction", "{fired}");
     // Only a real Enter reaches read(1). A PTY echo alone cannot satisfy this check.
     wait_journal(&mut control, &session, "LINE[fresh-instruction]");
-    assert_eq!(records(&mut control, &session, "LINE[fresh-instruction]"), 1);
+    assert_eq!(
+        records(&mut control, &session, "LINE[fresh-instruction]"),
+        1
+    );
     assert_eq!(records(&mut control, &session, "obsolete-instruction"), 0);
     let list = control.request("automation.list", json!({})).unwrap();
     let target = &list["rules"][0]["targets"][0];
@@ -2008,7 +2148,10 @@ fn full_access_submits_once_to_the_original_terminal_after_switching_tabs() {
         .request("session.focus", json!({ "session_id": original }))
         .unwrap();
     control
-        .request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "fake" }))
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
         .unwrap();
     create(
         &mut control,
@@ -2030,7 +2173,10 @@ fn full_access_submits_once_to_the_original_terminal_after_switching_tabs() {
     let fired = wait_fired(&mut control, &["paused", "failed"]);
     assert_eq!(fired["session_id"], original);
     wait_journal(&mut control, &original, "LINE[original-target-only]");
-    assert_eq!(records(&mut control, &original, "LINE[original-target-only]"), 1);
+    assert_eq!(
+        records(&mut control, &original, "LINE[original-target-only]"),
+        1
+    );
     assert_eq!(records(&mut control, &other, "original-target-only"), 0);
     assert_eq!(ai.requests.lock().unwrap().len(), 1);
 }
@@ -2389,16 +2535,30 @@ fn empty_ai_reply_never_types_text_or_enter() {
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let session = live_line_shell(&mut control);
     let (view, epoch) = attach_writer(&mut control, &session);
-    control.request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "test" })).unwrap();
-    let rule = create(&mut control, json!({
-        "target": { "kind": "sessions", "session_ids": [session] },
-        "trigger": { "kind": "every", "interval_ms": 3_600_000 },
-        "writer": { "goal": "Review the next step" },
-        "text": "", "submit": true
-    })).unwrap();
-    control.request("automation.update", json!({
-        "rule_id": rule["rule_id"], "action": "fire_now"
-    })).unwrap();
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "test" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "writer": { "goal": "Review the next step" },
+            "text": "", "submit": true
+        }),
+    )
+    .unwrap();
+    control
+        .request(
+            "automation.update",
+            json!({
+                "rule_id": rule["rule_id"], "action": "fire_now"
+            }),
+        )
+        .unwrap();
     let failed = wait_change(&mut control, "failed", &["fired", "held"]);
     assert_eq!(failed["reason_code"], "ai-empty-reply", "{failed}");
     assert!(failed["text"].is_null() && failed["detail"].is_null());
@@ -2413,7 +2573,7 @@ fn empty_ai_reply_never_types_text_or_enter() {
 
 #[test]
 fn continuous_ai_reaches_the_provider_again_after_a_no_step_wait() {
-    let ai = fake_ai(&["NO_STEP", "next-after-no-step"]);
+    let ai = fake_ai(&["NO_STEP", "NO_STEP", "next-after-no-step"]);
     let daemon = spawn("automation-continuous-no-step");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let session = live_echo_shell(&mut control);
@@ -2434,12 +2594,16 @@ fn continuous_ai_reaches_the_provider_again_after_a_no_step_wait() {
         }),
     )
     .unwrap();
-    let waiting = wait_change(&mut control, "held", &["fired", "failed", "paused"]);
+    let waiting = wait_change(
+        &mut control,
+        "updated",
+        &["held", "fired", "failed", "paused"],
+    );
     assert_eq!(waiting["reason_code"], "ai-no-step");
-    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+    assert_eq!(ai.requests.lock().unwrap().len(), 2);
 
     let deadline = Instant::now() + Duration::from_secs(65);
-    while ai.requests.lock().unwrap().len() < 2 {
+    while ai.requests.lock().unwrap().len() < 3 {
         assert!(
             Instant::now() < deadline,
             "the scheduled retry never reached the local HTTP server"
@@ -2450,7 +2614,12 @@ fn continuous_ai_reaches_the_provider_again_after_a_no_step_wait() {
     assert_eq!(fired["text"], "next-after-no-step");
     assert_eq!(records(&mut control, &session, "next-after-no-step"), 1);
     let requests = ai.requests.lock().unwrap();
-    assert!(requests[1].0.starts_with("POST /v1/chat/completions "));
+    assert!(requests[2].0.starts_with("POST /v1/chat/completions "));
+    assert_eq!(requests[1].1["messages"][2]["content"], "NO_STEP");
+    assert!(requests[2].1["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("one unresolved gap"));
     drop(requests);
     control
         .request(
@@ -2882,15 +3051,22 @@ fn full_size_multibyte_ai_reply_reaches_the_pty_as_one_paste() {
     assert_eq!(pending["text"], format!("{first}\n🧪"));
     let list = cli.control.request("automation.list", json!({})).unwrap();
     let rule = &list["rules"][0];
-    cli.control.request("automation.update", json!({
-        "rule_id": rule["rule_id"], "action": "approve", "risk_confirmed": true,
-        "session_id": cli.session, "review_id": rule["targets"][0]["review_id"]
-    })).unwrap();
+    cli.control
+        .request(
+            "automation.update",
+            json!({
+                "rule_id": rule["rule_id"], "action": "approve", "risk_confirmed": true,
+                "session_id": cli.session, "review_id": rule["targets"][0]["review_id"]
+            }),
+        )
+        .unwrap();
     let expected = format!("\x1b[200~{first}\r🧪\x1b[201~\r");
     let path = cli.dir.join("claude.input");
     wait_fired(&mut cli.control, &["failed"]);
     let deadline = Instant::now() + SETTLE;
-    while std::fs::metadata(&path).unwrap().len() < expected.len() as u64 && Instant::now() < deadline {
+    while std::fs::metadata(&path).unwrap().len() < expected.len() as u64
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
@@ -2946,9 +3122,14 @@ fn protected_ai_blocks_raw_newlines_and_consumes_each_review_id_once() {
     assert_eq!(next["pending_text"], "first-line");
     let mut retry = approve;
     retry["review_id"] = next["review_id"].clone();
-    cli.control.request("automation.update", retry.clone()).unwrap();
+    cli.control
+        .request("automation.update", retry.clone())
+        .unwrap();
     let fired = wait_fired(&mut cli.control, &["failed"]);
-    assert_eq!(fired["audit"]["proposal_id"], pending["audit"]["proposal_id"]);
+    assert_eq!(
+        fired["audit"]["proposal_id"],
+        pending["audit"]["proposal_id"]
+    );
     assert!(cli.control.request("automation.update", retry).is_err());
     assert_eq!(fires(&mut cli.control), 1);
     assert_eq!(records(&mut cli.control, &cli.session, "first-line"), 1);
@@ -4820,6 +5001,7 @@ fn reviewed_context_sends_only_the_exact_masked_preview_and_requires_pty_approva
     let output = c.request(method, request.clone()).unwrap();
     assert!(output["user"].as_str().unwrap().contains("OUTPUT-ONLY"));
     assert!(!output["user"].as_str().unwrap().contains("DOCUMENT-HERE"));
+    assert!(!output["user"].as_str().unwrap().contains("editor:"));
     let cancelled = &output["ticket"];
     c.request(method, json!({"action":"cancel","ticket":cancelled}))
         .unwrap();
@@ -4832,9 +5014,16 @@ fn reviewed_context_sends_only_the_exact_masked_preview_and_requires_pty_approva
     request["files"] = json!(["../main.rs"]);
     assert!(c.request(method, request.clone()).is_err());
     request["output"] = json!(false);
+    request["files"] = json!([]);
+    request["editor"] = json!({"name":"note.txt","text":"x".repeat(8193)});
+    assert!(c.request(method, request.clone()).is_err());
+    request["editor"] = json!({"name":"../main.rs","text":"unsafe"});
+    assert!(c.request(method, request.clone()).is_err());
+    request["editor"] = json!({"name":"first.txt","text":"FIRST-UNSAVED"});
     request["files"] = json!(["main.rs"]);
     request["documents"] = json!(["README.md"]);
     let initial = c.request(method, request.clone()).unwrap();
+    assert!(initial["user"].as_str().unwrap().contains("FIRST-UNSAVED"));
     std::fs::write(&file, "CHANGED-CODE").unwrap();
     c.request(
         method,
@@ -4844,7 +5033,16 @@ fn reviewed_context_sends_only_the_exact_masked_preview_and_requires_pty_approva
     context_state(&mut c, &initial["ticket"], "failed");
     assert!(ai.requests.lock().unwrap().is_empty());
 
+    request["editor"] =
+        json!({"name":"메모.txt","text":"LATEST-UNSAVED\nAPI_KEY=editor-sensitive-value"});
     let preview = c.request(method, request).unwrap();
+    assert!(preview["user"]
+        .as_str()
+        .unwrap()
+        .contains("editor: 메모.txt"));
+    assert!(preview["user"].as_str().unwrap().contains("LATEST-UNSAVED"));
+    assert!(!preview.to_string().contains("editor-sensitive-value"));
+    assert!(!preview.to_string().contains("FIRST-UNSAVED"));
     assert!(!preview.to_string().contains("sample-sensitive-value"));
     assert!(preview["user"].as_str().unwrap().contains("[redacted]"));
     assert!(preview["user"].as_str().unwrap().contains("CHANGED-CODE"));
@@ -4860,6 +5058,7 @@ fn reviewed_context_sends_only_the_exact_masked_preview_and_requires_pty_approva
     let target = &list["rules"][0]["targets"][0];
     assert_eq!(target["pending_text"], "next-instruction");
     assert!(!list.to_string().contains("DOCUMENT-HERE"));
+    assert!(!list.to_string().contains("LATEST-UNSAVED"));
     assert_eq!(records(&mut c, &session, "next-instruction"), 0);
     let review = json!({"action":"approve","rule_id":rule["rule_id"],"session_id":session,"review_id":target["review_id"]});
     c.request("automation.update", review.clone()).unwrap();
@@ -5063,19 +5262,23 @@ fn equal_context_rules_keep_the_same_priority_without_overwriting_the_first_revi
     assert_eq!(ai.requests.lock().unwrap().len(), 1);
 }
 
+// Count submitted lines, not the PTY echo or shell errors containing the draft.
+fn draft_review_shell(control: &mut Client) -> String {
+    let mut launch = common::launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    launch["argv"] = json!(["-c", format!("printf 'READY> '; {LINE_SHELL}")]);
+    control.request("workload.launch", launch).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 #[test]
 fn deleting_a_rule_releases_its_draft_so_another_rule_can_run() {
     let ai = fake_ai(&["deleted-rule-draft", "continue-after-recovery"]);
     let daemon = spawn("automation-delete-draft-owner");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
-    let mut launch = common::launch_request("shell", &["echo"], "1048576");
-    launch["program"] = json!("/bin/sh");
-    launch["argv"] = json!(["-i"]);
-    launch["env_overrides"] = json!({"ENV":"/dev/null", "HISTFILE":"/dev/null", "PS1":"READY> "});
-    let session = control.request("workload.launch", launch).unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = draft_review_shell(&mut control);
     let (_view, _epoch) = attach_writer(&mut control, &session);
     wait_journal(&mut control, &session, "READY>");
     control
@@ -5129,9 +5332,9 @@ fn deleting_a_rule_releases_its_draft_so_another_rule_can_run() {
         .unwrap();
     let fired = wait_fired(&mut control, &["failed", "paused", "held"]);
     assert_eq!(fired["text"], "continue-after-recovery");
-    wait_journal(&mut control, &session, "continue-after-recovery");
+    wait_journal(&mut control, &session, "LINE[continue-after-recovery]");
     assert_eq!(
-        records(&mut control, &session, "continue-after-recovery"),
+        records(&mut control, &session, "LINE[continue-after-recovery]"),
         1
     );
     assert_eq!(records(&mut control, &session, "deleted-rule-draft"), 0);
@@ -5142,14 +5345,7 @@ fn pausing_a_rule_releases_its_cached_draft_without_replaying_it() {
     let ai = fake_ai(&["paused-rule-draft", "continue-after-recovery"]);
     let daemon = spawn("automation-pause-draft-owner");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
-    let mut launch = common::launch_request("shell", &["echo"], "1048576");
-    launch["program"] = json!("/bin/sh");
-    launch["argv"] = json!(["-i"]);
-    launch["env_overrides"] = json!({"ENV":"/dev/null", "HISTFILE":"/dev/null", "PS1":"READY> "});
-    let session = control.request("workload.launch", launch).unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = draft_review_shell(&mut control);
     let (_view, _epoch) = attach_writer(&mut control, &session);
     wait_journal(&mut control, &session, "READY>");
     control
@@ -5219,9 +5415,9 @@ fn pausing_a_rule_releases_its_cached_draft_without_replaying_it() {
         .unwrap();
     let fired = wait_fired(&mut control, &["failed", "held"]);
     assert_eq!(fired["text"], "continue-after-recovery");
-    wait_journal(&mut control, &session, "continue-after-recovery");
+    wait_journal(&mut control, &session, "LINE[continue-after-recovery]");
     assert_eq!(
-        records(&mut control, &session, "continue-after-recovery"),
+        records(&mut control, &session, "LINE[continue-after-recovery]"),
         1
     );
     assert_eq!(records(&mut control, &session, "paused-rule-draft"), 0);
@@ -5235,14 +5431,7 @@ fn editing_content_releases_stale_draft_and_does_not_replay_it() {
     let ai = fake_ai(&["stale-draft", "fresh-after-edit"]);
     let daemon = spawn("automation-edit-stale-draft");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
-    let mut launch = common::launch_request("shell", &["echo"], "1048576");
-    launch["program"] = json!("/bin/sh");
-    launch["argv"] = json!(["-i"]);
-    launch["env_overrides"] = json!({"ENV":"/dev/null", "HISTFILE":"/dev/null", "PS1":"READY> "});
-    let session = control.request("workload.launch", launch).unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = draft_review_shell(&mut control);
     let (_view, _epoch) = attach_writer(&mut control, &session);
     wait_journal(&mut control, &session, "READY>");
     control
@@ -5309,8 +5498,8 @@ fn editing_content_releases_stale_draft_and_does_not_replay_it() {
         .unwrap();
     let fired = wait_fired(&mut control, &["failed", "held"]);
     assert_eq!(fired["text"], "fresh-after-edit");
-    wait_journal(&mut control, &session, "fresh-after-edit");
-    assert_eq!(records(&mut control, &session, "fresh-after-edit"), 1);
+    wait_journal(&mut control, &session, "LINE[fresh-after-edit]");
+    assert_eq!(records(&mut control, &session, "LINE[fresh-after-edit]"), 1);
     assert_eq!(records(&mut control, &session, "stale-draft"), 0);
     let list = control.request("automation.list", json!({})).unwrap();
     assert_eq!(list["rules"][0]["status"], "active");
@@ -5323,14 +5512,7 @@ fn raising_priority_replaces_the_old_draft_order_and_rejects_its_approval() {
     let ai = fake_ai(&["old-order-draft", "new-order-draft"]);
     let daemon = spawn("automation-priority-stale-draft");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
-    let mut launch = common::launch_request("shell", &["echo"], "1048576");
-    launch["program"] = json!("/bin/sh");
-    launch["argv"] = json!(["-i"]);
-    launch["env_overrides"] = json!({"ENV":"/dev/null", "HISTFILE":"/dev/null", "PS1":"READY> "});
-    let session = control.request("workload.launch", launch).unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session = draft_review_shell(&mut control);
     let (_view, _epoch) = attach_writer(&mut control, &session);
     wait_journal(&mut control, &session, "READY>");
     control
@@ -5418,8 +5600,8 @@ fn raising_priority_replaces_the_old_draft_order_and_rejects_its_approval() {
         .unwrap();
     let fired = wait_fired(&mut control, &["failed", "held"]);
     assert_eq!(fired["text"], "new-order-draft");
-    wait_journal(&mut control, &session, "new-order-draft");
-    assert_eq!(records(&mut control, &session, "new-order-draft"), 1);
+    wait_journal(&mut control, &session, "LINE[new-order-draft]");
+    assert_eq!(records(&mut control, &session, "LINE[new-order-draft]"), 1);
     assert_eq!(records(&mut control, &session, "old-order-draft"), 0);
 }
 

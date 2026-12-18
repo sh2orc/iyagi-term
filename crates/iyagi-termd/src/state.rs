@@ -539,6 +539,7 @@ pub struct DaemonState {
     pub remote: crate::remote::RemoteService,
     pub uploads: crate::host::UploadStore,
     pub summary: Arc<crate::summary::SummaryService>,
+    pub(crate) outlines: Arc<crate::automation::outline::Requests>,
     /// 로컬 관측 게이트웨이(루프백 프록시 + 토큰 장부). 수신은 별도
     /// 태스크(`gateway::serve`), 정책은 `gateway.set_policy`가 소유한다.
     pub gateway: Arc<crate::gateway::Gateway>,
@@ -803,7 +804,8 @@ impl DaemonState {
     // -- connections ---------------------------------------------------------
 
     pub fn register_connection(&self, handle: Arc<ConnHandle>) {
-        let remote = handle.role == ConnRole::Control && remote_origin_matches(&handle.origin, None);
+        let remote =
+            handle.role == ConnRole::Control && remote_origin_matches(&handle.origin, None);
         self.connections
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -831,11 +833,16 @@ impl DaemonState {
     }
 
     pub fn remove_connection(&self, conn_id: &ConnectionId) {
-        let removed = self.connections
+        self.outlines.disconnect(conn_id);
+        self.summary.requests.disconnect(conn_id);
+        let removed = self
+            .connections
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(conn_id);
-        if removed.is_some_and(|h| h.role == ConnRole::Control && remote_origin_matches(&h.origin, None)) {
+        if removed
+            .is_some_and(|h| h.role == ConnRole::Control && remote_origin_matches(&h.origin, None))
+        {
             self.notify_remote_changed();
         }
         if let Some(missions) = &self.missions {
@@ -1071,12 +1078,15 @@ impl DaemonState {
 
     /// Local settings clients re-read status. Never put an invitation on the event bus.
     pub(crate) fn notify_remote_changed(&self) {
-        let Ok(frame) = encode_event(RpcEventKind::RemoteStateChanged, serde_json::json!({})) else {
+        let Ok(frame) = encode_event(RpcEventKind::RemoteStateChanged, serde_json::json!({}))
+        else {
             return;
         };
         let conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
         for handle in conns.values() {
-            if handle.role == ConnRole::Control && matches!(&handle.origin, crate::ipc::Origin::Local) {
+            if handle.role == ConnRole::Control
+                && matches!(&handle.origin, crate::ipc::Origin::Local)
+            {
                 handle.send_coalesced(3, frame.clone());
             }
         }
@@ -1362,7 +1372,16 @@ impl DaemonState {
             root_exited: entry.root_exited,
             cancel_requested: entry.cancel_requested,
             exit_code: entry.exit_code,
-            last_error_code: entry.last_error_code.clone().or(live_journal_stop),
+            // A picked intent is no longer waiting for resources. Keep the
+            // durable state intact until storage confirms interruption.
+            last_error_code: if entry.state == WorkloadState::Queued
+                && !entry.cancel_requested
+                && entry.starting_recovery_at.is_some()
+            {
+                Some("STARTING_RECOVERY_PENDING".into())
+            } else {
+                entry.last_error_code.clone().or(live_journal_stop)
+            },
             queue_reason: entry.queue_reason,
             connection: entry.connection,
             usage,

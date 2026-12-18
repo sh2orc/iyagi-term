@@ -87,6 +87,29 @@ fn unusable_cwd_is_rejected_with_a_reason_and_the_parent_still_opens() {
 
 #[cfg(unix)]
 #[test]
+fn shell_name_with_consecutive_dots_launches() {
+    let daemon = DaemonProc::spawn("launch-dotted-shell", None);
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let dir = tempfile::tempdir().unwrap();
+    let shell = dir.path().join("shell..local");
+    std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+    let launched = control
+        .request(
+            "workload.launch",
+            shell_at(dir.path(), shell.to_str().unwrap(), &["-c", "exit 0"]),
+        )
+        .expect("dots inside a file name are not a parent directory");
+    assert!(launched["session_id"].is_string());
+    wait_workload_state(
+        &mut control,
+        &launched["workload_id"],
+        &["SUCCEEDED"],
+        Duration::from_secs(10),
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn env_wrapped_missing_shell_is_program_not_found_instead_of_a_dead_pane() {
     let daemon = DaemonProc::spawn("launch-env-shell", None);
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);

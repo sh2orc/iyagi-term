@@ -340,14 +340,21 @@ pub fn validate_policy(policy: &Policy, ceiling: &PolicyCeiling) -> ValidationRe
     Ok(())
 }
 
-/// Role-binding allowlist closure: primary and fallbacks must all be inside
-/// the policy allowlist; fallback order is preserved as given.
+/// Each role has one assignment. Its primary and ordered fallbacks must
+/// all be inside the policy allowlist.
 pub fn validate_role_bindings(
     role_bindings: &[super::types::RoleBinding],
     policy: &Policy,
 ) -> ValidationResult<()> {
     let allowed = |id: &super::types::Id| policy.allowed_binding_ids.contains(id);
+    let mut roles = std::collections::HashSet::new();
     for binding in role_bindings {
+        if !roles.insert(binding.role) {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidState,
+                "role bindings must be unique",
+            ));
+        }
         if !policy.allowed_roles.contains(&binding.role) {
             return Err(invalid(format!(
                 "role {:?} is not in allowed_roles",

@@ -227,6 +227,29 @@ fn historical_unknown_cost_is_not_repriced_by_a_new_binding_estimate() {
 }
 
 #[test]
+fn reconciled_unsent_runs_do_not_block_the_next_cost_reservation() {
+    let rig = Rig::new();
+    let binding = save_binding(&rig, current_binding(&rig), Some(600));
+    let id = rig.seed(MissionState::Running, 1, 64);
+    rig.service.dispatch_tick().unwrap();
+    let mut snapshot = snapshot(&rig, &id);
+    let mut policy = snapshot.mission.policy;
+    policy.max_cost_usd_micros = Some(U64String::new(600).unwrap());
+    let mut run = snapshot.runs.remove(0);
+    let admit = |r: &Run| cost_admission(&policy, std::slice::from_ref(r), Some(&binding));
+    for state in [RunState::Interrupted, RunState::Unknown] {
+        run.state = state;
+        run.dispatch_state = RunDispatchState::Unsent;
+        run.reconciliation_ref = None;
+        assert_eq!(admit(&run), Err(CostBlock::Limit));
+        run.reconciliation_ref = Some(run.context_ref.clone());
+        assert_eq!(admit(&run), Ok(()));
+        run.dispatch_state = RunDispatchState::MayHaveSent;
+        assert_eq!(admit(&run), Err(CostBlock::Limit));
+    }
+}
+
+#[test]
 fn summaries_keep_unknown_ownership_and_distinguish_zero_from_missing_cost() {
     let rig = Rig::new();
     let binding = save_binding(&rig, current_binding(&rig), Some(600));

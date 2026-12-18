@@ -42,18 +42,24 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
   useEffect(() => {
     if (!returnFocus.current || phase === "confirm" || phase === "restarting") return;
     returnFocus.current = false;
+    // 재시작을 기다리며 다른 설정으로 옮긴 초점은 그대로 둔다.
+    if (document.activeElement && document.activeElement !== document.body) return;
     restartButton.current?.focus();
   }, [phase]);
 
+  // 재시작 전에 보낸 조회가 재시작 후의 연결 상태를 덮어쓰지 않게 한다.
+  const latestCheck = useRef(0);
   const refresh = useCallback(async () => {
+    const check = ++latestCheck.current;
+    let next: boolean | null = null;
     try {
       const status = await client.transportStatus?.();
       // 연결 해제 시 브리지가 daemonOutdated를 false로 초기화하므로 버전은 알 수 없다.
-      setOutdated(status?.controlAlive ? status.daemonOutdated : null);
+      if (status?.controlAlive) next = status.daemonOutdated;
     } catch {
       // 재연결 중이면 상태를 모른다 — 상태 줄을 비운다.
-      setOutdated(null);
     }
+    if (check === latestCheck.current) setOutdated(next);
   }, [client]);
 
   useEffect(() => {

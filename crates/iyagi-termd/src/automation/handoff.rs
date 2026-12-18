@@ -243,6 +243,15 @@ pub(super) fn move_target(
     }
     next.stalls = old.stalls;
     next.tree_fingerprint = old.tree_fingerprint;
+    // The CLI changes, but the same writer must still honor its provider's Retry-After.
+    if matches!(old.last_failure, Some(AI_RATE_LIMITED | AI_ERROR))
+        && old.clock.retry_not_before.is_some_and(|at| at > now)
+    {
+        next.clock.fail_streak = old.clock.fail_streak;
+        next.clock.last_failed = old.clock.last_failed;
+        next.clock.retry_not_before = old.clock.retry_not_before;
+        next.last_failure = old.last_failure;
+    }
     // The CLI has the goal and can work on its own. The writer still needs
     // its connection restored before it can compose another instruction.
     if old.phase == AutomationTargetPhase::Paused || old.waiting_for_connection() {
@@ -308,4 +317,80 @@ pub(crate) fn input_clear(state: &DaemonState, session: &SessionId) -> bool {
             )
             .is_none()
         })
+}
+
+#[test]
+fn handoff_respects_writer_retry_after() {
+    let source = SessionId::generate();
+    let dest = SessionId::generate();
+    let mut rt = RuleRt {
+        rule: serde_json::from_value(serde_json::json!({
+            "rule_id": AutomationId::generate(), "status": "active",
+            "created_at_ms": 0, "updated_at_ms": 0,
+            "spec": {
+                "target": {"kind": "sessions", "session_ids": [source]},
+                "trigger": {"kind": "every", "interval_ms": 60000},
+                "writer": {"goal": "Finish the importer"},
+                "text": "", "submit": true, "max_fires": 2
+            }
+        }))
+        .unwrap(),
+        targets: vec![],
+        parked: vec![],
+    };
+    rt.rule.spec.validate().unwrap();
+    let mut live = Live {
+        session_id: source.clone(),
+        workload_id: WorkloadId::generate(),
+        mode: LaunchMode::Shell,
+        agent: Some("codex".into()),
+        agent_pid: Some(4242),
+        agent_status: None,
+        conversation_known: true,
+        limit_reset: None,
+        suspended: false,
+    };
+    let tick = |rt: &mut RuleRt, terminal: &Live, now| {
+        let mut out = Outbox::default();
+        step_rule(
+            rt,
+            std::slice::from_ref(terminal),
+            &HashMap::new(),
+            now,
+            &mut out,
+        );
+        out.fires
+    };
+    assert!(tick(&mut rt, &live, 0).is_empty());
+    let job = tick(&mut rt, &live, 60_000).pop().unwrap();
+    let mut out = Outbox::default();
+    apply_outcome(
+        &rt.rule,
+        &mut rt.targets[0],
+        &job,
+        FireOutcome {
+            retry_at: Some(360_000),
+            ..FireOutcome::of(Err(AI_RATE_LIMITED))
+        },
+        61_000,
+        &mut out,
+    );
+    move_target(
+        &mut rt,
+        job.generation,
+        &source,
+        &dest,
+        "claude",
+        62_000,
+        &mut out,
+    );
+    live.session_id = dest.clone();
+    live.agent = Some("claude".into());
+    assert!(tick(&mut rt, &live, 122_000).is_empty());
+    assert_eq!(rt.targets[0].reason, Some(AI_RATE_LIMITED));
+    assert!(tick(&mut rt, &live, 359_999).is_empty());
+    assert_eq!(rt.targets[0].next_fire_mono, Some(360_000));
+    let jobs = tick(&mut rt, &live, 360_000);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].session_id, dest);
 }

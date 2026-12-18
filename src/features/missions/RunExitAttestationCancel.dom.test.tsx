@@ -13,6 +13,35 @@ import { click, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, r
 
 beforeEach(resetAllMissionState);
 
+it("중단된 실행의 종료 확인 실패 후 체크한 동안에만 다시 시도할 수 있다", async () => {
+  const client = installMockClient();
+  const attest = vi.fn().mockRejectedValue(new RpcClientError("DAEMON_UNAVAILABLE", "daemon offline", true));
+  Object.assign(client, { missionRunAttestExited: attest });
+  const mission = fakeMission({ revision: "5" });
+  const task = fakeTask(mission.id, "blocked", { blocked_code: "outcome_unknown" });
+  const run = fakeRun(mission.id, task, "interrupted", { exec_id: null });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<RunExitAttestation mission={mission} run={run} />);
+  const byId = (id: string) => ui.container.querySelector<HTMLElement>(`[data-testid=${id}]`);
+  try {
+    click(byId("run-attest-open")!);
+    click(byId("run-attest-check")!);
+    click(byId("run-attest-submit")!);
+    await flushAsync();
+    expect(byId("mission-error-action")?.dataset.action).toBe("retry");
+    click(byId("run-attest-check")!);
+    expect(byId("mission-error")).not.toBeNull();
+    expect(byId("mission-error-action")).toBeNull();
+    expect(attest).toHaveBeenCalledTimes(1);
+    click(byId("run-attest-check")!);
+    click(byId("mission-error-action")!);
+    await flushAsync();
+    expect(attest).toHaveBeenCalledTimes(2);
+  } finally {
+    ui.unmount();
+  }
+});
+
 it("실패한 뒤 취소하면 오류와 다시 시도 버튼이 함께 사라진다", async () => {
   const client = installMockClient();
   const attest = vi.fn(async () => { throw new RpcClientError("DAEMON_UNAVAILABLE", "daemon offline", true); });

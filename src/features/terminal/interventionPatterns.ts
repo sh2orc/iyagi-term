@@ -41,7 +41,10 @@ export const INTERVENTION_CONTEXT_LENGTH = 8192;
 const PATTERN_WINDOW_OVERLAP = 256;
 
 /** 이 출력 조각에서 개입 문구를 찾는다. 여러 개면 permission 우선. */
-export function detectInterventionPattern(text: string): InterventionPattern | null {
+export function detectInterventionPattern(raw: string): InterventionPattern | null {
+  // 글자색·강조(SGR)만 걷어 내고 줄바꿈과 커서 이동은 문구의 경계로 남긴다.
+  // eslint-disable-next-line no-control-regex
+  const text = raw.replace(/\x1b\[[0-9;:]*m/g, "");
   let foundQuestion = false;
   for (let start = 0; start < text.length; start += INTERVENTION_CONTEXT_LENGTH - PATTERN_WINDOW_OVERLAP) {
     const end = Math.min(start + INTERVENTION_CONTEXT_LENGTH, text.length);

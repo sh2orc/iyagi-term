@@ -3,7 +3,7 @@ import { useLayoutEffect, type RefObject } from "react";
 // A background refresh can disable the focused action without a key event.
 // Recover before the next key, without moving a user who is still editing.
 export function useDraftFocusRecovery(
-  dialog: RefObject<HTMLDialogElement>, stale: boolean, current: boolean,
+  dialog: RefObject<HTMLDialogElement>, stale: boolean, current: boolean, canRenew: boolean,
 ) {
   useLayoutEffect(() => {
     const root = dialog.current;
@@ -17,5 +17,5 @@ export function useDraftFocusRecovery(
         status.focus();
       }
     }
-  }, [dialog, stale, current]);
+  }, [dialog, stale, current, canRenew]);
 }

@@ -11,7 +11,7 @@ import type { Capabilities } from "../../generated/Capabilities";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
 import type { LaunchProfile } from "../profiles/types";
 import { defaultProfilePolicy } from "../profiles/types";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { formatGiB } from "../monitor/format";
 import { ManagedRunDialog } from "./ManagedRunDialog";
@@ -57,6 +57,38 @@ const capabilities: Capabilities = {
   claude_provider_routing: true,
   claude_minimax_routing: true,
 };
+
+it.each(["ko", "en"] as const)("%s 프로세스 수 상한 오류는 실행 전에 표시하고 수정하거나 비우면 해제한다", async language => {
+  const previous = useI18nStore.getState().language;
+  useI18nStore.setState({ language });
+  const client = { systemSnapshot: async () => ({ capabilities }) } as unknown as DaemonClient;
+  container = document.body.appendChild(document.createElement("div"));
+  root = createRoot(container);
+  try {
+    await act(async () => {
+      root?.render(<ManagedRunDialog client={client} platform="darwin" capabilities={capabilities} profiles={[profile]} />);
+    });
+    const input = container.querySelector<HTMLInputElement>('.managed-run .caps-editor input[max="4294967295"]')!;
+    const run = container.querySelector<HTMLButtonElement>('button[type="submit"][form]')!;
+    const change = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const alert = () => container?.querySelector(".managed-run [role=alert]");
+    expect(run.disabled).toBe(false);
+    for (const [invalid, corrected] of [["0", "1"], ["1.5", ""], ["4294967296", "4294967295"]]) {
+      change(invalid);
+      expect(alert()?.textContent).toContain(t("caps.limit.pids_max"));
+      expect(alert()?.textContent).toContain("4294967295");
+      expect(run.disabled).toBe(true);
+      change(corrected);
+      expect(alert()).toBeNull();
+      expect(run.disabled).toBe(false);
+    }
+  } finally {
+    act(() => { useI18nStore.setState({ language: previous }); });
+  }
+});
 
 async function submitWith(fittedBytes: (asked: string) => string): Promise<LaunchRequest | null> {
   let sent: LaunchRequest | null = null;

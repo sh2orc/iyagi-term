@@ -49,6 +49,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("Shift+F10으로 연 탭 메뉴를 탐색하다 Escape를 누르면 선택한 탭으로 초점이 돌아온다", () => {
+  const tab = render(false);
+  const pressKey = (key: string, shiftKey = false) => {
+    act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }));
+    });
+  };
+  tab.focus();
+  pressKey("F10", true);
+  const menu = document.querySelector('[role="menu"]')!;
+  expect(menu.getAttribute("aria-label")).toBeTruthy();
+  const items = menu.querySelectorAll('[role="menuitem"]:not([disabled])');
+  expect(document.activeElement).toBe(items[0]);
+  pressKey("ArrowDown");
+  expect(document.activeElement).toBe(items[1]);
+  pressKey("Escape");
+  expect(menu.isConnected).toBe(false);
+  expect(tab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(tab);
+  expect(onClose).not.toHaveBeenCalled();
+});
+
 it("가운데 버튼으로 누르면 ×처럼 닫고, 누름의 기본 동작(자동 스크롤·붙여넣기)을 막는다", () => {
   const element = render(false);
   expect(press(element, 1)).toBe(true);

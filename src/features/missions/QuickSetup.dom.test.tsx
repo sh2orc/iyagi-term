@@ -5,6 +5,7 @@
  */
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act } from "react";
 import type { DaemonClient } from "../daemon/client";
 import type { Binding } from "../../generated/Binding";
 import type { BindingProbeParams } from "../../generated/BindingProbeParams";
@@ -15,10 +16,11 @@ import type { Role } from "../../generated/Role";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import type { TemplateSaveParams } from "../../generated/TemplateSaveParams";
 import { t, useI18nStore } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
 import { QuickSetup } from "./QuickSetup";
-import { click, flushAsync, renderUi, resetAllMissionState, setValue, type RenderHandle } from "./testSupport";
+import { click, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue, type RenderHandle } from "./testSupport";
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -33,10 +35,14 @@ afterEach(() => vi.unstubAllGlobals());
  */
 const minimaxKeyStore = vi.hoisted(() => ({ configured: false }));
 const zaiKeyStore = vi.hoisted(() => ({ configured: false, reads: 0 }));
+const readZaiKey = vi.hoisted(() => vi.fn(async () => {
+  zaiKeyStore.reads += 1;
+  return { configured: zaiKeyStore.configured };
+}));
 vi.mock("../subscriptions/client", () => ({
   SUBSCRIPTION_REFRESH_EVENT: "iyagi-subscription-refresh",
   getMinimaxKeyStatus: async () => ({ configured: minimaxKeyStore.configured }),
-  getZaiKeyStatus: async () => { zaiKeyStore.reads += 1; return { configured: zaiKeyStore.configured }; },
+  getZaiKeyStatus: readZaiKey,
 }));
 function installTauriBridge(): () => void {
   const host = window as unknown as Record<string, unknown>;
@@ -342,21 +348,109 @@ it.each(["ko", "en"] as const)("%s 설치 확인 후 역할 검증이 부족하�
   } finally { handle.unmount(); }
 });
 
-it("stops with the installation reason when the probe does not verify the CLI", async () => {
+it.each(["ko", "en"] as const)("%s CLI 설치 확인 요청 실패를 안내하고 저장된 연결로 다시 확인한다", async language => {
+  useI18nStore.setState({ language });
   const { stub, client } = stubClient({
     runtimes: [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })],
-    installation: "timed_out",
   });
+  stub.bindingProbe.mockRejectedValueOnce(new RpcClientError("STORAGE_UNAVAILABLE", "storage offline"));
   const handle = renderUi(<QuickSetup client={client} />);
   try {
     await flushAsync();
     const codex = card(handle, "Codex");
-    click(button(codex, "missions.quickSetup.create"));
+    const create = button(codex, "missions.quickSetup.create");
+    click(create);
+    await flushAsync();
+    const alert = codex.querySelector("[role=alert]")!;
+    expect(alert.textContent).toContain(t("missions.error.code.storageUnavailable"));
+    expect(alert.textContent).toContain(language === "ko" ? "연결은 저장" : "Connection saved");
+    expect(alert.textContent).toContain(create.textContent);
+    expect(stub.templateSave).not.toHaveBeenCalled();
+    expect(create.disabled).toBe(false);
+    click(create);
+    await flushAsync();
+    const id = stub.bindingSave.mock.calls[0][0].binding.id;
+    expect(stub.bindingSave).toHaveBeenCalledTimes(1);
+    expect(stub.bindingProbe.mock.calls.map(([params]) => params.binding_id)).toEqual([id, id]);
+    expect(stub.templateSave).toHaveBeenCalledTimes(1);
+    expect(codex.querySelector("[role=alert]")).toBeNull();
+  } finally { handle.unmount(); }
+});
+
+it.each(["ko", "en"] as const)("%s CLI 설치 확인 시간 초과 후 저장된 연결로 재시도해 팀을 만든다", async language => {
+  useI18nStore.setState({ language });
+  const options = {
+    runtimes: [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })],
+    installation: "timed_out" as InstallationStatus,
+  };
+  const { stub, client } = stubClient(options);
+  const handle = renderUi(<QuickSetup client={client} />);
+  try {
+    await flushAsync();
+    const codex = card(handle, "Codex");
+    const create = button(codex, "missions.quickSetup.create");
+    click(create);
     await flushAsync();
     expect(stub.bindingProbe).toHaveBeenCalledTimes(1);
     expect(stub.templateList).not.toHaveBeenCalled();
     expect(stub.templateSave).not.toHaveBeenCalled();
-    expect(codex.querySelector("[role=alert]")?.textContent).toBe(t("missions.settings.probeStatus.timed_out"));
+    expect(codex.querySelector("[role=alert]")?.textContent).toBe(t("missions.quickSetup.probeFailed", {
+      reason: t("missions.settings.probeStatus.timed_out"), action: t("missions.quickSetup.create"),
+    }));
+    options.installation = "verified";
+    expect(create.disabled).toBe(false);
+    click(create);
+    await flushAsync();
+    const id = stub.bindingSave.mock.calls[0][0].binding.id;
+    expect(stub.bindingSave).toHaveBeenCalledTimes(1);
+    expect(stub.bindingProbe.mock.calls.map(([params]) => params.binding_id)).toEqual([id, id]);
+    expect(stub.templateSave).toHaveBeenCalledTimes(1);
+    expect(codex.querySelector("[role=alert]")).toBeNull();
+  } finally { handle.unmount(); }
+});
+
+it.each(["ko", "en"] as const)("%s CLI 탐지 실패별로 실행 경로와 재검사 방법을 안내한다", async language => {
+  useI18nStore.setState({ language });
+  const { client } = stubClient({ runtimes: [
+    detected({ runtime: "codex", installation: "failed", grade: "unverified", version: null }),
+    detected({ runtime: "claude", installation: "unrecognized_version", grade: "unverified", version: null }),
+    detected({ runtime: "opencode", installation: "not_found", program: "", version: null }),
+  ] });
+  const handle = renderUi(<QuickSetup client={client} />);
+  try {
+    await flushAsync();
+    const retry = button(handle.container, "missions.quickSetup.redetect");
+    for (const [name, action] of [
+      ["Codex", language === "ko" ? "실행 권한" : "execute permission"],
+      ["Claude Code", "--version"],
+      ["OpenCode", "PATH"],
+    ]) {
+      const group = card(handle, name);
+      const create = button(group, "missions.quickSetup.create");
+      const badge = group.querySelector(".mission-quick-setup-badge")!;
+      expect(create.disabled).toBe(true);
+      expect(badge.textContent).toContain(action);
+      expect(create.getAttribute("aria-describedby")).toBe(badge.id);
+    }
+    expect(card(handle, "OpenCode").textContent).toContain(retry.textContent);
+    expect(card(handle, "OpenCode").textContent).not.toContain(t("missions.quickSetup.opencodeManual"));
+  } finally { handle.unmount(); }
+});
+
+it("로그인 상태를 확인할 수 없으면 미로그인으로 단정하지 않고 CLI별 로그인 방법을 안내한다", async () => {
+  const { client } = stubClient({ runtimes: [
+    detected({ runtime: "codex", login: "unknown" }),
+    detected({ runtime: "claude", login: "unknown" }),
+  ] });
+  const handle = renderUi(<QuickSetup client={client} />);
+  try {
+    await flushAsync();
+    for (const [name, command] of [["Codex", "codex login"], ["Claude Code", "claude"]] as const) {
+      const login = card(handle, name).querySelector(".mission-quick-setup-login")!;
+      expect(login.textContent).toContain(t("missions.quickSetup.login.unknown"));
+      expect(login.querySelector("code")?.textContent).toBe(command);
+      if (name === "Claude Code") expect(login.textContent).toContain("/login");
+    }
   } finally { handle.unmount(); }
 });
 
@@ -387,7 +481,7 @@ it("disables creation for missing CLIs, OpenCode, and empty models while stating
 
     const claude = card(handle, "Claude Code");
     expect(claude.classList.contains("is-missing")).toBe(true);
-    expect(claude.textContent).toContain(t("missions.quickSetup.grade.not_installed"));
+    expect(claude.textContent).toContain(t("missions.quickSetup.grade.not_installed", { action: t("missions.quickSetup.redetect") }));
     expect(claude.querySelector("input")!.disabled).toBe(true);
     const missing = button(claude, "missions.quickSetup.create");
     expect(missing.disabled).toBe(true);
@@ -406,6 +500,81 @@ it("disables creation for missing CLIs, OpenCode, and empty models while stating
     expect(stub.bindingList).not.toHaveBeenCalled();
     expect(stub.bindingSave).not.toHaveBeenCalled();
   } finally { handle.unmount(); }
+});
+
+it.each(["전체 미감지", "일부 미감지"])("첫 미션에서 다시 찾기 옆에서 실행 경로 설정으로 이동한다 (%s)", async scenario => {
+  const { MissionCreate } = await import("./MissionCreate");
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  vi.spyOn(client, "runtimeDetect").mockResolvedValue({ runtimes: scenario === "전체 미감지" ? [] : [
+    detected({ runtime: "codex", installation: "verified" }),
+    detected({ runtime: "claude", installation: "not_found", program: "", version: null }),
+  ] });
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ page: "terminal", settingsGroup: null });
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await flushAsync(8);
+    const toolbar = ui.container.querySelector(".mission-quick-setup-toolbar")!;
+    const noneFound = t("missions.quickSetup.noneFound", { action: t("missions.quickSetup.redetect") });
+    expect(toolbar.textContent?.includes(noneFound)).toBe(scenario === "전체 미감지");
+    expect(toolbar.textContent).toContain(t("missions.settings.advanced"));
+    expect(button(toolbar, "missions.quickSetup.redetect").disabled).toBe(false);
+    expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=create-submit]")?.disabled).toBe(true);
+    click(button(toolbar, "missions.create.openSettings"));
+    expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "missions" });
+  } finally {
+    ui.unmount();
+    client.dispose();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it("팀이 없는 미션 생성 화면의 OpenCode 카드에서 AI 작업 설정을 연다", async () => {
+  const { MissionCreate } = await import("./MissionCreate");
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  vi.spyOn(client, "runtimeDetect").mockResolvedValue({ runtimes: [detected({ runtime: "opencode" })] });
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ page: "terminal", settingsGroup: null });
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await flushAsync(6);
+    const open = button(card(ui, "OpenCode"), "missions.create.openSettings");
+    expect(open.disabled).toBe(false);
+    click(open);
+    expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "missions" });
+  } finally {
+    ui.unmount();
+    client.dispose();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it.each([null, "gemini-test"])("Gemini CLI 설정은 동의 후 로그인 경로와 모델을 저장해 팀을 만든다 (%s)", async configured => {
+  const program = "/opt/AI Tools/bin/gemini";
+  const { client, stub } = stubClient({ runtimes: [detected({
+    runtime: "gemini", program, suggested_provider_id: "google", configured_model_id: configured,
+    version: "0.30.0", grade: "unverified", experimental_roles: allRoles, login: "unknown",
+  })] });
+  const created = vi.fn();
+  const ui = renderUi(<QuickSetup client={client} onTeamCreated={created} />);
+  try {
+    await flushAsync();
+    const gemini = card(ui, "Gemini CLI");
+    const create = button(gemini, "missions.quickSetup.create");
+    expect(create.disabled).toBe(true);
+    expect(gemini.querySelector(".mission-quick-setup-login code")?.textContent).toBe("gemini");
+    click(gemini.querySelector("[data-testid=quick-setup-experimental-consent]"));
+    click(create);
+    await flushAsync(6);
+    const saved = stub.bindingSave.mock.calls[0][0].binding;
+    expect(saved).toMatchObject({
+      runtime: "gemini", program, provider_id: "google", auth_route: "subscription",
+      model_id: configured ?? "auto", experimental_version: "0.30.0", credential_ref: null, endpoint_ref: null,
+    });
+    expect(stub.bindingProbe).toHaveBeenCalledWith({ binding_id: saved.id });
+    expect(created).toHaveBeenCalledTimes(1);
+    expect(stub.templateSave.mock.calls[0][0].template.role_bindings.map(r => r.primary_binding_id)).toEqual(allRoles.map(() => saved.id));
+  } finally { ui.unmount(); }
 });
 
 it("renders only the cards in compact mode and points OpenCode to settings", async () => {
@@ -458,7 +627,38 @@ it.each([
   } finally { handle.unmount(); }
 });
 
-it("shows a detection failure and recovers through search again", async () => {
+it("CLI 설치 후 다시 찾으면 처음 발견한 모델로 팀 만들기를 이어 간다", async () => {
+  const { stub, client } = stubClient({ runtimes: [
+    detected({ runtime: "codex", models: [{ id: "gpt-5.5", efforts: [] }], verified_roles: [...allRoles] }),
+  ] });
+  stub.runtimeDetect.mockResolvedValueOnce({ runtimes: [
+    detected({ runtime: "codex", installation: "not_found", program: "", version: null, login: "unknown" }),
+  ] });
+  const handle = renderUi(<QuickSetup client={client} compact />);
+  try {
+    await flushAsync();
+    expect(button(card(handle, "Codex"), "missions.quickSetup.create").disabled).toBe(true);
+    click(button(handle.container, "missions.quickSetup.redetect"));
+    await flushAsync();
+    const codex = card(handle, "Codex");
+    const create = button(codex, "missions.quickSetup.create");
+    expect(create.disabled).toBe(false);
+    expect(codex.querySelector<HTMLSelectElement>("[data-testid=quick-setup-model]")?.value).toBe("gpt-5.5");
+    expect(stub.bindingSave).not.toHaveBeenCalled();
+    act(() => {
+      create.click();
+      create.click();
+    });
+    expect(create.disabled).toBe(true);
+    await flushAsync();
+    expect(stub.bindingSave).toHaveBeenCalledTimes(1);
+    expect(stub.bindingSave.mock.calls[0][0].binding.model_id).toBe("gpt-5.5");
+    expect(stub.templateSave).toHaveBeenCalledTimes(1);
+  } finally { handle.unmount(); }
+});
+
+it.each(["ko", "en"] as const)("%s shows a detection failure and recovers through search again", async language => {
+  useI18nStore.setState({ language });
   const { stub, client } = stubClient({ runtimes: [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })] });
   stub.runtimeDetect.mockRejectedValueOnce(new Error("daemon unavailable"));
   const handle = renderUi(<QuickSetup client={client} />);
@@ -466,16 +666,20 @@ it("shows a detection failure and recovers through search again", async () => {
     expect(handle.container.textContent).toContain(t("missions.quickSetup.detecting"));
     expect(button(handle.container, "missions.quickSetup.redetect").disabled).toBe(true);
     await flushAsync();
-    expect(handle.container.querySelector("[role=alert]")?.textContent).toBe(t("missions.quickSetup.detectFailed", { error: "daemon unavailable" }));
+    const alert = handle.container.querySelector("[role=alert]")!;
+    expect(alert.textContent).toContain("daemon unavailable");
+    expect(alert.textContent).toContain(t("missions.quickSetup.redetect"));
     expect(handle.container.querySelector(".mission-quick-setup-toolbar [role=status]")).toBeNull();
     expect(handle.container.querySelector("[role=group]")).toBeNull();
     expect(handle.container.textContent).not.toContain(t("missions.quickSetup.detecting"));
     const retry = button(handle.container, "missions.quickSetup.redetect");
     expect(retry.disabled).toBe(false);
+    expect(document.getElementById(retry.getAttribute("aria-describedby") ?? "")).toBe(alert);
     click(retry);
     await flushAsync();
     expect(stub.runtimeDetect).toHaveBeenCalledTimes(2);
     expect(handle.container.querySelector("[role=alert]")).toBeNull();
+    expect(retry.hasAttribute("aria-describedby")).toBe(false);
     expect(card(handle, "Codex").textContent).toContain(t("missions.quickSetup.grade.verified"));
   } finally { handle.unmount(); }
 });
@@ -740,6 +944,67 @@ it("Z.ai 경로는 Claude Code 옆의 별도 카드로 서고, 출시 증거 없
   } finally { handle.unmount(); }
 });
 
+it.each([
+  { language: "ko", compact: true, name: "Claude Code · Z.ai Coding Plan" },
+  { language: "en", compact: false, name: "Claude Code · MiniMax M Plan" },
+] as const)("키가 없는 $name 카드에서 연동 설정을 열고 등록 후 바로 가기를 숨긴다", async ({ language, compact, name }) => {
+  useI18nStore.setState({ language });
+  const previous = useWorkbenchStore.getState();
+  const missionCreate = compact ? { kind: "mission-create" as const, goal: "첫 작업" } : null;
+  useWorkbenchStore.setState({ page: compact ? "terminal" : "settings", settingsGroup: compact ? null : "missions", missionCreate });
+  const removeBridge = installTauriBridge();
+  zaiKeyStore.configured = minimaxKeyStore.configured = false;
+  const { client, stub } = stubClient({ runtimes: [
+    detected({ runtime: "claude", experimental_roles: [...allRoles],
+      alt_models: [{ provider_id: "minimax-m-plan", models: [{ id: "MiniMax-M4[1m]", efforts: [] }] }] }),
+  ] });
+  const handle = renderUi(<QuickSetup client={client} compact={compact} />);
+  try {
+    await flushAsync();
+    const shortcut = (root: HTMLElement) => [...root.querySelectorAll("button")].find(node => node.textContent?.includes(t("settings.integrations")));
+    const provider = card(handle, name);
+    expect(shortcut(card(handle, "Claude Code"))).toBeUndefined();
+    expect(shortcut(provider)?.textContent).toContain(t("missions.create.openSettings"));
+    click(shortcut(provider)!);
+    expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "integrations", missionCreate });
+    expect(stub.bindingList).not.toHaveBeenCalled();
+    zaiKeyStore.configured = minimaxKeyStore.configured = true;
+    window.dispatchEvent(new Event("iyagi-subscription-refresh"));
+    await flushAsync();
+    expect(shortcut(provider)).toBeUndefined();
+  } finally {
+    handle.unmount();
+    removeBridge();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it.each(["키 없음", "오류"])("다시 찾기로 확인한 Z.ai 연결을 늦은 첫 조회가 덮지 않는다 (%s)", async outcome => {
+  let finish!: () => void;
+  readZaiKey.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = () => outcome === "오류" ? reject(new Error("offline")) : resolve({ configured: false });
+  })).mockResolvedValueOnce({ configured: true });
+  const removeBridge = installTauriBridge();
+  const { client } = stubClient({ runtimes: [
+    detected({ runtime: "claude", experimental_roles: [...allRoles],
+      alt_models: [{ provider_id: "zai-coding-plan", models: [{ id: "glm-5.3", efforts: [] }] }] }),
+  ] });
+  const handle = renderUi(<QuickSetup client={client} compact />);
+  try {
+    await flushAsync();
+    const zai = () => card(handle, "Claude Code · Z.ai Coding Plan");
+    expect(zai().textContent).toContain(t("missions.quickSetup.zaiKey.unknown"));
+    click(button(handle.container, "missions.quickSetup.redetect"));
+    await flushAsync();
+    expect(zai().textContent).toContain(t("missions.quickSetup.zaiKey.found"));
+    click(zai().querySelector("[data-testid=quick-setup-experimental-consent]")!);
+    expect(button(zai(), "missions.quickSetup.create").disabled).toBe(false);
+    await act(async () => finish());
+    expect(zai().textContent).toContain(t("missions.quickSetup.zaiKey.found"));
+    expect(button(zai(), "missions.quickSetup.create").disabled).toBe(false);
+  } finally { removeBridge(); handle.unmount(); }
+});
+
 it("Z.ai 키가 없으면 카드가 이유를 말하며 잠기고, 키를 등록하면 그 자리에서 풀린다", async () => {
   zaiKeyStore.configured = false;
   zaiKeyStore.reads = 0;
@@ -807,7 +1072,8 @@ it("MiniMax 카드는 지원하는 데몬에서만 나오고, 제 키가 있을 
   zaiKeyStore.configured = true;
   minimaxKeyStore.configured = false;
   const removeBridge = installTauriBridge();
-  const row = (minimax: boolean) => detected({ runtime: "claude", version: "2.1.277", configured_model_id: "MiniMax-M4[1m]", experimental_roles: [...allRoles],
+  const program = "/opt/Claude Code/bin/claude";
+  const row = (minimax: boolean) => detected({ runtime: "claude", program, version: "2.1.277", configured_model_id: "MiniMax-M4[1m]", experimental_roles: [...allRoles],
     models: [{ id: "opus", efforts: [] }],
     alt_models: minimax ? [{ provider_id: "minimax-m-plan", models: ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"].map(id => ({ id, efforts: [] })) }] : [] });
   const old = renderUi(<QuickSetup client={stubClient({ runtimes: [row(false)] }).client} />);
@@ -835,7 +1101,7 @@ it("MiniMax 카드는 지원하는 데몬에서만 나오고, 제 키가 있을 
     click(minimax.querySelector("[data-testid=quick-setup-experimental-consent]")!);
     click(button(minimax, "missions.quickSetup.create"));
     await flushAsync();
-    expect(stub.bindingSave.mock.calls[0][0].binding).toMatchObject({ runtime: "claude", provider_id: "minimax-m-plan", model_id: "MiniMax-M4[1m]",
+    expect(stub.bindingSave.mock.calls[0][0].binding).toMatchObject({ runtime: "claude", program, provider_id: "minimax-m-plan", model_id: "MiniMax-M4[1m]",
       auth_route: "subscription", credential_ref: null, endpoint_ref: null, experimental_version: "2.1.277" });
   } finally { removeBridge(); handle.unmount(); }
 });

@@ -49,6 +49,78 @@ function newMock() {
   return { client, drain };
 }
 
+describe("browser terminal summaries", () => {
+  it("shares the hourly budget between scheduled and manual previews and stops the timer", async () => {
+    vi.useFakeTimers();
+    const { client, drain } = newMock();
+    try {
+      const id = (await client.workloadLaunch(shellLaunch("timer"))).session_id!;
+      const config = { enabled: true, interval_min: 1, max_calls_per_hour: 1 };
+      await client.summarySet(id, true);
+      await expect(client.summaryConfigSet({ ...config, interval_min: 0 })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await client.summaryConfigSet(config);
+      expect(await client.summaryConfigGet()).toEqual(config);
+      vi.advanceTimersByTime(60_000);
+      drain();
+      const first = (await client.summaryList()).items[0];
+      expect(first.summary).not.toBe("");
+      await client.summaryConfigSet({ ...config, enabled: false });
+      client.emitProgramOutput(id, utf8("new"));
+      expect(await client.summaryRunNow(id)).toMatchObject({ error: "hourly summary call limit reached", source_seq: first.source_seq });
+      vi.advanceTimersByTime(3_600_000);
+      expect((await client.summaryList()).items[0].source_seq).toBe(first.source_seq);
+      expect((await client.summaryRunNow(id)).source_seq).not.toBe(first.source_seq);
+    } finally {
+      client.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("summarizes only enabled sessions and marks new output stale without exposing it", async () => {
+    const { client, drain } = newMock();
+    const a = (await client.workloadLaunch(shellLaunch("a"))).session_id!;
+    const b = (await client.workloadLaunch(shellLaunch("b"))).session_id!;
+    const updates: string[] = [];
+    client.events.subscribe(event => {
+      if (event.kind === "summary.updated") updates.push(event.payload.record.session_id);
+    });
+    expect((await client.summaryList({ session_ids: [a] })).items).toMatchObject([{ session_id: a, enabled: false, status: "idle" }]);
+    await client.summarySet(a, true);
+    await expect(client.summaryRunNow(b)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    const first = await client.summaryRunNow(a);
+    expect(first.summary).not.toBe("");
+    expect(await client.summaryRunNow(a)).toEqual(first);
+    drain();
+    expect(updates).toEqual([a, a]);
+    client.emitProgramOutput(a, utf8("private text"));
+    expect((await client.summaryList()).items).toMatchObject([{ session_id: a, stale: true }]);
+    const next = await client.summaryRunNow(a);
+    expect(next.source_seq).not.toBe(first.source_seq);
+    expect(next.stale).toBe(false);
+    expect(next.summary).not.toContain("private text");
+    await client.summarySet(a, false);
+    await expect(client.summaryRunNow(a)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    client.dispose();
+  });
+});
+
+describe("mock schedule creation", () => {
+  it("stores only integer milliseconds within the next 365 days", async () => {
+    const now = Date.parse("2026-11-01T01:30:00-04:00");
+    const client = new MockDaemonClient({ resourceIntervalMs: 0, monotonicNow: () => now });
+    const session = await client.workloadLaunch(shellLaunch("scheduled"));
+    const create = (fire_at_ms: number) =>
+      client.scheduleCreate({ session_id: session.session_id!, command: "true", fire_at_ms });
+    const last = now + 365 * 86_400_000;
+    for (const time of [now, last + 1, NaN, now + 1.5]) {
+      await expect(create(time)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
+    await create(now + 1);
+    await create(last);
+    expect((await client.scheduleList()).map(row => row.fire_at_ms)).toEqual([now + 1, last]);
+  });
+});
+
 describe("mock schedule pages", () => {
   it("uses 50 rows per explicit page while preserving the legacy limit", async () => {
     const { client } = newMock();
@@ -624,7 +696,7 @@ describe("MockDaemonClient runtime.detect", () => {
     const { client } = newMock();
     const before = await client.bindingList();
     const first = await client.runtimeDetect();
-    expect(first.runtimes.map((r) => r.runtime)).toEqual(["codex", "claude", "opencode"]);
+    expect(first.runtimes.map((r) => r.runtime)).toEqual(["codex", "claude", "opencode", "gemini"]);
     expect(first.runtimes[0]).toMatchObject({
       program: "/opt/homebrew/bin/codex",
       version: "0.154.0",
@@ -831,6 +903,42 @@ function shellLaunch(requestId: string): LaunchRequest {
 }
 
 describe("MockDaemonClient automation.update", () => {
+  it.each([
+    ["Review\nsecond line", "Review\nsecond line"],
+    ["Review\nAPI_KEY=fixture", "[redacted]"],
+  ])("preserves line breaks but still masks sensitive goals (%#)", async (goal, expected) => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("goal"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const rule = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "manual_context" },
+      text: "", writer: { goal }, protected: true, submit: true, pause_on_user_input: true,
+    } });
+    await expect(client.automationContext({
+      action: "preview", rule_id: rule.rule_id, revision: rule.rule_revision!, session_id: rule.targets[0].session_id,
+      documents: [], files: [], input_rate: 1, output_rate: 4, output: false,
+    })).resolves.toMatchObject({ kind: "preview", user: expected });
+  });
+
+  it("previews only the chosen editor snapshot and masks or rejects unsafe content", async () => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("editor"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const rule = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "manual_context" },
+      text: "", writer: { goal: "Review" }, protected: true, submit: true, pause_on_user_input: true,
+    } });
+    const preview = (name: string, text: string) => client.automationContext({
+      action: "preview", rule_id: rule.rule_id, revision: rule.rule_revision!, session_id: rule.targets[0].session_id,
+      documents: [], files: [], input_rate: 1, output_rate: 4, output: false, editor: { name, text },
+    });
+    expect(await preview("A.txt", "first\nedit")).toMatchObject({ user: "Review\n\n--- editor: A.txt ---\nfirst\nedit" });
+    expect(await preview("B.txt", "API_KEY=fixture")).toMatchObject({
+      user: "Review\n\n--- editor: B.txt ---\n[redacted]", sources: [{ masked: true, label: "editor: B.txt" }],
+    });
+    await expect(preview("C.txt", "한".repeat(2731))).rejects.toMatchObject({ details: { reason_code: "context_limit" } });
+  });
+
   it("decodes one bounded UTF-8 tail and reuses it until the next output", async () => {
     const { client } = newMock();
     await client.workloadLaunch(shellLaunch("scrollback"));

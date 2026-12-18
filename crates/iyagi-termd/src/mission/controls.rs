@@ -14,14 +14,111 @@ use term_contracts::{
         MissionErrorCode, MissionRpcError,
     },
 };
-use term_storage::mission::types::ApplyMode;
+use term_storage::mission::types::{ApplyMode, MissionStoreError};
 
 fn invalid(message: &str) -> MissionRpcError {
     MissionRpcError::new(MissionErrorCode::InvalidState, message)
 }
 impl MissionService {
+    // A repository switch is a standalone CAS. Never rebase an existing run,
+    // move private refs, or silently migrate repository-scoped commands.
+    fn change_draft_repository(
+        &self,
+        params: &MissionPolicyUpdateParams,
+        target: &DraftRepositoryChange,
+    ) -> Result<Handled, MissionRpcError> {
+        let mut snapshot = self
+            .storage
+            .mission_snapshot(&params.mission_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| MissionRpcError::new(MissionErrorCode::NotFound, "mission not found"))?;
+        let denied = || {
+            Self::with_reason(
+                invalid("repository changes require an untouched draft with unchanged policy"),
+                "repository_change_blocked",
+            )
+        };
+        let Some(Entity::Mission(mut mission)) = snapshot.entities.pop() else {
+            return Err(denied());
+        };
+        if mission.revision != params.expected_revision {
+            return Err(Self::store_error(MissionStoreError::RevisionConflict {
+                expected_revision: params.expected_revision.get(),
+                current_revision: mission.revision.get(),
+            }));
+        }
+        if !snapshot.entities.is_empty()
+            || mission.state != MissionState::Draft
+            || mission.phase != Phase::Planning
+            || mission.archived_at.is_some()
+            || mission.follow_up_of.is_some()
+            || mission.base_snapshot.is_some()
+            || mission.candidate_id.is_some()
+            || mission.plan_revision != 0
+            || mission.automatic_start_count != 0
+            || !mission.role_instructions.is_empty()
+            || mission.policy != params.policy
+            || mission.role_bindings != params.role_bindings
+        {
+            return Err(denied());
+        }
+        let path = std::path::Path::new(&target.canonical_path);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(Self::with_reason(
+                MissionRpcError::new(
+                    MissionErrorCode::InvalidArgument,
+                    "expected an absolute repository directory",
+                ),
+                "path_not_accessible",
+            ));
+        }
+        let inspected = self.inspect_repository(&target.canonical_path)?;
+        if !inspected.clean {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::DirtyWorktree,
+                "target worktree is dirty",
+            ));
+        }
+        if inspected.canonical_path != target.canonical_path
+            || inspected.repository_id != target.repository_id
+            || inspected.head_oid != target.head_oid
+            || inspected.canonical_path == mission.repository_path
+        {
+            return Err(Self::with_reason(
+                invalid("inspect the new repository again"),
+                "repository_target_changed",
+            ));
+        }
+        if inspected.repository_id != mission.repository_id
+            && (!mission.policy.allowed_verification_ids.is_empty()
+                || mission
+                    .requirements
+                    .iter()
+                    .any(|r| !r.verification_ids.is_empty()))
+        {
+            return Err(Self::with_reason(
+                invalid("verification commands belong to the original repository"),
+                "repository_verification_bound",
+            ));
+        }
+        mission.repository_path = inspected.canonical_path;
+        mission.repository_id = inspected.repository_id;
+        mission.base_oid = inspected.head_oid;
+        self.apply_user_configuration(
+            methods::MISSION_POLICY_UPDATE,
+            params.request_id.clone(),
+            params.expected_revision.get(),
+            serde_json::to_value(params).expect("policy params"),
+            *mission,
+            vec![],
+        )
+    }
+
     pub(super) fn policy_update(&self, params: &Value) -> Result<Handled, MissionRpcError> {
         let params: MissionPolicyUpdateParams = Self::parse(params)?;
+        if let Some(target) = &params.repository_change {
+            return self.change_draft_repository(&params, target);
+        }
         let snapshot = workflow::load_entities(&self.storage, &params.mission_id)?;
         let mut mission = snapshot.mission;
         if !matches!(
@@ -34,10 +131,7 @@ impl MissionService {
         }
         validate_policy(&params.policy, &self.ceiling)?;
         validate_role_bindings(&params.role_bindings, &params.policy)?;
-        let mut roles = HashSet::new();
-        if params.role_bindings.iter().any(|r| !roles.insert(r.role)) {
-            return Err(invalid("role bindings must be unique"));
-        }
+        let roles: HashSet<_> = params.role_bindings.iter().map(|r| r.role).collect();
         if mission.state != MissionState::Draft
             && (!roles.contains(&Role::Lead)
                 || !roles.contains(&Role::Builder)

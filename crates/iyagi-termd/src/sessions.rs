@@ -1711,6 +1711,9 @@ pub(crate) fn read_journal_range(
             .unwrap_or_else(|p| p.into_inner())
             .range(..=from)
             .next_back()
+            // 재개 지점까지 체크포인트가 채워지지 않았다면 한 창으로는
+            // 요청 범위에 닿지 못할 수 있다. 아래 연속 스캔을 사용한다.
+            .filter(|(seq, _)| from - **seq < RANGE_CHECKPOINT_EVERY)
             .map(|(seq, cursor)| (*seq, *cursor));
         if let Some((checkpoint_seq, checkpoint_cursor)) = checkpoint {
             // 창 상한은 "체크포인트→from 사이 스킵(≤63) + 배달 창(64)".
@@ -1884,6 +1887,14 @@ impl SyncStream {
     /// never stalls the CLI (02 §8.3).
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.inner.set_read_timeout(timeout)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read_buffered(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.set_nonblocking(true)?;
+        let result = self.inner.read(buf);
+        self.inner.set_nonblocking(false)?;
+        result
     }
 }
 
@@ -2722,6 +2733,21 @@ mod range_tests {
             .into_iter()
             .map(|r| r.seq)
             .collect()
+    }
+
+    #[test]
+    fn distant_resume_returns_the_requested_records_on_first_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = journal_with(dir.path(), 1000);
+        let offsets = Mutex::new(std::collections::BTreeMap::new());
+        read_journal_range(&path, &legacy(), 1, 64, &offsets).unwrap();
+
+        let resumed: Vec<_> = read_journal_range(&path, &legacy(), 900, 920, &offsets)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(resumed, replay_all(&path, 900, 920));
     }
 
     #[test]

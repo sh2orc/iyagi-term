@@ -7,10 +7,11 @@
  * 최신 상태를 확인할 수 없다는 안내를 함께 보여 준다.
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useI18n } from "../../i18n";
 import { createVisibleTicker } from "../visibleTicker";
+import { numberDuplicateLabels } from "../terminal/numberDuplicateLabels";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import type { DaemonClient } from "../daemon/client";
 import { useScheduleStore } from "./scheduleStore";
@@ -44,6 +45,18 @@ function quickTime(offset: number): { value: string; instant: number } {
   return { value: toLocalInputValue(instant), instant };
 }
 
+function validCommand(command: string): boolean {
+  return command !== "" && !command.includes("\0") && utf8ByteLength(command) <= COMMAND_MAX_BYTES;
+}
+
+function timeErrorKey(fireAt: number) {
+  const now = Date.now();
+  if (Number.isNaN(fireAt)) return "schedule.error.invalidTime";
+  if (fireAt <= now) return "schedule.error.past";
+  if (fireAt - now > MAX_HORIZON_MS) return "schedule.error.tooFar";
+  return null;
+}
+
 export interface ScheduleDialogProps {
   /** 트리거가 된 pane(패널 메뉴) — 기본 대상. 없으면 활성 pane. */
   leafId?: string;
@@ -75,9 +88,27 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
   const client = props.client !== undefined ? props.client : (getManagedRunDeps()?.client ?? null);
 
   const [command, setCommand] = useState("");
+  const commandInput = useRef<HTMLInputElement>(null);
   const commandRevision = useRef(0);
   const [time, setTime] = useState<{ value: string; instant: number | null }>(() => quickTime(DEFAULT_LEAD_MS));
-  const [error, setError] = useState<string | null>(null);
+  const timeInput = useRef<HTMLInputElement>(null);
+  const errorId = useId();
+  const emptyId = useId();
+  const empty = client && loaded && !loadError && !pageLoading && items.length === 0;
+  const [error, setError] = useState<string | { field: "time" | "command"; message: string } | null>(null);
+  const fieldError = typeof error === "object" ? error : null;
+  const timeError = fieldError?.field === "time";
+  const commandError = fieldError?.field === "command";
+  useEffect(() => {
+    if (fieldError) (fieldError.field === "time" ? timeInput : commandInput).current?.focus();
+  }, [fieldError]);
+  const changeTime = (next: typeof time) => {
+    setTime(next);
+    if (timeError) {
+      const issue = timeErrorKey(next.instant ?? fromLocalInputValue(next.value));
+      setError(issue ? { field: "time", message: t(issue) } : null);
+    }
+  };
   const [busy, setBusy] = useState(false);
   const submittingRef = useRef(false);
   const cancelingRef = useRef(new Set<string>());
@@ -88,7 +119,8 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
     () => Object.values(panes).filter((pane): pane is PaneMeta & { sessionId: string } => pane.sessionId != null),
     [panes],
   );
-  const [targetSession, setTargetSession] = useState(() => {
+  const targetInput = useRef<HTMLSelectElement>(null);
+  const [selectedSession, setSelectedSession] = useState(() => {
     const preferred = props.leafId ?? focusedLeafId;
     return (
       targets.find((pane) => pane.leafId === preferred)?.sessionId
@@ -96,17 +128,18 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       ?? ""
     );
   });
+  const needsTerminal = empty && !pageCursor && targets.length === 0;
 
-  // 열려 있는 동안 대상 목록이 바뀌면(pane 닫힘·분할) 선택을 살아 있는 것으로 맞춘다.
+  // 처음 열린 터미널만 자동 선택한다. 창이 닫히거나 같은 창의 세션이 교체돼도
+  // 작성하던 명령을 다른 세션으로 넘기지 않는다.
   useEffect(() => {
-    if (targets.length === 0) {
-      if (targetSession !== "") setTargetSession("");
-      return;
-    }
-    if (!targets.some((pane) => pane.sessionId === targetSession)) {
-      setTargetSession(targets[0].sessionId);
-    }
-  }, [targets, targetSession]);
+    if (!selectedSession && targets.length) setSelectedSession(targets[0].sessionId);
+  }, [targets, selectedSession]);
+  const targetSession = useMemo(
+    () => targets.some(pane => pane.sessionId === selectedSession) ? selectedSession : "",
+    [targets, selectedSession],
+  );
+  const reselectTarget = !targetSession && targets.length > 0;
 
   useEffect(() => {
     if (client) void firstPage(client);
@@ -115,27 +148,20 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
   const submit = useCallback(() => {
     if (busy || submittingRef.current || !client) return;
     if (targetSession === "") {
-      setError(t("schedule.target.none"));
+      if (reselectTarget) targetInput.current?.focus();
+      else setError(t("schedule.target.none"));
       return;
     }
-    if (command === "" || command.includes("\0") || utf8ByteLength(command) > COMMAND_MAX_BYTES) {
-      setError(t("schedule.error.command"));
+    if (!validCommand(command)) {
+      setError({ field: "command", message: t("schedule.error.command") });
       return;
     }
     // 퀵칩은 실제 시각을 기억한다. 서머타임 종료 때는 같은 로컬 시각이 두 번
     // 나타나므로 문자열을 다시 파싱하면 1시간 앞선 시각으로 바뀔 수 있다.
     const fireAt = time.instant ?? fromLocalInputValue(time.value);
-    const now = Date.now();
-    if (Number.isNaN(fireAt)) {
-      setError(t("schedule.error.invalidTime"));
-      return;
-    }
-    if (fireAt <= now) {
-      setError(t("schedule.error.past"));
-      return;
-    }
-    if (fireAt - now > MAX_HORIZON_MS) {
-      setError(t("schedule.error.tooFar"));
+    const issue = timeErrorKey(fireAt);
+    if (issue) {
+      setError({ field: "time", message: t(issue) });
       return;
     }
     submittingRef.current = true;
@@ -157,7 +183,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
         setBusy(false);
       }
     })();
-  }, [busy, client, command, firstPage, t, targetSession, time]);
+  }, [busy, client, command, firstPage, reselectTarget, t, targetSession, time]);
 
   const cancel = useCallback(
     (scheduleId: string) => {
@@ -189,16 +215,28 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
     [items],
   );
 
-  const paneTitleFor = useCallback(
-    (sessionId: string): string => {
-      const pane = targets.find((candidate) => candidate.sessionId === sessionId);
-      if (!pane) return sessionId.slice(0, 8);
-      return pane.terminalTitle ?? pane.title;
-    },
-    [targets],
-  );
+  const targetTitles = useMemo(() => {
+    const titles = new Map<string, string>();
+    // 같은 세션을 여러 창에서 볼 때는 기존처럼 첫 번째 창의 이름을 표시한다.
+    for (const { sessionId, terminalTitle, title } of targets) {
+      if (!titles.has(sessionId)) titles.set(sessionId, terminalTitle ?? title);
+    }
+    return numberDuplicateLabels(titles);
+  }, [targets]);
+  const paneTitleFor = useCallback((sessionId: string) =>
+    targetTitles.get(sessionId) ?? sessionId.slice(0, 8), [targetTitles]);
 
-  // 명령을 입력할 때마다 완료 기록의 대상 창을 다시 찾지 않는다.
+  // 명령을 입력할 때마다 대기·완료 목록의 대상 창을 다시 찾지 않는다.
+  const pendingRows = useMemo(() => pending.map((item) => (
+    <ScheduleRow
+      key={item.schedule_id}
+      item={item}
+      paneTitle={paneTitleFor(item.session_id)}
+      onCancel={item.status === "pending" ? cancel : null}
+      canceling={canceling.has(item.schedule_id)}
+    />
+  )), [pending, paneTitleFor, cancel, canceling]);
+
   const history = useMemo(() => items
     .filter((item) => item.status !== "pending" && item.status !== "firing")
     .map((item) => (
@@ -224,15 +262,16 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       <label className="schedule-field">
         <span>{t("schedule.target")}</span>
         <select
+          ref={targetInput}
           value={targetSession}
-          onChange={(e) => setTargetSession(e.target.value)}
+          onChange={(e) => setSelectedSession(e.target.value)}
           disabled={targets.length === 0}
           aria-label={t("schedule.target")}
         >
-          {targets.length === 0 ? <option value="">{t("schedule.target.none")}</option> : null}
-          {targets.map((pane) => (
-            <option key={pane.sessionId} value={pane.sessionId}>
-              {pane.terminalTitle ?? pane.title}
+          {!targetSession && <option value="" disabled>{t(reselectTarget ? "schedule.target.reselect" : "schedule.target.none")}</option>}
+          {[...targetTitles].map(([sessionId, title]) => (
+            <option key={sessionId} value={sessionId}>
+              {title}
             </option>
           ))}
         </select>
@@ -242,16 +281,20 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
         <span>{t("schedule.command")}</span>
         <input
           className="palette-input"
+          ref={commandInput}
           autoFocus
           value={command}
           placeholder={t("schedule.command.placeholder")}
           aria-label={t("schedule.command")}
+          aria-invalid={commandError || undefined}
+          aria-describedby={commandError ? errorId : needsTerminal ? emptyId : undefined}
           onChange={(e) => {
             commandRevision.current += 1;
             setCommand(e.target.value);
+            if (commandError && validCommand(e.target.value)) setError(null);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") submit();
+            if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) submit();
           }}
         />
         <small className="muted">{t("schedule.command.hint")}</small>
@@ -260,11 +303,14 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       <label className="schedule-field">
         <span>{t("schedule.time")}</span>
         <input
+          ref={timeInput}
           type="datetime-local"
           step={1}
           value={time.value}
           aria-label={t("schedule.time")}
-          onChange={(e) => setTime({ value: e.target.value, instant: null })}
+          aria-invalid={timeError ? true : undefined}
+          aria-describedby={timeError ? errorId : undefined}
+          onChange={(e) => changeTime({ value: e.target.value, instant: null })}
         />
       </label>
       <div className="schedule-quick" role="group" aria-label={t("schedule.time")}>
@@ -272,7 +318,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
           <button
             key={key}
             type="button"
-            onClick={() => setTime(quickTime(offset))}
+            onClick={() => changeTime(quickTime(offset))}
           >
             {t(key)}
           </button>
@@ -287,7 +333,9 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
           {t("schedule.submit")}
         </button>
       </div>
-      {error ? <p className="muted" role="alert">{error}</p> : null}
+      {error ? <p className="muted" role="alert" id={fieldError ? errorId : undefined}>
+        {typeof error === "string" ? error : error.message}
+      </p> : null}
 
       <h3>{t("schedule.list.title")}</h3>
       {loaded && !loadError && !paginationSupported ? <p className="muted">{t("schedule.list.limit")}</p> : null}
@@ -297,23 +345,17 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
           {client ? <button type="button" disabled={pageLoading} onClick={() => void retry(client)}>{t("schedule.list.retry")}</button> : null}
         </p>
       ) : null}
-      {loaded && !loadError && client && pending.length === 0 && history.length === 0 ? (
-        <p className="muted">{t(pageCursor ? "schedule.list.emptyPage" : "schedule.list.empty")}</p>
+      {client && pageLoading ? (
+        <p className="muted" role="status">{t("agentSessions.loading")}</p>
+      ) : empty ? (
+        <p id={emptyId} className="muted" role="status">
+          {t(pageCursor ? "schedule.list.emptyPage" : needsTerminal ? "schedule.list.noTarget" : "schedule.list.empty")}
+        </p>
       ) : null}
-      {pending.length > 0 ? (
+      {pendingRows.length > 0 ? (
         <>
           <h4>{t("schedule.list.pending")}</h4>
-          <ul className="schedule-list">
-            {pending.map((item) => (
-              <ScheduleRow
-                key={item.schedule_id}
-                item={item}
-                paneTitle={paneTitleFor(item.session_id)}
-                onCancel={item.status === "pending" ? cancel : null}
-                canceling={canceling.has(item.schedule_id)}
-              />
-            ))}
-          </ul>
+          <ul className="schedule-list">{pendingRows}</ul>
         </>
       ) : null}
       {history.length > 0 ? (
@@ -358,6 +400,7 @@ const ScheduleRow = memo(function ScheduleRow(props: {
   const { t, language } = useI18n();
   const item = props.item;
   const pending = item.status === "pending" || item.status === "firing";
+  const firedAt = item.status === "fired" && item.fired_at_ms != null ? new Date(item.fired_at_ms) : null;
   return (
     <li className={`schedule-row schedule-${item.status}`}>
       <span className="schedule-status" data-status={item.status}>{t(scheduleStatusKey(item.status, item.reason_code))}</span>
@@ -368,8 +411,10 @@ const ScheduleRow = memo(function ScheduleRow(props: {
       ) : item.status === "fired" ? null : (
         <span className="schedule-when">{scheduleReasonText(item.reason_code, t) ?? ""}</span>
       )}
-      {item.status === "fired" && item.fired_at_ms != null ? (
-        <span className="schedule-when">{new Date(item.fired_at_ms).toLocaleTimeString(language)}</span>
+      {firedAt ? (
+        <span className="schedule-when">
+          {firedAt.toLocaleDateString(language)} <br />{firedAt.toLocaleTimeString(language)}
+        </span>
       ) : null}
       {props.onCancel ? (
         <button type="button" className="schedule-cancel" onClick={() => props.onCancel?.(item.schedule_id)} disabled={props.canceling}>

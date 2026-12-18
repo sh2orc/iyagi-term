@@ -103,7 +103,7 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
         &daemon.state,
         &AutomationAiSetParams {
             base_url: format!("http://{address}/v1"),
-            model: "summary-test".into(),
+            model: "openai/o3-mini".into(),
             api_key: None,
             label: None,
             mode: None,
@@ -149,6 +149,10 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
     assert!(record.suggested_input.is_some());
     let request = server.join().unwrap();
     let request = String::from_utf8_lossy(&request);
+    let body: serde_json::Value =
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["max_completion_tokens"], 4096);
+    assert!(body.get("max_tokens").is_none());
     assert!(request.contains("ready"));
     assert!(
         !request.contains(secret),
@@ -669,6 +673,18 @@ fn profile_history_synthetic_capture_import_replay_is_private_and_read_only() {
     assert_eq!(ranking.prior_stats[1].quality.verification_bps, Some(10000));
     assert_eq!(ranking.prior_stats[0].quality.score_bps, Some(2000));
     assert_eq!(report.replay.calibrated_v3.admitted, 8);
+    for option in ["--cpu-slots", "--concurrency"] {
+        let failed = cmd()
+            .args(["capture-replay", "--input"])
+            .arg(&path)
+            .args([option, "0"])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains(option), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
     let cli = cmd()
         .args(["capture-replay", "--input"])
         .arg(&path)

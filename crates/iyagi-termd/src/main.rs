@@ -403,6 +403,10 @@ fn run_service(command: ServiceCommand) -> i32 {
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Keep a supervised daemon running even when there are no clients or workloads.
+    #[arg(long)]
+    no_idle_exit: bool,
+
     /// Run as the gated launch helper (spec 02-runner §3).
     #[arg(long, num_args = 2, value_names = ["ENDPOINT", "NONCE"])]
     launch_helper: Option<Vec<String>>,
@@ -890,7 +894,7 @@ fn main() {
         .expect("tokio runtime");
 
     let code = match iyagi_termd_lib::Daemon::start(data_dir, runtime.handle().clone()) {
-        Ok(daemon) => runtime.block_on(daemon.run()),
+        Ok(daemon) => runtime.block_on(daemon.run_with_idle_exit(!cli.no_idle_exit)),
         Err(code) => code,
     };
     // Storage cleanup (writer thread join) happens on drop; force it before

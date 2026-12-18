@@ -156,6 +156,16 @@ export interface CapabilityGate {
  * 오직 실제 capabilities 데이터에서만 판정한다.
  */
 export function capabilityGate(policy: PolicyCapsLike, capabilities: Capabilities): CapabilityGate {
+  // LaunchPolicy.pids_max는 비워 두거나 양의 u32로 보내야 한다. 관측 모드에도 같은 형식이 필요하다.
+  const max = 0xffff_ffff;
+  const pids = policy.pidsMax;
+  if (pids != null && (!Number.isInteger(pids) || pids < 1 || pids > max)) {
+    return {
+      blocked: true,
+      message: t("summary.invalidRange", { label: LIMIT_LABELS.pids_max, max }),
+      blockedLimits: [],
+    };
+  }
   const realities = limitRealities(policy, capabilities);
   const blockedLimits = realities.filter((r) => r.blocking);
   if (blockedLimits.length === 0) return { blocked: false, message: null, blockedLimits: [] };

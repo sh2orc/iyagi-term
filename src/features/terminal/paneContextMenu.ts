@@ -17,6 +17,7 @@ import type { MissionEntryState } from "../missions/capability";
 import { t } from "../../i18n";
 import { shortcutHint, type Platform, type ShortcutAction, type ShortcutOverrides } from "./shortcuts";
 import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "./zoom";
+import { MAX_PANES_PER_TAB } from "./splitTree";
 
 export type PaneMenuAction =
   | "open-link"
@@ -112,6 +113,7 @@ export interface PaneMenuContext {
   canDetach: boolean;
   /** 옮겨 갈 다른 터미널 탭이 있는가. */
   canMoveToTab: boolean;
+  moveTargetsFull?: boolean;
   /** 이 pane의 현재 글꼴 크기. */
   fontSize: number;
   /** 사용자 기본 글꼴 크기(되돌리기 목표). */
@@ -209,7 +211,10 @@ export function buildPaneMenu(ctx: PaneMenuContext): ContextMenuEntry[] {
   // 숨기지 않고 흐리게 남긴다(메뉴 모양은 상황에 따라 바뀌지 않는다).
   sections.push([
     item("detach", "detach", { disabled: !ctx.canDetach }),
-    item("move-to", "moveTo", { disabled: !ctx.canMoveToTab }),
+    item("move-to", "moveTo", {
+      disabled: !ctx.canMoveToTab,
+      detail: ctx.moveTargetsFull ? t("moveTarget.full", { max: MAX_PANES_PER_TAB }) : undefined,
+    }),
   ]);
 
   const info: Section = [];

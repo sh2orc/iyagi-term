@@ -220,7 +220,7 @@ fn classify(reason: &str) -> Fault {
         "submit-timeout" => Fault::Timeout,
         "left-unsent" => Fault::Partial,
         "audit-unavailable" | "automation_history_unavailable" => Fault::Storage,
-        DEFERRED | "approval-interrupted" => Fault::Conflict,
+        DEFERRED | PROMPT_CHANGED | "approval-interrupted" => Fault::Conflict,
         _ => Fault::Terminal,
     }
 }
@@ -305,6 +305,12 @@ pub(crate) fn observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_prompt_points_to_review_instead_of_terminal_repair() {
+        assert_eq!(classify(PROMPT_CHANGED), Fault::Conflict);
+        assert_eq!(classify("write-failed"), Fault::Terminal);
+    }
 
     #[test]
     fn readiness_requires_completed_tick_and_a_writable_audit() {

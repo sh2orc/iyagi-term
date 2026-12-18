@@ -30,38 +30,60 @@ export function selectMissionTitle(state: MissionStoreState, missionId: string):
   return state.missions[missionId]?.title ?? null;
 }
 
+// 실행·메시지만 바뀔 때는 같은 작업 목록의 필터링과 정렬을 반복하지 않는다.
+const tasksBySnapshot = new WeakMap<MissionStoreState["tasks"], Map<string, readonly Task[]>>();
+
 /** plan ordinal 순서의 task 목록(05 §5: 새 task는 ordinal 위치에, 재정렬 금지). */
-export function selectTaskList(state: MissionStoreState, missionId: string): Task[] {
-  return Object.values(state.tasks)
+export function selectTaskList(state: MissionStoreState, missionId: string): readonly Task[] {
+  let plans = tasksBySnapshot.get(state.tasks);
+  if (!plans) {
+    plans = new Map();
+    tasksBySnapshot.set(state.tasks, plans);
+  }
+  const cached = plans.get(missionId);
+  if (cached) return cached;
+  const tasks = Object.values(state.tasks)
     .filter((task) => task.mission_id === missionId)
     .sort((a, b) => (a.ordinal !== b.ordinal ? a.ordinal - b.ordinal : a.id < b.id ? -1 : 1));
+  plans.set(missionId, tasks);
+  return tasks;
 }
+
+// 목록이 교체될 때만 다시 세고, 같은 스냅샷을 보는 탭들은 작업별 개수를 공유한다.
+function countByMission<T extends { mission_id: string }>(matches: (item: T) => boolean) {
+  const cache = new WeakMap<Record<string, T>, Map<string, number>>();
+  return (items: Record<string, T>, missionId: string): number => {
+    let counts = cache.get(items);
+    if (!counts) {
+      counts = new Map();
+      for (const item of Object.values(items)) {
+        if (!matches(item)) continue;
+        counts.set(item.mission_id, (counts.get(item.mission_id) ?? 0) + 1);
+      }
+      cache.set(items, counts);
+    }
+    return counts.get(missionId) ?? 0;
+  };
+}
+
+const liveRuns = countByMission<Run>(run => LIVE_RUN_STATES.includes(run.state));
+const openDecisions = countByMission<Decision>(decision => decision.state === "open");
 
 /** `실행 N` — live Run 수(05 §5). */
 export function selectLiveRunCount(state: MissionStoreState, missionId: string): number {
-  let count = 0;
-  for (const run of Object.values(state.runs)) {
-    if (run.mission_id === missionId && (LIVE_RUN_STATES as readonly string[]).includes(run.state)) count += 1;
-  }
-  return count;
+  return liveRuns(state.runs, missionId);
 }
 
 /** `결정 N` — open Decision 수(05 §5). */
 export function selectOpenDecisionCount(state: MissionStoreState, missionId: string): number {
-  let count = 0;
-  for (const decision of Object.values(state.decisions)) {
-    if (decision.mission_id === missionId && decision.state === "open") count += 1;
-  }
-  return count;
+  return openDecisions(state.decisions, missionId);
 }
+
+const succeededTasks = countByMission<Task>(task => task.state === "succeeded");
 
 /** `완료 N` — succeeded Task 수(05 §5: mission 최종 검증과 구분). */
 export function selectSucceededTaskCount(state: MissionStoreState, missionId: string): number {
-  let count = 0;
-  for (const task of Object.values(state.tasks)) {
-    if (task.mission_id === missionId && task.state === "succeeded") count += 1;
-  }
-  return count;
+  return succeededTasks(state.tasks, missionId);
 }
 
 /** 목록 진입용: 저장된 mission 중 최신(생성 역순) 하나. */
@@ -73,11 +95,23 @@ export function selectFirstMission(state: MissionStoreState): Mission | null {
   );
 }
 
+// 메시지 목록이 교체될 때까지 열어 본 대화의 필터링·정렬 결과를 재사용한다.
+const messagesBySnapshot = new WeakMap<MissionStoreState["messages"], Map<string, readonly Message[]>>();
+
 /** Lead 대화 메시지(생성 순). ISO-8601 UTC는 문자열 비교가 시각 순서와 같다. */
-export function selectMissionMessages(state: MissionStoreState, missionId: string): Message[] {
-  return Object.values(state.messages)
+export function selectMissionMessages(state: MissionStoreState, missionId: string): readonly Message[] {
+  let conversations = messagesBySnapshot.get(state.messages);
+  if (!conversations) {
+    conversations = new Map();
+    messagesBySnapshot.set(state.messages, conversations);
+  }
+  const cached = conversations.get(missionId);
+  if (cached) return cached;
+  const messages = Object.values(state.messages)
     .filter((message) => message.mission_id === missionId)
     .sort((a, b) => (a.created_at !== b.created_at ? (a.created_at < b.created_at ? -1 : 1) : a.id < b.id ? -1 : 1));
+  conversations.set(missionId, messages);
+  return messages;
 }
 
 // 스토어는 실행 목록을 갱신할 때 새 객체를 만든다. 같은 목록을 보는 행과 모델 검색이 이력을 공유한다.
@@ -105,7 +139,7 @@ export function selectTaskRuns(state: MissionStoreState, taskId: string): Run[] 
 }
 
 /** task의 대표 실행: active_run_id 우선, 없으면 최근 attempt. */
-export function selectPrimaryRun(state: MissionStoreState, task: Task): Run | null {
+export function selectPrimaryRun(state: Pick<MissionStoreState, "runs">, task: Task): Run | null {
   if (task.active_run_id) {
     const active = state.runs[task.active_run_id];
     if (active) return active;
@@ -156,11 +190,22 @@ export function selectCandidateFindings(state: MissionStoreState, candidateId: s
     .sort((a, b) => (a.id < b.id ? -1 : 1));
 }
 
+const runsBySnapshot = new WeakMap<MissionStoreState["runs"], Map<string, readonly Run[]>>();
+
 /** mission 소속 실행 전체(결과 화면의 실행 이력·사용량 집계용). */
-export function selectMissionRuns(state: MissionStoreState, missionId: string): Run[] {
-  return Object.values(state.runs)
+export function selectMissionRuns(state: MissionStoreState, missionId: string): readonly Run[] {
+  let histories = runsBySnapshot.get(state.runs);
+  if (!histories) {
+    histories = new Map();
+    runsBySnapshot.set(state.runs, histories);
+  }
+  const cached = histories.get(missionId);
+  if (cached) return cached;
+  const runs = Object.values(state.runs)
     .filter((run) => run.mission_id === missionId)
     .sort((a, b) => (a.started_at ?? a.id) < (b.started_at ?? b.id) ? -1 : 1);
+  histories.set(missionId, runs);
+  return runs;
 }
 
 /**

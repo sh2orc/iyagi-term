@@ -15,7 +15,7 @@
  * 값을 입력받는 필드는 존재하지 않는다(01 §7).
  */
 
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useI18n } from "../../i18n";
 import type { SystemProbe } from "./probeTypes";
@@ -34,8 +34,10 @@ import {
 import type { CliKind, LaunchProfile, ProfileEnvEntry, ProfileInterpreter } from "./types";
 import { CLI_KIND_LABELS, defaultCliCapabilities, effectiveCommand } from "./types";
 import {
+  argvBudgetMessage,
   normalizeProgramPath,
   parseArgvText,
+  validateArgvBudget,
   validateCwd,
   validateEnvEntries,
   validateProgram,
@@ -53,6 +55,7 @@ export interface ProfileFormProps {
   platform?: PlatformFlag;
   capabilities?: Capabilities | null;
   onSaved?: (id: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
   onCancel?: () => void;
 }
 
@@ -61,12 +64,14 @@ interface ProfileFormDraft {
   kind: CliKind;
   program: string;
   argvPrefixText: string;
+  argvJson: boolean;
   cwd: string;
   notes: string;
   env: ProfileEnvEntry[];
   interpreterEnabled: boolean;
   interpreterExecutable: string;
   interpreterPrefixText: string;
+  interpreterJson: boolean;
   policy: PolicyDraft;
 }
 
@@ -75,20 +80,41 @@ interface EnvFormError {
   focusFirst: boolean;
 }
 
-type FieldError = { field: keyof ProfileFormDraft; message: string };
+type FieldError = { field: keyof ProfileFormDraft; message: string; argvBudget?: boolean };
+
+// 한 줄 입력은 빈 줄과 양끝 공백을 버린다. 백업의 인수 경계가 바뀌는 경우에만 JSON을 쓴다.
+function needsJson(arg: string): boolean {
+  return !arg || arg !== arg.trim() || /[\r\n]/.test(arg);
+}
+
+function readArguments(text: string, json: boolean): string[] | null {
+  if (!json) return parseArgvText(text);
+  try {
+    const args: unknown = JSON.parse(text);
+    return Array.isArray(args) && args.every(arg => typeof arg === "string") ? args : null;
+  } catch {
+    return null;
+  }
+}
 
 function initialDraft(profile: LaunchProfile | null): ProfileFormDraft {
+  const argv = profile?.descriptor.argv_prefix ?? [];
+  const script = profile?.interpreter?.scriptArgvPrefix ?? [];
+  const argvJson = argv.some(needsJson);
+  const interpreterJson = script.some(needsJson);
   return {
     label: profile?.label ?? "",
     kind: profile?.descriptor.kind ?? "custom",
     program: profile?.descriptor.program ?? "",
-    argvPrefixText: (profile?.descriptor.argv_prefix ?? []).join("\n"),
+    argvJson,
+    argvPrefixText: argvJson ? JSON.stringify(argv, null, 2) : argv.join("\n"),
     cwd: profile?.cwd ?? "",
     notes: profile?.notes ?? "",
     env: profile ? profile.env.map((e) => ({ ...e })) : [],
     interpreterEnabled: profile?.interpreter !== null && profile?.interpreter !== undefined,
     interpreterExecutable: profile?.interpreter?.executable ?? "",
-    interpreterPrefixText: (profile?.interpreter?.scriptArgvPrefix ?? []).join("\n"),
+    interpreterJson,
+    interpreterPrefixText: interpreterJson ? JSON.stringify(script, null, 2) : script.join("\n"),
     policy: profile ? fromProfilePolicy(profile.policy) : defaultPolicyDraft(),
   };
 }
@@ -100,10 +126,19 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   const updateProfile = useProfilesStore((s) => s.updateProfile);
 
   const [draft, setDraft] = useState<ProfileFormDraft>(() => initialDraft(props.profile));
+  const [savedDraft, setSavedDraft] = useState(draft);
+  const { onDirtyChange } = props;
+  useLayoutEffect(() => {
+    onDirtyChange?.(draft !== savedDraft && JSON.stringify(draft) !== JSON.stringify(savedDraft));
+  }, [draft, savedDraft, onDirtyChange]);
+  useLayoutEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const [lastProbe, setLastProbe] = useState<(VersionProbeState & { program: string }) | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryState>(DISCOVERY_IDLE);
+  const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
   const [error, setError] = useState<string | FieldError | EnvFormError | null>(null);
+  const [saveFailureCount, setSaveFailureCount] = useState(0);
   const [saved, setSaved] = useState(false);
+  const submittedDraft = useRef<ProfileFormDraft | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const errorId = useId();
   const fieldError = error && typeof error !== "string" && "field" in error ? error : null;
@@ -121,8 +156,8 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
   const program = normalizeProgramPath(draft.program, platform);
   const stored = props.profile?.descriptor;
-  const savedVersion = stored && program && normalizeProgramPath(stored.program, platform) === program
-    ? stored.detected_version : null;
+  const sameProgram = stored && program && normalizeProgramPath(stored.program, platform) === program;
+  const savedVersion = sameProgram ? stored.detected_version : null;
   const versionProbe: VersionProbeState = lastProbe?.program === program ? lastProbe
     : savedVersion !== null ? { status: "value", value: savedVersion } : VERSION_PROBE_IDLE;
 
@@ -136,7 +171,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
     return () => {
       alive = false;
     };
-  }, [props.probe]);
+  }, [props.probe, discoveryAttempt]);
 
   // 고치는 순간 "저장했습니다"는 더는 사실이 아니다 — 남아 있으면 저장 안 한 내용도, 실패한 저장도 저장된 것처럼 보였다.
   const patch = useCallback((p: Partial<ProfileFormDraft>): void => {
@@ -145,7 +180,12 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       const { field } = fieldError;
       const modeChanged = "interpreterEnabled" in p &&
         (field === "program" || field === "interpreterExecutable" || field === "interpreterPrefixText");
-      if (field in p || modeChanged) setError(null);
+      const argsChanged = fieldError.argvBudget &&
+        ("argvPrefixText" in p || "interpreterPrefixText" in p || "interpreterEnabled" in p);
+      if (field === "label" && p.label !== undefined) {
+        const message = profileLabelError(useProfilesStore.getState().profiles, p.label.trim(), props.profile?.id);
+        if (message !== fieldError.message) setError(message ? { field, message } : null);
+      } else if (field in p || modeChanged || argsChanged) setError(null);
     }
     if (p.env && envError) {
       // 행 삭제나 이름 변경은 다른 행의 위치와 중복 여부도 바꾼다.
@@ -153,17 +193,19 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       setError(issues.length ? { issues, focusFirst: false } : null);
     }
     setDraft((d) => ({ ...d, ...p }));
-  }, [fieldError, envError]);
+  }, [fieldError, envError, props.profile?.id]);
 
   const suggestions = useMemo(
     () => (discovery.status === "ready" ? candidatesForKind(discovery.candidates, draft.kind) : []),
     [discovery, draft.kind],
   );
 
+  const argv = readArguments(draft.argvPrefixText, draft.argvJson);
+  const script = draft.interpreterEnabled ? readArguments(draft.interpreterPrefixText, draft.interpreterJson) : [];
   const interpreter: ProfileInterpreter | null = draft.interpreterEnabled
     ? {
         executable: draft.interpreterExecutable.trim(),
-        scriptArgvPrefix: parseArgvText(draft.interpreterPrefixText),
+        scriptArgvPrefix: script ?? [],
       }
     : null;
 
@@ -173,7 +215,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       descriptor: {
         kind: draft.kind,
         program,
-        argv_prefix: parseArgvText(draft.argvPrefixText),
+        argv_prefix: argv ?? [],
         detected_version: null,
         transport: "pty",
         capabilities: defaultCliCapabilities(),
@@ -185,6 +227,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
   const runVersionQuery = async (): Promise<void> => {
     if (!props.probe || !program || versionProbe.status === "pending") return;
+    setSaved(false);
     const request = { program, status: "pending", value: null } as const;
     setLastProbe(request);
     const value = await queryVersionWithTimeout(props.probe, program);
@@ -194,7 +237,8 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   };
 
   const save = (): void => {
-    if (versionProbe.status === "pending") return;
+    // 저장 직후 버튼이 다시 그려지기 전의 연속 제출도 막는다.
+    if (versionProbe.status === "pending" || saved || submittedDraft.current === draft) return;
     setError(null);
     setSaved(false);
     const label = draft.label.trim();
@@ -204,8 +248,25 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       return;
     }
     const programCheck = validateProgram({ program, platform, interpreter });
+    if (!programCheck.ok && programCheck.field === "program") {
+      setError(programCheck);
+      return;
+    }
+    if (argv === null) {
+      setError({ field: "argvPrefixText", message: t("profile.error.argvJson") });
+      return;
+    }
     if (!programCheck.ok) {
-      setError(platform === "windows" || programCheck.field === "program" ? programCheck : programCheck.message);
+      const issue = script === null && programCheck.field === "interpreterPrefixText"
+        ? { ...programCheck, message: t("profile.error.argvJson") } : programCheck;
+      setError(platform === "windows" ? issue : issue.message);
+      return;
+    }
+    const budgetError = argvBudgetMessage(validateArgvBudget(preview.argv));
+    if (budgetError) {
+      const field = interpreter && !validateArgvBudget(interpreter.scriptArgvPrefix).ok
+        ? "interpreterPrefixText" : "argvPrefixText";
+      setError({ field, message: budgetError, argvBudget: true });
       return;
     }
     if (draft.cwd.trim()) {
@@ -225,10 +286,10 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       descriptor: {
         kind: draft.kind,
         program,
-        argv_prefix: parseArgvText(draft.argvPrefixText),
+        argv_prefix: argv,
         detected_version: versionProbe.value ?? savedVersion,
         transport: "pty" as const,
-        capabilities: defaultCliCapabilities(),
+        capabilities: sameProgram && stored.kind === draft.kind ? stored.capabilities : defaultCliCapabilities(),
       },
       cwd: draft.cwd.trim(),
       policy: draftToProfilePolicy(draft.policy),
@@ -241,9 +302,18 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
       ? updateProfile(props.profile.id, nextProfile, "persistent")
       : addProfile(nextProfile, "persistent");
     if (!result.ok) {
+      // 같은 오류로 재시도가 실패해도 기존 alert 안의 문구를 다시 공지한다.
+      setSaveFailureCount(count => count + 1);
       setError(result.error);
       return;
     }
+    const savedFields = {
+      ...draft, label, program, cwd: nextProfile.cwd,
+      interpreterExecutable: interpreter?.executable ?? draft.interpreterExecutable,
+    };
+    submittedDraft.current = draft;
+    setDraft(savedFields);
+    setSavedDraft(savedFields);
     setSaved(true);
     props.onSaved?.(props.profile ? props.profile.id : (result.id ?? ""));
   };
@@ -261,7 +331,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
       <label>
         {t("profile.form.name")}
-        <input value={draft.label} onChange={(e) => patch({ label: e.target.value })} required aria-label={t("profile.form.nameAria")} {...invalidProps("label")} />
+        <input value={draft.label} onChange={(e) => patch({ label: e.target.value })} aria-required="true" aria-label={t("profile.form.nameAria")} {...invalidProps("label")} />
       </label>
       {fieldNotice("label")}
       <label>
@@ -277,11 +347,18 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
       <fieldset className="discovery-box">
         <legend>{t("profile.form.discovery")}</legend>
-        {discovery.status === "pending" ? <p className="muted">{t("profile.form.discovering")}</p> : null}
-        {discovery.status === "failed" ? <p className="workload-notice">{discovery.error ?? t("profile.form.discoveryFailed")}</p> : null}
+        {discovery.status === "pending" ? <p role="status" className="muted">{t("profile.form.discovering")}</p> : null}
+        {discovery.status === "failed" && (
+          <p role="alert" className="workload-notice">{discovery.error ?? t("profile.form.discoveryFailed")}</p>
+        )}
         {discovery.status === "ready" && suggestions.length === 0 ? (
-          <p className="muted">{t("profile.form.noCandidates")}</p>
+          <p className="muted">{t(!props.probe ? "profile.form.noProbe"
+            : discovery.candidates.length === 0 ? "profile.form.noneDiscovered" : "profile.form.noCandidates")}</p>
         ) : null}
+        {props.probe && (discovery.status === "failed" ||
+          (discovery.status === "ready" && draft.kind !== "custom" && suggestions.length === 0)) && (
+          <button type="button" onClick={() => setDiscoveryAttempt(n => n + 1)}>{t("profile.form.retryDiscovery")}</button>
+        )}
         {suggestions.map((candidate) => {
           const interp = interpreterSuggestionFor(candidate, platform);
           return (
@@ -305,6 +382,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
                       patch({
                         interpreterEnabled: true,
                         interpreterExecutable: "",
+                        interpreterJson: false,
                         interpreterPrefixText: interp.scriptArgvPrefix.join("\n"),
                       })
                     }
@@ -336,12 +414,15 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
           onChange={(e) => patch({ program: e.target.value })}
           placeholder={platform === "windows" ? "C:\\…\\program.exe" : "/usr/local/bin/program"}
           aria-label={t("profile.form.programAria")}
+          aria-required="true"
           {...invalidProps("program")}
         />
       </label>
       {fieldNotice("program")}
       <p className="muted" aria-label={t("profile.form.previewAria")}>
-        {t("profile.form.preview")} <code>{[preview.program, ...preview.argv].join(" ") || "—"}</code>
+        {t("profile.form.preview")} <code>{argv && script
+          ? [preview.program, ...preview.argv.map(arg => needsJson(arg) ? JSON.stringify(arg) : arg)].join(" ") || "—"
+          : "—"}</code>
       </p>
 
       <div className="version-row">
@@ -353,20 +434,21 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
           {t("profile.form.versionQuery")}
         </button>
         <span aria-live="polite">
-          {versionProbeText(versionProbe)}
+          {versionProbe.status === "unavailable" ? t("profile.version.recovery") : versionProbeText(versionProbe)}
         </span>
-        {!props.probe ? <span className="muted">{t("profile.form.noProbe")}</span> : null}
       </div>
 
       <label>
-        {t("profile.form.argvPrefix")}
+        {t(draft.argvJson ? "profile.form.argvJson" : "profile.form.argvPrefix")}
         <textarea
           value={draft.argvPrefixText}
           onChange={(e) => patch({ argvPrefixText: e.target.value })}
-          rows={2}
-          aria-label={t("profile.form.argvPrefixAria")}
+          rows={draft.argvJson ? 5 : 2}
+          aria-label={t(draft.argvJson ? "profile.form.argvJson" : "profile.form.argvPrefixAria")}
+          {...invalidProps("argvPrefixText")}
         />
       </label>
+      {fieldNotice("argvPrefixText")}
 
       {platform === "windows" ? (
         <fieldset className="interpreter-box">
@@ -392,12 +474,12 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
               </label>
               {fieldNotice("interpreterExecutable")}
               <label>
-                {t("profile.form.scriptPrefix")}
+                {t(draft.interpreterJson ? "profile.form.scriptJson" : "profile.form.scriptPrefix")}
                 <textarea
                   value={draft.interpreterPrefixText}
                   {...invalidProps("interpreterPrefixText")}
                   onChange={(e) => patch({ interpreterPrefixText: e.target.value })}
-                  rows={2}
+                  rows={draft.interpreterJson ? 5 : 2}
                   placeholder="C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\…\\cli.js"
                 />
               </label>
@@ -430,7 +512,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
 
       {errorSummary ? (
         <div className="workload-notice notice-warn" role="alert">
-          <pre>{errorSummary}</pre>
+          <pre key={saveFailureCount}>{errorSummary}</pre>
         </div>
       ) : null}
       {saved ? <p role="status">{t("profile.form.saved")}</p> : null}
@@ -441,7 +523,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
             {t("profile.form.cancel")}
           </button>
         ) : null}
-        <button type="submit" disabled={versionProbe.status === "pending"}>
+        <button type="submit" disabled={versionProbe.status === "pending" || saved}>
           {t("profile.form.save")}
         </button>
       </div>
@@ -456,6 +538,14 @@ const EnvEditor = memo(function EnvEditor({ entries, envError, patch }: {
 }) {
   const { t } = useI18n();
   const envId = useId();
+  const addButton = useRef<HTMLButtonElement>(null);
+  const lastNameInput = useRef<HTMLInputElement>(null);
+  const focusAddedRow = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusAddedRow.current) return;
+    focusAddedRow.current = false;
+    lastNameInput.current?.focus();
+  }, [entries.length]);
   const fieldMessages = new Map<string, string>();
   for (const { index, field, message } of envError?.issues ?? []) {
     const id = `${envId}-${index}-${field}`;
@@ -471,11 +561,15 @@ const EnvEditor = memo(function EnvEditor({ entries, envError, patch }: {
       {entries.length === 0 ? <p className="muted">{t("profile.form.envEmpty")}</p> : null}
       {entries.map((entry, index) => {
         const secretMode = entry.secretRef !== null;
+        const toggleLabel = entries.length > 1
+          ? [t("profile.form.envSecretToggleAria", { index: index + 1 }), entry.key.trim()].filter(Boolean).join(" · ")
+          : undefined;
         const keyErrorId = `${envId}-${index}-key`;
         const valueErrorId = `${envId}-${index}-${secretMode ? "secretRef" : "value"}`;
         return (
           <div key={index} className="env-row">
             <input
+              ref={index === entries.length - 1 ? lastNameInput : null}
               value={entry.key}
               placeholder={t("profile.form.envName")}
               aria-label={t("profile.form.envNameAria", { index: index + 1 })}
@@ -515,6 +609,7 @@ const EnvEditor = memo(function EnvEditor({ entries, envError, patch }: {
               <input
                 type="checkbox"
                 checked={secretMode}
+                aria-label={toggleLabel}
                 onChange={(e) => {
                   const env = [...entries];
                   env[index] = e.target.checked
@@ -528,7 +623,12 @@ const EnvEditor = memo(function EnvEditor({ entries, envError, patch }: {
             <button
               type="button"
               aria-label={t("profile.form.envRemoveAria", { index: index + 1 })}
-              onClick={() => patch({ env: entries.filter((_, i) => i !== index) })}
+              onClick={event => {
+                if (index === entries.length - 1 && document.activeElement === event.currentTarget) {
+                  addButton.current?.focus();
+                }
+                patch({ env: entries.filter((_, i) => i !== index) });
+              }}
             >
               {t("profile.delete")}
             </button>
@@ -544,8 +644,12 @@ const EnvEditor = memo(function EnvEditor({ entries, envError, patch }: {
         );
       })}
       <button
+        ref={addButton}
         type="button"
-        onClick={() => patch({ env: [...entries, { key: "", value: "", secretRef: null }] })}
+        onClick={() => {
+          focusAddedRow.current = true;
+          patch({ env: [...entries, { key: "", value: "", secretRef: null }] });
+        }}
       >
         {t("profile.form.addEnv")}
       </button>

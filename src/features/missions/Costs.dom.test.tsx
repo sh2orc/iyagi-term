@@ -12,6 +12,37 @@ import { click, fakeMission, fakeRef, fakeRun, fakeTask, flushAsync, installMock
 
 beforeEach(resetAllMissionState);
 
+it("실행 500건이 그대로면 상위 화면 갱신과 언어 변경 때 사용량을 재집계하지 않는다", () => {
+  const mission = fakeMission(), task = fakeTask(mission.id, "succeeded");
+  const binding = newBinding();
+  let reads = 0;
+  const runs = Array.from({ length: 500 }, () => fakeRun(mission.id, task, "succeeded", {
+    binding_snapshot: binding,
+    usage: {
+      input_tokens: "1000", output_tokens: "2000", cost_usd_micros: "1500",
+      get cost_source() { reads++; return "provider" as const; },
+    },
+  }));
+  const previous = useI18nStore.getState().language;
+  const ui = renderUi(<UsageSummary runs={runs} />);
+  try {
+    expect(ui.container.textContent).toContain("$0.750000");
+    expect(reads).toBeGreaterThanOrEqual(runs.length);
+    reads = 0;
+    for (let i = 0; i < 5; i++) ui.rerender(<UsageSummary runs={runs} />);
+    act(() => useI18nStore.setState({ language: previous === "ko" ? "en" : "ko" }));
+    expect(ui.container.textContent).toContain(t("missions.result.runCount", { count: 500 }));
+    expect(reads).toBe(0);
+    const updated = runs.slice();
+    updated[0] = { ...runs[0], usage: { ...runs[0].usage, cost_usd_micros: "2500" } };
+    ui.rerender(<UsageSummary runs={updated} />);
+    expect(ui.container.textContent).toContain("$0.751000");
+  } finally {
+    ui.unmount();
+    useI18nStore.setState({ language: previous });
+  }
+});
+
 it.each(["ko","en"] as const)("%s 사용량은 미확인 값을 0으로 합산하지 않고 정수 비용을 보존한다", language=>{
   useI18nStore.setState({language});
   const mission=fakeMission(),task=fakeTask(mission.id,"running");

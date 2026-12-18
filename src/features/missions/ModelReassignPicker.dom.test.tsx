@@ -41,6 +41,32 @@ function openPicker(action: ReassignAction) {
   return { client, first, second, mission, ui, onClose, updatePolicy };
 }
 
+it("모델 선택지에서 Escape로 재배정을 취소하면 선택기를 연 버튼으로 초점이 돌아간다", async () => {
+  const opener = document.body.appendChild(document.createElement("button"));
+  opener.focus();
+  const { ui, client, onClose } = openPicker("reassign");
+  const control = vi.spyOn(client, "missionTaskControl");
+  try {
+    await flushAsync();
+    const choice = ui.container.querySelector("button")!;
+    choice.focus();
+    const escape = (isComposing: boolean) => new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true, isComposing,
+    });
+    act(() => { choice.dispatchEvent(escape(true)); });
+    expect(onClose).not.toHaveBeenCalled();
+    const event = escape(false);
+    act(() => { choice.dispatchEvent(event); });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(opener);
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    opener.remove();
+  }
+});
+
 it.each(["ko", "en"] as const)("%s 재연결 후 목록을 다시 읽고 허용된 모델이 없는 경우를 안내한다", async language => {
   useI18nStore.setState({ language });
   const mission = fakeMission();
@@ -68,6 +94,36 @@ it.each(["ko", "en"] as const)("%s 재연결 후 목록을 다시 읽고 허용�
     expect(list).toHaveBeenCalledTimes(1);
     expect(control).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("실행 상세의 모델 재배정 버튼은 선택기의 펼침 상태를 알리고 Escape 후 닫힘 상태로 돌아온다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission({ state: "paused" });
+  const task = fakeTask(mission.id, "ready", { attempt_count: 0 });
+  const binding = compatibleBinding();
+  mission.policy.allowed_binding_ids = [binding.id];
+  seedStore({ missions: [mission], tasks: [task] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={() => undefined} />);
+  try {
+    const trigger = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-reassign]")!;
+    trigger.focus();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    click(trigger);
+    await flushAsync();
+    const picker = ui.container.querySelector<HTMLElement>("[data-testid=reassign-picker]")!;
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(document.getElementById(trigger.getAttribute("aria-controls")!)).toBe(picker);
+    const choice = picker.querySelector("button")!;
+    choice.focus();
+    act(() => { choice.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(picker.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger.hasAttribute("aria-controls")).toBe(false);
   } finally {
     ui.unmount();
   }
@@ -152,9 +208,13 @@ it("충돌 후 허용 목록에서 빠진 모델로 재시도하지 않고 새 �
     .mockResolvedValue({ mission_id: mission.id, revision: "7", event_seq: "7", entity_ids: [] });
   try {
     await flushAsync();
-    click(ui.container.querySelector("button")!);
+    const original = ui.container.querySelector("button")!;
+    original.focus();
+    click(original);
     await flushAsync();
     expect(control.mock.calls.map(([params]) => params.binding_id)).toEqual([first.id]);
+    expect(original.isConnected).toBe(false);
+    expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=reassign-picker]"));
     expect(ui.container.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t("missions.error.stale"));
     expect(onClose).not.toHaveBeenCalled();
     const pick = ui.container.querySelector("button")!;

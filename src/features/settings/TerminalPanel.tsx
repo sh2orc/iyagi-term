@@ -9,13 +9,15 @@
  * - 창 닫을 때 종료: 확인 대화상자의 "다시 묻지 않기"와 같은 값이다.
  */
 
-import { useEffect, useMemo } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
+import { flushSync } from "react-dom";
 import { useI18n } from "../../i18n";
 import {
   CURSOR_STYLES,
   DEFAULT_PREFERENCES,
   IME_TOGGLE_MODES,
   MAX_BASE_FONT_SIZE,
+  MAX_FONT_FAMILY_LENGTH,
   MAX_SCROLLBACK_LINES,
   MIN_BASE_FONT_SIZE,
   MIN_SCROLLBACK_LINES,
@@ -36,7 +38,7 @@ import { resolveTheme, systemPrefersLight } from "../../app/theme";
 import { terminalTheme } from "../terminal/terminalPalette";
 import { customProfile, profileDisplayLabel, type ShellProfile } from "../terminal/shellProfiles";
 import type { Platform } from "../terminal/shortcuts";
-import { SettingNumber, SettingRow, SettingSelect, SettingToggle } from "./controls";
+import { SettingNumber, SettingRow, SettingSelect, SettingToggle, useCommitOnExit } from "./controls";
 import { itemsInGroup } from "./schema";
 import { scrollbackMemoryMB, scrollbackNeedsWarning } from "./scrollbackEstimate";
 
@@ -74,6 +76,17 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
   const terminateOnClose = usePreferences((s) => s.terminateOnClose);
   const quitBehavior = usePreferences((s) => s.quitBehavior);
   const defaultProfileId = useShellProfileStore((s) => s.defaultProfileId);
+  const shellSelectId = useId();
+  const [shellSaveError, setShellSaveError] = useState<"storage" | "rejected" | null>(() =>
+    useShellProfileStore.getState().hasUnsavedDefault() ? "storage" : null);
+  // 사용자 셸 목록을 저장하면 기본 셸도 함께 기록된다. 다른 창의 변경으로 거절된 선택은 별개다.
+  const shellSaveFailed = shellSaveError === "rejected" ||
+    (shellSaveError === "storage" && useShellProfileStore.getState().hasUnsavedDefault());
+  const saveShell = (id: string | null) => {
+    const saved = useShellProfileStore.getState().setDefault(id);
+    setShellSaveError(saved ? null : useShellProfileStore.getState().hasUnsavedDefault() ? "storage" : "rejected");
+    return saved;
+  };
   const custom = useShellProfileStore((s) => s.custom);
   const [builtin, setBuiltin] = useState<ShellProfile[]>([]);
 
@@ -93,16 +106,28 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
   // 입력 중에는 로컬 초안 — 저장 시점의 정리(trim·레거시 스택→자동)가
   // 타이핑 중 공백("Courier New")을 먹지 않게 blur/Enter에 확정한다.
   const [fontDraft, setFontDraft] = useState(fontFamily ?? "");
+  const fontTooLong = fontDraft.trim().length > MAX_FONT_FAMILY_LENGTH;
+  const pendingFont = useRef<string | null>(null);
   const previewFont = useMemo(() => sanitizeFontFamily(fontDraft) ?? resolveDefaultFontFamily(), [fontDraft]);
   useEffect(() => {
+    pendingFont.current = null;
     setFontDraft(fontFamily ?? "");
   }, [fontFamily]);
+  // 메뉴로 화면을 바꾸면 blur 없이 설정이 닫힌다. 빈 문자열도 자동 글꼴로 되돌리는 입력이다.
+  useCommitOnExit(() => {
+    const draft = pendingFont.current;
+    pendingFont.current = null;
+    if (draft !== null && draft.trim().length <= MAX_FONT_FAMILY_LENGTH) usePreferences.getState().setFontFamily(draft);
+  });
   const commitFontFamily = (): void => {
+    if (pendingFont.current === null || fontTooLong) return;
+    pendingFont.current = null;
     usePreferences.getState().setFontFamily(fontDraft);
     setFontDraft(usePreferences.getState().fontFamily ?? "");
   };
   // 확정한 목록에서 이 컴퓨터에 없는 글꼴 — 오타 하나로 터미널이 비고정폭 기본 글꼴로 떨어져도 예전에는 아무 표시가 없었다.
-  const fontCheck = useMemo(() => (fontFamily ? checkFontStack(fontFamily) : null), [fontFamily]);
+  const savedFontCheck = useMemo(() => (fontFamily ? checkFontStack(fontFamily) : null), [fontFamily]);
+  const fontCheck = fontDraft.trim() === fontFamily ? savedFontCheck : null;
   const fontNoneInstalled = fontCheck !== null && fontCheck.missing.length === fontCheck.named.length;
   const cursorStyle = usePreferences((s) => s.cursorStyle);
   const imeToggle = usePreferences((s) => s.imeToggle);
@@ -153,16 +178,25 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
               id={id}
               className="setting-input"
               aria-label={t(fontFamilyItem.labelKey)}
-              aria-describedby={fontCheck?.missing.length ? `${id}-missing` : undefined}
+              aria-invalid={fontTooLong || undefined}
+              aria-describedby={fontTooLong ? `${id}-length` : fontCheck?.missing.length ? `${id}-missing` : undefined}
               value={fontDraft}
               placeholder={'Consolas, Menlo, "Nanum Gothic Coding", monospace'}
-              onChange={(e) => setFontDraft(e.target.value)}
+              onChange={(e) => {
+                pendingFont.current = e.target.value;
+                setFontDraft(e.target.value);
+              }}
               onBlur={commitFontFamily}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                 if (e.key === "Enter") commitFontFamily();
               }}
             />
-            {fontCheck?.missing.length ? (
+            {fontTooLong ? (
+              <small id={`${id}-length`} className="setting-error" role="alert">
+                {t("settings.item.fontFamily.tooLong", { max: MAX_FONT_FAMILY_LENGTH })}
+              </small>
+            ) : fontCheck?.missing.length ? (
               <small
                 id={`${id}-missing`}
                 className={`setting-hint${fontNoneInstalled ? " setting-hint-warn" : ""}`}
@@ -255,6 +289,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={osc52Write}
             stateLabel={t(osc52Write ? "settings.on" : "settings.off")}
@@ -270,6 +305,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={copyOnSelect}
             stateLabel={t(copyOnSelect ? "settings.on" : "settings.off")}
@@ -286,6 +322,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
         >
           {(id) => (
             <SettingToggle
+              labelState
               id={id}
               checked={optionAsMeta}
               stateLabel={t(optionAsMeta ? "settings.on" : "settings.off")}
@@ -302,6 +339,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={gpuRenderer}
             stateLabel={t(gpuRenderer ? "settings.on" : "settings.off")}
@@ -317,6 +355,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={agentBackgrounds}
             stateLabel={t(agentBackgrounds ? "settings.on" : "settings.off")}
@@ -367,6 +406,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={interventionTextBadge}
             stateLabel={t(interventionTextBadge ? "settings.on" : "settings.off")}
@@ -377,8 +417,9 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
 
       <SettingRow
         item={defaultShellItem}
+        controlId={shellSelectId}
         changed={defaultProfileId !== null}
-        onReset={() => useShellProfileStore.getState().setDefault(null)}
+        onReset={() => saveShell(null)}
       >
         {(id) => (
           <SettingSelect
@@ -391,12 +432,19 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
                 label: profileDisplayLabel(profile, t),
               })),
             ]}
-            onChange={(value) =>
-              useShellProfileStore.getState().setDefault(value === "__auto__" ? null : value)
-            }
+            onChange={(value) => saveShell(value === "__auto__" ? null : value)}
           />
         )}
       </SettingRow>
+
+      {shellSaveFailed && (
+        <p className="setting-error" role="alert">
+          {t("terminal.select.saveFailed")}{" "}
+          <button type="button" tabIndex={0} onClick={() => {
+            if (saveShell(defaultProfileId)) document.getElementById(shellSelectId)?.focus();
+          }}>{t("settings.retrySave")}</button>
+        </p>
+      )}
 
       <SettingRow item={customShellItem} layout="stacked">
         {(id) => <CustomShells inputId={id} custom={custom} />}
@@ -409,6 +457,7 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={terminateOnClose}
             stateLabel={t(terminateOnClose ? "settings.on" : "settings.off")}
@@ -441,17 +490,29 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
 /** 사용자 셸 추가/삭제 — 이름과 실행 파일 경로만 있으면 목록에 들어간다. */
 function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.Element {
   const { t } = useI18n();
+  const [failedRemoval, setFailedRemoval] = useState<ShellProfile | null>(null);
+  const [pendingRemoval, setPendingRemoval] = useState<ShellProfile | null>(null);
   const [label, setLabel] = useState("");
   const [program, setProgram] = useState("");
   const [argv, setArgv] = useState("");
   const [error, setError] = useState<"invalid" | "invalidArgs" | "duplicate" | null>(null);
-  const showError = error && (error !== "duplicate" || props.custom.some(profile => profile.label === label.trim()));
+  const labelRef = useRef<HTMLInputElement>(null);
+  const programRef = useRef<HTMLInputElement>(null);
+  const argvRef = useRef<HTMLInputElement>(null);
+  const errorId = `${props.inputId}-error`;
+  const labelInvalid = error === "invalid" ? !label.trim()
+    : error === "duplicate" && props.custom.some(profile => profile.label === label.trim());
+  const programInvalid = error === "invalid" && !program.trim();
+  const argsInvalid = error === "invalidArgs";
+  const errorProps = (invalid: boolean) => invalid
+    ? { "aria-invalid": true, "aria-describedby": errorId } : {};
 
   const add = (): void => {
     const trimmedLabel = label.trim();
     const trimmedProgram = program.trim();
     if (!trimmedLabel || !trimmedProgram) {
       setError("invalid");
+      (trimmedLabel ? programRef : labelRef).current?.focus();
       return;
     }
     let args: string[];
@@ -459,11 +520,13 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
       args = parseCommandArgs(argv);
     } catch {
       setError("invalidArgs");
+      argvRef.current?.focus();
       return;
     }
     const profile = customProfile(trimmedLabel, trimmedProgram, args);
     if (!useShellProfileStore.getState().addCustom(profile)) {
       setError("duplicate");
+      labelRef.current?.focus();
       return;
     }
     setError(null);
@@ -477,22 +540,33 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
       <div className="custom-shell-form">
         <label>
           <span>{t("settings.customShell.labelField")}</span>
-          <input id={props.inputId} value={label} onChange={(e) => setLabel(e.target.value)} />
+          <input ref={labelRef} id={props.inputId} {...errorProps(labelInvalid)}
+            value={label} onChange={(e) => setLabel(e.target.value)} />
         </label>
         <label>
           <span>{t("settings.customShell.programField")}</span>
-          <input value={program} onChange={(e) => setProgram(e.target.value)} />
+          <input ref={programRef} {...errorProps(programInvalid)}
+            value={program} onChange={(e) => setProgram(e.target.value)} />
         </label>
         <label>
           <span>{t("settings.customShell.argvField")}</span>
-          <input value={argv} onChange={(e) => setArgv(e.target.value)} />
+          <input ref={argvRef} {...errorProps(argsInvalid)} value={argv} onChange={(e) => {
+            setArgv(e.target.value);
+            if (!argsInvalid) return;
+            try {
+              parseCommandArgs(e.target.value);
+              setError(null);
+            } catch {
+              // 수정 중에도 인자 구문이 잘못되어 있으면 안내를 유지한다.
+            }
+          }} />
         </label>
         <button type="button" onClick={add}>
           {t("settings.customShell.add")}
         </button>
       </div>
-      {showError ? (
-        <p className="setting-error" role="alert">
+      {error && (labelInvalid || programInvalid || argsInvalid) ? (
+        <p id={errorId} className="setting-error" role="alert">
           {t(`settings.customShell.${error}`)}
         </p>
       ) : null}
@@ -506,11 +580,33 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
               <code>{[profile.program, ...profile.argv].join(" ")}</code>
               <button
                 type="button"
-                aria-label={t("settings.customShell.removeAria").replace("{label}", profile.label)}
-                onClick={() => useShellProfileStore.getState().removeCustom(profile.id)}
+                aria-label={pendingRemoval === profile ? undefined : t("settings.customShell.removeAria").replace("{label}", profile.label)}
+                onClick={() => setPendingRemoval(pendingRemoval === profile ? null : profile)}
               >
-                {t("settings.customShell.remove")}
+                {pendingRemoval === profile ? t("settings.cancel") : t("settings.customShell.remove")}
               </button>
+              {pendingRemoval === profile && (
+                <button type="button" style={{ flexBasis: "100%" }}
+                  aria-label={`${t("settings.customShell.confirmRemove")} · ${profile.label}`}
+                  onClick={event => {
+                    const confirm = event.currentTarget;
+                    const restoreFocus = confirm.ownerDocument.activeElement === confirm;
+                    const remove = confirm.previousElementSibling;
+                    // 저장 실패 시 ‘취소’가 셸 이름을 포함한 삭제 버튼으로 바뀐 뒤 초점을 돌린다.
+                    flushSync(() => {
+                      setPendingRemoval(null);
+                      setFailedRemoval(useShellProfileStore.getState().removeCustom(profile.id) ? null : profile);
+                    });
+                    if (restoreFocus) {
+                      (remove instanceof HTMLButtonElement && remove.isConnected ? remove : labelRef.current)?.focus();
+                    }
+                  }}>
+                  {t("settings.customShell.confirmRemove")}
+                </button>
+              )}
+              {failedRemoval === profile && (
+                <span className="setting-error" role="alert">{t("settings.customShell.removeFailed")}</span>
+              )}
             </li>
           ))}
         </ul>

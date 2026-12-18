@@ -150,4 +150,9 @@ describe("자모 판정·자판 매핑", () => {
     expect(latinToJamo("1")).toBeNull();
     expect(latinToJamo("dk")).toBeNull();
   });
+
+  it("입력 소스 전환 중 켈빈 기호를 영문 K로 해석하지 않는다", () => {
+    expect(latinToJamo("K")).toBeNull();
+    expect(latinToJamo("K")).toBe("ㅏ");
+  });
 });

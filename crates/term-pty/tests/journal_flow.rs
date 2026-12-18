@@ -46,6 +46,50 @@ fn file_len(path: &std::path::Path) -> u64 {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn replay_keeps_retained_output_while_rotated_segment_has_only_a_header() {
+    use term_pty::segments::{segment_path, JournalSet};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("rotated.mtj");
+    let mut header = MAGIC.to_vec();
+    header.extend_from_slice(Uuid::new_v4().as_bytes());
+    let mut closed = header.clone();
+    closed.extend(encode_record(
+        50,
+        JournalRecordKind::Resize,
+        &[80, 0, 24, 0],
+    ));
+    let output = chunk(1);
+    closed.extend(encode_record(51, JournalRecordKind::Output, &output));
+    fs::write(segment_path(&base, 3), closed).unwrap();
+    fs::write(&base, &header).unwrap();
+
+    let set = JournalSet::open(&base).unwrap();
+    assert_eq!((set.first_seq(), set.last_seq()), (50, 51));
+    assert_eq!(
+        set.replay(50, 51).unwrap(),
+        vec![
+            JournalRecord::resize(50, 80, 24),
+            JournalRecord::output(51, &output)
+        ]
+    );
+
+    // Once the active segment has a record, its actual sequence must chain.
+    header.extend(encode_record(
+        53,
+        JournalRecordKind::Resize,
+        &[80, 0, 24, 0],
+    ));
+    fs::write(&base, header).unwrap();
+    let after_gap = JournalSet::open(&base).unwrap();
+    assert_eq!((after_gap.first_seq(), after_gap.last_seq()), (53, 53));
+    assert!(matches!(
+        after_gap.replay(50, 53),
+        Err(JournalFlowError::HeadTrimmed { first_seq: 53 })
+    ));
+}
+
+#[test]
 fn journal_round_trip_is_byte_exact_and_ordered() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("round.mtj");

@@ -50,22 +50,28 @@ extern "system" fn TaskDialogIndirect(
 /// 창 닫기와 트레이 "종료"는 모두 `app.exit` → `ExitRequested`로 들어와 quit.rs가 가로채어
 /// 살아 있는 터미널을 함께 끝낼지 프론트에 먼저 묻는다.
 #[cfg(desktop)]
-fn setup_tray(app: &tauri::App) {
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
 
     // 트레이 메뉴는 Rust 쪽에 있어 프론트 i18n를 못 쓴다 — 이중 표기.
-    let open =
-        MenuItem::with_id(app, "open", "열기 · Open", true, None::<&str>).expect("tray open item");
-    let quit =
-        MenuItem::with_id(app, "quit", "종료 · Quit", true, None::<&str>).expect("tray quit item");
-    let menu = Menu::with_items(app, &[&open, &quit]).expect("tray menu");
+    let open = MenuItem::with_id(app, "open", "열기 · Open", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "종료 · Quit", true, None::<&str>)?;
+    let updates = MenuItem::with_id(
+        app,
+        "check-updates",
+        "업데이트 확인… · Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&open, &updates, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
+            "check-updates" => show_update_check(app.clone()),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -83,10 +89,36 @@ fn setup_tray(app: &tauri::App) {
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
-    // 트레이 등록 실패는 앱을 죽이지 않는다 — 창만 쓰는 종전 동작 유지.
-    if let Err(error) = builder.build(app) {
-        eprintln!("iyagi: tray unavailable ({error}) — window-only mode");
-    }
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn show_update_check(app: tauri::AppHandle) {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+    // Windows에서는 메뉴 이벤트 스레드 밖에서 웹뷰를 만든다.
+    tauri::async_runtime::spawn(async move {
+        if let Some(window) = app.get_webview_window("update-check") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            return;
+        }
+        // URLSearchParams interprets a literal '+' in build metadata as a space.
+        let version = app.package_info().version.to_string().replace('+', "%2B");
+        let url = format!("update-check.html?version={version}");
+        if let Err(error) =
+            WebviewWindowBuilder::new(&app, "update-check", WebviewUrl::App(url.into()))
+                .title("IYAGI Term · 업데이트 확인 / Check for Updates")
+                .inner_size(480.0, 360.0)
+                .min_inner_size(340.0, 300.0)
+                .center()
+                .build()
+        {
+            eprintln!("iyagi: cannot open update check ({error})");
+        }
+    });
 }
 
 /// 메인 창을 보이게 하고 포커스를 돌린다(트레이 "열기"·아이콘 클릭·두 번째 실행 공용).
@@ -225,7 +257,9 @@ pub fn run() {
             app_quit_cancel
         ])
         .setup(move |app| {
-            setup_tray(app);
+            if let Err(error) = setup_tray(app) {
+                eprintln!("iyagi: tray unavailable ({error}) — window-only mode");
+            }
             #[cfg(target_os = "macos")]
             display_recovery::install(app.handle());
             if let Some(primary) = instance {
@@ -241,6 +275,9 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             use tauri::Manager as _;
+            if window.label() == "update-check" {
+                return;
+            }
             // macOS 빨간 닫기 버튼도 트레이 종료와 같은 확인 흐름을 거친다.
             // 웹뷰를 먼저 닫으면 확인창을 띄울 수 없으므로 결정까지 유지한다.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

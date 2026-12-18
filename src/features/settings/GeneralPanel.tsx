@@ -20,6 +20,10 @@ const [languageItem, themeItem, daemonRestartItem, loginAgentItem] = itemsInGrou
 
 type LanguageChoice = "auto" | Language;
 
+function selectTheme(theme: ThemePreference): void {
+  usePreferences.getState().setTheme(theme);
+}
+
 export function GeneralPanel({ client, platform }: { client?: DaemonClient; platform?: Platform }): JSX.Element {
   const { t } = useI18n();
   const stored = useI18nStore((s) => s.language);
@@ -52,7 +56,7 @@ export function GeneralPanel({ client, platform }: { client?: DaemonClient; plat
       <SettingRow
         item={themeItem}
         changed={theme !== "system"}
-        onReset={() => usePreferences.getState().resetPreference("theme")}
+        onReset={() => selectTheme("system")}
       >
         {(id) => (
           <SettingSelect<ThemePreference>
@@ -63,7 +67,7 @@ export function GeneralPanel({ client, platform }: { client?: DaemonClient; plat
               { value: "dark", label: t("settings.item.theme.dark") },
               { value: "light", label: t("settings.item.theme.light") },
             ]}
-            onChange={(value) => usePreferences.getState().setTheme(value)}
+            onChange={selectTheme}
           />
         )}
       </SettingRow>

@@ -20,6 +20,8 @@ describe("mobile host list", () => {
   it.each(["linux", "android"] as const)("shows local host on %s only when available", async (platform) => {
     vi.mocked(currentPlatform).mockReturnValue(platform);
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const snapshot = await local.systemSnapshot();
+    vi.spyOn(local, "systemSnapshot").mockResolvedValue({ ...snapshot, workloads: [] });
     const hosts: HostDescriptor[] = [];
     const manager = {
       local, ready: Promise.resolve(), hosts: () => hosts,
@@ -33,6 +35,27 @@ describe("mobile host list", () => {
     try {
       await act(async () => { root.render(<MobileApp manager={manager} />); });
       expect(container.querySelectorAll(".mobile-host-card")).toHaveLength(platform === "android" ? 0 : 1);
+      const managerButton = () => [...container.querySelectorAll<HTMLButtonElement>(".mobile-home > button")]
+        .find(button => button.textContent === t("mobile.manageHosts") || button.textContent === t("mobile.hideHosts"));
+      if (platform === "android") {
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(container.querySelector(".mobile-home-header span")?.textContent).toBe(t("mobile.homeHint"));
+        expect(container.querySelector(".hosts-panel")).not.toBeNull();
+        expect(managerButton()).toBeUndefined();
+      } else {
+        const card = container.querySelector(".mobile-host-card")!;
+        expect(card.textContent).toContain(t("mobile.noSessions"));
+        expect(card.querySelector("button.primary")?.textContent).toBe(t("mobile.newLocalTerminal"));
+        expect(card.querySelector('.mobile-session-list [role="status"]')?.textContent).toContain(t("mobile.newLocalTerminal"));
+        expect(container.querySelector(".mobile-home-header span")?.textContent).toBe(t("mobile.hostsHint"));
+        expect(container.querySelector(".hosts-panel")).toBeNull();
+        await act(async () => managerButton()!.click());
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(container.querySelector(".mobile-host-card")).toBe(card);
+        expect(container.querySelector(".hosts-panel")).not.toBeNull();
+        await act(async () => managerButton()!.click());
+        expect(container.querySelector(".hosts-panel")).toBeNull();
+      }
     } finally {
       await act(async () => root.unmount());
       local.dispose();
@@ -68,7 +91,56 @@ describe("mobile host list", () => {
     }
   });
 
-  it("keeps 300 session rows stable on idle host info, touch scrolling and a single summary update", async () => {
+  it("retries failed summaries without reloading or hiding the host's sessions", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    useSummaryStore.setState({ records: {} });
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const systemSnapshot = vi.fn().mockResolvedValue({
+      workloads: [{ workload_id: "work", session_id: "session", title: "remote shell", state: "RUNNING" }],
+    });
+    let finish!: () => void;
+    const summaryList = vi.fn().mockRejectedValueOnce(new Error("daemon unavailable"))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ items: [{ session_id: "session", enabled: true, status: "working",
+          summary: "Remote progress", needs_attention: false, source_seq: "4", updated_at_ms: 10, stale: false }] });
+      }));
+    const remote = { systemSnapshot, summaryList };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      const session = container.querySelector(".mobile-session-open");
+      expect(session?.textContent).toContain("remote shell");
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        t("summary.loadFailed", { reason: t("hosts.errorUnreachable") }),
+      );
+      const retry = [...container.querySelectorAll("button")].find(button => button.textContent === t("summary.retrySummaries"))!;
+      await act(async () => retry.click());
+      expect(container.textContent).toContain(t("summary.loadingSummaries"));
+      expect(container.querySelector(".mobile-session-open")).toBe(session);
+      expect(summaryList).toHaveBeenCalledTimes(2);
+      expect(summaryList).toHaveBeenLastCalledWith({ session_ids: ["session"] });
+      await act(async () => finish());
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toContain(t("summary.loadingSummaries"));
+      expect(container.textContent).toContain("Remote progress");
+      expect(systemSnapshot).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      useSummaryStore.setState({ records: {} });
+      container.remove();
+    }
+  });
+
+  it("keeps 300 session rows stable during foreground refresh, idle host info, touch scrolling and a single summary update", async () => {
     vi.mocked(currentPlatform).mockReturnValue("android");
     useSummaryStore.setState({ records: {} });
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
@@ -114,6 +186,22 @@ describe("mobile host list", () => {
       const row = container.querySelector('[data-session-key="remote:session-150"]')?.closest(".mobile-session");
       expect(row?.querySelector(".mobile-summary")?.textContent).toContain("Updated progress");
       expect(format).not.toHaveBeenCalled();
+
+      // 앱 복귀 후 새 목록을 기다리는 동안에는 기존 행을 다시 그릴 필요가 없다.
+      const counts: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        let finish!: () => void;
+        remote.systemSnapshot = () => new Promise(resolve => {
+          finish = () => resolve({ workloads: workloads.map((work, index) =>
+            index === 150 ? { ...work, title: `updated ${i}` } : work) });
+        });
+        format.mockClear();
+        await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+        counts.push(format.mock.calls.length);
+        await act(async () => finish());
+        expect(row?.querySelector("strong")?.textContent).toBe(`updated ${i}`);
+      }
+      expect(counts).toEqual([0, 0, 0]);
     } finally {
       format.mockRestore();
       await act(async () => root.unmount());
@@ -182,6 +270,41 @@ describe("mobile host list", () => {
       await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
       expect(remoteReconnect).toHaveBeenCalledTimes(1);
       expect(localReconnect).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      container.remove();
+    }
+  });
+
+  it("reports a failed status read and retries without changing the remote host", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const automationProviders = vi.fn().mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ revision: 1, paused: true, providers: [], recent: [] });
+    const remote = { systemSnapshot: async () => ({ workloads: [] }), automationProviders };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      const control = container.querySelector(".mobile-automation")!;
+      const button = control.querySelector("button")!;
+      expect(control.querySelector('[role="alert"]')?.textContent).toBe(t("mobile.automation.loadFailed", { reason: "offline" }));
+      expect(button.textContent).toBe(t("terminal.overlay.retry"));
+      expect(button.hasAttribute("title")).toBe(false);
+      await act(async () => button.click());
+      expect(automationProviders.mock.calls).toEqual([[{ action: "read" }], [{ action: "read" }]]);
+      expect(control.querySelector('[role="alert"]')).toBeNull();
+      expect(control.querySelector('[role="status"]')?.textContent).toBe(t("mobile.automation.paused"));
+      expect(button.textContent).toBe(t("mobile.automation.resume"));
+      expect(button.title).toBe(t("automation.provider.resumeHint"));
     } finally {
       await act(async () => root.unmount());
       local.dispose();

@@ -394,32 +394,37 @@ function firstDefaultBinding(action: ShortcutAction, platform: Platform): KeyBin
   return code ? defaultBindingFor(action, code, platform) : null;
 }
 
-const HINT_KEY_NAMES = new Map<string, string>([
+const KEY_CHARACTERS = new Map<string, string>([
   ["BracketLeft", "["],
   ["BracketRight", "]"],
-  ["PageUp", "PgUp"],
-  ["PageDown", "PgDn"],
   ["Equal", "="],
   ["Minus", "-"],
-  ["NumpadAdd", "+"],
-  ["NumpadSubtract", "-"],
-  ["Numpad0", "0"],
+  ["Comma", ","],
+  ["Period", "."],
+  ["Slash", "/"],
+  ["Backslash", "\\"],
+  ["Semicolon", ";"],
+  ["Quote", "'"],
+  ["Backquote", "`"],
+]);
+
+export function shortcutCharacter(code: string): string | undefined {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  return KEY_CHARACTERS.get(code);
+}
+
+const HINT_KEY_NAMES = new Map<string, string>([
+  ["PageUp", "PgUp"],
+  ["PageDown", "PgDn"],
   ["ArrowLeft", "←"],
   ["ArrowRight", "→"],
   ["ArrowUp", "↑"],
   ["ArrowDown", "↓"],
 ]);
 
-function hintKeyName(code: string): string {
-  const named = HINT_KEY_NAMES.get(code);
-  if (named !== undefined) return named;
-  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
-  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
-  return code;
-}
-
 function hintLabel(binding: KeyBinding, platform: Platform): string {
-  const key = hintKeyName(binding.code);
+  const key = HINT_KEY_NAMES.get(binding.code) ?? shortcutCharacter(binding.code) ?? binding.code;
   if (platform === "darwin") {
     // macOS 메뉴 표기: ⌃ ⇧ ⌘ 순서로 붙여 쓴다(Alt는 터미널 Meta라 바인딩에 없다).
     return `${binding.ctrl ? "⌃" : ""}${binding.shift ? "⇧" : ""}${binding.meta ? "⌘" : ""}${key}`;
@@ -435,7 +440,8 @@ function hintLabel(binding: KeyBinding, platform: Platform): string {
 export function detectPlatform(userAgent: string, platformString: string): Platform {
   const ua = `${userAgent} ${platformString}`.toLowerCase();
   if (ua.includes("android")) return "android";
-  if (ua.includes("win")) return "windows";
+  // Windows·Win32·Win64는 인식하되 Darwin 끝의 win은 제외한다.
+  if (/\bwin/.test(ua)) return "windows";
   if (ua.includes("mac") || ua.includes("darwin")) return "darwin";
   return "linux";
 }

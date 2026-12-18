@@ -15,6 +15,7 @@ export function draftRisks(text: string) {
 const labels = {
   ko: {
     title: "위험한 명령 확인", cancel: "취소하고 편집", confirm: "위험을 확인하고 입력",
+    cancelRetry: "재시도 취소",
     command: "입력할 명령",
     note: "Enter는 보내지 않지만 터미널에서 입력 즉시 동작할 수 있습니다.",
     delete: "파일이나 폴더를 삭제하면 복구하기 어려울 수 있습니다.",
@@ -29,6 +30,7 @@ const labels = {
   },
   en: {
     title: "Confirm risky command", cancel: "Cancel and edit", confirm: "Accept risk and insert",
+    cancelRetry: "Cancel retry",
     command: "Command to insert",
     note: "Enter will not be sent, but the terminal may act on input immediately.",
     delete: "Deleted files or directories may be difficult to recover.",
@@ -45,8 +47,9 @@ const labels = {
 
 export type DraftConfirmation = { text: string; risks: Risk[] };
 
-export function DraftRiskDialog({ label, confirmation, onCancel, onConfirm }: {
+export function DraftRiskDialog({ label, confirmation, retry, onCancel, onConfirm }: {
   label: string;
+  retry: boolean;
   confirmation: DraftConfirmation;
   onCancel: () => void;
   onConfirm: () => void;
@@ -63,7 +66,11 @@ export function DraftRiskDialog({ label, confirmation, onCancel, onConfirm }: {
 
   return (
     <dialog ref={ref} role="alertdialog" className="automation-draft-review"
-      aria-labelledby={id} aria-describedby={description} {...confirmationKeys(onCancel)}>
+      aria-labelledby={id} aria-describedby={description} {...confirmationKeys(onCancel)}
+      onKeyDownCapture={event => {
+        // 적용·재시도를 연 Enter가 새로 초점을 받은 취소 버튼까지 누르지 않게 한다.
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+      }}>
       <h2 id={id}>{copy.title} · {label}</h2>
       <pre tabIndex={0} role="group" aria-label={copy.command} aria-describedby={id + "-command"}>
         <span id={id + "-command"}>{confirmation.text}</span>
@@ -73,7 +80,7 @@ export function DraftRiskDialog({ label, confirmation, onCancel, onConfirm }: {
         <p>{copy.note}</p>
       </div>
       <footer>
-        <button type="button" aria-keyshortcuts="Escape" onClick={onCancel}>{copy.cancel}</button>
+        <button type="button" aria-keyshortcuts="Escape" onClick={onCancel}>{retry ? copy.cancelRetry : copy.cancel}</button>
         <button type="button" aria-describedby={description} onClick={onConfirm}>{copy.confirm}</button>
       </footer>
     </dialog>

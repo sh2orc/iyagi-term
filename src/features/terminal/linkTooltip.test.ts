@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { Terminal } from "@xterm/xterm";
 import { hoveredLink } from "./linkHover";
 import { showHoveredLink } from "./xtermSetup";
 
@@ -15,6 +16,35 @@ function fakeTerminal() {
 }
 
 describe("링크에 마우스를 올리면 실제로 열릴 주소를 툴팁으로 보인다", () => {
+  it("마우스를 움직이지 않고 과거 출력으로 스크롤하면 화면 밖 링크를 메뉴와 툴팁에서 지운다", async () => {
+    const terminal = new Terminal({ cols: 80, rows: 5, scrollback: 100, allowProposedApi: true });
+    const term = { ...fakeTerminal(), buffer: terminal.buffer, onScroll: terminal.onScroll };
+    const olderUrl = "https://example.com/older";
+    const url = "https://example.com/docs";
+    const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+    try {
+      await write(olderUrl + "\r\n" + "line\r\n".repeat(12) + url);
+      showHoveredLink(term, url);
+      expect(hoveredLink(term)).toBe(url);
+      expect(terminal.buffer.active.viewportY).toBeGreaterThan(5);
+      terminal.scrollToTop();
+      expect(terminal.buffer.active.viewportY).toBe(0);
+      expect(hoveredLink(term)).toBeNull();
+      expect(term.attributes.has("title")).toBe(false);
+
+      showHoveredLink(term, olderUrl);
+      await write("\r\nmore output");
+      expect(terminal.buffer.active.viewportY).toBe(0);
+      expect(hoveredLink(term)).toBe(olderUrl);
+      expect(term.attributes.get("title")).toBe(olderUrl);
+      terminal.scrollToBottom();
+      expect(hoveredLink(term)).toBeNull();
+      expect(term.attributes.has("title")).toBe(false);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
   it("OSC 8 링크는 보이는 글('PR #12')이 아니라 열릴 주소를 보이고, 오른쪽 클릭 메뉴용 링크도 기억한다", () => {
     const term = fakeTerminal();
     showHoveredLink(term, "https://github.com/foo/bar/pull/12");

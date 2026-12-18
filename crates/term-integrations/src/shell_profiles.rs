@@ -926,6 +926,9 @@ fn apply_with(
     }
     let binary = daemon_bin.ok_or(ShellProfilesError::Unsupported("daemon_binary_missing"))?;
 
+    // rc를 읽지 못한 경우 기존 셸이 불러오는 스크립트도 그대로 둔다.
+    let rc = rc_path(home);
+    let rc_text = read_text(&rc)?.unwrap_or_default();
     let script = script_path(data_dir);
     ensure_private_dir(script.parent().expect("script path has a parent"))?;
     let script_text = render_script(
@@ -938,8 +941,6 @@ fn apply_with(
         hooks_json::write_settings_file(&script, &script_text).map_err(write_error)?;
     }
 
-    let rc = rc_path(home);
-    let rc_text = read_text(&rc)?.unwrap_or_default();
     let block = render_block(&script.display().to_string());
     // 교체 모드에서만 블록을 끝으로 옮긴다 — 충돌이 없으면 사용자가 옮겨 둔
     // 자리(있다면)를 존중해 제자리 교체한다.
@@ -1456,6 +1457,29 @@ mod tests {
         assert_eq!(st.reason, Some("no_home"));
         assert!(st.rc_path.is_empty());
         assert!(!st.rc_exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_keeps_previous_model_when_rc_read_fails_then_retries() {
+        let home = tempfile::TempDir::new().unwrap();
+        let data = tempfile::TempDir::new().unwrap();
+        let apply = |model: &str| apply_as(home.path(), data.path(), model, &probe());
+        apply(DEFAULT_MAIN_MODEL).unwrap();
+        let rc = rc_path(home.path());
+        let script = script_path(data.path());
+        let original_rc = std::fs::read(&rc).unwrap();
+        let original_script = std::fs::read(&script).unwrap();
+        let model = "glm-5.3-flash[1m]";
+
+        std::fs::write(&rc, [0xff]).unwrap();
+        assert!(matches!(apply(model), Err(ShellProfilesError::Read(_))));
+        assert_eq!(std::fs::read(&rc).unwrap(), [0xff]);
+        assert!(std::fs::read(&script).unwrap() == original_script);
+
+        std::fs::write(&rc, original_rc).unwrap();
+        assert!(apply(model).unwrap().up_to_date);
+        assert!(std::fs::read_to_string(script).unwrap().contains(model));
     }
 
     #[cfg(unix)]

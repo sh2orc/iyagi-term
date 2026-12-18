@@ -208,11 +208,6 @@ fn measure(ctx: &Ctx, daemon: &mut DaemonProc) -> Result<ReplayMatrixResult, Str
     let p50 = replays_ms[replays_ms.len() / 2];
     let p95_idx = ((replays_ms.len() as f64 * 0.95) as usize).min(replays_ms.len() - 1);
     let max = replays_ms[replays_ms.len() - 1];
-    let status = if all_through {
-        "MEASURED"
-    } else {
-        "INCOMPLETE"
-    };
 
     Ok(ReplayMatrixResult {
         sessions: SESSIONS as u32,
@@ -222,6 +217,22 @@ fn measure(ctx: &Ctx, daemon: &mut DaemonProc) -> Result<ReplayMatrixResult, Str
         replay_max_ms: max,
         all_sessions_through: all_through,
         daemon_rss_delta_bytes: after_rss.saturating_sub(baseline_rss),
-        status: measured_status(status),
+        status: replay_status(ctx.profile, all_through),
     })
+}
+
+fn replay_status(profile: &str, all_through: bool) -> String {
+    if all_through {
+        measured_status(profile)
+    } else {
+        "INCOMPLETE".into()
+    }
+}
+
+#[test]
+fn replay_status_distinguishes_incomplete_runs_and_build_profiles() {
+    assert_eq!(replay_status("release", false), "INCOMPLETE");
+    assert_eq!(replay_status("debug", false), "INCOMPLETE");
+    assert_eq!(replay_status("release", true), "MEASURED");
+    assert_eq!(replay_status("debug", true), "MEASURED-DEBUG");
 }

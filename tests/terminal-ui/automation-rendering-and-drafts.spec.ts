@@ -92,6 +92,46 @@ test("키보드로 모델 조회 진행과 실패를 확인하고 재시도하�
   await expect(list).not.toHaveAttribute("aria-describedby");
 });
 
+test("모델 재조회가 빈 목록을 반환하면 같은 버튼에서 Enter로 재시도하고 기존 선택을 유지한다", async ({ page }) => {
+  await prepare(page);
+  const calls = await page.evaluateHandle(() => {
+    let count = 0;
+    Object.assign(window.__mockDaemon!.client, {
+      automationAiGet: async () => ({ config: null, supports_continuous: true }),
+      automationAiModels: async () => {
+        if (++count === 1) return { ok: true, models: ["local", "review"] };
+        if (count === 2) {
+          await new Promise<void>(resolve => window.addEventListener("empty-models", () => resolve(), { once: true }));
+          return { ok: true, models: [] };
+        }
+        return { ok: true, models: ["updated"] };
+      },
+    });
+    return () => count;
+  });
+  await page.locator(".automation-button").press("Enter");
+  await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).press("Enter");
+  const panel = page.locator(".automation-ai");
+  await panel.getByRole("button", { name: "Ollama", exact: true }).press("Enter");
+  const model = panel.locator("select#automation-ai-model");
+  await model.selectOption("review");
+  const load = panel.locator(".automation-ai-model-head button");
+  await load.press("Enter");
+  await expect(load).toBeDisabled();
+  await expect(load).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(await calls.evaluate(read => read())).toBe(2);
+  await page.evaluate(() => window.dispatchEvent(new Event("empty-models")));
+  await expect(panel.getByRole("alert")).toContainText("선택할 수 있는 모델을 받지 못했습니다");
+  await expect(model).toHaveValue("review");
+  await expect(load).toBeFocused({ timeout: 1000 });
+  await page.keyboard.press("Enter");
+  await expect(model.locator('option[value="updated"]')).toHaveCount(1);
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(model).toHaveValue("review");
+  expect(await calls.evaluate(read => read())).toBe(3);
+});
+
 test("AI 연결 저장이 끝나기까지 연결 필드와 프리셋은 비활성화된다", async ({ page }) => {
   await prepare(page);
   await page.evaluate(() => {
@@ -111,8 +151,10 @@ test("AI 연결 저장이 끝나기까지 연결 필드와 프리셋은 비활�
   });
   await page.getByRole("button", { name: "자동 입력", exact: true }).click();
   await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).click();
-  await page.getByRole("button", { name: "변경", exact: true }).click();
-  await page.locator("#automation-ai-url").fill("http://localhost:9000/v1");
+  await page.getByRole("button", { name: "변경", exact: true }).press("Enter");
+  const url = page.locator("#automation-ai-url");
+  await expect(url).toBeFocused();
+  await url.fill("http://localhost:9000/v1");
   await page.getByRole("button", { name: "저장하고 확인", exact: true }).click();
   await expect.poll(() => page.evaluate(() => typeof (window as unknown as { __releaseAiSave?: () => void }).__releaseAiSave)).toBe("function");
 

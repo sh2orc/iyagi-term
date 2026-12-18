@@ -379,6 +379,68 @@ async fn unknown_event_kinds_and_malformed_lines_are_counted_not_fatal() {
 // ---- 6. interrupted run is never a result -----------------------------------
 
 #[tokio::test]
+async fn interrupt_after_stream_eof_while_waiting_for_exit_suppresses_success() {
+    use std::sync::mpsc;
+
+    struct DelayedExit {
+        source: RecordedSource,
+        waiting: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl claude_mod::PrintStreamSource for DelayedExit {
+        fn next_line(&mut self) -> Option<Vec<u8>> {
+            self.source.next_line()
+        }
+
+        fn exit_code(&mut self) -> Option<i32> {
+            self.waiting.send(()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            self.source.exit_code()
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (waiting, eof) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(Some(resume));
+    let adapter = ClaudePrintAdapter::with_config(ClaudeAdapterConfig {
+        config_root: root.path().to_owned(),
+        secrets_root: None,
+        source_factory: Arc::new(move |_, _, cancel| {
+            Ok(PrintProcess {
+                source: Box::new(DelayedExit {
+                    source: RecordedSource::new(recording(SUCCESS), cancel),
+                    waiting: waiting.clone(),
+                    release: resume.lock().unwrap().take().unwrap(),
+                }),
+                exec: None,
+            })
+        }),
+        version_probe: Arc::new(|_| Some("2.1.263 (Claude Code)".to_string())),
+    });
+    let mut stream = adapter.subscribe();
+    let run = run_start();
+    let id = run.run_id.clone();
+    adapter.start(run).unwrap();
+    eof.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(adapter.interrupt(&id), CancelReceipt::Accepted);
+    release.send(()).unwrap();
+    wait_finished(&adapter, &id).await;
+    let mut failed = false;
+    while let Some(event) = stream.try_next() {
+        match event {
+            AdapterEvent::Result { .. } => panic!("accepted interrupt emitted a result"),
+            AdapterEvent::Failed { code, .. } => {
+                assert_eq!(code, MissionErrorCode::OutcomeUnknown);
+                failed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(failed);
+}
+
+#[tokio::test]
 async fn interrupted_run_never_emits_result_and_close_confirms() {
     let config_root = tempfile::tempdir().expect("config root");
     let adapter = recorded_adapter(vec![recording(INTERRUPTED)], config_root.path());
@@ -601,9 +663,14 @@ async fn argv_env_and_capability_claims_stay_evidence_bound() {
 
     // Effort flows from the binding; option-shaped values are rejected.
     let mut effort_run = run_start();
+    let workspace = tempfile::tempdir().unwrap();
+    effort_run.workspace = Some(workspace.path().into());
+    effort_run.prompt_stdin = "로그인 점검\n두 번째 줄: \"--model\"".into();
     effort_run.binding.effort = Some("high".into());
     let plan = claude_mod::build_launch_plan(&effort_run, None, config_root.path())
         .expect("plan with effort");
+    assert_eq!(plan.cwd, workspace.path());
+    assert_eq!(plan.stdin, effort_run.prompt_stdin.as_bytes());
     let argv = plan.argv;
     let pos = argv
         .iter()

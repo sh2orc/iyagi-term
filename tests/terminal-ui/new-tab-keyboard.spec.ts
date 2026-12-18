@@ -1,9 +1,81 @@
 import { expect, test, type Page } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
+test("터미널과 AI 작업을 함께 탐색할 때 워크스페이스 영역과 열린 탭 목록을 구분한다", async ({ page }) => {
+  await prepare(page);
+  await expectSingleTerminalFocus(page);
+  await page.evaluate(async () => {
+    const { openMissionTabAndSync } = await import("/src/features/missions/store.ts");
+    openMissionTabAndSync("navigation-test", "결제 검토");
+  });
+  const nav = page.getByRole("banner").getByRole("navigation");
+  const list = nav.getByRole("tablist");
+  const tabs = list.getByRole("tab");
+  await expect(tabs).toHaveCount(2);
+  await expect(nav).toHaveAccessibleName("워크스페이스");
+  await expect(list).toHaveAccessibleName("열린 탭");
+  await tabs.first().focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.last()).toBeFocused();
+  await expect(tabs.last()).toHaveAccessibleName(/결제 검토/);
+  await page.evaluate(async () => (await import("/src/i18n/index.ts")).useI18nStore.getState().setLanguage("en"));
+  await expect(nav).toHaveAccessibleName("Workspace");
+  await expect(list).toHaveAccessibleName("Open tabs");
+  await page.keyboard.press("ArrowLeft");
+  await expect(tabs.first()).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expectSingleTerminalFocus(page);
+});
+
+test("강제 색상에서 방향키로 초점을 옮겨도 현재 워크스페이스 탭을 구별한다", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "강제 색상 에뮬레이션은 Chromium에서 확인한다");
+  await page.emulateMedia({ forcedColors: "active" });
+  await prepare(page);
+  const add = page.getByTestId("new-tab-button");
+  await add.click();
+  await add.click();
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  await expect(tabs).toHaveCount(3);
+  const middle = tabs.nth(1);
+  const last = tabs.last();
+  await last.press("ArrowLeft");
+  await expect(middle).toBeFocused();
+  await expect(last).toHaveAttribute("aria-selected", "true");
+  const selected = await last.screenshot();
+  await page.keyboard.press("Enter");
+  await expect(middle).toHaveAttribute("aria-selected", "true");
+  await expect(last).toHaveAttribute("aria-selected", "false");
+  await middle.press("ArrowLeft");
+  await expect(tabs.first()).toBeFocused();
+  expect((await last.screenshot()).equals(selected)).toBe(false);
+});
+
+test("화살표로 탐색하는 탭 이름과 Tab으로 이동하는 닫기 단추의 이름을 구분한다", async ({ page, browserName }) => {
+  await prepare(page);
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  const tab = tabs.last();
+  const title = await tab.locator(".tab-title").innerText();
+  await tab.focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(tabs.first()).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(tab).toBeFocused();
+  await expect(tab).toHaveAccessibleName(title, { timeout: 1500 });
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  const close = tab.getByRole("button");
+  await expect(close).toBeFocused();
+  await expect(close).toHaveAccessibleName(`탭 닫기 · ${title}`);
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(page.getByTestId("new-tab-button")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(close).toBeFocused({ timeout: 1500 });
+});
+
 test("Shift+F10으로 탭 메뉴를 열고 키보드로 새 탭을 왼쪽으로 옮긴다", async ({ page }) => {
   await prepare(page);
-  await expect(page.locator(".xterm-helper-textarea")).toBeFocused();
+  await expectSingleTerminalFocus(page);
   await page.getByTestId("new-tab-button").focus();
   await page.keyboard.press("Enter");
   const tabs = page.getByRole("tab");
@@ -26,9 +98,58 @@ test("Shift+F10으로 탭 메뉴를 열고 키보드로 새 탭을 왼쪽으로 
   await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
 });
 
+test("비활성 빈 탭을 키보드로 닫으면 활성 탭에서 탐색을 이어간다", async ({ page, browserName }) => {
+  await prepare(page);
+  const tabs = page.getByRole("tab");
+  const add = page.getByTestId("new-tab-button");
+  await add.click();
+  await add.click();
+  await expect(tabs).toHaveCount(3);
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  const activeId = await tabs.last().getAttribute("data-tab-id");
+  await tabs.last().focus();
+  await page.keyboard.press("ArrowLeft");
+  const close = tabs.nth(1).locator(".tab-close");
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(tabs).toHaveCount(2);
+  await expect(tabs.last()).toHaveAttribute("data-tab-id", activeId!);
+  await expect(tabs.last()).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(tabs.first()).toBeFocused();
+  await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+});
+
+test("비활성 탭의 닫기에서 Shift+Tab으로 같은 탭에 돌아와 선택한다", async ({ page }) => {
+  await prepare(page);
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  const first = tabs.first();
+  await tabs.last().focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(first).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(first.getByRole("button")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(first).toBeFocused();
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await page.keyboard.press("Space");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tabpanel")).toHaveAttribute("id", (await first.getAttribute("aria-controls"))!);
+  await expectSingleTerminalFocus(page);
+});
+
+// WebKit 초기화 중 입력란이 잠시 겹칠 수 있어 개수와 초점을 함께 확인한다.
+async function expectSingleTerminalFocus(page: Page) {
+  await expect.poll(() => page.locator(".xterm-helper-textarea").evaluateAll(fields =>
+    fields.map(field => field === document.activeElement))).toEqual([true]);
+}
+
 test("탭 막대에서 Tab과 Shift+Tab으로 활성 탭, 닫기, 새 탭 단추를 오간다", async ({ page }) => {
   await prepare(page);
-  await expect(page.locator(".xterm-helper-textarea")).toBeFocused();
+  await expectSingleTerminalFocus(page);
   const tab = page.getByRole("tab", { selected: true });
   const close = tab.getByRole("button");
   const add = page.getByTestId("new-tab-button");

@@ -52,6 +52,7 @@ pub fn list(program: &str, provider_id: Option<&str>) -> Vec<ProbeModel> {
 /// filter every listed model is kept, first occurrence wins.
 pub fn parse(text: &str, provider_id: Option<&str>) -> Vec<ProbeModel> {
     let mut models: Vec<ProbeModel> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
         if models.len() >= MAX_MODELS {
             break;
@@ -74,7 +75,7 @@ pub fn parse(text: &str, provider_id: Option<&str>) -> Vec<ProbeModel> {
         {
             continue;
         }
-        if models.iter().any(|known| known.id == model) {
+        if !seen.insert(model) {
             continue;
         }
         // The listing carries no reasoning-effort information.
@@ -154,6 +155,20 @@ mod tests {
              openai/gpt-6-astra\n"
         );
         assert_eq!(ids(&parse(&text, None)), ["gpt-6-astra"]);
+    }
+
+    #[test]
+    fn repeated_listings_preserve_order_and_leave_room_for_the_last_unique_model() {
+        let block = (0..MAX_MODELS - 1)
+            .map(|i| format!("openai/model-{i}\n"))
+            .collect::<String>();
+        let text = block.repeat(10) + "other/last\nopenai/last\nopenai/overflow\n";
+        let models = parse(&text, Some("openai"));
+        assert_eq!(models.len(), MAX_MODELS);
+        for (i, model) in models[..MAX_MODELS - 1].iter().enumerate() {
+            assert_eq!(model.id, format!("model-{i}"));
+        }
+        assert_eq!(models.last().unwrap().id, "last");
     }
 
     #[test]

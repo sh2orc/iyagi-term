@@ -40,5 +40,7 @@ export function tabSwitchDirectionForOrder(
   if (before < 0 || !ids.includes(activeId)) return null;
   if (nextBefore >= 0) return tabSwitchDirection(before, nextBefore);
   const beforeNow = ids.indexOf(previous.activeId);
-  return tabSwitchDirection(beforeNow >= 0 ? beforeNow : before, ids.indexOf(activeId));
+  // 프로젝트 재그룹핑 등으로 두 탭이 어느 목록에도 함께 없으면 방향을 비교할 수 없다.
+  if (beforeNow < 0) return null;
+  return tabSwitchDirection(beforeNow, ids.indexOf(activeId));
 }

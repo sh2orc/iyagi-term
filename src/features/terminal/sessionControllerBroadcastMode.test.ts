@@ -165,6 +165,28 @@ describe("broadcast mode reports", () => {
     expect(toast).toHaveBeenCalledWith(t("terminal.input.broadcastUnavailable", { n: 1 }));
   });
 
+  it("ignores a late rejection after broadcast is restarted without hiding a new failure", async () => {
+    const { controller, internals, send } = setup();
+    const toast = vi.spyOn(controller, "toast");
+    let rejectDelivery!: (ok: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { rejectDelivery = resolve; });
+    send.mockReturnValueOnce(pending);
+    internals.broadcastToSiblings("a", "old");
+    controller.toggleBroadcast(false);
+    controller.toggleBroadcast(true);
+
+    rejectDelivery(false);
+    await pending;
+    expect.soft(toast).not.toHaveBeenCalled();
+    toast.mockClear();
+
+    send.mockResolvedValueOnce(false);
+    internals.broadcastToSiblings("a", "new");
+    await Promise.resolve();
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(t("terminal.input.broadcastUnavailable", { n: 1 }));
+  });
+
   it("warns once when delivery is rejected asynchronously and again after recovery", async () => {
     const { controller, internals, send } = setup();
     const toast = vi.spyOn(controller, "toast");

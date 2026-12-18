@@ -12,6 +12,7 @@ import { ControllerContext } from "../../app/controllerContext";
 import { useSurfaceFocus } from "../../app/focusTerminal";
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { queueWaitText } from "./statusStrings";
 import {
@@ -19,7 +20,6 @@ import {
   formatCoreNumber,
   formatGiB,
   metricNumber,
-  parseU64,
   pressureText,
   UNAVAILABLE,
 } from "./format";
@@ -30,50 +30,55 @@ import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIn
 import { useTerminalActivity } from "../terminal/activity";
 import { summarizeAgents } from "./agentSummary";
 import { heavyTasks } from "./heavyTasks";
-import { journalDisk } from "./journalDisk";
+import { DISK_HEADROOM_FLOOR_BYTES, formatDiskFree, journalDisk } from "./journalDisk";
 import { networkTotal } from "./networkTotal";
 import "./resourceStrip.css";
 
 /** buildSegments/emptySegments로 넘기는 번역 함수(useI18n().t와 동일 형태). */
 type TFunc = (key: string, params?: Record<string, string | number>) => string;
 
-/**
- * 디스크 여유 하한 — 데몬 `retention.rs`의 `DISK_HEADROOM_FLOOR_BYTES`와 같은 값이다(값이
- * 바뀌면 함께 고친다). 이 아래로 떨어지면 데몬이 비상 정리를 시작하고, 곧 저널 쓰기와 새
- * 터미널 시작이 실패한다. 사용률 80% 강조(.strip-segment-high)는 큰 디스크에서는 수십 GiB가
- * 남아도 늘 켜져 있어 이 신호를 대신할 수 없다 — 그래서 절대 여유로 따로 알린다.
- */
-export const DISK_HEADROOM_FLOOR_BYTES = 2 * 1024 ** 3;
+export { DISK_HEADROOM_FLOOR_BYTES };
+
+// 작업이 바뀌면 스토어가 배열을 교체한다. 제목·초점 변경으로 구독자가 호출돼도
+// 같은 목록은 다시 집계하지 않고, 이전 배열은 캐시가 붙잡아 두지 않는다.
+type WorkloadCounts = { running: number; yielded: number; suspended: number; heavy: string };
+const summaries = new WeakMap<readonly WorkloadSummary[], WorkloadCounts>();
+function workloadSummary(workloads: readonly WorkloadSummary[]): WorkloadCounts {
+  const cached = summaries.get(workloads);
+  if (cached) return cached;
+  let running = 0, yielded = 0, suspended = 0;
+  for (const workload of workloads) {
+    if (workload.mode === "managed" && (workload.state === "RUNNING" || workload.state === "STARTING")) running++;
+    if (workload.relief?.kind === "YIELDED") yielded++;
+    if (workload.guard?.kind === "SUSPENDED") suspended++;
+  }
+  const summary = { running, yielded, suspended, heavy: heavyTasks(workloads).join(", ") };
+  summaries.set(workloads, summary);
+  return summary;
+}
 
 export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const { t } = useI18n();
   const host = useWorkbenchStore((s) => s.host);
   const journalMount = useWorkbenchStore((s) => s.journalDiskMount);
-  const running = useWorkbenchStore((s) => s.workloads.filter((w) => w.mode === "managed" && (w.state === "RUNNING" || w.state === "STARTING")).length);
+  const { running, yielded, suspended, heavy } = useWorkbenchStore(useShallow((s) => workloadSummary(s.workloads)));
   const queued = useWorkbenchStore((s) => s.queue.length);
   // 터미널마다 감지한 에이전트 — 관리 실행이 아니어도(직접 친 claude·codex) 센다. 표시줄이
   // panes에서 읽는 것은 이것뿐이다: 제목(스피너 프레임)·자원 표본으로 panes가 바뀌어도 감지가
   // 같으면 다시 그리지 않는다 — 원시값만 남긴 요약을 useShallow로 구독한다.
   const activeSessions = useTerminalActivity((s) => s.sessions);
   const agents = useWorkbenchStore(useShallow((s) => agentSummaryView(Object.values(s.panes), activeSessions)));
-  // 08-pressure-relief §2: 지금 양보 중인 세션 수. CPU 세그먼트에 붙여
-  // "압력 때문에 무엇이 일어나고 있는지"를 압력 문구 옆에서 바로 읽게 한다.
-  const yielded = useWorkbenchStore(
-    (s) => s.workloads.filter((w) => w.relief?.kind === "YIELDED").length,
-  );
-  // 08-pressure-relief §5: 가드가 일시정지한 작업 수. 정지된 백그라운드 탭은
-  // 활동 점이 꺼져 조용한 셸과 구분되지 않는다 — 이 배지가 유일한 상시 단서다.
-  const suspended = useWorkbenchStore(
-    (s) => s.workloads.filter((w) => w.guard?.kind === "SUSPENDED").length,
-  );
-  // 이 컴퓨터의 터미널에서 도는 빌드·시험 — 이름만 이은 글자라 표본마다 다시 그리지 않는다.
-  const heavy = useWorkbenchStore((s) => heavyTasks(s.workloads).join(", "));
   // 대기 사유 상시 노출(W3-3): 그래프가 아니라 이 한 줄이 사용자가 자원
   // 관리를 체감하는 자리다 — QueueDrawer를 열지 않아도 이유가 보인다.
   const waitReason = useWorkbenchStore((s) => {
     if (s.queue.length === 0) return null;
     const entry = s.queue[0];
-    return queueWaitText(entry.wait_reason, queueWaitContext(entry, s.workloads, s.host, s.remoteHostSamples));
+    const reason = entry.wait_reason;
+    // 실행 수와 메모리 여유를 표시할 때만 전체 작업 목록을 조회한다.
+    const context = reason === "WAIT_CONCURRENCY" || reason === "WAIT_MEMORY_HEADROOM"
+      ? queueWaitContext(entry, s.workloads, s.host, s.remoteHostSamples)
+      : { runningManaged: null, needBytes: null, safeAvailableBytes: null };
+    return queueWaitText(reason, context);
   });
   const setGraphDrawer = useWorkbenchStore((s) => s.setGraphDrawer);
   const toggleQueueDrawer = useWorkbenchStore((s) => s.toggleQueueDrawer);
@@ -86,6 +91,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const controller = useContext(ControllerContext);
   const graphButton = useRef<HTMLButtonElement>(null);
   const queueButton = useRef<HTMLButtonElement>(null);
+  const metricsDescriptionId = useId();
   const queueDescriptionId = useId();
   useSurfaceFocus(graphDrawerOpen, controller, graphButton);
   useSurfaceFocus(queueDrawerOpen, controller, queueButton);
@@ -108,8 +114,14 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
       <button
         ref={graphButton}
         type="button"
+        tabIndex={0}
         className="strip-metrics"
-        aria-label={t("monitor.strip.openGraph")}
+        aria-label={t(graphDrawerOpen ? "monitor.graph.close" : "monitor.strip.openGraph")}
+        aria-describedby={metricsDescriptionId}
+        aria-expanded={graphDrawerOpen}
+        onKeyDown={event => {
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+        }}
         // 옆의 대기열 단추·앱 메뉴처럼 다시 누르면 닫는다 — 예전에는 열기만 해서 패널의 작은 "×"로만 닫혔다.
         onClick={() => setGraphDrawer(!graphDrawerOpen)}
         onMouseDown={(event) => event.preventDefault()}
@@ -125,15 +137,23 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
           </span>
         ))}
       </button>
+      <span id={metricsDescriptionId} hidden>
+        {host ? segments.map(seg => [seg.label, seg.text, seg.extra, seg.title].filter(Boolean).join(" ")).join(" · ")
+          : t("monitor.strip.awaitingSample")}
+      </span>
       <SubscriptionUsageIndicator />
       <button
         ref={queueButton}
         type="button"
+        tabIndex={0}
         className="strip-managed"
-        aria-label={t("monitor.strip.openQueue")}
+        aria-label={t(queueDrawerOpen ? "queue.close" : "monitor.strip.openQueue")}
         aria-describedby={queueDescriptionId}
         aria-expanded={queueDrawerOpen}
-        title={`${queueSummary}\n${t("monitor.strip.agentsTitle")}`}
+        onKeyDown={event => {
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+        }}
+        title={`${queueSummary}\n${t(queueDrawerOpen ? "queue.close" : "monitor.strip.agentsTitle")}`}
         onClick={() => toggleQueueDrawer()}
         onMouseDown={(event) => event.preventDefault()}
       >
@@ -193,7 +213,7 @@ function buildSegments(host: HostSample, t: TFunc, journalMount: string | null, 
 
   const disk = journalDisk(host.disks, journalMount);
   const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
-  const diskFree = disk ? displayMetric(disk.free_bytes, (v) => formatGiB(parseU64(v) ?? null)) : unavailable(t("monitor.strip.noDisk"));
+  const diskFree = disk ? displayMetric(disk.free_bytes, () => formatDiskFree(diskFreeBytes)) : unavailable(t("monitor.strip.noDisk"));
   // 여유가 하한 아래다 — 기록 저장·터미널 시작이 실패하기 전에 보이게 한다. 데몬은 이 상태를
   // 로그에만 남기므로, 앞서 화면의 유일한 단서는 실패 뒤의 toast였다.
   const diskLow = diskFreeBytes !== null && diskFreeBytes < DISK_HEADROOM_FLOOR_BYTES;
@@ -227,7 +247,7 @@ function buildSegments(host: HostSample, t: TFunc, journalMount: string | null, 
       extra: diskLow ? t("monitor.strip.diskLow") : undefined,
       critical: diskLow,
       title: diskLow
-        ? t("monitor.strip.diskLowDetail", { floor: formatGiB(DISK_HEADROOM_FLOOR_BYTES), free: formatGiB(diskFreeBytes) })
+        ? t("monitor.strip.diskLowDetail", { floor: formatGiB(DISK_HEADROOM_FLOOR_BYTES), free: diskFree.text })
         : diskFree.unavailableReason ?? t("monitor.strip.noDiskRate"),
       utilization: disk ? usedCapacityRatio(metricNumber(disk.free_bytes), metricNumber(disk.capacity_bytes)) : null,
     },

@@ -10,6 +10,12 @@ import {
 } from "./paste";
 
 describe("paste sanitizing", () => {
+  it("클립보드에 포함된 시작·종료 마커만 제거하고 대상 셸 모드에 맞게 감싼다", () => {
+    const copied = "\x1b[200~echo [200~\r\npwd\x1b[201~";
+    expect(preparePaste(copied, false)).toBe("echo [200~\rpwd");
+    expect(preparePaste(copied, true)).toBe("\x1b[200~echo [200~\rpwd\x1b[201~");
+  });
+
   it("bracketed paste 본문에 섞인 종료 마커를 제거해 괄호가 조기에 닫히지 않는다", () => {
     const payload = bracketedPaste("echo hi\x1b[201~\rrm -rf ~\r");
     expect(payload.startsWith("\x1b[200~")).toBe(true);

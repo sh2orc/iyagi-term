@@ -59,6 +59,21 @@ afterEach(() => {
 });
 
 describe("memory diagnostics copy", () => {
+  it("진단을 다시 복사해 성공한 뒤 이전 요청이 거절돼도 수동 복사 창을 열지 않는다", async () => {
+    vi.useFakeTimers();
+    let deny!: () => void;
+    const writeText = vi.fn(async () => {}).mockImplementationOnce(() =>
+      new Promise<void>((_, reject) => { deny = () => reject(new Error("denied")); }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const controller = setup(fakeTerminal());
+    const first = controller.copyMemoryDiagnostics();
+    await expect(controller.copyMemoryDiagnostics()).resolves.toBe(true);
+    deny();
+    await expect(first).resolves.toBe(false);
+    expect(useWorkbenchStore.getState().modal).toBeNull();
+    expect(useWorkbenchStore.getState().toast).toBe(t("diagnostics.memory.copied", { count: 1 }));
+  });
+
   it("waits for the clipboard before confirming the copy", async () => {
     vi.useFakeTimers();
     let finish!: () => void;
@@ -106,7 +121,7 @@ describe("memory diagnostics copy", () => {
 
 describe("SessionController pane context menu surface", () => {
   it("reads selection, hovered link and font size from the addressed pane", () => {
-    const terminal = fakeTerminal({ hasSelection: () => true });
+    const terminal = { ...fakeTerminal({ hasSelection: () => true }), element: undefined };
     const controller = setup(terminal);
     expect(controller.paneHasSelection("leaf-1")).toBe(true);
     expect(controller.paneFontSize("leaf-1")).toBe(15);

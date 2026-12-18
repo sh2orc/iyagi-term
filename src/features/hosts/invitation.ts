@@ -79,7 +79,7 @@ export async function readInvitationImage(file: File): Promise<string> {
   }
 }
 
-/** Called only by the explicit Paste action. Prefer the text if both formats exist. */
+/** Prefer an unexpired text invitation over a QR image, ignoring image captions. */
 export async function readInvitationClipboard(): Promise<string> {
   if (typeof navigator.clipboard?.read !== "function") return navigator.clipboard.readText();
   let items: ClipboardItems;
@@ -88,13 +88,44 @@ export async function readInvitationClipboard(): Promise<string> {
   } catch {
     return navigator.clipboard.readText();
   }
-  const text = items.find(item => item.types.includes("text/plain"));
-  if (text) return (await text.getType("text/plain")).text();
+  let fallbackText: string | undefined;
+  let expiredText: string | undefined;
   for (const item of items) {
-    if (item.types.includes("image/png")) {
-      const png = await item.getType("image/png");
-      return readInvitationImage(new File([png], "qr.png", { type: png.type }));
+    if (!item.types.includes("text/plain")) continue;
+    let text: string;
+    try {
+      text = await (await item.getType("text/plain")).text();
+    } catch {
+      // 텍스트 형식만 읽지 못해도 다른 항목이나 같은 항목의 QR은 사용할 수 있다.
+      continue;
+    }
+    const invite = parseInvitation(text);
+    if (invite && invite.expires_at_ms > Date.now()) return text;
+    if (invite) expiredText ??= text;
+    else if (text.trim()) fallbackText ??= text;
+  }
+  const images = items.filter(item => item.types.includes("image/png"));
+  if (!images.length && fallbackText && !expiredText) return fallbackText;
+  return readInvitationImages(images, expiredText);
+}
+
+export async function readInvitationImages(images: readonly (File | ClipboardItem)[], expiredText?: string): Promise<string> {
+  // 유효한 QR이 없으면 이미지 판독 오류보다 초대 만료 안내를 우선한다.
+  let fallback = expiredText;
+  for (const image of images) {
+    try {
+      const file = "getType" in image
+        ? new File([await image.getType("image/png")], "qr.png", { type: "image/png" })
+        : image;
+      const text = await readInvitationImage(file);
+      const invite = parseInvitation(text);
+      if (invite && invite.expires_at_ms > Date.now()) return text;
+      fallback ??= text;
+    } catch {
+      // 첫 이미지가 손상됐거나 QR이 없어도 다음 이미지에 초대가 있을 수 있다.
+      continue;
     }
   }
+  if (fallback !== undefined) return fallback;
   throw new Error("unsupported clipboard item");
 }

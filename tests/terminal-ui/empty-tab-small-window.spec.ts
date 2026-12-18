@@ -38,8 +38,15 @@ function fit(page: Page): Promise<Fit> {
 }
 
 /** Cmd+T(macOS 밖은 Ctrl+Shift+T)로 빈 탭을 열고, 감지된 CLI 목록과 탭 전환 애니메이션이 끝나기를 기다린다. */
-async function openEmptyTab(page: Page): Promise<void> {
+async function openEmptyTab(page: Page, codexPath?: string): Promise<void> {
   await prepare(page);
+  if (codexPath) await page.evaluate(async program => {
+    const { getManagedRunDeps } = await import("/src/features/workloads/managedRunDeps.ts");
+    const probe = getManagedRunDeps()!.probe!;
+    const candidates = await probe.listClis();
+    probe.listClis = async () => candidates.map(candidate => candidate.kind === "codex"
+      ? { ...candidate, program, resolvedTarget: program } : candidate);
+  }, codexPath);
   const darwin: boolean = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
   await page.locator(".xterm-helper-textarea").first().focus();
   await page.keyboard.press(darwin ? "Meta+t" : "Control+Shift+t");
@@ -96,6 +103,22 @@ test("640×400 초기 화면에서 AI CLI 카드가 스크롤 없이 보이고 �
   await expect(page.locator(".queue-drawer")).toBeVisible();
   await expect.poll(() => page.evaluate(() => localStorage.getItem("iyagi.quickstart.v1"))).toBe("C:/Users/dev/.local/bin/codex.exe");
   await expect(scroller).toHaveJSProperty("scrollTop", 0);
+});
+
+test("빈 탭에서 키보드로 빠른 실행을 선택하면 긴 경로의 파일명까지 읽을 수 있다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  const program = "/home/developer/.local/share/tools/node/versions/v22.14.0/bin/codex";
+  await openEmptyTab(page, program);
+  const card = page.getByRole("button", { name: "codex 관리 실행" });
+  await page.locator(".empty-actions .primary").focus();
+  for (let i = 0; i < 10 && !(await card.evaluate(el => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(card).toBeFocused();
+  const path = card.locator(".empty-cli-path");
+  await expect(path).toHaveText(program);
+  expect(await path.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await expect(path).toBeInViewport({ ratio: 0.99 });
 });
 
 test("내용이 창보다 짧으면 빈 탭은 전처럼 세로 가운데에 놓인다", async ({ page }) => {

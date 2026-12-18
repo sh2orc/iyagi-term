@@ -24,6 +24,8 @@ export const DARK_THEME = {
   magenta: "#c678dd",
   cyan: "#56b6c2",
   white: "#d7dae0",
+  // CLI 상태 문구에 쓰이는 ANSI 90은 xterm 기본색으로는 배경과 대비가 2.25:1뿐이다.
+  brightBlack: "#8b929e",
 };
 
 export const LIGHT_THEME = {
@@ -44,7 +46,7 @@ export const LIGHT_THEME = {
   white: "#57606a",
   // 밝은 변형(xterm은 굵은 글자도 이 색으로 그린다)을 비워 두면 xterm 기본값이 쓰여 이 배경에서
   // 대비가 1.1~3.8:1이다(굵은 흰색·노랑은 거의 안 보인다). 같은 색을 써서 굵기로만 구별한다.
-  // brightBlack은 기본값(#555753)도 6.7:1이라 그대로 둔다.
+  brightBlack: "#555753", // xterm 기본색 유지 (6.7:1)
   brightRed: "#b3424a",
   brightGreen: "#3f7f3f",
   brightYellow: "#8a6d1a",

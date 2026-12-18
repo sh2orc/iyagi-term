@@ -11,7 +11,8 @@ import type { SessionController } from "./sessionController";
 import { ShellPicker } from "./ShellPicker";
 import { detectShellProfiles, setShellProbe } from "./shellDeps";
 import { customProfile, type DetectedShell } from "./shellProfiles";
-import type { HostClientManager } from "../bridge/hostClients";
+import { HostClientManager } from "../bridge/hostClients";
+import type { DaemonClient } from "../daemon/client";
 import type { HostSample } from "../../generated/HostSample";
 import { AUTO_HOST_ID, AUTO_TWO_CPU_HOST_ID, AUTO_GPU_HOST_ID, AUTO_FOUR_GIB_HOST_ID, AUTO_JOURNAL_GIB_HOST_ID, AUTO_CUSTOM_HOST_ID } from "../hosts/HostSelect";
 
@@ -67,6 +68,25 @@ it("메뉴를 열어 둔 채 기본 셸을 삭제하고 같은 이름으로 다�
   expect(onNewTerminal.mock.calls.slice(1)).toEqual([[expected, "local"], [expected, "local"]]);
 });
 
+it("로컬 셸 탐지 중에는 빈 목록 안내 대신 진행 상태를 표시하고 탐지된 셸로 한 번만 시작한다", async () => {
+  useShellProfileStore.setState({ custom: [], defaultProfileId: null });
+  let finish!: (shells: DetectedShell[]) => void;
+  setShellProbe({ ...mockSystemProbe(), listShells: () => new Promise<DetectedShell[]>(resolve => { finish = resolve; }) });
+  await mount();
+  act(() => button(".shell-picker-toggle").click());
+  const menu = host.querySelector(".shell-picker-menu")!;
+  expect(menu.textContent).not.toContain(t("terminal.noneDetected"));
+  expect(menu.querySelector('[role="status"]')?.textContent).toBe(t("terminal.localShellListLoading"));
+  expect(button(".shell-picker > button").disabled).toBe(true);
+  await act(async () => finish([{ program: "/bin/bash", kind: "unix", distro: null, isDefault: true }]));
+  expect(menu.querySelector('[role="status"]')).toBeNull();
+  expect(button(".shell-picker > button").disabled).toBe(false);
+  expect(onNewTerminal).not.toHaveBeenCalled();
+  act(() => button(".shell-picker-start").click());
+  expect(onNewTerminal).toHaveBeenCalledTimes(1);
+  expect(onNewTerminal).toHaveBeenCalledWith(expect.objectContaining({ program: "/bin/bash" }), "local");
+});
+
 it("내장 셸 탐지가 늦게 끝나도 그사이 추가하거나 삭제한 사용자 셸을 현재 설정대로 표시한다", async () => {
   let finish!: (shells: DetectedShell[]) => void;
   const listShells = vi.fn(() => new Promise<DetectedShell[]>(resolve => { finish = resolve; }));
@@ -83,9 +103,11 @@ it("내장 셸 탐지가 늦게 끝나도 그사이 추가하거나 삭제한 �
   expect(button(".shell-picker > button").disabled).toBe(true);
   act(() => settings.setDefault(added.id));
   expect(button(".shell-picker > button").disabled).toBe(false);
+  act(() => button(".shell-picker-toggle").click());
+  expect(button(".shell-picker-start").disabled).toBe(false);
+  expect(host.querySelector(".shell-picker-label")?.textContent).toBe(added.label);
   await act(async () => finish([{ program: "/bin/zsh", kind: "unix", distro: null }]));
   expect((await startup).map(profile => profile.program)).toEqual(["/bin/zsh"]);
-  act(() => button(".shell-picker-toggle").click());
   expect([...host.querySelectorAll(".shell-picker-label")].map(el => el.textContent)).toEqual(["zsh", added.label]);
   expect(listShells).toHaveBeenCalledTimes(1);
   act(() => button(".shell-picker > button").click());
@@ -120,6 +142,168 @@ it("원격 창에 초점이 있어도 로컬을 선택하면 기본 버튼과 �
     ]);
   } finally {
     await act(async () => { useWorkbenchStore.setState({ panes, focusedLeafId }); });
+  }
+});
+
+it("방향키로 연 원격 메뉴는 조회가 끝나면 요청한 마지막 셸로 이동한다", async () => {
+  let finish!: (shells: DetectedShell[]) => void;
+  const pending = new Promise<DetectedShell[]>(resolve => { finish = resolve; });
+  const remote = { hostInfo: async () => ({ os: "linux" }), hostListShells: () => pending };
+  const descriptors = [{ host_id: "remote", name: "Remote", direct_addr: "127.0.0.1:1" }];
+  const hosts = {
+    hosts: () => descriptors, get: () => remote, subscribe: () => () => {},
+  } as unknown as HostClientManager;
+  await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
+  const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+  await act(async () => {
+    select.value = "remote";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const toggle = button(".shell-picker-toggle");
+  toggle.focus();
+  act(() => { toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+  expect(host.querySelector(".shell-picker-menu [role=status]")?.textContent).toBe(t("terminal.shellListLoading"));
+  expect(document.activeElement).toBe(toggle);
+  await act(async () => finish([
+    { program: "/bin/bash", kind: "unix", distro: null },
+    { program: "/bin/zsh", kind: "unix", distro: null },
+  ]));
+  const items = host.querySelectorAll(".shell-picker-start");
+  expect(items).toHaveLength(2);
+  expect(document.activeElement).toBe(items[1]);
+  expect(onNewTerminal).not.toHaveBeenCalled();
+});
+
+it("원격 셸 목록 조회 실패를 빈 목록과 구분하고 같은 호스트에서 다시 조회한다", async () => {
+  const hostListShells = vi.fn().mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce([{ program: "/bin/bash", kind: "unix", distro: null, isDefault: true }]);
+  const remote = { hostInfo: async () => ({ os: "linux" }), hostListShells };
+  const descriptors = [{ host_id: "remote", name: "Remote", direct_addr: "127.0.0.1:1" }];
+  const hosts = {
+    hosts: () => descriptors,
+    get: () => remote,
+    subscribe: () => () => {},
+  } as unknown as HostClientManager;
+  await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
+  const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+  await act(async () => {
+    select.value = "remote";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  act(() => button(".shell-picker-toggle").click());
+  const menu = host.querySelector(".shell-picker-menu")!;
+  expect(menu.textContent).not.toContain(t("terminal.noneDetected"));
+  expect(menu.querySelector('[role="alert"]')?.textContent).toBe(t("terminal.shellListFailed"));
+  expect(button(".shell-picker > button").disabled).toBe(true);
+  const retry = button(".shell-picker-menu button");
+  expect(retry.textContent).toBe(t("terminal.retryShellList"));
+  act(() => retry.click());
+  expect(menu.querySelector('[role="status"]')?.textContent).toBe(t("terminal.shellListLoading"));
+  await act(async () => {});
+  expect(hostListShells).toHaveBeenCalledTimes(2);
+  expect(select.value).toBe("remote");
+  expect(menu.querySelector('[role="alert"]')).toBeNull();
+  expect(button(".shell-picker-start").title).toContain("/bin/bash");
+  expect(button(".shell-picker > button").disabled).toBe(false);
+  expect(onNewTerminal).not.toHaveBeenCalled();
+});
+
+it("선택한 원격 호스트가 사라지면 실행을 막고 같은 ID로 재등록하면 새 연결의 셸만 실행한다", async () => {
+  const descriptor = { host_id: "remote", name: "Remote", direct_addr: "127.0.0.1:1" };
+  const client = (program: string) => ({
+    hostInfo: async () => ({ os: "linux" }),
+    hostListShells: async () => [{ program, kind: "unix", distro: null, isDefault: true }],
+  });
+  let remote = client("/bin/bash");
+  let descriptors = [descriptor];
+  const listeners = new Set<() => void>();
+  const hosts = {
+    hosts: () => descriptors,
+    get: () => remote,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as HostClientManager;
+  await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
+  const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+  const launch = button(".shell-picker > button");
+  await act(async () => {
+    select.value = "remote";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(launch.disabled).toBe(false);
+  act(() => button(".shell-picker-toggle").click());
+  expect(button(".shell-picker-start").title).toContain("/bin/bash");
+  await act(async () => {
+    descriptors = [];
+    listeners.forEach(listener => listener());
+  });
+  expect(launch.disabled).toBe(true);
+  expect(select.value).toBe("remote");
+  expect(select.selectedOptions[0].textContent).toContain(t("hosts.notConnected"));
+  expect(button(".shell-picker-toggle").disabled).toBe(true);
+  expect(host.querySelector(".shell-picker-menu")).toBeNull();
+  act(() => launch.click());
+  expect(onNewTerminal).not.toHaveBeenCalled();
+  await act(async () => {
+    remote = client("/bin/zsh");
+    descriptors = [descriptor];
+    listeners.forEach(listener => listener());
+  });
+  expect(select.value).toBe("remote");
+  act(() => launch.click());
+  expect(onNewTerminal.mock.calls).toEqual([[expect.objectContaining({ program: "/bin/zsh" }), "remote"]]);
+});
+
+it.each(["loaded", "open menu", "pending"])("refreshes %s shells when re-registration reuses the remote client", async state => {
+  const descriptor = { host_id: "remote", name: "Remote", direct_addr: "127.0.0.1:1" };
+  const shells = (program: string) => [{ program, kind: "unix", distro: null, isDefault: true }];
+  let finishOld!: () => void;
+  let finishNew!: () => void;
+  const old = new Promise(resolve => { finishOld = () => resolve(shells("/bin/bash")); });
+  const fresh = new Promise(resolve => { finishNew = () => resolve(shells("/bin/zsh")); });
+  if (state !== "pending") finishOld();
+  const hostListShells = vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(fresh);
+  const hostInfo = vi.fn()
+    .mockReturnValueOnce(old.then(() => ({ os: "linux" })))
+    .mockResolvedValue({ os: "linux" });
+  const remote = { hostInfo, hostListShells } as unknown as DaemonClient;
+  const hosts = new HostClientManager({} as DaemonClient, {
+    invoke: async <T,>(command: string) => (command === "hosts_list" ? [descriptor] : descriptor) as T,
+    channel: () => { throw new Error("unused"); },
+  }, () => remote);
+  try {
+    await hosts.ready;
+    await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
+    await act(async () => {
+      const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+      select.value = "remote";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const launch = button(".shell-picker > button");
+    expect(launch.disabled).toBe(state === "pending");
+    if (state === "open menu") act(() => button(".shell-picker-toggle").click());
+    const previous = state === "open menu" ? button(".shell-picker-start") : launch;
+    await act(async () => {
+      await hosts.add({ ...descriptor, pairing_code: "code" });
+      // 등록은 바뀌었지만 화면에는 이전 셸 실행 버튼이 남아 있다.
+      previous.click();
+    });
+    expect(onNewTerminal).not.toHaveBeenCalled();
+    expect(hosts.get("remote")).toBe(remote);
+    expect(launch.disabled).toBe(true);
+    expect(hostListShells).toHaveBeenCalledTimes(2);
+    expect(hostInfo).toHaveBeenCalledTimes(2);
+    await act(async () => finishNew());
+    expect(launch.disabled).toBe(false);
+    await act(async () => finishOld());
+    act(() => launch.click());
+    expect(onNewTerminal.mock.calls).toEqual([[expect.objectContaining({ program: "/bin/zsh" }), "remote"]]);
+  } finally {
+    finishOld();
+    finishNew();
+    hosts.dispose();
   }
 });
 
@@ -391,7 +575,7 @@ it("places a two-slot shell only on a host with enough CPU headroom", async () =
   }
 });
 
-it("uses the requested memory for host selection and the reserved launch", async () => {
+it.each(["preset", "non-enumerable requirement"])("uses the requested memory for host selection and the reserved launch (%s)", async source => {
   const metric = <T,>(value: T) => ({ value, quality: "measured" as const, source: "test", reason: null });
   const sample = (available: number) => ({ disk_sample_age_ms: 0, physical_total_bytes: metric(String(16 * 1024 ** 3)), physical_available_bytes: metric(String(available * 1024 ** 3)), cpu_cores_used: metric(1), logical_cpu_count: 8, pressure: "NORMAL", cpu_pressure: "NORMAL", disks: [{ mount: "/", capacity_bytes: metric(String(100 * 1024 ** 3)), free_bytes: metric(String(20 * 1024 ** 3)) }] } as HostSample);
   const descriptors = [{ host_id: "remote", name: "remote", direct_addr: "127.0.0.1:1", color: "#123456", control_alive: true, data_alive: true }];
@@ -399,8 +583,14 @@ it("uses the requested memory for host selection and the reserved launch", async
   const hosts = { hosts: () => descriptors, subscribe: () => () => undefined, get: () => remote, statuses: async () => [{ hostId: "remote", controlAlive: true, dataAlive: true, daemonOutdated: false, error: null }] } as unknown as HostClientManager;
   useWorkbenchStore.setState({ focusedLeafId: null, remoteHostSamples: { remote: sample(5) }, remoteHostSampleReceivedAt: { remote: Date.now() } });
   try {
-    await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
-    await act(async () => { const select = host.querySelector<HTMLSelectElement>(".host-select")!; select.value = AUTO_FOUR_GIB_HOST_ID; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    const requirements = source === "preset" ? undefined :
+      Object.defineProperty({}, "memoryBytes", { value: 4 * 1024 ** 3, enumerable: false });
+    await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} placementRequirements={requirements} />));
+    await act(async () => {
+      const select = host.querySelector<HTMLSelectElement>(".host-select")!;
+      select.value = source === "preset" ? AUTO_FOUR_GIB_HOST_ID : AUTO_HOST_ID;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     await act(async () => button(".shell-picker > button").click());
     expect(onNewTerminal).not.toHaveBeenCalled();
     useWorkbenchStore.setState({ remoteHostSamples: { remote: sample(12) }, remoteHostSampleReceivedAt: { remote: Date.now() } });
@@ -694,20 +884,26 @@ it("shares a stalled host info request between manual discovery and automatic pl
   }
 });
 
-it.each(["discovery", "final-status"] as const)("does not use a stale shell after an in-place reconnect during %s", async (phase) => {
+it.each(["discovery", "final-status", "registration during discovery", "registration during transport"] as const)(
+  "does not use a stale shell after a connection change (%s)", async (phase) => {
   const GiB = 1024 ** 3;
   const metric = <T,>(value: T) => ({ value, quality: "measured" as const, source: "test", reason: null });
   const sample = { disk_sample_age_ms: 0, physical_total_bytes: metric(String(16 * GiB)), physical_available_bytes: metric(String(10 * GiB)), cpu_cores_used: metric(1), logical_cpu_count: 8, pressure: "NORMAL", cpu_pressure: "NORMAL", disks: [{ mount: "/", capacity_bytes: metric(String(100 * GiB)), free_bytes: metric(String(20 * GiB)) }] } as HostSample;
   const info = { os: "linux", home_dir: "/remote", journal_disk_mount: "/", reservation_placement_v1: { reservation_bytes: "0", cpu_slots: 0 } };
   const snapshot = { workloads: [], queue: [], reconciliation_required: false };
   let generation = 0;
+  let registration = Symbol();
+  const delayed = phase === "discovery" || phase === "registration during discovery";
   let finish!: (shells: DetectedShell[]) => void;
   const pending = new Promise<DetectedShell[]>((resolve) => { finish = resolve; });
   const oldShell = [{ program: "/opt/old-shell", kind: "unix" as const, distro: null, isDefault: true }];
   const newShell = [{ program: "/bin/bash", kind: "unix" as const, distro: null, isDefault: true }];
-  const list = vi.fn().mockReturnValueOnce(phase === "discovery" ? pending : Promise.resolve(oldShell)).mockResolvedValue(newShell);
+  const list = vi.fn().mockReturnValueOnce(delayed ? pending : Promise.resolve(oldShell)).mockResolvedValue(newShell);
   const client = { hostInfo: async () => info, systemSnapshot: async () => snapshot, hostListShells: list,
-    transportStatus: async () => ({ controlAlive: true, dataAlive: true, daemonOutdated: false, generation }) };
+    transportStatus: async () => {
+      if (phase === "registration during transport" && list.mock.calls.length === 1) registration = Symbol();
+      return { controlAlive: true, dataAlive: true, daemonOutdated: false, generation };
+    } };
   const descriptors = [{ host_id: "remote", name: "remote", direct_addr: "127.0.0.1:1", color: "#123456", control_alive: true, data_alive: true }];
   let calls = 0;
   const statuses = async () => {
@@ -716,20 +912,22 @@ it.each(["discovery", "final-status"] as const)("does not use a stale shell afte
     if (phase === "final-status" && calls === 2) generation = 1;
     return [{ hostId: "remote", controlAlive: true, dataAlive: true, daemonOutdated: false, error: null, generation: observed }];
   };
-  const hosts = { hosts: () => descriptors, subscribe: () => () => undefined, get: () => client, statuses } as unknown as HostClientManager;
+  const hosts = { hosts: () => descriptors, subscribe: () => () => undefined, get: () => client, statuses,
+    registrationToken: () => registration } as unknown as HostClientManager;
   useWorkbenchStore.setState({ focusedLeafId: null, remoteHostSamples: { remote: sample }, remoteHostSampleReceivedAt: { remote: Date.now() } });
   try {
     await act(async () => root.render(<ShellPicker platform="darwin" hosts={hosts} onNewTerminal={onNewTerminal} />));
     await act(async () => { const select = host.querySelector<HTMLSelectElement>(".host-select")!; select.value = AUTO_HOST_ID; select.dispatchEvent(new Event("change", { bubbles: true })); });
     await act(async () => { button(".shell-picker > button").click(); for (let i = 0; i < 10; i++) await Promise.resolve(); });
-    if (phase === "discovery") {
+    if (delayed) {
       expect(list).toHaveBeenCalledTimes(1);
-      generation = 1;
+      if (phase === "discovery") generation = 1;
+      else registration = Symbol();
       await act(async () => finish(oldShell));
     }
     expect(onNewTerminal).not.toHaveBeenCalled();
     await act(async () => button(".shell-picker > button").click());
-    expect(onNewTerminal).toHaveBeenCalledWith(expect.objectContaining({ program: "/bin/bash" }), "remote", true, undefined, undefined, undefined, undefined, undefined, 1);
+    expect(onNewTerminal).toHaveBeenCalledWith(expect.objectContaining({ program: "/bin/bash" }), "remote", true, undefined, undefined, undefined, undefined, undefined, generation);
   } finally {
     useWorkbenchStore.setState({ remoteHostSamples: {}, remoteHostSampleReceivedAt: {} });
   }
@@ -895,13 +1093,21 @@ it("tries another eligible host when the first becomes ineligible during shell d
   }
 });
 
-it("tries another host when the selected transport fails its final check", async () => {
+it.each([
+  { controlAlive: false },
+  { controlAlive: "false" },
+  { dataAlive: "false" },
+  { daemonOutdated: null },
+])("tries another host when the selected transport fails its final check (%j)", async invalid => {
   const GiB = 1024 ** 3;
   const metric = <T,>(value: T) => ({ value, quality: "measured" as const, source: "test", reason: null });
   const sample = (cpu: number) => ({ disk_sample_age_ms: 0, physical_total_bytes: metric(String(16 * GiB)), physical_available_bytes: metric(String(10 * GiB)), cpu_cores_used: metric(cpu), logical_cpu_count: 8, pressure: "NORMAL", cpu_pressure: "NORMAL", disks: [{ mount: "/", capacity_bytes: metric(String(100 * GiB)), free_bytes: metric(String(20 * GiB)) }] } as HostSample);
   const info = { os: "linux", home_dir: "/remote", journal_disk_mount: "/", reservation_placement_v1: { reservation_bytes: "0", cpu_slots: 0 }, gpu_placement_v1: { total: 1, available: 1 }, journal_disk_placement_v1: { mount: "/", available_bytes: String(10 * GiB) } };
   const client = (alive: boolean) => ({ hostInfo: async () => info, systemSnapshot: async () => ({ workloads: [], queue: [], reconciliation_required: false }), hostListShells: async () => [{ program: "/bin/bash", kind: "unix", distro: null, isDefault: true }], transportStatus: vi.fn(async () => ({ controlAlive: alive, dataAlive: alive, generation: 1, daemonOutdated: false })) });
-  const first = client(false);
+  const first = client(true);
+  first.transportStatus.mockResolvedValueOnce({
+    controlAlive: true, dataAlive: true, generation: 1, daemonOutdated: false, ...invalid,
+  } as never);
   const second = client(true);
   const ids = ["first", "second"] as const;
   const descriptors = ids.map(id => ({ host_id: id, name: id, direct_addr: "127.0.0.1:1", color: "#123456", control_alive: true, data_alive: true }));
@@ -1344,6 +1550,28 @@ describe("ShellPicker 초점", () => {
     expect(onNewTerminal).toHaveBeenCalledTimes(1);
     expect(menuOpen()).toBe(false);
     expect(focusPaneTerminal).toHaveBeenCalledWith("a");
+  });
+
+  it.each(["ArrowDown", "ArrowUp"])("닫힌 메뉴에서 %s로 바로 셸을 탐색하고 Esc로 돌아온다", async key => {
+    await mountInWorkbench();
+    const toggle = button(".shell-picker-toggle");
+    toggle.focus();
+    const press = (options: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+      act(() => { toggle.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(press({ isComposing: true })).toBe(false);
+    expect(press({ ctrlKey: true })).toBe(false);
+    expect(menuOpen()).toBe(false);
+    expect(press({})).toBe(true);
+    const items = host.querySelectorAll<HTMLButtonElement>(".shell-picker-start");
+    expect(items).toHaveLength(3);
+    expect(document.activeElement).toBe(items[key === "ArrowDown" ? 0 : items.length - 1]);
+    escape();
+    expect(menuOpen()).toBe(false);
+    expect(document.activeElement).toBe(toggle);
+    expect(onNewTerminal).not.toHaveBeenCalled();
   });
 
   it("열린 셸 메뉴에서 방향키와 Home·End로 셸을 탐색하고 Esc로 열기 단추에 돌아온다", async () => {

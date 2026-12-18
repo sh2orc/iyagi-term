@@ -42,9 +42,10 @@ export function moveTargets(
   maxPerTab: number = MAX_PANES_PER_TAB,
 ): MoveTargetRow[] {
   const sourceId = sourceTabId(state, modal);
-  const source = state.tabs.find((tab) => tab.id === sourceId) ?? null;
-  if (source && source.kind !== "terminal") return [];
-  const sourceCount = source ? leafCount(terminalRoot(source)) : 0;
+  const source = state.tabs.find((tab) => tab.id === sourceId);
+  // 대화상자가 열린 뒤 출발 창이나 탭이 사라지면 실행 가능한 이동도 없다.
+  if (source?.kind !== "terminal") return [];
+  const sourceCount = leafCount(source.root);
   const rows: MoveTargetRow[] = [];
   // 사용자가 두 탭에 같은 이름을 붙이면 행만으로는 어느 탭인지 모른다 — 같은 이름끼리 탭 막대 순서대로 #번호를 붙인다
   // (자동 입력 대상 이름과 같은 표기). 출발 탭도 세어 번호가 탭 막대의 순서와 맞는다.

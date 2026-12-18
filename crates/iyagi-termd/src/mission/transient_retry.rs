@@ -48,7 +48,7 @@ impl MissionService {
                 _ if pending => {
                     let mut next = task.clone();
                     next.state = TaskState::Failed;
-                    next.blocked_code = Some(format!("{:?}", run.failure_code));
+                    next.blocked_code = run.failure_code.map(|code| format!("{code:?}"));
                     next.dispatch_after_unix_ms = None;
                     next
                 }

@@ -13,7 +13,7 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   reporter: [["list"]],
-  outputDir: "./tests/mission-ui/__results",
+  outputDir: "./node_modules/.cache/mission-ui",
   globalSetup: "./tests/mission-ui/globalSetup.ts",
   use: {
     // vite dev는 localhost(::1 포함)에만 바인딩한다 — 127.0.0.1로 probing하면

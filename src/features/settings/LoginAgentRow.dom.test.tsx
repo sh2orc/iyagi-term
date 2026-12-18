@@ -30,6 +30,95 @@ async function render(loginAgent: NonNullable<DaemonClient["loginAgent"]>): Prom
   });
 }
 
+it("로그인 항목 첫 조회와 오류 후 재시도의 진행 상태를 알리고 설정 변경 없이 복구한다", async () => {
+  let fail!: () => void;
+  let finish!: () => void;
+  const loginAgent = vi.fn<NonNullable<DaemonClient["loginAgent"]>>()
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("offline")); }))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve("registered"); }));
+  await render(loginAgent);
+  const status = host.querySelector('[aria-live="polite"], [role="status"]');
+  const checkLoading = () => {
+    expect(status?.textContent).toBe(t("settings.item.loginAgent.loading"));
+    expect(status?.closest('[aria-busy="true"]')).toBeNull();
+    expect(status?.isConnected).toBe(true);
+    expect(host.querySelector("button")!.disabled).toBe(true);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  };
+  checkLoading();
+  await act(async () => fail());
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("offline");
+  const retry = host.querySelector("button")!;
+  expect(retry.textContent).toBe(t("settings.item.loginAgent.retry"));
+  await act(async () => retry.click());
+  checkLoading();
+  await act(async () => finish());
+  expect(host.querySelector('[role="status"]')?.textContent).toBe(t("settings.item.loginAgent.registered"));
+  expect(host.querySelector("button")!.disabled).toBe(false);
+  expect(loginAgent.mock.calls).toEqual([[undefined], [undefined]]);
+});
+
+it.each(["성공", "실패"])("로그인 항목을 켜는 동안 이전 상태 대신 진행 상황을 표시하고 %s 응답을 반영한다", async outcome => {
+  let finish!: () => void;
+  const loginAgent = vi.fn<NonNullable<DaemonClient["loginAgent"]>>()
+    .mockResolvedValueOnce("disabled")
+    .mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "성공" ? resolve("registered") : reject(new Error("Permission denied"));
+    }))
+    .mockResolvedValueOnce("disabled");
+  await render(loginAgent);
+  const status = () => host.querySelector('[role="status"]')?.textContent;
+  expect(status()).toBe(t("settings.item.loginAgent.disabled"));
+  await act(async () => { host.querySelector("button")!.click(); });
+  expect(loginAgent).toHaveBeenLastCalledWith(true);
+  expect(status()).toBe(t("settings.item.loginAgent.updating"));
+  expect(host.querySelector('[role="status"]')!.closest('[aria-busy="true"]')).toBeNull();
+  expect(host.querySelector("button")!.closest('[aria-busy="true"]')).not.toBeNull();
+  expect(host.querySelector("button")!.disabled).toBe(true);
+
+  await act(async () => { finish(); });
+  expect(host.querySelector("button")!.disabled).toBe(false);
+  if (outcome === "성공") {
+    expect(status()).toBe(t("settings.item.loginAgent.registered"));
+  } else {
+    expect(status()).toBeUndefined();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Permission denied");
+    expect(host.querySelector("button")!.textContent).toBe(t("settings.item.loginAgent.retry"));
+    await act(async () => host.querySelector("button")!.click());
+    expect(loginAgent.mock.calls).toEqual([[undefined], [true], [undefined]]);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(status()).toBe(t("settings.item.loginAgent.disabled"));
+    expect(host.querySelector("button")!.disabled).toBe(false);
+  }
+});
+
+it("저장 직후 창이 다시 활성화돼도 실패 안내를 덮지 않고 상태 확인 후 다시 저장한다", async () => {
+  let fail!: () => void;
+  const loginAgent = vi.fn<NonNullable<DaemonClient["loginAgent"]>>()
+    .mockResolvedValueOnce("disabled")
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject("Permission denied"); }))
+    .mockResolvedValueOnce("disabled")
+    .mockResolvedValueOnce("registered");
+  await render(loginAgent);
+  const button = () => host.querySelector("button")!;
+  const status = () => host.querySelector('[role="status"]')?.textContent;
+  await act(async () => {
+    button().click();
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(status()).toBe(t("settings.item.loginAgent.updating"));
+  expect(button().disabled).toBe(true);
+  await act(async () => fail());
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("Permission denied");
+  expect(button().textContent).toBe(t("settings.item.loginAgent.retry"));
+  await act(async () => button().click());
+  expect(status()).toBe(t("settings.item.loginAgent.disabled"));
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  await act(async () => button().click());
+  expect(status()).toBe(t("settings.item.loginAgent.registered"));
+  expect(loginAgent.mock.calls).toEqual([[undefined], [true], [undefined], [true]]);
+});
+
 it("창으로 돌아와 다시 확인하는 동안 버튼을 잠그지 않아 키보드 포커스가 남는다", async () => {
   let answer!: (status: LoginAgentStatus) => void;
   const loginAgent = vi.fn<NonNullable<DaemonClient["loginAgent"]>>()
@@ -42,7 +131,7 @@ it("창으로 돌아와 다시 확인하는 동안 버튼을 잠그지 않아 �
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(loginAgent).toHaveBeenCalledTimes(2);
   expect(button.disabled).toBe(false);
-  expect(host.querySelector(".daemon-restart")?.getAttribute("aria-busy")).toBe("false");
+  expect(host.querySelector(".daemon-restart-actions")?.getAttribute("aria-busy")).toBe("false");
   expect(document.activeElement).toBe(button);
 
   await act(async () => { answer("registered"); });

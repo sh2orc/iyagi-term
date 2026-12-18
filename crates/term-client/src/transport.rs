@@ -81,12 +81,11 @@ impl Transport for OsTransport {
 }
 
 /// How long a device's connection may hear nothing from its host before QUIC
-/// closes it. A crashed host tells no one, so this is how long a device takes
-/// to notice (QUIC's default is 30 s). QUIC uses the smaller of both sides'
-/// values, so the host also lets a silent device go after it. iroh's
-/// keep-alive (every 5 s) keeps an idle but healthy connection open, and iroh
-/// itself gives up a path silent for 15 s.
-pub const DEVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// closes it. The first keep-alive after a crash can restart the timer up to
+/// 5 s later. Leave room in the 20 s recovery budget for that delay, the
+/// app's 2 s status poll and a new handshake. QUIC negotiates the smaller
+/// timeout, so the host also releases a silent device sooner.
+pub const DEVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// QUIC settings of a device's endpoint: iroh's, with [`DEVICE_IDLE_TIMEOUT`].
 pub fn device_transport_config() -> iroh::endpoint::QuicTransportConfig {

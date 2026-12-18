@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AutomationRule } from "../../generated/AutomationRule";
+import { RpcClientError } from "../daemon/client";
 import { retryTarget, useAutomationStore } from "./automationStore";
 import type { AutomationListClient, AutomationPauseClient } from "./automationStore";
 
@@ -66,6 +67,32 @@ afterEach(() => {
 });
 
 describe("retryTarget과 목록 갱신의 경합", () => {
+  it.each(["접수", "응답 유실", "멈춤 중 응답 유실"])("규칙 전환 뒤 같은 실패가 남아도 전환 전 재시도 결과로 덮지 않는다 (%s)", async outcome => {
+    const h = harness();
+    const refresh = () => useAutomationStore.getState().refresh(h.client);
+    await refresh();
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    h.update.mockImplementationOnce(async () => {
+      await wait;
+      if (outcome !== "접수") throw new Error("offline");
+      return accepted();
+    });
+    const pending = retryTarget(h.client, "r-1", "sess-a");
+    h.list({ ...rule([{ ...failed }, idle], "paused"), updated_at_ms: 2 });
+    await refresh();
+    if (outcome !== "멈춤 중 응답 유실") {
+      h.list({ ...rule([{ ...failed }, idle], "active", AFTER), updated_at_ms: 3 });
+      await refresh();
+    }
+    const latest = store()?.[0];
+    expect(latest).toEqual(failed);
+    finish();
+    const result = await pending;
+    expect(store()?.[0]).toBe(latest);
+    expect(result).toBe("superseded");
+  });
+
   it("응답을 기다리는 사이 재시도가 이미 시작된 목록이 오면 접수로 알리고 그 상태를 지킨다", async () => {
     const run = await withListLandingFirst(rule([writing, idle], "active", AFTER));
     run.answer();
@@ -163,5 +190,14 @@ describe("retryTarget과 목록 갱신의 경합", () => {
     await useAutomationStore.getState().refresh(h.client);
     h.update.mockResolvedValueOnce(rule([idle]));
     await expect(retryTarget(h.client, "r-1", "sess-a")).resolves.toBe("unconfirmed");
+  });
+
+  it("확정 거절은 미확인 잠금으로 남기지 않는다", async () => {
+    const h = harness();
+    await useAutomationStore.getState().refresh(h.client);
+    const rejection = new RpcClientError("REVISION_CONFLICT", "changed", false);
+    h.update.mockRejectedValueOnce(rejection);
+    await expect(retryTarget(h.client, "r-1", "sess-a")).rejects.toBe(rejection);
+    expect(store()?.[0]).not.toHaveProperty("retryUnconfirmed");
   });
 });

@@ -73,3 +73,117 @@ test("Space를 누른 동안 시작한 요청이 늦어져도 키를 놓으면 �
   await expect(page.locator(route.page)).toBeVisible();
   expect(requests).toBe(1);
 });
+
+test("목록에서 AI 작업을 열면 화면 코드와 상태 조회를 기다리는 동안 로딩 안내가 한 자리에 유지된다", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await prepare(page);
+  const resume = await page.evaluateHandle(async () => {
+    const daemon = window.__mockDaemon!;
+    daemon.reset();
+    await daemon.stageForAcceptance(await daemon.seedMission({ title: "조회 테스트" }));
+    const read = daemon.client.missionSnapshot.bind(daemon.client);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    daemon.client.missionSnapshot = async params => { await pending; return read(params); };
+    return release;
+  });
+  let releasePage!: () => void;
+  const pendingPage = new Promise<void>(resolve => { releasePage = resolve; });
+  await page.route("**/src/features/missions/MissionPage.tsx*", async route => {
+    await pendingPage;
+    await route.continue();
+  });
+  const loading = page.getByRole("tabpanel").getByRole("status").filter({ hasText: /불러오는 중|가져오는 중/ });
+  const position = () => loading.evaluate(el => {
+    const text = document.createRange();
+    text.selectNodeContents(el);
+    const { x, y, width, height } = text.getBoundingClientRect();
+    return [x + width / 2, y + height / 2];
+  });
+  try {
+    await page.getByTestId("mission-list-button").click();
+    await page.locator(".mission-list-open").first().click();
+    await expect(loading).toHaveCount(1);
+    const initial = await position();
+    releasePage();
+    await expect(page.getByTestId("mission-page")).toBeVisible();
+    await expect(loading).toHaveCount(1);
+    expect(await position()).toEqual(initial);
+  } finally {
+    releasePage();
+    await resume.evaluate(release => release());
+  }
+  await expect(page.getByTestId("toggle-detail")).toBeVisible();
+  await expect(loading).toHaveCount(0);
+});
+
+for (const width of [1200, 320]) {
+  test(`자동화에서 빈 규칙 목록이 먼저 도착해도 예약 로딩 안내가 밀리지 않는다 (${width}px)`, async ({ page }) => {
+    // 워크벤치가 열릴 때 시작한 두 조회를 화면 전환 뒤까지 보류한다.
+    await page.addInitScript(() => {
+      const wait = (event: string) => new Promise<void>(resolve =>
+        window.addEventListener(event, () => resolve(), { once: true }));
+      const rules = wait("release-rules");
+      const schedules = wait("release-schedules");
+      Object.defineProperty(window, "__mockDaemon", {
+        configurable: true,
+        set(daemon: NonNullable<typeof window.__mockDaemon>) {
+          Object.defineProperty(window, "__mockDaemon", { value: daemon, configurable: true, writable: true });
+          const { client } = daemon;
+          const list = client.automationList.bind(client);
+          const scheduled = client.scheduleListPage!.bind(client);
+          client.automationList = async () => { await rules; return list(); };
+          client.scheduleListPage = async params => { await schedules; return scheduled(params); };
+        },
+      });
+    });
+    await prepare(page);
+    await page.locator(".automation-button").click();
+    await page.setViewportSize({ width, height: 800 });
+    const status = page.locator(".automation-side").getByRole("status");
+    const rules = status.filter({ hasText: "규칙 목록을 불러오는 중" });
+    const schedules = status.filter({ hasText: "예약 목록을 불러오는 중" });
+    await expect(rules).toHaveCount(1);
+    await expect(schedules).toHaveCount(1);
+    const top = () => schedules.evaluate(el => el.getBoundingClientRect().top);
+    const before = await top();
+    await page.evaluate(() => window.dispatchEvent(new Event("release-rules")));
+    await expect(page.getByText("아직 규칙이 없습니다.", { exact: true })).toBeVisible();
+    await expect(rules).toHaveCount(0);
+    await expect(schedules).toHaveCount(1);
+    expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1);
+    await page.evaluate(() => window.dispatchEvent(new Event("release-schedules")));
+    const emptySchedules = status.filter({ hasText: "대기 중인 예약이 없습니다." });
+    await expect(emptySchedules).toBeVisible();
+    await expect(emptySchedules).toHaveCount(1);
+    await expect(schedules).toHaveCount(0);
+  });
+}
+
+test("설정에서 호환성 조회가 끝나도 기본 표와 상세 보기 버튼이 이동하지 않는다", async ({ page }) => {
+  await prepare(page);
+  await page.locator('.top-actions button[aria-label="설정"]').click();
+  await expect(page.locator(".settings-nav")).toBeVisible();
+  const resume = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const snapshot = client.systemSnapshot.bind(client);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    client.systemSnapshot = async () => { await pending; return snapshot(); };
+    return release;
+  });
+  await page.locator(".settings-nav").getByText("호환성", { exact: true }).click();
+  const panel = page.locator(".settings-panel:visible");
+  const loading = panel.getByRole("status").filter({ hasText: "현재 환경의 지원 정보를 불러오는 중" });
+  const rows = panel.locator("tbody tr");
+  const positions = () => panel.locator(".compat-column-tools button[aria-expanded], table")
+    .evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
+  await expect(loading).toHaveCount(1);
+  await expect(rows).toHaveCount(3);
+  const before = await positions();
+  expect(before).toHaveLength(2);
+  await resume.evaluate(release => release());
+  await expect(rows).toHaveCount(4);
+  await expect(loading).toHaveCount(0);
+  expect(await positions()).toEqual(before);
+});

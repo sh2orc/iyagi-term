@@ -109,6 +109,30 @@ describe("selectMissionTabBadge", () => {
     expect(selectMissionTabBadge(s, "m-1")).toEqual({ kind: "running", count: 1 });
   });
 
+  it("탭 16개의 배지가 같은 실행·결정 목록을 한 번씩만 순회하고 변경된 목록만 다시 센다", () => {
+    const scans = { runs: 0, decisions: 0 };
+    const s = state({});
+    const ids = Array.from({ length: 16 }, (_, i) => "m-" + i);
+    for (const id of ids) {
+      s.missions[id] = mission({ id });
+      s.sync[id] = { atSeq: "10", revision: "3", loading: false, error: null, dirty: false, hintSeq: null };
+    }
+    for (let i = 0; i < 1600; i++) {
+      const mission_id = ids[i % ids.length];
+      s.runs[i] = { mission_id, state: "running" } as MissionStoreState["runs"][string];
+      s.decisions[i] = { mission_id, state: i < 8 ? "open" : "answered" } as MissionStoreState["decisions"][string];
+    }
+    s.runs = new Proxy(s.runs, { ownKeys(target) { scans.runs++; return Reflect.ownKeys(target); } });
+    s.decisions = new Proxy(s.decisions, { ownKeys(target) { scans.decisions++; return Reflect.ownKeys(target); } });
+    ids.forEach((id, i) => {
+      expect(selectMissionTabBadge(s, id)).toEqual(i < 8 ? { kind: "decision", count: 1 } : { kind: "running", count: 100 });
+    });
+    expect(scans).toEqual({ runs: 1, decisions: 1 });
+    expect(selectMissionTabBadge({ ...s, decisions: {} }, ids[0])).toEqual({ kind: "running", count: 100 });
+    expect(selectMissionTabBadge({ ...s, runs: {} }, ids[8])).toEqual({ kind: "running", count: null });
+    expect(scans).toEqual({ runs: 1, decisions: 1 });
+  });
+
   it("작업을 모르면 배지가 없다", () => {
     expect(selectMissionTabBadge(state({}), "m-9")).toBeNull();
   });

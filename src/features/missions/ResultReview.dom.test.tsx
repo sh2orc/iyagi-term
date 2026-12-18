@@ -18,6 +18,7 @@ import {
   fakeVerification,
   flushAsync,
   installMockClient,
+  pressKey,
   renderUi,
   resetAllMissionState,
   seedStore,
@@ -27,7 +28,7 @@ import type { InputIntegrity } from "../../generated/InputIntegrity";
 import type { Mission } from "../../generated/Mission";
 import type { MissionAcceptParams } from "../../generated/MissionAcceptParams";
 import type { MissionControlParams } from "../../generated/MissionControlParams";
-import { useMissionStore } from "./store";
+import { startMissionSync, useMissionStore } from "./store";
 import { useI18nStore, t } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import type { SessionController } from "../terminal/sessionController";
@@ -93,6 +94,42 @@ function checkAllConfirmations(root: HTMLElement): void {
 }
 
 describe("확정 체크리스트와 직접 확인", () => {
+  it("확정 응답과 변경 알림이 유실되면 완료 상태를 다시 읽고 재확정을 제안하지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const { mission, candidate } = stage({ integrity: "enforced", mission: { revision: "5" } });
+    const accept = vi.spyOn(client, "missionAccept").mockImplementationOnce(async () => {
+      const completed: Mission = { ...mission, revision: "6", state: "completed", phase: "done",
+        accepted_at: "2026-09-13T03:00:00.000Z" };
+      vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+        mission_id: mission.id, snapshot_id: "6", at_seq: "6", revision: "6",
+        expires_at: mission.created_at, next_cursor: null,
+        entities: [{ kind: "mission", value: completed }, { kind: "candidate", value: candidate }],
+      });
+      throw new Error("response lost");
+    });
+    function Review() {
+      const current = useMissionStore(s => s.missions[mission.id]);
+      return <ResultReview mission={current} onRefresh={() => void useMissionStore.getState().syncMission(mission.id)} />;
+    }
+    const stop = startMissionSync(client);
+    const ui = renderUi(<Review />);
+    try {
+      await flushAsync();
+      checkAllConfirmations(ui.container);
+      click(q(ui.container, "accept-button")!);
+      click(q(ui.container, "accept-confirm-ok")!);
+      await flushAsync(5);
+      expect(accept).toHaveBeenCalledTimes(1);
+      expect(q(ui.container, "result-status")?.textContent).toBe(t("missions.result.statusAccepted"));
+      expect(q(ui.container, "accept-confirm")).toBeNull();
+      expect(q(ui.container, "mission-error-action")).toBeNull();
+    } finally {
+      ui.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
   it("human check와 관찰 검증을 모두 체크해야 확정 버튼이 열리고, 비활성 사유는 첫 미충족 항목이다", async () => {
     installMockClient();
     const { mission } = stage();
@@ -121,6 +158,49 @@ describe("확정 체크리스트와 직접 확인", () => {
     expect(q(ui.container, "checklist-confirmations")?.dataset.ok).toBe("true");
     expect(q(ui.container, "result-status")?.textContent).toBe(t("missions.result.statusReady"));
     ui.unmount();
+  });
+
+  it.each(["Escape", "취소 버튼"])("결과 확정 확인창을 닫으면 확정 요청 없이 호출 버튼으로 돌아간다 (%s)", async method => {
+    const client = installMockClient();
+    const { mission } = stage();
+    const accept = vi.fn();
+    client.missionAccept = accept;
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      checkAllConfirmations(ui.container);
+      await flushAsync();
+      const trigger = q<HTMLButtonElement>(ui.container, "accept-button")!;
+      trigger.focus();
+      click(trigger);
+      const cancel = q<HTMLButtonElement>(ui.container, "accept-confirm-cancel")!;
+      expect(document.activeElement).toBe(cancel);
+      const dialog = cancel.closest('[role="alertdialog"]')!;
+      const title = document.getElementById(dialog.getAttribute("aria-labelledby") ?? "");
+      expect(title?.textContent).toBe(t("missions.result.acceptConfirmTitle"));
+      if (method === "Escape") {
+        const ok = q<HTMLButtonElement>(ui.container, "accept-confirm-ok")!;
+        pressKey(cancel, "Tab");
+        expect(document.activeElement).toBe(ok);
+        pressKey(ok, "Tab", { shiftKey: true });
+        expect(document.activeElement).toBe(cancel);
+        pressKey(cancel, "Tab");
+        pressKey(ok, "Escape", { isComposing: true });
+        pressKey(ok, "Escape", { keyCode: 229 });
+        act(() => {
+          ok.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", repeat: true, bubbles: true, cancelable: true }));
+        });
+        expect(document.activeElement).toBe(ok);
+        pressKey(ok, "Escape");
+      } else {
+        click(cancel);
+      }
+      expect(q(ui.container, "accept-confirm")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(accept).not.toHaveBeenCalled();
+    } finally {
+      ui.unmount();
+    }
   });
 
   it("확정 요청은 체크한 확인만 싣고 확인창은 결과 요약 안에 그려진다", async () => {
@@ -564,6 +644,78 @@ describe("받아들이지 않을 때", () => {
     }
   });
 
+  it.each([false, true])("버리기 확인 중 다른 창에서 보관하면 확인을 닫고 현재 탭을 유지한다 (화면 갱신 지연 %s)", async delayed => {
+    const client = installMockClient();
+    const { mission } = stage();
+    const control = vi.spyOn(client, "missionControl");
+    const onArchived = vi.fn();
+    const ui = render(mission, { onArchived });
+    try {
+      await flushAsync();
+      click(q(ui.container, "discard-button")!);
+      const confirm = q(ui.container, "discard-confirm-ok")!;
+      expect(confirm).not.toBeNull();
+      const archived = { ...mission, revision: "7", state: "cancelled" as const, phase: "done" as const,
+        archived_at: "2026-09-13T03:00:00.000Z" };
+      seedStore({ missions: [archived] });
+      if (delayed) click(confirm);
+      ui.rerender(<ResultReview mission={archived} onRefresh={() => undefined} onArchived={onArchived} />);
+      await flushAsync();
+      expect(control).not.toHaveBeenCalled();
+      expect(onArchived).not.toHaveBeenCalled();
+      expect(q(ui.container, "discard-button")).toBeNull();
+      expect(q(ui.container, "discard-confirm")).toBeNull();
+      expect(q(ui.container, "discard-status")).toBeNull();
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each(["Escape", "취소 버튼"])("결과 버리기를 취소하면 중단 요청 없이 버리기 버튼으로 돌아간다 (%s)", async method => {
+    const client = installMockClient();
+    const { mission } = stage();
+    const control = vi.spyOn(client, "missionControl").mockResolvedValue({ ...MUTATION, mission_id: mission.id });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      const trigger = q<HTMLButtonElement>(ui.container, "discard-button")!;
+      trigger.focus();
+      click(trigger);
+      const cancel = q<HTMLButtonElement>(ui.container, "discard-confirm-cancel")!;
+      expect(document.activeElement).toBe(cancel);
+      const dialog = cancel.closest('[role="alertdialog"]')!;
+      const title = document.getElementById(dialog.getAttribute("aria-labelledby") ?? "");
+      const description = document.getElementById(dialog.getAttribute("aria-describedby") ?? "");
+      expect(title?.textContent).toBe(t("missions.result.discardTitle"));
+      expect(description?.textContent).toBe(t("missions.result.discardBody"));
+      if (method === "Escape") {
+        const ok = q<HTMLButtonElement>(ui.container, "discard-confirm-ok")!;
+        pressKey(cancel, "Tab");
+        expect(document.activeElement).toBe(ok);
+        pressKey(ok, "Tab", { shiftKey: true });
+        expect(document.activeElement).toBe(cancel);
+        pressKey(cancel, "Tab");
+        pressKey(ok, "Escape", { isComposing: true });
+        expect(ok.isConnected).toBe(true);
+        pressKey(ok, "Escape");
+      } else {
+        cancel.focus();
+        click(cancel);
+      }
+      expect(q(ui.container, "discard-confirm")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(control).not.toHaveBeenCalled();
+
+      click(trigger);
+      click(q(ui.container, "discard-confirm-ok")!);
+      await flushAsync();
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0].action).toBe("cancel");
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("버리기: 확인창 → 중단 → 종료 확인 후 보관", async () => {
     const client = installMockClient();
     const { mission } = stage();
@@ -600,6 +752,41 @@ describe("받아들이지 않을 때", () => {
 });
 
 describe("변경·검증 내용", () => {
+  it("펼치지 않은 파일까지 선택한 유형의 경로만 복사하고 거절되면 직접 선택할 수 있다", async () => {
+    const client = installMockClient();
+    const { mission, candidate } = stage();
+    const files = Array.from({ length: 22 }, (_, i) => ({ path: `src/작업 폴더/${i}.ts`, change: "modified" }));
+    const entries = [...files, { path: "old.ts", change: "deleted" }];
+    const manifest = await uploadMockText(client, JSON.stringify({ entries }));
+    seedStore({ candidates: [{ ...candidate, manifest_ref: manifest }] });
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      const copy = () => q(ui.container, "copy-result-paths")!;
+      expect(copy()?.textContent).toContain("(23)");
+      click(copy());
+      await flushAsync();
+      expect(writeText).toHaveBeenCalledWith(entries.map(file => file.path).join("\n"));
+      const filter = ui.container.querySelector(".result-review-change-filter")!;
+      click([...filter.querySelectorAll("button")].find(button => button.textContent?.includes("(22)"))!);
+      expect(copy().textContent).toContain("(22)");
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      click(copy());
+      await flushAsync();
+      const paths = files.map(file => file.path).join("\n");
+      expect(writeText).toHaveBeenLastCalledWith(paths);
+      expect(ui.container.querySelector<HTMLTextAreaElement>("textarea[readonly]")?.value).toBe(paths);
+      expect(ui.container.querySelectorAll(".result-review-path")).toHaveLength(20);
+    } finally {
+      ui.unmount();
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("긴 변경 파일 목록을 더 펼칠 때 새로 보이는 파일의 크기만 계산한다", async () => {
     const client = installMockClient();
     const { mission, candidate } = stage();
@@ -631,6 +818,16 @@ describe("변경·검증 내용", () => {
       expect(check.checked).toBe(true);
       const fileSizes = new Set(entries.map(entry => entry.bytes));
       expect(format.mock.calls.filter(([bytes]) => fileSizes.has(bytes))).toHaveLength(0);
+
+      // 후보 정보만 갱신되고 변경 파일은 그대로면 펼친 500건을 다시 계산하지 않는다.
+      format.mockClear();
+      act(() => useMissionStore.setState(state => ({
+        candidates: { ...state.candidates, [candidate.id]: {
+          ...state.candidates[candidate.id], revision: candidate.revision + 1,
+        } },
+      })));
+      expect(list.children).toHaveLength(entries.length);
+      expect(format.mock.calls.filter(([bytes]) => fileSizes.has(bytes)).length).toBe(0);
 
       // 이미 펼친 묶음도 표시 언어가 바뀌면 갱신한다.
       act(() => useI18nStore.setState({ language: "en" }));
@@ -700,16 +897,23 @@ describe("변경·검증 내용", () => {
       const more = () => section.querySelector<HTMLButtonElement>(".result-review-files + button");
       expect(paths()).toEqual(modified.slice(0, 20).map(file => file.path));
       const deletedOption = option(`${t("missions.result.changeDeleted")} (21)`);
+      const summary = q(section, "result-diff-summary")!;
+      const allChanges = summary.textContent!;
       click(deletedOption);
       expect(deletedOption.getAttribute("aria-pressed")).toBe("true");
+      expect(summary.getAttribute("role")).toBe("status");
+      expect(summary.textContent).toContain(deletedOption.textContent);
       expect(paths()).toEqual(deleted.slice(0, 20).map(file => file.path));
       expect(more()?.textContent).toBe(t("missions.result.changesMore", { count: 1 }));
       click(more()!);
       expect(paths()).toEqual(deleted.map(file => file.path));
       expect(more()).toBeNull();
       click(option("renamed (1)"));
+      expect(summary.textContent).toContain("renamed (1)");
+      expect(summary.textContent).not.toContain(deletedOption.textContent);
       expect(paths()).toEqual(["docs/new-name.md"]);
       click(option(`${t("missions.result.allChanges")} (45)`));
+      expect(summary.textContent).toBe(allChanges);
       expect(paths()).toEqual(modified.slice(0, 20).map(file => file.path));
       expect(deletedOption.getAttribute("aria-pressed")).toBe("false");
     } finally {
@@ -788,6 +992,37 @@ describe("변경·검증 내용", () => {
     expect(paths).toEqual(entries.map(entry => entry.path));
     expect(more()).toBeNull();
     ui.unmount();
+  });
+
+  it("작업 정보가 없을 때 검증 이름 조회 실패를 이름 없음과 구분하고 해당 이름만 다시 읽는다", async () => {
+    const client = installMockClient();
+    const { mission, verification } = stage();
+    const snapshot = await uploadMockText(client, JSON.stringify({ title: "통합 시험" }));
+    seedStore({ verifications: [{ ...verification, task_id: "missing-task", command_snapshot_ref: snapshot }] });
+    const read = client.artifactRead.bind(client);
+    let reads = 0;
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === snapshot.id && ++reads === 1) throw new Error("offline");
+      return read(params);
+    });
+    const ui = render(mission);
+    try {
+      const row = q(ui.container, "result-verification")!;
+      expect(row.textContent).not.toContain(t("missions.result.verificationUnnamed"));
+      expect(row.querySelector("[role=status]")?.textContent).toBe(t("missions.result.verificationNameLoading"));
+      await flushAsync();
+      expect(row.querySelector("[role=alert]")?.textContent).toBe(t("missions.result.verificationNameError"));
+      expect(row.textContent).toContain(t("missions.verification.passed"));
+      const retry = row.querySelector("button");
+      expect(retry?.textContent).toBe(t("missions.common.retry"));
+      click(retry);
+      expect(row.querySelector("[role=alert]")).toBeNull();
+      expect(row.querySelector("[role=status]")?.textContent).toBe(t("missions.result.verificationNameLoading"));
+      await flushAsync();
+      expect(reads).toBe(2);
+      expect(row.querySelector(".result-review-command")?.textContent).toBe("통합 시험");
+      expect(row.querySelector("button, [role=status], [role=alert]")).toBeNull();
+    } finally { ui.unmount(); }
   });
 
   it.each([0, 4096])("검증 결과 목록에서 로그 조회가 %i 바이트에서 실패해도 펼친 채로 재시도한다", async failAt => {

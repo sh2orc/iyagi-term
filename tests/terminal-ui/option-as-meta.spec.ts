@@ -59,9 +59,10 @@ test("Option을 Meta로 켜면 열린 터미널과 새 터미널 모두 Option+�
   expect(await pressOption(page, "b")).not.toContain("\x1bb");
 
   await page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => m.useWorkbenchStore.getState().openSettings("terminal"))`);
-  const toggle = page.locator('[data-setting-id="optionAsMeta"] input[type="checkbox"]');
+  const toggle = page.getByRole("checkbox", { name: "Option 키를 Meta로 사용" });
   await expect(toggle).not.toBeChecked();
-  await toggle.check();
+  await toggle.press("Space");
+  await expect(toggle).toBeChecked();
   await page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => m.useWorkbenchStore.getState().setPage("terminal"))`);
 
   // 이미 열려 있던 터미널.

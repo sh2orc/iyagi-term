@@ -6,6 +6,7 @@ import type { AutomationFieldReport } from "../../generated/AutomationFieldRepor
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { auditText } from "../automation/auditMask";
+import { hasInvalidFieldControl } from "../automation/fieldReport";
 import { mockSafety } from "./mockSafety";
 
 const bytes = (text: string) => new TextEncoder().encode(text).length;
@@ -30,9 +31,9 @@ export function mockFieldReport(spec: AutomationSpec, source: AutomationTargetSt
   const rows = choices.map((c, i) => {
     const value = c.kind === "reject" ? "" : c.kind === "edit" ? c.text : lines[i]!;
     if (c.kind !== "reject") selected.push(value);
-    const issue: AutomationFieldIssue | null = c.kind === "edit" && !value.trim() ? "empty"
-      // eslint-disable-next-line no-control-regex -- Reject control bytes in edited values.
-      : c.kind === "edit" && /[\x00-\x1f\x7f]/.test(value) ? "format" : check(value);
+    const issue: AutomationFieldIssue | null =
+      hasInvalidFieldControl(value, c.kind === "edit") ? "format"
+      : c.kind === "edit" && !value.trim() ? "empty" : check(value);
     return { bytes: bytes(value), confidence: 50, accepted: 0, misses: 0, issue };
   });
   const text = selected.join("\n");

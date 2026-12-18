@@ -2619,6 +2619,7 @@ fn attempt_queued_starting_interruption(
         Err(error) => {
             if let Some(entry) = state.workload_entry(workload_id) {
                 let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                let was_pending = guard.starting_recovery_at.is_some();
                 guard.starting_recovery_at =
                     if !matches!(error, term_storage::StorageError::InvalidState { .. })
                         && guard.state == WorkloadState::Queued
@@ -2628,6 +2629,12 @@ fn attempt_queued_starting_interruption(
                     } else {
                         None
                     };
+                let changed = was_pending != guard.starting_recovery_at.is_some();
+                drop(guard);
+                // Publish the transition, not every retry of the same storage write.
+                if changed {
+                    state.workload_state_changed(workload_id);
+                }
             }
             tracing::warn!(workload = %workload_id, %error, "could not interrupt queued workload after starting write failure");
         }
@@ -6236,7 +6243,8 @@ mod running_commit_order_tests {
 
         // RUNNING 쓰기만 막는다 — 액터는 뜨고 커밋만 실패하는 상황.
         let db = rusqlite::Connection::open(state.paths.db()).expect("open db");
-        db.busy_timeout(Duration::from_secs(10)).expect("busy timeout");
+        db.busy_timeout(Duration::from_secs(10))
+            .expect("busy timeout");
         db.execute_batch(
             "CREATE TRIGGER reject_running_commit BEFORE UPDATE OF state ON workloads
              WHEN NEW.state = 'RUNNING'
@@ -6281,7 +6289,11 @@ mod running_commit_order_tests {
         // 액터는 내려져 있어야 한다 — 커밋이 실패한 런치가 세션을 계속 살릴 수 없다.
         let entry = state.workload_entry(&workload_id).expect("entry");
         assert!(
-            entry.lock().unwrap_or_else(|p| p.into_inner()).actor.is_none(),
+            entry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .actor
+                .is_none(),
             "the session actor must be retired"
         );
 

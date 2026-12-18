@@ -16,7 +16,9 @@ async function connect(context: BrowserContext, saved: AutomationRule[], calls: 
     if (rule) saved.push(rule);
   });
   await context.addInitScript(() => {
-    localStorage.setItem("iyagi.shellprofiles.v1", JSON.stringify({ state: { custom: [], defaultProfileId: "powershell" }, version: 0 }));
+    const platform = `${navigator.userAgent} ${navigator.platform}`;
+    const defaultProfileId = /\bwin/i.test(platform) ? "powershell" : /mac|darwin/i.test(platform) ? "zsh" : "bash";
+    localStorage.setItem("iyagi.shellprofiles.v1", JSON.stringify({ state: { custom: [], defaultProfileId }, version: 0 }));
     localStorage.setItem("iyagi.language.v1", JSON.stringify({ state: { language: "ko" }, version: 0 }));
     const bridge = window as unknown as {
       readRules(): Promise<AutomationRule[]>;
@@ -82,10 +84,17 @@ async function crashRenderer(page: Page, browserName: string) {
 async function compose(page: Page) {
   await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
   await page.locator(".automation-button").click();
-  await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).click();
-  await page.locator('label:has(input[name="automation-target"][value="all"])').click();
-  await page.locator("#automation-goal").fill(goal);
-  await expect(page.locator(".automation-ai")).toContainText("fake · localhost:11434");
+  const start = page.getByRole("button", { name: "AI 자동 입력 설정하기" });
+  const field = page.locator("#automation-goal");
+  await expect(start.or(field)).toBeVisible();
+  if (await start.isVisible()) {
+    await start.click();
+    await page.locator('label:has(input[name="automation-target"][value="all"])').click();
+    await field.fill(goal);
+  }
+  await expect(field).toHaveValue(goal);
+  await expect(page.locator('input[name="automation-target"][value="all"]')).toBeChecked();
+  await expect(page.locator(".automation-ai")).toContainText("fake · http://localhost:11434/v1");
   return page.locator('.automation-form button[type="submit"]');
 }
 
@@ -132,6 +141,12 @@ for (const scenario of ["새로고침", "앱 재시작", "렌더러 비정상 �
       expect(storage).not.toContain(goal);
       expect(storage).not.toContain(manual);
       // 모의 PTY는 웹뷰와 함께 사라진다. 복구한 전체 대상 규칙을 새 세션에서 확인한다.
+      // 새로고침하면 자동 입력 화면도 복원되므로 먼저 터미널로 돌아간다.
+      const restored = page.locator(".automation-page:visible");
+      await expect(restored.or(page.getByTestId("new-tab-button").filter({ visible: true }))).toBeVisible();
+      if (await restored.isVisible()) {
+        await page.getByRole("button", { name: /^터미널로/ }).click();
+      }
       await page.getByTestId("new-tab-button").click();
       await page.locator(".empty-actions button").first().click();
       const submit = await compose(page);

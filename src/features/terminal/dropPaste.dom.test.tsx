@@ -3,7 +3,7 @@
  * 끄는 동안의 대상 표시.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { dropPayload, leafIdAtPoint, markDropTarget, quoteDropPath, toCssPoint } from "./dropPaste";
 
 describe("quoteDropPath", () => {
@@ -104,6 +104,34 @@ describe("leafIdAtPoint", () => {
 });
 
 describe("markDropTarget", () => {
+  it("같은 창 위에서 이동할 때 전체 창을 다시 찾지 않고 교체와 드롭 제한을 반영한다", () => {
+    const panes = Array.from({ length: 64 }, (_, index) => {
+      const pane = document.createElement("section");
+      pane.dataset.leafId = String(index);
+      return pane;
+    });
+    document.body.replaceChildren(...panes);
+    const scans = vi.spyOn(document, "querySelectorAll");
+    try {
+      for (let i = 0; i < 100; i++) markDropTarget("63", document);
+      expect(panes[63].classList.contains("drop-target")).toBe(true);
+      expect(scans).toHaveBeenCalledTimes(1);
+
+      const replacement = document.createElement("section");
+      replacement.dataset.leafId = "63";
+      panes[63].replaceWith(replacement);
+      markDropTarget("63", document);
+      expect(replacement.classList.contains("drop-target")).toBe(true);
+      replacement.dataset.fileDropDisabled = "true";
+      markDropTarget("63", document);
+      expect(replacement.classList.contains("drop-target")).toBe(false);
+    } finally {
+      scans.mockRestore();
+      markDropTarget(null, document);
+      document.body.replaceChildren();
+    }
+  });
+
   it("marks only the addressed pane and clears every pane on null", () => {
     document.body.innerHTML = "";
     for (const id of ["leaf-a", "leaf-b"]) {

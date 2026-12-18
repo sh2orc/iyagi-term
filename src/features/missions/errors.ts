@@ -74,6 +74,7 @@ const REASONS: Record<string, Mapping> = {
   // 저장소 .iyagi/roles/<role>.md가 일반 파일이 아니거나 상한 초과·비 UTF-8(10 §2). 경로는 detail에 있다.
   role_instruction_invalid: { key: "missions.error.reason.roleInstructionInvalid", action: null },
   model_unavailable: { key: "missions.error.reason.modelUnavailable", action: "change_model" },
+  cli_unavailable: { key: "missions.error.reason.cliUnavailable", action: "open_settings" },
   // 역할 연결의 resource_policy가 LaunchPolicy 범위 밖(저장 검사 앞서 저장된 연결). 설정에서 다시 저장하면 기본값으로 바로잡힌다.
   resource_policy: { key: "missions.error.reason.resourcePolicy", action: "open_settings" },
   capability_unsupported: { key: "missions.error.reason.capabilityUnsupported", action: "change_model" },
@@ -246,6 +247,10 @@ export function missionError(t: MissionTranslate, cause: unknown): MissionUiErro
   }
   if (facts.code) {
     return { code: facts.code, reasonCode: facts.reasonCode, message: t("missions.error.code.unknown"), detail, action: null };
+  }
+  // 목록 커서가 반복되면 부분 결과를 버리고 첫 페이지부터 다시 조회할 수 있다.
+  if (facts.message === "Mission list cursor repeated") {
+    return { code: null, reasonCode: null, message: t("missions.sync.failed"), detail, action: "retry" };
   }
   if (looksLikeTimeout(facts.message)) {
     return { code: null, reasonCode: null, message: t("missions.error.code.connection"), detail, action: "retry" };

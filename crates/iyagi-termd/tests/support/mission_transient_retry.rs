@@ -409,7 +409,7 @@ fn unfinished_or_missing_exec_blocks_automatic_and_explicit_retry() {
 fn disabled_binding_stops_the_automatic_retry_and_opens_recovery() {
     let (rig, time, calls, factory) = setup();
     let mut actor = rig.actor(factory);
-    let (_, deadline) = waiting(&rig, &mut actor, 1);
+    let (failed, deadline) = waiting(&rig, &mut actor, 1);
     let mut binding: Binding =
         serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
     binding.enabled = false;
@@ -425,6 +425,11 @@ fn disabled_binding_stops_the_automatic_retry_and_opens_recovery() {
             && s.decisions.iter().any(|d| d.state == DecisionState::Open)
     });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let code = failed.failure_code.unwrap();
+    assert_eq!(
+        rig.snapshot().tasks[0].blocked_code,
+        Some(format!("{code:?}"))
+    );
     actor.shutdown();
 }
 

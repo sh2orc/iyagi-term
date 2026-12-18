@@ -111,6 +111,7 @@ test("Tab으로 API 키에 도달하면 Enter로 저장하기 전에 전송 범�
   await panel.locator(".automation-presets button").last().press("Tab");
   await expect(key).toBeFocused();
   await expect(key).toHaveAccessibleDescription(/최근 터미널 출력.*API 키는 OS 키체인/);
+  await expect(key).toHaveAccessibleDescription(/프로그램 이름.*실행 횟수.*상한.*실행·중지 문구/);
 });
 
 test("다른 서버의 키를 전송하기 전에는 입력 칸과 모델 불러오기에 같은 경고를 연결한다", async ({ page }) => {

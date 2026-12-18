@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,13 +31,28 @@ test("실제 데몬에서 목표 편집이 이전 초안을 폐기하고 다른 
     const address = ai.address();
     if (!address || typeof address === "string") throw new Error("missing test endpoint");
     await expect.poll(async () => (await call("automation.list").catch(() => null))?.rules, { timeout: 15_000 }).toEqual([]);
+    // 셸 에코와 오류가 같은 본문을 반복할 수 있어 PTY 수신 바이트를 직접 기록한다.
+    // 에코는 데몬이 본문 전달을 확인하고 Enter를 보낼 수 있도록 유지한다.
+    const received = () => readFile(join(dir, "pty-input"), "utf8");
     const launched = await call("workload.launch", {
-      request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: "/bin/sh", argv: ["-i"],
-      env_overrides: { ENV: "/dev/null", HISTFILE: "/dev/null", PS1: "LOCAL> " },
+      request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: process.execPath,
+      argv: ["-e", `
+        const fs = require("node:fs");
+        process.stdin.setRawMode(true);
+        fs.writeFileSync("pty-input", "");
+        process.stdin.on("data", bytes => {
+          fs.appendFileSync("pty-input", bytes);
+          process.stdout.write(bytes);
+        });
+        console.log("READY");
+      `],
+      env_overrides: {},
       mode: "shell", cols: 80, rows: 24, priority: 1,
       policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
     });
     const sessionId = launched.session_id as string;
+    await expect.poll(async () =>
+      (await call("session.search", { session_id: sessionId, query: "READY" })).matches.length).toBe(1);
     await call("automation.ai.set", { base_url: `http://127.0.0.1:${address.port}/v1`, model: "local" });
     const rules = [];
     for (const name of ["edit-first", "run-second"]) {
@@ -94,13 +109,10 @@ test("실제 데몬에서 목표 편집이 이전 초안을 폐기하고 다른 
     await expect(runSecond).toBeEnabled();
     await runSecond.press("Enter");
     await expect(second.locator(".automation-review-text")).toHaveText("fresh-after-edit");
+    expect(await received()).toBe("");
     await second.getByRole("button", { name: /^승인하고 전송/ }).press("Enter");
-    const matches = async (query: string) =>
-      (await call("session.search", { session_id: sessionId, query })).matches.length;
-    await expect.poll(() => matches("fresh-after-edit")).toBe(1);
-    expect(await matches("stale-draft")).toBe(0);
-    // PTY echo can reach the journal before the daemon commits the send.
     await expect.poll(async () => (await readRule(rules[1].rule_id)).targets[0].fires).toBe(1);
+    await expect.poll(received).toBe("fresh-after-edit\r");
     const current = await call("automation.list");
     const original = current.rules.find((rule: { rule_id: string }) => rule.rule_id === rules[0].rule_id);
     expect(original.targets[0].pending_text ?? null).toBeNull();

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { AgentStatus } from "../../generated/AgentStatus";
 import type { PaneMeta } from "../../store/workbenchStore";
+import { activitySessionKey } from "../terminal/activity";
 import { summarizeAgents } from "./agentSummary";
 
-type PaneInput = Pick<PaneMeta, "phase" | "agent" | "sessionId">;
+type PaneInput = Pick<PaneMeta, "phase" | "agent" | "sessionId" | "hostId">;
 
 function pane(agent: Partial<AgentStatus> | null, overrides: Partial<PaneInput> = {}): PaneInput {
   return {
@@ -66,6 +67,14 @@ describe("summarizeAgents", () => {
     // claude busy + codex streaming = working; the idle self-report wins over output.
     expect(summary.working).toBe(2);
     expect(summary.waiting).toBe(1);
+  });
+
+  it("counts recent output only on the host that owns the session", () => {
+    const remote = pane({ agent: "codex" }, { hostId: "build", sessionId: "shared" });
+    const active = new Set([activitySessionKey("build", "shared")]);
+    expect(summarizeAgents([remote], active).working).toBe(1);
+    expect(summarizeAgents([remote], new Set(["shared"])).working).toBe(0);
+    expect(summarizeAgents([remote], new Set([activitySessionKey("other", "shared")])).working).toBe(0);
   });
 
   it("is empty when no terminal runs an agent", () => {

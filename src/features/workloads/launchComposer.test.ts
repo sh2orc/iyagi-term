@@ -204,6 +204,16 @@ describe("composeLaunchRequest — 실행 직전 차단", () => {
     if (!result.ok) expect(result.errors.some((e) => e.includes("256 MiB"))).toBe(true);
   });
 
+  it("데몬의 CPU 슬롯 상한인 1024까지 허용하고 초과하면 실행 전에 범위를 알린다", () => {
+    const compose = (cpuSlots: number) => composeLaunchRequest(
+      nativeProfile(),
+      form({ profileId: "p-codex", policy: { ...form().policy, cpuSlots } }),
+      { uuid, platform: "windows" },
+    );
+    expect(compose(1024)).toMatchObject({ ok: true, request: { policy: { cpu_slots: 1024 } } });
+    expect(compose(1025)).toMatchObject({ ok: false, errors: [expect.stringMatching(/cpu_slots.*1024/)] });
+  });
+
   it("cpu_slots 0이면 거부 / cwd가 상대 경로면 거부", () => {
     const slots = composeLaunchRequest(
       nativeProfile(),

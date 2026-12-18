@@ -30,6 +30,7 @@ mod guard;
 pub(crate) mod handoff;
 mod history;
 pub(crate) use history::sensitive as sensitive_metadata;
+pub(crate) mod outline;
 pub(crate) mod palette;
 pub use history::{manage_history, query_history};
 mod inject;
@@ -781,6 +782,7 @@ impl RuleRt {
         }
         self.rule.status = AutomationStatus::Paused;
         for target in self.targets.iter_mut().chain(&mut self.parked) {
+            target.write_permit = None;
             target.clear_context();
             // 입력 직전까지 검사하는 실행 권한을 여기서 회수한다. 쓰기 결과가
             // 돌아오기 전에는 이미 입력됐는지 알 수 없어 영수증을 확정하지 않는다.
@@ -861,6 +863,8 @@ struct TargetRt {
     /// 이미 알린 보류 이유(같은 보류를 두 번 알리지 않는다).
     held_notified: Option<&'static str>,
     fire_state: FireState,
+    // PTY 대기 중에도 취소할 수 있도록 대상만 쓰기 권한을 소유한다.
+    write_permit: Option<Arc<()>>,
     handoff_claimed: bool,
     /// Until this daemon time the armed handoff saw the CLI's quota at or below its
     /// threshold. The handoff loop renews it every few seconds; it lapses when the
@@ -985,6 +989,7 @@ impl TargetRt {
             next_fire_mono: None,
             held_notified: None,
             fire_state: FireState::Idle,
+            write_permit: None,
             handoff_claimed: false,
             quota_hold_until: 0,
             handoff_agent: None,
@@ -1036,6 +1041,7 @@ impl TargetRt {
             next_fire_mono: None,
             held_notified: None,
             fire_state: FireState::Idle,
+            write_permit: None,
             handoff_claimed: false,
             quota_hold_until: 0,
             handoff_agent: None,
@@ -1164,8 +1170,13 @@ impl TargetRt {
     }
 
     fn waiting_for_connection(&self) -> bool {
-        matches!(self.phase, AutomationTargetPhase::Paused | AutomationTargetPhase::Watching)
-            && matches!(self.reason, Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA))
+        matches!(
+            self.phase,
+            AutomationTargetPhase::Paused | AutomationTargetPhase::Watching
+        ) && matches!(
+            self.reason,
+            Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+        )
     }
 
     /// AI 연결을 바꿨다: 연결 문제(키·요청)로 멈췄으면 다시 돌리고, AI를 부르지 못해 쉬는
@@ -1729,6 +1740,7 @@ static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 // 취소 뒤 발급된 새 요청과 그 전에 시작한 요청을 구별한다.
 #[derive(Clone, Default)]
 struct AiRequest {
+    write_permit: std::sync::Weak<()>,
     generation: u64,
     // 취소 기준은 수동 예약 시점이다. 세션의 실행 소유권은 계속 commit 순서로 정한다.
     armed_generation: Option<u64>,
@@ -1739,6 +1751,13 @@ struct AiRequest {
 }
 
 impl AiRequest {
+    fn allows_queued_write(&self, written: usize) -> bool {
+        self.write_permit.strong_count() > 0
+            && !self.cancelled()
+            && !self.input_changed()
+            && (written > 0 || !self.output_changed())
+    }
+
     fn output_changed(&self) -> bool {
         self.output
             .as_ref()
@@ -1915,7 +1934,8 @@ fn legacy_budget_pause(rule: &AutomationRule, history: &[AutomationChangedPayloa
         && rule.spec.full_access == Some(true)
         && rule.spec.writer.is_some()
         && matches!(rule.spec.target, AutomationTarget::All)
-        && history.iter()
+        && history
+            .iter()
             .find(|event| event.rule_id == rule.rule_id && event.session_id.is_none())
             .is_some_and(|event| {
                 event.change == AutomationChange::Paused
@@ -1985,8 +2005,14 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
             swept.push(rule.clone());
         } else if legacy_budget_pause(&rule, &history)
             && !end_time_reached(&rule.spec, wall)
-            && !pause_marker(state, &rule.rule_id).try_exists().map_err(unavailable)?
-            && state.providers.lock().as_ref().is_some_and(|s| s.exhausted(&rule.rule_id))
+            && !pause_marker(state, &rule.rule_id)
+                .try_exists()
+                .map_err(unavailable)?
+            && state
+                .providers
+                .lock()
+                .as_ref()
+                .is_some_and(|s| s.exhausted(&rule.rule_id))
         {
             rule.status = AutomationStatus::Active;
             rule.updated_at_ms = wall;
@@ -2557,10 +2583,15 @@ fn step_target(
     // 수동 전송은 일반 throttle을 건너뛰므로 새 문맥을 읽기 전에 여기서 기다린다.
     if t.prompt_changed && spec.full_access == Some(true) {
         let until = t.clock.settle_until.max(
-            f.last_user_input_ms.map(|at| at.saturating_add(decide::OUTPUT_SETTLE_MS)),
+            f.last_user_input_ms
+                .map(|at| at.saturating_add(decide::OUTPUT_SETTLE_MS)),
         );
         if f.line_dirty || until.is_some_and(|at| now < at) {
-            t.reason = Some(if f.line_dirty { "user-typing" } else { "retry-wait" });
+            t.reason = Some(if f.line_dirty {
+                "user-typing"
+            } else {
+                "retry-wait"
+            });
             t.next_fire_mono = if f.line_dirty { None } else { until };
             return;
         }
@@ -2642,10 +2673,15 @@ fn step_target(
     }
     // A new turn or an explicit cancellation retires the old observation.
     if t.no_step_retry_at.is_some()
-        && [s.last_user_cancel, s.last_user_submit, s.last_delivered, s.turn_started]
-            .into_iter()
-            .flatten()
-            .any(|at| Some(at) > t.clock.reviewed_at)
+        && [
+            s.last_user_cancel,
+            s.last_user_submit,
+            s.last_delivered,
+            s.turn_started,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|at| Some(at) > t.clock.reviewed_at)
     {
         t.no_step_retry_at = None;
         if t.reason == Some(AI_NO_STEP) {
@@ -2666,7 +2702,9 @@ fn step_target(
     }
     if !forced
         && now < t.duplicate_until
-        && t.waiting_output.as_ref().is_none_or(|epoch| !epoch.changed())
+        && t.waiting_output
+            .as_ref()
+            .is_none_or(|epoch| !epoch.changed())
     {
         t.reason = Some("ai-duplicate");
         t.next_fire_mono = None;
@@ -2841,6 +2879,7 @@ fn step_target(
                         armed_owner: t.armed_owner.take(),
                         retry_delivery: None,
                         request: AiRequest {
+                            write_permit: Arc::downgrade(t.write_permit.insert(Arc::new(()))),
                             generation: 0, // 실행 확정 시 엔진 잠금 안에서 발급한다.
                             armed_generation: if forced {
                                 t.armed_generation.take()
@@ -3435,14 +3474,20 @@ fn compose_for(
     }
     // Bind AI approval to the exact changes present *before* inference. Keep
     // the snapshot on the owner thread, never on a detached HTTP worker.
-    let (snapshot, mixed) = if ai.suggest_commits && job.full_access && job.submit
+    let (snapshot, mixed) = if ai.suggest_commits
+        && job.full_access
+        && job.submit
         && ai.context.is_none()
         && ai.sent.last().is_some_and(|last| {
             last.submitted && last.cursor.is_some_and(|cursor| screen_end > cursor)
         })
-        && ai.previous.as_ref().and_then(|previous| previous.wait_cursor)
+        && ai
+            .previous
+            .as_ref()
+            .and_then(|previous| previous.wait_cursor)
             .is_none_or(|cursor| screen_end > cursor)
-        && still_writable(job, state.now_ms()) && agent_still_running(state, job)
+        && still_writable(job, state.now_ms())
+        && agent_still_running(state, job)
     {
         match ai.previous.as_ref().zip(ai.agent_pid) {
             Some((previous, pid)) => match previous.commits.snapshot(pid, &screen) {
@@ -3578,7 +3623,11 @@ fn compose_for(
     if let Ok(decision) = &mut reply {
         // Reject a self-triggering instruction before considering any Git write.
         if let writer::Next::Instruction(text) = &decision.next {
-            if let Some(phrase) = ai.avoid.iter().find(|p| contains_ignore_ascii_case(text, p)) {
+            if let Some(phrase) = ai
+                .avoid
+                .iter()
+                .find(|p| contains_ignore_ascii_case(text, p))
+            {
                 return Err(unwritten(
                     AI_ERROR,
                     Some(format!(
@@ -3592,12 +3641,21 @@ fn compose_for(
         }
     }
     match reply {
-        Ok(writer::Decision { next: writer::Next::Instruction(text), report }) => Ok((text, report)),
-        Ok(writer::Decision { next: writer::Next::NoStep, report }) => Err(Unwritten {
+        Ok(writer::Decision {
+            next: writer::Next::Instruction(text),
+            report,
+        }) => Ok((text, report)),
+        Ok(writer::Decision {
+            next: writer::Next::NoStep,
+            report,
+        }) => Err(Unwritten {
             report: report.map(Box::new),
             ..unwritten(AI_NO_STEP, None)
         }),
-        Ok(writer::Decision { next: writer::Next::Done(summary), report }) => Err(Unwritten {
+        Ok(writer::Decision {
+            next: writer::Next::Done(summary),
+            report,
+        }) => Err(Unwritten {
             report: report.map(Box::new),
             ..unwritten(AI_DONE, summary)
         }),
@@ -3891,7 +3949,10 @@ fn still_writable(job: &FireJob, now: u64) -> bool {
 
 /// 일부라도 PTY에 닿았을 수 있다면 취소나 쓰기 전 거절로 바꾸지 않는다.
 fn may_have_written(result: Result<(), &'static str>) -> bool {
-    matches!(result, Ok(()) | Err("left-unsent" | "submit-timeout" | DELIVERY_UNCONFIRMED))
+    matches!(
+        result,
+        Ok(()) | Err("left-unsent" | "submit-timeout" | DELIVERY_UNCONFIRMED)
+    )
 }
 
 fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutcome) {
@@ -3953,7 +4014,13 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
             // category in the target snapshot and history for reviewed requests.
             if matches!(
                 outcome.result,
-                Err(AI_ERROR | AI_EMPTY_REPLY | AI_AUTH | AI_RATE_LIMITED | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+                Err(AI_ERROR
+                    | AI_EMPTY_REPLY
+                    | AI_AUTH
+                    | AI_RATE_LIMITED
+                    | AI_REJECTED
+                    | AI_MAX_TOKENS
+                    | AI_QUOTA)
             ) {
                 outcome.detail = None;
             }
@@ -4018,8 +4085,8 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
                         Err(
                             DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | AI_SHELL_CHANGED
                             | NO_PROGRESS | AI_DONE | AI_NO_STEP | CLI_DRAFT | AI_APPROVAL
-                            | AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
-                            | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET,
+                            | AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED | AI_NOT_CONFIGURED
+                            | AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET,
                         ) => {}
                         Err(reason) => out.event_with_detail(
                             rule,
@@ -4142,8 +4209,18 @@ fn apply_outcome(
     // An accepted body or uncertain Enter must keep its delivery evidence.
     let before_write = matches!(
         result,
-        Err(PROMPT_CHANGED | DEFERRED | AI_DONE | AI_NO_STEP | AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED
-            | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+        Err(PROMPT_CHANGED
+            | DEFERRED
+            | AI_DONE
+            | AI_NO_STEP
+            | AI_ERROR
+            | AI_EMPTY_REPLY
+            | AI_RATE_LIMITED
+            | AI_NOT_CONFIGURED
+            | AI_AUTH
+            | AI_REJECTED
+            | AI_MAX_TOKENS
+            | AI_QUOTA)
     );
     let result = if job
         .writer
@@ -4160,6 +4237,7 @@ fn apply_outcome(
             | AI_DONE
             | AI_NO_STEP
             | CLI_DRAFT
+            | AI_APPROVAL
             | AI_ERROR
             | AI_EMPTY_REPLY
             | AI_RATE_LIMITED
@@ -4176,7 +4254,10 @@ fn apply_outcome(
             // 발동해 다음 입력줄에 겹친다. 검토 가능한 지시는 기존 초안으로 남긴다.
             Some(ai)
                 if ai.request.input_changed()
-                    && !matches!(result, Err(PROMPT_CHANGED | AI_SHELL_CHANGED | CLI_DRAFT)) =>
+                    && !matches!(
+                        result,
+                        Err(PROMPT_CHANGED | AI_SHELL_CHANGED | CLI_DRAFT | AI_APPROVAL)
+                    ) =>
             {
                 Err(AI_INPUT_CHANGED)
             }
@@ -4254,7 +4335,14 @@ fn apply_outcome(
     let prompt_changed = result == Err(PROMPT_CHANGED);
     let review = match (state, rule.status) {
         (FireState::ReviewOnly, AutomationStatus::Paused) => {
-            prompt_changed || result == Err(DEFERRED)
+            // A risk check can stop delivery before write_job sees the pause.
+            // Keep the insert-only draft and its exact-line confirmation.
+            prompt_changed
+                || result == Err(DEFERRED)
+                || (result == Err(AI_APPROVAL)
+                    && !job.protected
+                    && safety.is_some_and(safety::needs_confirmation)
+                    && written.as_deref().is_some_and(draft::needs_confirmation))
         }
         (FireState::Running, AutomationStatus::Active) => prompt_changed,
         _ => false,
@@ -4379,10 +4467,20 @@ fn apply_outcome(
                 // 취소 등으로 변환하기 전의 결과가 미입력을 보장할 때만 새 전달권을 준다.
                 // 쓰기 결과가 불명확하거나 이미 소비된 키가 거절되면 같은 키로 중복을 막는다.
                 if let Err(
-                    DEFERRED | PROMPT_CHANGED | CLI_NOT_READING | "input-blocked"
-                    | "multiline-unprotected" | "invalid-control-character" | "initializing"
-                    | "guard-suspended" | "user-typing" | "unsent-input" | "approval-pending"
-                    | "agent-waiting" | "secret-prompt" | "cooldown",
+                    DEFERRED
+                    | PROMPT_CHANGED
+                    | CLI_NOT_READING
+                    | "input-blocked"
+                    | "multiline-unprotected"
+                    | "invalid-control-character"
+                    | "initializing"
+                    | "guard-suspended"
+                    | "user-typing"
+                    | "unsent-input"
+                    | "approval-pending"
+                    | "agent-waiting"
+                    | "secret-prompt"
+                    | "cooldown",
                 ) = outcome.result
                 {
                     if let Some(ai) = &mut retry.writer {
@@ -4601,8 +4699,12 @@ fn apply_outcome(
                 t.waiting_output = job.writer.as_ref().and_then(|ai| ai.request.output.clone());
                 t.no_step_retry_at = job.full_access.then(|| {
                     let delay = match rule.spec.trigger {
-                        _ if job.writer.as_ref().is_some_and(|ai| ai.continuous) => NO_STEP_RETRY_MS,
-                        AutomationTrigger::Every { interval_ms } => interval_ms.max(NO_STEP_RETRY_MS),
+                        _ if job.writer.as_ref().is_some_and(|ai| ai.continuous) => {
+                            NO_STEP_RETRY_MS
+                        }
+                        AutomationTrigger::Every { interval_ms } => {
+                            interval_ms.max(NO_STEP_RETRY_MS)
+                        }
                         AutomationTrigger::Idle { quiet_ms } => quiet_ms.max(NO_STEP_RETRY_MS),
                         _ => NO_STEP_RETRY_MS,
                     };
@@ -4613,7 +4715,11 @@ fn apply_outcome(
                 t.detail = None;
                 out.event(
                     rule,
-                    AutomationChange::Held,
+                    if job.full_access && job.writer.as_ref().is_some_and(|ai| ai.continuous) {
+                        AutomationChange::Updated
+                    } else {
+                        AutomationChange::Held
+                    },
                     Some(&t.session_id),
                     Some(AI_NO_STEP),
                     None,
@@ -4658,7 +4764,11 @@ fn apply_outcome(
                 t.held_notified = None;
                 out.event_with_detail(
                     rule,
-                    if auto_retry { AutomationChange::Failed } else { AutomationChange::Paused },
+                    if auto_retry {
+                        AutomationChange::Failed
+                    } else {
+                        AutomationChange::Paused
+                    },
                     Some(&t.session_id),
                     Some(reason),
                     None,
@@ -5083,11 +5193,18 @@ pub fn list(state: &Arc<DaemonState>) -> Result<AutomationListResult, RpcError> 
     let engine = guard
         .as_ref()
         .ok_or_else(|| unavailable("rules have not been loaded"))?;
-    let budgets: Vec<_> = engine.rules.iter().map(|rt| {
-        providers.as_ref()
-            .filter(|_| rt.rule.spec.uses_call_budget() && rt.rule.status != AutomationStatus::Ended)
-            .map(|s| s.budget(&rt.rule.rule_id))
-    }).collect();
+    let budgets: Vec<_> = engine
+        .rules
+        .iter()
+        .map(|rt| {
+            providers
+                .as_ref()
+                .filter(|_| {
+                    rt.rule.spec.uses_call_budget() && rt.rule.status != AutomationStatus::Ended
+                })
+                .map(|s| s.budget(&rt.rule.rule_id))
+        })
+        .collect();
     drop(providers);
     let mut rules: Vec<AutomationRuleSnapshot> = engine
         .rules
@@ -5182,7 +5299,11 @@ fn fit_progress<'a>(
         if size <= LIST_FRAME_BUDGET {
             break;
         }
-        if target.progress.as_ref().is_some_and(|p| p.commit.is_some() || p.commit_index_warning == Some(true)) {
+        if target
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.commit.is_some() || p.commit_index_warning == Some(true))
+        {
             reviews.push(target);
             continue;
         }
@@ -5312,7 +5433,11 @@ pub fn update(
     {
         return draft::resolve(state, params).map(|rule| (rule, None));
     }
-    if params.draft_id.is_some()
+    if params.action == Some(AutomationAction::Undo) && params.draft_id.is_some() {
+        return draft::undo(state, params).map(|rule| (rule, None));
+    }
+    if params.draft_output_seq.is_some()
+        || params.draft_id.is_some()
         || params.draft_apply_key.is_some()
         || params.draft_text.is_some()
         || params.draft_confirmation_sha256.is_some()
@@ -6065,6 +6190,9 @@ fn review_target(
             target.last_failure = None;
             target.fire_state = FireState::Running;
             let mut delivery = job.clone();
+            if let Some(ai) = &mut delivery.writer {
+                ai.request.write_permit = Arc::downgrade(target.write_permit.insert(Arc::new(())));
+            }
             delivery.started = std::time::Instant::now();
             out.fires.push(delivery);
         }
@@ -9340,8 +9468,8 @@ mod tests {
         assert_eq!(every.targets[0].clock.next_every_at, 600_500 + 600_000);
     }
 
-    /// 치다 만 글이 남아 있으면 규칙은 지우지 않고 기다린다("보내지 않은 입력", 한 번만 알린다) —
-    /// 지우는 키는 AI CLI가 끝나는 틈에 셸에 닿아 사람의 줄을 지운다. 사람이 보내거나 지우면 보낸다.
+    /// 이미 대기 중인 에이전트는 감시 시작부터 출력 안정 시간을 기다린다.
+    /// 사용자가 쓰다 만 입력은 위임 규칙을 추가로 보류하지 않는다.
     #[test]
     fn a_leftover_draft_does_not_hold_a_delegated_rule() {
         let id = SessionId::generate();
@@ -9363,8 +9491,15 @@ mod tests {
             },
         )]);
         let mut out = Outbox::default();
-        step_rule(&mut rt, &live, &facts, 10_000, &mut out);
-        assert_eq!(out.fires.len(), 1, "위임한 입력은 바로 본다");
+        let attached_at = 10_000;
+        let due_at = attached_at + decide::OUTPUT_SETTLE_MS;
+        step_rule(&mut rt, &live, &facts, attached_at, &mut out);
+        assert_eq!(rt.targets[0].next_fire_mono, Some(due_at));
+        assert!(out.fires.is_empty());
+        step_rule(&mut rt, &live, &facts, due_at - 1, &mut out);
+        assert!(out.fires.is_empty());
+        step_rule(&mut rt, &live, &facts, due_at, &mut out);
+        assert_eq!(out.fires.len(), 1, "출력 안정 직후 위임 규칙을 실행한다");
         assert!(!out
             .events
             .iter()
@@ -9829,7 +9964,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = providers::Store::open(dir.path());
         let id = SessionId::generate();
-        let live = [terminal(&id, Some("codex")), terminal(&SessionId::generate(), Some("claude"))];
+        let live = [
+            terminal(&id, Some("codex")),
+            terminal(&SessionId::generate(), Some("claude")),
+        ];
         let mut rt = ai_rule(&id);
         rt.rule.spec.target = AutomationTarget::All;
         rt.rule.spec.full_access = Some(true);
@@ -9838,17 +9976,33 @@ mod tests {
         store.set_remaining(&rt.rule.rule_id, 0);
         let tick = |rt: &mut RuleRt, now| {
             let mut out = Outbox::default();
-            step_routed(rt, &live, &HashMap::new(), now, &mut out, None, store.lock().as_ref());
+            step_routed(
+                rt,
+                &live,
+                &HashMap::new(),
+                now,
+                &mut out,
+                None,
+                store.lock().as_ref(),
+            );
             out
         };
         assert!(tick(&mut rt, 0).fires.is_empty());
         let out = tick(&mut rt, 60_000);
         assert_eq!(rt.rule.status, AutomationStatus::Active);
         assert_eq!(out.fires.len(), 2);
-        assert!(out.fires.iter().all(|job| job.full_access && job.submit
+        assert!(out.fires.iter().all(|job| job.full_access
+            && job.submit
             && job.writer.as_ref().unwrap().suggest_commits));
         for (target, job) in rt.targets.iter_mut().zip(&out.fires) {
-            apply_outcome(&rt.rule, target, job, FireOutcome::of(Ok(())), 60_100, &mut Outbox::default());
+            apply_outcome(
+                &rt.rule,
+                target,
+                job,
+                FireOutcome::of(Ok(())),
+                60_100,
+                &mut Outbox::default(),
+            );
         }
         pause_for_budget(&mut rt, &mut Outbox::default());
         assert_eq!(tick(&mut rt, 120_000).fires.len(), 2);
@@ -10557,6 +10711,7 @@ mod tests {
         for result in [
             Err(DEFERRED),
             Err(PROMPT_CHANGED),
+            Err(AI_APPROVAL),
             Err("left-unsent"),
             Ok(()),
         ] {
@@ -10597,6 +10752,7 @@ mod tests {
             } else {
                 assert_eq!(t.phase, AutomationTargetPhase::Paused);
                 assert_eq!(t.reason, Some(AI_INPUT_CANCELLED));
+                assert!(t.pending.is_none() && t.review.is_none());
                 assert_eq!(
                     t.manual_fire.as_ref().unwrap().status,
                     AutomationFireStatus::Cancelled
@@ -10689,6 +10845,32 @@ mod tests {
                 assert_eq!(out.events[0].text.as_deref(), Some("previous prompt"));
                 assert!(ai_step(&mut rt, &live, 180_000).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn pausing_revokes_queued_ai_writes_even_after_resume() {
+        for keep_drafts in [false, true] {
+            let id = SessionId::generate();
+            let live = vec![terminal(&id, None)];
+            let mut rt = ai_rule(&id);
+            let mut out = Outbox::default();
+            fire_now_targets(&mut rt, &live, 1_000, &mut out, None, None).unwrap();
+            let job = ai_step(&mut rt, &live, 5_000).unwrap();
+            let mut engine = Engine {
+                rules: vec![rt],
+                ..Engine::default()
+            };
+            let mut queued = Outbox::default();
+            queued.fires.push(job);
+            engine.commit(&mut queued);
+            let pending = queued.fires[0].writer.as_ref().unwrap().request.clone();
+            assert!(pending.allows_queued_write(0));
+            engine.rules[0].pause_writes(keep_drafts).unwrap();
+            assert!(!pending.allows_queued_write(0));
+            resume(&mut engine.rules[0], 5_001);
+            assert!(!pending.allows_queued_write(0));
+            assert!(!pending.allows_queued_write(1));
         }
     }
 
@@ -11178,10 +11360,13 @@ mod tests {
         assert!(ai_step(&mut rt, &live, 0).is_none());
         let job = ai_step(&mut rt, &live, 60_000).unwrap();
         ai_finish(&mut rt, &job, FireOutcome::of(Err(AI_NO_STEP)), 60_100);
-        let menu = HashMap::from([(id, WatchFacts {
-            approval_answer: Some("y"),
-            ..WatchFacts::default()
-        })]);
+        let menu = HashMap::from([(
+            id,
+            WatchFacts {
+                approval_answer: Some("y"),
+                ..WatchFacts::default()
+            },
+        )]);
         let mut out = Outbox::default();
         step_rule(&mut rt, &live, &menu, 70_000, &mut out);
         let answer = out.fires.pop().unwrap();

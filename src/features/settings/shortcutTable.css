@@ -1,5 +1,26 @@
 /* ---- 단축키 안내표 --------------------------------------------------- */
 
+.shortcut-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  max-width: 560px;
+}
+.shortcut-filter input[type="search"] {
+  flex: 1 1 250px;
+  min-width: 0;
+  padding: 7px 9px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+}
+.shortcut-filter label { display: inline-flex; align-items: center; gap: 5px; }
+.shortcut-override-binding small { display: block; margin-top: 3px; }
+.shortcut-advanced[hidden] { display: none; }
+
 .shortcut-table { border-collapse: collapse; width: 100%; max-width: 560px; }
 .shortcut-table th, .shortcut-table td { text-align: left; padding: 9px 4px; border-bottom: 1px solid var(--border); }
 .shortcut-table thead th { color: var(--fg-muted); font-size: 12px; }
@@ -19,7 +40,7 @@
   box-sizing: border-box;
   width: min(94vw, 590px);
   min-width: 0;
-  max-height: 90vh;
+  max-height: 84vh; /* 배경 상단 여백 12vh 아래에 하단 여백 4vh를 남긴다. */
   display: flex;
   flex-direction: column;
   overflow-wrap: anywhere;

@@ -28,7 +28,7 @@ export class LinkRenderLayer extends BaseRenderLayer {
 
     // Shown only while a link is underlined: a visible canvas costs a buffer as large as the terminal.
     this._canvas.style.display = 'none';
-    this._register(linkifier2.onShowLinkUnderline(e => this._handleShowLinkUnderline(e)));
+    this._register(linkifier2.onShowLinkUnderline(e => this._handleShowLinkUnderline(e, terminal)));
     this._register(linkifier2.onHideLinkUnderline(e => this._handleHideLinkUnderline(e)));
   }
 
@@ -54,9 +54,12 @@ export class LinkRenderLayer extends BaseRenderLayer {
     }
   }
 
-  private _handleShowLinkUnderline(e: ILinkifierEvent): void {
+  private _handleShowLinkUnderline(e: ILinkifierEvent, terminal: Terminal): void {
     this._canvas.style.display = '';
-    if (e.fg === INVERTED_DEFAULT_COLOR) {
+    // Linkifier may omit the color even when reverse video swaps the theme colors.
+    const buffer = terminal.buffer.active;
+    const cell = e.fg === undefined ? buffer.getLine(buffer.viewportY + e.y1)?.getCell(e.x1) : undefined;
+    if (e.fg === INVERTED_DEFAULT_COLOR || (cell?.isInverse() && cell.isBgDefault())) {
       this._ctx.fillStyle = this._themeService.colors.background.css;
     } else if (e.fg !== undefined && is256Color(e.fg)) {
       // 256 color support

@@ -34,11 +34,14 @@ export function revealTabScroll(bar: ScrollBox, tab: TabBox): number | null {
   // 보고 있으면 다음 갱신에서 다시 왼쪽 끝으로 당기지 않는다.
   if (tab.offsetWidth > bar.clientWidth && left < viewLeft && right > viewLeft &&
     right >= viewRight - Math.min(REVEAL_MARGIN_PX, bar.clientWidth)) return null;
+  // 탭 전체가 들어갈 때는 반대쪽 끝이 잘려 다시 스크롤되지 않도록 남는 폭만큼만 여백을 둔다.
+  const spare = bar.clientWidth - tab.offsetWidth;
+  const margin = spare < 0 ? REVEAL_MARGIN_PX : Math.min(REVEAL_MARGIN_PX, spare);
   if (right > viewRight) {
-    return right - bar.clientWidth + REVEAL_MARGIN_PX;
+    return right - bar.clientWidth + margin;
   }
   if (left < viewLeft) {
-    return Math.max(0, left - REVEAL_MARGIN_PX);
+    return Math.max(0, left - margin);
   }
   return null;
 }

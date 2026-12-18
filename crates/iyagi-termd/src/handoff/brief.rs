@@ -41,19 +41,23 @@ pub(crate) fn generate(
         Language::Ko => "Korean",
         Language::En => "English",
     };
-    let input = json!({
-        "terminal_log": mask_secrets(recent),
-        "automation_goal": goal.map(mask_secrets),
-    });
+    let input = endpoint.mask_request_fields(json!({
+        "terminal_log": recent,
+        "automation_goal": goal,
+    }));
     let messages = json!([
         {"role": "system", "content": format!("{PROMPT} Write the values in {output_language}.")},
         {"role": "user", "content": input.to_string()},
     ]);
     state
         .summary
-        .request(state, &endpoint, &messages, Duration::from_secs(12), |text| {
-            parse(text, language)
-        })
+        .request(
+            state,
+            &endpoint,
+            &messages,
+            Duration::from_secs(12),
+            |text| parse(text, language),
+        )
         .ok()
 }
 
@@ -102,7 +106,12 @@ mod tests {
 
     #[test]
     fn unusable_notes_fall_back_to_the_original_log() {
-        for next in [json!(null), json!(" "), json!("x".repeat(801)), json!("a\0b")] {
+        for next in [
+            json!(null),
+            json!(" "),
+            json!("x".repeat(801)),
+            json!("a\0b"),
+        ] {
             let text = json!({"completed": "updated", "next_steps": next}).to_string();
             assert!(parse(&text, Language::En).is_err());
         }

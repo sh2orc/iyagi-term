@@ -8,6 +8,7 @@
  * tab entry quarantines only that tab; the others still restore.
  */
 
+import { t } from "../i18n";
 import { metadataText, safeEnvironment, safePath, scrollOffset } from "./metadata";
 import type { PaneMeta, TabState } from "./workbenchStore";
 import { RESERVED_LAUNCH_UNCERTAIN_MESSAGE } from "../features/terminal/reservedLaunchSafety";
@@ -59,6 +60,11 @@ function safeResume(value: unknown) {
   return { ...info, title: info.title && metadataText(info.title), program: null, recordId: safePath(info.recordId) };
 }
 
+// 빈 제목은 세션 식별에 영향을 주지 않는다. 이전 저장본도 같은 기본 제목으로 읽는다.
+function paneTitle(title: string): string {
+  return metadataText(title) || t("terminal.fallbackShell");
+}
+
 /** Only explicit metadata. No terminal contents, arbitrary env or command arguments. */
 export function encodeWorkspace(state: SavedWorkspace): string {
   const requireId = (id: string) => {
@@ -81,7 +87,7 @@ export function encodeWorkspace(state: SavedWorkspace): string {
         leafId: node.id, viewId: pane.viewId, ...(pane.hostId && pane.hostId !== "local" ? { hostId: pane.hostId } : {}),
         sessionId: hasSession ? pane.sessionId : null,
         workloadId: hasSession ? pane.workloadId : null,
-        title: metadataText(persistedTitle(pane.title)), cwd: safePath(pane.cwd), resume,
+        title: paneTitle(persistedTitle(pane.title)), cwd: safePath(pane.cwd), resume,
         ...(pane.environment ? { environment: safeEnvironment(pane.environment) } : {}),
         ...(scrollOffset(pane.scrollOffset) ? { scrollOffset: pane.scrollOffset } : {}),
         ...(pane.reservedPlacement ? { reservedPlacement: pane.reservedDiskBytes !== undefined ? (pane.reservedGpu ? GPU_DISK_PLACEMENT : DISK_PLACEMENT) : pane.reservedMemoryBytes !== undefined ? (pane.reservedGpu ? GPU_MEMORY_PLACEMENT : MEMORY_PLACEMENT) : pane.reservedGpu ? GPU_PLACEMENT : pane.reservedCpuSlots !== undefined ? CPU_SLOTS_PLACEMENT : true } : {}),
@@ -111,7 +117,13 @@ export function encodeWorkspace(state: SavedWorkspace): string {
     if (tab.root && !root) return [];
     return [{ kind: "terminal", id: tab.id, title: metadataText(tab.title), root, ...(tab.titleEdited ? { titleEdited: true as const } : {}) }];
   });
-  const activeTab = tabs.find(tab => tab.id === state.activeTabId) ?? tabs[0];
+  let activeTab = tabs.find(tab => tab.id === state.activeTabId);
+  if (!activeTab) {
+    // 활성 탭이 빠지면 closeTab처럼 오른쪽에 남은 첫 탭, 없으면 왼쪽 마지막 탭을 고른다.
+    const index = state.tabs.findIndex(tab => tab.id === state.activeTabId);
+    const right = new Set(state.tabs.slice(index + 1).map(tab => tab.id));
+    activeTab = tabs.find(tab => right.has(tab.id)) ?? tabs.at(-1);
+  }
   const focusedLeafId = activeTab?.kind === "terminal" && activeTab.root && state.focusedLeafId && leaves(activeTab.root).includes(state.focusedLeafId) ? state.focusedLeafId : null;
   return JSON.stringify({ version: 3, tabs, panes, activeTabId: activeTab?.id ?? null, focusedLeafId });
 }
@@ -162,7 +174,7 @@ function makeDecoder(value: {
         const hasSession = p && validId(p.sessionId) && validId(p.workloadId);
         const scopedSession = hasSession ? `${hostId}:${p.sessionId as string}` : null;
         if (!p || (!hasSession && !(p.sessionId == null && p.workloadId == null && (resume || p.reservedLaunchUncertain === true))) ||
-          !validId(p.viewId) || views.has(p.viewId) || !nonEmptyText(p.title) || (scopedSession !== null && sessions.has(scopedSession))) throw new Error("invalid pane");
+          !validId(p.viewId) || views.has(p.viewId) || typeof p.title !== "string" || (scopedSession !== null && sessions.has(scopedSession))) throw new Error("invalid pane");
         views.add(p.viewId);
         viewIds.push(p.viewId);
         const sessionId = hasSession ? p.sessionId as string : null;
@@ -172,7 +184,7 @@ function makeDecoder(value: {
           sessionIds.push(scopedSession);
         }
         // 완화 상태(08 §2)는 저장하지 않는다 — 데몬 상태라 첫 snapshot이 정한다.
-        panes[n.id] = { leafId: n.id, viewId: p.viewId, ...(p.hostId != null ? { hostId } : {}), ...(reservedPlacement ? { reservedPlacement: true } : {}), ...(p.reservedArchitecture === "aarch64" || p.reservedArchitecture === "x86_64" ? { reservedArchitecture: p.reservedArchitecture } : {}), ...(validPlacementCpuSlots(p.reservedCpuSlots) ? { reservedCpuSlots: p.reservedCpuSlots } : {}), ...(p.reservedGpu === true ? { reservedGpu: true } : {}), ...(validPlacementMemoryBytes(p.reservedMemoryBytes) ? { reservedMemoryBytes: p.reservedMemoryBytes } : {}), ...(validPlacementMemoryBytes(p.reservedDiskBytes) ? { reservedDiskBytes: p.reservedDiskBytes } : {}), ...(p.reservedLaunchUncertain === true ? { reservedLaunchUncertain: true } : {}), sessionId, workloadId, title: metadataText(p.title), cwd: safePath(p.cwd), resume,
+        panes[n.id] = { leafId: n.id, viewId: p.viewId, ...(p.hostId != null ? { hostId } : {}), ...(reservedPlacement ? { reservedPlacement: true } : {}), ...(p.reservedArchitecture === "aarch64" || p.reservedArchitecture === "x86_64" ? { reservedArchitecture: p.reservedArchitecture } : {}), ...(validPlacementCpuSlots(p.reservedCpuSlots) ? { reservedCpuSlots: p.reservedCpuSlots } : {}), ...(p.reservedGpu === true ? { reservedGpu: true } : {}), ...(validPlacementMemoryBytes(p.reservedMemoryBytes) ? { reservedMemoryBytes: p.reservedMemoryBytes } : {}), ...(validPlacementMemoryBytes(p.reservedDiskBytes) ? { reservedDiskBytes: p.reservedDiskBytes } : {}), ...(p.reservedLaunchUncertain === true ? { reservedLaunchUncertain: true } : {}), sessionId, workloadId, title: paneTitle(p.title), cwd: safePath(p.cwd), resume,
           ...(p.environment ? { environment: safeEnvironment(p.environment) } : {}),
           ...(scrollOffset(p.scrollOffset) ? { scrollOffset: scrollOffset(p.scrollOffset) } : {}), phase: p.reservedLaunchUncertain === true ? "failed" : sessionId ? "replaying" : "exited", error: p.reservedLaunchUncertain === true ? RESERVED_LAUNCH_UNCERTAIN_MESSAGE : null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
         paneIds.push(n.id);
@@ -222,6 +234,7 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
     const { panes, node, checkpoint, rollback } = makeDecoder(value);
     const tabIds = new Set<string>(), missionIds = new Set<string>(), taskIds = new Set<string>();
     const tabs: TabState[] = [];
+    let fallbackIndex = 0;
     for (const entry of value.tabs) {
       // 탭별 checkpoint: 이 탭이 실패하면 여기까지의 부분 부작용(pane·id·session)을
       // 되돌린다 — 격리된 탭의 orphan pane이 살아남아 attach를 시도하지 않게.
@@ -248,9 +261,11 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
       } catch {
         // 격리(05 §2): 잘못된 탭 하나만 버리고 나머지는 복원한다.
         rollback(mark);
+        // 활성 탭이 빠진 자리에 다음 정상 탭이 들어온다. 오른쪽에 없으면 바로 왼쪽 탭을 고른다.
+        if (entry?.id === value.activeTabId && validId(entry?.id)) fallbackIndex = tabs.length;
       }
     }
-    const activeTab = tabs.find((tab) => tab.id === value.activeTabId) ?? tabs[0];
+    const activeTab = tabs.find((tab) => tab.id === value.activeTabId) ?? tabs[fallbackIndex] ?? tabs.at(-1);
     const root = activeTab?.kind === "terminal" ? activeTab.root : null;
     const visible = root ? leaves(root) : [];
     return { tabs, panes, activeTabId: activeTab?.id ?? null, focusedLeafId: visible.includes(value.focusedLeafId) ? value.focusedLeafId : visible[0] ?? null };
@@ -258,18 +273,30 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
 }
 
 export const PROJECT_POINTER = "iyagi.project.active";
-export function currentProject(): { id: string; revision: string | null; fingerprint?: string } {
-  let pointer;
-  try { pointer = JSON.parse(localStorage.getItem(PROJECT_POINTER) ?? "null"); }
-  catch { return { id: "default", revision: null }; }
+// 삭제 전에는 선택 기록이 없는 경우와 읽지 못한 경우를 구분해야 한다.
+export function readProjectPointer(): { id: string; revision: string | null; fingerprint?: string } {
+  const raw = localStorage.getItem(PROJECT_POINTER);
+  if (raw === null) return { id: "default", revision: null };
+  const pointer = JSON.parse(raw);
   if (pointer && (pointer.id === "default" || (typeof pointer.id === "string" &&
     /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(pointer.id))) &&
     typeof pointer.revision === "string") return pointer;
-  return { id: "default", revision: null };
+  throw Error("invalid project pointer");
+}
+
+export function currentProject() {
+  try { return readProjectPointer(); }
+  catch { return { id: "default", revision: null }; }
 }
 
 export const projectKey = (id: string) => id === "default" ? WORKSPACE_STORAGE_KEY_V3 : WORKSPACE_STORAGE_KEY_V3 + "." + id;
 let activeId = "default";
+
+/** 다른 창이 선택한 프로젝트와 무관하게 이 창에서 읽고 저장하는 작업공간의 ID. */
+export function loadedProjectId(): string {
+  return activeId;
+}
+
 /** Read order for the default project: v3 → v2 → valid v1 → empty. */
 export function readWorkspace(): SavedWorkspace | null {
   try {
@@ -315,8 +342,19 @@ export function onWorkspaceSaved(listener: (raw: string) => void): () => void {
 
 // The old page may still receive PTY events while the browser navigates.
 export function switchWorkspace(raw: string, id: string, revision: string, fingerprint?: string): void {
-  localStorage.setItem(projectKey(id), raw);
-  localStorage.setItem(PROJECT_POINTER, JSON.stringify({ id, revision, fingerprint }));
+  const key = projectKey(id);
+  const previous = localStorage.getItem(key);
+  localStorage.setItem(key, raw);
+  try {
+    localStorage.setItem(PROJECT_POINTER, JSON.stringify({ id, revision, fingerprint }));
+  } catch (error) {
+    // 선택 기록에 실패하면 다른 창이 갱신하지 않은 배치만 되돌린다.
+    if (localStorage.getItem(key) === raw) {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+    throw error;
+  }
   switching = true;
 }
 
@@ -354,7 +392,8 @@ export const WORKSPACE_SAVE_INTERVAL_MS = 1000;
 
 let pendingWorkspace: SavedWorkspace | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
-let lastWriteAt = 0;
+// 시스템 시각이 바뀌어도 저장 간격은 경과 시간으로 잰다. 첫 변경은 즉시 쓴다.
+let lastWriteAt = Number.NEGATIVE_INFINITY;
 
 // encodeWorkspace가 pane에서 읽는 원본 필드. 자원 표본은 이 값들을 바꾸지 않는다.
 const savedPaneFields = [
@@ -389,7 +428,7 @@ export function scheduleWorkspaceSave(state: SavedWorkspace): void {
   if (state === pendingWorkspace) return;
   pendingWorkspace = state;
   if (saveTimer !== null) return;
-  const wait = lastWriteAt + WORKSPACE_SAVE_INTERVAL_MS - Date.now();
+  const wait = lastWriteAt + WORKSPACE_SAVE_INTERVAL_MS - performance.now();
   if (wait <= 0) {
     flushWorkspaceSave();
     return;
@@ -404,9 +443,11 @@ export function flushWorkspaceSave(): void {
   const state = pendingWorkspace;
   pendingWorkspace = null;
   if (state === null) return;
-  lastWriteAt = Date.now();
+  lastWriteAt = performance.now();
   if (saveIssue === null && lastSavedInputs && sameWorkspaceInputs(lastSavedInputs, state)) return;
   saveWorkspace(state);
+  // 일시적인 실패는 다음 pagehide에서 재시도하되, 그 사이 들어온 새 배치를 우선한다.
+  if (saveIssue === "unavailable") pendingWorkspace ??= state;
 }
 
 /** 사용자 재시도는 대기 중인 이전 상태 대신 현재 상태를 즉시 저장한다. */

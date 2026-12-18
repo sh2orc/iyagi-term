@@ -1,0 +1,1555 @@
+import { act } from "react";
+import { beforeEach, expect, it, vi } from "vitest";
+import type { TaskState } from "../../generated/TaskState";
+import { t } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
+import { MissionPage } from "./MissionPage";
+import { resetMissionUiStoreForTests, useMissionUiStore } from "./uiStore";
+import { OrchestrationBoard } from "./OrchestrationBoard";
+import { setMissionClient } from "./clientAccess";
+import { newBinding } from "./configuration";
+import type { TaskStatusDisplay } from "./labels";
+import * as labels from "./labels";
+import { BATCH_KEY, newBatch, parseBatch } from "./missionBatchJournal";
+import { restoreMissionBatch, useMissionBatch } from "./missionBatchStore";
+import { startMissionSync, syncMissionFromHint, upsertMissionSummaries, useMissionStore } from "./store";
+import { click, fakeCandidate, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
+
+beforeEach(resetAllMissionState);
+
+function expectSummary(container: ParentNode, waiting: number, live: number, done: number, failures: number) {
+  const summary = container.querySelector(".orchestration-summary[role=status]")!;
+  const counts = [...summary.querySelectorAll("span, strong")].map(el => el.textContent);
+  expect(counts).toEqual(expect.arrayContaining([
+    t("missions.board.waitingCount", { count: waiting }), t("missions.team.liveCount", { count: live }),
+    t("missions.team.doneCount", { count: done }), t("missions.board.failedCount", { count: failures }),
+  ]));
+}
+
+it("빈 보드는 초안에서 시작을 안내하고 실행 후 첫 계획이 도착하면 카드를 표시한다", async () => {
+  const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0, revision: "5" });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const control = vi.spyOn(client, "missionControl").mockResolvedValueOnce({
+    mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+  });
+  seedStore({ missions: [mission] });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    click(ui.container.querySelector('[data-testid="toggle-board"]'));
+    const board = ui.container.querySelector(".orchestration-board")!;
+    const start = ui.container.querySelector<HTMLButtonElement>('[data-testid="mission-start"]')!;
+    const draftHint = t("missions.draft.empty", { start: start.textContent! });
+    const runningHint = t("missions.detail.noTasks", { lead: t("missions.workspace.lead") });
+    expect(board.textContent).toContain(draftHint);
+    expect(board.textContent).not.toContain(runningHint);
+    expect(control).not.toHaveBeenCalled();
+    click(start);
+    await flushAsync();
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control).toHaveBeenCalledWith(expect.objectContaining({ mission_id: mission.id, action: "start" }));
+    act(() => seedStore({ missions: [{ ...mission, state: "running", revision: "6" }] }));
+    expect(board.textContent).not.toContain(draftHint);
+    expect(board.textContent).toContain(runningHint);
+    expect(board.querySelector("[data-board-task]")).toBeNull();
+    const plan = fakeTask(mission.id, "ready", { kind: "plan", role: "lead", title: "계획 수립" });
+    act(() => seedStore({ tasks: [plan] }));
+    expect(board.textContent).not.toContain(runningHint);
+    expect(board.querySelector(`[data-board-task="${plan.id}"] .orchestration-title`)?.textContent).toBe(plan.title);
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
+
+it("보드에서 시작 실패 단계와 원인을 알리고 같은 초안을 한 번만 재시도한다", async () => {
+  const mission = fakeMission({ state: "draft", phase: "planning", revision: "5" });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const control = vi.spyOn(client, "missionControl")
+    .mockRejectedValueOnce(new RpcClientError("PROVIDER_UNAVAILABLE", "offline"))
+    .mockResolvedValueOnce({ mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] });
+  seedStore({ missions: [mission] });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    click(ui.container.querySelector('[data-testid="toggle-board"]'));
+    click(ui.container.querySelector('[data-testid="mission-start"]'));
+    await flushAsync();
+    const alert = ui.container.querySelector('[data-testid="mission-control-error"] [role="alert"]')!;
+    expect(alert.textContent).toContain(t("missions.create.startFailedLead"));
+    expect(alert.textContent).toContain(t("missions.error.code.providerUnavailable"));
+    const retry = alert.querySelector('[data-action="retry"]')!;
+    expect(retry.textContent).toBe(t("missions.error.action.retry"));
+    expect(control).toHaveBeenCalledTimes(1);
+    click(retry);
+    await flushAsync();
+    expect(control).toHaveBeenCalledTimes(2);
+    expect(control.mock.calls[1][0]).toMatchObject({ mission_id: mission.id, action: "start" });
+    expect(ui.container.querySelector('[data-testid="mission-control-error"]')).toBeNull();
+    expect(ui.container.querySelector(".orchestration-board")).not.toBeNull();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
+
+it("서버 스냅샷 복원과 변경 알림 후 보드의 대기·실행·완료·실패 요약을 다시 집계한다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission({ revision: "5" });
+  const ready = fakeTask(mission.id, "ready");
+  const first = fakeTask(mission.id, "running");
+  const second = fakeTask(mission.id, "running");
+  const firstRun = fakeRun(mission.id, first, "running");
+  const secondRun = fakeRun(mission.id, second, "running");
+  const done = fakeTask(mission.id, "succeeded");
+  const failed = fakeTask(mission.id, "failed");
+  const base = { mission_id: mission.id, next_cursor: null, expires_at: mission.created_at };
+  const snapshot = vi.spyOn(client, "missionSnapshot").mockResolvedValueOnce({
+    ...base, revision: "5", at_seq: "5", snapshot_id: "initial",
+    entities: [
+      { kind: "mission", value: mission }, { kind: "task", value: ready },
+      { kind: "task", value: first }, { kind: "run", value: firstRun },
+      { kind: "task", value: second }, { kind: "run", value: secondRun },
+      { kind: "task", value: done }, { kind: "task", value: failed },
+    ],
+  });
+  const next = { ...ready, state: "running" as const };
+  const nextRun = fakeRun(mission.id, next, "running");
+  snapshot.mockResolvedValue({
+    ...base, revision: "6", at_seq: "6", snapshot_id: "updated",
+    entities: [
+      { kind: "mission", value: { ...mission, revision: "6" } },
+      { kind: "task", value: next }, { kind: "run", value: nextRun },
+      { kind: "task", value: { ...first, state: "succeeded", active_run_id: null } },
+      { kind: "run", value: { ...firstRun, state: "succeeded" } },
+      { kind: "task", value: { ...second, state: "failed", active_run_id: null } },
+      { kind: "run", value: { ...secondRun, state: "failed" } },
+      { kind: "task", value: done }, { kind: "task", value: failed },
+    ],
+  });
+  const stop = startMissionSync(client);
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    await flushAsync(4);
+    expectSummary(ui.container, 1, 2, 1, 1);
+    setValue(ui.container.querySelector<HTMLSelectElement>(".orchestration-summary select")!, "missions.taskStatus.failed");
+    act(() => { syncMissionFromHint(mission.id, "6"); });
+    await flushAsync(4);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(2);
+    expectSummary(ui.container, 0, 1, 2, 2);
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+  }
+});
+
+it("상태 요약은 필터와 무관하게 현재 미션의 대기·실행·완료·실패 건수를 갱신한다", () => {
+  const mission = fakeMission();
+  const ready = fakeTask(mission.id, "ready");
+  const running = fakeTask(mission.id, "running");
+  const failed = fakeTask(mission.id, "failed");
+  const run = fakeRun(mission.id, running, "running");
+  const other = fakeTask("other", "running");
+  seedStore({
+    missions: [mission],
+    tasks: [ready, running, failed, fakeTask(mission.id, "planned"), fakeTask(mission.id, "succeeded"),
+      fakeTask(mission.id, "cancelled"), fakeTask(mission.id, "blocked"), other, fakeTask("other", "failed")],
+    runs: [run, fakeRun("other", other, "running")],
+  });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    expectSummary(ui.container, 2, 1, 1, 1);
+    setValue(ui.container.querySelector<HTMLSelectElement>("select")!, "missions.taskStatus.failed");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(1);
+    expectSummary(ui.container, 2, 1, 1, 1);
+    act(() => seedStore({
+      tasks: [{ ...running, state: "succeeded" }, { ...failed, state: "ready" }],
+      runs: [{ ...run, state: "succeeded" }],
+    }));
+    expectSummary(ui.container, 3, 0, 2, 0);
+  } finally { ui.unmount(); }
+});
+
+it("필터로 가려진 진행 불가 작업을 실패와 별도로 집계하고 차단 해제를 반영한다", () => {
+  const mission = fakeMission();
+  const blocked = fakeTask(mission.id, "blocked");
+  seedStore({ missions: [mission], tasks: [blocked, fakeTask("other", "blocked")] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const counts = () => [...ui.container.querySelectorAll(".orchestration-summary[role=status] span")]
+      .map(el => el.textContent);
+    setValue(ui.container.querySelector<HTMLInputElement>('input[type="search"]')!, "missing");
+    expect(ui.container.querySelector("[data-board-task]")).toBeNull();
+    expectSummary(ui.container, 0, 0, 0, 0);
+    expect(counts()).toContain(`${t("missions.taskStatus.blocked")} 1`);
+    act(() => seedStore({ tasks: [{ ...blocked, state: "ready" }] }));
+    expectSummary(ui.container, 1, 0, 0, 0);
+    expect(counts()).toContain(`${t("missions.taskStatus.blocked")} 0`);
+  } finally { ui.unmount(); }
+});
+
+it.each([10, 300])("검색어만 변경하면 숨겨진 카드 %i개의 의존 관계를 다시 읽지 않는다", size => {
+  const mission = fakeMission();
+  const parent = fakeTask(mission.id, "ready", { title: "준비 단계" });
+  let reads = 0;
+  const tasks = Array.from({ length: size }, (_, i) => ({
+    ...fakeTask(mission.id, "planned", { title: `구현 ${i}` }),
+    get depends_on() { reads++; return [parent.id]; },
+  }));
+  seedStore({ missions: [mission], tasks: [parent, ...tasks] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const search = ui.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    setValue(search, "준비");
+    expect(reads).toBeGreaterThanOrEqual(size);
+    reads = 0;
+    setValue(search, "준비 단계");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(1);
+    expect(ui.container.querySelectorAll(".orchestration-card details button")).toHaveLength(size);
+    expect(reads).toBe(0);
+  } finally { ui.unmount(); }
+});
+
+it("보드 검색 시 300개 카드의 동일한 선행 작업 표시를 다시 계산하지 않고 실행 상태와 제목 변경은 반영한다", () => {
+  const mission = fakeMission();
+  const parent = fakeTask(mission.id, "running", { title: "준비" });
+  const run = fakeRun(mission.id, parent, "starting");
+  const tasks = Array.from({ length: 300 }, (_, i) =>
+    fakeTask(mission.id, "planned", { title: `API ${i}`, depends_on: [parent.id] }));
+  seedStore({ missions: [mission], tasks: [parent, ...tasks], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const display = vi.spyOn(labels, "taskStatusDisplay");
+  const link = () => ui.container.querySelector(".orchestration-deps button")?.textContent;
+  try {
+    expect(link()).toContain(t("missions.taskStatus.starting"));
+    setValue(ui.container.querySelector<HTMLInputElement>('input[type="search"]')!, "API");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(300);
+    expect(display).not.toHaveBeenCalledWith("running", "starting");
+    act(() => seedStore({ runs: [{ ...run, state: "running" }] }));
+    expect(link()).toContain(t("missions.taskStatus.running"));
+    act(() => seedStore({ tasks: [{ ...parent, title: "준비 변경" }] }));
+    expect(link()).toContain("준비 변경");
+  } finally {
+    display.mockRestore();
+    ui.unmount();
+  }
+});
+
+it("보드 동기화 알림만으로 300개 작업의 상태를 다시 읽지 않고 실제 상태 변경은 반영한다", () => {
+  const mission = fakeMission();
+  let reads = 0;
+  const tasks = Array.from({ length: 300 }, (_, ordinal) => ({
+    ...fakeTask(mission.id, "succeeded", { ordinal }),
+    get state(): TaskState { reads++; return "succeeded"; },
+  }));
+  seedStore({ missions: [mission], tasks });
+  useMissionStore.setState({ sync: { [mission.id]: {
+    atSeq: "1", revision: "1", loading: false, error: null, dirty: false, hintSeq: null,
+  } } });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(300);
+    reads = 0;
+    act(() => {
+      for (let seq = 2; seq <= 11; seq++) useMissionStore.getState().applyEventHint(mission.id, String(seq));
+    });
+    expect(useMissionStore.getState().sync[mission.id].hintSeq).toBe("11");
+    expect(reads).toBe(0);
+    act(() => seedStore({ tasks: [{ ...tasks[0], state: "running" }] }));
+    setValue(ui.container.querySelector<HTMLSelectElement>("select")!, "missions.taskStatus.running");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(1);
+    expect(ui.container.querySelector("[data-board-task]")?.getAttribute("data-board-task")).toBe(tasks[0].id);
+  } finally { ui.unmount(); }
+});
+
+it("새로고침 후 서버의 대기·실행 카드와 저장된 순차 대기열을 재제출 없이 복원한다", async () => {
+  const draft = fakeMission({ state: "draft" });
+  const next = fakeMission({ state: "draft", title: "다음 미션" });
+  const mission = { ...draft, state: "running" as const, revision: "6" };
+  const running = fakeTask(mission.id, "running", { title: "API 구현" });
+  const waiting = fakeTask(mission.id, "planned", { title: "UI 연결", depends_on: [running.id] });
+  const run = fakeRun(mission.id, running, "running", { observed_model: "restored-model" });
+  const sequence = newBatch([draft, next], "sequential");
+  localStorage.setItem(BATCH_KEY, JSON.stringify({ ...sequence, through: 0 }));
+  try {
+    for (let mount = 0; mount < 2; mount++) {
+      resetAllMissionState();
+      const client = installMockClient({ resourceIntervalMs: 0 });
+      const control = vi.spyOn(client, "missionControl");
+      vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission, next], next_cursor: null });
+      vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+        mission_id: mission.id, revision: mission.revision, at_seq: mission.revision, snapshot_id: "board",
+        expires_at: mission.created_at, next_cursor: null,
+        entities: [{ kind: "mission", value: mission }, { kind: "task", value: waiting },
+          { kind: "task", value: running }, { kind: "run", value: run }],
+      });
+      vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: false });
+      const stop = startMissionSync(client);
+      const ui = renderUi(<MissionPage missionId={mission.id} />);
+      try {
+        await act(async () => { await restoreMissionBatch(); });
+        await flushAsync(4);
+        click(ui.container.querySelector('[data-testid="toggle-board"]'));
+        expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(2);
+        expect(ui.container.querySelector(`[data-lane="waiting"] [data-board-task="${waiting.id}"]`)?.textContent).toContain(waiting.title);
+        expect(ui.container.querySelector(`[data-lane="running"] [data-board-task="${running.id}"]`)?.textContent).toContain("restored-model");
+        expect(ui.container.querySelectorAll(".orchestration-queue li")).toHaveLength(1);
+        expect(ui.container.querySelector(".orchestration-queue li")?.textContent).toContain(next.title);
+        expect(control).not.toHaveBeenCalled();
+      } finally {
+        ui.unmount();
+        stop();
+        setMissionClient(null);
+        client.dispose();
+      }
+    }
+  } finally { localStorage.removeItem(BATCH_KEY); }
+});
+
+it.each(["진행", "재접속", "마지막까지 제외"])("대기열에서 선택한 초안만 제거하고 남은 순서를 유지한다 · %s", async scenario => {
+  const removeLast = scenario === "마지막까지 제외";
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const first = fakeMission({ state: "draft" });
+  const second = fakeMission({ state: "draft", title: "제외할 초안" });
+  const third = fakeMission({ state: "draft", title: "다음 초안" });
+  const running = { ...first, state: "running" as const, revision: "6" };
+  const sequence = newBatch([first, second, third], "sequential");
+  localStorage.setItem(BATCH_KEY, JSON.stringify({ ...sequence, through: 0 }));
+  const list = vi.spyOn(client, "missionList").mockResolvedValue({ items: [running, second, third], next_cursor: null });
+  const control = vi.spyOn(client, "missionControl").mockResolvedValue({
+    mission_id: third.id, revision: "6", event_seq: "6", entity_ids: [],
+  });
+  const ui = renderUi(<OrchestrationBoard mission={running} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const buttons = () => [...ui.container.querySelectorAll<HTMLButtonElement>(".orchestration-queue li button")];
+  try {
+    await act(async () => { await restoreMissionBatch(); });
+    const remove = useMissionBatch.getState().batch!.removeWaiting;
+    expect(buttons()).toHaveLength(2);
+    expect(buttons()[0].getAttribute("aria-label")).toContain(second.title);
+    click(buttons()[0]);
+    expect(buttons()).toHaveLength(1);
+    expect(buttons()[0].getAttribute("aria-label")).toContain(third.title);
+    expect(parseBatch(localStorage.getItem(BATCH_KEY)!)).toMatchObject({
+      through: 0, requests: [sequence.requests[0], sequence.requests[2]],
+    });
+    if (removeLast) {
+      click(buttons()[0]);
+      expect(ui.container.querySelector(".orchestration-queue")).toBeNull();
+      expect(localStorage.getItem(BATCH_KEY)).toBeNull();
+    }
+    expect(control).not.toHaveBeenCalled();
+    expect(useMissionStore.getState().missions[second.id].state).toBe("draft");
+    const completed = { ...running, state: "completed" as const, revision: "7" };
+    if (scenario === "진행") {
+      act(() => {
+        upsertMissionSummaries([completed]);
+        remove(third.id);
+      });
+      expect(useMissionBatch.getState().batch?.entries[1]).toMatchObject({ mission: { id: third.id }, status: "sending" });
+      await flushAsync();
+    } else {
+      act(() => { setMissionClient(null); setMissionClient(client); });
+      list.mockResolvedValue({ items: [completed, second, third], next_cursor: null });
+      await act(async () => { await restoreMissionBatch(); });
+    }
+    expect(control).toHaveBeenCalledTimes(removeLast ? 0 : 1);
+    if (!removeLast) expect(control).toHaveBeenCalledWith(expect.objectContaining({
+      action: "start", mission_id: third.id, request_id: sequence.requests[2].requestId,
+    }));
+  } finally {
+    ui.unmount();
+    setMissionClient(null);
+    localStorage.removeItem(BATCH_KEY);
+    client.dispose();
+  }
+});
+
+it("현재 순차 묶음의 대기 미션만 원래 실행 순서로 표시하고 다음 제출과 취소를 반영한다", () => {
+  const mission = fakeMission();
+  const second = fakeMission({ title: "Zulu", state: "draft" });
+  const third = fakeMission({ title: "Alpha", state: "draft" });
+  const batch = {
+    mode: "sequential" as const, stopWaiting: vi.fn(), removeWaiting: vi.fn(), dismiss: vi.fn(),
+    entries: [
+      { mission, status: "sent" as const },
+      { mission: second, status: "waiting" as const },
+      { mission: third, status: "waiting" as const },
+    ],
+  };
+  const board = (current: typeof mission) => <OrchestrationBoard mission={current} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />;
+  useMissionBatch.setState({ batch });
+  const ui = renderUi(board(mission));
+  const rows = () => [...ui.container.querySelectorAll<HTMLLIElement>(".orchestration-queue li")];
+  try {
+    expect(rows().map(row => row.value)).toEqual([2, 3]);
+    expect(rows()[0].textContent).toContain(second.title);
+    expect(rows()[1].textContent).toContain(third.title);
+    ui.rerender(board(third));
+    expect(rows()[1].getAttribute("aria-current")).toBe("true");
+    act(() => useMissionBatch.setState({ batch: { ...batch, failure: { mission, resume: vi.fn() } } }));
+    expect(ui.container.querySelector(".orchestration-queue")?.textContent)
+      .toContain(t("missions.batch.failed", { title: mission.title }));
+    ui.rerender(board(fakeMission()));
+    expect(rows()).toHaveLength(0);
+    ui.rerender(board(mission));
+    act(() => useMissionBatch.setState({ batch: { ...batch, mode: "parallel" } }));
+    expect(rows()).toHaveLength(0);
+    act(() => useMissionBatch.setState({ batch: { ...batch, entries: [
+      batch.entries[0], { mission: second, status: "sending" }, batch.entries[2],
+    ] } }));
+    expect(rows().map(row => row.value)).toEqual([3]);
+    expect(ui.container.querySelector(".orchestration-queue [role=status]")?.textContent)
+      .toBe(t("missions.board.queue", { count: 1 }));
+    act(() => useMissionBatch.setState({ batch: { ...batch, entries: [
+      batch.entries[0], { mission: second, status: "sent" }, { mission: third, status: "skipped" },
+    ] } }));
+    expect(ui.container.querySelector(".orchestration-queue")).toBeNull();
+  } finally { ui.unmount(); useMissionBatch.setState({ batch: null }); }
+});
+
+it("대기 카드의 계획 순서는 필터를 바꿔도 유지되고 실행이 시작되면 사라진다", () => {
+  const mission = fakeMission();
+  const first = fakeTask(mission.id, "ready", { ordinal: 0 });
+  const next = fakeTask(mission.id, "planned", { ordinal: 1, depends_on: [first.id] });
+  seedStore({ missions: [mission], tasks: [next, first] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const cards = () => [...ui.container.querySelectorAll("[data-lane=waiting] [data-board-task]")];
+    expect(cards().map(card => card.getAttribute("data-board-task"))).toEqual([first.id, next.id]);
+    expect(cards()[0].textContent).toContain(t("missions.board.planOrder", { position: 1 }));
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    setValue(filter, "missions.taskStatus.planned");
+    expect(cards()[0].textContent).toContain(t("missions.board.planOrder", { position: 2 }));
+    setValue(filter, "all");
+    act(() => seedStore({ tasks: [{ ...first, state: "running" }] }));
+    expect(ui.container.querySelector("[data-lane=running]")?.textContent).not.toContain(t("missions.board.planOrder", { position: 1 }));
+  } finally { ui.unmount(); }
+});
+
+it("미션 중단 시 실행이 끝날 때까지 중단 중으로 표시하고 종료 신호를 실패로 표시하지 않는다", () => {
+  const mission = fakeMission({ state: "stopping" });
+  const task = fakeTask(mission.id, "cancelled");
+  const run = fakeRun(mission.id, task, "stopping");
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const card = () => ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+  try {
+    expectSummary(ui.container, 0, 1, 0, 0);
+    expect(card().textContent).toContain(t("missions.runState.stopping"));
+    expect(card().closest("[data-lane]")?.getAttribute("data-lane")).toBe("running");
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    setValue(filter, "missions.runState.stopping");
+    expect(card()).toBeTruthy();
+    setValue(filter, "all");
+
+    // 중단 직후 어댑터가 Failed로 종료하면 데몬은 진단 코드를 남기고 실행은 취소로 확정한다.
+    act(() => seedStore({
+      tasks: [{ ...task, active_run_id: null, blocked_code: "ProviderUnavailable" }],
+      runs: [{ ...run, state: "cancelled", failure_code: "PROVIDER_UNAVAILABLE" }],
+    }));
+    expectSummary(ui.container, 0, 0, 0, 0);
+    expect(card().closest("[data-lane]")?.getAttribute("data-lane")).toBe("finished");
+    expect(card().textContent).toContain(t("missions.taskStatus.cancelled"));
+    expect(card().textContent).not.toContain(t("missions.blocked.providerUnavailable"));
+  } finally { ui.unmount(); }
+});
+
+it("각 작업 상태와 시작·중단 상태를 한 번씩 표시하고 목록에 없는 선택은 무시한다", () => {
+  const mission = fakeMission();
+  const labels = {
+    planned: "missions.taskStatus.planned", ready: "missions.taskStatus.ready",
+    running: "missions.taskStatus.running", awaiting_input: "missions.taskStatus.awaitingInput",
+    awaiting_review: "missions.taskStatus.awaitingReview", blocked: "missions.taskStatus.blocked",
+    succeeded: "missions.taskStatus.succeeded", failed: "missions.taskStatus.failed",
+    cancelled: "missions.taskStatus.cancelled", superseded: "missions.taskStatus.superseded",
+  } satisfies Record<TaskState, TaskStatusDisplay["labelKey"]>;
+  const tasks = (Object.keys(labels) as TaskState[]).map(state => fakeTask(mission.id, state));
+  const expected = new Map<TaskStatusDisplay["labelKey"], string[]>(tasks.map(task => [labels[task.state], [task.id]]));
+  const starting = fakeTask(mission.id, "running");
+  const prepared = fakeTask(mission.id, "running");
+  const stopping = fakeTask(mission.id, "running");
+  expected.set("missions.taskStatus.starting", [starting.id, prepared.id]);
+  expected.set("missions.runState.stopping", [stopping.id]);
+  seedStore({ missions: [mission], tasks: [...tasks, starting, prepared, stopping], runs: [
+    fakeRun(mission.id, starting, "starting"), fakeRun(mission.id, prepared, "prepared"), fakeRun(mission.id, stopping, "stopping"),
+  ] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    const cards = () => [...ui.container.querySelectorAll<HTMLElement>("[data-board-task]")].map(el => el.dataset.boardTask);
+    expect(filter.options).toHaveLength(expected.size + 2);
+    expect([...filter.options].slice(0, 2).map(option => option.value)).toEqual(["all", "missions.board.hideCompleted"]);
+    for (const [key, ids] of expected) {
+      setValue(filter, key);
+      expect(filter.value).toBe(key);
+      expect(filter.options[filter.selectedIndex].textContent).toBe(t(key));
+      expect(cards().sort()).toEqual([...ids].sort());
+    }
+    setValue(filter, "invalid");
+    expect(filter.value).toBe("missions.runState.stopping");
+    expect(cards()).toEqual([stopping.id]);
+  } finally { ui.unmount(); }
+});
+
+it("보드에서 같은 열의 실패와 차단을 구분하고 실행 상태 변경과 전체 복귀를 반영한다", () => {
+  const mission = fakeMission();
+  const failed = fakeTask(mission.id, "failed");
+  const blocked = fakeTask(mission.id, "blocked");
+  const running = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, running, "running");
+  seedStore({ missions: [mission], tasks: [failed, blocked, running], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    const cards = () => [...ui.container.querySelectorAll<HTMLElement>("[data-board-task]")].map(el => el.dataset.boardTask);
+    expect(filter?.getAttribute("aria-label")).toBe(t("missions.list.filterAria"));
+    expect(cards()).toHaveLength(3);
+    setValue(filter, "missions.taskStatus.failed");
+    expect(cards()).toEqual([failed.id]);
+    expect(ui.container.querySelector('[data-lane="attention"] h3')?.textContent).toBe(t("missions.board.attention") + " · 1");
+    setValue(filter, "missions.taskStatus.running");
+    expect(cards()).toEqual([running.id]);
+    click(ui.container.querySelector(".orchestration-controls button[aria-expanded]"));
+    const panel = ui.container.querySelector(".orchestration-board > .orchestration-card")!;
+    act(() => seedStore({ runs: [{ ...run, state: "stopping" }] }));
+    expect(cards()).toEqual([]);
+    expect(filter.value).toBe("missions.taskStatus.running");
+    expect(ui.container.textContent).toContain(t("missions.team.noMatch"));
+    expect(panel.isConnected).toBe(true);
+    expect(panel.textContent).toContain(t("missions.runState.stopping"));
+    click(panel.querySelector(".orchestration-summary button"));
+    expect(filter.value).toBe("all");
+    expect(document.activeElement).toBe(ui.container.querySelector(`[data-board-task="${running.id}"] .orchestration-title`));
+    setValue(filter, "missions.runState.stopping");
+    expect(cards()).toEqual([running.id]);
+    setValue(filter, "all");
+    expect(cards()).toHaveLength(3);
+  } finally { ui.unmount(); }
+});
+
+it("완료 숨기기는 새로 완료된 카드도 숨기고 전체로 복귀하면 실행 기록을 다시 연다", () => {
+  const mission = fakeMission();
+  const done = fakeTask(mission.id, "succeeded");
+  const running = fakeTask(mission.id, "running");
+  const failed = fakeTask(mission.id, "failed");
+  const waiting = fakeTask(mission.id, "ready");
+  const run = fakeRun(mission.id, running, "running");
+  const completed = fakeRun(mission.id, done, "succeeded");
+  seedStore({ missions: [mission], tasks: [done, running, failed, waiting], runs: [completed, run] });
+  const open = vi.fn();
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={open} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    const card = (id: string) => ui.container.querySelector(`[data-board-task="${id}"]`);
+    setValue(filter, "missions.board.hideCompleted");
+    expect(filter.selectedOptions[0].textContent).toBe(t("missions.board.hideCompleted"));
+    expect(card(done.id)).toBeNull();
+    for (const task of [running, failed, waiting]) expect(card(task.id)).not.toBeNull();
+    act(() => seedStore({
+      tasks: [{ ...running, state: "succeeded" }],
+      runs: [{ ...run, state: "succeeded" }],
+    }));
+    expect(card(running.id)).toBeNull();
+    expect(ui.container.querySelector(".orchestration-summary")?.textContent).toContain(t("missions.team.doneCount", { count: 2 }));
+    setValue(filter, "all");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(4);
+    expect(useMissionStore.getState().runs[completed.id]).toEqual(completed);
+    click([...card(done.id)!.querySelectorAll("button")].find(b => b.textContent === t("missions.detail.tab.activity"))!);
+    expect(open).toHaveBeenCalledWith(done.id, false);
+  } finally { ui.unmount(); }
+});
+
+it("새로고침 후 같은 미션의 보드 검색어와 상태 필터만 복원하고 초기화도 기억한다", () => {
+  const mission = fakeMission();
+  const other = fakeMission();
+  const target = fakeTask(mission.id, "failed", { title: "API build" });
+  seedStore({ missions: [mission, other], tasks: [
+    target, fakeTask(mission.id, "running", { title: "API test" }),
+    fakeTask(mission.id, "failed", { title: "UI build" }),
+  ] });
+  const key = `iyagi.mission-board.v1.${mission.id}`;
+  const mount = () => renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  let ui = mount();
+  const search = () => ui.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const filter = () => ui.container.querySelector<HTMLSelectElement>("select")!;
+  const reload = () => {
+    ui.unmount();
+    resetMissionUiStoreForTests();
+    useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+    ui = mount();
+  };
+  try {
+    setValue(search(), "API");
+    setValue(filter(), "missions.taskStatus.failed");
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ boardQuery: "API", boardFilter: "missions.taskStatus.failed" });
+    reload();
+    expect(useMissionUiStore.getState().getUi(other.id)).toMatchObject({ boardQuery: "", boardFilter: "all" });
+    expect(search().value).toBe("API");
+    expect(filter().value).toBe("missions.taskStatus.failed");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(1);
+    expect(ui.container.querySelector(`[data-board-task="${target.id}"]`)).not.toBeNull();
+    setValue(search(), "");
+    setValue(filter(), "all");
+    expect(localStorage.getItem(key)).toBeNull();
+    reload();
+    expect(search().value).toBe("");
+    expect(filter().value).toBe("all");
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(3);
+  } finally {
+    ui.unmount();
+    localStorage.removeItem(key);
+  }
+});
+
+it("손상된 보드 설정과 알 수 없는 필터는 무시하고 저장 실패 시에도 검색할 수 있다", () => {
+  const mission = fakeMission();
+  const key = `iyagi.mission-board.v1.${mission.id}`;
+  const store = useMissionUiStore.getState();
+  try {
+    for (const raw of ["{", JSON.stringify({ boardQuery: 1, boardFilter: "unknown", startRequested: true })]) {
+      localStorage.setItem(key, raw);
+      expect(store.getUi(mission.id)).toMatchObject({ boardQuery: "", boardFilter: "all", startRequested: false });
+    }
+    const save = vi.fn(() => { throw new Error("quota"); });
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: save });
+    try {
+      store.patchUi(mission.id, { boardQuery: "API" });
+      expect(save).toHaveBeenCalled();
+      expect(useMissionUiStore.getState().getUi(mission.id).boardQuery).toBe("API");
+    } finally { vi.unstubAllGlobals(); }
+  } finally { localStorage.removeItem(key); }
+});
+
+it("저장된 검색과 필터가 첫 계획을 가리면 빈 결과에서 초기화해 카드를 표시한다", () => {
+  const mission = fakeMission({ state: "running", phase: "planning" });
+  seedStore({ missions: [mission] });
+  const key = `iyagi.mission-board.v1.${mission.id}`;
+  localStorage.setItem(key, JSON.stringify({ boardQuery: "missing", boardFilter: "missions.taskStatus.failed" }));
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const reset = () => [...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.team.resetFilters"));
+  try {
+    expect(reset()).toBeUndefined();
+    const plan = fakeTask(mission.id, "ready", { kind: "plan", role: "lead", title: "첫 계획" });
+    act(() => seedStore({ tasks: [plan] }));
+    expect(ui.container.textContent).toContain(t("missions.team.noMatch"));
+    expect(ui.container.querySelector("[data-board-task]")).toBeNull();
+    click(reset()!);
+    const search = ui.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(document.activeElement).toBe(search);
+    expect(search.value).toBe("");
+    expect(ui.container.querySelector("select")?.value).toBe("all");
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(ui.container.querySelector(".orchestration-title")?.textContent).toBe(plan.title);
+    expect(reset()).toBeUndefined();
+  } finally {
+    ui.unmount();
+    localStorage.removeItem(key);
+  }
+});
+
+it("미션 제목·저장소 경로·할 일 제목 검색을 상태 필터와 함께 적용한다", () => {
+  const mission = fakeMission({ title: "Mobile 배포", repository_path: "/work/앱/Client".normalize("NFD") });
+  const running = fakeTask(mission.id, "running", { title: "Build" });
+  const failed = fakeTask(mission.id, "failed", { title: "Upload" });
+  seedStore({ missions: [mission], tasks: [running, failed] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const search = ui.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    const cards = () => [...ui.container.querySelectorAll<HTMLElement>("[data-board-task]")].map(el => el.dataset.boardTask);
+    expect(search.getAttribute("aria-label")).toBe(t("missions.list.search"));
+    setValue(search, "missing");
+    expect(cards()).toEqual([]);
+    expect(ui.container.textContent).toContain(t("missions.team.noMatch"));
+    setValue(search, "  MOBILE  ");
+    expect(cards()).toHaveLength(2);
+    setValue(search, "build");
+    expect(cards()).toEqual([running.id]);
+    setValue(filter, "missions.taskStatus.failed");
+    expect(cards()).toEqual([]);
+    setValue(search, "앱/client");
+    expect(cards()).toEqual([failed.id]);
+    setValue(search, "  ");
+    expect(cards()).toEqual([failed.id]);
+    setValue(filter, "all");
+    expect(cards()).toHaveLength(2);
+  } finally { ui.unmount(); }
+});
+
+it("같은 제목의 후속 작업만 계획 순서로 구분하고 선택한 카드로 이동한다", () => {
+  const mission = fakeMission();
+  const parent = fakeTask(mission.id, "running", { ordinal: 0 });
+  const children = ["검증", "문서화", "검증"].map((title, index) =>
+    fakeTask(mission.id, "planned", { title, ordinal: index + 1, depends_on: [parent.id] }));
+  seedStore({ missions: [mission], tasks: [parent, ...children] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const details = ui.container.querySelector<HTMLDetailsElement>(`[data-board-task="${parent.id}"] details`)!;
+    details.open = true;
+    const links = [...details.querySelectorAll("button")];
+    expect(links.map(link => link.textContent)).toEqual([
+      `검증 · ${t("missions.board.planOrder", { position: 2 })}`,
+      "문서화",
+      `검증 · ${t("missions.board.planOrder", { position: 4 })}`,
+    ]);
+    for (const index of [0, 2]) {
+      click(links[index]);
+      expect(document.activeElement).toBe(ui.container.querySelector(
+        `[data-board-task="${children[index].id}"] .orchestration-title`));
+    }
+  } finally { ui.unmount(); }
+});
+
+it("제목과 상태가 같은 선행 작업은 계획 순서로 구분하고 이동한 제목에 상태를 연결한다", () => {
+  const mission = fakeMission();
+  const parents = ["검증", "문서화", "검증"].map((title, ordinal) =>
+    fakeTask(mission.id, "running", { title, ordinal }));
+  const child = fakeTask(mission.id, "planned", { ordinal: 3, depends_on: parents.map(task => task.id) });
+  seedStore({ missions: [mission], tasks: [...parents, child] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const links = ui.container.querySelectorAll<HTMLButtonElement>(`[data-board-task="${child.id}"] .orchestration-deps button`);
+    const status = t("missions.taskStatus.running");
+    expect(links[1].textContent).toContain(`문서화 · ${status}`);
+    for (const index of [0, 2]) {
+      const link = links[index];
+      act(() => link.focus());
+      expect(document.activeElement).toBe(link);
+      expect(link.textContent).toContain(`검증 · ${status} · ${t("missions.board.planOrder", { position: index + 1 })}`);
+      act(() => link.click());
+      const title = ui.container.querySelector(`[data-board-task="${parents[index].id}"] .orchestration-title`)!;
+      expect(document.activeElement).toBe(title);
+      const description = document.getElementById(title.getAttribute("aria-describedby")!)!;
+      expect(description.textContent).toBe(status);
+      expect(description.getAttribute("aria-live")).toBe("polite");
+    }
+  } finally { ui.unmount(); }
+});
+
+it("필터 밖의 선행 작업으로 이동하면 전체 보드를 복원하고 해당 카드에 초점을 둔다", () => {
+  const mission = fakeMission();
+  const parent = fakeTask(mission.id, "running");
+  const child = fakeTask(mission.id, "planned", { depends_on: [parent.id] });
+  seedStore({ missions: [mission], tasks: [parent, child] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const filter = ui.container.querySelector<HTMLSelectElement>("select")!;
+    setValue(filter, "missions.taskStatus.planned");
+    const search = ui.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    setValue(search, child.title);
+    const parentTitle = () => ui.container.querySelector(`[data-board-task="${parent.id}"] .orchestration-title`);
+    expect(parentTitle()).toBeNull();
+    click(ui.container.querySelector(".orchestration-deps button"));
+    expect(filter.value).toBe("all");
+    expect(search.value).toBe("");
+    expect(document.activeElement).toBe(parentTitle());
+  } finally { ui.unmount(); }
+});
+
+it.each(["unknown", "interrupted"] as const)("%s 실행 관리에서 종료 확인 가능 여부와 직접 확인 결과를 반영한다", async state => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "blocked", { blocked_code: "outcome_unknown" });
+  const run = fakeRun(mission.id, task, state, { exec_id: "exec-stuck" });
+  const attest = vi.spyOn(client, "missionRunAttestExited").mockResolvedValue({
+    mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [run.id],
+  });
+  const identity = { pid: 4242, start_token: "1", boot_id: "boot" };
+  const exec = {
+    id: run.exec_id!, mission_id: mission.id, run_id: run.id, state: "unknown" as const,
+    identity, group_kind: "observed_tree" as const, group_reference: "pgid 4242",
+    group_identity: { kind: "macos_guardian" as const, guardian: identity, endpoint: "guardian.sock" },
+    resource_policy: newBinding().resource_policy, launch_manifest_ref: run.context_ref,
+    owner_daemon_id: "previous-owner", started_at: run.started_at, ended_at: null, exit_code: null,
+  };
+  seedStore({ missions: [mission], tasks: [task], runs: [run], execs: [exec] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const action = (id: string) => ui.container.querySelector<HTMLElement>(`[data-testid="run-attest-${id}"]`);
+  try {
+    const title = ui.container.querySelector(".orchestration-title")!;
+    const status = () => document.getElementById(title.getAttribute("aria-describedby")!)!.textContent;
+    expect(status()).toContain(t(`missions.runState.${state}`));
+    expect(title.closest("[data-lane]")?.getAttribute("data-lane")).toBe("attention");
+    click(ui.container.querySelector(".orchestration-controls button[aria-expanded]"));
+    expect(action("supervised-line")?.textContent).toBe(t("missions.attest.supervisedLine"));
+    expect(action("open")).toBeNull();
+    act(() => seedStore({ execs: [{ ...exec, group_identity: null }] }));
+    click(action("open"));
+    expect(action("pid")?.textContent).toBe(t("missions.attest.pid", { pid: identity.pid }));
+    const submit = ui.container.querySelector<HTMLButtonElement>('[data-testid="run-attest-submit"]')!;
+    expect(submit.disabled).toBe(true);
+    expect(attest).not.toHaveBeenCalled();
+    click(action("check"));
+    expect(submit.disabled).toBe(false);
+    click(submit);
+    await flushAsync();
+    expect(attest).toHaveBeenCalledTimes(1);
+    expect(attest).toHaveBeenCalledWith(expect.objectContaining({ mission_id: mission.id, run_id: run.id }));
+    act(() => seedStore({ runs: [{ ...run, reconciliation_ref: run.context_ref, reconciliation_kind: "user_attested" }] }));
+    expect(status()).not.toContain(t(`missions.runState.${state}`));
+    expect(title.closest("article")?.textContent).not.toContain(t("missions.blocked.outcomeUnknown"));
+    expect(action("submit")).toBeNull();
+    expect(ui.container.querySelector('[data-testid="run-attested-notice-line"]')?.textContent).toBe(t("missions.attest.label"));
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("같은 모델을 쓰는 카드도 각 실행에 저장된 CLI와 제공자로 구분한다", () => {
+  const mission = fakeMission();
+  const first = fakeTask(mission.id, "running");
+  const second = fakeTask(mission.id, "succeeded");
+  const firstRun = fakeRun(mission.id, first, "running", {
+    binding_snapshot: { ...newBinding("opencode"), provider_id: "anthropic" },
+    observed_model: "shared-model",
+  });
+  const secondRun = fakeRun(mission.id, second, "succeeded", {
+    binding_snapshot: { ...newBinding("opencode"), provider_id: "custom-provider" },
+    observed_model: "shared-model",
+  });
+  seedStore({ missions: [mission], tasks: [first, second], runs: [firstRun, secondRun] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const card = (id: string) => ui.container.querySelector(`[data-board-task="${id}"]`)!.textContent;
+    expect(card(first.id)).toContain("OpenCode · anthropic · shared-model");
+    expect(card(second.id)).toContain("OpenCode · custom-provider · shared-model");
+    act(() => seedStore({ runs: [{ ...firstRun, binding_snapshot: null }] }));
+    expect(card(first.id)).toContain("shared-model");
+    expect(card(first.id)).not.toContain("OpenCode");
+    expect(card(first.id)).not.toContain("anthropic");
+  } finally { ui.unmount(); }
+});
+
+it("보드에서 실패한 CLI 실행을 관리하면 설정 안내가 보이고 다음 시도에는 사라진다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed");
+  const run = fakeRun(mission.id, task, "failed", {
+    failure_code: "PROVIDER_UNAVAILABLE", binding_snapshot: { ...newBinding("claude"), program: "/tools/claude" },
+  });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const card = () => ui.container.querySelector<HTMLElement>(`[data-board-task="${task.id}"]`)!;
+    expect(card().textContent).toContain(t("missions.error.code.providerUnavailable"));
+    click([...card().querySelectorAll("button")].find(b => b.textContent === t("missions.board.recoveryOptions"))!);
+    expect(ui.container.querySelector<HTMLButtonElement>('[data-testid="task-retry"]')?.disabled).toBe(false);
+    const notice = () => ui.container.querySelector('[data-testid="cli-failure"]');
+    expect(notice()?.textContent).toContain("Claude Code");
+    const next = { ...task, state: "running" as const, attempt_count: 2 };
+    act(() => seedStore({ tasks: [next], runs: [fakeRun(mission.id, next, "running")] }));
+    expect(notice()).toBeNull();
+    expect(card().textContent).not.toContain(t("missions.error.code.providerUnavailable"));
+    expect(card().textContent).not.toContain(t("missions.board.recoveryOptions"));
+  } finally { ui.unmount(); }
+});
+
+it("실패 코드가 없고 연결이 끊겨도 카드에서 실행 기록을 열 수 있다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed");
+  const run = fakeRun(mission.id, task, "failed", { failure_code: null });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const open = vi.fn();
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected
+    open={open} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const card = ui.container.querySelector('[data-board-task]')!;
+    expect(card.textContent).toContain(t("missions.outcome.failedNoCode"));
+    const buttons = [...card.querySelectorAll("button")];
+    expect(buttons.find(b => b.textContent === t("missions.board.recoveryOptions"))?.disabled).toBe(true);
+    click(buttons.find(b => b.textContent === t("missions.detail.tab.activity"))!);
+    expect(open).toHaveBeenCalledWith(task.id, false);
+  } finally { ui.unmount(); }
+});
+
+it("선행 작업의 실행 상태만 바뀌어도 후속 카드의 이동 버튼과 실행 관리에 같은 상태를 표시한다", () => {
+  const mission = fakeMission();
+  const parent = fakeTask(mission.id, "running", { title: "API" });
+  const child = fakeTask(mission.id, "planned", { depends_on: [parent.id] });
+  const run = fakeRun(mission.id, parent, "starting");
+  seedStore({ missions: [mission], tasks: [parent, child], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const card = ui.container.querySelector(`[data-board-task="${parent.id}"]`)!;
+    click(card.querySelector(".orchestration-controls button[aria-expanded]"));
+    const panel = ui.container.querySelector(".orchestration-board > .orchestration-card")!;
+    const dependency = ui.container.querySelector(`[data-board-task="${child.id}"] .orchestration-deps button`)!;
+    const checkStatus = (label: string) => {
+      expect(card.textContent).toContain(label);
+      expect(panel.textContent).toContain(label);
+      expect(dependency.textContent).toContain(`${parent.title} · ${label}`);
+    };
+    checkStatus(t("missions.taskStatus.starting"));
+    act(() => seedStore({ runs: [{ ...run, state: "running" }] }));
+    checkStatus(t("missions.taskStatus.running"));
+    act(() => seedStore({ runs: [{ ...run, state: "stopping" }] }));
+    checkStatus(t("missions.runState.stopping"));
+    click(dependency);
+    expect(document.activeElement).toBe(card.querySelector(".orchestration-title"));
+  } finally { ui.unmount(); }
+});
+
+it.each(["completed", "failed"] as const)("새로고침 후 %s 미션의 서버 기록과 결과 파일을 보드에서 다시 연다", async state => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission({ state, phase: "done" });
+  if (state === "completed") mission.accepted_at = mission.updated_at;
+  const task = fakeTask(mission.id, state === "completed" ? "succeeded" : "failed");
+  const previous = fakeRun(mission.id, task, "failed", { attempt: 1, result_ref: await uploadMockText(client, "old") });
+  const result = await uploadMockText(client, `result-${state}`);
+  const run = fakeRun(mission.id, task, state === "completed" ? "succeeded" : "failed", { attempt: 2, result_ref: result });
+  task.attempt_count = 2;
+  task.active_run_id = null;
+  const path = `src/${state}.ts`;
+  const candidate = fakeCandidate(mission.id, {
+    manifest_ref: await uploadMockText(client, JSON.stringify({ entries: [{ path, change: "modified" }] })),
+  });
+  mission.candidate_id = candidate.id;
+  const body = await uploadMockText(client, `log-${run.id}`);
+  vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, revision: mission.revision, at_seq: mission.revision, snapshot_id: "history",
+    expires_at: mission.created_at, next_cursor: null,
+    entities: [{ kind: "mission", value: mission }, { kind: "task", value: task },
+      { kind: "run", value: run }, { kind: "run", value: previous }, { kind: "candidate", value: candidate }],
+  });
+  const read = vi.spyOn(client, "artifactRead");
+  const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({
+    body_ref: body, next_offset: body.bytes, complete: true,
+  });
+  const control = vi.spyOn(client, "missionControl");
+  const stop = startMissionSync(client);
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  const find = (id: string) => ui.container.querySelector(`[data-testid="${id}"]`);
+  try {
+    await flushAsync();
+    click(find("toggle-board"));
+    const card = ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+    const toggle = [...card.querySelectorAll("button")].find(b => b.textContent === t("missions.board.runResult"))!;
+    expect(toggle.getAttribute("aria-label")).toBe(`${t("missions.board.runResult")} · ${task.title}`);
+    expect(read).not.toHaveBeenCalledWith(expect.objectContaining({ artifact_id: result.id }));
+    if (state === "failed") read.mockRejectedValueOnce(new Error("offline"));
+    click(toggle);
+    await flushAsync();
+    if (state === "failed") {
+      expect(card.querySelector('[role="alert"]')?.textContent).toContain(t("missions.board.runResultError"));
+      click(card.querySelector('[role="alert"] button'));
+      await flushAsync();
+    }
+    expect(card.querySelector("pre")?.textContent).toBe(`result-${state}`);
+    expect(read).not.toHaveBeenCalledWith(expect.objectContaining({ artifact_id: previous.result_ref!.id }));
+    click(toggle);
+    expect(card.querySelector("pre")).toBeNull();
+    click([...card.querySelectorAll("button")].find(button => button.textContent === t("missions.detail.tab.activity"))!);
+    await flushAsync();
+    expect(activity).toHaveBeenCalledWith(expect.objectContaining({ mission_id: mission.id, run_id: run.id }));
+    expect(find("activity-log")?.textContent).toBe(`log-${run.id}`);
+    click(find("toggle-result"));
+    await act(async () => { await import("./ResultReview"); });
+    await flushAsync();
+    expect(find("result-status")?.textContent).toBe(t(state === "completed" ? "missions.result.statusAccepted" : "missions.missionState.failed"));
+    expect(find("result-file")?.textContent).toContain(path);
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+  }
+});
+
+it.each(["prepared", "starting"] as const)("시작 중인 실행 카드(%s)는 활동이 3분 없을 때부터 상태 확인을 안내한다", state => {
+  vi.useFakeTimers();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, state, {
+    started_at: new Date(Date.now() - (state === "prepared" ? 150_000 : 300_000)).toISOString(),
+    last_activity_at: state === "prepared" ? null : new Date(Date.now() - 150_000).toISOString(),
+  });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const card = () => ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+    expect(card().textContent).toContain(t("missions.taskStatus.starting"));
+    expect(card().querySelector('[data-testid="running-activity"]')).toBeNull();
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(card().textContent).toContain(t("missions.team.staleActivity", { minutes: 3 }));
+    expect(card().textContent).toContain(t("missions.taskStatus.starting"));
+    act(() => seedStore({ runs: [{ ...run, last_activity_at: new Date().toISOString() }] }));
+    expect(card().querySelector('[data-testid="running-activity"]')).toBeNull();
+  } finally {
+    ui.unmount();
+    vi.useRealTimers();
+  }
+});
+
+it("실행 카드에서 경과 시간과 활동 지연을 구분하고 새 활동과 종료를 반영한다", () => {
+  vi.useFakeTimers();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running", {
+    started_at: new Date(Date.now() - 300_000).toISOString(),
+    last_activity_at: new Date(Date.now() - 150_000).toISOString(),
+  });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    const activity = () => ui.container.querySelector(`[data-board-task="${task.id}"] [data-testid="running-activity"]`);
+    const elapsed = t("missions.team.runningFor", { elapsed: t("missions.team.elapsedMinutes", { minutes: 5 }) });
+    expect(activity()?.textContent).toBe(elapsed);
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(activity()?.textContent).toBe(t("missions.team.staleActivity", { minutes: 3 }));
+    act(() => seedStore({ runs: [{ ...run, last_activity_at: new Date().toISOString() }] }));
+    expect(activity()?.textContent).toBe(elapsed);
+    act(() => seedStore({ runs: [{ ...run, state: "stopping" }] }));
+    expect(activity()).toBeNull();
+    act(() => seedStore({ tasks: [{ ...task, state: "succeeded" }], runs: [{ ...run, state: "succeeded" }] }));
+    expect(activity()).toBeNull();
+  } finally {
+    ui.unmount();
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["보드", false], ["상세", false], ["보드", true], ["상세", true],
+] as const)("%s에서 전체 중단을 취소하면 요청하지 않고 확인할 때만 미션을 중단한다 (첫 요청 실패 %s)", async (view, failFirst) => {
+  const mission = fakeMission({ state: "running", revision: "5" });
+  const tasks = ["API", "UI"].map(title => fakeTask(mission.id, "running", { title }));
+  const runs = tasks.map(task => fakeRun(mission.id, task, "running"));
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const stopMission = vi.spyOn(client, "missionControl").mockResolvedValue({
+    mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+  });
+  if (failFirst) stopMission.mockRejectedValueOnce(new RpcClientError("STORAGE_UNAVAILABLE", "offline"));
+  const stopTask = vi.spyOn(client, "missionTaskControl");
+  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: false });
+  seedStore({ missions: [mission], tasks, runs });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  const find = (id: string) => ui.container.querySelector(`[data-testid="${id}"]`);
+  try {
+    const card = ui.container.querySelector(`[data-board-task="${tasks[0].id}"]`)!;
+    const action = t(view === "보드" ? "missions.board.manage" : "missions.board.openActivity");
+    click([...card.querySelectorAll("button")].find(button => button.textContent === action)!);
+    const pane = view === "보드" ? ui.container.querySelector(".orchestration-board") : find("run-detail");
+    expect(pane?.querySelector('[data-testid="task-cancel"]')).toBeTruthy();
+    click(find("mission-quick-stop"));
+    const dialog = find("mission-cancel-confirm")!;
+    expect(dialog.textContent).toContain(t("missions.control.cancelBody", { runs: 2 }));
+    click([...dialog.querySelectorAll("button")].find(b => b.textContent === t("missions.common.cancel"))!);
+    expect(find("mission-cancel-confirm")).toBeNull();
+    expect(stopMission).not.toHaveBeenCalled();
+    click(find("mission-quick-stop"));
+    expect(stopMission).not.toHaveBeenCalled();
+    click(find("mission-cancel-ok"));
+    await flushAsync();
+    expect(stopMission).toHaveBeenCalledTimes(1);
+    expect(stopMission).toHaveBeenCalledWith(expect.objectContaining({
+      mission_id: mission.id, expected_revision: "5", action: "cancel",
+    }));
+    if (failFirst) {
+      const alert = find("mission-control-error")!.querySelector('[role="alert"]')!;
+      expect(alert.textContent).toContain(t("missions.control.cancelFailed"));
+      expect(alert.textContent).toContain(t("missions.error.code.storageUnavailable"));
+      expect(pane?.isConnected).toBe(true);
+      expect(find("mission-cancel-confirm")).toBeNull();
+      click(alert.querySelector('[data-action="retry"]'));
+      expect(find("mission-cancel-confirm")?.textContent).toContain(t("missions.control.cancelBody", { runs: 2 }));
+      expect(stopMission).toHaveBeenCalledTimes(1);
+      click(find("mission-cancel-ok"));
+      await flushAsync();
+      expect(stopMission).toHaveBeenCalledTimes(2);
+      expect(stopMission).toHaveBeenLastCalledWith(expect.objectContaining({
+        mission_id: mission.id, expected_revision: "5", action: "cancel",
+      }));
+      expect(find("mission-control-error")).toBeNull();
+    }
+    expect(stopTask).not.toHaveBeenCalled();
+    expect(find("mission-cancel-confirm")).toBeNull();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
+
+it("CLI 프로세스는 현재 미션의 실행별 PID와 종료 코드를 갱신하고 이전 시도에는 제어를 제공하지 않는다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { attempt_count: 2 });
+  const previous = fakeRun(mission.id, task, "failed", {
+    attempt: 1, binding_snapshot: newBinding("codex"), exec_id: "previous",
+  });
+  const current = fakeRun(mission.id, task, "running", {
+    binding_snapshot: newBinding("gemini"), exec_id: "current", observed_model: "example-model",
+  });
+  const other = fakeMission();
+  const foreignTask = fakeTask(other.id, "running");
+  const foreign = fakeRun(other.id, foreignTask, "running", { binding_snapshot: newBinding("claude") });
+  const exec = {
+    id: "current", mission_id: mission.id, run_id: current.id, state: "spawned" as const,
+    identity: { pid: 1234, start_token: "1", boot_id: "boot" }, group_kind: "observed_tree" as const,
+    group_reference: "pgid 1234", group_identity: null, resource_policy: newBinding().resource_policy,
+    launch_manifest_ref: current.context_ref, owner_daemon_id: "daemon", started_at: current.started_at,
+    ended_at: null, exit_code: null,
+  };
+  seedStore({ missions: [mission, other], tasks: [task, foreignTask], runs: [previous, current, foreign],
+    execs: [exec, { ...exec, id: "previous", run_id: previous.id, identity: null, state: "exited", exit_code: 1 }] });
+  const open = vi.fn();
+  const board = (disconnected: boolean) => <OrchestrationBoard mission={mission} decisions={[]} disconnected={disconnected}
+    open={open} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />;
+  const ui = renderUi(board(false));
+  const row = (id: string) => ui.container.querySelector<HTMLElement>(`[data-process-run="${id}"]`)!;
+  try {
+    click(ui.container.querySelector(".mission-processes > button"));
+    expect(row(foreign.id)).toBeNull();
+    expect(row(previous.id).querySelector("button")).toBeNull();
+    expect(row(previous.id).textContent).toContain(t("missions.process.exitCode", { code: 1 }));
+    expect(row(current.id).textContent).toContain("Gemini CLI");
+    expect(row(current.id).textContent).toContain("example-model");
+    expect(row(current.id).textContent).toContain("PID 1234");
+    click([...row(current.id).querySelectorAll("button")].find(b => b.textContent === t("missions.detail.tab.activity"))!);
+    expect(open).toHaveBeenCalledWith(task.id, false);
+    ui.rerender(board(true));
+    expect(row(current.id).querySelector("button")!.disabled).toBe(true);
+    expect(row(current.id).textContent).not.toContain(t("missions.process.spawned"));
+    ui.rerender(board(false));
+    act(() => seedStore({ execs: [{ ...exec, run_id: previous.id }] }));
+    expect(row(current.id).textContent).not.toContain("PID 1234");
+    act(() => seedStore({ execs: [{ ...exec, state: "stopping" }] }));
+    expect(row(current.id).textContent).toContain(t("missions.process.stopping"));
+    act(() => seedStore({ execs: [{ ...exec, state: "exited", exit_code: 0 }] }));
+    expect(row(current.id).textContent).toContain(t("missions.process.exitCode", { code: 0 }));
+  } finally { ui.unmount(); }
+});
+
+it.each(["보드", "상세", "프로세스"])("%s에서 중단할 작업명을 표시하고 확인한 작업만 중단한다", async view => {
+  const mission = fakeMission();
+  const tasks = ["API", "UI"].map(title => fakeTask(mission.id, "running", { title, required: false }));
+  const runs = tasks.map((task, index) => fakeRun(mission.id, task, "running", {
+    binding_snapshot: newBinding(index === 0 ? "claude" : "opencode"),
+  }));
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const stopMission = vi.spyOn(client, "missionControl");
+  const stopTask = vi.spyOn(client, "missionTaskControl").mockResolvedValue({
+    mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+  });
+  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: false });
+  seedStore({ missions: [mission], tasks, runs });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const task = tasks[1];
+    const card = ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+    if (view === "프로세스") click(ui.container.querySelector(".mission-processes > button"));
+    const target = view === "프로세스" ? ui.container.querySelector(`[data-process-run="${runs[1].id}"]`)! : card;
+    const action = t(view === "상세" ? "missions.board.openActivity" : "missions.board.manage");
+    click([...target.querySelectorAll("button")].find(button => button.textContent === action)!);
+    click(ui.container.querySelector('[data-testid="task-cancel"]'));
+    const dialog = ui.container.querySelector('[data-testid="task-cancel-confirm"]')!;
+    const title = dialog.querySelector("h4")!;
+    expect(title?.textContent).toBe(`${t("missions.detail.actionCancel")} · ${task.title}`);
+    expect(dialog.getAttribute("aria-labelledby")).toBe(title.id);
+    expect(stopTask).not.toHaveBeenCalled();
+    click(dialog.querySelector("button.danger"));
+    await flushAsync();
+    expect(stopTask).toHaveBeenCalledTimes(1);
+    expect(stopTask).toHaveBeenCalledWith(expect.objectContaining({ mission_id: mission.id, task_id: task.id, action: "cancel" }));
+    expect(stopMission).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
+
+it("검색으로 카드가 숨겨져도 실행 관리에서 해당 작업의 최신 로그와 상세 제어를 연다", async () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { title: "API" });
+  const other = fakeTask(mission.id, "running", { title: "UI" });
+  const run = fakeRun(mission.id, task, "running");
+  const client = installMockClient();
+  const first = await uploadMockText(client, "Building\n");
+  const latest = await uploadMockText(client, "Testing");
+  const activity = vi.spyOn(client, "missionActivity")
+    .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+    .mockResolvedValueOnce({ body_ref: latest, next_offset: String(Number(first.bytes) + Number(latest.bytes)), complete: true });
+  seedStore({ missions: [mission], tasks: [other, task], runs: [fakeRun(mission.id, other, "running"), run] });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const card = `[data-board-task="${task.id}"]`;
+    click(ui.container.querySelector(card + " .orchestration-controls button[aria-expanded]"));
+    setValue(ui.container.querySelector<HTMLInputElement>('.orchestration-summary input[type="search"]')!, "missing");
+    expect(ui.container.querySelector(card)).toBeNull();
+    const panel = ui.container.querySelector(".orchestration-board > .orchestration-card")!;
+    const logs = [...panel.querySelectorAll("button")].find(b => b.textContent === t("missions.board.openActivity"));
+    expect(logs?.getAttribute("aria-label")).toBe(`${t("missions.board.openActivity")} · ${task.title}`);
+    expect(activity).not.toHaveBeenCalled();
+    click(logs!);
+    await flushAsync(6);
+    expect(activity).toHaveBeenNthCalledWith(2, expect.objectContaining({ run_id: run.id, after_offset: first.bytes }));
+    const detail = ui.container.querySelector("[data-testid=run-detail]")!;
+    expect(detail.querySelector("[data-testid=activity-log]")?.textContent).toBe("Building\nTesting");
+    expect(detail.querySelector<HTMLButtonElement>("[data-testid=task-cancel]")?.disabled).toBe(false);
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
+
+it.each(["running", "succeeded", "cancelled", "superseded"] as const)("%s 카드에서 해당 실행의 기록과 상세 탭을 열고 돌아와도 검색과 상태 필터를 유지한다", async state => {
+  const mission = fakeMission();
+  const endedState = state === "running" ? "succeeded" : state;
+  const done = fakeTask(mission.id, endedState, { title: "API build" });
+  const neverStarted = fakeTask(mission.id, state === "superseded" ? "superseded" : "cancelled",
+    { title: "UI build", active_run_id: null });
+  const running = fakeTask(mission.id, "running", { title: "API test" });
+  const liveRun = fakeRun(mission.id, running, "running");
+  const completedRun = fakeRun(mission.id, done, endedState === "superseded" ? "failed" : endedState);
+  done.active_run_id = null;
+  const run = state === "running" ? liveRun : completedRun;
+  const client = installMockClient();
+  const body = await uploadMockText(client, "Checking files");
+  const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({
+    body_ref: body, next_offset: body.bytes, complete: true,
+  });
+  seedStore({ missions: [mission], tasks: [done, running, neverStarted], runs: [completedRun, liveRun] });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const search = () => ui.container.querySelector<HTMLInputElement>('.orchestration-summary input[type="search"]')!;
+    const filter = () => ui.container.querySelector<HTMLSelectElement>(".orchestration-summary select")!;
+    const unstartedCard = ui.container.querySelector(`[data-board-task="${neverStarted.id}"]`)!;
+    expect(unstartedCard.textContent).not.toContain(t("missions.detail.tab.activity"));
+    setValue(search(), "API");
+    setValue(filter(), `missions.taskStatus.${state}`);
+    const card = ui.container.querySelector(`[data-board-task="${run.task_id}"]`)!;
+    const button = (key: string) => [...card.querySelectorAll("button")].find(el => el.textContent === t(key));
+    expect(button("missions.board.runResult")).toBeUndefined();
+    if (state === "succeeded" || state === "superseded") {
+      expect(button("missions.board.openActivity")).toBeUndefined();
+      expect(button("missions.board.manage")).toBeUndefined();
+      expect(button("missions.board.recoveryOptions")).toBeUndefined();
+      expect(button("missions.detail.instruct")).toBeUndefined();
+    }
+    const open = button(state === "running" ? "missions.board.openActivity" : "missions.detail.tab.activity");
+    expect(open?.disabled).toBe(false);
+    click(open!);
+    await flushAsync(4);
+    expect(activity).toHaveBeenCalledWith(expect.objectContaining({ mission_id: mission.id, run_id: run.id }));
+    expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("Checking files");
+    if (state === "succeeded") {
+      for (const tab of ["changes", "verification"]) {
+        click(ui.container.querySelector(`[data-testid=detail-tab-${tab}]`));
+        expect(ui.container.querySelector(`#mission-detail-panel-${tab}`)?.hasAttribute("hidden")).toBe(false);
+      }
+    }
+    click(ui.container.querySelector('[data-testid="toggle-board"]'));
+    expect(search().value).toBe("API");
+    expect(filter().value).toBe(`missions.taskStatus.${state}`);
+    expect([...ui.container.querySelectorAll("[data-board-task]")].map(el => el.getAttribute("data-board-task")))
+      .toEqual([run.task_id]);
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+    client.dispose();
+  }
+});
+
+it("카드별 이동·실행 관리 버튼 이름에 동작과 대상 작업을 함께 안내한다", () => {
+  const mission = fakeMission();
+  const tasks = ["API", "UI"].map(title => fakeTask(mission.id, "running", { title }));
+  const runs = tasks.map(task => fakeRun(mission.id, task, "running"));
+  seedStore({ missions: [mission], tasks, runs });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    for (const task of tasks) {
+      const card = ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+      const buttons = [...card.querySelectorAll("button:not(.orchestration-title)")];
+      expect(buttons.map(button => button.textContent)).toEqual(expect.arrayContaining([
+        t("missions.board.manage"), t("missions.workspace.openTab"), t("missions.board.openActivity"),
+      ]));
+      for (const button of buttons) {
+        expect(button.getAttribute("aria-label")).toBe(`${button.textContent} · ${task.title}`);
+      }
+    }
+  } finally { ui.unmount(); }
+});
+
+it("관리 패널을 닫으면 해당 관리 버튼으로, 완료로 버튼이 사라지면 카드 제목으로 포커스를 돌린다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { title: "API" });
+  seedStore({ missions: [mission], tasks: [task, fakeTask(mission.id, "ready")] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const card = () => ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+  const close = () => ui.container.querySelector<HTMLButtonElement>(".orchestration-card .orchestration-summary button")!;
+  try {
+    const manage = card().querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    manage.focus();
+    act(() => manage.click());
+    expect(document.activeElement).toBe(ui.container.querySelector(".orchestration-summary h3"));
+    expect(manage.getAttribute("aria-expanded")).toBe("true");
+    close().focus();
+    act(() => close().click());
+    expect(document.activeElement).toBe(manage);
+    expect(manage.getAttribute("aria-expanded")).toBe("false");
+
+    act(() => manage.click());
+    act(() => seedStore({ tasks: [{ ...task, state: "succeeded" }] }));
+    expect(card().querySelector("button[aria-expanded]")).toBeNull();
+    close().focus();
+    act(() => close().click());
+    expect(document.activeElement).toBe(card().querySelector(".orchestration-title"));
+  } finally { ui.unmount(); }
+});
+
+it("현재 미션의 실행과 선행 관계를 표시하고 카드가 이동해도 같은 할 일을 관리한다", () => {
+  const mission = fakeMission();
+  const first = fakeTask(mission.id, "running", { title: "API" });
+  const second = fakeTask(mission.id, "ready", { title: "UI" });
+  const join = fakeTask(mission.id, "planned", { depends_on: [first.id, second.id] });
+  const other = fakeTask("other", "running");
+  const run = fakeRun(mission.id, first, "running", { observed_model: "observed", requested_model: "requested" });
+  seedStore({ missions: [mission], tasks: [first, second, join, other], runs: [run] });
+  const open = vi.fn();
+  const openTab = vi.fn();
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={open} openTab={openTab} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const card = (id: string) => ui.container.querySelector<HTMLElement>(`[data-board-task="${id}"]`)!;
+  const action = (id: string, key: string) => [...card(id).querySelectorAll("button")].find(b => b.textContent === t(key))!;
+  try {
+    expect(card(other.id)).toBeNull();
+    expect(card(first.id).textContent).toContain("observed");
+    expect(card(first.id).textContent).not.toContain("requested");
+    const parents = card(join.id).querySelectorAll(".orchestration-deps button");
+    expect(parents).toHaveLength(2);
+    click(parents[0]);
+    expect(document.activeElement).toBe(card(first.id).querySelector(".orchestration-title"));
+    click(action(first.id, "missions.detail.instruct"));
+    expect(open).toHaveBeenCalledWith(first.id, true);
+    click(action(second.id, "missions.workspace.openTab"));
+    expect(openTab).toHaveBeenCalledWith(second);
+    click(action(second.id, "missions.board.manage"));
+    expect(ui.container.querySelector('[data-testid="task-reassign"]')).not.toBeNull();
+    const heading = ui.container.querySelector(".orchestration-summary h3")!;
+    expect(heading.textContent).toContain("UI");
+    act(() => seedStore({ tasks: [{ ...second, state: "running" }] }));
+    expect(card(second.id).closest("[data-lane]")?.getAttribute("data-lane")).toBe("running");
+    expect(heading.isConnected).toBe(true);
+    click(ui.container.querySelector('[data-testid="task-cancel"]'));
+    const dialog = ui.container.querySelector('[role="alertdialog"]')!;
+    expect(document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent).toContain("UI");
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("진행 불가 카드에서 상세 사유를 열고 응답이 필요한 카드에서는 결정을 안내한다", async () => {
+  const mission = fakeMission();
+  const blocked = fakeTask(mission.id, "blocked", { blocked_code: "dependency_failed" });
+  const waiting = fakeTask(mission.id, "awaiting_input");
+  const decision = fakeDecision(mission.id, { affected_task_ids: [waiting.id] });
+  seedStore({ missions: [mission], tasks: [waiting, blocked], decisions: [decision] });
+  const { syncMission } = useMissionStore.getState();
+  useMissionStore.setState({ syncMission: async () => undefined });
+  useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    await flushAsync();
+    const buttons = (id: string) => [...ui.container.querySelectorAll<HTMLButtonElement>(`[data-board-task="${id}"] button`)];
+    const details = t("missions.board.blockedDetails");
+    expect(buttons(waiting.id).some(b => b.textContent === t("missions.board.decide"))).toBe(true);
+    expect(buttons(waiting.id).some(b => b.textContent === details)).toBe(false);
+    const button = buttons(blocked.id).find(b => b.textContent === details)!;
+    expect(button.getAttribute("aria-label")).toBe(`${details} · ${blocked.title}`);
+    click(button);
+    await flushAsync();
+    expect(ui.container.querySelector("[data-testid=run-detail] [data-testid=blocked-reason]")?.textContent)
+      .toContain(t("missions.detail.blockedReason", { reason: t("missions.blocked.dependencyFailed") }));
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({ syncMission });
+  }
+});
+
+it("결정이 있는 카드는 확인 필요로 이동하며 연결이 끊기면 제어 없이 기록만 열 수 있다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const decision = fakeDecision(mission.id, { affected_task_ids: [task.id] });
+  seedStore({ missions: [mission], tasks: [task], decisions: [decision] });
+  const openDecision = vi.fn();
+  const open = vi.fn();
+  const board = (disconnected: boolean) => <OrchestrationBoard mission={mission} decisions={[decision]}
+    disconnected={disconnected} open={open} openTab={vi.fn()} openLead={vi.fn()} openDecision={openDecision} />;
+  const ui = renderUi(board(false));
+  try {
+    const decide = ui.container.querySelector<HTMLButtonElement>('[data-lane="attention"] button.primary')!;
+    click(decide);
+    expect(openDecision).toHaveBeenCalledWith(decision.id);
+    ui.rerender(board(true));
+    expect(decide.disabled).toBe(true);
+    click(ui.container.querySelector(".orchestration-title"));
+    expect(open).toHaveBeenCalledWith(task.id, false);
+  } finally {
+    ui.unmount();
+  }
+});
+
+it.each([
+  ["retry", false], ["retry", true], ["cancel", false], ["cancel", true],
+] as const)("%s 실패 후 패널을 다시 열어도 재시도 결과 반영까지 중복 요청을 막는다 (선행 조회 %s)", async (action, priorSync) => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission({ revision: "5" });
+  const task = fakeTask(mission.id, "failed");
+  seedStore({ missions: [mission], tasks: [task] });
+  useMissionStore.setState({ sync: { [mission.id]: {
+    hasSnapshot: true, atSeq: "5", revision: "5", loading: false, error: null, dirty: false, hintSeq: null,
+  } } });
+  let refresh!: () => void;
+  const refreshing = new Promise<void>(resolve => { refresh = resolve; });
+  const snapshot = vi.spyOn(client, "missionSnapshot");
+  const base = { mission_id: mission.id, next_cursor: null, expires_at: mission.created_at };
+  let releasePrior!: () => void;
+  const prior = new Promise<void>(resolve => { releasePrior = resolve; });
+  if (priorSync) snapshot.mockImplementationOnce(async () => {
+    await prior;
+    return {
+      ...base, revision: "5", at_seq: "5", snapshot_id: "prior",
+      entities: [{ kind: "mission", value: mission }, { kind: "task", value: task }],
+    };
+  });
+  snapshot.mockImplementationOnce(async () => {
+    await refreshing;
+    return {
+      ...base, revision: "6", at_seq: "6", snapshot_id: "updated",
+      entities: [
+        { kind: "mission", value: { ...mission, revision: "6" } },
+        { kind: "task", value: { ...task, state: action === "retry" ? "ready" : "cancelled" } },
+      ],
+    };
+  });
+  const stop = startMissionSync(client);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const control = vi.spyOn(client, "missionTaskControl")
+    .mockRejectedValueOnce(new RpcClientError("BUSY", "busy"))
+    .mockImplementation(async () => {
+      await pending;
+      return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] };
+    });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  const manage = () => click(ui.container.querySelector(`[data-board-task="${task.id}"] button[aria-expanded]`));
+  const button = () => ui.container.querySelector<HTMLButtonElement>(`[data-testid=task-${action}]`)!;
+  const submit = () => {
+    act(() => button().click());
+    const confirm = ui.container.querySelector("[data-testid=task-cancel-confirm] button.danger");
+    if (confirm) click(confirm);
+  };
+  const lane = () => ui.container.querySelector(`[data-board-task="${task.id}"]`)?.closest("[data-lane]")?.getAttribute("data-lane");
+  try {
+    manage();
+    submit();
+    await flushAsync();
+    expect(ui.container.querySelector("[data-testid=mission-error][role=alert]")).not.toBeNull();
+    expect(lane()).toBe("attention");
+    click(ui.container.querySelector("[data-testid=mission-error] [data-action=retry]"));
+    expect(control).toHaveBeenCalledTimes(2);
+    expect(control).toHaveBeenLastCalledWith(expect.objectContaining({
+      mission_id: mission.id, task_id: task.id, action, expected_revision: "5",
+    }));
+    expect(ui.container.querySelector("[data-testid=mission-error]")).toBeNull();
+    expect(ui.container.querySelector(".mission-task-actions [role=status]")?.textContent).toBe(t(action === "retry" ? "missions.detail.retryPending" : "missions.detail.cancelPending"));
+    click(ui.container.querySelector(".orchestration-card .orchestration-summary button"));
+    manage();
+    submit();
+    expect(control).toHaveBeenCalledTimes(2);
+    expect(button().disabled).toBe(true);
+    if (priorSync) act(() => { void useMissionStore.getState().syncMission(mission.id); });
+    finish();
+    await flushAsync();
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    if (priorSync) {
+      releasePrior();
+      await flushAsync();
+      expect(snapshot).toHaveBeenCalledTimes(2);
+    }
+    submit();
+    expect(control).toHaveBeenCalledTimes(2);
+    expect(button().disabled).toBe(true);
+    expect(lane()).toBe("attention");
+    refresh();
+    await flushAsync();
+    expect(lane()).toBe(action === "retry" ? "waiting" : "finished");
+    expectSummary(ui.container, action === "retry" ? 1 : 0, 0, 0, 0);
+    expect(button()).toBeNull();
+    expect(ui.container.querySelector(".mission-task-actions [role=status]")).toBeNull();
+    expect(ui.container.querySelector("[data-testid=mission-error]")).toBeNull();
+  } finally {
+    finish();
+    releasePrior();
+    refresh();
+    stop();
+    ui.unmount();
+    client.dispose();
+  }
+});
+
+it("300개 카드 중 한 작업의 상태 변경 시 다른 카드의 실행 표시를 다시 계산하지 않는다", () => {
+  const mission = fakeMission();
+  const target = fakeTask(mission.id, "ready", { ordinal: 0 });
+  let reads = 0;
+  const others = Array.from({ length: 299 }, (_, i) => ({
+    ...fakeTask(mission.id, "ready", { ordinal: i + 1 }),
+    get blocked_code() { reads++; return null; },
+  }));
+  seedStore({ missions: [mission], tasks: [target, ...others] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(300);
+    expect(reads).toBeGreaterThanOrEqual(others.length);
+    reads = 0;
+    act(() => seedStore({ tasks: [{ ...target, state: "running" }] }));
+    expect(ui.container.querySelector('[data-lane="running"] [data-board-task]')?.getAttribute("data-board-task")).toBe(target.id);
+    expect(reads).toBe(0);
+  } finally { ui.unmount(); }
+});

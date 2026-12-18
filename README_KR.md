@@ -24,11 +24,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 ## 다운로드
 
+
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41)** (2026-12-15) —
-분할 창이 다시 구분선 비율대로 창 폭을 나눠 씁니다(0.1.40 레이아웃 수정). 0.1.40에서 대화형 Kimi 전환, 일부만 쓰인
-입력을 다시 보내지 않는 자동 입력, 릴리스 앱의 AI 작업 미리보기가 들어왔습니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
+**최신: [0.1.42](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.42)** (2026-12-18) —
+자동 입력 결과 안내와 키보드 탐색, 작은 화면의 배치와 접근성을 개선했습니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
@@ -42,17 +42,17 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.41_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_aarch64.dmg) | 30 MB | `108f39f0c88047231e35b807c7447871234cbb7553e0dd6e2ce57be342115e99` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.42_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.42/IYAGI.Term_0.1.42_aarch64.dmg) | 30 MB | `f2743d28b721b0052067290436d4d73b9b47ec85440b19674520dc2ad561e6f9` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
-Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29부터 0.1.41까지의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
+Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29부터 0.1.42까지의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.41_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.42_aarch64.dmg
 ```
 
 ```powershell
@@ -113,6 +113,9 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 3. `Cmd+D` / `Cmd+Shift+D`로 분할합니다. `Cmd+방향키`로 분할 창 사이를 이동합니다. `Cmd+K`로
    커맨드 팔레트, `Cmd+,`로 설정, `Cmd+B`로 관리 실행 대기열을 엽니다.
 4. 창을 닫아도 터미널은 데몬에서 계속 실행됩니다. 앱을 다시 열면 기록과 함께 다시 붙습니다.
+5. 앱을 업데이트해도 데몬은 이전 버전으로 계속 돕니다. 새 앱이 이전 데몬에 붙으면 화면에 한 번
+   알려 드립니다. 설정 › 일반의 **백그라운드 실행 관리자(데몬)**를 재시작하면 적용됩니다(열린 터미널이
+   모두 종료됩니다).
 
 > [!IMPORTANT]
 > IYAGI가 대신 Claude Code나 Codex를 실행할 때 — 빈 탭의 원클릭 **빠른 시작 카드**, 관리 실행,
@@ -596,10 +599,32 @@ Playwright · Tauri 2.11 · Rust 2021 (tokio, portable-pty, rusqlite, sysinfo, t
 요구 사항: Rust 1.91 이상(MSRV), Node 22 LTS, Python 3. 대상: macOS arm64/x86_64, Windows x86_64,
 Linux x86_64. lockfile을 커밋하며 CI는 `npm ci`와 `cargo --locked`를 씁니다.
 
-```sh
-npm ci
-npm run tauri dev                            # 디버그 데몬 스테이징 후 Vite와 앱 실행
+Debian Bookworm에서 데스크톱 앱을 실행하려면 Tauri를 시작하기 전에
+[Linux CI 빌드](.github/workflows/ci.yml)에서 사용하는 시스템 패키지를 설치하세요.
 
+```sh
+sudo apt-get update
+sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+```
+
+저장소를 복제하고 프런트엔드 의존성을 설치하세요.
+
+```sh
+git clone https://github.com/sh2orc/iyagi-term.git
+cd iyagi-term
+npm ci
+```
+
+저장소 루트에서 아래 두 방법 중 하나를 선택하세요. 둘 다 1420번 포트를 사용합니다.
+
+- **브라우저 미리보기** — `npm run dev:frontend`를 실행하고 <http://localhost:1420>을 여세요. 모의 데몬으로 동작합니다. 데스크톱 앱으로 전환하려면 먼저 `Ctrl+C`로 Vite를 종료하세요.
+- **실제 데몬을 사용하는 데스크톱 앱** — `npm run tauri dev`를 실행하세요. 이 명령은 `iyagi-termd`를 빌드해 앱이 찾을 위치에 복사하고 Vite와 데스크톱 창을 엽니다. 앱이 데몬에 연결하며 필요하면 자동으로 시작합니다. [CLI 연결과 첫 AI 작업](docs/orchestration/USER_GUIDE_KR.md#빠르게-시작하기)은 데스크톱 창에서 진행하세요.
+
+설치된 앱이 같은 데이터 디렉터리를 사용 중이면 개발 앱을 실행해도 기존 창이 앞으로 나옵니다. 개발 빌드의 창을 열려면 설치된 앱을 먼저 종료하세요.
+
+### 테스트와 패키징
+
+```sh
 npx playwright install chromium webkit       # 머신당 한 번: 브라우저 UI 시험용 설치
 npm run typecheck && npm run test:unit       # TS + vitest 단위 시험
 npm run test:mission-ui                      # Playwright AI 작업 UI 시험 (mock 데몬)
@@ -673,7 +698,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.41**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.42**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

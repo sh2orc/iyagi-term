@@ -38,6 +38,15 @@ describe("importCommands", () => {
     expect(branchSlug("..lock", "m")).toBe("lock");
   });
 
+  it.each([40, 64])("잘못된 HEAD는 브랜치 이동으로 판단하지 않고 정상 조회 후 복구한다 (%i자리)", length => {
+    const candidate = { base_oid: "a".repeat(length), commit_oid: "b".repeat(length) };
+    for (const invalid of ["HEAD", "a".repeat(7), "x".repeat(length)]) {
+      expect(headRelation(invalid, candidate)).toBe("unknown");
+    }
+    expect(headRelation("c".repeat(length), candidate)).toBe("moved");
+    expect(recommendedImport(headRelation(candidate.base_oid, candidate))).toBe("merge");
+  });
+
   it("HEAD 관계와 추천 명령", () => {
     const candidate = { base_oid: BASE, commit_oid: COMMIT };
     expect(headRelation(null, candidate)).toBe("unknown");

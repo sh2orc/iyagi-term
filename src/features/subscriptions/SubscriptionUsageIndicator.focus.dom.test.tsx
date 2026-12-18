@@ -9,7 +9,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
-import { useI18nStore } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { SessionController } from "../terminal/sessionController";
 import { makeLeaf } from "../terminal/splitTree";
@@ -58,10 +58,21 @@ afterEach(() => {
 
 const button = (): HTMLButtonElement => host!.querySelector<HTMLButtonElement>(".strip-subscription-button")!;
 const popoverOpen = (): boolean => host!.querySelector(".subscription-popover") !== null;
-const refreshButton = (): HTMLButtonElement | null => host!.querySelector<HTMLButtonElement>(".subscription-popover button");
+const panelButton = (): HTMLButtonElement | null => host!.querySelector<HTMLButtonElement>(".subscription-popover button");
 const escape = (): void => {
   act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
 };
+
+it("브라우저에서는 사용량을 갱신하는 대신 확인 버튼으로 데스크톱 전용 안내를 닫는다", () => {
+  act(() => button().click());
+  const panel = host!.querySelector(".subscription-popover")!;
+  expect(panel.textContent).toContain(t("monitor.quota.desktopOnly"));
+  const confirm = panelButton()!;
+  act(() => confirm.click());
+  expect(popoverOpen()).toBe(false);
+  expect(confirm.textContent).toBe(t("notice.confirm"));
+  expect(focusPaneTerminal).toHaveBeenCalledWith("a");
+});
 
 it("단추는 마우스로 눌러도 초점을 가져가지 않고, 누르면 팝오버를 열고 닫는다", () => {
   const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
@@ -76,7 +87,7 @@ it("단추는 마우스로 눌러도 초점을 가져가지 않고, 누르면 �
 it("마우스로 열면 초점이 팝오버 안의 첫 단추로 가고, Esc로 닫으면 보고 있는 터미널로 돌아간다", () => {
   act(() => button().click());
   expect(popoverOpen()).toBe(true);
-  expect(document.activeElement).toBe(refreshButton());
+  expect(document.activeElement).toBe(panelButton());
   escape();
   expect(popoverOpen()).toBe(false);
   expect(focusPaneTerminal).toHaveBeenCalledTimes(1);
@@ -94,11 +105,11 @@ it("키보드로 열면 단추에 초점이 머물고, 안의 단추를 두고 E
     document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true }));
   });
   tab(false);
-  expect(document.activeElement).toBe(refreshButton());
+  expect(document.activeElement).toBe(panelButton());
   tab(false);
   expect(document.activeElement).toBe(button());
   tab(true);
-  expect(document.activeElement).toBe(refreshButton());
+  expect(document.activeElement).toBe(panelButton());
   act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
   expect(popoverOpen()).toBe(true);
   escape();
@@ -121,8 +132,8 @@ it("팝오버 밖의 입력란에서 누른 Esc는 가로채지 않고 팝오버
     expect(pressEscape(outside)).toBe(false);
     expect(popoverOpen()).toBe(true);
     expect(document.activeElement).toBe(outside);
-    refreshButton()!.focus();
-    expect(pressEscape(refreshButton()!)).toBe(true);
+    panelButton()!.focus();
+    expect(pressEscape(panelButton()!)).toBe(true);
     expect(popoverOpen()).toBe(false);
     expect(document.activeElement).toBe(button());
   } finally {
@@ -143,7 +154,7 @@ it("바깥을 눌러 닫아 초점이 다른 곳에 살아 있으면 건드리�
 
 it("안의 단추에 초점이 있는 채 단추를 다시 눌러 닫으면(그 단추가 사라지면) 터미널로 돌려준다", () => {
   act(() => button().click());
-  expect(document.activeElement).toBe(refreshButton());
+  expect(document.activeElement).toBe(panelButton());
   act(() => button().click());
   expect(popoverOpen()).toBe(false);
   expect(focusPaneTerminal).toHaveBeenCalledTimes(1);

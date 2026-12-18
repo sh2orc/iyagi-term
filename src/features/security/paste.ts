@@ -18,7 +18,7 @@ export function inspectPaste(text: string): PasteDecision {
 }
 
 // eslint-disable-next-line no-control-regex -- Match PTY paste boundaries and unsafe control bytes.
-const PASTE_END_MARK = /\x1b\[201~/g;
+const PASTE_BOUNDARY = /\x1b\[20[01]~/g;
 // 탭·CR·LF를 뺀 C0 제어 문자와 DEL. ESC가 포함되므로 클립보드에 실린
 // 어떤 이스케이프 시퀀스도 셸에 "타이핑"되지 않는다.
 // eslint-disable-next-line no-control-regex -- Match PTY paste boundaries and unsafe control bytes.
@@ -30,7 +30,8 @@ const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
  * 제어 문자를 제거한다(개행·탭·CR은 유지).
  */
 export function sanitizePasteText(text: string): string {
-  return text.replace(PASTE_END_MARK, "").replace(CONTROL_CHARS, "");
+  // ESC만 제거하면 시작 마커의 [200~가 명령 앞에 남는다.
+  return text.replace(PASTE_BOUNDARY, "").replace(CONTROL_CHARS, "");
 }
 
 /** bracketed paste로 감싼 전송 페이로드(멀티라인 붙여넣기용). */

@@ -15,12 +15,14 @@ import { capabilityBlocked, isExperimentalBinding, resourcePolicyBlocked } from 
  * - 좁은 목록(≤320px)에서는 제목을 첫 줄, 모델·상태를 둘째 줄에 둔다(CSS).
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import type { Task } from "../../generated/Task";
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
-import { useMissionStore } from "./store";
+import { createVisibleTicker } from "../visibleTicker";
+import { useMissionStore, type MissionStoreState } from "./store";
 import { useHostWaitText } from "./hostWait";
 import { attemptsSpent } from "./executionKind";
 import {
@@ -42,7 +44,7 @@ export const TEAM_LIST_PAGE = 12;
 /** 이 시간 동안 활동이 없어야 `상태 확인 중`으로 표시한다. */
 export const STALE_ACTIVITY_MS = 3 * 60_000;
 /** 경과 시간 표시 갱신 주기. */
-const CLOCK_TICK_MS = 30_000;
+const subscribeActivityClock = createVisibleTicker(30_000);
 
 export interface TeamListProps {
   missionId: string;
@@ -50,6 +52,8 @@ export interface TeamListProps {
   filter: TeamFilter;
   search: string;
   onSelectTask: (taskId: string) => void;
+  /** 상세가 목록을 대체하는 화면에서는 Enter·Space로만 선택을 확정한다. */
+  focusOnlyOnMove?: boolean;
   onFilterChange: (filter: TeamFilter) => void;
   onSearchChange: (search: string) => void;
   /** Escape — 중간 폭 side sheet 닫기(05 §7). */
@@ -57,17 +61,9 @@ export interface TeamListProps {
 }
 
 const FILTERS: readonly TeamFilter[] = ["all", "running", "awaiting", "waiting", "done"];
+const NO_DEPENDENCIES: ReadonlyMap<string, Task> = new Map();
 const fold = (text: string): string => text.normalize("NFC").toLowerCase();
 const searchTerm = (text: string): string => fold(text.trim());
-
-function useClock(intervalMs: number): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(timer);
-  }, [intervalMs]);
-  return now;
-}
 
 export function TeamList(props: TeamListProps): JSX.Element {
   const { t } = useI18n();
@@ -81,7 +77,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const [visible, setVisible] = useState(TEAM_LIST_PAGE);
   const listRef = useRef<HTMLUListElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const now = useClock(CLOCK_TICK_MS);
+  const statusId = useId();
 
   const modelByTask = useMissionModelIndex(props.missionId);
   const awaitingIds = useMemo(() => taskKeySet(awaitingKey), [awaitingKey]);
@@ -91,26 +87,37 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const hostWait = useHostWaitText(missionState === "running" && tasks.some((task) => task.state === "ready"));
 
   const needle = searchTerm(props.search);
+  // 모델 인덱스가 교체돼도 작업과 모델이 같은 행의 검색 문자열은 재사용한다.
+  const searchText = useMemo(() => {
+    const cache = new WeakMap<Task, { model: string; text: string }>();
+    return (task: Task, model: string) => {
+      const cached = cache.get(task);
+      if (cached?.model === model) return cached.text;
+      const text = fold([task.title, task.role ?? "", roleLabel(t, task.role), model].join(" "));
+      cache.set(task, { model, text });
+      return text;
+    };
+  }, [t]);
   const filtered = useMemo(() => {
+    const words = needle.split(/\s+/);
     return tasks.filter((task) => {
       const matches = props.filter === "awaiting" ? awaitingIds.has(task.id) : taskMatchesFilter(task.state, props.filter);
       if (!matches) return false;
       if (needle.length === 0) return true;
-      const model = modelByTask[task.id] ?? "";
-      const role = task.role ?? "";
-      return (
-        fold(task.title).includes(needle) ||
-        fold(role).includes(needle) ||
-        fold(roleLabel(t, task.role)).includes(needle) ||
-        fold(model).includes(needle)
-      );
+      const fields = searchText(task, modelByTask[task.id] ?? "");
+      return words.every(word => fields.includes(word));
     });
-  }, [tasks, props.filter, needle, modelByTask, awaitingIds, t]);
+  }, [tasks, props.filter, needle, searchText, modelByTask, awaitingIds]);
 
   // 선택한 할 일(자동 선택·결정·대화 링크)이 펼친 행 밖이면 그 행까지 펼친다 — "더 보기" 뒤에 숨어 선택 표시가 안 보였다.
   const selectedIndex = props.selectedTaskId === null ? -1 : filtered.findIndex((task) => task.id === props.selectedTaskId);
   if (selectedIndex >= visible) setVisible(selectedIndex + 1);
   const rows = filtered.slice(0, visible);
+  const expand = () => setVisible(v => v + TEAM_LIST_PAGE);
+  const resetPage = () => {
+    setVisible(TEAM_LIST_PAGE);
+    if (listRef.current) listRef.current.scrollTop = 0;
+  };
 
   // keyboard: arrow로 선택 이동, Home/End는 첫·마지막 행(알림 패널·셸 선택기와 같다), Enter는 선택(이미 button이 처리), Escape 닫기.
   const onKeyDown = (event: React.KeyboardEvent) => {
@@ -120,16 +127,21 @@ export function TeamList(props: TeamListProps): JSX.Element {
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    const index = rows.findIndex((task) => task.id === props.selectedTaskId);
+    // Tab으로 행이나 행 안의 보조 단추에 이동해도 선택은 그대로일 수 있다.
+    const focusedId = (event.target as Element).closest(".mission-team-row-wrap")
+      ?.querySelector<HTMLElement>("[data-task-id]")?.dataset.taskId;
+    const index = rows.findIndex((task) => task.id === (focusedId ?? props.selectedTaskId));
     const delta = event.key === "ArrowDown" ? 1 : -1;
     const next = rows.length === 0 ? -1
       : event.key === "Home" ? 0
         : event.key === "End" ? rows.length - 1
-          : Math.min(rows.length - 1, Math.max(0, index + delta));
-    if (next >= 0 && rows[next]) {
-      props.onSelectTask(rows[next].id);
+          : Math.min(filtered.length - 1, Math.max(0, index + delta));
+    if (next >= 0 && filtered[next]) {
+      // 다음 묶음으로 넘어갈 때 초점을 받을 행을 먼저 렌더링한다.
+      if (next === rows.length) flushSync(expand);
+      if (!props.focusOnlyOnMove) props.onSelectTask(filtered[next].id);
       const node = listRef.current?.querySelector<HTMLButtonElement>(
-        `[data-task-id="${rows[next].id}"]`,
+        `[data-task-id="${filtered[next].id}"]`,
       );
       node?.focus();
     }
@@ -156,7 +168,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
               data-testid={`filter-${filter}`}
               onClick={() => {
                 props.onFilterChange(filter);
-                if (filter !== props.filter) setVisible(TEAM_LIST_PAGE);
+                if (filter !== props.filter) resetPage();
               }}
             >
               {t(`missions.team.filter.${filter}`)}
@@ -169,28 +181,41 @@ export function TeamList(props: TeamListProps): JSX.Element {
           className="mission-team-search"
           placeholder={t("missions.team.searchPlaceholder")}
           aria-label={t("missions.team.searchLabel")}
+          aria-describedby={rows.length === 0 ? statusId : undefined}
           value={props.search}
           data-testid="team-search"
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !props.search || event.defaultPrevented ||
+                event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            event.preventDefault();
+            if (event.repeat) return;
+            props.onSearchChange("");
+            resetPage();
+          }}
           onChange={(e) => {
             const search = e.currentTarget.value;
             props.onSearchChange(search);
-            if (searchTerm(search) !== needle) setVisible(TEAM_LIST_PAGE);
+            if (searchTerm(search) !== needle) resetPage();
           }}
         />
       </header>
-      {rows.length === 0 ? (
-        <p className="mission-team-empty muted">
-          {tasks.length === 0 ? t("missions.team.empty") : <>
-            {t("missions.team.noMatch")}{" "}
-            <button type="button" onClick={() => {
+      <p className={rows.length === 0 ? "mission-team-empty muted" : "mission-sr-only"}>
+        <span id={statusId} role="status">
+          {rows.length === 0 && t(tasks.length === 0 ? "missions.team.empty" : "missions.team.noMatch")}
+        </span>
+        {rows.length === 0 && tasks.length > 0 && <>{" "}
+          <button type="button" onClick={() => {
+            // 초점이 돌아갈 때 이전 검색어와 결과 없음 안내가 읽히지 않도록 한다.
+            flushSync(() => {
               props.onSearchChange("");
               props.onFilterChange("all");
-              setVisible(TEAM_LIST_PAGE);
-              searchRef.current?.focus();
-            }}>{t("missions.team.resetFilters")}</button>
-          </>}
-        </p>
-      ) : (
+              resetPage();
+            });
+            searchRef.current?.focus();
+          }}>{t("missions.team.resetFilters")}</button>
+        </>}
+      </p>
+      {rows.length > 0 && (
         <ul
           className="mission-team-list"
           ref={listRef}
@@ -207,8 +232,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
               missionPaused={missionPaused}
               hostWait={hostWait}
               maxAttempts={maxAttempts}
-              now={now}
-              taskById={taskById}
+              taskById={task.state === "blocked" && task.blocked_code === "dependency_failed" ? taskById : NO_DEPENDENCIES}
               onSelect={props.onSelectTask}
             />
           ))}
@@ -218,7 +242,12 @@ export function TeamList(props: TeamListProps): JSX.Element {
         <button
           type="button"
           className="mission-team-more"
-          onClick={() => setVisible((v) => v + TEAM_LIST_PAGE)}
+          onClick={event => {
+            if (event.detail !== 0) return expand();
+            // 키보드로 펼치면 더 보기 단추가 사라져도 첫 추가 행에서 탐색을 이어 간다.
+            flushSync(expand);
+            listRef.current?.children[rows.length]?.querySelector<HTMLButtonElement>(".mission-team-row")?.focus();
+          }}
           data-testid="team-more"
         >
           {t("missions.team.more")}
@@ -239,7 +268,6 @@ const TeamRow = memo(function TeamRow(props: {
   /** 호스트 용량 대기 사유 문구 — 호스트가 붙잡지 않았으면 null. */
   hostWait: string | null;
   maxAttempts: number | null;
-  now: number;
   taskById: ReadonlyMap<string, Task>;
   onSelect: (taskId: string) => void;
 }): JSX.Element {
@@ -300,8 +328,8 @@ const TeamRow = memo(function TeamRow(props: {
             {props.missionPaused ? t("missions.team.pausedReady") : props.hostWait ?? t("missions.team.readyReason")}
           </span>
         ) : null}
-        {task.state === "running" && primaryRun ? (
-          <RunningActivity run={primaryRun} now={props.now} />
+        {task.state === "running" && primaryRun && liveRunState ? (
+          <RunningActivity run={primaryRun} />
         ) : null}
         {task.state === "failed" && task.attempt_count > 0 && props.maxAttempts !== null ? (
           <span className="muted" data-testid="retry-left">
@@ -312,6 +340,7 @@ const TeamRow = memo(function TeamRow(props: {
           <button
             type="button"
             className="mission-team-history-toggle"
+            aria-label={`${t("missions.team.attemptHistory")} · ${task.title}`}
             aria-expanded={historyOpen}
             onClick={() => setHistoryOpen(!historyOpen)}
             data-testid="attempt-toggle"
@@ -322,6 +351,7 @@ const TeamRow = memo(function TeamRow(props: {
       </div>
       {historyOpen && showHistory ? (
         <ul className="mission-attempt-list" data-testid="attempt-list">
+          {runs.length === 0 && <li><span role="status">{t("missions.team.emptyAttempts")}</span></li>}
           {runs.map((run) => (
             <li key={run.id} className={`run-state-${run.state}`}>
               <span aria-hidden="true">
@@ -393,13 +423,15 @@ function elapsedLabel(t: (key: string, params?: Record<string, string | number>)
  * 실행 중 표시: 마지막 활동이 3분 이상 없을 때만 `상태 확인 중`, 그 전에는
  * `실행 중 · {경과}`. 시작 전 실행(준비·시작 중)은 상태 문구가 이미 말해 준다.
  */
-function RunningActivity(props: { run: Run; now: number }): JSX.Element | null {
+export function RunningActivity(props: { run: Run }): JSX.Element | null {
   const { t } = useI18n();
   const run = props.run;
-  if (!LIVE_STATES.includes(run.state)) return null;
+  // 경과 표시만 공유 시계를 구독해 갱신 때마다 펼쳐진 목록 전체를 다시 그리지 않는다.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => subscribeActivityClock(() => setNow(Date.now())), []);
   const lastSeen = run.last_activity_at ?? run.started_at;
   const lastSeenMs = lastSeen ? Date.parse(lastSeen) : Number.NaN;
-  const idleMs = Number.isNaN(lastSeenMs) ? null : props.now - lastSeenMs;
+  const idleMs = Number.isNaN(lastSeenMs) ? null : now - lastSeenMs;
   if (idleMs !== null && idleMs >= STALE_ACTIVITY_MS) {
     return (
       <span className="muted" data-testid="running-activity" data-stale="true">
@@ -412,15 +444,18 @@ function RunningActivity(props: { run: Run; now: number }): JSX.Element | null {
   if (Number.isNaN(startedMs)) return null;
   return (
     <span className="muted" data-testid="running-activity" data-stale="false">
-      {t("missions.team.runningFor", { elapsed: elapsedLabel(t, props.now - startedMs) })}
+      {t("missions.team.runningFor", { elapsed: elapsedLabel(t, now - startedMs) })}
     </span>
   );
 }
 
 /** task별 model 문자열 인덱스 — 대표 실행의 요청/관측 모델(검색용). */
 function useMissionModelIndex(missionId: string): Record<string, string> {
-  return useMissionStore(
-    useShallow((s) => {
+  const selectModels = useMemo(() => {
+    // 동기화 알림만 바뀐 경우 작업과 실행은 같은 스냅샷이다.
+    let cached: Pick<MissionStoreState, "tasks" | "runs"> & { index: Record<string, string> } | undefined;
+    return (s: MissionStoreState) => {
+      if (cached && cached.tasks === s.tasks && cached.runs === s.runs) return cached.index;
       const index: Record<string, string> = {};
       for (const task of selectTaskList(s, missionId)) {
         const run = selectPrimaryRun(s, task);
@@ -428,7 +463,9 @@ function useMissionModelIndex(missionId: string): Record<string, string> {
         const model = run.observed_model ?? run.requested_model ?? run.binding_snapshot?.model_id ?? null;
         if (model) index[task.id] = model;
       }
+      cached = { tasks: s.tasks, runs: s.runs, index };
       return index;
-    }),
-  );
+    };
+  }, [missionId]);
+  return useMissionStore(useShallow(selectModels));
 }

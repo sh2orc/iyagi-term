@@ -375,9 +375,8 @@ impl GuardController {
             } else {
                 record.over_since_ms = None;
                 // 자동 재개(기본 off): 한도 아래로 충분히 오래 조용하고
-                // 호스트가 회복 구간이면 스스로 돌아온다. 메모리 사유로 얼린
-                // 것은 메모리도 NORMAL이어야 한다(CPU만 회복됐다고 풀면 곧장
-                // 다시 압력이다). 여기도 같은 백오프·unsupported 가드를 지난다.
+                // 호스트가 회복 구간이면 스스로 돌아온다. 메모리 사유는 아래
+                // 순차 재개 경로에서만 처리해 여유 검사와 재개 간격을 지킨다.
                 if self.policy.auto_resume {
                     let eligible = match &record.state {
                         GuardState::Suspended {
@@ -389,11 +388,14 @@ impl GuardController {
                             let quiet_for = now_ms.saturating_sub(since_ms.get());
                             let host_recovered = cpu_level == PressureLevel::Normal
                                 || cpu_recovery_used_percent.is_some_and(|used| used < 60.0);
-                            let memory_ok = !matches!(
+                            let memory_suspension = matches!(
                                 reason,
                                 GuardReason::MemoryLimit | GuardReason::HostMemoryPressure
-                            ) || mem_level == PressureLevel::Normal;
-                            !*manual && quiet_for >= 10 * 60_000 && host_recovered && memory_ok
+                            );
+                            !*manual
+                                && quiet_for >= 10 * 60_000
+                                && host_recovered
+                                && !memory_suspension
                         }
                         GuardState::None => false,
                     };
@@ -1708,6 +1710,51 @@ mod tests {
         assert!(
             matches!(ops.as_slice(), [GuardOp::Resume { .. }]),
             "{ops:?}"
+        );
+    }
+
+    #[test]
+    fn long_memory_suspensions_still_need_headroom_and_staggered_resumes() {
+        let mut p = policy();
+        p.auto_resume = true;
+        let mut guard = GuardController::new(p);
+        let live = [usage(None, Some(3 * GIB)), usage(None, Some(3 * GIB))];
+        let normal = PressureLevel::Normal;
+        guard.plan(0, normal, PressureLevel::Warning, &[], &live, None);
+        record_pressure_suspend(&mut guard, &live[0], 0);
+        let limit = GuardOp::Suspend {
+            workload_id: live[1].workload_id.clone(),
+            reason: GuardReason::MemoryLimit,
+        };
+        assert!(guard.record(&limit, &ok_outcome(), 1));
+
+        let now = 11 * 60_000;
+        guard.set_host_headroom(Some(GIB as i64));
+        let ops = guard.plan(now, normal, normal, &[], &live, None);
+        assert!(
+            ops.is_empty(),
+            "insufficient memory for either task: {ops:?}"
+        );
+
+        guard.set_host_headroom(Some(8 * GIB as i64));
+        let ops = guard.plan(now + 1, normal, normal, &[], &live, None);
+        assert!(
+            matches!(ops.as_slice(), [GuardOp::Resume { workload_id }] if workload_id == &live[1].workload_id)
+        );
+        assert!(guard.record(&ops[0], &ok_outcome(), now + 1));
+        assert!(guard
+            .plan(now + 2, normal, normal, &[], &live, None)
+            .is_empty());
+        let ops = guard.plan(
+            now + 1 + PRESSURE_RESUME_INTERVAL_MS,
+            normal,
+            normal,
+            &[],
+            &live,
+            None,
+        );
+        assert!(
+            matches!(ops.as_slice(), [GuardOp::Resume { workload_id }] if workload_id == &live[0].workload_id)
         );
     }
 

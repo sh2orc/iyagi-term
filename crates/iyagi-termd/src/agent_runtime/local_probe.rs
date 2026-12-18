@@ -137,6 +137,7 @@ pub fn run(
         RuntimeKind::Codex => codex_probe(program, &binding.model_id, env, deadline, true),
         RuntimeKind::Claude => claude_probe(program, deadline),
         RuntimeKind::Opencode => opencode_probe(binding, program, version, env, deadline),
+        RuntimeKind::Gemini => gemini_probe(program, deadline),
         RuntimeKind::Fake => empty_report(),
     }
 }
@@ -155,6 +156,7 @@ pub fn run_cheap(
     match runtime {
         RuntimeKind::Codex => Some(codex_probe(program, model_id, env, deadline, false)),
         RuntimeKind::Claude => Some(claude_probe(program, deadline)),
+        RuntimeKind::Gemini => Some(gemini_probe(program, deadline)),
         RuntimeKind::Opencode | RuntimeKind::Fake => None,
     }
 }
@@ -241,6 +243,14 @@ pub fn capabilities(runtime: RuntimeKind, report: &LocalProbeReport) -> RuntimeC
                 capabilities.model_listing = proven();
             }
         }
+        RuntimeKind::Gemini => {
+            // Help proves only that the switches exist. An incompatible CLI
+            // must not become launchable even with experimental consent.
+            if report.failures.iter().any(|s| s.starts_with(FLAG_MISSING)) {
+                capabilities.events = disproven();
+                capabilities.structured_result = disproven();
+            }
+        }
         RuntimeKind::Fake => {}
     }
     capabilities
@@ -292,10 +302,14 @@ fn step_timeout(deadline: Instant) -> Duration {
 /// passes must be advertised; the ones that are not become fixed
 /// `flag_missing:<flag>` slugs (never a copy of the CLI's own text).
 pub fn claude_help_report(help_text: &str) -> LocalProbeReport {
+    help_report(help_text, &CLAUDE_FLAGS)
+}
+
+fn help_report(help_text: &str, flags: &[&str]) -> LocalProbeReport {
     if help_text.trim().is_empty() {
         return failed_report(FAIL_HELP_UNAVAILABLE);
     }
-    let missing: Vec<&str> = CLAUDE_FLAGS
+    let missing: Vec<&str> = flags
         .iter()
         .copied()
         .filter(|flag| !advertises(help_text, flag))
@@ -327,6 +341,15 @@ fn advertises(help_text: &str, flag: &str) -> bool {
         from = start + 1;
     }
     false
+}
+
+const GEMINI_FLAGS: [&str; 4] = ["--prompt", "--model", "--output-format", "--approval-mode"];
+
+fn gemini_probe(program: &str, deadline: Instant) -> LocalProbeReport {
+    match installation::capture_stdout(program, &["--help"], HELP_LIMIT, step_timeout(deadline)) {
+        Ok(help) => help_report(&help, &GEMINI_FLAGS),
+        Err(_) => failed_report(FAIL_HELP_UNAVAILABLE),
+    }
 }
 
 fn claude_probe(program: &str, deadline: Instant) -> LocalProbeReport {
@@ -1118,6 +1141,22 @@ mod tests {
 
     fn codex_caps(report: &LocalProbeReport) -> RuntimeCapabilities {
         capabilities(RuntimeKind::Codex, report)
+    }
+
+    #[test]
+    fn gemini_help_checks_switches_without_granting_roles() {
+        let report = help_report(&GEMINI_FLAGS.join(" "), &GEMINI_FLAGS);
+        assert!(report.protocol_ok);
+        assert_eq!(capabilities(RuntimeKind::Gemini, &report), unclaimed());
+        let incompatible = help_report("--model --prompt --output-format", &GEMINI_FLAGS);
+        assert!(!incompatible.protocol_ok);
+        assert_eq!(
+            capabilities(RuntimeKind::Gemini, &incompatible)
+                .events
+                .reason_code
+                .as_deref(),
+            Some(LOCAL_PROBE_FAILED)
+        );
     }
 
     #[test]

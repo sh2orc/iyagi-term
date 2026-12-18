@@ -7,8 +7,11 @@
  */
 
 import type { MessageDelivery } from "../../generated/MessageDelivery";
+import type { Mission } from "../../generated/Mission";
 import type { MissionState } from "../../generated/MissionState";
 import type { Phase } from "../../generated/Phase";
+import type { RuntimeKind } from "../../generated/RuntimeKind";
+import type { Run } from "../../generated/Run";
 import type { RunState } from "../../generated/RunState";
 import type { TaskState } from "../../generated/TaskState";
 import type { VerificationStatus } from "../../generated/VerificationStatus";
@@ -17,17 +20,42 @@ import type { DecisionOption } from "../../generated/DecisionOption";
 import type { FindingSeverity } from "../../generated/FindingSeverity";
 import type { Role } from "../../generated/Role";
 import type { MessageParams } from "../../i18n";
+import { LIVE_RUN_STATES } from "./selectors";
 import type { TeamFilter } from "./uiStore";
 
+export const runtimeNames: Record<RuntimeKind, string> = {
+  codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", fake: "Fake",
+};
+
+export function primaryCliNames(mission: Pick<Mission, "role_bindings">, cliByBinding: ReadonlyMap<string, string> | null): string {
+  if (!cliByBinding) return "";
+  return [...new Set(mission.role_bindings
+    .map(binding => cliByBinding.get(binding.primary_binding_id)).filter(Boolean))].join(", ");
+}
+
+export function runCliNames(runs: readonly Run[], liveCount: number): string {
+  const names = new Set<string>();
+  for (const run of runs) {
+    if (liveCount && !LIVE_RUN_STATES.includes(run.state)) continue;
+    if (run.binding_snapshot) names.add(runtimeNames[run.binding_snapshot.runtime]);
+  }
+  return [...names].join(", ");
+}
+
 export interface TaskStatusDisplay {
-  /** i18n 키 — missions.taskStatus.* */
-  labelKey: string;
+  /** 할 일 또는 실행 상태의 i18n 키. */
+  labelKey: `missions.taskStatus.${Exclude<TaskState, "awaiting_input" | "awaiting_review"> | "awaitingInput" | "awaitingReview" | "starting"}`
+    | "missions.runState.stopping";
   /** 색 외 수단용 글리프(아이콘 역할). */
   glyph: string;
 }
 
 /** Task 상태 → 표시(05 §5 표). running은 Run 상태와 조합해 별도 키를 쓴다. */
 export function taskStatusDisplay(state: TaskState, liveRunState: RunState | null): TaskStatusDisplay {
+  // 중단 요청이 수락되면 실행이 종료되기 전에 할 일부터 cancelled가 된다.
+  if ((state === "running" || state === "cancelled") && liveRunState === "stopping") {
+    return { labelKey: RUN_STATE_KEYS.stopping, glyph: "◼" };
+  }
   if (state === "running" && liveRunState !== null) {
     if (liveRunState === "prepared" || liveRunState === "starting") {
       return { labelKey: "missions.taskStatus.starting", glyph: "◔" };
@@ -188,7 +216,7 @@ export function roleLabel(t: LabelTranslate, role: Role | string | null | undefi
   return key ? t(key) : role;
 }
 
-const RUN_STATE_KEYS: Record<RunState, string> = {
+const RUN_STATE_KEYS = {
   prepared: "missions.runState.prepared",
   starting: "missions.runState.starting",
   running: "missions.runState.running",
@@ -199,7 +227,7 @@ const RUN_STATE_KEYS: Record<RunState, string> = {
   cancelled: "missions.runState.cancelled",
   interrupted: "missions.runState.interrupted",
   unknown: "missions.runState.unknown",
-};
+} as const satisfies Record<RunState, string>;
 
 /** 실행 상태 → 사람 문구. */
 export function runStateLabel(t: LabelTranslate, state: RunState | string): string {

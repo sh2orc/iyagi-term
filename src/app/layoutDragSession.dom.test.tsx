@@ -59,7 +59,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("화면이 숨겨지면 진행 중인 끌기를 취소하고 다시 돌아온 뒤 놓아도 배치를 바꾸지 않는다", () => {
+it.each(["blur", "visibilitychange"])("창을 벗어나 취소된 끌기는 돌아와서 놓아도 탭 클릭으로 처리하지 않는다 (%s)", async event => {
   const { tab } = mountTabBar();
   const applyLayoutDrop = vi.fn(() => true);
   const focusPaneTerminal = vi.fn();
@@ -74,12 +74,20 @@ it("화면이 숨겨지면 진행 중인 끌기를 취소하고 다시 돌아온
     expect(document.body.classList.contains("layout-dragging")).toBe(true);
     expect(useLayoutDragStore.getState().view).not.toBeNull();
 
-    hidden.mockReturnValue(true);
-    document.dispatchEvent(new Event("visibilitychange"));
+    if (event === "blur") {
+      window.dispatchEvent(new Event("blur"));
+    } else {
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
     expect(document.body.classList.contains("layout-dragging")).toBe(false);
     expect(useLayoutDragStore.getState().view).toBeNull();
-    hidden.mockReturnValue(false);
-    document.dispatchEvent(new Event("visibilitychange"));
+    if (event === "blur") {
+      window.dispatchEvent(new Event("focus"));
+    } else {
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
     window.dispatchEvent(pointer("pointerup", 455, 20));
     const click = new MouseEvent("click", { bubbles: true, cancelable: true });
     tab.dispatchEvent(click);
@@ -87,6 +95,10 @@ it("화면이 숨겨지면 진행 중인 끌기를 취소하고 다시 돌아온
     expect(applyLayoutDrop).not.toHaveBeenCalled();
     expect(click.defaultPrevented).toBe(true);
     expect(focusPaneTerminal).not.toHaveBeenCalled();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const nextClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+    tab.dispatchEvent(nextClick);
+    expect(nextClick.defaultPrevented).toBe(false);
   } finally {
     hidden.mockRestore();
   }

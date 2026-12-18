@@ -22,6 +22,7 @@
    컨트롤은 바깥 링이 잘려 Chrome 기본 링보다 덜 보였다 — 안쪽에 그린다. 사용량 단추는 한 단계 안쪽에 있어도
    28px 높이의 상태 표시줄에 잘리므로 같은 안쪽 링을 쓴다. 탭 안 닫기 단추는 바깥 링이 들어맞는다. */
 :where(.tab-bar, .resource-strip, .tab-list) > :where(:focus-visible),
+:where(.pane-header) > :where(button:focus-visible),
 :where(.strip-subscription-button):where(:focus-visible) {
   outline-offset: -2px;
 }

@@ -1,0 +1,4 @@
+/* 결과로 초점을 옮겨도 검색란의 경계를 구분할 수 있게 한다. */
+.command-palette > .palette-input:not(:focus) {
+  border-color: var(--fg-muted);
+}

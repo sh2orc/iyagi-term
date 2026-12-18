@@ -160,7 +160,24 @@ fn scheduled_rounds_call_only_for_terminals_turned_on_with_new_output_within_the
     let record = |id: &SessionId| state.summary.list(state, Some(vec![id.clone()])).remove(0);
     let round = || state.summary.run_round(state, || false);
 
+    // A failed opt-in must not expose this terminal to later scheduled rounds.
+    let blocked = dir
+        .path()
+        .join("summaries")
+        .join(format!("{left_off}.json"));
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(state
+        .summary
+        .set_enabled(state, left_off.clone(), true)
+        .is_err());
+    std::fs::remove_dir(&blocked).unwrap();
     round();
+    assert!(!requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|body| body.contains("bravo")));
+    assert!(!record(&left_off).enabled);
     assert_eq!(
         calls(),
         1,
@@ -208,6 +225,12 @@ fn scheduled_rounds_call_only_for_terminals_turned_on_with_new_output_within_the
     round();
     assert_eq!(calls(), 2);
     assert!(requests.lock().unwrap()[1].contains("charlie"));
+    for request in requests.lock().unwrap().iter() {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["max_tokens"], 4096);
+        assert!(body.get("max_completion_tokens").is_none());
+    }
     assert_eq!(record(&chosen).summary, "round 2");
 
     actor
@@ -240,10 +263,35 @@ fn scheduled_rounds_call_only_for_terminals_turned_on_with_new_output_within_the
         .starts_with("summary storage failed"));
 
     assert!(
-        state.summary.run_now(state, left_off).is_err(),
+        state.summary.run_now(state, left_off.clone()).is_err(),
         "a terminal left off is never summarized"
     );
     assert_eq!(calls(), 2);
+
+    // The failed reservation sent nothing. Recovery should leave one call, not zero or three.
+    std::fs::remove_dir(&budget).unwrap();
+    round();
+    assert_eq!(
+        calls(),
+        3,
+        "the final slot is available after storage recovers"
+    );
+    assert!(requests.lock().unwrap()[2].contains("delta"));
+    assert_eq!(record(&chosen).error, None);
+    actor.write_input("summary-round-echo", b"echo\n").unwrap();
+    wait_until("echo", || record(&chosen).stale);
+    round();
+    assert_eq!(calls(), 3);
+    assert_eq!(
+        record(&chosen).error.as_deref(),
+        Some("hourly summary call limit reached")
+    );
+
+    state
+        .summary
+        .set_enabled(state, left_off.clone(), true)
+        .unwrap();
+    assert!(record(&left_off).enabled);
 
     orchestrator::stop_all_workloads(state);
     let _ = daemon.state.shutdown.send(true);

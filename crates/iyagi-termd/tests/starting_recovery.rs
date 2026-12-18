@@ -156,7 +156,9 @@ fn strand(data_dir: &Path, effect_dir: &Path, tag: &str) -> Stranded {
     );
     wait_log(data_dir, FAILED_PICK, &workload, 1, Duration::from_secs(20));
 
-    assert_eq!(summary(&mut control, &workload)["state"], "QUEUED");
+    let pending = summary(&mut control, &workload);
+    assert_eq!(pending["state"], "QUEUED");
+    assert_eq!(pending["last_error_code"], "STARTING_RECOVERY_PENDING");
     assert!(
         !in_queue(&mut control, &workload),
         "a picked launch is not queued again"
@@ -225,7 +227,9 @@ fn the_scheduler_loop_interrupts_a_stranded_start_once_storage_recovers() {
         2,
         Duration::from_secs(15),
     );
-    assert_eq!(summary(&mut control, &workload)["state"], "QUEUED");
+    let pending = summary(&mut control, &workload);
+    assert_eq!(pending["state"], "QUEUED");
+    assert_eq!(pending["last_error_code"], "STARTING_RECOVERY_PENDING");
     assert!(!in_queue(&mut control, &workload));
     assert_eq!(stored(&db, &workload), ("QUEUED".into(), None, None));
     let replay = control
@@ -327,6 +331,7 @@ fn a_cancel_before_storage_recovers_is_never_overwritten() {
     // Past the 5 s retry deadline the marker is dropped without a write.
     std::thread::sleep(Duration::from_millis(6_500));
     let after = summary(&mut control, &workload);
+    assert_ne!(after["last_error_code"], "STARTING_RECOVERY_PENDING");
     assert_eq!(
         (&after["state"], &after["cancel_requested"]),
         (&json!("CANCELLED"), &json!(true)),
@@ -442,6 +447,10 @@ fn a_directly_admitted_start_that_cannot_be_recorded_never_runs() {
         .expect("replay");
     assert_eq!(replay["state"], "QUEUED", "{replay}");
     let workload = replay["workload_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        summary(&mut control, &workload)["last_error_code"],
+        "STARTING_RECOVERY_PENDING"
+    );
     assert!(!in_queue(&mut control, &workload));
     assert_eq!(stored(&db, &workload), ("QUEUED".into(), None, None));
 

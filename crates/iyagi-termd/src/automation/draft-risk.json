@@ -6,6 +6,6 @@
   "history": "(?:^|[ ;&|()`/<>])git +(?:[^ ;&|()`]+ +)*(?:reset +[^;&|()`]*--hard|clean +[^;&|()`]*(?:-[a-z]*f[a-z]*|--force))(?:[ ;&|()`<>]|$)",
   "terminate": "(?:^|[ ;&|()`/<>])(?:killall|pkill|shutdown|reboot)(?:[ ;&|()`<>]|$)",
   "overwrite": "(?:^| )>>? *(?:/|\\.{1,2}/|~/|[a-z0-9_.-])|\\b(?:sed +[^;]*-i|perl +[^;]*-pi)\\b",
-  "publish": "\\b(?:git +push|docker +push|(?:npm|pnpm|yarn) +run +deploy|(?:netlify|flyctl|fly|serverless|sls) +deploy|vercel +(?:--prod|deploy)|kubectl +(?:apply|delete|replace)|terraform +(?:apply|destroy)|pulumi +up|helm +(?:upgrade|install))\\b",
+  "publish": "\\b(?:git +(?:-c +[^ ;&|()`]+ +)*push|docker +push|(?:npm|pnpm|yarn) +run +deploy|(?:netlify|flyctl|fly|serverless|sls) +deploy|vercel +(?:--prod|deploy)|kubectl +(?:apply|delete|replace)|terraform +(?:apply|destroy)|pulumi +up|helm +(?:upgrade|install))\\b",
   "database": "\\b(?:drop +table|truncate +table|delete +from)\\b"
 }

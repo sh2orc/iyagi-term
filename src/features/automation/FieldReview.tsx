@@ -4,19 +4,25 @@ import type { AutomationFieldReport as Report } from "../../generated/Automation
 import type { AutomationFieldAction } from "../../generated/AutomationFieldAction";
 import { useI18n } from "../../i18n";
 import { auditText } from "./auditMask";
+import { reportError } from "./fieldReport";
+import { handleReviewTextKey } from "./reviewTextKeys";
 import { beginFieldMutation, refreshReviewIfCurrent } from "./automationStore";
 import type { AutomationPageClient } from "./AutomationPage";
 
 export type FieldEdit = { line: number; text: string };
+// null은 제외한 줄이다. 이전 검증 결과나 승인 정보는 새 제안에 넘기지 않는다.
+export type FieldSnapshot = { lines: (string | null)[]; submit: boolean };
 
-export function PreviousFieldEdits({ edits, hint, hintId }: { edits: FieldEdit[]; hint: string; hintId?: string }) {
+export function PreviousFieldEdits({ edits, hint, hintId, firstEditRef }: {
+  edits: FieldEdit[]; hint: string; hintId?: string; firstEditRef?: React.Ref<HTMLTextAreaElement>;
+}) {
   const { t } = useI18n();
   return <fieldset>
     <legend>{t("automation.fields.previous")}</legend>
     <div id={hintId} role="status">{hint}</div>
-    {edits.map(edit => <label className="automation-field-edit" key={edit.line}>
+    {edits.map((edit, index) => <label className="automation-field-edit" key={edit.line}>
       {t("automation.fields.previousLine", { n: edit.line })}
-      <textarea rows={2} readOnly value={edit.text} spellCheck={false} autoComplete="off" />
+      <textarea ref={index === 0 ? firstEditRef : undefined} rows={2} readOnly value={edit.text} spellCheck={false} autoComplete="off" />
     </label>)}
   </fieldset>;
 }
@@ -32,13 +38,16 @@ type Props = {
   text: string;
   submit: boolean;
   applied: boolean;
+  applying?: boolean;
   awaitingReview: boolean;
   reviewTextId: string;
   disabled: boolean;
   open: boolean;
   onOpen: (open: boolean) => void;
   previousEdits?: FieldEdit[];
-  onModified: (modified: boolean, edits: FieldEdit[]) => void;
+  initialDraft?: FieldSnapshot;
+  previous?: FieldSnapshot;
+  onModified: (modified: boolean, edits: FieldEdit[], previous?: FieldSnapshot) => void;
   onFocusIssue: (control: HTMLElement | null) => void;
   scrollControl: (control: HTMLElement, mode: "if-needed") => void;
   onMutation: (phase: "pending" | "failed") => void;
@@ -77,49 +86,9 @@ function maskSplitSecrets(lines: string[], choices: Choice[]): Choice[] {
     ? { kind: "edit", text: "[redacted]" } : choice);
 }
 
-// RPC에서 오류 없음은 명시적인 null이다. 누락된 값이나 false를 성공으로 해석하지 않는다.
-const reportIssues = new Set<Report["issue"]>([
-  null, "empty", "format", "length", "sensitive", "trigger", "submit", "policy",
-]);
-
 type ReviewError =
   | { kind: "failure" | "policyChanged" | "mismatch" | "stale"; row?: number }
   | { kind: "editConflict"; rows: number[]; submit: boolean; duringPreview: boolean };
-
-// 오류 응답도 편집값을 바꾸거나 화면에 표시하기 전에 검사한다. 복원 원본은 데몬에만 있다.
-function reportError(result: Report, selection?: { lines: string[]; choices: Choice[]; submit: boolean }): ReviewError | undefined {
-  const mismatch: ReviewError = { kind: "mismatch" };
-  if (!result || !reportIssues.has(result.issue) || !Array.isArray(result.rows) ||
-    result.rows.length > 32 || typeof result.submit !== "boolean" ||
-    !Number.isSafeInteger(result.bytes) || result.bytes < 0 ||
-    !Number.isSafeInteger(result.limit) || result.limit <= 0 || typeof result.confirmation !== "boolean") return mismatch;
-  if (selection && (result.submit !== selection.submit || result.rows.length > selection.choices.length)) return mismatch;
-  const encoder = new TextEncoder();
-  const selected: string[] = [];
-  let firstIssue: Report["issue"] = null;
-  const count = selection ? selection.choices.length : result.rows.length;
-  if (!count) return mismatch;
-  for (let i = 0; i < count; i++) {
-    const row = result.rows[i];
-    if (!row || !reportIssues.has(row.issue) || !Number.isSafeInteger(row.bytes) || row.bytes < 0 ||
-      !Number.isInteger(row.confidence) || row.confidence < 0 || row.confidence > 100 ||
-      !Number.isSafeInteger(row.accepted) || row.accepted < 0 ||
-      !Number.isSafeInteger(row.misses) || row.misses < 0) return { ...mismatch, row: i };
-    firstIssue ??= row.issue;
-    if (!selection) continue;
-    const choice = selection.choices[i]!;
-    const value = choice.kind === "reject" ? "" : choice.kind === "edit" ? choice.text : selection.lines[i]!;
-    if (row.bytes !== encoder.encode(value).length ||
-      (choice.kind === "edit" && !value.trim() && row.issue === null)) return { ...mismatch, row: i };
-    if (choice.kind !== "reject") selected.push(value);
-  }
-  // 개별 오류가 있으면 데몬은 첫 오류를 보고한다. 합계 한도 등은 전체 오류만 있을 수 있다.
-  if (firstIssue !== null && result.issue !== firstIssue) return mismatch;
-  const text = selection ? selected.join("\n") : result.text;
-  if (typeof text === "string" && result.bytes !== encoder.encode(text).length) return mismatch;
-  if (result.issue !== null) return result.text === null ? undefined : mismatch;
-  if (typeof text !== "string" || !text.trim() || result.bytes > result.limit || result.text !== text) return mismatch;
-}
 
 // The daemon joins only retained lines with a one-byte LF, even after an empty line.
 function firstOverLimit(report: Report, choices: Choice[]) {
@@ -136,6 +105,43 @@ function firstOverLimit(report: Report, choices: Choice[]) {
   return -1;
 }
 
+function ProposalSelection({ lines, previous, disabled, onSelect }: {
+  lines: string[];
+  previous: (string | null)[];
+  disabled: boolean;
+  onSelect: (choices: Choice[]) => void;
+}) {
+  const { t } = useI18n();
+  const id = useId();
+  const [selected, setSelected] = useState<number[]>([]);
+  // 선택은 새 검토본의 줄 번호에만 유효하다. 사라진 줄은 서버에 보낼 선택 칸이 없다.
+  if (previous.slice(lines.length).some(line => line !== null)) return <p>{t("automation.fields.shorter")}</p>;
+  const merged = maskSplitSecrets(lines, lines.map((line, i): Choice => {
+    const before = previous[i];
+    if (selected.includes(i) || before === line) return { kind: "accept" };
+    return before == null ? { kind: "reject" } : { kind: "edit", text: before };
+  }));
+  const sensitive = merged.some(masked);
+  return <fieldset disabled={disabled}>
+    <legend>{t("automation.fields.compareLines")}</legend>
+    <div>{t("automation.fields.selectHint")}</div>
+    {lines.map((line, i) => <div key={i}>
+      <label>
+        <input type="checkbox" checked={selected.includes(i)} aria-describedby={id + "-" + i}
+          onChange={event => setSelected(event.target.checked ? [...selected, i] : selected.filter(n => n !== i))} />
+        {t("automation.fields.selectLine", { n: i + 1 })}
+      </label>
+      <div id={id + "-" + i}>
+        <del>{previous[i] == null ? t("automation.fields.removed") : auditText(previous[i]) || t("automation.fields.blank")}</del>
+        {" → "}<ins>{auditText(line) || t("automation.fields.blank")}</ins>
+      </div>
+    </div>)}
+    {sensitive && <div role="alert">{t("automation.fields.sensitive")}</div>}
+    <button type="button" disabled={!selected.length || sensitive}
+      onClick={() => onSelect(merged)}>{t("automation.fields.useSelected")}</button>
+  </fieldset>;
+}
+
 // The parent remounts this editor when the proposal or its submission mode changes.
 export function FieldReview(props: Props) {
   const { t } = useI18n();
@@ -144,9 +150,14 @@ export function FieldReview(props: Props) {
   const split = useMemo(() => props.text.split("\n"), [props.text]);
   const lines = useMemo(() => split.length > 32 ? [props.text] : split, [split, props.text]);
   const [keepPrevious, setKeepPrevious] = useState(false);
+  const firstPreviousEdit = useRef<HTMLTextAreaElement>(null);
+  const previewSelection = useRef(false);
   const initial = () => lines.map((): Choice => ({ kind: "accept" }));
-  const [choices, setChoices] = useState(initial);
-  const [submit, setSubmit] = useState(props.submit);
+  const [choices, setChoices] = useState(() => props.initialDraft
+    ? props.initialDraft.lines.map((text, i): Choice => text === null ? { kind: "reject" }
+      : text === lines[i] ? { kind: "accept" } : { kind: "edit", text })
+    : initial());
+  const [submit, setSubmit] = useState(props.initialDraft?.submit ?? props.submit);
   const [history, setHistory] = useState<UndoStep[]>([]);
   const canceled = history.at(-1)?.kind === "cancel";
   const lastLineStep = new Map<number, number>();
@@ -209,6 +220,7 @@ export function FieldReview(props: Props) {
   const recoveryControl = recoveryChoice?.kind !== "edit" ? "choice"
     : recoveryChoice.text === "[redacted]" ? "reset" : "edit";
   const locked = props.disabled || busy;
+  const applying = pending === "apply" || !!props.applying;
   const undoLocked = props.disabled || (busy && pending !== "preview");
   const changed = choices.flatMap((choice, i) =>
     choice.kind === "accept" || (choice.kind === "edit" && choice.text === lines[i]) ? [] : [i]);
@@ -219,8 +231,13 @@ export function FieldReview(props: Props) {
     const edits = choices.flatMap((choice, i) =>
       choice.kind === "edit" && !masked(choice) && choice.text !== lines[i]
         ? [{ line: i + 1, text: choice.text }] : []);
-    props.onModified(modified, edits);
-  }, [props.open, modified, props.onModified, choices, lines]);
+    const previous = modified && !choices.some(masked) ? {
+      lines: choices.map((choice, i) =>
+        choice.kind === "reject" ? null : choice.kind === "edit" ? choice.text : lines[i]!),
+      submit,
+    } : undefined;
+    props.onModified(modified, edits, previous);
+  }, [props.open, modified, props.onModified, choices, lines, submit]);
   const confidence = useMemo(() => scores.map(score =>
     t("automation.fields.score", { score: score.confidence, yes: score.accepted, no: score.misses })), [scores, t]);
   function invalidate() {
@@ -235,16 +252,23 @@ export function FieldReview(props: Props) {
       setHistory([]);
     } else {
       // 취소는 기존 32단계를 보존한다. 원안을 다시 열어 새 편집을 시작하면 이전 분기를 버린다.
-      setHistory(prev => step.kind === "cancel" ? [...prev, step]
+      setHistory(prev => step.kind === "cancel" ? [...(canceled ? [] : prev), step]
         : [...(canceled ? [] : prev.slice(1 - undoLimit)), step]);
     }
   }
 
   function change(i: number, choice: Choice, input = false) {
     if (running.current?.action === "preview" && recoverChangedFields()) return;
-    const before = choices[i]!;
+    let before = choices[i]!;
+    // 선택 변경으로 다시 그리기 전에 다른 줄에서 input 이벤트 없이 고친 표시값도 보존한다.
+    const fields = !input && edited ? readFields() : undefined;
+    if (fields) {
+      if (before.kind === "edit" && fields.next[i]?.kind === "edit") before = maskSplitSecrets(lines, fields.next)[i]!;
+      const edits = fields.steps.filter(step => step.kind === "line" && step.index !== i);
+      if (edits.length) setHistory(prev => [...prev, ...edits].slice(-undoLimit));
+    }
     if (input && before.kind === "edit" && choice.kind === "edit" && before.text === choice.text) return;
-    const next = maskSplitSecrets(lines, choices.map((old, index) => index === i ? choice : old));
+    const next = maskSplitSecrets(lines, (fields?.next ?? choices).map((old, index) => index === i ? choice : old));
     // 입력이 원점으로 돌아오면 32단계 한도 때문에 밀려난 첫 항목까지 복원한다.
     const group = input && typing.current?.index === i ? typing.current : null;
     const last = history.at(-1);
@@ -273,14 +297,27 @@ export function FieldReview(props: Props) {
       const index = step.choices.findIndex(c => c.kind !== "accept");
       undoFocus.current = index < 0 && step.submit !== props.submit ? id + "-submit"
         : id + "-" + (Math.max(0, index) + 1) + "-choice";
-    } else if (step.kind === "submit") {
-      setSubmit(step.before);
-      undoFocus.current = id + "-submit";
     } else {
-      const next = maskSplitSecrets(lines, choices.map((c, i) => i === step.index ? step.before : c));
+      // 입력 이벤트 없이 바뀐 표시값을 보존하고 되돌릴 줄이나 Enter 설정만 이력으로 교체한다.
+      const fields = readFields();
+      let edits = fields.steps;
+      if (step.kind === "submit") {
+        setSubmit(step.before);
+        undoFocus.current = id + "-submit";
+        if (!fields.rows.length) return;
+      } else {
+        fields.next[step.index] = step.before;
+        edits = edits.filter(edit => edit.kind === "line" && edit.index !== step.index);
+        if (fields.nextSubmit !== submit) {
+          edits.push({ kind: "submit", before: submit });
+          setSubmit(fields.nextSubmit);
+        }
+        undoFocus.current = id + "-" + (step.index + 1) + "-choice";
+      }
+      const next = maskSplitSecrets(lines, fields.next);
+      if (edits.length) setHistory(prev => [...prev, ...edits].slice(-undoLimit));
       if (next.some(masked)) setHistory(prev => withoutMaskedLines(prev, next));
       setChoices(next);
-      undoFocus.current = id + "-" + (step.index + 1) + "-choice";
     }
   }
 
@@ -332,7 +369,7 @@ export function FieldReview(props: Props) {
   // 요청이 끝나면 비활성화로 옮겨 둔 초점을 원래 위치로 되돌린다. 스크롤 효과보다 먼저 돈다.
   useLayoutEffect(() => {
     if (!pending) resumeFocus();
-  }, [pending]);
+  }, [pending, error]);
 
   // 변경 목록이 버튼 위에 펼쳐져도 키보드 초점이 보이게 한다. 응답 전에 다른 곳으로
   // 이동했다면 현재 위치를 유지하고, 다음 동작인 적용으로 초점을 옮기지 않는다.
@@ -343,9 +380,17 @@ export function FieldReview(props: Props) {
     }
   }, [report, error, pending, props.scrollControl]);
 
+  function cancelComparison() {
+    setKeepPrevious(true);
+    toggle.current?.focus();
+  }
+
   function cancelEditing() {
-    if (props.awaitingReview || !discardPreview()) return;
-    if (!canceled && (edited || rejected || modeChanged || history.length)) {
+    if (applying || props.awaitingReview || !discardPreview()) return;
+    const { next, rows, nextSubmit } = readFields();
+    if (!sensitive && (rows.length || nextSubmit !== submit)) {
+      remember({ kind: "cancel", choices: maskSplitSecrets(lines, next), submit: nextSubmit });
+    } else if (!canceled && (edited || rejected || modeChanged || history.length)) {
       remember({ kind: "cancel", choices, submit });
     }
     typing.current = null;
@@ -362,7 +407,7 @@ export function FieldReview(props: Props) {
 
   // setRangeText 등은 input 이벤트 없이도 표시값을 바꾼다. 요청을 시작한 렌더의
   // choices와 submit을 기준으로 비교하고 달라진 값은 새 편집으로만 받아들인다.
-  function recoverChangedFields(): boolean {
+  function readFields() {
     const next = choices.slice();
     const rows: number[] = [];
     const steps: UndoStep[] = [];
@@ -377,7 +422,8 @@ export function FieldReview(props: Props) {
         incomplete = true;
         continue;
       }
-      if (before.kind === "edit" && input && input.value !== before.text) {
+      // 가려진 줄의 읽기 전용 빈 칸은 사용자가 지운 값이 아니다.
+      if (before.kind === "edit" && !masked(before) && input && input.value !== before.text) {
         next[i] = { kind: "edit", text: auditText(input.value) };
       } else if (kind !== before.kind) {
         next[i] = kind === "edit" ? { kind, text: lines[i]! } : { kind };
@@ -388,6 +434,11 @@ export function FieldReview(props: Props) {
       if (!omitFromHistory(before)) steps.push({ kind: "line", index: i, before });
     }
     const nextSubmit = props.submit && (enter?.checked ?? submit);
+    return { next, rows, steps, nextSubmit, incomplete };
+  }
+
+  function recoverChangedFields(fields = readFields()): boolean {
+    const { next, rows, steps, nextSubmit, incomplete } = fields;
     if (!incomplete && !rows.length && nextSubmit === submit) return false;
     const duringPreview = running.current?.action === "preview";
     if (duringPreview) discardPreview();
@@ -423,7 +474,14 @@ export function FieldReview(props: Props) {
   function resumeFocus() {
     const focus = parked.current;
     parked.current = null;
-    if (!focus || document.activeElement !== focus.section) return;
+    if (!focus) return;
+    // 적용 중 부모가 원안으로 옮긴 초점만 실패 후 재검증 단추로 돌린다.
+    if (focus.target === applyButton.current && (error?.kind === "failure" || error?.kind === "mismatch") &&
+        document.activeElement === document.getElementById(props.reviewTextId)?.parentElement) {
+      previewButton.current?.focus();
+      return;
+    }
+    if (document.activeElement !== focus.section) return;
     if (focus.target.isConnected && !focus.target.matches(":disabled")) focus.target.focus({ preventScroll: true });
   }
 
@@ -495,6 +553,14 @@ export function FieldReview(props: Props) {
     }
   }
 
+  // 새 선택과 입력란이 함께 렌더된 뒤 기존 검증 경로로 미리보기만 요청한다.
+  useLayoutEffect(() => {
+    if (!previewSelection.current || !props.open) return;
+    previewSelection.current = false;
+    toggle.current?.focus();
+    void run("preview");
+  });
+
   // Esc 처리 컨테이너. 요청 중 초점을 받아 두므로 초점 가능하게 한다(탭 순서에는 들지 않는다).
   return <section ref={props.sectionRef} tabIndex={-1} className="automation-fields" aria-label={t("automation.fields.open") + " · " + currentContext}
     onKeyDown={event => {
@@ -507,6 +573,12 @@ export function FieldReview(props: Props) {
         event.preventDefault();
         event.stopPropagation();
         undoEdit();
+        return;
+      }
+      if (event.key === "Escape" && props.previousEdits && !keepPrevious) {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelComparison();
         return;
       }
       if (!props.open) return;
@@ -537,21 +609,35 @@ export function FieldReview(props: Props) {
           void refreshReviewIfCurrent(props.client).finally(() => setRefreshing(false));
         }}>{t("automation.fields.reload")}</button>
     </>}
-    {props.previousEdits && <PreviousFieldEdits edits={props.previousEdits} hintId={id + "-replacement"}
+    {props.previousEdits && <PreviousFieldEdits edits={props.previousEdits} firstEditRef={firstPreviousEdit} hintId={id + "-replacement"}
       hint={t(keepPrevious ? "automation.fields.kept" : "automation.fields.replaceHint")} />}
+    {props.previous && !props.previousEdits && <p id={id + "-replacement"}>{t("automation.fields.replaceSelectionHint")}</p>}
+    {props.previous && !keepPrevious && !props.applied && !props.awaitingReview &&
+      <ProposalSelection lines={lines} previous={props.previous.lines} disabled={locked}
+        onSelect={next => {
+          setChoices(next);
+          setSubmit(props.submit && !!props.previous?.submit);
+          previewSelection.current = true;
+          props.onOpen(true);
+        }} />}
     {props.applied ? <>
       {!props.awaitingReview && <span id={appliedId} role="status">{t("automation.fields.applied")}</span>}
       <button type="button" aria-busy={pending === "undo"} aria-describedby={[contextId, props.reviewTextId, appliedId, problemId].filter(Boolean).join(" ")}
         disabled={locked} onClick={() => void run("undo")}>{t("automation.fields.undo")}</button>
     </> : <button ref={toggle} type="button" aria-expanded={props.open} aria-controls={id}
-      aria-describedby={props.previousEdits ? contextId + " " + id + "-replacement" : props.open ? contextId + " " + id + "-hint" : contextId}
+      aria-describedby={props.previousEdits || props.previous ? contextId + " " + id + "-replacement" : props.open ? contextId + " " + id + "-hint" : contextId}
       hidden={props.awaitingReview}
       aria-keyshortcuts={props.open && !helpOpen && !props.awaitingReview ? "Escape" : undefined}
-      disabled={props.open ? pending === "apply" : props.disabled}
-      aria-disabled={props.open ? pending === "apply" : props.disabled}
+      disabled={props.open ? applying : props.disabled}
+      aria-disabled={props.open ? applying : props.disabled}
+      onKeyDown={event => {
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+      }}
       onClick={() => {
         // 적용·되돌리기는 끝까지 확인해야 한다. 화면에 그리기 전의 요청까지 실제로 막는다.
         if (keepPrevious) {
+          // 같은 버튼이 전체 적용으로 바뀌므로 이어진 Enter로 이전 수정이 사라지지 않게 한다.
+          firstPreviousEdit.current?.focus();
           setKeepPrevious(false);
         } else if (props.open) {
           if (pending === "apply" || running.current?.action === "apply") return;
@@ -560,19 +646,17 @@ export function FieldReview(props: Props) {
           props.onOpen(true);
           void run("preview");
         }
-      }}>{t(keepPrevious ? "automation.fields.compareAgain" : props.previousEdits ? "automation.fields.useProposal"
+      }}>{t(keepPrevious ? "automation.fields.compareAgain" : props.previousEdits || props.previous ? "automation.fields.useProposal"
         : props.open ? "automation.fields.close" : "automation.fields.open")}</button>}
     {props.previousEdits && !keepPrevious && <button type="button" aria-describedby={id + "-replacement"}
-      onClick={() => {
-        setKeepPrevious(true);
-        toggle.current?.focus();
-      }}>{t("automation.form.cancel")}</button>}
+      aria-keyshortcuts="Escape" onClick={cancelComparison}>{t("automation.form.cancel")}</button>}
     <div id={id} hidden={!props.open || props.awaitingReview}>
       {props.open && <>
         <p id={id + "-hint"}>{t("automation.fields.hint")} {t("automation.fields.prior")} {t("automation.fields.escape")}</p>
         {split.length > 32 && <p>{t("automation.fields.block")}</p>}
         {lines.map((line, i) => (
           <ReviewLine key={i} id={id} index={i} line={line} choice={choices[i]!} row={report?.rows[i]}
+            emptyResultId={!error && issue === "empty" && invalidRow < 0 && i === recoveryRow ? problemId : undefined}
             score={confidence[i]} message={error?.kind === "editConflict" && error.rows.includes(i)
               ? t("automation.fields.changedInput") : i === errorRow ? t("automation.fields.invalidResult")
               : i === overflowRow ? overflowMessage : undefined}
@@ -582,7 +666,11 @@ export function FieldReview(props: Props) {
           aria-describedby={error?.kind === "editConflict" && error.submit ? id + "-hint " + problemId : id + "-hint"}
           checked={submit} disabled={locked || !props.submit}
           onChange={e => {
-            if (running.current?.action === "preview" && recoverChangedFields()) return;
+            // Enter 설정을 바꾸며 다시 그리기 전에 input 이벤트가 없던 줄 편집도 보존한다.
+            const fields = readFields();
+            if (running.current?.action === "preview" || fields.rows.length || fields.incomplete) {
+              if (recoverChangedFields(fields)) return;
+            }
             remember({ kind: "submit", before: submit });
             invalidate();
             setSubmit(e.target.checked);
@@ -621,7 +709,7 @@ export function FieldReview(props: Props) {
         <div role="status" aria-atomic="true">
           {report?.text && <>
             <strong id={id + "-result"}>{t("automation.fields.result", { bytes: report.bytes, limit: report.limit })} · {t(report.submit ? "automation.history.enter" : "automation.history.type")}</strong>
-            <pre id={id + "-text"}>{report.text}</pre>
+            <pre id={id + "-text"} tabIndex={0} role="group" aria-labelledby={id + "-result"}>{report.text}</pre>
             {report.confirmation && <p id={id + "-confirm"}>{t("automation.fields.confirm")}</p>}
           </>}
         </div>
@@ -632,9 +720,10 @@ export function FieldReview(props: Props) {
             void run("preview");
           }}>{t("automation.fields.preview")}</button>
         <button type="button" ref={applyButton} className="primary" aria-busy={pending === "apply"} disabled={locked || !report?.text || !!report.issue || sensitive}
+          aria-label={`${t("automation.fields.apply")} · ${props.context}`}
           aria-details={modified ? id + "-changes" : undefined}
           aria-describedby={[!modeChanged && contextId, id + "-summary", modified && id + "-diff", report?.text && id + "-result", report?.text && id + "-text",
-            report?.text && report.confirmation && id + "-confirm"].filter(Boolean).join(" ")}
+            report?.text && report.confirmation && id + "-confirm", error?.kind === "failure" && problemId].filter(Boolean).join(" ")}
           onClick={() => void run("apply")}>{t("automation.fields.apply")}</button>
         {!canceled && history.length > 0 && <button type="button" aria-keyshortcuts="Control+Z Meta+Z" disabled={undoLocked}
           aria-describedby={id + "-summary"} onClick={() => undoEdit()}>
@@ -659,6 +748,7 @@ export function FieldReview(props: Props) {
     {error ? <p role="alert" id={id + "-error"}>
       {error.kind === "editConflict" && error.duringPreview
         ? t("automation.fields.previewConflict") : t(`automation.fields.${error.kind}`)}
+      {error.kind === "failure" && props.open && !locked && !sensitive && " " + t("automation.fields.recheck")}
     </p>
       : issue && <p role="alert" id={id + "-issue"}>{overflowMessage ?? t(`automation.fields.${issue}`)}</p>}
     {props.open && (error ? errorRow !== undefined : !!issue) && recoveryRow >= 0 &&
@@ -671,7 +761,7 @@ export function FieldReview(props: Props) {
 
 // 한 줄을 입력할 때 바뀌지 않은 선택 칸의 옵션과 원안은 다시 처리하지 않는다.
 const ReviewLine = memo(function ReviewLine({
-  id, index: i, line, choice, row, score, message, lineUndo, locked, undoLocked, actions, t,
+  id, index: i, line, choice, row, score, message, emptyResultId, lineUndo, locked, undoLocked, actions, t,
 }: {
   id: string;
   index: number;
@@ -680,6 +770,7 @@ const ReviewLine = memo(function ReviewLine({
   row?: Report["rows"][number];
   score?: string;
   message?: string;
+  emptyResultId?: string;
   lineUndo?: number;
   locked: boolean;
   undoLocked: boolean;
@@ -699,7 +790,8 @@ const ReviewLine = memo(function ReviewLine({
     <code id={description + "-source"}>{auditText(line) || t("automation.fields.blank")}</code>
     <label htmlFor={description + "-choice"}>
       {t("automation.fields.choice", { n })}
-      <select id={description + "-choice"} disabled={locked} aria-describedby={description + "-source " + description} value={choice.kind}
+      <select id={description + "-choice"} disabled={locked} value={choice.kind}
+        aria-describedby={[description + "-source", description, emptyResultId].filter(Boolean).join(" ")}
         aria-invalid={!!issue && choice.kind !== "edit"}
         aria-errormessage={issue && choice.kind !== "edit" ? description + "-issue" : undefined}
         onChange={e => actions.current.change(i, e.target.value === "edit" ? { kind: "edit", text: line }
@@ -716,12 +808,15 @@ const ReviewLine = memo(function ReviewLine({
         aria-invalid={!!issue} aria-describedby={description + "-source " + description}
         aria-errormessage={issue ? description + "-issue" : undefined}
         value={choice.text === "[redacted]" ? "" : choice.text}
+        onKeyDown={handleReviewTextKey}
         onBlur={() => actions.current.finishTyping()}
         onChange={e => actions.current.change(i, { kind: "edit", text: auditText(e.target.value) }, true)} />
     </label>}
     <div id={description}>
       {choice.kind === "edit" && choice.text === "[redacted]" &&
-        <button type="button" id={description + "-reset"} aria-describedby={description + "-issue"} onClick={e => {
+        <button type="button" id={description + "-reset"}
+          aria-label={`${t("automation.fields.reset")} · ${t("automation.fields.line", { n })}`}
+          aria-describedby={description + "-issue"} onClick={e => {
           const input = e.currentTarget.closest("fieldset")?.querySelector("textarea");
           actions.current.change(i, { kind: "edit", text: "" });
           input?.focus();

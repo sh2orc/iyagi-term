@@ -250,6 +250,7 @@ impl OpencodeAdapter {
                         terminal = true;
                         return false;
                     }
+                    let first_assistant = run.messages.is_empty();
                     let changed = !run.messages.contains_key(&id);
                     if changed {
                         run.turn_id = Some(id.clone());
@@ -262,6 +263,14 @@ impl OpencodeAdapter {
                             fencing_token: token,
                             provider_session_id: Some(session.clone()),
                             provider_turn_id: Some(id),
+                        });
+                    }
+                    // Only an owned assistant response confirms the requested model.
+                    if first_assistant {
+                        emit(AdapterEvent::ModelObserved {
+                            run_id: run_id.clone(),
+                            fencing_token: token,
+                            model: info["modelID"].as_str().expect("validated model").into(),
                         });
                     }
                     if info.get("error").is_some_and(|e| !e.is_null()) {

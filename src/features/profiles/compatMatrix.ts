@@ -77,7 +77,7 @@ export function r1DefaultRows(): CompatRow[] {
         no(t("compat.reason.mac.memory")),
         no(t("compat.reason.mac.cpu")),
         no(t("compat.reason.mac.pids")),
-        no(t("compat.reason.mac.tree")),
+        cell("supported", t("compat.reason.mac.tree"), R1_DEFAULT_SOURCE),
         win(t("compat.reason.reattach")),
       ],
       notice: macOSObserveOnly,

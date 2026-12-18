@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use term_contracts::mission::plan::{validate_plan_graph, PlanGraphError, PlanNode};
 use term_contracts::mission::types::{
-    ArtifactRef, Id, Mission, ProviderTaskSpec, Role, Task, TaskKind,
+    ArtifactRef, Id, Mission, ProviderTaskSpec, Role, Task, TaskKind, TaskState,
 };
 use term_contracts::mission::validation::{
     role_matches_kind, validate_allowed_path, MissionLimits,
@@ -209,19 +209,25 @@ pub fn validate_proposal_with_exclusions(
     }
 
     // 4. Dependency graph over accepted existing + new tasks (rule 4).
+    let superseded: HashSet<&Id> = existing_tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Superseded)
+        .map(|task| &task.id)
+        .collect();
     let mut nodes: Vec<PlanNode> = existing_tasks
         .iter()
-        .filter(|task| {
-            !excluded.contains(&task.id)
-                && !matches!(
-                    task.state,
-                    term_contracts::mission::types::TaskState::Superseded
-                )
-        })
+        .filter(|task| !excluded.contains(&task.id) && task.state != TaskState::Superseded)
         .map(|task| PlanNode {
             id: task.id.to_string(),
             mission: mission.id.to_string(),
-            deps: task.depends_on.iter().map(|id| id.to_string()).collect(),
+            // Rule 6 permits retiring a prerequisite of a cancelled task.
+            // Skip that edge only when building the graph for the next plan.
+            deps: task
+                .depends_on
+                .iter()
+                .filter(|id| task.state != TaskState::Cancelled || !superseded.contains(id))
+                .map(|id| id.to_string())
+                .collect(),
         })
         .collect();
     let key_to_id: HashMap<&str, &Id> = candidates

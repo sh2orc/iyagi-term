@@ -18,6 +18,17 @@
 .projects h2, .projects ul { padding: 0; margin: 0; }
 .projects li { border-top: 1px solid var(--border); padding-top: 10px; }
 .projects li > div { flex: 1 1 180px; min-width: 0; }
+@media (max-width: 420px) {
+  /* 라벨과 한 줄이 되면서 이름 입력란이 오히려 좁아지는 것을 막는다. */
+  .projects #project-name { flex-basis: 100%; }
+  /* 삭제만 다음 줄로 밀리지 않도록 두 버튼을 프로젝트 정보 아래에 둔다. */
+  .projects li:has(> button + button) > div { flex-basis: 100%; }
+}
+.projects li:has(> button:focus-visible) strong {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+.projects :is(li, #project-confirm) strong { white-space: pre-wrap; }
 .projects small { display: block; }
 .projects :is(input, select, button) {
   font: inherit;
@@ -44,3 +55,14 @@
     min-height: 44px;
   }
 }
+
+.projects summary { cursor: pointer; }
+.projects textarea {
+  font-family: monospace;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  background: var(--bg-panel);
+  color: var(--fg);
+}
+.projects :is(summary, textarea):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }

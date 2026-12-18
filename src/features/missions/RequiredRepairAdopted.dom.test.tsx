@@ -27,6 +27,26 @@ it("채택된 수정 계획의 Lead에는 진행 중 안내가 남지 않는다"
   expect(noticeLine("superseded")).toBeNull();
 });
 
+it.each(["run", "task"])("원본 %s 기록이 없으면 완료된 Lead 계획을 진행 중으로 표시하지 않는다", missing => {
+  const mission = fakeMission();
+  const failed = fakeTask(mission.id, "failed");
+  const run = fakeRun(mission.id, failed, "failed");
+  const repair = fakeTask(mission.id, "succeeded", {
+    kind: "plan", role: "lead", repair_cycle: 1, failure_repair_run_ids: [run.id],
+  });
+  seedStore({
+    missions: [mission],
+    tasks: missing === "task" ? [repair] : [failed, repair],
+    runs: missing === "run" ? [] : [run],
+  });
+  const ui = renderUi(<RequiredRepairNotice mission={mission} task={repair} />);
+  try {
+    expect(ui.container.textContent).toBe("");
+  } finally {
+    ui.unmount();
+  }
+});
+
 it("적용 승인을 기다리는 수정 계획의 Lead에는 계속 진행 중으로 보인다", () => {
   const limit = fakeMission().policy.max_repair_cycles;
   expect(noticeLine("failed")).toBe(t("missions.notice.requiredRepairWorking", { cycle: 1, limit }));

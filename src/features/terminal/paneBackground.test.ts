@@ -103,6 +103,7 @@ describe("agentTintKey", () => {
     expect(agentTintKey(agent("opencode"))).toBe("opencode");
     expect(agentTintKey(agent("kimi"))).toBe("kimi");
     expect(agentTintKey(agent("mcode"))).toBe("mcode");
+    expect(agentTintKey(agent("gemini"))).toBe("gemini");
   });
   it("모르는 에이전트와 미감지는 null", () => {
     expect(agentTintKey(agent("cursor"))).toBeNull();
@@ -144,6 +145,15 @@ describe("paneBackgroundColor", () => {
       .toBe(tintedSurface(DARK, DEFAULT_AGENT_TINTS.kimi));
     expect(paneBackgroundColor(prefs({ agentBackgroundColors: colors }), { custom: null, agent: kimi }, DARK))
       .toBe(tintedSurface(DARK, "#ff00ff"));
+  });
+  it("Gemini CLI는 두 테마에서 같은 고유 색조를 쓰고 창별 지정과 자동 색상 끄기를 따른다", () => {
+    const pane = { custom: null, agent: agent("gemini") };
+    const color = paneBackgroundColor(prefs(), pane, DARK);
+    expect(color).toBe(tintedSurface(DARK, "#bf40df"));
+    expect(paneBackgroundColor(prefs(), pane, LIGHT)).toBe(color);
+    expect(Object.values(DEFAULT_AGENT_TINTS).map(tint => tintedSurface(DARK, tint))).not.toContain(color);
+    expect(paneBackgroundColor(prefs(), { ...pane, custom: "#123456" }, DARK)).toBe("#123456");
+    expect(paneBackgroundColor(prefs({ agentBackgrounds: false }), pane, DARK)).toBeNull();
   });
   it("MiniMax Code도 pane마다 구분되는 색조를 쓰고 사용자 지정 색을 따른다", () => {
     const mcode = agent("mcode");

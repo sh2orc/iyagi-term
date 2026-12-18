@@ -68,6 +68,16 @@ describe("queue wait context across hosts", () => {
     expect(queueWaitContext(entry("remote-wait"), workloads, host, { other: host }).safeAvailableBytes).toBeNull();
   });
 
+  it.each(["physical_total_bytes", "physical_available_bytes"] as const)(
+    "does not show retained bytes when the remote host reports %s as unavailable", field => {
+      const remote = { ...host, [field]: { ...host[field], quality: "unavailable", reason: "offline" } };
+      const waiting = entry("remote-wait");
+      const context = queueWaitContext(waiting, workloads, host, { remote });
+      expect(queueWaitText("WAIT_MEMORY_HEADROOM", context)).toContain("—");
+      expect(queueRows([waiting], workloads, host, { remote })[0].context.safeAvailableBytes).toBeNull();
+    },
+  );
+
   it("keeps the queue usable when a remote memory field is missing", () => {
     const missingTotal = { physical_available_bytes: { value: String(6 * GiB) } } as HostSample;
     const missingAvailable = { physical_total_bytes: { value: String(8 * GiB) } } as HostSample;

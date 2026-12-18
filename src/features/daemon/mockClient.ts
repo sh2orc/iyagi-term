@@ -33,6 +33,10 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
+import type { SummaryConfig } from "../../generated/SummaryConfig";
+import type { SummaryListParams } from "../../generated/SummaryListParams";
+import type { SummaryRecord } from "../../generated/SummaryRecord";
+import { t } from "../../i18n";
 import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, ScheduleListPage } from "./client";
 import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
@@ -235,9 +239,10 @@ const MOCK_CODEX_SANDBOX_CASES = 12;
 /** workspace.usage mock: 디스크에 남은 작업 공간 하나를 1 MiB로 센다. */
 const MOCK_WORKSPACE_BYTES = 1_048_576;
 /** 데몬 capability_evidence::adapter_capabilities(03 §6 표)의 사본. */
-const MOCK_ADAPTER_IMPLEMENTED: Record<"codex" | "claude" | "opencode", ReadonlyArray<keyof Binding["capabilities"]>> = {
+const MOCK_ADAPTER_IMPLEMENTED: Record<"codex" | "claude" | "opencode" | "gemini", ReadonlyArray<keyof Binding["capabilities"]>> = {
   codex: ["structured_result", "events", "cancel", "steer", "approval_reply", "read_only", "scoped_write", "model_listing", "usage"],
   claude: ["structured_result", "events", "cancel", "read_only", "scoped_write", "usage"],
+  gemini: ["structured_result", "events", "cancel", "read_only", "scoped_write", "usage"],
   opencode: ["structured_result", "events", "cancel", "approval_reply", "read_only", "scoped_write", "usage"],
 };
 /** O1 §4: 미션당 캐시 스냅샷 2개, 60초 만료. */
@@ -411,6 +416,10 @@ export class MockDaemonClient implements DaemonClient {
   > & { schedule: (fn: () => void) => void; uuid: () => string; monotonicNow: () => number };
 
   private readonly sessions = new Map<string, MockSession>();
+  private readonly summaries = new Map<string, SummaryRecord>();
+  private summaryConfig: SummaryConfig = { enabled: false, interval_min: 10, max_calls_per_hour: 12 };
+  private summaryTimer?: ReturnType<typeof setInterval>;
+  private summaryCalls: number[] = [];
   private readonly workloads = new Map<string, MockWorkload>();
   private readonly byRequestId = new Map<string, string>();
   private readonly listeners = new Set<DaemonEventListener>();
@@ -467,6 +476,7 @@ export class MockDaemonClient implements DaemonClient {
 
   dispose(): void {
     this.disposed = true;
+    clearInterval(this.summaryTimer);
     this.stopResourceStream();
   }
 
@@ -804,6 +814,79 @@ export class MockDaemonClient implements DaemonClient {
     this.appendRecord(session, { kind: "output", bytes });
     this.scheduleFlush();
     return { input_id: params.input_id, accepted_bytes: bytes.length };
+  }
+
+  async summaryConfigGet(): Promise<SummaryConfig> {
+    return { ...this.summaryConfig };
+  }
+
+  async summaryConfigSet(config: SummaryConfig): Promise<SummaryConfig> {
+    const { interval_min, max_calls_per_hour } = config;
+    if (!Number.isInteger(interval_min) || interval_min < 1 || interval_min > 1440 ||
+        !Number.isInteger(max_calls_per_hour) || max_calls_per_hour < 1 || max_calls_per_hour > 120) {
+      throw new RpcClientError("INVALID_ARGUMENT", "summary interval or call limit is outside its allowed range");
+    }
+    clearInterval(this.summaryTimer);
+    this.summaryConfig = { ...config };
+    if (config.enabled) {
+      this.summaryTimer = setInterval(() => {
+        for (const [id, record] of this.summaries) {
+          if (record.enabled && this.sessions.get(id)?.exited === false) this.previewSummary(id);
+        }
+      }, interval_min * 60_000);
+    }
+    return this.summaryConfigGet();
+  }
+
+  private summaryRecord(id: string): SummaryRecord {
+    const record = this.summaries.get(id);
+    if (!record) return {
+      session_id: id, enabled: false, status: "idle", summary: "", needs_attention: false,
+      source_seq: "0", updated_at_ms: 0, stale: false,
+    };
+    const seq = this.sessions.get(id)?.lastOutputSeq ?? 0;
+    return { ...record, stale: record.updated_at_ms > 0 && seq > Number(record.source_seq) };
+  }
+
+  async summaryList(params: SummaryListParams = {}) {
+    const ids = params.session_ids ?? [...this.summaries.keys()];
+    return { items: [...ids].sort().map(id => this.summaryRecord(id)) };
+  }
+
+  private publishSummary(record: SummaryRecord): SummaryRecord {
+    this.summaries.set(record.session_id, record);
+    this.emit({ kind: "summary.updated", payload: { record: { ...record } } });
+    this.scheduleFlush();
+    return { ...record };
+  }
+
+  async summarySet(id: string, enabled: boolean): Promise<SummaryRecord> {
+    this.requireSession(id);
+    return this.publishSummary({ ...this.summaryRecord(id), enabled, error: null });
+  }
+
+  async summaryRunNow(id: string): Promise<SummaryRecord> {
+    this.requireSession(id);
+    if (!this.summaries.get(id)?.enabled) throw new RpcClientError("INVALID_ARGUMENT", "summary is disabled for this session");
+    return this.previewSummary(id);
+  }
+
+  // 브라우저 미리보기에서는 원문을 노출하거나 모델을 호출하지 않고 출력 변화만 보여 준다.
+  private previewSummary(id: string): SummaryRecord {
+    const session = this.requireSession(id);
+    const previous = this.summaryRecord(id);
+    const seq = session.lastOutputSeq ?? 0;
+    if (seq <= Number(previous.source_seq)) return previous;
+    const now = this.opts.monotonicNow();
+    this.summaryCalls = this.summaryCalls.filter(at => now - at < 3_600_000);
+    if (this.summaryCalls.length >= this.summaryConfig.max_calls_per_hour) {
+      return this.publishSummary({ ...previous, error: "hourly summary call limit reached" });
+    }
+    this.summaryCalls.push(now);
+    return this.publishSummary({
+      ...previous, summary: t("summary.previewOutput", { seq }), status: session.exited ? "done" : "working",
+      source_seq: String(seq), updated_at_ms: Date.now(), error: null, stale: false,
+    });
   }
 
   /**
@@ -1258,7 +1341,7 @@ export class MockDaemonClient implements DaemonClient {
     if (bytes.length === 0 || bytes.length > 4000 || params.command.includes("\0")) {
       throw new RpcClientError("INVALID_ARGUMENT", "명령은 1..=4000바이트여야 하고 NUL이 없어야 합니다.");
     }
-    if (params.fire_at_ms <= now || params.fire_at_ms - now > 365 * 24 * 60 * 60 * 1_000) {
+    if (!Number.isSafeInteger(params.fire_at_ms) || params.fire_at_ms <= now || params.fire_at_ms - now > 365 * 24 * 60 * 60 * 1_000) {
       throw new RpcClientError("INVALID_ARGUMENT", "발사 시각은 미래 1년 안이어야 합니다.");
     }
     if (!this.sessions.has(params.session_id)) {
@@ -1673,19 +1756,39 @@ export class MockDaemonClient implements DaemonClient {
       }
       const ticket = this.opts.uuid();
       const output = session && previewOutput(session);
+      const encoder = new TextEncoder();
+      const sources = output ? [{ label: "session", bytes: encoder.encode(output.text).length,
+        masked: output.masked, truncated: output.truncated }] : [];
+      const goal = rule.spec.writer.goal;
+      // Inspect multiline text as a whole, preserving the reviewed line breaks.
+      const safeGoal = metadataText(goal.replace(/[\r\n\t]/g, " ")) === "[redacted]" ? "[redacted]" : goal;
+      let user = safeGoal + (output ? "\n" + output.text : "");
+      if (request.editor) {
+        const { name, text } = request.editor;
+        if (encoder.encode(text).length > 8192) {
+          throw new RpcClientError("INVALID_ARGUMENT", "context too large", false, { reason_code: "context_limit" });
+        }
+        if (!name.trim() || encoder.encode(name).length > 255 || metadataText(name) !== name ||
+            /^[.]|[\\/]|secret|token|passwd|password|credential|private|auth|key|\.env|config/i.test(name)) {
+          throw new RpcClientError("INVALID_ARGUMENT", "invalid editor name", false, { reason_code: "context_source" });
+        }
+        const label = "editor: " + name;
+        const masked = metadataText(text.replace(/[\r\n\t]/g, " ")) === "[redacted]";
+        const clean = masked ? "[redacted]" : text;
+        user += "\n\n--- " + label + " ---\n" + clean;
+        sources.push({ label, bytes: encoder.encode(clean).length, masked, truncated: false });
+      }
       for (const old of this.previews.values()) {
         if (old.rule === rule && old.session === request.session_id && old.status === "ready") old.status = "expired";
       }
       this.previews.set(ticket, { rule, session: request.session_id, status: "ready", config, order: request.request_order,
         revision: request.revision, expires: Date.now() + 120000, outputSeq: session ? session.lastOutputSeq ?? 0 : undefined });
       const system = "Browser demo. No data leaves this browser.";
-      const user = metadataText(rule.spec.writer.goal) + (output ? "\n" + output.text : "");
-      const tokens = Math.ceil(new TextEncoder().encode(system + user).length / 3);
+      const tokens = Math.ceil(encoder.encode(system + user).length / 3);
       return { kind: "preview", ticket, provider: metadataText(config.base_url), model: metadataText(config.model),
         system, user, expires_in_seconds: 120, input_tokens: tokens, output_tokens: 512,
         cost_usd: (tokens * request.input_rate + 512 * request.output_rate) / 1e6,
-        sources: output ? [{ label: "session", bytes: new TextEncoder().encode(output.text).length,
-          masked: output.masked, truncated: output.truncated }] : [] };
+        sources };
     }
     const item = this.previews.get(request.ticket);
     if (!item) throw stale();
@@ -2574,6 +2677,26 @@ export class MockDaemonClient implements DaemonClient {
       ) {
         throw new RpcClientError("INVALID_STATE", "running/paused/draft 미션에서만 정책을 바꿀 수 있습니다.");
       }
+      const target = params.repository_change;
+      if (target) {
+        const m = state.mission;
+        if (m.state !== "draft" || m.phase !== "planning" || m.archived_at || m.follow_up_of || m.base_snapshot ||
+            m.candidate_id || m.plan_revision || m.automatic_start_count || m.role_instructions?.length ||
+            state.entities.size !== 1 || canonicalJson(m.policy) !== canonicalJson(params.policy) ||
+            canonicalJson(m.role_bindings) !== canonicalJson(params.role_bindings)) {
+          throw new RpcClientError("INVALID_STATE", "Draft required", false, { reason_code: "repository_change_blocked" });
+        }
+        if (target.repository_id !== m.repository_id &&
+            (m.policy.allowed_verification_ids.length || m.requirements.some(r => r.verification_ids.length))) {
+          throw new RpcClientError("INVALID_STATE", "Repository-bound verification", false, { reason_code: "repository_verification_bound" });
+        }
+        if (!target.canonical_path.trim() || target.canonical_path === m.repository_path ||
+            this.repositoryIds.get(target.canonical_path) !== target.repository_id || target.head_oid !== "b".repeat(40)) {
+          throw new RpcClientError("INVALID_STATE", "Inspect again", false, { reason_code: "repository_target_changed" });
+        }
+        if (this.dirtyEntryCounts.has(target.canonical_path)) throw new RpcClientError("DIRTY_WORKTREE", "Dirty repository");
+        state.mission = { ...m, repository_path: target.canonical_path, repository_id: target.repository_id, base_oid: target.head_oid };
+      }
       state.mission = {
         ...state.mission,
         policy: cloneJson(params.policy),
@@ -2710,9 +2833,10 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async missionActivity(params: MissionActivityParams): Promise<MissionActivityResult> {
-    this.requireMission(params.mission_id);
-    // mock은 adapter를 돌리지 않으므로 spool은 항상 비어 있다(§4).
-    return { body_ref: null, next_offset: params.after_offset, complete: true };
+    const run = this.requireMission(params.mission_id).entities.get(params.run_id);
+    if (run?.kind !== "run") throw new RpcClientError("NOT_FOUND", "run not found in this mission");
+    // The mock spool is empty, but the daemon only closes it when the run is terminal.
+    return { body_ref: null, next_offset: params.after_offset, complete: !LIVE_RUN_STATES.includes(run.value.state) };
   }
 
   async missionRunAttestExited(params: MissionRunAttestExitedParams): Promise<MutationResult> {
@@ -2955,6 +3079,13 @@ export class MockDaemonClient implements DaemonClient {
           proven_model_id: null,
           models: mockAdvertisedModels("opencode"),
           verified_roles: [],
+          grade: "not_installed",
+          experimental_roles: [],
+        },
+        {
+          runtime: "gemini", program: "", version: null, installation: "not_found", login: "unknown",
+          configured_model_id: null, suggested_provider_id: "google", proven_model_id: null,
+          models: [], verified_roles: [],
           grade: "not_installed",
           experimental_roles: [],
         },
@@ -3689,6 +3820,8 @@ function mockAdapterSupportsRoute(binding: Binding): boolean {
           && MOCK_CLAUDE_MINIMAX_MODELS.includes(binding.model_id))
         || (["anthropic", "zai-coding-plan"].includes(binding.provider_id)
           && (binding.auth_route === "api_key" || binding.auth_route === "subscription") && refs);
+    case "gemini":
+      return binding.provider_id === "google" && binding.auth_route === "subscription" && noRefs;
     case "opencode":
       return refs && (binding.auth_route === "api_key" || binding.auth_route === "subscription") && binding.provider_id.trim() !== "";
     default:

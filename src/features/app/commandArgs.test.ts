@@ -20,3 +20,9 @@ it("메모·문서에서 붙여 넣은 “…”도 \"…\"처럼 한 인자로 
   // 작은 둥근 따옴표는 낱말 속 아포스트로피(don’t)와 같은 글자라 묶지 않는다.
   expect(parseCommandArgs("don’t stop")).toEqual(["don’t", "stop"]);
 });
+
+it("짝이 없는 닫는 둥근 큰따옴표는 거절하고 문자열 안의 문자는 보존한다", () => {
+  expect(() => parseCommandArgs("--message fix the build” --run")).toThrow("invalid_args");
+  expect(parseCommandArgs(`--message 'fix the build”'`)).toEqual(["--message", "fix the build”"]);
+  expect(parseCommandArgs(`["--message", "fix the build”"]`)).toEqual(["--message", "fix the build”"]);
+});

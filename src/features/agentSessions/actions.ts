@@ -24,7 +24,8 @@ export function agentSessionActions(deps: AgentSessionActionDeps) {
       const sessionId = record.pty_session_id;
       if (!record.active || !sessionId) return;
       const store = useWorkbenchStore.getState();
-      if (!deps.controller.focusSessionPane(sessionId)) {
+      // 최근 세션은 로컬 데몬의 기록이다. 같은 PTY ID의 원격 창으로 이동하지 않는다.
+      if (!deps.controller.focusSessionPane(sessionId, "local")) {
         const placed = deps.controller.attachSessionAt(sessionId, record.workload_id, {
           kind: "new-tab", atIndex: store.tabs.length,
         });
@@ -48,24 +49,26 @@ export function agentSessionActions(deps: AgentSessionActionDeps) {
     async resume(record: AgentSessionRecord): Promise<void> {
       const info = resumeInfoFrom(record);
       if (!info) return;
+      deps.onError(null);
       try {
-        await deps.controller.resumeAgentSession(info, { newPane: true });
+        // 목록은 로컬 데몬에서 조회한다. 현재 원격 창으로 로컬 대화 정보를 보내지 않는다.
+        await deps.controller.resumeAgentSession(info, { newPane: true, hostId: "local" });
       } catch {
         deps.onError(translate("terminal.resume.launchFailed"));
         return;
       }
-      deps.onError(null);
       deps.close();
     },
     /** 기록만 지운다(실행 중인 세션에는 손대지 않는다). */
     async forget(record: AgentSessionRecord): Promise<void> {
+      // 제거 응답을 기다리는 동안 다른 기록에서 발생한 오류는 지우지 않는다.
+      deps.onError(null);
       try {
         await deps.client.agentSessionForget({ id: record.id });
       } catch {
         deps.onError(translate("agentSessions.forgetFailed"));
         return;
       }
-      deps.onError(null);
       deps.reload();
     },
   };

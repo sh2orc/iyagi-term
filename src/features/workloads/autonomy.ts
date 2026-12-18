@@ -48,7 +48,7 @@ export function autonomyArgv(kind: CliKind, argv: readonly string[], enabled = t
     if (kind === "codex" && /^-[as][^-].+/.test(arg)) continue;
     if (kind === "codex" && (arg === "-c" || arg === "--config")) {
       const value = argv[i + 1];
-      if (value !== undefined) {
+      if (value !== undefined && value !== "--") {
         i++;
         if (!PERMISSION_CONFIG.test(value.trim())) cleaned.push(arg, value);
       } else cleaned.push(arg);
@@ -59,7 +59,7 @@ export function autonomyArgv(kind: CliKind, argv: readonly string[], enabled = t
       if (PERMISSION_CONFIG.test(value.trim())) continue;
     }
     cleaned.push(arg);
-    if (LITERAL_VALUES.has(arg) && i + 1 < argv.length) cleaned.push(argv[++i]);
+    if (LITERAL_VALUES.has(arg) && i + 1 < argv.length && argv[i + 1] !== "--") cleaned.push(argv[++i]);
   }
   if (enabled) cleaned.unshift(kind === "claude"
     ? "--dangerously-skip-permissions" : "--dangerously-bypass-approvals-and-sandbox");

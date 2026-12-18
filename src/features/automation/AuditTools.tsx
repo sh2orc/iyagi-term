@@ -7,7 +7,13 @@ import type { AutomationPageClient } from "./AutomationPage";
 import { useAutomationStore } from "./automationStore";
 import { collectAudit, serializeAudit } from "./auditPages";
 
-type Confirmation = { action: "clear" | "retention"; revision: string; total: number; days: number | null };
+type Confirmation = {
+  action: "clear" | "retention";
+  client: AutomationPageClient;
+  revision: string;
+  total: number;
+  days: number | null;
+};
 export function AuditTools({ client, filter, page, reload }: {
   client: AutomationPageClient;
   filter: Partial<AutomationHistoryQuery>;
@@ -18,6 +24,7 @@ export function AuditTools({ client, filter, page, reload }: {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
+  const pendingFocus = useRef<HTMLButtonElement | null>(null);
   const exportOpener = useRef<HTMLButtonElement | null>(null);
   const cancelExport = useRef<HTMLButtonElement | null>(null);
   const status = useRef<HTMLSpanElement>(null);
@@ -27,14 +34,47 @@ export function AuditTools({ client, filter, page, reload }: {
   const [problem, setProblem] = useState(false);
   const [busy, setBusy] = useState<"export" | "manage">();
   const active = useRef<AbortController>();
-  const saving = useRef(false);
+  const saving = useRef<Confirmation>();
   const stored = page?.retention_days;
-  useEffect(() => { if (stored != null) setDays(stored); }, [stored]);
-  useEffect(() => () => active.current?.abort(), []);
+  const blocked = !page || page.pending_save || !!busy;
+  // 기록 버전은 같은 클라이언트 안에서만 비교할 수 있다.
+  const stale = !!confirmation && (blocked || confirmation.client !== client ||
+    confirmation.revision !== page?.revision || confirmation.total !== page?.total);
+  // 재조회 중 page가 비었다가 같은 값으로 돌아오면 저장하지 못한 선택을 유지한다.
+  const lastStored = useRef({ client, days: stored });
+  useEffect(() => {
+    if (stored == null || (lastStored.current.client === client && lastStored.current.days === stored)) return;
+    lastStored.current = { client, days: stored };
+    setDays(stored);
+  }, [client, stored]);
+  useLayoutEffect(() => () => active.current?.abort(), [client]);
   useLayoutEffect(() => {
+    if (!saving.current || saving.current.client === client) return;
+    saving.current = undefined;
+    setBusy(undefined);
+    setProblem(false);
+    setMessage("");
+  }, [client]);
+  useLayoutEffect(() => {
+    if (stale) {
+      // 기록을 다시 읽는 동안에는 확인창을 연 단추도 비활성화된다.
+      if (blocked) pendingFocus.current = opener.current;
+      dismiss();
+      return;
+    }
     if (confirmation && dialog.current && !dialog.current.open) showConfirmation(dialog.current);
     if (busy === "manage") status.current?.focus();
-  }, [confirmation, busy]);
+  }, [confirmation, busy, stale]);
+  useLayoutEffect(() => {
+    const trigger = pendingFocus.current;
+    if (!trigger || blocked) return;
+    pendingFocus.current = null;
+    // WebKit에서는 닫힌 확인창 안에 초점이 잠시 남기도 한다.
+    const focused = document.activeElement;
+    if (!trigger.disabled && (focused === document.body || dialog.current?.contains(focused))) {
+      trigger.focus({ preventScroll: true });
+    }
+  }, [blocked]);
   useLayoutEffect(() => {
     const trigger = exportOpener.current;
     if (!trigger) return;
@@ -43,14 +83,16 @@ export function AuditTools({ client, filter, page, reload }: {
     } else {
       // 취소 버튼이 사라져 초점이 빠진 경우에만 원래 형식으로 돌아간다.
       exportOpener.current = null;
-      if (document.activeElement === document.body) trigger.focus();
+      if (document.activeElement === document.body) {
+        if (blocked) pendingFocus.current = trigger;
+        else trigger.focus();
+      }
     }
-  }, [busy]);
-  const blocked = !page || page.pending_save || !!busy;
+  }, [busy, blocked]);
   function ask(action: Confirmation["action"], trigger: HTMLButtonElement) {
     if (!page || blocked) return;
     opener.current = trigger;
-    setConfirmation({ action, total: page.total, revision: page.revision, days: action === "clear" ? null : days });
+    setConfirmation({ action, client, total: page.total, revision: page.revision, days: action === "clear" ? null : days });
   }
   // A queued native close event can arrive after a subsequent dialog opens.
   function dismiss() {
@@ -59,8 +101,8 @@ export function AuditTools({ client, filter, page, reload }: {
     setConfirmation(undefined);
   }
   async function manage() {
-    if (!confirmation || !client.automationHistoryManage || saving.current) return;
-    saving.current = true;
+    if (!confirmation || stale || !dialog.current?.open || !client.automationHistoryManage || saving.current) return;
+    saving.current = confirmation;
     dismiss();
     setBusy("manage");
     setProblem(false);
@@ -68,17 +110,21 @@ export function AuditTools({ client, filter, page, reload }: {
     try {
       const { revision, action, days } = confirmation;
       const n = await client.automationHistoryManage({ revision, action, days, confirm: true });
+      if (saving.current !== confirmation) return;
       setMessage(t(action === "clear" ? "automation.history.cleared" : "automation.history.saved", { n }));
     } catch {
+      if (saving.current !== confirmation) return;
       setProblem(true);
       setMessage(t("automation.history.manageError"));
     } finally {
-      if (dialog.current) {
+      if (saving.current === confirmation && dialog.current) {
         reload();
         await useAutomationStore.getState().refresh(client);
       }
-      saving.current = false;
-      setBusy(undefined);
+      if (saving.current === confirmation) {
+        saving.current = undefined;
+        setBusy(undefined);
+      }
     }
   }
   async function download(format: "csv" | "json", trigger: HTMLButtonElement | null) {
@@ -89,10 +135,13 @@ export function AuditTools({ client, filter, page, reload }: {
     setBusy("export");
     setProblem(false);
     setMessage(t("automation.history.exporting"));
+    let failureKey = "automation.history.exportError";
     try {
       const entries = await collectAudit(client, filter, page.revision, controller.signal);
+      controller.signal.throwIfAborted();
       if (entries.length !== page.matched) throw new Error("History changed");
       const content = serializeAudit(entries, format);
+      failureKey = "automation.history.downloadError";
       const blob = new Blob([content], { type: format === "csv" ? "text/csv;charset=utf-8" : "application/json" });
       const url = URL.createObjectURL(blob);
       try {
@@ -106,7 +155,7 @@ export function AuditTools({ client, filter, page, reload }: {
       setMessage(t("automation.history.exported", { n: entries.length }));
     } catch {
       setProblem(!controller.signal.aborted);
-      setMessage(t(controller.signal.aborted ? "automation.history.exportCancelled" : "automation.history.exportError"));
+      setMessage(t(controller.signal.aborted ? "automation.history.exportCancelled" : failureKey));
     } finally {
       active.current = undefined;
       setBusy(undefined);

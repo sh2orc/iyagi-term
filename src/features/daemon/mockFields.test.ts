@@ -28,3 +28,17 @@ it("validates the combined selection and never reflects an invalid edit", () => 
   expect(JSON.stringify(secret)).not.toContain("private-value");
   expect(() => preview([accept])).toThrow();
 });
+
+it.each(["\u0085", "\u2028", "\u2029", "\u202e", "\u2066"])(
+  "flags invisible separators and direction controls in edited and accepted draft rows (%j)",
+  separator => {
+    const report = preview([{ kind: "reject" }, { kind: "edit", text: `앞${separator}뒤` }]);
+    expect(report.rows[1]?.issue).toBe("format");
+    expect(report).toMatchObject({ issue: "format", text: null });
+    const original = mockFieldReport(spec, { ...target, pending_text: `앞${separator}뒤` }, {
+      rule_id: "rule", session_id: "sid", review_id: "one", action: "apply",
+      choices: [{ kind: "accept" }], submit: false,
+    }, []).report;
+    expect(original).toMatchObject({ rows: [{ issue: "format" }], issue: "format", text: null });
+  },
+);

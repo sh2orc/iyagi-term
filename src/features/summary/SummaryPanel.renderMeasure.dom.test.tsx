@@ -5,6 +5,7 @@ import { ControllerContext } from "../../app/controllerContext";
 import type { HostClientManager } from "../bridge/hostClients";
 import type { SessionController } from "../terminal/sessionController";
 import { SummaryPanel } from "./SummaryPanel";
+import { useDraftStore } from "./draftStore";
 import { useSummaryStore } from "./summaryStore";
 
 const renders = vi.hoisted(() => ({ sessions: [] as string[] }));
@@ -32,6 +33,7 @@ it("profiles a single summary update among 500 sessions", async () => {
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   const durations: number[] = [];
+  const initialDrafts = useDraftStore.getState().drafts;
   try {
     useSummaryStore.getState().reset();
     useSummaryStore.getState().open("local");
@@ -50,8 +52,23 @@ it("profiles a single summary update among 500 sessions", async () => {
     console.info(`[summary-500-update] ${durations.map(value => value.toFixed(2)).join(", ")} ms`);
     expect(renders.sessions).toEqual(Array.from({ length: 5 }, () => "session-0"));
     expect(durations.length).toBeGreaterThan(0);
+    expect(container.textContent).toContain("update-5");
+
+    durations.length = 0;
+    act(() => useSummaryStore.getState().upsert("remote", {
+      session_id: "session-0", enabled: true, status: "done", summary: "other host",
+      needs_attention: false, source_seq: "6", updated_at_ms: 6, stale: false,
+    }));
+    expect(durations).toHaveLength(0);
+
+    renders.sessions.length = 0;
+    act(() => useDraftStore.setState({ drafts: { ...initialDrafts, "remote:session-0": "remote draft" } }));
+    expect(durations).toHaveLength(0);
+    act(() => useDraftStore.setState(state => ({ drafts: { ...state.drafts, "session-0": "local draft" } })));
+    expect(renders.sessions).toEqual(["session-0"]);
   } finally {
     await act(async () => root.unmount());
+    useDraftStore.setState({ drafts: initialDrafts });
     container.remove();
     useSummaryStore.getState().reset();
     vi.unstubAllGlobals();

@@ -10,7 +10,7 @@ import type { AgentStatus } from "../../generated/AgentStatus";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { FINISHED_WORKLOADS_RETAINED, useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
-import { workloadListAgent, workloadListTitle } from "./workloadTitle";
+import { indexWorkloadPanes, workloadListAgent, workloadListTitle } from "./workloadTitle";
 
 function pane(overrides: Partial<PaneMeta> = {}): PaneMeta {
   return {
@@ -58,66 +58,85 @@ function agent(id: string): AgentStatus {
 
 const workload = { workload_id: "workload-1", session_id: "session-1", title: "claude" };
 
-describe("workloadListTitle", () => {
+const indexedTitle: typeof workloadListTitle = (job, panes, memory) => indexWorkloadPanes(panes).titleFor(job, memory);
+
+it("keeps attachment and exit details local to the workload host", () => {
+  const remote = pane({ hostId: "remote" });
+  const index = indexWorkloadPanes({ remote });
+  expect(index.isAttached(workload)).toBe(false);
+  expect(index.paneFor(workload)).toBeUndefined();
+  expect(index.isAttached({ ...workload, hostId: "remote" })).toBe(true);
+  expect(index.paneFor({ ...workload, hostId: "remote" })).toBe(remote);
+});
+
+describe.each([workloadListTitle, indexedTitle])("%s", titleFor => {
+  it("uses the first valid title across workload and session matches", () => {
+    const ignored = pane({ terminalTitle: "exit" });
+    const session = pane({ workloadId: null, terminalTitle: "session title" });
+    const job = pane({ sessionId: null, terminalTitle: "job title" });
+    expect(titleFor(workload, { ignored, session, job }, {})).toBe("session title");
+    expect(titleFor(workload, { ignored, job, session }, {})).toBe("job title");
+  });
+
   it("falls back to the launch title until the terminal reports one", () => {
-    expect(workloadListTitle(workload, {}, {})).toBe("claude");
+    expect(titleFor(workload, {}, {})).toBe("claude");
     // 재연결 안내·셸 라벨 같은 자리 표시 title은 이름으로 쓰지 않는다.
-    expect(workloadListTitle(workload, { "leaf-1": pane({ title: "재연결" }) }, {})).toBe("claude");
+    expect(titleFor(workload, { "leaf-1": pane({ title: "재연결" }) }, {})).toBe("claude");
   });
 
   it("uses the latest terminal title of the attached pane", () => {
     const panes = { "leaf-1": pane({ terminalTitle: "✳ Fix login bug" }) };
-    expect(workloadListTitle(workload, panes, {})).toBe("✳ Fix login bug");
+    expect(titleFor(workload, panes, {})).toBe("✳ Fix login bug");
     // 붙은 pane의 최신 제목이 기억한 제목보다 앞선다.
     const memory = { "workload-1": { title: "older title", agent: null } };
-    expect(workloadListTitle(workload, panes, memory)).toBe("✳ Fix login bug");
+    expect(titleFor(workload, panes, memory)).toBe("✳ Fix login bug");
   });
 
   it("matches the pane by session when the pane has no workload id", () => {
     const panes = { "leaf-1": pane({ workloadId: null, terminalTitle: "vim README.md" }) };
-    expect(workloadListTitle(workload, panes, {})).toBe("vim README.md");
+    expect(titleFor(workload, panes, {})).toBe("vim README.md");
   });
 
   it("ignores titles reported by other workloads' panes", () => {
     const other = pane({ leafId: "leaf-2", sessionId: "session-2", workloadId: "workload-2", terminalTitle: "htop" });
-    expect(workloadListTitle(workload, { "leaf-2": other }, {})).toBe("claude");
+    expect(titleFor(workload, { "leaf-2": other }, {})).toBe("claude");
     // 대기 중(session 없음) 작업은 session이 없는 pane과 짝지어지지 않는다.
     const detached = pane({ leafId: "leaf-3", sessionId: null, workloadId: null, terminalTitle: "stray" });
-    expect(workloadListTitle({ workload_id: "queued", session_id: null, title: "codex" }, { "leaf-3": detached }, {})).toBe("codex");
+    expect(titleFor({ workload_id: "queued", session_id: null, title: "codex" }, { "leaf-3": detached }, {})).toBe("codex");
   });
 
   it("matches workload and session ids only within the same host", () => {
     const remote = pane({ hostId: "remote", terminalTitle: "remote task" });
     const local = pane({ leafId: "local-leaf", terminalTitle: "local task" });
     // 다른 호스트의 같은 workload id가 먼저 나와도 로컬 pane을 골라야 한다.
-    expect(workloadListTitle(workload, { remote, local }, {})).toBe("local task");
-    expect(workloadListTitle({ ...workload, hostId: "remote" }, { local, remote }, {})).toBe("remote task");
+    expect(titleFor(workload, { remote, local }, {})).toBe("local task");
+    expect(titleFor({ ...workload, hostId: "remote" }, { local, remote }, {})).toBe("remote task");
 
     // workload id 없이 세션으로 연결한 경우에도 같은 호스트만 비교한다.
     const remoteBySession = { ...remote, workloadId: null };
     const localBySession = { ...local, workloadId: null };
-    expect(workloadListTitle(workload, { remoteBySession, localBySession }, {})).toBe("local task");
-    expect(workloadListTitle({ ...workload, hostId: "remote" }, { localBySession, remoteBySession }, {})).toBe("remote task");
-    expect(workloadListTitle({ ...workload, hostId: "remote" }, { local }, {
+    expect(titleFor(workload, { remoteBySession, localBySession }, {})).toBe("local task");
+    expect(titleFor({ ...workload, hostId: "remote" }, { localBySession, remoteBySession }, {})).toBe("remote task");
+    expect(titleFor({ ...workload, hostId: "remote" }, { local }, {
       "remote:workload-1": { title: "remembered remote", agent: null },
     })).toBe("remembered remote");
   });
 
   it("uses the title the workload last reported once its pane is gone", () => {
     const memory = { "workload-1": { title: "✳ Fix login bug", agent: "claude" } };
-    expect(workloadListTitle(workload, {}, memory)).toBe("✳ Fix login bug");
+    expect(titleFor(workload, {}, memory)).toBe("✳ Fix login bug");
     // 에이전트만 기억하고 제목 보고가 없던 작업은 실행 제목으로 부른다.
-    expect(workloadListTitle(workload, {}, { "workload-1": { title: null, agent: "codex" } })).toBe("claude");
+    expect(titleFor(workload, {}, { "workload-1": { title: null, agent: "codex" } })).toBe("claude");
     // 다른 작업의 기억, 프로토타입의 속성 이름은 쓰지 않는다.
-    expect(workloadListTitle({ ...workload, workload_id: "constructor" }, {}, memory)).toBe("claude");
+    expect(titleFor({ ...workload, workload_id: "constructor" }, {}, memory)).toBe("claude");
   });
 
   it("does not name a terminal after the command that ended its shell", () => {
     // oh-my-zsh는 명령 실행 직전 그 명령줄을 제목으로 보낸다 — `exit`로 끝낸 pane의 마지막 제목은 "exit"다.
     const panes = { "leaf-1": pane({ phase: "exited", terminalTitle: "exit" }) };
     const memory = { "workload-1": { title: "sh2orc@mac:~/project", agent: null } };
-    expect(workloadListTitle(workload, panes, memory)).toBe("sh2orc@mac:~/project");
-    expect(workloadListTitle(workload, panes, {})).toBe("claude");
+    expect(titleFor(workload, panes, memory)).toBe("sh2orc@mac:~/project");
+    expect(titleFor(workload, panes, {})).toBe("claude");
   });
 });
 

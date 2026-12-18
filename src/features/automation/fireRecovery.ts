@@ -17,6 +17,8 @@ function unresolvedFire(ruleId: string): string | null {
 function storeFire(ruleId: string, requestId: string, pending: boolean): void {
   try {
     localStorage.setItem(prefix + ruleId, pending ? "pending:" + requestId : requestId);
+    // 저장이 복구되면 다른 탭에서 확인한 결과를 메모리의 이전 기록이 가리지 않도록 한다.
+    fallback.delete(ruleId);
   } catch {
     fallback.set(ruleId, requestId);
   }

@@ -23,7 +23,7 @@ it("hides local mission creation for a remote pane while retaining cwd copy and 
     useWorkbenchStore.setState({ panes: { leaf: pane }, tabs: [], missionProtocol: 1, modal: null, missionCreate: null });
     act(() => root.render(
       <ControllerContext.Provider value={controller}>
-        <TerminalContextMenu leafId="leaf" anchor={{ x: 10, y: 10, link: null, handoff: null }} onClose={vi.fn()} />
+        <TerminalContextMenu leafId="leaf" anchor={{ x: 10, y: 10, link: null, cwd: pane.cwd, handoff: null }} onClose={vi.fn()} />
       </ControllerContext.Provider>,
     ));
     expect(document.querySelector('[data-id="new-mission-here"]')).toBeNull();

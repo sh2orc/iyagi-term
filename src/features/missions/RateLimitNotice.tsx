@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { endTimeText } from "../automation/automationSpec";
@@ -12,14 +13,17 @@ function dispatchAfter(task: Task, language: string, unknown: string): string {
 
 export function RateLimitNotice({ task, onChangeModel }: { task: Task; onChangeModel?: () => void }): JSX.Element | null {
   const { t, language } = useI18n();
+  const reasonId = useId();
   if (task.state !== "blocked" || task.blocked_code !== "provider_rate_limited") return null;
   const reset = dispatchAfter(task, language, t("missions.quota.unknownReset"));
   return (
     <StatusNotice
       testId="rate-limit-notice"
-      line={t("missions.notice.rateLimit", { reset })}
+      line={<span id={reasonId}>{t("missions.notice.rateLimit", { reset })}</span>}
       actions={onChangeModel ? (
-        <button type="button" onClick={onChangeModel} data-testid="rate-limit-change-model">{t("missions.cost.changeModel")}</button>
+        <button type="button" aria-describedby={reasonId} onClick={onChangeModel} data-testid="rate-limit-change-model">
+          {t("missions.cost.changeModel")}
+        </button>
       ) : undefined}
       details={<p>{t("missions.quota.waiting", { reset })} {t("missions.quota.options")}</p>}
     />

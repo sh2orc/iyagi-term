@@ -43,10 +43,66 @@ for (const language of ["ko", "en"] as const) {
         const inside = Math.min(panel.left, width - panel.right, height - panel.bottom) >= 7;
         const underBell = panel.left <= bell.left && panel.right >= bell.right && panel.top >= bell.bottom && panel.top - bell.bottom <= 12;
         // 자리가 있으면 예전처럼 벨의 오른쪽 끝에 맞춘다.
-        const aligned = bell.right < 348 || Math.abs(panel.right - bell.right) < 1;
+        const aligned = bell.right < panel.width + 8 || Math.abs(panel.right - bell.right) < 1;
         if (!inside || !underBell || !aligned) wrong.push(`${width}×${height} ${host.slice(0, 9)}: ${Math.round(panel.left)}~${Math.round(panel.right)}, 아래 ${Math.round(panel.bottom)}`);
       }
     }
     expect(wrong).toEqual([]);
   });
 }
+
+test("작은 창에서 200% 확대해도 알림 시각과 마지막 항목을 읽을 수 있다", async ({ page }) => {
+  await openPanel(page, "ko");
+  await page.setViewportSize({ width: 640, height: 400 });
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  const panel = page.locator(".notif-panel");
+  await expect(panel).toBeInViewport({ ratio: 1 });
+  const last = panel.locator(".notif-item").last();
+  await last.scrollIntoViewIfNeeded();
+  for (const part of [".notif-kind", ".notif-title", ".notif-at"]) {
+    await expect(last.locator(part)).toBeInViewport({ ratio: 1 });
+  }
+  expect(await panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test("작은 창에서 알림 패널이 초안 복사 오류를 가리지 않고 재시도와 닫기가 가능하다", async ({ page }) => {
+  await openPanel(page, "ko");
+  await page.setViewportSize({ width: 640, height: 400 });
+  await page.evaluate(async () => {
+    let first = true;
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      configurable: true,
+      value: async () => {
+        if (first) {
+          first = false;
+          throw new DOMException("Denied", "NotAllowedError");
+        }
+      },
+    });
+    const path = "/src/features/notifications/notificationStore.ts";
+    const { useNotificationStore } = await import(path);
+    useNotificationStore.getState().push({
+      id: "draft", kind: "automation", title: "테스트", detail: "초안: run the tests", draftText: "run the tests",
+      at: new Date().toISOString(), sessionId: null, acknowledged: false,
+    });
+  });
+  const copy = page.locator(".notif-action").first();
+  await copy.press("Enter");
+  const toast = page.locator(".toast");
+  await expect(toast).toHaveRole("status");
+  await expect(toast).toHaveAttribute("aria-atomic", "true");
+  const dismiss = toast.getByRole("button");
+  await expect(dismiss).toHaveAccessibleName(/초안을 복사하지 못했습니다.*복사하세요.*알림 닫기/);
+  expect(await page.evaluate(() => document.getSelection()?.toString())).toBe("run the tests");
+  expect(await dismiss.evaluate(button => {
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    const line = range.getClientRects()[0];
+    return document.elementFromPoint(line.left + 2, line.top + line.height / 2) === button;
+  })).toBe(true);
+  await expect(copy).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(toast).toContainText("초안을 복사했습니다");
+  await dismiss.click();
+  await expect(toast).toHaveCount(0);
+});

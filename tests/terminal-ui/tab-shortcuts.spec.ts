@@ -81,6 +81,30 @@ test("Cmd+T로 새 탭을 열고 Cmd+1…9로 그 번째·마지막 탭으로 �
   await expect.poll(() => typed(page)).toBe("ok");
 });
 
+test("화살표로 다른 탭을 탐색하다 현재 탭 번호를 다시 누르면 활성 셸로 입력이 돌아간다", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Macintosh)" });
+  });
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  await page.getByTestId("new-tab-button").click();
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  await page.keyboard.press("Meta+1");
+  const input = page.locator(".terminal-view:visible .xterm-helper-textarea");
+  await expect(input).toBeFocused();
+  await recordInput(page);
+  await tabs.first().focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.last()).toBeFocused();
+  await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Meta+5");
+  await expect(tabs.last()).toBeFocused();
+  await page.keyboard.press("Meta+1");
+  await expect(input).toBeFocused({ timeout: 1500 });
+  await page.keyboard.type("ok");
+  await expect.poll(() => typed(page)).toBe("ok");
+});
+
 test("탭 이름 편집은 Enter로만 저장하고 Escape는 취소하며 닫기 접근 이름도 갱신한다", async ({ page }) => {
   await prepare(page);
   const tab = page.getByRole("tab").first();
@@ -103,3 +127,156 @@ test("탭 이름 편집은 Enter로만 저장하고 Escape는 취소하며 닫�
   await expect(tab.locator(".tab-title")).toHaveText("새 이름");
   await expect(tab.locator(".tab-close")).toHaveAttribute("aria-label", "탭 닫기 · 새 이름");
 });
+
+for (const key of ["Escape", "Enter"]) {
+  test(`비활성 탭에서 F2 편집을 ${key}로 끝내면 그 탭에서 탐색을 이어간다`, async ({ page }) => {
+    await prepare(page);
+    await page.getByTestId("new-tab-button").click();
+    await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+    const tabs = page.getByRole("tablist").getByRole("tab");
+    const first = tabs.first();
+    const title = await first.locator(".tab-title").innerText();
+    await tabs.last().focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(first).toBeFocused();
+    await page.keyboard.press("F2");
+    await expect(first.getByRole("textbox")).toBeFocused();
+    await page.keyboard.insertText("검토용");
+    await page.keyboard.down(key);
+    await expect(first).toBeFocused({ timeout: 1500 });
+    // 편집을 확정한 Enter를 계속 눌러도 돌아온 탭을 선택하지 않는다.
+    if (key === "Enter") await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    await expect(first).toHaveAttribute("aria-selected", "false");
+    const expected = key === "Enter" ? "검토용" : title;
+    await expect(first.locator(".tab-title")).toHaveText(expected);
+    // 실행 중인 탭은 제목과 함께 실시간 자원 사용량도 읽는다.
+    await expect(first).toHaveAccessibleName(new RegExp(`^${expected}(?:\\s|$)`));
+    await expect(first.getByRole("button")).toHaveAccessibleName(`탭 닫기 · ${expected}`);
+    await expect(first).toHaveCSS("outline-style", "solid");
+    await page.keyboard.press("ArrowRight");
+    await expect(tabs.last()).toBeFocused();
+    await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+  });
+}
+
+test("탭을 탐색하고 전환해도 패널 이름에 닫기 버튼이 섞이지 않는다", async ({ page }) => {
+  await prepare(page);
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  const panel = page.getByRole("tabpanel");
+  const checkPanel = async (index: number) => {
+    const selected = tabs.nth(index);
+    const title = await selected.locator(".tab-title").innerText();
+    await expect(selected).toHaveAttribute("aria-selected", "true");
+    await expect(selected).toHaveAttribute("tabindex", "0");
+    await expect(panel).toHaveAttribute("id", (await selected.getAttribute("aria-controls"))!);
+    await expect(panel).toHaveAttribute("aria-labelledby", (await selected.getAttribute("id"))!);
+    await expect(selected.getByRole("button")).toHaveAccessibleName(`탭 닫기 · ${title}`);
+    await expect(panel).toHaveAccessibleName(title, { timeout: 1500 });
+  };
+  await tabs.last().focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(tabs.first()).toBeFocused();
+  await expect(tabs.first()).toHaveAttribute("tabindex", "-1");
+  await checkPanel(1);
+  await page.keyboard.press("Enter");
+  await checkPanel(0);
+  await expect(panel.locator(".xterm-helper-textarea")).toBeFocused();
+  await tabs.first().focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.last()).toBeFocused();
+  await page.keyboard.press("Space");
+  await checkPanel(1);
+});
+
+test("F2 편집 중 입력을 비워도 탭과 패널은 저장된 이름을 유지한다", async ({ page }) => {
+  await prepare(page);
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  const tab = page.getByRole("tab", { selected: true });
+  const panel = page.getByRole("tabpanel");
+  const original = await tab.locator(".tab-title").innerText();
+  await tab.focus();
+  await page.keyboard.press("F2");
+  const editor = tab.getByRole("textbox", { name: "탭 이름 바꾸기" });
+  await expect(editor).toBeFocused();
+  await page.keyboard.press("Backspace");
+  await expect(editor).toHaveValue("");
+  await expect.soft(tab).toHaveAccessibleName(original, { timeout: 500 });
+  await expect.soft(panel).toHaveAccessibleName(original, { timeout: 500 });
+  await page.keyboard.insertText("작업탭");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Space");
+  await expect(editor).toHaveValue("작업 탭");
+  await expect.soft(panel).toHaveAccessibleName(original, { timeout: 500 });
+  await page.keyboard.press("Enter");
+  await expect(tab).toBeFocused();
+  await expect(tab).toHaveAccessibleName("작업 탭");
+  await expect(panel).toHaveAccessibleName("작업 탭");
+});
+
+test("이름이 같은 탭을 키보드로 구별하고 연결된 패널과 닫기 버튼도 같은 이름으로 찾는다", async ({ page }) => {
+  await prepare(page);
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  const panel = page.getByRole("tabpanel");
+  for (let i = 0; i < 2; i++) {
+    await page.getByTestId("new-tab-button").click();
+    await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+    await tabs.last().focus();
+    await page.keyboard.press("F2");
+    await page.keyboard.insertText("검토");
+    await page.keyboard.press("Enter");
+    await expect(tabs.last()).toBeFocused();
+  }
+  const first = tabs.nth(1);
+  const second = tabs.nth(2);
+  await page.keyboard.press("ArrowLeft");
+  await expect(first).toBeFocused();
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await expect(panel).toHaveAttribute("id", (await second.getAttribute("aria-controls"))!);
+  await expect(panel).toHaveAccessibleName("검토 #2", { timeout: 1000 });
+  for (const [index, tab] of [first, second].entries()) {
+    const name = `검토 #${index + 1}`;
+    await expect(tab).toHaveAccessibleName(name);
+    await expect(tab.getByRole("button")).toHaveAccessibleName(`탭 닫기 · ${name}`);
+  }
+  await page.keyboard.press("Enter");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(panel).toHaveAttribute("aria-labelledby", (await first.getAttribute("id"))!);
+  await expect(panel).toHaveAccessibleName("검토 #1");
+  await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+  await first.focus();
+  await page.keyboard.press("F2");
+  await expect(first.getByRole("textbox")).toHaveValue("검토");
+  await page.keyboard.insertText("완료");
+  await page.keyboard.press("Enter");
+  await expect(second).toHaveAccessibleName("검토");
+  await expect(panel).toHaveAccessibleName("완료");
+});
+
+for (const key of ["Enter", "Space"]) {
+  test(`탭 전환에 쓴 ${key}를 누르고 있어도 셸에 반복 입력하지 않는다`, async ({ page }) => {
+    await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+    await recordInput(page);
+    await page.getByTestId("new-tab-button").click();
+    await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
+    const tabs = page.getByRole("tablist").getByRole("tab");
+    await tabs.last().focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(tabs.first()).toBeFocused();
+    await page.keyboard.down(key);
+    await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator(".terminal-view:visible .xterm-helper-textarea")).toBeFocused();
+    await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    await page.keyboard.press("x");
+    // 셸에서 새로 누른 키의 반복은 그대로 전달한다.
+    await page.keyboard.down(key);
+    await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    await expect.poll(() => typed(page)).toBe(key === "Enter" ? "x\r\r" : "x  ");
+  });
+}

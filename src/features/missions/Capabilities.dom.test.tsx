@@ -5,9 +5,42 @@ import { bindingSupportsRole } from "./bindingSupport";
 import { CapabilityNotice } from "./CapabilityNotice";
 import { RunDetail } from "./RunDetail";
 import { click, compatibleBinding, fakeMission, fakeRun, fakeTask, flushAsync,
-  installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
+  installMockClient, renderUi, resetAllMissionState, seedStore, uploadMockText } from "./testSupport";
 
 beforeEach(resetAllMissionState);
+
+it("실패 진단을 읽지 못하면 작업을 재실행하지 않고 진단만 다시 읽는다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed");
+  const text = "Executable changed after installation check";
+  const run = fakeRun(mission.id, task, "failed", {
+    failure_code: "CAPABILITY_UNSUPPORTED",
+    retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    result_ref: await uploadMockText(client, text),
+  });
+  const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new Error("offline"));
+  const control = vi.spyOn(client, "missionTaskControl");
+  const ui = renderUi(<CapabilityNotice task={task} run={run} />);
+  try {
+    await flushAsync();
+    const details = ui.container.querySelector("details")!;
+    details.open = true;
+    expect(details.textContent).toContain(t("missions.finding.bodyError"));
+    const reload = details.querySelector("button")!;
+    expect(reload.textContent).toBe(t("schedule.list.retry"));
+    click(reload);
+    await flushAsync();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(control).not.toHaveBeenCalled();
+    expect(details.textContent).toContain(text);
+    expect(details.textContent).not.toContain(t("missions.finding.bodyError"));
+    expect(details.querySelector("button")).toBeNull();
+    expect(ui.container.textContent).toContain(t("missions.compatibility.installationChanged"));
+  } finally {
+    ui.unmount();
+  }
+});
 
 it.each(["ko", "en"] as const)("%s 호환성 대기는 검증된 모델로만 재배정한다", async language => {
   useI18nStore.setState({language});

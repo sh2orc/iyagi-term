@@ -11,9 +11,12 @@ import type { DaemonClient } from "../../src/features/daemon/client";
 /** 첫 실행 셸 선택 모달이 뜨지 않게 기본 프로필 + 한국어를 미리 심는다. */
 export async function prepare(page: Page): Promise<void> {
   await page.addInitScript(() => {
+    // 미리보기는 저장된 셸이 현재 브라우저의 탐지 목록에 있어야 바로 시작한다.
+    const platform = `${navigator.userAgent} ${navigator.platform}`;
+    const defaultProfileId = /\bwin/i.test(platform) ? "powershell" : /mac|darwin/i.test(platform) ? "zsh" : "bash";
     window.localStorage.setItem(
       "iyagi.shellprofiles.v1",
-      JSON.stringify({ state: { custom: [], defaultProfileId: "powershell" }, version: 0 }),
+      JSON.stringify({ state: { custom: [], defaultProfileId }, version: 0 }),
     );
     window.localStorage.setItem(
       "iyagi.language.v1",

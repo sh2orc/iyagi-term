@@ -13,6 +13,7 @@ import { IntegrationPanel } from "./IntegrationPanel";
 import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { t } from "../../i18n";
+import { ko, en } from "../../i18n/sections/settings";
 
 const env = vi.hoisted(() => ({ tauri: true }));
 
@@ -132,6 +133,16 @@ describe("Z.ai 라우팅 스위치 — 잠금은 켜는 쪽만", () => {
 });
 
 describe("Kimi 사용량 카드", () => {
+  it.each([
+    ["ko", ko, "갱신을 시도", "새로고침"],
+    ["en", en, "tries to refresh", "Refresh"],
+  ] as const)("%s 로그인 만료 안내에 자동 갱신 시도와 재로그인 후 재조회 방법이 있다", (_, messages, renewal, retry) => {
+    const hint = messages["settings.kimi.loginHint"];
+    expect(hint).toContain(renewal);
+    expect(hint).toContain("/login");
+    expect(hint).toContain(retry);
+  });
+
   it("로그인 안내와 멤버십 키만 다루고 cck 모델·Open Platform 선택지는 없다", () => {
     const html = renderPanel();
     expect(html).toContain('data-setting-id="kimi"');

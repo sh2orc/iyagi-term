@@ -69,6 +69,19 @@ describe("claude provider memory", () => {
     expect(JSON.parse(data.get(KEY) ?? "[]")).toHaveLength(CLAUDE_PROVIDERS_RETAINED);
   });
 
+  it("같은 제공자로 다시 사용한 대화는 보관 한도에서 가장 오래된 대화보다 먼저 사라지지 않는다", () => {
+    const entries = Array.from({ length: CLAUDE_PROVIDERS_RETAINED }, (_, i) =>
+      [`c${i}`, i === 0 ? "zai-coding-plan" : "anthropic"]);
+    const { data } = stubStorage({ [KEY]: JSON.stringify(entries) });
+    rememberClaudeProvider(status({ session_id: "c0", model: "glm-5.4[1m]" }));
+    rememberClaudeProvider(status({ session_id: "new" }));
+
+    expect(rememberedClaudeProvider("c0")).toBe("zai-coding-plan");
+    expect(rememberedClaudeProvider("c1")).toBeNull();
+    expect(rememberedClaudeProvider("new")).toBe("anthropic");
+    expect(JSON.parse(data.get(KEY)!)).toHaveLength(CLAUDE_PROVIDERS_RETAINED);
+  });
+
   it("ignores broken entries and survives blocked storage", () => {
     stubStorage({ [KEY]: JSON.stringify([["c1", "someone-else"], "x", ["c2", "anthropic"]]) });
     expect(rememberedClaudeProvider("c1")).toBeNull();

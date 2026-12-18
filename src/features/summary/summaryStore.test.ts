@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadHostSummaries, refreshSummary, startSummarySync, summaryFor, summarySendGuard, useSummaryStore } from "./summaryStore";
+import { t } from "../../i18n";
+import { loadHostSummaries, refreshSummary, runSummaryNow, startSummarySync, summaryFor, summarySendGuard, useSummaryStore } from "./summaryStore";
+import type { HostClientManager } from "../bridge/hostClients";
 import type { DaemonClient, DaemonEventListener } from "../daemon/client";
 import { useNotificationStore } from "../notifications/notificationStore";
 import type { SummaryRecord } from "../../generated/SummaryRecord";
@@ -14,6 +16,104 @@ function record(sessionId = "session"): SummaryRecord {
 describe("summary store", () => {
   beforeEach(() => useSummaryStore.getState().reset());
   afterEach(() => vi.useRealTimers());
+
+  it("waits for the pending command suggestion when the panel is reopened", async () => {
+    const store = useSummaryStore.getState();
+    store.open("local");
+    store.upsert("local", record());
+    let finish!: (result: SummaryRecord) => void;
+    const pending = new Promise<SummaryRecord>(resolve => { finish = resolve; });
+    // The daemon returns the previous suggestion for concurrent runs.
+    const summaryRunNow = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(record());
+    const client = { summaryRunNow } as unknown as DaemonClient;
+    const first = runSummaryNow(client, "local", "session");
+    store.close();
+    store.open("local");
+    const reopened = runSummaryNow(client, "local", "session")
+      .then(() => summaryFor("local", "session")?.suggested_input);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    finish({ ...record(), updated_at_ms: 20, suggested_input: "echo new" });
+    expect(await reopened).toBe("echo new");
+    await first;
+    expect(summaryRunNow).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { source_seq: "9223372036854775808" },
+    { updated_at_ms: -1 }, { updated_at_ms: 10.5 }, { updated_at_ms: "20" },
+    { updated_at_ms: undefined }, { updated_at_ms: Number.MAX_SAFE_INTEGER },
+  ])("수동 요약의 잘못된 출처를 이벤트와 공유 응답에서 거부하고 다음 정상 제안을 받는다 (%o)", async fields => {
+    let emit!: DaemonEventListener;
+    const invalid = { ...record(), ...fields, suggested_input: "echo wrong" } as SummaryRecord;
+    const fresh = { ...record(), source_seq: "5", suggested_input: "echo fresh" };
+    const client = {
+      events: { subscribe: (next: DaemonEventListener) => { emit = next; return { dispose() {} }; } },
+      summaryRunNow: vi.fn().mockResolvedValueOnce(invalid).mockResolvedValueOnce(fresh),
+    } as unknown as DaemonClient;
+    const stop = startSummarySync(client);
+    try {
+      useSummaryStore.getState().upsert("local", record());
+      const unchanged = summarySendGuard("local", "session");
+      const run = () => runSummaryNow(client, "local", "session");
+      const pending = Promise.allSettled([run(), run()]);
+      emit({ kind: "summary.updated", payload: { record: invalid } });
+      expect.soft(summaryFor("local", "session")).toEqual(record());
+      expect.soft((await pending).map(result => result.status)).toEqual(["rejected", "rejected"]);
+      expect.soft(unchanged()).toBe(true);
+      await run();
+      expect(summaryFor("local", "session")).toEqual(fresh);
+    } finally {
+      stop();
+    }
+  });
+
+  it("수동 요약 응답이 다른 세션이면 공유 요청을 거부하고 두 세션의 제안을 보존한다", async () => {
+    const store = useSummaryStore.getState();
+    store.upsert("local", record());
+    store.upsert("local", record("other"));
+    const otherUnchanged = summarySendGuard("local", "other");
+    const fresh = { ...record(), updated_at_ms: 12, suggested_input: "echo fresh" };
+    const summaryRunNow = vi.fn()
+      .mockResolvedValueOnce({ ...record("other"), updated_at_ms: 11, suggested_input: "echo wrong" })
+      .mockResolvedValueOnce(fresh);
+    const client = { summaryRunNow } as unknown as DaemonClient;
+    const run = () => runSummaryNow(client, "local", "session");
+    const results = await Promise.allSettled([run(), run()]);
+    expect(summaryRunNow).toHaveBeenCalledTimes(1);
+    expect.soft(results.map(result => result.status)).toEqual(["rejected", "rejected"]);
+    expect.soft(summaryFor("local", "other")).toEqual(record("other"));
+    expect.soft(otherUnchanged()).toBe(true);
+    expect(summaryFor("local", "session")).toEqual(record());
+    await run();
+    expect(summaryRunNow).toHaveBeenCalledTimes(2);
+    expect(summaryFor("local", "session")).toEqual(fresh);
+  });
+
+  it.each(["forget", "reset"] as const)("starts a fresh run after %s and ignores the cancelled result", async action => {
+    const store = useSummaryStore.getState();
+    let finish!: (result: SummaryRecord) => void;
+    const pending = new Promise<SummaryRecord>(resolve => { finish = resolve; });
+    const summaryRunNow = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(record());
+    const client = { summaryRunNow } as unknown as DaemonClient;
+    const cancelled = runSummaryNow(client, "local", "session");
+    if (action === "forget") store.forget("local", "session");
+    else store.reset();
+    const fresh = runSummaryNow(client, "local", "session");
+    finish({ ...record(), updated_at_ms: 30, suggested_input: "echo cancelled" });
+    await Promise.all([cancelled, fresh]);
+    expect(summaryRunNow).toHaveBeenCalledTimes(2);
+    expect(summaryFor("local", "session")).toEqual(record());
+  });
+
+  it("does not re-enable a session disabled after the generation event but before the RPC response", async () => {
+    const store = useSummaryStore.getState();
+    const client = { summaryRunNow: async (_sessionId: string) => record() } as DaemonClient;
+    const run = runSummaryNow(client, "local", "session");
+    store.upsert("local", record());
+    store.upsert("local", { ...record(), enabled: false });
+    await run;
+    expect(summaryFor("local", "session")?.enabled).toBe(false);
+  });
 
   it("keeps identical session ids separate by host and loads typed RPC results", async () => {
     const client = { summaryList: async () => ({ items: [record()] }) } as DaemonClient;
@@ -36,6 +136,62 @@ describe("summary store", () => {
     await expect(refreshSummary(client, "host-a", "session")).resolves.toEqual(record());
   });
 
+  it.each([
+    ["중복", null],
+    ["주의 요청 누락", { needs_attention: undefined }],
+    ["주의 요청 타입 오류", { needs_attention: "false" }],
+    ["낡음 표시 누락", { stale: undefined }],
+    ["낡음 표시 타입 오류", { stale: "false" }],
+    ["본문 누락", { summary: undefined }],
+    ["본문 4097자", { summary: "😀".repeat(4096) + "한" }],
+    ["제안 타입 오류", { suggested_input: ["echo wrong"] }],
+    ["제안에 널 문자 포함", { suggested_input: "echo\0wrong" }],
+    ["제안 4097바이트", { suggested_input: "😀".repeat(1024) + "a" }],
+  ] as const)(
+    "여러 세션 조회에서 모호한 요약은 보존하고 정상 세션만 갱신한다 (%s)", async (_, invalid) => {
+      const current = record();
+      useSummaryStore.getState().upsert("host-a", current);
+      const unchanged = summarySendGuard("host-a", "session");
+      const candidate = { ...current, updated_at_ms: 11, suggested_input: "echo ambiguous" };
+      const other = { ...record("other"), summary: "😀".repeat(4096), suggested_input: "😀".repeat(1024) };
+      const items = invalid === null
+        ? [candidate, other, { ...candidate, suggested_input: "echo conflicting" }]
+        : [{ ...candidate, ...invalid }, other];
+      const client = { summaryList: async () => ({ items }) } as unknown as DaemonClient;
+      const result = await loadHostSummaries(client, "host-a", ["session", "other"]).catch(error => error);
+      expect.soft(summaryFor("host-a", "session")).toEqual(current);
+      expect.soft(unchanged()).toBe(true);
+      expect(summaryFor("host-a", "other")).toEqual(other);
+      expect(result).toBeInstanceOf(Error);
+      await expect(refreshSummary(client, "host-a", "session")).rejects.toThrow(t("summary.changed"));
+    },
+  );
+
+  it("요약 목록 1,000건을 한 번에 반영하고 동일한 재조회는 구독자에게 알리지 않는다", async () => {
+    const items = Array.from({ length: 1000 }, (_, index) => record(`session-${index}`));
+    const client = { summaryList: async () => ({ items }) } as unknown as DaemonClient;
+    const load = () => loadHostSummaries(client, "local", items.map(item => item.session_id));
+    let updates = 0;
+    const unsubscribe = useSummaryStore.subscribe(() => { updates += 1; });
+    try {
+      await load();
+      const first = useSummaryStore.getState().records;
+      expect(Object.keys(first)).toHaveLength(items.length);
+      expect(updates).toBe(1);
+      await load();
+      expect(updates).toBe(1);
+      expect(useSummaryStore.getState().records).toBe(first);
+      const unchanged = summaryFor("local", "session-0");
+      items[999] = { ...items[999], summary: "updated", updated_at_ms: 11 };
+      await load();
+      expect(updates).toBe(2);
+      expect(summaryFor("local", "session-0")).toBe(unchanged);
+      expect(summaryFor("local", "session-999")?.summary).toBe("updated");
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("keeps a concurrent change without losing stale output or a newer summary", async () => {
     const store = useSummaryStore.getState();
     store.upsert("local", record());
@@ -45,10 +201,25 @@ describe("summary store", () => {
       .mockResolvedValueOnce({ items: [latest] }) } as unknown as DaemonClient;
     const read = refreshSummary(client, "local", "session");
     store.upsert("local", { ...record(), enabled: false });
-    await expect(read).resolves.toMatchObject({ enabled: false, stale: true });
+    // 비활성화 전 응답은 전송 재확인에 쓸 수 없지만 새 출력 정보는 보존한다.
+    await expect(read).rejects.toThrow(t("summary.changed"));
+    expect(summaryFor("local", "session")).toMatchObject({ enabled: false, stale: true });
     const next = refreshSummary(client, "local", "session");
     store.upsert("local", record());
     await expect(next).resolves.toEqual(latest);
+  });
+
+  it.each([
+    ["04", 20], ["04", 10], ["4".padStart(21, "0"), 20],
+  ] as const)("rejects a delayed send check after a newer suggestion at sequence %s and time %i", async (source_seq, updated_at_ms) => {
+    const client = { summaryList: async () => ({ items: [record()] }) } as DaemonClient;
+    const pending = refreshSummary(client, "local", "session");
+    const latest = { ...record(), source_seq, updated_at_ms, suggested_input: "echo latest" };
+    useSummaryStore.getState().upsert("local", latest);
+    const guard = summarySendGuard("local", "session");
+    await expect(pending).rejects.toThrow(t("summary.changed"));
+    expect(summaryFor("local", "session")).toEqual(latest);
+    expect(guard()).toBe(true);
   });
 
   it.each([true, false])("prefers the later list request for the same summary (older resolves first: %s)", async olderFirst => {
@@ -102,6 +273,48 @@ describe("summary store", () => {
     stop();
   });
 
+  it("isolates summary polls by registration even when the host reuses its client", async () => {
+    vi.useFakeTimers();
+    const local = { events: { subscribe: () => ({ dispose: () => undefined }) } } as unknown as DaemonClient;
+    let registration = Symbol();
+    let finishOld!: () => void;
+    let finishNew!: () => void;
+    const current = { ...record(), suggested_input: "echo current" };
+    const summaryList = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishOld = () => resolve({ items: [{ ...record(), source_seq: "9", suggested_input: "echo old" }] });
+      }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishNew = () => resolve({ items: [current] });
+      }));
+    const remote = { summaryList };
+    const hosts = {
+      hostIds: () => ["remote"], get: () => remote, registrationToken: () => registration,
+      subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    useSummaryStore.getState().upsert("remote", record());
+    const stop = startSummarySync(local, hosts);
+    try {
+      await vi.advanceTimersByTimeAsync(5000);
+      registration = Symbol();
+      const reviewed = summarySendGuard("remote", "session");
+      await vi.advanceTimersByTimeAsync(5000);
+      expect.soft(summaryList).toHaveBeenCalledTimes(2);
+      finishOld();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect.soft(summaryFor("remote", "session")).toEqual(record());
+      expect.soft(reviewed()).toBe(true);
+      // Finishing the old poll must not release the new registration's pending poll.
+      expect(summaryList).toHaveBeenCalledTimes(2);
+      finishNew();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(summaryFor("remote", "session")).toEqual(current);
+      expect(reviewed()).toBe(false);
+    } finally {
+      stop();
+    }
+  });
+
   it("refreshes stale status for an unattached session", async () => {
     vi.useFakeTimers();
     const client = {
@@ -114,6 +327,37 @@ describe("summary store", () => {
     expect(client.summaryList).toHaveBeenCalled();
     expect(summaryFor("local", "session")?.stale).toBe(true);
     stop();
+  });
+
+  it.each([
+    { stale: undefined }, { stale: "false" },
+    { needs_attention: undefined }, { needs_attention: "false" },
+  ])("불리언 표시가 잘못된 실시간 요약은 제안을 덮거나 알림을 보내지 않는다 (%o)", invalid => {
+    let emit!: DaemonEventListener;
+    const client = {
+      events: { subscribe: (next: DaemonEventListener) => { emit = next; return { dispose() {} }; } },
+    } as unknown as DaemonClient;
+    const notify = Object.assign(vi.fn(), { permission: "granted" });
+    vi.stubGlobal("Notification", notify);
+    const stop = startSummarySync(client);
+    const update = (next: SummaryRecord) => emit({ kind: "summary.updated", payload: { record: next } });
+    try {
+      const current = { ...record(), stale: true };
+      update(current);
+      const next = { ...record(), source_seq: "5", updated_at_ms: 20, needs_attention: true };
+      update({ ...next, suggested_input: "echo wrong", ...invalid } as unknown as SummaryRecord);
+      expect.soft(summaryFor("local", "session")).toEqual(current);
+      expect.soft(useNotificationStore.getState().items).toHaveLength(0);
+      expect.soft(notify).not.toHaveBeenCalled();
+      // 같은 순번과 시각으로 정상 이벤트가 오면 알림을 누락하지 않는다.
+      update(next);
+      expect(summaryFor("local", "session")).toEqual(next);
+      expect(notify).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+      useNotificationStore.getState().clear();
+    }
   });
 
   it("asks for attention once per summary, not again for each later round that fails", () => {
@@ -129,11 +373,49 @@ describe("summary store", () => {
     try {
       update(waiting);
       expect(notify).toHaveBeenCalledTimes(1);
+      update({ ...waiting });
+      expect(notify).toHaveBeenCalledTimes(1);
       update({ ...waiting, status: "error", error: "hourly summary call limit reached" });
       expect(notify).toHaveBeenCalledTimes(1);
       expect(summaryFor("local", "session")?.error).toBe("hourly summary call limit reached");
       update({ ...waiting, updated_at_ms: 20 });
       expect(notify).toHaveBeenCalledTimes(2);
+      update(waiting);
+      update({ ...waiting, source_seq: "3", updated_at_ms: 30 });
+      expect(notify).toHaveBeenCalledTimes(2);
+      // A newer output sequence can share a timestamp with the previous summary.
+      update({ ...waiting, source_seq: "5", updated_at_ms: 20 });
+      expect(notify).toHaveBeenCalledTimes(3);
+      expect(useNotificationStore.getState().items).toHaveLength(3);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+      useNotificationStore.getState().clear();
+    }
+  });
+
+  it("notifies once per remote host even if a list response arrived before the event", () => {
+    const notify = Object.assign(vi.fn(), { permission: "granted" });
+    vi.stubGlobal("Notification", notify);
+    const client = { events: { subscribe: () => ({ dispose: () => undefined }) } } as unknown as DaemonClient;
+    type Listener = Parameters<HostClientManager["subscribeEvents"]>[0];
+    let emit!: Listener;
+    const hosts = { subscribeEvents: (listener: Listener) => {
+      emit = listener;
+      return () => undefined;
+    } } as unknown as HostClientManager;
+    const stop = startSummarySync(client, hosts);
+    const waiting = { ...record(), needs_attention: true };
+    const update = (id: string) => emit({ kind: "summary.updated", payload: { record: waiting } }, id);
+    try {
+      useSummaryStore.getState().upsert("remote-a", waiting);
+      update("remote-a");
+      update("remote-a");
+      expect(notify).toHaveBeenCalledTimes(1);
+      update("remote-b");
+      update("remote-a");
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(useNotificationStore.getState().items.map(item => item.hostId)).toEqual(["remote-b", "remote-a"]);
     } finally {
       stop();
       vi.unstubAllGlobals();
@@ -148,12 +430,58 @@ describe("summary store", () => {
     expect(summaryFor("host-a", "session")).toMatchObject({ stale: true, suggested_input: "echo safe" });
   });
 
-  it("invalidates an approved stale draft when more output arrives", () => {
+  it.each(["4", "04"])("keeps the stale warning when a newer summary covers the same output (%s)", async source_seq => {
+    const store = useSummaryStore.getState();
+    store.upsert("host-a", { ...record(), stale: true });
+    const guard = summarySendGuard("host-a", "session");
+    const revised = { ...record(), source_seq, updated_at_ms: 20, suggested_input: "echo revised" };
+    const client = { summaryList: async () => ({ items: [revised] }) } as DaemonClient;
+    expect(await refreshSummary(client, "host-a", "session")).toMatchObject({ ...revised, stale: true });
+    expect(guard()).toBe(false);
+    store.upsert("host-a", { ...revised, source_seq: "5" });
+    expect(summaryFor("host-a", "session")?.stale).toBe(false);
+  });
+
+  it.each([{ suggested_input: "new" }, { suggested_input: null }, { summary: "new" }])(
+    "invalidates a queued send when review content changes at the same sequence and timestamp (%o)", change => {
+      const store = useSummaryStore.getState();
+      const queued = { ...record(), enabled: true };
+      store.upsert("host-a", queued);
+      const guard = summarySendGuard("host-a", "session");
+      expect(guard()).toBe(true);
+      store.upsert("host-a", { ...queued, ...change });
+      expect(guard()).toBe(false);
+    });
+
+  it.each(["forget", "reset", "replacement", "disable"] as const)(
+    "never revives an earlier send when identical review content returns after %s", change => {
+      const store = useSummaryStore.getState();
+      store.upsert("host-a", record());
+      store.upsert("host-b", record());
+      const previous = summarySendGuard("host-a", "session");
+      const other = summarySendGuard("host-b", "session");
+      expect(previous()).toBe(true);
+      if (change === "forget") store.forget("host-a", "session");
+      else if (change === "reset") store.reset();
+      else if (change === "disable") store.upsert("host-a", { ...record(), enabled: false });
+      else store.upsert("host-a", { ...record(), suggested_input: "different" });
+      expect(previous()).toBe(false);
+      store.upsert("host-a", record());
+      expect(previous()).toBe(false);
+      expect(other()).toBe(change !== "reset");
+      expect(summarySendGuard("host-a", "session")()).toBe(true);
+    });
+
+  it.each([
+    ["5", "6"],
+    ["5", "6".padStart(21, "0")],
+    ["9223372036854775808", "6"],
+  ])("invalidates an approved stale draft when more output arrives (%s → %s)", (previous, next) => {
     useSummaryStore.getState().upsert("host-a", { ...record(), stale: true });
-    useSummaryStore.getState().observeOutput("host-a", "session", "5");
+    useSummaryStore.getState().observeOutput("host-a", "session", previous);
     const guard = summarySendGuard("host-a", "session");
     expect(guard()).toBe(true);
-    useSummaryStore.getState().observeOutput("host-a", "session", "6");
+    useSummaryStore.getState().observeOutput("host-a", "session", next);
     expect(guard()).toBe(false);
   });
 

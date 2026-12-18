@@ -13,11 +13,11 @@
  * MissionErrorNotice의 role="alert" — 토스트 전체를 status로 감싸면 alert가 그 안에 중첩된다.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { useI18n } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
-import { getMissionClient } from "./clientAccess";
+import { MAX_MISSION_TABS, useWorkbenchStore } from "../../store/workbenchStore";
+import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { MissionErrorNotice, missionError, type MissionUiError } from "./errors";
 import { mutateWithResync } from "./mutation";
 import { useMissionStore } from "./store";
@@ -36,6 +36,7 @@ type UndoState = "archived" | "undoing" | "syncing" | "stillArchived" | "unarchi
 interface ActiveToast {
   root: Root;
   host: HTMLElement;
+  unsubscribe: () => void;
 }
 
 let active: ActiveToast | null = null;
@@ -48,6 +49,7 @@ function windowAway(): boolean {
 function dispose(handle: ActiveToast): void {
   if (active !== handle) return;
   active = null;
+  handle.unsubscribe();
   // 자기 이벤트 처리 중에 root를 동기로 치우지 않는다.
   setTimeout(() => {
     handle.root.unmount();
@@ -66,12 +68,17 @@ export function showArchiveUndoToast(params: { missionId: string; title: string 
   const host = document.createElement("div");
   host.className = "mission-undo-toast-host";
   document.body.appendChild(host);
-  const handle: ActiveToast = { root: createRoot(host), host };
+  // 별도 루트의 되돌리기가 보관 당시 연결보다 오래 남지 않도록 한다.
+  const handle: ActiveToast = {
+    root: createRoot(host), host,
+    unsubscribe: subscribeMissionClient(() => dispose(handle)),
+  };
   active = handle;
   handle.root.render(
     <ArchiveUndoToast
       missionId={params.missionId}
       title={params.title}
+      isActive={() => active === handle}
       onDone={() => dispose(handle)}
     />,
   );
@@ -80,38 +87,44 @@ export function showArchiveUndoToast(params: { missionId: string; title: string 
 function ArchiveUndoToast(props: {
   missionId: string;
   title: string;
+  isActive: () => boolean;
   onDone: () => void;
 }): JSX.Element {
   const { t } = useI18n();
   const [state, setState] = useState<UndoState>("archived");
+  const [tabLimit, setTabLimit] = useState(false);
   const busy = state === "undoing" || state === "syncing";
   const error = typeof state === "string" ? null : state;
+  // 결과가 불확실하면 보관 상태를 다시 확인한 뒤에만 해제 요청을 보낸다.
+  const undoDisabled = busy || error?.action === "resync";
   const [focusInside, setFocusInside] = useState(false);
+  const focusOrigin = useRef<HTMLElement | null>(null);
   const [pointerInside, setPointerInside] = useState(false);
   const [away, setAway] = useState(windowAway);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
   const workspace = useWorkspaceUsage(props.missionId);
   const workspaceEntry = workspaceUsageEntry(workspace.usage, props.missionId);
   const { onDone } = props;
+  const toast = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => {
+    if (toast.current?.contains(document.activeElement) && focusOrigin.current?.isConnected) {
+      focusOrigin.current.focus({ preventScroll: true });
+    }
+    onDone();
+  }, [onDone]);
   const observedMission = useMissionStore(s => s.missions[props.missionId]);
   const archivedRevision = useRef<bigint>();
   useEffect(() => {
     // 보관 직후에는 이전 요약이 남아 있다. 보관을 확인한 뒤 더 새 버전에서
     // 목록 등의 보관 해제가 확인되면 더 이상 되돌리기를 제안하지 않는다.
-    if (!observedMission || (state !== "archived" && state !== "stillArchived")) return;
+    if (!observedMission || state === "undoing" || state === "syncing" || state === "unarchived") return;
     const revision = BigInt(observedMission.revision);
     if (archivedRevision.current !== undefined && revision <= archivedRevision.current) return;
     if (observedMission.archived_at !== null) archivedRevision.current = revision;
-    else if (archivedRevision.current !== undefined) onDone();
-  }, [observedMission, state, onDone]);
+    else if (archivedRevision.current !== undefined) close();
+  }, [observedMission, state, close]);
 
-  const keepOpen = focusInside || pointerInside || busy || error !== null || away;
+  const keepOpen = focusInside || pointerInside || busy || error !== null || away || tabLimit;
   // 상태 확인에 실패한 뒤 Enter를 누르면 보관 해제를 다시 보내지 않고 조회를 재시도한다.
-  const toast = useRef<HTMLDivElement>(null);
   const primaryButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
   useEffect(() => {
@@ -166,13 +179,21 @@ function ArchiveUndoToast(props: {
   };
 
   const open = () => {
-    if (!mounted.current) return;
-    useWorkbenchStore.getState().openMissionTab(props.missionId, props.title);
+    // 닫거나 교체한 토스트는 지연된 unmount 전에도 탭을 열지 않는다.
+    if (!props.isActive()) return;
+    if (useWorkbenchStore.getState().openMissionTab(props.missionId, props.title) === null) {
+      // 보관 해제는 끝났다. 겹치는 전역 알림 대신 여기서 탭 열기만 다시 시도한다.
+      const store = useWorkbenchStore.getState();
+      if (store.toast === t("missions.tabLimit", { count: MAX_MISSION_TABS })) store.setToast(null);
+      setState("unarchived");
+      setTabLimit(true);
+      return;
+    }
     onDone();
   };
 
   const undo = async () => {
-    if (busy) return;
+    if (undoDisabled || !props.isActive()) return;
     const client = getMissionClient();
     if (!client) {
       setState(missionError(t, new Error(t("missions.sync.noClient"))));
@@ -192,22 +213,41 @@ function ArchiveUndoToast(props: {
             })
           : null,
       );
+      if (client !== getMissionClient()) return;
       open();
       void useMissionStore.getState().syncMission(props.missionId);
     } catch (cause) {
+      if (!props.isActive()) return;
       setState(missionError(t, cause));
     }
   };
 
+  const openList = () => {
+    useWorkbenchStore.getState().openModal({ kind: "mission-list" });
+    onDone();
+  };
   const title = props.title || t("missions.tabTitle");
-  const status = state === "syncing" ? t("missions.sync.loading")
+  const status = tabLimit ? `${t("missions.control.unarchived")} ${t("missions.tabLimit", { count: MAX_MISSION_TABS })}`
+    : state === "syncing" ? t("missions.sync.loading")
     : t(`missions.control.${typeof state === "string" ? state : "undoUnconfirmed"}`);
   return (
     <div
       ref={toast}
       className="toast mission-undo-toast"
       data-testid="archive-undo-toast"
-      onFocus={() => setFocusInside(true)}
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }}
+      onFocus={({ currentTarget, relatedTarget }) => {
+        if (relatedTarget instanceof HTMLElement && !currentTarget.contains(relatedTarget)) {
+          focusOrigin.current = relatedTarget;
+        }
+        setFocusInside(true);
+      }}
       onBlur={(event) => setFocusInside(event.currentTarget.contains(event.relatedTarget))}
       onPointerEnter={() => setPointerInside(true)}
       onPointerLeave={() => setPointerInside(false)}
@@ -216,7 +256,7 @@ function ArchiveUndoToast(props: {
         {status}
       </span>
       <span className="mission-undo-toast-title">{title}</span>
-      <button ref={primaryButton} type="button" className="link" disabled={busy}
+      <button ref={primaryButton} type="button" className="link" disabled={undoDisabled}
         onClick={state === "unarchived" ? open : undo} data-testid={state === "unarchived" ? "archive-open" : "archive-undo"}>
         {t(state === "unarchived" ? "missions.banner.open" : "missions.control.undoArchive")}
       </button>
@@ -224,7 +264,8 @@ function ArchiveUndoToast(props: {
         type="button"
         className="mission-undo-toast-close"
         aria-label={t("missions.common.close")}
-        onClick={onDone}
+        aria-keyshortcuts="Escape"
+        onClick={close}
       >
         ×
       </button>
@@ -234,10 +275,7 @@ function ArchiveUndoToast(props: {
           <button
             type="button"
             className="link"
-            onClick={() => {
-              useWorkbenchStore.getState().openModal({ kind: "mission-list" });
-              onDone();
-            }}
+            onClick={openList}
             data-testid="archive-cleanup-open-list"
           >
             {t("missions.workspaceCleanup.openList")}
@@ -248,7 +286,7 @@ function ArchiveUndoToast(props: {
         <MissionErrorNotice
           error={error}
           onRetry={undo}
-          onAction={error.action === "resync" ? resync : undefined}
+          onAction={error.action === "resync" ? resync : error.action === "open_list" ? openList : undefined}
         />
       ) : null}
     </div>

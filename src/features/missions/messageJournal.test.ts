@@ -57,6 +57,21 @@ it.each([
   await expect(readPendingMessageBody({ artifactRead: vi.fn().mockResolvedValue(page) }, ref)).rejects.toThrow();
 });
 
+it("본문 첫 U+FEFF가 페이지 경계에 걸려도 복원한 원문과 SHA-256을 보존한다", async () => {
+  const original = "\uFEFF작업 지시\n두 번째 줄";
+  const bytes = new TextEncoder().encode(original);
+  const body_ref = { ...params.body_ref, bytes: String(bytes.length), sha256: await sha256HexAuto(bytes) };
+  const pending = decodePendingMessage({ version: 1, params: { ...params, body_ref } }, scope);
+  const read = vi.fn(async ({ offset }: { offset: string }) => {
+    const start = Number(offset), end = start === 0 ? 2 : bytes.length;
+    return { data_b64: bytesToBase64(bytes.subarray(start, end)), next_offset: String(end), complete: end === bytes.length };
+  });
+  const restored = await readPendingMessageBody({ artifactRead: read }, pending.body_ref);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(await sha256HexAuto(new TextEncoder().encode(restored))).toBe(body_ref.sha256);
+  expect(restored).toBe(original);
+});
+
 it("해시가 맞아도 잘못된 UTF-8은 표시하지 않는다", async () => {
   const bytes = new Uint8Array([0xff]);
   const ref = { ...params.body_ref, bytes: "1", sha256: await sha256HexAuto(bytes) };

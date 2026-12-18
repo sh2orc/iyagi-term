@@ -7,7 +7,7 @@
  * - 앱을 켜기 전부터 있던 상태(시작 시 처음 본 작업)는 기준선일 뿐 알리지 않는다.
  * - 같은 사건은 한 번만: id = mission id + 사건 종류 + 결정 id(결정 id를 모르는 요약
  *   경로는 mission revision). 알림 센터 store의 id 멱등성이 중복을 막는다.
- * - 사용자가 지금 그 작업 탭을 보고 있으면 남기지 않는다(화면의 결정 배너가 이미 알린다).
+ * - 보고 있는 작업 탭에서는 알림을 생략한다. 답변 전달 실패는 대화에서만 보이므로 대화를 볼 때만 생략한다.
  * - OS 알림은 새 경로를 만들지 않는다: 터미널 개입 요청이 쓰는 기존 게이트
  *   (maybeDesktopNotify — 창이 숨겨져 있고 권한이 있을 때만)를 결정·확정 대기에만 쓴다.
  */
@@ -17,6 +17,7 @@ import type { Mission } from "../../generated/Mission";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { decisionOptionLabel } from "../missions/labels";
+import { useMissionUiStore } from "../missions/uiStore";
 import type { MissionStoreState } from "../missions/store";
 import { maybeDesktopNotify, useNotificationStore } from "./notificationStore";
 
@@ -199,7 +200,9 @@ function notify(
   key: string | null,
   detail: string | null = event === "decision" ? t("missions.decision.live") : null,
 ): void {
-  if (isViewingMission(mission.id)) return;
+  if (isViewingMission(mission.id)) {
+    if (event !== "deliveryFailed" || useMissionUiStore.getState().getUi(mission.id).rightPane === "lead") return;
+  }
   const title = mission.title || t("missions.tabTitle");
   const added = useNotificationStore.getState().push({
     id: missionNotificationId(mission.id, event, key),

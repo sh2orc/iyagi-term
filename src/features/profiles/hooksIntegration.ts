@@ -110,9 +110,26 @@ export function manualSnippet(cli: HookCli, hookCommand: string): string {
 /** diff 대신 보여 줄 "바뀌는 부분" 발췌 — 전체 파일이 아닌 추가 라인들. */
 export function addedLines(cli: HookCli, proposed: string | null): string[] {
   if (!proposed) return [];
-  const eventPattern = new RegExp(`"(${MANAGED_EVENTS[cli].join("|")})"`);
-  return proposed
-    .split("\n")
-    .filter((line) => HOOK_COMMAND_PATTERN.test(line) || eventPattern.test(line))
-    .map((line) => line.trim());
+  // 전체 설정에는 이벤트 이름과 같은 값이나 다른 이벤트의 명령도 있을 수 있다.
+  let hooks: Record<string, unknown>;
+  try {
+    hooks = JSON.parse(proposed)?.hooks ?? {};
+  } catch {
+    return [];
+  }
+  const lines: string[] = [];
+  for (const [event, groups] of Object.entries(hooks)) {
+    if (!MANAGED_EVENTS[cli].includes(event) || !Array.isArray(groups)) continue;
+    const commands: string[] = [];
+    for (const group of groups) {
+      if (!Array.isArray(group?.hooks)) continue;
+      for (const entry of group.hooks) {
+        if (typeof entry?.command === "string" && HOOK_COMMAND_PATTERN.test(entry.command)) {
+          commands.push(`"command": ${JSON.stringify(entry.command)},`);
+        }
+      }
+    }
+    if (commands.length) lines.push(`"${event}": [`, ...commands);
+  }
+  return lines;
 }

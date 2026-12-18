@@ -11,9 +11,14 @@ export const MODAL_TAB_STOPS = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
+const HIDDEN = '[hidden], [inert], [aria-hidden="true"]';
+
 function isTabStop(control: HTMLElement): boolean {
+  return !control.closest(HIDDEN) && isFocusable(control);
+}
+
+function isFocusable(control: HTMLElement): boolean {
   return control.tabIndex >= 0 && !control.matches(':disabled, input[type="hidden"]') &&
-    !control.closest('[hidden], [inert], [aria-hidden="true"]') &&
     (control.checkVisibility?.({ visibilityProperty: true }) ?? true);
 }
 
@@ -21,14 +26,15 @@ export function modalControls(dialog: HTMLElement): HTMLElement[] {
   return Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS)).filter(isTabStop);
 }
 
-type TabKeyEvent = Pick<globalThis.KeyboardEvent, "key" | "shiftKey" | "defaultPrevented" | "preventDefault">;
+type TabKeyEvent = Pick<globalThis.KeyboardEvent,
+  "key" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" | "defaultPrevented" | "preventDefault">;
 
 /**
  * 모달의 양 끝에서는 Tab이 뒤의 터미널로 빠지지 않고 안의 컨트롤을 순환한다. 초점이 밖(body 포함)이면
  * 마지막으로 누른 컨트롤(`pointed`)의 다음 — Shift면 앞 — 으로 들어오고, 누른 곳이 컨트롤이 아니면 첫·끝으로 온다.
  */
 export function keepTabInModal(event: TabKeyEvent, dialog: HTMLElement, pointed: Element | null = null, cycleAll = false): void {
-  if (event.key !== "Tab" || event.defaultPrevented) return;
+  if (event.key !== "Tab" || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
   // 긴 세션 목록에서도 현재 위치와 이동 방향의 다음 후보까지만 표시 여부를 확인한다.
   const candidates = Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS));
   if (event.shiftKey) candidates.reverse();
@@ -38,12 +44,19 @@ export function keepTabInModal(event: TabKeyEvent, dialog: HTMLElement, pointed:
   };
   const active = indexOfStop(document.activeElement);
   const from = active < 0 ? indexOfStop(pointed) : active;
-  const next = candidates.find((control, index) => index > from && isTabStop(control));
+  // 필터로 숨긴 목록 안의 버튼마다 조상과 탭 순서를 다시 검사하지 않는다.
+  let hidden: Element | null = null;
+  const available = (control: HTMLElement) => {
+    if (hidden?.contains(control)) return false;
+    hidden = control.closest(HIDDEN);
+    return !hidden && isFocusable(control);
+  };
+  const next = candidates.find((control, index) => index > from && available(control));
 
   // 일반 모달 내부는 브라우저의 Tab 이동을 유지하고, 경계에서만 반대쪽으로 순환한다.
   if (next && active >= 0 && !cycleAll) return;
   event.preventDefault();
-  const target = next ?? (from >= 0 ? candidates.find(isTabStop) : undefined);
+  const target = next ?? (from >= 0 ? candidates.find(available) : undefined);
   // WebKit에서도 키보드 초점 링을 보인다. lib.dom(TS 5.9)에는 아직 focusVisible이 없다.
   if (target) target.focus({ focusVisible: true } as FocusOptions);
   else dialog.focus();

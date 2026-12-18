@@ -15,7 +15,7 @@ import type { SnapshotPage } from "../../generated/SnapshotPage";
 import type { TaskState } from "../../generated/TaskState";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
-import { selectMissionTabBadge } from "./missionStatus";
+import { missionListGroup, selectMissionTabBadge } from "./missionStatus";
 import { fakeMessage, fakeRun, fakeTask } from "./testSupport";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
 import {
@@ -608,6 +608,32 @@ describe("missionStore — 백그라운드 탭 요약(mission.list)", () => {
     expect(listCalls).toBe(1);
     expect(fake.snapshotCalls).toHaveLength(0);
     expect(useMissionStore.getState().sync["m-2"]).toBeUndefined();
+  });
+
+  it.each([true, false])("목록보다 늦은 이전 상세 응답으로 확정 대기 상태와 결정 배지를 되돌리지 않는다 (재조회 최신=%s)", async fresh => {
+    stop = startMissionSync(clientOf(fake));
+    const first = defer<SnapshotPage>();
+    const previous = summaryDto("m-1", "로그인 기능", { revision: "5", archived_at: null, open_decision_count: 1 });
+    const latest = { ...previous, revision: "6", phase: "awaiting_acceptance" as const, open_decision_count: 0 };
+    const stale = page([{ kind: "mission", value: previous }, decisionEntity("d-1", "open")], null);
+    const updated = { ...page([{ kind: "mission", value: latest }], null, "snap-B", "11"), revision: "6" };
+    fake.script = vi.fn<FakeMissionClient["script"]>().mockReturnValueOnce(first.promise).mockResolvedValue(fresh ? updated : stale);
+    fake.listScript = () => ({ items: [latest], next_cursor: null });
+
+    const syncing = useMissionStore.getState().syncMission("m-1");
+    await useMissionStore.getState().refreshSummaries();
+    expect(missionListGroup(useMissionStore.getState().missions["m-1"])).toBe("acceptance");
+    first.resolve(stale);
+    await syncing;
+
+    const state = useMissionStore.getState();
+    expect(missionListGroup(state.missions["m-1"])).toBe("acceptance");
+    expect(state.decisions["d-1"]).toBeUndefined();
+    expect(selectMissionTabBadge(state, "m-1")).toEqual({ kind: "acceptance" });
+    expect(fake.snapshotCalls).toHaveLength(2);
+    expect(state.sync["m-1"].loading).toBe(false);
+    if (fresh) expect(state.sync["m-1"]).toMatchObject({ revision: "6", atSeq: "11", error: null });
+    else expect(state.sync["m-1"].error).toBeTruthy();
   });
 
   it("늦게 도착한 오래된 요약은 이미 적용된 snapshot mission을 되돌리지 않는다", async () => {

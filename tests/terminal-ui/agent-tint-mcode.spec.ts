@@ -39,6 +39,26 @@ function background(page: Page, leafId: string): Promise<string | null> {
   }, leafId);
 }
 
+test("Gemini CLI를 감지하면 배경색을 적용하고 종료하면 테마 배경으로 돌아온다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
+  const leafId = (await page.locator(".terminal-pane").getAttribute("data-leaf-id"))!;
+  const base = await background(page, leafId);
+  expect(base).toBeTruthy();
+  const report = (running: boolean) => page.evaluate(async ({ leafId, running }) => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    const { workloadId } = useWorkbenchStore.getState().panes[leafId];
+    window.__mockDaemon!.client.reportAgent(workloadId!, running ? {
+      agent: "gemini", pid: 4242, detected_at_ms: 1,
+      session_id: null, session_name: null, model: null, effort: null,
+    } : null);
+  }, { leafId, running });
+  await report(true);
+  await expect.poll(() => background(page, leafId)).toBe("#130816");
+  await report(false);
+  await expect.poll(() => background(page, leafId)).toBe(base);
+});
+
 test("MiniMax Code pane도 자기 색조를 받는다 — 에이전트 없는 창은 테마 배경, 설정을 끄면 돌아온다", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 });
   await prepare(page);

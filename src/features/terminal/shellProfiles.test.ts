@@ -39,6 +39,17 @@ describe("builtinProfiles (Windows)", () => {
     expect(wsl?.program).toBe("C:\\Windows\\System32\\wsl.exe");
   });
 
+  it("첫 실행에서 WSL 배포판을 고르면 탐지된 실행 파일 경로와 배포판 인자를 유지한다", () => {
+    const program = "D:\\Win\\System32\\wsl.exe";
+    const profiles = builtinProfiles("windows", [
+      { program, kind: "wsl", distro: null },
+      { program, kind: "wsl", distro: "Ubuntu" },
+    ]);
+    expect(resolveProfile(profiles, "wsl:Ubuntu")).toMatchObject({
+      program, argv: ["-d", "Ubuntu", "--cd", "~"],
+    });
+  });
+
   it("PowerShell이 최우선 기본 추천", () => {
     expect(resolveProfile(profiles, null)?.id).toBe("powershell");
   });

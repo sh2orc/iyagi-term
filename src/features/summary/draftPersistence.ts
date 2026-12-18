@@ -1,3 +1,5 @@
+import { parseSequence } from "../terminal/sequence";
+
 export interface DraftOrigin {
   sourceSeq: string;
   updatedAtMs: number;
@@ -42,12 +44,12 @@ const TOMBSTONE_MS = 30 * 24 * 60 * 60 * 1000;
 interface Envelope { iv: Uint8Array; data: ArrayBuffer }
 type DraftRecord = { at: number; revision?: number } & ({ deleted: true } | Envelope);
 
-function openDatabase(): Promise<IDBDatabase> {
+function openDatabase(name: string): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined" || typeof crypto?.subtle === "undefined") {
     return Promise.reject(new Error("draft storage is unavailable here"));
   }
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
+    const request = indexedDB.open(name, 1);
     request.onupgradeneeded = () => request.result.createObjectStore(STORE);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
@@ -73,14 +75,19 @@ async function readAll(db: IDBDatabase): Promise<Map<string, unknown>> {
 
 function isOrigin(value: unknown): value is DraftOrigin {
   const origin = value as DraftOrigin | null;
-  return !!origin && typeof origin.sourceSeq === "string" && typeof origin.updatedAtMs === "number";
+  return !!origin && typeof origin.sourceSeq === "string" && parseSequence(origin.sourceSeq) !== null &&
+    Number.isSafeInteger(origin.updatedAtMs) && origin.updatedAtMs >= 0 &&
+    Number.isFinite(new Date(origin.updatedAtMs).getTime());
 }
 
 /** The non-extractable key and AES-GCM ciphertext remain in this webview's private database. */
-export function encryptedDraftPersistence(): DraftPersistence {
+export function encryptedDraftPersistence(name = DB_NAME): DraftPersistence & {
+  reserveRevision(): Promise<number>;
+  loadOne(key: string): Promise<{ text: string; revision: number } | null>;
+} {
   let database: Promise<IDBDatabase> | undefined;
   let keyPromise: Promise<CryptoKey> | undefined;
-  const db = () => database ??= openDatabase().catch((error) => {
+  const db = () => database ??= openDatabase(name).catch((error) => {
     database = undefined;
     throw error;
   });
@@ -130,6 +137,15 @@ export function encryptedDraftPersistence(): DraftPersistence {
     }
   };
   return {
+    async loadOne(draftKey) {
+      const tx = (await db()).transaction(STORE, "readonly");
+      const request = tx.objectStore(STORE).get(PREFIX + draftKey);
+      await done(tx);
+      const record = request.result as DraftRecord | undefined;
+      if (!record || "deleted" in record || record.revision === undefined || !Number.isSafeInteger(record.revision)) return null;
+      const entry = await decrypt(record) as DraftEntry | null;
+      return typeof entry?.text === "string" ? { text: entry.text, revision: record.revision } : null;
+    },
     async load() {
       const database = await db();
       const stored = await readAll(database);
@@ -146,7 +162,7 @@ export function encryptedDraftPersistence(): DraftPersistence {
       for (const [name, value] of records) {
         if (name === LEGACY_SNAPSHOT) continue;
         const record = value as DraftRecord;
-        if (record && "deleted" in record) {
+        if (record && typeof record === "object" && "deleted" in record) {
           if (Date.now() - record.at > TOMBSTONE_MS) drop.push(name);
           continue;
         }
@@ -170,12 +186,20 @@ export function encryptedDraftPersistence(): DraftPersistence {
           if (keyMissing) throw new DraftStorageUnreadable("draft encryption key unavailable");
           const value = await decrypt(stored.get(LEGACY_SNAPSHOT) as Envelope) as { drafts?: unknown; origins?: unknown } | null;
           const drafts = value?.drafts as Record<string, unknown> | undefined;
-          const origins = (value?.origins ?? {}) as Record<string, unknown>;
-          if (!drafts || typeof drafts !== "object" || typeof origins !== "object") throw new DraftStorageUnreadable("invalid draft storage");
+          const origins = value?.origins === undefined ? {} : value.origins;
+          if (!drafts || typeof drafts !== "object" || !origins || typeof origins !== "object" || Array.isArray(origins)) {
+            throw new DraftStorageUnreadable("invalid draft storage");
+          }
           for (const [draftKey, text] of Object.entries(drafts)) {
             // A per-terminal record is newer than the snapshot it replaced.
             if (typeof text !== "string" || stored.has(PREFIX + draftKey)) continue;
-            const origin = isOrigin(origins[draftKey]) ? origins[draftKey] as DraftOrigin : undefined;
+            const origin = Object.prototype.hasOwnProperty.call(origins, draftKey)
+              ? (origins as Record<string, unknown>)[draftKey] : undefined;
+            // Never turn a damaged AI draft into ordinary terminal input on restore.
+            if (origin !== undefined && !isOrigin(origin)) {
+              result.lost = true;
+              continue;
+            }
             migrate.set(draftKey, { text, ...(origin ? { origin } : {}) });
             result.drafts[draftKey] = text;
             if (origin) result.origins[draftKey] = origin;
@@ -231,8 +255,9 @@ export function encryptedDraftPersistence(): DraftPersistence {
       request.onsuccess = () => {
         const current = request.result as DraftRecord | undefined;
         // 순번이 없던 기존 기록과 직접 저장 호출은 종전 시각 비교를 유지한다.
+        // A send may retire its own revision, never a newer edit.
         if (current && (current.revision !== undefined && revision !== undefined
-          ? current.revision >= revision : current.at > at)) return;
+          ? current.revision > revision || (current.revision === revision && entry !== null) : current.at > at)) return;
         store.put(record, PREFIX + draftKey);
       };
       await done(tx);

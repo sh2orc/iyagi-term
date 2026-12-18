@@ -91,6 +91,36 @@ async function scene(page: Page): Promise<Scene> {
   return { left, right, leftSession: (await sessionOf(page, left))!, rightSession: (await sessionOf(page, right))! };
 }
 
+test("740px 세 창 분할에서 사용량이 메뉴와 닫기 버튼을 밀어내지 않는다", async ({ page, browserName }) => {
+  await scene(page);
+  const darwin = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  await page.keyboard.press(darwin ? "Meta+d" : "Control+Shift+d");
+  const headers = page.locator(".pane-header");
+  await expect(headers.locator(".pane-usage")).toHaveCount(3);
+  await page.setViewportSize({ width: 740, height: 320 });
+  for (const header of await headers.all()) {
+    const bounds = (await header.boundingBox())!;
+    for (const selector of [".pane-menu", ".pane-close"]) {
+      const box = (await header.locator(selector).boundingBox())!;
+      expect(box.x + box.width, selector).toBeLessThanOrEqual(bounds.x + bounds.width);
+    }
+  }
+  const menu = headers.first().locator(".pane-menu");
+  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+  await page.getByTestId("new-tab-button").focus();
+  for (let i = 0; i < 28 && !await menu.evaluate(el => el === document.activeElement); i++) {
+    await page.keyboard.press(tab);
+  }
+  await expect(menu).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("End");
+  await expect(page.getByRole("menuitem", { name: "터미널 창 닫기" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+  await page.keyboard.press(tab);
+  await expect(headers.first().locator(".pane-close")).toBeFocused();
+});
+
 /** 마우스로 A의 터미널을 눌러 치다가 A의 ⋯ 메뉴를 연다. */
 async function openMenuByMouse(page: Page, current: Scene): Promise<void> {
   await pane(page, current.left).locator(".terminal-view").click();
@@ -199,6 +229,28 @@ test("창 메뉴를 연 Enter를 길게 눌러도 첫 항목이 실행되지 않
   await expect(first).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(trigger).toBeFocused();
+});
+
+test("키보드로 분할 창 자리를 양방향으로 바꾸면 입력 초점은 옮긴 세션을 따라간다", async ({ page }) => {
+  const { left, right, leftSession, rightSession } = await scene(page);
+  const order = () => page.locator(".terminal-pane").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-leaf-id")));
+  for (const [direction, blocked, expected] of [
+    ["이전", "다음", [right, left]],
+    ["다음", "이전", [left, right]],
+  ] as const) {
+    await pane(page, right).locator(".pane-menu").press("Enter");
+    const menu = page.getByRole("menu", { name: "터미널 창 메뉴" });
+    await expect(menu.getByRole("menuitem", { name: blocked + " 창과 자리 바꾸기" })).toBeDisabled();
+    await page.keyboard.press("End");
+    await page.keyboard.press("ArrowUp");
+    await expect(menu.getByRole("menuitem", { name: direction + " 창과 자리 바꾸기" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(order).toEqual(expected);
+    await expect.poll(() => focusedLeaf(page)).toBe(right);
+  }
+  await page.keyboard.type("x");
+  await expect.poll(() => typedFor(page, rightSession)).toBe("x");
+  expect(await typedFor(page, leftSession)).toBe("");
 });
 
 test("키보드로 연 메뉴를 Esc로 닫으면 연 단추로 돌아와 Enter로 다시 열 수 있다", async ({ page }) => {

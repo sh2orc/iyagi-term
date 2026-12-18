@@ -32,6 +32,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("자원 정책 라디오는 선택 전에도 각 적용 방식의 설명을 제공한다", () => {
+  const hints = {
+    observe: "상한을 적용하지 않고 자원 사용을 관측합니다.",
+    prefer: "적용 가능한 상한만 적용하고 누락 기능을 표시합니다.",
+    require: "요청한 상한을 적용하지 못하면 실행하지 않습니다.",
+  };
+  for (const [value, hint] of Object.entries(hints)) {
+    const radio = host.querySelector<HTMLInputElement>(`input[type="radio"][value="${value}"]`)!;
+    const description = document.getElementById(radio.getAttribute("aria-describedby") ?? "");
+    expect(description?.textContent).toBe(hint);
+    expect(description?.hidden).toBe(!radio.checked);
+    expect(radio.closest("label")!.querySelector(".enforcement-hint")?.getAttribute("aria-hidden")).toBe("true");
+  }
+});
+
 it("예약 라벨은 숫자 입력 칸을 가리키고, 라벨을 눌러도 값을 바꾸지 않는다", async () => {
   const label = host.querySelector<HTMLLabelElement>(".policy-numbers label")!;
   const input = host.querySelector<HTMLInputElement>('input[aria-label="메모리 예약 GiB"]')!;

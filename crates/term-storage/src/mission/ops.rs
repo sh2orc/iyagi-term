@@ -172,7 +172,7 @@ pub fn apply(
         upsert_entity(&tx, entity)?;
     }
     for change in &t.deletes {
-        delete_entity(&tx, change)?;
+        delete_entity(&tx, t.mission_id.as_str(), change)?;
     }
 
     // 5b. Staged-artifact adoption (mission.create): the goal (and any other
@@ -417,7 +417,11 @@ fn upsert_generic<T: serde::Serialize>(
     Ok(())
 }
 
-fn delete_entity(tx: &rusqlite::Transaction, change: &Change) -> MissionStoreResult<()> {
+fn delete_entity(
+    tx: &rusqlite::Transaction,
+    mission_id: &str,
+    change: &Change,
+) -> MissionStoreResult<()> {
     let id = change.entity_id.as_str();
     match change.entity_kind {
         EntityKind::Mission => {
@@ -427,16 +431,25 @@ fn delete_entity(tx: &rusqlite::Transaction, change: &Change) -> MissionStoreRes
         }
         EntityKind::Task => {
             tx.execute(
-                "DELETE FROM orch_dependencies WHERE task_id = ?1",
-                params![id],
+                "DELETE FROM orch_dependencies WHERE mission_id = ?1 AND task_id = ?2",
+                params![mission_id, id],
             )?;
-            tx.execute("DELETE FROM orch_tasks WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM orch_tasks WHERE mission_id = ?1 AND id = ?2",
+                params![mission_id, id],
+            )?;
         }
         EntityKind::Run => {
-            tx.execute("DELETE FROM orch_runs WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM orch_runs WHERE mission_id = ?1 AND id = ?2",
+                params![mission_id, id],
+            )?;
         }
         EntityKind::Exec => {
-            tx.execute("DELETE FROM orch_execs WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM orch_execs WHERE mission_id = ?1 AND id = ?2",
+                params![mission_id, id],
+            )?;
         }
         EntityKind::Message
         | EntityKind::Decision
@@ -446,8 +459,12 @@ fn delete_entity(tx: &rusqlite::Transaction, change: &Change) -> MissionStoreRes
         | EntityKind::Finding
         | EntityKind::Knowledge => {
             tx.execute(
-                "DELETE FROM orch_entities WHERE kind = ?1 AND id = ?2",
-                params![super::types::entity_kind_str(change.entity_kind), id],
+                "DELETE FROM orch_entities WHERE mission_id = ?1 AND kind = ?2 AND id = ?3",
+                params![
+                    mission_id,
+                    super::types::entity_kind_str(change.entity_kind),
+                    id
+                ],
             )?;
         }
     }
@@ -884,4 +901,80 @@ pub fn prune_retention(
         }
     }
     Ok(pruned)
+}
+
+#[test]
+fn deleting_a_message_preserves_the_same_id_in_an_archived_mission_after_reopen() {
+    use super::types::ApplyMode;
+    use term_contracts::mission::types::{Id, MissionEventType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missions.db");
+    let mut conn = Connection::open(&path).unwrap();
+    crate::migration::migrate(&mut conn).unwrap();
+    let source = Id::generate();
+    let archived = Id::generate();
+    let message = Id::generate();
+    let now = crate::time::now_iso8601();
+    for (mission, archived_at) in [(&source, None), (&archived, Some(&now))] {
+        conn.execute(
+            "INSERT INTO orch_missions
+             (id, revision, event_seq, state, document_json, created_at, updated_at, archived_at)
+             VALUES (?1, 1, 1, 'completed', '{}', ?2, ?2, ?3)",
+            params![mission.as_str(), now, archived_at],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        upsert_generic(
+            &tx,
+            "message",
+            mission,
+            &message,
+            &serde_json::json!({"mission_id": mission, "body": "retained"}),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let deletion = ApplyMissionTransition {
+        request_id: Id::generate(),
+        method: "fixture.expire".into(),
+        fingerprint: "a".repeat(64),
+        mission_id: source,
+        mode: ApplyMode::Mutate {
+            expected_revision: 1,
+        },
+        transaction_id: Id::generate(),
+        event_type: MissionEventType::Changed,
+        upserts: vec![],
+        deletes: vec![Change {
+            entity_kind: EntityKind::Message,
+            entity_id: message,
+            operation: ChangeOperation::Delete,
+        }],
+        changes_ref: None,
+        outbox: vec![],
+        outbox_updates: vec![],
+        adopt_staged_artifacts: vec![],
+        created_at: now,
+    };
+    apply(&mut conn, &deletion).unwrap();
+    drop(conn);
+
+    let conn = Connection::open(path).unwrap();
+    let remaining = conn
+        .prepare("SELECT mission_id, document_json FROM orch_entities")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        remaining,
+        vec![(
+            archived.to_string(),
+            serde_json::json!({"mission_id": archived, "body": "retained"}).to_string()
+        )]
+    );
 }

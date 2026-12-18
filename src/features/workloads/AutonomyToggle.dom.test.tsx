@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t, useI18nStore } from "../../i18n";
+import { usePreferences } from "../../store/preferences";
 import { AutonomyToggle } from "./AutonomyToggle";
 
 let root: Root;
@@ -26,6 +27,30 @@ function render(description: boolean) {
   const note = document.getElementById(input.getAttribute("aria-describedby") ?? "");
   return { input, note, label: host.querySelector("label")! };
 }
+
+it("빠른 시작에서 저장 실패를 알리고 다시 저장하면 선택한 권한을 유지하고 안내를 지운다", () => {
+  const { input } = render(false);
+  const initial = input.checked;
+  const storage = localStorage;
+  const write = vi.fn(storage.setItem.bind(storage)).mockImplementationOnce(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  vi.stubGlobal("localStorage", { setItem: write });
+  try {
+    act(() => input.click());
+    expect(input.checked).toBe(!initial);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(t("settings.saveQuota"));
+    const retry = host.querySelector<HTMLButtonElement>('[role="alert"] button')!;
+    expect(retry.textContent).toBe(t("settings.retrySave"));
+    act(() => retry.click());
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(input.checked).toBe(!initial);
+    const saved = JSON.parse(storage.getItem("iyagi.terminal-preferences.v1")!);
+    expect(saved.state.claudeFullAutonomy).toBe(!initial);
+  } finally {
+    act(() => usePreferences.getState().setCliAutonomy("claude", initial));
+  }
+});
 
 it("빠른 시작의 짧은 경고와 전체 설정의 자세한 설명을 항상 표시하고 연결한다", () => {
   const text = t("settings.item.claudeFullAutonomy.description");

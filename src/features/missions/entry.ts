@@ -32,6 +32,8 @@ export function focusedRepositoryHint(state: WorkbenchState): string | null {
  * followUpOf는 이전 결과 위에서 시작할 확정된 작업 id(계약 E).
  */
 export interface OpenMissionCreateOptions {
+  /** 설정에서 안내한 팀. 기존 초안의 선택이 우선한다. */
+  templateId?: string;
   goal?: string | null;
   followUpOf?: string | null;
   /** 같은 목표로 여는 초안을 구분할 원본 ID. 후속 작업의 시작점으로 쓰지 않는다. */
@@ -47,6 +49,7 @@ export function openMissionCreate(repositoryPath?: string | null, options?: Open
   useWorkbenchStore.getState().openModal({
     kind: "mission-create",
     repositoryPath: path,
+    ...(options?.templateId ? { templateId: options.templateId } : {}),
     ...(goal === null ? {} : { goal }),
     ...(followUpOf === null ? {} : { followUpOf }),
     ...(sameGoalOf === null ? {} : { sameGoalOf }),

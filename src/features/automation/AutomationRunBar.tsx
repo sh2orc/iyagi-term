@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState, type RefObject } from "react";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import { useI18n } from "../../i18n";
+import { metadataText } from "../../store/metadata";
 import { ruleTitle, specFullAccess } from "./automationSpec";
 import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRunBar.css";
@@ -12,6 +13,7 @@ const labels = {
 
 interface Props {
   rules: readonly AutomationRuleSnapshot[];
+  labelFor: (sessionId: string) => string;
   draftsOnly: (rule: AutomationRuleSnapshot) => boolean;
   disabled: (ruleId: string) => boolean;
   /** 중단은 실행 응답을 기다리는 동안에도 누를 수 있다. */
@@ -35,21 +37,34 @@ export function writingProgress(rule: AutomationRuleSnapshot, draftsOnly: Props[
   const state = stopping ? t("automation.target.cancelling") : draft ? labels[language].draft : labels[language].writing;
   const count = writing.length > 1 ? ` · ${t("automation.list.targetsCount", { n: writing.length })}` : "";
   const overview = stopping || draft ? state : t("automation.reason.ai-writing");
-  return { status: state + count, overview: overview + count, stopping, draft };
+  return { status: state + count, overview: overview + count, stopping, draft, writing };
 }
 
 // 규칙 검색이나 목록 순서가 달라져도 선택한 규칙의 ID와 화면에 표시된 버전으로만 조작한다.
-export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, onReview, onStop, headingRef }: Props) {
+export function AutomationRunBar({ rules, labelFor, draftsOnly, disabled, stopDisabled, onReview, onStop, headingRef }: Props) {
   const { t, language } = useI18n();
   const copy = labels[language];
   const controlId = useId();
   const statusId = controlId + "-status";
   const focusRecovery = useAutomationFocusRecovery(headingRef);
   const [selected, setSelected] = useState<string>();
-  const running = useMemo(() => rules.flatMap(rule => {
-    const progress = writingProgress(rule, draftsOnly, { t, language });
-    return progress ? [{ rule, ...progress, title: ruleTitle(rule.spec, t) }] : [];
-  }), [rules, draftsOnly, t, language]);
+  const running = useMemo(() => {
+    const counts = new Map<string, number>();
+    const items = rules.flatMap(rule => {
+      const progress = writingProgress(rule, draftsOnly, { t, language });
+      if (!progress) return [];
+      const title = ruleTitle(rule.spec, t);
+      counts.set(title, (counts.get(title) ?? 0) + 1);
+      return [{ rule, ...progress, title }];
+    });
+    // 좁은 화면에서 긴 규칙 이름이 잘려도 작성 대상을 먼저 읽을 수 있게 한다.
+    for (const item of items) {
+      if (counts.get(item.title) === 1) continue;
+      const terminals = item.writing.map(target => metadataText(labelFor(target.session_id)));
+      item.title = terminals.join(", ") + " · " + item.title;
+    }
+    return items;
+  }, [rules, labelFor, draftsOnly, t, language]);
   const current = running.find(item => item.rule.rule_id === selected) ?? running[0];
   // 첫 항목도 고정한다. 새 실행이 맨 앞에 추가돼도 중단 대상이 바뀌지 않는다.
   const currentId = current?.rule.rule_id;

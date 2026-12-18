@@ -9,7 +9,6 @@
 
 import { SUBSCRIPTION_POLL_MS } from "../subscriptions/autoRefresh";
 import type { SplitNode } from "./splitTree";
-import { listLeaves } from "./splitTree";
 import type { AgentStatus } from "../../generated/AgentStatus";
 import type { AgentUsageLimitWindow } from "../../generated/AgentUsageLimitWindow";
 
@@ -70,19 +69,14 @@ export function tabUsageLimitResetsAt(
   root: SplitNode | null,
   nowMs = Date.now(),
 ): TabUsageLimitResetsAt {
-  let best: number | undefined;
-  let staticBlocked = false;
-  for (const leaf of listLeaves(root)) {
-    const window = blockedWindow(panes[leaf.id]?.agent, nowMs);
-    if (!window) continue;
-    if (window.resets_at_unix_ms == null) {
-      staticBlocked = true;
-      continue;
-    }
-    if (best === undefined || window.resets_at_unix_ms < best) {
-      best = window.resets_at_unix_ms;
-    }
-  }
-  if (best !== undefined) return best;
-  return staticBlocked ? null : undefined;
+  if (!root) return undefined;
+  if (root.kind === "leaf") return paneUsageLimitResetsAt(panes[root.id]?.agent, nowMs);
+  // 매 갱신마다 잎 배열을 만들지 않고, 두 분할의 값을 바로 합친다.
+  const first = tabUsageLimitResetsAt(panes, root.first, nowMs);
+  const second = tabUsageLimitResetsAt(panes, root.second, nowMs);
+  if (first === undefined) return second;
+  if (second === undefined) return first;
+  if (first === null) return second;
+  if (second === null) return first;
+  return Math.min(first, second);
 }

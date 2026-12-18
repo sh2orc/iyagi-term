@@ -8,6 +8,7 @@
  * - 순환: 끝 탭에서 반대편 끝으로 갈지. 단축키(다음/이전 탭)도 이 값을 따른다.
  */
 
+import { useId } from "react";
 import { useI18n } from "../../i18n";
 import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
 import {
@@ -28,20 +29,28 @@ const effectItem = items.find((i) => i.id === "tabSwitchEffect")!;
 
 export function TrackpadPanel(): JSX.Element {
   const { t } = useI18n();
+  const swipeId = useId();
   const tabSwipe = usePreferences((s) => s.tabSwipe);
   const tabSwitchEffect = usePreferences((s) => s.tabSwitchEffect);
   const update = (patch: Partial<TabSwipePrefs>): void => usePreferences.getState().setTabSwipe(patch);
+  const resetGestureOption = (key: "sensitivity" | "reverse") => {
+    update({ [key]: DEFAULT_TAB_SWIPE[key] });
+    // 스와이프가 꺼져 있으면 초기화한 컨트롤은 초점을 받을 수 없다.
+    if (!tabSwipe.enabled) document.getElementById(swipeId)?.focus();
+  };
   const onOff = (value: boolean): string => t(value ? "settings.on" : "settings.off");
 
   return (
     <>
       <SettingRow
         item={enabledItem}
+        controlId={swipeId}
         changed={tabSwipe.enabled !== DEFAULT_TAB_SWIPE.enabled}
         onReset={() => update({ enabled: DEFAULT_TAB_SWIPE.enabled })}
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={tabSwipe.enabled}
             stateLabel={onOff(tabSwipe.enabled)}
@@ -53,7 +62,7 @@ export function TrackpadPanel(): JSX.Element {
       <SettingRow
         item={sensitivityItem}
         changed={tabSwipe.sensitivity !== DEFAULT_TAB_SWIPE.sensitivity}
-        onReset={() => update({ sensitivity: DEFAULT_TAB_SWIPE.sensitivity })}
+        onReset={() => resetGestureOption("sensitivity")}
       >
         {(id) => (
           <SettingSelect<TabSwipeSensitivity>
@@ -72,10 +81,11 @@ export function TrackpadPanel(): JSX.Element {
       <SettingRow
         item={reverseItem}
         changed={tabSwipe.reverse !== DEFAULT_TAB_SWIPE.reverse}
-        onReset={() => update({ reverse: DEFAULT_TAB_SWIPE.reverse })}
+        onReset={() => resetGestureOption("reverse")}
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={tabSwipe.reverse}
             // 방향 반전은 스와이프에만 쓰인다(감도와 같다). 순환·애니메이션은 키보드 탭 이동에도 쓰여 그대로 둔다.
@@ -93,6 +103,7 @@ export function TrackpadPanel(): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={tabSwipe.wrap}
             stateLabel={onOff(tabSwipe.wrap)}
@@ -108,6 +119,7 @@ export function TrackpadPanel(): JSX.Element {
       >
         {(id) => (
           <SettingToggle
+            labelState
             id={id}
             checked={tabSwitchEffect}
             stateLabel={onOff(tabSwitchEffect)}

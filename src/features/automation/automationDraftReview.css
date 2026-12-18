@@ -30,6 +30,17 @@
   border-radius: 5px;
   user-select: text;
 }
+.automation-draft-review pre :is(del, ins) { text-decoration: none; }
+.automation-draft-review pre mark {
+  color: inherit;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+.automation-draft-review pre del mark {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  text-decoration: line-through;
+}
 .automation-draft-review footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .automation-draft-review button { min-height: 44px; }
 @media (any-pointer: coarse) {

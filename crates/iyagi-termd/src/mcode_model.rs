@@ -236,7 +236,7 @@ impl McodeConfig {
                 continue;
             };
             let key = unquote(raw_key);
-            let value = unquote(raw_value);
+            let value = unquote(without_yaml_comment(raw_value));
             // 같은 깊이 이하의 묶음은 여기서 끝났다.
             while stack.last().is_some_and(|(depth, _)| *depth >= indent) {
                 stack.pop();
@@ -306,6 +306,30 @@ pub fn model_id(raw: &str) -> String {
         Some((_, id)) if !id.is_empty() => id.to_string(),
         _ => trimmed,
     }
+}
+
+fn without_yaml_comment(raw: &str) -> &str {
+    let value = raw.trim_start();
+    let mut chars = value.char_indices().peekable();
+    if let Some((_, quote @ ('"' | '\''))) = chars.peek().copied() {
+        chars.next();
+        while let Some((_, ch)) = chars.next() {
+            if quote == '"' && ch == '\\' {
+                chars.next();
+            } else if ch == quote {
+                if quote == '\'' && chars.next_if(|&(_, c)| c == quote).is_some() {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    for (i, ch) in chars {
+        if ch == '#' && (i == 0 || value[..i].ends_with([' ', '\t'])) {
+            return &value[..i];
+        }
+    }
+    value
 }
 
 fn unquote(raw: &str) -> String {
@@ -516,6 +540,28 @@ defaultModelThinking:
         assert_eq!(config.model_default_effort("unknown-model"), None);
         // apiKey 같은 값은 남기지 않는다.
         assert!(!format!("{config:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn config_ignores_inline_comments_but_keeps_hashes_in_names() {
+        let config = McodeConfig::parse(
+            r#"
+defaultModel: minimax/MiniMax-M4 # preferred
+provider:
+  minimax:
+    models: # available models
+      MiniMax-M4:
+        name: "M4 #1" # display label
+        thinking:
+          defaultEffort: max # model default
+"#,
+        );
+        assert_eq!(config.default_model(), Some("MiniMax-M4"));
+        assert_eq!(config.display_name("MiniMax-M4").as_deref(), Some("M4 #1"));
+        assert_eq!(
+            config.model_default_effort("MiniMax-M4").as_deref(),
+            Some("max")
+        );
     }
 
     #[test]

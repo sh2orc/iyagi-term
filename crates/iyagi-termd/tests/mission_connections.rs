@@ -112,7 +112,10 @@ fn claude_connections_are_bound_to_runtime_provider_and_auth_route() {
 #[ignore = "explicit host OS credential-store smoke; creates and removes only its own random test entry"]
 fn host_credential_store_resolves_and_revokes_an_owned_test_key() {
     let dir = tempfile::tempdir().unwrap();
-    let store = ConnectionStore::production(dir.path()).unwrap();
+    // This smoke specifically requires the native store even on headless Linux.
+    let primary =
+        iyagi_termd_lib::connections::OsCredentialStore::for_directory(dir.path()).unwrap();
+    let store = ConnectionStore::with_credentials(dir.path().into(), std::sync::Arc::new(primary));
     let info = store
         .create(ConnectionPreset::ZaiCoding, Zeroizing::new(KEY.into()))
         .unwrap();

@@ -34,6 +34,8 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.getByTestId("decision-banner-open").click();
     const panel = page.getByTestId("decision-panel");
     const changes = panel.getByTestId("file-change-approval");
+    await expect(page.getByRole("region", { name: "다음 파일 변경을 허용할까요?", exact: true })).toHaveCount(1);
+    await expect(changes).toHaveAccessibleName("파일 변경 상세 내용");
     await expect(changes).toContainText("요청한 파일을 추가합니다.");
     // textContent에는 남아 있어도 화면에서는 공백이 합쳐질 수 있다.
     expect(await changes.locator("strong code").allInnerTexts()).toEqual(paths);

@@ -77,6 +77,19 @@ describe("statusStrings/format의 언어 전환 반영", () => {
       queueWaitText("WAIT_CONCURRENCY", { runningManaged: 3, needBytes: null, safeAvailableBytes: null }),
     ).toBe("대기: 관리 작업 3개가 실행 중입니다.");
   });
+
+  it("반올림한 필요량과 가용량이 같아도 대기 이유에 실제 부족량을 표시한다", () => {
+    const needBytes = 2 * 1024 ** 3;
+    const wait = (safeAvailableBytes: number | null) =>
+      queueWaitText("WAIT_MEMORY_HEADROOM", { runningManaged: 0, needBytes, safeAvailableBytes });
+    expect(wait(needBytes - 1024 ** 2)).toContain("1 MiB 부족");
+    expect(wait(needBytes - 1)).toContain("1 B 부족");
+    expect(wait(needBytes)).not.toContain("부족");
+    expect(wait(null)).toContain("—");
+    useI18nStore.setState({ language: "en" });
+    expect(wait(needBytes - 1)).toContain("1 B short");
+    expect(wait(needBytes / 2)).toBe("Queued: the new workload needs 2 GiB, but only 1 GiB is free excluding the safety margin.");
+  });
 });
 
 describe("isAbnormalExit — 이어서 열기 오버레이가 사유 줄을 붙일 종료인가", () => {

@@ -1,6 +1,7 @@
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { tauriIpcAdapter } from "../bridge/ipc";
 import { GitBranchBadge } from "./GitBranchBadge";
@@ -8,6 +9,7 @@ import type { GitBranchInfo } from "./gitBranch";
 
 const main = { name: "main", detached: false, top_level: "/repo" };
 const detached = { name: "abcdef0", detached: true, top_level: "/other" };
+const detachedBadge = () => t("terminal.git.detachedBadge", { branch: detached.name });
 let host: HTMLElement;
 let root: Root;
 let hidden = false;
@@ -50,6 +52,20 @@ const badges = () => Array.from(host.querySelectorAll(".pane-git-branch"), (el) 
 const project = (id: string) => useWorkbenchStore.getState().panes[id].project ?? null;
 
 describe("split pane Git branch badges", () => {
+  it("같은 이름의 브랜치와 분리된 HEAD를 툴팁 없이 구분하고 브랜치 복귀를 표시한다", async () => {
+    const named = { ...detached, detached: false };
+    vi.spyOn(tauriIpcAdapter, "invoke")
+      .mockResolvedValueOnce(named).mockResolvedValueOnce(detached).mockResolvedValue(named);
+    await render(["a", "/other"]);
+    expect(badges()).toEqual(["git:abcdef0"]);
+    await tick(4_000);
+    expect(badges()).not.toEqual(["git:abcdef0"]);
+    expect(badges()).toEqual([detachedBadge()]);
+    expect(badges()[0]).toContain(detached.name);
+    await tick(4_000);
+    expect(badges()).toEqual(["git:abcdef0"]);
+  });
+
   it("stops watching visibility when a pending lookup finishes without a badge", async () => {
     let finish!: (value: GitBranchInfo) => void;
     const slow = new Promise<GitBranchInfo>(resolve => { finish = resolve; });
@@ -122,7 +138,7 @@ describe("split pane Git branch badges", () => {
     invoke.mockResolvedValue(detached);
     await render(["a", "/repo"], ["b", "/repo"], ["c", "/repo"]);
     expect(invoke).toHaveBeenCalledTimes(3);
-    expect(badges()).toEqual(Array(3).fill("git:abcdef0"));
+    expect(badges()).toEqual(Array(3).fill(detachedBadge()));
     expect([project("a"), project("b"), project("c")]).toEqual(Array(3).fill("/other"));
     await tick(4_000);
     expect(invoke).toHaveBeenCalledTimes(4);
@@ -160,7 +176,7 @@ describe("split pane Git branch badges", () => {
     await render(["a", "/other"], ["b", "/repo"]);
     expect(invoke).toHaveBeenLastCalledWith("system_git_branch", { cwd: "/other" });
     await act(async () => finish({ ...main, name: "release" }));
-    expect(badges()).toEqual(["git:abcdef0", "git:release"]);
+    expect(badges()).toEqual([detachedBadge(), "git:release"]);
     expect([project("a"), project("b")]).toEqual(["/other", "/repo"]);
     await render(["a", null]);
     await tick(8_000);
@@ -189,6 +205,6 @@ describe("split pane Git branch badges", () => {
     invoke.mockResolvedValue(detached);
     await render(["a", "/repo"]);
     expect(invoke).toHaveBeenCalledTimes(3);
-    expect(badges()).toEqual(["git:abcdef0"]);
+    expect(badges()).toEqual([detachedBadge()]);
   });
 });

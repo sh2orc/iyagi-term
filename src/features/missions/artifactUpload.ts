@@ -9,7 +9,7 @@
  */
 
 import type { ArtifactRef } from "../../generated/ArtifactRef";
-import type { DaemonClient } from "../daemon/client";
+import { type DaemonClient, RpcClientError } from "../daemon/client";
 import { bytesToBase64 } from "../daemon/base64";
 import { sha256HexAuto } from "../daemon/sha256";
 import { newRequestId } from "./requestId";
@@ -59,5 +59,9 @@ export async function uploadTextArtifact(
       data_b64: bytesToBase64(slice),
     });
   }
-  return client.artifactCommit({ upload_id: begin.upload_id });
+  const ref = await client.artifactCommit({ upload_id: begin.upload_id });
+  if (typeof ref?.id !== "string" || !ref.id.trim()) {
+    throw new RpcClientError("INTEGRITY_FAILED", "Missing artifact ID after upload", true);
+  }
+  return ref;
 }

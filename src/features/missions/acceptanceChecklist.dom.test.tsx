@@ -158,6 +158,17 @@ describe("acceptanceChecklist — 거절 조건", () => {
     expect(codes(stage.snapshot)).toEqual(["verification_missing"]);
   });
 
+  it("필수 명령이 통과하지 못하면 데몬과 같은 첫 기록의 상태와 검증 링크를 제공한다", () => {
+    const stage = ready();
+    const first = { ...stage.verification, id: "cancelled", status: "cancelled" as const, started_at: "2026-09-13T02:06:00.000Z" };
+    const earlier = { ...stage.verification, id: "failed", status: "failed" as const, started_at: "2026-09-13T02:05:00.000Z" };
+    const checklist = acceptanceChecklist({ ...stage.snapshot, verifications: [first, earlier] }, HUMAN_OK);
+    expect(checklist.issues).toMatchObject([{
+      code: "verification_not_passed_on_candidate", status: "cancelled", verificationId: first.id,
+    }]);
+    expect(checklist.commands["vcmd-1"].verificationId).toBe(first.id);
+  });
+
   it("verification_not_passed_on_candidate: 실패만 있으면 ✗, 통과가 1건이라도 있으면 ✓", () => {
     const stage = ready();
     const failed = { ...stage.verification, id: "verification-failed", status: "failed" as const, started_at: "2026-09-13T01:00:00.000Z" };

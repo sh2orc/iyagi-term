@@ -21,15 +21,22 @@ export function syncNativeWindowTitle(title: string): void {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       while (pending !== null) {
-        const next = pending;
+        const next: string = pending;
         pending = null;
         try {
           await getCurrentWindow().setTitle(next);
         } catch {
           // 문서 제목은 이미 바뀌었으므로 일시적인 IPC 실패 뒤에는 한 번 더 보낸다.
           // 기다리는 새 제목이 있으면 낡은 제목은 재시도하지 않는다.
-          if (pending === null) await getCurrentWindow().setTitle(next).catch(() => undefined);
+          if (pending !== null) continue;
+          try {
+            await getCurrentWindow().setTitle(next);
+          } catch {
+            continue;
+          }
         }
+        // 전송 중 원래 화면으로 돌아왔다면 방금 적용한 제목이 이미 최신이다.
+        if (pending === next) pending = null;
       }
     } catch {
       // API를 불러오지 못했다(시험 환경 등) — 다음 호출이 다시 시도한다.

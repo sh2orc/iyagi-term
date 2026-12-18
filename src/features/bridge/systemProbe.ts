@@ -12,7 +12,7 @@
 import type { IpcAdapter } from "./ipc";
 import type { DetectedShell } from "../terminal/shellProfiles";
 
-export type CliCandidateKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "custom";
+export type CliCandidateKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "gemini" | "custom";
 
 export interface CliCandidate {
   /** Discovered executable/shim path, as-is. */
@@ -25,7 +25,7 @@ export interface CliCandidate {
 }
 
 export interface SystemProbe {
-  listClis(): Promise<CliCandidate[]>;
+  listClis(options?: { force?: boolean }): Promise<CliCandidate[]>;
   queryVersion(program: string): Promise<string | null>;
   /** 감지된 셸(PowerShell/pwsh/CMD/WSL 배포판) — 셸 프로필 UI용. */
   listShells(): Promise<DetectedShell[]>;
@@ -46,6 +46,7 @@ const VERSION_ARGS: Readonly<Record<Exclude<CliCandidateKind, "custom">, string>
   opencode: "--version",
   kimi: "--version",
   mcode: "--version",
+  gemini: "--version",
 };
 
 function kindForProgram(program: string): CliCandidateKind {
@@ -54,15 +55,26 @@ function kindForProgram(program: string): CliCandidateKind {
   if (base.startsWith("claude")) return "claude";
   if (base.startsWith("opencode")) return "opencode";
   if (base.startsWith("kimi")) return "kimi";
+  if (base.startsWith("gemini")) return "gemini";
   if (base.startsWith("mcode")) return "mcode";
   return "custom";
 }
 
 /** Probe backed by the Rust bridge commands. */
 export function tauriSystemProbe(ipc: IpcAdapter): SystemProbe {
+  // 시작 시 프로필과 빠른 실행이 겹쳐 요청한 탐색만 공유한다. 재검색은 항상 새로 시작한다.
+  let pendingScan: Promise<CliCandidate[]> | undefined;
   return {
-    async listClis(): Promise<CliCandidate[]> {
-      return ipc.invoke<CliCandidate[]>("system_list_clis");
+    async listClis(options): Promise<CliCandidate[]> {
+      if (!pendingScan || options?.force) {
+        pendingScan = ipc.invoke<CliCandidate[]>("system_list_clis");
+      }
+      const scan = pendingScan;
+      try {
+        return (await scan).map(candidate => ({ ...candidate }));
+      } finally {
+        if (pendingScan === scan) pendingScan = undefined;
+      }
     },
     async queryVersion(program: string): Promise<string | null> {
       const kind = kindForProgram(program);

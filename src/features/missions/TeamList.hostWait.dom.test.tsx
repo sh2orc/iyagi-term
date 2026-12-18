@@ -7,6 +7,7 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
 import { t } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { setMissionClient } from "./clientAccess";
 import { HOST_WAIT_POLL_MS, hostWaitOf, hostWaitText } from "./hostWait";
 import { TeamList } from "./TeamList";
@@ -50,6 +51,38 @@ afterEach(() => {
 });
 
 describe("TeamList 호스트 용량 대기 사유", () => {
+  it.each(["settings", "background"])("%s 동안 조회를 멈추고 돌아오면 즉시 한 번만 갱신한다", async mode => {
+    const hidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    const page = useWorkbenchStore.getState().page;
+    const hostInfo = vi.fn(async () => FULL);
+    setMissionClient(client(hostInfo));
+    const handle = await renderReady("running");
+    const setAway = (away: boolean) => {
+      if (mode === "settings") useWorkbenchStore.setState({ page: away ? "settings" : page });
+      else {
+        Object.defineProperty(document, "hidden", { configurable: true, value: away });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }
+    };
+    try {
+      expect(hostInfo).toHaveBeenCalledTimes(1);
+      act(() => setAway(true));
+      await act(async () => { await vi.advanceTimersByTimeAsync(HOST_WAIT_POLL_MS * 3); });
+      expect(hostInfo).toHaveBeenCalledTimes(1);
+      act(() => setMissionClient(client(hostInfo)));
+      expect(hostInfo).toHaveBeenCalledTimes(1);
+      await act(async () => setAway(false));
+      expect(hostInfo).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(HOST_WAIT_POLL_MS); });
+      expect(hostInfo).toHaveBeenCalledTimes(3);
+    } finally {
+      handle.unmount();
+      if (hidden) Object.defineProperty(document, "hidden", hidden);
+      else Reflect.deleteProperty(document, "hidden");
+      useWorkbenchStore.setState({ page });
+    }
+  });
+
   it("호스트가 실행을 붙잡아 두면 그 사유를 말하고, 풀리면 일반 문구로 돌아온다", async () => {
     let info: unknown = FULL;
     const hostInfo = vi.fn(async () => info);
@@ -98,6 +131,27 @@ describe("TeamList 호스트 용량 대기 사유", () => {
     const absent = await renderReady("running");
     expect(reasonOf(absent.container)).toBe(t("missions.team.readyReason"));
     absent.unmount();
+  });
+
+  it("같은 클라이언트로 재연결한 뒤 이전 조회가 실패해도 복구된 대기 사유를 유지한다", async () => {
+    let failOld!: (error: Error) => void;
+    const hostInfo = vi.fn()
+      .mockImplementationOnce(() => new Promise((_, reject) => { failOld = reject; }))
+      .mockResolvedValue(FULL);
+    const connection = client(hostInfo);
+    setMissionClient(connection);
+    const handle = await renderReady("running");
+    try {
+      act(() => setMissionClient(null));
+      expect(reasonOf(handle.container)).toBe(t("missions.team.readyReason"));
+      await act(async () => { setMissionClient(connection); });
+      const recovered = t("monitor.queue.concurrency", { count: 2 });
+      expect(reasonOf(handle.container)).toBe(recovered);
+      await act(async () => { failOld(new Error("offline")); });
+      expect(reasonOf(handle.container)).toBe(recovered);
+    } finally {
+      handle.unmount();
+    }
   });
 
   it("연결이 바뀌면 이전 연결의 늦은 응답을 쓰지 않는다", async () => {

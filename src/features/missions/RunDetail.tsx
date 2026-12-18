@@ -13,26 +13,33 @@
  * - mutation은 mutateWithResync, 오류는 MissionErrorNotice. 낭독 영역 없음.
  */
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
+import { cyclePanelTab } from "../../app/dialogFocus";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Binding } from "../../generated/Binding";
 import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import type { Verification } from "../../generated/Verification";
-import { useI18n } from "../../i18n";
+import { useI18n } from "./resultI18n";
+import { RunResult } from "./RunResult";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { CLI_KIND_LABELS } from "../profiles/types";
 import { bindingSupportsTask, capabilityBlocked, isExperimentalBinding } from "./bindingSupport";
 import { discardArtifactText, readArtifactText } from "./bodyCache";
 import { CapabilityNotice } from "./CapabilityNotice";
-import { getMissionClient } from "./clientAccess";
+import { StatusNotice } from "./StatusNotice";
+import { getMissionClient, subscribeMissionClient } from "./clientAccess";
+import { RpcClientError } from "../daemon/client";
 import { MissionErrorNotice, missionError, withSupportedActions, type MissionUiError } from "./errors";
 import { taskRunsInPhase } from "./executionKind";
 import {
   blockedReasonLabel,
   inputIntegrityNoteKey,
   roleLabel,
+  runtimeNames,
   runStateLabel,
   taskStatusDisplay,
   verificationStatusLabelKey,
@@ -40,8 +47,12 @@ import {
 import { manifestChangeLabelKey, parseCandidateManifest, type ManifestEntry } from "./manifest";
 import { ManifestFileList } from "./ManifestFileList";
 import { MessageComposer } from "./MessageComposer";
+import { useMissionConnectionStore } from "./missionConnection";
+import { useHostWait } from "./hostWait";
+import { isFinishedMissionState } from "./missionStatus";
 import { ModelReassignPicker, type ReassignAction } from "./ModelReassignPicker";
 import { mutateWithResync } from "./mutation";
+import { officeAssignment, officeExecution, type OfficeBinding } from "./officeAssignment";
 import { PlanRepairNotice } from "./PlanRepairNotice";
 import { RateLimitNotice, RetryNotice } from "./RateLimitNotice";
 import { RecoveryNotice } from "./RecoveryNotice";
@@ -57,7 +68,7 @@ import {
   taskActionGuardHolds,
   type TaskActionGuard,
 } from "./selectors";
-import { useMissionStore } from "./store";
+import { syncMissionFromHint, useMissionStore } from "./store";
 import type { DetailTab } from "./uiStore";
 import { formatElapsedTime, isDeterministicIntegration, newRequestId, useArtifactText } from "./viewUtils";
 import "./decisions.css";
@@ -65,6 +76,8 @@ import "./decisions.css";
 const TERMINAL_TASK_STATES = new Set(["succeeded", "failed", "cancelled", "superseded"]);
 
 export interface RunDetailProps {
+  office?: boolean;
+  officeAssignment?: OfficeBinding;
   mission: Mission;
   task: Task;
   revealComposer?: boolean;
@@ -81,16 +94,57 @@ function hasNativeAttach(run: Run | null): boolean {
   return run?.binding_snapshot?.capabilities?.native_terminal_attach?.supported === true;
 }
 
+function WaitingDetails({ mission, task }: { mission: Mission; task: Task }) {
+  const { t } = useI18n();
+  const parents = useMissionStore(useShallow(s => task.depends_on.map(id => s.tasks[id])));
+  const canQueue = mission.state === "running" && !task.dispatch_after_unix_ms &&
+    parents.every(parent => parent?.mission_id === mission.id && parent.state === "succeeded");
+  const ready = canQueue && task.state === "ready" && !mission.open_decision_count && !task.blocked_code;
+  const { reason: hostWait, queue: rank } = useHostWait(canQueue, mission.id, task.id);
+  if (!rank && task.state !== "ready" && task.state !== "planned") return null;
+  return <div className="muted" data-testid="detail-waiting">
+    {t("missions.board.planOrder", { position: task.ordinal + 1 })}
+    {rank && <div role="status" data-testid="detail-queue-position">
+      {t("missions.detail.queuePosition", rank)}
+    </div>}
+    {parents.map((parent, i) => {
+      if (!parent || parent.mission_id !== mission.id) return <div key={task.depends_on[i]}>{t("missions.board.missing")}</div>;
+      if (parent.state === "succeeded") return null;
+      return <div key={parent.id}>
+        {t("missions.board.requires")} · {parent.title} · {t(taskStatusDisplay(parent.state, null).labelKey)}
+      </div>;
+    })}
+    {mission.state === "paused" && <div>{t("missions.team.pausedReady")}</div>}
+    {ready && <div>{hostWait ? t("missions.detail.hostWait", { reason: hostWait }) : t("missions.team.readyReason")}</div>}
+  </div>;
+}
+
 export function RunDetail(props: RunDetailProps): JSX.Element {
   const { t } = useI18n();
+  const idPrefix = props.office ? "office-" : "";
   const task = props.task;
   const mission = props.mission;
-  const primaryRun = useMissionStore((s) => selectPrimaryRun(s, task));
+  const latestRun = useMissionStore((s) => selectPrimaryRun(s, task));
+  const assignment = props.office ? officeAssignment(task, latestRun, props.officeAssignment) : null;
+  const primaryRun = assignment ? assignment.run : latestRun;
+  // 준비된 실행도 복구 후 자원 배정을 다시 기다릴 수 있다. 순위는 데몬 응답만 사용한다.
+  const mayWait = task.state === "planned" || task.state === "ready" || primaryRun?.state === "prepared" ||
+    (task.state === "blocked" && (!task.blocked_code || ["awaiting_dependency", "dependency_failed", "resume_pending"].includes(task.blocked_code)));
+  const failedRun = task.state === "failed" && primaryRun?.state === "failed" ? primaryRun : null;
+  const failureCode = failedRun?.failure_code;
+  // TaskActions와 CapabilityNotice가 별도 복구 안내를 제공하는 경우에는 중복 표시하지 않는다.
+  const hasFailureNotice =
+    (failureCode === "PROVIDER_UNAVAILABLE" && failedRun?.binding_snapshot && failedRun.binding_snapshot.runtime !== "fake") ||
+    (failureCode === "CAPABILITY_UNSUPPORTED" && failedRun?.retry_evidence?.basis === "request_not_submitted");
   const liveRunState = primaryRun && ["prepared", "starting", "running", "awaiting_input", "stopping"].includes(primaryRun.state)
     ? primaryRun.state
     : null;
-  const display = taskStatusDisplay(task.state, liveRunState);
-  const model = primaryRun?.observed_model ?? primaryRun?.requested_model ?? primaryRun?.binding_snapshot?.model_id ?? null;
+  const displayedBinding = assignment ? assignment.binding : primaryRun?.binding_snapshot;
+  const execution = props.office ? officeExecution(mission.state, task, primaryRun) : null;
+  const display = execution ?? taskStatusDisplay(task.state, liveRunState);
+  const stateClass = execution?.lane === "attention" ? "blocked" : execution?.lane === "waiting" ? "ready" : task.state;
+  const model = assignment ? assignment.model
+    : primaryRun?.observed_model ?? primaryRun?.requested_model ?? primaryRun?.binding_snapshot?.model_id ?? null;
   const titleRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [instructExpanded, setInstructOpen] = useState(false);
@@ -100,7 +154,8 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
   }, [props.revealComposer]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [changesAttempt, setChangesAttempt] = useState(0);
-  const controls = useTaskControls(mission, task, primaryRun);
+  // Keep safety checks against the latest known run even when its details are hidden.
+  const controls = useTaskControls(mission, task, latestRun);
   const candidateId = mission.candidate_id;
   const hasCandidate = useMissionStore((s) => (candidateId ? s.candidates[candidateId] !== undefined : false));
   const hasVerifications = useMissionStore((s) =>
@@ -111,10 +166,23 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
   // 사용자 확인으로 정리된 실행은 데몬이 종료를 관측했다는 안내 대신 미확인 안내를 보인다(계약 C).
   const userAttested = runUserAttested(primaryRun);
   const activeTab: DetailTab = tabs.includes(props.detailTab) ? props.detailTab : "activity";
+  const hadExecFocus = useRef(false);
+  useLayoutEffect(() => {
+    // ref는 일반 갱신에도 다시 연결되므로 실행 탭이 실제로 사라진 경우만 복귀한다.
+    if (hadExecFocus.current && !tabRefs.current.exec && document.activeElement === document.body) {
+      tabRefs.current[activeTab]?.focus();
+    }
+    hadExecFocus.current = false;
+  });
 
   useEffect(() => {
     setPickerOpen(false);
   }, [task.id]);
+
+  const officeCanAssign = !props.office || (controls.reassign.visible && !controls.reassign.disabled);
+  useEffect(() => {
+    if (!officeCanAssign) setPickerOpen(false);
+  }, [officeCanAssign]);
 
   const changeModel = controls.reassign.visible && !controls.reassign.disabled ? () => setPickerOpen(true) : undefined;
   const openSettings = () => useWorkbenchStore.getState().openSettings("missions");
@@ -131,11 +199,14 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
   };
 
   const onTabKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const index = tabs.indexOf(activeTab);
     const delta = event.key === "ArrowRight" ? 1 : -1;
-    const next = tabs[(index + delta + tabs.length) % tabs.length];
+    const next = event.key === "Home" ? tabs[0]
+      : event.key === "End" ? tabs[tabs.length - 1]
+        : tabs[(index + delta + tabs.length) % tabs.length];
     selectAndFocusTab(next);
   };
 
@@ -144,7 +215,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
       <header className="mission-detail-header">
         <div className="mission-detail-title-row">
           <h3 ref={titleRef} tabIndex={-1} className="mission-detail-title">{task.title}</h3>
-          <span className={`mission-task-state-label state-${task.state}`}>{t(display.labelKey)}</span>
+          <span className={`mission-task-state-label state-${stateClass}`}>{t(display.labelKey)}</span>
           {experimental ? (
             <span className="mission-experimental-badge" title={t("missions.experimentalRun.tooltip")} data-testid="detail-experimental-badge">
               {t("missions.experimental.badge")}
@@ -157,10 +228,19 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
             <dt>{t("missions.detail.role")}</dt>
             <dd data-testid="detail-role">{roleLabel(t, task.role)}</dd>
           </div>
+          {displayedBinding && <div>
+            <dt>CLI</dt>
+            <dd>{runtimeNames[displayedBinding.runtime]}</dd>
+          </div>}
           <div>
-            <dt>{t("missions.detail.model")}</dt>
-            <dd data-testid="detail-model">{model ?? t("missions.detail.noModel")}</dd>
+            <dt>{t(assignment?.labelKey ?? "missions.detail.model")}</dt>
+            <dd data-testid="detail-model">{model ?? t(assignment && (task.binding_id || task.active_run_id)
+              ? "missions.office.modelUnknown" : "missions.detail.noModel")}</dd>
           </div>
+          {assignment?.differentRequest && <div>
+            <dt>{t("missions.office.requestedModel")}</dt>
+            <dd data-testid="detail-requested-model">{assignment.differentRequest}</dd>
+          </div>}
           <div>
             <dt>{t("missions.detail.attemptOf", { n: task.attempt_count, limit: mission.policy.max_attempts_per_task })}</dt>
             <dd data-testid="detail-run-state">{primaryRun ? runStateLabel(t, primaryRun.state) : "—"}</dd>
@@ -180,8 +260,18 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
             </span>
           </div>
         </dl>
+        {mayWait && (mission.state === "running" || mission.state === "paused") &&
+          <WaitingDetails key={`waiting-${task.id}`} task={task} mission={mission} />}
         {task.integration ? <IntegratorAssignment task={task} /> : null}
         <BlockedReason task={task} run={primaryRun} />
+        {failedRun && failureCode && !hasFailureNotice ? (
+          <StatusNotice
+            key={failedRun.id}
+            testId={failureCode === "AUTH_REQUIRED" ? "run-auth-required" : "run-failure"}
+            line={missionError(t, { code: failureCode, message: "" }).message}
+            details={failureCode === "AUTH_REQUIRED" && !failedRun.binding_snapshot && <p>{t("missions.error.loginHelp")}</p>}
+          />
+        ) : null}
         <RateLimitNotice task={task} onChangeModel={changeModel} />
         <RetryNotice task={task} onChangeModel={changeModel} />
         <PlanRepairNotice task={task} run={primaryRun} />
@@ -191,10 +281,11 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
         <CapabilityNotice task={task} run={primaryRun} onChangeModel={changeModel} onOpenSettings={openSettings} />
         <TaskActions
           key={task.id}
+          office={props.office}
           mission={mission}
           task={task}
           controls={controls}
-          pickerOpen={pickerOpen}
+          pickerOpen={pickerOpen && officeCanAssign}
           onPickerOpenChange={setPickerOpen}
           onOpenLead={props.onOpenLead}
           onOpenSettings={openSettings}
@@ -216,7 +307,8 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
               {t("missions.detail.instruct")}
             </button>
             {instructOpen ? (
-              <TaskComposer mission={mission} task={task} model={model} />
+              // 수신자가 바뀌면 이전 입력창의 초점과 IME 조합 상태를 넘기지 않는다.
+              <TaskComposer key={task.id} mission={mission} task={task} model={model} />
             ) : null}
           </>
         )}
@@ -226,13 +318,14 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
           <button
             key={tab}
             ref={(node) => {
+              if (tab === "exec" && !node) hadExecFocus.current = document.activeElement === tabRefs.current.exec;
               tabRefs.current[tab] = node;
             }}
             type="button"
             role="tab"
-            id={`mission-detail-tab-${tab}`}
+            id={`${idPrefix}mission-detail-tab-${tab}`}
             aria-selected={activeTab === tab}
-            aria-controls={`mission-detail-panel-${tab}`}
+            aria-controls={`${idPrefix}mission-detail-panel-${tab}`}
             tabIndex={activeTab === tab ? 0 : -1}
             className={`mission-detail-tab${activeTab === tab ? " active" : ""}`}
             data-testid={`detail-tab-${tab}`}
@@ -243,17 +336,24 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
         ))}
       </div>
       <div className="mission-detail-body">
-        {/* Keep every tab's aria-controls target in the DOM without mounting inactive content. */}
-        {tabs.filter((tab) => tab !== activeTab).map((tab) => (
-          <div key={tab} role="tabpanel" id={`mission-detail-panel-${tab}`} aria-labelledby={`mission-detail-tab-${tab}`} hidden />
+        {/* 활동 탭은 같은 실행의 로그와 읽은 위치를 유지하고, 숨겨진 동안 조회만 멈춘다. */}
+        {tabs.filter((tab) => tab !== activeTab && tab !== "activity").map((tab) => (
+          <div key={tab} role="tabpanel" id={`${idPrefix}mission-detail-panel-${tab}`} aria-labelledby={`${idPrefix}mission-detail-tab-${tab}`} hidden />
         ))}
-        {activeTab === "activity" ? (
-          <div role="tabpanel" id="mission-detail-panel-activity" aria-labelledby="mission-detail-tab-activity">
-            <ActivityTab key={primaryRun?.id} missionId={mission.id} runId={primaryRun?.id ?? null} />
-          </div>
-        ) : null}
+        <div role="tabpanel" id={`${idPrefix}mission-detail-panel-activity`} aria-labelledby={`${idPrefix}mission-detail-tab-activity`} hidden={activeTab !== "activity"}>
+          {primaryRun?.result_ref && (task.state === "succeeded" || task.state === "failed") && primaryRun.state === task.state && (
+            <RunResult key={`result-${primaryRun.id}`} task={task} artifact={primaryRun.result_ref} />
+          )}
+          <ActivityTab
+            key={primaryRun?.id}
+            active={activeTab === "activity"}
+            missionId={mission.id}
+            runId={primaryRun?.id ?? null}
+            onRetry={() => tabRefs.current.activity?.focus({ preventScroll: true })}
+          />
+        </div>
         {activeTab === "exec" ? (
-          <div role="tabpanel" id="mission-detail-panel-exec" aria-labelledby="mission-detail-tab-exec">
+          <div role="tabpanel" id={`${idPrefix}mission-detail-panel-exec`} aria-labelledby={`${idPrefix}mission-detail-tab-exec`}>
             <p className="mission-exec-note">{t("missions.detail.execUnsupported")}</p>
             <p className="muted">{t("missions.detail.execNoAttachNote")}</p>
             {/* macOS WebKit에서도 Tab으로 닿게 하고, 패널이 사라지면 선택한 탭으로 초점을 옮긴다. */}
@@ -263,7 +363,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
           </div>
         ) : null}
         {activeTab === "changes" ? (
-          <div role="tabpanel" id="mission-detail-panel-changes" aria-labelledby="mission-detail-tab-changes">
+          <div role="tabpanel" id={`${idPrefix}mission-detail-panel-changes`} aria-labelledby={`${idPrefix}mission-detail-tab-changes`}>
             <ChangesTab
               key={JSON.stringify([task.id, candidateId, changesAttempt])}
               mission={mission}
@@ -276,7 +376,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
           </div>
         ) : null}
         {activeTab === "verification" ? (
-          <div role="tabpanel" id="mission-detail-panel-verification" aria-labelledby="mission-detail-tab-verification">
+          <div role="tabpanel" id={`${idPrefix}mission-detail-panel-verification`} aria-labelledby={`${idPrefix}mission-detail-tab-verification`}>
             <VerificationTab mission={mission} task={task} />
           </div>
         ) : null}
@@ -329,13 +429,27 @@ function BlockedReason({ task, run }: { task: Task; run: Run | null }): JSX.Elem
   const { t } = useI18n();
   const blocked = task.state === "blocked";
   const providerBlocked = blocked && (task.blocked_code?.startsWith("provider_blocked:") ?? false);
-  const result = useArtifactText(providerBlocked && run?.result_ref ? run.result_ref : null);
-  const report = useArtifactText(providerBlocked ? blockedReportRef(result.text) : null);
+  const reasonRef = useRef<HTMLParagraphElement>(null);
+  const [attempt, setAttempt] = useState(0);
+  const resultRef = providerBlocked ? run?.result_ref ?? null : null;
+  const result = useArtifactText(resultRef, attempt);
+  const reportRef = resultRef ? blockedReportRef(result.text) : null;
+  const report = useArtifactText(reportRef, attempt);
   if (!blocked || blockedReasonCoveredByNotice(task, run)) return null;
   return (
     <div data-testid="blocked-reason">
-      <p className="mission-blocked-reason">{t("missions.detail.blockedReason", { reason: blockedReasonLabel(t, task.blocked_code) })}</p>
-      {providerBlocked && report.text ? (
+      <p ref={reasonRef} tabIndex={-1} className="mission-blocked-reason">{t("missions.detail.blockedReason", { reason: blockedReasonLabel(t, task.blocked_code) })}</p>
+      {result.error || report.error ? (
+        <>
+          <p className="mission-area-error" role="alert">{t("missions.detail.blockedReportError")}</p>
+          <button type="button" onClick={() => {
+            reasonRef.current?.focus();
+            setAttempt(value => value + 1);
+          }}>{t("missions.common.retry")}</button>
+        </>
+      ) : (resultRef && result.text === null) || (reportRef && report.text === null) ? (
+        <p className="muted" role="status">{t("missions.detail.blockedReportLoading")}</p>
+      ) : report.text ? (
         <details open>
           <summary>{t("missions.detail.blockedReport")}</summary>
           <pre className="mission-blocked-report" data-testid="blocked-report">{report.text}</pre>
@@ -347,26 +461,31 @@ function BlockedReason({ task, run }: { task: Task; run: Run | null }): JSX.Elem
 
 // ---------------------------------------------------------------- 활동 탭
 
-function ActivityTab(props: { missionId: string; runId: string | null }): JSX.Element {
+function ActivityTab(props: { active: boolean; missionId: string; runId: string | null; onRetry: () => void }): JSX.Element | null {
   const { t } = useI18n();
   const [activity, setActivity] = useState({ text: "", truncated: false });
   const activityText = activity.text;
   const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<"missions.detail.activityError" | "missions.detail.activityOffsetError" | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
-  const nextOffset = useRef("0");
+  const nextOffset = useRef<string | null>("0");
+  const reconnects = useMissionConnectionStore((s) => s.reconnects);
+  const [complete, setComplete] = useState(false);
   const [following, setFollowing] = useState(true);
   const followingRef = useRef(true);
   const logRef = useRef<HTMLPreElement | null>(null);
+  const readingTop = useRef(0);
 
   useEffect(() => {
+    // A reconnect resumes the same run from its committed offset, even after a failed read.
+    if (!props.active || complete) return;
     setLoaded(false);
-    setError(false);
+    setError(null);
     const runId = props.runId;
     if (runId === null) return;
     const client = getMissionClient();
     if (!client) {
-      setError(true);
+      setError("missions.detail.activityError");
       return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -381,10 +500,15 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
       clearTimeout(timer);
       if (stopped || document.hidden || reading) return;
       reading = true;
+      let requestingPage = false;
       try {
         // Commit the current page and its offset together, even if the window hides during the read.
         for (let i = 0; i < 4 && !document.hidden; i++) {
-          const page = await client.missionActivity({ mission_id: props.missionId, run_id: runId, after_offset: nextOffset.current, max_bytes: 65536 });
+          const restart = nextOffset.current === null;
+          const offset = nextOffset.current ?? "0";
+          requestingPage = true;
+          const page = await client.missionActivity({ mission_id: props.missionId, run_id: runId, after_offset: offset, max_bytes: 65536 });
+          requestingPage = false;
           if (stopped) return;
           let text = "";
           if (page.body_ref) {
@@ -393,32 +517,52 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
           }
           let gap = false;
           try {
-            gap = BigInt(page.next_offset) > BigInt(nextOffset.current) + BigInt(page.body_ref?.bytes ?? "0");
+            gap = BigInt(page.next_offset) > BigInt(offset) + BigInt(page.body_ref?.bytes ?? "0");
           } catch { /* Invalid offsets remain the daemon's error to report. */ }
+          if (restart) setActivity({ text: "", truncated: false });
           if (text || gap) setActivity((previous) => {
-            const output = previous.text + text;
-            const lines = output.split("\n");
-            // 끝 개행이 만든 마지막 빈 조각은 줄 수에서만 빼고, 본문의 빈 줄과 개행은 보존한다.
-            const lineCount = lines.length - (output.endsWith("\n") ? 1 : 0);
-            const excess = lineCount - 200;
-            const tail = excess > 0 ? lines.slice(excess).join("\n") : output;
-            return { text: tail.slice(-262144), truncated: previous.truncated || gap || excess > 0 || tail.length > 262144 };
+            const separator = gap && previous.text
+              ? `${previous.text.endsWith("\n") ? "" : "\n"}${t("missions.result.logOmitted")}\n`
+              : "";
+            const output = previous.text + separator + text;
+            // 긴 줄은 앞에서 한 번만 훑고, 200줄을 넘을 때만 뒤에서 표시할 경계를 찾는다.
+            const end = output.length - (output.endsWith("\n") ? 1 : 0);
+            let cut = Math.max(0, output.length - 262144);
+            let cursor = cut;
+            let breaks = 0;
+            while (breaks < 200) {
+              const newline = output.indexOf("\n", cursor);
+              if (newline < 0 || newline >= end) break;
+              cursor = newline + 1;
+              breaks++;
+            }
+            if (breaks === 200) {
+              let boundary = end;
+              for (let line = 0; line < 200; line++) boundary = output.lastIndexOf("\n", boundary - 1);
+              cut = boundary + 1;
+            }
+            return { text: output.slice(cut), truncated: previous.truncated || gap || cut > 0 };
           });
-          const advanced = page.next_offset !== nextOffset.current;
+          const advanced = page.next_offset !== offset;
           nextOffset.current = page.next_offset;
           if (page.complete) {
+            setComplete(true);
             stopPolling();
             break;
           }
           if (!advanced || !page.body_ref) break;
         }
-        setError(false);
+        setError(null);
         setLoaded(true);
         if (!stopped && !document.hidden) timer = setTimeout(poll, 1000);
-      } catch {
+      } catch (cause) {
         if (!stopped) {
           stopPolling();
-          setError(true);
+          // 활동 조회에서 거부된 위치만 초기화한다. 본문 읽기 실패는 같은 위치에서 재시도한다.
+          const invalidOffset = requestingPage && nextOffset.current !== null && nextOffset.current !== "0"
+            && cause instanceof RpcClientError && cause.code === "INVALID_ARGUMENT";
+          if (invalidOffset) nextOffset.current = null;
+          setError(invalidOffset ? "missions.detail.activityOffsetError" : "missions.detail.activityError");
         }
       } finally {
         reading = false;
@@ -427,17 +571,23 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
     document.addEventListener("visibilitychange", poll);
     void poll();
     return stopPolling;
-  }, [props.missionId, props.runId, refreshKey]);
+  }, [props.active, props.missionId, props.runId, refreshKey, reconnects, complete]);
+
+  // 다른 상세 탭을 열면 로그 요소가 사라지므로 돌아올 때만 읽던 위치를 복원한다.
+  useLayoutEffect(() => {
+    if (props.active && logRef.current && !followingRef.current) logRef.current.scrollTop = readingTop.current;
+  }, [props.active]);
 
   // 새 출력은 사용자가 맨 아래를 보고 있을 때만 따라간다.
   useLayoutEffect(() => {
     const log = logRef.current;
-    if (log && followingRef.current) log.scrollTop = log.scrollHeight;
-  }, [activityText]);
+    if (props.active && log && followingRef.current) log.scrollTop = log.scrollHeight;
+  }, [props.active, activityText]);
 
   const onScroll = () => {
     const log = logRef.current;
     if (!log) return;
+    readingTop.current = log.scrollTop;
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
     if (atBottom !== followingRef.current) {
       followingRef.current = atBottom;
@@ -449,16 +599,23 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
     followingRef.current = true;
     setFollowing(true);
     const log = logRef.current;
-    if (log) log.scrollTop = log.scrollHeight;
+    if (log) {
+      log.scrollTop = log.scrollHeight;
+      log.focus({ preventScroll: true });
+    }
   };
 
+  if (!props.active) return null;
   if (props.runId === null) {
     return <p className="muted" data-testid="activity-empty">{t("missions.detail.activityNoRun")}</p>;
   }
   const requestNotice = error ? (
     <div>
-      <p className="mission-area-error" role="alert">{t("missions.detail.activityError")}</p>
-      <button type="button" onClick={() => setRefreshKey((k) => k + 1)}>
+      <p className="mission-area-error" role="alert">{t(error)}</p>
+      <button type="button" onClick={() => {
+        props.onRetry();
+        setRefreshKey((k) => k + 1);
+      }}>
         {t("missions.detail.activityRefresh")}
       </button>
     </div>
@@ -469,11 +626,20 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
     <p className="muted" role="note" data-testid="activity-truncated">{t("missions.detail.activityTruncated")}</p>
   ) : null;
   if (!activityText && requestNotice) return <>{truncatedNotice}{requestNotice}</>;
-  if (!activityText) return <>{truncatedNotice}<p className="muted" data-testid="activity-empty">{t("missions.detail.activityEmpty")}</p></>;
+  if (!activityText) return (
+    <>
+      {truncatedNotice}
+      <p className="muted" role="status" data-testid="activity-empty">
+        {t(complete ? "missions.detail.activityFinishedEmpty" : "missions.detail.activityEmpty")}
+      </p>
+    </>
+  );
   return (
     <div className="mission-activity">
       {truncatedNotice}
-      <pre ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}>
+      <pre ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}
+        role="log" aria-label={t("missions.detail.tab.activity")}
+        aria-live={following ? "polite" : "off"} aria-atomic="false">
         {activityText}
       </pre>
       {!following ? (
@@ -481,7 +647,11 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
           {t("missions.detail.activityLatest")}
         </button>
       ) : null}
-      {requestNotice}
+      {requestNotice ?? (
+        <span className="muted" role="status" data-testid="activity-status">
+          {t(complete ? "missions.detail.activityFinished" : "missions.detail.activityUpdating")}
+        </span>
+      )}
     </div>
   );
 }
@@ -558,10 +728,12 @@ function ChangesTab(props: { mission: Mission; task: Task; onRetry: () => void }
             props.onRetry();
           }}>{t("missions.common.retry")}</button>
         </>
-      ) : manifest.text === null ? (
-        <p className="muted" data-testid="changes-state">{t("missions.result.changesLoading", { commit })}</p>
       ) : (
-        <p data-testid="changes-state">{t("missions.detail.changesCaptured", { count: entries.length })}</p>
+        <p role="status" className={manifest.text === null ? "muted" : undefined} data-testid="changes-state">
+          {manifest.text === null
+            ? t("missions.result.changesLoading", { commit })
+            : t("missions.detail.changesCaptured", { count: entries.length })}
+        </p>
       )}
       {taskRunIds.length > 0 ? (
         <p className="muted" data-testid="changes-task-inclusion">
@@ -690,7 +862,7 @@ function useTaskControls(mission: Mission, task: Task, primaryRun: Run | null): 
 
   return {
     hasLiveRun,
-    cancel: { visible: !terminal, labelKey: hasLiveRun ? "missions.detail.actionCancel" : "missions.detail.actionCancelTask" },
+    cancel: { visible: !terminal && !isFinishedMissionState(mission.state), labelKey: hasLiveRun ? "missions.detail.actionCancel" : "missions.detail.actionCancelTask" },
     retry: { visible: retryVisible, disabled: retryReason !== null, reason: retryReason },
     reassign: {
       visible: reassignVisible,
@@ -703,7 +875,34 @@ function useTaskControls(mission: Mission, task: Task, primaryRun: Run | null): 
   };
 }
 
+/** 보드에서도 실행 상세와 같은 재배정·재시도 조건과 취소 확인을 사용한다. */
+export function BoardTaskActions({ mission, task, onOpenLead, onFocusTask }: {
+  mission: Mission;
+  task: Task;
+  onOpenLead: () => void;
+  onFocusTask: () => void;
+}) {
+  const primary = useMissionStore(s => selectPrimaryRun(s, task));
+  const controls = useTaskControls(mission, task, primary);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  return <>
+    {runUserAttested(primary) ? <RunAttestedNotice /> : <RunExitAttestation mission={mission} run={primary} />}
+    <TaskActions mission={mission} task={task} controls={controls}
+      pickerOpen={pickerOpen} onPickerOpenChange={setPickerOpen} onFocusTask={onFocusTask}
+      onOpenLead={onOpenLead} onOpenSettings={() => useWorkbenchStore.getState().openSettings("missions")} />
+  </>;
+}
+
+// 관리 패널을 다시 열거나 상세 화면으로 이동해도 같은 연결의 작업 제어는 한 번만 보낸다.
+type PendingControl = {
+  client: ReturnType<typeof getMissionClient>;
+  taskId: string;
+  action: "retry" | "cancel" | "model";
+};
+const usePendingControls = create<PendingControl[]>(() => []);
+
 function TaskActions(props: {
+  office?: boolean;
   mission: Mission;
   task: Task;
   controls: ControlState;
@@ -716,21 +915,32 @@ function TaskActions(props: {
   const { t } = useI18n();
   const { controls } = props;
   const failedRun = useMissionStore((state) => selectPrimaryRun(state, props.task));
+  // 프로세스 시작 거부와 실행 중 연결 실패가 같은 코드로 온다. 미전송은 어댑터가 증명한 경우에만 표시한다.
+  const failedCli = props.task.state === "failed" && failedRun?.state === "failed"
+    && failedRun.failure_code === "PROVIDER_UNAVAILABLE" ? failedRun.binding_snapshot : null;
   const needsInstallationCheck = failedRun?.failure_code === "CAPABILITY_UNSUPPORTED"
     && failedRun.retry_evidence?.basis === "request_not_submitted";
-  const controlPending = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const connection = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
+  const matchesTask = (entry: PendingControl) => entry.client === connection && entry.taskId === props.task.id;
+  const pendingAction = usePendingControls(entries => entries.find(matchesTask)?.action ?? null);
+  const busy = pendingAction !== null;
   const [failure, setFailure] = useState<{
     error: MissionUiError;
     action: "cancel" | "retry";
+    labelKey: string;
     guard: TaskActionGuard;
   } | null>(null);
-  // 같은 할 일의 다음 실행에 이전 중단·재시도 요청을 적용하지 않는다.
+  // 오류 안내에서도 기본 재시도 버튼의 제한과 원래 실행의 유효성을 확인한다.
   const staleRetry = useMissionStore(state =>
-    failure?.error.action === "retry" && !taskActionGuardHolds(state, failure.guard));
+    failure?.error.action === "retry" && (
+      (failure.action === "cancel" && !controls.cancel.visible)
+      || (failure.action === "retry" && (!controls.retry.visible || controls.retry.disabled))
+      || !taskActionGuardHolds(state, failure.guard)
+    ));
   /** 확인창을 열 때 본 동작과 대상을 함께 보존한다. */
   const [pendingCancel, setPendingCancel] = useState<{ guard: TaskActionGuard; labelKey: string } | null>(null);
   const confirmId = useId();
+  const pickerId = useId();
   const cancelTrigger = useRef<HTMLButtonElement>(null);
   const captureGuard = () => selectTaskActionGuard(useMissionStore.getState(), props.task);
   const dependentCount = useDependentCount(props.mission.id, props.task.id);
@@ -744,11 +954,18 @@ function TaskActions(props: {
     }
   };
 
-  const control = async (action: "cancel" | "retry", guard: TaskActionGuard) => {
-    if (controlPending.current) return;
-    controlPending.current = true;
-    setBusy(true);
+  const beginControl = (action: PendingControl["action"]) => {
+    if (usePendingControls.getState().some(matchesTask)) return false;
+    usePendingControls.setState(entries => [...entries, { client: connection, taskId: props.task.id, action }], true);
     setFailure(null);
+    return true;
+  };
+  const endControl = () => {
+    usePendingControls.setState(entries => entries.filter(entry => !matchesTask(entry)), true);
+  };
+
+  const control = async (action: "cancel" | "retry", guard: TaskActionGuard) => {
+    if (!beginControl(action)) return;
     try {
       const client = getMissionClient();
       if (!client) throw new Error(t("missions.sync.noClient"));
@@ -766,9 +983,9 @@ function TaskActions(props: {
         // this is the same failed task and uses the latest mission revision.
         await useMissionStore.getState().syncMission(props.mission.id);
       }
-      await mutateWithResync(props.mission.id, (latest) => {
+      const result = await mutateWithResync(props.mission.id, (latest) => {
         // 누른 순간과 할 일 상태·배정·실행·시도 수가 달라졌으면 보내지 않는다(재동기화 뒤 재전송 포함).
-        if (!taskActionGuardHolds(useMissionStore.getState(), guard)) return null;
+        if (isFinishedMissionState(latest.state) || !taskActionGuardHolds(useMissionStore.getState(), guard)) return null;
         return client.missionTaskControl({
           request_id: newRequestId(),
           mission_id: latest.id,
@@ -778,11 +995,14 @@ function TaskActions(props: {
           binding_id: null,
         });
       });
+      if (client === getMissionClient()) {
+        await syncMissionFromHint(props.mission.id, result.event_seq);
+      }
     } catch (cause) {
-      setFailure({ error: missionError(t, cause), action, guard });
+      const labelKey = action === "cancel" ? controls.cancel.labelKey : "missions.detail.actionRetry";
+      setFailure({ error: missionError(t, cause), action, labelKey, guard });
     } finally {
-      controlPending.current = false;
-      setBusy(false);
+      endControl();
     }
   };
 
@@ -797,6 +1017,27 @@ function TaskActions(props: {
 
   return (
     <div className="mission-task-actions">
+      {pendingAction === "retry" && !needsInstallationCheck && (
+        <span role="status">{t("missions.detail.retryPending")}</span>
+      )}
+      {pendingAction === "cancel" && (
+        <span role="status">{t(controls.hasLiveRun ? "missions.control.cancelPending" : "missions.detail.cancelPending")}</span>
+      )}
+      {failedCli && failedCli.runtime !== "fake" && (
+        <StatusNotice
+          key={failedRun?.id}
+          testId="cli-failure"
+          line={<>
+            {t("missions.notice.cliFailed", { cli: CLI_KIND_LABELS[failedCli.runtime] })}
+            {failedRun?.retry_evidence?.basis === "request_not_submitted" && <> · {t("missions.notice.cliNotSent")}</>}
+          </>}
+          actions={<button type="button" disabled={busy} onClick={props.onOpenSettings}>{t("missions.create.openSettings")}</button>}
+          details={<>
+            <p>{t("missions.notice.cliCheck")}</p>
+            {failedCli.program && <code>{failedCli.program}</code>}
+          </>}
+        />
+      )}
       {controls.requiredCancelled ? (
         <p data-testid="required-cancelled-notice">{t("missions.detail.requiredCancelled")}</p>
       ) : null}
@@ -822,20 +1063,25 @@ function TaskActions(props: {
         <button
           type="button"
           disabled={busy || controls.retry.disabled}
-          onClick={() => void control("retry", captureGuard())}
+          onClick={() => {
+            props.onFocusTask();
+            void control("retry", captureGuard());
+          }}
           data-testid="task-retry"
         >
-          {t(needsInstallationCheck ? (busy ? "missions.compatibility.rechecking" : "missions.compatibility.recheckRetry") : "missions.detail.actionRetry")}
+          {t(needsInstallationCheck ? (pendingAction === "retry" ? "missions.compatibility.rechecking" : "missions.compatibility.recheckRetry") : "missions.detail.actionRetry")}
         </button>
       ) : null}
       {controls.reassign.visible ? (
         <button
           type="button"
           disabled={busy || controls.reassign.disabled}
+          aria-expanded={props.pickerOpen}
+          aria-controls={props.pickerOpen ? pickerId : undefined}
           onClick={() => props.onPickerOpenChange(true)}
           data-testid="task-reassign"
         >
-          {t(controls.reassign.labelKey)}
+          {t(props.office && controls.reassign.action === "reassign" ? "missions.office.assign" : controls.reassign.labelKey)}
         </button>
       ) : null}
       {reasons.map((reason) => (
@@ -848,22 +1094,24 @@ function TaskActions(props: {
           ) : null}
         </p>
       ))}
-      {pendingCancel ? (
+      {pendingCancel && controls.cancel.visible ? (
         <div
           id={confirmId}
           className="mission-inline-confirm"
           role="alertdialog"
           aria-modal={false}
-          aria-label={`${t(pendingCancel.labelKey)} · ${props.task.title}`}
+          aria-labelledby={`${confirmId}-title`}
           aria-describedby={props.task.required ? `${confirmId}-impact ${confirmId}-required` : `${confirmId}-impact`}
           data-testid="task-cancel-confirm"
           onKeyDown={(event) => {
+            if (event.key === "Tab") return cyclePanelTab(event);
             if (event.key !== "Escape" || event.defaultPrevented) return;
             event.preventDefault();
             event.stopPropagation();
             dismissCancel();
           }}
         >
+          <h4 id={`${confirmId}-title`}>{t(pendingCancel.labelKey)} · {props.task.title}</h4>
           <p id={`${confirmId}-impact`}>
             {dependentCount > 0
               ? t("missions.detail.actionCancelConfirm", { count: dependentCount })
@@ -888,16 +1136,30 @@ function TaskActions(props: {
       ) : null}
       {props.pickerOpen ? (
         <ModelReassignPicker
+          key={props.office ? controls.reassign.action : undefined}
+          office={props.office}
+          id={pickerId}
           mission={props.mission}
           task={props.task}
           action={controls.reassign.action}
+          taskControl={{ busy, begin: () => beginControl("model"), end: endControl }}
+          onDone={() => {
+            // 재배정 중 선택기에서 벗어난 사용자의 초점은 유지한다.
+            if (document.activeElement?.id === pickerId) props.onFocusTask();
+          }}
           onClose={() => props.onPickerOpenChange(false)}
         />
       ) : null}
       {failure && !staleRetry ? (
         <MissionErrorNotice
+          heading={t("missions.detail.controlFailed", { task: props.task.title, action: t(failure.labelKey) })}
+          actionContext={failure.action === "cancel" ? `${props.task.title} · ${t(failure.labelKey)}` : props.task.title}
           error={withSupportedActions(failure.error, ["resync", "retry", "open_settings", ...(controls.reassign.visible && !controls.reassign.disabled ? ["change_model" as const] : [])])}
-          onRetry={() => void control(failure.action, failure.guard)}
+          onRetry={() => {
+            // 재시도하면 오류 단추가 사라져도 상세 화면에서 Escape로 돌아갈 수 있게 한다.
+            props.onFocusTask();
+            void control(failure.action, failure.guard);
+          }}
           onAction={(action) => {
             if (action === "resync") void useMissionStore.getState().syncMission(props.mission.id);
             else if (action === "open_settings") props.onOpenSettings();

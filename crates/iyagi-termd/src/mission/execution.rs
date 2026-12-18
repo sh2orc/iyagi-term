@@ -699,7 +699,10 @@ impl MissionService {
                 .iter()
                 .find(|task| &task.id == dependency)
                 .ok_or_else(|| {
-                    error(MissionErrorCode::ResultInvalid, "dependency task is missing")
+                    error(
+                        MissionErrorCode::ResultInvalid,
+                        "dependency task is missing",
+                    )
                 })?;
             let reference = snapshot
                 .runs
@@ -761,8 +764,8 @@ impl MissionService {
                 .artifact_ref(id)
                 .map_err(|(code, message)| error(code, message))?;
             let body = read(&reference)?;
-            let share = super::provider_blocks::MAX_EMBEDDED_BYTES
-                / task.contract.input_artifact_ids.len();
+            let share =
+                super::provider_blocks::MAX_EMBEDDED_BYTES / task.contract.input_artifact_ids.len();
             let (text, truncated) = super::provider_blocks::bounded_text(&body, share);
             explicit_inputs.push(json!({
                 "artifact": reference,

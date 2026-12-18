@@ -6,16 +6,17 @@
  * - "터미널 연결": 살아 있는 PTY는 attach, 종료된 Codex·Claude는 기록으로 재개.
  */
 
-import { isFinishedWorkload } from "../../store/workloadState";
-import { workloadListAgent, workloadListTitle } from "./workloadTitle";
+import { isFinishedWorkload, isStartingRecoveryPending } from "../../store/workloadState";
+import { indexWorkloadPanes, workloadListAgent } from "./workloadTitle";
 import { syncHandoffs, useHandoffRules } from "../terminal/autoHandoff";
 import { AgentIcon } from "../terminal/AgentIcon";
-import { memo, useEffect, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { rememberedWorkload, workloadHostId } from "../../store/workloadMemory";
 import { useController } from "../../app/controllerContext";
-import { formatHostLabel } from "../hosts/HostSelect";
+import { keepTabStops } from "../../app/plainTabStops";
+import { buildHostLabels } from "../hosts/HostSelect";
 import { useI18n } from "../../i18n";
 import {
   detachedRunningText,
@@ -30,6 +31,7 @@ import { displayMetric, formatCores, formatGiB, parseU64 } from "../monitor/form
 import { queueRows } from "../monitor/queueContext";
 
 const ATTACH_ALL_CONCURRENCY = 3;
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
 /** 대량 attach·저널 재생이 동시에 몰리지 않게 하면서, 한 항목의 실패도 뒤의 항목도 모두 처리한다. */
 async function settleWithConcurrency<T, R>(
@@ -58,8 +60,47 @@ export const QueueDrawer = memo(function QueueDrawer(): JSX.Element | null {
   return open ? <QueueDrawerContent /> : null;
 });
 
+function QueueCancelButton({ hostId, workloadId, title }: {
+  hostId: string | null; workloadId: string; title: string;
+}): JSX.Element {
+  const controller = useController();
+  const { t } = useI18n();
+  const [pending, setPending] = useState(false);
+  const action = t(pending ? "queue.cancelPending" : "queue.cancel");
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  usePrePaintEffect(() => {
+    const row = cancelButton.current?.closest(".queue-entry");
+    return () => {
+      // 취소 응답과 행 제거 순서가 달라도 초점이 사라지는 행 안에 있을 때만 목록으로 돌린다.
+      if (row?.contains(document.activeElement)) row.closest<HTMLElement>(".queue-list")?.focus({ preventScroll: true });
+    };
+  }, []);
+  useEffect(() => {
+    const button = cancelButton.current;
+    if (!pending && button && button.closest(".queue-entry") === document.activeElement) button.focus();
+  }, [pending]);
+  return (
+    <button ref={cancelButton} type="button" disabled={!hostId || pending}
+      title={!hostId ? t("queue.hostUnknown") : undefined}
+      aria-label={t("queue.workloadAction", { title, id: workloadId, action })}
+      onClick={event => {
+        if (!hostId || pending) return;
+        // 요청 중에는 행에, 실패해 행이 남으면 같은 버튼에 초점을 둔다.
+        if (document.activeElement === event.currentTarget) {
+          event.currentTarget.closest<HTMLElement>(".queue-entry")?.focus({ preventScroll: true });
+        }
+        setPending(true);
+        void controller.cancelWorkload(workloadId, hostId).finally(() => setPending(false));
+      }}>
+      {action}
+    </button>
+  );
+}
+
 function QueueDrawerContent(): JSX.Element {
   const { t } = useI18n();
+  const drawer = useRef<HTMLElement>(null);
+  usePrePaintEffect(() => keepTabStops(drawer.current), []);
   const toggle = useWorkbenchStore((s) => s.toggleQueueDrawer);
   const reservations = useHandoffRules(s => s.rules);
   const recoverable = Object.values(reservations).filter(r =>
@@ -71,13 +112,20 @@ function QueueDrawerContent(): JSX.Element {
   const workloadMemory = useWorkbenchStore((s) => s.workloadMemory);
   // 세션 요약 최소본(W4-3): 최근 종료 작업의 상태·종료 사유. 복구·재실행으로 새 작업이
   // 이어받은 작업은 관리 작업으로 옮겨 간 것이므로 여기서 뺀다.
-  const finished = allWorkloads
-    .filter(w => isFinishedWorkload(w.state) && !rememberedWorkload(workloadMemory, w.workload_id, workloadHostId(w))?.recoveredBy)
-    .slice(-10)
-    .reverse();
+  const finished: WorkloadSummary[] = [];
+  for (let i = allWorkloads.length - 1; i >= 0 && finished.length < 10; i--) {
+    const w = allWorkloads[i];
+    if (isFinishedWorkload(w.state) && !rememberedWorkload(workloadMemory, w.workload_id, workloadHostId(w))?.recoveredBy) {
+      finished.push(w);
+    }
+  }
   const panes = useWorkbenchStore((s) => s.panes);
-  const host = useWorkbenchStore((s) => s.host);
-  const remoteHosts = useWorkbenchStore((s) => s.remoteHostSamples);
+  const paneIndex = useMemo(() => indexWorkloadPanes(panes), [panes]);
+  // 가용 메모리만 표본에 의존한다. 사유가 생략되면 작업의 queue_reason을 사용할 수 있다.
+  const needsSamples = useMemo(() => queue.some(entry =>
+    entry.wait_reason == null || entry.wait_reason === "WAIT_MEMORY_HEADROOM"), [queue]);
+  const host = useWorkbenchStore((s) => needsSamples ? s.host : null);
+  const remoteHosts = useWorkbenchStore((s) => needsSamples ? s.remoteHostSamples : null);
   const controller = useController();
   const manager = controller.hostManager;
   const readHosts = () => manager?.hosts();
@@ -85,16 +133,14 @@ function QueueDrawerContent(): JSX.Element {
     listener => manager?.subscribe(listener) ?? (() => undefined), readHosts, readHosts,
   ) ?? [];
 
-  const rows = queueRows(queue, allWorkloads, host, remoteHosts);
+  const rows = queueRows(queue, allWorkloads, host, remoteHosts ?? {});
   const queueHosts = rows.map(({ workload }) => workload && !isFinishedWorkload(workload.state) ? workload : undefined);
+  const seenQueueKeys = new Set<string>();
   // 순번은 호스트별로 매겨진다. 취소 요청에 쓰는 호스트를 그대로 표시하고, 모호한 행은 추정하지 않는다.
   const showHosts = hosts.length > 0 || workloads.some(w => workloadHostId(w) !== "local");
-  const queueHostLabel = (id: string) => {
-    const localLabel = t("hosts.local");
-    if (id === "local") return localLabel;
-    const remote = hosts.find(host => host.host_id === id);
-    return remote ? formatHostLabel(remote, hosts, [localLabel]) : id;
-  };
+  const localLabel = t("hosts.local");
+  const hostLabels = useMemo(() => buildHostLabels(hosts, [localLabel]), [hosts, localLabel]);
+  const queueHostLabel = (id: string) => id === "local" ? localLabel : hostLabels.get(id) ?? id;
   const queuePositions: number[] | null = queueHosts.every((workload) => workload !== undefined) &&
     new Set(queue.map((entry, index) => JSON.stringify([workloadHostId(queueHosts[index]), entry.workload_id]))).size === queue.length
     ? (() => {
@@ -116,7 +162,7 @@ function QueueDrawerContent(): JSX.Element {
     (w) =>
       (w.state === "RUNNING" || w.state === "STARTING") &&
       hasSession(w) &&
-      !(w.session_id !== null && Object.values(panes).some((p) => p.sessionId === w.session_id)),
+      !paneIndex.isAttached(w),
   );
   const [attachAllBusy, setAttachAllBusy] = useState(false);
   const attachAll = async (): Promise<void> => {
@@ -141,7 +187,7 @@ function QueueDrawerContent(): JSX.Element {
   const suspended = workloads.filter((w) => w.guard?.kind === "SUSPENDED");
 
   return (
-    <aside className="queue-drawer" aria-label={t("queue.aria.drawer")}
+    <aside ref={drawer} className="queue-drawer" aria-label={t("queue.aria.drawer")}
       onKeyDown={event => {
         if (event.key !== "Escape" || event.defaultPrevented || event.repeat ||
             event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
@@ -160,7 +206,7 @@ function QueueDrawerContent(): JSX.Element {
         <h3>{t("handoff.reservations")}</h3>
         {recoverable.map(row => {
           const hasTarget = row.status === "completed" || row.status === "interrupted";
-          const sourcePane = Object.values(panes).find(p => p.sessionId === row.source_id);
+          const sourcePane = paneIndex.handoffSource(row.source_id);
           const sourceName = sourcePane?.terminalTitle || sourcePane?.title || row.cwd || row.source_id;
           const source = sourceName === row.source_id ? sourceName : `${sourceName} (${row.source_id})`;
           const actionLabel = (key: string) => t("handoff.reservationAction", { action: t(key), source });
@@ -185,18 +231,24 @@ function QueueDrawerContent(): JSX.Element {
           </div>;
         })}
       </section>}
-      <section className="queue-list" aria-label={t("queue.aria.list")}>
+      <section className="queue-list" tabIndex={-1} aria-label={t("queue.aria.list")}>
         <h3>{t("queue.count", { n: queue.length })}</h3>
-        {queue.length === 0 ? <p className="muted">{t("queue.empty")}</p> : null}
+        <div role="status">
+          {queue.length === 0 ? <p className="muted">{t("queue.empty")}</p> : null}
+        </div>
         <ol>
           {queue.map((entry, index) => {
             const workload = queueHosts[index];
-            const title = workload ? workloadListTitle(workload, panes, workloadMemory) : entry.workload_id.slice(0, 8);
+            const title = workload ? paneIndex.titleFor(workload, workloadMemory) : entry.workload_id.slice(0, 8);
             const hostId = workload ? workloadHostId(workload) : null;
+            // 앞 작업이 빠져도 같은 요청의 초점을 유지한다. 중복 행만 위치로 구분한다.
+            const requestKey = JSON.stringify([hostId, entry.workload_id, entry.request_id]);
+            const rowKey = seenQueueKeys.has(requestKey) ? `${requestKey}:${index}` : requestKey;
+            seenQueueKeys.add(requestKey);
             const hostLabel = showHosts && hostId ? queueHostLabel(hostId) : null;
             const wait = queueWaitText(entry.wait_reason ?? workload?.queue_reason ?? null, rows[index].context);
             return (
-              <li key={JSON.stringify([hostId, entry.workload_id, entry.request_id, index])} className="queue-entry">
+              <li key={rowKey} className="queue-entry" tabIndex={-1}>
                 <div className="queue-entry-head">
                   {queuePositions ? <span className="queue-order">#{queuePositions[index]}</span> : null}
                   <span className="queue-title">{title}</span>
@@ -207,18 +259,8 @@ function QueueDrawerContent(): JSX.Element {
                 {hostLabel ? <div className="workload-meta" style={{ overflowWrap: "anywhere" }}>{hostLabel}</div> : null}
                 {wait ? <div className="queue-wait">{wait}</div> : <div className="queue-wait muted">{t("queue.pendingEval")}</div>}
                 <div className="queue-entry-actions">
-                  <button
-                    type="button"
-                    disabled={!hostId}
-                    title={!hostId ? t("queue.hostUnknown") : undefined}
-                    aria-label={t("queue.workloadAction", {
-                      title: hostLabel ? `${hostLabel} · ${title}` : title,
-                      id: entry.workload_id, action: t("queue.cancel"),
-                    })}
-                    onClick={() => { if (hostId) void controller.cancelWorkload(entry.workload_id, hostId); }}
-                  >
-                    {t("queue.cancel")}
-                  </button>
+                  <QueueCancelButton hostId={hostId} workloadId={entry.workload_id}
+                    title={hostLabel ? `${hostLabel} · ${title}` : title} />
                 </div>
               </li>
             );
@@ -250,6 +292,8 @@ function QueueDrawerContent(): JSX.Element {
             <WorkloadRow
               key={JSON.stringify([workloadHostId(w), w.workload_id])}
               workload={w}
+              title={paneIndex.titleFor(w, workloadMemory)}
+              alreadyAttached={paneIndex.isAttached(w)}
               hostLabel={showHosts ? queueHostLabel(workloadHostId(w)) : null}
             />
           ))}
@@ -274,9 +318,12 @@ function QueueDrawerContent(): JSX.Element {
               {t("queue.resumeAll", { n: resumable.length })}
             </button>
           </div>
+          <p className="muted" id="queue-finished-hint">{t("queue.finished.hint")}</p>
           <ul>
             {finished.map((workload) => {
-              const pane = Object.values(panes).find((p) => p.workloadId === workload.workload_id);
+              const pane = paneIndex.paneFor(workload);
+              const title = paneIndex.titleFor(workload, workloadMemory);
+              const state = workloadStateText(workload.state);
               const reason = pane?.exit ? exitReasonText(pane.exit) : null;
               // 마지막으로 실행한 에이전트가 있으면 이름 앞에 그 표시를 붙인다.
               const agent = workloadListAgent(workload, workloadMemory);
@@ -284,14 +331,18 @@ function QueueDrawerContent(): JSX.Element {
                 <li key={JSON.stringify([workloadHostId(workload), workload.workload_id])} className="finished-row">
                   <span className="workload-title" title={`${workload.program} · ${workload.cwd}`}>
                     {agent ? <AgentIcon agent={agent} /> : null}
-                    {workloadListTitle(workload, panes, workloadMemory)}
+                    {title}
                   </span>
                   <span className={`workload-state state-${workload.state.toLowerCase()}`}>
-                    {workloadStateText(workload.state)}
+                    {state}
                   </span>
                   {reason ? <span className="finished-reason">{reason}</span> : null}
                   <button
                     type="button"
+                    aria-describedby="queue-finished-hint"
+                    aria-label={t("queue.workloadAction", {
+                      title: `${title} · ${state}`, id: workload.workload_id, action: t("queue.attach"),
+                    })}
                     onClick={() => void controller.attachWorkloadTerminal(workload.workload_id, { expectedHostId: workloadHostId(workload) })}
                   >
                     {t("queue.attach")}
@@ -340,32 +391,34 @@ function ReliefPolicyToggle(): JSX.Element {
 
 const TERMINATE_CONFIRM_MS = 4_000;
 
-const WorkloadRow = memo(function WorkloadRow(props: { workload: WorkloadSummary; hostLabel: string | null }): JSX.Element {
-  const { workload, hostLabel } = props;
+const WorkloadRow = memo(function WorkloadRow(props: {
+  workload: WorkloadSummary;
+  hostLabel: string | null;
+  title: string;
+  alreadyAttached: boolean;
+}): JSX.Element {
+  const { workload, hostLabel, title, alreadyAttached } = props;
   const { t } = useI18n();
   const controller = useController();
   const daemonPlatform = useWorkbenchStore((s) => s.daemonPlatform);
-  // 붙은 터미널의 최신 제목(OSC 0/2)을 따른다 — 문자열 선택이라 제목이 바뀔 때만 다시 그린다.
-  const title = useWorkbenchStore((s) => workloadListTitle(workload, s.panes, s.workloadMemory));
-  // 이미 pane이 붙은 세션은 다시 연결할 수 없다(세션당 view 하나 — 컨트롤러도 거절).
-  const alreadyAttached = useWorkbenchStore((s) =>
-    workload.session_id !== null && Object.values(s.panes).some((p) => p.sessionId === workload.session_id),
-  );
   const observeNotice = observeOnlyText(daemonPlatform ?? "", workload.enforcement);
   const detachedNotice = detachedRunningText(workload.connection, workload.state);
   const interrupted = interruptedText(workload.state);
+  const recovering = isStartingRecoveryPending(workload);
   // 08 §5: 자원 가드 상태 — 일시정지 중이면 사유와 함께 재개 버튼을 낸다.
   const guard = workload.guard;
   const isSuspended = guard?.kind === "SUSPENDED";
   const suspendedNotice = isSuspended ? t(`queue.guard.reason.${(guard as { reason: string }).reason}`) : null;
   // 한 번 누르면 실행 중인 터미널(AI 세션 포함)이 바로 끝났다 — 바로 옆이 "일시정지"다.
   // 한 번 더 눌러야 끝내고, 잠시 두면 원래대로 돌아간다.
-  const [confirmTerminate, setConfirmTerminate] = useState(false);
+  const [termination, setTermination] = useState<"idle" | "confirm" | "pending">("idle");
+  const terminateLabel = t(termination === "pending" ? "queue.terminatePending"
+    : termination === "confirm" ? "queue.terminateConfirm" : "queue.terminate");
   useEffect(() => {
-    if (!confirmTerminate) return;
-    const timer = setTimeout(() => setConfirmTerminate(false), TERMINATE_CONFIRM_MS);
+    if (termination !== "confirm") return;
+    const timer = setTimeout(() => setTermination("idle"), TERMINATE_CONFIRM_MS);
     return () => clearTimeout(timer);
-  }, [confirmTerminate]);
+  }, [termination]);
 
   const sessionAttach = () => {
     // 살아 있는 세션만 pane으로 연결할 수 있다(queued는 session이 없다 — U14).
@@ -381,7 +434,7 @@ const WorkloadRow = memo(function WorkloadRow(props: { workload: WorkloadSummary
         <span className="workload-title" title={`${workload.program} · ${workload.cwd}`}>
           {title}
         </span>
-        <span className="workload-state">{workloadStateText(workload.state)}</span>
+        <span className="workload-state">{recovering ? t("queue.startRecovery") : workloadStateText(workload.state)}</span>
         {workload.root_exited ? (
           <span className="badge badge-root-exited">{t("queue.rootExited")}</span>
         ) : null}
@@ -397,6 +450,7 @@ const WorkloadRow = memo(function WorkloadRow(props: { workload: WorkloadSummary
         </span>
       </div>
       {workload.usage ? <UsageLabels workload={workload} /> : null}
+      {recovering ? <div className="workload-notice notice-warn">{t("queue.startRecoveryDetail")}</div> : null}
       {observeNotice ? <div className="workload-notice">{observeNotice}</div> : null}
       {detachedNotice ? <div className="workload-notice">{detachedNotice}</div> : null}
       {interrupted ? <div className="workload-notice notice-warn">{interrupted}</div> : null}
@@ -419,17 +473,19 @@ const WorkloadRow = memo(function WorkloadRow(props: { workload: WorkloadSummary
             )}
             <button
               type="button"
-              aria-label={actionLabel(t(confirmTerminate ? "queue.terminateConfirm" : "queue.terminate"))}
+              aria-label={actionLabel(terminateLabel)}
+              disabled={termination === "pending"}
               onClick={() => {
-                if (!confirmTerminate) {
-                  setConfirmTerminate(true);
+                if (termination === "idle") {
+                  setTermination("confirm");
                   return;
                 }
-                setConfirmTerminate(false);
-                void controller.cancelWorkload(workload.workload_id, workloadHostId(workload), workload.state);
+                setTermination("pending");
+                void controller.cancelWorkload(workload.workload_id, workloadHostId(workload), workload.state)
+                  .finally(() => setTermination("idle"));
               }}
             >
-              {t(confirmTerminate ? "queue.terminateConfirm" : "queue.terminate")}
+              {terminateLabel}
             </button>
           </>
         ) : null}

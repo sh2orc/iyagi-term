@@ -20,6 +20,8 @@ export interface NumericPolicy {
 
 /** GiB 단위 편집 초안. */
 export interface PolicyDraft {
+  /** GiB 표시에서 반올림된 값은 다른 필드를 저장할 때 원본 바이트를 유지한다. */
+  originalBytes?: Pick<ProfilePolicy, "reservation_bytes" | "memory_max_bytes">;
   enforcement: Enforcement;
   reservationGiB: number;
   cpuSlots: number;
@@ -55,6 +57,7 @@ export function fromProfilePolicy(policy: ProfilePolicy | null): PolicyDraft {
   const reservation = Number(policy.reservation_bytes);
   const memory = policy.memory_max_bytes === null ? null : Number(policy.memory_max_bytes);
   return {
+    originalBytes: { reservation_bytes: policy.reservation_bytes, memory_max_bytes: policy.memory_max_bytes },
     enforcement: policy.enforcement,
     reservationGiB: Number.isFinite(reservation) && reservation > 0 ? bytesToGiB(reservation) : 2,
     cpuSlots: policy.cpu_slots,
@@ -75,13 +78,20 @@ export function draftToNumericPolicy(draft: PolicyDraft): NumericPolicy {
   };
 }
 
+function savedBytes(original: string | null | undefined, gib: number | null, bytes: number): string {
+  return original && /^[1-9]\d*$/.test(original) && bytesToGiB(Number(original)) === gib
+    ? original : String(bytes);
+}
+
 export function draftToProfilePolicy(draft: PolicyDraft): ProfilePolicy {
   const numeric = draftToNumericPolicy(draft);
   return {
     enforcement: numeric.enforcement,
-    reservation_bytes: String(numeric.reservationBytes || Number(DEFAULT_RESERVATION_BYTES)),
+    reservation_bytes: savedBytes(draft.originalBytes?.reservation_bytes, draft.reservationGiB,
+      numeric.reservationBytes || Number(DEFAULT_RESERVATION_BYTES)),
     cpu_slots: numeric.cpuSlots,
-    memory_max_bytes: numeric.memoryMaxBytes === null ? null : String(numeric.memoryMaxBytes),
+    memory_max_bytes: numeric.memoryMaxBytes === null ? null
+      : savedBytes(draft.originalBytes?.memory_max_bytes, draft.memoryMaxGiB, numeric.memoryMaxBytes),
     cpu_max_cores: numeric.cpuMaxCores,
     pids_max: numeric.pidsMax,
   };

@@ -18,6 +18,42 @@ const host = (id: string): HostDescriptor => ({
   host_id: id, name: id, direct_addr: "127.0.0.1:1234", color: "#123456", control_alive: true, data_alive: true,
 });
 
+it("홈 진입 시 세션과 호스트 정보를 함께 요청하고 호스트 정보보다 먼저 세션을 표시한다", async () => {
+  const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+  let finishSnapshot!: () => void;
+  let finishInfo!: () => void;
+  const systemSnapshot = vi.fn(() => new Promise(resolve => { finishSnapshot = () => resolve(snapshot()); }));
+  const hostInfo = vi.fn(() => new Promise(resolve => {
+    finishInfo = () => resolve({ mission_wait_v1: { reason: "WAIT_CONCURRENCY", active: 2, need_bytes: "536870912" } });
+  }));
+  const remote = { systemSnapshot, hostInfo };
+  const hosts = [host("remote")];
+  const manager = {
+    local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+    get: (id: string) => id === "remote" ? remote : local,
+    subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+  } as unknown as HostClientManager;
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    await act(async () => root.render(<MobileApp manager={manager} />));
+    expect(systemSnapshot).toHaveBeenCalledOnce();
+    expect(hostInfo).toHaveBeenCalledOnce();
+    await act(async () => finishSnapshot());
+    expect(container.querySelector(".mobile-session-open")?.textContent).toContain("one");
+    expect(container.querySelector("[data-testid='mobile-host-wait']")).toBeNull();
+    await act(async () => finishInfo());
+    expect(container.querySelector("[data-testid='mobile-host-wait']")).not.toBeNull();
+    expect(hostInfo).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+    local.dispose();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 // AI 작업 배정이 호스트 자리를 기다리는 사유(host.info `mission_wait_v1`)를 데스크톱 팀 목록과 같은 문구로 보여 준다.
 it.each(["ko", "en"] as const)("names why AI work is waiting for a host on mobile in %s", async (language) => {
   const previousLanguage = useI18nStore.getState().language;

@@ -41,14 +41,21 @@ pub fn build_version() -> String {
 /// Async frame reader: reads `u32 LE len + body` with the hard cap, then
 /// reuses the contracts' synchronous validator for UTF-8/JSON/depth.
 pub async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Frame, FrameError> {
+    read_frame_limited(stream, MAX_FRAME_BYTES).await
+}
+
+async fn read_frame_limited<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> Result<Frame, FrameError> {
     let mut header = [0u8; 4];
     stream
         .read_exact(&mut header)
         .await
         .map_err(|_| FrameError::Truncated)?;
     let len = u32::from_le_bytes(header);
-    if len as usize + 4 > MAX_FRAME_BYTES {
-        return Err(FrameError::TooLarge(len, MAX_FRAME_BYTES as u32));
+    if len as usize > limit - 4 {
+        return Err(FrameError::TooLarge(len, limit as u32));
     }
     // Whole frame (header + body): the contracts' decoder re-reads the
     // length prefix, so hand it the complete byte stream.
@@ -452,6 +459,23 @@ fn method_allowed_for_origin(origin: &Origin, method: &str) -> bool {
     !matches!(origin, Origin::Remote { .. }) || !method.starts_with("remote.")
 }
 
+// A blocked device first sends a control hello when adding a host. Read only
+// a small frame to correlate the rejection, without checking any credentials.
+async fn reject_blocked_hello<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
+    let Ok(Frame::Request(request)) = read_frame_limited(&mut stream, 1024).await else {
+        return;
+    };
+    if request.method != term_contracts::rpc::methods::HELLO || request.v != PROTOCOL_VERSION {
+        return;
+    }
+    let response = RpcResponse::err(
+        request.id,
+        RpcError::new(ErrorCode::InvalidArgument, "pairing failed")
+            .with_details(json!({ "temporarily_blocked": true })),
+    );
+    let _ = write_frame(&mut stream, &json!(response)).await;
+}
+
 /// One connection: hello within `hello_timeout`, then request/response +
 /// event fan-out until the peer goes away or a violation closes us.
 async fn handle_connection<S>(state: Arc<DaemonState>, stream: S, origin: Origin)
@@ -460,6 +484,8 @@ where
 {
     if let Some(device_id) = origin.remote_device_id() {
         if state.remote.is_blocked(device_id, Instant::now()) {
+            let _ = tokio::time::timeout(Duration::from_millis(250), reject_blocked_hello(stream))
+                .await;
             return;
         }
     }
@@ -523,13 +549,13 @@ where
         };
         let now = crate::remote::wall_now_ms();
         let pending = state.remote.pairing_expiry(now);
-        match state.remote.pair_at(
+        match state.remote.pair_attempt_at(
             device_id,
             hello.pairing_code.as_deref().unwrap_or_default(),
             hello.device_name.as_deref().unwrap_or_default(),
             now,
         ) {
-            Ok(Some(result)) => {
+            Ok(crate::remote::PairAttempt::Paired(result)) => {
                 state.notify_remote_changed();
                 let response =
                     RpcResponse::ok(request.id, serde_json::to_value(result).unwrap_or_default());
@@ -539,14 +565,19 @@ where
                 )
                 .await;
             }
-            Ok(None) => {
+            Ok(crate::remote::PairAttempt::Rejected { remaining_attempts }) => {
                 if pending.is_some() && state.remote.pairing_expiry(now).is_none() {
                     state.notify_remote_changed();
                 }
-                state.remote.record_auth_failure(device_id, Instant::now());
+                let blocked = state.remote.record_auth_failure(device_id, Instant::now());
                 let err = RpcResponse::err(
                     request.id,
-                    RpcError::new(ErrorCode::InvalidArgument, "pairing failed"),
+                    RpcError::new(ErrorCode::InvalidArgument, "pairing failed").with_details(
+                        json!({
+                            "remaining_attempts": remaining_attempts,
+                            "temporarily_blocked": blocked,
+                        }),
+                    ),
                 );
                 let _ = write_frame(
                     &mut write_half,

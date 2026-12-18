@@ -258,10 +258,9 @@ export function acceptanceChecklist(
   const tasks = snapshot.tasks.filter((task) => task.mission_id === mission.id);
   const runs = snapshot.runs.filter((run) => run.mission_id === mission.id);
   const decisions = snapshot.decisions.filter((decision) => decision.mission_id === mission.id);
-  // 데몬 snapshot 순서 그대로(무결성의 "첫 통과 검증" 판정용)와 시작 순(표시용)을 따로 둔다.
+  // 데몬처럼 첫 기록과 첫 통과 검증은 snapshot 순서로 판정한다.
   const snapshotOrderVerifications = snapshot.verifications
     .filter((verification) => verification.mission_id === mission.id && candidateId !== null && verification.candidate_id === candidateId);
-  const verifications = [...snapshotOrderVerifications].sort(byStart);
   const findings = snapshot.findings.filter((finding) => finding.mission_id === mission.id);
   const issues: AcceptanceIssue[] = [];
 
@@ -287,7 +286,7 @@ export function acceptanceChecklist(
   };
   const seenFor = new Map<string, Verification>();
   const passedFor = new Map<string, Verification[]>();
-  for (const verification of verifications) {
+  for (const verification of snapshotOrderVerifications) {
     const task = tasksById.get(verification.task_id);
     if (!task) continue;
     for (const command of task.contract.verification_ids) {
@@ -302,7 +301,7 @@ export function acceptanceChecklist(
   const allCommands = new Set<string>(requiredCommandIds(mission));
   for (const command of seenFor.keys()) allCommands.add(command);
   for (const command of allCommands) {
-    const passed = passedFor.get(command) ?? [];
+    const passed = (passedFor.get(command) ?? []).sort(byStart);
     const seen = seenFor.get(command) ?? null;
     const representative = passed[0] ?? seen;
     commands[command] = {

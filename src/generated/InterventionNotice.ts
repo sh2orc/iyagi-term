@@ -10,11 +10,11 @@ export type InterventionNotice = { reported_at: string,
  */
 report_id: string, kind: InterventionKind, 
 /**
- * 한 줄 제목(상한 200자).
+ * 한 줄 제목(UTF-8 기준 최대 200바이트).
  */
 title: string, 
 /**
- * 근거·맥락(상한 2_000자, 없어도 된다).
+ * 근거·맥락(UTF-8 기준 최대 2,000바이트, 없어도 된다).
  */
 detail?: string | null, 
 /**

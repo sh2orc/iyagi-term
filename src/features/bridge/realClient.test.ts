@@ -13,9 +13,13 @@ import { mockSystemProbe, tauriSystemProbe } from "./systemProbe";
 import { isTauri } from "./ipc";
 import type { IpcAdapter } from "./ipc";
 import { createDaemonClient, RealDaemonClient } from "./realClient";
+import { HostClientManager } from "./hostClients";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { RpcClientError } from "../daemon/client";
+import { hostErrorText } from "../hosts/hostErrors";
+import { t } from "../../i18n";
 import { GraphCollector } from "../monitor/graphRing";
+import { SessionPipeline } from "../terminal/pipeline";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
 
 /** Fake channel: records the sink so tests can push messages into it. */
@@ -108,6 +112,158 @@ async function flush(times = 8): Promise<void> {
 }
 
 describe("RealDaemonClient lifecycle", () => {
+  it("cancels the dispatched summary RPC by request id", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const client = new RealDaemonClient(ipc);
+    let finish!: () => void;
+    ipc.handle("bridge_rpc", async ({ method }) => {
+      if (method === "summary.run_now") await new Promise<void>(resolve => { finish = resolve; });
+      return {};
+    });
+    try {
+      const controller = new AbortController();
+      const pending = client.summaryRunNow("shell", controller.signal);
+      await flush();
+      const [run] = ipc.bridgeRpcArgs();
+      expect(run.params).toEqual({ session_id: "shell" });
+      controller.abort();
+      expect(ipc.bridgeRpcArgs()[1]).toEqual({
+        id: expect.any(String), method: "summary.cancel", params: { request_id: run.id },
+      });
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      finish?.();
+      client.dispose();
+    }
+  });
+
+  it.each([
+    { code: "INVALID_ARGUMENT", message: 'unknown method "automation.ai.outline"' },
+    { code: "METHOD_NOT_FOUND", message: "automation.ai.outline" },
+  ])("remembers unsupported outline only for the same daemon ($code)", async error => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    stubOutdated(ipc);
+    let daemon = "old";
+    ipc.handle("bridge_connect", async () => ({ ...helloResult(), daemon_id: daemon, connection_id: crypto.randomUUID() }));
+    const params = {
+      current: { goal: "draft", steps: [], requirements: [] },
+      language: "en", model: "fixture", base_url: "http://localhost/v1", instruction: "", repository: null,
+    };
+    const client = new RealDaemonClient(ipc);
+    ipc.handle("bridge_rpc", async ({ method, params: input }) => {
+      if (method === "automation.ai.get") return {};
+      if (daemon === "old") throw { ...error, retryable: false };
+      if (!(input as typeof params).current.goal) throw { code: "INVALID_ARGUMENT", message: "outline_input", retryable: false };
+      return params.current;
+    });
+    try {
+      await client.automationAiGet();
+      expect((await client.transportStatus()).daemonOutdated).toBe(true);
+      await expect(client.missionOutline(params)).rejects.toThrow(/unknown method/);
+      await expect(client.missionOutline(params)).rejects.toThrow(/unknown method/);
+      await client.reconnectTransport();
+      await client.automationAiGet();
+      await expect(client.missionOutline(params)).rejects.toThrow(/unknown method/);
+      expect(ipc.bridgeRpcArgs().map(call => call.method)).toEqual([
+        "automation.ai.get", "automation.ai.outline", "automation.ai.get",
+      ]);
+      daemon = "new";
+      await client.reconnectTransport();
+      const invalid = { ...params, current: { ...params.current, goal: "" } };
+      await expect(client.missionOutline(invalid)).rejects.toThrow("outline_input");
+      await expect(client.missionOutline(params)).resolves.toEqual(params.current);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("keeps the legacy outline payload when a previous daemon's capability arrives late", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const client = new RealDaemonClient(ipc);
+    let finish!: () => void;
+    ipc.handle("bridge_rpc", () => new Promise(resolve => {
+      finish = () => resolve({ supports_outline_generation: true });
+    }));
+    const params = {
+      current: { goal: "draft", steps: [], requirements: [] },
+      language: "en", model: "fixture", base_url: "http://localhost/v1", instruction: "", repository: null,
+    };
+    try {
+      const previous = client.automationAiGet();
+      await flush();
+      await client.reconnectTransport();
+      ipc.handle("bridge_rpc", async ({ method, params: input }) => {
+        if (method === "automation.ai.get") return {};
+        if ("generation" in (input as object)) {
+          throw { code: "INVALID_ARGUMENT", message: "outline_input", retryable: false };
+        }
+        return params.current;
+      });
+      await client.automationAiGet();
+      finish();
+      await previous;
+      await expect(client.missionOutline(params)).resolves.toEqual(params.current);
+      expect(ipc.bridgeRpcArgs().at(-1)?.params).toEqual(params);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it.each([true, false])("cancels only the dispatched outline RPC and keeps AbortSignal out of IPC (generation %s)", async supported => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const ids = ["config", "draft", "cancel", "draft"];
+    const client = new RealDaemonClient(ipc, () => ids.shift()!);
+    const params = {
+      current: { goal: "draft", steps: [], requirements: [] },
+      language: "en", model: "fixture", base_url: "http://localhost/v1", instruction: "", repository: null,
+    };
+    let finish!: () => void;
+    ipc.handle("bridge_rpc", async ({ method }) => {
+      if (method === "automation.ai.get") return supported ? { supports_outline_generation: true } : {};
+      if (method === "automation.ai.outline") await new Promise<void>(resolve => { finish = resolve; });
+      return {};
+    });
+    try {
+      const skipped = new AbortController();
+      const queued = client.missionOutline(params, skipped.signal);
+      skipped.abort();
+      await expect(queued).rejects.toMatchObject({ name: "AbortError" });
+      expect(ipc.bridgeRpcArgs()).toHaveLength(0);
+      await client.automationAiGet();
+      const controller = new AbortController();
+      const pending = client.missionOutline(params, controller.signal);
+      await flush();
+      const [, draft] = ipc.bridgeRpcArgs();
+      const token = supported ? { generation: (draft.params as { generation: string }).generation } : {};
+      if (supported) expect(token.generation).toEqual(expect.stringMatching(/.+/));
+      expect(draft.params).toEqual({ ...params, ...token });
+      controller.abort();
+      expect(ipc.bridgeRpcArgs().slice(1)).toEqual([
+        draft,
+        { id: expect.any(String), method: "automation.ai.outline_cancel", params: { request_id: draft.id, ...token } },
+      ]);
+      expect(ipc.bridgeRpcArgs()[2].id).not.toBe(draft.id);
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      finish();
+      if (supported) {
+        const next = client.missionOutline(params, new AbortController().signal);
+        await flush();
+        const repeated = ipc.bridgeRpcArgs()[3];
+        expect(repeated.id).toBe(draft.id);
+        expect(repeated.params).toMatchObject({ generation: expect.stringMatching(/.+/) });
+        expect(repeated.params).not.toMatchObject(token);
+        finish();
+        await next;
+      }
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("does not send a queued detach after the client is disposed and replaced", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -293,6 +449,102 @@ describe("RealDaemonClient lifecycle", () => {
       expect(ipc.bridgeRpcArgs()).toHaveLength(sent);
     } finally { client.dispose(); }
   });
+  it.each(["success", "failure"])("ignores a late connection %s after reconnecting the same remote host", async outcome => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    ipc.handle("bridge_connect", async () => {
+      await pending;
+      if (outcome === "failure") throw { code: "PROTOCOL_MISMATCH", message: "old host", retryable: false };
+      return helloResult();
+    });
+    ipc.handle("bridge_rpc", async () => ({}));
+    const client = new RealDaemonClient(ipc, () => "id", "remote");
+    try {
+      const old = client.systemSnapshot().catch((error: unknown) => error);
+      await flush();
+      ipc.handle("bridge_connect", async () => ({ ...helloResult(), connection_id: "new" }));
+      await client.reconnectTransport();
+      const connected = await client.transportStatus();
+      release();
+      const result = await old;
+      expect(await client.transportStatus()).toEqual(connected);
+      expect(result).toBeInstanceOf(Error);
+      expect(ipc.bridgeRpcArgs()).toHaveLength(0);
+      await client.systemSnapshot();
+      expect(ipc.commandNames().filter(name => name === "bridge_disconnect")).toHaveLength(1);
+      expect(ipc.commandNames().filter(name => name === "bridge_open_data")).toHaveLength(1);
+      expect(ipc.commandNames().filter(name => name === "bridge_connect")).toHaveLength(2);
+    } finally { release(); client.dispose(); }
+  });
+
+  it.each(["bridge_open_data", "bridge_subscribe_events"])("retires a pending %s and its event channel on reconnect", async command => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let release!: () => void;
+    ipc.handle(command, () => new Promise<void>(resolve => { release = resolve; }));
+    const client = new RealDaemonClient(ipc, () => "id", "remote");
+    const seen = vi.fn();
+    try {
+      client.events.subscribe(seen);
+      await flush();
+      expect(ipc.commandNames().at(-1)).toBe(command);
+      ipc.handle(command, async () => null);
+      await client.reconnectTransport();
+      release();
+      await flush();
+      for (const channel of ipc.channels) {
+        channel.onmessage({ host_id: "remote", event: "queue.changed", payload: { queue: [], revision: channel.id } });
+      }
+      expect(seen).toHaveBeenCalledTimes(1);
+      expect(seen).toHaveBeenCalledWith(expect.objectContaining({ payload: { queue: [], revision: ipc.channels.at(-1)!.id } }));
+    } finally { client.dispose(); }
+  });
+
+  it("holds new calls until the pending disconnect finishes", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let release!: () => void;
+    ipc.handle("bridge_disconnect", () => new Promise<void>(resolve => { release = resolve; }));
+    ipc.handle("bridge_rpc", async () => ({}));
+    const client = new RealDaemonClient(ipc, () => "id", "remote");
+    try {
+      const reconnect = client.reconnectTransport();
+      const snapshot = client.systemSnapshot();
+      await flush();
+      const beforeRelease = ipc.commandNames();
+      release();
+      await Promise.all([reconnect, snapshot]);
+      expect(beforeRelease).toEqual(["bridge_disconnect"]);
+      expect(ipc.commandNames()).toEqual(["bridge_disconnect", "bridge_connect", "bridge_open_data", "bridge_subscribe_events", "bridge_rpc"]);
+    } finally { client.dispose(); }
+  });
+
+  it("does not revert the transport identity when an old status arrives after reconnect", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({}));
+    const client = new RealDaemonClient(ipc, () => "id", "remote");
+    try {
+      await client.systemSnapshot();
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      ipc.handle("bridge_connection_status", async () => {
+        await pending;
+        return { control_alive: true, data_alive: false, connection_id: helloResult().connection_id };
+      });
+      const old = client.transportStatus();
+      ipc.handle("bridge_connect", async () => ({ ...helloResult(), connection_id: "new" }));
+      await client.reconnectTransport();
+      ipc.handle("bridge_connection_status", async () => ({ control_alive: true, data_alive: true, connection_id: "new" }));
+      const current = await client.transportStatus();
+      release();
+      expect(await old).toEqual(current);
+      expect(await client.transportStatus()).toEqual(current);
+    } finally { client.dispose(); }
+  });
+
   it("counts its own reconnect once even though the new hello names a new connection", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -308,6 +560,26 @@ describe("RealDaemonClient lifecycle", () => {
       expect((await client.transportStatus()).generation).toBe(before + 1);
     } finally { client.dispose(); }
   });
+  it("shows the device cooldown when a remote reconnect is blocked before pairing", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_connect", async () => {
+      throw {
+        code: "INVALID_ARGUMENT", message: "pairing failed", retryable: false,
+        details: { temporarily_blocked: true },
+      };
+    });
+    const client = new RealDaemonClient(ipc, () => "id", "host-a");
+    try {
+      const error = await client.reconnectTransport().catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(RpcClientError);
+      expect(hostErrorText(error)).toBe(t("hosts.pairingBlocked"));
+      expect(ipc.commandNames()).not.toContain("bridge_open_data");
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("marks only the affected remote host as needing an update after protocol mismatch", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -324,6 +596,22 @@ describe("RealDaemonClient lifecycle", () => {
     expect((await compatible.transportStatus()).daemonOutdated).toBe(false);
     incompatible.dispose();
     compatible.dispose();
+  });
+
+  it("requests a mission queue position only for the selected mission and task", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const rank = { position: 2, total: 3 };
+    ipc.handle("bridge_rpc", async () => ({ mission_queue_v1: rank }));
+    const client = new RealDaemonClient(ipc);
+    const target = { mission_id: "m-1", task_id: "t-2" };
+    await client.hostInfo();
+    expect((await client.hostInfo(target)).mission_queue_v1).toEqual(rank);
+    expect(ipc.bridgeRpcArgs()).toEqual([
+      { id: expect.any(String), method: "host.info", params: {} },
+      { id: expect.any(String), method: "host.info", params: { mission_queue_v1: target } },
+    ]);
+    client.dispose();
   });
 
   it("marks a remote host for update when its daemon does not know a method", async () => {
@@ -704,6 +992,24 @@ describe("RealDaemonClient retry semantics", () => {
     } finally { client.dispose(); }
   });
 
+  it.each(["daemon connection closed", "connection closed during rpc"])(
+    "reconnects without replaying session input after a lost reply (%s)", async (message) => {
+      const ipc = new FakeIpc();
+      stubLifecycle(ipc);
+      ipc.handle("bridge_rpc", async () => {
+        throw { code: "DAEMON_UNAVAILABLE", message, retryable: true };
+      });
+      const client = new RealDaemonClient(ipc);
+      try {
+        await expect(client.sessionInput({
+          session_id: "s", epoch: "old", input_id: "i", data_b64: "aGk=",
+        })).rejects.toMatchObject({ code: "DAEMON_UNAVAILABLE", message });
+        expect(ipc.commandNames()).toContain("bridge_disconnect");
+        expect(ipc.bridgeRpcArgs().filter(call => call.method === "session.input")).toHaveLength(1);
+      } finally { client.dispose(); }
+    },
+  );
+
   it("retries exactly once on DAEMON_UNAVAILABLE after a full reconnect", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -923,6 +1229,35 @@ describe("RealDaemonClient session streams", () => {
     expect(resubscribeAt).toBeGreaterThan(disconnectAt);
     expect(retryAt).toBeGreaterThan(resubscribeAt);
     expect(names.filter((name) => name === "bridge_subscribe_session")).toHaveLength(2);
+  });
+
+  it("defers attach until the next recovery when output subscription fails after reconnect", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let subscriptions = 0;
+    ipc.handle("bridge_subscribe_session", async () => {
+      if (++subscriptions === 2) {
+        throw { code: "INVALID_STATE", message: "data connection is not open", retryable: false };
+      }
+    });
+    let attempts = 0;
+    ipc.handle("bridge_rpc", async ({ method }) => {
+      if (method !== "session.attach") return null;
+      if (++attempts === 1) throw { code: "DAEMON_UNAVAILABLE", message: "gone", retryable: true };
+      return { epoch: "e2", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 };
+    });
+    const client = new RealDaemonClient(ipc);
+    const params = { session_id: "s1", view_id: "v1", access: "reader" as const };
+    try {
+      await expect(client.sessionAttach(params)).rejects.toMatchObject({ code: "INVALID_STATE" });
+      expect(attempts).toBe(1);
+      await expect(client.sessionAttach(params)).resolves.toMatchObject({ epoch: "e2" });
+      expect(subscriptions).toBe(3);
+      expect(attempts).toBe(2);
+      expect(ipc.commandNames().slice(-2)).toEqual(["bridge_subscribe_session", "bridge_rpc"]);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("unsubscribes a view through bridge_unsubscribe_session (fire-and-forget)", async () => {
@@ -1219,6 +1554,19 @@ it("reads a ranked page using its history revision and sends feedback only on re
   ]);
 });
 
+it.each([null, undefined, {}])("AI 규칙 편집 결과가 비거나 rule이 없으면 응답 오류로 안내한다 (%j)", async result => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  ipc.handle("bridge_rpc", async () => result);
+  const spec: AutomationSpec = {
+    name: "검토", target: { kind: "all" }, trigger: { kind: "agent_done" },
+    text: "", writer: { goal: "배포 전 검토" }, submit: true, pause_on_user_input: true,
+  };
+  await expect(new RealDaemonClient(ipc).automationUpdate({ rule_id: "r", spec }))
+    .rejects.toThrow(t("automation.provider.invalid_response"));
+  expect(ipc.bridgeRpcArgs()).toHaveLength(1);
+});
+
 describe.each(["DAEMON_UNAVAILABLE", "BUSY"])("RealDaemonClient automation mutations on %s", (code) => {
   const spec: AutomationSpec = {
     name: "continue", target: { kind: "all" }, trigger: { kind: "agent_done" },
@@ -1290,6 +1638,27 @@ describe("RealDaemonClient mission RPCs", () => {
       require_enforced_verification: true,
     };
   }
+
+  it("routes mission stop and archive separately from task retry", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({}));
+    const client = new RealDaemonClient(ipc);
+    const retry = {
+      request_id: "req-1", mission_id: "m-1", expected_revision: "5",
+      task_id: "t-1", action: "retry", binding_id: null,
+    } as const;
+    const stop = { request_id: "req-2", mission_id: "m-1", expected_revision: "6", action: "cancel" } as const;
+    const archive = { request_id: "req-3", mission_id: "m-2", expected_revision: "2", action: "archive" } as const;
+    await client.missionTaskControl(retry);
+    await client.missionControl(stop);
+    await client.missionControl(archive);
+    expect(ipc.bridgeRpcArgs()).toEqual([
+      { id: expect.any(String), method: "mission.task.control", params: retry },
+      { id: expect.any(String), method: "mission.control", params: stop },
+      { id: expect.any(String), method: "mission.control", params: archive },
+    ]);
+  });
 
   it("maps mission/artifact/config methods onto bridge_rpc verbatim", async () => {
     const ipc = new FakeIpc();
@@ -1608,6 +1977,83 @@ describe("system probe", () => {
 
 
 describe("RealDaemonClient remote host routing", () => {
+  it("isolates three concurrent terminals during a control handoff and a stalled EC2 input", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const ids = ["local", "mac-mini", "ec2"];
+    ipc.handle("hosts_list", async () => ids.slice(1).map(host_id => ({
+      host_id, name: host_id, direct_addr: host_id + ":1234", color: "#123456", control_alive: true, data_alive: true,
+    })));
+    const outputs = new Map<string, FakeChannel>();
+    ipc.handle("bridge_subscribe_session", async ({ hostId = "local", onOutput }) => {
+      outputs.set(String(hostId), onOutput as FakeChannel);
+    });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const stalled = new Promise<void>(resolve => { started = resolve; });
+    const writes: unknown[] = [];
+    ipc.handle("bridge_rpc", async ({ hostId = "local", method, params }) => {
+      if (method === "session.attach") {
+        return { epoch: hostId, replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 };
+      }
+      if (method === "session.take_control" && hostId === "mac-mini") {
+        expect(params).toMatchObject({ session_id: "same", view_id: "view", expected_owner: "phone" });
+        return { epoch: "transferred", owner_view_id: "view" };
+      }
+      if (method !== "session.input") throw new Error("unexpected RPC " + method);
+      writes.push({ hostId, params });
+      if (hostId === "ec2") { started(); await pending; }
+      return { input_id: hostId, accepted_bytes: 1 };
+    });
+    let next = 0;
+    const client = (id: string) => new RealDaemonClient(ipc, () => String(++next), id);
+    const local = client("local");
+    const manager = new HostClientManager(local, ipc, client);
+    try {
+      await manager.ready;
+      const seen: string[] = [];
+      const sessions = await Promise.all(ids.map(async id => {
+        const daemon = manager.get(id);
+        daemon.events.subscribe(event => {
+          if (event.kind === "session.output") seen.push(id + "/" + event.payload.data_b64);
+        });
+        return daemon.sessionAttach({ session_id: "same", view_id: "view", access: id === "mac-mini" ? "reader" : "writer" });
+      }));
+      expect(sessions.map(s => s.epoch)).toEqual(ids);
+      const input = (id: string, epoch: string, data_b64: string) =>
+        manager.get(id).sessionInput({ session_id: "same", epoch, input_id: id, data_b64 });
+      const ec2 = input("ec2", sessions[2].epoch, "Qw==");
+      await stalled;
+      const owner = await manager.get("mac-mini").sessionTakeControl({
+        session_id: "same", view_id: "view", expected_owner: "phone",
+      });
+      const replies = await Promise.all([input("local", sessions[0].epoch, "QQ=="), input("mac-mini", owner.epoch, "Qg==")]);
+      expect(replies.map(reply => reply.input_id)).toEqual(["local", "mac-mini"]);
+      expect(writes).toHaveLength(3);
+      for (const [id, epoch, data] of [["local", "local", "QQ=="], ["mac-mini", "transferred", "Qg=="], ["ec2", "ec2", "Qw=="]]) {
+        expect(writes).toContainEqual({ hostId: id, params: { session_id: "same", epoch, input_id: id, data_b64: data } });
+        outputs.get(id)!.onmessage({ host_id: id, event: "session.output", payload: {
+          session_id: "same", epoch, seq: "1", kind: "output", data_b64: data, raw_len: 1,
+        } });
+      }
+      expect(seen).toEqual(["local/QQ==", "mac-mini/Qg==", "ec2/Qw=="]);
+      ipc.handle("bridge_connection_status", async ({ hostId }) => ({
+        control_alive: true, data_alive: hostId !== "ec2",
+      }));
+      const statuses = await manager.statuses();
+      expect(statuses.map(({ hostId, dataAlive }) => [hostId, dataAlive])).toEqual([
+        ["local", true], ["mac-mini", true], ["ec2", false],
+      ]);
+      release();
+      expect((await ec2).input_id).toBe("ec2");
+    } finally {
+      release();
+      manager.dispose();
+      local.dispose();
+    }
+  });
+
   it("adds hostId to every bridge call, labels attach, and drops foreign events", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -1680,6 +2126,120 @@ describe("RealDaemonClient summary RPCs", () => {
     ipc.emit(0, { event: "summary.updated", payload: { record } });
     expect(seen).toEqual(["quiet"]);
   });
+
+  it.each([
+    ["reconnect", "success"],
+    ["shared bridge", "success"],
+    ["reconnect", "error"],
+  ] as const)(
+    "reports an unknown outcome after connection replacement during draft IPC (%s, late %s)", async (replacement, outcome) => {
+      const ipc = new FakeIpc();
+      stubLifecycle(ipc);
+      const client = new RealDaemonClient(ipc);
+      const draft = { session_id: "s", epoch: "old", input_id: "old", data_b64: "eA0=", expected_output_seq: "1" };
+      let started!: () => void;
+      const dispatched = new Promise<void>(resolve => { started = resolve; });
+      let finish!: () => void;
+      const reply = new Promise<void>(resolve => { finish = resolve; });
+      ipc.handle("bridge_rpc", async ({ params }) => {
+        started();
+        await reply;
+        const { input_id } = params as typeof draft;
+        if (input_id === draft.input_id && outcome === "error") {
+          throw { code: "BUSY", message: "old connection", retryable: true };
+        }
+        return { input_id, accepted_bytes: 2 };
+      });
+      try {
+        const pending = client.summaryDraftSend(draft);
+        await dispatched;
+        if (replacement === "reconnect") {
+          await client.reconnectTransport();
+        } else {
+          ipc.handle("bridge_connection_status", async () => ({ control_alive: true, data_alive: true, connection_id: "replacement" }));
+          await client.transportStatus();
+        }
+        finish();
+        await expect(pending).rejects.toMatchObject({ code: "INPUT_OUTCOME_UNKNOWN", retryable: false });
+        expect(ipc.bridgeRpcArgs().map(call => call.method)).toEqual(["summary.draft_send"]);
+        const fresh = { ...draft, epoch: "new", input_id: "fresh" };
+        await expect(client.summaryDraftSend(fresh)).resolves.toMatchObject({ input_id: "fresh" });
+        expect(ipc.bridgeRpcArgs().map(call => call.params)).toEqual([draft, fresh]);
+      } finally {
+        finish();
+        client.dispose();
+      }
+    },
+  );
+
+  it("drops a reviewed draft if reconnect finishes while earlier terminal input is pending", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let release!: () => void;
+    const reply = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const dispatched = new Promise<void>(resolve => { started = resolve; });
+    let epoch = 0;
+    ipc.handle("bridge_rpc", async ({ method, params }) => {
+      if (method === "session.attach") {
+        return { epoch: String(++epoch), replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 };
+      }
+      if (method === "session.input") {
+        started();
+        await reply;
+      }
+      return { input_id: (params as { input_id: string }).input_id, accepted_bytes: method === "session.input" ? 1 : 3 };
+    });
+    const client = new RealDaemonClient(ipc);
+    const pipeline = new SessionPipeline({
+      client, sessionId: "s", viewId: "v",
+      terminal: { write: (_, done) => done?.(), resize: () => {}, onData: () => ({ dispose() {} }) },
+    });
+    try {
+      await pipeline.attach();
+      expect(pipeline.sendInput("a")).toBe(true);
+      await dispatched;
+      const draft = pipeline.sendReviewedDraft("ls\r", "0", () => true);
+      await client.reconnectTransport();
+      release();
+      expect(await draft).toBe(false);
+      const requests = () => ipc.bridgeRpcArgs().filter(call => call.method === "summary.draft_send");
+      expect(requests()).toHaveLength(0);
+      await pipeline.attach(true);
+      expect(await pipeline.sendReviewedDraft("ls\r", "0", () => true)).toBe(true);
+      expect(requests().map(call => call.params)).toEqual([expect.objectContaining({ epoch: "2" })]);
+    } finally {
+      release();
+      pipeline.dispose();
+      client.dispose();
+    }
+  });
+
+  it.each(["already running", "starting before IPC dispatch", "observed on the shared bridge"])(
+    "rejects a reviewed draft with a reconnect %s", async timing => {
+      const ipc = new FakeIpc();
+      stubLifecycle(ipc);
+      ipc.handle("bridge_rpc", async () => ({ input_id: "fresh", accepted_bytes: 2 }));
+      const client = new RealDaemonClient(ipc);
+      const draft = { session_id: "s", epoch: "old", input_id: "old", data_b64: "eA0=", expected_output_seq: "1" };
+      try {
+        await client.systemSnapshot();
+        ipc.handle("bridge_connection_status", async () => ({ control_alive: true, data_alive: true, connection_id: "replacement" }));
+        const pending = timing === "observed on the shared bridge" ? client.transportStatus()
+          : timing === "already running" ? client.reconnectTransport() : null;
+        const send = client.summaryDraftSend(draft);
+        const reconnect = pending ?? client.reconnectTransport();
+        await Promise.all([reconnect, expect(send).rejects.toMatchObject({ code: "INVALID_STATE", retryable: false })]);
+        const requests = () => ipc.bridgeRpcArgs().filter(call => call.method === "summary.draft_send");
+        expect(requests()).toHaveLength(0);
+        const fresh = { ...draft, input_id: "fresh", epoch: "new" };
+        await client.summaryDraftSend(fresh);
+        expect(requests().map(call => call.params)).toEqual([fresh]);
+      } finally {
+        client.dispose();
+      }
+    },
+  );
 
   it.each([
     { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true },

@@ -47,20 +47,28 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
             <input
               type="radio"
               name={`${idPrefix}-enforcement`}
+              aria-describedby={`${idPrefix}-enforcement-${option.value}-hint`}
               value={option.value}
               checked={draft.enforcement === option.value}
               onChange={() => onChange({ enforcement: option.value })}
             />
             {option.label}
-            <span className="muted enforcement-hint" title={option.hint}>
+            <span className="muted enforcement-hint" title={option.hint} aria-hidden="true">
               ?
             </span>
           </label>
         ))}
       </fieldset>
-      <p className="muted">
-        {ENFORCEMENT_OPTIONS.find((o) => o.value === draft.enforcement)?.hint ?? ""}
-      </p>
+      {ENFORCEMENT_OPTIONS.map((option) => (
+        <p
+          key={option.value}
+          id={`${idPrefix}-enforcement-${option.value}-hint`}
+          className="muted"
+          hidden={draft.enforcement !== option.value}
+        >
+          {option.hint}
+        </p>
+      ))}
 
       {realities ? (
         <ul className="capability-reality" aria-label={t("caps.realities.aria")}>
@@ -108,6 +116,7 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
           <input
             type="number"
             min={1}
+            max={1024}
             step={1}
             value={draft.cpuSlots}
             onChange={(e) => onChange({ cpuSlots: Number(e.target.value) })}
@@ -134,6 +143,7 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
           <input
             type="number"
             min={0.1}
+            max={1024}
             // 단계는 min부터 센다 — step 0.5면 0.1·0.6·1.1…만 맞는 값이라 2코어를 넣으면 브라우저가 저장·실행을 막았다.
             // 데몬은 (0, 1024]의 어떤 값이든 받는다. 화살표 키는 1코어씩 움직인다.
             step="any"
@@ -147,6 +157,7 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
           <input
             type="number"
             min={1}
+            max={0xffff_ffff}
             step={1}
             value={draft.pidsMax ?? ""}
             placeholder={t("policy.unsetPlaceholder")}

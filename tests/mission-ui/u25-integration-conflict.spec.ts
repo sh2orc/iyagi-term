@@ -3,7 +3,7 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { expectDecisionAnswered, prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
-  test(`통합 담당과 충돌 해결 요청을 ${layout} 화면에서 확인한다`, async ({ page }, testInfo) => {
+  test(`통합 담당과 충돌 해결 요청을 ${layout} 화면에서 확인한다`, async ({ page, browserName }, testInfo) => {
     await page.setViewportSize({ width: layout === "700" ? 700 : 1440, height: 900 });
     await prepare(page);
     const id = await seedAndOpen(page, { agents: 1 });
@@ -16,7 +16,8 @@ for (const layout of ["700", "zoom200"] as const) {
       const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       const { binding } = await client.bindingSave({ request_id: crypto.randomUUID(), expected_revision: "0",
         binding: { ...run.binding_snapshot!, id: crypto.randomUUID(), revision: "0", label: "통합 담당 모델", model_id: "integrator-model" } });
-      const decisionId = await api.openDecision(missionId, { question: JSON.stringify({ phase: "integration_conflict", conflict: { paths: ["src/shared.ts", "src/한국어/긴-경로-확인을-위한-충돌-파일-이름-입니다.ts"] } }), blocking: true, options: [
+      const decisionId = await api.openDecision(missionId, { question: JSON.stringify({ phase: "integration_conflict", conflict: { paths: ["src/shared.ts", "src/한국어/긴-경로-확인을-위한-충돌-파일-이름-입니다.ts",
+        ...Array.from({ length: 20 }, (_, i) => `src/conflict-${i}.ts`)] } }), blocking: true, options: [
         { id: "resolve_and_reintegrate", label: "Host resolution" }, { id: "stop_mission", label: "Host stop" },
       ] });
       const next = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
@@ -45,14 +46,27 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.getByTestId("decision-banner-open").click();
     const panel = page.getByTestId("decision-panel");
     await expect(panel).toContainText("같은 작업 공간에서 해결한 뒤");
-    await expect(panel.getByTestId("integration-conflict-paths")).toContainText("src/shared.ts");
+    const paths = panel.getByTestId("integration-conflict-paths");
+    await expect(paths).toContainText("src/shared.ts");
     const resolve = panel.getByRole("button", { name: "Integrator에게 해결 요청", exact: true });
+    const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+    expect(await paths.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+    const task = panel.getByTestId("decision-affected-task");
+    await task.focus();
+    await page.keyboard.press(`Shift+${tab}`);
+    await expect(paths).toBeFocused({ timeout: 1500 });
+    await page.keyboard.press("End");
+    await expect.poll(() => paths.evaluate(el => el.scrollTop + el.clientHeight >= el.scrollHeight - 1)).toBe(true);
+    await page.keyboard.press(tab);
+    await expect(task).toBeFocused();
+    await page.keyboard.press(tab);
+    await expect(resolve).toBeFocused();
     await resolve.scrollIntoViewIfNeeded();
     await expect(resolve).toBeInViewport({ ratio: 0.99 });
     const width = await page.evaluate(() => ({ width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }));
     expect(width.scroll).toBeLessThanOrEqual(width.width + 1);
     await page.screenshot({ path: testInfo.outputPath(`integration-conflict-${layout}.png`) });
-    await resolve.click();
+    await page.keyboard.press("Enter");
     await expectDecisionAnswered(page, id, "resolve_and_reintegrate");
     const after = await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;

@@ -1281,35 +1281,18 @@ impl MissionActor {
     }
 }
 
-/// Start the mission actor with the daemon. Provider execution lives on
-/// its own thread, separate from terminal admission and telemetry.
-pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinHandle<()>> {
-    let service = state.missions.clone()?;
-    let supervisor = Arc::new(crate::exec::ExecSupervisor::persistent_shared(
-        state.ledger.clone(),
-        service.exec_persistence(),
-        state.admission_host(),
-        crate::exec::gated::GateConfig {
-            helper_program: std::env::current_exe().expect("running daemon executable"),
-            directory: state.paths.socket_dir().to_path_buf(),
-            platform: state.platform.clone(),
-            timeout: state.config.gate_timeout(),
-        },
-        Some(Arc::downgrade(&state)),
-    ));
-    let shared_exec = supervisor.clone();
+/// Use the same runtime selection and supervised launch path for daemon and IPC fixtures.
+pub fn cli_adapter_factory(
+    state: &crate::state::DaemonState,
+    shared_exec: Arc<crate::exec::ExecSupervisor>,
+    connections: std::io::Result<Arc<crate::connections::ConnectionStore>>,
+) -> AdapterFactory {
     let runtime = state.runtime.clone();
     let claude_configs = state.paths.missions_dir().join("runtime/claude");
     let codex_configs = state.paths.missions_dir().join("runtime/codex");
     let opencode_configs = state.paths.missions_dir().join("runtime/opencode");
-    // Constructing this store does not read keys. Resolution happens on the
-    // adapter worker, outside the mission actor and all DB transactions.
-    let connections =
-        crate::connections::ConnectionStore::production(state.paths.root()).map(Arc::new);
-    // 팩토리 클로저는 `move`라 `state`를 통째로 잡으면 아래 actor 스레드가 쓸 수
-    // 없다 — Claude 어댑터가 필요로 하는 데이터 루트만 미리 떼어 둔다.
     let data_root = state.paths.root().to_path_buf();
-    let factory: AdapterFactory = Arc::new(move |run| {
+    Arc::new(move |run| {
         if !matches!(
             run.binding.runtime,
             RuntimeKind::Opencode | RuntimeKind::Codex | RuntimeKind::Claude
@@ -1320,6 +1303,10 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
             ));
         }
         match run.binding.runtime {
+            RuntimeKind::Gemini => Ok(crate::agent_runtime::gemini::adapter(
+                shared_exec.clone(),
+                runtime.clone(),
+            )),
             RuntimeKind::Codex => Ok(crate::agent_runtime::codex::CodexAdapter::authenticated(
                 shared_exec.clone(),
                 runtime.clone(),
@@ -1350,7 +1337,30 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
                 ),
             ),
         }
-    });
+    })
+}
+
+/// Start the mission actor with the daemon. Provider execution lives on
+/// its own thread, separate from terminal admission and telemetry.
+pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinHandle<()>> {
+    let service = state.missions.clone()?;
+    let supervisor = Arc::new(crate::exec::ExecSupervisor::persistent_shared(
+        state.ledger.clone(),
+        service.exec_persistence(),
+        state.admission_host(),
+        crate::exec::gated::GateConfig {
+            helper_program: std::env::current_exe().expect("running daemon executable"),
+            directory: state.paths.socket_dir().to_path_buf(),
+            platform: state.platform.clone(),
+            timeout: state.config.gate_timeout(),
+        },
+        Some(Arc::downgrade(&state)),
+    ));
+    // Constructing this store does not read keys. Resolution happens on the
+    // adapter worker, outside the mission actor and all DB transactions.
+    let connections =
+        crate::connections::ConnectionStore::production(state.paths.root()).map(Arc::new);
+    let factory = cli_adapter_factory(&state, supervisor.clone(), connections);
     Some(std::thread::Builder::new().name("mission-actor".into()).spawn(move || {
         let mut actor=MissionActor::new(service.clone(),state.paths.missions_dir(),factory).with_deterministic_exec(supervisor.clone(), state.runtime.clone()).with_host_admission(supervisor.clone()).with_workspace_disk({
             let state = state.clone();

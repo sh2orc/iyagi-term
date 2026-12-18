@@ -8,7 +8,7 @@ import { AgentIcon } from "../features/terminal/AgentIcon";
  * "편집 중인가"만 알면 된다.
  */
 
-import { useEffect, useContext, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useContext, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "../i18n";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "./ActionMenu";
@@ -84,9 +84,11 @@ export interface TabItemProps {
   missionBadge?: MissionTabBadge | null;
   /** 표시 제목 override(mission 탭 — missionStore 제목을 우선한다). */
   titleText?: string | null;
+  /** 중복을 구분하는 번호는 표시할 때만 쓰고 편집값에는 넣지 않는다. */
+  displayTitle?: string;
   renaming: boolean;
   onSelect: () => void;
-  onClose: () => void;
+  onClose: (keyboard?: boolean) => void;
   onCloseAll: () => void;
   onRenameStart: () => void;
   onRenameCommit: (title: string) => void;
@@ -107,6 +109,11 @@ export interface TabItemProps {
   onLayoutDragStart?: (event: ReactPointerEvent<HTMLDivElement>) => void;
 }
 
+// 복원된 ID의 공백은 ARIA 참조를 나눈다. 원래의 % 표기와도 겹치지 않게 한다.
+export function tabDomId(part: "tab" | "tabpanel" | "tablabel", id: string): string {
+  return `${part}-${id.replace(/[%\s]/g, encodeURIComponent)}`;
+}
+
 type WorkbenchSnapshot = ReturnType<typeof useWorkbenchStore.getState>;
 type TerminalTab = TabState & { kind: "terminal" };
 
@@ -121,8 +128,15 @@ export function tabAutoRelief(
   s: Pick<WorkbenchSnapshot, "panes" | "workloads">,
   root: SplitNode | null,
 ): TabAutoRelief | null {
+  return reliefForLeaves(s, listLeaves(root));
+}
+
+function reliefForLeaves(
+  s: Pick<WorkbenchSnapshot, "panes" | "workloads">,
+  leaves: readonly SplitNode[],
+): TabAutoRelief | null {
   let yielded = false;
-  for (const leaf of listLeaves(root)) {
+  for (const leaf of leaves) {
     const pane = s.panes[leaf.id];
     if (!pane?.workloadId) continue;
     const workload = paneWorkload(s.workloads, pane);
@@ -137,11 +151,11 @@ export function tabAutoRelief(
 /** 이 탭의 살아 있는 pane 중 최대 CPU·RAM(없으면 null). */
 function maxPaneUsage(
   panes: WorkbenchSnapshot["panes"],
-  root: SplitNode | null,
+  leaves: readonly SplitNode[],
 ): { cpu: number | null; ram: number | null } {
   let cpu: number | null = null;
   let ram: number | null = null;
-  for (const leaf of listLeaves(root)) {
+  for (const leaf of leaves) {
     const pane = panes[leaf.id];
     if (!pane?.usage || pane.phase !== "live") continue;
     if (pane.usage.cpuCores !== null && (cpu === null || pane.usage.cpuCores > cpu)) {
@@ -162,11 +176,11 @@ function maxPaneUsage(
  */
 function tabAgentActivity(
   panes: WorkbenchSnapshot["panes"],
-  root: SplitNode | null,
+  leaves: readonly SplitNode[],
   activeSessions: ReadonlySet<string>,
 ): { activity: AgentActivity; agent: string } | null {
   let best: { activity: AgentActivity; agent: string } | null = null;
-  for (const leaf of listLeaves(root)) {
+  for (const leaf of leaves) {
     const pane = panes[leaf.id];
     const agent = pane?.agent;
     if (!agent || pane.phase !== "live") continue;
@@ -239,14 +253,14 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
     return paneWorkload(s.workloads, pane)?.state === "QUEUED";
   }));
   // 자동 개입 표식(정지·양보) — 원시 문자열로 구독해 바뀔 때만 다시 그린다.
-  const relief = useWorkbenchStore((s) => tabAutoRelief(s, root));
+  const relief = useWorkbenchStore((s) => reliefForLeaves(s, leaves));
   // 자원 배지(W2): 이 탭의 살아 있는 pane 중 최대 CPU·RAM — 자원 관리가
   // "살아 있는 에이전트"에 상시 보이는 최소 증명이다.
   // usage·활동 요약도 결과가 같으면 다시 그리지 않게 얕게 비교한다.
   const { cpu: usageCpu, ram: usageRam, activity, activityAgent } = useWorkbenchStore(useShallow((s) => {
-    const activitySummary = tabAgentActivity(s.panes, root, activeSessions);
+    const activitySummary = tabAgentActivity(s.panes, leaves, activeSessions);
     return {
-      ...maxPaneUsage(s.panes, root),
+      ...maxPaneUsage(s.panes, leaves),
       activity: activitySummary?.activity ?? null,
       activityAgent: activitySummary?.agent ?? null,
     };
@@ -258,16 +272,28 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
   // 이 탭의 mcode 표시(프로그램·모델·effort) — 초점 pane이 우선, 없으면 표시가 있는
   // 첫 pane. 화면 상태줄에서 읽은 값이 정본이고, 좁아서 상태줄에 값이 없으면 데몬이
   // mcode 기록에서 읽은 값으로 대신한다. 문자열로 구독해 값이 바뀔 때만 다시 그린다.
+  // 다른 창의 갱신에는 같은 pane 객체가 유지된다. 언어가 바뀌면 번역된 표시도 다시 만든다.
+  const { language } = useI18n();
+  const statusFor = useMemo(() => {
+    const labels = new WeakMap<WorkbenchSnapshot["panes"][string], string | null>();
+    return (pane: WorkbenchSnapshot["panes"][string]) => {
+      const cached = labels.get(pane);
+      if (cached !== undefined) return cached;
+      const label = paneStatusLabel(pane);
+      labels.set(pane, label);
+      return label;
+    };
+  }, [language]);
   const statusLabel = useWorkbenchStore((s) => {
     const focused = s.focusedLeafId ? s.panes[s.focusedLeafId] : null;
     const focusedInTab = focused && leaves.some((leaf) => leaf.id === focused.leafId) ? focused : null;
-    const focusedLabel = focusedInTab ? paneStatusLabel(focusedInTab) : null;
+    const focusedLabel = focusedInTab ? statusFor(focusedInTab) : null;
     if (focusedLabel) return focusedLabel;
     for (const leaf of leaves) {
       // 초점 pane은 이미 평가했다 — 같은 pane를 두 번 읽지 않는다.
       if (focusedInTab && leaf.id === focusedInTab.leafId) continue;
       const candidate = s.panes[leaf.id];
-      const label = candidate ? paneStatusLabel(candidate) : null;
+      const label = candidate ? statusFor(candidate) : null;
       if (label) return label;
     }
     return null;
@@ -375,6 +401,7 @@ export function TabItem({
   usageLimitResetsAt = undefined,
   missionBadge = null,
   titleText = null,
+  displayTitle,
   renaming,
   onSelect,
   onClose,
@@ -395,8 +422,16 @@ export function TabItem({
   // mission 탭은 missionStore 제목(호출자가 titleText로 전달)을, terminal
   // 탭은 저장된 이름을 쓴다. 이름 편집은 terminal 전용(05 §2).
   const canRename = tab.kind === "terminal";
-  const title =
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const editTitle =
     titleText ?? terminalDisplayTitle(tab.title ?? t("app.tabTitle", { index: index + 1 }));
+  const title = displayTitle ?? editTitle;
+  // 포인터가 머무는 동안 표시명이 바뀌어도 잘린 이름에만 최신 툴팁을 붙인다.
+  const syncTitleTooltip = useCallback((name: HTMLSpanElement | null) => {
+    if (!name) return;
+    if (name.matches(":hover") && name.scrollWidth > name.clientWidth) name.title = title;
+    else name.removeAttribute("title");
+  }, [title]);
   // 에이전트가 있는 탭은 타이틀 앞 활동 마커가 출력 활동 점을 대신한다 — 둘 다
   // 보이면 무엇이 "작업 중"인지 헷갈리고, 입력 상자 다시 그리기만으로 점이
   // 깜빡인다. 마커 문구는 pane 헤더와 같은 키를 쓴다.
@@ -406,6 +441,11 @@ export function TabItem({
     ? t("app.tabUnreadOutput")
     : activityLabel ?? (showRunningDot ? t("app.tabRunning") : undefined);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; keyboardOpener?: HTMLElement } | null>(null);
+  const openFromTab = (open: () => void) => {
+    // 모달이 호출 위치를 기록하기 전에 곧 사라질 메뉴 항목에서 원래 탭으로 돌아간다.
+    contextMenu?.keyboardOpener?.focus({ preventScroll: true });
+    open();
+  };
   /**
    * 탭 메뉴(04-ui §2-5): 이름 → 자리 옮기기 → 합치기 → 닫기 순서다. 지금
    * 할 수 없는 자리(맨 왼쪽에서 더 왼쪽으로, 탭이 하나뿐인데 합치기)는
@@ -420,13 +460,9 @@ export function TabItem({
     {
       label: t("app.tabMenu.mergeInto"),
       disabled: tab.kind !== "terminal" || terminalTabCount <= 1,
-      onSelect: () => {
-        // 모달이 호출 위치를 기록하기 전에 곧 사라질 메뉴 항목에서 원래 탭으로 돌아간다.
-        contextMenu?.keyboardOpener?.focus({ preventScroll: true });
-        onMergeInto();
-      },
+      onSelect: () => openFromTab(onMergeInto),
     },
-    { label: t("app.tabMenu.regroup"), onSelect: onRegroup, disabled: terminalTabCount <= 1 },
+    { label: t("app.tabMenu.regroup"), onSelect: () => openFromTab(onRegroup), disabled: terminalTabCount <= 1 },
     { label: t("app.tabMenu.close"), onSelect: onClose },
     { label: t("app.tabMenu.closeAll"), onSelect: onCloseAll, danger: true },
   ];
@@ -445,14 +481,25 @@ export function TabItem({
       <div
         className={`tab${active ? " active" : ""}${running ? " running" : ""}${renaming ? " renaming" : ""}`}
         role="tab"
-        id={`tab-${tab.id}`}
+        id={tabDomId("tab", tab.id)}
         data-tab-id={tab.id}
-        aria-controls={`tabpanel-${tab.id}`}
+        // 패널에서 탭을 참조할 때는 aria-labelledby를 연쇄로 따라가지 않아 제목을 직접 제공한다.
+        aria-label={title}
+        aria-labelledby={renaming ? undefined : tabDomId("tablabel", tab.id)}
+        aria-controls={tabDomId("tabpanel", tab.id)}
         aria-selected={active}
         aria-haspopup={renaming ? undefined : "menu"}
         title={tabTooltip}
         // 로빙 tabIndex: 탭 막대의 Tab 정지점은 활성 탭 하나다(좌우 화살표·Home/End는 Workbench의 tablist가 옮긴다).
         tabIndex={renaming || !active ? -1 : 0}
+        // 화살표로 탐색한 탭에서만 Tab으로 닫기에 진입한다. 다른 탭의 닫기 단추는 건너뛴다.
+        onFocus={() => {
+          if (closeButton.current) closeButton.current.tabIndex = 0;
+        }}
+        onBlur={event => {
+          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+          if (closeButton.current) closeButton.current.tabIndex = -1;
+        }}
         onClick={renaming ? undefined : onSelect}
         // 누른 채 움직이면 끌기(순서 바꾸기·합치기) — 임계값 전에 떼면 위의 클릭 그대로다.
         onPointerDown={renaming ? undefined : onLayoutDragStart}
@@ -472,6 +519,13 @@ export function TabItem({
           renaming
             ? undefined
             : (e) => {
+              // 비활성 탭은 tabIndex가 -1이라 닫기에서 역방향으로 이동하면 건너뛴다.
+              if (!active && e.target === closeButton.current && e.key === "Tab" && e.shiftKey &&
+                  !e.defaultPrevented && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                e.currentTarget.focus();
+                return;
+              }
               if (e.target !== e.currentTarget) return;
               if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing &&
                   (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
@@ -480,9 +534,12 @@ export function TabItem({
                 const rect = e.currentTarget.getBoundingClientRect();
                 openTabMenu(rect.left, rect.bottom, e.currentTarget);
               } else if (e.key === "Enter" || e.key === " ") {
+                // 창 최대화 등 앱 단축키로 탐색 중인 탭까지 선택하지 않는다.
+                if (e.metaKey || e.ctrlKey || e.altKey) return;
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                 e.preventDefault();
-                onSelect();
-              } else if (e.key === "F2" && canRename) {
+                if (!e.repeat) onSelect();
+              } else if (e.key === "F2" && canRename && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
                 e.preventDefault();
                 onRenameStart();
               }
@@ -491,13 +548,14 @@ export function TabItem({
       >
         {renaming ? (
           <TabTitleEditor
-            value={title}
+            value={editTitle}
             label={t("app.renameTab")}
             onCommit={onRenameCommit}
             onCancel={onRenameCancel}
           />
         ) : (
-          <>
+          // 탭 이름에는 제목과 상태만 포함하고 닫기 단추는 별도로 읽는다.
+          <span id={tabDomId("tablabel", tab.id)} style={{ display: "contents" }}>
             {/* 마커 자리를 고정한다(작업 중 ↔ idle로 점이 나타났다 사라져도 탭이 좌우로 떨리지 않게). */}
             {running || agentId ? (
               <span className="tab-marker-slot">
@@ -510,12 +568,8 @@ export function TabItem({
             ) : null}
             <span
               className={`tab-title${agentId ? ` agent-${agentId}` : ""}`}
-              // 폭 상한으로 잘렸을 때만 전체 이름을 툴팁으로 — 다 보이는 탭은 탭의 활동 툴팁을 그대로 둔다.
-              onMouseEnter={(event) => {
-                const name = event.currentTarget;
-                if (name.scrollWidth > name.clientWidth) name.title = title;
-                else name.removeAttribute("title");
-              }}
+              ref={syncTitleTooltip}
+              onMouseEnter={(event) => syncTitleTooltip(event.currentTarget)}
             >
               {agentId ? <AgentIcon agent={agentId} /> : null}
               {title}
@@ -573,19 +627,26 @@ export function TabItem({
             {!active && finished ? (
               <span className="tab-badge tab-badge-finished" role="status">{t("app.tabFinished")}</span>
             ) : null}
-            <button
-              type="button"
-              className="tab-close"
-              tabIndex={0}
-              aria-label={t("app.closeTab", { title })}
-              onClick={(e) => {
-                e.stopPropagation();
-                onClose();
-              }}
-            >
-              ×
-            </button>
-          </>
+          </span>
+        )}
+        {!renaming && (
+          <button
+            type="button"
+            className="tab-close"
+            ref={closeButton}
+            tabIndex={-1}
+            aria-label={t("app.closeTab", { title })}
+            onClick={(e) => {
+              e.stopPropagation();
+              // 빈 터미널과 미션 계열 탭은 비활성 상태에서 확인창이나 탭 전환 없이 닫힌다.
+              if (e.detail === 0 && !active && (tab.kind !== "terminal" || !tab.root) && document.activeElement === e.currentTarget) {
+                e.currentTarget.closest('[role="tablist"]')?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+              }
+              onClose(e.detail === 0 && document.activeElement === e.currentTarget);
+            }}
+          >
+            ×
+          </button>
         )}
       </div>
       {contextMenu ? (
@@ -594,8 +655,12 @@ export function TabItem({
           y={contextMenu.y}
           label={t("app.tabMenu")}
           items={menuItems}
-          onClose={() => {
+          onClose={reason => {
             setContextMenu(null);
+            if (reason === "escape" && contextMenu.keyboardOpener?.isConnected) {
+              contextMenu.keyboardOpener.focus({ preventScroll: true });
+              return;
+            }
             // 메뉴가 초점을 가져갔으니 닫을 때 터미널에 돌려준다 — 초점이 사라진 항목 자리(body)에
             // 남으면 다음 키 입력이 셸에 닿지 않는다. 항목이 이름 편집·대화상자를 열었으면
             // 그쪽 입력 칸이 이미 초점을 갖고 있어 건드리지 않는다.
@@ -615,7 +680,15 @@ interface TabTitleEditorProps {
 }
 
 function TabTitleEditor({ value, label, onCommit, onCancel }: TabTitleEditorProps): JSX.Element {
+  const { t } = useI18n();
+  const initialName = useRef(value);
   const [draft, setDraft] = useState(value);
+  const [invalid, setInvalid] = useState(false);
+  const commit = () => {
+    // 축약된 표시명을 그대로 닫으면 원본 자동 제목을 덮어쓰지 않는다.
+    if (!draft.trim() || draft.trim() === initialName.current.trim()) onCancel();
+    else onCommit(draft);
+  };
   const compositionKeys = useCompositionKeys();
   const inputRef = useRef<HTMLInputElement>(null);
   // 편집을 시작하면 기존 이름을 통째로 선택해 바로 덮어쓸 수 있게 한다.
@@ -628,17 +701,33 @@ function TabTitleEditor({ value, label, onCommit, onCancel }: TabTitleEditorProp
       autoFocus
       value={draft}
       aria-label={label}
+      aria-invalid={invalid || undefined}
       size={Math.max(draft.length, 8)}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        if (invalid && e.target.value.trim()) {
+          e.target.setCustomValidity("");
+          setInvalid(false);
+        }
+      }}
       onClick={(e) => e.stopPropagation()}
-      onBlur={() => onCommit(draft)}
+      onBlur={commit}
       onKeyDown={(e) => {
         // 탭 활성화 핸들러와 window 단축키 양쪽으로 새지 않게 막는다.
         e.stopPropagation();
         // 한글 조합을 확정하는 Enter는 이름 확정이 아니다(04 §3 IME 규칙). WebKit은 후보를 고르는
         // Enter를 compositionend 뒤에 keyCode 229로 보내므로 그것도 조합으로 본다.
-        if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) onCommit(draft);
-        else if (e.key === "Escape" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) onCancel();
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (!draft.trim()) {
+            setInvalid(true);
+            e.currentTarget.setCustomValidity(t("app.tabNameRequired"));
+            e.currentTarget.reportValidity();
+            return;
+          }
+          commit();
+        } else if (e.key === "Escape") onCancel();
       }}
     />
   );

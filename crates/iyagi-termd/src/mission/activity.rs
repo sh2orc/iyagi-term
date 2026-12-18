@@ -19,7 +19,51 @@ const TAIL_BYTES: usize = 1024 * 1024;
 struct Tail {
     base: u64,
     body: String,
+    #[serde(default)]
+    escape: Escape,
 }
+
+// A flush can split a control sequence, even between ESC and the final
+// backslash of an OSC hyperlink. Never retain its URL in the display tail.
+#[derive(Default, Serialize, Deserialize)]
+enum Escape {
+    #[default]
+    Text,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+impl Tail {
+    fn append_text(&mut self, chunk: &str) {
+        use Escape::*;
+        for ch in chunk.chars() {
+            self.escape = match (&self.escape, ch) {
+                // An unfinished sequence must not swallow later lines.
+                (_, '\n') => {
+                    self.body.push(ch);
+                    Text
+                }
+                (Osc | OscEsc, '\x07' | '\u{9c}') | (OscEsc, '\\') => Text,
+                (Osc | OscEsc, '\x1b') => OscEsc,
+                (Osc | OscEsc, _) => Osc,
+                (_, '\x1b') => Esc,
+                (Esc, ']') | (_, '\u{9d}') => Osc,
+                (Esc, '[') | (_, '\u{9b}') => Csi,
+                (Csi, '@'..='~') => Text,
+                (Csi, ' '..='?') => Csi,
+                _ => {
+                    if !ch.is_control() || ch == '\t' {
+                        self.body.push(ch);
+                    }
+                    Text
+                }
+            };
+        }
+    }
+}
+
 fn io_error(error: impl std::fmt::Display) -> MissionRpcError {
     MissionRpcError::new(
         MissionErrorCode::StorageUnavailable,
@@ -60,11 +104,7 @@ impl MissionService {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut tail = self.read_activity_tail(mission, run)?;
-        let text: String = crate::agent_model::strip_ansi(chunk)
-            .chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-            .collect();
-        tail.body.push_str(&text);
+        tail.append_text(chunk);
         if tail.body.len() > TAIL_BYTES {
             let mut drop = tail.body.len() - TAIL_BYTES;
             while !tail.body.is_char_boundary(drop) {
@@ -189,5 +229,34 @@ impl MissionService {
         Ok(serde_json::to_value(result)
             .expect("activity result")
             .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tail;
+
+    #[test]
+    fn legacy_tail_resumes_without_replaying_text_or_losing_later_lines() {
+        let mut tail: Tail = serde_json::from_str(r#"{"base":4,"body":"before"}"#).unwrap();
+        for ch in "\x1b]8;;url\x07링크\x1b]8;;\x07\t끝\x1b]unfinished\n다음".chars() {
+            tail.append_text(&ch.to_string());
+        }
+        assert_eq!(tail.base, 4);
+        assert_eq!(tail.body, "before링크\t끝\n다음");
+    }
+
+    #[test]
+    fn streamed_link_preserves_label_and_final_text_across_flushes() {
+        let output =
+            "참조: \x1b]8;;https://example.org\x1b\\문서\x1b]8;;\x1b\\\n\x1b[32m완료\x1b[0m";
+        for (at, _) in output.char_indices() {
+            let mut tail = Tail::default();
+            tail.append_text(&output[..at]);
+            let saved = serde_json::to_vec(&tail).unwrap();
+            let mut restored: Tail = serde_json::from_slice(&saved).unwrap();
+            restored.append_text(&output[at..]);
+            assert_eq!(restored.body, "참조: 문서\n완료", "split at byte {at}");
+        }
     }
 }

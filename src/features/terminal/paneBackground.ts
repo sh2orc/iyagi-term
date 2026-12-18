@@ -1,7 +1,7 @@
 /**
  * 터미널 pane 배경색(pane마다 다르게).
  *
- * - 자동: 세션에서 감지된 에이전트(claude/codex/opencode/kimi/mcode, Claude가 GLM
+ * - 자동: 세션에서 감지된 에이전트(claude/codex/opencode/kimi/mcode/gemini, Claude가 GLM
  *   모델로 돌면 zai, MiniMax면 minimax)마다 색조(hue)를 정의한다. 배경은 **어두운 테마 배경보다
  *   한 단계 어두운 면**에 그 색조를 입힌 것이고, 밝은 테마에서도 같은 면을
  *   쓴다 — 밝은 테마에서 밝기를 끌어오면 파스텔 면이 되어 눈에 거슬린다는
@@ -84,9 +84,13 @@ export function isHexColor(value: unknown): value is string {
   return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value);
 }
 
+// Gemini CLI는 설정에 저장하는 색상 목록과 별도로 고정 색조를 쓴다.
+const GEMINI_TINT = "#bf40df";
+
 /** 감지된 에이전트 → 색조 키(모르는 에이전트/미감지는 null). */
-export function agentTintKey(agent: AgentStatus | null | undefined): AgentTintKey | null {
+export function agentTintKey(agent: AgentStatus | null | undefined): AgentTintKey | "gemini" | null {
   const id = agent ? agentDisplayId(agent.agent, agent.model) : null;
+  if (id === "gemini") return id;
   return (AGENT_TINT_KEYS as readonly string[]).includes(id ?? "") ? (id as AgentTintKey) : null;
 }
 
@@ -194,6 +198,6 @@ export function paneBackgroundColor(
   if (!prefs.agentBackgrounds) return null;
   const key = agentTintKey(pane.agent);
   if (!key) return null;
-  const tint = prefs.agentBackgroundColors[key] ?? DEFAULT_AGENT_TINTS[key];
+  const tint = key === "gemini" ? GEMINI_TINT : prefs.agentBackgroundColors[key] ?? DEFAULT_AGENT_TINTS[key];
   return tintedSurface(themeBackground, tint);
 }

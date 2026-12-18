@@ -34,6 +34,7 @@ for (const gpu of [false, true]) {
         createFitAddon: setup.createDefaultFitAddon,
         createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
       });
+      await registry.prepareTerminal();
       const entry = registry.acquire("zoom-view");
       const term = entry.terminal;
       pipeline = new SessionPipeline({ client, sessionId: "zoom-session", viewId: "zoom-view", terminal: term });

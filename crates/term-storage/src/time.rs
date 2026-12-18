@@ -23,6 +23,11 @@ pub fn iso8601_days_ago(days: u32) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let cutoff = (now.as_secs() as i64).saturating_sub(i64::from(days).saturating_mul(86_400));
+    // 네 자리 연도 범위를 벗어나면 문자열 정렬이 시간 순서와 달라진다.
+    const YEAR_ZERO_START: i64 = -62_167_219_200;
+    if cutoff < YEAR_ZERO_START {
+        return iso8601_from_unix(YEAR_ZERO_START, 0);
+    }
     iso8601_from_unix(cutoff, now.subsec_millis())
 }
 
@@ -88,8 +93,8 @@ mod tests {
         assert!(long_ago < today);
         // 0일 전은 지금과 같은 날짜다(밀리초 차이만).
         assert_eq!(today[..10], now[..10]);
-        // 과도한 일수도 패닉 없이 하한으로 수렴한다.
-        let _ = iso8601_days_ago(u32::MAX);
+        // 과도한 일수도 고정폭으로 표현할 수 있는 가장 이른 시각에 머문다.
+        assert_eq!(iso8601_days_ago(u32::MAX), "0000-01-01T00:00:00.000Z");
     }
 
     #[test]

@@ -246,7 +246,7 @@ class DragSession {
   };
 
   private readonly onBlur = (): void => {
-    this.cancel(false);
+    this.cancel(true, false);
   };
 
   private readonly onVisibilityChange = (): void => {
@@ -389,7 +389,7 @@ class DragSession {
     const origin = this.origin;
     this.dispose();
     if (!started) return;
-    // Esc로 끝내도 버튼은 아직 눌려 있다 — 곧 올 뗌의 click이 탭을 고르지 않게 한다.
+    // Esc나 창 전환으로 취소해도 버튼은 아직 눌려 있을 수 있다.
     if (swallowRelease) swallowReleaseEventsAfter(this.down.pointerId);
     restoreOrigin(origin);
     if (restoreFocus) refocusTerminal(this.controller);
@@ -654,7 +654,7 @@ function swallowReleaseEvents(): void {
   }, 0);
 }
 
-/** 아직 누르고 있는 버튼을 뗄 때의 mouseup·click을 삼킨다(Esc 취소 뒤). */
+/** 취소 후 아직 누르고 있는 버튼을 뗄 때의 mouseup·click을 삼킨다. */
 function swallowReleaseEventsAfter(pointerId: number): void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stop = (): void => {

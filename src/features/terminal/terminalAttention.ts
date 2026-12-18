@@ -28,20 +28,26 @@ export function osc9Message(data: string): string | null {
   return /^\d+(;|$)/.test(data) ? null : sanitizeOscTitle(data);
 }
 
+function visibleNotificationPart(raw: string): string | null {
+  const text = sanitizeOscTitle(raw);
+  // 이모지 안의 결합 문자는 보존하되 보이지 않는 문자만으로 알림을 만들지 않는다.
+  return text && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text) ? text : null;
+}
+
 /** OSC 777 `notify;제목;본문`의 알림 문구("제목 — 본문"). 다른 777 명령은 null. */
 export function osc777Message(data: string): string | null {
   const [command, title = "", ...body] = data.split(";");
   if (command !== "notify") return null;
-  const cleanTitle = sanitizeOscTitle(title);
-  const cleanBody = sanitizeOscTitle(body.join(";"));
+  const cleanTitle = visibleNotificationPart(title);
+  const cleanBody = visibleNotificationPart(body.join(";"));
   if (!cleanTitle) return cleanBody;
   if (!cleanBody) return cleanTitle;
   // 제목이 상한을 채워도 실제 알림 내용이 남도록 본문에 최대 절반을 남긴다.
   const titleLimit = MAX_TITLE_LEN - " — ".length - Math.min(cleanBody.length, Math.floor(MAX_TITLE_LEN / 2));
-  const shortTitle = cleanTitle.length > titleLimit
-    ? `${sanitizeOscTitle(cleanTitle.slice(0, titleLimit - 1)) ?? ""}…`
-    : cleanTitle;
-  return sanitizeOscTitle(`${shortTitle} — ${cleanBody}`);
+  const shorten = (text: string, limit: number) => text.length > limit
+    ? `${sanitizeOscTitle(text.slice(0, limit - 1)) ?? ""}…`
+    : text;
+  return shorten(`${shorten(cleanTitle, titleLimit)} — ${cleanBody}`, MAX_TITLE_LEN);
 }
 
 /**

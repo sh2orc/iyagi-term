@@ -49,7 +49,7 @@ describe("screenSignature — 보이는 화면의 글자", () => {
 });
 
 describe("ScreenOutputDetector — 화면을 바꾼 출력만 센다", () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }));
   afterEach(() => vi.useRealTimers());
 
   const timers = {
@@ -138,6 +138,24 @@ describe("ScreenOutputDetector — 화면을 바꾼 출력만 센다", () => {
     detector.outputApplied();
     vi.advanceTimersByTime(SCREEN_CHECK_MS);
     expect(onOutput).toHaveBeenCalledOnce();
+  });
+
+  it("연속 입력 1,000건이 타이머 하나를 공유하고 마지막 입력 기준으로 화면을 다시 읽는다", () => {
+    const read = vi.fn(() => "prompt");
+    const schedule = vi.fn(timers.setTimeout);
+    const detector = new ScreenOutputDetector(read, vi.fn(), { ...timers, setTimeout: schedule });
+    detector.rebaseline();
+    read.mockClear();
+    for (let i = 0; i < 1000; i++) {
+      if (i > 0) vi.advanceTimersByTime(1);
+      detector.inputSent();
+    }
+    expect(schedule).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(SETTLE_MS - 1);
+    expect(read).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(read).toHaveBeenCalledOnce();
+    expect(schedule).toHaveBeenCalledTimes(2);
   });
 
   it("크기 변경·입력이 이어지면 가라앉기 창을 늘린다(레이아웃 드래그·연속 스크롤)", () => {

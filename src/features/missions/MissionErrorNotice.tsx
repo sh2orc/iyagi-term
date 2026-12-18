@@ -22,13 +22,19 @@ const ACTION_LABEL: Record<MissionErrorAction, string> = {
 
 export function MissionErrorNotice(props: {
   error: MissionUiError;
+  heading?: string;
+  headingId?: string;
+  actionContext?: string;
   onAction?: (action: MissionErrorAction) => void;
   onRetry?: () => void;
+  retryDisabled?: boolean;
 }): JSX.Element {
   const { t } = useI18n();
   const { error } = props;
   const [loginOpen, setLoginOpen] = useState(false);
   const action = error.action;
+  const actionLabel = (kind: MissionErrorAction) =>
+    props.actionContext ? `${t(ACTION_LABEL[kind])} · ${props.actionContext}` : undefined;
   const handled = action === "login"
     || (action === "retry" && (props.onRetry !== undefined || props.onAction !== undefined))
     || (action !== null && action !== "retry" && props.onAction !== undefined);
@@ -49,18 +55,27 @@ export function MissionErrorNotice(props: {
 
   return (
     <div className="mission-error-notice" role="alert" data-testid="mission-error">
+      {props.heading && <strong id={props.headingId}>{props.heading}</strong>}
       <p className="mission-error-message" data-testid="mission-error-message">{error.message}</p>
       {action !== null && handled ? (
         <div className="mission-error-actions">
           <button
             type="button"
             onClick={run}
+            disabled={action === "retry" && props.retryDisabled}
+            aria-label={actionLabel(action)}
             aria-expanded={action === "login" ? loginOpen : undefined}
             data-testid="mission-error-action"
             data-action={action}
           >
             {t(ACTION_LABEL[action])}
           </button>
+          {/* 로그인 안내와 재시도를 모두 위임한 화면에서만 제공한다. 목록은 자체 재조회 버튼을 둔다. */}
+          {action === "login" && props.onAction && props.onRetry ? (
+            <button type="button" data-action="retry" disabled={props.retryDisabled} aria-label={actionLabel("retry")} onClick={() => props.onRetry?.()}>
+              {t(ACTION_LABEL.retry)}
+            </button>
+          ) : null}
         </div>
       ) : null}
       {action === "login" && loginOpen ? (
@@ -68,7 +83,9 @@ export function MissionErrorNotice(props: {
       ) : null}
       {error.detail ? (
         <details className="mission-error-detail">
-          <summary>{t("missions.common.details")}</summary>
+          <summary aria-label={props.actionContext ? `${t("missions.common.details")} · ${props.actionContext}` : undefined}>
+            {t("missions.common.details")}
+          </summary>
           <pre>{error.detail}</pre>
         </details>
       ) : null}

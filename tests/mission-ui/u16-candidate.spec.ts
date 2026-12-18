@@ -65,6 +65,8 @@ test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 
     const candidate = snapshot.entities.find(entity => entity.kind === "candidate" && entity.value.id === candidateId);
     if (candidate?.kind !== "candidate") throw new Error("Missing candidate fixture");
     const entries = Array.from({ length: 20 }, (_, i) => ({ path: `src/file-${i}.ts`, change: "modified" }));
+    entries[0].path = "src/release notes.ts";
+    entries[1].path = "src/release  notes.ts";
     entries.push({ path: "docs/retired.md", change: "deleted" });
     const modulePath = "/src/features/missions/artifactUpload.ts";
     const { uploadTextArtifact }: typeof import("../../src/features/missions/artifactUpload") = await import(modulePath);
@@ -77,6 +79,9 @@ test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 
   const files = page.getByTestId("result-file");
   await expect(filter).toBeVisible();
   await expect(files).toHaveCount(20);
+  // DOM 원문에만 공백이 남으면 서로 다른 두 경로가 화면에서는 같아 보인다.
+  expect((await files.locator(".result-review-path").allInnerTexts()).slice(0, 2))
+    .toEqual(["src/release notes.ts", "src/release  notes.ts"]);
   await filter.getByRole("button", { name: "수정 (20)" }).press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");
   await expect(deleted).toBeFocused();
   await page.keyboard.press("Space");
@@ -118,4 +123,129 @@ test("U16: 직접 확인 후 확정 가능, 검토 중 후보가 교체되면 di
   await expect(accept).toBeDisabled();
   await checkAll(confirmations);
   await expect(accept).toBeEnabled({ timeout: 10_000 });
+});
+
+test("320px 결과 버리기에서 보관 실패 후 확인 체크를 유지하고 키보드로 보관만 재시도한다", async ({ page }) => {
+  const id = await seedAndOpen(page, { agents: 2 });
+  await page.setViewportSize({ width: 320, height: 667 });
+  await harnessStageForAcceptance(page, id);
+  const probe = await page.evaluateHandle(async id => {
+    const client = window.__mockDaemon!.client;
+    const path = "/src/features/daemon/client.ts";
+    const { RpcClientError } = await import(path);
+    const control = client.missionControl.bind(client);
+    const calls: string[] = [];
+    client.missionControl = async params => {
+      calls.push(params.action);
+      if (params.action === "archive" && calls.length === 2) throw new RpcClientError("STORAGE_UNAVAILABLE", "retry");
+      return control(params);
+    };
+    return { calls, async snapshot() {
+      const { entities } = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
+      return entities.find(e => e.kind === "mission")!.value;
+    } };
+  }, id);
+  const review = page.getByTestId("result-review");
+  if (!await review.isVisible()) await page.getByTestId("toggle-result").press("Enter");
+  const box = review.getByTestId("human-confirmations").getByRole("checkbox").first();
+  await box.press("Space");
+  await expect(box).toBeChecked();
+  await review.getByTestId("discard-button").press("Enter");
+  await expect(review.getByTestId("discard-confirm-cancel")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(review.getByTestId("discard-confirm-ok")).toBeFocused();
+  await page.keyboard.press("Enter");
+  const alert = review.getByRole("alert").filter({ hasText: "잠시 후 다시 시도하세요" });
+  await expect(alert).toBeVisible();
+  const retry = alert.getByRole("button", { name: "다시 시도" });
+  await expect(box).toBeChecked();
+  expect(await probe.evaluate(p => p.snapshot())).toMatchObject({ state: "cancelled", archived_at: null });
+  await expect(alert.locator("..")).toBeFocused();
+  await expect(alert).toBeInViewport();
+  await page.keyboard.press("Tab");
+  await expect(retry).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(review).toHaveCount(0);
+  expect((await probe.evaluate(p => p.snapshot())).archived_at).not.toBeNull();
+  expect(await probe.evaluate(p => p.calls)).toEqual(["cancel", "archive", "archive"]);
+});
+
+test("320×667에서 결과 확정 실패 안내와 확인 버튼이 함께 보이고 키보드로 다시 확정한다", async ({ page }) => {
+  const id = await seedAndOpen(page, { agents: 2 });
+  await page.setViewportSize({ width: 320, height: 667 });
+  const { candidateId } = await harnessStageForAcceptance(page, id);
+  const rejectFirst = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const accept = client.missionAccept.bind(client);
+    let reject!: (error: Error) => void;
+    const pending = new Promise<never>((_, fail) => { reject = fail; });
+    client.missionAccept = async () => {
+      client.missionAccept = accept;
+      return pending;
+    };
+    return () => reject(new Error("gateway"));
+  });
+  const snapshot = () => page.evaluate(async mission_id => {
+    const { entities } = await window.__mockDaemon!.client.missionSnapshot({ mission_id, snapshot_id: null, cursor: null });
+    return entities.find(e => e.kind === "mission")!.value;
+  }, id);
+  const review = page.getByTestId("result-review");
+  if (!await review.isVisible()) await page.getByTestId("toggle-result").press("Enter");
+  const boxes = review.getByTestId("human-confirmations").getByRole("checkbox");
+  await expect(boxes).toHaveCount(2);
+  for (const box of await boxes.all()) await box.press("Space");
+  await review.getByTestId("accept-button").press("Enter");
+  await expect(review.getByTestId("accept-confirm-cancel")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  const ok = review.getByTestId("accept-confirm-ok");
+  await expect(ok).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(ok).toBeDisabled();
+  await rejectFirst.evaluate(fail => fail());
+
+  await expect(review.getByRole("alert")).toBeInViewport({ ratio: 1 });
+  await expect(ok).toBeFocused();
+  await expect(ok).toBeInViewport({ ratio: 1 });
+  for (const box of await boxes.all()) await expect(box).toBeChecked();
+  expect(await snapshot()).toMatchObject({ phase: "awaiting_acceptance", accepted_at: null });
+  await page.keyboard.press("Enter");
+  await expect(review.getByTestId("result-status")).toHaveText("확정됨");
+  await expect(review.getByRole("alert")).toHaveCount(0);
+  expect(await snapshot()).toMatchObject({
+    state: "completed", phase: "done", candidate_id: candidateId, accepted_at: expect.any(String),
+  });
+});
+
+test("결과 확정을 연속 클릭하고 응답이 유실돼도 확정 이벤트와 완료 안내만 남는다", async ({ page }) => {
+  const id = await seedAndOpen(page, { agents: 2 });
+  await harnessStageForAcceptance(page, id);
+  const probe = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const accept = client.missionAccept.bind(client);
+    let calls = 0;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    client.missionAccept = async params => {
+      calls++;
+      await pending;
+      await accept(params);
+      throw new Error("response lost");
+    };
+    return { release, calls: () => calls };
+  });
+  const review = page.getByTestId("result-review");
+  await expect(review).toBeVisible();
+  await checkAll(review.getByTestId("human-confirmations"));
+  await review.getByTestId("accept-button").click();
+  const ok = review.getByTestId("accept-confirm-ok");
+  await ok.dblclick();
+  await expect(ok).toBeDisabled();
+  await probe.evaluate(p => p.release());
+  await expect(review.getByTestId("result-status")).toHaveText("확정됨");
+  await expect(ok).toHaveCount(0);
+  expect(await probe.evaluate(p => p.calls())).toBe(1);
+  const events = await page.evaluate(mission_id =>
+    window.__mockDaemon!.client.missionEvents({ mission_id, after_seq: "0", limit: 200 }), id);
+  expect(events.events.filter(event => event.type === "accepted")).toHaveLength(1);
+  await expect(review.getByRole("alert")).toHaveCount(0);
 });

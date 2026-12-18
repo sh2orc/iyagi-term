@@ -18,9 +18,9 @@ use term_contracts::mission::rpc::{
     InstallationStatus, MissionControlAction, MissionControlParams, MissionCreateParams,
     MissionEventsParams, MissionEventsResult, MissionListParams, MissionListResult,
     MissionMessageParams, MissionRequestGetParams, MissionRequestGetResult, MissionRequestState,
-    MissionSnapshotParams, ProbeModel, RuntimeDetectResult, TemplateListParams, TemplateListResult,
-    TemplateSaveParams, TemplateSaveResult, VerificationListParams, VerificationListResult,
-    VerificationSaveParams, VerificationSaveResult,
+    MissionSnapshotParams, ProbeModel, RepositoryInspectResult, RuntimeDetectResult,
+    TemplateListParams, TemplateListResult, TemplateSaveParams, TemplateSaveResult,
+    VerificationListParams, VerificationListResult, VerificationSaveParams, VerificationSaveResult,
 };
 use term_contracts::mission::types::{
     BaseSnapshot, Binding, DecisionState, Entity, ExpectedOutput, Id, Mission, MissionEventType,
@@ -126,6 +126,7 @@ pub struct MissionService {
     pub(super) idle: super::actor::IdleHints,
     /// What the last gated dispatch pass held off the host (engine.rs `host_wait`).
     pub(crate) host_wait: std::sync::Mutex<Option<super::engine::HostWait>>,
+    pub(crate) host_queue: std::sync::Mutex<Vec<(Id, Id)>>,
     /// Deterministic commands the host refused at spawn, waiting inside their Run,
     /// by Exec id (verification_exec.rs `admitted`). No dispatch pass sees these.
     pub(crate) launch_waits:
@@ -174,6 +175,7 @@ impl MissionService {
             dispatch_cursor: std::sync::atomic::AtomicUsize::new(0),
             idle: Default::default(),
             host_wait: Default::default(),
+            host_queue: Default::default(),
             launch_waits: Default::default(),
             artifacts,
             snapshots: SnapshotCache::new(),
@@ -321,6 +323,31 @@ impl MissionService {
         result
     }
 
+    fn replay_request(
+        &self,
+        id: &Id,
+        method: &str,
+        canonical: &Value,
+    ) -> Result<Option<Handled>, MissionRpcError> {
+        let Some(stored) = self
+            .storage
+            .mission_request(id)
+            .map_err(Self::store_error)?
+        else {
+            return Ok(None);
+        };
+        if stored.method != method || stored.fingerprint != Self::fingerprint(method, canonical) {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::RequestConflict,
+                "request id already recorded with a different payload",
+            ));
+        }
+        Ok(Some(Handled {
+            result: serde_json::to_value(&stored.response).unwrap_or(Value::Null),
+            notify: None,
+        }))
+    }
+
     fn handle_request(
         &self,
         conn: &ConnectionId,
@@ -381,23 +408,8 @@ impl MissionService {
                 let request_id = Id::parse(request_id).map_err(|e| {
                     MissionRpcError::new(MissionErrorCode::InvalidArgument, e.to_string())
                 })?;
-                if let Some(stored) = self
-                    .storage
-                    .mission_request(&request_id)
-                    .map_err(Self::store_error)?
-                {
-                    if stored.method != method
-                        || stored.fingerprint != Self::fingerprint(method, &canonical)
-                    {
-                        return Err(MissionRpcError::new(
-                            MissionErrorCode::RequestConflict,
-                            "request id already recorded with a different payload",
-                        ));
-                    }
-                    return Ok(Handled {
-                        result: serde_json::to_value(&stored.response).unwrap_or(Value::Null),
-                        notify: None,
-                    });
+                if let Some(reply) = self.replay_request(&request_id, method, &canonical)? {
+                    return Ok(reply);
                 }
             }
         }
@@ -950,9 +962,17 @@ impl MissionService {
     }
 
     fn repository_inspect(&self, params: &Value) -> Result<Handled, MissionRpcError> {
-        use term_contracts::mission::rpc::{RepositoryInspectParams, RepositoryInspectResult};
-        let params: RepositoryInspectParams = Self::parse(params)?;
-        let identity = crate::workspace::repository_identity(std::path::Path::new(&params.path))
+        let params: term_contracts::mission::rpc::RepositoryInspectParams = Self::parse(params)?;
+        Ok(serde_json::to_value(self.inspect_repository(&params.path)?)
+            .expect("repository result")
+            .into())
+    }
+
+    pub(super) fn inspect_repository(
+        &self,
+        path: &str,
+    ) -> Result<RepositoryInspectResult, MissionRpcError> {
+        let identity = crate::workspace::repository_identity(std::path::Path::new(path))
             .map_err(Self::git_user_error)?;
         let canonical = identity.canonical_path.to_str().ok_or_else(|| {
             MissionRpcError::new(
@@ -962,7 +982,7 @@ impl MissionService {
         })?;
         let dirty = crate::workspace::git::status_entries(&identity.canonical_path)
             .map_err(Self::git_user_error)?;
-        let result = RepositoryInspectResult {
+        Ok(RepositoryInspectResult {
             repository_id: self.register_repository(canonical)?,
             canonical_path: canonical.into(),
             head_oid: identity.head_oid,
@@ -970,10 +990,7 @@ impl MissionService {
             dirty_paths: dirty.into_iter().take(20).map(|(_, path)| path).collect(),
             verification_supported: super::verification_isolation::Isolation::require_supported()
                 .is_ok(),
-        };
-        Ok(serde_json::to_value(result)
-            .expect("repository result")
-            .into())
+        })
     }
 
     /// Repository checks on user input (inspect/start) keep INVALID_ARGUMENT
@@ -1059,6 +1076,15 @@ impl MissionService {
         let snapshot = super::workflow::load_entities(&self.storage, &params.mission_id)?;
         let mut mission = snapshot.mission;
         if !super::timing::revision_accepts(&mission, params.expected_revision.get()) {
+            // Another copy may have committed between the replay check and this snapshot.
+            if params.action == MissionControlAction::Cancel {
+                let canonical = serde_json::to_value(&params).unwrap_or(Value::Null);
+                if let Some(reply) =
+                    self.replay_request(&params.request_id, methods::MISSION_CONTROL, &canonical)?
+                {
+                    return Ok(reply);
+                }
+            }
             return Err(Self::store_error(MissionStoreError::RevisionConflict {
                 expected_revision: params.expected_revision.get(),
                 current_revision: mission.revision.get(),
@@ -1248,6 +1274,7 @@ impl MissionService {
                 .iter()
                 .map(|value| self.observed_binding(value))
                 .collect::<Result<_, _>>()?;
+            let mut checked_programs = std::collections::HashSet::new();
             for role in &mission.role_bindings {
                 if let Some(binding) = bindings
                     .iter()
@@ -1259,6 +1286,27 @@ impl MissionService {
                         return Err(Self::with_reason(
                             MissionRpcError::new(MissionErrorCode::InvalidArgument, reason),
                             "resource_policy",
+                        ));
+                    }
+                    // A saved probe can outlive the CLI. Reject a missing entry point
+                    // before committing Start; the actor still verifies identity and
+                    // version immediately before each launch.
+                    let program = std::path::Path::new(&binding.program);
+                    if binding.runtime != RuntimeKind::Fake
+                        && binding.enabled
+                        && checked_programs.insert(program)
+                        && (!program.is_absolute()
+                            || !crate::agent_runtime::detection::is_executable_file(program))
+                    {
+                        return Err(Self::with_reason(
+                            MissionRpcError::new(
+                                MissionErrorCode::ModelUnavailable,
+                                format!(
+                                    "{:?} CLI for {:?} is missing or not executable. Check the CLI installation, executable path and permissions in AI mission settings.",
+                                    binding.runtime, role.role
+                                ),
+                            ),
+                            "cli_unavailable",
                         ));
                     }
                     self.require_binding_capability(
@@ -1388,6 +1436,12 @@ impl MissionService {
             outbox,
             adopt: vec![],
         })?;
+        // Storage also deduplicates requests that raced past both reads.
+        if applied.replayed && action == MissionAction::Cancel {
+            return Ok(serde_json::to_value(&applied.result)
+                .unwrap_or(Value::Null)
+                .into());
+        }
         Ok(Self::mutation_handled(&applied))
     }
 
@@ -1868,6 +1922,7 @@ impl MissionService {
                 let model_id = proven_model_id
                     .map(str::to_owned)
                     .or_else(|| facts.configured_model_id.clone())
+                    .or_else(|| (facts.runtime == RuntimeKind::Gemini).then(|| "auto".to_owned()))
                     .unwrap_or_default();
                 (suggested_provider_id, proven_model_id, model_id)
             })

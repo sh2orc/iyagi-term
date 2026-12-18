@@ -185,6 +185,8 @@ function measureCharHeightEm(fontFamily: string): number | null {
   try {
     const height = span.getBoundingClientRect().height;
     return height > 0 ? height / LINE_HEIGHT_PROBE_PX : null;
+  } catch {
+    return null;
   } finally {
     span.remove();
   }

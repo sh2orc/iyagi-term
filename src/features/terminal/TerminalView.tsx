@@ -9,6 +9,7 @@
 
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { useController } from "../../app/controllerContext";
+import { refocusActiveTerminal } from "../../app/focusTerminal";
 import { NewOutputButton } from "./NewOutputButton";
 import { copyOnSelectFailedMessage, copySelectionOnRelease } from "./copyOnSelect";
 import "@xterm/xterm/css/xterm.css";
@@ -18,6 +19,8 @@ const usePrePaintEffect = typeof window === "undefined" ? useEffect : useLayoutE
 export function TerminalView(props: { viewId: string }): JSX.Element {
   const { viewId } = props;
   const controller = useController();
+  const pending = controller.registry.prepareTerminal?.();
+  if (pending) throw pending;
   const hostRef = useRef<HTMLDivElement>(null);
   const pendingCopyCleanup = useRef<(() => void) | null>(null);
 
@@ -28,6 +31,8 @@ export function TerminalView(props: { viewId: string }): JSX.Element {
     if (!host) return;
     const entry = controller.registry.acquire(viewId);
     entry.mount(host);
+    // 첫 import를 기다리는 동안 탭 전환의 초점 복구가 이미 끝났을 수 있다.
+    if (document.activeElement === document.body) refocusActiveTerminal(controller);
     return () => {
       pendingCopyCleanup.current?.();
       pendingCopyCleanup.current = null;
@@ -42,6 +47,8 @@ export function TerminalView(props: { viewId: string }): JSX.Element {
         className="terminal-view"
         ref={hostRef}
         onMouseDown={(event) => {
+          // 왼쪽 버튼을 누른 채 다른 버튼을 눌러도 진행 중인 선택의 복사 대기를 유지한다.
+          if (event.button !== 0 && (event.buttons & 1) !== 0) return;
           pendingCopyCleanup.current?.();
           pendingCopyCleanup.current = copySelectionOnRelease(
             event,

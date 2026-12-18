@@ -17,7 +17,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { RpcClientError } from "../daemon/client";
-import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
+import { lastTransportStatus, subscribeTransportStatus, type TransportObservation } from "../daemon/transportFeed";
 import { getMissionClient } from "./clientAccess";
 
 export type MissionConnectionStatus = "unknown" | "connected" | "disconnected";
@@ -44,6 +44,12 @@ let unsubscribe: (() => void) | null = null;
 let checkingClient: ReturnType<typeof getMissionClient> = null;
 let checkSequence = 0;
 let observationRevision = 0;
+let lastAppliedFeed: TransportObservation | null = null;
+
+function applyFeed(observation: TransportObservation): void {
+  lastAppliedFeed = observation;
+  applyConnection(observation.connected ? "connected" : "disconnected", observation.generation);
+}
 
 /** 연결 상태를 한 번 읽는다(동기화 오류가 연결 문제처럼 보일 때도 즉시 부른다). */
 export async function checkMissionConnection(): Promise<void> {
@@ -91,11 +97,10 @@ export function useMissionConnection(): { status: MissionConnectionStatus; recon
     users += 1;
     if (users === 1) {
       const last = lastTransportStatus();
-      if (last) applyConnection(last.connected ? "connected" : "disconnected", last.generation);
-      else void checkMissionConnection();
-      unsubscribe = subscribeTransportStatus((observation) =>
-        applyConnection(observation.connected ? "connected" : "disconnected", observation.generation),
-      );
+      // 이미 반영한 관찰을 재생하면 그 뒤 직접 확인한 연결 상태를 덮어쓴다.
+      if (!last) void checkMissionConnection();
+      else if (last !== lastAppliedFeed) applyFeed(last);
+      unsubscribe = subscribeTransportStatus(applyFeed);
     }
     return () => {
       users -= 1;
@@ -152,5 +157,6 @@ export function syncErrorCause(error: string): unknown {
 
 /** 시험 전용 초기화. */
 export function resetMissionConnectionForTests(): void {
+  lastAppliedFeed = null;
   useMissionConnectionStore.setState({ status: "unknown", generation: null, reconnects: 0 });
 }

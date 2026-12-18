@@ -22,6 +22,21 @@ async function insideModal(modal: Locator, part: Locator): Promise<boolean> {
 }
 
 for (const language of ["ko", "en"] as const) {
+  test(`종료 확인 중 창을 640×260으로 줄여도 취소와 두 선택지가 보인다 (${language})`, async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 400 });
+    const modal = await openQuit(page, language);
+    const cancel = modal.locator(".quit-cancel");
+    await expect(cancel).toBeFocused();
+    await page.setViewportSize({ width: 640, height: 260 });
+    expect(await insideModal(modal, cancel)).toBe(true);
+    for (const part of await modal.locator(".quit-count, #quit-title, .quit-choice, .quit-remember").all()) {
+      await expect(part).toBeInViewport({ ratio: 1 });
+    }
+    expect(await modal.evaluate(m => m.scrollWidth - m.clientWidth)).toBe(0);
+    expect(await modal.evaluate(m => m.scrollHeight - m.clientHeight)).toBe(0);
+    await expect(cancel).toBeFocused();
+  });
+
   for (const height of [320, 400, 480]) {
     test(`낮은 창(640×${height}, ${language}): 종료 확인이 스크롤 없이 실행 개수·제목·두 선택지·취소를 함께 보인다`, async ({ page }) => {
       await page.setViewportSize({ width: 640, height });

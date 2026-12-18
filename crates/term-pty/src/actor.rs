@@ -761,7 +761,12 @@ impl SessionActorHandle {
         owns_process: impl Fn(u32) -> bool + Send + Sync + 'static,
     ) -> Result<InputReply, ActorError> {
         self.write_process_input_with_progress(
-            input_id, data, expected, window, ownership, move |pid, _| owns_process(pid),
+            input_id,
+            data,
+            expected,
+            window,
+            ownership,
+            move |pid, _| owns_process(pid),
         )
     }
 
@@ -843,7 +848,13 @@ impl SessionActorHandle {
         ownership: G,
     ) -> Result<InputReply, ActorError> {
         let mut dedup = self.shared.dedup.lock().unwrap_or_else(|p| p.into_inner());
-        if let DedupBegin::Replay(outcome) = dedup.begin_guarded(input_id) {
+        // Only summary.draft_send uses an output guard without an input
+        // revision. Process and reviewed insertions retain their rolling ring.
+        let begin = match revision {
+            None => dedup.begin_draft(input_id)?,
+            Some(_) => dedup.begin_guarded(input_id),
+        };
+        if let DedupBegin::Replay(outcome) = begin {
             return Ok(InputReply::Replayed { outcome });
         }
         if let Err(e) = self.refuse_if_stalled() {
@@ -1263,8 +1274,7 @@ pub fn start(
                     },
                 };
                 let mut dedup = writer_dedup.lock().unwrap_or_else(|p| p.into_inner());
-                // Review-gated chunks live in the guarded ring, ordinary
-                // keystrokes in the ordinary one (see `InputDedup`).
+                // Guarded completions update the draft table or the guarded ring.
                 match (&chunk.guard, outcome) {
                     (Some(_), InputOutcome::Accepted(n)) => {
                         dedup.complete_guarded(&chunk.input_id, n)

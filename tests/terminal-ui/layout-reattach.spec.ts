@@ -26,9 +26,14 @@ test("reattach an unplaced terminal in a new tab using the keyboard", async ({ p
   });
   await expect(item).toHaveAttribute("data-layout-roster-session", original.session);
   const open = item.getByRole("button");
+  await page.setViewportSize({ width: 640, height: 400 });
   await page.getByRole("searchbox").focus();
   await page.keyboard.press("Tab");
   await expect(open).toBeFocused();
+  await expect(open).toBeInViewport({ ratio: 1 });
+  const meta = item.locator(".layout-roster-meta");
+  await expect(meta).toBeInViewport({ ratio: 1 });
+  expect(await meta.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   await page.keyboard.press("Enter");
 
   await expect(live).toBeVisible();

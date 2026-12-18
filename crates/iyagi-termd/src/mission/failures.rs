@@ -257,10 +257,21 @@ impl MissionService {
                 {
                     continue;
                 }
-                let question = workflow::store_artifact(&self.artifacts, &mission.id, "text/plain",
-                    format!("Task '{}' failed ({:?}). The previous execution has ended. Inspect its retained result and fix configuration or input before retrying. Retrying creates a new Run within the task attempt budget; unknown messages are not replayed. Independent tasks can continue.", task.title, run.failure_code).as_bytes())?;
+                let retry_allowed =
+                    attempts_spent(task, &snapshot.runs) < mission.policy.max_attempts_per_task;
+                let guidance = if retry_allowed {
+                    "Inspect its retained result and fix configuration or input before retrying. Retrying creates a new Run within the task attempt budget; unknown messages are not replayed."
+                } else {
+                    "The task attempt limit has been reached. Inspect the retained result. To retry, raise the limit if policy allows. You can also end the mission as failed."
+                };
+                let question = workflow::store_artifact(
+                    &self.artifacts,
+                    &mission.id,
+                    "text/plain",
+                    format!("Task '{}' failed ({:?}). The previous execution has ended. {guidance} Independent tasks can continue.", task.title, run.failure_code).as_bytes(),
+                )?;
                 let mut options = vec![];
-                if attempts_spent(task, &snapshot.runs) < mission.policy.max_attempts_per_task {
+                if retry_allowed {
                     options.push(DecisionOption {
                         id: RETRY_FAILED_TASK.into(),
                         label: "Retry after fixing the cause".into(),

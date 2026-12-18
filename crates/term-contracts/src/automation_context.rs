@@ -3,6 +3,15 @@ use crate::ids::{AutomationId, SessionId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Explicitly selected local editor snapshot, never a path to open on disk.
+#[derive(Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct ContextEditorFile {
+    pub name: String,
+    pub text: String,
+}
+
 #[derive(Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -18,6 +27,9 @@ pub enum AutomationContextRequest {
         output: bool,
         documents: Vec<String>,
         files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        editor: Option<ContextEditorFile>,
         input_rate: f64,
         output_rate: f64,
     },
@@ -129,6 +141,7 @@ fn approval_cannot_substitute_sources_messages_or_provider() {
     for raw in [
         r#"{"action":"approve","ticket":"one","output":true}"#,
         r#"{"action":"approve","ticket":"one","messages":[]}"#,
+        r#"{"action":"approve","ticket":"one","editor":{"name":"a.txt","text":"new"}}"#,
         r#"{"action":"approve","ticket":"one","base_url":"https://example.org"}"#,
         r#"{"action":"approve"}"#,
         r#"{"action":"preview","session_id":"unknown"}"#,

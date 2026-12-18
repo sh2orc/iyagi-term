@@ -12,7 +12,8 @@
   gap: 6px;
   margin-bottom: 10px;
 }
-.library-pins { margin: 8px 0 0; }
+/* 긴 고정 항목이 여러 줄이어도 아래 명령 목록에 공간을 남긴다. */
+.library-pins { margin: 8px 0 0; max-height: 25dvh; overflow-y: auto; flex: none; }
 .modal[data-kind="palette"] :is(button, input, textarea) {
   box-sizing: border-box;
   min-width: 0;
@@ -86,6 +87,12 @@ dialog.mobile-library[data-kind="palette"] {
   overflow: auto;
 }
 dialog.mobile-library::backdrop { background: rgb(0 0 0 / 55%); }
+dialog.modal.mobile-library[data-kind="palette"] > button,
+dialog.modal.mobile-library .library-editor button,
+dialog.mobile-library .command-palette :is(button, .palette-input) {
+  min-width: 44px;
+  min-height: 44px;
+}
 dialog.mobile-library > button { align-self: flex-end; margin-bottom: 6px; }
 /* 화면 키보드가 떠도 한 행은 남겨 대화상자를 스크롤해 선택할 수 있게 한다. */
 .mobile-library .library-list:has([role="option"]) { min-height: 66px; }

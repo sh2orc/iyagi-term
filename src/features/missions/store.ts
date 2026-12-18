@@ -38,6 +38,8 @@ export interface MissionSyncClient {
 }
 
 export interface MissionSyncStatus {
+  /** 실제 상세 조회 전에는 미정, 첫 스냅샷을 적용한 뒤에는 갱신 중에도 true. */
+  hasSnapshot?: boolean;
   /** 적용 완료된 snapshot의 watermark(U64 wire string). */
   atSeq: string;
   revision: string;
@@ -66,7 +68,7 @@ export interface MissionStoreState {
   listError: string | null;
 
   /** mission.snapshot pagination을 모두 모아 원자 적용한다. 만료되면 처음부터 다시. */
-  syncMission(missionId: string): Promise<void>;
+  syncMission(missionId: string, reason?: "reconnect"): Promise<void>;
   /** mission.changed hint — atSeq보다 새로울 때만 dirty를 켠다. */
   applyEventHint(missionId: string, latestSeq: string): void;
   /** mission.list pagination(보관 제외) — missions map에 upsert. */
@@ -108,7 +110,7 @@ let syncGeneration = 0;
 /** 개발 화면에서 데이터를 초기화해도 현재 연결의 변경 알림은 계속 받는다. */
 let snapshotReset = 0;
 /** mission별 진행 중 sync — 중복 호출은 같은 약속으로 합친다. */
-const inFlight = new Map<string, { generation: number; task: Promise<void> }>();
+const inFlight = new Map<string, { generation: number; task: Promise<void>; invalidate: () => void }>();
 /** 연결 해제로 중단된 조회는 다음 연결에서 다시 읽는다. */
 const retryOnConnect = new Set<string>();
 /** 진행 중인 요약 갱신(하나만). */
@@ -116,8 +118,14 @@ let summaryInFlight: Promise<boolean> | null = null;
 /** 요약 갱신이 진행 중일 때 새 요청이 왔다 — 끝나면 한 번 더 읽는다. */
 let summaryAgain = false;
 
+// 관제 목록과 백그라운드 요약은 별도로 조회한다. 같은 버전의 응답은 조회 시작 순서로 구분한다.
+let listSequence = 0;
+const listOrder = new WeakMap<readonly Mission[], number>();
+const appliedOrder = new WeakMap<Mission, number>();
+
 async function collectListPages(client: Pick<MissionSyncClient, "missionList">, archived: boolean): Promise<Mission[]> {
   const items: Mission[] = [];
+  listOrder.set(items, ++listSequence);
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   do {
@@ -135,9 +143,18 @@ async function collectListPages(client: Pick<MissionSyncClient, "missionList">, 
 /** 목록 요약을 missions map에 넣는다 — 더 새로운 snapshot mission은 지킨다. 바뀐 것이 없으면 상태도 그대로. */
 function upsertSummaries(state: MissionStoreState, items: readonly Mission[]): Record<string, Mission> {
   let missions = state.missions;
+  const order = listOrder.get(items) ?? ++listSequence;
   for (const mission of items) {
-    const next = newerMission(missions[mission.id], mission);
-    if (next === missions[mission.id]) continue;
+    const current = missions[mission.id];
+    if (current?.revision === mission.revision && (appliedOrder.get(current) ?? 0) > order) continue;
+    const next = newerMission(current, mission);
+    // 전체 목록을 다시 받으면 모든 요약이 새 객체다. 같은 버전도 내용이 달라질 수 있다.
+    if (current && current.revision === mission.revision && sameSnapshotValue(current, mission)) {
+      appliedOrder.set(current, order);
+      continue;
+    }
+    if (next === current) continue;
+    appliedOrder.set(next, order);
     if (missions === state.missions) missions = { ...state.missions };
     missions[mission.id] = next;
   }
@@ -158,13 +175,18 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
   listLoading: false,
   listError: null,
 
-  syncMission: (missionId) => {
+  syncMission: (missionId, reason) => {
     const generation = syncGeneration;
     const running = inFlight.get(missionId);
-    if (running?.generation === generation) return running.task;
+    if (running?.generation === generation) {
+      if (reason !== "reconnect") return running.task;
+      // 같은 client의 전송 연결만 교체되면 이전 응답도 뒤늦게 성공할 수 있다.
+      running.invalidate();
+    }
+    let valid = true;
     const client = syncClient;
     const resetAtStart = snapshotReset;
-    const current = () => syncGeneration === generation && syncClient === client && snapshotReset === resetAtStart;
+    const current = () => valid && syncGeneration === generation && syncClient === client && snapshotReset === resetAtStart;
     const hintAtStart = get().sync[missionId]?.hintSeq ?? null;
     const task = (async (): Promise<void> => {
       if (!client) {
@@ -177,6 +199,7 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
           [missionId]: {
             atSeq: s.sync[missionId]?.atSeq ?? "0",
             revision: s.sync[missionId]?.revision ?? "0",
+            hasSnapshot: s.sync[missionId]?.hasSnapshot ?? false,
             loading: true,
             error: null,
             dirty: s.sync[missionId]?.dirty ?? false,
@@ -185,9 +208,16 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
         },
       }));
       try {
-        const pages = await collectSnapshotPages(client, missionId, current);
-        if (!current()) return;
-        applySnapshotPages(set, get, missionId, pages);
+        // 조회 중 목록이 앞서면 이전 결정·실행까지 섞이지 않도록 상세 전체를 한 번만 다시 읽는다.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const pages = await collectSnapshotPages(client, missionId, current);
+          if (!current()) return;
+          const latest = get().missions[missionId];
+          if (latest && BigInt(pages[0].revision) < BigInt(latest.revision)) continue;
+          applySnapshotPages(set, get, missionId, pages);
+          return;
+        }
+        throw new Error(t("missions.error.code.snapshotExpired"));
       } catch (error) {
         if (!current()) return;
         const message =
@@ -206,14 +236,14 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
     })().finally(() => {
       if (inFlight.get(missionId)?.task !== task) return;
       inFlight.delete(missionId);
-      // 조회 중 도착했고 응답에 아직 없는 변경만 모아 다시 읽는다.
+      // 조회가 실패해도 그 사이 도착한 더 새 알림은 한 번 모아 다시 읽는다.
       // 응답이 같은 힌트에 계속 못 미쳐도 새 이벤트 없이 반복하지 않는다.
       const status = get().sync[missionId];
-      if (client && current() && status?.dirty && status.error === null && status.hintSeq !== hintAtStart) {
+      if (client && current() && status?.dirty && status.hintSeq !== hintAtStart) {
         void get().syncMission(missionId);
       }
     });
-    inFlight.set(missionId, { generation, task });
+    inFlight.set(missionId, { generation, task, invalidate: () => { valid = false; } });
     return task;
   },
 
@@ -319,8 +349,9 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
             });
             ok = true;
           } catch {
-            // 배지 요약은 조용한 신호다 — 실패는 다음 힌트·탭 열기가 다시 채운다(실패 뒤 연달아 재시도하지 않는다).
-            return false;
+            // 조회 중 도착한 후속 알림은 처리하되, 새 요청 없이 실패만으로 재시도하지 않는다.
+            if (syncClient !== client) return false;
+            ok = false;
           }
         } while (summaryAgain);
         return ok;
@@ -339,6 +370,7 @@ function syncErrorStatus(previous: MissionSyncStatus | undefined, message: strin
   return {
     atSeq: previous?.atSeq ?? "0",
     revision: previous?.revision ?? "0",
+    hasSnapshot: previous?.hasSnapshot,
     loading: false,
     error: message,
     dirty: previous?.dirty ?? false,
@@ -351,7 +383,7 @@ function syncErrorStatus(previous: MissionSyncStatus | undefined, message: strin
  * SNAPSHOT_EXPIRED로 실패하는데, 그때는 커서를 버리고 새 materialize부터
  * 처음부터 다시 모은다 — 부분 페이지를 적용하지 않는다.
  */
-async function collectSnapshotPages(
+export async function collectSnapshotPages(
   client: MissionSyncClient,
   missionId: string,
   current: () => boolean = () => true,
@@ -403,9 +435,8 @@ function sameSnapshotValue(a: unknown, b: unknown): boolean {
   return true;
 }
 
-// 대화 카드는 메시지와 연결된 실행을 함께 구독한다. IPC가 매번 새 객체를
-// 보내도 두 값이 그대로라면 다른 메시지의 전달 상태 갱신에 다시 그리지 않는다.
-function reuseUnchanged<T extends Message | Run>(previous: Record<string, T>, incoming: T): T {
+// IPC가 매번 새 객체를 보내도 내용이 같은 작업 행과 대화 카드는 다시 그리지 않는다.
+function reuseUnchanged<T extends Message | Run | Task>(previous: Record<string, T>, incoming: T): T {
   const current = previous[incoming.id];
   return sameSnapshotValue(current, incoming) ? current : incoming;
 }
@@ -418,7 +449,7 @@ function applySnapshotPages(
   pages: SnapshotPage[],
 ): void {
   const state = get();
-  const missions = { ...state.missions };
+  let mission: Mission | undefined;
   const tasks: Record<string, Task> = {};
   const runs: Record<string, Run> = {};
   const execs: Record<string, ExecRecord> = {};
@@ -458,9 +489,9 @@ function applySnapshotPages(
       // 화면만 빈 채로 굳는다(할 일 0·실행 0·결정 0). 태그 문자열은 EntityKind와 같다.
       switch (entity.kind) {
         case "mission":
-          if (entity.value.id === missionId) missions[entity.value.id] = entity.value;
+          if (entity.value.id === missionId) mission = entity.value;
           break;
-        case "task": tasks[entity.value.id] = entity.value; break;
+        case "task": tasks[entity.value.id] = reuseUnchanged(state.tasks, entity.value); break;
         case "run": runs[entity.value.id] = reuseUnchanged(state.runs, entity.value); break;
         case "exec": execs[entity.value.id] = entity.value; break;
         case "decision": decisions[entity.value.id] = entity.value; break;
@@ -472,12 +503,13 @@ function applySnapshotPages(
       }
     }
   }
+  if (!mission) throw new Error("Mission snapshot missing requested mission");
   const last = pages[pages.length - 1];
   const previous = state.sync[missionId];
   const at = BigInt(last.at_seq);
   const hintSeq = previous?.hintSeq !== null && previous?.hintSeq !== undefined ? BigInt(previous.hintSeq) : at;
   set({
-    missions,
+    missions: { ...state.missions, [missionId]: mission },
     tasks,
     runs,
     execs,
@@ -491,6 +523,7 @@ function applySnapshotPages(
       [missionId]: {
         atSeq: last.at_seq,
         revision: last.revision,
+        hasSnapshot: true,
         loading: false,
         error: null,
         dirty: hintSeq > at,
@@ -498,6 +531,17 @@ function applySnapshotPages(
       },
     },
   });
+}
+
+/** 제어 응답과 변경 알림이 같은 순번이면 한 번만 읽는다. 탭이 닫혀도 관제에 반영한다. */
+export function syncMissionFromHint(missionId: string, latestSeq: string): Promise<void> | undefined {
+  useMissionStore.getState().applyEventHint(missionId, latestSeq);
+  const { sync, syncMission } = useMissionStore.getState();
+  const status = sync[missionId];
+  if (!status?.dirty) return;
+  if (!status.loading) return syncMission(missionId);
+  // 먼저 시작한 조회가 힌트에 못 미치면 finally에서 시작한 후속 조회까지 기다린다.
+  return inFlight.get(missionId)?.task.then(() => inFlight.get(missionId)?.task);
 }
 
 /**
@@ -518,11 +562,20 @@ export function startMissionSync(client: MissionSyncClient): () => void {
   let stopped = false;
   let summaryTimer: ReturnType<typeof setTimeout> | null = null;
   // 요약 갱신 예약: 창 안의 여러 힌트는 한 번의 mission.list로 합친다.
-  const scheduleSummaryRefresh = (delay: number): void => {
-    if (stopped || syncGeneration !== generation || summaryTimer !== null) return;
+  let hasChangeHint = false;
+  const scheduleSummaryRefresh = (delay: number, changed = false): void => {
+    if (stopped || syncGeneration !== generation) return;
+    hasChangeHint ||= changed;
+    if (summaryTimer !== null) return;
     summaryTimer = setTimeout(() => {
       summaryTimer = null;
-      if (!stopped && syncGeneration === generation) void useMissionStore.getState().refreshSummaries();
+      if (stopped || syncGeneration !== generation) return;
+      const retryOnFailure = hasChangeHint;
+      hasChangeHint = false;
+      void useMissionStore.getState().refreshSummaries().then(ok => {
+        // 종료 알림 뒤에는 다음 변경이 없을 수 있어 한 번만 다시 조회한다.
+        if (!ok && retryOnFailure) scheduleSummaryRefresh(SUMMARY_REFRESH_DELAY_MS);
+      });
     }, delay);
   };
   // 앱 시작(데몬 연결 후): 저장된 mission 탭은 snapshot을 뽑기 전이라 제목·배지가 비어 있다 —
@@ -539,17 +592,12 @@ export function startMissionSync(client: MissionSyncClient): () => void {
   const subscription = client.events.subscribe((event) => {
     if (stopped || syncGeneration !== generation) return;
     if (event.kind === "mission.changed") {
-      const store = useMissionStore.getState();
-      store.applyEventHint(event.payload.mission_id, event.payload.latest_seq);
-      const status = useMissionStore.getState().sync[event.payload.mission_id];
-      if (!status) {
+      if (!useMissionStore.getState().sync[event.payload.mission_id]) {
         // 동기화 기록이 없는 작업(백그라운드 탭·탭 없는 작업): 전체 snapshot 대신 목록 요약만 갱신한다.
-        scheduleSummaryRefresh(SUMMARY_REFRESH_DELAY_MS);
+        scheduleSummaryRefresh(SUMMARY_REFRESH_DELAY_MS, true);
         return;
       }
-      if (status.dirty && !status.loading) {
-        void useMissionStore.getState().syncMission(event.payload.mission_id);
-      }
+      syncMissionFromHint(event.payload.mission_id, event.payload.latest_seq);
     }
   });
   // 교체된 연결에서 진행 중이던 조회는 새 연결로 다시 시작한다.

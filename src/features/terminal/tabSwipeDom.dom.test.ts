@@ -210,6 +210,19 @@ describe("워크벤치 루트의 wheel 가로채기", () => {
     stop();
   });
 
+  it("손가락 종료 이벤트가 늦어도 뒤따르는 관성으로 탭을 또 넘기지 않는다", () => {
+    const { screen, cycle, stop } = harness({ sensitivity: "medium" });
+    wheel(screen, { deltaX: 90, at: 0, phase: "began" });
+    wheel(screen, { deltaX: 0, at: 300, phase: "ended" });
+    wheel(screen, { deltaX: 40, at: 316, momentumPhase: "began" });
+    wheel(screen, { deltaX: 45, at: 332, momentumPhase: "changed" });
+    expect(cycle.mock.calls).toEqual([["next"]]);
+
+    wheel(screen, { deltaX: -90, at: 348, phase: "began" });
+    expect(cycle.mock.calls).toEqual([["next"], ["prev"]]);
+    stop();
+  });
+
   it("WKWebView 위상(webkitPhase·webkitMomentumPhase)을 인식기로 전달한다", () => {
     // 실제 플릭 한 번: 손가락 감속 → 관성 램프업. 위상이 있으면 관성 중
     // 잠금이 풀리지 않아 탭은 정확히 하나만 넘는다(tabSwipe.ts).
@@ -245,6 +258,22 @@ describe("워크벤치 루트의 wheel 가로채기", () => {
     const event = wheel(tab, { deltaX: 300, at: 0 });
     expect(event.defaultPrevented).toBe(false);
     expect(cycle).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("탭 막대 스크롤의 관성이 터미널에 도달해도 새 스와이프 전에는 탭을 바꾸지 않는다", () => {
+    const { tab, screen, cycle, stop } = harness({ sensitivity: "medium" });
+    wheel(tab, { deltaX: 90, at: 0, phase: "began" });
+    wheel(tab, { deltaX: 12, at: 16, phase: "ended" });
+    wheel(screen, { deltaX: 40, at: 32, momentumPhase: "began" });
+    wheel(screen, { deltaX: 45, at: 48, momentumPhase: "changed" });
+    expect(cycle).not.toHaveBeenCalled();
+
+    // 터미널에서 시작한 짧은 플릭은 관성까지 합쳐 문턱을 넘을 수 있다.
+    wheel(screen, { deltaX: -50, at: 64, phase: "began" });
+    wheel(screen, { deltaX: -30, at: 80, momentumPhase: "began" });
+    expect(cycle).toHaveBeenCalledTimes(1);
+    expect(cycle).toHaveBeenCalledWith("prev");
     stop();
   });
 

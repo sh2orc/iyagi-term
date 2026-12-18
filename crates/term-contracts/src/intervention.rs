@@ -33,9 +33,9 @@ pub struct InterventionReport {
     /// 멱등 키(hook이 생성한 UUID 등). 빈 값은 거절.
     pub report_id: String,
     pub kind: InterventionKind,
-    /// 한 줄 제목(상한 200자).
+    /// 한 줄 제목(UTF-8 기준 최대 200바이트).
     pub title: String,
-    /// 근거·맥락(상한 2_000자, 없어도 된다).
+    /// 근거·맥락(UTF-8 기준 최대 2,000바이트, 없어도 된다).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// 알림이 속한 세션 단서(cwd·세션 id 후보). UI가 pane 연결에만 쓴다.
@@ -96,12 +96,15 @@ impl InterventionReport {
         if self.report_id.trim().is_empty() || self.report_id.len() > REPORT_ID_MAX {
             return Err("report_id must be 1..=128 non-space chars");
         }
-        if self.title.trim().is_empty() || self.title.len() > TITLE_MAX {
-            return Err("title must be 1..=200 non-space chars");
+        if self.title.trim().is_empty() {
+            return Err("title must not be blank");
+        }
+        if self.title.len() > TITLE_MAX {
+            return Err("title exceeds 200 UTF-8 bytes");
         }
         if let Some(detail) = &self.detail {
             if detail.len() > DETAIL_MAX {
-                return Err("detail exceeds 2000 chars");
+                return Err("detail exceeds 2000 UTF-8 bytes");
             }
         }
         if let Some(hint) = &self.session_hint {
@@ -211,6 +214,24 @@ mod tests {
         assert!(r.validate().is_err());
         r.notification_type = Some("quota_auto_resume_fired".into());
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn notification_text_errors_describe_utf8_byte_limits() {
+        let mut r = report();
+        r.kind = InterventionKind::Notification;
+        r.title = "한".repeat(66) + "ab";
+        r.detail = Some("글".repeat(666) + "ab");
+        assert_eq!(r.validate(), Ok(()));
+
+        r.title = "한".repeat(67);
+        assert_eq!(r.validate(), Err("title exceeds 200 UTF-8 bytes"));
+        r.title = "알림".into();
+        r.detail = Some("글".repeat(667));
+        assert_eq!(r.validate(), Err("detail exceeds 2000 UTF-8 bytes"));
+        r.detail = None;
+        r.title = "  ".into();
+        assert_eq!(r.validate(), Err("title must not be blank"));
     }
 
     #[test]

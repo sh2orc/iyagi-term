@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { createDraftStore, draftStorageMessage, useDraftStore } from "./draftStore";
+import { createDraftStore, draftSendGuard, draftStorageMessage, useDraftStore } from "./draftStore";
 import type { DraftEntry, DraftLoad, DraftPersistence } from "./draftPersistence";
 
 beforeEach(() => useDraftStore.setState({ drafts: {}, origins: {}, storage: "ready", lost: false }));
@@ -42,6 +42,32 @@ it("preserves edits per host and does not overwrite them with a newer suggestion
   expect(useDraftStore.getState().drafts["host-a:session"]).toBe("my unsent edit");
   store.clearIfUnchanged("host-a", "session", "my unsent edit");
   expect(useDraftStore.getState().origins["host-a:session"]).toBeUndefined();
+});
+
+it("invalidates an empty draft review after staging and clearing in that terminal only", () => {
+  const store = useDraftStore.getState();
+  const current = draftSendGuard("a", "s", "", undefined);
+  store.set("b", "s", "other");
+  store.set("b", "s", "");
+  expect(current()).toBe(true);
+  expect(store.stage("a", "s", "review", { sourceSeq: "1", updatedAtMs: 1 })).toBe(true);
+  store.clearIfUnchanged("a", "s", "review");
+  expect(current()).toBe(false);
+  expect(draftSendGuard("a", "s", "", undefined)()).toBe(true);
+});
+
+it("invalidates a pending send after editing back to the same text only in that terminal", () => {
+  const store = useDraftStore.getState();
+  const origin = { sourceSeq: "1", updatedAtMs: 1 };
+  store.stage("a", "s", "original", origin);
+  const current = draftSendGuard("a", "s", "original", origin);
+  store.set("b", "s", "other host");
+  store.set("a", "other", "other session");
+  expect(current()).toBe(true);
+  store.set("a", "s", "edited");
+  store.set("a", "s", "original");
+  expect(current()).toBe(false);
+  expect(draftSendGuard("a", "s", "original", origin)()).toBe(true);
 });
 
 it("recovers drafts and origins after restart and removes a sent draft", async () => {
@@ -88,6 +114,19 @@ it("keeps the draft in memory and retries a failed save until it is stored", asy
   expect(disk.records.get("h:s")?.entry?.text).toBe("keep me, edited");
 });
 
+it("waits for restoration and saves edits made during startup before quitting", async () => {
+  const disk = memoryDisk();
+  await disk.save("h:s", { text: "older edit" }, 1);
+  let restore!: (saved: DraftLoad) => void;
+  const load = new Promise<DraftLoad>((resolve) => { restore = resolve; });
+  const store = createDraftStore({ ...disk, load: () => load });
+  store.getState().set("h", "s", "last edit");
+  const quitting = store.flush(1_000);
+  restore(await disk.load());
+  expect(await quitting).toBe(true);
+  expect((await disk.load()).drafts["h:s"]).toBe("last edit");
+});
+
 it("flushes a pending save before quitting and reports what is still unsaved", async () => {
   const disk = memoryDisk();
   const store = createDraftStore(disk, { retryMs: { first: 60_000, max: 60_000 } });
@@ -100,6 +139,72 @@ it("flushes a pending save before quitting and reports what is still unsaved", a
   // The minute-long retry wait is skipped: quitting tries again at once.
   expect(await store.flush(50)).toBe(true);
   expect(disk.records.get("h:s")?.entry?.text).toBe("last words");
+});
+
+it("saves other sessions and removes sent drafts during retry backoff without a flush", async () => {
+  vi.useFakeTimers();
+  try {
+    const disk = memoryDisk();
+    await disk.save("h:sent", { text: "already sent" }, 1);
+    let attempts = 0;
+    const store = createDraftStore({
+      load: disk.load,
+      async save(key, entry, at) {
+        if (key === "h:large" && ++attempts === 1) throw new Error("quota exceeded");
+        await disk.save(key, entry, at);
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    store.getState().set("h", "large", "retry later");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.getState().storage).toBe("error");
+
+    store.getState().set("other", "large", "new edit");
+    store.getState().clearIfUnchanged("h", "sent", "already sent");
+    await vi.advanceTimersByTimeAsync(999);
+    expect((await disk.load()).drafts).toEqual({ "other:large": "new edit" });
+    expect(attempts).toBe(1);
+    expect(store.getState().storage).toBe("error");
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempts).toBe(2);
+    expect(store.getState().storage).toBe("ready");
+    expect((await disk.load()).drafts).toEqual({ "other:large": "new edit", "h:large": "retry later" });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps independent retry deadlines and saves the latest edit when each retry runs", async () => {
+  vi.useFakeTimers();
+  try {
+    const disk = memoryDisk();
+    const failed = new Set<string>();
+    const store = createDraftStore({
+      load: disk.load,
+      async save(key, entry, at) {
+        if (!failed.has(key)) {
+          failed.add(key);
+          throw new Error("temporary failure");
+        }
+        await disk.save(key, entry, at);
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    store.getState().set("h", "a", "first");
+    await vi.advanceTimersByTimeAsync(500);
+    store.getState().set("h", "b", "second");
+    await vi.advanceTimersByTimeAsync(0);
+    store.getState().set("h", "b", "revised");
+    await vi.advanceTimersByTimeAsync(500);
+    expect((await disk.load()).drafts).toEqual({ "h:a": "first" });
+    expect(store.getState().storage).toBe("error");
+    await vi.advanceTimersByTimeAsync(500);
+    expect((await disk.load()).drafts).toEqual({ "h:a": "first", "h:b": "revised" });
+    expect(store.getState().storage).toBe("ready");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("a quota failure for one draft does not lose other edits or restore sent drafts", async () => {

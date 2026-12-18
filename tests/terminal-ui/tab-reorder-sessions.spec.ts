@@ -3,7 +3,8 @@ import type { WorkbenchState } from "../../src/store/workbenchStore";
 import { prepare } from "../mission-ui/helpers";
 
 test("탭을 양방향으로 끌어도 선택과 각 탭의 세션이 유지된다", async ({ page }) => {
-  await page.setViewportSize({ width: 1200, height: 850 });
+  // 가로 스크롤 없이 세 탭의 양 끝을 모두 드래그 대상으로 쓸 수 있게 한다.
+  await page.setViewportSize({ width: 1600, height: 850 });
   await prepare(page);
   const live = page.locator('.pane-body[data-phase="live"]:visible');
   const tabs = page.locator('.tab-bar [role="tab"]');
@@ -37,6 +38,7 @@ test("탭을 양방향으로 끌어도 선택과 각 탭의 세션이 유지된�
   const drag = async (from: number, to: number, order: string[]) => {
     // WebKit의 가로 스크롤 막대와 겹치지 않도록 탭 위쪽을 잡고 대상의 가장자리에 놓는다.
     await tabs.nth(from).hover({ position: { x: 20, y: 6 } });
+    await expect(tabs.nth(to)).toBeInViewport({ ratio: 1 });
     const target = (await tabs.nth(to).boundingBox())!;
     await page.mouse.down();
     await page.mouse.move(target.x + (to < from ? 2 : target.width - 2), target.y + 6, { steps: 4 });

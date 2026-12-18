@@ -369,6 +369,11 @@ fn parse_codex(response: &Value, account_plan: Option<&str>) -> Option<ProviderU
         .or_else(|| result.pointer("/rateLimits/planType"))
         .and_then(Value::as_str)
         .or(account_plan)
+        .or_else(|| {
+            result
+                .pointer("/rateLimitsByLimitId/codex/planType")
+                .and_then(Value::as_str)
+        })
         .map(str::to_string);
     let mut snapshots = Vec::new();
     if let Some(map) = result
@@ -1207,6 +1212,23 @@ mod tests {
         let parsed = parse_codex(&value, None).unwrap();
         assert_eq!(parsed.windows[0].label, "5h");
         assert_eq!(parsed.windows[1].remaining_percent, 40.0);
+    }
+
+    #[test]
+    fn codex_plan_falls_back_to_the_account_bucket_only() {
+        let mut value = json!({"result":{
+            "rateLimits":{"planType":null},
+            "rateLimitsByLimitId":{
+                "codex":{"planType":"plus","primary":{"usedPercent":25}},
+                "codex-spark":{"planType":"pro","primary":{"usedPercent":50}}
+            }
+        }});
+        let plan = |response: &Value| parse_codex(response, None).unwrap().plan;
+        assert_eq!(plan(&value).as_deref(), Some("plus"));
+        let account = parse_codex(&value, Some("team")).unwrap();
+        assert_eq!(account.plan.as_deref(), Some("team"));
+        value["result"]["rateLimitsByLimitId"]["codex"]["planType"] = Value::Null;
+        assert_eq!(plan(&value), None);
     }
 
     #[test]

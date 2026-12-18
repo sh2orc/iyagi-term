@@ -208,6 +208,14 @@ fn csi(data: &[u8]) -> (usize, Esc) {
     let response = match final_byte {
         // 포커스 보고(파라미터 없음).
         b'I' | b'O' => body.is_empty(),
+        // xterm의 DEC 커서 위치 응답(CSI ? row;col R)은 생성 중 사용자 편집이 아니다.
+        b'R' if private == Some(b'?') => {
+            let mut coords = body[1..].split(|&b| b == b';');
+            let number = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+            coords.next().is_some_and(number)
+                && coords.next().is_some_and(number)
+                && coords.next().is_none()
+        }
         // 커서 위치 보고 `CSI row;col R`. (Shift+F3 `CSI 1;2R`과 겹치지만 드물다.)
         b'R' => !body.is_empty() && body.iter().all(|c| c.is_ascii_digit() || *c == b';'),
         // 장치 속성 응답 `CSI ? … c`·`CSI > … c`, 상태 보고 `CSI … n`.
@@ -254,6 +262,19 @@ mod tests {
             let scan = scan(data);
             assert!(!scan.genuine, "{data:?}");
             assert_eq!(scan.line, LineEffect::Unchanged);
+        }
+    }
+
+    #[test]
+    fn only_complete_private_cursor_reports_are_ignored() {
+        assert!(!scan(b"\x1b[?24;80R").genuine);
+        for data in [
+            b"\x1b[?;80R".as_slice(),
+            b"\x1b[?24;R",
+            b"\x1b[?1;2;3R",
+            b"\x1b[?24;80",
+        ] {
+            assert!(scan(data).genuine, "{data:?}");
         }
     }
 

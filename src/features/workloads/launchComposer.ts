@@ -24,6 +24,8 @@ import {
 import { effectiveLaunchCommand } from "./autonomy";
 import { claudeProviderEnvConflicts } from "./claudeProvider";
 
+const MAX_CPU_SLOTS = 1024; // term-contracts LaunchPolicy::validate
+
 export interface ManagedRunPolicyInput {
   enforcement: Enforcement;
   /** 바이트 단위(03 §8 기본 2 GiB, 하한 256 MiB). */
@@ -118,6 +120,8 @@ export function composeLaunchRequest(
   }
   if (!Number.isInteger(policy.cpuSlots) || policy.cpuSlots < 1) {
     errors.push(t("launch.cpuSlotsMin"));
+  } else if (policy.cpuSlots > MAX_CPU_SLOTS) {
+    errors.push(`1 ≤ cpu_slots ≤ ${MAX_CPU_SLOTS}`);
   }
 
   if (errors.length > 0) return { ok: false, errors, cwdError };

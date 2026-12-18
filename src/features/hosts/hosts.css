@@ -19,7 +19,7 @@
 .hosts-card svg[aria-hidden] { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
 .hosts-card h3 svg { color: var(--accent); width: 22px; height: 22px; }
 .hosts-card button { justify-content: center; min-height: 36px; padding: 7px 12px; border-radius: 7px; }
-.hosts-card button:disabled { cursor: default; opacity: .6; }
+.hosts-card button:is(:disabled, [aria-disabled="true"]) { cursor: default; opacity: .6; }
 .hosts-card .danger { color: var(--danger); }
 .hosts-card label { display: grid; gap: 6px; font-size: 12px; }
 .hosts-card input { width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--fg); background: var(--bg); font: inherit; padding: 8px; }
@@ -54,10 +54,11 @@
 .host-state, .host-count { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 99px; background: var(--bg-elevated); color: var(--fg-muted); font-size: 12px; }
 .host-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .host-state[data-active="true"] { background: color-mix(in srgb, var(--ok) 10%, transparent); color: var(--ok); }
-/* 긴 호스트명이 같은 그리드의 연결 진단까지 화면 밖으로 밀어내지 않게 한다. */
-.mobile-host-card header { flex-wrap: wrap; overflow-wrap: anywhere; }
-.mobile-home .hosts-card button { min-height: 44px; }
+.mobile-home .hosts-card button,
+.mobile-home .host-join :is(input, summary) { min-height: 44px; }
 .mobile-home .hosts-card summary { padding: 6px 0; }
+/* 색상 점과 간격을 제외한 첫 줄을 이름과 주소에 배정한다. */
+.mobile-home .host-row > .host-row-main { flex-basis: calc(100% - 20px); }
 .mobile-home .host-row-main small { white-space: normal; }
 .hosts-status { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px; color: var(--fg-muted); font-size: 10px; }
 .hosts-status > span { min-width: 0; overflow-wrap: anywhere; }
@@ -76,17 +77,23 @@
 /* 좁은 창에서는 탭 자리가 먼저다: 이 칸이 들어온 뒤 640px 창의 탭 막대가 119px로 줄어 탭 하나도 다 보이지 않았다.
    기본값(이 컴퓨터)은 아이콘만 남기고, 다른 값은 어디에 열리는지 알아야 하므로 이름을 남긴다. */
 .host-select-icon { display: none; }
-@media (max-width: 780px) {
-  .top-bar .top-actions { gap: 2px; }
-  .top-actions .host-select { max-width: 92px; margin-right: 2px; }
+@media (max-width: 1700px) {
   .top-actions .is-local .host-select { flex: 1 0 26px; width: 28px; min-height: 0; padding: 0; appearance: none; border: 1px solid var(--border); border-radius: 4px; }
   .top-actions .is-local .host-select:hover { border-color: var(--accent); }
   .top-actions .is-local .host-select-icon { position: absolute; top: 1px; left: 1px; display: block; width: 26px; height: calc(100% - 2px); padding: 4px 5px; border-radius: 3px; background: var(--bg-elevated); pointer-events: none; }
 }
+@media (max-width: 1280px) {
+  .top-actions .host-select { max-width: 92px; }
+}
+@media (max-width: 780px) {
+  .top-bar .top-actions { gap: 0; }
+  .top-actions .host-select { max-width: 92px; margin-right: 2px; }
+}
 .host-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 4px; color: var(--fg); background: color-mix(in srgb, var(--host-color) 18%, transparent); font-size: 10px; }
 .host-badge::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--host-color); }
 .pane-owner { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 30px; padding: 4px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
-.pane-owner button { margin-left: auto; }
+.pane-owner > span { overflow-wrap: anywhere; }
+.pane-owner button { margin-left: auto; flex-shrink: 0; }
 @media (max-width: 600px) {
   .hosts-card { padding: 12px; }
   .host-row { align-items: flex-start; flex-wrap: wrap; }

@@ -8,7 +8,7 @@ import type { SessionController } from "../terminal/sessionController";
 import { SummaryPanel } from "./SummaryPanel";
 import { useSummaryStore } from "./summaryStore";
 
-it.each(["success", "failure"] as const)("does not show another host's terminals during %s", async (result) => {
+it.each(["success", "failure", "blank failure"] as const)("does not show another host's terminals during %s", async (result) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   let resolveB!: (value: { workloads: Array<{ session_id: string; title: string }> }) => void;
   let rejectB!: (error: Error) => void;
@@ -49,21 +49,26 @@ it.each(["success", "failure"] as const)("does not show another host's terminals
     expect(container.textContent).not.toContain(t("summary.noSessions"));
     await act(async () => {
       if (result === "success") resolveB({ workloads: [{ session_id: "b-session", title: "Terminal B" }] });
-      else rejectB(new Error("host B unavailable"));
+      else rejectB(new Error(result === "failure" ? "host B unavailable" : "   "));
     });
     expect(container.textContent).not.toContain("Terminal A");
     expect(container.textContent).not.toContain(t("summary.loadingSessions"));
     if (result === "success") expect(container.textContent).toContain("Terminal B");
     else {
-      expect(container.querySelector('[role="alert"]')?.textContent).toBe("host B unavailable");
+      const message = container.querySelector(".summary-panel > p[role='alert']")?.textContent;
+      expect(message?.trim()).toBeTruthy();
+      expect(message).toBe(result === "failure" ? "host B unavailable" : t("summary.loadSessionsFailed"));
       expect(container.textContent).not.toContain(t("summary.noSessions"));
       const retry = [...container.querySelectorAll("button")].find(button => button.textContent === t("terminal.overlay.retry"));
       expect(retry).toBeDefined();
       await act(async () => retry!.click());
+      expect(container.querySelector(".summary-panel > p[role='alert']")).toBeNull();
       expect(container.textContent).toContain(t("summary.loadingSessions"));
       await act(async () => resolveB({ workloads: [{ session_id: "b-session", title: "Terminal B recovered" }] }));
       expect(container.querySelector(".summary-panel > p[role='alert']")).toBeNull();
       expect(container.textContent).toContain("Terminal B recovered");
+      expect(container.textContent).not.toContain(t("summary.loadingSessions"));
+      expect(container.textContent).not.toContain("Terminal A");
     }
   } finally {
     await act(async () => root.unmount());

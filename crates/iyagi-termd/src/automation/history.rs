@@ -213,6 +213,16 @@ fn status(e: &AutomationChangedPayload) -> &str {
     }
 }
 
+fn search_key(value: &str) -> String {
+    // A prefix can end in final sigma (ς) where the full word uses σ.
+    let lower = value.to_lowercase();
+    if lower.contains('ς') {
+        lower.replace('ς', "σ")
+    } else {
+        lower
+    }
+}
+
 fn matches_query(e: &AutomationChangedPayload, q: &AutomationHistoryQuery, needle: &str) -> bool {
     let session = e.session_id.as_ref().map(SessionId::as_str);
     let proposal = e.audit.as_ref().map(|a| a.proposal_id.as_str());
@@ -243,7 +253,7 @@ fn matches_query(e: &AutomationChangedPayload, q: &AutomationHistoryQuery, needl
         ]
         .into_iter()
         .flatten()
-        .any(|v| v.to_lowercase().contains(needle))
+        .any(|v| search_key(v).contains(needle))
 }
 
 fn query(
@@ -259,7 +269,7 @@ fn query(
     if search.chars().count() > 200 {
         return Err(invalid("search too long"));
     }
-    let needle = search.to_lowercase();
+    let needle = search_key(search);
     let mut filtered: Vec<_> = events
         .iter()
         .filter(|e| matches_query(e, &q, &needle))
@@ -545,6 +555,28 @@ mod tests {
         }
         assert_eq!(seen, original);
         assert!(page(&events, Some("expired"), false).is_err());
+    }
+
+    #[test]
+    fn rule_prefix_search_matches_sigma_inside_a_word_with_status_filter() {
+        let mut fired = event("build");
+        fired.name = Some("ΔΟΣΗ".into());
+        normalize(&mut fired);
+        let mut failed = fired.clone();
+        failed.change = AutomationChange::Failed;
+        failed.event_id = None;
+        normalize(&mut failed);
+        let events = VecDeque::from([fired.clone(), failed]);
+        for prefix in [" ΔΟΣ ", "δοσ", "δος"] {
+            let q = AutomationHistoryQuery {
+                search: Some(prefix.into()),
+                status: Some("fired".into()),
+                ..Default::default()
+            };
+            let page = query(&events, q, "a".into(), 30).unwrap();
+            assert_eq!(page.matched, 1, "prefix {prefix:?}");
+            assert_eq!(page.history, [fired.clone()]);
+        }
     }
 
     #[test]

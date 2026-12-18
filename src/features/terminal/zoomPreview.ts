@@ -281,6 +281,7 @@ class ZoomPreview {
   private paintPending = false;
   private redrawStarted = false;
   private waitingForRedraw = false;
+  private redrawStartDeadline = Infinity;
   private redrawStartTimer: ReturnType<typeof setTimeout> | null = null;
   private quietTimer: ReturnType<typeof setTimeout> | null = null;
   private deadline: ReturnType<typeof setTimeout>;
@@ -419,6 +420,7 @@ class ZoomPreview {
     this.redrawStarted = false;
     this.screenCleared = this.synchronized;
     this.waitingForRedraw = historyRebuilders.has(this.terminal);
+    this.redrawStartDeadline = Infinity;
     this.clearRedrawStartTimer();
   }
 
@@ -467,6 +469,8 @@ class ZoomPreview {
     // must not take the fast path for a quiet, already-reflowed shell.
     this.screenCleared = this.synchronized;
     if (this.resized && this.waitingForRedraw) {
+      // A different program may now stream output without ever rebuilding history.
+      this.redrawStartDeadline = now() + MAX_PREVIEW_IDLE_MS;
       this.waitForRedrawStart();
     }
     this.settle();
@@ -529,7 +533,7 @@ class ZoomPreview {
     // Preliminary status frames are progress toward the resize response,
     // not evidence that the CLI stopped rebuilding. Count the fallback from
     // the last activity so a slow renderer cannot expose one of those frames.
-    if (this.waitingForRedraw && !this.redrawStarted) this.waitForRedrawStart();
+    if (this.waitingForRedraw && !this.redrawStarted && now() < this.redrawStartDeadline) this.waitForRedrawStart();
   }
 
   outputIdle(): void {
@@ -731,11 +735,13 @@ class ZoomPreview {
     this.clearRedrawStartTimer();
     // Bound only the wait for the CLI to START its synchronized redraw.
     // An active frame remains covered even after this deadline.
+    const wait = this.redrawStarted ? REDRAW_START_WAIT_MS
+      : Math.min(REDRAW_START_WAIT_MS, Math.max(0, this.redrawStartDeadline - now()));
     this.redrawStartTimer = setTimeout(() => {
       this.redrawStartTimer = null;
       this.waitingForRedraw = false;
       this.settle();
-    }, REDRAW_START_WAIT_MS);
+    }, wait);
   }
 
   dispose(): void {

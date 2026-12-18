@@ -43,16 +43,22 @@ test("최대 규모의 가상화된 실행 결과에서 한 대상이 바뀌면 
     await useAutomationStore.getState().refresh(window.__mockDaemon!.client);
   });
   const rows = page.locator(".automation-target");
-  await expect(rows).not.toHaveCount(0, { timeout: 30_000 });
-  expect(await rows.count()).toBeLessThan(2048);
+  const toggle = page.locator(".automation-rule-toggle").first();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect(await page.locator(".automation-virtual-spacer").count()).toBeGreaterThan(0);
-  await page.locator(".automation-rule-toggle").first().click();
+  await expect(rows).toHaveCount(0);
+  await toggle.click();
+  await expect(rows).toHaveCount(64);
   await expect(rows.first()).toBeVisible();
   await rows.first().locator(".automation-collapse-toggle").click();
   const progress = rows.first().locator(".automation-work-progress");
   await expect(page.locator(".automation-work-progress li")).toHaveCount(0);
   await progress.locator("summary").click();
   await expect(progress.locator("li")).toHaveCount(8);
+  await toggle.click();
+  await expect(progress).toBeHidden();
+  await toggle.click();
+  await expect(progress.locator("li").first()).toBeVisible();
   await progress.locator("summary").click();
   await expect(progress.locator("li")).toHaveCount(0);
   const probe = await page.evaluateHandle(async () => {

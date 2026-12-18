@@ -9,6 +9,8 @@ import { AgentSessionsDialog } from "./AgentSessionsDialog";
 
 it("prevents duplicate forget requests while allowing a retry after failure", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+  vi.stubGlobal("confirm", confirm);
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   const record: AgentSessionRecord = {
@@ -31,8 +33,18 @@ it("prevents duplicate forget requests while allowing a retry after failure", as
       </ControllerContext.Provider>,
     ));
     const forget = host.querySelector<HTMLButtonElement>(".agent-session-forget")!;
+    forget.focus();
+    await act(async () => forget.click());
+    expect(confirm).toHaveBeenCalledWith(t("agentSessions.confirmForget", { label: record.title! }));
+    expect(client.agentSessionForget).not.toHaveBeenCalled();
+    expect(client.agentSessionList).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(forget);
+    expect(forget.hasAttribute("aria-busy")).toBe(false);
+
     await act(async () => { forget.click(); forget.click(); });
+    expect(confirm).toHaveBeenCalledTimes(2);
     expect(client.agentSessionForget).toHaveBeenCalledTimes(1);
+    expect(client.agentSessionForget).toHaveBeenCalledWith({ id: record.id });
     expect(forget.getAttribute("aria-disabled")).toBe("true");
 
     await act(async () => fail(new Error("offline")));
@@ -40,11 +52,14 @@ it("prevents duplicate forget requests while allowing a retry after failure", as
     expect(forget.hasAttribute("aria-disabled")).toBe(false);
 
     await act(async () => forget.click());
+    expect(confirm).toHaveBeenCalledTimes(3);
     expect(client.agentSessionForget).toHaveBeenCalledTimes(2);
+    expect(client.agentSessionForget).toHaveBeenLastCalledWith({ id: record.id });
     expect(forget.getAttribute("aria-busy")).toBe("true");
     expect(host.querySelector('[role="alert"]')).toBeNull();
     expect(host.querySelector(".agent-session-row")).not.toBeNull();
     await act(async () => finish({ forgotten: true }));
+    expect(client.agentSessionList).toHaveBeenCalledTimes(1);
     expect(host.querySelector(".agent-session-row")).toBeNull();
   } finally {
     act(() => root.unmount());

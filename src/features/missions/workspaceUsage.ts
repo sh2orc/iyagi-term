@@ -62,7 +62,8 @@ const BLOCKED_KEYS: Record<string, string> = {
 
 /** blocked_reason → 짧은 이유 문구 키. */
 export function workspaceBlockedReasonKey(reason: string | null): string {
-  return (reason !== null && BLOCKED_KEYS[reason]) || "missions.workspaceCleanup.blocked.other";
+  return reason !== null && Object.hasOwn(BLOCKED_KEYS, reason)
+    ? BLOCKED_KEYS[reason] : "missions.workspaceCleanup.blocked.other";
 }
 
 /** 데몬 workspace_cleanup.rs `keep(...)` slug 전체. */
@@ -81,5 +82,5 @@ const KEPT_KEYS: Record<string, string> = {
 
 /** 정리에서 남긴 항목의 reason → 사람 문구 키. */
 export function workspaceKeptReasonKey(reason: string): string {
-  return KEPT_KEYS[reason] ?? "missions.workspaceCleanup.kept.other";
+  return Object.hasOwn(KEPT_KEYS, reason) ? KEPT_KEYS[reason] : "missions.workspaceCleanup.kept.other";
 }

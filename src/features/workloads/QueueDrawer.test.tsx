@@ -91,6 +91,26 @@ afterEach(() =>
   useWorkbenchStore.setState({ queueDrawerOpen: false, workloads: [], queue: [], panes: {}, workloadMemory: {} }),
 );
 
+it("distinguishes a stranded start from a real queue wait and clears the warning on recovery", () => {
+  const pending = workload({
+    state: "QUEUED", session_id: null, last_error_code: "STARTING_RECOVERY_PENDING",
+  });
+  const render = () => renderToStaticMarkup(
+    <ControllerContext.Provider value={{} as SessionController}><QueueDrawer /></ControllerContext.Provider>,
+  );
+  useWorkbenchStore.setState({
+    queueDrawerOpen: true, queue: [], panes: {},
+    workloads: [pending, workload({ workload_id: "waiting", state: "QUEUED", session_id: null })],
+  });
+  const html = render();
+  expect(html.match(/기록 복구 중/g)).toHaveLength(1);
+  expect(html).toContain("작업을 자동으로 실행하지 않습니다");
+  useWorkbenchStore.setState({ workloads: [{ ...pending, state: "INTERRUPTED", last_error_code: "STARTING_WRITE_FAILED" }] });
+  expect(render()).not.toContain("기록 복구 중");
+  useWorkbenchStore.setState({ workloads: [{ ...pending, state: "CANCELLED", cancel_requested: true }] });
+  expect(render()).not.toContain("기록 복구 중");
+});
+
 it("resolves a long queue without scanning all workloads for each row", () => {
   const queue = Array.from({ length: 32 }, (_, i) => ({
     workload_id: `queued-${i}`, request_id: `req-${i}`, priority: 1, effective_priority: 1, queued_at_ms: 1,

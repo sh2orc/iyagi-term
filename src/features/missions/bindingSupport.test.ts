@@ -120,6 +120,15 @@ describe("bindingTrust", () => {
     expect(bindingTrust(write, "implement")).toBe("local");
   });
 
+  it("does not let a local probe mask an unknown reason for another required capability", () => {
+    const binding = withCapabilities(null);
+    binding.capabilities.events = localProbe;
+    binding.capabilities.scoped_write = { supported: true, reason_code: "unknown_evidence" };
+    expect(bindingTrust(binding)).toBe("unverified");
+    expect(bindingTrust(binding, "implement")).toBe("unverified");
+    expect(bindingTrust(binding, "plan")).toBe("local");
+  });
+
   it("is experimental as soon as one required capability rests on consent", () => {
     const binding = withCapabilities("local_probe");
     binding.capabilities.read_only = experimental;

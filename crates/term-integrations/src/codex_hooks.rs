@@ -149,6 +149,9 @@ pub fn apply(path: &Path, hook_command: &str) -> Result<HooksStatus, HooksError>
 pub fn remove(path: &Path, hook_command: &str) -> Result<HooksStatus, HooksError> {
     if let Some(mut value) = hooks_json::read_settings(path)? {
         if remove_managed(&mut value) > 0 {
+            // 제거 뒤 status가 만들 재설치 제안을 미리 검증해 형식 오류 시 원본을 보존한다.
+            let mut preview = value.clone();
+            inject_hook(&mut preview, hook_command)?;
             hooks_json::write_settings_file(path, &hooks_json::pretty(&value))?;
         }
     }
@@ -322,6 +325,43 @@ mod tests {
         assert!(path.exists());
         // 새로 만든 파일에 백업은 없다(원본이 없었으므로).
         assert!(!path.with_extension("json.iyagi.bak").exists());
+    }
+
+    #[test]
+    fn invalid_event_after_preview_preserves_hooks_until_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let backup = path.with_extension("json.iyagi.bak");
+        let command = "iyagi-termd hook --agent codex";
+        let mut settings = json!({"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": command},
+            {"type": "command", "command": "custom"}
+        ]}]}});
+        let original = settings.to_string();
+        std::fs::write(&path, &original).unwrap();
+        assert!(status(&path, command).unwrap().proposed.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!backup.exists());
+
+        // 미리보기를 연 사이 다른 편집기가 잘못된 이벤트를 저장했다.
+        settings["hooks"]["Stop"] = json!({"unexpected": true});
+        let edited = settings.to_string();
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(apply(&path, command).unwrap_err().code(), "INVALID_JSON");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert!(!backup.exists());
+        assert_eq!(remove(&path, command).unwrap_err().code(), "INVALID_JSON");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert!(!backup.exists());
+
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(remove(&path, command).unwrap().managed_entries, 0);
+        let remaining = hooks_json::read_settings(&path).unwrap().unwrap();
+        assert_eq!(
+            remaining["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "custom"
+        );
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
     }
 
     #[test]

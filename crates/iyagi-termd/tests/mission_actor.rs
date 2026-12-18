@@ -517,12 +517,11 @@ fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
     let mut actor = rig.actor(factory);
     rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
 
-    assert!(
-        rig.snapshot()
-            .runs
-            .iter()
-            .all(|run| run.state == RunState::Succeeded)
-    );
+    assert!(rig
+        .snapshot()
+        .runs
+        .iter()
+        .all(|run| run.state == RunState::Succeeded));
     let observed = observed.lock().unwrap();
     let combinations: std::collections::HashSet<_> = observed.iter().cloned().collect();
     assert_eq!(
@@ -1727,9 +1726,32 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
         term_contracts::mission::MissionErrorCode::ContentExpired
     );
     assert_eq!(reopened.sweep_display_bodies().unwrap(), 0);
-    let again = rpc(&reopened, &rig.conn, "mission.activity", poll);
+    let again = rpc(&reopened, &rig.conn, "mission.activity", poll.clone());
     assert_eq!(again["body_ref"]["sha256"], page["body_ref"]["sha256"]);
     assert!(file(again["body_ref"]["id"].as_str().unwrap()).is_file());
+
+    // A broken display file must not pin retries to an unreadable window.
+    let mut window = again;
+    for truncate in [false, true] {
+        let id = window["body_ref"]["id"].as_str().unwrap();
+        if truncate {
+            std::fs::write(file(id), b"x").unwrap();
+        } else {
+            std::fs::remove_file(file(id)).unwrap();
+        }
+        let read = json!({"artifact_id":id,"offset":"0","max_bytes":4096});
+        assert!(reopened.handle(&rig.conn, "artifact.read", &read).is_err());
+        window = rpc(&reopened, &rig.conn, "mission.activity", poll.clone());
+        assert_eq!(window["next_offset"], page["next_offset"]);
+        assert_eq!(window["body_ref"]["sha256"], page["body_ref"]["sha256"]);
+        let body = rpc(
+            &reopened,
+            &rig.conn,
+            "artifact.read",
+            json!({"artifact_id":window["body_ref"]["id"],"offset":"0","max_bytes":4096}),
+        );
+        assert_eq!(body["complete"], true);
+    }
 }
 
 #[test]
@@ -2312,20 +2334,19 @@ fn exec_store_rejects_unowned_mismatched_and_secret_bearing_manifests() {
 
 struct SlowStart {
     inner: Arc<dyn AgentAdapter>,
-    entered: Arc<std::sync::atomic::AtomicBool>,
-    release: Arc<std::sync::atomic::AtomicBool>,
+    entered: std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>,
+    interrupts: std::sync::mpsc::Sender<iyagi_termd_lib::agent_runtime::CancelReceipt>,
 }
 impl AgentAdapter for SlowStart {
     fn name(&self) -> &'static str {
         "slow-start-fixture"
     }
     fn start(&self, run: RunStart) -> std::io::Result<()> {
-        use std::sync::atomic::Ordering;
-        self.entered.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // Only the test can release registration, after the actor handles cancel.
+        let (release, wait) = std::sync::mpsc::sync_channel(0);
+        self.entered.send(release).unwrap();
+        wait.recv_timeout(Duration::from_secs(15))
+            .expect("actor did not process cancellation while start was pending");
         self.inner.start(run)
     }
     fn send_message(&self, id: &Id, body: &str) -> iyagi_termd_lib::agent_runtime::DeliveryReceipt {
@@ -2340,7 +2361,9 @@ impl AgentAdapter for SlowStart {
         self.inner.answer(id, request, answer)
     }
     fn interrupt(&self, id: &Id) -> iyagi_termd_lib::agent_runtime::CancelReceipt {
-        self.inner.interrupt(id)
+        let receipt = self.inner.interrupt(id);
+        self.interrupts.send(receipt.clone()).unwrap();
+        receipt
     }
     fn close(&self, id: &Id) -> iyagi_termd_lib::agent_runtime::CancelReceipt {
         self.inner.close(id)
@@ -2354,12 +2377,10 @@ impl AgentAdapter for SlowStart {
 }
 #[test]
 fn slow_start_does_not_block_actor_and_cancel_is_reissued_after_registration() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use iyagi_termd_lib::agent_runtime::{CancelReceipt, CancelRejected};
     let rig = Rig::new(false, &["status", "--porcelain"]);
-    let entered = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
-    let worker_entered = entered.clone();
-    let worker_release = release.clone();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (interrupts, receipts) = std::sync::mpsc::channel();
     let factory: AdapterFactory = Arc::new(move |_| {
         Ok(Arc::new(SlowStart {
             inner: scripted(FakeScript {
@@ -2375,22 +2396,13 @@ fn slow_start_does_not_block_actor_and_cancel_is_reissued_after_registration() {
                 ],
                 ..Default::default()
             }),
-            entered: worker_entered.clone(),
-            release: worker_release.clone(),
+            entered: entered.clone(),
+            interrupts: interrupts.clone(),
         }))
     });
     let mut actor = rig.actor(factory);
-    let before = Instant::now();
     actor.tick().unwrap();
-    assert!(
-        before.elapsed() < Duration::from_secs(1),
-        "actor blocked on provider start"
-    );
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !entered.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let release = started.recv_timeout(Duration::from_secs(15)).unwrap();
     rpc(
         &rig.service,
         &rig.conn,
@@ -2404,8 +2416,16 @@ fn slow_start_does_not_block_actor_and_cancel_is_reissued_after_registration() {
         1,
         "starting worker lost its reservation"
     );
-    release.store(true, Ordering::Release);
+    assert_eq!(
+        receipts.try_recv().unwrap(),
+        CancelReceipt::Rejected {
+            reason: CancelRejected::UnknownRun,
+        }
+    );
+    release.send(()).expect("provider start already returned");
     rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Cancelled);
+    assert_eq!(receipts.try_recv().unwrap(), CancelReceipt::Accepted);
+    assert!(receipts.try_recv().is_err(), "unexpected extra interrupt");
     assert_eq!(actor.live_count(), 0);
     assert!(rig
         .snapshot()

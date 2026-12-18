@@ -74,6 +74,7 @@ export interface TerminalLike extends ViewportTerminal {
   onData(callback: (data: string) => void): { dispose(): void };
   hasSelection(): boolean;
   getSelection(): string;
+  clearSelection?(): void;
   /** 선택 범위(검색 addon이 지금 일치를 선택해 둔다). node 테스트 가짜는 생략할 수 있다. */
   getSelectionPosition?(): { start: { x: number; y: number }; end: { x: number; y: number } } | undefined;
   /** 전체 선택(컨텍스트 메뉴). node 테스트 가짜는 생략할 수 있다. */
@@ -150,7 +151,9 @@ export interface ResizeObserverLike {
   disconnect(): void;
 }
 
-export type TerminalFactory = () => TerminalLike;
+export type TerminalFactory = (() => TerminalLike) & {
+  prepare?: () => Promise<void> | undefined;
+};
 export type FitAddonFactory = () => FitAddonLike;
 
 /** mount 동안만 살아 있는 렌더러 부착물(GPU 렌더러 등). */
@@ -785,6 +788,7 @@ function applyBackgroundTheme(options: NonNullable<TerminalLike["options"]>, the
 
 export class TerminalRegistry {
   private readonly entries = new Map<string, RegistryEntryImpl>();
+  private disposingAll = false;
   /** 설정 `gpuRenderer` — mount된 pane의 렌더러 생성/해제 기준. */
   rendererEnabled: boolean;
   /**
@@ -921,6 +925,7 @@ export class TerminalRegistry {
    * pane이 없으면 타이머를 걸지 않는다(걸려 있으면 푼다).
    */
   private scheduleHiddenSweep(): void {
+    if (this.disposingAll) return;
     let due: number | null = null;
     for (const entry of this.entries.values()) {
       if (entry.mounted || entry.hiddenAt === null || !entry.hasLiveRenderer()) continue;
@@ -959,6 +964,7 @@ export class TerminalRegistry {
    * 절대 건드리지 않는다.
    */
   private enforceRendererBudget(): void {
+    if (this.disposingAll) return;
     const live = [...this.entries.values()].filter((entry) => entry.hasLiveRenderer());
     let over = live.length - RENDERER_CONTEXT_CAP;
     if (over <= 0) return;
@@ -976,6 +982,11 @@ export class TerminalRegistry {
     let count = 0;
     for (const entry of this.entries.values()) if (entry.hasLiveRenderer()) count += 1;
     return count;
+  }
+
+  // 준비된 뒤에는 동기 acquire와 기존 분할 재배치를 그대로 유지한다.
+  get prepareTerminal() {
+    return this.deps.createTerminal.prepare;
   }
 
   /** Idempotent per viewId — repeated invocations return the same entry. */
@@ -1022,8 +1033,19 @@ export class TerminalRegistry {
   }
 
   disposeAll(): void {
-    for (const entry of Array.from(this.entries.values())) entry.dispose();
+    if (this.disposingAll) return;
+    // 개별 폐기마다 남은 창을 순회하지 않고, 정리 중 새로 생기거나 남은 창만 마지막에 확인한다.
+    this.disposingAll = true;
     this.clearHiddenSweep();
+    try {
+      for (const entry of Array.from(this.entries.values())) entry.dispose();
+    } finally {
+      this.disposingAll = false;
+      if (this.entries.size > 0) {
+        this.enforceRendererBudget();
+        this.scheduleHiddenSweep();
+      }
+    }
   }
 
   /** Wire fit results (cols/rows + px) to e.g. the session pipeline. */

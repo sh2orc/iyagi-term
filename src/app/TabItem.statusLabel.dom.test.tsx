@@ -5,7 +5,8 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import * as splitTree from "../features/terminal/splitTree";
 import { makeLeaf } from "../features/terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
 import { LiveTabItem } from "./TabItem";
@@ -64,7 +65,7 @@ it("상태줄에서 읽은 값이 있을 때만 탭 이름 뒤에 붙인다", ()
   expect(host.querySelector(".tab-status-label")).toBeNull();
 });
 
-it("탭에 pane이 여럿이면 초점 pane의 값을 먼저 보여 준다", () => {
+it("분할 탭에서 초점만 바꾸면 창 목록을 다시 만들지 않고 상태 표시를 갱신한다", () => {
   const a = pane("a");
   const c = pane("c");
   const multi: Extract<TabState, { kind: "terminal" }> = {
@@ -85,8 +86,16 @@ it("탭에 pane이 여럿이면 초점 pane의 값을 먼저 보여 준다", () 
   const label = (): string | null | undefined => host.querySelector(".tab-status-label")?.textContent;
   // 초점 pane이 없으면 트리 순서상 첫 pane.
   expect(label()).toBe("MiniMax Code · M4 · max");
-  act(() => { useWorkbenchStore.setState({ focusedLeafId: "c" }); });
-  expect(label()).toBe("MiniMax Code · M5 · low");
+  const list = vi.spyOn(splitTree, "listLeaves");
+  try {
+    act(() => { useWorkbenchStore.setState({ focusedLeafId: "c" }); });
+    expect(label()).toBe("MiniMax Code · M5 · low");
+    expect(list).not.toHaveBeenCalled();
+    act(() => { useWorkbenchStore.setState({ tabs: [{ ...multi, root: makeLeaf(a.leafId, a.viewId, a.sessionId) }] }); });
+    expect(label()).toBe("MiniMax Code · M4 · max");
+  } finally {
+    list.mockRestore();
+  }
 });
 
 it("탭마다 자기 pane의 값만 보여 준다", () => {

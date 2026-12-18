@@ -37,7 +37,7 @@ export type WorkloadMemory = Readonly<Record<string, RememberedWorkload>>;
  * 제목은 늘 "exit"가 된다. 그런 제목은 터미널을 부를 이름이 못 되므로 기억하지
  * 않고 목록에서도 쓰지 않는다 — 그 직전 제목(프롬프트의 경로 등)이 이름으로 남는다.
  */
-const SHELL_EXIT_TITLE = /^(?:exit|logout|bye)(?:\s+-?\d+)?$/;
+const SHELL_EXIT_TITLE = /^(?:exit|logout|bye)(?:\s+-?\d+)?(?:\s*;)?$/;
 
 export function isShellExitTitle(title: string): boolean {
   return SHELL_EXIT_TITLE.test(title.trim());

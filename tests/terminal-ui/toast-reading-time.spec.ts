@@ -8,6 +8,51 @@ async function prepareToastClock(page: Page) {
   await page.clock.pauseAt(new Date(Date.now() + 5000));
 }
 
+test("새 토스트는 첫 렌더에서 스크롤 위치를 쓰지 않는다", async ({ page }) => {
+  await prepare(page);
+  const dismiss = page.locator(".toast-dismiss");
+  await page.evaluate(async () => {
+    (await import("/src/store/workbenchStore.ts")).useWorkbenchStore.getState().setToast(null);
+  });
+  await expect(dismiss).toHaveCount(0);
+  await page.evaluate(async () => {
+    const scroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    Object.defineProperty(HTMLButtonElement.prototype, "scrollTop", {
+      ...scroll,
+      set(value) {
+        if (this.classList.contains("toast-dismiss")) this.dataset.scrollWritten = "true";
+        scroll.set!.call(this, value);
+      },
+    });
+    (await import("/src/store/workbenchStore.ts")).flashToast("첫 안내");
+  });
+  await expect(dismiss).toHaveText("첫 안내");
+  expect(await dismiss.getAttribute("data-scroll-written")).toBeNull();
+});
+
+test("긴 토스트를 읽다가 다른 안내가 오면 초점을 유지하고 첫 줄부터 보여 준다", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 400 });
+  await prepare(page);
+  const show = (text: string) => page.evaluate(async message => {
+    (await import("/src/store/workbenchStore.ts")).flashToast(message);
+  }, text);
+  const dismiss = page.locator(".toast-dismiss");
+  const detail = "상세 안내입니다. ".repeat(180);
+  await show("첫 번째 안내. " + detail);
+  await dismiss.focus();
+  await dismiss.evaluate(button => { button.scrollTop = button.scrollHeight; });
+  const position = await dismiss.evaluate(button => button.scrollTop);
+  expect(position).toBeGreaterThan(0);
+  await show("첫 번째 안내. " + detail);
+  await expect(page.locator(".toast-repeat")).toBeAttached();
+  await expect(dismiss).toHaveJSProperty("scrollTop", position);
+
+  await show("두 번째 안내. " + detail);
+  await expect(dismiss).toContainText("두 번째 안내.");
+  await expect(dismiss).toBeFocused();
+  await expect(dismiss).toHaveJSProperty("scrollTop", 0, { timeout: 1500 });
+});
+
 test("긴 안내 토스트는 4초보다 오래 보이고 포인터가 떠난 뒤 남은 시간만큼 유지된다", async ({ page }) => {
   await prepareToastClock(page);
   const toast = page.locator(".toast");
@@ -179,6 +224,35 @@ test("Escape dismisses an open toast without consuming Escape when no toast is o
     return event.defaultPrevented;
   });
   expect(prevented).toBe(false);
+});
+
+test("알림 패널에서 초점이 빠져도 첫 Escape는 패널만 닫고 다음 Escape가 토스트를 닫는다", async ({ page }) => {
+  await prepare(page);
+  const shell = page.locator('.modal[data-kind="shell-select"]');
+  await expect(shell.or(page.locator('.pane-body[data-phase="live"]')).first()).toBeVisible();
+  if (await shell.isVisible()) await page.keyboard.press("Escape");
+  await page.evaluate(async () => {
+    const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+    useNotificationStore.getState().push({
+      id: "done", kind: "workload-finished", title: "Build complete", detail: null,
+      at: new Date().toISOString(), sessionId: null, acknowledged: false,
+    });
+    (await import("/src/store/workbenchStore.ts")).useWorkbenchStore.getState().setToast("notice");
+  });
+  const bell = page.locator(".notif-bell");
+  await bell.press("Enter");
+  const panel = page.locator(".notif-panel");
+  const toast = page.locator(".toast");
+  await expect(panel).toBeVisible();
+  await expect(toast).toBeVisible();
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await expect(page.locator("body")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(toast).toContainText("notice", { timeout: 1000 });
+  await expect(bell).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(toast).toHaveCount(0);
 });
 
 test("layout Escape keeps priority over an open toast", async ({ page }) => {

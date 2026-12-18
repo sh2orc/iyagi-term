@@ -178,6 +178,11 @@ pub struct RemoteService {
     config_watch: tokio::sync::watch::Sender<RemoteConfig>,
 }
 
+pub(crate) enum PairAttempt {
+    Paired(PairHelloResult),
+    Rejected { remaining_attempts: u8 },
+}
+
 impl RemoteService {
     pub fn open(paths: &Paths) -> io::Result<Self> {
         let store = RemoteStore::new(paths);
@@ -351,6 +356,21 @@ impl RemoteService {
         device_name: &str,
         now_ms: u64,
     ) -> io::Result<Option<PairHelloResult>> {
+        match self.pair_attempt_at(device_id, pairing_code, device_name, now_ms)? {
+            PairAttempt::Paired(result) => Ok(Some(result)),
+            PairAttempt::Rejected { .. } => Ok(None),
+        }
+    }
+
+    // Read the remaining budget under the same lock as redemption. A new
+    // invitation issued concurrently must not change this attempt's answer.
+    pub(crate) fn pair_attempt_at(
+        &self,
+        device_id: &EndpointId,
+        pairing_code: &str,
+        device_name: &str,
+        now_ms: u64,
+    ) -> io::Result<PairAttempt> {
         let device_id_text = device_id.to_string();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner
@@ -358,17 +378,24 @@ impl RemoteService {
             .iter()
             .any(|device| device.device_id == device_id_text)
         {
-            return Ok(None);
+            return Ok(PairAttempt::Rejected {
+                remaining_attempts: 0,
+            });
         }
         let previous_pairing = inner.pairing.clone();
         let Some(pairing) = inner.pairing.as_mut() else {
-            return Ok(None);
+            return Ok(PairAttempt::Rejected {
+                remaining_attempts: 0,
+            });
         };
         if let Err(error) = pairing.redeem(pairing_code, now_ms) {
-            if error != crate::auth::PairingCodeError::Invalid {
+            let remaining_attempts = if error == crate::auth::PairingCodeError::Invalid {
+                pairing.remaining_attempts()
+            } else {
                 inner.pairing = None;
-            }
-            return Ok(None);
+                0
+            };
+            return Ok(PairAttempt::Rejected { remaining_attempts });
         }
         inner.pairing = None;
 
@@ -385,7 +412,7 @@ impl RemoteService {
             inner.pairing = previous_pairing;
             return Err(error);
         }
-        Ok(Some(PairHelloResult {
+        Ok(PairAttempt::Paired(PairHelloResult {
             device_id: device.device_id,
             host_id: self.host_id().to_string(),
             host_name: inner.config.host_name.clone(),
@@ -415,8 +442,8 @@ impl RemoteService {
         self.auth_limiter.is_blocked(peer, now)
     }
 
-    pub(crate) fn record_auth_failure(&self, peer: &EndpointId, now: Instant) {
-        self.auth_limiter.record_failure(peer, now);
+    pub(crate) fn record_auth_failure(&self, peer: &EndpointId, now: Instant) -> bool {
+        self.auth_limiter.record_failure(peer, now)
     }
 }
 

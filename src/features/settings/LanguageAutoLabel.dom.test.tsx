@@ -39,6 +39,22 @@ afterEach(() => {
 });
 
 describe("언어 자동 선택지", () => {
+  it("기본값으로 되돌리면 선택란에 초점이 돌아오는 순간 이미 자동 언어가 선택되어 있다", async () => {
+    systemLanguages(["en-US"]);
+    useI18nStore.setState({ language: "ko" });
+    await autoLabel();
+    const row = container!.querySelector('[data-setting-id="language"]')!;
+    const select = row.querySelector("select")!;
+    const reset = row.querySelector<HTMLButtonElement>(".setting-reset")!;
+    reset.focus();
+    const valuesAtFocus: string[] = [];
+    select.addEventListener("focus", () => valuesAtFocus.push(select.value));
+    act(() => reset.click());
+    expect(document.activeElement).toBe(select);
+    expect(select.value).toBe("auto");
+    expect(valuesAtFocus).toEqual(["auto"]);
+  });
+
   it("고른 언어가 아니라 시스템 언어를 보인다", async () => {
     systemLanguages(["en-US"]);
     useI18nStore.setState({ language: "ko" });

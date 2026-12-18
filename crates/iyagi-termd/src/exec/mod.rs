@@ -92,11 +92,14 @@ pub enum ExecError {
     /// `force_errors` counts Force calls that returned an error. Zero does
     /// not prove that every signal arrived: a backend may only log a failed
     /// delivery to one member (see `ResourcePlatform::terminate_owned`).
-    #[error(
-        "exec {exec_id} stopped with stranded group members (is_empty errors: {empty_errors}, force errors: {force_errors}); the reservation is retained until their exit is confirmed"
-    )]
+    #[error("exec {exec_id} stopped. {} (is_empty errors: {empty_errors}, force errors: {force_errors})", if *.streams_pending {
+        "The process group is empty. Resources remain reserved until the output streams close."
+    } else {
+        "Resources remain reserved until all process group members are confirmed to have exited."
+    })]
     StopStranded {
         exec_id: Id,
+        streams_pending: bool,
         empty_errors: u32,
         force_errors: u32,
     },
@@ -831,6 +834,7 @@ impl ExecHandle {
             // with the distinct outcome instead of spinning here.
             return Err(ExecError::StopStranded {
                 exec_id: self.inner.exec_id.clone(),
+                streams_pending: false,
                 empty_errors: strand_counts.map(|(empty, _)| empty).unwrap_or(0),
                 force_errors: strand_counts.map(|(_, force)| force).unwrap_or(0),
             });
@@ -863,6 +867,7 @@ impl ExecHandle {
                 }
                 return Err(ExecError::StopStranded {
                     exec_id: self.inner.exec_id.clone(),
+                    streams_pending: true,
                     empty_errors: 0,
                     force_errors: 0,
                 });
@@ -1694,6 +1699,36 @@ mod tests {
                 input: None,
             }),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_retry_reports_pending_output_until_streams_close() {
+        use std::sync::atomic::Ordering;
+        use term_platform::group::mock::MockPlatform;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let platform = Arc::new(MockPlatform::new(
+            term_contracts::snapshot::Capabilities::observe_only("mock"),
+        ));
+        let group = platform.create_anonymous_group().unwrap();
+        let handle = owned_mock_handle(&runtime, &platform, group);
+        // Retry after the first drain deadline, with the group already empty.
+        handle.inner.stdout_tap.done.store(false, Ordering::Release);
+        handle.inner.streams_pending.store(true, Ordering::Release);
+        let stop = || handle.stop_blocking(Duration::from_secs(2), Duration::ZERO);
+        let error = stop().unwrap_err();
+        assert!(matches!(error, ExecError::StopStranded { .. }));
+        assert!(!handle.inner.finalized.load(Ordering::Acquire));
+        let message = error.to_string();
+        assert!(message.contains("output streams"), "{message}");
+        assert!(!message.contains("stranded group members"));
+
+        handle.inner.stdout_tap.done.store(true, Ordering::Release);
+        stop().unwrap();
+        assert!(handle.inner.finalized.load(Ordering::Acquire));
     }
 
     /// Once finalized, a stop never re-observes, re-drains or re-strands, so

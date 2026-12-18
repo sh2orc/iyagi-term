@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { prepare } from "../mission-ui/helpers";
 
 async function reportCwd(page: Page, cwd: string) {
   await page.evaluate(async (path) => {
@@ -8,6 +9,37 @@ async function reportCwd(page: Page, cwd: string) {
     state.paneCwd(state.focusedLeafId, path);
   }, cwd);
 }
+
+test("키보드로 연 다시 묶기 미리보기를 취소하면 원래 탭으로 초점이 돌아온다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live]")).toBeVisible();
+  await reportCwd(page, "/projects/api");
+  await page.getByTestId("new-tab-button").click();
+  await page.locator(".empty-actions .primary").click();
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused();
+  await reportCwd(page, "/projects/api");
+  const source = page.getByRole("tab").nth(1);
+  const dialog = page.locator('[role="dialog"][data-kind="regroup"]');
+  await source.focus();
+  for (const method of ["Escape", "button"]) {
+    await page.keyboard.press("Shift+F10");
+    await expect(page.getByRole("menuitem", { name: "이름 바꾸기" })).toBeFocused();
+    for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menuitem", { name: /프로젝트별로 다시 묶기/ })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(dialog.getByRole("button", { name: "다시 묶기" })).toBeFocused();
+    if (method === "button") {
+      await page.keyboard.press("Tab");
+      await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+      await page.keyboard.press("Enter");
+    } else {
+      await page.keyboard.press("Escape");
+    }
+    await expect(dialog).toHaveCount(0);
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(source).toBeFocused({ timeout: 1500 });
+  }
+});
 
 test("a project change during regroup requires a fresh preview before applying", async ({ page }) => {
   await page.goto("/");

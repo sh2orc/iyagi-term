@@ -44,6 +44,25 @@ describe("collectMemoryDiagnostics", () => {
 });
 
 describe("formatMemoryDiagnostics", () => {
+  it("제목과 ID 앞 8자가 같은 패널만 전체 ID로 구분한다", () => {
+    const first = "12345678-abcd-4000-8000-000000000001";
+    const second = "12345678-ef01-4000-8000-000000000002";
+    const ids = [first, "87654321-abcd-4000-8000-000000000003", second];
+    const report = formatMemoryDiagnostics({
+      liveTerminals: 3,
+      totalPanes: 3,
+      scrollbackLines: 2000,
+      scrollbackBudgetBytes: 0,
+      panes: ids.map((leafId) => ({ leafId, sessionId: null, phase: "live", title: "zsh" })),
+      jsHeap: null,
+    });
+    expect(report.split("\n").slice(-3)).toEqual([
+      `    ${first} [live] zsh`,
+      "    87654321 [live] zsh",
+      `    ${second} [live] zsh`,
+    ]);
+  });
+
   it("클립보드용 텍스트에 핵심 값이 담긴다", () => {
     const d: MemoryDiagnostics = {
       liveTerminals: 3,

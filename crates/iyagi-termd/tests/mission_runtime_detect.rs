@@ -77,7 +77,7 @@ fn stub_models(runtime: RuntimeKind, program: &str, provider: Option<&str>) -> V
                 efforts: vec![],
             }]
         }
-        RuntimeKind::Fake => Vec::new(),
+        RuntimeKind::Gemini | RuntimeKind::Fake => Vec::new(),
     }
 }
 
@@ -96,7 +96,7 @@ fn panic_for_codex(runtime: RuntimeKind, program: &str, provider: Option<&str>) 
             id: "opus".into(),
             efforts: vec!["high".into()],
         }],
-        RuntimeKind::Opencode | RuntimeKind::Fake => Vec::new(),
+        RuntimeKind::Opencode | RuntimeKind::Gemini | RuntimeKind::Fake => Vec::new(),
     }
 }
 
@@ -219,7 +219,7 @@ fn detection_reports_installed_clis_and_start_gate_roles_without_storing_anythin
 
     let result = call(&service, "runtime.detect", json!({}));
     let typed: RuntimeDetectResult = serde_json::from_value(result.clone()).unwrap();
-    assert_eq!(typed.runtimes.len(), 3);
+    assert_eq!(typed.runtimes.len(), 4);
     let proven = if codex_model == "gpt-configured" {
         Value::Null
     } else {
@@ -297,6 +297,12 @@ fn detection_reports_installed_clis_and_start_gate_roles_without_storing_anythin
                 "verified_roles":[],
                 "grade":"not_installed",
                 "experimental_roles":[]
+            },
+            {
+                "runtime":"gemini","program":"","version":null,"installation":"not_found",
+                "login":"unknown","configured_model_id":null,"suggested_provider_id":"google",
+                "proven_model_id":null,"models":[],"verified_roles":[],"grade":"not_installed",
+                "experimental_roles":[]
             }
         ]})
     );
@@ -343,6 +349,18 @@ fn detection_offers_experimental_roles_from_the_production_registry_for_the_exac
     let home = dir.path().join("home");
     program(&bin.join("codex"), "printf 'codex-cli 0.999.1\\n'");
     program(&bin.join("claude"), "printf '9.9.9 (Claude Code)\\n'");
+    program(
+        &bin.join("gemini"),
+        r#"case "$1" in
+            --version) echo 0.30.0 ;;
+            --help) echo '--prompt --model --output-format --approval-mode' ;;
+            *) exit 1 ;;
+        esac"#,
+    );
+    write(
+        &home.join(".gemini/settings.json"),
+        r#"{"model":{"name":"gemini-test"}}"#,
+    );
     program(&bin.join("opencode"), "printf '9.9.9\\n'");
     write(
         &home.join(".codex").join("config.toml"),
@@ -398,6 +416,13 @@ fn detection_offers_experimental_roles_from_the_production_registry_for_the_exac
     if result["runtimes"][2]["installation"] == "verified" {
         assert_eq!(result["runtimes"][2]["experimental_roles"], json!([]));
     }
+    let gemini = &result["runtimes"][3];
+    assert_eq!(gemini["runtime"], "gemini");
+    assert_eq!(gemini["program"], bin.join("gemini").to_str().unwrap());
+    assert_eq!(gemini["configured_model_id"], "gemini-test");
+    assert_eq!(gemini["suggested_provider_id"], "google");
+    assert_eq!(gemini["experimental_roles"], all);
+    assert_eq!(gemini["verified_roles"], json!([]));
     // An installed OpenCode is still not asked: `stub_models` answers that
     // runtime with a marker id, so an empty row is proof it never ran.
     assert_eq!(result["runtimes"][2]["models"], json!([]));
@@ -462,7 +487,7 @@ fn a_panicking_model_listing_empties_only_its_own_row() {
         .expect("a panicking listing is not an error for the call that asked")
         .result;
     let typed: RuntimeDetectResult = serde_json::from_value(result.clone()).unwrap();
-    assert_eq!(typed.runtimes.len(), 3, "every row is still reported");
+    assert_eq!(typed.runtimes.len(), 4, "every row is still reported");
 
     assert_eq!(result["runtimes"][0]["runtime"], json!("codex"));
     assert_eq!(

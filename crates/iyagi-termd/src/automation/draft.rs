@@ -13,6 +13,7 @@ pub(super) struct Draft {
     shell: Arc<shell::Incarnation>,
     revision: u64,
     output: u64,
+    inserted_graphemes: usize,
 }
 
 impl Draft {
@@ -49,13 +50,18 @@ impl Draft {
             shell: turn.shell.clone(),
             revision: turn.revision,
             output: turn.session.last_seq.load(Ordering::Acquire),
+            inserted_graphemes: 0,
         }
     }
 }
 
 fn valid_line(text: &str) -> bool {
+    // Test for content without stripping joiners from emoji or other scripts.
+    static CONTENT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     text.len() <= 4096
-        && !text.trim().is_empty()
+        && CONTENT
+            .get_or_init(|| regex::Regex::new(r"[^\s\p{Default_Ignorable_Code_Point}]").unwrap())
+            .is_match(text)
         && !text.chars().any(|c| {
             c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
@@ -63,7 +69,7 @@ fn valid_line(text: &str) -> bool {
 
 // Match the final edited line, not the AI preview. The UI consumes the same
 // patterns. This is a conservative warning for common commands, not a shell parser.
-fn needs_confirmation(text: &str) -> bool {
+pub(super) fn needs_confirmation(text: &str) -> bool {
     static RULES: std::sync::OnceLock<regex::RegexSet> = std::sync::OnceLock::new();
     let rules = RULES.get_or_init(|| {
         let patterns: std::collections::BTreeMap<String, String> =
@@ -194,6 +200,7 @@ pub(super) fn resolve(
         || params.request_id.is_some()
         || params.expected_session_ids.is_some()
         || params.expected_fire_generation.is_some()
+        || params.draft_output_seq.is_some()
         || apply != params.draft_text.is_some()
         || lookup != params.draft_apply_key.is_some()
         || (!apply && params.draft_confirmation_sha256.is_some())
@@ -484,7 +491,16 @@ fn resolve_live(
         .find(|t| t.generation == generation && t.reason == Some("ai-draft-applying"))
     {
         if written || uncertain {
-            t.review_draft = None;
+            if confirmed {
+                // Retain the writer lease, never the edited text. Undo must not clear the whole line.
+                if let Some(draft) = &mut t.review_draft {
+                    use unicode_segmentation::UnicodeSegmentation;
+                    draft.preview = None;
+                    draft.inserted_graphemes = text.graphemes(true).count();
+                }
+            } else {
+                t.review_draft = None;
+            }
             t.last_pty_submitted = confirmed.then_some(false);
             t.reason = Some(if confirmed {
                 "ai-draft-applied"
@@ -517,6 +533,110 @@ fn resolve_live(
     let mut result = e.versioned(rule);
     result.applied_draft_key = Some(insert.key.clone());
     Ok(result)
+}
+
+pub(super) fn undo(
+    state: &Arc<DaemonState>,
+    params: AutomationUpdateParams,
+) -> Result<AutomationRuleSnapshot, RpcError> {
+    let id = params.session_id.as_ref().ok_or_else(changed)?;
+    let token = params.draft_id.as_deref().ok_or_else(changed)?;
+    let key = params.draft_apply_key.as_deref().ok_or_else(changed)?;
+    let seq = params
+        .draft_output_seq
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(changed)?;
+    if params.spec.is_some()
+        || params.review_id.is_some()
+        || params.expected_execution_revision.is_some()
+        || params.feedback.is_some()
+        || params.risk_confirmed.is_some()
+        || params.draft_text.is_some()
+        || params.expected_rule_revision.is_none()
+        || params.draft_confirmation_sha256.is_some()
+        || params.request_id.is_some()
+        || params.expected_session_ids.is_some()
+        || params.expected_fire_generation.is_some()
+    {
+        return Err(changed());
+    }
+    let _applying = Applying::begin(token)?;
+    let session = state.session(id).ok_or_else(changed)?;
+    let actor = actor_for(state, &session.workload_id).ok_or_else(changed)?;
+    let lock = engine();
+    let e = lock.as_ref().ok_or_else(changed)?;
+    check_fire_revision(
+        e.rule_revisions.get(&params.rule_id).map(String::as_str),
+        params.expected_rule_revision.as_deref(),
+    )?;
+    let target = e
+        .rules
+        .iter()
+        .find(|r| r.rule.rule_id == params.rule_id && r.rule.status == AutomationStatus::Paused)
+        .and_then(|r| {
+            r.targets.iter().find(|t| {
+                t.session_id == *id
+                    && t.reason == Some("ai-draft-applied")
+                    && t.draft_apply_key.as_deref() == Some(key)
+            })
+        })
+        .ok_or_else(changed)?;
+    let d = target.review_draft.as_ref().ok_or_else(changed)?;
+    let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+    if d.id != token
+        || d.inserted_graphemes == 0
+        || !d.session.ptr_eq(&Arc::downgrade(&session))
+        || d.owner != *owner
+        || d.epoch != session.current_epoch()
+        || actor.session_id() != *id
+        || seq <= d.output
+        || session.last_seq.load(Ordering::Acquire) != seq
+    {
+        return Err(changed());
+    }
+    let revision = d.revision.wrapping_add(1);
+    let shell = d.shell.clone();
+    let weak = Arc::downgrade(&actor);
+    let erase = vec![0x7f; d.inserted_graphemes];
+    let reply = actor.write_reviewed_input_await(
+        &format!("undo-draft-{token}"),
+        &erase,
+        (revision, seq),
+        (owner, lock),
+        move || {
+            weak.upgrade()
+                .and_then(|a| a.input_process())
+                .is_some_and(|pid| shell.owns(pid))
+        },
+    );
+    if !matches!(reply, Ok(InputReply::Written { bytes }) if bytes as usize == erase.len()) {
+        return Err(unknown());
+    }
+    let context = draft_context_times();
+    let mut lock = engine();
+    let e = lock.as_mut().ok_or_else(changed)?;
+    let rt = e
+        .rules
+        .iter_mut()
+        .find(|r| r.rule.rule_id == params.rule_id)
+        .ok_or_else(changed)?;
+    let t = rt
+        .targets
+        .iter_mut()
+        .find(|t| {
+            t.session_id == *id
+                && t.reason == Some("ai-draft-applied")
+                && t.draft_apply_key.as_deref() == Some(key)
+        })
+        .ok_or_else(changed)?;
+    t.review_draft = None;
+    t.draft_apply_key = None;
+    t.last_pty_submitted = None;
+    t.reason = Some("ai-draft-undo-sent");
+    // Backspace delivery does not prove the line is empty. Keep the unsent-input guard.
+    let rule = snapshot_with_context(rt, state.now_ms(), wall_now_ms(), &context);
+    Ok(e.versioned(rule))
 }
 
 #[cfg(test)]
@@ -612,6 +732,8 @@ mod tests {
         for text in [
             "",
             " ",
+            " \u{200b}\u{200d}\u{fe0f} ",
+            "\u{2060}\u{feff}",
             "a\rb",
             "a\nb",
             "\t",
@@ -623,5 +745,6 @@ mod tests {
             assert!(!valid_line(text));
         }
         assert!(valid_line("  빌드 확인  "));
+        assert!(valid_line("👩‍💻"));
     }
 }

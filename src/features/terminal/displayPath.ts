@@ -10,7 +10,8 @@ const DRIVE = /^[A-Za-z]:/;
 export function abbreviateHome(path: string, home: string | null | undefined): string {
   if (!home) return path;
   // POSIX에서는 역슬래시가 경로 구분자가 아니라 파일 이름의 일부다.
-  const windows = DRIVE.test(home) || home.startsWith("\\\\");
+  const windows = DRIVE.test(home) || home.startsWith("\\\\")
+    || (home.startsWith("//") && path.startsWith("\\\\"));
   // Tauri의 homeDir()는 끝에 구분자를 붙여 준다("/Users/x/").
   const root = windows ? home.replace(/[\\/]+$/, "") : home.replace(/\/+$/, "");
   // 뿌리("/"·"C:")는 홈이 아니다 — 모든 경로를 ~ 아래로 만들어 버린다.

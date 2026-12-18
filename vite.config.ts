@@ -2,12 +2,15 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import { catalog } from "./src/i18n/catalog";
+import { packCatalog } from "./src/i18n/catalog";
 import { automationCatalog } from "./src/i18n/automationCatalog";
 import { automationPageCatalog } from "./src/i18n/automationPageCatalog";
 
 // 빌드에서는 원본 섹션과 병합 코드를 싣지 않고 키·언어별 문자열 배열만 내보낸다.
 const catalogId = normalizePath(path.resolve(__dirname, "src/i18n/catalog.ts"));
+const settingsPageCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/settingsPageCatalog.ts"));
+const missionSetupCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/missionSetupCatalog.ts"));
+const missionResultCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/missionResultCatalog.ts"));
 const automationCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/automationCatalog.ts"));
 const automationPageCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/automationPageCatalog.ts"));
 function packedMessages(): Plugin {
@@ -15,7 +18,20 @@ function packedMessages(): Plugin {
     name: "iyagi-packed-messages",
     apply: "build",
     load(id) {
-      if (id === catalogId) return `export const catalog = ${JSON.stringify(catalog)};`;
+      if (id === catalogId) {
+        const keys = ["automation.ops.loading", "automation.provider.hint"];
+        const values = (lang: "ko" | "en") => keys.map(key => {
+          const value = automationCatalog[lang][automationCatalog.keys.indexOf(key)];
+          if (!value) throw new Error(`Missing mobile message: ${lang} ${key}`);
+          return value;
+        });
+        const mobile = { keys, ko: values("ko"), en: values("en") };
+        return `export const catalog = ${JSON.stringify(packCatalog("startup"))};
+          export const startupAutomationCatalog = ${JSON.stringify(mobile)};`;
+      }
+      if (id === settingsPageCatalogId) return `export const settingsPageCatalog = ${JSON.stringify(packCatalog("settingsPage"))};`;
+      if (id === missionSetupCatalogId) return `export const missionSetupCatalog = ${JSON.stringify(packCatalog("missionSetup"))};`;
+      if (id === missionResultCatalogId) return `export const missionResultCatalog = ${JSON.stringify(packCatalog("missionPage"))};`;
       if (id === automationCatalogId) return `export const automationCatalog = ${JSON.stringify(automationCatalog)};`;
       if (id === automationPageCatalogId) return `export const automationPageCatalog = ${JSON.stringify(automationPageCatalog)};`;
     },
@@ -69,10 +85,14 @@ export default defineConfig({
           // 화면을 고쳐도 대용량 라이브러리와 사전의 콘텐츠 해시를 유지한다.
           if (id === catalogId) return "messages";
           if (id === automationCatalogId) return "messages-automation";
-          if (id.includes("/node_modules/@xterm/") && !id.endsWith(".css")) return "xterm";
+          // 두 첫 화면에서 쓰는 작은 모듈을 묶어 모바일 홈 CSS가 연결을 기다리지 않게 한다.
+          if (/\/src\/features\/(hosts\/hostErrors|monitor\/statusStrings|missions\/clientAccess|visibleTicker)\.ts$/.test(id)) {
+            return "sharedStatus";
+          }
+          // 모바일 홈과 공유하는 모듈이 데스크톱 세션 컨트롤러나 xterm을 끌어오지 않게 한다.
+          if (id.endsWith("/src/features/terminal/xtermRuntime.ts") ||
+              (id.includes("/node_modules/@xterm/") && !id.endsWith(".css"))) return "xterm";
           if (/\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store)\//.test(id)) return "react";
-          // 컨트롤러와 공유 의존성을 묶어 지연 로드 화면에서 진입점으로의 의존을 줄인다.
-          if (id.endsWith("/src/features/terminal/sessionController.ts")) return "session";
         },
       },
     },

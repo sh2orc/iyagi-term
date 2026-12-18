@@ -16,11 +16,16 @@ struct Review {
     pane: Client,
     session: Value,
     stream: std::net::TcpStream,
+    request_body: String,
     rule: Value,
     list: Value,
 }
 
 fn hold_review() -> Review {
+    hold_review_with_setup(|_, _| {})
+}
+
+fn hold_review_with_setup(setup: impl FnOnce(&mut Client, &Value)) -> Review {
     let ai = TcpListener::bind("127.0.0.1:0").unwrap();
     let daemon = DaemonProc::spawn("guard-refusal", Some(common::relaxed_admission(json!({}))));
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -32,6 +37,7 @@ fn hold_review() -> Review {
         )
         .unwrap()["session_id"]
         .clone();
+    setup(&mut control, &session);
     control
         .request(
             "automation.ai.set",
@@ -83,7 +89,8 @@ fn hold_review() -> Review {
             size = value.trim().parse().unwrap();
         }
     }
-    reader.read_exact(&mut vec![0; size]).unwrap();
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body).unwrap();
     let list = pane.request("automation.list", json!({})).unwrap();
     let active = &list["rules"][0];
     assert_eq!(active["targets"][0]["reason_code"], "ai-writing");
@@ -94,6 +101,7 @@ fn hold_review() -> Review {
         pane,
         session,
         stream,
+        request_body: String::from_utf8(body).unwrap(),
         rule,
         list,
     }
@@ -162,6 +170,48 @@ fn type_text(control: &mut Client, session: &Value, epoch: &str, view: &str, tex
             }),
         )
         .expect("session.input");
+}
+
+#[test]
+fn terminal_secrets_are_masked_in_the_http_request_body() {
+    let pem = "U3ludGhldGljUGVtRml4dHVyZQ==";
+    let aws = "AKIAIOSFODNN7EXAMPLE";
+    let password = "SyntheticDbPass42";
+    let review = hold_review_with_setup(|control, session| {
+        let view = uuid_v4();
+        let attached = control
+            .request(
+                "session.attach",
+                json!({"session_id": session, "view_id": view, "access": "writer"}),
+            )
+            .unwrap();
+        let output = format!(
+            "-----BEGIN PRIVATE KEY-----\r{pem}\r-----END PRIVATE KEY-----\r\
+             aws {aws}\rpostgres://app:{password}@db.invalid/jobs\rfixture complete\r"
+        );
+        type_text(
+            control,
+            session,
+            attached["epoch"].as_str().unwrap(),
+            &view,
+            &output,
+        );
+        // echo 픽스처에 입력한 뒤 사용자 입력 보호 시간(5초)이 지나야 요청할 수 있다.
+        std::thread::sleep(Duration::from_millis(5_100));
+    });
+
+    let body = &review.request_body;
+    let request: Value = serde_json::from_str(body).unwrap();
+    let message = &request["messages"][1];
+    assert_eq!(message["role"], "user");
+    let prompt = message["content"].as_str().unwrap();
+    assert!(prompt.contains("fixture complete"));
+    for secret in [pem, aws, password] {
+        assert!(!body.contains(secret));
+    }
+    assert!(prompt.contains("[redacted private key]"));
+    assert!(prompt.contains("aws AKIA[redacted]"));
+    assert!(prompt.contains("postgres://app:[redacted]@db.invalid/jobs"));
 }
 
 /// 가드가 막은 사유가 REVISION_CONFLICT 응답의 details.reason_code로 실리는지 확인한다.

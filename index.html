@@ -4,14 +4,47 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>IYAGI Terminal</title>
-    <!-- main.tsx가 첫 렌더 전에 기다리는 두 글꼴을 모듈과 함께 읽는다. -->
-    <link rel="preload" href="/fonts/NanumGothicCoding-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="preload" href="/fonts/NanumGothicCoding-Bold.ttf" as="font" type="font/ttf" crossorigin />
+    <!-- 초기 모듈을 먼저 받을 수 있도록 두 글꼴의 요청 우선순위를 낮춘다. -->
+    <link rel="preload" href="/fonts/NanumGothicCoding-Regular.woff" as="font" media="(width > 600px)" fetchpriority="low" type="font/woff" crossorigin />
+    <link rel="preload" href="/fonts/NanumGothicCoding-Bold.woff" as="font" media="(width > 600px)" fetchpriority="low" type="font/woff" crossorigin />
     <!-- 어느 화면에도 속하지 않는 바탕 규칙(명시도 0)이라 문서에서 불러온다. -->
     <link rel="stylesheet" href="/src/app/focusRing.css" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main id="startup-error" class="app-startup">
+        <p id="startup-message" role="status">앱을 불러오는 중…</p>
+        <button type="button" aria-describedby="startup-message" hidden>새로고침</button>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      function showStartupRecovery(failed) {
+        const fallback = document.getElementById("startup-error");
+        if (!fallback) return;
+        const message = fallback.querySelector("p");
+        if (message.getAttribute("role") === "alert") return;
+        if (failed) message.setAttribute("role", "alert");
+        message.textContent = failed
+          ? "앱 화면을 표시할 수 없습니다. 새로고침해 다시 시도하세요."
+          : "화면 로딩이 지연되고 있습니다. 계속 기다리거나 앱을 새로고침하세요.";
+        const reload = fallback.querySelector("button");
+        reload.hidden = false;
+        reload.onclick = () => location.reload();
+        if (failed) reload.focus();
+      }
+      const startupTimer = setTimeout(() => showStartupRecovery(false), 5000);
+      // React 오류 경계가 준비되기 전 모듈 요청 실패는 script에, 실행 예외는 window에 전달된다.
+      function showStartupError() {
+        clearTimeout(startupTimer);
+        showStartupRecovery(true);
+      }
+      window.addEventListener("error", showStartupError);
+      window.addEventListener("load", () => window.removeEventListener("error", showStartupError), { once: true });
+      // 빌드 시 Vite가 모듈을 head로 옮기므로 문서 전체에서 찾는다.
+      document.querySelectorAll('script[type="module"][src]').forEach(script => {
+        script.addEventListener("error", showStartupError, { once: true });
+      });
+    </script>
   </body>
 </html>

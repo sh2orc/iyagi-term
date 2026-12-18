@@ -438,6 +438,32 @@ describe("zoom preview lifecycle", () => {
     stopObserving();
   });
 
+  it("reveals ongoing output after switching from a history-rebuilding CLI to a streaming command", () => {
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const term = terminal();
+    const stopObserving = observeHistoryRedraws(term);
+    term.handlers.get("J")!([3]);
+    term.handlers.get("h")!([2026]);
+    beginZoomPreview(term);
+    const preview = zoomPreviewFor(term)!;
+    try {
+      preview.expectResize(90, 30);
+      preview.resizeApplied(90, 30);
+      preview.resizeSignaled();
+      for (let i = 0; i < 60; i++) {
+        preview.outputPending();
+        preview.outputIdle();
+        vi.advanceTimersByTime(100);
+        term.paint();
+      }
+      expect(term.element.querySelector(".terminal-zoom-preview")).toBeNull();
+    } finally {
+      clock.mockRestore();
+      cancelZoomPreview(term);
+      stopObserving();
+    }
+  });
+
   it("bounds the wait when a CLI no longer rebuilds history", () => {
     const term = terminal();
     const stopObserving = observeHistoryRedraws(term);

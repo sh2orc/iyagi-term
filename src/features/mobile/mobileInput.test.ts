@@ -8,6 +8,14 @@ describe("mobile terminal input", () => {
     expect(mobileSubmission("")).toBe("\r");
   });
 
+  it("keeps plain commands and empty Enter intact while protecting literal tabs and line breaks", () => {
+    expect(mobileSubmission("", true)).toBe("\r");
+    expect(mobileSubmission("echo 한글", true)).toBe("echo 한글\r");
+    expect(mobileSubmission("a\tb", true)).toBe("\x1b[200~a\tb\x1b[201~\r");
+    expect(mobileSubmission("a\r\nb", true)).toBe("\x1b[200~a\rb\x1b[201~\r");
+    expect(mobileSubmission("a\r\nb", false)).toBe("a\r\nb\r");
+  });
+
   it("maps every auxiliary key and modifier without invoking app shortcuts", () => {
     expect(auxiliaryInput("esc", false, false)).toBe("\x1b");
     expect(auxiliaryInput("tab", false, false)).toBe("\t");

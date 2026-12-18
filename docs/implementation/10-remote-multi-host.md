@@ -99,7 +99,7 @@
   - `role: "control"`: transport가 인증한 `device_id`가 `devices.json`에 있어야 한다. `hello.token`과 로컬 런타임 토큰은 원격 인증에 사용하지 않는다.
   - `role: "data"`: 바뀌지 않는다. control이 발급한 `data_token`을 쓴다.
   - `role: "pair"`: `{pairing_code, device_name}` → 코드가 맞으면 transport의 기기 EndpointId를 허용 목록에 추가하고 `{device_id, host_id, host_name}`를 준 뒤 스트림을 닫는다. 이미 짝지은 기기는 다시 등록하지 않는다.
-- **실패 제한:** 기기 EndpointId별로 인증 실패가 1분에 5회를 넘으면 60 s 동안 바로 끊는다. 세는 것은 pair hello 거절과 잘못된 data token뿐이다. pair hello 거절에는 코드 불일치·만료·소진, 대기 중인 코드 없음, 이미 짝지은 기기가 모두 들어간다. control hello 거절은 세지 않는다. 이 거절은 짝짓지 않은 기기일 때만 난다. 호스트가 `devices.json`에 마지막 접속 시각을 쓰지 못해도(디스크가 가득 찬 때 등) 짝지은 기기는 받아들이고 경고만 남긴다(2026-12-12). 기기 키는 transport가 이미 증명했으므로 이 거절에는 추측하는 비밀이 없다. 또 앱의 호스트 추가(`authorize_or_pair`)는 코드를 보내기 전에 매번 이것을 묻는다(2026-12-11, 보안 범위는 §9). 실패 기록은 1분 창과 차단이 모두 끝나면 지운다. 정리는 실패를 기록할 때 1분에 한 번만 하므로, 남는 기록은 많아야 2분 동안 실패한 키 수만큼이다. 실패가 멈추면 다음 실패 때 정리된다(2026-12-11).
+- **실패 제한:** 기기 EndpointId별로 인증 실패가 1분에 5회를 넘으면 60 s 동안 인증을 거절한다. 차단 중에는 최대 1 KiB의 첫 hello에만 요청 ID와 함께 `temporarily_blocked: true`를 담은 오류를 반환하고 연결을 닫는다. 읽기와 응답을 합쳐 최대 250 ms만 기다리며 코드와 토큰은 검사하지 않는다. 세는 것은 pair hello 거절과 잘못된 data token뿐이다. pair hello 거절에는 코드 불일치·만료·소진, 대기 중인 코드 없음, 이미 짝지은 기기가 모두 들어간다. control hello 거절은 세지 않는다. 이 거절은 짝짓지 않은 기기일 때만 난다. 호스트가 `devices.json`에 마지막 접속 시각을 쓰지 못해도(디스크가 가득 찬 때 등) 짝지은 기기는 받아들이고 경고만 남긴다(2026-12-12). 기기 키는 transport가 이미 증명했으므로 이 거절에는 추측하는 비밀이 없다. 또 앱의 호스트 추가(`authorize_or_pair`)는 코드를 보내기 전에 매번 이것을 묻는다(2026-12-11, 보안 범위는 §9). 실패 기록은 1분 창과 차단이 모두 끝나면 지운다. 정리는 실패를 기록할 때 1분에 한 번만 하므로, 남는 기록은 많아야 2분 동안 실패한 키 수만큼이다. 실패가 멈추면 다음 실패 때 정리된다(2026-12-11).
 - **로컬 출처의 `hello`:** 바뀌지 않는다.
 
 ### 4.3 짝짓기와 관리 RPC (로컬 출처 전용)
@@ -136,6 +136,7 @@ CLI는 로컬 소켓과 런타임 토큰으로 붙는다. 기존 `hook` CLI와 �
 ### 4.4 유휴 종료
 
 `remote.enabled`이면 `lifecycle.rs`의 유휴 종료를 하지 않는다. 원격 기기가 새 터미널을 열 수 있어야 하기 때문이다.
+§4.9의 systemd 사용자 서비스는 `--no-idle-exit`으로 시작하므로 원격 수신을 꺼도 유휴 감시를 시작하지 않는다. 옵션 없이 직접 실행하면 기존 유휴 종료 조건을 적용한다.
 
 ### 4.5 보기 창 상한
 
@@ -180,7 +181,7 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
   After=network-online.target
 
   [Service]
-  ExecStart=%h/.local/bin/iyagi-termd
+  ExecStart=%h/.local/bin/iyagi-termd --no-idle-exit
   Restart=always
   Delegate=yes
 
@@ -188,7 +189,9 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
   WantedBy=default.target
   ```
 
-  그다음 `loginctl enable-linger $USER`, `systemctl --user enable --now iyagi-termd`. `Delegate=yes`는 cgroup v2 위임용이다(§12에서 확인). `Restart=always`인 이유: 원격 수신이 꺼져 있으면(아래 `remote enable` 전이나 `remote disable` 뒤) 데몬은 5분 유휴 뒤 상태 0으로 스스로 끝난다(§4.4). `on-failure`는 상태 0 종료를 다시 띄우지 않아 호스트가 꺼진 채로 남았다(2026-12-12 변경, `11-remaining-work.md`).
+  `Delegate=yes`는 cgroup v2 위임용이다(§12에서 확인). `--no-idle-exit`은 원격 설정 전이나 `remote disable` 뒤 5분마다 유휴 종료와 재시작이 반복되는 것을 막는다. `Restart=always`는 `daemon.shutdown`으로 정상 종료해도 서비스를 다시 시작한다. 서비스를 계속 멈춰 두려면 `systemctl --user stop iyagi-termd`를 쓴다.
+
+  기존 설치는 새 바이너리로 `service install`과 `systemctl --user daemon-reload`를 다시 실행한다. 실행 중인 데몬에는 다음 시작부터 옵션이 적용된다. 진행 중인 작업을 마친 뒤 `systemctl --user restart iyagi-termd`로 반영한다.
 - **설치·기동·짝짓기 순서:** EC2 아키텍처에 맞는 아티팩트를 내려받은 뒤 다음을 실행한다. tar에는 `iyagi-termd` 하나만 있으므로 압축을 `~/.local/bin`에 바로 푼다.
 
   ```sh
@@ -197,6 +200,7 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
   chmod 755 ~/.local/bin/iyagi-termd
   ~/.local/bin/iyagi-termd service install
   loginctl enable-linger "$USER"
+  systemctl --user daemon-reload
   systemctl --user enable --now iyagi-termd
   systemctl --user status iyagi-termd
   ```
@@ -280,7 +284,7 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
 - **렌더러:** WebGL addon을 먼저 쓰고, 생성 실패나 context lost가 나면 DOM 렌더러로 내려간다.
 - **단축키:** `detectPlatform`(`shortcuts.ts:33,442`)에 `android`를 더한다. 하드웨어 키보드가 없으면 단축키 계층을 끈다.
 - **생명주기:** 백그라운드로 가면 연결이 끊겨도 된다. 알림은 앱이 앞에 있을 때만 띄운다(`tauri-plugin-notification`). 다시 붙는 규칙은 2026-12-12에 고쳤다.
-  - 10초 안에 돌아오면 연결과 입력 권한을 그대로 둔다. 더 오래 비웠으면 모든 호스트에 새로 연결하고, 연 터미널은 `resume_from_seq`로 이어 본다. 기기가 끊긴 연결을 알아채는 데 최대 15초가 걸려, 오래 비운 뒤에는 "살아 있음" 표시를 믿을 수 없기 때문이다.
+  - 10초 안에 돌아오면 연결과 입력 권한을 그대로 둔다. 더 오래 비웠으면 모든 호스트에 새로 연결하고, 연 터미널은 `resume_from_seq`로 이어 본다. 기기 쪽 QUIC 유휴 제한은 12초이며, 마지막 수신 뒤 첫 keep-alive가 타이머를 다시 시작하면 단절 감지가 약 5초 더 늦어질 수 있다. 오래 비운 뒤에는 "살아 있음" 표시만으로 연결을 판단하지 않는다.
   - 앱이 앞에 있는 동안 연 터미널은 2초마다 연결 상태를 본다. 연결이 끊겼거나, 다른 호출이 연결을 새로 만들었거나, 호스트가 이 보기 창을 떼어냈으면 스스로 다시 붙는다. 실패하면 1초에서 15초까지 간격을 늘리며 계속 시도하고 이유를 화면에 보인다.
   - 다시 붙을 때는 먼저 보기 전용으로 붙는다. 끊기기 전에 입력 권한이 있었고 지금 아무도 쥐고 있지 않으면 권한을 되찾는다. 다른 기기가 가져갔으면 보기 전용으로 남는다.
 
@@ -292,6 +296,7 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
 - **틱:** `interval_min`마다, 켠 터미널 중 마지막 요약 이후 새 출력이 있는 것만 처리한다.
   - **입력:** `handoff`와 같은 함수로 `after_seq = last_summarized_seq` 이후 텍스트(제어문자 제거, 비밀 가림, ≤ 48 KiB) + 에이전트 세션 행(agent, title, cwd, end_reason) + 직전 요약.
   - **호출:** `post_chat`(블로킹 호출). 전송 전에 출력뿐 아니라 세션 제목·경로·이전 요약 등 요청에 포함되는 모든 문자열을 `mask_secrets`로 가린다.
+  - 수동·예약 터미널 요약은 요청당 출력 상한을 4,096토큰으로 지정한다. 자동 입력과 같은 모델 판별 규칙으로 `max_completion_tokens`와 `max_tokens` 중 하나만 보낸다. 공급자가 거절해도 상한을 제거해 재전송하지 않는다. 인계와 작업 재작성에는 이 상한을 적용하지 않는다.
   - **응답 JSON:** `{"status": "working|waiting_input|done|error|idle", "summary": "≤ 3줄", "needs_attention": bool, "suggested_input": "선택"}`. 파싱에 실패하면 그 회차는 건너뛰고 상태에 이유를 남긴다.
   - **저장:** `<data>/summaries/<session_id>.json`에 최신 + 최근 20개. `summary.updated` 이벤트를 낸다. 원래 터미널의 출력이 보관 기간이 지나 지워지면 요약 파일도 함께 지운다(2026-12-12).
 - **비용:** 새 출력이 없으면 호출하지 않는다. 시간당 상한을 넘으면 그 회차는 건너뛰고 "한도"로 표시한다. 호출 시각은 요청 전에 `summary-budget.json`에 원자적으로 기록해 데몬 재시작 후에도 제한하며, 기록을 읽거나 저장할 수 없으면 호출하지 않는다. 이렇게 건너뛴 회차도 그 터미널의 요약 기록에 오류로 남긴다. 시계가 뒤로 가 기록의 시각이 지금보다 뒤면 지금 시각으로 당긴다. 그래서 그 호출은 한 시간 동안 계속 세고, 요약이 막히는 시간도 많아야 한 시간이다(2026-12-11).
@@ -359,7 +364,7 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
 
 - `linux-daemon-dist` x86_64/aarch64 실제 GitHub Actions 빌드(로컬 YAML·tar layout 검증 완료, runner 빌드 미확인).
 - systemd 사용자 서비스에서 `Delegate=yes`로 cgroup v2 하위 트리가 위임되는지(Ubuntu, Amazon Linux). unit 생성·내용·멱등성 시험은 완료했고 실제 위임은 미확인.
-- 화면 없는 Linux에서 `keyring` crate의 동작(Secret Service 없음). 2026-12-11 코드로만 확인했다. Secret Service가 없으면 AI 키는 `LocalSecretStore`로 넘어간다(§7.1). 잠겨 있거나 기본 모음이 없는 Secret Service는 '접근 거부'로 분류되어 넘어가지 않고 저장이 실패한다. 임무 연결 키(`ConnectionStore::production`)에는 대체 저장소가 없다. 실제 Linux 실행은 미확인.
+- 화면 없는 Linux에서 `keyring` crate의 동작(Secret Service 없음). 2026-12-11 코드로만 확인했다. Secret Service가 없으면 AI 키는 `LocalSecretStore`로 넘어간다(§7.1). 잠겨 있거나 기본 모음이 없는 Secret Service는 '접근 거부'로 분류되어 넘어가지 않고 저장이 실패한다. 2026-12-16부터 Linux 임무 연결도 OS 저장소가 사용 불가일 때만 연결별 암호화 파일로 대체한다. 잠금·접근 거부 시에는 대체하지 않는다. 실제 Linux 실행은 미확인.
 - 기존 Windows 빌드와 `cdylib` 추가의 충돌은 미검증. 2026-12-10 Android aarch64 디버그 APK(`app-universal-debug.apk`) 빌드는 성공했다.
 - 안드로이드 WebView에서 xterm.js WebGL, 그리고 IME 조합 동작.
 - macOS(`utun*`)·Linux(`tailscale0`)에서 Tailscale 주소 찾기와 Tailscale direct-only iroh 연결. loopback iroh 짝짓기·control/data·take_control·revoke 통합 시험과 smoke는 완료, 실제 Tailscale 인터페이스·EC2 경로는 미확인.
@@ -495,7 +500,7 @@ R5-1 좁은 재검증: 데스크톱 다중 줄 초안의 개행·탭 제거, 모
 - **확인한 것(로컬, 실제 LLM 없음):** 새 `crates/iyagi-termd/tests/summary_rounds.rs`가 실제 데몬과 받은 요청 수를 세는 가짜 OpenAI 서버로 예약 회차를 돌린다. 켠 터미널만 요약되고 꺼 둔 터미널의 출력은 요청에 들어가지 않았다. 새 출력이 없을 때, 창 크기만 바뀌었을 때, 요약 전체를 껐을 때는 요청이 없었다. 시간당 상한과 호출 기록 저장 실패에서는 요청 전에 멈추고 기록에 이유를 남겼다. 기존 `tests/summary.rs`는 두 번째 호출 때 가짜 서버가 닫혀 있어 "호출하지 않음"을 증명하지 못했다.
 - **고친 것:** 저장된 호출 기록이 시계를 되돌린 뒤 요약을 오래 막던 문제(§7.1), 예약 회차가 호출 기록 저장 실패를 기록에 남기지 않던 문제, 한도 등의 이유가 데스크톱에는 영어 원문으로, 휴대폰에는 "오류"로만 보이던 문제를 고쳤다. 예약 회차의 반복문은 시험에서 부를 수 있게 `SummaryService::run_round`로 옮겼고 동작은 같다.
 - **결과:** lib `summary::` 7개, `--test summary`·`summary_rounds`·`summary_draft_guard` 각 1개, Vitest 휴대폰·요약·i18n 24개 파일 99개, `tsc --noEmit`, 요약 초안 Playwright(Chrome·WebKit 각 2개)가 통과했다. 데몬 쪽 변이 7종과 화면 쪽 변이 2종은 각각 새 시험이 잡았다.
-- **미확인:** 실제 LLM 공급자, EC2 세션 요약의 휴대폰 표시, 출력 토큰 상한(요청에 넣지 않음).
+- **미확인:** 실제 LLM 공급자의 출력 토큰 상한 적용과 EC2 세션 요약의 휴대폰 표시.
 
 ## 14. 결정 기록
 

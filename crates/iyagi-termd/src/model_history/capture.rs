@@ -193,8 +193,17 @@ impl ImportedCapture {
         concurrency: usize,
     ) -> io::Result<CaptureReport> {
         let payload = &self.0.payload;
-        if budget.cpu_slots == 0 || concurrency == 0 {
-            return Err(invalid());
+        if budget.cpu_slots == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--cpu-slots must be greater than zero",
+            ));
+        }
+        if concurrency == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--concurrency must be greater than zero",
+            ));
         }
         let mission = payload.mission.clone().map(MissionTrace::attribution);
         let replay = if mission.is_some() {

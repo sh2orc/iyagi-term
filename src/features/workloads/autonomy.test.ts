@@ -43,6 +43,15 @@ describe("CLI autonomy launch arguments", () => {
     expect(autonomyArgv("codex", ["--ask-for-approval", "--model", "test"], false)).toEqual(["--model", "test"]);
   });
 
+  it.each([
+    ["claude", "--system-prompt", claudeFlag],
+    ["codex", "--config", "--full-auto"],
+    ["codex", "-c", "--yolo"],
+  ] as const)("preserves text after -- even when %s %s is missing a value", (kind, option, text) => {
+    const args = [option, "--", text, "explain this option"];
+    expect(autonomyArgv(kind, args, false)).toEqual(args);
+  });
+
   it("normalizes profile and extra arguments together after the interpreter prefix", () => {
     const profile = {
       descriptor: { kind: "claude" as const, program: "C:\\cli.cmd", argv_prefix: ["--permission-mode", "auto"],

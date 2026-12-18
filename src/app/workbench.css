@@ -3,13 +3,13 @@
  * 보장한다. */
 @font-face {
   font-family: "Nanum Gothic Coding";
-  src: url("/fonts/NanumGothicCoding-Regular.ttf") format("truetype");
+  src: url("/fonts/NanumGothicCoding-Regular.woff") format("woff");
   font-weight: 400;
   font-display: block;
 }
 @font-face {
   font-family: "Nanum Gothic Coding";
-  src: url("/fonts/NanumGothicCoding-Bold.ttf") format("truetype");
+  src: url("/fonts/NanumGothicCoding-Bold.woff") format("woff");
   font-weight: 700;
   font-display: block;
 }
@@ -138,6 +138,27 @@ input[type="checkbox"]:focus-visible {
   height: 100%;
 }
 
+.workbench-skip {
+  position: fixed;
+  top: 6px;
+  left: 6px;
+  z-index: 100;
+  padding: 8px 12px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  outline: 2px solid var(--accent);
+}
+
+.workbench-skip:not(:focus) {
+  transform: translateY(calc(-100% - 12px));
+}
+
+.workbench-main:focus-visible {
+  outline: 2px solid var(--accent);
+  /* 창의 1px 테두리 안쪽에 두어 밝은 테마에서도 두 줄 모두 배경과 대비되게 한다. */
+  outline-offset: -3px;
+}
+
 .top-bar {
   display: flex;
   align-items: center;
@@ -151,6 +172,7 @@ input[type="checkbox"]:focus-visible {
 
 .tab-bar {
   display: flex;
+  container-type: inline-size;
   align-items: center;
   gap: 2px;
   flex: 1 1 0;
@@ -183,6 +205,8 @@ input[type="checkbox"]:focus-visible {
    잘린 이름은 마우스를 올리면 툴팁으로 읽는다(TabItem). */
 .tab-title {
   max-width: 16em;
+  /* 도구 모음이 차지한 폭을 제외한 실제 탭 막대에 맞추고, 짧은 이름은 그대로 둔다. */
+  max-width: clamp(8em, 40cqi, 16em);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -298,6 +322,8 @@ input[type="checkbox"]:focus-visible {
 /* 탭 폭이 이름 길이를 따라가도록 input size 속성과 함께 쓴다. */
 .tab-title-input {
   min-width: 6ch;
+  /* 탭 양쪽 여백과 고정된 + 자리를 남기고, 긴 이름은 입력 칸 안에서 스크롤한다. */
+  max-width: calc(100cqi - 52px);
   padding: 0;
   border: none;
   border-bottom: 1px solid var(--accent);
@@ -512,6 +538,23 @@ input[type="checkbox"]:focus-visible {
   box-shadow: -6px 0 0 var(--bg-panel);
 }
 
+@media (max-width: 600px) and (pointer: coarse) {
+  .top-bar:has(.tab-bar) { min-height: 48px; }
+
+  /* 닫기 단추와 양쪽 테두리를 빼고도 선택 영역을 44px 남긴다. */
+  .tab-bar .tab {
+    min-width: 90px;
+    min-height: 46px;
+    padding: 0 0 0 8px;
+  }
+
+  .tab-close { margin-left: auto; }
+  .tab-close, .tab-add {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 /* 동시 입력은 상단 토글과 각 pane의 테두리·배지로 표시한다. */
 .pane-broadcast {
   flex: 0 0 auto;
@@ -530,11 +573,24 @@ input[type="checkbox"]:focus-visible {
 }
 
 .top-actions {
+  --top-icon-width: 28px;
   position: relative; /* 알림 패널(.notif-panel)이 자리를 잡는 기준 */
   display: flex;
   gap: 8px;
   flex: 0 1 auto;
   min-width: 0;
+}
+
+.mission-fleet-button {
+  position: relative;
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (min-width: 781px) and (max-width: 1280px) {
+  .top-actions .mission-fleet-button { width: 28px; min-width: 28px; padding: 0; }
+  .top-actions .mission-fleet-button .toolbar-label-full { display: none; }
+  .top-actions .mission-fleet-button .toolbar-label-short { display: inline; }
 }
 
 /* 좁은 창에서는 글자 단추를 줄여(+ 새 AI 작업 → + AI, + 새 터미널 · zsh → + zsh) 탭 자리를 남긴다 — 640px
@@ -572,11 +628,55 @@ input[type="checkbox"]:focus-visible {
   flex: 0 0 auto;
 }
 
-@media (max-width: 780px) {
-  .top-actions .icon-button {
-    width: 24px;
+.top-actions .icon-button { width: var(--top-icon-width); }
+
+@media (min-width: 781px) and (max-width: 1280px) {
+  .top-bar { gap: 8px; }
+  .top-actions { gap: 3px; }
+}
+
+/* 좁은 화면에서 상단 버튼에 초점을 옮겨도 앱 전체가 가로로 밀리지 않게 한다. */
+@media (max-width: 600px) {
+  .workbench > .top-bar {
+    height: auto;
+    min-height: var(--header-h);
+    padding-block: 4px;
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
 
+  .workbench > .top-bar .tab-bar { flex-basis: 100%; }
+  .workbench > .top-bar .top-actions { flex-wrap: wrap; }
+
+  /* 셸 버튼이 다음 줄 왼쪽으로 내려가도 메뉴는 상단 도구 영역의 오른쪽에 맞춘다. */
+  .workbench > .top-bar .top-actions .shell-picker { position: static; }
+  .workbench > .top-bar .shell-picker-menu {
+    max-width: 100%;
+    /* 여러 줄로 접힌 도구 높이(100%), 터치 탭 46px, 위·아래 여백과 간격 22px을 뺀다. */
+    max-height: calc(100vh - 100% - 68px);
+  }
+
+  /* 원격 호스트 설명도 도구 영역 안에서 줄바꿈한다. 로컬 아이콘은 선택 칸에 고정한다. */
+  .workbench > .top-bar .top-actions .host-select-control:not(.is-local) { position: static; }
+  .workbench > .top-bar .top-actions .host-select-detail { max-width: min(22rem, 100%); }
+}
+
+/* 한 줄에 탭과 도구를 함께 놓을 때만 글자 단추의 여백을 줄인다. */
+@media (min-width: 601px) and (max-width: 780px) {
+  .top-bar { padding-inline: 3px; gap: 4px; }
+  .top-actions .new-mission-button,
+  .top-actions .shell-picker > button:not(.shell-picker-toggle) {
+    padding-inline: 2px;
+    min-width: 24px;
+  }
+}
+
+@media (max-width: 780px) {
+  .top-actions {
+    --top-icon-width: 24px;
+  }
+
+  .top-actions .mission-fleet-button,
   .top-actions .mission-list-button,
   .top-actions .shell-picker-toggle {
     width: 24px;
@@ -593,6 +693,21 @@ input[type="checkbox"]:focus-visible {
   height: 16px;
 }
 
+.starting-recovery-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  background: var(--bg-panel);
+  color: var(--warn);
+  border-bottom: 1px solid var(--warn);
+}
+
+.starting-recovery-warning button {
+  flex-shrink: 0;
+}
+
 .workbench-main {
   display: flex;
   flex: 1 1 auto;
@@ -605,6 +720,18 @@ input[type="checkbox"]:focus-visible {
   min-width: 0;
   overflow: auto;
   background: var(--bg);
+}
+
+/* 화면 코드와 작업 상태를 기다리는 동안 같은 위치를 쓴다.
+   작업 헤더가 생기면 세로 flex의 남는 공간만 여백으로 두어 겹치지 않는다. */
+.mission-sync-loading {
+  height: 50%;
+  margin-top: auto;
+  text-align: center;
+}
+.split-scroll > .mission-sync-loading {
+  position: relative;
+  top: 50%;
 }
 
 /*
@@ -675,6 +802,7 @@ input[type="checkbox"]:focus-visible {
    색을 칠하지 않고 hover/focus에서만 강조한다. */
 .divider {
   flex: 0 0 4px;
+  touch-action: pinch-zoom;
   background: transparent;
   position: relative;
   z-index: 2;
@@ -828,6 +956,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 .pane-detached-announcement,
+.notif-announcements,
 .toast-repeat {
   position: absolute;
   width: 1px;
@@ -940,6 +1069,17 @@ input[type="checkbox"]:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+/* 최소 폭에 가까운 분할 창에서는 사용량을 두 줄로 나눠 메뉴와 닫기 버튼을 남긴다. */
+@container (max-width: 260px) {
+  .pane-header > .pane-usage {
+    min-width: 0;
+    flex-basis: 13ch;
+    font-size: 11px;
+    line-height: 12px;
+    white-space: normal;
+    text-wrap: balance;
+  }
+}
 
 .pane-close {
   border: none;
@@ -1009,8 +1149,19 @@ input[type="checkbox"]:focus-visible {
    xterm's default black would otherwise leave a strip below the last row.
    A tinted or custom-coloured pane hands its colour down as --pane-background
    (registry.ts), so the strip follows the pane instead of the theme panel. */
-.terminal-view .xterm-viewport {
+.terminal-view .xterm .xterm-viewport {
   background-color: var(--pane-background, var(--bg-panel));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 프로그램이 DECSCUSR로 지정한 깜박임은 xterm의 기본 커서 설정보다 우선한다. */
+  .xterm .xterm-rows .xterm-cursor-blink {
+    animation: none !important;
+  }
+
+  .xterm .xterm-scrollable-element > .scrollbar:is(.visible, .invisible.fade) {
+    transition: none;
+  }
 }
 
 .pane-overlay {
@@ -1027,6 +1178,9 @@ input[type="checkbox"]:focus-visible {
 
 .pane-overlay-error {
   background: rgba(46, 22, 24, 0.85);
+  overflow-wrap: anywhere;
+  overflow: auto;
+  justify-content: safe center;
 }
 
 /* 재생 중에는 이전 화면을 비추고 반투명 배지만 얹는다 — 화면을 통째로 숨기면
@@ -1352,16 +1506,12 @@ input[type="checkbox"]:focus-visible {
 
 .graph-cell figcaption {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   justify-content: space-between;
   gap: 6px;
   font-size: 11px;
   color: var(--fg-muted);
-}
-
-.graph-source {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .sparkline {
@@ -1404,6 +1554,7 @@ input[type="checkbox"]:focus-visible {
 /* 관리 작업 목록 머리: 제목과 "모두 연결"을 한 줄에 둔다. */
 .workload-list-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
@@ -1436,6 +1587,10 @@ input[type="checkbox"]:focus-visible {
   border-radius: 4px;
   padding: 6px 8px;
   background: var(--bg);
+}
+
+.queue-entry > span {
+  overflow-wrap: anywhere;
 }
 
 .queue-entry-head,
@@ -1487,6 +1642,10 @@ input[type="checkbox"]:focus-visible {
   color: var(--warn);
 }
 
+.workload-actions {
+  flex-wrap: wrap;
+}
+
 .workload-actions,
 .queue-entry-actions {
   display: flex;
@@ -1533,6 +1692,11 @@ input[type="checkbox"]:focus-visible {
   border: 1px solid var(--border);
   border-radius: 4px;
   font: inherit;
+}
+
+.palette-input::placeholder {
+  color: var(--fg-muted);
+  opacity: 1;
 }
 
 .palette-list {
@@ -1635,7 +1799,18 @@ input[type="checkbox"]:focus-visible {
   gap: 8px;
 }
 
-.move-target-title {
+.move-target-info {
+  min-width: 0;
+}
+
+.move-target-locations {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.move-target-title,
+.move-target-locations {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1801,6 +1976,18 @@ input[type="checkbox"]:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.search-journal-manual {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+}
+
+.search-journal-manual textarea {
+  min-width: 0;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 .search-journal-line {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1859,6 +2046,9 @@ input[type="checkbox"]:focus-visible {
   z-index: 30;
   max-width: min(380px, calc(100vw - 32px));
 }
+
+/* 복사 실패 시 패널을 열어 둔 채 초안을 선택하므로 복구 안내를 패널(60) 위에 둔다. */
+.workbench:has(.notif-panel) ~ .toast { z-index: 61; }
 
 .toast[role="status"] {
   /* 자동 입력 화면의 하단 76px과 위쪽 여백을 남긴다. 검토 중에는 더 낮은 높이 제한을 따른다. */
@@ -2039,6 +2229,8 @@ input[type="checkbox"]:focus-visible {
 
 .shell-picker-label {
   font-size: 13px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .shell-picker-detail {
@@ -2091,7 +2283,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 .shell-select {
-  min-width: 320px;
+  min-width: 0;
   min-height: 0;
 }
 
@@ -2138,10 +2330,12 @@ input[type="checkbox"]:focus-visible {
 
 .shell-select-label {
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .shell-select-detail {
   font-size: 11px;
+  overflow-wrap: anywhere;
   color: var(--fg-muted, #9aa0aa);
 }
 
@@ -2356,9 +2550,8 @@ input[type="checkbox"]:focus-visible {
   font-size: 11px;
   color: var(--fg-muted, #9aa0aa);
   max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 /* ---- 알림센터(W1-5 최소) ------------------------------------------------ */
@@ -2384,13 +2577,16 @@ input[type="checkbox"]:focus-visible {
 
 /* 벨의 오른쪽 끝에 맞춰 왼쪽으로 펼치되, 창 왼쪽 8px 안에서 멈춘다 — 벨이 상단 도구의 맨 왼쪽이라 좁은 창에서 알림 종류와
    제목 앞부분이 창 밖으로 잘렸다. 도구 폭이 언어·호스트·창 폭에 따라 오르내려 창 폭만으로는 나눌 수 없어, 기준인
-   .top-actions의 폭(100%)에서 셈한다: 28px은 벨의 폭, 10px은 상단 줄의 오른쪽 여백이다. */
+   .top-actions의 폭(100%)에서 셈한다: --top-icon-width는 벨의 폭, 10px은 상단 줄의 오른쪽 여백이다. */
 .notif-panel {
   position: absolute;
-  right: min(100% - 28px, 100vw - 10px - 340px - 8px);
+  --available-width: calc(100vw / var(--notif-zoom, 1));
+  --dismiss-space: 30px;
+  --panel-width: min(340px + var(--dismiss-space), var(--available-width) - 16px);
+  right: min(100% - var(--top-icon-width), var(--available-width) - 10px - var(--panel-width) - 8px);
   top: calc(100% + 6px);
-  width: 340px;
-  max-height: min(380px, 100vh - var(--header-h) - 8px);
+  width: var(--panel-width);
+  max-height: min(380px, 100vh / var(--notif-zoom, 1) - var(--header-h) - 8px);
   overflow-y: auto;
   /* 화살표·Tab으로 옮긴 초점이 경계에 붙으면 바깥에 그려지는 초점 링이 잘렸다 — 링(아래 4px)보다 넉넉히 띄워 스크롤한다. */
   scroll-padding-block: 6px;
@@ -2409,6 +2605,11 @@ input[type="checkbox"]:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.notif-clear[aria-disabled="true"] {
+  color: var(--fg-muted);
+  cursor: default;
 }
 
 .notif-list {
@@ -2438,6 +2639,37 @@ input[type="checkbox"]:focus-visible {
   text-align: left;
   cursor: pointer;
   font-size: 12px;
+}
+
+.notif-item {
+  position: relative;
+}
+
+.notif-item > button:first-child {
+  width: calc(100% - var(--dismiss-space));
+}
+
+.notif-dismiss-slot {
+  position: absolute;
+  top: 2px;
+  right: 0;
+}
+
+.notif-dismiss {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.notif-dismiss:hover {
+  color: inherit;
+  background: rgba(97, 175, 239, 0.16);
 }
 
 .notif-item.unread button {
@@ -2607,18 +2839,25 @@ input[type="checkbox"]:focus-visible {
 
 .finished-row {
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) auto auto auto;
-  gap: 8px;
+  /* 서랍은 최대 320px이다. 작업명과 상태 아래에 종료 사유와 연결 버튼을 둔다. */
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
   align-items: baseline;
   font-size: 12px;
 }
 
+.finished-row > button {
+  grid-column: 2;
+  justify-self: end;
+}
+
+.finished-row > .workload-state {
+  justify-self: end;
+}
+
 .finished-reason {
   color: var(--fg-muted, #9aa0aa);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 240px;
+  overflow-wrap: anywhere;
 }
 
 /* ---- 라이트 재조정 ------------------------------------------------------
@@ -2966,7 +3205,8 @@ input[type="checkbox"]:focus-visible {
 }
 
 .agent-session-cwd {
-  flex: 1 1 auto;
+  /* 긴 경로의 전체 길이에 비례해 짧은 대화 제목까지 줄어들지 않게 한다. */
+  flex: 1 1 10em;
   min-width: 0;
   overflow: hidden;
   color: var(--fg-muted);
@@ -3006,6 +3246,13 @@ input[type="checkbox"]:focus-visible {
   flex: 0 0 auto;
   display: flex;
   gap: 4px;
+}
+
+@media (max-width: 520px) {
+  /* 짧은 대화 제목까지 말줄임되기 전에 동작 버튼을 다음 줄로 보낸다. */
+  .agent-session-row { flex-wrap: wrap; }
+  .agent-session-label { max-width: 100%; }
+  .agent-session-actions { margin-inline-start: auto; }
 }
 
 /* About: roomy content inside the workbench, independent of the OS panel size. */
@@ -3372,3 +3619,5 @@ body.layout-dragging.layout-drop-blocked * {
 .handoff-model-fields label { display: grid; gap: 4px; min-width: 0; }
 .handoff-model-fields input,
 .handoff-model-fields select { width: 15ch; max-width: 100%; }
+.handoff-dialog .handoff-model-fields input { background-color: var(--bg-panel); }
+.handoff-dialog .handoff-model-fields input::placeholder { color: var(--fg-muted); }

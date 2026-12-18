@@ -9,6 +9,7 @@ import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
 import { t } from "../../i18n";
 import { resetMissionStoreForTests, useMissionStore } from "../missions/store";
+import { useMissionUiStore } from "../missions/uiStore";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionNotificationId, startMissionNotifications } from "./missionNotifications";
 import { useNotificationStore } from "./notificationStore";
@@ -63,6 +64,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  useMissionUiStore.setState({ perMission: {} });
   stop?.();
   stop = null;
   resetMissionStoreForTests();
@@ -191,6 +193,34 @@ describe("mission notifications — snapshot 경로(결정 id)", () => {
     // 사용자가 지운 알림은 다음 snapshot에서 되살아나지 않는다.
     useNotificationStore.getState().clear();
     useMissionStore.setState((s) => ({ messages: { ...s.messages } }));
+    expect(ids()).toEqual([]);
+  });
+
+  it.each(["detail", "result", "lead"] as const)("활성 작업의 %s 화면에서 답변 전달 실패 배지가 보이지 않을 때만 알린다", pane => {
+    setMission(mission());
+    useWorkbenchStore.setState({ tabs: [{ kind: "mission", id: "tab-m", title: "", missionId: "m-1" }], activeTabId: "tab-m" });
+    useMissionUiStore.getState().chooseRightPane("m-1", pane);
+    const answer = { id: "msg", mission_id: "m-1", role: "system", delivery: "queued" } as Message;
+    useMissionStore.setState({
+      decisions: { d: decision("d", { state: "answered", answer_message_id: "msg", selected_option_id: null }) },
+      messages: { msg: answer },
+    });
+    syncRecord();
+    stop = startMissionNotifications(useMissionStore, { now: () => START });
+    const reject = () => useMissionStore.setState({ messages: { msg: { ...answer, delivery: "rejected" } } });
+    reject();
+    expect(ids()).toEqual(pane === "lead" ? [] : [missionNotificationId("m-1", "deliveryFailed", "msg")]);
+    expect(desktop.calls).toEqual([]);
+    const center = useNotificationStore.getState();
+    center.setPanelOpen(true);
+    center.setPanelOpen(false);
+    useMissionUiStore.getState().chooseRightPane("m-1", "lead");
+    if (pane !== "lead") {
+      expect(useNotificationStore.getState().items[0]).toMatchObject({ acknowledged: true, messageId: "msg" });
+    }
+    center.clear();
+    useWorkbenchStore.setState({ page: "settings" });
+    reject();
     expect(ids()).toEqual([]);
   });
 

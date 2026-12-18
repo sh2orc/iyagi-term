@@ -11,7 +11,7 @@ import { useScheduleStore } from "../schedule/scheduleStore";
 import { useAutomationStore } from "./automationStore";
 import { AutomationPage, type AutomationPageClient } from "./AutomationPage";
 
-// 문구 한도는 200바이트인데 칸(maxLength)은 UTF-16 단위로 200까지 받는다: 한글은 한 글자에 3바이트,
+// 문구 한도는 앞뒤 공백을 뺀 UTF-8 기준 200바이트다. 한글은 한 글자에 3바이트,
 // 이모지는 보통 4바이트(✅처럼 3바이트인 것도, 👨‍👩‍👧처럼 여러 글자를 이은 것도 있다).
 const MAX = 200;
 const FAMILY = "👨‍👩‍👧"; // 이모지 3개를 ZWJ 2개로 이은 한 글자: 4+3+4+3+4 = 18바이트
@@ -84,8 +84,7 @@ function expectSize(el: HTMLElement, fieldId: string, bytes: number): void {
   expect(note?.className).toBe(over ? "automation-error" : "automation-hint");
   expect(field.getAttribute("aria-describedby")).toBe(`${fieldId}-bytes`);
   expect(field.getAttribute("aria-invalid")).toBe(over ? "true" : null);
-  // 칸 자체는 받는다 — 글자 수(UTF-16 단위)로는 한도 안이어서 예전에는 이 차이가 보이지 않았다.
-  expect(field.value.length).toBeLessThanOrEqual(field.maxLength);
+  expect(field.hasAttribute("maxlength")).toBe(false);
 }
 
 beforeEach(() => {
@@ -138,6 +137,58 @@ it.each(["ko", "en"] as const)("두 문구 칸은 저장될 크기를 바이트�
     expect(field?.hasAttribute("aria-describedby")).toBe(false);
     expect(field?.hasAttribute("aria-invalid")).toBe(false);
   }
+});
+
+it("두 문구 칸은 첫 입력부터 한도 초과와 수정까지 같은 알림 영역에서 크기를 안내한다", async () => {
+  const el = await render(fakeClient());
+  await click(el.querySelector('input[name="automation-trigger"][value="output"]'));
+  for (const id of ["automation-phrase", "automation-stop"]) {
+    const field = el.querySelector<HTMLInputElement>(`#${id}`)!;
+    const region = field.nextElementSibling;
+    expect(region?.getAttribute("aria-live")).toBe("polite");
+    expect(region?.getAttribute("aria-atomic")).toBe("true");
+    expect(region?.textContent).toBe("");
+    for (const count of [1, 67, 66]) {
+      setValue(field, "가".repeat(count));
+      expect(el.querySelector(`#${id}-bytes`)).toBe(region);
+      expectSize(el, id, count * 3);
+    }
+    setValue(field, "");
+    expect(field.nextElementSibling).toBe(region);
+    expect(region?.textContent).toBe("");
+    expect(field.hasAttribute("aria-describedby")).toBe(false);
+  }
+});
+
+it.each(["create", "update"])("긴 영문 원문은 유지하고 두 문구 모두 공백 제외 200바이트 이내에서만 저장한다 (%s)", async mode => {
+  const client = fakeClient(mode === "update" ? [outputRule("Tests passed")] : []);
+  const el = await render(client);
+  if (mode === "update") {
+    await click([...el.querySelectorAll("button")].find(button => button.textContent?.trim() === t("automation.list.edit")));
+  } else {
+    await click(el.querySelector('input[name="automation-trigger"][value="output"]'));
+    setValue(el.querySelector("#automation-text"), "continue");
+  }
+  const submit = () => click(el.querySelector('button[type="submit"]'));
+  for (const [id, letter] of [["automation-phrase", "a"], ["automation-stop", "b"]]) {
+    const field = el.querySelector<HTMLInputElement>(`#${id}`)!;
+    const original = `  ${letter.repeat(201)}  `;
+    setValue(field, original);
+    expectSize(el, id, 201);
+    await submit();
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(field.value).toBe(original);
+    expect(document.activeElement).toBe(field);
+    setValue(field, `  ${letter.repeat(200)}  `);
+    expectSize(el, id, 200);
+  }
+  await submit();
+  const save = mode === "update" ? client.automationUpdate : client.automationCreate;
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save.mock.calls[0][0].spec).toMatchObject({
+    trigger: { kind: "output", phrase: "a".repeat(200) }, stop_phrase: "b".repeat(200),
+  });
 });
 
 it("한도를 넘은 조건 문구로는 규칙을 만들지 않고 그 칸으로 초점을 옮긴다 — 한도에 딱 맞으면 만든다", async () => {

@@ -1,0 +1,98 @@
+.orchestration-board {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+  scroll-padding: 12px;
+}
+.orchestration-summary, .orchestration-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.orchestration-summary { font-size: 13px; margin-bottom: 12px; }
+.mission-processes { margin-bottom: 12px; font-size: 13px; }
+.mission-processes button { white-space: normal; min-height: 32px; max-width: 100%; }
+.mission-processes button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mission-processes ul { list-style: none; margin: 6px 0; padding: 0; max-height: 36vh; overflow: auto; }
+.mission-processes li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.mission-processes li > div { min-width: 0; }
+.mission-processes .orchestration-controls { border: 0; padding: 0; }
+.mission-process-status { font-variant-numeric: tabular-nums; color: var(--accent); }
+.orchestration-queue { font-size: 13px; margin-bottom: 12px; }
+.orchestration-queue ol { max-height: 24vh; overflow: auto; margin: 6px 0; padding-inline-start: 3em; }
+.orchestration-queue li { list-style: decimal; padding-block: 3px; }
+.orchestration-queue [aria-current="true"] { font-weight: 600; color: var(--accent); }
+.orchestration-lanes {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.orchestration-lanes > :only-child { grid-column: 1 / -1; }
+@container (max-width: 940px) {
+  .orchestration-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 470px) {
+  .orchestration-lanes { grid-template-columns: minmax(0, 1fr); }
+  .orchestration-card > small, .orchestration-card .orchestration-controls { font-size: inherit; }
+}
+.orchestration-lanes h3 {
+  margin: 0;
+  font-size: 13px;
+  padding: 6px 0;
+  border-top: 2px solid var(--border);
+}
+.orchestration-lanes [data-lane="running"] h3 { border-color: var(--accent); }
+.orchestration-lanes [data-lane="attention"] h3 { border-color: var(--danger); }
+.orchestration-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 6px 0 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.orchestration-card button, .orchestration-card summary {
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 30px;
+  cursor: pointer;
+}
+.orchestration-card .orchestration-title {
+  font-weight: 600;
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  padding: 0;
+}
+.orchestration-card :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.orchestration-result { margin: 0; max-height: 30vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.orchestration-deps, .orchestration-controls { font-size: 12px; }
+.orchestration-deps button, .orchestration-card details button { display: block; margin-top: 4px; }
+.orchestration-controls { gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+.orchestration-card .mission-inline-confirm { position: static; flex-basis: 100%; max-width: 100%; box-sizing: border-box; }
+.orchestration-summary h3 { margin: 0; font-size: 14px; }
+@media (any-pointer: coarse) {
+  .orchestration-board > p > button,
+  .orchestration-board > .orchestration-summary :is(button, input, select),
+  .orchestration-card button, .orchestration-card summary { min-height: 44px; }
+}

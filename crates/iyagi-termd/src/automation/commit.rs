@@ -86,9 +86,11 @@ impl Candidate {
         if paths.len() > MAX_FILES {
             return Err(issue("commit_limit"));
         }
-        if paths.is_empty() || paths.iter().enumerate().any(|(i, path)| {
-            paths[..i].contains(path) || self.paths.binary_search(path).is_err()
-        }) {
+        if paths.is_empty()
+            || paths.iter().enumerate().any(|(i, path)| {
+                paths[..i].contains(path) || self.paths.binary_search(path).is_err()
+            })
+        {
             return Err(stale());
         }
         Ok(paths)
@@ -115,7 +117,10 @@ fn mentions_path(text: &str, path: &str) -> bool {
     let boundary = |c: char| c.is_whitespace() || "`'\"[](),;:|".contains(c);
     text.match_indices(path).any(|(start, _)| {
         text[..start].chars().next_back().is_none_or(boundary)
-            && text[start + path.len()..].chars().next().is_none_or(boundary)
+            && text[start + path.len()..]
+                .chars()
+                .next()
+                .is_none_or(boundary)
     })
 }
 
@@ -125,8 +130,11 @@ pub(super) fn evidenced_paths(value: &serde_json::Value, fresh: &str) -> Vec<Str
     };
     let mut paths = Vec::new();
     for item in items {
-        let Some(path) = item.as_str() else { return Vec::new() };
-        if !repository::safe_path(path) || !mentions_path(fresh, path)
+        let Some(path) = item.as_str() else {
+            return Vec::new();
+        };
+        if !repository::safe_path(path)
+            || !mentions_path(fresh, path)
             || paths.iter().any(|seen| seen == path)
         {
             return Vec::new();
@@ -144,18 +152,22 @@ impl Ticket {
             by_ai: false,
             created: Instant::now(),
             excluded: Vec::new(),
-            hashes: files.iter().map(|(path, patch)| {
-                (path.clone(), Sha256::digest(patch.as_bytes()).into())
-            }).collect(),
+            hashes: files
+                .iter()
+                .map(|(path, patch)| (path.clone(), Sha256::digest(patch.as_bytes()).into()))
+                .collect(),
         }
     }
 
     fn accepts(&self, id: &str, paths: &[String]) -> bool {
-        self.id == id && self.created.elapsed() < TTL && !paths.is_empty()
+        self.id == id
+            && self.created.elapsed() < TTL
+            && !paths.is_empty()
             && paths.len() <= self.hashes.len()
-            && paths.iter().enumerate().all(|(i, p)| {
-                self.hashes.contains_key(p) && !paths[..i].contains(p)
-            })
+            && paths
+                .iter()
+                .enumerate()
+                .all(|(i, p)| self.hashes.contains_key(p) && !paths[..i].contains(p))
     }
 }
 
@@ -164,9 +176,11 @@ fn unsafe_char(c: char) -> bool {
 }
 
 pub(crate) fn valid_message(message: &str) -> bool {
-    !message.trim().is_empty() && message.chars().count() <= 160
+    !message.trim().is_empty()
+        && message.chars().count() <= 160
         && !message.contains(unsafe_char)
-        && !message.contains("[redacted") && !history::sensitive(message)
+        && !message.contains("[redacted")
+        && !history::sensitive(message)
 }
 
 // Reject explicit write instructions returned in the model's next-step field.
@@ -180,7 +194,9 @@ pub(super) fn git_write(text: &str) -> bool {
 
 impl Progress {
     pub(super) fn busy(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.busy.load(Ordering::Acquire))
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.busy.load(Ordering::Acquire))
     }
 
     pub(crate) fn proposal(&self) -> Option<Proposal> {
@@ -215,13 +231,18 @@ impl Progress {
         }
         // Don't re-approve an earlier change on the next milestone.
         let excluded = self.pending.as_ref().or(self.skipped.as_ref());
-        let paths: Vec<_> = base.candidates(current).into_iter()
+        let paths: Vec<_> = base
+            .candidates(current)
+            .into_iter()
             .filter(|p| excluded.is_none_or(|c| c.paths.binary_search(p).is_err()))
             .collect();
         if paths.is_empty() || paths.len() > MAX_FILES {
             return Err(issue("commit_limit"));
         }
-        let paths: Vec<_> = paths.into_iter().filter(|p| mentions_path(screen, p)).collect();
+        let paths: Vec<_> = paths
+            .into_iter()
+            .filter(|p| mentions_path(screen, p))
+            .collect();
         if paths.is_empty() {
             return Err(stale());
         }
@@ -232,7 +253,10 @@ impl Progress {
         }
         let mut ticket = Ticket::new(&files, current.head.clone());
         ticket.by_ai = true;
-        Ok(Snapshot { base: Arc::clone(base), ticket })
+        Ok(Snapshot {
+            base: Arc::clone(base),
+            ticket,
+        })
     }
 
     // One attempt per fresh milestone. A refused or partial commit never
@@ -264,7 +288,9 @@ impl Progress {
         paths: &[String],
         authorized: impl Fn() -> bool,
     ) -> bool {
-        let Some(candidate) = self.pending.as_ref() else { return false };
+        let Some(candidate) = self.pending.as_ref() else {
+            return false;
+        };
         let ticket = snapshot.ticket;
         if !Arc::ptr_eq(&candidate.base, &snapshot.base)
             || self.index_warning
@@ -279,9 +305,11 @@ impl Progress {
         let result = if foreign || !ticket.accepts(&ticket.id, paths) || !authorized() {
             Err(stale())
         } else {
-            candidate.base.commit(paths, &ticket, &candidate.proposal.message, || {
-                authorized().then_some(()).ok_or_else(stale)
-            })
+            candidate
+                .base
+                .commit(paths, &ticket, &candidate.proposal.message, || {
+                    authorized().then_some(()).ok_or_else(stale)
+                })
         };
         match result {
             Ok(result) => {
@@ -318,7 +346,11 @@ impl Progress {
         };
         let Some(message) = message else { return };
         let paths = base.candidates(&current);
-        if self.pending.as_ref().is_some_and(|p| p.proposal.message == message && p.paths == paths) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.proposal.message == message && p.paths == paths)
+        {
             // A repeated milestone should not close a review in progress.
             // Approval still rechecks every selected diff against the ticket.
             return;
@@ -327,7 +359,12 @@ impl Progress {
         self.mixed_blocked = false;
     }
 
-    fn published(candidate: &Candidate, result: &repository::Published, selected: &[String], reviewed: &Ticket) -> Self {
+    fn published(
+        candidate: &Candidate,
+        result: &repository::Published,
+        selected: &[String],
+        reviewed: &Ticket,
+    ) -> Self {
         let mut base = candidate.base.as_ref().clone();
         base.head = result.oid.clone();
         let base = Arc::new(base);
@@ -345,7 +382,9 @@ impl Progress {
         }
         // Keep only paths from this proposal, never newly discovered files.
         // A different commit needs a fresh preview and a new subject.
-        let remaining = candidate.paths.iter()
+        let remaining = candidate
+            .paths
+            .iter()
             .filter(|p| !selected.contains(p) && !reviewed.excluded.contains(p))
             .cloned()
             .collect();
@@ -362,7 +401,11 @@ impl Progress {
 }
 
 fn issue(reason: &'static str) -> RpcError {
-    rejected(ErrorCode::InvalidState, "local commit review unavailable", reason)
+    rejected(
+        ErrorCode::InvalidState,
+        "local commit review unavailable",
+        reason,
+    )
 }
 
 fn stale() -> RpcError {
@@ -371,15 +414,21 @@ fn stale() -> RpcError {
 
 // A path holds changes from another terminal, commit or session.
 pub(super) fn is_mixed(error: &RpcError) -> bool {
-    let reason = error.details.as_ref()
+    let reason = error
+        .details
+        .as_ref()
         .and_then(|d| d.get("reason_code"))
         .and_then(serde_json::Value::as_str);
     matches!(reason, Some("commit_overlap" | "commit_mixed"))
 }
 
 fn active_target<'a>(e: &'a mut Engine, job: &super::FireJob) -> Option<&'a mut super::TargetRt> {
-    e.rules.iter_mut().find(|r| r.rule.rule_id == job.rule_id)?
-        .targets.iter_mut().find(|t| t.session_id == job.session_id && t.generation == job.generation)
+    e.rules
+        .iter_mut()
+        .find(|r| r.rule.rule_id == job.rule_id)?
+        .targets
+        .iter_mut()
+        .find(|t| t.session_id == job.session_id && t.generation == job.generation)
 }
 
 // Called synchronously on the job owner, never by a detached model worker.
@@ -396,7 +445,8 @@ pub(super) fn apply_delegation(
         return;
     }
     let authorized = || {
-        if ai.request.input_changed() || ai.request.output_changed()
+        if ai.request.input_changed()
+            || ai.request.output_changed()
             || super::session_moved_since(&job.session_id, job.decided_at)
             || !super::agent_still_running(state, job)
         {
@@ -409,10 +459,14 @@ pub(super) fn apply_delegation(
                 })
         })
     };
-    if report.commits.finish_delegation(snapshot, mixed, &paths, authorized) {
+    if report
+        .commits
+        .finish_delegation(snapshot, mixed, &paths, authorized)
+    {
         // A later failure sending the next PTY input cannot undo a published
         // commit. Keep its receipt independently of the delivery result.
-        if let Some(previous) = engine().as_mut()
+        if let Some(previous) = engine()
+            .as_mut()
             .and_then(|e| active_target(e, job))
             .and_then(|t| t.report.as_mut())
         {
@@ -422,13 +476,25 @@ pub(super) fn apply_delegation(
 }
 
 fn lookup<'a>(e: &'a mut Engine, req: &Request) -> Result<&'a mut Progress, RpcError> {
-    let rt = e.rules.iter_mut().find(|r| r.rule.rule_id == req.rule_id).ok_or_else(stale)?;
-    let target = rt.targets.iter_mut().find(|t| t.session_id == req.session_id).ok_or_else(stale)?;
+    let rt = e
+        .rules
+        .iter_mut()
+        .find(|r| r.rule.rule_id == req.rule_id)
+        .ok_or_else(stale)?;
+    let target = rt
+        .targets
+        .iter_mut()
+        .find(|t| t.session_id == req.session_id)
+        .ok_or_else(stale)?;
     if target.in_flight() || target.handoff_claimed {
         return Err(issue("commit_busy"));
     }
     let progress = &mut target.report.as_mut().ok_or_else(stale)?.commits;
-    if !progress.pending.as_ref().is_some_and(|p| p.proposal.id == req.proposal_id) {
+    if progress
+        .pending
+        .as_ref()
+        .is_none_or(|p| p.proposal.id != req.proposal_id)
+    {
         return Err(stale());
     }
     Ok(progress)
@@ -478,7 +544,8 @@ pub(crate) fn request(state: &Arc<DaemonState>, req: Request) -> Result<Response
             }
             still_current()?;
             let mut ticket = Ticket::new(&files, head);
-            ticket.excluded = paths.iter()
+            ticket.excluded = paths
+                .iter()
                 .filter(|path| !ticket.hashes.contains_key(*path))
                 .cloned()
                 .collect();
@@ -497,7 +564,11 @@ pub(crate) fn request(state: &Arc<DaemonState>, req: Request) -> Result<Response
             *candidate.ticket.lock().unwrap_or_else(|p| p.into_inner()) = Some(ticket);
             Ok(response)
         }
-        Action::Approve { ticket, paths, message } => {
+        Action::Approve {
+            ticket,
+            paths,
+            message,
+        } => {
             let mut slot = candidate.ticket.lock().unwrap_or_else(|p| p.into_inner());
             if !slot.as_ref().is_some_and(|t| t.accepts(ticket, paths)) {
                 return Err(stale());
@@ -507,7 +578,9 @@ pub(crate) fn request(state: &Arc<DaemonState>, req: Request) -> Result<Response
             }
             let reviewed = slot.take().ok_or_else(stale)?;
             drop(slot);
-            let result = candidate.base.commit(paths, &reviewed, message.trim(), still_current)?;
+            let result = candidate
+                .base
+                .commit(paths, &reviewed, message.trim(), still_current)?;
             let next = Progress::published(candidate, &result, paths, &reviewed);
             let mut g = engine();
             if let Some(p) = g.as_mut().and_then(|e| lookup(e, &req).ok()) {
@@ -543,12 +616,19 @@ mod tests {
     fn delegated_paths_require_an_explicit_exact_list_in_fresh_output() {
         use serde_json::json;
         let log = "Changed `src/app.ts` and 'test data.csv'\nignored: .env\n";
-        assert_eq!(evidenced_paths(&json!(["src/app.ts", "test data.csv"]), log),
-            ["src/app.ts", "test data.csv"]);
+        assert_eq!(
+            evidenced_paths(&json!(["src/app.ts", "test data.csv"]), log),
+            ["src/app.ts", "test data.csv"]
+        );
         for invalid in [
-            json!(true), json!("src/app.ts"), json!(["app.ts"]), json!(["src/app"]),
-            json!(["src/app.ts", "src/missing.ts"]), json!(["src/app.ts", "src/app.ts"]),
-            json!([".env"]), json!(["src/app.ts", 2]),
+            json!(true),
+            json!("src/app.ts"),
+            json!(["app.ts"]),
+            json!(["src/app"]),
+            json!(["src/app.ts", "src/missing.ts"]),
+            json!(["src/app.ts", "src/app.ts"]),
+            json!([".env"]),
+            json!(["src/app.ts", 2]),
         ] {
             assert!(evidenced_paths(&invalid, log).is_empty());
         }

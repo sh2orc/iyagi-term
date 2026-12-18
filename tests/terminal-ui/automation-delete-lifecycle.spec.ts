@@ -14,7 +14,9 @@ test("실제 데몬에서 검토 대기 규칙을 삭제한 뒤 다른 규칙을
   const dir = await mkdtemp(join(tmpdir(), "iyagi-delete-lifecycle-"));
   const daemon = startTestDaemon(dir);
   const exited = once(daemon, "exit");
-  const replies = ["first-review", "continue-after-recovery"];
+  // Keep the marker in the PTY echo only, never in a command-not-found error.
+  const approved = "true continue-after-recovery";
+  const replies = ["first-review", approved];
   const ai = createServer(async (req, res) => {
     for await (const _chunk of req) { /* drain the local request */ }
     res.setHeader("Content-Type", "application/json");
@@ -54,6 +56,8 @@ test("실제 데몬에서 검토 대기 규칙을 삭제한 뒤 다른 규칙을
       rule_id: rules[0].rule_id, action: "fire_now", expected_rule_revision: rules[0].rule_revision,
     });
     await expect.poll(async () => (await readRule(rules[0].rule_id)).targets[0].pending_text).toBe("first-review");
+    const pending = await readRule(rules[0].rule_id);
+    expect(pending.targets[0].review_id).toBeTruthy();
     await prepare(page);
     await page.exposeFunction("readLifecycleRules", () => call("automation.list"));
     await page.exposeFunction("updateLifecycleRule", async (params: AutomationRuleUpdate) =>
@@ -78,8 +82,14 @@ test("실제 데몬에서 검토 대기 규칙을 삭제한 뒤 다른 규칙을
     await first.getByRole("button", { name: /^삭제/ }).press("Enter");
     await first.getByRole("button", { name: /^한 번 더 누르면 삭제/ }).press("Enter");
     await expect(first).toHaveCount(0);
+    await expect(page.locator(".automation-review-text")).toHaveCount(0);
+    const stale = await rpc(dir, "automation.update", {
+      rule_id: pending.rule_id, action: "approve", expected_rule_revision: pending.rule_revision,
+      session_id: sessionId, review_id: pending.targets[0].review_id,
+    });
+    expect(stale.error?.message).toBe("automation rule not found");
     await second.getByRole("button", { name: "지금 작성 · run-second", exact: true }).press("Enter");
-    await expect(page.locator(".automation-review-text")).toHaveText("continue-after-recovery");
+    await expect(page.locator(".automation-review-text")).toHaveText(approved);
     await page.getByRole("button", { name: /^승인하고 전송/ }).press("Enter");
     const matches = async (query: string) =>
       (await call("session.search", { session_id: sessionId, query })).matches.length;

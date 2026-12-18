@@ -14,6 +14,11 @@ import { autoRefreshAllowed, SUBSCRIPTION_MIN_GAP_MS, SUBSCRIPTION_POLL_MS } fro
 
 /** 남은 비율이 이 값 이하이면 게이지를 빨갛게 — 상태 바 CPU/RAM/Disk의 80% 사용 기준과 같은 선. */
 const LOW_REMAINING_PERCENT = 20;
+const REFRESH_TIMEOUT_MS = 60_000;
+
+function remainingText(percent: number): string {
+  return percent > 0 && percent < 1 ? "<1%" : `${percent}%`;
+}
 
 /** 공급자 이름과 잔여율을 한 막대 위에 겹쳐 표시한다. */
 export function QuotaGauges({ gauges }: { gauges: QuotaGauge[] }): JSX.Element {
@@ -25,7 +30,7 @@ export function QuotaGauges({ gauges }: { gauges: QuotaGauge[] }): JSX.Element {
           <span className="strip-quota-bar" aria-hidden="true">
             <span className="strip-quota-fill" style={{ width: `${gauge.remaining}%` }} />
           </span>
-          <span className="strip-quota-value">{gauge.remaining}%</span>
+          <span className="strip-quota-value">{remainingText(gauge.remaining)}</span>
         </span>
       ))}
     </>
@@ -49,6 +54,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   const controller = useContext(ControllerContext);
   useSurfaceFocus(open, controller, button, popover);
   const refreshSequence = useRef(0);
+  const refreshTimeout = useRef<number | undefined>(undefined);
   /** 마지막 갱신(수동·자동) 시작 시각 — 자동 갱신의 최소 간격 판단에 쓴다. */
   const lastRefreshAt = useRef<number | null>(null);
 
@@ -58,6 +64,16 @@ export function SubscriptionUsageIndicator(): JSX.Element {
     lastRefreshAt.current = Date.now();
     const sequence = ++refreshSequence.current;
     setLoading(true);
+    setFailed(false);
+    // 브리지 호출이 멈춰도 수동 재시도를 열고, 뒤늦게 도착한 응답은 무시한다.
+    window.clearTimeout(refreshTimeout.current);
+    refreshTimeout.current = window.setTimeout(() => {
+      if (sequence !== refreshSequence.current) return;
+      refreshSequence.current++;
+      refreshTimeout.current = undefined;
+      setFailed(true);
+      setLoading(false);
+    }, REFRESH_TIMEOUT_MS);
     try {
       const result = await refreshSubscriptionUsage({ force });
       if (sequence !== refreshSequence.current) return;
@@ -68,24 +84,27 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       if (sequence !== refreshSequence.current) return;
       setFailed(true);
     } finally {
-      if (sequence === refreshSequence.current) setLoading(false);
+      if (sequence === refreshSequence.current) {
+        window.clearTimeout(refreshTimeout.current);
+        refreshTimeout.current = undefined;
+        setLoading(false);
+      }
     }
   }, []);
 
+  // 주기 갱신과 창 복귀, 사용량 상세 열기에 같은 메모리·가시성 제한을 적용한다.
+  const auto = useCallback((minGapMs: number) => {
+    const allowed = autoRefreshAllowed({
+      now: Date.now(),
+      lastRefreshAt: lastRefreshAt.current,
+      hidden: typeof document !== "undefined" && document.hidden,
+      pressure: useWorkbenchStore.getState().host?.pressure ?? null,
+      minGapMs,
+    });
+    if (allowed) void refresh();
+  }, [refresh]);
+
   useEffect(() => {
-    // 자동 갱신(첫 갱신·5분 주기·창 복귀)은 autoRefreshAllowed를 거친다: 트레이에
-    // 숨어 있거나 메모리 압력이 높으면 CLI를 띄우지 않고, 마지막 갱신 뒤 1분이
-    // 지나지 않았으면 건너뛴다. 압력을 아직 모르면(첫 샘플 전) 막지 않는다.
-    const auto = (minGapMs: number) => {
-      const allowed = autoRefreshAllowed({
-        now: Date.now(),
-        lastRefreshAt: lastRefreshAt.current,
-        hidden: typeof document !== "undefined" && document.hidden,
-        pressure: useWorkbenchStore.getState().host?.pressure ?? null,
-        minGapMs,
-      });
-      if (allowed) void refresh();
-    };
     auto(0);
     const timer = window.setInterval(() => auto(SUBSCRIPTION_MIN_GAP_MS), SUBSCRIPTION_POLL_MS);
     // 다시 보이면 갱신하되, 잠깐 다른 앱을 봤다 돌아온 것이면(1분 미만) 그대로 둔다.
@@ -96,11 +115,14 @@ export function SubscriptionUsageIndicator(): JSX.Element {
     window.addEventListener(SUBSCRIPTION_REFRESH_EVENT, onRefresh);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      refreshSequence.current++;
+      window.clearTimeout(refreshTimeout.current);
+      refreshTimeout.current = undefined;
       window.clearInterval(timer);
       window.removeEventListener(SUBSCRIPTION_REFRESH_EVENT, onRefresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [refresh]);
+  }, [auto, refresh]);
 
   useEffect(() => {
     if (!open) return;
@@ -112,7 +134,8 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         useWorkbenchStore.getState().modal) return;
       if (event.target !== document && event.target !== document.body && !root.current?.contains(event.target as Node)) return;
       event.preventDefault();
-      setOpen(false);
+      // 위에 열린 대화상자를 닫은 Escape의 자동 반복은 무시한다.
+      if (!event.repeat) setOpen(false);
     };
     document.addEventListener("mousedown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -141,13 +164,14 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   }, [providers, gaugeNow]);
   const gauges = useMemo(() => quotaGauges(providers, gaugeNow), [providers, gaugeNow]);
   const unavailable = providers.filter((provider) => !gauges.some((gauge) => gauge.provider === provider.provider));
-  const unavailableLabel = (provider: ProviderUsage) => t(
+  const retrying = (provider: ProviderUsage) => loading && provider.status === "error";
+  const unavailableLabel = (provider: ProviderUsage) => retrying(provider) ? t("monitor.quota.loading") : t(
     provider.status === "notConfigured" || provider.reasonCode === "not_configured"
       ? "monitor.quota.needsSetup"
       : provider.status === "error" ? "monitor.quota.queryFailed" : "monitor.quota.noQuota",
   );
   const summary = failed ? t("monitor.quota.refreshFailed") : [
-    ...gauges.map((gauge) => `${gauge.name} ${gauge.remaining}%`),
+    ...gauges.map((gauge) => `${gauge.name} ${remainingText(gauge.remaining)}`),
     ...unavailable.map((provider) => `${provider.displayName} ${unavailableLabel(provider)}`),
   ].join(" · ");
 
@@ -161,9 +185,16 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        aria-label={summary || undefined}
+        aria-label={summary || (loading ? `${t("monitor.quota.title")} · ${t("monitor.quota.loading")}` : undefined)}
         title={summary || undefined}
-        onClick={() => setOpen((value) => !value)}
+        onKeyDown={event => {
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+        }}
+        onClick={() => {
+          // 직전 주기 갱신이 생략됐더라도 한 주기 이상 지난 값은 열 때 다시 읽는다.
+          if (!open && !loading) auto(SUBSCRIPTION_POLL_MS);
+          setOpen((value) => !value);
+        }}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 다른 단추·벨과 같은 규칙).
         onMouseDown={(event) => event.preventDefault()}
       >
@@ -172,9 +203,10 @@ export function SubscriptionUsageIndicator(): JSX.Element {
             <QuotaGauges gauges={gauges} />
             {unavailable.map((provider) => (
               <span key={provider.provider} className="strip-quota strip-quota-unavailable"
-                title={`${provider.displayName} · ${unavailableLabel(provider)}\n${reasonText(provider.reasonCode ?? "no_data", t)}`}>
+                title={retrying(provider) ? `${provider.displayName} · ${unavailableLabel(provider)}`
+                    : `${provider.displayName} · ${unavailableLabel(provider)}\n${reasonText(provider.reasonCode ?? "no_data", t)}`}>
                 <span className="strip-label">{provider.displayName}</span>
-                <span>{provider.status === "error" ? "!" : "—"}</span>
+                <span>{retrying(provider) ? "…" : provider.status === "error" ? "!" : "—"}</span>
               </span>
             ))}
           </>
@@ -182,16 +214,28 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       </button>
       {open ? (
         <section ref={popover} id={panelId} className="subscription-popover" role="dialog" aria-labelledby={panelId + "-title"} aria-keyshortcuts="Escape">
-          <header>
+          <header onKeyDown={event => {
+            // 빠른 실패로 새로고침이 다시 열려도 누르고 있던 Enter로 재조회하지 않는다.
+            if (event.key === "Enter" && event.repeat) event.preventDefault();
+          }}>
             <strong id={panelId + "-title"}>{t("monitor.quota.title")}</strong>
             {/* aria-disabled, not disabled: opened by mouse mid-refresh, a disabled first button leaves focus in the terminal (Esc goes to xterm). */}
-            <button type="button" tabIndex={0} aria-disabled={loading || undefined} onClick={() => { if (!loading) void refresh(true); }}>
-              {loading ? t("monitor.quota.loading") : t("monitor.quota.refresh")}
-            </button>
+            {isTauri() ? (
+              <button type="button" tabIndex={0} aria-disabled={loading || undefined}
+                aria-describedby={failed ? panelId + "-error" : undefined}
+                onClick={() => {
+                  // loading이 렌더되기 전의 연속 클릭도 진행 중인 조회로 구분한다.
+                  if (!loading && refreshTimeout.current === undefined) void refresh(true);
+                }}>
+                {loading ? t("monitor.quota.loading") : t("monitor.quota.refresh")}
+              </button>
+            ) : (
+              <button type="button" tabIndex={0} onClick={() => setOpen(false)}>{t("notice.confirm")}</button>
+            )}
           </header>
-          {failed ? <p className="setting-error">{t("monitor.quota.refreshFailed")}</p> : null}
+          {failed ? <p id={panelId + "-error"} className="setting-error" role="alert">{t("monitor.quota.refreshFailed")}</p> : null}
           {providers.length === 0 && !failed ? (
-            <p className="muted">{t(!isTauri() ? "monitor.quota.desktopOnly" : loading ? "monitor.quota.loading" : "monitor.quota.reason.no_data")}</p>
+            <p className="muted" role="status">{t(!isTauri() ? "monitor.quota.desktopOnly" : loading ? "monitor.quota.loading" : "monitor.quota.reason.no_data")}</p>
           ) : null}
           {providers.map((provider) => (
             <article className="subscription-provider" key={provider.provider}>
@@ -202,8 +246,14 @@ export function SubscriptionUsageIndicator(): JSX.Element {
               {provider.status === "ready" ? provider.windows.map((window) => (
                 <QuotaWindow key={window.id} provider={provider.displayName} window={window} />
               )) : null}
-              {provider.status !== "ready" || provider.reasonCode === "kimi_login_stale" ? (
-                <p className="muted">{reasonText(provider.reasonCode, t)}</p>
+              {provider.status === "error" ? (
+                !loading && !failed && <p className="muted" role="alert" aria-label={provider.displayName}>
+                  {reasonText(provider.reasonCode, t)}
+                </p>
+              ) : provider.status !== "ready" || provider.reasonCode === "kimi_login_stale" ? (
+                <p className="muted" role={provider.reasonCode === "kimi_login_stale" ? "alert" : undefined}>
+                  {reasonText(provider.reasonCode, t)}
+                </p>
               ) : null}
               {provider.observedAt ? (
                 <small>{t("monitor.quota.updated", { time: formatTime(provider.observedAt, language) })}</small>
@@ -218,13 +268,15 @@ export function SubscriptionUsageIndicator(): JSX.Element {
 
 function QuotaWindow({ provider, window }: { provider: string; window: UsageWindow }): JSX.Element {
   const { language, t } = useI18n();
+  // 잔여율만 0.01% 단위로 반올림해 두 표시값의 합이 항상 100%가 되도록 한다.
+  const remainingBasisPoints = Math.round(window.remainingPercent * 100);
   return (
     <div className="subscription-window">
       <div>
         <span>{window.label}</span>
         <strong>{t("monitor.quota.usedRemaining", {
-          used: Math.round(window.usedPercent),
-          remaining: Math.round(window.remainingPercent),
+          used: (10_000 - remainingBasisPoints) / 100,
+          remaining: remainingBasisPoints / 100,
         })}</strong>
       </div>
       <progress max={100} value={window.remainingPercent} aria-label={t("monitor.quota.remainingAria", { provider, window: window.label })} />

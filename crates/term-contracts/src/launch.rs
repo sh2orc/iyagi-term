@@ -251,10 +251,14 @@ impl LaunchRequest {
         if !std::path::Path::new(&self.cwd).is_absolute() {
             return Invalid("cwd must be absolute");
         }
-        if !std::path::Path::new(&self.program).is_absolute() {
+        let program = std::path::Path::new(&self.program);
+        if !program.is_absolute() {
             return Invalid("program must be an absolute normalized path");
         }
-        if self.program.contains("..") {
+        if program
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
             return Invalid("program must not contain traversal segments");
         }
         if self.cols < limits::TERMINAL_MIN_DIM || self.cols > limits::TERMINAL_MAX_DIM {
@@ -529,6 +533,9 @@ mod tests {
         req.program = "codex".into();
         assert!(matches!(req.validate(), LaunchValidation::Invalid(_)));
         req.program = format!("{root}/bin/codex");
+        assert_eq!(req.validate(), LaunchValidation::Valid);
+        req.program = format!("{root}/tools..local/bin/codex");
+        assert_eq!(req.validate(), LaunchValidation::Valid);
         req.program = format!("{root}/usr/../bin/codex");
         assert!(matches!(req.validate(), LaunchValidation::Invalid(_)));
     }

@@ -37,6 +37,12 @@ describe("TAB_SWITCH_DURATION_MS", () => {
 });
 
 describe("tabSwitchDirectionForOrder", () => {
+  it("프로젝트별로 다시 묶어 활성 탭이 새 그룹으로 대체되면 방향을 추측하지 않는다", () => {
+    // a와 c가 같은 프로젝트라 하나로 합쳐져도 사용자는 계속 c의 작업 창을 보고 있다.
+    const previous = { activeId: "c", ids: ["a", "b", "c"] };
+    expect(tabSwitchDirectionForOrder(previous, "group", ["group", "b"])).toBeNull();
+  });
+
   it("활성 탭을 닫으면 인덱스가 당겨져도 기존 순서의 이웃 방향을 쓴다", () => {
     const previous = { activeId: "b", ids: ["a", "b", "c"] };
     expect(tabSwitchDirectionForOrder(previous, "c", ["a", "c"])).toBe("next");

@@ -78,7 +78,7 @@ describe("startConcurrency", () => {
 });
 
 describe("AgentStartPool", () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] }));
   afterEach(() => vi.useRealTimers());
 
   it("첫 항목은 곧바로 시작하고(약속을 돌려준다) 다음은 1.5초 간격으로, 동시 3개까지만", async () => {
@@ -122,6 +122,20 @@ describe("AgentStartPool", () => {
     // 예전에는 시계가 따라잡을 때까지(한 시간) "차례 대기"였다.
     expect(started(jobs)).toEqual(["a", "b"]);
     expect(h.waits.get("b") ?? null).toBeNull();
+    h.pool.dispose();
+  });
+
+  it("시스템 시각을 앞당겨도 메모리 압력 대기 시간을 건너뛰지 않는다", async () => {
+    const h = harness({ memory: "CRITICAL", cpu: "NORMAL" });
+    const pending = job("a");
+    h.pool.enqueue(pending);
+    vi.setSystemTime(Date.now() + 3_600_000);
+    await vi.advanceTimersByTimeAsync(START_MEMORY_WAIT_CAP_MS - 1000);
+    expect(pending.started).toBe(false);
+    expect(h.waits.get("a")).toBe("memory");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(pending.started).toBe(true);
+    expect(h.waits.get("a")).toBeNull();
     h.pool.dispose();
   });
 

@@ -44,6 +44,42 @@ test("할 일 중단 확인에서 키보드로 돌아오면 상세 화면과 실
   await expect(page.getByRole("heading", { name: "작업 1", exact: true })).toBeFocused();
 });
 
+test("320px에서 할 일 중단을 재시도한 뒤 Escape로 검색 중인 팀 목록에 돌아간다", async ({ page }) => {
+  await prepare(page);
+  await seedAndOpen(page, { agents: 2 });
+  await page.setViewportSize({ width: 320, height: 667 });
+  await page.evaluate(async () => {
+    const path = "/src/features/daemon/client.ts";
+    const { RpcClientError } = await import(path);
+    const client = window.__mockDaemon!.client;
+    const control = client.missionTaskControl.bind(client);
+    client.missionTaskControl = async () => {
+      client.missionTaskControl = control;
+      throw new RpcClientError("STORAGE_UNAVAILABLE", "retry");
+    };
+  });
+  const search = page.getByTestId("team-search");
+  await search.fill("작업 1");
+  const row = page.getByTestId("team-row");
+  await expect(row).toHaveCount(1);
+  await row.press("Enter");
+  await page.getByTestId("task-cancel").press("Enter");
+  const dialog = page.getByTestId("task-cancel-confirm");
+  await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.getByRole("button", { name: "확인" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  const alert = page.getByTestId("run-detail").getByRole("alert");
+  await expect(alert).toContainText("잠시 후 다시 시도하세요");
+  await alert.getByRole("button", { name: "다시 시도" }).press("Enter");
+  await expect(page.getByTestId("required-cancelled-notice")).toBeVisible();
+  await expect(alert).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "작업 1", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveValue("작업 1");
+  await expect(row).toBeFocused();
+});
+
 for (const layout of ["700", "zoom200"] as const) {
   test(`필수 작업 취소 후 조건을 확인하고 ${layout} 화면에서 명시적으로 재시도한다`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: layout === "700" ? 700 : 1440, height: 900 });

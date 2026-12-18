@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { useI18n } from "../../i18n";
 import type { SettingsItemDef } from "./schema";
 
@@ -16,6 +17,7 @@ export interface SettingRowProps {
   controlId?: string;
   /** 기본값과 다른가 — 참이면 "기본값으로" 버튼이 나온다. */
   changed?: boolean;
+  resetDisabled?: boolean;
   onReset?: () => void;
   /** 폼처럼 넓은 컨트롤은 라벨 아래 전체 폭으로 놓는다. */
   layout?: "inline" | "stacked";
@@ -31,7 +33,8 @@ export function SettingRow(props: SettingRowProps): JSX.Element {
   // "기본값으로"를 누르면 단추가 사라진다(changed가 false가 된다). 포커스가 body로 떨어져
   // 키보드 사용자가 처음부터 다시 탭하지 않도록, 되돌린 값을 바로 고칠 수 있는 컨트롤로 옮긴다.
   const reset = () => {
-    props.onReset?.();
+    // 초점이 돌아올 때 이전 값이 읽히지 않도록 기본값을 먼저 DOM에 반영한다.
+    flushSync(() => props.onReset?.());
     control.current?.querySelector<HTMLElement>("input, select, textarea, button")?.focus();
   };
   return (
@@ -51,7 +54,8 @@ export function SettingRow(props: SettingRowProps): JSX.Element {
           <button
             type="button"
             className="setting-reset"
-            aria-label={t("settings.resetItemAria").replace("{label}", label)}
+            disabled={props.resetDisabled}
+            aria-label={t("settings.resetItemAria", { label })}
             onClick={reset}
           >
             {t("settings.resetItem")}
@@ -93,6 +97,8 @@ export function SettingSelect<T extends string>(props: {
 
 export function SettingToggle(props: {
   id: string;
+  /** 상태 문구까지 체크박스의 조작 영역으로 포함한다. */
+  labelState?: boolean;
   checked: boolean;
   disabled?: boolean;
   describedBy?: string;
@@ -100,8 +106,9 @@ export function SettingToggle(props: {
   /** 켬/끔 옆에 붙는 짧은 상태 문구. */
   stateLabel: string;
 }): JSX.Element {
+  const Wrapper = props.labelState ? "label" : "span";
   return (
-    <span className="setting-toggle">
+    <Wrapper className="setting-toggle">
       <input
         id={props.id}
         type="checkbox"
@@ -110,9 +117,23 @@ export function SettingToggle(props: {
         aria-describedby={props.describedBy}
         onChange={(event) => props.onChange(event.target.checked)}
       />
-      <span className="setting-toggle-state">{props.stateLabel}</span>
-    </span>
+      <span className="setting-toggle-state" aria-hidden={props.labelState}>{props.stateLabel}</span>
+    </Wrapper>
   );
+}
+
+/** 설정 화면 전환은 unmount로, 새로고침처럼 unmount가 보장되지 않는 경우는 pagehide로 저장한다. */
+export function useCommitOnExit(commit: () => void): void {
+  const latest = useRef(commit);
+  latest.current = commit;
+  useEffect(() => {
+    const flush = () => latest.current();
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
 }
 
 /** 슬라이더 + 숫자 입력 한 쌍 — 대충 맞추기도, 정확히 넣기도 되게. */
@@ -126,6 +147,9 @@ export function SettingNumber(props: {
   ariaLabel: string;
   onChange: (value: number) => void;
 }): JSX.Element {
+  const { t } = useI18n();
+  const [invalid, setInvalid] = useState(false);
+  const errorId = props.id + "-error";
   const commit = (raw: string): void => {
     const parsed = Number(raw);
     if (Number.isFinite(parsed)) props.onChange(parsed);
@@ -135,17 +159,23 @@ export function SettingNumber(props: {
   const [draft, setDraft] = useState(String(props.value));
   const unsaved = useRef<string | null>(null);
   useEffect(() => {
+    setInvalid(false);
     setDraft(String(props.value));
     // 외부 값으로 표시를 덮었다면 사라질 때 예전 초안을 다시 적용하지 않는다.
     unsaved.current = null;
   }, [props.value]);
-  // 친 값이 blur·Enter 전에 칸째 사라지면(메뉴 명령으로 화면·설정 묶음이 바뀔 때) 버려졌다 — 그때도 적용한다.
-  const commitRef = useRef(commit);
-  commitRef.current = commit;
-  useEffect(() => () => {
-    if (unsaved.current !== null && unsaved.current.trim() !== "") commitRef.current(unsaved.current);
-  }, []);
-  const commitDraft = (): void => {
+  useCommitOnExit(() => {
+    const value = unsaved.current;
+    unsaved.current = null;
+    if (value?.trim()) commit(value);
+  });
+  const commitDraft = (input: HTMLInputElement): void => {
+    if (!input.validity.valid) {
+      setInvalid(true);
+      return;
+    }
+    // Enter로 이미 확정했다면 포커스 이동으로 저장을 재시도하지 않는다.
+    if (unsaved.current === null) return;
     unsaved.current = null;
     if (draft.trim() !== "") commit(draft);
     // clamp 결과가 현재 값과 같으면 effect가 돌지 않으므로 직접 되돌린다.
@@ -164,6 +194,7 @@ export function SettingNumber(props: {
         onChange={(event) => {
           const value = event.target.value;
           unsaved.current = null;
+          setInvalid(false);
           setDraft(value);
           commit(value);
         }}
@@ -176,16 +207,30 @@ export function SettingNumber(props: {
         step={props.step ?? 1}
         value={draft}
         aria-label={props.ariaLabel}
+        aria-invalid={invalid || undefined}
+        aria-describedby={invalid ? errorId : undefined}
         onChange={(event) => {
           setDraft(event.target.value);
-          unsaved.current = event.target.value;
+          // 화면을 닫아도 범위나 간격을 벗어난 값을 저장하지 않는다.
+          unsaved.current = event.target.validity.valid ? event.target.value : null;
+          if (event.target.validity.valid) setInvalid(false);
         }}
-        onBlur={commitDraft}
+        onBlur={event => commitDraft(event.currentTarget)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") commitDraft();
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "Enter") commitDraft(event.currentTarget);
+          if (event.key === "Escape" && (invalid || !event.currentTarget.validity.valid)) {
+            event.preventDefault();
+            unsaved.current = null;
+            setInvalid(false);
+            setDraft(String(props.value));
+          }
         }}
       />
       {props.unit ? <span className="setting-unit">{props.unit}</span> : null}
+      {invalid && <small className="setting-error" id={errorId} role="alert">
+        {t("settings.number.invalid", { label: props.ariaLabel, min: props.min, max: props.max })}
+      </small>}
     </span>
   );
 }

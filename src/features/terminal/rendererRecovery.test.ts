@@ -55,6 +55,21 @@ describe("watchRendererRecovery", () => {
     stop();
   });
 
+  it("잠자기 후 첫 타이머가 돌기 전에 잠깐 숨긴 창도 다시 보일 때 한 번 복구한다", () => {
+    const doc = fakeDocument();
+    const recover = vi.fn();
+    const stop = watchRendererRecovery(recover, doc);
+    vi.setSystemTime(Date.now() + WAKE_GAP_MS);
+    doc.set("hidden");
+    vi.advanceTimersByTime(1000);
+    expect(recover).not.toHaveBeenCalled();
+    doc.set("visible");
+    expect(recover).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(WAKE_GAP_MS);
+    expect(recover).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
   it("숨은 채 잠들었다 돌아와도 한 번만 다시 올린다", () => {
     const doc = fakeDocument();
     const recover = vi.fn();

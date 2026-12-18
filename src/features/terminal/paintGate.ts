@@ -31,12 +31,15 @@ export function deferTerminalPaints(terminal: PaintTerminal, covered: () => bool
     }
     // Skipped row ranges are no longer in xterm's debouncer. The first real
     // paint must include them all, even if triggered by only a cursor blink.
-    if (dirty) {
-      start = 0;
-      end = terminal.rows - 1;
-      dirty = false;
+    if (!dirty) return original.call(this, start, end);
+    // A successful render can synchronously dispose the preview via onRender.
+    dirty = false;
+    try {
+      original.call(this, 0, terminal.rows - 1);
+    } catch (error) {
+      dirty = true;
+      throw error;
     }
-    original.call(this, start, end);
   }
   service._renderRows = renderRows;
 

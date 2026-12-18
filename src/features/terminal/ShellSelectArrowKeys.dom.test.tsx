@@ -5,9 +5,10 @@
  * 멈춘다(예전에는 화살표가 아무 일도 하지 않아 Tab으로만 옮겨 갈 수 있었다).
  */
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { useI18nStore } from "../../i18n";
 import { ShellSelectDialog } from "./ShellSelectDialog";
 import { detectShellProfiles, setShellProbe } from "./shellDeps";
 import type { SystemProbe } from "../bridge/systemProbe";
@@ -33,6 +34,57 @@ function press(key: string): void {
 const focused = () => document.activeElement?.getAttribute("title");
 
 describe("ShellSelectDialog 화살표 이동", () => {
+  it.each([
+    ["ko", true, "셸을 선택하면 바로 실행하고 앱의 기본 셸로 저장합니다. 저장하지 않으려면 먼저 아래 체크박스를 해제하세요."],
+    ["ko", false, "셸을 선택하면 바로 실행합니다. 기본 셸은 변경되지 않습니다."],
+    ["en", true, "Selecting a shell starts it immediately and saves it as the app’s default shell. To skip saving, uncheck the box below first."],
+    ["en", false, "Selecting a shell starts it immediately. Your default shell stays the same."],
+  ] as const)("선택 즉시 실행 및 기본 저장 안내 (%s, 저장: %s)", async (language, save, expected) => {
+    const previous = useI18nStore.getState().language;
+    onTestFinished(() => useI18nStore.setState({ language: previous }));
+    useI18nStore.setState({ language });
+    const onPick = vi.fn();
+    container = document.body.appendChild(document.createElement("div"));
+    root = createRoot(container);
+    await act(async () => root?.render(<ShellSelectDialog platform="darwin" onPick={onPick} />));
+    const checkbox = container.querySelector<HTMLInputElement>("#shell-select-default")!;
+    expect(checkbox.checked).toBe(true);
+    if (!save) act(() => checkbox.click());
+    const hint = document.getElementById(checkbox.getAttribute("aria-describedby")!)?.textContent;
+    expect(hint).toBe(expected);
+    expect(onPick).not.toHaveBeenCalled();
+    act(() => container!.querySelector<HTMLButtonElement>(".shell-select-item")!.click());
+    expect(onPick).toHaveBeenCalledWith(expect.anything(), save);
+  });
+
+  it("늦은 탐지로 초점이 있던 임시 셸이 사라져도 새 목록에서 바로 이동할 수 있다", async () => {
+    let finish!: () => void;
+    const scan = new Promise<void>(resolve => { finish = resolve; });
+    setShellProbe({
+      listShells: async () => {
+        await scan;
+        return [
+          { program: "/bin/bash", kind: "unix", distro: null },
+          { program: "/opt/homebrew/bin/fish", kind: "unix", distro: null, isDefault: true },
+        ];
+      },
+    } as unknown as SystemProbe);
+    const onPick = vi.fn();
+    container = document.body.appendChild(document.createElement("div"));
+    root = createRoot(container);
+    try {
+      await act(async () => root?.render(<ShellSelectDialog platform="darwin" onPick={onPick} />));
+      expect(focused()).toBe("/bin/zsh -l -i");
+      await act(async () => finish());
+      expect(focused()).toBe("/opt/homebrew/bin/fish");
+      press("ArrowDown");
+      expect(focused()).toBe("/bin/bash -l -i");
+      expect(onPick).not.toHaveBeenCalled();
+    } finally {
+      setShellProbe(null);
+    }
+  });
+
   it("위·아래 화살표로 셸 사이를 옮겨 다니고 끝에서 멈춘다", async () => {
     setShellProbe({
       listShells: async () => [

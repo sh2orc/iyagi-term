@@ -31,7 +31,7 @@ export interface ActionMenuProps {
   /** 메뉴 자체의 aria-label(어떤 대상의 메뉴인지). */
   label: string;
   items: ActionMenuItem[];
-  onClose: () => void;
+  onClose: (reason?: "escape") => void;
 }
 
 /** 화면 밖으로 나가지 않게 자를 때 쓰는 어림 크기(실측 대신 상수 — 열자마자 정해져야 한다). */
@@ -179,7 +179,7 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
     const dismiss = () => onCloseRef.current();
     const dismissOnEscape = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape") dismiss();
+      if (event.key === "Escape") onCloseRef.current("escape");
     };
     window.addEventListener("mousedown", dismiss);
     window.addEventListener("blur", dismiss);
@@ -199,8 +199,8 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
       className="tab-context-menu"
       role="menu"
       aria-label={label}
-      // 작은 창에서 항목이 화면 밖으로 잘리지 않게 메뉴 자체를 스크롤한다.
-      style={{ left: x, top: y, maxHeight: `calc(100vh - ${VIEWPORT_MARGIN_PX * 2}px)`, overflowY: "auto", boxSizing: "border-box" }}
+      // 큰 글자나 줄바꿈으로 항목이 예상보다 높아져도 메뉴 아래쪽까지 스크롤할 수 있게 한다.
+      style={{ left: x, top: y, maxHeight: `calc(100vh - ${y + VIEWPORT_MARGIN_PX}px)`, overflowY: "auto", boxSizing: "border-box" }}
       // 비활성 단추에는 mousedown이 오지 않는다. 항목 사이 여백과 함께 pointerdown에서 초점 이탈을 막는다.
       onPointerDown={(event) => {
         if (event.button !== 0) return;
@@ -236,7 +236,7 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
             item.onSelect();
           }
         } else {
-          onClose();
+          onClose(event.key === "Escape" ? "escape" : undefined);
         }
       }}
     >

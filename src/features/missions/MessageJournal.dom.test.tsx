@@ -64,8 +64,8 @@ it.each([false, true])("재시작 복원은 원문 대신 요청 참조를 읽�
   ui.unmount();
 });
 
-it("전송 전 복구 저장이 끝나야 RPC를 시작하며 실패하면 미전송 요청을 유지한다", async () => {
-  const s = await setup(), journal = getMessageJournal();
+it.each([false, true])("전송 전 복구 저장 실패는 미전송으로 안내하고 같은 요청으로 다시 보낸다: replacement=%s", async replacement => {
+  const s = await setup(replacement), journal = getMessageJournal();
   const actualSave = journal.save.bind(journal);
   let reject!: (error: Error) => void;
   const held = new Promise<void>((_, r) => { reject = r; });
@@ -77,11 +77,47 @@ it("전송 전 복구 저장이 끝나야 RPC를 시작하며 실패하면 미�
   reject(new Error("quota exhausted")); await flushAsync(5);
   expect(send).not.toHaveBeenCalled(); expect(await journal.load(s.scope)).toBeNull();
   expect(s.input(ui).disabled).toBe(true);
+  expect(s.input(ui).value).toBe("기록을 저장한 후 보내세요.");
+  expect(ui.container.querySelector('[role="alert"]')?.textContent)
+    .toBe(t("missions.composer.notSent", { message: "quota exhausted" }));
+  expect(ui.container.querySelector('[data-testid="message-receipt-note"]')).toBeNull();
+  expect(s.button(ui).textContent).toBe(t("missions.composer.retrySend"));
+  expect(s.button(ui).disabled).toBe(false);
   const save = vi.mocked(journal.save); const original = save.mock.calls[0][0];
   save.mockImplementation(actualSave);
   click(s.button(ui)); await flushAsync(12);
   expect(send).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledWith(original);
+  expect(ui.container.querySelector('[role="alert"]')).toBeNull();
   expect(await journal.load(s.scope)).toBeNull(); ui.unmount();
+});
+
+it("미전송 요청을 다시 보낸 뒤 응답이 유실되면 결과 확인으로 전환한다", async () => {
+  const s = await setup(), journal = getMessageJournal();
+  vi.spyOn(journal, "save").mockRejectedValueOnce(new Error("quota exhausted"));
+  const send = vi.spyOn(s.client, "missionMessage").mockRejectedValueOnce(new Error("lost receipt"));
+  const ui = await s.mount();
+  const pending = renderUi(<PendingMessages missionId={s.mission.id} onOpen={vi.fn()} />);
+  setValue(s.input(ui), "전송 확인");
+  click(s.button(ui)); await flushAsync(12);
+  expect(send).not.toHaveBeenCalled();
+  expect(pending.container.querySelector("summary")).toBeNull();
+  click(s.button(ui)); await flushAsync(12);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(pending.container.querySelector("summary")?.textContent).toBe(t("missions.pending.count", { count: 1 }));
+  expect(s.button(ui).textContent).toBe(t("missions.messageRecovery.checkReceipt"));
+  expect(ui.container.querySelector('[data-testid="message-receipt-note"]')?.textContent)
+    .toBe(t("missions.composer.receiptPending"));
+  expect(s.input(ui).value).toBe("전송 확인");
+  vi.mocked(journal.save).mockRejectedValueOnce(new Error("quota exhausted"));
+  click(s.button(ui)); await flushAsync(12);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(s.button(ui).textContent).toBe(t("missions.messageRecovery.checkReceipt"));
+  expect(ui.container.querySelector('[role="alert"]')?.textContent)
+    .toBe(t("missions.composer.receiptError", { message: "quota exhausted" }));
+  click(s.button(ui)); await flushAsync(12);
+  expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
+  pending.unmount();
+  ui.unmount();
 });
 
 it("성공 응답 뒤 복구 기록 정리에 실패해도 재시작 후 메시지를 다시 생성하지 않는다", async () => {
@@ -325,7 +361,12 @@ it("이미 완료된 미션이 복원 요청을 거절해도 오류와 본문을
   click(s.button(ui)); await flushAsync(8);
   expect(await journal.load(s.scope)).toBeNull();
   expect(ui.container.querySelector('[role="alert"]')).not.toBeNull();
-  expect(s.input(ui).value).toBe("아직 저장되지 않은 지시"); expect(s.input(ui).disabled).toBe(true);
+  const input = s.input(ui);
+  expect(input.value).toBe("아직 저장되지 않은 지시");
+  expect(input.disabled).toBe(false); expect(input.readOnly).toBe(true);
+  input.focus(); input.select();
+  expect(document.activeElement).toBe(input);
+  expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe("아직 저장되지 않은 지시");
   click([...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.lead.followUp"))!);
   expect(followUp).toHaveBeenCalledTimes(1); ui.unmount();
 });
@@ -357,4 +398,27 @@ it.each([false, true])("데몬 거절·응답 없음은 원문 코드 대신 작
   expect(alertText()).toBe(t("missions.composer.receiptError", { message: t("missions.error.code.connection") }));
   expect(alertText()).not.toMatch(/DAEMON_UNAVAILABLE|timed out/);
   ui.unmount();
+});
+
+it.each(["save", "reject", "receipt"])("전송 실패 설명을 입력창과 버튼에 연결하고 성공하면 해제한다: %s", async failure => {
+  const s = await setup();
+  if (failure === "save") vi.spyOn(getMessageJournal(), "save").mockRejectedValueOnce(new Error("quota"));
+  else vi.spyOn(s.client, "missionMessage").mockRejectedValueOnce(failure === "reject"
+    ? new RpcClientError("REVISION_CONFLICT", "stale") : new Error("lost receipt"));
+  const ui = await s.mount();
+  try {
+    setValue(s.input(ui), "검토할 초안");
+    click(s.button(ui)); await flushAsync(12);
+    const alert = ui.container.querySelector('[role="alert"]')!;
+    expect(alert.id).toBeTruthy();
+    for (const control of [s.input(ui), s.button(ui)]) {
+      expect(control.getAttribute("aria-describedby")?.split(" ")).toContain(alert.id);
+    }
+    click(s.button(ui)); await flushAsync(12);
+    expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+    expect(s.input(ui).hasAttribute("aria-describedby")).toBe(false);
+    expect(s.button(ui).hasAttribute("aria-describedby")).toBe(false);
+  } finally {
+    ui.unmount();
+  }
 });

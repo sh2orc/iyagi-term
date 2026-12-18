@@ -1327,6 +1327,20 @@ mod tests {
     }
 
     #[test]
+    fn private_cursor_report_preserves_ai_input_epoch_but_editing_invalidates_it() {
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        let input = watch.take_facts(false).user_input.unwrap();
+        watch.on_client_input(10, b"\x1b[?24;80R");
+        assert!(!input.changed_since(None));
+        assert_eq!(watch.last_user_input_ms, None);
+
+        watch.on_client_input(20, b"\x1b[?1;2Rdraft");
+        assert!(input.changed_since(None));
+        assert_eq!(watch.last_user_input_ms, Some(20));
+        assert!(watch.line_dirty);
+    }
+
+    #[test]
     fn ambiguous_alt_keys_count_as_user_input_but_terminal_reports_do_not() {
         let mut watch = SessionWatch::new(WorkloadId::generate());
         watch.on_client_input(10, b"\x1b]11;rgb:aaaa/bbbb/cccc\x07");

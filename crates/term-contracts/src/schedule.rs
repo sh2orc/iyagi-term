@@ -163,7 +163,8 @@ impl ScheduleCreateParams {
     /// 발사 시각은 (now, now + 1년] 안에 있어야 한다. 잘라내지 않는다.
     pub fn validate(&self, now_ms: u64) -> Result<(), &'static str> {
         use limits::*;
-        if self.command.is_empty() {
+        // 발사 시 끝의 줄바꿈은 별도 Enter로 대체되므로 명령 본문에 포함하지 않는다.
+        if self.command.trim_end_matches(['\r', '\n']).is_empty() {
             return Err("command must not be empty");
         }
         if self.command.len() > COMMAND_MAX_BYTES {
@@ -224,6 +225,17 @@ mod tests {
         let json = serde_json::to_value(last).unwrap();
         assert!(json["next_cursor"].is_null());
         assert_eq!(json["pagination_supported"], true);
+    }
+
+    #[test]
+    fn validate_requires_command_before_trailing_enter() {
+        for command in ["\n", "\r", "\r\n\n"] {
+            assert_eq!(
+                params(command, 2).validate(1),
+                Err("command must not be empty")
+            );
+        }
+        assert!(params("ls\r\n", 2).validate(1).is_ok());
     }
 
     #[test]

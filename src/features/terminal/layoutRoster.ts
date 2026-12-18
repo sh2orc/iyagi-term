@@ -12,7 +12,7 @@ import type { AgentStatus } from "../../generated/AgentStatus";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { WorkbenchState } from "../../store/workbenchStore";
 import type { PanePhase } from "../monitor/statusStrings";
-import { workloadListTitle } from "../workloads/workloadTitle";
+import { displayTitle as workloadDisplayTitle, workloadListAgent } from "../workloads/workloadTitle";
 import { layoutTabNameAt } from "./layoutDrag";
 import { terminalDisplayTitle } from "./shellEnvironment";
 import { listLeaves } from "./splitTree";
@@ -34,7 +34,7 @@ export interface RosterUnplaced {
   title: string;
   cwd: string;
   state: WorkloadSummary["state"];
-  agent: AgentStatus | null;
+  agent: Pick<AgentStatus, "agent"> | null;
 }
 
 export interface LayoutRoster {
@@ -60,13 +60,20 @@ export function layoutRoster(
   const groups = state.tabs.flatMap((tab, index) => {
     if (tab.kind !== "terminal") return [];
     const name = layoutTabNameAt(tab, index);
-    const ordinal = (counts.get(name) ?? 0) + 1;
-    counts.set(name, ordinal);
-    return [{ tab, name, ordinal }];
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+    return [{ tab, name }];
   });
   const placed: RosterPlaced[] = [];
-  for (const { tab, name, ordinal } of groups) {
-    const tabTitle = counts.get(name) === 1 ? name : `${name} #${ordinal}`;
+  const lastOrdinal = new Map<string, number>();
+  for (const { tab, name } of groups) {
+    let tabTitle = name;
+    if (counts.get(name) !== 1) {
+      // 뒤에 나오는 그룹의 실제 이름도 자동 번호보다 우선한다.
+      let ordinal = (lastOrdinal.get(name) ?? 0) + 1;
+      while (counts.has(`${name} #${ordinal}`)) ordinal++;
+      lastOrdinal.set(name, ordinal);
+      tabTitle = `${name} #${ordinal}`;
+    }
     for (const leaf of listLeaves(tab.root)) {
       const pane = state.panes[leaf.id];
       if (!pane) continue;
@@ -87,14 +94,15 @@ export function layoutRoster(
     const sessionId = workload.session_id ?? null;
     if (!sessionId || !ATTACHABLE_STATES.has(workload.state)) continue;
     if (attachedSessions.has(sessionId) || attachedWorkloads.has(workload.workload_id)) continue;
+    const agent = workload.agent?.agent ?? workloadListAgent(workload, state.workloadMemory);
     unplaced.push({
       sessionId,
       workloadId: workload.workload_id,
-      // 창만 닫은 터미널은 pane이 없다 — 마지막으로 보고한 제목을 쓴다.
-      title: workloadListTitle(workload, state.panes, state.workloadMemory),
+      // 위에서 연결된 창을 이미 제외했으므로 저장된 제목이나 실행 제목을 바로 쓴다.
+      title: workloadDisplayTitle(workload, state.workloadMemory),
       cwd: workload.cwd,
       state: workload.state,
-      agent: workload.agent ?? null,
+      agent: workload.agent ?? (agent ? { agent } : null),
     });
   }
   return { placed, unplaced };

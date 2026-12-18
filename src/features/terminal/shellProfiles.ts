@@ -115,7 +115,7 @@ export function builtinProfiles(platform: Platform, detected: DetectedShell[]): 
         id: `wsl:${d.distro}`,
         label: `WSL — ${d.distro}`,
         labelKey: "terminal.shell.wsl",
-        program: WSL_PATH,
+        program: d.program || WSL_PATH,
         argv: wslArgv(d.distro ?? ""),
         kind: "wsl",
         detail: d.distro,

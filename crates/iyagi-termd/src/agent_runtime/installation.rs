@@ -171,6 +171,7 @@ pub fn parse_version(runtime: RuntimeKind, text: &str) -> Option<String> {
     let candidate = match runtime {
         RuntimeKind::Codex => line.strip_prefix("codex-cli ")?,
         RuntimeKind::Claude => line.strip_suffix(" (Claude Code)")?,
+        RuntimeKind::Gemini => line.strip_prefix("gemini ").unwrap_or(line),
         RuntimeKind::Opencode => line.strip_prefix("opencode ").unwrap_or(line),
         RuntimeKind::Fake => return None,
     };

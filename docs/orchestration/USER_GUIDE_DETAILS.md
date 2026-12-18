@@ -33,17 +33,21 @@ To set every value yourself, open **Manual entry (advanced)** under **Settings �
 
 Connections saved by older development builds without a daemon observation or file fingerprint appear unverified. Run **Check installation** again for that connection. Editing capability flags in settings does not establish compatibility.
 
-Each model needs verified structured results, events, cancellation, and the read or scoped-write capability required by its role. The creation screen identifies unsupported roles and disables **Create and start**. **The verified combination available for all four roles is Codex 0.154.0 on Apple Silicon macOS, with ChatGPT subscription authentication and `gpt-5.6-luna`.** Use provider `openai` and leave both saved references blank. Save this connection, run **Check installation**, and select it for each role. Review paths, changes, and any additional root permission in the decision panel before approving a file change. Approval is disabled when complete changes are unavailable; deny the request or stop the run. This evidence does not cover other versions, models, or authentication routes. This combination passed a real-model mission through planning, two Builders, integration, verification, independent review, and acceptance. [Full mission evidence](CODEX_MACOS_MISSION_01540.md). Other combinations and release validation remain separate work. [Evidence and scope](CODEX_MACOS_01540.md)
+Each model needs verified structured results, events, cancellation, and the read or scoped-write capability required by its role. The creation screen identifies unsupported roles and disables **Start task**. **The verified combination available for all four roles is Codex 0.154.0 on Apple Silicon macOS, with ChatGPT subscription authentication and `gpt-5.6-luna`.** Use provider `openai` and leave both saved references blank. Save this connection, run **Check installation**, and select it for each role. Review paths, changes, and any additional root permission in the decision panel before approving a file change. Approval is disabled when complete changes are unavailable; deny the request or stop the run. This evidence does not cover other versions, models, or authentication routes. This combination passed a real-model mission through planning, two Builders, integration, verification, independent review, and acceptance. [Full mission evidence](CODEX_MACOS_MISSION_01540.md). Other combinations and release validation remain separate work. [Evidence and scope](CODEX_MACOS_01540.md)
 
 A task that shows **Waiting: required capability not verified** consumes no new attempt or budget reservation. Check its installation in settings or choose a compatible connection through **Change model** in task details. A running mission becomes eligible for scheduling once the requirements are met. If the configured file content, resolved path, or CLI version changes, or verification fails after reservation, the run fails before sending the request to the model. Check installation and explicitly retry; the reserved attempt and its history remain recorded.
 
 Linked worktrees, subdirectories, and symlinks into the same Git repository share its repository ID and verification commands. The working path and base HEAD still come from the selected worktree. If several legacy IDs resolve to the same repository, registration reports an error and preserves existing mission and command references.
 
+## Where mission credentials are stored
+
+The daemon uses the OS credential store first. On Linux, if that store is unavailable when you add a connection, the daemon encrypts the credential in `<data-dir>/secrets/mission-<endpoint-id>.enc`. The same directory holds `master.key`. Protect both files and their backups together. A locked store or denied access stops the operation. The `keyring:` reference format is the same for both storage methods.
+
 ## Codex authentication
 
 For **ChatGPT subscription**, sign in with official Codex CLI, then save a model connection with runtime **Codex**, provider `openai`, and authentication **Subscription**. The daemon and CLI must use the same `CODEX_HOME` (default: `.codex` in your home directory). Codex manages login and token refresh. The daemon requires a ChatGPT account; an API key login cannot satisfy a subscription binding. [Official authentication guide](https://learn.chatgpt.com/docs/auth)
 
-For an **API key**, register a Codex-specific connection in the OS credential store. The OpenCode section below explains CLI builds, data directories, and stdin:
+For an **API key**, register a Codex-specific connection with the daemon. The OpenCode section below explains CLI builds, data directories, and stdin:
 
 ```sh
 pbpaste | ./target/debug/iyagi-termd connection add --preset codex-api --key-stdin
@@ -59,7 +63,7 @@ Codex 0.154.0 API authentication was tested through configuration and authentica
 
 For an **existing Claude subscription login**, sign in with the official CLI, choose runtime **Claude Code**, provider `anthropic`, and authentication **Subscription**. **Leave both saved references blank.** The daemon and CLI must share the same user home and `CLAUDE_CONFIG_DIR` (default: `~/.claude`). Before sending the request, the daemon checks the running process's initialization response for subscription account metadata. Console API logins and unrecognized authentication are rejected. The official CLI owns login and refresh. [Authentication guide](https://code.claude.com/docs/en/authentication)
 
-For **API keys, separate subscription tokens, or Z.ai Coding**, register an OS credential-store connection. See the OpenCode section below for CLI builds and data-directory selection.
+For **API keys, separate subscription tokens, or Z.ai Coding**, register a connection with the daemon. See the OpenCode section below for CLI builds and data-directory selection.
 
 | Preset | Provider ID | Authentication | Destination |
 | --- | --- | --- | --- |
@@ -93,7 +97,7 @@ pbpaste | ./target/debug/iyagi-termd connection add --preset zai-coding --key-st
 | `openai-api` | `openai` | API key | `https://api.openai.com/v1` |
 | `anthropic-api` | `anthropic` | API key | `https://api.anthropic.com/v1` |
 
-Copy the returned `credential_ref` and `endpoint_ref` into **Model connections → OpenCode → Saved credential reference / Saved endpoint ID**. Match the provider and authentication route above; enter the exact API model ID. Keys stay in the OS credential store and are absent from command output, endpoint metadata, and mission RPC.
+Copy the returned `credential_ref` and `endpoint_ref` into **Model connections → OpenCode → Saved credential reference / Saved endpoint ID**. Match the provider and authentication route above; enter the exact API model ID. Keys are absent from command output, endpoint metadata, and mission RPC.
 
 To rotate, create a new connection and update both binding references. `iyagi-termd connection revoke --endpoint UUID` deletes its stored key while retaining endpoint metadata for existing snapshots. A running child already has its key: stop its run first, and revoke the provider's key separately when required.
 
@@ -109,9 +113,11 @@ Expand **Done when (optional)** to write requirements, choose saved verification
 
 **Review** is always visible. **Include review (recommended)** adds the Reviewer's independent review; **Skip review (faster)** accepts with verification commands and your own confirmation without a Reviewer role. A team without a Reviewer defaults to skipping review.
 
-**Run settings** are collapsed by default and show a summary (parallelism, attempts, time limit in minutes, cost cap). Expand them to change parallelism, attempts per task, the run time limit in minutes (1–120), the cost cap, and **When cost cannot be established**. Cost input is in USD with up to six decimal places. Leaving the cap blank still applies the unknown-cost policy. Turn off **Apply plans automatically** if you want to apply or revise the Lead's plan yourself.
+**Run settings** are collapsed by default and show a summary (parallelism, attempts, time limit in minutes, cost cap). Expand them to change parallelism, attempts per task, the run time limit in minutes (1–120), the cost cap, and **When cost cannot be established**. Cost input is in USD with up to six decimal places. Leaving the cap blank still applies the unknown-cost policy.
 
-Click **Create and start**. If creation succeeds but starting fails, the primary button becomes **Start again**, which uses the same mission instead of creating another. If starting is rejected because the repository's base commit or registration changed, **Recreate from the current HEAD** (or **Recreate for the current repository**) appears: your inputs stay, the earlier draft is cancelled when possible, and the repository is inspected again before a new mission is created. If you go to settings while a draft has not started, the draft is kept open in a tab (or left in the mission list at the tab limit) and its location is announced. Continue with **Start** or **Delete draft** (cancel and archive, undoable right after) in the draft tab header.
+Select **Review first** below the goal and choose **Request plan** to approve the Lead’s plan or ask for changes in Decision needed.
+
+Click **Start task**. If creation succeeds but starting fails, the primary button becomes **Start again**, which uses the same mission instead of creating another. If starting is rejected because the repository's base commit or registration changed, **Recreate from the current HEAD** (or **Recreate for the current repository**) appears: your inputs stay, the earlier draft is cancelled when possible, and the repository is inspected again before a new mission is created. If you go to settings while a draft has not started, the draft is kept open in a tab (or left in the mission list at the tab limit) and its location is announced. Continue with **Start** or **Delete draft** (cancel and archive, undoable right after) in the draft tab header.
 
 Follow-up missions are opened from **Start a follow-up mission from this result** on a completed mission. If the previous mission was accepted and the repository is the same, the new mission sends the accepted result commit as its base (`expected_base_oid`) and records `follow_up_of`; the repository HEAD and uncommitted-change warnings are not shown. Otherwise it announces that it starts from the current HEAD. If the previous result commit changed, creation is rejected with `follow_up_base_mismatch`; reopen the dialog.
 

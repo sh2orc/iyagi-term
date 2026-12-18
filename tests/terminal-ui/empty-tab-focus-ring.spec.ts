@@ -100,7 +100,7 @@ for (const theme of ["dark", "light"] as const) {
     const clip = { x: box.x - 8, y: box.y - 8, width: box.width + 16, height: box.height + 16 };
     const focused = await page.screenshot({ clip });
 
-    // 앱이 초점을 준 단추부터 빈 탭을 벗어날 때까지 Tab — WebKit(macOS 기본)은 단추·체크 상자를 건너뛰어 곧바로 벗어난다.
+    // 앱이 초점을 준 단추부터 빈 탭을 벗어날 때까지 Tab으로 이동한다.
     const rings: Ring[] = [];
     for (let ring = await focusedRing(page); ring && rings.length < 12; ring = await focusedRing(page)) {
       rings.push(ring);
@@ -122,3 +122,61 @@ for (const theme of ["dark", "light"] as const) {
     expect(await strongChangesAround(page, clip, inside, focused, unfocused)).toBeGreaterThanOrEqual(2 * (box.width + box.height + 20));
   });
 }
+
+test("빈 탭의 AI 작업 목록 버튼은 통합 관제와 구분해 검색을 안내하고 목록을 연다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live]")).toBeVisible();
+  await page.getByTestId("new-tab-button").press("Enter");
+  const guide = page.getByTestId("empty-mission-card");
+  const fleet = guide.getByRole("button", { name: "통합 관제" });
+  const list = guide.getByRole("button", { name: "AI 작업 목록" });
+  await expect(fleet).toHaveAccessibleDescription(/통합 관제.*에서는/);
+  await fleet.press("Tab");
+  await expect(list).toBeFocused();
+  await expect(list).toHaveAccessibleDescription("제목·저장소 검색");
+  await list.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "AI 작업 목록" });
+  await expect(dialog.getByRole("searchbox", { name: "제목·저장소 검색" })).toBeFocused();
+});
+
+test("빈 탭에서 키보드로 CLI 자율 권한을 끄고 선택한 도구를 한 번 실행한다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live] .xterm-helper-textarea:focus")).toHaveCount(1);
+  const mac = await page.evaluate(async () => {
+    const path = "/src/features/terminal/shortcuts.ts";
+    return (await import(path)).currentPlatform() === "darwin";
+  });
+  const launches = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const launch = client.workloadLaunch.bind(client);
+    const calls: string[][] = [];
+    client.workloadLaunch = request => {
+      calls.push([request.program, ...request.argv]);
+      return launch(request);
+    };
+    return calls;
+  });
+
+  await page.keyboard.press(mac ? "Meta+t" : "Control+Shift+t");
+  const empty = page.locator(".empty-project");
+  await expect(empty.getByRole("button", { name: "새 터미널" })).toBeFocused();
+  const card = empty.getByRole("button", { name: "codex 관리 실행" });
+  await expect(card).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(empty.getByRole("button", { name: "관리 실행", exact: true })).toBeFocused();
+  for (let i = 0; i < 10 && !(await card.evaluate(el => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(card).toBeFocused();
+  await page.keyboard.press("Tab");
+  const permission = empty.locator('[data-setting-id="codexFullAutonomy"] input');
+  await expect(permission).toBeFocused();
+  await expect(permission).toBeChecked();
+  await page.keyboard.press("Space");
+  await expect(permission).not.toBeChecked();
+  await page.keyboard.press("Shift+Tab");
+  await expect(card).toBeFocused();
+  const program = await card.getAttribute("title");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => launches.jsonValue()).toEqual([[program]]);
+});

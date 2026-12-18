@@ -303,10 +303,7 @@ fn write(
                 move |pid, written| {
                     // 첫 바이트가 들어간 뒤에는 같은 붙여넣기의 에코도 새 출력이다.
                     // 아직 한 바이트도 못 썼다면 대기 뒤에도 화면을 다시 확인한다.
-                    shell.owns(pid)
-                        && !pending.cancelled()
-                        && !pending.input_changed()
-                        && (written > 0 || !pending.output_changed())
+                    shell.owns(pid) && pending.allows_queued_write(written)
                 },
             )
         }
@@ -325,11 +322,12 @@ fn write(
     // Queued의 bytes는 요청 크기다. PTY에 전부 기록된 경우에만 다음 단계로 넘어간다.
     match reply {
         InputReply::Written { bytes }
-        | InputReply::Replayed { outcome: InputOutcome::Accepted(bytes) }
-            if bytes as usize == data.len() => Ok(()),
-        InputReply::Replayed { outcome: InputOutcome::Refused(reason) } => {
-            Err(classify(&ActorError::Refused(reason)))
-        }
+        | InputReply::Replayed {
+            outcome: InputOutcome::Accepted(bytes),
+        } if bytes as usize == data.len() => Ok(()),
+        InputReply::Replayed {
+            outcome: InputOutcome::Refused(reason),
+        } => Err(classify(&ActorError::Refused(reason))),
         _ => Err(TypeError::Unconfirmed),
     }
 }

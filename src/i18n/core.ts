@@ -15,8 +15,7 @@
  */
 
 import { useMemo, useSyncExternalStore } from "react";
-import { catalog } from "./catalog";
-import { automationCatalog } from "./automationCatalog";
+import { catalog, startupAutomationCatalog } from "./catalog";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -38,7 +37,8 @@ export interface SectionMessages {
  */
 export function detectLanguage(): Language {
   if (typeof window === "undefined") return DEFAULT_LANGUAGE;
-  const preferred = navigator.languages?.length ? navigator.languages : [navigator.language ?? ""];
+  const languages = navigator.languages;
+  const preferred = languages?.length ? languages : [navigator.language ?? ""];
   for (const tag of preferred) {
     const primary = tag.split("-", 1)[0].toLowerCase();
     const supported = LANGUAGES.find((language) => language === primary);
@@ -110,7 +110,7 @@ export function registerCatalog(name: string, messages: Catalog): void {
 }
 
 registerCatalog("base", catalog);
-registerCatalog("automation", automationCatalog);
+registerCatalog("automation", startupAutomationCatalog);
 
 /** @internal 테스트/감사용 — 등록된 키의 언어별 사본. */
 export function messagesSnapshot(lang: Language): Messages {
@@ -176,16 +176,16 @@ export function createI18nStore(
 }
 
 // 언어는 일반 설정과 다른 키에 저장하므로 쓰기 실패도 별도로 추적한다.
-export const useLanguageSaveFailed = create<boolean>(() => false);
+export const useLanguageSaveFailed = create<string | null>(() => null);
 export const useI18nStore = createI18nStore(typeof window === "undefined" ? undefined : {
   getItem: key => localStorage.getItem(key),
   removeItem: key => localStorage.removeItem(key),
   setItem: (key, value) => {
     try {
       localStorage.setItem(key, value);
-      useLanguageSaveFailed.setState(false);
-    } catch {
-      useLanguageSaveFailed.setState(true);
+      useLanguageSaveFailed.setState(null);
+    } catch (error) {
+      useLanguageSaveFailed.setState(error instanceof DOMException && error.name ? error.name : "unknown");
     }
   },
 });
@@ -196,7 +196,11 @@ export function resolveLanguage(stored: Language | null): Language {
 
 // 시스템 변경은 저장한 선택을 바꾸지 않는다. 모든 화면과 네이티브 메뉴가 창 리스너 하나를 공유한다.
 const languageListeners = new Set<() => void>();
-const notifyLanguageChange = () => languageListeners.forEach(notify => notify());
+let detectedLanguage: Language | undefined;
+const notifyLanguageChange = () => {
+  detectedLanguage = undefined;
+  languageListeners.forEach(notify => notify());
+};
 
 export function subscribeLanguage(notify: () => void): () => void {
   const unsubscribe = useI18nStore.subscribe(notify);
@@ -206,12 +210,19 @@ export function subscribeLanguage(notify: () => void): () => void {
   return () => {
     unsubscribe();
     languageListeners.delete(notify);
-    if (!languageListeners.size) window.removeEventListener("languagechange", notifyLanguageChange);
+    if (!languageListeners.size) {
+      window.removeEventListener("languagechange", notifyLanguageChange);
+      detectedLanguage = undefined;
+    }
   };
 }
 
 function currentLanguage(): Language {
-  return resolveLanguage(useI18nStore.getState().language);
+  const stored = useI18nStore.getState().language;
+  if (stored) return stored;
+  // 시스템 변경을 구독하는 동안에만 감지 결과를 공유한다.
+  if (!languageListeners.size) return detectLanguage();
+  return detectedLanguage ??= detectLanguage();
 }
 
 /** 호출 시점 언어로 번역(비-React 코드용). */

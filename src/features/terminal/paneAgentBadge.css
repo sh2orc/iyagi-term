@@ -5,3 +5,19 @@
   flex-shrink: 100;
   min-width: 40px;
 }
+
+/* 좁은 분할 창은 CPU와 RAM을 두 줄로 표시해 제목과 조작 단추의 공간을 남긴다. */
+.pane-header:has(> .pane-agent-badge) {
+  container-type: inline-size;
+}
+
+@container (max-width: 390px) {
+  .pane-agent-badge ~ .pane-usage {
+    min-width: 0;
+    flex-basis: 13ch;
+    font-size: 11px;
+    line-height: 12px;
+    white-space: normal;
+    text-wrap: balance;
+  }
+}

@@ -178,6 +178,29 @@ describe("createImeToggle", () => {
     expect(toggle.family()).toBe("zh");
   });
 
+  it("shares only post-toggle input source queries with newly opened panes", async () => {
+    let finishOld!: (state: ImeState) => void;
+    let finishNew!: (state: ImeState) => void;
+    const old = new Promise<ImeState>(resolve => { finishOld = resolve; });
+    const current = new Promise<ImeState>(resolve => { finishNew = resolve; });
+    const { ipc } = fakeIpc({
+      ime_state: vi.fn().mockReturnValueOnce(old).mockReturnValue(current),
+      ime_toggle: async () => chinese,
+    });
+    const toggle = createImeToggle({ ipc, getMode: () => "on", showHud: vi.fn() });
+    const before = toggle.refresh();
+    toggle.handleKeydown(keydown(), {});
+    await flush();
+    const after = toggle.refresh();
+    expect(after).not.toBe(before);
+    finishOld(korean);
+    expect(await before).toBeNull();
+    expect(toggle.refresh()).toBe(after);
+    finishNew(korean);
+    expect(await after).toEqual(korean);
+    expect(toggle.family()).toBe("ko");
+  });
+
   it.each(["old result", "old failure"])("ignores an %s after a newer toggle completes", async (outcome) => {
     let resolveRefresh!: (state: ImeState) => void;
     let rejectRefresh!: (error: Error) => void;

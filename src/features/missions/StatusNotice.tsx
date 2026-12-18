@@ -25,7 +25,9 @@ export function StatusNotice(props: StatusNoticeProps): JSX.Element {
     <div className="mission-status-notice" data-testid={props.testId}>
       <div className="mission-status-notice-row">
         <span id={lineId} className="mission-status-notice-line" data-testid={`${props.testId}-line`}>{props.line}</span>
-        {props.actions ? <span className="mission-status-notice-actions">{props.actions}</span> : null}
+        {props.actions ? (
+          <span className="mission-status-notice-actions" role="group" aria-labelledby={lineId}>{props.actions}</span>
+        ) : null}
       </div>
       {props.details ? (
         <details

@@ -49,6 +49,65 @@ test("CPU·RAM·디스크 선은 전체 용량 기준 높이에 있고 요약에
   }
 });
 
+test("좁은 창에서 긴 디스크 경로가 그래프 출처와 수치를 가리지 않는다", async ({ page }) => {
+  await page.setViewportSize({ width: 610, height: 400 });
+  await prepare(page);
+  await page.evaluate(async () => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    useWorkbenchStore.getState().setGraphDrawer(true);
+  });
+  const disk = page.locator(".graph-cell").last();
+  await expect(disk.locator("path")).toBeAttached();
+  const mount = await page.evaluate(async () => {
+    const { resourceHistory } = await import("/src/features/monitor/graphRing.ts");
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    const sample = useWorkbenchStore.getState().host!;
+    const disk = sample.disks[0];
+    const mount = "/Volumes/" + "ProjectArchive".repeat(4);
+    resourceHistory.push({ ...sample, disks: [{ ...disk, mount,
+      free_bytes: { ...disk.free_bytes, value: String(25 * 1024 ** 3), source: "disk.probe" },
+      capacity_bytes: { ...disk.capacity_bytes, value: String(100 * 1024 ** 3) },
+    }] });
+    document.querySelector<HTMLInputElement>(".graph-drawer input")!.click();
+    return mount;
+  });
+  await expect(disk.locator("figcaption")).toContainText(mount);
+  await expect(disk.locator("small")).toContainText("현재 25 GiB · 최저 25 GiB · 전체 100 GiB");
+  const source = disk.locator(".graph-source");
+  await expect(source).toHaveAttribute("title", "disk.probe");
+  expect(await disk.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  await expect(source).toBeVisible();
+  expect(await source.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+});
+
+test.describe("좁은 터치 화면의 자원 그래프", () => {
+  test.use({ hasTouch: true });
+
+  test("호버 없이 디스크 측정 실패 사유를 끝까지 읽을 수 있다", async ({ page }) => {
+    await prepare(page);
+    await page.setViewportSize({ width: 820, height: 540 });
+    await page.locator(".strip-metrics").tap();
+    const grid = page.locator(".graph-grid");
+    await expect(grid.locator(".graph-cell").last().locator("path")).toBeAttached();
+    const reason = "디스크 여유 공간을 측정할 수 없습니다. 연결된 외장 디스크의 접근 권한을 확인하세요.";
+    await page.evaluate(async reason => {
+      const { resourceHistory } = await import("/src/features/monitor/graphRing.ts");
+      const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+      const sample = useWorkbenchStore.getState().host!;
+      resourceHistory.push({ ...sample, disks: [{ ...sample.disks[0],
+        free_bytes: { value: null, source: "host", quality: "unavailable", reason },
+      }] });
+      document.querySelector<HTMLInputElement>(".graph-drawer input")!.click();
+    }, reason);
+    const source = grid.locator(".graph-source").last();
+    await expect(source).toContainText(reason);
+    await grid.focus();
+    await page.keyboard.press("End");
+    await expect(source).toBeInViewport({ ratio: 1 });
+    expect(await source.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  });
+});
+
 test("작은 창에서 키보드로 자원 그래프를 끝까지 스크롤할 수 있다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 400 });
   await prepare(page);
@@ -62,4 +121,34 @@ test("작은 창에서 키보드로 자원 그래프를 끝까지 스크롤할 �
   await expect(grid).toBeFocused();
   await page.keyboard.press("End");
   await expect(grid.locator(".graph-cell").last()).toBeInViewport({ ratio: 0.99 });
+});
+
+test("좁은 창에서 Tab으로 그래프와 실시간 갱신을 오가고 Escape로 돌아온다", async ({ page }) => {
+  await page.setViewportSize({ width: 610, height: 400 });
+  await prepare(page);
+  const trigger = page.locator(".strip-metrics");
+  await trigger.press("Enter");
+  const drawer = page.locator(".graph-drawer");
+  const grid = drawer.locator(".graph-grid");
+  await expect(grid).toBeVisible();
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(grid).toBeFocused();
+  await expect(grid).toHaveRole("group");
+  await expect(grid).toHaveAccessibleName("자원 그래프 스크롤 영역");
+  await page.keyboard.press("Tab");
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(drawer.getByRole("button")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  const live = drawer.getByRole("checkbox");
+  await expect(live).toBeFocused();
+  const checked = await live.isChecked();
+  await page.keyboard.press("Space");
+  await expect(live).toBeChecked({ checked: !checked });
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
 });

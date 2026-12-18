@@ -13,7 +13,7 @@
  *   null을 돌려준다 — UI는 절대 값을 지어내지 않는다.
  */
 
-export type CliCandidateKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "custom";
+export type CliCandidateKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "gemini" | "custom";
 
 export interface CliCandidate {
   /** 발견된 실행 파일/셸 shim 경로(있는 그대로). */
@@ -27,7 +27,7 @@ export interface CliCandidate {
 
 export interface SystemProbe {
   locateProgram?(name: string): Promise<string | null>;
-  listClis(): Promise<CliCandidate[]>;
+  listClis(options?: { force?: boolean }): Promise<CliCandidate[]>;
   queryVersion(program: string): Promise<string | null>;
 }
 

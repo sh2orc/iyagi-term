@@ -17,6 +17,22 @@ pub fn daemon_is_outdated(app_version: &str, daemon_version: &str) -> bool {
     app_version != daemon_version
 }
 
+/// Accept a package version with or without the source stamp.
+pub(crate) fn is_version_line(line: &str) -> bool {
+    let package = match line.split_once(' ') {
+        Some((package, stamp)) if stamp.starts_with('(') && stamp.ends_with(')') => package,
+        Some(_) => return false,
+        None => line,
+    };
+    let release = package.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = release.split('.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
+}
+
 /// Whether restarting would bring up a different daemon — the "outdated"
 /// flag the UI turns into a restart offer. A restart spawns the binary on
 /// disk, so when that binary's build id is known it is the only meaningful
@@ -29,7 +45,8 @@ pub fn restart_would_update(
     on_disk: Option<&str>,
     daemon_version: &str,
 ) -> bool {
-    match on_disk {
+    // The desktop bridge can supply just the first line of probe output.
+    match on_disk.filter(|line| is_version_line(line)) {
         Some(next) => daemon_is_outdated(next, daemon_version),
         None => daemon_is_outdated(app_version, daemon_version),
     }
@@ -38,6 +55,38 @@ pub fn restart_would_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn diagnostic_output_is_not_evidence_of_a_daemon_update() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("iyagi-termd");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho '2026.12.17 warning: using bundled daemon'\necho 'iyagi-termd 0.1.0 (current)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probed = crate::launcher::binary_build_version(&binary).await;
+        let current = "0.1.0 (current)";
+        assert_eq!(probed.as_deref(), Some(current));
+        assert!(!restart_would_update(current, probed.as_deref(), current));
+        assert!(restart_would_update(
+            current,
+            probed.as_deref(),
+            "0.1.0 (old)"
+        ));
+    }
+
+    #[test]
+    fn a_diagnostic_only_probe_falls_back_to_the_app_version() {
+        let warning = Some("warning: using bundled daemon");
+        let app = "0.1.0 (current)";
+        assert!(!restart_would_update(app, warning, app));
+        assert!(restart_would_update(app, warning, "0.1.0 (old)"));
+    }
 
     #[test]
     fn daemon_is_outdated_only_when_build_ids_differ() {

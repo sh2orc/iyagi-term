@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { SafetyFields } from "./SafetyFields";
 import { policySummary, validSafety } from "./executionSafety";
 import type { AutomationSafetyPolicy } from "../../generated/AutomationSafetyPolicy";
@@ -18,7 +18,7 @@ import { auditText, isRedactedGoal } from "./auditMask";
 import type { AutomationPageClient } from "./AutomationPage";
 import { useAutomationStore } from "./automationStore";
 
-export type VersionImport = { id: string | null; spec: AutomationSpec; onSaved: () => void };
+export type VersionImport = { id: string | null; spec: AutomationSpec; opener?: HTMLElement; onSaved: () => void };
 const next = { draft: "validate", validated: "compare", compared: "approve", approved: "publish" } as const;
 const failures = ["version_safety", "rollout_auto", "rollout_stop_unsaved", "rollout_wait", "rollout_active", "rollout_scope", "rollout_plan", "version_provider", "version_sensitive", "version_rule", "version_conflict",
   "version_busy", "version_target", "version_protection", "version_unchanged", "automation_rule_limit"];
@@ -75,16 +75,19 @@ function Comparison({ before, after }: { before: AutomationSpec | null; after: A
   </section>;
 }
 
-export function VersionPanel({ client, rules, incoming, labelFor }: {
+export function VersionPanel({ client, rules, incoming, labelFor, initiallyOpen = false }: {
+  initiallyOpen?: boolean;
   client: AutomationPageClient; rules: AutomationRule[]; incoming?: VersionImport; labelFor: (id: string) => string;
 }) {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const root = useRef<HTMLDetailsElement>(null);
+  const opener = useRef<HTMLElement>();
   const status = useRef<HTMLParagraphElement>(null);
   const focusStatus = useRef(false);
+  const loadFocus = useRef<HTMLElement | null>(null);
   const active = useRef(0);
   const sending = useRef(false);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
   const [selected, select] = useState<string | null>(null);
   const [book, setBook] = useState<Book>();
   const [spec, setSpec] = useState<AutomationSpec>();
@@ -93,6 +96,10 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [discard, setDiscard] = useState(false);
+  const keepDraft = () => {
+    setDiscard(false);
+    status.current?.focus();
+  };
   const [confirmed, setConfirmed] = useState(false);
   const [staged, setStaged] = useState(false);
   const pilot = book?.rollout;
@@ -103,21 +110,34 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
   const targets = selectedRule?.targets.filter(t => t.phase !== "done").map(t => t.session_id) ?? [];
   const [savedUrls, setSavedUrls] = useState<string[]>([]);
   useLayoutEffect(() => {
-    if (focusStatus.current && !busy) {
+    if (busy) return;
+    const previous = loadFocus.current;
+    loadFocus.current = null;
+    if (focusStatus.current) {
       focusStatus.current = false;
       status.current?.focus();
+    } else if (document.activeElement === document.body && root.current?.open) {
+      previous?.focus();
     }
   });
   const source = useRef<VersionImport>();
-  const load = useCallback(async (id: string | null, imported?: VersionImport) => {
+  const load = useCallback(async (id: string | null, imported?: VersionImport, retryRevision?: string) => {
     source.current = imported;
     if (!client.automationVersions) return;
+    // 조회 중 비활성화로 초점을 잃은 컨트롤만 복구하고 사용자가 옮긴 초점은 유지한다.
+    const focused = document.activeElement;
+    loadFocus.current = (focused instanceof HTMLSelectElement || focused instanceof HTMLButtonElement)
+      && root.current?.contains(focused) ? focused : null;
     const serial = ++active.current;
     setBusy(true);
     select(id);
-    setStaged(false);
-    setBook(undefined);
-    setSpec(undefined);
+    // 소량 배포 실패 후 재조회 중에는 입력 폼을 비활성 상태로 유지한다.
+    const clearEditor = () => {
+      setStaged(false);
+      setBook(undefined);
+      setSpec(undefined);
+    };
+    if (retryRevision === undefined) clearEditor();
     setNotice("");
     setError("");
     setDirty(false);
@@ -139,26 +159,43 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
       }
       const value = imported?.spec ?? result.draft ?? result.current ?? startingSpec(policy);
       if ([value, result.current, result.draft].some(item => item && auditText(JSON.stringify(item)) === "[redacted]")) {
+        clearEditor();
         setError("version_sensitive");
         return;
       }
       if (/[@?#]/.test(policy.base_url + (policy.fallback?.base_url ?? ""))) {
+        clearEditor();
         setError("version_sensitive");
         return;
+      }
+      if (retryRevision !== undefined) {
+        setStaged(result.rule_id === id && result.revision === retryRevision && result.stage === "approved" && !result.stale);
+        focusStatus.current = true;
       }
       setSpec({ ...value, protected: true, writer: { ...value.writer!, policy } });
       setDirty(!!imported);
       setBook(result);
       if (imported) setNotice("imported");
     } catch {
-      if (serial === active.current) setError("loadError");
+      if (serial === active.current) {
+        clearEditor();
+        setError("loadError");
+      }
     } finally {
       if (serial === active.current) setBusy(false);
     }
   }, [client]);
 
+  // 첫 펼치기는 청크가 도착하기 전에 일어났다. 이후 펼치기는 아래 summary가 처리한다.
+  useEffect(() => {
+    if (!initiallyOpen || incoming) return;
+    void load(null);
+    if (document.activeElement === document.body) root.current?.querySelector("summary")?.focus();
+  }, []);
+
   useEffect(() => {
     if (incoming) {
+      opener.current = incoming.opener;
       setOpen(true);
       void load(incoming.id, incoming);
       root.current?.querySelector("summary")?.focus();
@@ -215,6 +252,8 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
   };
   const policy = spec?.writer?.policy;
   const goalWarningId = useId();
+  const discardHintId = useId();
+  const ruleHintId = useId();
   const redactedGoal = isRedactedGoal(spec?.writer?.goal);
   const patchPolicy = (patch: Partial<AutomationPolicy>) => {
     if (spec && policy) edit({ ...spec, writer: { ...spec.writer!, policy: { ...policy, ...patch } } });
@@ -241,6 +280,8 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
     setBusy(true);
     setError("");
     setNotice("");
+    // 삭제 확인 버튼이 사라지기 전에 진행과 결과를 알리는 영역으로 초점을 옮긴다.
+    if (action === "discard") status.current?.focus();
     setDiscard(false);
     setConfirmed(false);
     try {
@@ -282,23 +323,36 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
   const action = stage && next[stage];
   const comparing = !dirty && (stage === "compared" || stage === "approved");
   const choices = rules.filter(r => r.spec.writer);
+  const noWriterRules = rules.length > 0 && choices.length === 0;
+  const reload = (revision?: string) => void load(selected, error === "loadError" ? source.current : undefined, revision);
+  const close = () => {
+    setOpen(false);
+    setDiscard(false);
+    const trigger = opener.current;
+    opener.current = undefined;
+    trigger?.focus();
+    if (!trigger || document.activeElement !== trigger) root.current?.querySelector("summary")?.focus();
+  };
   return <details ref={root} className="automation-versions" open={open}>
     <summary onClick={event => {
       event.preventDefault();
-      if (!open && !busy && !dirty) void load(selected);
-      setOpen(!open);
+      if (open) return close();
+      if (!busy && !dirty) reload();
+      setOpen(true);
     }}>{t("automation.ver.title")}</summary>
     {open && <>
       <p>{t("automation.ver.scope")}</p>
       <label>{t("automation.ver.rule")}
-        <select disabled={busy || dirty} value={selected ?? ""} onChange={e => void load(e.target.value || null)}>
+        <select disabled={busy || dirty} value={selected ?? ""} aria-describedby={noWriterRules ? ruleHintId : undefined}
+          onChange={e => void load(e.target.value || null)}>
           <option value="">{t("automation.ver.new")}</option>
           {choices.map(rule => <option key={rule.rule_id} value={rule.rule_id}>
             {auditText(rule.spec.name)} · {rule.rule_id.slice(-8)}
           </option>)}
         </select>
       </label>
-      <button type="button" disabled={busy} onClick={() => void load(selected)}>
+      {noWriterRules && <p id={ruleHintId} className="automation-hint" role="status">{t("automation.ver.noWriterRules")}</p>}
+      <button type="button" disabled={busy} onClick={() => reload(staged && error === "requestError" ? book?.revision : undefined)}>
         {t(dirty ? "automation.ver.reset" : "automation.ver.reload")}
       </button>
       {book && spec && policy && <>
@@ -390,6 +444,7 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
       </>}
       <p tabIndex={-1} ref={status} role={error ? "alert" : "status"} aria-atomic="true">
         {error ? t(`automation.ver.${error}`) : busy ? t("automation.ver.loading")
+          : book?.stale && !dirty ? t("automation.ver.stage.stale")
           : pilot && !dirty && !stage ? t(`automation.roll.${pilot.phase}`)
           : [notice && t(`automation.ver.${notice}`), t(`automation.ver.stage.${dirty ? "editing" : stage ?? "none"}`)].filter(Boolean).join(" · ")}
       </p>
@@ -413,30 +468,51 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
           </>}
         </>}
         {book.draft && !discard && <button type="button" disabled={busy} onClick={() => setDiscard(true)}>{t("automation.ver.discard")}</button>}
-        {discard && <div role="group" aria-label={t("automation.ver.discard")}>
-          <p>{t("automation.ver.discardHint")}</p>
-          <button type="button" autoFocus onClick={() => { setDiscard(false); status.current?.focus(); }}>{t("automation.ver.keep")}</button>
-          <button type="button" onClick={() => void run("discard")}>{t("automation.ver.remove")}</button>
+        {discard && <div role="group" aria-label={t("automation.ver.discard")} aria-describedby={discardHintId}
+          onKeyDown={event => {
+            // 삭제 확인을 연 Enter가 새로 초점을 받은 버튼까지 누르지 않게 한다.
+            if (event.key === "Enter" && event.repeat) {
+              event.preventDefault();
+              return;
+            }
+            if (event.key !== "Escape" || event.defaultPrevented || event.repeat ||
+                event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            event.preventDefault();
+            keepDraft();
+          }}>
+          <p id={discardHintId}>{t("automation.ver.discardHint")}</p>
+          <button type="button" autoFocus aria-keyshortcuts="Escape" onClick={keepDraft}>{t("automation.ver.keep")}</button>
+          <button type="button" aria-describedby={discardHintId} onClick={() => void run("discard")}>{t("automation.ver.remove")}</button>
         </div>}
         <VersionMetrics book={book} />
         <h3>{t("automation.ver.history")}</h3>
         {!book.history.length && <p>{t("automation.ver.empty")}</p>}
         <ol aria-label={t("automation.ver.history")}>
           {book.history.map(item => <li key={item.version}>
-            <strong>v{item.version} {item.version === book.active_version && t("automation.ver.active")}</strong>
-            {" · "}{new Date(item.published_at_ms).toLocaleString(language)}
-            {item.rollback_from != null && <> · {t("automation.ver.source", { n: item.rollback_from })}</>}
-            <div>{item.approved_at_ms ? t("automation.ver.approvedAt", { time: new Date(item.approved_at_ms).toLocaleString(language) })
-              : t("automation.ver.baseline")}</div>
-            {item.decision && item.decision.phase !== "observing" && <details>
-              <summary>{t("automation.auto.history", { n: item.version })} {safeDecision(item.decision) && <>· {t(`automation.roll.${item.decision.phase}`)}</>}</summary>
-              <DecisionReport decision={item.decision} />
-            </details>}
+            <PublicationDetails item={item} active={item.version === book.active_version} />
             {item.version !== book.active_version && <button type="button" disabled={busy || dirty || locked || !!book.draft}
               onClick={() => void run("rollback", item.version)}>{t("automation.ver.rollback", { n: item.version })}</button>}
           </li>)}
         </ol>
       </>}
+      <button type="button" aria-keyshortcuts="Escape" onClick={close}>{t("automation.ver.close")}</button>
     </>}
   </details>;
 }
+
+const PublicationDetails = memo(function PublicationDetails({ item, active }: {
+  item: Book["history"][number]; active: boolean;
+}) {
+  const { t, language } = useI18n();
+  return <>
+    <strong>v{item.version} {active && t("automation.ver.active")}</strong>
+    {" · "}{new Date(item.published_at_ms).toLocaleString(language)}
+    {item.rollback_from != null && <> · {t("automation.ver.source", { n: item.rollback_from })}</>}
+    <div>{item.approved_at_ms ? t("automation.ver.approvedAt", { time: new Date(item.approved_at_ms).toLocaleString(language) })
+      : t("automation.ver.baseline")}</div>
+    {item.decision && item.decision.phase !== "observing" && <details>
+      <summary>{t("automation.auto.history", { n: item.version })} {safeDecision(item.decision) && <>· {t(`automation.roll.${item.decision.phase}`)}</>}</summary>
+      <DecisionReport decision={item.decision} />
+    </details>}
+  </>;
+});

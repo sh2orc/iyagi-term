@@ -35,6 +35,7 @@ export function refocusActiveTerminal(
 ): void {
   // DOM이 갖춰진 뒤(React가 바뀐 탭·pane을 그린 뒤) 본다.
   const revision = modalFocusRevision;
+  const origin = document.activeElement;
   requestAnimationFrame(() => {
     if (revision !== modalFocusRevision) return;
     const state = useWorkbenchStore.getState();
@@ -53,9 +54,20 @@ export function refocusActiveTerminal(
       if (tab.kind !== "terminal" || !tab.root || !leafId || !findLeaf(tab.root, leafId)) return;
       // 이미 보고 있는 pane의 입력 칸이다.
       if (active?.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") === leafId) return;
-      move = () => controller.focusPaneTerminal(leafId);
+      // 백그라운드에서 끝난 세션으로 돌아오면 입력을 받지 않는 xterm 대신 재시작 단추로 간다.
+      if (state.panes[leafId]?.phase === "exited") {
+        const action = document.querySelector<HTMLButtonElement>(
+          ".terminal-pane.focused .pane-overlay-exited .overlay-actions button",
+        );
+        if (!action || action.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") !== leafId) return;
+        move = () => action.focus();
+      } else {
+        move = () => controller.focusPaneTerminal(leafId);
+      }
     }
     const inTabBar = active?.closest(".tab-bar") != null;
+    // 다음 프레임 전에 사용자가 탭 막대 탐색을 시작했으면 그 초점을 유지한다.
+    if (inTabBar && active !== origin) return;
     const inTerminal = active?.classList.contains("xterm-helper-textarea") ?? false;
     const onCallerButton = anchor !== undefined && active?.closest(anchor) != null;
     if (active && active !== document.body && !inTabBar && !inTerminal && !onCallerButton) return;
@@ -89,10 +101,12 @@ export function useModalFocusReturn(modal: ModalState | null) {
   usePrePaintEffect(() => {
     restored.current = null;
     if (modal) {
-      // 탭 메뉴에서 합치기를 열거나 팔레트에서 다른 모달로 이어 가도 최초 호출 위치를 유지한다.
+      // 탭 메뉴에서 합치기·다시 묶기를 열거나 팔레트에서 다른 모달로 이어 가도 최초 호출 위치를 유지한다.
       if (origin.current) {
-        origin.current.preserveOpener ||= modal.kind === "shortcut-help" || modal.kind === "palette" ||
-          modal.kind === "search" || modal.kind === "merge-tab";
+        origin.current.preserveOpener ||= modal.kind === "about" || modal.kind === "shortcut-help" || modal.kind === "palette" ||
+          modal.kind === "memory-diagnostics" || modal.kind === "mission-list" || modal.kind === "quit" ||
+          modal.kind === "search" || modal.kind === "agent-sessions" || modal.kind === "move-pane" ||
+          modal.kind === "merge-tab" || modal.kind === "regroup" || modal.kind === "terminal-overview" || modal.kind === "ai-office";
       }
       return;
     }

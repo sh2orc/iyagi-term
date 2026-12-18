@@ -27,7 +27,10 @@ export function safeDecision(d: Decision) {
   const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
   return reasons.has(d.reason) && ["observing", "stopped", "promoted", "rolled_back"].includes(d.phase)
     && !!d.policy && validPolicy(d.policy) && count(d.at_ms) && d.at_ms <= 8640000000000000
-    && [d.elapsed_seconds, d.observe_seconds, d.max_errors, d.max_rejections].every(count)
+    && count(d.elapsed_seconds)
+    // Match the daemon's rollout plan limits (versions/rollout.rs).
+    && count(d.observe_seconds) && d.observe_seconds >= 1 && d.observe_seconds <= 86400
+    && [d.max_errors, d.max_rejections].every(n => count(n) && n >= 1 && n <= 20)
     && [d.candidate, d.control].every(row => row &&
       [row.version, row.approved, row.rejected, row.errors, row.executed].every(count));
 }

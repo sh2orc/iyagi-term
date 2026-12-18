@@ -13,7 +13,9 @@ test("clicking a printed URL opens the address under that terminal cell", async 
     const { createDefaultTerminalFactory } = await load("/src/features/terminal/xtermSetup.ts");
     const host = document.createElement("div");
     document.body.replaceChildren(host);
-    const term: Terminal = createDefaultTerminalFactory()();
+    const create = createDefaultTerminalFactory();
+    await create.prepare();
+    const term: Terminal = create();
     term.open(host);
     const opened: string[] = [];
     host.id = "link-test-terminal";
@@ -23,7 +25,7 @@ test("clicking a printed URL opens the address under that terminal cell", async 
       host.dataset.opened = JSON.stringify(opened);
       return null;
     };
-    const text = `문서 ${first}\r\ne\u0301 ${second}  ${third}\r\n（${local}）（${nested}）`;
+    const text = `문서 ${first}\r\ne\u0301 ${second}  ${third}\r\n（${local}）（${nested}）\r\n〈${second}〉《${third}》`;
     await new Promise<void>(resolve => term.write(text, resolve));
     const bounds = host.querySelector(".xterm-screen")!.getBoundingClientRect();
     return { left: bounds.left, top: bounds.top, width: bounds.width / term.cols, height: bounds.height / term.rows };
@@ -49,4 +51,8 @@ test("clicking a printed URL opens the address under that terminal cell", async 
   await expectOpened(first, first, second, third, local);
   await clickCell(7 + local.length, 3); // 바로 이어지는 주소 안의 괄호는 보존한다.
   await expectOpened(first, first, second, third, local, nested);
+  await clickCell(2 + second.length, 4);
+  await clickCell(3 + second.length, 4); // 닫는 꺾쇠는 클릭 범위 밖이다.
+  await clickCell(7 + second.length, 4);
+  await expectOpened(first, first, second, third, local, nested, second, third);
 });

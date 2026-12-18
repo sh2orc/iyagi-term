@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
+import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import type { ArtifactReadResult } from "../../generated/ArtifactReadResult";
 import { resetMissionClientForTests, setMissionClient } from "./clientAccess";
 import { useArtifactExcerpt, type ArtifactExcerptState } from "./artifactExcerpt";
@@ -27,9 +28,44 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   resetMissionClientForTests();
+  resetTransportFeedForTests();
 });
 
 describe("artifact excerpt when the client changes", () => {
+  it("retries a failed open log once when the same client reconnects", async () => {
+    const artifactRead = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(page("new"));
+    setMissionClient({ artifactRead } as unknown as DaemonClient);
+    publishTransportStatus({ connected: false, generation: 1 });
+    await act(async () => { root.render(<Probe />); });
+    expect(current.error).toBe(true);
+    await act(async () => { publishTransportStatus({ connected: true, generation: 2 }); });
+    expect(current.error).toBe(false);
+    expect(current.excerpt?.head).toBe("new");
+    await act(async () => {
+      publishTransportStatus({ connected: true, generation: 2 });
+      publishTransportStatus({ connected: false, generation: 2 });
+      publishTransportStatus({ connected: true, generation: 3 });
+    });
+    expect(artifactRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles a late failure after recovery without retrying on every healthy check", async () => {
+    let fail!: (reason: Error) => void;
+    const artifactRead = vi.fn()
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+      .mockRejectedValue(new Error("still unavailable"));
+    setMissionClient({ artifactRead } as unknown as DaemonClient);
+    publishTransportStatus({ connected: true, generation: 1 });
+    await act(async () => { root.render(<Probe />); });
+    await act(async () => { publishTransportStatus({ connected: true, generation: 2 }); });
+    expect(artifactRead).toHaveBeenCalledTimes(1);
+    await act(async () => { fail(new Error("timeout")); });
+    expect(artifactRead).toHaveBeenCalledTimes(2);
+    expect(current.error).toBe(true);
+    await act(async () => { publishTransportStatus({ connected: true, generation: 2 }); });
+    expect(artifactRead).toHaveBeenCalledTimes(2);
+  });
+
   it("loads after a client becomes available", async () => {
     await act(async () => { root.render(<Probe />); });
     expect(current).toEqual({ excerpt: null, error: true });

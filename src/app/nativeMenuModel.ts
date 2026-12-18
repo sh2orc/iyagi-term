@@ -221,20 +221,12 @@ export interface NativeMenuSnapshot {
   suspendedCount: number;
 }
 
-export type NativeMenuState = Pick<
-  WorkbenchState,
-  | "tabs"
-  | "activeTabId"
-  | "focusedLeafId"
-  | "panes"
-  | "modal"
-  | "page"
-  | "missionProtocol"
-  | "broadcastInput"
-  | "queueDrawerOpen"
-  | "graphDrawerOpen"
-  | "workloads"
->;
+// 메뉴가 읽는 상태와 갱신을 예약하는 구독이 같은 필드 목록을 쓴다.
+export const NATIVE_MENU_FIELDS = [
+  "tabs", "activeTabId", "focusedLeafId", "panes", "modal", "page",
+  "missionProtocol", "broadcastInput", "queueDrawerOpen", "graphDrawerOpen", "workloads",
+] as const;
+export type NativeMenuState = Pick<WorkbenchState, typeof NATIVE_MENU_FIELDS[number]>;
 
 export function nativeMenuSnapshot(state: NativeMenuState, context: NativeMenuContext): NativeMenuSnapshot {
   const index = state.tabs.findIndex((tab) => tab.id === state.activeTabId);
@@ -355,6 +347,14 @@ interface CommandOptions {
 
 export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] {
   const text = (key: string) => translate(s.language, `menu.native.${key}`);
+  // 사용자가 같은 조합을 재지정하면 메뉴 전용 명령은 클릭으로만 실행한다.
+  const menuOnly = (code: string, accelerator: string) => {
+    const mac = s.platform === "darwin";
+    const taken = Object.values(s.overrides).some(binding =>
+      binding && binding !== "pass" && binding.code === code && !binding.shift &&
+      binding.meta === mac && binding.ctrl === !mac);
+    return taken ? undefined : accelerator;
+  };
   let separators = 0;
   const separator = (): NativeMenuSeparatorSpec => {
     separators += 1;
@@ -435,7 +435,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
     submenu("iyagi-menu-app", translate(s.language, "app.name"), [
       command("about", "about"),
       separator(),
-      command("settings", "settings", { accelerator: SETTINGS_ACCELERATOR }),
+      command("settings", "settings", { accelerator: menuOnly("Comma", SETTINGS_ACCELERATOR) }),
       separator(),
       predefined("Services", "services"),
       separator(),
@@ -443,7 +443,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
       predefined("HideOthers", "hideOthers"),
       predefined("ShowAll", "showAll"),
       separator(),
-      command("quit", "quit", { accelerator: QUIT_ACCELERATOR }),
+      command("quit", "quit", { accelerator: menuOnly("KeyQ", QUIT_ACCELERATOR) }),
     ]),
     submenu("iyagi-menu-file", text("file"), [
       command("new-terminal", "newTerminal", { enabled: canSplit }),

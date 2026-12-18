@@ -66,10 +66,9 @@ pub(super) fn hold_ms(
     text: &str,
     now: u64,
 ) -> Option<u64> {
-    if !comparable(text) {
-        return None;
-    }
-    let prose = writer::review_key(text);
+    // Only inspect the proposal when there is a decision to compare it with.
+    let comparable_text = std::cell::LazyCell::new(|| comparable(text));
+    let prose = std::cell::LazyCell::new(|| writer::review_key(text));
     // The latest matching decision wins. A deliberate approval supersedes
     // an earlier rejection. Preserve case and whitespace in terminal commands.
     for e in events {
@@ -87,6 +86,9 @@ pub(super) fn hold_ms(
         let Some(prior) = e.text.as_deref() else {
             continue;
         };
+        if !*comparable_text {
+            return None;
+        }
         if prior != text
             && !prose.as_ref().is_some_and(|key| {
                 writer::review_key(prior).as_ref() == Some(key) && comparable(prior)

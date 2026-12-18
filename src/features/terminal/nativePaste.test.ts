@@ -35,6 +35,15 @@ describe("isNativePasteKey", () => {
     expect(isNativePasteKey(keyEvent({ code: "KeyV", key: "K", ctrlKey: true, shiftKey: true }), "windows")).toBe(false);
   });
 
+  it.each([";", ":", "é", "É", "Dead"])("keeps the app paste path when KeyV produces %s", key => {
+    for (const platform of ["darwin", "windows", "linux"] as const) {
+      const modifiers = platform === "darwin" ? { metaKey: true } : { ctrlKey: true, shiftKey: true };
+      const event = keyEvent({ code: "KeyV", key, ...modifiers });
+      expect(mapShortcut(event, ctx(platform))).toBe("paste");
+      expect(isNativePasteKey(event, platform)).toBe(false);
+    }
+  });
+
   it("every native paste combo is the default paste shortcut", () => {
     const combos: Array<[Platform, Parameters<typeof keyEvent>[0]]> = [
       ["darwin", { code: "KeyV", key: "v", metaKey: true }],

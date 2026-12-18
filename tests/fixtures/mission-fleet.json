@@ -1,0 +1,167 @@
+{
+  "list": {
+    "items": [
+      {
+        "accepted_at": null,
+        "active_time_ms": "0",
+        "archived_at": null,
+        "automatic_start_count": 0,
+        "base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "candidate_id": null,
+        "created_at": "2026-09-15T00:00:00Z",
+        "failure_code": null,
+        "follow_up_of": null,
+        "goal_ref": {
+          "bytes": "1",
+          "id": "7de40e3d-9d5a-4b59-99b3-113cf646d364",
+          "media_type": "text/plain",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "id": "0224608d-6e22-4098-86d5-68e449e4dedd",
+        "open_decision_count": 0,
+        "phase": "implementing",
+        "plan_revision": 0,
+        "policy": {
+          "active_time_limit_ms": "14400000",
+          "allow_automatic_plan_apply": true,
+          "allow_network": false,
+          "allow_recovery_of_unsent": true,
+          "allowed_binding_ids": [
+            "c56e3f3f-3be8-423e-af93-4d38ca773772"
+          ],
+          "allowed_roles": [
+            "builder"
+          ],
+          "allowed_verification_ids": [],
+          "max_attempts_per_task": 3,
+          "max_automatic_starts": 64,
+          "max_cost_usd_micros": null,
+          "max_parallel_runs": 4,
+          "max_repair_cycles": 3,
+          "require_enforced_verification": false,
+          "require_independent_review": true,
+          "run_time_limit_ms": "2700000",
+          "unknown_cost": "allow_with_notice"
+        },
+        "repository_id": "49572a46-86d4-4fc3-ac76-77e0e7b66529",
+        "repository_path": "/fixture",
+        "requirements": [],
+        "revision": "1",
+        "role_bindings": [],
+        "state": "running",
+        "title": "dispatch fixture",
+        "updated_at": "2026-09-15T00:00:00Z"
+      }
+    ],
+    "next_cursor": null
+  },
+  "snapshot": {
+    "at_seq": "1",
+    "entities": [
+      {
+        "kind": "mission",
+        "value": {
+          "accepted_at": null,
+          "active_time_ms": "0",
+          "archived_at": null,
+          "automatic_start_count": 0,
+          "base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_id": null,
+          "created_at": "2026-09-15T00:00:00Z",
+          "failure_code": null,
+          "follow_up_of": null,
+          "goal_ref": {
+            "bytes": "1",
+            "id": "7de40e3d-9d5a-4b59-99b3-113cf646d364",
+            "media_type": "text/plain",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "id": "0224608d-6e22-4098-86d5-68e449e4dedd",
+          "open_decision_count": 0,
+          "phase": "implementing",
+          "plan_revision": 0,
+          "policy": {
+            "active_time_limit_ms": "14400000",
+            "allow_automatic_plan_apply": true,
+            "allow_network": false,
+            "allow_recovery_of_unsent": true,
+            "allowed_binding_ids": [
+              "c56e3f3f-3be8-423e-af93-4d38ca773772"
+            ],
+            "allowed_roles": [
+              "builder"
+            ],
+            "allowed_verification_ids": [],
+            "max_attempts_per_task": 3,
+            "max_automatic_starts": 64,
+            "max_cost_usd_micros": null,
+            "max_parallel_runs": 4,
+            "max_repair_cycles": 3,
+            "require_enforced_verification": false,
+            "require_independent_review": true,
+            "run_time_limit_ms": "2700000",
+            "unknown_cost": "allow_with_notice"
+          },
+          "repository_id": "49572a46-86d4-4fc3-ac76-77e0e7b66529",
+          "repository_path": "/fixture",
+          "requirements": [],
+          "revision": "1",
+          "role_bindings": [],
+          "state": "running",
+          "title": "dispatch fixture",
+          "updated_at": "2026-09-15T00:00:00Z"
+        }
+      },
+      {
+        "kind": "task",
+        "value": {
+          "active_run_id": null,
+          "attempt_count": 0,
+          "binding_id": "c56e3f3f-3be8-423e-af93-4d38ca773772",
+          "blocked_code": null,
+          "contract": {
+            "allowed_paths": [
+              "src/"
+            ],
+            "expected_outputs": [
+              "patch"
+            ],
+            "input_artifact_ids": [],
+            "objective_ref": {
+              "bytes": "1",
+              "id": "7de40e3d-9d5a-4b59-99b3-113cf646d364",
+              "media_type": "text/plain",
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "requirement_ids": [],
+            "specialty": null,
+            "verification_ids": []
+          },
+          "created_at": "2026-09-15T00:00:00Z",
+          "depends_on": [],
+          "dispatch_after_unix_ms": null,
+          "failure_repair_run_ids": [],
+          "id": "0d6ad4c0-ee63-4587-bc0e-bae7fddc7514",
+          "integration": null,
+          "kind": "implement",
+          "mission_id": "0224608d-6e22-4098-86d5-68e449e4dedd",
+          "ordinal": 0,
+          "parent_task_id": null,
+          "repair_cycle": 0,
+          "replacement_of": null,
+          "required": true,
+          "role": "builder",
+          "state": "ready",
+          "title": "writer",
+          "updated_at": "2026-09-15T00:00:00Z",
+          "workspace_id": null
+        }
+      }
+    ],
+    "expires_at": "2026-12-16T22:41:34.377Z",
+    "mission_id": "0224608d-6e22-4098-86d5-68e449e4dedd",
+    "next_cursor": null,
+    "revision": "1",
+    "snapshot_id": "a8d50ebc-cb45-4993-92c1-303cf7ae17d5"
+  }
+}

@@ -29,4 +29,19 @@ test("selected host details remain visible and accessible without a tooltip", as
   expect(size.scrollHeight).toBeLessThanOrEqual(size.height + 1);
   await detail.tap();
   await expect(detail).toBeVisible();
+
+  await page.getByTestId("new-mission-button").click();
+  await expect(page.getByTestId("create-goal")).toBeFocused();
+  for (const width of [320, 360, 375]) {
+    await page.setViewportSize({ width, height: 568 });
+    await select.focus();
+    await expect(detail).toBeVisible();
+    const bounds = await detail.evaluate(el => {
+      const { left, right } = el.getBoundingClientRect();
+      return { left, right, overflow: el.scrollWidth - el.clientWidth };
+    });
+    expect.soft(bounds.left, `${width}px`).toBeGreaterThanOrEqual(0);
+    expect.soft(bounds.right, `${width}px`).toBeLessThanOrEqual(width);
+    expect.soft(bounds.overflow, `${width}px`).toBeLessThanOrEqual(1);
+  }
 });

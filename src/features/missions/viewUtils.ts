@@ -2,10 +2,10 @@
  * mission 화면 공용 소형 도구(O16) — artifact 본문 비동기 훅과 시각 포맷.
  */
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
-import { readArtifactText } from "./bodyCache";
+import { cachedArtifactText, readArtifactText } from "./bodyCache";
 
 export { isInternalIntegration, isDeterministicIntegration } from "./executionKind";
 export { newRequestId } from "./requestId";
@@ -23,11 +23,20 @@ export interface ArtifactTextState {
 export function useArtifactText(ref: ArtifactRef | null, retryKey = 0): ArtifactTextState {
   const artifactId = ref?.id ?? null;
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
+  // 대화를 다시 열면 캐시된 본문은 로딩 상태를 거치지 않고 첫 렌더에서 표시한다.
+  const cached = useMemo(
+    () => client && artifactId !== null ? cachedArtifactText(client, artifactId, "peek") : undefined,
+    [client, artifactId, retryKey],
+  );
   const [result, setResult] = useState<{ id: string; client: NonNullable<typeof client>; value: ArtifactTextState } | null>(null);
 
   useEffect(() => {
     setResult(null);
     if (artifactId === null || !client) return;
+    if (cached !== undefined) {
+      cachedArtifactText(client, artifactId, "touch");
+      return;
+    }
     let alive = true;
     const byteLength = Number(ref?.bytes ?? 0);
     readArtifactText(client, artifactId, byteLength)
@@ -42,8 +51,9 @@ export function useArtifactText(ref: ArtifactRef | null, retryKey = 0): Artifact
     };
     // bytes는 같은 artifact에서 변하지 않는다. 다른 client의 같은 ID는 별도 본문이다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifactId, client, retryKey]);
+  }, [artifactId, client, retryKey, cached]);
 
+  if (cached !== undefined) return { text: cached, error: false };
   if (result && result.id === artifactId && result.client === client) return result.value;
   return { text: artifactId === null ? "" : null, error: artifactId !== null && client === null };
 }

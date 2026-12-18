@@ -60,11 +60,13 @@ fn heavy_tool(process: &ProcessBrief) -> Option<&'static str> {
         return Some(tool);
     }
     // vitest는 자기 argv를 "node (vitest)"로 바꿔 쓴다.
-    if process
-        .cmd
-        .first()
-        .is_some_and(|title| title.starts_with("node (vitest"))
-    {
+    if process.cmd.first().is_some_and(|title| {
+        title == "node (vitest)"
+            || title
+                .strip_prefix("node (vitest ")
+                .and_then(|id| id.strip_suffix(')'))
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    }) {
         return Some("vitest");
     }
     if !is("node") {
@@ -229,6 +231,21 @@ mod tests {
             ("/opt/node", &["node (vitest 3)"], "vitest"),
         ] {
             assert_eq!(heavy_tool(&process(exe, cmd)), Some(tool), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn vitest_titles_do_not_hold_automatic_resume_for_lookalikes() {
+        for (title, expected) in [
+            ("node (vitest)", Some("vitest")),
+            ("node (vitest 3)", Some("vitest")),
+            ("node (vitest-preview)", None),
+            ("node (vitest preview)", None),
+        ] {
+            let tool = heavy_tool(&process("/opt/node", &[title]));
+            let mut watch = HeavyWatch::default();
+            assert_eq!(watch.observe_cpu(tool, Some(1.0)), None);
+            assert_eq!(watch.observe_cpu(tool, Some(1.0)), expected, "{title}");
         }
     }
 

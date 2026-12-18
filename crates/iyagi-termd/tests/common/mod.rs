@@ -373,7 +373,7 @@ impl DaemonProc {
         Self::spawn_command(data_dir, tag, None, &[], command, false)
     }
 
-    fn spawn_command(
+    pub(super) fn spawn_command(
         data_dir: std::path::PathBuf,
         tag: &str,
         config_overrides: Option<Value>,

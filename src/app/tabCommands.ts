@@ -11,7 +11,7 @@ import { t } from "../i18n";
 import { useMissionStore } from "../features/missions/store";
 import type { SessionController } from "../features/terminal/sessionController";
 import { listLeaves } from "../features/terminal/splitTree";
-import { flashToast, useWorkbenchStore } from "../store/workbenchStore";
+import { flashToast, selectActiveTab, useWorkbenchStore } from "../store/workbenchStore";
 
 /**
  * mission 탭을 닫을 때의 안내 문구 키 — "계속 실행됩니다"는 실행 중인 작업에만 쓴다. 끝났거나 초안·일시정지·
@@ -26,7 +26,18 @@ export function requestCloseTab(controller: Pick<SessionController, "requestClos
   const tab = useWorkbenchStore.getState().tabs.find((candidate) => candidate.id === tabId);
   if (!tab) return;
   if (tab.kind !== "terminal") {
+    // 확인창 없이 닫히는 탭의 닫기 단추에 초점이 있었다면 같은 탭 목록에서 탐색을 이어간다.
+    const focused = typeof document === "undefined" ? null : document.activeElement;
+    const closing = focused?.matches(".tab-close") ? focused.closest<HTMLElement>('[role="tab"][aria-selected="true"]') : null;
+    const list = closing?.dataset.tabId === tabId ? closing.closest('[role="tablist"]') : null;
     useWorkbenchStore.getState().closeTab(tabId);
+    if (list && (document.activeElement === focused || document.activeElement === document.body)) {
+      const active = selectActiveTab(useWorkbenchStore.getState());
+      if (active && active.kind !== "terminal") {
+        Array.from(list.querySelectorAll<HTMLElement>('[role="tab"]'))
+          .find(element => element.dataset.tabId === active.id)?.focus();
+      }
+    }
     if (tab.kind === "mission") {
       const state = useMissionStore.getState().missions[tab.missionId]?.state ?? null;
       flashToast(t(missionTabClosedNoticeKey(state)));

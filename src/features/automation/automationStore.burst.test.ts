@@ -9,7 +9,8 @@ import type { AutomationListResult } from "../../generated/AutomationListResult"
 import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
-import { t } from "../../i18n";
+import { resolveLanguage, t, useI18nStore } from "../../i18n";
+import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import type { DaemonEvent } from "../daemon/client";
 import { startAutomationSync, useAutomationStore } from "./automationStore";
@@ -61,9 +62,11 @@ function openTerminals(...sessionIds: string[]): void {
 }
 
 const terminal = (index: number) => `driver · ${["api", "web", "db", "logs"][index]} · zsh`;
+const terminals = (n: number) => `driver · ${t("automation.list.targetsCount", { n })}`;
 
 /** 창이 숨겨진 것으로 두고 OS 알림을 기록한다. */
 function hiddenWindow(): string[][] {
+  vi.stubGlobal("window", new EventTarget());
   vi.stubGlobal("document", { hidden: true, addEventListener: () => undefined, removeEventListener: () => undefined });
   const shown: string[][] = [];
   vi.stubGlobal("Notification", class {
@@ -82,6 +85,7 @@ afterEach(() => {
     loaded: false, unsupported: false, error: null });
   useNotificationStore.setState({ items: [], panelOpen: false });
   useWorkbenchStore.setState({ toast: null, panes: {}, tabs: initialTabs });
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resetTransportFeedForTests();
 });
@@ -100,7 +104,7 @@ describe("한 번에 멈추거나 실패한 여러 터미널의 알림", () => {
       const reason = t("automation.reason.ai-budget");
       expect(toast()).toBe(t("automation.toast.paused", { rule: terminal(0), reason }));
       expect(items()).toMatchObject([{
-        title: "driver · 터미널 4개", detail: reason, sessionId: null, automationRuleId: "r-1",
+        title: terminals(4), detail: reason, sessionId: null, automationRuleId: "r-1",
         at: new Date(T).toISOString(), acknowledged: false,
       }]);
       expect(shown).toEqual([[t("automation.title"), t("automation.toast.paused", { rule: terminal(0), reason })]]);
@@ -119,8 +123,10 @@ describe("한 번에 멈추거나 실패한 여러 터미널의 알림", () => {
       ["sess-1", "sess-2", "sess-3"].forEach((session_id, index) =>
         h.emit({ change: "failed", reason_code: "ai-error", detail: "provider circuit open", session_id, at_ms: T + index }));
       await settle();
-      const reason = `${t("automation.reason.ai-error")}: provider circuit open`;
-      expect(items()).toMatchObject([{ title: "driver · 터미널 3개", detail: reason, sessionId: null }]);
+      // 알려진 AI 실패 원인은 영어 원문 대신 배지가 쓰는 이름으로 실린다.
+      const language = resolveLanguage(useI18nStore.getState().language);
+      const reason = `${t("automation.reason.ai-error")}: ${automationFailureCauseText(automationFailureCause("provider circuit open"), language)}`;
+      expect(items()).toMatchObject([{ title: terminals(3), detail: reason, sessionId: null }]);
       expect(toast()).toBe(t("automation.toast.failed", { rule: terminal(0), reason }));
       expect(shown).toHaveLength(1);
     } finally {
@@ -139,11 +145,11 @@ describe("한 번에 멈추거나 실패한 여러 터미널의 알림", () => {
       paused("sess-1", T);
       paused("sess-2", T + 5_000);
       await settle();
-      expect(items().map(item => item.title)).toEqual(["driver · 터미널 2개"]);
+      expect(items().map(item => item.title)).toEqual([terminals(2)]);
       expect(shown).toHaveLength(1);
       paused("sess-3", T + 5_001);
       await settle();
-      expect(items().map(item => item.title)).toEqual([terminal(2), "driver · 터미널 2개"]);
+      expect(items().map(item => item.title)).toEqual([terminal(2), terminals(2)]);
       expect(toast()).toBe(t("automation.toast.paused", { rule: terminal(2), reason: t("automation.reason.ai-auth") }));
       expect(shown).toHaveLength(2);
     } finally {
@@ -227,7 +233,7 @@ describe("한 번에 멈추거나 실패한 여러 터미널의 알림", () => {
       publishTransportStatus({ connected: true, generation: 2 });
       await settle();
       expect(items()).toMatchObject([{
-        title: "driver · 터미널 3개", sessionId: null, detail: `${t("automation.reason.ai-rate-limited")}: 429`,
+        title: terminals(3), sessionId: null, detail: `${t("automation.reason.ai-rate-limited")}: 429`,
         at: new Date(T).toISOString(),
       }]);
       expect(toast()).toBe(t("automation.toast.failed", {

@@ -70,8 +70,8 @@ export function createMessageJournal(factory: IDBFactory = indexedDB): MessageJo
     let abandoned = false;
     const request = factory.open(MESSAGE_JOURNAL_DB, 1);
     request.onupgradeneeded = () => { request.result.createObjectStore(TABLE); };
-    request.onerror = () => { abandoned = true; opening = undefined; reject(new Error("Message recovery storage could not be opened")); };
-    request.onblocked = () => { abandoned = true; opening = undefined; reject(new Error("Message recovery storage is blocked by another app window")); };
+    request.onerror = () => { abandoned = true; reject(new Error("Message recovery storage could not be opened")); };
+    request.onblocked = () => { abandoned = true; reject(new Error("Message recovery storage is blocked by another app window")); };
     request.onsuccess = () => {
       const db = request.result;
       if (abandoned) { db.close(); return; }
@@ -81,6 +81,10 @@ export function createMessageJournal(factory: IDBFactory = indexedDB): MessageJo
       db.onversionchange = () => { db.close(); opening = undefined; };
       resolve(db);
     };
+  }).catch(error => {
+    // factory.open 자체가 예외를 던져도 실패한 연결을 다음 복구 시도에 재사용하지 않는다.
+    opening = undefined;
+    throw error;
   });
   async function transact(scope: string, action: "load" | "save" | "forget", params?: MissionMessageParams) {
     const db = await open();

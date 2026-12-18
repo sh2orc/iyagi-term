@@ -24,6 +24,7 @@
 
 /* 상단 막대: `새 AI 작업` 옆 작은 목록 버튼 */
 .mission-list-button {
+  position: relative;
   padding-left: 7px;
   padding-right: 7px;
 }
@@ -42,12 +43,38 @@
   background: var(--bg-panel);
 }
 
-.empty-mission-card h3 {
+.mission-start {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.mission-start ol {
+  margin: 6px 0 0;
+  padding-inline-start: 22px;
+  font-size: 12px;
+}
+
+.mission-start li {
+  padding: 5px 0;
+}
+
+.mission-start li[aria-current]::marker,
+.mission-start strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.mission-start button {
+  margin-top: 5px;
+  white-space: normal;
+}
+
+.mission-start h3 {
   margin: 0;
   font-size: 13px;
 }
 
-.empty-mission-card p {
+.mission-start p {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
@@ -56,6 +83,20 @@
 .empty-mission-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
   gap: 6px;
 }
+
+.mission-toolbar-count {
+  position: absolute;
+  right: -4px;
+  top: -4px;
+  padding: 0 3px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  color: var(--bg-panel);
+  background: var(--accent);
+  pointer-events: none;
+}
+.mission-toolbar-count[data-attention] { background: var(--warn); }

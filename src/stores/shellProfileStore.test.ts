@@ -88,6 +88,28 @@ describe("shellProfileStore", () => {
     expect(createShellProfileStore(storage).getState().custom).toEqual([fish, bash]);
   });
 
+  it.each([false, true])("다른 창에서 삭제한 셸을 이전 목록에서 선택해도 재실행 시 기본 셸을 유지한다 (같은 이름으로 재등록 %s)", replaced => {
+    const storage = new MemoryStorage();
+    const first = createShellProfileStore(storage);
+    const original = customProfile("tools", "/bin/bash", []);
+    first.getState().addCustom(original);
+    const settings = createShellProfileStore(storage);
+    first.getState().removeCustom(original.id);
+    const replacement = customProfile("tools", "/bin/zsh", ["-l"]);
+    if (replaced) first.getState().addCustom(replacement);
+    first.getState().setDefault("fish");
+
+    settings.getState().setDefault(original.id);
+    expect(createShellProfileStore(storage).getState()).toMatchObject({
+      defaultProfileId: "fish", custom: replaced ? [replacement] : [],
+    });
+    expect(settings.getState().defaultProfileId).toBe("fish");
+    if (replaced) {
+      settings.getState().setDefault(replacement.id);
+      expect(createShellProfileStore(storage).getState().defaultProfileId).toBe(replacement.id);
+    }
+  });
+
   it("오래된 창에서 삭제해도 다른 창이 같은 이름으로 다시 만든 셸은 보존한다", () => {
     const storage = new MemoryStorage();
     const first = createShellProfileStore(storage);

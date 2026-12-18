@@ -6,20 +6,19 @@
 .summary-config label { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .summary-config input[type="number"] { width: 76px; margin-left: auto; }
 .summary-list { display: grid; gap: 10px; }
-.summary-item { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.summary-item {
+  display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 180px;
+}
 .summary-item > header { display: flex; justify-content: space-between; gap: 8px; }
+.summary-item > header strong { overflow-wrap: anywhere; }
 .summary-item > header span { color: var(--fg-muted); font-size: 11px; }
 .summary-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
 .summary-error { color: var(--danger); overflow-wrap: anywhere; }
 .summary-draft { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
 .summary-draft pre { max-height: 130px; overflow: auto; margin: 0; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-muted, rgba(128,128,128,.1)); }
 .summary-badge { max-width: 100px; overflow: hidden; padding: 0 4px; border-radius: 4px; color: var(--warn); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.mobile-summary { display: grid; gap: 6px; padding: 9px; border-top: 1px solid var(--border); }
-.mobile-summary p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.4; }
-.mobile-summary button { justify-self: start; }
-.mobile-session { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
-.mobile-session-open { width: 100%; border: 0; }
-.mobile-session-open strong { overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .summary-panel { width: 100vw; padding: 12px; }
 }

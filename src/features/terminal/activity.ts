@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import { normalizeHostId } from "../bridge/hostKeys";
+// shortcut: 머리글의 로컬 호스트 칩 규칙(paneHostBadge.css)을 TerminalPane.tsx의 hosts.css 옆이 아니라 여기서 읽는다 —
+// 그 파일의 변경이 여러 작업에 섞여 있는 동안은 건드리지 않기로 했다. 정리되면 옮긴다. 이 모듈은 TerminalPane·
+// SplitContainer이 함께 읽어 칩이 그려지는 곳마다 따라온다.
+import "./paneHostBadge.css";
 
 /** Preserve ordinary local keys; escape reserved local prefixes and encode remote tuples. */
 export function activitySessionKey(hostId: string | null | undefined, sessionId: string): string {

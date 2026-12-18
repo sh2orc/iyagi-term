@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdateParams";
-import { prepare } from "../mission-ui/helpers";
+import { expandRuleCard, prepare } from "../mission-ui/helpers";
 
 test("작성 중 다른 탭에서 AI 규칙을 바꾸면 이전 목표와 대상으로 실행하지 않는다", async ({ page, context }) => {
   await page.clock.install();
@@ -29,11 +29,9 @@ test("작성 중 다른 탭에서 AI 규칙을 바꾸면 이전 목표와 대상
       if (params.action === "fire_now" && calls.length === 1) {
         // 첫 터미널은 작성 중이고 두 번째 터미널은 여전히 전송 가능하다.
         Object.assign(rule.targets[0], { in_flight: true, reason_code: "ai-writing" });
-        for (const target of rule.targets) {
-          target.manual_fire = params.request_id ? {
-            request_id: params.request_id, target_count: rule.targets.length, status: "pending",
-          } : undefined;
-        }
+        rule.targets[0].manual_fire = params.request_id ? {
+          request_id: params.request_id, target_count: 1, status: "pending",
+        } : undefined;
         client.seedAutomationRules([rule]);
         return structuredClone(rule);
       }
@@ -74,6 +72,7 @@ test("작성 중 다른 탭에서 AI 규칙을 바꾸면 이전 목표와 대상
   await expect(send).toBeEnabled();
 
   await page.locator(".automation-button").click();
+  await expandRuleCard(page);
   await page.getByRole("button", { name: "편집 · 검토" }).click();
   await page.locator("#automation-goal").fill("새 목표");
   await page.locator(".automation-picker-item input").last().uncheck();

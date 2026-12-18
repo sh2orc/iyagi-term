@@ -19,7 +19,12 @@ export function RequiredRepairNotice({ mission, task }: { mission: Mission; task
   const repair = useMissionStore(s => {
     // 원래 할 일이 모두 대체됐으면(계획 채택) 지난 기록이다 — 데몬도 같은 기준이다(failure_repair.rs).
     if (task.failure_repair_run_ids?.length) {
-      return task.failure_repair_run_ids.some(id => s.tasks[s.runs[id]?.task_id ?? ""]?.state !== "superseded") ? task : null;
+      return task.failure_repair_run_ids.some(id => {
+        const run = s.runs[id];
+        const source = run && s.tasks[run.task_id];
+        // 완료된 계획은 원래 실패가 남아 있을 때만 적용 대기로 본다.
+        return task.state === "succeeded" ? source?.state === "failed" : source?.state !== "superseded";
+      }) ? task : null;
     }
     return requiredRepairOwner(s, task);
   });

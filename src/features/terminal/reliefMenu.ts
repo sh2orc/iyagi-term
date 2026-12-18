@@ -34,7 +34,7 @@ export function reliefMenuItems(
   capability: ReliefCapability,
   t: Translate,
 ): ActionMenuItem[] {
-  if (!pane.sessionId) return [];
+  if (!pane.sessionId || pane.phase === "exited") return [];
   const yielded = (pane.relief ?? { kind: "NONE" }).kind === "YIELDED";
   const isProtected = pane.protected ?? false;
   // 구 데몬은 capability를 보내지 않는다 — 그때도 "지원하지 않음"이다.

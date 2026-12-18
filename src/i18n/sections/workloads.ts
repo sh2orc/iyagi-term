@@ -12,7 +12,11 @@ export const ko = {
   "queue.count": "대기열 ({n})",
   "queue.empty": "대기 중인 작업이 없습니다.",
   "queue.pendingEval": "평가 대기",
+  "queue.startRecovery": "기록 복구 중",
+  "queue.startRecoveryWarning": "시작 상태를 저장하지 못해 실행되지 않은 작업이 있습니다. 작업 기록을 복구하고 있습니다.",
+  "queue.startRecoveryDetail": "작업은 시작되지 않았습니다. 5초마다 중단 상태 저장을 다시 시도하며 작업을 자동으로 실행하지 않습니다.",
   "queue.cancel": "취소",
+  "queue.cancelPending": "취소 중…",
   "queue.hostUnknown": "작업의 호스트가 확인되면 취소할 수 있습니다.",
 
   // QueueDrawer — 압력 완화 정책(08-pressure-relief §2)
@@ -46,11 +50,13 @@ export const ko = {
   "queue.resumeAll.title": "끝난 에이전트 대화를 한 번에 이어서 엽니다. 기록이 없는 일반 터미널은 제외합니다",
   "queue.resumeAll.description": "에이전트 대화 {n}개를 이어서 엽니다. 대화마다 CLI 프로세스가 하나씩 새로 시작합니다.",
   "queue.resumeAll.confirm": "재개",
+  "queue.resumeAll.busy": "이미 대화를 여는 중입니다. 완료 후 ‘모두 재개’를 다시 눌러 주세요.",
   "queue.resumeAll.done": "{n}개를 이어서 열었습니다.",
   "queue.resumeAll.partial": "{n}개를 이어서 열었고 {failed}개는 열지 못했습니다(기록이 없거나 경로가 사라졌습니다).",
   "queue.resumeAll.partialWithNames": "{n}개를 이어서 열었고 {failed}개는 열지 못했습니다: {names}{extra}",
   "queue.resumeAll.more": " 외 {count}개",
   "queue.terminate": "작업 종료 후 닫기",
+  "queue.terminatePending": "종료 요청 중…",
   "queue.terminateConfirm": "다시 눌러 종료",
 
   // QueueDrawer — usage 라벨/tooltip
@@ -117,6 +123,7 @@ export const ko = {
   "managed.compatMatrix.hint": "열 경계를 드래그하거나 Tab으로 선택한 뒤 좌우 방향키로 너비를 조절하세요.",
   "managed.compatMatrix.width": "{column} 열 너비",
   "managed.compatMatrix.reset": "열 너비 초기화",
+  "managed.compatMatrix.details": "지원 사유와 출처",
   "managed.compatMatrix.saveFailed": "열 너비를 기기에 저장하지 못했습니다.",
   "managed.cancel": "취소",
   "managed.submit": "실행 등록",
@@ -124,7 +131,9 @@ export const ko = {
   "managed.reservationFitted": "예약 메모리가 이 컴퓨터의 관리 실행 예산보다 커서 {size}로 줄여 등록했습니다",
 
   // 관리 실행 대화상자 — 오류/toast
-  "managed.errorCapabilities": "capability 조회 실패",
+  "managed.errorCapabilities": "실행 환경을 조회하지 못했습니다.",
+  "managed.retryBeforeLaunch": "실행 요청은 보내지 않았습니다. 호스트 연결을 확인한 뒤 ‘실행 등록’을 다시 누르세요.",
+  "managed.retryCapabilities": "실행 환경 다시 조회",
   "managed.errorCapabilityUnavailable":
     "실행 불가: 요청한 상한을 이 실행에서 적용할 수 없습니다(CAPABILITY_UNAVAILABLE). {message}",
   "managed.errorLaunchFailed": "실행 등록 실패({code}): {message}",
@@ -137,6 +146,7 @@ export const ko = {
   "launch.cpuSlotsMin": "cpu_slots는 1 이상의 정수여야 합니다.",
   "launch.claudeProviderEnvConflict": "프로필 환경 변수 {keys}은(는) 제공자 라우팅과 충돌합니다 — 항목을 지우거나 설정 → 연동에서 라우팅을 끄세요.",
   "queue.finished.section": "최근 종료",
+  "queue.finished.hint": "‘터미널 연결’을 누르면 이어갈 수 있는 에이전트 대화를 엽니다. 그런 대화가 없으면 새 셸을 엽니다.",
 
 } satisfies Record<string, string>;
 
@@ -149,7 +159,11 @@ export const en: Record<keyof typeof ko, string> = {
   "queue.count": "Queue ({n})",
   "queue.empty": "No workloads are waiting.",
   "queue.pendingEval": "Awaiting evaluation",
+  "queue.startRecovery": "Recovering record",
+  "queue.startRecoveryWarning": "A workload could not start because its state could not be saved. Recovery is in progress.",
+  "queue.startRecoveryDetail": "This workload did not start. The daemon retries saving the interruption every 5 seconds and will not launch the workload automatically.",
   "queue.cancel": "Cancel",
+  "queue.cancelPending": "Canceling…",
   "queue.hostUnknown": "Cancellation is available once the workload's host is identified.",
 
   // QueueDrawer — pressure relief policy (08-pressure-relief §2)
@@ -183,11 +197,13 @@ export const en: Record<keyof typeof ko, string> = {
   "queue.resumeAll.title": "Reopen finished agent conversations in one click. Plain terminals without a record are skipped",
   "queue.resumeAll.description": "Reopens {n} agent conversations. Each one starts its own CLI process.",
   "queue.resumeAll.confirm": "Resume",
+  "queue.resumeAll.busy": "Conversations are already reopening. Try “Resume all” again when finished.",
   "queue.resumeAll.done": "Reopened {n}.",
   "queue.resumeAll.partial": "Reopened {n}; {failed} could not be reopened (no record, or the directory is gone).",
   "queue.resumeAll.partialWithNames": "Reopened {n}; {failed} could not be reopened: {names}{extra}",
   "queue.resumeAll.more": ", plus {count} more",
   "queue.terminate": "Terminate workload",
+  "queue.terminatePending": "Requesting termination…",
   "queue.terminateConfirm": "Click again to stop",
 
   // QueueDrawer — usage labels/tooltips
@@ -254,6 +270,7 @@ export const en: Record<keyof typeof ko, string> = {
   "managed.compatMatrix.hint": "Drag a column edge or use Tab to focus it and the left and right arrow keys to resize.",
   "managed.compatMatrix.width": "{column} column width",
   "managed.compatMatrix.reset": "Reset column widths",
+  "managed.compatMatrix.details": "Support details and sources",
   "managed.compatMatrix.saveFailed": "Column widths could not be saved on this device.",
   "managed.cancel": "Cancel",
   "managed.submit": "Launch",
@@ -262,6 +279,8 @@ export const en: Record<keyof typeof ko, string> = {
 
   // Managed run dialog — errors/toast
   "managed.errorCapabilities": "Failed to fetch capabilities",
+  "managed.retryBeforeLaunch": "No launch request was sent. Check the host connection, then select Launch again.",
+  "managed.retryCapabilities": "Retry environment check",
   "managed.errorCapabilityUnavailable":
     "Cannot launch: the requested limits cannot be enforced in this session (CAPABILITY_UNAVAILABLE). {message}",
   "managed.errorLaunchFailed": "Launch registration failed ({code}): {message}",
@@ -274,6 +293,7 @@ export const en: Record<keyof typeof ko, string> = {
   "launch.cpuSlotsMin": "cpu_slots must be an integer of 1 or greater.",
   "launch.claudeProviderEnvConflict": "Profile environment variable(s) {keys} conflict with provider routing — remove them or turn routing off under Settings → Integrations.",
   "queue.finished.section": "Recently finished",
+  "queue.finished.hint": "Select “Attach terminal” to continue an agent conversation. If none is available, a new shell opens.",
 
 };
 

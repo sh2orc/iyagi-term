@@ -65,6 +65,15 @@ impl LocalSecretStore {
         Self::slot(data_dir, "iroh-endpoint.enc", IROH_ENDPOINT_CONTEXT)
     }
 
+    /// The encrypted value includes both the escaped key and its immutable destination.
+    pub fn mission_connection(data_dir: &Path, id: uuid::Uuid) -> Self {
+        let mut store = Self::slot(data_dir, "mission.enc", b"iyagi:mission-connection:v1");
+        store.file_name = format!("mission-{id}.enc");
+        store.context.extend_from_slice(id.as_bytes());
+        store.max_secret_bytes = 16 * 1024;
+        store
+    }
+
     fn slot(data_dir: &Path, file_name: &'static str, context: &'static [u8]) -> Self {
         Self {
             directory: data_dir.join("secrets"),
@@ -80,7 +89,8 @@ impl LocalSecretStore {
 
     pub fn read(&self) -> Result<Option<String>, &'static str> {
         let _guard = ACCESS.lock().map_err(|_| "credential_store_error")?;
-        let limit = LIMIT.max((self.max_secret_bytes + FORMAT.len() + 12 + AES_256_GCM.tag_len()) as u64);
+        let limit =
+            LIMIT.max((self.max_secret_bytes + FORMAT.len() + 12 + AES_256_GCM.tag_len()) as u64);
         let Some(bytes) = read_private_limited(&self.path(), limit)? else {
             return Ok(None);
         };
@@ -118,12 +128,14 @@ impl LocalSecretStore {
         if secret.is_empty() || secret.len() > self.max_secret_bytes {
             return Err("api_key_invalid");
         }
-        fs::create_dir_all(&self.directory).map_err(|_| "credential_store_error")?;
+        prepare_directory(&self.directory)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700))
-                .map_err(|_| "credential_store_error")?;
+            use std::os::unix::fs::MetadataExt;
+            // 권한이 열린 암호문은 교체하지 않는다. 폐기는 계속 허용한다.
+            if private_entry_metadata(&self.path())?.is_some_and(|meta| meta.mode() & 0o077 != 0) {
+                return Err("credential_store_error");
+            }
         }
         ensure_master_key(&self.directory)?;
         let key = load_master_key(&self.directory)?;
@@ -157,11 +169,89 @@ impl LocalSecretStore {
     /// 키체인을 쓸 수 없을 때 실제로 로컬 키를 지웠는지 구분한다.
     pub fn remove_if_present(&self) -> Result<bool, &'static str> {
         let _guard = ACCESS.lock().map_err(|_| "credential_store_error")?;
+        #[cfg(unix)]
+        if !private_entry_exists(&self.path())? {
+            return Ok(false);
+        }
         match fs::remove_file(self.path()) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(_) => Err("credential_store_error"),
         }
+    }
+}
+
+#[cfg(unix)]
+fn owned_by_user(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments or preconditions.
+    metadata.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn open_directory(directory: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)
+}
+
+fn prepare_directory(directory: &Path) -> Result<(), &'static str> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(directory)
+        .map_err(|_| "credential_store_error")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Set permissions on the verified directory itself, never a link target.
+        let dir = open_directory(directory).map_err(|_| "credential_store_error")?;
+        if !owned_by_user(&dir.metadata().map_err(|_| "credential_store_error")?) {
+            return Err("credential_store_error");
+        }
+        dir.set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|_| "credential_store_error")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn private_entry_exists(path: &Path) -> Result<bool, &'static str> {
+    Ok(private_entry_metadata(path)?.is_some())
+}
+
+#[cfg(unix)]
+fn private_entry_metadata(path: &Path) -> Result<Option<fs::Metadata>, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let directory = path.parent().ok_or("credential_store_error")?;
+    let dir = match open_directory(directory) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("credential_store_error"),
+    };
+    let metadata = dir.metadata().map_err(|_| "credential_store_error")?;
+    if !owned_by_user(&metadata) || metadata.mode() & 0o077 != 0 {
+        return Err("credential_store_error");
+    }
+    match fs::symlink_metadata(path) {
+        // Publishing master.key briefly leaves the temporary hard link in place.
+        Ok(meta)
+            if meta.is_file()
+                && owned_by_user(&meta)
+                && (meta.nlink() == 1
+                    || path.file_name() == Some(std::ffi::OsStr::new("master.key"))) =>
+        {
+            Ok(Some(meta))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err("credential_store_error"),
     }
 }
 
@@ -182,7 +272,12 @@ const RETIRED_SLOTS: [&str; 1] = ["kimi-open-platform.enc"];
 pub fn remove_retired_slots(data_dir: &Path) {
     let _guard = ACCESS.lock();
     for file in RETIRED_SLOTS {
-        let _ = fs::remove_file(data_dir.join("secrets").join(file));
+        let path = data_dir.join("secrets").join(file);
+        #[cfg(unix)]
+        if private_entry_exists(&path) != Ok(true) {
+            continue;
+        }
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -196,16 +291,23 @@ pub(crate) fn ensure_master_key(directory: &Path) -> Result<(), &'static str> {
     }
     // 같은 master.key를 쓰는 저장소 어느 쪽이든 암호문이 남아 있으면 새 키를
     // 만들지 않는다 — 만들면 그 암호문은 영구히 열 수 없게 된다.
-    if MASTER_KEY_USERS
-        .iter()
-        .any(|file| directory.join(file).exists())
-        || fs::read_dir(directory)
-            .map_err(|_| "credential_store_error")?
-            .any(|entry| entry.map_or(true, |entry| {
+    // 끊어진 링크나 조회 오류를 빈 슬롯으로 간주하지 않는다.
+    for file in MASTER_KEY_USERS {
+        match fs::symlink_metadata(directory.join(file)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Err("credential_store_error"),
+        }
+    }
+    if fs::read_dir(directory)
+        .map_err(|_| "credential_store_error")?
+        .any(|entry| {
+            entry.map_or(true, |entry| {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                name.starts_with("automation-ai-") && name.ends_with(".enc")
-            }))
+                (name.starts_with("automation-ai-") || name.starts_with("mission-"))
+                    && name.ends_with(".enc")
+            })
+        })
     {
         return Err("credential_store_error");
     }
@@ -246,6 +348,12 @@ pub(crate) fn write_private_temp(directory: &Path, bytes: &[u8]) -> Result<PathB
             options.mode(0o600);
         }
         let mut file = options.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 생성 시 umask가 제거한 소유자 권한을 게시 전에 복원한다.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()
     })();
@@ -267,13 +375,62 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<Vec<u8>>, &'static str>
     read_private_limited(path, LIMIT)
 }
 
+#[cfg(unix)]
+fn valid_private_links(path: &Path, file: &File, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() == 1 {
+        return true;
+    }
+    if meta.nlink() != 2 || path.file_name() != Some(std::ffi::OsStr::new("master.key")) {
+        return false;
+    }
+    // ensure_master_key publishes the key from a private .<uuid>.tmp file.
+    let Some(entries) = path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix('.')?.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        // Only the canonical v4 names generated by write_private_temp qualify.
+        let Ok(parsed) = uuid::Uuid::try_parse(id) else {
+            continue;
+        };
+        if parsed.get_version() == Some(uuid::Version::Random)
+            && parsed.get_variant() == uuid::Variant::RFC4122
+            && parsed.to_string() == id
+            && entry
+                .metadata()
+                .is_ok_and(|other| other.dev() == meta.dev() && other.ino() == meta.ino())
+        {
+            return true;
+        }
+    }
+    // The publisher may have removed the temporary name during the scan.
+    file.metadata().is_ok_and(|current| current.nlink() == 1)
+}
+
 /// [`read_private`] with a caller-chosen byte cap(풀 저장소는 항목 수가 많아
 /// 더 큰 상한을 쓴다 — 09 §4).
 pub(crate) fn read_private_limited(
     path: &Path,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, &'static str> {
-    let file = match File::open(path) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !private_entry_exists(path)? {
+            return Ok(None);
+        }
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("credential_store_error"),
@@ -285,7 +442,10 @@ pub(crate) fn read_private_limited(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
+        if !owned_by_user(&metadata)
+            || metadata.permissions().mode() & 0o077 != 0
+            || !valid_private_links(path, &file, &metadata)
+        {
             return Err("credential_store_error");
         }
     }
@@ -330,6 +490,135 @@ mod tests {
         fs::remove_file(a.directory.join("master.key")).unwrap();
         assert!(b.write("another").is_err());
         assert!(!a.directory.join("master.key").exists());
+    }
+
+    #[test]
+    fn mission_credentials_are_bound_to_one_endpoint_and_protect_the_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = LocalSecretStore::mission_connection(dir.path(), uuid::Uuid::new_v4());
+        let b = LocalSecretStore::mission_connection(dir.path(), uuid::Uuid::new_v4());
+        a.write("test-connection").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [a.path(), a.directory.join("master.key")] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            assert_eq!(
+                fs::metadata(&a.directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        fs::copy(a.path(), b.path()).unwrap();
+        assert!(b.read().is_err());
+        fs::remove_file(a.directory.join("master.key")).unwrap();
+        assert!(LocalSecretStore::automation_ai(dir.path())
+            .write("another")
+            .is_err());
+        assert!(!a.directory.join("master.key").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mission_storage_rejects_a_redirected_secrets_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let original = LocalSecretStore::mission_connection(other.path(), id);
+        original.write("test-connection").unwrap();
+        let redirected = LocalSecretStore::mission_connection(root.path(), id);
+        symlink(&original.directory, &redirected.directory).unwrap();
+        assert!(redirected.read().is_err());
+        assert!(redirected.remove_if_present().is_err());
+        fs::set_permissions(&original.directory, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(redirected.write("replacement").is_err());
+        assert_eq!(
+            fs::metadata(&original.directory)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert!(original.read().is_err());
+        fs::set_permissions(&original.directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(original.read().unwrap().as_deref(), Some("test-connection"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mission_storage_rejects_linked_or_public_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalSecretStore::mission_connection(root.path(), uuid::Uuid::new_v4());
+        store.write("test-connection").unwrap();
+        for path in [store.path(), store.directory.join("master.key")] {
+            let original = path.with_extension("saved");
+            fs::rename(&path, &original).unwrap();
+            symlink(&original, &path).unwrap();
+            assert!(store.read().is_err());
+            if path == store.path() {
+                assert!(store.remove_if_present().is_err());
+                assert_eq!(store.write("replacement"), Err("credential_store_error"));
+                assert_eq!(fs::read_link(&path).unwrap(), original);
+            }
+            fs::remove_file(&path).unwrap();
+            fs::rename(&original, &path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(store.read().is_err());
+            assert_eq!(store.write("replacement"), Err("credential_store_error"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(store.read().unwrap().as_deref(), Some("test-connection"));
+        }
+        let alias = root.path().join("linked.enc");
+        for path in [store.path(), store.directory.join("master.key")] {
+            fs::hard_link(path, &alias).unwrap();
+            assert!(store.read().is_err());
+            assert_eq!(store.write("replacement"), Err("credential_store_error"));
+            fs::remove_file(&alias).unwrap();
+        }
+        assert_eq!(store.read().unwrap().as_deref(), Some("test-connection"));
+        store.write("replacement").unwrap();
+        assert_eq!(store.read().unwrap().as_deref(), Some("replacement"));
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.remove_if_present().unwrap());
+        assert!(!store.remove_if_present().unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn master_key_is_readable_during_atomic_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("secrets");
+        prepare_directory(&directory).unwrap();
+        let temp = write_private_temp(&directory, &[42; 32]).unwrap();
+        let master = directory.join("master.key");
+        fs::hard_link(&temp, &master).unwrap();
+        assert_eq!(load_master_key(&directory).unwrap(), [42; 32]);
+        let alias = root.path().join("other");
+        fs::hard_link(&master, &alias).unwrap();
+        assert!(load_master_key(&directory).is_err());
+        fs::remove_file(temp).unwrap();
+        let _unrelated = write_private_temp(&directory, &[42; 32]).unwrap();
+        assert!(load_master_key(&directory).is_err());
+        fs::remove_file(alias).unwrap();
+        assert_eq!(load_master_key(&directory).unwrap(), [42; 32]);
+
+        // Neither name can be produced by write_private_temp.
+        for id in [
+            uuid::Uuid::nil().to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        ] {
+            let alias = directory.join(format!(".{id}.tmp"));
+            fs::hard_link(&master, &alias).unwrap();
+            assert!(load_master_key(&directory).is_err());
+            fs::remove_file(alias).unwrap();
+            assert_eq!(load_master_key(&directory).unwrap(), [42; 32]);
+        }
     }
 
     #[test]
@@ -400,10 +689,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn missing_master_key_is_not_replaced_when_a_fixed_slot_is_a_dangling_link() {
+        let root = tempfile::tempdir().unwrap();
+        let original = LocalSecretStore::automation_ai(root.path());
+        original.write("original").unwrap();
+        let master = original.directory.join("master.key");
+        let saved = root.path().join("saved.key");
+        fs::rename(&master, &saved).unwrap();
+        let ciphertext = root.path().join("offline.enc");
+        fs::rename(original.path(), &ciphertext).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), original.path()).unwrap();
+
+        let other = LocalSecretStore::mission_connection(root.path(), uuid::Uuid::new_v4());
+        assert_eq!(other.write("new"), Err("credential_store_error"));
+        assert!(!master.exists());
+        assert!(!other.path().exists());
+
+        fs::remove_file(original.path()).unwrap();
+        fs::rename(ciphertext, original.path()).unwrap();
+        fs::rename(saved, master).unwrap();
+        assert_eq!(original.read().unwrap().as_deref(), Some("original"));
+        other.write("new").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_permissions_with_restrictive_umask() {
+        // umask는 프로세스 전체에 적용되므로 기존 권한 시험만 별도로 실행한다.
+        if std::env::var_os("TERM_SECRETS_TEST_RESTRICTIVE_UMASK").is_some() {
+            return check_private_file_permissions(true);
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("TERM_SECRETS_TEST_RESTRICTIVE_UMASK", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn private_file_permissions() {
+        check_private_file_permissions(false);
+    }
+
+    #[cfg(unix)]
+    fn check_private_file_permissions(restrictive: bool) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let store = LocalSecretStore::new(dir.path());
+        if restrictive {
+            unsafe { libc::umask(0o277) };
+        }
         store.write("test-zai-secret").unwrap();
         assert_eq!(
             fs::metadata(&store.directory).unwrap().permissions().mode() & 0o777,

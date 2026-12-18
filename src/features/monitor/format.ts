@@ -67,11 +67,16 @@ export function formatBytesPerSec(bytesPerSec: number | null): string {
   return `${formatGiB(bytesPerSec)}/s`;
 }
 
+// term-contracts U64String is capped at SQLite's signed integer maximum.
+const MAX_U64_STRING = "9223372036854775807";
+
 /** Parse a U64String (decimal string) to a number, null when invalid. */
 export function parseU64(value: string | null | undefined): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  if (!value || !/^\d+$/.test(value)) return null;
+  const digits = value.replace(/^0+/, "");
+  if (digits.length > MAX_U64_STRING.length ||
+      (digits.length === MAX_U64_STRING.length && digits > MAX_U64_STRING)) return null;
+  return Number(value);
 }
 
 export function metricNumber(metric: Metric<string | number>): number | null {
@@ -96,7 +101,8 @@ export function displayMetric<T extends number | string>(
   metric: Metric<T>,
   format: (value: T) => string,
 ): MetricDisplay {
-  if (metric.value === null || metric.quality === "unavailable") {
+  const text = metric.value === null || metric.quality === "unavailable" ? UNAVAILABLE : format(metric.value);
+  if (text === UNAVAILABLE) {
     return {
       text: UNAVAILABLE,
       unavailableReason: metric.reason ?? t("monitor.metric.unavailableReason", { source: metric.source }),
@@ -104,7 +110,7 @@ export function displayMetric<T extends number | string>(
       quality: metric.quality,
     };
   }
-  return { text: format(metric.value), unavailableReason: null, source: metric.source, quality: metric.quality };
+  return { text, unavailableReason: null, source: metric.source, quality: metric.quality };
 }
 
 const PRESSURE_KEY: Record<PressureLevel, string> = {

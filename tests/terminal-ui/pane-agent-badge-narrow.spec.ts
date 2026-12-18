@@ -76,9 +76,36 @@ test("나란히 둔 Claude pane 여섯(1280×800): 배지가 먼저 줄어 제�
   }
 });
 
+test("650px 좌우 분할에서도 사용량과 제목이 보이고 메뉴와 닫기를 누를 수 있다", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 650 });
+  await prepare(page);
+  await page.locator(".xterm-helper-textarea").first().focus();
+  await page.keyboard.press((await splitKeys(page)).right);
+  await expect(page.locator(".terminal-pane")).toHaveCount(2);
+  await claudeInEveryPane(page);
+
+  for (const header of await page.locator(".terminal-pane .pane-header").all()) {
+    expect(await header.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await expect(header.locator(".pane-title-text")).toBeVisible();
+    const usage = header.locator(".pane-usage");
+    await expect(usage).toBeInViewport({ ratio: 0.99 });
+    expect(await usage.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+    await header.locator(".pane-menu").click();
+    await expect(header.locator(".pane-menu")).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Escape");
+    await header.locator(".pane-close").click();
+    const dialog = page.locator('[data-kind="close-panes"]');
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+  }
+  await expect(page.locator(".terminal-pane")).toHaveCount(2);
+});
+
 test("넉넉한 pane(1280×800 한 개): 배지와 제목은 줄지 않고 다 보인다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await prepare(page);
+  await expect(page.locator(".terminal-pane")).toHaveCount(1);
   await claudeInEveryPane(page);
   const header = page.locator(".terminal-pane .pane-header");
   const clipped = (selector: string) => header.locator(selector).evaluate((el) => el.scrollWidth > el.clientWidth);

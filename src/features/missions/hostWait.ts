@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useState } from "react";
+import type { HostInfo } from "../daemon/client";
 import type { HostSample } from "../../generated/HostSample";
 import type { QueueReason } from "../../generated/QueueReason";
 import { t } from "../../i18n";
@@ -14,10 +15,12 @@ import { formatGiB, parseU64 } from "../monitor/format";
 import { safeAvailableBytes } from "../monitor/headroom";
 import { queueWaitText } from "../monitor/statusStrings";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { createVisibleTicker } from "../visibleTicker";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 
 /** 기다리는 동안의 재조회 간격 — 사유는 이벤트 없이 바뀐다. */
 export const HOST_WAIT_POLL_MS = 5_000;
+const subscribeHostWait = createVisibleTicker(HOST_WAIT_POLL_MS);
 
 /** 작업 공간 디스크가 데몬 바닥 아래 — 실행 대기열(QueueReason)에는 없는, 미션 배정만의 사유. */
 const DISK_WAIT = "WAIT_DISK_HEADROOM";
@@ -61,31 +64,47 @@ export function hostWaitText(wait: HostWait | null, host: HostSample | null): st
 
 /** `waiting`인 동안 대기 사유 문구를 돌려준다. 호스트가 붙잡지 않았으면 null. */
 export function useHostWaitText(waiting: boolean): string | null {
+  return useHostWait(waiting).reason;
+}
+
+export function useHostWait(waiting: boolean, missionId?: string, taskId?: string) {
   const host = useWorkbenchStore((s) => s.host);
-  const [wait, setWait] = useState<HostWait | null>(null);
+  const active = useWorkbenchStore((s) => s.page === "terminal");
+  const [info, setInfo] = useState<HostInfo | null>(null);
   useEffect(() => {
-    if (!waiting) {
-      setWait(null);
-      return;
-    }
+    setInfo(null);
+    if (!waiting || !active) return;
     let mounted = true;
+    let requestId = 0;
+    let lastApplied = 0;
     const poll = (): void => {
+      // 최초 조회와 클라이언트 교체도 숨은 창에서는 복귀할 때까지 미룬다.
+      if (document.hidden) return;
       const client = getMissionClient();
-      // 교체 전 client의 늦은 응답은 버린다.
-      const apply = (next: HostWait | null): void => {
-        if (mounted && getMissionClient() === client) setWait(next);
+      const id = ++requestId;
+      // 같은 client로 복구해도 이전 조회가 더 최근 결과를 덮어쓰지 않게 한다.
+      const apply = (next: HostInfo | null): void => {
+        if (!mounted || getMissionClient() !== client || id < lastApplied) return;
+        lastApplied = id;
+        setInfo(next);
       };
       if (!client?.hostInfo) return apply(null);
-      void client.hostInfo().then((info) => apply(hostWaitOf(info)), () => apply(null));
+      const request = missionId && taskId
+        ? client.hostInfo({ mission_id: missionId, task_id: taskId })
+        : client.hostInfo();
+      void request.then(apply, () => apply(null));
     };
     poll();
-    const timer = setInterval(poll, HOST_WAIT_POLL_MS);
-    const unsubscribe = subscribeMissionClient(poll);
+    const stopPolling = subscribeHostWait(poll);
+    const unsubscribe = subscribeMissionClient(() => { setInfo(null); poll(); });
     return () => {
       mounted = false;
-      clearInterval(timer);
+      stopPolling();
       unsubscribe();
     };
-  }, [waiting]);
-  return hostWaitText(wait, host);
+  }, [waiting, active, missionId, taskId]);
+  const rank = active && waiting && missionId && taskId ? info?.mission_queue_v1 : undefined;
+  const queue = rank && Number.isSafeInteger(rank.position) && Number.isSafeInteger(rank.total) &&
+    rank.position > 0 && rank.position <= rank.total ? { position: rank.position, total: rank.total } : null;
+  return { reason: hostWaitText(hostWaitOf(info), host), queue };
 }

@@ -15,7 +15,19 @@ export function validDecision(d: Decision) {
   return [...levels, "sensitive"].includes(d.risk) && dispositions.includes(d.action) &&
     ["policy", "sensitive", "high_risk", "low_confidence", "threshold", "duplicate", "interrupted"].includes(d.reason) &&
     [d.confidence, d.min_confidence, d.successes].every(n => Number.isSafeInteger(n) && n >= 0) &&
-    d.confidence <= 100 && d.min_confidence >= 70 && d.min_confidence <= 95;
+    d.confidence <= 100 && d.min_confidence >= 70 && d.min_confidence <= 95 &&
+    (d.risk === "sensitive" || validNonSensitiveDecision(d));
+}
+
+// Mirror the daemon's decision order, including approvals restored after interrupted delivery.
+function validNonSensitiveDecision(d: Decision) {
+  if (d.action === "block" || d.action === "preview") return d.reason === "policy";
+  const trusted = d.successes >= 2 && d.confidence >= d.min_confidence;
+  if (d.action === "auto") return d.risk === "low" && d.reason === "policy" && trusted;
+  if (d.reason === "interrupted") return true;
+  if (d.risk === "high") return d.reason === "high_risk";
+  if (d.reason === "duplicate" || d.reason === "threshold") return true;
+  return d.reason === (trusted ? "policy" : "low_confidence");
 }
 
 export function policySummary(policy: Policy, t: TFunc) {

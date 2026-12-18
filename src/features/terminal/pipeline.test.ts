@@ -53,7 +53,7 @@ function attachResult(epoch: string, fromSeq: number, lastSeq: number): AttachRe
 function fakeClient(epoch: string, fromSeq = 1, lastSeq = fromSeq - 1): PipelineClient {
   return {
     sessionAttach: async () => attachResult(epoch, fromSeq, lastSeq),
-    sessionInput: async () => ({ input_id: "i", accepted_bytes: 0 }),
+    sessionInput: async params => ({ input_id: params.input_id, accepted_bytes: atob(params.data_b64).length }),
     sessionResize: async () => ({ resize_id: "r", applied_seq: "0" }),
     sessionAck: () => undefined,
   };
@@ -625,6 +625,99 @@ describe("SessionPipeline 프레임 붙잡기(커서 숨김으로 끝난 묶음)
     });
   }
 
+  it.each([
+    ["일반", "hello world\n".repeat(1280)],
+    ["ANSI 색상", "\x1b[32mhello\x1b[0m\n".repeat(1024)],
+  ])("%s 로그 60 KiB의 프레임 판정은 레코드 경계만 JS에서 읽는다", async (_, chunk) => {
+    const terminal = fakeTerminal();
+    const pipeline = livePipeline(terminal);
+    await pipeline.attach();
+    try {
+      for (let seq = 1; seq <= 4; seq++) pipeline.handleOutput(outputEvent("e1", seq, chunk));
+      let reads = 0;
+      const records = pipeline["pending"];
+      const buffers = records.map(record => record.bytes!);
+      // 네이티브 검색과 JS의 개별 바이트 접근을 구분한다.
+      records.forEach((record, index) => {
+        record.bytes = new Proxy(buffers[index], {
+          get(target, key) {
+            if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+            const value = Reflect.get(target, key);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      expect(pipeline["pendingFrameOpen"]()).toBe(false);
+      expect(reads).toBeLessThanOrEqual(4 * 5);
+      records.forEach((record, index) => { record.bytes = buffers[index]; });
+      await vi.advanceTimersByTimeAsync(16);
+      expect(terminal.writes.map(bytes => new TextDecoder().decode(bytes))).toEqual([chunk.repeat(4)]);
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("출력 4096건의 끝에 커서 숨김이 있으면 대기 중 앞선 레코드를 다시 순회하지 않는다", async () => {
+    const terminal = fakeTerminal();
+    const pipeline = livePipeline(terminal);
+    await pipeline.attach();
+    try {
+      const line = "hello world\n";
+      for (let seq = 1; seq < 4096; seq++) pipeline.handleOutput(outputEvent("e1", seq, line));
+      pipeline.handleOutput(outputEvent("e1", 4096, "\x1b[?25l"));
+      const pending = pipeline["pending"];
+      let reads = 0;
+      pipeline["pending"] = new Proxy(pending, {
+        get(target, key) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key);
+        },
+      });
+      await vi.advanceTimersByTimeAsync(48);
+      pipeline["pending"] = pending;
+      expect(terminal.writes).toHaveLength(0);
+      expect(reads).toBeLessThan(20);
+      pipeline.handleOutput(outputEvent("e1", 4097, "\x1b[?25h"));
+      await vi.advanceTimersByTimeAsync(16);
+      expect(terminal.writes.map(bytes => new TextDecoder().decode(bytes))).toEqual([line.repeat(4095) + "\x1b[?25l\x1b[?25h"]);
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("색상 로그 끝의 커서 숨김이 물음표 앞에서 나뉘면 다음 레코드와 이어서 판정한다", async () => {
+    const terminal = fakeTerminal();
+    const pipeline = livePipeline(terminal);
+    await pipeline.attach();
+    try {
+      const log = "\x1b[32mhello\x1b[0m\n".repeat(1024);
+      pipeline.handleOutput(outputEvent("e1", 1, log + "\x1b["));
+      pipeline.handleOutput(outputEvent("e1", 2, "?25l"));
+      await vi.advanceTimersByTimeAsync(16);
+      expect(terminal.writes).toHaveLength(0);
+      pipeline.handleOutput(outputEvent("e1", 3, "\x1b[?25h" + log));
+      await vi.advanceTimersByTimeAsync(16);
+      expect(new TextDecoder().decode(terminal.writes[0])).toBe(log + "\x1b[?25l\x1b[?25h" + log);
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("큰 로그 앞의 커서 숨김이 레코드 둘에 걸쳐도 표시 명령까지 기다린다", async () => {
+    const terminal = fakeTerminal();
+    const pipeline = livePipeline(terminal);
+    await pipeline.attach();
+    const log = "a".repeat(32 * 1024);
+    pipeline.handleOutput(outputEvent("e1", 1, "\x1b"));
+    pipeline.handleOutput(outputEvent("e1", 2, "[?25l" + log));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(terminal.writes).toHaveLength(0);
+    pipeline.handleOutput(outputEvent("e1", 3, "\x1b[?25h"));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(new TextDecoder().decode(terminal.writes[0])).toBe("\x1b[?25l" + log + "\x1b[?25h");
+    pipeline.dispose();
+  });
+
   it("기본 창에서 64 KiB가 꽉 찬 순간 다음 프레임을 기다리지 않고 쓴다", async () => {
     const terminal = fakeTerminal();
     const pipeline = livePipeline(terminal);
@@ -856,6 +949,30 @@ describe("SessionPipeline 겹쳐진 resize 기록 접기(창 끌기)", () => {
     };
   }
 
+  it("resize 직후 출력 4096건이 두 번에 몰려와도 같은 시각의 다시 그리기 예약은 재사용한다", async () => {
+    const terminal = fakeTerminal();
+    const pipeline = livePipeline(terminal);
+    await pipeline.attach();
+    pipeline.handleOutput(resizeEvent("e1", 1, 100, 30));
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      for (let seq = 2; seq <= 4097; seq++) {
+        if (seq === 2050) vi.advanceTimersByTime(8);
+        pipeline.handleOutput(outputEvent("e1", seq, seq < 2050 ? "a" : "b"));
+      }
+      const scheduled = timers.mock.calls.filter(([, ms]) => ms === 16).length;
+      vi.advanceTimersByTime(15);
+      expect(terminal.writes).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(terminal.calls).toEqual(["resize:100x30", "write:" + "a".repeat(2048) + "b".repeat(2048)]);
+      expect(pipeline.ackedThrough).toBe(4097);
+      expect(scheduled).toBeLessThanOrEqual(2);
+    } finally {
+      timers.mockRestore();
+      pipeline.dispose();
+    }
+  });
+
   it("연쇄 resize는 첫 단계만 즉시 적용하고 나머지는 마지막 것 하나로 접는다", async () => {
     const terminal = fakeTerminal();
     const pipeline = livePipeline(terminal);
@@ -1056,7 +1173,7 @@ describe("SessionPipeline 키보드 입력과 재생 중 typeahead", () => {
       sessionAttach: async () => ({ ...attachResult(epoch, 1, lastSeq), ...(exited ? { exited: true } : {}) }),
       sessionInput: async (params) => {
         sent.push(new TextDecoder().decode(Uint8Array.from(atob(params.data_b64), (c) => c.charCodeAt(0))));
-        return { input_id: params.input_id, accepted_bytes: 0 };
+        return { input_id: params.input_id, accepted_bytes: atob(params.data_b64).length };
       },
     };
     return { client, sent };
@@ -1065,6 +1182,28 @@ describe("SessionPipeline 키보드 입력과 재생 중 typeahead", () => {
   async function flush(): Promise<void> {
     for (let i = 0; i < 10; i += 1) await Promise.resolve();
   }
+
+  it.each([false, undefined])("명령이 일부만 기록되면 결과 불명을 알리고 대기 중인 Enter를 보내지 않는다 (queued=%s)", async queued => {
+    const { terminal, type } = typingTerminal();
+    const command = "echo 한";
+    const sessionInput = vi.fn(async () => ({ input_id: "u", accepted_bytes: command.length, queued }));
+    const onInputError = vi.fn();
+    const onInputDelivered = vi.fn();
+    const pipeline = new SessionPipeline({
+      client: { ...fakeClient("e1"), sessionInput }, sessionId: "s1", viewId: "v1", terminal, uuid: () => "u",
+    }, { onInputError, onInputDelivered });
+    try {
+      await pipeline.attach();
+      type(command);
+      type("\r");
+      await flush();
+      expect(sessionInput).toHaveBeenCalledOnce();
+      expect(onInputError).toHaveBeenCalledWith(expect.objectContaining({ code: "INPUT_OUTCOME_UNKNOWN", retryable: false }));
+      expect(onInputDelivered).not.toHaveBeenCalled();
+    } finally {
+      pipeline.dispose();
+    }
+  });
 
   describe("직접 친 한 글자의 에코", () => {
     beforeEach(() => { vi.useFakeTimers(); });
@@ -1130,6 +1269,36 @@ describe("SessionPipeline 키보드 입력과 재생 중 typeahead", () => {
       vi.advanceTimersByTime(16);
       expect(terminal.calls).toEqual(["write:a\x1b[?25l\x1b[?25h"]);
       pipeline.dispose();
+    });
+
+    it("Windows 대량 출력 중 키는 즉시 전송하고 열린 프레임과 에코는 80ms까지 쓴다", async () => {
+      const { type, output, terminal, pipeline, sent } = await setup(32);
+      try {
+        const start = Date.now();
+        const writes: number[] = [];
+        const write = terminal.write;
+        terminal.write = (bytes, done) => {
+          writes.push(Date.now() - start);
+          write(bytes, done);
+        };
+        const chunk = "a".repeat(4096);
+        output(1, "\x1b[?25l");
+        for (let seq = 2; seq <= 16; seq++) {
+          output(seq, chunk);
+          vi.advanceTimersByTime(4);
+        }
+        type("j");
+        expect(sent).toEqual(["j"]);
+        output(17, "j");
+        vi.advanceTimersByTime(19);
+        expect(writes).toEqual([]);
+        vi.advanceTimersByTime(17);
+        expect(writes).toEqual([80]);
+        expect(new TextDecoder().decode(terminal.writes[0])).toBe("\x1b[?25l" + chunk.repeat(15) + "j");
+        expect(pipeline.ackedThrough).toBe(17);
+      } finally {
+        pipeline.dispose();
+      }
     });
 
     it("64 KiB 이상 쌓인 출력이 여러 쓰기로 나뉘어도 잦아든 뒤에만 짧게 묶는다", async () => {

@@ -56,7 +56,7 @@ for (const layout of ["700", "zoom200"] as const) {
       await note.scrollIntoViewIfNeeded();
       await expect(note).toBeInViewport({ ratio: 0.99 });
       await expect(send).toBeInViewport({ ratio: 0.99 });
-      await expect(page.getByRole("alert")).toContainText("저장 응답 확인 필요");
+      await expect(page.getByTestId("mission-page").getByRole("alert")).toContainText("저장 응답 확인 필요");
       const size = await page.evaluate(() => ({ width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }));
       expect(size.scroll).toBeLessThanOrEqual(size.width + 1);
       await page.screenshot({ path: testInfo.outputPath(`message-receipt-${recipient}-${layout}.png`) });

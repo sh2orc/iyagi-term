@@ -38,7 +38,9 @@ function recordingClient(withDraft = true) {
     sessionAck: () => undefined,
     ...(withDraft ? {
       summaryDraftSend: (params: SummaryDraftSendParams) =>
-        pending(`draft:${text(params.data_b64)}@${params.expected_output_seq}`, { input_id: params.input_id, accepted_bytes: 1 }),
+        pending(`draft:${text(params.data_b64)}@${params.expected_output_seq}`, {
+          input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length,
+        }),
     } : {}),
   };
   const answer = async (fail?: unknown) => { answers.shift()!(fail); await settle(); };
@@ -71,6 +73,95 @@ it("sends a reviewed draft after earlier input and ahead of input typed meanwhil
     expect(await draft).toBe(true);
     expect(log).toEqual(["input:a", "draft:ls\r@1", "input:b"]);
     await answer();
+  } finally {
+    pipeline.dispose();
+  }
+});
+
+it.each([
+  "queued-only", "unknown", "partial", "wrong input ID", "missing byte count", "invalid queued flag",
+  "bridge deadline", "legacy bridge deadline", "unstructured bridge failure",
+  "queued after ownership change", "unknown after ownership change",
+  "connection closed during rpc", "daemon connection closed",
+] as const)("blocks reviewed drafts after an unconfirmed input (%s) until a later write is confirmed", async outcome => {
+  const { client, log, answer } = recordingClient();
+  const previous = outcome === "partial" ? "한" : "a";
+  const input = client.sessionInput;
+  client.sessionInput = async params => {
+    const result = await input(params);
+    if (text(params.data_b64) !== previous) return result;
+    // Malformed IPC replies can violate the generated InputResult contract.
+    if (outcome === "missing byte count") return { input_id: result.input_id } as typeof result;
+    if (outcome === "invalid queued flag") return { ...result, queued: "true" } as unknown as typeof result;
+    if (outcome === "wrong input ID") return { ...result, input_id: "other", queued: false };
+    if (outcome === "partial") return { ...result, queued: false, accepted_bytes: 1 };
+    return { ...result, queued: true, accepted_bytes: 0 };
+  };
+  const pipeline = await livePipeline(client);
+  try {
+    pipeline.sendInput(previous);
+    await settle();
+    const draft = pipeline.sendReviewedDraft("ls\r", "1", () => true);
+    if (outcome === "queued after ownership change" || outcome === "unknown after ownership change") {
+      pipeline.setReadOnly(true);
+      pipeline.setReadOnly(false);
+    }
+    if (outcome === "connection closed during rpc" || outcome === "daemon connection closed") {
+      await answer({ code: "DAEMON_UNAVAILABLE", message: outcome });
+      await pipeline.attach();
+      pipeline.handleOutput(output(1, "$ "));
+      await settle();
+    } else if (outcome === "bridge deadline") {
+      await answer({ code: "BUSY", message: "deadline elapsed", details: { reason_code: "rpc_deadline" } });
+    } else if (outcome === "legacy bridge deadline") {
+      await answer({ code: "BUSY", message: "rpc timed out" });
+    } else if (outcome === "unstructured bridge failure") {
+      await answer(new Error("IPC response lost"));
+    } else {
+      await answer(outcome === "unknown" || outcome === "unknown after ownership change"
+        ? { code: "INPUT_OUTCOME_UNKNOWN", message: "previous write outcome unknown" } : undefined);
+    }
+    expect(log).toEqual([`input:${previous}`]);
+    expect(await draft).toBe(false);
+    const retry = pipeline.sendReviewedDraft("ls\r", "1", () => true);
+    await settle();
+    expect(log).toEqual([`input:${previous}`]);
+    expect(await retry).toBe(false);
+    expect(pipeline.sendInput("\x15")).toBe(true);
+    await settle();
+    await answer();
+    const fresh = pipeline.sendReviewedDraft("pwd\r", "1", () => true);
+    await settle();
+    expect(log).toEqual([`input:${previous}`, "input:\x15", "draft:pwd\r@1"]);
+    await answer();
+    expect(await fresh).toBe(true);
+  } finally {
+    pipeline.dispose();
+  }
+});
+
+it("keeps the reviewed output bound while a draft waits behind earlier input", async () => {
+  const { client, log, answer } = recordingClient();
+  const refusal = { code: "INVALID_STATE", details: { reason_code: "OUTPUT_CHANGED" } };
+  client.summaryDraftSend = async (params) => {
+    log.push(`draft@${params.expected_output_seq}`);
+    if (BigInt(params.expected_output_seq) < 2n) throw refusal;
+    return { input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length };
+  };
+  const pipeline = await livePipeline(client);
+  try {
+    pipeline.sendInput("a");
+    await settle();
+    // The summary already covers seq 2, but only seq 1 is visible at submission.
+    expect(pipeline.ackedThrough).toBe(1);
+    const draft = pipeline.sendReviewedDraft("ls\r", "2", () => true).catch(error => error);
+    pipeline.handleOutput(output(2, "new prompt"));
+    await settle();
+    expect(pipeline.ackedThrough).toBe(2);
+    expect(log).toEqual(["input:a"]);
+    await answer();
+    expect(await draft).toBe(refusal);
+    expect(log).toEqual(["input:a", "draft@1"]);
   } finally {
     pipeline.dispose();
   }

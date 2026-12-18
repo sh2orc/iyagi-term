@@ -88,6 +88,23 @@ describe("layoutRoster", () => {
     expect(roster.unplaced[0]).toMatchObject({ workloadId: "w-x", title: "workload-x", cwd: "/work/x", state: "RUNNING" });
   });
 
+  it("창만 닫은 세션은 현재 감지값이 없을 때만 마지막 에이전트 아이콘을 쓴다", () => {
+    const live = { agent: "codex", pid: 42, detected_at_ms: 100 };
+    const roster = layoutRoster({
+      tabs, panes,
+      workloads: [
+        workload("x", { connection: "detached", agent: null }),
+        workload("y", { connection: "detached", agent: live }),
+        workload("z", { connection: "detached", agent: null }),
+      ],
+      workloadMemory: {
+        "w-x": { title: null, agent: "claude" },
+        "w-y": { title: null, agent: "claude" },
+      },
+    });
+    expect(roster.unplaced.map(item => item.agent?.agent ?? null)).toEqual(["claude", "codex", null]);
+  });
+
   it("names an unplaced terminal by the title it reported before its window was closed", () => {
     const roster = layoutRoster({
       tabs,

@@ -48,6 +48,11 @@
 }
 
 @media (max-width: 600px) {
+  .automation-recovery-row > div > span:first-child {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .automation-recovery-direct {
     display: none;
   }

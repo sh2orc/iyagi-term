@@ -26,7 +26,10 @@ export function startTestDaemon(dir: string) {
 }
 
 // Only Node sees the isolated daemon's credentials. Each request gets a control connection.
-export async function rpc(dir: string, method: string, params: unknown) {
+export async function rpc(dir: string, method: string, params: unknown, options?: {
+  beforeSend?: () => Promise<void>;
+  followUp?: (result: any) => { method: string; params: unknown };
+}) {
   const runtime = (name: string) => readFile(join(dir, "runtime", name), "utf8").then(s => s.trim());
   const token = await runtime("token");
   const socket = createConnection(await runtime("endpoint"));
@@ -46,9 +49,16 @@ export async function rpc(dir: string, method: string, params: unknown) {
         const end = 4 + pending.readUInt32LE();
         const frame = JSON.parse(pending.subarray(4, end).toString());
         pending = pending.subarray(end);
-        if (frame.id === "request") return frame;
+        if (frame.id === "request" && options?.followUp && !frame.error) {
+          // session.input must use the same control connection as session.attach.
+          const next = options.followUp(frame.result);
+          send("follow-up", next.method, next.params);
+          continue;
+        }
+        if (frame.id === "request" || frame.id === "follow-up") return frame;
         if (frame.id === "hello") {
           if (frame.error) throw new Error("daemon hello failed");
+          if (options?.beforeSend) await options.beforeSend();
           send("request", method, params);
         }
       }

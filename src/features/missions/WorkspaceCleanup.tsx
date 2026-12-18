@@ -7,7 +7,8 @@
  *   mission revision과 무관한 요청이라 mutateWithResync를 쓰지 않는다.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { cyclePanelTab } from "../../app/dialogFocus";
 import type { WorkspaceCleanupResult } from "../../generated/WorkspaceCleanupResult";
 import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import type { WorkspaceUsageResult } from "../../generated/WorkspaceUsageResult";
@@ -70,6 +71,7 @@ export function useWorkspaceUsage(missionId: string | null, enabled = true): Wor
 
 export interface WorkspaceCleanupProps {
   missionId: string;
+  missionLabel?: string;
   entry: WorkspaceUsageEntry | null;
   /** row: 목록 행(막힌 이유도 보인다) · suggest: 확정 뒤 제안(정리 가능할 때만). */
   variant: "row" | "suggest";
@@ -81,15 +83,46 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
   return <WorkspaceCleanupForMission key={props.missionId} {...props} />;
 }
 
+// 목록과 결과 화면에서 같은 작업을 정리할 수 있다. 화면을 옮겨도 진행 중인 요청은 유지한다.
+type CleanupEvent = { kind: "start" } | { kind: "done"; result: WorkspaceCleanupResult } | { kind: "failed"; cause: unknown };
+const cleaning = new Set<string>();
+const cleanupListeners = new Map<string, Set<(event: CleanupEvent) => void>>();
+
+function publishCleanup(id: string, event: CleanupEvent) {
+  if (event.kind === "start") cleaning.add(id);
+  else cleaning.delete(id);
+  cleanupListeners.get(id)?.forEach(listener => listener(event));
+}
+
 function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element | null {
   const { t } = useI18n();
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(() => cleaning.has(props.missionId));
   const [error, setError] = useState<MissionUiError | null>(null);
   const [result, setResult] = useState<WorkspaceCleanupResult | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const resultRef = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
+  const { missionId, onRefresh } = props;
+  useLayoutEffect(() => {
+    const listeners = cleanupListeners.get(missionId) ?? new Set<(event: CleanupEvent) => void>();
+    const receive = (event: CleanupEvent) => {
+      setBusy(event.kind === "start");
+      setConfirmOpen(false);
+      setError(event.kind === "failed" ? missionError(t, event.cause) : null);
+      if (event.kind === "done") {
+        setResult(event.result);
+        onRefresh?.();
+      }
+    };
+    listeners.add(receive);
+    cleanupListeners.set(missionId, listeners);
+    setBusy(cleaning.has(missionId));
+    return () => {
+      listeners.delete(receive);
+      if (!listeners.size) cleanupListeners.delete(missionId);
+    };
+  }, [missionId, onRefresh, t]);
   useLayoutEffect(() => {
     if (busy || !restoreFocus.current) return;
     restoreFocus.current = false;
@@ -103,8 +136,10 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
     trigger.current?.focus();
   };
   const titleId = `workspace-cleanup-title-${props.missionId}`;
+  const descriptionId = `workspace-cleanup-description-${props.missionId}`;
 
   const cleanup = async () => {
+    if (cleaning.has(missionId)) return;
     restoreFocus.current = true;
     setConfirmOpen(false);
     const client = getMissionClient();
@@ -112,22 +147,21 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
-    setBusy(true);
-    setError(null);
+    publishCleanup(missionId, { kind: "start" });
+    let result: WorkspaceCleanupResult;
     try {
-      const cleaned = await client.workspaceCleanup({ request_id: newRequestId(), mission_id: props.missionId });
-      setResult(cleaned);
-      props.onRefresh?.();
+      result = await client.workspaceCleanup({ request_id: newRequestId(), mission_id: missionId });
     } catch (cause) {
-      setError(missionError(t, cause));
-    } finally {
-      setBusy(false);
+      publishCleanup(missionId, { kind: "failed", cause });
+      return;
     }
+    publishCleanup(missionId, { kind: "done", result });
   };
 
   const errorNotice = error ? (
     <MissionErrorNotice
       error={withSupportedActions(error, ["resync", "retry"])}
+      actionContext={props.missionLabel}
       // 지우는 동작이라 다시 시도도 확인창부터 다시 받는다.
       onRetry={() => {
         setError(null);
@@ -142,7 +176,7 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
     />
   ) : null;
 
-  const summary = result ? (
+  const summary = useMemo(() => result ? (
     <div ref={resultRef} tabIndex={-1} data-testid="workspace-cleanup-result">
       {/* 결과 버리기의 완료 문구처럼 알린다 — 확인창이 닫힌 뒤 화면 낭독기에는 아무 소식이 없었다. */}
       <p className="mission-workspace-cleanup-done" role="status">
@@ -162,15 +196,22 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
         </div>
       ) : null}
     </div>
-  ) : null;
+  ) : null, [result, t]);
 
   const entry = props.entry;
-  if (entry !== null && workspaceCleanable(entry) && (!result || result.kept.length > 0)) {
+  const cleanable = workspaceCleanable(entry);
+  // 사용량 갱신으로 정리할 수 없게 된 작업은 다시 가능해져도 확인창을 자동으로 열지 않는다.
+  useLayoutEffect(() => {
+    if (confirmOpen && !cleanable) setConfirmOpen(false);
+  }, [confirmOpen, cleanable]);
+  if (entry !== null && cleanable && (!result || result.kept.length > 0)) {
     const actionLabel = result
       ? t("missions.workspaceCleanup.retryRemaining")
       : t(props.variant === "suggest" ? "missions.workspaceCleanup.suggest" : "missions.workspaceCleanup.action", {
           size: formatStorageSize(entry.bytes),
         });
+    const buttonLabel = busy ? t("missions.workspaceCleanup.running") : actionLabel;
+    const labelFor = (label: string) => props.missionLabel ? `${label} · ${props.missionLabel}` : undefined;
     return (
       <div className="mission-workspace-cleanup" data-testid="workspace-cleanup">
         {summary}
@@ -178,6 +219,7 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
           ref={trigger}
           type="button"
           className="mission-workspace-cleanup-button"
+          aria-label={labelFor(buttonLabel)}
           disabled={busy}
           onClick={() => {
             setError(null);
@@ -185,26 +227,32 @@ function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element |
           }}
           data-testid="workspace-cleanup-button"
         >
-          {busy ? t("missions.workspaceCleanup.running") : actionLabel}
+          {buttonLabel}
         </button>
         {confirmOpen ? (
           <div
             className="mission-inline-confirm mission-cleanup-confirm"
             role="alertdialog"
             aria-labelledby={titleId}
+            aria-describedby={descriptionId}
             data-testid="workspace-cleanup-confirm"
             onKeyDown={(event) => {
-              if (event.key !== "Escape" || event.defaultPrevented ||
-                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (event.key === "Tab") return cyclePanelTab(event);
+              if (event.key !== "Escape") return;
               event.preventDefault();
               event.stopPropagation();
               if (!event.repeat) dismiss();
             }}
           >
-            <h4 id={titleId}>{t("missions.workspaceCleanup.confirmTitle")}</h4>
-            <p>{t("missions.workspaceCleanup.confirmBody")}</p>
+            <h4 id={titleId}>
+              {t("missions.workspaceCleanup.confirmTitle")}
+              {props.missionLabel && <span className="mission-sr-only"> · {props.missionLabel}</span>}
+            </h4>
+            <p id={descriptionId}>{t("missions.workspaceCleanup.confirmBody")}</p>
             <div className="mission-cleanup-confirm-actions">
-              <button type="button" className="danger" onClick={() => void cleanup()} data-testid="workspace-cleanup-ok">
+              <button type="button" className="danger" aria-label={labelFor(t("missions.workspaceCleanup.confirmOk"))}
+                onClick={() => void cleanup()} data-testid="workspace-cleanup-ok">
                 {t("missions.workspaceCleanup.confirmOk")}
               </button>
               {/* 지우는 동작이라 열리면 안전한 쪽(취소)에 초점을 둔다. */}

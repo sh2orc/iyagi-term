@@ -12,6 +12,7 @@ import { ModalHost } from "./Modals";
 let host: HTMLDivElement;
 let root: Root;
 let input: HTMLInputElement;
+const focusedSelectionText = vi.fn<SessionController["focusedSelectionText"]>();
 const searchJournals = vi.fn<SessionController["searchJournals"]>();
 const searchFocused = vi.fn<SessionController["searchFocused"]>();
 const searchMatchRect = vi.fn<SessionController["searchMatchRect"]>();
@@ -28,7 +29,7 @@ beforeEach(() => {
   document.body.appendChild(host);
   root = createRoot(host);
   act(() => root.render(
-    <ControllerContext.Provider value={{ searchJournals, searchFocused, searchMatchRect, clearSearchHighlights } as unknown as SessionController}>
+    <ControllerContext.Provider value={{ focusedSelectionText, searchJournals, searchFocused, searchMatchRect, clearSearchHighlights } as unknown as SessionController}>
       <ModalHost platform="darwin" />
     </ControllerContext.Provider>,
   ));
@@ -41,6 +42,7 @@ afterEach(() => {
   host.remove();
   useWorkbenchStore.getState().closeModal();
   searchJournals.mockReset();
+  focusedSelectionText.mockReset();
   searchFocused.mockReset();
   searchMatchRect.mockReset();
   clearSearchHighlights.mockReset();
@@ -50,6 +52,11 @@ afterEach(() => {
 function scope(value: "journal" | "scrollback"): void {
   const radios = host.querySelectorAll<HTMLInputElement>('[name="search-scope"]');
   act(() => radios[value === "scrollback" ? 0 : 1].click());
+}
+
+function descriptions() {
+  return input.getAttribute("aria-describedby")!.split(" ")
+    .map(id => document.getElementById(id)?.textContent);
 }
 
 function edit(text: string): void {
@@ -75,6 +82,56 @@ function result(line: string): SessionSearchResult {
 }
 
 describe("터미널 기록 검색", () => {
+  it("기록 검색만 UTF-8 바이트 초과를 안내하고 앞뒤 공백을 뺀 256바이트는 허용한다", async () => {
+    const long = "한".repeat(86);
+    edit(long);
+    const button = host.querySelector<HTMLButtonElement>(".modal-actions button")!;
+    await act(async () => { enter(); button.click(); });
+    expect(searchJournals).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(true);
+    expect(input.value).toBe(long);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const message = t("search.journal.tooLong", { bytes: 258, limit: 256 });
+    expect(descriptions()).toContain(message);
+    expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toBe(message);
+
+    scope("scrollback");
+    expect(searchFocused.mock.calls.at(-1)?.[0]).toBe(long);
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    expect(descriptions()).not.toContain(message);
+    scope("journal");
+    expect(descriptions()).toContain(message);
+    const exact = "한".repeat(84) + "🙂";
+    edit(`  ${exact}  `);
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    expect(descriptions()).not.toContain(message);
+    expect(host.querySelector<HTMLButtonElement>(".modal-actions button")!.disabled).toBe(false);
+    await act(async () => enter());
+    expect(searchJournals).toHaveBeenCalledTimes(1);
+    expect(searchJournals).toHaveBeenCalledWith(exact);
+  });
+
+  it("결과가 나온 뒤에도 Enter를 누르고 있으면 기록을 다시 검색하지 않고 새 입력만 받는다", async () => {
+    searchJournals.mockResolvedValueOnce(result("build passed"));
+    edit("build");
+    await act(async () => enter());
+    expect(host.querySelector(".search-journal-line")?.textContent).toBe("build passed");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true }));
+    });
+    expect(searchJournals).toHaveBeenCalledTimes(1);
+    expect(host.querySelector(".search-journal-line")?.textContent).toBe("build passed");
+
+    const run = host.querySelector<HTMLButtonElement>(".modal-actions button")!;
+    const repeat = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+    run.dispatchEvent(repeat);
+    expect(repeat.defaultPrevented).toBe(true);
+
+    await act(async () => enter());
+    expect(searchJournals).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     { truncated: true, line: "", key: "search.journal.truncatedEmpty" },
     { truncated: true, line: "build passed", key: "search.journal.truncated" },
@@ -122,15 +179,14 @@ describe("터미널 기록 검색", () => {
 
   it("검색어의 라벨과 범위 안내를 연결하고 입력기 조합 중 Enter는 검색하지 않는다", () => {
     expect(host.querySelector<HTMLLabelElement>("#search-title label")?.htmlFor).toBe(input.id);
-    const hint = () => document.getElementById(input.getAttribute("aria-describedby")!)?.textContent;
-    expect(hint()).toBe(t("search.journal.hint"));
+    expect(descriptions()).toEqual([t("search.journal.hint")]);
     edit("검색");
     act(() => {
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true }));
     });
     expect(searchJournals).not.toHaveBeenCalled();
     scope("scrollback");
-    expect(hint()).toBe(t("search.hint"));
+    expect(descriptions()).toEqual([t("search.hint"), t("search.none")]);
   });
 
   it.each(["success", "failure"])("늦게 끝난 이전 검색(%s)이 최신 검색 결과를 덮지 않는다", async (outcome) => {
@@ -177,6 +233,22 @@ describe("터미널 기록 검색", () => {
     expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.journal.searching"));
     await act(async () => second.resolve(result("current output")));
     expect(host.querySelector(".search-journal-results")?.textContent).toContain("current output");
+  });
+
+  it("기록 검색어 앞뒤 공백만 바꾸면 대기 중인 요청과 완료된 결과를 유지한다", async () => {
+    const pending = pendingSearch();
+    edit("build");
+    enter();
+    edit("  build ");
+    expect(input.value).toBe("  build ");
+    enter();
+    expect(searchJournals.mock.calls).toEqual([["build"]]);
+    await act(async () => pending.resolve(result("build complete")));
+    expect(host.querySelector(".search-journal-results")?.textContent).toContain("build complete");
+    edit("build");
+    expect(host.querySelector(".search-journal-results")?.textContent).toContain("build complete");
+    edit("build failed");
+    expect(host.querySelector(".search-journal-results")).toBeNull();
   });
 
   it("빈 검색과 대기 중 중복 제출을 막고, 실패 후 같은 검색어로 다시 시도한다", async () => {
@@ -289,8 +361,6 @@ describe("찾기 옵션(대소문자 구분·정규식)", () => {
     expect(searchFocused).toHaveBeenLastCalledWith("fail(", "next", { caseSensitive: false, regex: true });
     expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.invalidRegex"));
     expect(input.getAttribute("aria-invalid")).toBe("true");
-    const descriptions = () => input.getAttribute("aria-describedby")!.split(" ")
-      .map(id => document.getElementById(id)?.textContent);
     expect(descriptions()).toEqual([t("search.hint"), t("search.invalidRegex")]);
     expect(document.getElementById(input.getAttribute("aria-errormessage")!)?.textContent).toBe(t("search.invalidRegex"));
     // 고친 식은 Enter 없이 바로 다시 찾아 본다 — 표시가 지워지고 결과가 바로 보인다.
@@ -315,6 +385,44 @@ describe("입력하면서 찾기", () => {
     }
   };
 
+  function reopenWithSelection(text: string): void {
+    act(() => useWorkbenchStore.getState().closeModal());
+    focusedSelectionText.mockClear().mockReturnValue(text);
+    act(() => useWorkbenchStore.getState().openModal({ kind: "search" }));
+    input = host.querySelector<HTMLInputElement>("#terminal-search-query")!;
+  }
+
+  it("선택한 한 줄을 덮어쓸 수 있게 채우고 Enter를 누를 때 처음 찾는다", () => {
+    scope("scrollback");
+    plainFlags();
+    const text = "오류 [E42] ";
+    reopenWithSelection(text);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe(text);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, text.length]);
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(searchJournals).not.toHaveBeenCalled();
+    enter();
+    expect(searchFocused.mock.calls).toEqual([[text, "next", plain]]);
+    edit("다른 오류");
+    expect(input.value).toBe("다른 오류");
+    expect(focusedSelectionText).toHaveBeenCalledTimes(1);
+  });
+
+  it("여러 줄, 공백, 긴 출력과 정규식 모드에서는 검색창을 비워 둔다", () => {
+    scope("scrollback");
+    plainFlags();
+    for (const text of ["a\nb", "a\rb", "   ", "x".repeat(513)]) {
+      reopenWithSelection(text);
+      expect(input.value).toBe("");
+    }
+    act(() => host.querySelectorAll<HTMLInputElement>('[role="group"] input[type="checkbox"]')[1].click());
+    reopenWithSelection("[error");
+    expect(input.value).toBe("");
+    expect(searchFocused).not.toHaveBeenCalled();
+    plainFlags();
+  });
+
   it("검색어를 지운 뒤 Enter와 이전·다음으로 결과 없음 안내가 다시 나타나지 않는다", () => {
     scope("scrollback");
     plainFlags();
@@ -333,6 +441,32 @@ describe("입력하면서 찾기", () => {
     edit(" ");
     expect(buttons.every(button => !button.disabled)).toBe(true);
     expect(searchFocused).toHaveBeenCalledWith(" ", "next", plain);
+  });
+
+  it("검색창에서 ↑↓로 이전·다음 일치를 찾고 조합과 선택에 쓰는 키는 그대로 둔다", () => {
+    scope("scrollback");
+    plainFlags();
+    input.focus();
+    const arrow = (key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+      act(() => { input.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(arrow("ArrowDown")).toBe(false);
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 3 });
+    edit("오류");
+    searchFocused.mockClear();
+    expect(arrow("ArrowUp", { shiftKey: true })).toBe(false);
+    expect(arrow("ArrowDown", { isComposing: true })).toBe(false);
+    expect(searchFocused).not.toHaveBeenCalled();
+
+    searchFocused.mockReturnValueOnce({ found: true, index: 3, count: 3 });
+    expect(arrow("ArrowUp")).toBe(true);
+    expect(status()).toBe(t("search.position", { index: 3, count: 3 }));
+    expect(arrow("ArrowDown")).toBe(true);
+    expect(status()).toBe(t("search.position", { index: 1, count: 3 }));
+    expect(searchFocused.mock.calls).toEqual([["오류", "previous", plain], ["오류", "next", plain]]);
+    expect(document.activeElement).toBe(input);
   });
 
   it("글자를 칠 때마다 바로 찾아 몇 개 중 몇 번째인지 알리고, Enter는 다음 일치로 간다", () => {
@@ -400,6 +534,37 @@ describe("입력하면서 찾기", () => {
     // Chromium: 그 뒤 같은 글자의 input이 한 번 더 온다 — 다음 일치로 넘어가지 않게 다시 찾지 않는다.
     edit("한글");
     expect(searchFocused).toHaveBeenCalledTimes(1);
+  });
+
+  it("조합 종료 뒤 확정 글자의 input이 도착해도 검색 안내와 강조를 유지한다", () => {
+    scope("scrollback");
+    plainFlags();
+    act(() => input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    edit("하");
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "한");
+      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "한" }));
+    });
+    clearSearchHighlights.mockClear();
+    edit("한");
+    expect(searchFocused.mock.calls).toEqual([["한", "next", plain]]);
+    expect(status()).toBe(t("search.none"));
+    expect(clearSearchHighlights).not.toHaveBeenCalled();
+  });
+
+  it("input에 조합 표시가 없어도 한글 확정 전에는 검색 결과를 갱신하지 않는다", () => {
+    scope("scrollback");
+    plainFlags();
+    act(() => input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    edit("ㅎ");
+    edit("한");
+    expect(searchFocused).not.toHaveBeenCalled();
+    expect(status()).toBe("");
+    act(() => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "한" })));
+    expect(searchFocused.mock.calls).toEqual([["한", "next", plain]]);
+    expect(status()).toBe(t("search.none"));
+    edit("한국");
+    expect(searchFocused).toHaveBeenLastCalledWith("한국", "next", plain);
   });
 
   it("한글 조합을 취소해 원래 검색어로 돌아오면 강조와 위치를 한 번만 복원한다", () => {

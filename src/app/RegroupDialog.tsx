@@ -46,12 +46,7 @@ export function RegroupDialog({ plan }: { plan: RegroupPlan }): JSX.Element {
   };
 
   return (
-    <div
-      className="regroup-dialog"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") closeModal();
-      }}
-    >
+    <div className="regroup-dialog">
       <h2 id="regroup-title">{t("regroup.title")}</h2>
       <p id="regroup-description" className="muted">{t("regroup.description")}</p>
       {!plan.changed ? (

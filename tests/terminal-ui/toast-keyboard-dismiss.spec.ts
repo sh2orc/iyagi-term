@@ -82,6 +82,24 @@ for (const input of ["마우스", "Space"] as const) {
   });
 }
 
+for (const key of ["Enter", "Space", "Escape"] as const) {
+  test(`토스트를 ${key}로 닫으면 이전에 사용하던 버튼으로 초점이 돌아간다`, async ({ page }) => {
+    await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+    const origin = page.getByTestId("new-tab-button");
+    await origin.focus();
+    await page.evaluate(async () => (await import("/src/store/workbenchStore.ts")).flashToast("작업 완료"));
+    const toast = page.locator(".toast");
+    await expect(toast).toHaveRole("status");
+    await expect(origin).toBeFocused();
+    const dismiss = toast.getByRole("button", { name: "작업 완료 — 알림 닫기" });
+    await dismiss.focus();
+    await page.keyboard.press(key);
+    await expect(toast).toHaveCount(0);
+    await expect(origin).toBeFocused({ timeout: 1000 });
+  });
+}
+
 for (const key of ["Enter", "Space"] as const) {
   test(`toast can be dismissed with ${key} without intercepting input elsewhere`, async ({ page }) => {
     await prepare(page);

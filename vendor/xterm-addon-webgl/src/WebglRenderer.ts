@@ -452,7 +452,8 @@ export class WebglRenderer extends Disposable implements IRenderer {
   }
 
   private _updateCursorBlink(): void {
-    if (this._coreService.decPrivateModes.cursorBlink ?? this._terminal.options.cursorBlink) {
+    // The app disables cursorBlink for reduced motion. DECSCUSR may opt out, but cannot override that preference.
+    if (this._terminal.options.cursorBlink && this._coreService.decPrivateModes.cursorBlink !== false) {
       this._cursorBlinkStateManager.value = new CursorBlinkStateManager(() => {
         this._requestRedrawCursor();
       }, this._coreBrowserService);
@@ -558,7 +559,6 @@ export class WebglRenderer extends Disposable implements IRenderer {
           }
         }
 
-        chars = cell.getChars();
         code = cell.getCode();
         i = ((y * terminal.cols) + x) * RENDER_MODEL_INDICIES_PER_CELL;
 
@@ -605,6 +605,8 @@ export class WebglRenderer extends Disposable implements IRenderer {
 
         modelUpdated = true;
 
+        // Repeated log lines often differ in just a few columns. Decode only changed cells.
+        chars = cell.getChars();
         // Flag combined chars with a bit mask so they're easily identifiable
         if (chars.length > 1) {
           code |= COMBINED_CHAR_BIT_MASK;

@@ -67,6 +67,7 @@ export class ScreenOutputDetector {
   private active = false;
   private checkTimer: unknown = null;
   private settleTimer: unknown = null;
+  private settleUntil = 0;
 
   constructor(
     private readonly signature: () => string | null,
@@ -112,11 +113,19 @@ export class ScreenOutputDetector {
   /** 가라앉기 창을 (다시) 연다. 창이 끝나면 그때 화면을 기준으로 삼는다. */
   private settle(): void {
     if (!this.active) return;
-    if (this.settleTimer !== null) this.timers.clearTimeout(this.settleTimer);
-    this.settleTimer = this.timers.setTimeout(() => {
+    // 연속 입력·드래그 동안에는 기한만 연장하고 기존 타이머가 깨어날 때 남은 시간을 예약한다.
+    this.settleUntil = performance.now() + SETTLE_MS;
+    if (this.settleTimer !== null) return;
+    const finish = () => {
+      const remaining = this.settleUntil - performance.now();
+      if (remaining > 0) {
+        this.settleTimer = this.timers.setTimeout(finish, Math.ceil(remaining));
+        return;
+      }
       this.settleTimer = null;
       if (this.active) this.baseline = this.read();
-    }, SETTLE_MS);
+    };
+    this.settleTimer = this.timers.setTimeout(finish, SETTLE_MS);
   }
 
   private check(): void {

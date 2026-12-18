@@ -108,7 +108,8 @@ export class AgentStartPool {
   private readonly clearTimer: (handle: unknown) => void;
 
   constructor(private readonly options: AgentStartPoolOptions) {
-    this.now = options.now ?? (() => Date.now());
+    // 시스템 시각을 조정해도 시작 간격과 대기 상한은 실제 경과 시간으로 계산한다.
+    this.now = options.now ?? (() => performance.now());
     this.setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   }

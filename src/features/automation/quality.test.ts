@@ -2,6 +2,24 @@ import { expect, it } from "vitest";
 import type { AutomationChangedPayload as Entry } from "../../generated/AutomationChangedPayload";
 import { mockQuality } from "../daemon/mockQuality";
 
+it("counts a suppressed AI proposal once per session even when its hold is reported twice", () => {
+  const held: Entry = {
+    rule_id: "rule", session_id: "s1", change: "held", reason_code: "ai-duplicate", at_ms: 4,
+    audit: { proposal_id: "held", submit: true, trigger: "manual" },
+  };
+  const audit = { proposal_id: "sent", submit: true, trigger: "manual" };
+  const rows = mockQuality([
+    { ...held, session_id: "s2", at_ms: 6 },
+    { ...held, at_ms: 5 },
+    held,
+    { ...held, audit, change: "fired", reason_code: null, at_ms: 3 },
+    { ...held, audit, change: "updated", reason_code: "approved", at_ms: 2 },
+    { ...held, audit, change: "paused", reason_code: "ai-approval", at_ms: 1 },
+  ]);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ proposed: 1, delivered: 1, duplicates: 2, suppressed: 2, score: 40 });
+});
+
 it("ranks rules using unique decisions, confirmed attempts and reported false positives", () => {
   const events: Entry[] = [];
   function record(rule: string, id: string, ...steps: string[]) {

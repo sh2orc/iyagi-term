@@ -63,3 +63,57 @@ test("페이지를 오간 뒤 초기화하면 첫 페이지의 검색 칸부터 
   await expect(panel).toContainText("140건 일치");
   await expect(search).not.toBeFocused();
 });
+
+test.describe("최근 기록 키보드 탐색", () => {
+  test.use({ hasTouch: false });
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 320, height: 667 }]) {
+    test(`${viewport.width}px에서 필터와 첫 기록을 오갈 때 초점 테두리가 잘리지 않는다`, async ({ page, browserName }) => {
+      await prepare(page);
+      await page.evaluate(() => {
+        const client = window.__mockDaemon!.client as MockDaemonClient;
+        client.seedAutomationRules([], Array.from({ length: 4 }, (_, i) => ({
+          rule_id: "r" + i, name: "빌드 " + i, session_id: "session-" + i,
+          change: "fired", event_id: "id-" + i, text: "build " + i, at_ms: 3000 - i,
+        })));
+      });
+      await page.locator(".automation-button").press("Enter");
+      const panel = page.locator(".automation-history-disclosure");
+      await panel.waitFor();
+      await page.setViewportSize(viewport);
+      await panel.locator(":scope > summary").press("Enter");
+      const first = panel.locator(".automation-history-row").first();
+      await expect(first).toBeVisible();
+      expect(await panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+      const path = await panel.locator("select:enabled, input:enabled, button:enabled, summary").filter({ visible: true }).all();
+      const end = first.getByRole("button", { name: /펼치기/ });
+      const steps = [];
+      for (const item of path) {
+        steps.push(item);
+        if (await item.and(end).count()) break;
+      }
+      for (const [key, targets] of [[tab, steps.slice(1)], ["Shift+" + tab, steps.slice(0, -1).reverse()]] as const) {
+        for (const target of targets) {
+          await page.keyboard.press(key);
+          await expect(target).toBeFocused();
+          await expect(target).toHaveAccessibleName(/.+/);
+          if (!await target.evaluate(el => el.matches("input"))) await expect(target).toHaveCSS("outline-style", "solid");
+          const gap = await target.evaluate(el => {
+            const style = getComputedStyle(el);
+            const ring = style.outlineStyle === "none" ? 0 : parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+            const rect = el.getBoundingClientRect();
+            let top = 0, bottom = innerHeight;
+            for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+              if (getComputedStyle(parent).overflowY === "visible") continue;
+              const box = parent.getBoundingClientRect();
+              top = Math.max(top, box.top);
+              bottom = Math.min(bottom, box.bottom);
+            }
+            return Math.min(rect.top - top, bottom - rect.bottom) - ring;
+          });
+          expect.soft(gap, key + " " + target).toBeGreaterThanOrEqual(-0.5);
+        }
+      }
+    });
+  }
+});

@@ -11,6 +11,8 @@ import {
   formatMessage,
   messagesSnapshot,
   resolveLanguage,
+  subscribeLanguage,
+  t,
   translate,
   useI18nStore,
 } from "./core";
@@ -27,6 +29,38 @@ import { scheduleSection } from "./sections/schedule";
 import { autoContinueSection } from "./sections/autoContinue";
 import { automationSection } from "./sections/automation";
 import { automationCatalog } from "./automationCatalog";
+import { catalog, packCatalog } from "./catalog";
+import { settingsPageCatalog } from "./settingsPageCatalog";
+import { missionSetupCatalog } from "./missionSetupCatalog";
+
+it("설정·미션 전용 문구를 분리해도 초기 화면의 공유 문구와 양쪽 언어의 전체 번역을 보존한다", () => {
+  const startup = packCatalog("startup");
+  const missionPage = packCatalog("missionPage");
+  const result = packCatalog("missionResult");
+  expect(startup.keys).toEqual(expect.arrayContaining([
+    "profile.leaveUnsaved", "profile.closeUnsaved", "profile.form.noProbe", "profile.error.programRequired",
+    "settings.shortcuts.action", "settings.item.codexFullAutonomy.label", "settings.zai.launch.keyMissing",
+    "missions.result.title", "missions.result.refresh", "missions.lead.decisionAnswer", "missions.decision.live", "missions.control.pause",
+    "missions.create.leaveWarning", "missions.create.restoreFailed", "missions.create.openSettings",
+    "missions.create.costInvalid", "missions.create.costCap", "missions.create.costCapNone", "missions.create.costCapSummary",
+    "missions.settings.manage", "missions.settings.probeStatus.verified", "missions.settings.probeStatus.failed",
+  ]));
+  expect(missionSetupCatalog.keys).toEqual(expect.arrayContaining([
+    "missions.create.goal", "missions.quickSetup.title", "missions.guide.recovery",
+  ]));
+  expect(missionPage.keys).toEqual(expect.arrayContaining(["missions.detail.noSelection", "missions.team.empty", "missions.result.runCount"]));
+  expect(settingsPageCatalog.keys).toEqual(expect.arrayContaining([
+    "profile.panel.title", "profile.importPreview", "profile.form.editTitle", "profile.form.envSecretNote",
+    "settings.item.missionModels.label", "missions.settings.rolesTitle", "missions.trust.local", "missions.provider.openai",
+  ]));
+  expect(startup.keys.length + settingsPageCatalog.keys.length + missionPage.keys.length + missionSetupCatalog.keys.length)
+    .toBe(catalog.keys.length + result.keys.length);
+  for (const lang of ["ko", "en"] as const) {
+    const entries = (part: typeof catalog) => part.keys.map((key, i) => [key, part[lang][i]]);
+    expect(Object.fromEntries([...entries(startup), ...entries(settingsPageCatalog), ...entries(missionPage), ...entries(missionSetupCatalog)]))
+      .toEqual(Object.fromEntries([...entries(catalog), ...entries(result)]));
+  }
+});
 
 describe("formatMessage", () => {
   it("substitutes {name} placeholders", () => {
@@ -96,6 +130,29 @@ describe("translate", () => {
 describe("detectLanguage", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("자동 모드에서 번역마다 시스템 언어를 다시 읽지 않고 언어 변경과 구독 해제를 반영한다", () => {
+    vi.stubGlobal("window", new EventTarget());
+    let locale = "ko-KR";
+    const languages = vi.fn(() => ["fr-FR", locale]);
+    vi.stubGlobal("navigator", { get languages() { return languages(); } });
+    const title = () => t("app.empty.title");
+    const changed = vi.fn(title);
+    const stop = subscribeLanguage(changed);
+    try {
+      for (let i = 0; i < 100; i++) expect(title()).toBe("빈 프로젝트");
+      expect(languages).toHaveBeenCalledTimes(1);
+      locale = "en-US";
+      window.dispatchEvent(new Event("languagechange"));
+      expect(changed).toHaveReturnedWith("Empty project");
+      expect(title()).toBe("Empty project");
+      expect(languages).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+    locale = "ko-KR";
+    expect(title()).toBe("빈 프로젝트");
+  });
+
   it("returns the default language when navigator is absent (node)", () => {
     expect(detectLanguage()).toBe(DEFAULT_LANGUAGE);
   });
@@ -158,7 +215,18 @@ describe("ko/en key parity (번역 누락 방지)", () => {
     }
   });
 
-  it.each(["ko", "en"] as const)("자동 입력 화면 로드 후 %s 사전의 모든 키와 값이 섹션 병합 결과와 일치한다", async lang => {
+  it("결과 탭 이름은 즉시 제공하고 실행 상세를 불러오면 결과 문구를 동기 조회한다", async () => {
+    expect(translate("ko", "missions.result.title")).toBe("결과");
+    expect(translate("ko", "missions.result.refresh")).toBe("갱신");
+    expect(translate("en", "missions.result.refresh")).toBe("Refresh");
+    expect(messagesSnapshot("ko")).not.toHaveProperty(["missions.result.runCount"]);
+    await import("../features/missions/RunDetail");
+    expect(translate("ko", "missions.result.runCount", { count: 3 })).toBe("실행 3건");
+    expect(translate("en", "missions.result.runCount", { count: 3 })).toBe("3 runs");
+  });
+
+  it.each(["ko", "en"] as const)("화면 로드 후 %s 사전의 모든 키와 값이 섹션 병합 결과와 일치한다", async lang => {
+    await import("../features/missions/ResultReview");
     await import("../features/automation/AutomationPagePlainTab");
     const expected = Object.assign({}, ...Object.values(sections).map(section => section[lang]));
     expect(messagesSnapshot(lang)).toEqual(expected);

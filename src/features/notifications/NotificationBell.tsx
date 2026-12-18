@@ -9,12 +9,13 @@
  *   패널 하단에 붙여넣기용 등록 조각을 제공한다.
  */
 
-import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { workloadHostId } from "../../store/workloadMemory";
-import { normalizeHostId } from "../bridge/hostKeys";
+import { normalizeHostId, scopedSessionKey } from "../bridge/hostKeys";
 import { ControllerContext } from "../../app/controllerContext";
 import { cyclePanelTab } from "../../app/dialogFocus";
 import { useSurfaceFocus } from "../../app/focusTerminal";
@@ -22,7 +23,7 @@ import { interventionKindKey, selectUnreadCount, useNotificationStore, type Noti
 import { listLeaves } from "../terminal/splitTree";
 import { openMissionTabAndSync } from "../missions/store";
 import { useMissionUiStore } from "../missions/uiStore";
-import { copyText } from "../missions/ResultImport";
+import { copyText } from "../copyText";
 import { missionNotificationKindKey } from "./missionNotifications";
 import { currentPlatform } from "../terminal/shortcuts";
 import { useController } from "../../app/controllerContext";
@@ -34,16 +35,65 @@ import { subscribeNow } from "../terminal/lastOutput";
 import { liveTerminals, terminalLabels } from "../automation/automationForm";
 import { RpcClientError } from "../daemon/client";
 
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
+
+type Announcement = { id: string; text: string; batch: object };
+
+/** 패널과 벨이 닫혀 있어도 새 알림만 전달한다. 상세 내용과 입력 초안은 읽지 않는다. */
+export function NotificationAnnouncements(): JSX.Element {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<Announcement[]>([]);
+  const [alert, setAlert] = useState<Announcement[]>([]);
+  // 같은 화면 갱신에 들어온 알림은 우선순위별로 모으고 이전 공지는 다시 읽지 않는다.
+  const batch = useRef({});
+  usePrePaintEffect(() => { batch.current = {}; }, [status, alert]);
+  usePrePaintEffect(() => useNotificationStore.subscribe(({ items }, prev) => {
+    if (items === prev.items) return;
+    const latest = items[0];
+    // 상한에서 새 알림이 이전 항목을 밀어내면 목록 길이는 그대로다.
+    if (items.length <= prev.items.length) {
+      const unread = new Set(items.filter(row => !row.acknowledged).map(row => row.id));
+      const keepUnread = (messages: Announcement[]) => messages.every(item => unread.has(item.id))
+        ? messages : messages.filter(item => unread.has(item.id));
+      setStatus(keepUnread);
+      setAlert(keepUnread);
+    }
+    // 삭제로 맨 앞에 올라온 기존 알림은 다시 읽지 않는다.
+    if (!latest || latest.restored || latest.acknowledged || latest.id === prev.items[0]?.id || items.length < prev.items.length) return;
+    // 예약·자동 입력·자동 계속·인계는 이미 토스트의 상태 영역에서 알린다.
+    if (latest.kind === "schedule" || latest.kind === "automation" ||
+        latest.kind === "auto-continue" || latest.kind === "handoff") return;
+    // 데몬 보고에는 로컬도 hostId가 있다. 화면에서 생성한 디스크 급감만 토스트에 맡긴다.
+    if (latest.kind === "intervention" && latest.hostId === undefined &&
+        latest.notificationType === "disk_drain" && /^disk-drain:\d+$/.test(latest.id)) return;
+    const message = { id: latest.id, text: `${t(notificationKindKey(latest))} · ${latest.title}`, batch: batch.current };
+    const append = (messages: Announcement[]) => messages[0]?.batch === message.batch ? [...messages, message] : [message];
+    if (latest.kind === "mission" && (latest.missionEvent === "failed" || latest.missionEvent === "deliveryFailed")) {
+      setAlert(append);
+    } else setStatus(append);
+  }), [t]);
+  const message = (items: Announcement[]) => items.map((item, index) =>
+    <span key={item.id}>{index ? ". " : ""}{item.text}</span>);
+  return (
+    <div className="notif-announcements">
+      <div role="status" aria-atomic="true">{message(status)}</div>
+      <div role="alert" aria-atomic="true">{message(alert)}</div>
+    </div>
+  );
+}
+
 export function NotificationBell(): JSX.Element | null {
   const { t } = useI18n();
   // 열림 상태는 스토어에 있다 — 메뉴 막대의 "알림"(04-ui §3-2)도 같은 패널을 연다.
   const open = useNotificationStore((s) => s.panelOpen);
   const setPanelOpen = useNotificationStore((s) => s.setPanelOpen);
   const items = useNotificationStore((s) => s.items);
+  const historyStatus = useNotificationStore((s) => s.history?.status);
   const controller = useController();
   const panelId = useId();
   const bellRef = useRef<HTMLButtonElement>(null);
   const unread = selectUnreadCount(items);
+  const saveFailed = useNotificationStore(s => !!s.pendingRead);
   // 상단의 다른 아이콘 단추처럼 툴팁을 띄우고, aria-label이 가리던 배지 숫자를 이름에 담는다(AutomationBadge의 "이름 · 덧말").
   const label = unread > 0 ? `${t("notifications.bell")} · ${unread}` : t("notifications.bell");
   // 패널이 닫히면(항목을 고르거나 벨을 다시 눌러) 눌렀던 단추가 사라져 초점이 body로 떨어진다 —
@@ -53,6 +103,21 @@ export function NotificationBell(): JSX.Element | null {
   // 바깥(터미널 포함)을 누르면 닫는다 — 구독 사용량 패널과 같은 규칙. 예전에는 벨을 다시 누르거나 항목을
   // 골라야만 닫혀 터미널을 가린 채 남았다. capture: xterm이 mousedown을 삼켜도 먼저 닫는다.
   const rootRef = useRef<HTMLDivElement>(null);
+  // 화면 확대 시 vw/vh는 확대 전 크기로 남을 수 있어 패널이 열려 있는 동안 실제 표시 영역을 잰다.
+  usePrePaintEffect(() => {
+    const root = rootRef.current;
+    const area = root?.closest<HTMLElement>(".workbench");
+    if (!open || !root || !area) return;
+    const update = () => {
+      if (area.offsetWidth) {
+        root.style.setProperty("--notif-zoom", String(area.getBoundingClientRect().width / area.offsetWidth));
+      }
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(area);
+    return () => observer.disconnect();
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const onPointer = (event: MouseEvent) => {
@@ -64,6 +129,8 @@ export function NotificationBell(): JSX.Element | null {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.target !== document.body) return;
       if (useWorkbenchStore.getState().modal !== null) return;
+      event.preventDefault();
+      event.stopPropagation();
       setPanelOpen(false);
     };
     window.addEventListener("mousedown", onPointer, true);
@@ -73,14 +140,45 @@ export function NotificationBell(): JSX.Element | null {
       document.removeEventListener("keydown", onKey);
     };
   }, [open, setPanelOpen]);
+  // 패널은 닫을 때 사라지므로 요청은 벨에서 유지한다. 같은 렌더 안의 연속 클릭도 막는다.
+  const pendingDraft = useRef<{ id: string } | null>(null);
+  const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
+  const regenerateDraft = async (item: NotificationItem): Promise<void> => {
+    if (!item.automationRuleId || !item.sessionId || pendingDraft.current) return;
+    const request = { id: item.id };
+    pendingDraft.current = request;
+    setRegeneratingId(item.id);
+    try {
+      await controller.regenerateAutomationDraft(item.automationRuleId, item.sessionId);
+      if (pendingDraft.current === request) controller.toast(t("automation.draft.regenerateRequested"));
+    } catch (error) {
+      if (pendingDraft.current === request) controller.toast(regenerateErrorText(error, t));
+    } finally {
+      if (pendingDraft.current === request) {
+        pendingDraft.current = null;
+        setRegeneratingId(null);
+      }
+    }
+  };
   // 여는 순간 다 읽음 처리되므로(setPanelOpen — 배지·Dock 수) 패널이 "새 알림" 표시를 한 번도 보여 주지 못했다 — 열리는
   // 그 변화에서 아직 안 읽었던 항목을 기억해 패널이 열려 있는 동안 표시한다. 스토어 구독이라 메뉴로 열어도 같다.
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => useNotificationStore.subscribe((state, prev) => {
+    // 새 초안이 이전 알림을 대체하면 늦은 응답은 안내나 새 요청의 잠금을 바꿀 수 없다.
+    const pending = pendingDraft.current;
+    if (pending && !state.items.some(item => item.id === pending.id)) {
+      pendingDraft.current = null;
+      setRegeneratingId(null);
+    }
     if (!state.items.length && prev.items.length) setFresh(new Set());
     else if (state.panelOpen && !prev.panelOpen) setFresh(new Set(state.items.filter((item) => !item.acknowledged).map((item) => item.id)));
+    // 상한에서 새 알림이 들어오면 목록 길이가 그대로여도 밀려난 ID는 잊는다.
+    else if (state.items.length < prev.items.length ||
+      (state.items.length === prev.items.length && state.items[0]?.id !== prev.items[0]?.id)) {
+      setFresh(current => new Set(state.items.filter(item => current.has(item.id)).map(item => item.id)));
+    }
   }), []);
-  if (items.length === 0 && !open) return null;
+  if (items.length === 0 && !open && historyStatus !== "failed" && !saveFailed) return null;
 
   return (
     <div
@@ -123,6 +221,9 @@ export function NotificationBell(): JSX.Element | null {
         aria-haspopup="dialog"
         aria-controls={open ? panelId : undefined}
         aria-expanded={open}
+        onKeyDown={event => {
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+        }}
         // 열면 전부 읽음 처리하고 데스크톱 알림 권한을 묻는다(setPanelOpen) — 벨 클릭은 명시적 상호작용이다.
         onClick={() => setPanelOpen(!open)}
         // 마우스로 눌러도 초점을 가져가지 않는다(pane 배지와 같은 규칙) — 패널을 열고 닫은 뒤에도
@@ -137,7 +238,8 @@ export function NotificationBell(): JSX.Element | null {
         {/* 배지는 99+까지 — 저장소가 100개에서 잘라 100은 "그 이상"이다. 정확한 수는 이름·툴팁(label)에 있어 배지는 읽지 않는다. */}
         {unread > 0 ? <span className="notif-count" aria-hidden="true">{unread > 99 ? "99+" : unread}</span> : null}
       </button>
-      {open ? <NotificationPanel id={panelId} fresh={fresh} onClose={() => setPanelOpen(false)} /> : null}
+      {open ? <NotificationPanel id={panelId} fresh={fresh} regeneratingId={regeneratingId}
+        regenerateDraft={regenerateDraft} onClose={() => setPanelOpen(false)} /> : null}
     </div>
   );
 }
@@ -152,14 +254,18 @@ function regenerateErrorText(error: unknown, t: ReturnType<typeof useI18n>["t"])
   return t("automation.error.request", { message: error instanceof Error ? error.message : String(error) });
 }
 
-// 오늘이면 지금처럼 시각만, 아니면 날짜를 붙인다(올해면 "12월 7일 오후 11:59", 다른 해면 연도까지) — 오래 켜 둔 앱에서
-// 어제 알림이 한 시간 전 알림과 똑같은 "오전 12:59:00"으로 보였다. missions/errors.ts의 한도 시각과 같은 규칙.
-function noticeTime(at: string, language: string, today: string): string {
-  const date = new Date(at);
-  return date.toDateString() === today
+// 새 알림이 맨 앞에 들어와도 기존 행은 날짜나 언어가 바뀔 때만 시각을 다시 표시한다.
+const NoticeTime = memo(function NoticeTime({ item, language, today }: {
+  item: NotificationItem;
+  language: string;
+  today: string;
+}) {
+  const date = new Date(item.at);
+  const text = date.toDateString() === today
     ? date.toLocaleTimeString(language)
     : endTimeText(date.getTime(), Date.now(), language);
-}
+  return <span className="notif-at">{text}</span>;
+});
 
 // 펼친 상세 내용을 패널 스크롤 안으로 — 아래쪽 항목은 글이 10%쯤만 보였다(복사 실패로 골라 둔 초안도). 모듈 함수라 ref가
 // 안정적이어서 펼칠 때 한 번만 부르고, 다시 그릴 때 사람이 옮긴 스크롤을 되돌리지 않는다. jsdom에는 scrollIntoView가 없다.
@@ -168,23 +274,46 @@ function revealDetail(el: HTMLElement | null): void {
   el?.closest(".notif-detail")?.scrollIntoView?.({ block: "nearest" });
 }
 
-function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onClose: () => void }): JSX.Element {
+function NotificationPanel(props: {
+  id: string;
+  fresh: ReadonlySet<string>;
+  onClose: () => void;
+  regeneratingId: string | null;
+  regenerateDraft: (item: NotificationItem) => Promise<void>;
+}): JSX.Element {
   const { t, language } = useI18n();
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const toggleDetail = (item: NotificationItem) => {
+    const opening = expandedId !== item.id;
+    setExpandedId(opening ? item.id : null);
+    if (opening && !item.acknowledged) useNotificationStore.getState().acknowledge(item.id);
+  };
+  const detailToggleProps = (item: NotificationItem) => ({
+    "aria-expanded": expandedId === item.id,
+    "aria-controls": expandedId === item.id ? props.id + "-detail" : undefined,
+    onClick: () => toggleDetail(item),
+    onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === "Enter" && event.repeat) event.preventDefault();
+    },
+  });
   const [reviewedDraft, setReviewedDraft] = useState<{ id: string; text: string | undefined; stale: boolean; revision: number } | null>(null);
-  // 메뉴로 지운 직후 같은 ID가 다시 들어와도 이전 알림의 검토를 이어받지 않는다.
+  // 삭제나 목록 상한으로 사라진 알림의 펼침·검토 상태를 같은 ID의 새 알림에 넘기지 않는다.
   useEffect(() => useNotificationStore.subscribe((state, prev) => {
-    if (state.items.length || !prev.items.length) return;
-    setExpandedId(null);
-    setReviewedDraft(null);
+    if (state.items === prev.items || state.items.length > prev.items.length) return;
+    setExpandedId(id => id !== null && state.items.some(item => item.id === id) ? id : null);
+    setReviewedDraft(draft => draft && state.items.some(item => item.id === draft.id) ? draft : null);
   }), []);
-  const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
+  const { regeneratingId, regenerateDraft } = props;
   const items = useNotificationStore((s) => s.items);
+  const clearPointer = useRef<NotificationItem[] | null>(null);
+  const clearSpace = useRef<NotificationItem[] | null>(null);
+  const historyStatus = useNotificationStore((s) => s.history?.status);
   const today = new Date().toDateString();
-  const times = useMemo(() => items.map(item => noticeTime(item.at, language, today)), [items, language, today]);
   // 초점이 있던 항목의 단추가 사라지면(재생성 성공으로 단추가 빠짐, 같은 규칙·터미널의 새 초안이 알림을 새 id로 대신함)
   // 초점이 body로 떨어져 Esc·화살표가 패널에 닿지 않았다 — 같은 항목, 없으면 그 새 초안, 그것도 없으면 같은 자리의
   // 항목으로 옮긴다(동작 단추에 있었으면 마지막 동작 단추 = 복사). 사람이 초점을 옮긴 것(단추가 남아 있음)은 두고 간다.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const saveFailed = useNotificationStore(s => !!s.pendingRead);
   const listRef = useRef<HTMLUListElement>(null);
   const focusedRow = useRef<{ el: Element; item: NotificationItem; index: number } | null>(null);
   useEffect(() => {
@@ -192,6 +321,11 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     const active = document.activeElement;
     if (!last || last.el.isConnected || (active && active !== document.body && active.isConnected)) return;
     focusedRow.current = null;
+    // 메뉴에서 모두 지우면 다음 항목이 없다. 패널에서 Esc와 Tab을 계속 받는다.
+    if (!items.length) {
+      panelRef.current?.focus();
+      return;
+    }
     let index = items.findIndex((item) => item.id === last.item.id);
     if (index < 0 && last.item.draftText) {
       index = items.findIndex((item) => item.draftText
@@ -203,18 +337,25 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     const onAction = last.el.classList.contains("notif-action") && actions.length > 0;
     (onAction ? actions[actions.length - 1] : row?.querySelector<HTMLElement>(":scope > button"))?.focus();
   });
-  const rules = useAutomationStore((s) => s.rules);
-  // 터미널 이름이 필요한 알림이 있을 때만 창 변경을 구독한다.
-  const hasDraft = items.some(item => item.draftText !== undefined && item.sessionId !== null);
+  // 초안이 있을 때만 규칙 상태와 대상 터미널 이름의 변경을 반영한다.
+  const draftSessions = useMemo(() => items.flatMap(item =>
+    item.draftText !== undefined && item.sessionId !== null ? [{ sessionId: item.sessionId, hostId: item.hostId }] : []
+  ), [items]);
+  const hasDraft = draftSessions.length > 0;
+  const rules = useAutomationStore((s) => hasDraft ? s.rules : null);
   const tabs = useWorkbenchStore((s) => hasDraft ? s.tabs : null);
   const panes = useWorkbenchStore((s) => hasDraft ? s.panes : null);
-  const targetLabels = useMemo(() => tabs && panes ? terminalLabels(liveTerminals(tabs, panes)) : null, [tabs, panes]);
-  // 마지막 출력 시각은 고빈도 구독 없이 읽고, 패널이 열린 동안 공유 틱으로 신선도를 다시 계산한다.
-  // 초안이 없으면 날짜가 바뀔 때만 시각 표시를 갱신한다.
-  const [, refresh] = useState(0);
-  useEffect(() => subscribeNow(() => {
-    if (hasDraft || new Date().toDateString() !== today) refresh(tick => tick + 1);
-  }), [hasDraft, today]);
+  const targetLabels = useMemo(() => tabs && panes ? terminalLabels(liveTerminals(tabs, panes).map(terminal => ({
+    ...terminal,
+    sessionId: scopedSessionKey(panes[terminal.leafId]?.hostId, terminal.sessionId),
+  }))) : null, [tabs, panes]);
+  // 공유 틱마다 날짜나 초안 대상의 출력 순번이 바뀐 경우에만 목록을 다시 그린다.
+  const snapshot = () => {
+    let value = new Date().toDateString();
+    for (const { sessionId, hostId } of draftSessions) value += ":" + sessionOutputRevision(sessionId, hostId);
+    return value;
+  };
+  useSyncExternalStore(subscribeNow, snapshot, snapshot);
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const focusPane = useWorkbenchStore((s) => s.focusPane);
   const controller = useController();
@@ -233,7 +374,7 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     }
     // 자동 입력 알림 가운데 갈 터미널이 없는 것(규칙이 끝난·대상 터미널이 닫힌 알림)은
     // 규칙과 기록이 있는 자동 입력 화면으로 간다 — 눌러도 아무 일이 없는 항목이 되지 않게.
-    if (item.kind === "automation" && !sessionPane(item.sessionId)) {
+    if (item.kind === "automation" && !sessionPane(item)) {
       useNotificationStore.getState().acknowledge(item.id);
       useWorkbenchStore.getState().openAutomation();
       props.onClose();
@@ -242,16 +383,19 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     focusSession(item);
   };
 
-  const sessionPane = (sessionId: string | null, hostId?: string) =>
-    sessionId === null
+  const sessionPane = (item: NotificationItem) => {
+    const hostId = item.kind === "resource" || item.kind === "workload-finished" || item.draftText !== undefined
+      ? normalizeHostId(item.hostId) : item.hostId;
+    return item.sessionId === null
       ? undefined
       : Object.values(useWorkbenchStore.getState().panes).find(
-        (p) => p.sessionId === sessionId && (hostId === undefined || normalizeHostId(p.hostId) === hostId) && p.phase !== "exited" && p.phase !== "failed",
+        (p) => p.sessionId === item.sessionId && (hostId === undefined || normalizeHostId(p.hostId) === hostId) && p.phase !== "exited" && p.phase !== "failed",
       );
+  };
 
   const focusSession = (item: NotificationItem): void => {
     const state = useWorkbenchStore.getState();
-    const pane = sessionPane(item.sessionId, item.kind === "resource" || item.kind === "workload-finished" ? normalizeHostId(item.hostId) : undefined);
+    const pane = sessionPane(item);
     if (!pane) {
       // 세션이 없는 알림은 애초에 갈 터미널이 없다 — 상세 내용은 자리에서 읽는다.
       if (item.sessionId === null) return;
@@ -271,14 +415,14 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
   };
 
   // 초안은 사람이 보낸다 — 글만 복사해 그 터미널로 데려가면 붙여넣고 보내기만 남는다.
-  const draftContext = (item: NotificationItem) => {
-    const rule = rules.find((candidate) => candidate.rule_id === item.automationRuleId);
+  const draftContext = (item: NotificationItem, currentRules = rules) => {
+    const rule = currentRules?.find((candidate) => candidate.rule_id === item.automationRuleId);
     const target = rule?.targets.find((candidate) => candidate.session_id === item.sessionId);
     return { rule, target };
   };
-  const draftStale = (item: NotificationItem): boolean =>
+  const draftStale = (item: NotificationItem, currentRules = rules): boolean =>
     item.draftText !== undefined && item.sessionId !== null
-      && isAutomationDraftStale(item.sessionId, Date.parse(item.at), draftContext(item).target, item.hostId);
+      && isAutomationDraftStale(item.sessionId, Date.parse(item.at), draftContext(item, currentRules).target, item.hostId);
   const canRegenerate = (item: NotificationItem): boolean => {
     const { rule, target } = draftContext(item);
     // 데몬이 받아 주는 조건(draft_stale)만 본다 — 이 창의 출력(창 크기를 바꾼 뒤의 다시 그리기 등 데몬이 세지 않는 것)만으로
@@ -286,7 +430,10 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     return target?.draft_stale === true && rule?.status === "active" && rule.spec.writer != null
       && target?.phase === "paused" && target.reason_code === "cli-draft" && target.in_flight !== true;
   };
+  const pendingCopies = useRef(new Set<string>());
+  const [copying, setCopying] = useState<ReadonlySet<string>>(() => new Set());
   const draftCopyKey = (item: NotificationItem): string => {
+    if (copying.has(item.id)) return "notifications.action.copyingDraft";
     const stale = draftStale(item);
     const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale
       && reviewedDraft.revision === (item.sessionId === null ? 0 : sessionOutputRevision(item.sessionId, item.hostId));
@@ -297,26 +444,14 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
     return "notifications.action.copyDraft";
   };
   const draftActionLabel = (action: string, item: NotificationItem): string => {
-    const terminal = item.sessionId === null ? null : targetLabels?.get(item.sessionId) ?? item.sessionId;
+    const terminal = item.sessionId === null ? null : targetLabels?.get(scopedSessionKey(item.hostId, item.sessionId)) ?? item.sessionId;
     return t("automation.draft.actionFor", {
       action,
       target: terminal === null ? item.title : `${item.title} · ${terminal}`,
     });
   };
-  const regenerateDraft = async (item: NotificationItem): Promise<void> => {
-    if (!item.automationRuleId || !item.sessionId || regeneratingId !== null) return;
-    setRegeneratingId(item.id);
-    try {
-      await controller.regenerateAutomationDraft(item.automationRuleId, item.sessionId);
-      controller.toast(t("automation.draft.regenerateRequested"));
-    } catch (error) {
-      controller.toast(regenerateErrorText(error, t));
-    } finally {
-      setRegeneratingId(null);
-    }
-  };
-
   const copyDraft = async (item: NotificationItem, row: Element | null): Promise<void> => {
+    if (pendingCopies.current.has(item.id)) return;
     const stale = draftStale(item);
     const revision = item.sessionId === null ? 0 : sessionOutputRevision(item.sessionId, item.hostId);
     const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale
@@ -326,7 +461,24 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
       setExpandedId(item.id);
       return;
     }
-    if (!(await copyText(item.draftText ?? ""))) {
+    pendingCopies.current.add(item.id);
+    setCopying(new Set(pendingCopies.current));
+    const copied = await copyText(item.draftText ?? "").finally(() => {
+      pendingCopies.current.delete(item.id);
+      setCopying(new Set(pendingCopies.current));
+    });
+    // 클립보드 권한을 기다리는 동안 초안이 교체되거나 대상 화면이 바뀔 수 있다.
+    const notifications = useNotificationStore.getState();
+    const current = notifications.items.find(candidate => candidate.id === item.id);
+    if (!current || current.draftText !== item.draftText || current.sessionId !== item.sessionId ||
+        current.hostId !== item.hostId || current.automationRuleId !== item.automationRuleId ||
+        (item.sessionId !== null && sessionOutputRevision(item.sessionId, item.hostId) !== revision) ||
+        draftStale(current, useAutomationStore.getState().rules) !== stale) {
+      controller.toast(t(copied ? "notifications.draft.copiedChanged" : "automation.error.rejected.automation_draft_changed"));
+      return;
+    }
+    if (!notifications.panelOpen || !row?.isConnected) return;
+    if (!copied) {
       // 패널은 열어 두고 그 항목의 상세 내용을 펼친다 — 알림이 "펼쳐 글을 직접 고르세요"라고 하는데 접힌 채였다.
       flushSync(() => setExpandedId(item.id));
       // 펼쳐도 글은 "이유: 글 ⏎ (끝에 Enter)" 사이에 끼어 끌어서 골라야 했다 — 글만 골라 두면 ⌘C로 끝난다.
@@ -344,41 +496,125 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
       return;
     }
     useNotificationStore.getState().acknowledge(item.id);
-    const hasTarget = sessionPane(item.sessionId) !== undefined;
+    const hasTarget = sessionPane(item) !== undefined;
     if (hasTarget) focusSession(item);
     controller.toast(t(hasTarget || item.sessionId === null ? "notifications.draft.copied" : "notifications.draft.copiedClosed"));
   };
 
+  const empty = items.length === 0 && !historyStatus;
   return (
-    <div id={props.id} className="notif-panel" role="dialog" aria-labelledby={props.id + "-title"} aria-keyshortcuts="Escape">
+    <div ref={panelRef} tabIndex={-1} id={props.id} className="notif-panel" role="dialog"
+      aria-labelledby={props.id + "-title"} aria-keyshortcuts="Escape">
       <div className="notif-header">
         <strong id={props.id + "-title"}>{t("notifications.panel")}</strong>
         <button
           type="button"
           className="notif-clear"
-          onClick={() => useNotificationStore.getState().clear()}
+          // 마지막 알림을 지운 뒤에도 키보드 초점은 이 버튼에 남긴다.
+          aria-disabled={items.length === 0 || undefined}
+          onPointerDown={event => { if (event.button === 0) clearPointer.current = items; }}
+          onPointerCancel={() => { clearPointer.current = null; }}
+          onBlur={() => { clearSpace.current = null; }}
+          onKeyDown={event => {
+            if (event.key === " " && !event.repeat) clearSpace.current = items;
+            if (event.key === "Enter" && event.repeat) event.preventDefault();
+          }}
+          onClick={event => {
+            // 누르고 있는 동안 새로 도착한 알림까지 지우지 않는다.
+            const press = event.detail > 0 ? clearPointer : clearSpace;
+            const start = press.current ?? items;
+            press.current = null;
+            const store = useNotificationStore.getState();
+            if (start.length > 0 && start === store.items) store.clear();
+          }}
         >
           {t("notifications.clear")}
         </button>
       </div>
-      {items.length === 0 ? (
-        <p className="muted">{t("notifications.empty")}</p>
-      ) : (
+      {saveFailed && (
+        <div>
+          <p role="alert">{t("notifications.readSaveFailed")}</p>
+          <button type="button" onClick={() => {
+            useNotificationStore.getState().retryReadSave();
+            if (!useNotificationStore.getState().pendingRead) panelRef.current?.focus();
+          }}>{t("notifications.readSaveRetry")}</button>
+        </div>
+      )}
+      {historyStatus === "loading" && <p role="status">{t("notifications.historyLoading")}</p>}
+      {historyStatus === "failed" && (
+        <div>
+          <p role="alert">{t("notifications.historyFailed")}</p>
+          <button type="button" onClick={() => {
+            panelRef.current?.focus();
+            void controller.restoreInterventionHistory();
+          }}>
+            {t("notifications.historyRetry")}
+          </button>
+        </div>
+      )}
+      <p className={empty ? "muted" : "notif-announcements"} aria-live="polite">
+        {empty && t("notifications.empty")}
+      </p>
+      {items.length > 0 && (
         <ul className="notif-list" ref={listRef}>
-          {items.map((item, index) => (
-            <li
+          {items.map((item, index) => {
+            const isNew = !item.acknowledged || props.fresh.has(item.id);
+            const hasDetail = !!item.detail?.trim();
+            const dismiss = () => {
+              // 초점을 받은 뒤 새 알림이 앞에 추가됐을 수 있어 삭제 직전 위치를 쓴다.
+              if (focusedRow.current?.item.id === item.id) focusedRow.current.index = index;
+              if (expandedId === item.id) setExpandedId(null);
+              if (reviewedDraft?.id === item.id) setReviewedDraft(null);
+              useNotificationStore.getState().remove(item.id);
+            };
+            return <li
               key={item.id}
+              aria-keyshortcuts={hasDetail ? "ArrowRight ArrowLeft Delete" : "Delete"}
+              onKeyDown={event => {
+                if (event.defaultPrevented || event.nativeEvent.isComposing ||
+                    event.nativeEvent.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                if (hasDetail && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+                  const opening = event.key === "ArrowRight";
+                  const expanded = expandedId === item.id;
+                  if (!opening && !expanded) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.repeat) return;
+                  if (opening !== expanded) toggleDetail(item);
+                  event.currentTarget.querySelector<HTMLButtonElement>(
+                    opening ? ".notif-detail button" : ":scope > button",
+                  )?.focus();
+                  return;
+                }
+                if (event.key !== "Delete") return;
+                event.preventDefault();
+                event.stopPropagation();
+                // 다음 항목으로 초점이 넘어간 뒤에도 누르고 있던 키로 연달아 지우지 않는다.
+                if (event.repeat) return;
+                dismiss();
+              }}
               onFocus={(e) => { focusedRow.current = { el: e.target, item, index }; }}
-              className={`notif-item${item.acknowledged && !props.fresh.has(item.id) ? "" : " unread"}`}
+              className={`notif-item${isNew ? " unread" : ""}`}
             >
-              <button type="button" onClick={() => openItem(item)} title={item.detail ?? undefined}>
+              <button type="button" title={item.detail ?? undefined}
+                {...(item.kind === "resource" && item.sessionId === null && hasDetail
+                  ? detailToggleProps(item)
+                  : { onClick: () => openItem(item) })}>
+                {isNew && <span className="notif-announcements">{t("notifications.newItem")}</span>}
                 <span className="notif-kind">
                   {t(notificationKindKey(item))}
                 </span>
                 {/* 두 줄을 넘는 제목은 잘린다(workbench.css) — 마우스로도 전부 읽게 툴팁. 화면 낭독은 단추 내용으로 이미 전부 읽는다. */}
                 <span className="notif-title" title={item.title}>{item.title}</span>
-                <span className="notif-at">{times[index]}</span>
+                <NoticeTime item={item} language={language} today={today} />
               </button>
+              {/* 키보드에서는 항목 어디서나 Delete를 쓸 수 있어 Tab 순서는 유지한다. */}
+              <span className="notif-dismiss-slot">
+                <button type="button" className="notif-dismiss" tabIndex={-1}
+                  title={t("notifications.dismiss", { title: item.title })}
+                  aria-label={t("notifications.dismiss", { title: item.title })}
+                  onClick={dismiss}>×</button>
+              </span>
               {/* quota 재개 포기(stale): pane이 살아 있을 때만 그 터미널로 데려간다 — Enter는 사람이 친다
                   (그새 AI CLI가 끝났으면 셸이 받는다). */}
               {item.notificationType === "quota_auto_resume_stale" && item.sessionId !== null ? (
@@ -390,7 +626,10 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
                     onClick={(e) => {
                       e.stopPropagation();
                       useNotificationStore.getState().acknowledge(item.id);
-                      controller.focusAgentToResume(item.sessionId ?? "");
+                      if (!controller.focusAgentToResume(item.sessionId ?? "")) {
+                        controller.toast(t("notifications.paneClosed"));
+                        return;
+                      }
                       props.onClose();
                     }}
                   >
@@ -418,6 +657,8 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
                     type="button"
                     className="notif-action"
                     aria-label={draftActionLabel(t(draftCopyKey(item)), item)}
+                    aria-busy={copying.has(item.id) || undefined}
+                    aria-disabled={copying.has(item.id) || undefined}
                     onClick={(e) => {
                       e.stopPropagation();
                       // 더블클릭의 두 번째 클릭(detail 2)은 검토로 바뀐 이 단추에 떨어져 위험 안내를 보기 전에 복사했다. 키보드는 detail 0.
@@ -438,24 +679,25 @@ function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onCl
                 && automationDraftNeedsReview(item.draftText) ? (
                 <p role="note">{t("notifications.draft.riskWarning")}</p>
               ) : null}
-              {item.detail?.trim() ? (
+              {hasDetail ? (
                 <div className="notif-detail">
                   <button
                     type="button"
-                    aria-expanded={expandedId === item.id}
-                    aria-controls={expandedId === item.id ? props.id + "-detail" : undefined}
+                    {...detailToggleProps(item)}
                     aria-label={t("notifications.detailsFor", { title: item.title })}
-                    onClick={() => setExpandedId((id) => id === item.id ? null : item.id)}
                   >
                     {t("notifications.details")}
                   </button>
                   {expandedId === item.id ? <p id={props.id + "-detail"} ref={revealDetail}>{item.detail}</p> : null}
                 </div>
               ) : null}
-            </li>
-          ))}
+            </li>;
+          })}
         </ul>
       )}
+      {items.length > 0 && <p className="notif-hint muted">
+        {t(items.some(item => item.detail?.trim()) ? "notifications.detailKeys" : "notifications.deleteHint")}
+      </p>}
       <p className="notif-hint muted">{t("notifications.hooksHint")}</p>
     </div>
   );
@@ -485,6 +727,22 @@ export function notificationKindKey(item: NotificationItem): string {
   }
 }
 
+// 같은 작업 목록을 보는 알림끼리 인덱스를 공유한다. 중복 ID는 조작 대상에서 제외한다.
+const resourceIndexes = new WeakMap<readonly WorkloadSummary[], Map<string, WorkloadSummary | null>>();
+
+function uniqueWorkload(workloads: readonly WorkloadSummary[], workloadId: string) {
+  let index = resourceIndexes.get(workloads);
+  if (!index) {
+    index = new Map<string, WorkloadSummary | null>();
+    for (const workload of workloads) {
+      const id = workload.workload_id;
+      index.set(id, index.has(id) ? null : workload);
+    }
+    resourceIndexes.set(workloads, index);
+  }
+  return index.get(workloadId);
+}
+
 /**
  * 자동 일시정지 알림의 동작: "재개"(workload.resume)·"보호"(자동 완화·정지에서
  * 빼고 재개). 작업이 아직 정지돼 있을 때만 보이고, 고르면 그 알림을 읽음으로 한다.
@@ -494,8 +752,8 @@ function ResourceActions(props: { notificationId: string; workloadId: string; ho
   const controller = useContext(ControllerContext);
   const suspended = useWorkbenchStore((s) => {
     const hostId = normalizeHostId(props.hostId);
-    const matches = s.workloads.filter((workload) => workload.workload_id === props.workloadId);
-    return matches.length === 1 && workloadHostId(matches[0]) === hostId && matches[0].guard?.kind === "SUSPENDED" &&
+    const match = uniqueWorkload(s.workloads, props.workloadId);
+    return match?.guard?.kind === "SUSPENDED" && workloadHostId(match) === hostId &&
       !Object.values(s.panes).some((pane) => pane.workloadId === props.workloadId && normalizeHostId(pane.hostId) !== hostId);
   });
   if (!controller || !suspended) return null;

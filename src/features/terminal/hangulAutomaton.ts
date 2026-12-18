@@ -84,7 +84,7 @@ const LATIN_TO_JAMO: Record<string, string> = {
   Q: "ㅃ", W: "ㅉ", E: "ㄸ", R: "ㄲ", T: "ㅆ", O: "ㅒ", P: "ㅖ",
 };
 export function latinToJamo(ch: string): string | null {
-  if (ch.length !== 1) return null;
+  if (!/^[A-Za-z]$/.test(ch)) return null;
   return LATIN_TO_JAMO[ch] ?? LATIN_TO_JAMO[ch.toLowerCase()] ?? null;
 }
 

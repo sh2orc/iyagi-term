@@ -12,6 +12,9 @@ import { getMissionClient } from "./clientAccess";
 import { useMissionStore } from "./store";
 import { errorText, newRequestId, isDeterministicIntegration } from "./viewUtils";
 import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody, type PendingRecipients } from "./messageJournal";
+import { sha256HexAuto } from "../daemon/sha256";
+import { isTauri } from "../bridge/ipc";
+import { encryptedDraftPersistence } from "../summary/draftPersistence";
 import { missionError } from "./errors";
 
 // 데몬 오류는 다른 작업 화면처럼 사람 문장으로 — 원문 "REVISION_CONFLICT: expected revision…"이 한국어 화면에도 그대로 보였다.
@@ -21,12 +24,36 @@ function messageErrorText(cause: unknown): string {
     ? missionError(t, cause).message : errorText(cause);
 }
 
-type Attempt = { text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams };
-type Draft = { text: string; busy: boolean; ready: boolean; error: string | null; attempt?: Attempt; operation?: string; deferredText?: string; saved?: boolean };
+type Attempt = { text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams; unsent?: boolean };
+type Draft = { text: string; edit?: Promise<number | undefined>; busy: boolean; ready: boolean; error: string | null; attempt?: Attempt; operation?: string; deferredText?: string; saved?: boolean };
 const EMPTY: Draft = { text: "", busy: false, ready: false, error: null };
 const UNUSED: Draft = { ...EMPTY, ready: true };
 
-// Draft text stays in memory. Only a frozen request's metadata is journaled.
+// Keep editable text out of the request journal and the terminal draft index.
+const storage = encryptedDraftPersistence("iyagi.mission-drafts.v1");
+let pendingEdits = 0;
+
+function warnPendingEdit(event: BeforeUnloadEvent) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+async function persistEdit(key: string, text: string) {
+  // 작성기가 닫혀도 다른 대화의 암호화·저장이 끝나기 전에는 새로고침을 확인한다.
+  const guard = typeof window !== "undefined" && !isTauri();
+  if (guard && ++pendingEdits === 1) window.addEventListener("beforeunload", warnPendingEdit);
+  try {
+    const revision = await storage.reserveRevision();
+    await storage.save(key, text ? { text } : null, Date.now(), revision);
+    return revision;
+  } catch {
+    // Storage may be unavailable. Keep the in-memory draft, never fall back to plaintext.
+    return undefined;
+  } finally {
+    if (guard && --pendingEdits === 0) window.removeEventListener("beforeunload", warnPendingEdit);
+  }
+}
+
 const useDraftStore = create<{ entries: Record<string, Draft>; receiptRevision: number }>(() => ({ entries: {}, receiptRevision: 0 }));
 
 /** Read the index on entry, after a send settles, or when returning from another window.
@@ -48,10 +75,10 @@ export function usePendingRecipients(missionId: string) {
       catch { failed = true; }
       if (!current) return;
       const recipients = new Map(stored.recipients.map(r => [messageScope(missionId, r.taskId, r.sourceId), r]));
-      // A failed persistent write still leaves a locked attempt in this window.
+      // Only requests that may have reached the daemon need receipt checks.
       for (const [scope, draft] of Object.entries(useDraftStore.getState().entries)) {
         const p = draft.attempt?.params;
-        if (p?.mission_id === missionId && !draft.busy) {
+        if (p?.mission_id === missionId && !draft.busy && !draft.attempt?.unsent) {
           recipients.set(scope, { taskId: p.target_task_id, sourceId: p.supersedes_message_id ?? null });
         }
       }
@@ -70,7 +97,7 @@ export function useMessageDraft(missionId: string, taskId: string | null, source
   return draft;
 }
 
-async function adoptPending(key: string, params: MissionMessageParams, deferredText = ""): Promise<void> {
+async function adoptPending(key: string, params: MissionMessageParams, deferredText = "", edit = useDraftStore.getState().entries[key]?.edit): Promise<void> {
   const operation = newRequestId();
   // 저장 확인에는 원래 params를 쓰되, 새 전송에는 읽고 검증한 본문만 재사용한다.
   let attempt: Attempt = { text: "", uploadId: params.request_id, params };
@@ -83,22 +110,43 @@ async function adoptPending(key: string, params: MissionMessageParams, deferredT
     attempt = { ...attempt, text, reference: params.body_ref };
   } catch { error = t("missions.composer.bodyUnavailable"); }
   useDraftStore.setState(s => s.entries[key]?.operation === operation ? { entries: { ...s.entries,
-    [key]: { ...s.entries[key], text, attempt, busy: false, operation: undefined, error } } } : s);
+    [key]: { ...s.entries[key], text, edit, deferredText, attempt, busy: false, operation: undefined, error } } } : s);
 }
 
 export async function restoreMessageDraft(missionId: string, taskId: string | null, sourceId: string | null = null, recheck = false): Promise<void> {
   const key = messageScope(missionId, taskId, sourceId);
   const draft = useDraftStore.getState().entries[key] ?? EMPTY;
+  if (draft.operation) return;
+  // A frozen request can be ready for receipt checks even if its body failed to load.
+  if (draft.attempt?.params && !draft.attempt.reference) {
+    return adoptPending(key, draft.attempt.params, draft.deferredText);
+  }
   // Another window may have reserved this slot since the composer was opened.
-  if (draft.operation || (draft.ready && (!recheck || draft.attempt?.params))) return;
+  if (draft.ready && (!recheck || draft.attempt?.params)) return;
   const operation = newRequestId();
   useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...draft, ready: false, operation, error: null } } }));
   try {
     const pending = await getMessageJournal().load(key);
     if (useDraftStore.getState().entries[key]?.operation !== operation) return;
-    if (pending) await adoptPending(key, pending, useDraftStore.getState().entries[key]?.text ?? draft.text);
+    const stored = !draft.ready && !draft.edit ? await storage.loadOne(key).catch(cause => {
+      // 일시적인 읽기 실패를 빈 초안으로 처리하면 다음 입력이 저장된 내용을 덮어쓴다.
+      // 이미 전송한 요청은 초안 조회와 무관하게 결과 확인을 계속한다.
+      if (!pending && cause instanceof DOMException && ["UnknownError", "AbortError", "InvalidStateError"].includes(cause.name)) throw cause;
+      return null;
+    }) : null;
+    // A restart can restore both the draft and the receipt for that same text.
+    // Only compare persisted text. Never discard an edit made during recovery.
+    const submitted = stored && pending &&
+      await sha256HexAuto(new TextEncoder().encode(stored.text.trim())) === pending.body_ref.sha256;
+    const current = useDraftStore.getState().entries[key];
+    if (current?.operation !== operation) return;
+    // A keystroke (including clearing the field) during either read wins.
+    const restored = stored && !current.edit
+      ? { ...current, text: submitted ? "" : stored.text, edit: Promise.resolve(stored.revision) }
+      : current;
+    if (pending) await adoptPending(key, pending, restored.text, restored.edit);
     else useDraftStore.setState(s => ({
-      entries: { ...s.entries, [key]: { ...s.entries[key], ready: true, operation: undefined, error: null } },
+      entries: { ...s.entries, [key]: { ...restored, ready: true, operation: undefined, error: null } },
       // A different window may have resolved the selected receipt since the index was read.
       receiptRevision: recheck ? s.receiptRevision + 1 : s.receiptRevision,
     }));
@@ -113,7 +161,7 @@ export function setMessageDraft(missionId: string, taskId: string | null, text: 
   useDraftStore.setState(s => {
     const draft = s.entries[key] ?? EMPTY;
     if (draft.busy || draft.attempt?.params) return s;
-    return { entries: { ...s.entries, [key]: { ...draft, text, error: null, saved: false,
+    return { entries: { ...s.entries, [key]: { ...draft, text, edit: persistEdit(key, text), error: null, saved: false,
       attempt: draft.attempt?.text === text.trim() ? draft.attempt : undefined } } };
   });
 }
@@ -122,6 +170,17 @@ export function messageTargetAcceptsInput(mission: Mission, task: Task | null): 
   return !mission.archived_at && !["stopping", "completed", "cancelled", "failed"].includes(mission.state)
     && (!task || (task.mission_id === mission.id && task.kind !== "verify" && !isDeterministicIntegration(task)
       && !["succeeded", "failed", "cancelled", "superseded"].includes(task.state)));
+}
+
+export const taskExtensionPrefix = {
+  ko: "완료한 작업은 유지하고 남은 계획에 다음 작업을 추가해 주세요.",
+  en: "Keep completed work and add the following task to the remaining plan.",
+};
+
+// 초안 작성 후 표시 언어가 바뀌어도 작업 내용이 없는 안내 문구는 보내지 않는다.
+export function isEmptyTaskExtension(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === taskExtensionPrefix.ko || trimmed === taskExtensionPrefix.en;
 }
 
 export function messageExcessBytes(text: string): number {
@@ -150,6 +209,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       && messageTargetAcceptsInput(latestMission, latestTask ?? null) && (!eligible || eligible()) };
   };
   if (!draft.attempt?.params && (!latestTarget().allowed || !draft.text.trim()
+    || (!source && !task && isEmptyTaskExtension(draft.text))
     || messageExcessBytes(draft.text) > 0)) return;
 
   const operation = newRequestId();
@@ -164,7 +224,6 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
   try {
     const client = getMissionClient();
     if (!client) throw new Error(t("missions.sync.noClient"));
-    const isNewRequest = !attempt.params;
     if (!attempt.params) {
       const reference = attempt.reference ?? await uploadTextArtifact(client, attempt.text, {
         missionId: mission.id, requestId: attempt.uploadId,
@@ -174,7 +233,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       update({ attempt });
       const latest = latestTarget();
       if (!latest.allowed) throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
-      attempt = { ...attempt, params: { request_id: newRequestId(), mission_id: mission.id,
+      attempt = { ...attempt, unsent: true, params: { request_id: newRequestId(), mission_id: mission.id,
         expected_revision: latest.mission.revision, target_task_id: taskId, body_ref: reference,
         ...(source ? { supersedes_message_id: source.id } : {}) } };
       update({ attempt });
@@ -188,11 +247,13 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
     // A new request has not reached the daemon yet. The target can close while
     // the recovery record is being stored; discard that record before letting
     // the user edit the unsent draft. Existing requests must still be replayed.
-    if (isNewRequest && !latestTarget().allowed) {
+    if (attempt.unsent && !latestTarget().allowed) {
       await getMessageJournal().forget(attempt.params!);
-      attempt = { ...attempt, params: undefined };
+      attempt = { ...attempt, params: undefined, unsent: false };
       throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
     }
+    // From this point a lost reply must be checked against the same request.
+    if (attempt.unsent) attempt = { ...attempt, unsent: false };
     try {
       await client.missionMessage(attempt.params!);
       committed = true;
@@ -207,11 +268,16 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       update({ ...retry, error: messageErrorText(cause) });
       return;
     }
+    // Retire only the submitted edit. Another window may already have a newer one.
+    if (draft.edit && !draft.deferredText) {
+      const revision = await draft.edit;
+      if (revision !== undefined) await storage.save(key, null, Date.now(), revision);
+    }
     // Retain the exact request if clearing the journal fails, even on success.
     await getMessageJournal().forget(attempt.params!);
     useDraftStore.setState(s => {
       if (!current()) return s;
-      return { entries: { ...s.entries, [key]: { ...EMPTY, ready: true, text: draft.deferredText ?? "", saved: !!source } } };
+      return { entries: { ...s.entries, [key]: { ...EMPTY, ready: true, text: draft.deferredText ?? "", edit: draft.deferredText ? draft.edit : undefined, saved: !!source } } };
     });
     void useMissionStore.getState().syncMission(mission.id);
   } catch (cause) {

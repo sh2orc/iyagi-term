@@ -29,6 +29,7 @@ for (const gpu of [false, true]) {
         createFitAddon: setup.createDefaultFitAddon,
         createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
       });
+      await registry.prepareTerminal();
       const entry = registry.acquire("v");
       const term = entry.terminal;
       pipeline = new SessionPipeline({ client, sessionId: "s", viewId: "v", terminal: term });

@@ -5,6 +5,7 @@ import { ACTIVITY_IDLE_MS, activitySessionKey, clearTerminalActivity, markTermin
 import { makeLeaf } from "../features/terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
 import { LiveTabItem } from "./TabItem";
+import * as agentNames from "../features/terminal/agentNames";
 import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import type { AgentStatus } from "../generated/AgentStatus";
 import { SessionController } from "../features/terminal/sessionController";
@@ -260,6 +261,27 @@ it("여러 에이전트 탭에서 다른 창의 자원 갱신은 관련 탭만 �
   expect(host.querySelector('[data-tab-id="agent-1"] .tab-agent-marker.waiting')).not.toBeNull();
 });
 
+
+it("24개 탭에서 한 터미널의 제목이 바뀌어도 다른 탭의 모델 표시는 다시 계산하지 않는다", () => {
+  const panes = Array.from({ length: 24 }, (_, i) => ({
+    ...pane(`agent-${i}`), mcodeStatus: { model: "M4", effort: "max" },
+  }));
+  const label = vi.spyOn(agentNames, "paneStatusLabel");
+  try {
+    const { host } = mount(panes.map(tab), panes);
+    expect(host.querySelectorAll(".tab-status-label")).toHaveLength(24);
+    label.mockClear();
+    for (let i = 0; i < 10; i++) {
+      act(() => useWorkbenchStore.getState().paneTerminalTitle("agent-0", `build ${i}`));
+    }
+    const unchanged = new Set<object>(panes.slice(1));
+    expect(label.mock.calls.filter(([p]) => unchanged.has(p))).toHaveLength(0);
+    act(() => useWorkbenchStore.getState().paneMcodeStatus("agent-1", { model: "M5", effort: "max" }));
+    expect(host.querySelector('[data-tab-id="agent-1"] .tab-status-label')?.textContent).toContain("M5");
+  } finally {
+    label.mockRestore();
+  }
+});
 
 it("탭 제목 뒤에 mcode의 프로그램·모델·effort를 붙인다", () => {
   const a = { ...pane("a"), mcodeStatus: { model: "M4", effort: "max" } };

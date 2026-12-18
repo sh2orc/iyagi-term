@@ -25,11 +25,11 @@ Tauri 2 + React + xterm.js.
 
 ## Download
 
+
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41)** (2026-12-15) —
-split panes share the window by their divider ratio again (a 0.1.40 layout fix); 0.1.40 brought the
-interactive Kimi handoff, partial-write-safe auto input and AI missions as a preview in release builds. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
+**Latest: [0.1.42](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.42)** (2026-12-18) —
+automation feedback, keyboard navigation and small-screen layouts have been improved. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,18 +43,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.41_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_aarch64.dmg) | 30 MB | `108f39f0c88047231e35b807c7447871234cbb7553e0dd6e2ce57be342115e99` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.42_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.42/IYAGI.Term_0.1.42_aarch64.dmg) | 30 MB | `f2743d28b721b0052067290436d4d73b9b47ec85440b19674520dc2ad561e6f9` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
 The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
-0.1.29 through 0.1.41 are macOS-only until Windows catches up.
+0.1.29 through 0.1.42 are macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.41_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.42_aarch64.dmg
 ```
 
 ```powershell
@@ -119,6 +119,10 @@ as release assets.
    `Cmd+B`.
 4. Close the window — terminals keep running in the daemon. Reopen the app and they reattach
    with their history.
+5. Updating the app does not restart the daemon — it keeps running the previous version. When
+   the updated app attaches to the old daemon, IYAGI tells you once with a toast. Restart
+   **Background run manager (daemon)** under Settings › General to apply the update (every open
+   terminal ends).
 
 > [!IMPORTANT]
 > When IYAGI launches Claude Code or Codex for you — the one-click **quickstart cards** in an empty
@@ -641,10 +645,32 @@ Playwright · Tauri 2.11 · Rust 2021 (tokio, portable-pty, rusqlite, sysinfo, t
 Requirements: Rust ≥ 1.91 (MSRV), Node 22 LTS, Python 3. Targets: macOS arm64/x86_64, Windows
 x86_64, Linux x86_64. Lockfiles are committed; CI uses `npm ci` and `cargo --locked`.
 
-```sh
-npm ci
-npm run tauri dev                            # stage a debug daemon, start Vite and the app
+For the desktop app on Debian Bookworm, install the native packages used by the
+[Linux CI build](.github/workflows/ci.yml) before running Tauri.
 
+```sh
+sudo apt-get update
+sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+```
+
+Clone the repository and install the frontend dependencies.
+
+```sh
+git clone https://github.com/sh2orc/iyagi-term.git
+cd iyagi-term
+npm ci
+```
+
+Choose one way to run the app from the repository root. Both use port 1420.
+
+- **Browser preview** — Run `npm run dev:frontend` and open <http://localhost:1420>. This uses a mock daemon. Stop Vite with `Ctrl+C` before switching to the desktop app.
+- **Desktop app with the real daemon** — Run `npm run tauri dev`. This builds and stages `iyagi-termd`, starts Vite and opens the desktop window. The app connects to the daemon and starts it if needed. Use the desktop window for [CLI setup and your first mission](docs/orchestration/USER_GUIDE.md#quick-start).
+
+If the installed app is already using the same data directory, launching the dev app brings the existing window forward. Quit the installed app first to open the development build.
+
+### Tests and packaging
+
+```sh
 npx playwright install chromium webkit       # once per machine, for the browser UI tests
 npm run typecheck && npm run test:unit       # TS + vitest unit tests
 npm run test:mission-ui                      # Playwright mission UI tests against a mock daemon
@@ -719,7 +745,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.41** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.42** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

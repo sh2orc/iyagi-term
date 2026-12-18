@@ -1373,6 +1373,26 @@ describe("workbench store — 끌어 놓기(04-ui §2-5): dockPane / swapPanes /
     return new SessionController({ client, registry, platform: "windows" });
   }
 
+  it.each(["movePaneToTab", "detachPaneToNewTab", "dockPane"])("%s preserves unrelated source pane sizes across tabs", (action) => {
+    resetStore();
+    const column: SplitNode = { kind: "split", id: "cd", axis: "column", ratio: 0.3, first: leaf("c"), second: leaf("d") };
+    const root: SplitNode = { kind: "split", id: "outer", axis: "row", ratio: 2 / 3, first: row("a", "b"), second: column };
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "t1", title: "탭 1", root },
+        { kind: "terminal", id: "t2", title: "탭 2", root: leaf("e") },
+      ],
+      panes: { a: meta("a"), b: meta("b"), c: meta("c"), d: meta("d"), e: meta("e") },
+      activeTabId: "t1", focusedLeafId: "a",
+    });
+    const store = useWorkbenchStore.getState();
+    const moved = action === "movePaneToTab" ? store.movePaneToTab("a", "t2", "move")
+      : action === "detachPaneToNewTab" ? store.detachPaneToNewTab("a", "new", "새 탭")
+      : store.dockPane("a", "e", "left", "dock");
+    expect(moved).toBe(true);
+    expect(rootOf("t1")).toEqual({ ...root, ratio: 0.5, first: leaf("b") });
+  });
+
   it("dockPane rearranges inside a tab: same leaf objects, focus follows, the tab stays active", () => {
     seed();
     const a = findLeaf(rootOf("t1"), "a");

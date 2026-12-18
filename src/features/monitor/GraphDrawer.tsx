@@ -3,13 +3,15 @@
  * 300-sample 고정 ring(graphRing.ts) — store 밖에 있다.
  */
 
-import { useEffect, useState } from "react";
+import { memo, useEffect, useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { GRAPH_SAMPLES, resourceHistory, type GraphMetricKey } from "./graphRing";
+import { resourceHistory, type GraphMetricKey } from "./graphRing";
 import { formatBytesPerSec, formatCores, formatGiB, UNAVAILABLE } from "./format";
+import { formatDiskFree } from "./journalDisk";
 
 const ORDER: GraphMetricKey[] = ["cpuCores", "ramUsedGiB", "netRxBytesPerSec", "netTxBytesPerSec", "diskFreeGiB"];
+const CHART_WIDTH = 100;
 
 export function GraphDrawer(): JSX.Element | null {
   const open = useWorkbenchStore((s) => s.graphDrawerOpen);
@@ -18,14 +20,42 @@ export function GraphDrawer(): JSX.Element | null {
 
 function readGraphs() {
   const metrics = resourceHistory.metrics();
-  return ORDER.map((key) => ({ key, meta: metrics?.[key], values: resourceHistory.rings[key].toArray() }));
+  // 장치 교체로 짧아진 기록은 앞을 비워 다른 그래프와 같은 시간축에 맞춘다.
+  const length = Math.max(...ORDER.map(key => resourceHistory.rings[key].length));
+  return ORDER.map((key) => {
+    const values = resourceHistory.rings[key].toArray();
+    if (values.length < length) values.unshift(...Array(length - values.length).fill(null));
+    return { key, meta: metrics?.[key], values };
+  });
 }
 
 function OpenGraphDrawer(): JSX.Element {
   const { t } = useI18n();
+  function waitingLabel(key: GraphMetricKey): string {
+    switch (key) {
+      case "cpuCores": return t("monitor.graph.cpu");
+      case "ramUsedGiB": return t("monitor.graph.ram");
+      case "netRxBytesPerSec": return "NET ↓ (B/s)";
+      case "netTxBytesPerSec": return "NET ↑ (B/s)";
+      case "diskFreeGiB": return t("monitor.graph.diskFree");
+    }
+  }
   const setOpen = useWorkbenchStore((s) => s.setGraphDrawer);
   const [live, setLive] = useState(true);
   const [graphs, setGraphs] = useState(readGraphs);
+  const emptyStatusId = useId();
+  // readGraphs가 모든 지표의 길이를 맞추므로 표본 수가 바뀔 때만 시간축을 계산한다.
+  const length = graphs[0].values.length;
+  // 같은 시각의 지표는 한 표본으로 세고, 시간축에 삽입된 측정 공백은 제외한다.
+  const samples = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < length; i++) {
+      if (graphs.some(graph => graph.values[i] !== null)) count++;
+    }
+    return count;
+  }, [graphs, length]);
+  const xPositions = useMemo(() => Array.from({ length }, (_, i) =>
+    (i / Math.max(length - 1, 1) * CHART_WIDTH).toFixed(2)), [length]);
 
   useEffect(() => {
     if (!live) return;
@@ -37,7 +67,11 @@ function OpenGraphDrawer(): JSX.Element {
         sub = null;
       } else if (sub === null) {
         sub = resourceHistory.subscribe(refresh);
-        refresh();
+        // 새 표본과 디스크 교체는 지표 메타데이터를 갱신한다. 구독 전후가 같으면 이미 읽은 그래프를 유지한다.
+        setGraphs(previous => {
+          const metrics = resourceHistory.metrics();
+          return previous.every(graph => graph.meta === metrics?.[graph.key]) ? previous : readGraphs();
+        });
       }
     };
     visibilityChanged();
@@ -49,31 +83,44 @@ function OpenGraphDrawer(): JSX.Element {
   }, [live]);
 
   return (
-    <aside className="graph-drawer" aria-label={t("monitor.graph.aria")}>
+    <aside className="graph-drawer" aria-label={t("monitor.graph.aria")}
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.repeat ||
+            event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        setOpen(false);
+      }}>
       <header className="drawer-header">
-        <span>{t("monitor.graph.header", { samples: GRAPH_SAMPLES })}</span>
+        <span>{t("monitor.graph.header", { samples })}</span>
         <label>
-          <input type="checkbox" checked={live} onChange={(event) => setLive(event.currentTarget.checked)} />
+          <input type="checkbox" tabIndex={0} checked={live} onChange={(event) => setLive(event.currentTarget.checked)} />
           {t("monitor.graph.liveUpdates")}
         </label>
-        <button type="button" aria-label={t("monitor.graph.close")} onClick={() => setOpen(false)}>
+        <button type="button" tabIndex={0} aria-label={t("monitor.graph.close")} aria-keyshortcuts="Escape" onClick={() => setOpen(false)}>
           ×
         </button>
       </header>
-      <div className="graph-grid" tabIndex={0}>
+      {length === 0 && (
+        <div id={emptyStatusId} role="status">
+          {t(live ? "monitor.graph.awaitingSamples" : "monitor.graph.pausedEmpty")}
+        </div>
+      )}
+      <div className="graph-grid" role="group" aria-label={t("monitor.graph.scrollArea")}
+        aria-describedby={length === 0 ? emptyStatusId : undefined} tabIndex={0}>
         {graphs.map(({ key, meta, values }) => (
           <figure key={key} className="graph-cell">
-            <figcaption>
-              {meta?.label ?? key}
-              <span className="graph-source" title={meta?.unavailableReason ?? meta?.source ?? undefined}>
-                {meta
-                  ? meta.unavailableReason
+            <figcaption aria-live="polite" aria-atomic="true">
+              {meta?.label ?? waitingLabel(key)}
+              {meta && (
+                <span className="graph-source" title={meta.unavailableReason ?? meta.source ?? undefined}>
+                  {meta.unavailableReason
                     ? `${UNAVAILABLE} — ${meta.unavailableReason}`
-                    : `${meta.source} · ${meta.quality}`
-                  : t("monitor.graph.awaitingSamples")}
-              </span>
+                    : `${meta.source} · ${meta.quality}`}
+                </span>
+              )}
             </figcaption>
-            <MetricChart metric={key} values={values} scaleMax={meta?.scaleMax ?? null} />
+            <MetricChart metric={key} label={meta?.label ?? waitingLabel(key)} values={values} xPositions={xPositions} scaleMax={meta?.scaleMax ?? null} />
           </figure>
         ))}
       </div>
@@ -81,40 +128,52 @@ function OpenGraphDrawer(): JSX.Element {
   );
 }
 
-function formatGraphValue(metric: GraphMetricKey, value: number | null): string {
+function formatGraphValue(metric: GraphMetricKey, value: number | null, total = false): string {
   if (metric === "cpuCores") return formatCores(value);
+  if (metric === "diskFreeGiB" && !total) return formatDiskFree(value === null ? null : value * 1024 ** 3);
   if (metric === "ramUsedGiB" || metric === "diskFreeGiB") return formatGiB(value === null ? null : value * 1024 ** 3);
   return formatBytesPerSec(value);
 }
 
-function MetricChart({ metric, values, scaleMax }: { metric: GraphMetricKey; values: Array<number | null>; scaleMax: number | null }): JSX.Element {
+const MetricChart = memo(function MetricChart({ metric, label, values, xPositions, scaleMax }: {
+  metric: GraphMetricKey;
+  label: string;
+  values: Array<number | null>;
+  xPositions: readonly string[];
+  scaleMax: number | null;
+}): JSX.Element {
   const { t } = useI18n();
+  const summaryId = useId();
   const numeric = values.filter((v): v is number => v !== null);
   if (numeric.length === 0) {
     return <div className="sparkline sparkline-empty">{UNAVAILABLE}</div>;
   }
   const peak = Math.max(...numeric);
+  const current = values[values.length - 1];
+  const previous = values[values.length - 2];
+  const direction = current == null || previous == null ? undefined
+    : t(current > previous ? "monitor.graph.rising" : current < previous ? "monitor.graph.falling" : "monitor.graph.steady");
   // 전체 용량이 있으면 그것을 위끝으로 — 최고값 기준이면 한가한 CPU도 선이 늘 맨 위에 붙어 꽉 찬 것처럼 보였다.
   const span = Math.max(scaleMax ?? 0, peak, 0.000001);
-  const width = 100;
   const height = 28;
   let d = "";
   values.forEach((v, i) => {
-    const x = (i / Math.max(values.length - 1, 1)) * width;
     if (v === null) return;
     const y = height - (v / span) * height;
-    const point = `${x.toFixed(2)},${y.toFixed(2)}`;
+    const point = `${xPositions[i]},${y.toFixed(2)}`;
     d += i === 0 || values[i - 1] === null ? `M${point}h0` : `L${point}`;
   });
   return (
     <>
-      <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden>
+      <svg className="sparkline" viewBox={`0 0 ${CHART_WIDTH} ${height}`} preserveAspectRatio="none"
+        role={direction ? "img" : undefined} aria-label={direction ? `${label} · ${direction}` : undefined}
+        aria-describedby={direction ? summaryId : undefined} aria-hidden={direction ? undefined : true}>
         <path d={d} fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
       </svg>
-      <small>{t(metric === "diskFreeGiB" ? "monitor.graph.currentLow" : "monitor.graph.currentHigh", {
-        current: formatGraphValue(metric, values[values.length - 1]),
+      <small id={summaryId}>{t(metric === "diskFreeGiB" ? "monitor.graph.currentLow" : "monitor.graph.currentHigh", {
+        current: formatGraphValue(metric, current),
         extreme: formatGraphValue(metric, metric === "diskFreeGiB" ? Math.min(...numeric) : peak),
-      })}{scaleMax !== null ? ` · ${t("monitor.graph.total", { total: formatGraphValue(metric, scaleMax) })}` : null}</small>
+      })}{scaleMax !== null ? ` · ${t("monitor.graph.total", { total: formatGraphValue(metric, scaleMax, true) })}` : null}</small>
     </>
   );
-}
+});

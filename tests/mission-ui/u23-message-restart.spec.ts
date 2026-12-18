@@ -29,6 +29,16 @@ async function captureFixture(page: Page) {
   });
 }
 
+async function restoreFixture(page: Page, fixture: Awaited<ReturnType<typeof captureFixture>>) {
+  await page.evaluate(data => {
+    const store = window.__mockDaemon!.client as unknown as FixtureStore;
+    store.missionStates.clear(); store.artifacts.clear(); store.requests.clear();
+    for (const [id, value] of data.missions) store.missionStates.set(id, { ...value, entities: new Map(value.entities) });
+    for (const [id, value] of data.artifacts) store.artifacts.set(id, { ...value, bytes: new Uint8Array(value.bytes) });
+    for (const [id, value] of data.requests) store.requests.set(id, value);
+  }, fixture);
+}
+
 async function instrument(page: Page, loseReceipt: boolean) {
   await page.evaluate(lose => {
     const client = window.__mockDaemon!.client as MockDaemonClient;
@@ -45,6 +55,14 @@ async function instrument(page: Page, loseReceipt: boolean) {
   }, loseReceipt);
 }
 
+async function storedDrafts(page: Page) {
+  return page.evaluate(async () => {
+    const path = "/src/features/summary/draftPersistence.ts";
+    const { encryptedDraftPersistence } = await import(/* @vite-ignore */ path);
+    return Object.values((await encryptedDraftPersistence("iyagi.mission-drafts.v1").load()).drafts).sort();
+  });
+}
+
 async function storedRequest(page: Page, params: MissionMessageParams) {
   return page.evaluate(async p => {
     const path = "/src/features/missions/messageJournal.ts";
@@ -56,6 +74,56 @@ async function storedRequest(page: Page, params: MissionMessageParams) {
 for (const browserName of ["chromium", "webkit"] as const) {
 test.describe(browserName, () => {
   const browser = browserName === "webkit" ? webkit : chromium;
+test("재시작 후 대화별 미전송 초안을 분리해 복원한다", async ({ baseURL }) => {
+  const profile = await mkdtemp(join(tmpdir(), "iyagi-unsent-"));
+  const options = { headless: true, baseURL, viewport: { width: 1440, height: 900 } };
+  let context = await browser.launchPersistentContext(profile, options);
+  try {
+    let page = await context.newPage();
+    await prepare(page);
+    const a = await seedAndOpen(page, { title: "대화 A", agents: 2 });
+    const lead = async () => {
+      const input = page.getByTestId("lead-composer");
+      if (!await input.isVisible()) await page.getByTestId("toggle-lead").click();
+      return input;
+    };
+    const first = "  첫 초안 😀\n둘째 줄  ", second = "다른 대화", task = "담당자에게만";
+    await (await lead()).fill(first);
+    await page.getByTestId("team-row").first().click();
+    await page.getByTestId("instruct-toggle").click();
+    await page.getByTestId("task-composer-input").fill(task);
+    const b = await page.evaluate(async () => {
+      const id = await window.__mockDaemon!.seedMission({ title: "대화 B", agents: 2 });
+      window.__mockDaemon!.openMissionTab(id);
+      return id;
+    });
+    await expect(page.getByRole("tab", { name: "대화 B" })).toHaveAttribute("aria-selected", "true");
+    await (await lead()).fill(second);
+    const fixture = await captureFixture(page);
+    await expect.poll(() => storedDrafts(page)).toEqual([first, second, task].sort());
+    await context.close();
+    context = await browser.launchPersistentContext(profile, options);
+    page = await context.newPage();
+    await prepare(page);
+    await restoreFixture(page, fixture);
+    await instrument(page, false);
+    for (const [id, title, text] of [[b, "대화 B", second], [a, "대화 A", first]]) {
+      await page.evaluate(id => window.__mockDaemon!.openMissionTab(id), id);
+      await expect(page.getByRole("tab", { name: title })).toHaveAttribute("aria-selected", "true");
+      await expect(await lead()).toHaveValue(text);
+    }
+    await page.getByTestId("team-row").first().click();
+    await page.getByTestId("instruct-toggle").click();
+    await expect(page.getByTestId("task-composer-input")).toHaveValue(task);
+    expect(await page.evaluate(() => (window as ProbeWindow).__requestProbe!())).toEqual({ calls: [], uploads: 0 });
+    await page.getByTestId("task-composer-input").fill("");
+    await expect.poll(() => storedDrafts(page)).toEqual([first, second].sort());
+  } finally {
+    await context.close();
+    await rm(profile, { recursive: true, force: true });
+  }
+});
+
 for (const layout of ["700", "zoom200"] as const) {
   for (const recipient of ["lead", "task", "replacement"] as const) {
     test(`브라우저 종료·재시작 뒤 ${recipient} 요청을 복원한다: ${layout}`, async ({ baseURL }, testInfo) => {
@@ -113,13 +181,7 @@ for (const layout of ["700", "zoom200"] as const) {
         await context.close();
         context = await browser.launchPersistentContext(profile, options);
         page = await context.newPage(); await prepare(page);
-        await page.evaluate(data => {
-          const store = window.__mockDaemon!.client as unknown as FixtureStore;
-          store.missionStates.clear(); store.artifacts.clear(); store.requests.clear();
-          for (const [id, value] of data.missions) store.missionStates.set(id, { ...value, entities: new Map(value.entities) });
-          for (const [id, value] of data.artifacts) store.artifacts.set(id, { ...value, bytes: new Uint8Array(value.bytes) });
-          for (const [id, value] of data.requests) store.requests.set(id, value);
-        }, fixture);
+        await restoreFixture(page, fixture);
         await instrument(page, false);
         await page.evaluate(id => window.__mockDaemon!.openMissionTab(id), missionId);
         await expect(page.getByTestId("mission-page")).toBeVisible();
@@ -142,6 +204,8 @@ for (const layout of ["700", "zoom200"] as const) {
         await composer.send.click();
         await expect.poll(async () => storedRequest(page, request)).toBeNull();
         await expect(page.getByTestId("pending-messages")).toHaveCount(0);
+        if (recipient !== "replacement") await expect(composer.input).toHaveValue("");
+        expect(await storedDrafts(page)).toEqual([]);
         const probe = await page.evaluate(() => (window as ProbeWindow).__requestProbe!());
         expect(probe.calls).toEqual([request]); expect(probe.uploads).toBe(0);
         const after = await captureFixture(page);

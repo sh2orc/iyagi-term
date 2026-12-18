@@ -146,7 +146,7 @@ async function createClientMission() {
     title: template.title,
     repository_path: template.repository_path,
     expected_base_oid: template.base_oid,
-    goal_ref: template.goal_ref,
+    goal_ref: await uploadMockText(client, "로그인 기능 구현"),
     requirements: template.requirements,
     policy: template.policy,
     role_bindings: template.role_bindings,
@@ -244,6 +244,49 @@ describe("LeadConversation 수신자와 draft(05 §4)", () => {
 });
 
 describe("LeadConversation 실패·취소 요약 카드", () => {
+  it("에이전트 응답의 두 번째 조각 조회 실패 후 기존 대화를 유지하며 해당 본문만 다시 읽는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "failed", failure_code: "AUTH_REQUIRED" });
+    const text = "a".repeat(4095) + "마지막 응답";
+    const body = await uploadMockText(client, text);
+    const answer = fakeMessage(mission.id, "agent", { body_ref: body });
+    const other = fakeMessage(mission.id, "agent", { body_ref: await uploadMockText(client, "앞선 응답") });
+    const read = client.artifactRead.bind(client);
+    let failed = false;
+    const reads = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (!failed && params.artifact_id === body.id && params.offset === "4096") {
+        failed = true;
+        throw new Error("offline");
+      }
+      return read(params);
+    });
+    const sameGoal = vi.fn();
+    seedStore({ missions: [mission], messages: [other, answer] });
+    const ui = renderUi(<LeadConversation mission={mission} onOpenRun={() => {}} onStartFollowUp={() => {}} onStartSameGoal={sameGoal} />);
+    try {
+      await flushAsync(8);
+      const row = ui.container.querySelector<HTMLElement>(`#mission-message-${answer.id}`)!;
+      expect(failed).toBe(true);
+      expect(ui.container.textContent).toContain("앞선 응답");
+      expect(row.querySelector('[role="alert"]')?.textContent).toBe(t("missions.lead.bodyError"));
+      reads.mockClear();
+      const retry = row.querySelector("button")!;
+      expect(retry.textContent).toBe(t("missions.error.action.retry"));
+      retry.focus();
+      click(retry);
+      await flushAsync(8);
+      expect(document.activeElement).toBe(row);
+      expect(reads.mock.calls.map(([p]) => [p.artifact_id, p.offset])).toEqual([[body.id, "0"], [body.id, "4096"]]);
+      expect(row.querySelector(".mission-msg-body")?.textContent).toBe(text);
+      expect(row.querySelector('[role="alert"]')).toBeNull();
+      expect(ui.container.textContent).toContain("앞선 응답");
+      expect(sameGoal).not.toHaveBeenCalled();
+    } finally {
+      ui.unmount();
+      reads.mockRestore();
+    }
+  });
+
   it("실패 원인 코드를 문장으로 보이고 설정 열기·같은 목표로 새 작업을 제공한다", () => {
     const mission = fakeMission({ state: "failed", failure_code: "AUTH_REQUIRED" });
     seedStore({ missions: [mission] });
@@ -492,6 +535,48 @@ describe("LeadConversation 결정 답변 문서(01 §8 decision_answer)", () => 
     handle.unmount();
   });
 
+  it("결정 답변 본문 조회 실패 시 선택지와 다른 메시지를 유지하고 해당 본문만 다시 읽는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const body = await uploadMockText(client, "호환성을 유지해 주세요.");
+    const answer = fakeMessage(mission.id, "system", { body_ref: body });
+    const decision = fakeDecision(mission.id, {
+      state: "answered", selected_option_id: "keep", answer_message_id: answer.id, answer_ref: body,
+    });
+    const other = fakeMessage(mission.id, "agent", { body_ref: await uploadMockText(client, "작업 중입니다.") });
+    const read = client.artifactRead.bind(client);
+    let failed = false;
+    const reads = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (!failed && params.artifact_id === body.id) {
+        failed = true;
+        throw new Error("offline");
+      }
+      return read(params);
+    });
+    seedStore({ missions: [mission], decisions: [decision], messages: [answer, other] });
+    const ui = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+    try {
+      await flushAsync();
+      const card = ui.container.querySelector("[data-testid='decision-answer-card']")!;
+      expect(card.textContent).toContain("기존 API 유지");
+      expect(ui.container.textContent).toContain("작업 중입니다.");
+      expect(card.querySelector('[role="alert"]')?.textContent).toBe(t("missions.lead.bodyError"));
+      reads.mockClear();
+      const retry = card.querySelector("button")!;
+      expect(retry.textContent).toBe(t("missions.error.action.retry"));
+      retry.focus();
+      click(retry);
+      await flushAsync();
+      expect(document.activeElement).toBe(card.closest("article"));
+      expect(reads.mock.calls.map(([params]) => params.artifact_id)).toEqual([body.id]);
+      expect(card.textContent).toContain("호환성을 유지해 주세요.");
+      expect(card.querySelector('[role="alert"], button')).toBeNull();
+    } finally {
+      ui.unmount();
+      reads.mockRestore();
+    }
+  });
+
   it("결정이 store에 있으면 그 결정의 선택지 label을 우선하고, JSON이 아닌 답변은 일반 메시지로 보인다", async () => {
     const client = installMockClient();
     const mission = fakeMission();
@@ -517,7 +602,45 @@ describe("LeadConversation 결정 답변 문서(01 §8 decision_answer)", () => 
   });
 });
 
-describe("LeadConversation 계획 카드와 빈 상태", () => {
+describe("LeadConversation 목표·계획 카드와 빈 상태", () => {
+  it("사용자 목표 조회가 실패하면 대화를 유지하고 목표만 다시 불러온다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ goal_ref: await uploadMockText(client, "배포 전 검증") });
+    const other = fakeMessage(mission.id, "agent", { body_ref: await uploadMockText(client, "검토 중입니다.") });
+    const read = client.artifactRead.bind(client);
+    let offline = true;
+    const reads = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (offline && params.artifact_id === mission.goal_ref.id) throw new Error("offline");
+      return read(params);
+    });
+    seedStore({ missions: [mission], messages: [other] });
+    const ui = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+    try {
+      const card = ui.container.querySelector<HTMLElement>(".mission-goal-card")!;
+      const loading = card.querySelector('[role="status"]')?.textContent;
+      await flushAsync();
+      expect(ui.container.textContent).toContain("검토 중입니다.");
+      const retry = card.querySelector("button");
+      expect(retry?.textContent).toBe(t("missions.error.action.retry"));
+      expect(loading).toBe(t("missions.agentView.goalLoading"));
+      expect(card.querySelector('[role="alert"]')?.textContent).toBe(t("missions.agentView.goalFailed"));
+      offline = false;
+      reads.mockClear();
+      retry!.focus();
+      click(retry!);
+      expect(card.querySelector('[role="status"]')?.textContent).toBe(loading);
+      await flushAsync();
+      expect(reads.mock.calls.map(([params]) => params.artifact_id)).toEqual([mission.goal_ref.id]);
+      expect(card.textContent).toContain("배포 전 검증");
+      expect(card.querySelector('[role="alert"], [role="status"], button')).toBeNull();
+      expect(ui.container.textContent).toContain("검토 중입니다.");
+      expect(card.contains(document.activeElement)).toBe(true);
+    } finally {
+      ui.unmount();
+      reads.mockRestore();
+    }
+  });
+
   it("작업 N개는 대체됨·검증·통합을 뺀 사용자 의미의 할 일만 센다", () => {
     const mission = fakeMission();
     seedStore({
@@ -617,6 +740,141 @@ describe("LeadConversation 계획 카드와 빈 상태", () => {
 });
 
 describe("스트리밍 대화 렌더링", () => {
+  it("메시지 추가와 미션 종료 시 완료된 256개 행은 다시 그리지 않고 재전송 가능 여부만 갱신한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const body_ref = await uploadMockText(client, "완료된 본문");
+    const created_at = "2026-09-13T02:00:00.000Z";
+    const messages = Array.from({ length: 256 }, (_, i) =>
+      fakeMessage(mission.id, i % 2 ? "user" : "agent", { body_ref, created_at }));
+    seedStore({ missions: [mission], messages });
+    const view = (current: typeof mission) => <LeadConversation mission={current}
+      onOpenRun={() => {}} onStartFollowUp={() => {}} />;
+    const handle = renderUi(view(mission));
+    try {
+      await flushAsync(6);
+      expect(handle.container.querySelectorAll(".mission-msg")).toHaveLength(256);
+      // 각 행이 렌더될 때 formatClock이 읽는 시각으로 기존 행만 센다.
+      const hours = vi.spyOn(Date.prototype, "getHours");
+      const renders = () => hours.mock.contexts.filter(date =>
+        date instanceof Date && date.getTime() === Date.parse(created_at)).length;
+      try {
+        const failed = fakeMessage(mission.id, "user", {
+          body_ref, delivery: "rejected", created_at: "2026-09-13T02:01:00.000Z",
+        });
+        act(() => seedStore({ messages: [failed] }));
+        await flushAsync(6);
+        const retry = () => handle.container.querySelector("[data-testid=message-replace-open]");
+        expect(retry()).not.toBeNull();
+        expect(renders(), "메시지 추가").toBe(0);
+        handle.rerender(view({ ...mission, state: "completed" }));
+        expect(retry()).toBeNull();
+        expect(renders(), "미션 종료").toBe(0);
+      } finally {
+        hours.mockRestore();
+      }
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("전송 완료된 256개 메시지는 복구 UI와 대상 조회를 생략하고 실패 시에만 복구를 연다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const body_ref = await uploadMockText(client, "본문");
+    let reads = 0;
+    const messages = Array.from({ length: 256 }, (_, i) => ({
+      ...fakeMessage(mission.id, i % 2 ? "agent" : "user", { body_ref }),
+      get target_task_id() { reads++; return null; },
+    }));
+    seedStore({ missions: [mission], messages });
+    const handle = renderUi(<LeadConversation mission={mission} onOpenRun={() => {}} onStartFollowUp={() => {}} />);
+    try {
+      await flushAsync(6);
+      expect(handle.container.querySelectorAll(".mission-msg")).toHaveLength(256);
+      const recovery = () => handle.container.querySelectorAll(".mission-message-recovery");
+      reads = 0;
+      for (let i = 0; i < 10; i++) {
+        act(() => seedStore({ missions: [{ ...mission, revision: String(i + 2) }] }));
+      }
+      expect({ reads, recoveryNodes: recovery().length }).toEqual({ reads: 0, recoveryNodes: 0 });
+      act(() => seedStore({ messages: [{ ...messages[0], delivery: "rejected" }] }));
+      await flushAsync();
+      expect(recovery()).toHaveLength(1);
+      expect(recovery()[0].querySelector("[data-testid=message-replace-open]")).not.toBeNull();
+      const replacement = fakeMessage(mission.id, "user", { body_ref, supersedes_message_id: messages[0].id });
+      act(() => seedStore({ messages: [replacement] }));
+      await flushAsync();
+      expect(recovery()).toHaveLength(2);
+      expect(handle.container.querySelector("[data-testid=message-original-link]")).not.toBeNull();
+      expect(handle.container.querySelector("[data-testid=message-replacement-link]")).not.toBeNull();
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("대화 256건은 미션 상태만 갱신될 때 다시 필터링하지 않고 새 메시지는 시각순으로 표시한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const body_ref = await uploadMockText(client, "본문");
+    let reads = 0;
+    const messages = Array.from({ length: 256 }, () => ({
+      ...fakeMessage(mission.id, "agent", { body_ref, created_at: "2026-09-13T02:00:00.000Z" }),
+      get mission_id() { reads++; return mission.id; },
+    }));
+    seedStore({ missions: [mission], messages });
+    const handle = renderUi(<LeadConversation mission={mission} onOpenRun={() => {}} onStartFollowUp={() => {}} />);
+    try {
+      await flushAsync(6);
+      const cards = () => handle.container.querySelectorAll(".mission-msg");
+      expect(cards()).toHaveLength(256);
+      reads = 0;
+      for (let i = 0; i < 10; i++) {
+        act(() => seedStore({ missions: [{ ...mission, revision: String(i + 2) }] }));
+      }
+      expect(reads).toBe(0);
+      const earlier = fakeMessage(mission.id, "agent", { body_ref, created_at: "2026-09-13T01:00:00.000Z" });
+      act(() => seedStore({ messages: [earlier] }));
+      await flushAsync();
+      expect(cards()).toHaveLength(257);
+      expect(cards()[0].id).toBe(`mission-message-${earlier.id}`);
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("실행 정보만 갱신되면 메시지 256개를 다시 그리지 않고 링크는 최신 실행을 연다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    const body_ref = await uploadMockText(client, "진행 보고");
+    let reads = 0;
+    const messages = Array.from({ length: 256 }, () => ({
+      ...fakeMessage(mission.id, "agent", { body_ref, run_id: run.id }),
+      get created_at() { reads++; return "2026-09-13T02:00:00.000Z"; },
+    }));
+    seedStore({ missions: [mission], tasks: [task], runs: [run], messages });
+    const open = vi.fn();
+    const handle = renderUi(<LeadConversation mission={mission} onOpenRun={open} onStartFollowUp={() => {}} />);
+    try {
+      await flushAsync(8);
+      const link = handle.container.querySelector<HTMLButtonElement>('[data-testid="msg-run-link"]')!;
+      const latest = { ...run, provider_turn_id: "next" };
+      reads = 0;
+      act(() => seedStore({ runs: [latest] }));
+      expect(reads).toBe(0);
+      click(link);
+      expect(open).toHaveBeenCalledWith(latest);
+      act(() => useMissionStore.setState({ runs: {} }));
+      expect(link.disabled).toBe(true);
+      act(() => seedStore({ runs: [run] }));
+      expect(link.disabled).toBe(false);
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("미션 revision만 바뀌면 메시지 256개의 연결 정보를 다시 읽지 않는다", async () => {
     const client = installMockClient();
     const mission = fakeMission();

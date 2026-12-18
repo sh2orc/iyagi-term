@@ -7,7 +7,7 @@ import { compatibleBinding } from "./testSupport";
  * fake(Mock)DaemonClient 사용.
  */
 
-import { act } from "react";
+import { act, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Binding } from "../../generated/Binding";
 import type { MissionControlParams } from "../../generated/MissionControlParams";
@@ -15,9 +15,17 @@ import type { MutationResult } from "../../generated/MutationResult";
 import type { Role } from "../../generated/Role";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { MISSION_TEXT_MAX_BYTES } from "./artifactUpload";
-import { missionPolicy } from "./configuration";
+import { missionPolicy, newBinding } from "./configuration";
 import { newRequestId } from "./viewUtils";
 import { MissionCreate } from "./MissionCreate";
+import { setMissionClient } from "./clientAccess";
+import { MissionCreateSidebar } from "./MissionCreateSidebar";
+import { openMissionFleet } from "./entryPoints";
+import { MissionList } from "./MissionList";
+import { openNewMissionFrom } from "./followUp";
+import { OutlineEditor } from "./OutlineEditor";
+import * as reviewModule from "./OutlineReview";
+import type { MissionOutline, OutlineRequest } from "./outline";
 import { MissionPage } from "./MissionPage";
 import { useMissionUiStore } from "./uiStore";
 import { startMissionSync, useMissionStore } from "./store";
@@ -28,14 +36,17 @@ import {
   fakeMission,
   flushAsync,
   installMockClient,
+  pressKey,
   renderUi,
   resetAllMissionState,
   seedStore,
   setValue,
+  uploadMockText,
 } from "./testSupport";
 import { RpcClientError } from "../daemon/client";
+import { RealDaemonClient } from "../bridge/realClient";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 
 /** 빠른 설정(QuickSetup)은 자체 시험이 있다 — 여기서는 자리와 콜백만 본다. */
 const quickSetupStub = vi.hoisted(() => ({
@@ -128,6 +139,38 @@ async function fillAndSubmit(handle: ReturnType<typeof renderUi>, goal: string) 
   await flushAsync(60);
 }
 
+it.each(["미저장", "미검증"])("CLI 연결이 %s 상태면 제출을 차단하고 첫 역할의 설정 안내로 이동한다", async state => {
+  const client = await configuredClient();
+  const { bindings } = await client.bindingList();
+  vi.spyOn(client, "bindingList").mockResolvedValue({
+    bindings: state === "미저장" ? [] : bindings.map(binding => ({
+      ...binding, runtime_version: null, checked_at: null, capabilities: newBinding().capabilities,
+    })),
+  });
+  const upload = vi.spyOn(client, "artifactBegin");
+  const create = vi.spyOn(client, "missionCreate");
+  const control = vi.spyOn(client, "missionControl");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await fillRequired(ui);
+    const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+    setValue(goal, "로그인 안내 수정");
+    const submit = query<HTMLButtonElement>(ui, "create-submit");
+    expect(submit.disabled).toBe(true);
+    goal.focus();
+    pressKey(goal, "Enter", { ctrlKey: true });
+    await flushAsync();
+    expect(upload).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+    const settings = ui.container.querySelector<HTMLButtonElement>(".mission-binding-missing button")!;
+    expect(document.activeElement === settings).toBe(true);
+    const reason = settings.getAttribute("aria-describedby")!;
+    expect(document.getElementById(reason)?.textContent).toContain(t("missions.role.lead"));
+    expect(submit.getAttribute("aria-describedby")?.split(" ")).toContain(reason);
+  } finally { ui.unmount(); }
+});
+
 it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생성하지 않는다", async () => {
   const client = await configuredClient();
   const binding = (await client.bindingList()).bindings[0];
@@ -144,6 +187,13 @@ it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생�
   expect(missingText).toContain(t("missions.role.builder"));
   expect(missingText).toContain(t("missions.role.integrator"));
   expect(missingText).not.toContain("builder 역할");
+  const settings = [...ui.container.querySelectorAll(".mission-binding-missing button")];
+  for (const role of [t("missions.role.builder"), t("missions.role.integrator")]) {
+    const button = settings.find(item => item.getAttribute("aria-label") === `${t("missions.create.openSettings")} · ${role}`);
+    expect(button).toBeDefined();
+    const warning = document.getElementById(button!.getAttribute("aria-describedby")!);
+    expect(warning?.textContent).toBe(t("missions.create.bindingMissing", { role }));
+  }
   // 역할 연결이 모자라면 안내 아래에 빠른 설정을 붙인다(대화상자용 compact).
   expect(ui.container.querySelector("[data-testid=create-quick-setup] [data-testid=quick-setup-stub]")).not.toBeNull();
   expect(quickSetupStub.compact[quickSetupStub.compact.length - 1]).toBe(true);
@@ -155,6 +205,32 @@ it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생�
 });
 
 describe("MissionCreate 제출 흐름", () => {
+  it.each(["network", "unknownCost"])("새로고침에서 제외되는 %s 설정을 바꾸면 설정 화면 이동을 취소할 수 있다", async field => {
+    const client = await configuredClient();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const settings = query<HTMLDetailsElement>(ui, "create-run-settings");
+      settings.open = true;
+      const network = settings.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      const cost = settings.querySelector("select")!;
+      const nextCost = cost.value === "block" ? "allow_with_notice" : "block";
+      if (field === "network") click(network);
+      else setValue(cost, nextCost);
+      const help = ui.container.querySelector<HTMLDetailsElement>(".mission-create-team-help")!;
+      help.open = true;
+      click(help.querySelector("button")!);
+      expect(confirm).toHaveBeenCalledWith(t("missions.create.leaveWarning"));
+      expect(useWorkbenchStore.getState().page).toBe("terminal");
+      if (field === "network") expect(network.checked).toBe(true);
+      else expect(cost.value).toBe(nextCost);
+    } finally {
+      ui.unmount();
+      client.dispose();
+    }
+  });
+
   it("제출 버튼이 비활성화되기 전에 연속으로 눌러도 목표 업로드와 작업 생성은 한 번만 요청한다", async () => {
     const client = await configuredClient();
     const onClose = vi.fn();
@@ -192,6 +268,201 @@ describe("MissionCreate 제출 흐름", () => {
     }
   });
 
+  it("Ctrl+Enter와 클릭으로 연속 제출해도 생성 응답 전후에 작업을 한 번만 요청한다", async () => {
+    const client = await configuredClient();
+    const create = client.missionCreate.bind(client);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const request = vi.spyOn(client, "missionCreate").mockImplementation(async params => {
+      await pending;
+      return create(params);
+    });
+    const onClose = vi.fn();
+    const ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      setValue(goal, "검색 결과 정렬 개선");
+      const submitAgain = () => act(() => {
+        pressKey(goal, "Enter", { ctrlKey: true });
+        submit.click();
+        pressKey(goal, "Enter", { ctrlKey: true });
+      });
+      submitAgain();
+      await flushAsync(60);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(submit.disabled).toBe(true);
+      submitAgain();
+      await flushAsync(60);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(0);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(useWorkbenchStore.getState().toast).toBeNull();
+
+      await act(async () => release());
+      await flushAsync(60);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      const { tabs, activeTabId, toast } = useWorkbenchStore.getState();
+      expect(tabs.find(tab => tab.id === activeTabId)).toMatchObject({
+        kind: "mission", missionId: client.missions[0].id, title: "검색 결과 정렬 개선",
+      });
+      expect(toast).toBe(`${t("missions.create.created")} · 검색 결과 정렬 개선`);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each([
+    ["NOT_FOUND", "missions.create.goalExpired"],
+    ["CONTENT_EXPIRED", "missions.create.goalExpired"],
+    ["INTEGRITY_FAILED", "missions.create.goalIntegrityFailed"],
+  ] as const)("생성 요청의 %s 거절은 재업로드를 안내하고 직접 재제출할 때만 목표 참조를 교체한다", async (code, key) => {
+    const client = await configuredClient();
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate").mockRejectedValueOnce(new RpcClientError(code, "goal rejected"));
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillAndSubmit(ui, "검색 개선");
+      expect(query(ui, "mission-error-message").textContent).toBe(t(key));
+      expect(query(ui, "create-error").querySelector("details")?.textContent).toContain(code);
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("검색 개선");
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledTimes(1);
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(create).toHaveBeenCalledTimes(2);
+      const [first, retry] = create.mock.calls.map(([params]) => params);
+      expect(retry.request_id).not.toBe(first.request_id);
+      expect(retry.goal_ref.id).not.toBe(first.goal_ref.id);
+      expect(retry.goal_ref.sha256).toBe(first.goal_ref.sha256);
+      expect(client.missions).toHaveLength(1);
+    } finally { ui.unmount(); }
+  });
+
+  it("REQUEST_CONFLICT 직후 더블클릭은 무시하고 직접 재제출할 때만 요청 ID를 교체한다", async () => {
+    const client = await configuredClient();
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate").mockRejectedValueOnce(
+      new RpcClientError("REQUEST_CONFLICT", "request id already recorded with a different payload"),
+    );
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "검색 개선");
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      const activate = (detail: number) =>
+        dispatch(submit, new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+      activate(1);
+      await flushAsync(60);
+      expect(submit.disabled).toBe(false);
+      activate(2);
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(query(ui, "mission-error-message").textContent).toBe(t("missions.create.requestConflict"));
+      expect(query(ui, "create-error").querySelector("details")?.textContent).toContain("REQUEST_CONFLICT");
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("검색 개선");
+      expect(client.missions).toHaveLength(0);
+      const first = create.mock.calls[0][0];
+      const originalId = first.request_id;
+      activate(1);
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(2);
+      const retry = create.mock.calls[1][0];
+      expect(retry.request_id).toMatch(UUID);
+      expect(retry.request_id).not.toBe(originalId);
+      expect(retry).toEqual({ ...first, request_id: retry.request_id });
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(1);
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    { scenario: "바로 재시도" },
+    { scenario: "다시 열기", reopen: true },
+    { scenario: "기본 완료 조건으로 언어 전환", changeLanguage: true, defaultCondition: true },
+    { scenario: "세부 작업 작성 후 언어 전환", changeLanguage: true, withStep: true },
+  ])("생성 응답만 유실되면 재업로드 없이 같은 요청을 재전송해 중복 생성을 막는다 ($scenario)", async scenario => {
+    const language = useI18nStore.getState().language;
+    const client = await configuredClient();
+    const upload = vi.spyOn(client, "artifactBegin");
+    const send = client.missionCreate.bind(client);
+    const create = vi.spyOn(client, "missionCreate").mockImplementationOnce(async params => {
+      await send(params);
+      throw new RpcClientError("DAEMON_UNAVAILABLE", "response lost", true);
+    });
+    const onClose = vi.fn();
+    let ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillRequired(ui);
+      setValue(query(ui, "create-goal"), "검색 개선");
+      if (scenario.defaultCondition) setValue(query(ui, "create-req-0"), "");
+      if (scenario.withStep) {
+        click(query(ui, "outline-open"));
+        const editor = query(ui, "mission-outline");
+        click(Array.from(editor.querySelectorAll("button")).find(button => button.textContent === "작업 추가")!);
+        setValue(query(ui, "outline-step-0"), "검색 정렬 개선");
+      }
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(client.missions).toHaveLength(1);
+      expect(onClose).not.toHaveBeenCalled();
+      if (scenario.changeLanguage) act(() => useI18nStore.setState({ language: language === "ko" ? "en" : "ko" }));
+      if (scenario.reopen) {
+        ui.unmount();
+        ui = renderUi(<MissionCreate onClose={onClose} />);
+        await flushAsync(8);
+        expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("검색 개선");
+      }
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(client.missions).toHaveLength(1);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(create.mock.calls[1][0]).toEqual(create.mock.calls[0][0]);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      ui.unmount();
+      useI18nStore.setState({ language });
+    }
+  });
+
+  it("생성 실패 후 Escape로 닫고 다시 열어 재시도하면 최초 요청 ID와 본문을 재사용한다", async () => {
+    const client = await configuredClient();
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate").mockRejectedValueOnce(
+      new RpcClientError("DAEMON_UNAVAILABLE", "offline", true),
+    );
+    const onClose = vi.fn();
+    let ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillAndSubmit(ui, "검색 개선");
+      expect(create).toHaveBeenCalledTimes(1);
+      const { request_id, ...body } = structuredClone(create.mock.calls[0][0]);
+      expect(request_id).toMatch(UUID);
+      pressKey(query(ui, "create-error"), "Escape");
+      expect(onClose).toHaveBeenCalledTimes(1);
+      ui.unmount();
+      ui = renderUi(<MissionCreate onClose={onClose} />);
+      await flushAsync(8);
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("검색 개선");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
+      expect(create).toHaveBeenCalledTimes(1);
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(2);
+      const { request_id: retryId, ...retryBody } = create.mock.calls[1][0];
+      expect(retryId).toBe(request_id);
+      expect(retryBody).toStrictEqual(body);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(1);
+      expect(onClose).toHaveBeenCalledTimes(2);
+    } finally { ui.unmount(); }
+  });
+
   it("목표 저장에 실패하면 저장소 오류를 알리고 입력한 목표 그대로 다시 제출할 수 있다", async () => {
     const client = await configuredClient();
     vi.spyOn(client, "artifactBegin").mockRejectedValueOnce(
@@ -212,6 +483,2445 @@ describe("MissionCreate 제출 흐름", () => {
     ui.unmount();
   });
 
+  it("32개 작업 중 첫 작업을 편집해도 다른 행의 선행 요약을 다시 만들지 않는다", () => {
+    const initial = Array.from({ length: 32 }, (_, i) => ({ text: "작업 " + i, after: i ? [i] : [] }));
+    const joins = initial.slice(1).map(step => vi.spyOn(step.after, "join"));
+    function Editor() {
+      const [steps, setSteps] = useState(initial);
+      return <OutlineEditor current={{ goal: "목표", steps, requirements: [] }} path="/fixture"
+        instruction="" setInstruction={vi.fn()} proposal={null} setProposal={vi.fn()} busy={false}
+        setBusy={vi.fn()} disabled={false} requirements={[]} apply={vi.fn()} setSteps={setSteps} setup={vi.fn()} />;
+    }
+    const ui = renderUi(<Editor />);
+    try {
+      click(ui.container.querySelector(".outline-compact-step"));
+      const field = (i: number) => query<HTMLInputElement>(ui, "outline-step-" + i);
+      expect(document.activeElement).toBe(field(0));
+      expect(joins.every(join => join.mock.calls.length > 0)).toBe(true);
+      joins.forEach(join => join.mockClear());
+      for (const text of ["검", "검토", "검토 완료"]) setValue(field(0), text);
+      expect(joins.reduce((sum, join) => sum + join.mock.calls.length, 0)).toBe(0);
+      setValue(field(31), "마지막 작업");
+      expect(field(0).value).toBe("검토 완료");
+      expect(field(31).value).toBe("마지막 작업");
+      const details = field(1).closest("fieldset")!.querySelector("details")!;
+      act(() => {
+        details.open = true;
+        details.dispatchEvent(new Event("toggle"));
+      });
+      setValue(field(0), "검토 보완");
+      expect(details.querySelector("label")?.textContent).toContain("검토 보완");
+      click(details.querySelector("input"));
+      expect(field(0).closest("fieldset")!.querySelectorAll("button")[1].disabled).toBe(false);
+    } finally {
+      ui.unmount();
+      joins.forEach(join => join.mockRestore());
+    }
+  });
+
+  it("추가 요청을 입력할 때 미션 변경안을 다시 그리지 않고 작업 선택은 반영한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const proposal = {
+      goal: "추천 목표",
+      steps: Array.from({ length: 12 }, (_, i) => ({ text: "작업 " + i, after: i ? [i] : [] })),
+      requirements: Array.from({ length: 6 }, (_, i) => "조건 " + i),
+    };
+    const stringify = vi.spyOn(JSON, "stringify");
+    Object.assign(client, { missionOutline: vi.fn(async () => {
+      // 요청 크기 검사를 제외하고 응답 이후 원본 비교 비용만 센다.
+      stringify.mockClear();
+      return proposal;
+    }) });
+    const review = vi.spyOn(reviewModule, "OutlineReview");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "내 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(review).toHaveBeenCalled();
+      const originalEncodes = () => stringify.mock.calls.filter(([value]) =>
+        value?.goal === "내 목표" && Array.isArray(value.steps));
+      expect(originalEncodes()).toHaveLength(0);
+      review.mockClear();
+      const input = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      for (const value of ["검", "검토", "검토 ", "검토 추", "검토 추가"]) setValue(input, value);
+      expect(input.value).toBe("검토 추가");
+      expect(review.mock.calls).toHaveLength(0);
+      expect(originalEncodes()).toHaveLength(0);
+      click(query(ui, "outline-select-step-0"));
+      expect(query<HTMLInputElement>(ui, "outline-select-step-11").checked).toBe(false);
+      expect(input.value).toBe("검토 추가");
+    } finally {
+      ui.unmount();
+      stringify.mockRestore();
+      review.mockRestore();
+    }
+  });
+
+  it("AI 제안 목표를 적용 전에 수정하고 원본 유지와 전환해도 사용자 입력과 수정안을 구분한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, { missionOutline: vi.fn(async () => ({
+      goal: "추천 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    })) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "내 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const preview = query(ui, "outline-preview");
+      const edit = () => preview.querySelector<HTMLTextAreaElement>("textarea")!;
+      expect(edit()).not.toBeNull();
+      expect(edit().value).toBe("추천 목표");
+      expect(preview.textContent).toContain("AI 제안 목표");
+      const apply = query<HTMLButtonElement>(ui, "outline-apply");
+      const revise = query<HTMLButtonElement>(ui, "outline-generate");
+      for (const blank of ["  ", " \u200b\u2060 "]) {
+        setValue(edit(), blank);
+        expect(apply.disabled).toBe(true);
+        expect(revise.disabled).toBe(true);
+        expect(preview.querySelector('[role="alert"]')).not.toBeNull();
+      }
+      click(preview.querySelector(".outline-review button.link"));
+      expect(edit().value).toBe("추천 목표");
+      expect(apply.disabled).toBe(false);
+      expect(revise.disabled).toBe(false);
+      expect(preview.querySelector('[role="alert"]')).toBeNull();
+      setValue(edit(), "수정한 목표\n두 번째 줄");
+      expect(preview.textContent).toContain("직접 수정한 목표");
+      const keep = preview.querySelector('[aria-label="목표 · 원본 유지"]')!;
+      click(keep);
+      expect(preview.querySelector(".outline-review p")?.textContent).toBe("내 목표");
+      click(keep);
+      expect(edit().value).toBe("수정한 목표\n두 번째 줄");
+      const condition = query<HTMLInputElement>(ui, "outline-select-condition-0");
+      click(condition);
+      expect(condition.checked).toBe(false);
+      const selectAll = () => Array.from(preview.querySelectorAll("button")).find(b => b.textContent === "제안 전체 선택");
+      click(selectAll()!);
+      expect(condition.checked).toBe(true);
+      expect(edit().value).toBe("수정한 목표\n두 번째 줄");
+      expect(selectAll()).toBeUndefined();
+      expect(goal.value).toBe("내 목표");
+      click(apply);
+      expect(goal.value).toBe("수정한 목표\n두 번째 줄");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 변경안 적용 직전 입력 이벤트 없이 일부 수정한 제안 목표도 다시 검토한 뒤 적용한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, { missionOutline: async () => ({
+      goal: "배포 준비", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    }) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "내 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const apply = query<HTMLButtonElement>(ui, "outline-apply");
+      setValue(goal, "내 목표 추가");
+      expect(apply.disabled).toBe(true);
+      setValue(goal, "내 목표");
+      const edit = query(ui, "outline-preview").querySelector("textarea")!;
+      edit.setRangeText("테스트 ", 3, 3);
+      click(apply);
+      expect(goal.value).toBe("내 목표");
+      expect(document.activeElement).toBe(edit);
+      expect(edit.value).toBe("배포 테스트 준비");
+      click(apply);
+      expect(goal.value).toBe("배포 테스트 준비");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 재작성 후 목표만 적용하면 원본 유지를 선택한 수동 작업과 완료 조건을 보존한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, { missionOutline: async ({ instruction }: OutlineRequest) => ({
+      goal: instruction ? "수정 제안" : "첫 제안",
+      steps: [{ text: "AI 작업", after: [] }], requirements: ["AI 조건"],
+    }) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "내 목표");
+      setValue(query(ui, "create-req-0"), "  직접 쓴 조건  ");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(Array.from(query(ui, "mission-outline").querySelectorAll("button")).find(b => b.textContent === "작업 추가")!);
+      setValue(query(ui, "outline-step-0"), "직접 쓴 작업");
+      query<HTMLButtonElement>(ui, "outline-generate").focus();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const preview = query(ui, "outline-preview");
+      expect(document.activeElement).toBe(preview);
+      const guidance = () => document.getElementById(preview.getAttribute("aria-describedby") ?? "")?.textContent;
+      expect(guidance()).toBe("적용 전에 변경 항목을 검토하세요. 목표 · 세부 작업 · 완료 조건");
+      expect(goal.value).toBe("내 목표");
+      const warning = () => preview.querySelector(".mission-create-warning");
+      expect(warning()).toBeNull();
+      click(query(ui, "outline-select-step-0"));
+      expect(warning()?.textContent).toContain("기존 세부 작업이 모두 삭제됩니다.");
+      click(query(ui, "outline-select-condition-0"));
+      expect(warning()?.textContent).toContain("기존 완료 조건이 모두 삭제됩니다.");
+      expect(warning()?.textContent).toContain("원본 유지");
+      expect(query(ui, "outline-apply").getAttribute("aria-describedby")?.split(" ")).toContain(warning()?.id);
+      expect(goal.value).toBe("내 목표");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("  직접 쓴 조건  ");
+      for (const section of ["세부 작업", "완료 조건"]) {
+        click(query(ui, "outline-preview").querySelector(`[aria-label="${section} · 원본 유지"]`));
+      }
+      expect(warning()).toBeNull();
+      expect(guidance()).toBe("적용 전에 변경 항목을 검토하세요. 목표");
+      const keepGoal = preview.querySelector('[aria-label="목표 · 원본 유지"]')!;
+      click(keepGoal);
+      expect(guidance()).toBe("선택한 내용이 원본과 같습니다.");
+      click(keepGoal);
+      setValue(query(ui, "outline-instruction"), "목표만 보강");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(guidance()).toBe("적용 전에 변경 항목을 검토하세요. 목표");
+      click(query(ui, "outline-apply"));
+      expect(goal.value).toBe("수정 제안");
+      expect(query(ui, "mission-outline").querySelector('[role="status"]')?.textContent)
+        .toBe("변경안을 적용했습니다. 목표");
+      expect([
+        query<HTMLInputElement>(ui, "outline-step-0").value,
+        query<HTMLInputElement>(ui, "create-req-0").value,
+      ]).toEqual(["직접 쓴 작업", "  직접 쓴 조건  "]);
+    } finally { ui.unmount(); }
+  });
+
+  it("재작성 목표가 원본과 같아져도 원본 유지를 해제할 때 초점을 잃지 않고 목표를 편집할 수 있다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, { missionOutline: async ({ instruction }: OutlineRequest) => ({
+      goal: instruction ? "내 목표" : "추천 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    }) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "내 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const generate = query<HTMLButtonElement>(ui, "outline-generate");
+      generate.focus();
+      click(generate);
+      await flushAsync();
+      const preview = query(ui, "outline-preview");
+      const keep = () => preview.querySelector<HTMLInputElement>('[aria-label="목표 · 원본 유지"]')!;
+      click(keep());
+      setValue(query(ui, "outline-instruction"), "목표는 그대로 유지");
+      generate.focus();
+      click(generate);
+      await flushAsync();
+      expect(document.activeElement).toBe(preview);
+      const toggle = keep();
+      expect(toggle?.checked).toBe(true);
+      toggle.focus();
+      click(toggle);
+      expect(document.activeElement === toggle).toBe(true);
+      const edit = preview.querySelector("textarea")!;
+      edit.focus();
+      setValue(edit, "수정한 목표");
+      const apply = query<HTMLButtonElement>(ui, "outline-apply");
+      apply.focus();
+      click(apply);
+      expect(goal.value).toBe("수정한 목표");
+      expect(document.activeElement).toBe(goal);
+    } finally { ui.unmount(); }
+  });
+
+  it.each([false, true])("AI 재작성 후 직접 수정한 목표와 원본 유지 선택을 보존한다 (원본 유지 %s)", async keep => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async ({ instruction }: OutlineRequest) => ({
+      goal: instruction ? "두 번째 제안" : "첫 제안",
+      steps: [{ text: instruction ? "새 작업" : "분석", after: [] }], requirements: ["확인"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "내 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const edit = () => ui.container.querySelector<HTMLTextAreaElement>(".outline-review textarea")!;
+      const original = () => ui.container.querySelector<HTMLInputElement>('[aria-label="목표 · 원본 유지"]')!;
+      setValue(edit(), "직접 수정한 목표");
+      if (keep) click(original());
+      setValue(query(ui, "outline-instruction"), "세부 작업만 보강");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[1][0].current.goal).toBe(keep ? "내 목표" : "직접 수정한 목표");
+      expect(goal.value).toBe("내 목표");
+      expect(original().checked).toBe(keep);
+      if (keep) click(original());
+      expect(edit().value).toBe("직접 수정한 목표");
+      if (keep) {
+        click(ui.container.querySelector(".outline-review button.link"));
+        expect(edit().value).toBe("두 번째 제안");
+      }
+      click(query(ui, "outline-apply"));
+      expect(goal.value).toBe(keep ? "두 번째 제안" : "직접 수정한 목표");
+      expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe("새 작업");
+    } finally { ui.unmount(); }
+  });
+
+  it.each(["ko", "en"] as const)("AI 초안의 저장소 이름 조회 실패 후 포함을 해제하면 안내가 사라지고 같은 입력으로 재시도한다 (%s)", async language => {
+    const originalLanguage = useI18nStore.getState().language;
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async (_request: OutlineRequest) => ({
+      goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    })).mockRejectedValueOnce(new RpcClientError("INVALID_ARGUMENT", "outline_repository"));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "검색 개선");
+      setValue(query<HTMLInputElement>(ui, "create-req-0"), "정렬 유지");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      const include = editor.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      const button = query<HTMLButtonElement>(ui, "outline-generate");
+      setValue(query<HTMLTextAreaElement>(ui, "outline-instruction"), "검증 추가");
+      click(include);
+      click(button);
+      await flushAsync();
+      expect(generate.mock.calls[0][0].repository).not.toBeNull();
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("최상위 이름 포함을 해제");
+      act(() => useI18nStore.setState({ language }));
+      if (language === "en") {
+        expect(editor.querySelector('[role="alert"]')?.textContent).toContain("exclude the top-level names");
+      }
+      click(include);
+      expect(include.checked).toBe(false);
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(button.disabled).toBe(false);
+      click(button);
+      await flushAsync();
+      expect(generate.mock.calls[1][0]).toMatchObject({
+        repository: null, instruction: "검증 추가", current: { goal: "검색 개선", requirements: ["정렬 유지"] },
+      });
+      expect(query(ui, "outline-preview").textContent).toContain("새 목표");
+    } finally {
+      ui.unmount();
+      useI18nStore.setState({ language: originalLanguage });
+    }
+  });
+
+  it("연결 조회 중 AI 제안 편집기를 다시 펼쳐도 진행 중인 조회만 공유한다", async () => {
+    const client = await configuredClient();
+    const config = { model: "fixture", base_url: "http://localhost/v1", has_key: false };
+    let finish!: () => void;
+    const reads = vi.spyOn(client, "automationAiGet")
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ config }); }))
+      .mockResolvedValue({ config: null });
+    const generate = vi.fn(async (_request: OutlineRequest) => ({
+      goal: "정렬 개선", steps: [{ text: "분석", after: [] }], requirements: ["순서 유지"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      setValue(query(ui, "create-goal"), "검색 개선");
+      const toggle = () => click(query(ui, "outline-open"));
+      toggle();
+      expect(reads).toHaveBeenCalledTimes(1);
+      toggle();
+      toggle();
+      expect(reads).toHaveBeenCalledTimes(1);
+      await act(async () => finish());
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(generate.mock.calls[0][0].model).toBe(config.model);
+      click(query(ui, "outline-apply"));
+      toggle();
+      toggle();
+      await flushAsync();
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(query<HTMLButtonElement>(ui, "outline-generate").disabled).toBe(true);
+    } finally { ui.unmount(); }
+  });
+
+  it("모델 연결 재시도 중 연속 클릭이 성공 응답을 무효화하지 않고 최신 수동 입력을 유지한다", async () => {
+    const client = await configuredClient();
+    const config = { model: "fixture", base_url: "http://localhost/v1", has_key: false };
+    let finish!: () => void;
+    const reads = vi.spyOn(client, "automationAiGet")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ config }); }))
+      .mockRejectedValue(new Error("duplicate"));
+    const generate = vi.fn(async (_params: OutlineRequest) => ({
+      goal: "새 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      const retry = Array.from(editor.querySelectorAll("button")).find(b => b.textContent === "연결 다시 읽기")!;
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("모델 연결 정보를 불러오지 못했습니다");
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "원래 요청");
+      retry.focus();
+      click(retry);
+      expect(editor.textContent).toContain("모델 확인 중");
+      expect(retry.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(retry);
+      click(retry);
+      setValue(instruction, "수동으로 수정한 요청");
+      await act(async () => finish());
+      expect.soft(reads).toHaveBeenCalledTimes(2);
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(retry.getAttribute("aria-disabled")).toBeNull();
+      expect(goal.value).toBe("원래 목표");
+      expect(instruction.value).toBe("수동으로 수정한 요청");
+      const write = query<HTMLButtonElement>(ui, "outline-generate");
+      expect(write.disabled).toBe(false);
+      click(write);
+      await flushAsync();
+      expect(generate.mock.calls[0][0]).toMatchObject({ current: { goal: goal.value }, instruction: "수동으로 수정한 요청" });
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 초안 실패 후 연결을 다시 읽어 모델이 없으면 이유를 알리고 복구 후 같은 입력으로 재시도한다", async () => {
+    const client = await configuredClient();
+    const config = { model: "fixture", base_url: "http://localhost/v1", has_key: false };
+    vi.spyOn(client, "automationAiGet")
+      .mockResolvedValueOnce({ config })
+      .mockResolvedValueOnce({ config: null })
+      .mockResolvedValue({ config });
+    const generate = vi.fn(async (_request: OutlineRequest) => ({
+      goal: "새 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    })).mockRejectedValueOnce(new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_connection"));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "검색 개선");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      const refresh = Array.from(editor.querySelectorAll("button")).find(b => b.textContent === "연결 다시 읽기")!;
+      const write = query<HTMLButtonElement>(ui, "outline-generate");
+      setValue(query<HTMLTextAreaElement>(ui, "outline-instruction"), "정렬 유지");
+      click(write);
+      await flushAsync();
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("모델 연결이 바뀌었거나");
+      click(refresh);
+      await flushAsync();
+      expect(write.disabled).toBe(true);
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("자동입력에 모델을 연결해 주세요");
+      click(refresh);
+      await flushAsync();
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(write.disabled).toBe(false);
+      click(write);
+      await flushAsync();
+      expect(generate.mock.calls[1][0]).toMatchObject({ current: { goal: "검색 개선" }, instruction: "정렬 유지" });
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 초안 전체 용량 초과를 안내하고 목표만 줄여 기존 작업과 추가 요청으로 재시도한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async ({ current }: OutlineRequest) => {
+      if (new TextEncoder().encode(JSON.stringify(current)).length > 49152) {
+        throw new RpcClientError("INVALID_ARGUMENT", "outline_input");
+      }
+      return { goal: "새 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    });
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "가".repeat(5400));
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      const add = Array.from(editor.querySelectorAll("button")).find(b => b.textContent === "작업 추가")!;
+      const text = "나".repeat(682);
+      for (let i = 0; i < 16; i++) {
+        click(add);
+        setValue(query(ui, `outline-step-${i}`), text);
+      }
+      setValue(query(ui, "outline-instruction"), "정렬 유지");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(editor.querySelector('[role="alert"]')?.textContent).toMatch(/초안 전체.*49,152바이트/);
+      expect(generate).not.toHaveBeenCalled();
+      expect(goal.value).toBe("가".repeat(5400));
+      setValue(goal, "검색 개선");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(generate.mock.calls[0][0]).toMatchObject({
+        current: { goal: "검색 개선", steps: Array(16).fill({ text, after: [] }) }, instruction: "정렬 유지",
+      });
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 초안 생성 시 긴 세부 작업의 바이트 한도를 알리고 해당 작업만 고쳐 재시도한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async (_request: OutlineRequest) => ({
+      goal: "새 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "검색 개선");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      click(Array.from(editor.querySelectorAll("button")).find(b => b.textContent === "작업 추가")!);
+      const step = query<HTMLInputElement>(ui, "outline-step-0");
+      setValue(step, "가".repeat(683));
+      setValue(query(ui, "outline-instruction"), "정렬 유지");
+      const write = query<HTMLButtonElement>(ui, "outline-generate");
+      click(write);
+      await flushAsync();
+      expect(generate).not.toHaveBeenCalled();
+      expect(step.value).toBe("가".repeat(683));
+      expect(editor.querySelector('[role="alert"]')?.textContent).toMatch(/세부 작업.*2,048바이트/);
+      const corrected = "가".repeat(682) + "ab";
+      setValue(step, corrected);
+      expect(write.disabled).toBe(false);
+      click(write);
+      await flushAsync();
+      expect(generate.mock.calls[0][0]).toMatchObject({
+        current: { goal: "검색 개선", steps: [{ text: corrected, after: [] }] }, instruction: "정렬 유지",
+      });
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_timeout"),
+    new RpcClientError("BUSY", "rpc timed out", true, { reason_code: "rpc_deadline" }),
+  ])("AI 초안 시간 초과 후 진행 안내를 해제하고 원래 입력으로 재시도한다 ($message)", async error => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    let expire!: () => void;
+    const generate = vi.fn(async (_request: OutlineRequest) => ({
+      goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    })).mockImplementationOnce(() => new Promise<never>((_, reject) => { expire = () => reject(error); }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "검증 추가");
+      click(query(ui, "outline-generate"));
+      const status = query(ui, "outline-cancel").parentElement!.querySelector('[role="status"]')!;
+      expect(status.textContent).toContain("정리하고 있습니다");
+      await act(async () => expire());
+      expect(status.textContent).toBe("");
+      expect(query(ui, "outline-cancel")).toBeNull();
+      const editor = query(ui, "mission-outline");
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("시간을 초과");
+      expect(instruction.value).toBe("검증 추가");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[1][0]).toMatchObject({ current: { goal: "원래 목표" }, instruction: "검증 추가" });
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(query(ui, "outline-preview").textContent).toContain("새 목표");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 초안 HTTP 오류와 통신 오류별로 복구 방법을 안내하고 입력을 유지해 재시도한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async () => ({
+      goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const button = query<HTMLButtonElement>(ui, "outline-generate");
+      for (const [error, message] of [
+        [new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_provider_limit"), "AI 서비스의 요청 또는 사용 한도"],
+        [new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_server"), "AI 서비스에 오류가 발생했습니다"],
+        [new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_auth"), "인증 정보와 접근 권한"],
+        [new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_rejected"), "모델과 API 주소"],
+        [new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_connection"), "모델 연결이 바뀌었거나"],
+        [new RpcClientError("DAEMON_UNAVAILABLE", 'unknown method "automation.ai.outline"'), "연결 상태를 확인"],
+        [new RpcClientError("INVALID_ARGUMENT", "unknown method automation.ai.outline_cancel"), "연결 상태를 확인"],
+        [new Error("unknown method"), "연결 상태를 확인"],
+      ] as const) {
+        generate.mockRejectedValueOnce(error);
+        click(button);
+        await flushAsync();
+        expect(query(ui, "mission-outline").querySelector('[role="alert"]')?.textContent).toContain(message);
+        expect(goal.value).toBe("원래 목표");
+        expect(button.disabled).toBe(false);
+      }
+      click(button);
+      await flushAsync();
+      expect(query(ui, "outline-preview").textContent).toContain("새 목표");
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    ["create-goal", "검색 개선", "정렬 기준 분석", "동점 순서 유지"],
+    ["outline-step-0", "장바구니 복원", "만료 시점 확인", "만료된 상품 제외"],
+    ["create-req-0", "알림 중복 방지", "전송 기록 비교", "같은 알림은 한 번만 표시"],
+  ] as const)("AI 초안 요청에서 보이지 않는 %s 입력을 막고 수정한 미션의 맥락을 보낸다", async (field, goal, task, condition) => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async ({ current, instruction }: OutlineRequest) => ({
+      ...current, steps: [...current.steps, { text: instruction, after: [1] }],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      click(Array.from(editor.querySelectorAll("button")).find(button => button.textContent === "작업 추가")!);
+      const instruction = condition + " 검증";
+      setValue(query(ui, "outline-instruction"), instruction);
+      const inputs = { "create-goal": goal, "outline-step-0": task, "create-req-0": condition };
+      for (const [id, text] of Object.entries(inputs)) setValue(query(ui, id), id === field ? " \u200b\u2060 " : text);
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate).not.toHaveBeenCalled();
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("보이는 문자");
+      setValue(query(ui, field), inputs[field]);
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[0][0]).toMatchObject({
+        current: { goal, steps: [{ text: task, after: [] }], requirements: [condition] }, instruction,
+      });
+      click(query(ui, "outline-apply"));
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe(goal);
+      expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe(task);
+      expect(query<HTMLInputElement>(ui, "outline-step-1").value).toBe(instruction);
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe(condition);
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 초안 실패 후 수동 세부 작업과 추가 요청을 유지해 재전송하고 성공 제안을 적용한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const proposal = { goal: "검색 정렬 개선", steps: [{ text: "동점 정렬 검증", after: [] }], requirements: ["순서 유지"] };
+    const generate = vi.fn(async (_request: OutlineRequest) => proposal).mockRejectedValueOnce(new Error("offline"));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "검색 개선");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      click(Array.from(editor.querySelectorAll("button")).find(button => button.textContent === "작업 추가")!);
+      const step = () => query<HTMLInputElement>(ui, "outline-step-0");
+      const instruction = () => query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(step(), "정렬 기준 분석");
+      setValue(instruction(), "동점 처리 검증 추가");
+      const request = {
+        current: { goal: "검색 개선", steps: [{ text: "정렬 기준 분석", after: [] }] },
+        instruction: "동점 처리 검증 추가",
+      };
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[0][0]).toMatchObject(request);
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("초안을 받지 못했습니다");
+      expect(query(ui, "outline-preview")).toBeNull();
+      expect(step().value).toBe("정렬 기준 분석");
+      expect(instruction().value).toBe(request.instruction);
+
+      const retry = query<HTMLButtonElement>(ui, "outline-generate");
+      expect(retry.disabled).toBe(false);
+      click(retry);
+      await flushAsync();
+      expect(generate).toHaveBeenCalledTimes(2);
+      expect(generate.mock.calls[1][0]).toMatchObject(request);
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(query(ui, "outline-preview").textContent).toContain(proposal.steps[0].text);
+      expect(goal.value).toBe("검색 개선");
+      click(query(ui, "outline-apply"));
+      expect(query(ui, "outline-preview")).toBeNull();
+      expect(goal.value).toBe(proposal.goal);
+      expect(step().value).toBe(proposal.steps[0].text);
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe(proposal.requirements[0]);
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 작업에 제어 문자가 있거나 응답 본문이 누락돼도 원본과 요청을 보존하고 정상 제안만 적용한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const proposal = { goal: "새 목표", steps: [{ text: "검증", after: [] }], requirements: ["새 조건"] };
+    const generate = vi.fn(async (_request: OutlineRequest) => proposal)
+      .mockResolvedValueOnce({ ...proposal, steps: [{ text: "분석\u0085검증", after: [] }] })
+      .mockRejectedValueOnce(new RpcClientError("CAPABILITY_UNAVAILABLE", "outline_format"))
+      .mockRejectedValueOnce(new Error("offline"));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      setValue(query<HTMLInputElement>(ui, "create-req-0"), "기존 조건");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const input = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(input, "검증 추가");
+      const button = query<HTMLButtonElement>(ui, "outline-generate");
+      for (const message of ["초안 형식이 올바르지 않습니다", "초안 형식이 올바르지 않습니다", "초안을 받지 못했습니다"]) {
+        click(button);
+        await flushAsync();
+        expect(input.value).toBe("검증 추가");
+        expect(goal.value).toBe("원래 목표");
+        expect(query(ui, "outline-preview")).toBeNull();
+        expect(query(ui, "mission-outline").querySelector('[role="alert"]')?.textContent).toContain(message);
+        expect(button.disabled).toBe(false);
+      }
+      click(button);
+      await flushAsync();
+      expect(generate.mock.calls[3][0]).toMatchObject({
+        instruction: "검증 추가", current: { goal: "원래 목표", requirements: ["기존 조건"] },
+      });
+      expect(goal.value).toBe("원래 목표");
+      click(query(ui, "outline-preview").querySelector('[aria-label="목표 · 원본 유지"]'));
+      click(query(ui, "outline-apply"));
+      expect(goal.value).toBe("원래 목표");
+      expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe("검증");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("새 조건");
+      click(query(ui, "outline-undo"));
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("기존 조건");
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    ["NUL 목표", { goal: "\0" }],
+    ["제어 문자뿐인 목표", { goal: "\u0007" }],
+    ["본문에 제어 문자가 섞인 목표", { goal: "검색\u0007 개선" }],
+    ["C1 제어 문자가 섞인 목표", { goal: "검색\u0085개선" }],
+    ["16,384바이트 초과 목표", { goal: "가".repeat(5462) }],
+    ["2,048바이트 초과 작업", { steps: [{ text: "가".repeat(683), after: [] }] }],
+    ["줄 구분자가 섞인 작업", { steps: [{ text: "분석\u2028구현", after: [] }] }],
+    ["문단 구분자가 섞인 완료 조건", { requirements: ["빌드\u2029테스트"] }],
+    ["CR이 섞인 실행 설정 제안", { advice: "기본 설정\r추가 제안" }],
+    ["LF가 섞인 실행 설정 제안", { advice: "기본 설정\n추가 제안" }],
+    ["CRLF가 섞인 실행 설정 제안", { advice: "기본 설정\r\n추가 제안" }],
+    ["줄 구분자가 섞인 실행 설정 제안", { advice: "기본 설정\u2028추가 제안" }],
+    ["문단 구분자가 섞인 실행 설정 제안", { advice: "기본 설정\u2029추가 제안" }],
+    ["32개 초과 완료 조건", { requirements: Array(33).fill("확인") }],
+    ["허용되지 않은 설정 필드", { permissions: "write" }],
+    ["작업에 포함된 미지원 필드", { steps: [{ text: "분석", after: [], command: "unexpected" }] }],
+    ["선행 작업 목록 누락", { steps: [{ text: "분석" }] }],
+    ["완료 조건 타입", { requirements: [false] }],
+    ["목표 누락", "goal"],
+    ["세부 작업 누락", "steps"],
+    ["완료 조건 누락", "requirements"],
+    ["빈 세부 작업 배열", { steps: [] }],
+    ["빈 완료 조건 배열", { requirements: [] }],
+    ["빈 목표 문자열", { goal: "" }],
+    ["빈 목표", { goal: " \u200b " }],
+    ["빈 작업", { steps: [{ text: "\u200d", after: [] }] }],
+    ["빈 완료 조건", { requirements: ["확인", "\u2060\ufe0f"] }],
+  ] satisfies [string, Record<string, unknown> | keyof MissionOutline][])("AI 응답의 %s 오류는 원문과 추가 요청을 유지하고 정상 응답만 적용한다", async (_, invalid) => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const proposal = { goal: "정렬 수정\n동점 순서 유지", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    const response: Partial<MissionOutline> = { ...proposal };
+    if (typeof invalid === "string") delete response[invalid];
+    else Object.assign(response, invalid);
+    const generate = vi.fn(async (_request: OutlineRequest): Promise<Partial<MissionOutline>> => ({
+      ...proposal, advice: "기존 실행 설정 유지",
+    }))
+      .mockResolvedValueOnce(response);
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      setValue(query(ui, "create-req-0"), "기존 완료 조건");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      click(Array.from(editor.querySelectorAll("button")).find(button => button.textContent === "작업 추가")!);
+      setValue(query(ui, "outline-step-0"), "직접 쓴 작업");
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "동점 순서 유지");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const apply = query<HTMLButtonElement>(ui, "outline-apply");
+      if (apply) click(apply);
+      expect(goal.value).toBe("원래 목표");
+      expect(apply).toBeNull();
+      expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe("직접 쓴 작업");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("기존 완료 조건");
+      expect(instruction.value).toBe("동점 순서 유지");
+      expect(query(ui, "outline-preview")).toBeNull();
+      const alerts = () => editor.querySelectorAll('[role="alert"]');
+      expect(alerts()).toHaveLength(1);
+      const retry = query<HTMLButtonElement>(ui, "outline-generate");
+      expect(retry.disabled).toBe(false);
+      if (typeof invalid === "object" && "advice" in invalid) {
+        expect(alerts()[0].textContent).toContain("실행 설정 제안");
+        expect(alerts()[0].textContent).toContain(retry.textContent);
+        expect(editor.textContent).not.toContain("추가 제안");
+      } else expect(alerts()[0].textContent).toContain("초안 형식이 올바르지 않습니다");
+      click(retry);
+      expect(alerts()).toHaveLength(0);
+      expect(query(ui, "outline-cancel")).not.toBeNull();
+      await flushAsync();
+      expect(alerts()).toHaveLength(0);
+      expect(query(ui, "outline-preview").textContent).toContain("기존 실행 설정 유지");
+      expect(generate).toHaveBeenCalledTimes(2);
+      expect(generate.mock.calls[1][0]).toMatchObject({
+        instruction: "동점 순서 유지",
+        current: { goal: "원래 목표", steps: [{ text: "직접 쓴 작업", after: [] }], requirements: ["기존 완료 조건"] },
+      });
+      expect(goal.value).toBe("원래 목표");
+      click(query(ui, "outline-apply"));
+      expect(goal.value).toBe(proposal.goal);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each([
+    ["목표", ""],
+    ["목표", "새 요청"],
+    ["완료 조건", ""],
+  ])("작성 중 %s 변경 후 변경안을 버리면 추가 요청을 복구하고 새 입력을 우선한다 (%s)", async (field, replacement) => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const proposal = { goal: "이전 목표의 변경안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    let finish!: () => void;
+    const generate = vi.fn(async (_params: OutlineRequest) => proposal)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(proposal); }))
+      .mockRejectedValueOnce(new Error("offline"));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      query<HTMLDetailsElement>(ui, "create-requirements").open = true;
+      const requirement = query<HTMLInputElement>(ui, "create-req-0");
+      setValue(requirement, "원래 조건");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const input = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      const instruction = "기존 설정 유지\n테스트 포함";
+      setValue(input, instruction);
+      const generateButton = query<HTMLButtonElement>(ui, "outline-generate");
+      generateButton.focus();
+      click(generateButton);
+      const edited = field === "목표" ? goal : requirement;
+      edited.focus();
+      setValue(edited, "수정한 " + field);
+      await act(async () => finish());
+      expect(document.activeElement === edited).toBe(true);
+      expect(edited.value).toBe("수정한 " + field);
+      expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(true);
+      if (replacement) setValue(input, replacement);
+      click(query(ui, "outline-preview").querySelector('[data-testid="outline-apply"] + button'));
+      expect(goal.value).toBe(field === "목표" ? "수정한 목표" : "원래 목표");
+      expect(requirement.value).toBe(field === "목표" ? "원래 조건" : "수정한 완료 조건");
+      expect(input.value).toBe(replacement || instruction);
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[1][0]).toMatchObject({
+        current: { goal: goal.value, requirements: [requirement.value] }, instruction: replacement || instruction,
+      });
+      expect(input.value).toBe(replacement || instruction);
+      expect(query<HTMLButtonElement>(ui, "outline-generate").disabled).toBe(false);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("첫 AI 초안 생성을 취소하면 수정한 입력을 보존하고 목표로 초점을 돌린다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    let finish!: () => void;
+    Object.assign(client, {
+      missionOutline: () => new Promise(resolve => {
+        finish = () => resolve({ goal: "늦은 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] });
+      }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "테스트 포함");
+      click(query(ui, "outline-generate"));
+      setValue(goal, "수정한 목표");
+      query<HTMLDetailsElement>(ui, "create-requirements").open = true;
+      const requirement = query<HTMLInputElement>(ui, "create-req-0");
+      setValue(requirement, "  수정한 조건  ");
+      const cancel = query<HTMLButtonElement>(ui, "outline-cancel");
+      cancel.focus();
+      click(cancel);
+      expect(document.activeElement === goal).toBe(true);
+      await act(async () => finish());
+      expect(document.activeElement === goal).toBe(true);
+      expect(goal.value).toBe("수정한 목표");
+      expect(requirement.value).toBe("  수정한 조건  ");
+      expect(instruction.value).toBe("테스트 포함");
+      expect(query(ui, "outline-preview")).toBeNull();
+    } finally { ui.unmount(); }
+  });
+
+  it("중복 제안에서 하나씩만 선택하면 원본에서 빠지는 개수와 적용 결과가 일치하고 취소로 원문을 복구한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, { missionOutline: async () => ({
+      goal: "새 목표", steps: [{ text: "분석", after: [] }, { text: "분석", after: [] }],
+      requirements: ["검증", "검증"],
+    }) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const add = [...query(ui, "mission-outline").querySelectorAll("button")].find(b => b.textContent === "작업 추가")!;
+      for (const i of [0, 1]) {
+        click(add);
+        setValue(query(ui, "outline-step-" + i), "분석");
+        setValue(query(ui, "create-req-" + i), i ? "검증" : "  검증  ");
+        click(query(ui, "create-add-req"));
+      }
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const review = query(ui, "outline-preview");
+      const removed = () => [...review.querySelectorAll("del")].map(el => el.textContent);
+      expect(removed()).toEqual([]);
+      click(query(ui, "outline-select-step-0"));
+      click(query(ui, "outline-select-condition-1"));
+      expect(removed()).toEqual(["제외 · 분석", "제외 · 검증"]);
+      click(query(ui, "outline-apply"));
+      expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe("분석");
+      expect(query(ui, "outline-step-1")).toBeNull();
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("  검증  ");
+      expect(query(ui, "create-req-1")).toBeNull();
+      click(query(ui, "outline-undo"));
+      click(query(ui, "outline-preview").querySelector('[data-testid="outline-apply"] + button'));
+      expect(query<HTMLInputElement>(ui, "outline-step-1").value).toBe("분석");
+      expect(query<HTMLInputElement>(ui, "create-req-1").value).toBe("검증");
+      expect(query<HTMLInputElement>(ui, "create-req-2").value).toBe("");
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 제안의 같은 문구인 완료 조건을 접근 가능한 이름으로 구분하고 선택 후 초점을 유지한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, { missionOutline: async () => ({
+      goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["검증 통과", "검증 통과"],
+    }) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const generate = query<HTMLButtonElement>(ui, "outline-generate");
+      generate.focus();
+      click(generate);
+      await flushAsync();
+      const preview = query(ui, "outline-preview");
+      expect(document.activeElement).toBe(preview);
+      const first = query<HTMLInputElement>(ui, "outline-select-condition-0");
+      const second = query<HTMLInputElement>(ui, "outline-select-condition-1");
+      const name = (box: HTMLInputElement) => box.getAttribute("aria-label") ?? box.closest("label")?.textContent;
+      expect([name(first), name(second)]).toEqual(["완료 조건 1 · 검증 통과", "완료 조건 2 · 검증 통과"]);
+      second.focus();
+      click(second);
+      expect(document.activeElement).toBe(second);
+      expect(first.checked).toBe(true);
+      expect(second.checked).toBe(false);
+      expect(preview.querySelector('[role="status"]')?.textContent).toBe("세부 작업 1 · 완료 조건 1");
+    } finally { ui.unmount(); }
+  });
+
+  it.each(["검토 영역", "현재 내용 보기", "적용 결과 미리보기"])("재작성 중 %s에 둔 초점을 유지하고 같은 상태 영역에서 새 제안 완료를 알린다", async target => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const first = { goal: "첫 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    let finish!: () => void;
+    const generate = vi.fn().mockResolvedValueOnce(first).mockImplementationOnce(() =>
+      new Promise(resolve => { finish = () => resolve({ ...first, goal: "두 번째 제안" }); }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const button = query<HTMLButtonElement>(ui, "outline-generate");
+      const status = button.parentElement!.querySelector('[role="status"]')!;
+      button.focus();
+      click(button);
+      await flushAsync();
+      const preview = query<HTMLElement>(ui, "outline-preview");
+      expect(document.activeElement).toBe(preview);
+      expect(status.textContent).toBe("");
+      button.focus();
+      click(button);
+      expect(status.textContent).toContain("정리하고 있습니다");
+      const reading = target === "검토 영역" ? preview
+        : [...preview.querySelectorAll("summary")].find(summary => summary.textContent === target)!;
+      reading.focus();
+      await act(async () => finish());
+      expect(document.activeElement === reading).toBe(true);
+      expect(preview.textContent).toContain("두 번째 제안");
+      expect(status.isConnected).toBe(true);
+      expect(status.textContent).toBe("AI 변경안이 준비되었습니다. 검토 후 적용하세요.");
+
+      const edit = preview.querySelector<HTMLTextAreaElement>(".outline-review textarea")!;
+      edit.focus();
+      setValue(edit, "   ");
+      expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(true);
+      expect(preview.querySelector('[role="alert"]')?.textContent).toContain("목표를");
+      expect(status.textContent).toBe("");
+      setValue(edit, "직접 고친 목표");
+      expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(false);
+      expect(preview.querySelector('[role="alert"]')).toBeNull();
+      expect(document.activeElement).toBe(edit);
+      expect(status.isConnected).toBe(true);
+      expect(status.textContent).toBe("");
+      expect(generate).toHaveBeenCalledTimes(2);
+    } finally { ui.unmount(); }
+  });
+
+  it("AI 초안 실패와 재시도 상태를 구분하고 목표를 되돌려도 완료를 다시 공지하지 않는다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const proposal = { goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    let fail!: () => void;
+    let finish!: () => void;
+    const generate = vi.fn()
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("offline")); }))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(proposal); }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      // 검토 영역의 선택 건수는 요청 상태와 별도로 안내한다.
+      const messages = () => Array.from(editor.querySelectorAll(':scope > .outline-actions [role="status"], [role="alert"]'))
+        .map(el => el.textContent).filter(Boolean);
+      click(query(ui, "outline-generate"));
+      expect(messages()).toEqual(["AI가 작업을 정리하고 있습니다…"]);
+      await act(async () => fail());
+      expect(messages()).toEqual([expect.stringContaining("초안을 받지 못했습니다")]);
+      click(query(ui, "outline-generate"));
+      expect(messages()).toEqual(["AI가 작업을 정리하고 있습니다…"]);
+      goal.focus();
+      await act(async () => finish());
+      expect(messages()).toEqual(["AI 변경안이 준비되었습니다. 검토 후 적용하세요."]);
+      setValue(goal, "수정한 목표");
+      expect(messages()).toEqual([expect.stringContaining("작성 중 내용")]);
+      setValue(goal, "원래 목표");
+      expect(messages()).toEqual([]);
+      expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(false);
+      expect(generate).toHaveBeenCalledTimes(2);
+    } finally { ui.unmount(); }
+  });
+
+  it("초안 작성 중 목표로 돌아가면 초점을 유지하고 같은 상태 영역에서 완료를 알린다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    let finish!: () => void;
+    Object.assign(client, {
+      missionOutline: () => new Promise(resolve => {
+        finish = () => resolve({ goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"] });
+      }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const status = query(ui, "mission-outline").querySelector('[role="status"]')!;
+      const generate = query<HTMLButtonElement>(ui, "outline-generate");
+      generate.focus();
+      click(generate);
+      expect(status.textContent).toContain("정리하고 있습니다");
+      expect(document.activeElement).toBe(query(ui, "outline-cancel"));
+      goal.focus();
+      await act(async () => finish());
+      expect(document.activeElement).toBe(goal);
+      expect(status.isConnected).toBe(true);
+      expect(status.textContent).toBe("AI 변경안이 준비되었습니다. 검토 후 적용하세요.");
+      expect(goal.value).toBe("원래 목표");
+      click(query(ui, "outline-preview").querySelector('[aria-label="목표 · 원본 유지"]'));
+      query<HTMLButtonElement>(ui, "outline-apply").focus();
+      click(query(ui, "outline-apply"));
+      expect(document.activeElement).toBe(goal);
+      expect(goal.value).toBe("원래 목표");
+      expect(status.textContent).toBe("변경안을 적용했습니다. 세부 작업 · 완료 조건");
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    ["키보드", 0], ["마우스", 1],
+  ] as const)("변경안을 %s로 버리면 추가 요청을 유지하고 입력칸에 초점을 돌린다", async (_, detail) => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    Object.assign(client, {
+      missionOutline: async () => ({ goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"] }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      query<HTMLButtonElement>(ui, "outline-generate").focus();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(document.activeElement === query(ui, "outline-preview")).toBe(true);
+      const input = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(input, "분석 범위 유지");
+      const discard = query(ui, "outline-preview").querySelector<HTMLButtonElement>('[data-testid="outline-apply"] + button')!;
+      discard.focus();
+      expect(document.activeElement).toBe(discard);
+      dispatch(discard, new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+      expect(query(ui, "outline-preview")).toBeNull();
+      expect(input.value).toBe("분석 범위 유지");
+      expect(document.activeElement === input).toBe(true);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each(["성공", "실패"])("같은 연결에서 새 AI 제안이 먼저 도착하면 취소한 요청의 늦은 %s 응답을 무시한다", async outcome => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const requests: Array<{ signal: AbortSignal; finish: (goal: string) => void; fail: () => void }> = [];
+    Object.assign(client, {
+      // 전송 계층이 취소 신호를 무시해 두 요청이 모두 응답을 기다리는 상황.
+      missionOutline: (_params: OutlineRequest, signal: AbortSignal) => new Promise<MissionOutline>((resolve, reject) => {
+        requests.push({
+          signal,
+          finish: goal => resolve({ goal, steps: [{ text: "분석", after: [] }], requirements: ["확인"] }),
+          fail: () => reject(new Error("offline")),
+        });
+      }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "첫 요청");
+      const write = query<HTMLButtonElement>(ui, "outline-generate");
+      act(() => { write.click(); write.click(); });
+      expect(requests).toHaveLength(1);
+      expect(requests[0].signal.aborted).toBe(false);
+      const cancel = query<HTMLButtonElement>(ui, "outline-cancel");
+      for (const detail of [1, 2]) {
+        cancel.focus();
+        dispatch(cancel, new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+      }
+      expect(requests).toHaveLength(1);
+      expect(requests[0].signal.aborted).toBe(true);
+      expect(instruction.value).toBe("첫 요청");
+      setValue(instruction, "새 요청");
+      click(query(ui, "outline-generate"));
+      expect(requests).toHaveLength(2);
+      expect(requests[0].signal.aborted).toBe(true);
+      expect(requests[1].signal.aborted).toBe(false);
+
+      await act(async () => requests[1].finish("최신 제안"));
+      expect(query(ui, "outline-preview").textContent).toContain("최신 제안");
+      setValue(instruction, "다음 요청");
+      await act(async () => outcome === "성공" ? requests[0].finish("이전 제안") : requests[0].fail());
+      const preview = query(ui, "outline-preview").textContent;
+      expect(preview).toContain("최신 제안");
+      expect(preview).not.toContain("이전 제안");
+      expect(query(ui, "mission-outline").querySelector('[role="alert"]')).toBeNull();
+      expect(query<HTMLTextAreaElement>(ui, "outline-instruction").value).toBe("다음 요청");
+      expect(query<HTMLButtonElement>(ui, "outline-generate").disabled).toBe(false);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each([
+    { code: "INVALID_ARGUMENT", message: 'unknown method "automation.ai.outline"' },
+    { code: "METHOD_NOT_FOUND", message: "automation.ai.outline" },
+  ])("AI 초안 미지원 안내와 입력을 유지하고 데몬 교체 후 작성을 허용한다 ($code)", async error => {
+    const client = await configuredClient();
+    const config = { model: "fixture", base_url: "http://localhost/v1", has_key: false };
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({ config });
+    let daemon = "old";
+    const requests: unknown[] = [];
+    const bridge = new RealDaemonClient({
+      channel: () => ({}),
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command === "bridge_connect") return { daemon_id: daemon } as T;
+        if (command !== "bridge_rpc") return undefined as T;
+        requests.push(args?.params);
+        if (daemon === "old") throw { ...error, retryable: false };
+        return { goal: "새 제안", steps: [{ text: "분석", after: [] }], requirements: ["검증"] } as T;
+      },
+    });
+    Object.assign(client, { missionOutline: bridge.missionOutline.bind(bridge) });
+    Object.defineProperty(client, "outlineUnsupported", { get: () => bridge.outlineUnsupported });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "검색 개선");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      const reload = Array.from(editor.querySelectorAll("button")).find(b => b.textContent === "연결 다시 읽기")!;
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "정렬 유지");
+      const write = query<HTMLButtonElement>(ui, "outline-generate");
+      write.focus();
+      click(write);
+      const status = write.parentElement!.querySelector('[role="status"]')!;
+      expect(status.textContent).toContain("정리하고 있습니다");
+      await flushAsync();
+      expect(write.disabled).toBe(true);
+      expect(status.textContent).toBe("");
+      expect(document.activeElement === reload).toBe(true);
+      expect(document.getElementById(reload.getAttribute("aria-describedby")!)).toBe(editor.querySelector('[role="alert"]'));
+      expect(editor.querySelector('[role="alert"]')?.textContent).toMatch(/데몬.*지원하지.*업데이트/);
+      expect(editor.textContent).not.toContain("automation.ai.outline");
+      click(reload);
+      await flushAsync();
+      expect(write.disabled).toBe(true);
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("지원하지");
+      expect(goal.value).toBe("검색 개선");
+      expect(instruction.value).toBe("정렬 유지");
+      expect(instruction.disabled).toBe(false);
+      expect(requests).toHaveLength(1);
+      daemon = "new";
+      await bridge.reconnectTransport();
+      click(reload);
+      await flushAsync();
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(reload.hasAttribute("aria-describedby")).toBe(false);
+      expect(write.disabled).toBe(false);
+      write.focus();
+      click(write);
+      await flushAsync();
+      expect(requests[1]).toMatchObject({ current: { goal: "검색 개선" }, instruction: "정렬 유지" });
+      expect(document.activeElement).toBe(query(ui, "outline-preview"));
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+    } finally { ui.unmount(); bridge.dispose(); }
+  });
+
+  it("AI 초안 작성 중 연결 교체 시 원문을 유지하고 이전 응답을 기다리지 않고 다시 작성한다", async () => {
+    const client = await configuredClient();
+    const config = { model: "fixture", base_url: "http://localhost/v1", has_key: false };
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({ config });
+    const outline = { goal: "새 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    let signal!: AbortSignal;
+    let finish!: () => void;
+    Object.assign(client, {
+      missionOutline: (_params: OutlineRequest, requestSignal: AbortSignal) => new Promise(resolve => {
+        signal = requestSignal;
+        finish = () => resolve({ ...outline, goal: "무효 제안" });
+      }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "검증 단계 추가");
+      click(query(ui, "outline-generate"));
+      expect(signal.aborted).toBe(false);
+      act(() => {
+        const next = installMockClient();
+        vi.spyOn(next, "automationAiGet").mockResolvedValue({ config });
+        Object.assign(next, { missionOutline: async () => outline });
+      });
+      await flushAsync();
+      expect(signal.aborted).toBe(true);
+      expect(goal.value).toBe("원래 목표");
+      expect(instruction.value).toBe("검증 단계 추가");
+      expect(instruction.disabled).toBe(false);
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+      await act(async () => finish());
+      expect(query(ui, "outline-preview").textContent).toContain("새 제안");
+      expect(query(ui, "outline-preview").textContent).not.toContain("무효 제안");
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("AI 초안 생성 중 대상 저장소를 바꾸면 늦은 응답이 작성 지시를 지우거나 이전 제안을 표시하지 않는다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    let signal!: AbortSignal;
+    let finish!: () => void;
+    Object.assign(client, {
+      missionOutline: (_params: OutlineRequest, requestSignal: AbortSignal) => new Promise(resolve => {
+        signal = requestSignal;
+        finish = () => resolve({ goal: "이전 저장소 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] });
+      }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    await flushAsync(8);
+    setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "원래 목표");
+    click(query(ui, "outline-open"));
+    await flushAsync();
+    const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+    setValue(instruction, "검증 단계 추가");
+    click(query(ui, "outline-generate"));
+    expect(query(ui, "outline-cancel")).not.toBeNull();
+    const repo = query<HTMLInputElement>(ui, "create-repo");
+    expect(repo.disabled).toBe(false);
+    setValue(repo, "/other");
+    expect(signal.aborted).toBe(true);
+    expect(instruction.value).toBe("검증 단계 추가");
+    expect(instruction.disabled).toBe(false);
+    setValue(instruction, "새 저장소 검토");
+    await act(async () => finish());
+    expect(repo.value).toBe("/other");
+    expect(instruction.value).toBe("새 저장소 검토");
+    expect(query(ui, "outline-preview")).toBeNull();
+    expect(query<HTMLButtonElement>(ui, "outline-generate").disabled).toBe(false);
+    ui.unmount();
+  });
+
+  it("개요 템플릿 생성 중 목록 읽기가 실패하면 기존 데이터와 이름을 보존하고 한 번만 저장한다", () => {
+    const key = "iyagi.mission.outlines.v1";
+    const previous = localStorage.getItem(key);
+    const outline = { goal: "배포 확인", steps: [], requirements: [] };
+    const original = [{ name: "기존", outline }];
+    localStorage.setItem(key, JSON.stringify(original));
+    const ui = renderUi(<OutlineEditor
+      current={outline} path="/fixture" instruction="검증" setInstruction={vi.fn()}
+      proposal={null} setProposal={vi.fn()} busy={false} setBusy={vi.fn()}
+      disabled={false} requirements={[]} apply={vi.fn()} setSteps={vi.fn()} setup={vi.fn()}
+    />);
+    const read = vi.spyOn(localStorage, "getItem");
+    const write = vi.spyOn(localStorage, "setItem");
+    try {
+      const name = ui.container.querySelector<HTMLInputElement>('input[aria-label="템플릿 이름"]')!;
+      const templates = name.closest("details")!;
+      click(templates.querySelector("summary"));
+      const save = [...templates.querySelectorAll("button")].find(b => b.textContent === "저장")!;
+      setValue(name, "   ");
+      expect(save.disabled).toBe(true);
+      setValue(name, " 기존 ");
+      click(save);
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual(original);
+      setValue(name, "새 개요");
+      read.mockImplementationOnce(() => { throw new Error("read failed"); });
+      click(save);
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual(original);
+      expect(name.value).toBe("새 개요");
+      expect(ui.container.querySelector('[role="alert"]')?.textContent)
+        .toBe("템플릿 목록을 읽지 못했습니다. 저장소를 확인하고 다시 시도하세요.");
+      expect(write).not.toHaveBeenCalled();
+      write.mockImplementationOnce(() => { throw new DOMException("full", "QuotaExceededError"); });
+      click(save);
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual(original);
+      expect(name.value).toBe("새 개요");
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("저장 공간");
+      click(save);
+      expect(save.disabled).toBe(true);
+      expect(name.value).toBe("");
+      expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([...original, { name: "새 개요", outline }]);
+    } finally {
+      read.mockRestore();
+      write.mockRestore();
+      ui.unmount();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
+  it("개요 템플릿 삭제는 취소할 수 있고 저장 실패 후 다시 확인하면 선택한 항목만 지운다", () => {
+    const key = "iyagi.mission.outlines.v1";
+    const previous = localStorage.getItem(key);
+    const outline = { goal: "배포 확인", steps: [], requirements: [] };
+    const items = [{ name: "개발", outline }, { name: "배포", outline }];
+    const original = JSON.stringify(items);
+    localStorage.setItem(key, original);
+    const ui = renderUi(<OutlineEditor
+      current={outline} path="/fixture" instruction="검증" setInstruction={vi.fn()}
+      proposal={null} setProposal={vi.fn()} busy={false} setBusy={vi.fn()}
+      disabled={false} requirements={[]} apply={vi.fn()} setSteps={vi.fn()} setup={vi.fn()}
+    />);
+    const write = vi.spyOn(localStorage, "setItem");
+    try {
+      const templates = ui.container.querySelector('input[aria-label="템플릿 이름"]')!.closest("details")!;
+      click(templates.querySelector("summary"));
+      const button = (label: string) => [...templates.querySelectorAll("button")].find(b => b.textContent === label);
+      click(button("삭제")!);
+      expect(write).not.toHaveBeenCalled();
+      expect(button("취소")).toBeDefined();
+      expect(document.getElementById(button("삭제 확인")!.getAttribute("aria-describedby")!)?.textContent).toContain("영구 삭제");
+      click(button("취소")!);
+      expect(button("삭제 확인")).toBeUndefined();
+      expect(localStorage.getItem(key)).toBe(original);
+      expect(write).not.toHaveBeenCalled();
+
+      click(button("삭제")!);
+      write.mockImplementationOnce(() => { throw new DOMException("blocked", "SecurityError"); });
+      click(button("삭제 확인")!);
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("삭제하지 못했습니다");
+      expect(localStorage.getItem(key)).toBe(original);
+      expect(button("개발")).toBeDefined();
+      click(button("삭제 확인")!);
+      expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+      expect(button("개발")).toBeUndefined();
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([items[1]]);
+
+      // 다른 창에서 같은 이름으로 다시 저장한 템플릿에는 이전 삭제 확인을 적용하지 않는다.
+      click(button("삭제")!);
+      const replacement = JSON.stringify([{ name: "배포", outline: { ...outline, goal: "새 배포 계획" } }]);
+      localStorage.setItem(key, replacement);
+      write.mockClear();
+      click(button("삭제 확인")!);
+      expect(write).not.toHaveBeenCalled();
+      expect(localStorage.getItem(key)).toBe(replacement);
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("템플릿이 변경");
+      expect(button("삭제 확인")).toBeUndefined();
+      click(button("삭제")!);
+      click(button("삭제 확인")!);
+      expect(localStorage.getItem(key)).toBe("[]");
+    } finally {
+      write.mockRestore();
+      ui.unmount();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
+  it("삭제 실행 취소는 잠금 안에서 최신 목록을 읽고 동명 충돌·저장 실패 후에도 다시 시도할 수 있다", async () => {
+    const key = "iyagi.mission.outlines.v1";
+    const previous = localStorage.getItem(key);
+    const outline = { goal: "원본", steps: [{ text: "검증", after: [] }], requirements: ["통과"] };
+    const original = { name: "배포", outline };
+    const other = { name: "개발", outline };
+    const changed = { name: "개발", outline: { ...outline, goal: "다른 창의 변경" } };
+    const conflict = { name: "배포", outline: { ...outline, goal: "새 배포" } };
+    const added = { name: "추가", outline };
+    localStorage.setItem(key, JSON.stringify([original, other]));
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+    let available = true;
+    const request = vi.fn(async (_key: string, _options: unknown, run: (lock: object | null) => void) => {
+      await Promise.resolve();
+      run(available ? {} : null);
+    });
+    Object.defineProperty(navigator, "locks", { configurable: true, value: { request } });
+    const ui = renderUi(<OutlineEditor
+      current={outline} path="/fixture" instruction="검증" setInstruction={vi.fn()}
+      proposal={null} setProposal={vi.fn()} busy={false} setBusy={vi.fn()}
+      disabled={false} requirements={[]} apply={vi.fn()} setSteps={vi.fn()} setup={vi.fn()}
+    />);
+    const write = vi.spyOn(localStorage, "setItem");
+    try {
+      const name = ui.container.querySelector<HTMLInputElement>('input[aria-label="템플릿 이름"]')!;
+      const templates = name.closest("details")!;
+      click(templates.querySelector("summary"));
+      const button = (label: string) => [...templates.querySelectorAll("button")].find(b => b.textContent === label);
+      const undo = () => button("삭제 실행 취소");
+      setValue(name, "작성 중");
+      click(button("삭제")!);
+      expect(templates.textContent).toContain("마지막 삭제");
+      expect(undo()).toBeUndefined();
+      await act(async () => button("삭제 확인")!.click());
+      expect(request).toHaveBeenCalledWith(key, { ifAvailable: true }, expect.any(Function));
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([other]);
+      expect(templates.querySelector('[role="status"]')?.textContent).toContain("배포");
+
+      available = false;
+      write.mockClear();
+      await act(async () => undo()!.click());
+      expect(write).not.toHaveBeenCalled();
+      available = true;
+      await act(async () => {
+        undo()!.click();
+        // 잠금을 얻기 전에 다른 창이 같은 이름을 사용한다.
+        localStorage.setItem(key, JSON.stringify([changed, conflict]));
+        write.mockClear();
+      });
+      expect(write).not.toHaveBeenCalled();
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("같은 이름");
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([changed, conflict]);
+
+      localStorage.setItem(key, JSON.stringify([changed, { name: "손상" }]));
+      write.mockClear();
+      await act(async () => undo()!.click());
+      expect(write).not.toHaveBeenCalled();
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("읽지 못했습니다");
+
+      localStorage.setItem(key, JSON.stringify([changed, added]));
+      write.mockImplementationOnce(() => { throw new DOMException("full", "QuotaExceededError"); });
+      await act(async () => undo()!.click());
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("복원하지 못했습니다");
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([changed, added]);
+      await act(async () => undo()!.click());
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([original, changed, added]);
+      expect(undo()).toBeUndefined();
+      expect(templates.querySelector('[role="status"]')?.textContent).toContain("복원했습니다");
+      expect(name.value).toBe("작성 중");
+    } finally {
+      write.mockRestore();
+      ui.unmount();
+      if (descriptor) Object.defineProperty(navigator, "locks", descriptor);
+      else Reflect.deleteProperty(navigator, "locks");
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
+  it("기존 개요 템플릿을 삭제해도 작성 중인 새 이름은 저장할 때까지 유지한다", () => {
+    const key = "iyagi.mission.outlines.v1";
+    const previous = localStorage.getItem(key);
+    const outline = { goal: "배포 확인", steps: [], requirements: [] };
+    localStorage.setItem(key, JSON.stringify([{ name: "이전 개요", outline }]));
+    const ui = renderUi(<OutlineEditor
+      current={outline} path="/fixture" instruction="검증" setInstruction={vi.fn()}
+      proposal={null} setProposal={vi.fn()} busy={false} setBusy={vi.fn()}
+      disabled={false} requirements={[]} apply={vi.fn()} setSteps={vi.fn()} setup={vi.fn()}
+    />);
+    try {
+      const name = ui.container.querySelector<HTMLInputElement>('input[aria-label="템플릿 이름"]')!;
+      const templates = name.closest("details")!;
+      click(templates.querySelector("summary"));
+      const button = (label: string) => [...templates.querySelectorAll("button")].find(b => b.textContent === label)!;
+      setValue(name, "새 개요");
+      click(button("삭제"));
+      click(button("삭제 확인"));
+      expect(localStorage.getItem(key)).toBe("[]");
+      expect(name.value).toBe("새 개요");
+      click(button("저장"));
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([{ name: "새 개요", outline }]);
+      expect(name.value).toBe("");
+    } finally {
+      ui.unmount();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
+  it.each([
+    ["숨김 중", "성공"], ["숨김 중", "실패"],
+    ["복귀 후 재요청 중", "성공"], ["복귀 후 재요청 중", "실패"],
+  ])("설정으로 작성 패널을 숨기면 %s 이전 AI 요청의 늦은 %s 응답이 폼·오류·로딩을 바꾸지 않는다", async (when, result) => {
+    vi.stubGlobal("confirm", () => true);
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const requests: Array<{ signal: AbortSignal; finish: (goal: string) => void; fail: () => void }> = [];
+    Object.assign(client, {
+      missionOutline: (_params: OutlineRequest, signal: AbortSignal) => new Promise<MissionOutline>((resolve, reject) => {
+        requests.push({
+          signal,
+          finish: goal => resolve({ goal, steps: [{ text: "분석", after: [] }], requirements: ["확인"] }),
+          fail: () => reject(new Error("offline")),
+        });
+      }),
+    });
+    // Workbench처럼 설정 화면에서도 작성 폼은 마운트한 채 숨긴다.
+    function Panel() {
+      const page = useWorkbenchStore(state => state.page);
+      return <div style={{ display: page === "terminal" ? undefined : "none" }}>
+        <MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />
+      </div>;
+    }
+    const ui = renderUi(<Panel />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "원래 목표");
+      setValue(query(ui, "create-req-0"), "기존 조건");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(instruction, "검증 추가");
+      click(query(ui, "outline-generate"));
+      expect(requests[0].signal.aborted).toBe(false);
+      const manage = [...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.settings.manage"))!;
+      const section = manage.closest("details");
+      if (section) section.open = true;
+      click(manage);
+      expect(ui.container.firstElementChild).toHaveProperty("style.display", "none");
+      expect(requests[0].signal.aborted).toBe(true);
+      expect(query(ui, "outline-cancel")).toBeNull();
+
+      const resume = async () => {
+        act(() => useWorkbenchStore.getState().setPage("terminal"));
+        await flushAsync(8);
+        expect(query(ui, "mission-outline")).toBe(editor);
+        expect(query<HTMLButtonElement>(ui, "outline-generate").disabled).toBe(false);
+        setValue(goal, "최신 목표");
+        click(query(ui, "outline-generate"));
+        expect(requests).toHaveLength(2);
+      };
+      const retrying = when === "복귀 후 재요청 중";
+      if (retrying) await resume();
+      const status = editor.querySelector('[role="status"]')!;
+      const expectedStatus = retrying ? "AI가 작업을 정리하고 있습니다…" : "";
+      expect(status.textContent).toBe(expectedStatus);
+      await act(async () => result === "성공" ? requests[0].finish("이전 제안") : requests[0].fail());
+      expect(goal.value).toBe(retrying ? "최신 목표" : "원래 목표");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("기존 조건");
+      expect(instruction.value).toBe("검증 추가");
+      expect(query(ui, "outline-preview")).toBeNull();
+      expect(editor.querySelector('[role="alert"]')).toBeNull();
+      expect(editor.querySelector('[role="status"]')?.textContent).toBe(expectedStatus);
+      if (!retrying) await resume();
+      expect(query(ui, "outline-cancel")).not.toBeNull();
+      expect(requests[1].signal.aborted).toBe(false);
+      await act(async () => requests[1].finish("최신 제안"));
+      expect(query(ui, "outline-preview").textContent).toContain("최신 제안");
+      expect(query(ui, "outline-cancel")).toBeNull();
+    } finally {
+      ui.unmount();
+      useWorkbenchStore.getState().setPage("terminal");
+    }
+  });
+
+  it("첫 초안 대기 중 OutlineEditor 언마운트는 요청을 중단하고 늦은 응답으로 부모 상태를 갱신하지 않는다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    let signal!: AbortSignal;
+    let finish!: () => void;
+    Object.assign(client, {
+      missionOutline: (_params: OutlineRequest, requestSignal: AbortSignal) => new Promise(resolve => {
+        signal = requestSignal;
+        finish = () => resolve({ goal: "늦은 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] });
+      }),
+    });
+    const setBusy = vi.fn();
+    const setInstruction = vi.fn();
+    const setProposal = vi.fn();
+    const ui = renderUi(<OutlineEditor
+      current={{ goal: "원래 목표", steps: [], requirements: [] }}
+      path="/fixture" instruction="검증 단계 추가" setInstruction={setInstruction}
+      proposal={null} setProposal={setProposal} busy={false} setBusy={setBusy}
+      disabled={false} requirements={[]} apply={vi.fn()} setSteps={vi.fn()} setup={vi.fn()}
+    />);
+    try {
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      expect(signal.aborted).toBe(false);
+      expect(setBusy).toHaveBeenCalledWith(true);
+    } finally {
+      ui.unmount();
+    }
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish());
+    expect(setProposal).not.toHaveBeenCalled();
+    expect(setInstruction).not.toHaveBeenCalled();
+    expect(setBusy).toHaveBeenCalledTimes(1);
+  });
+
+  it("AI 재작성이 즉시 성공해 검토 영역으로 초점이 이동해도 더블클릭은 한 번만 요청한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async () => ({
+      goal: "추천 목표", steps: [{ text: "분석", after: [] }], requirements: ["확인"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "내 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      generate.mockClear();
+      const button = query<HTMLButtonElement>(ui, "outline-generate");
+      const activate = (detail: number) => {
+        button.focus();
+        dispatch(button, new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+      };
+      activate(1);
+      await flushAsync();
+      expect(document.activeElement).toBe(query(ui, "outline-preview"));
+      activate(2);
+      await flushAsync();
+      expect(generate).toHaveBeenCalledTimes(1);
+      activate(1);
+      await flushAsync();
+      expect(generate).toHaveBeenCalledTimes(2);
+    } finally { ui.unmount(); }
+  });
+
+  it.each([false, true])("초안 생성 중 편집한 추가 요청과 세부 작업을 응답 후에도 보존한다 (작업 수정 %s)", async editStep => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    let finish!: () => void;
+    Object.assign(client, {
+      missionOutline: () => new Promise(resolve => {
+        finish = () => resolve({ goal: "AI 목표", steps: [{ text: "AI 작업", after: [] }], requirements: ["확인"] });
+      }),
+    });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(Array.from(query(ui, "mission-outline").querySelectorAll("button")).find(b => b.textContent === "작업 추가")!);
+      const step = query<HTMLInputElement>(ui, "outline-step-0");
+      const instruction = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(step, "원래 작업");
+      setValue(instruction, "원래 요청");
+      click(query(ui, "outline-generate"));
+      const status = query(ui, "outline-cancel").parentElement!.querySelector('[role="status"]')!;
+      expect(status.textContent).toContain("정리하고 있습니다");
+      expect(instruction.disabled).toBe(false);
+      instruction.focus();
+      setValue(instruction, "추가 검증 포함");
+      if (editStep) {
+        expect(step.closest("fieldset")?.disabled).toBe(false);
+        step.focus();
+        setValue(step, "수정한 작업");
+        expect(status.textContent).toBe("AI 초안 작성 요청을 취소했습니다.");
+      }
+      await act(async () => finish());
+      expect(status.isConnected).toBe(true);
+      expect(status.textContent).toBe(editStep
+        ? "AI 초안 작성 요청을 취소했습니다."
+        : "AI 변경안이 준비되었습니다. 검토 후 적용하세요.");
+      expect(query<HTMLTextAreaElement>(ui, "outline-instruction").value).toBe("추가 검증 포함");
+      if (editStep) {
+        expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe("수정한 작업");
+        expect(query(ui, "outline-preview")).toBeNull();
+      } else {
+        expect(query(ui, "outline-preview")).not.toBeNull();
+        expect(document.activeElement).toBe(instruction);
+      }
+    } finally { ui.unmount(); }
+  });
+
+  it("재작성 중 완료 조건을 수정하면 늦은 응답이 기존 제안과 추가 요청을 바꾸지 않는다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const first = { goal: "기존 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    let finish!: () => void;
+    const generate = vi.fn(async (_params: OutlineRequest) => first)
+      .mockResolvedValueOnce(first)
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ ...first, goal: "늦은 응답" });
+      }));
+    Object.assign(client, { missionOutline: generate });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "원래 목표");
+      query<HTMLDetailsElement>(ui, "create-requirements").open = true;
+      const field = query<HTMLInputElement>(ui, "create-req-0");
+      setValue(field, "원래 조건");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const input = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      setValue(input, "검증 단계 추가");
+      click(query(ui, "outline-generate"));
+      expect(query(ui, "outline-cancel")).not.toBeNull();
+      field.focus();
+      setValue(field, "  수정한 조건  ");
+      await act(async () => finish());
+      expect(field.value).toBe("  수정한 조건  ");
+      expect(query(ui, "outline-preview").textContent).toContain("기존 제안");
+      expect(query(ui, "outline-preview").textContent).not.toContain("늦은 응답");
+      expect(input.value).toBe("검증 단계 추가");
+      expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(true);
+      expect(query(ui, "outline-cancel")).toBeNull();
+      setValue(field, "원래 조건");
+      expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(false);
+    } finally { ui.unmount(); }
+  });
+
+  it("재작성 취소와 패널 닫기는 요청을 중단하고 늦은 응답에서 편집 원문과 기존 제안을 보호한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const first = { goal: "기존 제안", steps: [{ text: "분석", after: [] }], requirements: ["확인"] };
+    const requests: Array<{ signal: AbortSignal; finish: () => void }> = [];
+    Object.assign(client, {
+      missionOutline: (params: OutlineRequest, signal: AbortSignal) => !params.instruction
+        ? Promise.resolve(first)
+        : new Promise<typeof first>(resolve => requests.push({
+            signal, finish: () => resolve({ ...first, goal: "늦은 응답" }),
+          })),
+    });
+    const render = () => renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    let ui = render();
+    await flushAsync(8);
+    setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "원래 목표");
+    setValue(query<HTMLInputElement>(ui, "create-req-0"), "  기존 조건  ");
+    click(query(ui, "outline-open"));
+    await flushAsync();
+    click(query(ui, "outline-generate"));
+    await flushAsync();
+    const instruction = "  수정 요청  ";
+    setValue(query<HTMLTextAreaElement>(ui, "outline-instruction"), instruction);
+    const generate = query<HTMLButtonElement>(ui, "outline-generate");
+    generate.focus();
+    // 첫 클릭으로 같은 단추가 취소로 바뀌어도 더블클릭의 두 번째 클릭은 취소 의사가 아니다.
+    for (const detail of [1, 2]) {
+      dispatch(generate, new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+    }
+    expect(requests).toHaveLength(1);
+    expect(requests[0].signal.aborted).toBe(false);
+    expect(generate.textContent).toBe("요청 취소");
+    const status = generate.parentElement!.querySelector('[role="status"]')!;
+    expect(status.textContent).toBe("AI가 작업을 정리하고 있습니다…");
+    expect(document.activeElement === query(ui, "outline-cancel")).toBe(true);
+    click(query(ui, "outline-cancel"));
+    expect(document.activeElement === query(ui, "outline-generate")).toBe(true);
+    expect(requests[0].signal.aborted).toBe(true);
+    expect(status.isConnected).toBe(true);
+    expect(status.textContent).toBe("AI 초안 작성 요청을 취소했습니다.");
+    expect(query<HTMLTextAreaElement>(ui, "outline-instruction").value).toBe(instruction);
+    click(query(ui, "outline-generate"));
+    requests[0].finish();
+    await flushAsync();
+    expect(requests[1].signal.aborted).toBe(false);
+    expect(query(ui, "outline-cancel")).not.toBeNull();
+    expect(status.textContent).toBe("AI가 작업을 정리하고 있습니다…");
+    expect(query(ui, "outline-preview").textContent).not.toContain("늦은 응답");
+    ui.unmount();
+    expect(requests[1].signal.aborted).toBe(true);
+    ui = render();
+    requests[1].finish();
+    await flushAsync(8);
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("원래 목표");
+    expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("  기존 조건  ");
+    expect(query<HTMLTextAreaElement>(ui, "outline-instruction").value).toBe(instruction);
+    expect(query(ui, "outline-preview").textContent).toContain("기존 제안");
+    expect(query<HTMLButtonElement>(ui, "outline-generate").disabled).toBe(false);
+    ui.unmount();
+  });
+
+  it("AI 초안 작성과 재작성은 선택한 개요와 허용한 저장소 정보만 bridge_rpc에 전달한다", async () => {
+    const client = await configuredClient();
+    const base_url = "http://localhost/v1";
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url, has_key: true, label: "로컬 연결 이름" },
+    });
+    const requests: unknown[] = [];
+    const proposal = {
+      goal: "새 목표", steps: [{ text: "분석", after: [] }, { text: "제외할 작업", after: [1] }],
+      requirements: ["검증", "제외할 조건"], advice: "화면 전용 조언",
+    };
+    // 개요 RPC만 실제 브리지를 거쳐 전송 직전의 인자를 기록한다. Tauri와 네트워크는 사용하지 않는다.
+    const bridge = new RealDaemonClient({
+      channel: () => ({}),
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command !== "bridge_rpc") return undefined as T;
+        requests.push(structuredClone(args));
+        return proposal as T;
+      },
+    });
+    Object.assign(client, { missionOutline: bridge.missionOutline.bind(bridge) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      setValue(query(ui, "create-goal"), "원래 목표");
+      setValue(query(ui, "create-req-0"), "원래 조건");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      const editor = query(ui, "mission-outline");
+      setValue(editor.querySelector<HTMLInputElement>('details input[type="text"]')!, "로컬 템플릿 이름");
+      const include = editor.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(include.checked).toBe(false);
+      setValue(query(ui, "outline-instruction"), "첫 요청");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const rpc = { id: expect.any(String), method: "automation.ai.outline" };
+      const connection = { language: "ko", model: "fixture", base_url };
+      expect(requests).toStrictEqual([{ ...rpc, params: {
+        ...connection, instruction: "첫 요청", repository: null,
+        current: { goal: "원래 목표", steps: [], requirements: ["원래 조건"] },
+      } }]);
+
+      click(query(ui, "outline-select-step-1"));
+      click(query(ui, "outline-select-condition-1"));
+      click(include);
+      setValue(query(ui, "outline-instruction"), "새 요청");
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toStrictEqual({ ...rpc, params: {
+        ...connection, instruction: "새 요청", repository: { path: "/fixture", oid: "b".repeat(40) },
+        current: { goal: "새 목표", steps: [{ text: "분석", after: [] }], requirements: ["검증"] },
+      } });
+    } finally {
+      ui.unmount();
+      bridge.dispose();
+    }
+  });
+
+  it("AI 제안 32개 작업의 선행 요약은 추가 요청 입력 중 재사용하고 선택 변경 시 갱신한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const steps = Array.from({ length: 32 }, (_, i) => ({ text: "단계 " + i, after: i ? [i] : [] }));
+    const joins = steps.slice(1).map(step => vi.spyOn(step.after, "join"));
+    Object.assign(client, { missionOutline: async () => ({
+      goal: "새 목표", steps, requirements: Array.from({ length: 32 }, (_, i) => "검증 " + i),
+    }) });
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      setValue(query(ui, "create-goal"), "원래 목표");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      const preview = query(ui, "outline-preview").querySelectorAll("details ol")[1];
+      expect(preview.children).toHaveLength(32);
+      expect(joins.every(join => join.mock.calls.length > 0)).toBe(true);
+      joins.forEach(join => join.mockClear());
+      for (const text of ["검", "검토", "검토 추가"]) setValue(query(ui, "outline-instruction"), text);
+      expect(joins.reduce((sum, join) => sum + join.mock.calls.length, 0)).toBe(0);
+      click(query(ui, "outline-select-step-31"));
+      expect(preview.children).toHaveLength(31);
+      click(query(ui, "outline-apply"));
+      expect(ui.container.querySelectorAll(".outline-compact-step")).toHaveLength(31);
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("새 목표");
+      expect(query<HTMLTextAreaElement>(ui, "outline-instruction").value).toBe("검토 추가");
+    } finally {
+      ui.unmount();
+      joins.forEach(join => join.mockRestore());
+    }
+  });
+
+  it("AI 초안은 적용 전까지 입력과 실행을 분리하고 추가 요청에 직전 제안을 사용한다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const first = { goal: "검색 정렬 수정", steps: [{ text: "정렬 분석", after: [] }], requirements: ["순서 유지"] };
+    const generate = vi.fn(async (params: OutlineRequest) => params.instruction
+      ? { ...first, steps: [...first.steps, { text: "동점 처리", after: [1] }], advice: " \u200b\u2060 " }
+      : { ...first, advice: "fixture-local-advice" });
+    Object.assign(client, { missionOutline: generate });
+    const create = vi.spyOn(client, "missionCreate");
+    const upload = vi.spyOn(client, "artifactWrite");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    await flushAsync(8);
+    const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+    setValue(goal, "검색 수정");
+    click(query(ui, "outline-open"));
+    await flushAsync();
+    click(query(ui, "outline-generate"));
+    await flushAsync();
+    expect(query(ui, "outline-preview").textContent).toContain("fixture-local-advice");
+    expect(generate.mock.calls[0][0].repository).toBeNull();
+    expect(goal.value).toBe("검색 수정");
+    expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+    pressKey(goal, "Enter", { ctrlKey: true });
+    expect(create).not.toHaveBeenCalled();
+    setValue(query<HTMLTextAreaElement>(ui, "outline-instruction"), "동점도 처리해 줘");
+    click(query(ui, "outline-generate"));
+    await flushAsync();
+    expect(generate.mock.calls[1][0].current).toEqual(first);
+    expect(query(ui, "outline-preview").textContent).toContain("동점 처리");
+    expect(query(ui, "outline-preview").textContent).not.toContain("실행 설정 제안");
+    expect(goal.value).toBe("검색 수정");
+    click(query(ui, "outline-previous"));
+    expect(query(ui, "outline-preview").textContent).not.toContain("동점 처리");
+    setValue(query<HTMLTextAreaElement>(ui, "outline-instruction"), "동점도 처리해 줘");
+    click(query(ui, "outline-generate"));
+    await flushAsync();
+    setValue(goal, "직접 수정");
+    expect(query<HTMLButtonElement>(ui, "outline-apply").disabled).toBe(true);
+    setValue(goal, "검색 수정");
+    query<HTMLButtonElement>(ui, "outline-apply").focus();
+    click(query(ui, "outline-apply"));
+    expect(document.activeElement === goal).toBe(true);
+    expect(goal.value).toBe(first.goal);
+    expect(query<HTMLInputElement>(ui, "outline-step-1").value).toBe("동점 처리");
+    expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("순서 유지");
+    click(query(ui, "create-submit"));
+    await flushAsync(60);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].policy.allow_network).toBe(false);
+    expect(create.mock.calls[0][0].requirements[0].human_check).toBe(true);
+    const text = new TextDecoder().decode(Uint8Array.from(atob(upload.mock.calls[0][0].data_b64), char => char.charCodeAt(0)));
+    expect(text).toContain("2. 동점 처리 (선행 1)");
+    ui.unmount();
+  });
+
+  it("재작성과 작업 생성은 유지한 검증 조건의 공백을 제거하고 취소는 원문을 복원한다", async () => {
+    const client = await configuredClient();
+    const { repository_id } = await client.repositoryInspect({ path: "/fixture" });
+    const { command } = await client.verificationSave({
+      request_id: newRequestId(), expected_revision: "0",
+      command: {
+        id: newRequestId(), revision: "0", repository_id, title: "Check", program: "fixture", argv: [],
+        cwd_relative: "", timeout_ms: 300000, env_profile_ref: null, allowed_network: false,
+      },
+    });
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async (_params: OutlineRequest) => ({
+      goal: "검색 수정", steps: [{ text: "정렬 수정", after: [] }], requirements: [" 새 조건 ", "제외할 조건"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const limit = "a".repeat(2048);
+      const original = " " + limit + " ";
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "검색 개선");
+      setValue(query<HTMLInputElement>(ui, "create-req-0"), original);
+      setValue(query<HTMLSelectElement>(ui, "create-req-verification-0"), command.id);
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[0][0].current.requirements).toEqual([limit]);
+      click(query(ui, "outline-select-condition-1"));
+      click(query(ui, "outline-select-condition-0"));
+      // 제안 조건을 모두 해제해도 검증 명령에 연결된 기존 조건은 남는다.
+      expect(query(ui, "outline-preview").querySelector(".mission-create-warning")).toBeNull();
+      click(query(ui, "outline-select-condition-0"));
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      expect(generate.mock.calls[1][0].current.requirements).toEqual(["새 조건", limit]);
+      click(query(ui, "outline-previous"));
+      click(query(ui, "outline-apply"));
+      click(query(ui, "outline-undo"));
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe(original);
+      expect(query<HTMLSelectElement>(ui, "create-req-verification-0").value).toBe(command.id);
+      click(query(ui, "outline-apply"));
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create.mock.calls[0][0].requirements).toMatchObject([
+        { text: "새 조건", verification_ids: [] },
+        { text: limit, verification_ids: [command.id] },
+      ]);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each(["세부 작업", "목표", "완료 조건"])("부분 적용과 취소는 선택과 원래 조건을 보존하고 %s 직접 편집은 취소를 해제한다", async field => {
+    const client = await configuredClient();
+    if (field === "완료 조건") {
+      vi.spyOn(client, "repositoryInspect").mockResolvedValue({
+        repository_id: "repo-no-verification", canonical_path: "/fixture", head_oid: "b".repeat(40),
+        clean: true, dirty_paths: [], verification_supported: false,
+      });
+    }
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const generate = vi.fn(async () => ({
+      goal: "새 목표",
+      steps: [{ text: "설계", after: [] }, { text: "구현", after: [1] }, { text: "문서", after: [] }],
+      requirements: ["새 조건", "추가 조건"],
+    }));
+    Object.assign(client, { missionOutline: generate });
+    const render = () => renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    let ui = render();
+    await flushAsync(8);
+    setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "원래 목표");
+    setValue(query<HTMLInputElement>(ui, "create-req-0"), "기존 조건");
+    click(query(ui, "outline-open"));
+    await flushAsync();
+    click(query(ui, "outline-generate"));
+    await flushAsync();
+    click(query(ui, "outline-select-step-0"));
+    expect(query<HTMLInputElement>(ui, "outline-select-step-1").checked).toBe(false);
+    click(query(ui, "outline-select-condition-1"));
+    ui.unmount();
+    ui = render();
+    await flushAsync(8);
+    expect(query<HTMLInputElement>(ui, "outline-select-condition-1").checked).toBe(false);
+    click(query(ui, "outline-apply"));
+    expect(query<HTMLInputElement>(ui, "outline-step-0").value).toBe("문서");
+    expect(query(ui, "outline-step-1")).toBeNull();
+    expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("새 조건");
+    expect(query(ui, "create-req-1")).toBeNull();
+    ui.unmount();
+    ui = render();
+    await flushAsync(8);
+    expect(query(ui, "outline-undo")).not.toBeNull();
+    click(query(ui, "outline-undo"));
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("원래 목표");
+    expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("기존 조건");
+    click(query(ui, "outline-select-step-1"));
+    expect(query<HTMLInputElement>(ui, "outline-select-step-0").checked).toBe(true);
+    click(query(ui, "outline-apply"));
+    const id = field === "목표" ? "create-goal" : field === "완료 조건" ? "create-req-0" : "outline-step-0";
+    const input = query<HTMLInputElement | HTMLTextAreaElement>(ui, id);
+    const applied = input.value;
+    expect(query(ui, "outline-undo")).not.toBeNull();
+    setValue(input, "직접 수정");
+    expect(query(ui, "outline-undo")).toBeNull();
+    setValue(input, applied);
+    expect(query(ui, "outline-undo")).toBeNull();
+    expect(generate).toHaveBeenCalledTimes(1);
+    ui.unmount();
+  });
+
+  it("목표에서 Ctrl+Enter를 누르면 접힌 추가 요청으로 이동하고 제출 차단 사유를 연결한다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      click(query(ui, "outline-open"));
+      setValue(query(ui, "outline-instruction"), "정렬 유지");
+      click(query(ui, "outline-open"));
+      expect(query(ui, "outline-instruction")).toBeNull();
+      const reason = query(ui, "create-submit-reason");
+      expect(reason.textContent).toBe(t("missions.create.pendingInstruction"));
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      expect(document.activeElement === goal).toBe(true);
+      expect(goal.getAttribute("aria-invalid")).toBe("true");
+      const error = document.getElementById(goal.getAttribute("aria-describedby")!);
+      expect(error?.querySelector('[role="alert"]')?.textContent).toContain(t("missions.create.goalEmpty"));
+      expect(query(ui, "outline-instruction")).toBeNull();
+      setValue(goal, "검색 개선");
+      expect(goal.hasAttribute("aria-invalid")).toBe(false);
+      expect(goal.hasAttribute("aria-describedby")).toBe(false);
+      pressKey(goal, "Enter", { ctrlKey: true });
+      const prompt = query<HTMLTextAreaElement>(ui, "outline-instruction");
+      expect(prompt).not.toBeNull();
+      expect(document.activeElement === prompt).toBe(true);
+      expect(prompt.value).toBe("정렬 유지");
+      expect(prompt.getAttribute("aria-describedby")).toBe(reason.id);
+      setValue(prompt, "");
+      expect(prompt.hasAttribute("aria-describedby")).toBe(false);
+      expect(query(ui, "create-submit-reason")).toBeNull();
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
+      expect(goal.value).toBe("검색 개선");
+      expect(create).not.toHaveBeenCalled();
+    } finally { ui.unmount(); }
+  });
+
+  it("세부 작업 삭제 더블클릭은 다음 행을 보존하고 실행 취소는 순서와 선행 조건을 복구한다", async () => {
+    await configuredClient();
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      click(query(ui, "parallel-plan-2"));
+      const step = (i: number) => query<HTMLInputElement>(ui, `outline-step-${i}`);
+      setValue(step(0), "서버");
+      setValue(step(1), "화면");
+      const remove = () => Array.from(step(0).closest("fieldset")!.querySelectorAll("button"))
+        .find(button => button.textContent === "삭제")!;
+      const dependencies = () => step(2).closest("fieldset")!.querySelector("summary")!.textContent;
+      const before = dependencies();
+      for (const detail of [1, 2]) {
+        dispatch(remove(), new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+      }
+      expect(step(0).value).toBe("화면");
+      click(query(ui, "outline-undo-delete"));
+      expect(step(0).value).toBe("서버");
+      expect(step(1).value).toBe("화면");
+      expect(dependencies()).toBe(before);
+      expect(document.activeElement).toBe(step(0));
+      click(remove());
+      setValue(step(0), "화면 수정");
+      expect(query(ui, "outline-undo-delete")).toBeNull();
+    } finally { ui.unmount(); }
+  });
+
+  it("보이지 않는 문자뿐인 필수 세부 작업은 제출을 막고 수정 후 한 번만 생성한다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const upload = vi.spyOn(client, "artifactWrite");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "검색 개선");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click([...query(ui, "mission-outline").querySelectorAll("button")].find(b => b.textContent === "작업 추가")!);
+      setValue(query(ui, "outline-step-0"), " \u200b\u2060 ");
+      click(query(ui, "outline-open"));
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      await flushAsync(60);
+      expect(create).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+      const step = query<HTMLInputElement>(ui, "outline-step-0");
+      expect(document.activeElement).toBe(step);
+      expect(step.getAttribute("aria-invalid")).toBe("true");
+      expect(document.getElementById(step.getAttribute("aria-describedby")!)?.textContent).toBe(t("missions.create.emptyStep"));
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      expect(submit.disabled).toBe(true);
+      setValue(step, "정렬 확인");
+      expect(step.hasAttribute("aria-invalid")).toBe(false);
+      expect(step.hasAttribute("aria-describedby")).toBe(false);
+      expect(goal.value).toBe("검색 개선");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
+      expect(submit.disabled).toBe(false);
+      click(submit);
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
+  it("목표에서 Ctrl+Enter를 누르면 접힌 세부 작업을 열고 오류 설명이 연결된 첫 빈 칸으로 이동한다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      click(query(ui, "parallel-plan-2"));
+      click(query(ui, "outline-open"));
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      expect(document.activeElement === goal).toBe(true);
+      expect(goal.getAttribute("aria-invalid")).toBe("true");
+      const error = document.getElementById(goal.getAttribute("aria-describedby")!);
+      expect(error?.querySelector('[role="alert"]')?.textContent).toContain(t("missions.create.goalEmpty"));
+      setValue(goal, "검색 개선");
+      expect(goal.hasAttribute("aria-invalid")).toBe(false);
+      pressKey(goal, "Enter", { ctrlKey: true });
+      const first = query<HTMLInputElement>(ui, "outline-step-0");
+      expect(first).not.toBeNull();
+      expect(document.activeElement === first).toBe(true);
+      expect(first.getAttribute("aria-label")).toBe("세부 작업 1");
+      expect(first.required).toBe(true);
+      expect(first.getAttribute("aria-invalid")).toBe("true");
+      const reason = query(ui, "create-submit-reason");
+      expect(reason.textContent).toBe(t("missions.create.emptyStep"));
+      expect(first.getAttribute("aria-describedby")).toBe(reason.id);
+      setValue(first, "서버 개선");
+      expect(first.hasAttribute("aria-invalid")).toBe(false);
+      expect(first.hasAttribute("aria-describedby")).toBe(false);
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      const second = query<HTMLInputElement>(ui, "outline-step-1");
+      expect(document.activeElement === second).toBe(true);
+      expect(second.getAttribute("aria-label")).toBe("세부 작업 2");
+      expect(second.required).toBe(true);
+      expect(second.getAttribute("aria-describedby")).toBe(reason.id);
+      setValue(second, "화면 개선");
+      expect(query(ui, "create-submit-reason")).toBeNull();
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
+      expect(first.value).toBe("서버 개선");
+      expect(create).not.toHaveBeenCalled();
+    } finally { ui.unmount(); }
+  });
+
+  it("병렬 구성은 독립 작업과 종합 단계의 선행 관계를 전달하고 승인 전 실행을 제한한다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const upload = vi.spyOn(client, "artifactWrite");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "검색 성능 개선");
+      click(query(ui, "parallel-plan-2"));
+      expect(query<HTMLInputElement>(ui, "create-parallel").value).toBe("2");
+      expect(query<HTMLInputElement>(ui, "create-plan-confirm").checked).toBe(true);
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+      setValue(query<HTMLInputElement>(ui, "outline-step-0"), "서버 인덱스 개선");
+      setValue(query<HTMLInputElement>(ui, "outline-step-1"), "검색 화면 개선");
+      expect(create).not.toHaveBeenCalled();
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledOnce();
+      expect(create.mock.calls[0][0].policy).toMatchObject({ max_parallel_runs: 2, allow_automatic_plan_apply: false });
+      const goal = new TextDecoder().decode(Uint8Array.from(atob(upload.mock.calls[0][0].data_b64), ch => ch.charCodeAt(0)));
+      expect(goal).toContain("1. 서버 인덱스 개선\n2. 검색 화면 개선\n3. ");
+      expect(goal).toContain("(선행 1, 2)");
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("계획 먼저 확인은 조합 중 제출을 막고 목표에서 Ctrl+Enter로 승인 대기 정책을 보낸다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    await flushAsync(8);
+    const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+    setValue(goal, "검색을 개선해 주세요");
+    expect(query<HTMLInputElement>(ui, "create-plan-auto").checked).toBe(true);
+    click(query(ui, "create-plan-confirm"));
+    expect(query(ui, "create-submit").textContent).toBe(t("missions.create.requestPlan"));
+    pressKey(goal, "Enter");
+    pressKey(goal, "Enter", { ctrlKey: true, isComposing: true });
+    pressKey(goal, "Enter", { ctrlKey: true, keyCode: 229 });
+    await flushAsync(60);
+    expect(create).not.toHaveBeenCalled();
+    pressKey(goal, "Enter", { ctrlKey: true });
+    await flushAsync(60);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].policy.allow_automatic_plan_apply).toBe(false);
+    ui.unmount();
+  });
+
+  it.each([false, true])("생성 대기 중 작성 패널에 재진입하면 성공한 초안만 닫는다 (다른 초안 %s)", async different => {
+    const client = await configuredClient();
+    const send = client.missionCreate.bind(client);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const create = vi.spyOn(client, "missionCreate").mockImplementationOnce(async params => {
+      await pending;
+      return send(params);
+    });
+    const open = (goal?: string) => useWorkbenchStore.getState().openModal({ kind: "mission-create", repositoryPath: "/fixture", goal });
+    open();
+    const ui = renderUi(<MissionCreateSidebar />);
+    try {
+      await fillAndSubmit(ui, "문서 정리");
+      expect(create).toHaveBeenCalledTimes(1);
+      act(() => open(different ? "새 초안" : undefined));
+      await flushAsync(8);
+      if (!different) expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+      await act(async () => release());
+      await flushAsync(20);
+      const submit = ui.container.querySelector<HTMLButtonElement>("[data-testid=create-submit]");
+      if (!different && submit) {
+        click(submit);
+        await flushAsync(60);
+      }
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(1);
+      if (different) expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("새 초안");
+      else expect(submit).toBeNull();
+    } finally {
+      ui.unmount();
+      useWorkbenchStore.getState().closeMissionCreate();
+    }
+  });
+
   it("목표를 올리고 mission을 만들어 시작한다(중복 생성 없음)", async () => {
     const client = await configuredClient();
     const createSpy = vi.fn(client.missionCreate.bind(client));
@@ -229,6 +2939,7 @@ describe("MissionCreate 제출 흐름", () => {
     expect(beginSpy.mock.calls[0][0].mission_id).toBeNull();
     expect(createSpy.mock.calls[0][0].expected_base_oid).toBe("b".repeat(40));
     expect(createSpy.mock.calls[0][0].requirements[0].id).toMatch(UUID);
+    expect(createSpy.mock.calls[0][0].policy.allow_automatic_plan_apply).toBe(true);
     expect(createSpy.mock.calls[0][0].policy.max_automatic_starts).toBe(64);
     // Creation opens the tab before startup; the mounted page owns the request.
     expect(startSpy).not.toHaveBeenCalled();
@@ -252,6 +2963,201 @@ describe("MissionCreate 제출 흐름", () => {
     stopSync();
   });
 
+  it.each([
+    ["   ", "missions.create.repoRequired"],
+    ["/not-a-repo", "missions.error.reason.notRepository"],
+  ] as const)("접힌 저장소의 경로 오류를 입력란에 연결하고 경로만 고쳐 다시 제출한다 (%s)", async (value, message) => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} initialRepositoryPath="/fixture" />);
+    try {
+      await fillRequired(ui);
+      const location = query<HTMLDetailsElement>(ui, "create-location");
+      const path = query<HTMLInputElement>(ui, "create-repo");
+      expect(path.required).toBe(true);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      setValue(goal, "로그인 개선");
+      act(() => { location.open = true; });
+      setValue(path, value);
+      if (value.trim()) vi.spyOn(client, "repositoryInspect").mockRejectedValueOnce(
+        new RpcClientError("INVALID_ARGUMENT", "not a repository", false, { reason_code: "not_a_repository" }),
+      );
+      act(() => { location.open = false; });
+      submit.focus();
+      click(submit);
+      await flushAsync(6);
+      const error = query<HTMLElement>(ui, "create-error");
+      expect(error.textContent).toContain(t(message));
+      expect(location.open).toBe(true);
+      expect(document.activeElement).toBe(path);
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      expect(document.getElementById(path.getAttribute("aria-describedby")!)).toBe(error);
+      expect(create).not.toHaveBeenCalled();
+      setValue(path, " ");
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      const required = document.getElementById(path.getAttribute("aria-describedby")!);
+      expect(required?.textContent).toContain(t("missions.create.repoRequired"));
+      expect(required?.textContent).not.toContain(t("missions.error.reason.notRepository"));
+      setValue(path, "/other");
+      expect(path.hasAttribute("aria-invalid")).toBe(false);
+      expect(path.hasAttribute("aria-describedby")).toBe(false);
+      expect(query(ui, "create-error")).toBeNull();
+      expect(goal.value).toBe("로그인 개선");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
+      click(submit);
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).toMatchObject({
+        repository_path: "/other", title: "로그인 개선", requirements: [{ text: "Required outcome" }],
+      });
+    } finally { ui.unmount(); }
+  });
+
+  it("제출 시 거부된 경로를 그대로 재확인해 성공하면 입력을 유지하고 경로 오류를 지운다", async () => {
+    const client = await configuredClient();
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} initialRepositoryPath="/fixture" />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const path = query<HTMLInputElement>(ui, "create-repo");
+      setValue(goal, "로그인 개선");
+      setValue(path, "/new-repo");
+      vi.spyOn(client, "repositoryInspect").mockRejectedValueOnce(
+        new RpcClientError("INVALID_ARGUMENT", "not a repository", false, { reason_code: "not_a_repository" }),
+      );
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      submit.focus();
+      click(submit);
+      await flushAsync(6);
+      expect(document.activeElement).toBe(path);
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      expect(query(ui, "create-error").textContent).toContain(t("missions.error.reason.notRepository"));
+      vi.mocked(client.repositoryInspect).mockRejectedValueOnce(
+        new RpcClientError("INVALID_ARGUMENT", "not a repository", false, { reason_code: "not_a_repository" }),
+      );
+      pressKey(path, "Enter");
+      await flushAsync(6);
+      const errors = [...ui.container.querySelectorAll('[role="alert"]')]
+        .filter(node => node.textContent?.includes(t("missions.error.reason.notRepository")));
+      expect(errors).toHaveLength(1);
+      expect(document.getElementById(path.getAttribute("aria-describedby")!)?.contains(errors[0])).toBe(true);
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      expect(document.activeElement).toBe(path);
+      click(query(ui, "create-location").querySelector("button")!);
+      await flushAsync(6);
+      expect(query(ui, "create-repo-status").textContent).toContain("/new-repo");
+      expect(path.hasAttribute("aria-invalid")).toBe(false);
+      expect(path.hasAttribute("aria-describedby")).toBe(false);
+      expect(query(ui, "create-error")).toBeNull();
+      expect(path.value).toBe("/new-repo");
+      expect(goal.value).toBe("로그인 개선");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
+    } finally { ui.unmount(); }
+  });
+
+  it("팀도 비어 있을 때 Ctrl+Enter는 목표와 저장소 오류부터 안내하고 완료 조건을 보존한다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const path = query<HTMLInputElement>(ui, "create-repo");
+      const team = query<HTMLSelectElement>(ui, "create-team");
+      const teamId = team.value;
+      setValue(team, "");
+      setValue(path, " ");
+      setValue(goal, " ");
+      act(() => { query<HTMLDetailsElement>(ui, "create-location").open = false; });
+      for (const [field, correction] of [[goal, "검색 개선"], [path, "/fixture"], [team, teamId]] as const) {
+        await act(async () => { goal.focus(); });
+        pressKey(goal, "Enter", { ctrlKey: true });
+        expect(document.activeElement?.getAttribute("data-testid")).toBe(field.dataset.testid);
+        expect(field.getAttribute("aria-invalid")).toBe("true");
+        const error = document.getElementById(field.getAttribute("aria-describedby")!);
+        expect(error?.matches('[role="alert"]') || !!error?.querySelector('[role="alert"]')).toBe(true);
+        expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
+        expect(create).not.toHaveBeenCalled();
+        setValue(field, correction);
+        expect(field.hasAttribute("aria-invalid")).toBe(false);
+      }
+      expect(goal.value).toBe("검색 개선");
+      expect(path.value).toBe("/fixture");
+    } finally { ui.unmount(); }
+  });
+
+  it("팀 선택을 비우고 Ctrl+Enter를 누르면 필수 선택 안내로 이동하고 팀을 고른 뒤 제출할 수 있다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const team = query<HTMLSelectElement>(ui, "create-team");
+      const teamId = team.value;
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      team.focus();
+      setValue(team, "");
+      expect(document.activeElement).toBe(team);
+      const reason = query<HTMLElement>(ui, "create-submit-reason");
+      expect(reason.getAttribute("role")).toBe("alert");
+      expect(team.getAttribute("aria-describedby")).toBe(reason.id);
+      setValue(goal, "로그인 안내 수정");
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      expect(create).not.toHaveBeenCalled();
+      expect(document.activeElement === team).toBe(true);
+      expect(team.required).toBe(true);
+      expect(team.getAttribute("aria-invalid")).toBe("true");
+      expect(team.getAttribute("aria-describedby")).toBe(reason.id);
+      expect(reason.textContent).toBe(t("missions.create.submitReason.team"));
+      setValue(team, teamId);
+      await flushAsync(6);
+      expect(team.hasAttribute("aria-invalid")).toBe(false);
+      expect(team.hasAttribute("aria-describedby")).toBe(false);
+      expect(query(ui, "create-submit-reason")).toBeNull();
+      expect(goal.value).toBe("로그인 안내 수정");
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
+  it("목표·저장소·완료 조건이 모두 잘못되면 화면 순서대로 첫 오류를 안내하고 초점을 옮긴다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const path = query<HTMLInputElement>(ui, "create-repo");
+      const condition = query<HTMLInputElement>(ui, "create-req-0");
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      setValue(goal, " ");
+      setValue(path, " ");
+      setValue(condition, "가".repeat(683));
+      act(() => {
+        query<HTMLDetailsElement>(ui, "create-location").open = false;
+        query<HTMLDetailsElement>(ui, "create-requirements").open = false;
+      });
+      for (const [field, correction] of [[goal, "검색 개선"], [path, "/fixture"], [condition, "검색 결과 확인"]] as const) {
+        await act(async () => { submit.focus(); });
+        click(submit);
+        expect(document.activeElement?.getAttribute("data-testid")).toBe(field.dataset.testid);
+        expect(field.getAttribute("aria-invalid")).toBe("true");
+        const error = document.getElementById(field.getAttribute("aria-describedby")!);
+        expect(error?.matches('[role="alert"]') || !!error?.querySelector('[role="alert"]')).toBe(true);
+        expect(create).not.toHaveBeenCalled();
+        setValue(field, correction);
+        expect(field.hasAttribute("aria-invalid")).toBe(false);
+      }
+      click(submit);
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
   it("빈 목표는 검증 오류로 막는다", async () => {
     await configuredClient();
     const onClose = vi.fn();
@@ -266,6 +3172,7 @@ describe("MissionCreate 제출 흐름", () => {
 
   it.each([
     ["공백", "   ", "missions.create.goalEmpty"],
+    ["보이지 않는 문자", " \u200b\u2060 ", "missions.create.goalEmpty"],
     ["용량 초과", "가".repeat(Math.floor(MISSION_TEXT_MAX_BYTES / 3) + 1), "missions.create.goalTooBig"],
   ] as const)("목표 제출 오류(%s)는 입력란으로 초점을 돌리고 수정 후 다시 제출할 수 있다", async (_, value, message) => {
     const client = await configuredClient();
@@ -275,7 +3182,13 @@ describe("MissionCreate 제출 흐름", () => {
       await fillRequired(ui);
       const goal = query<HTMLTextAreaElement>(ui, "create-goal");
       const submit = query<HTMLButtonElement>(ui, "create-submit");
+      expect(goal.required).toBe(true);
       setValue(goal, value);
+      goal.focus();
+      pressKey(goal, "Enter", { ctrlKey: true });
+      expect(document.activeElement).toBe(goal);
+      expect(document.getElementById(goal.getAttribute("aria-describedby")!)?.querySelector('[role="alert"]')?.textContent)
+        .toContain(t(message));
       for (let attempt = 0; attempt < 2; attempt++) {
         submit.focus();
         expect(document.activeElement).toBe(submit);
@@ -286,6 +3199,7 @@ describe("MissionCreate 제출 흐름", () => {
         expect(goal.getAttribute("aria-invalid")).toBe("true");
         expect(document.getElementById(goal.getAttribute("aria-describedby")!)).toBe(error);
         expect(goal.value).toBe(value);
+        expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
         expect(create).not.toHaveBeenCalled();
       }
       setValue(goal, value + " ");
@@ -309,6 +3223,104 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
   beforeEach(() => {
     vi.spyOn(useWorkbenchStore.getState(), "openMissionTab").mockReturnValueOnce(null);
   });
+  it.each(["첫 시작", "재시도"])("탭을 열 수 없어도 %s 성공 후 변경 이벤트 없이 목록에 실행 상태를 반영한다", async attempt => {
+    const client = await configuredClient();
+    vi.mocked(useWorkbenchStore.getState().openMissionTab).mockReturnValue(null);
+    vi.spyOn(client.events, "subscribe").mockReturnValue({ dispose: () => {} });
+    const control = vi.spyOn(client, "missionControl");
+    if (attempt === "재시도") control.mockRejectedValueOnce(new RpcClientError("INVALID_STATE", "start failed"));
+    const stopSync = startMissionSync(client);
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillAndSubmit(ui, "탭 없이 시작");
+      if (attempt === "재시도") {
+        await useMissionStore.getState().refreshSummaries();
+        expect(useMissionStore.getState().missions[client.missions[0].id].state).toBe("draft");
+        click(query<HTMLButtonElement>(ui, "create-retry-start"));
+        await flushAsync();
+      }
+      expect(client.missions).toHaveLength(1);
+      const [mission] = client.missions;
+      expect(mission.state).toBe("running");
+      expect(useMissionStore.getState().missions[mission.id]).toMatchObject({
+        state: "running", revision: mission.revision,
+      });
+    } finally {
+      ui.unmount();
+      stopSync();
+    }
+  });
+
+  it.each(["base_changed", "repository_changed"])("%s 후 Escape로 닫고 다시 열어도 다시 만들기 안내를 유지한다", async reason => {
+    const client = await configuredClient();
+    const control = vi.spyOn(client, "missionControl").mockRejectedValueOnce(
+      new RpcClientError("INVALID_STATE", "repository changed", false, { reason_code: reason }),
+    );
+    const onClose = vi.fn();
+    let ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillAndSubmit(ui, "저장소 변경 확인");
+      const action = t(reason === "base_changed" ? "missions.create.recreateHead" : "missions.create.recreateRepository");
+      expect(query(ui, "create-recreate-head").textContent).toBe(action);
+      pressKey(query(ui, "start-error"), "Escape");
+      expect(onClose).toHaveBeenCalledTimes(1);
+      ui.unmount();
+      ui = renderUi(<MissionCreate onClose={onClose} />);
+      await flushAsync();
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("저장소 변경 확인");
+      expect(query<HTMLButtonElement>(ui, "create-retry-start").disabled).toBe(true);
+      expect(query(ui, "create-recreate-head").textContent).toBe(action);
+      expect(control).toHaveBeenCalledTimes(1);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it.each([false, true])("repository_changed 후 저장소를 바꾸면 기존 초안을 취소하고 새 경로에서만 다시 시작한다 (연결 중단: %s)", async disconnect => {
+    const client = await configuredClient();
+    vi.mocked(useWorkbenchStore.getState().openMissionTab).mockReturnValue(null);
+    const control = vi.spyOn(client, "missionControl").mockRejectedValueOnce(
+      new RpcClientError("INVALID_STATE", "repository changed", false, { reason_code: "repository_changed" }),
+    );
+    const inspect = vi.spyOn(client, "repositoryInspect");
+    const create = vi.spyOn(client, "missionCreate");
+    const onClose = vi.fn();
+    const ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillAndSubmit(ui, "저장소 변경 후 시작");
+      const original = client.missions[0];
+      expect(original.state).toBe("draft");
+      expect(query<HTMLButtonElement>(ui, "create-retry-start").disabled).toBe(true);
+      setValue(query<HTMLInputElement>(ui, "create-repo"), "/work/replacement");
+      if (disconnect) {
+        act(() => setMissionClient(null));
+        click(query(ui, "create-recreate-head"));
+        await flushAsync();
+        expect(query(ui, "start-error").textContent).toContain(t("missions.sync.noClient"));
+        expect(query<HTMLButtonElement>(ui, "create-retry-start").disabled).toBe(true);
+        expect(query<HTMLInputElement>(ui, "create-repo").value).toBe("/work/replacement");
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(control).toHaveBeenCalledTimes(1);
+        act(() => setMissionClient(client));
+      }
+      click(query(ui, "create-recreate-head"));
+      await flushAsync(60);
+
+      expect(inspect).toHaveBeenLastCalledWith({ path: "/work/replacement" });
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(create.mock.calls[1][0].repository_path).toBe("/work/replacement");
+      const replacement = client.missions.find(m => m.id !== original.id)!;
+      expect(replacement).toMatchObject({ repository_path: "/work/replacement", state: "running" });
+      expect(client.missions.find(m => m.id === original.id)?.state).toBe("cancelled");
+      expect(control.mock.calls.map(([p]) => [p.action, p.mission_id])).toEqual([
+        ["start", original.id], ["cancel", original.id], ["start", replacement.id],
+      ]);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("create 성공/start 실패는 오류+재시도를 표시하고 재시도는 같은 mission을 시작한다", async () => {
     const client = await configuredClient();
     // 다음 start 1회만 실패한다(harness의 failNextStart와 같은 주입).
@@ -332,9 +3344,10 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
     expect(client.missions[0].state).toBe("draft");
     expect(onClose).not.toHaveBeenCalled();
     const startError = handle.container.querySelector("[data-testid='start-error']");
-    expect(startError?.textContent).toContain("시작하지 못했습니다");
+    const alert = startError?.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain(t("missions.create.startFailedLead"));
     // 오류 원문은 문장 대신 자세히에만 둔다.
-    expect(startError?.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t("missions.error.code.invalidState"));
+    expect(alert?.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t("missions.error.code.invalidState"));
     // 주 버튼이 `다시 시작`으로 바뀌어 같은 대화상자에서 새 작업이 또 생기지 않는다.
     expect(handle.container.querySelector("[data-testid='create-submit']")).toBeNull();
     const retry = handle.container.querySelector("[data-testid='create-retry-start']") as HTMLButtonElement;
@@ -356,6 +3369,44 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
     expect(client.missions[0].state).toBe("running");
     expect(onClose).toHaveBeenCalled();
     handle.unmount();
+  });
+
+  it("다시 시작 버튼이 비활성화되기 전에 연속으로 눌러도 시작은 한 번만 요청한다", async () => {
+    const client = await configuredClient();
+    const originalControl = client.missionControl.bind(client);
+    let failedOnce = false;
+    client.missionControl = async (params) => {
+      if (params.action === "start" && !failedOnce) {
+        failedOnce = true;
+        throw new RpcClientError("INVALID_STATE", "주입된 시작 실패");
+      }
+      return originalControl(params);
+    };
+    const onClose = vi.fn();
+    const ui = renderUi(<MissionCreate onClose={onClose} />);
+    try {
+      await fillAndSubmit(ui, "느린 시작 재시도");
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const control = vi.fn(async (params: MissionControlParams) => {
+        if (params.action === "start") await pending;
+        return originalControl(params);
+      });
+      client.missionControl = control;
+      const retry = query<HTMLButtonElement>(ui, "create-retry-start");
+
+      act(() => { retry.click(); retry.click(); retry.click(); });
+      expect(retry.disabled).toBe(true);
+      expect(control).toHaveBeenCalledTimes(1);
+
+      await act(async () => release());
+      await flushAsync(20);
+      expect(client.missions).toHaveLength(1);
+      expect(client.missions[0].state).toBe("running");
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      ui.unmount();
+    }
   });
 
   it("제출 중에는 버튼이 비활성된다", async () => {
@@ -386,11 +3437,219 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
 });
 
 describe("MissionCreate 작성 초안 복원", () => {
+  it("실패 미션의 같은 목표·팀·정책·완료 조건을 유지하고 중복 제출해도 새 미션만 한 번 시작한다", async () => {
+    const client = await configuredClient();
+    const team = await saveTeam(client, "이전 팀");
+    const { repository_id } = await client.repositoryInspect({ path: "/fixture" });
+    const checks = [newRequestId(), newRequestId()];
+    const allowed = [...checks, newRequestId()];
+    for (const id of allowed) {
+      await client.verificationSave({
+        request_id: newRequestId(), expected_revision: "0",
+        command: { id, revision: "0", repository_id, title: id, program: "fixture", argv: [],
+          cwd_relative: "", timeout_ms: 300000, env_profile_ref: null, allowed_network: false },
+      });
+    }
+    const goal = "배포 절차 검토";
+    const failed = fakeMission({
+      state: "failed", repository_path: "/fixture", repository_id, goal_ref: await uploadMockText(client, goal),
+      role_bindings: team.role_bindings,
+      policy: { ...team.policy, allowed_verification_ids: allowed, max_parallel_runs: 1, max_attempts_per_task: 3,
+        max_cost_usd_micros: "1000001", run_time_limit_ms: "930000", allow_automatic_plan_apply: false, allow_network: true },
+      requirements: [{ id: newRequestId(), text: "검증 통과", verification_ids: checks, human_check: true }],
+    });
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [failed], next_cursor: null });
+    const snapshot = client.missionSnapshot.bind(client);
+    vi.spyOn(client, "missionSnapshot").mockImplementation(params => params.mission_id === failed.id
+      ? Promise.resolve({
+          mission_id: failed.id, revision: failed.revision, at_seq: failed.revision, snapshot_id: "failed",
+          expires_at: failed.created_at, next_cursor: null, entities: [{ kind: "mission" as const, value: failed }],
+        })
+      : snapshot(params));
+    const create = vi.spyOn(client, "missionCreate");
+    const control = vi.spyOn(client, "missionControl");
+    const stop = startMissionSync(client);
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={useWorkbenchStore.getState().closeModal} />);
+    try {
+      await flushAsync(6);
+      click(ui.container.querySelector(`.mission-fleet-grid [data-mission-id="${failed.id}"]`)!);
+      const store = useWorkbenchStore.getState();
+      const tab = store.tabs.find(item => item.id === store.activeTabId);
+      if (tab?.kind !== "mission") throw new Error("mission tab missing");
+      expect(tab.missionId).toBe(failed.id);
+      ui.rerender(<><MissionPage missionId={tab.missionId} /><MissionCreateSidebar /></>);
+      await flushAsync(6);
+      click([...ui.container.querySelectorAll(".orchestration-summary button")].find(
+        button => button.textContent === t("missions.outcome.sameGoal"),
+      )!);
+      await flushAsync(6);
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe(goal);
+      expect(query<HTMLSelectElement>(ui, "create-team").selectedOptions[0].textContent).toContain(t("missions.create.retryTeam"));
+      const minutes = query<HTMLInputElement>(ui, "create-time-limit");
+      blur(minutes);
+      expect(minutes.value).toBe("15.5");
+      expect(create).not.toHaveBeenCalled();
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      act(() => { submit.click(); submit.click(); });
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      const params = create.mock.calls[0][0];
+      expect(params.role_bindings).toEqual(failed.role_bindings);
+      expect(params.policy).toEqual(failed.policy);
+      expect(params.requirements).toEqual([{ ...failed.requirements[0], id: expect.any(String) }]);
+      expect(params.requirements[0].id).not.toBe(failed.requirements[0].id);
+      const id = client.missions[0].id;
+      expect(id).not.toBe(failed.id);
+      ui.rerender(<MissionPage missionId={id} />);
+      await flushAsync(10);
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control).toHaveBeenCalledWith(expect.objectContaining({ mission_id: id, action: "start" }));
+    } finally {
+      stop();
+      ui.unmount();
+      useWorkbenchStore.getState().closeMissionCreate();
+      client.dispose();
+    }
+  });
+
+  it.each([false, true])("실패 미션 재시도 시 검증 미지원이면 명령을 직접 해제할 때까지 제출을 막는다 (최초 지원 %s)", async initiallySupported => {
+    const client = await configuredClient();
+    const team = (await client.templateList({ repository_id: null })).templates[0];
+    const repo = await client.repositoryInspect({ path: "/fixture" });
+    const id = newRequestId();
+    await client.verificationSave({
+      request_id: newRequestId(), expected_revision: "0",
+      command: { id, revision: "0", repository_id: repo.repository_id, title: "검사", program: "fixture",
+        argv: [], cwd_relative: "", timeout_ms: 300000, env_profile_ref: null, allowed_network: false },
+    });
+    const failed = fakeMission({
+      state: "failed", repository_path: "/fixture", repository_id: repo.repository_id,
+      role_bindings: team.role_bindings, policy: { ...team.policy, allowed_verification_ids: [id] },
+      requirements: [{ id: newRequestId(), text: "검증 통과", verification_ids: [id], human_check: false }],
+    });
+    seedStore({ missions: [failed] });
+    const inspect = vi.spyOn(client, "repositoryInspect").mockResolvedValue({ ...repo, verification_supported: initiallySupported });
+    const create = vi.spyOn(client, "missionCreate");
+    const upload = vi.spyOn(client, "artifactBegin");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" initialGoal="문서 검토"
+      sameGoalOf={failed.id} onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      inspect.mockResolvedValue({ ...repo, verification_supported: false });
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      click(submit);
+      await flushAsync(30);
+      expect(upload).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      expect(query<HTMLDetailsElement>(ui, "create-requirements").open).toBe(true);
+      const command = query<HTMLSelectElement>(ui, "create-req-verification-0");
+      const human = query<HTMLInputElement>(ui, "create-req-human-0");
+      expect(command.value).toBe(id);
+      expect(command.getAttribute("aria-invalid")).toBe("true");
+      expect(command.disabled).toBe(false);
+      expect(human.checked).toBe(false);
+      const text = query<HTMLInputElement>(ui, "create-req-0");
+      setValue(text, "   ");
+      click(submit);
+      await flushAsync(30);
+      expect(upload).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      expect(command.value).toBe(id);
+      setValue(text, "검증 통과");
+      setValue(command, "");
+      expect(human.checked).toBe(true);
+      act(() => { submit.click(); submit.click(); });
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0].policy).toEqual({ ...failed.policy, allowed_verification_ids: [] });
+      expect(create.mock.calls[0][0].requirements).toEqual([
+        expect.objectContaining({ text: "검증 통과", verification_ids: [], human_check: true }),
+      ]);
+    } finally {
+      ui.unmount();
+      client.dispose();
+    }
+  });
+
+  it("재시도 정책에만 남은 검증 명령도 저장소에서 사용할 수 없으면 업로드 전에 막는다", async () => {
+    const client = await configuredClient();
+    const team = (await client.templateList({ repository_id: null })).templates[0];
+    const { repository_id } = await client.repositoryInspect({ path: "/fixture" });
+    const failed = fakeMission({
+      state: "failed", repository_path: "/fixture", repository_id, role_bindings: team.role_bindings,
+      policy: { ...team.policy, allowed_verification_ids: [newRequestId()] },
+      requirements: [{ id: newRequestId(), text: "문서 확인", verification_ids: [], human_check: true }],
+    });
+    seedStore({ missions: [failed] });
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" initialGoal="문서 검토"
+      sameGoalOf={failed.id} onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      click(query(ui, "create-submit"));
+      await flushAsync(30);
+      expect(query(ui, "mission-error-message").textContent).toBe(t("missions.create.verificationInvalid"));
+      expect(upload).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      ui.unmount();
+      client.dispose();
+    }
+  });
+
+  it("실패 미션의 원래 목표 조회가 실패하면 저장소를 유지하고 직접 입력할 때까지 안내한다", async () => {
+    const client = await configuredClient();
+    const mission = fakeMission({ state: "failed", repository_path: "/fixture" });
+    const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new Error("unavailable"));
+    await openNewMissionFrom(mission, "same-goal");
+    const ui = renderUi(<MissionCreateSidebar />);
+    try {
+      await flushAsync(6);
+      expect(read).toHaveBeenCalledOnce();
+      expect(query<HTMLInputElement>(ui, "create-repo").value).toBe(mission.repository_path);
+      const field = query<HTMLTextAreaElement>(ui, "create-goal");
+      expect(field.value).toBe("");
+      const hint = t("missions.create.sameGoalUnavailable");
+      expect(document.getElementById(field.getAttribute("aria-describedby")!)?.textContent).toContain(hint);
+      setValue(field, "배포 검사 다시 진행");
+      expect(ui.container.textContent).not.toContain(hint);
+      expect(field.hasAttribute("aria-describedby")).toBe(false);
+    } finally {
+      ui.unmount();
+      useWorkbenchStore.getState().closeMissionCreate();
+    }
+  });
+
+  it("긴 원본 목표를 편집할 때 초안 키를 다시 직렬화하지 않고 수정본을 복원한다", async () => {
+    await configuredClient();
+    const original = "check\n".repeat(Math.floor((MISSION_TEXT_MAX_BYTES - 32) / 6));
+    const open = () => renderUi(<MissionCreate onClose={() => undefined} initialGoal={original} sameGoalOf="previous" />);
+    const ui = open();
+    await flushAsync(6);
+    const field = query<HTMLTextAreaElement>(ui, "create-goal");
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      setValue(field, original + "수");
+      setValue(field, original + "수정");
+      expect(stringify.mock.calls.some(([value]) => Array.isArray(value) && value.includes(original))).toBe(false);
+    } finally {
+      stringify.mockRestore();
+      ui.unmount();
+    }
+    const reopened = open();
+    try {
+      expect(query<HTMLTextAreaElement>(reopened, "create-goal").value).toBe(original + "수정");
+    } finally { reopened.unmount(); }
+  });
+
   it("패널을 닫았다가 다시 열어도 목표·완료 조건·실행 설정을 유지한다", async () => {
     await configuredClient();
     let ui = renderUi(<MissionCreate onClose={() => undefined} />);
     await fillRequired(ui);
     setValue(query(ui, "create-goal"), "검색 정렬을 개선해 주세요");
+    click(query(ui, "create-plan-confirm"));
     click(query(ui, "create-run-settings").querySelector("summary")!);
     setValue(query(ui, "create-parallel"), "2");
     setValue(query(ui, "create-cost-cap"), "3.25");
@@ -399,6 +3658,8 @@ describe("MissionCreate 작성 초안 복원", () => {
     ui = renderUi(<MissionCreate onClose={() => undefined} />);
     await flushAsync();
     expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("검색 정렬을 개선해 주세요");
+    expect(query<HTMLInputElement>(ui, "create-plan-confirm").checked).toBe(true);
+    expect(query(ui, "create-requirements").querySelector("summary")?.textContent).toContain("1개");
     expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
     expect(query<HTMLInputElement>(ui, "create-parallel").value).toBe("2");
     expect(query<HTMLInputElement>(ui, "create-cost-cap").value).toBe("3.25");
@@ -422,6 +3683,32 @@ describe("MissionCreate 작성 초안 복원", () => {
 });
 
 describe("MissionCreate 저장소 확인", () => {
+  it.each(["재확인", "제출"])("%s 시 같은 경로가 저장소가 아니면 이전 성공 표시를 지우고 다시 확인할 수 있다", async action => {
+    const client = await configuredClient();
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const path = query<HTMLInputElement>(ui, "create-repo");
+      setValue(query(ui, "create-goal"), "저장소 확인");
+      pressKey(path, "Enter");
+      await flushAsync(6);
+      expect(query(ui, "create-repo-status").textContent).toContain("/fixture");
+      vi.spyOn(client, "repositoryInspect").mockRejectedValueOnce(
+        new RpcClientError("INVALID_ARGUMENT", "not a repository", false, { reason_code: "not_a_repository" }),
+      );
+      if (action === "제출") click(query(ui, "create-submit"));
+      else pressKey(path, "Enter");
+      await flushAsync(6);
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      expect(query(ui, "create-repo-status")).toBeNull();
+      expect(path.value).toBe("/fixture");
+      pressKey(path, "Enter");
+      await flushAsync(6);
+      expect(path.hasAttribute("aria-invalid")).toBe(false);
+      expect(query(ui, "create-repo-status").textContent).toContain("/fixture");
+    } finally { ui.unmount(); }
+  });
+
   it("자동 확인과 직접 입력에서 폴더 이름 끝의 공백을 보존한다", async () => {
     const client = await configuredClient();
     const inspect = vi.spyOn(client, "repositoryInspect");
@@ -450,18 +3737,53 @@ describe("MissionCreate 저장소 확인", () => {
     ui.unmount();
   });
 
-  it("경로가 없으면 확인하지 않고, 고친 경로는 입력을 벗어날 때 한 번 확인한다", async () => {
+  it("저장소 경로에서 Enter로 한 번만 확인하고 미션을 제출하지 않는다", async () => {
+    const client = await configuredClient();
+    const inspect = vi.spyOn(client, "repositoryInspect");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    try {
+      await flushAsync(6);
+      const repo = query<HTMLInputElement>(ui, "create-repo");
+      setValue(repo, "  ");
+      pressKey(repo, "Enter");
+      setValue(repo, "/work/앱");
+      pressKey(repo, "Enter", { isComposing: true });
+      pressKey(repo, "Enter", { keyCode: 229 });
+      expect(inspect).not.toHaveBeenCalled();
+      pressKey(repo, "Enter");
+      expect(inspect).toHaveBeenCalledWith({ path: "/work/앱" });
+      pressKey(repo, "Enter");
+      await flushAsync(6);
+      expect(query<HTMLElement>(ui, "create-repo-status").textContent).toContain("/work/앱");
+      blur(repo);
+      expect(inspect).toHaveBeenCalledTimes(1);
+      expect(create).not.toHaveBeenCalled();
+    } finally { ui.unmount(); }
+  });
+
+  it("경로가 없으면 직접 입력을 안내하고, 고친 경로는 입력을 벗어날 때 한 번 확인한다", async () => {
     const client = await configuredClient();
     const inspect = vi.spyOn(client, "repositoryInspect");
     const ui = renderUi(<MissionCreate onClose={() => undefined} />);
     await flushAsync(6);
     const repo = query<HTMLInputElement>(ui, "create-repo");
     expect(repo.value).toBe("");
+    const location = query<HTMLDetailsElement>(ui, "create-location");
+    const summary = location.querySelector("summary")!;
+    expect(location.open).toBe(true);
+    expect(summary.textContent).toContain(t("missions.create.repoRequired"));
+    blur(repo);
+    expect(inspect).not.toHaveBeenCalled();
+    setValue(repo, "   ");
+    expect(summary.textContent).toContain(t("missions.create.repoRequired"));
     blur(repo);
     await flushAsync(4);
     expect(inspect).not.toHaveBeenCalled();
 
     setValue(repo, "/work/next");
+    expect(summary.textContent).toContain("/work/next");
+    expect(summary.textContent).not.toContain(t("missions.create.repoRequired"));
     blur(repo);
     await flushAsync(6);
     expect(inspect).toHaveBeenCalledTimes(1);
@@ -497,6 +3819,46 @@ describe("MissionCreate 저장소 확인", () => {
     ui.unmount();
   });
 
+  it("생성 중 base_changed는 저장소 재확인으로 안내하고 입력을 유지해 새 HEAD로 제출한다", async () => {
+    const client = await configuredClient();
+    const repo = {
+      repository_id: "repo-dirty", canonical_path: "/fixture", head_oid: "a".repeat(40),
+      clean: false, dirty_paths: ["src/app.ts"], verification_supported: true,
+    };
+    const inspect = vi.spyOn(client, "repositoryInspect").mockResolvedValue(repo);
+    const create = vi.spyOn(client, "missionCreate").mockRejectedValueOnce(
+      new RpcClientError("INVALID_STATE", "HEAD changed during creation", false, { reason_code: "base_changed" }),
+    );
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} initialRepositoryPath="/fixture" />);
+    try {
+      await fillAndSubmit(ui, "로그인 개선");
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(client.missions).toHaveLength(0);
+      expect(query(ui, "mission-error-message").textContent).toBe(t("missions.create.baseChanged", {
+        action: t("missions.create.inspect"),
+      }));
+      expect(query<HTMLDetailsElement>(ui, "create-location").open).toBe(true);
+      expect(query(ui, "create-repo-status")).toBeNull();
+      const check = query<HTMLDetailsElement>(ui, "create-location").querySelector("button")!;
+      expect(document.activeElement).toBe(check);
+      expect(document.getElementById(check.getAttribute("aria-describedby")!)).toBe(query(ui, "create-repo-error"));
+      inspect.mockResolvedValue({ ...repo, head_oid: "b".repeat(40) });
+      click(check);
+      await flushAsync(6);
+      expect(query(ui, "create-repo-error")).toBeNull();
+      expect(query(ui, "create-repo-status").textContent).toContain("b".repeat(12));
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("로그인 개선");
+      expect(create).toHaveBeenCalledTimes(1);
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(create.mock.calls[1][0]).toMatchObject({
+        expected_base_oid: "b".repeat(40), include_uncommitted: true, requirements: [{ text: "Required outcome" }],
+      });
+      expect(client.missions).toHaveLength(1);
+    } finally { ui.unmount(); }
+  });
+
   it("커밋하지 않은 변경은 기본값(포함 켜짐)으로는 제출을 막지 않고 include_uncommitted와 현재 HEAD를 보낸다", async () => {
     const client = await configuredClient();
     vi.spyOn(client, "repositoryInspect").mockResolvedValue({
@@ -518,6 +3880,42 @@ describe("MissionCreate 저장소 확인", () => {
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][0]).toMatchObject({ expected_base_oid: "c".repeat(40), include_uncommitted: true });
     ui.unmount();
+  });
+
+  it.each(["ko", "en"] as const)("snapshot_too_large는 확인란 해제 대신 파일 정리를 안내하고 다시 제출한다 (%s)", async language => {
+    const client = await configuredClient();
+    const repo = {
+      repository_id: "repo-dirty", canonical_path: "/fixture", head_oid: "c".repeat(40),
+      clean: false, dirty_paths: ["build/output.bin"], verification_supported: true,
+    };
+    const inspect = vi.spyOn(client, "repositoryInspect").mockResolvedValue(repo);
+    const create = vi.spyOn(client, "missionCreate").mockRejectedValueOnce(
+      new RpcClientError("INVALID_ARGUMENT", "build/output.bin exceeds the 16 MiB per-file bound", false,
+        { reason_code: "snapshot_too_large" }),
+    );
+    const previous = useI18nStore.getState().language;
+    useI18nStore.setState({ language });
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillAndSubmit(ui, "빌드 확인");
+      expect(create.mock.calls[0][0].include_uncommitted).toBe(true);
+      const message = query(ui, "mission-error-message").textContent;
+      expect(message).toContain(language === "ko" ? "파일 크기" : "file size");
+      expect(message).toContain(".gitignore");
+      expect(message).not.toMatch(/확인란을 끄|turn off the checkbox/i);
+      expect(query(ui, "create-error").querySelector("details")?.textContent).toContain("build/output.bin");
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("빌드 확인");
+      inspect.mockResolvedValue({ ...repo, clean: true, dirty_paths: [] });
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(create.mock.calls[1][0].include_uncommitted).toBeUndefined();
+      expect(query(ui, "create-error")).toBeNull();
+      expect(client.missions).toHaveLength(1);
+    } finally {
+      ui.unmount();
+      useI18nStore.setState({ language: previous });
+    }
   });
 
   it("포함 확인란을 끄면 예전처럼 제출을 막고 mission.create를 부르지 않는다", async () => {
@@ -594,17 +3992,142 @@ describe("MissionCreate 팀", () => {
     }
   });
 
+  it("연결 이름이 같아도 역할별 CLI를 구별하고 표시한 연결로 작업을 만든다", async () => {
+    const client = installMockClient();
+    const lead = { ...compatibleBinding(), label: "Main", program: "/tools/codex", model_id: "codex" };
+    const builder = { ...compatibleBinding(), label: "Main", program: "/tools/claude", model_id: "sonnet",
+      runtime: "claude" as const, provider_id: "anthropic" };
+    const team = await saveMixedTeam(client, { lead, builder, reviewer: lead, integrator: builder });
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      click(ui.container.querySelector(".mission-create-team-help summary"));
+      const preview = query(ui, "create-team-preview");
+      const role = (name: string) => [...preview.querySelectorAll("dt")]
+        .find(term => term.textContent === name)?.nextElementSibling?.textContent;
+      expect(role(t("missions.role.lead"))).toBe("Main · Codex");
+      expect(role(t("missions.role.builder"))).toBe("Main · Claude Code");
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "로그인 오류 수정");
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0].role_bindings).toEqual(team.role_bindings);
+    } finally { ui.unmount(); }
+  });
+
+  it("같은 이름의 팀을 기본 CLI로 구별하고 리뷰 생략 시 리뷰 전용 CLI를 제외한다", async () => {
+    const client = installMockClient();
+    const first = await saveTeam(client, "Mixed team");
+    const builder = { ...compatibleBinding(), runtime: "claude" as const, provider_id: "anthropic",
+      label: "Builder", program: "/tools/claude", model_id: "sonnet" };
+    const reviewer = { ...compatibleBinding(), runtime: "gemini" as const, provider_id: "google",
+      label: "Reviewer", program: "/tools/gemini", model_id: "gemini" };
+    const second = await saveMixedTeam(client, { lead: builder, builder, reviewer, integrator: builder });
+    const ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const select = query<HTMLSelectElement>(ui, "create-team");
+      const label = (id: string) => [...select.options].find(option => option.value === id)?.textContent;
+      expect(label(first.id)).toBe("Mixed team · Codex");
+      expect(label(second.id)).toBe("Mixed team · Claude Code, Gemini CLI");
+      setValue(select, second.id);
+      await flushAsync(6);
+      click(query<HTMLInputElement>(ui, "create-review-skip"));
+      expect(select.value).toBe(second.id);
+      expect(label(second.id)).toBe("Mixed team · Claude Code");
+      expect(label(first.id)).toBe("Mixed team · Codex");
+    } finally { ui.unmount(); }
+  });
+
+  it("첫 팀의 연결이 부족하면 선택을 유지하고 필수 역할이 연결된 다른 팀을 표시한다", async () => {
+    const client = installMockClient();
+    const model = { ...compatibleBinding(), label: "Model", program: "/fixture", model_id: "fixture" };
+    const disabled = { ...compatibleBinding(), label: "Reviewer", program: "/fixture", model_id: "off", enabled: false };
+    const first = await saveMixedTeam(client, { lead: model, builder: model, reviewer: disabled, integrator: model });
+    const ready = await saveTeam(client, "Second team");
+    const ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    try {
+      await flushAsync(8);
+      const select = query<HTMLSelectElement>(ui, "create-team");
+      const label = (id: string) => [...select.options].find(option => option.value === id)?.textContent;
+      expect(select.value).toBe(first.id);
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+      expect(label(first.id)).not.toContain(t("missions.create.teamConnected"));
+      expect(label(ready.id)).toContain(t("missions.create.teamConnected"));
+      const hint = t("missions.create.teamAlternative", { label: t("missions.create.teamConnected") });
+      expect(ui.container.textContent).toContain(hint);
+      const warning = ui.container.querySelector(".mission-binding-missing span");
+      expect(warning?.id).toBeTruthy();
+      expect(select.getAttribute("aria-describedby")).toBe(warning?.id);
+      expect(select.getAttribute("aria-invalid")).toBe("true");
+      setValue(select, ready.id);
+      await flushAsync(8);
+      expect(ui.container.textContent).not.toContain(hint);
+      expect(select.value).toBe(ready.id);
+      expect(select.hasAttribute("aria-invalid")).toBe(false);
+      expect(select.hasAttribute("aria-describedby")).toBe(false);
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
+      expect(ui.container.querySelector(".mission-binding-missing")).toBeNull();
+    } finally { ui.unmount(); }
+  });
+
   it("저장된 첫 팀을 골라 두어 바로 제출할 수 있다", async () => {
     const client = installMockClient();
     const first = await saveTeam(client, "First team");
-    await saveTeam(client, "Second team");
+    const second = await saveTeam(client, "Second team");
     const ui = renderUi(<MissionCreate onClose={() => undefined} />);
     await flushAsync(8);
     const select = query<HTMLSelectElement>(ui, "create-team");
     expect(select.value).toBe(first.id);
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
     expect(query<HTMLElement>(ui, "create-quick-setup")).toBeNull();
+    const status = () => ui.container.querySelector(".mission-create-team [role=status]")?.textContent;
+    expect(status()).toBe(t("missions.start.team", { team: first.label }));
+    setValue(select, second.id);
+    expect(status()).toBeUndefined();
+    await flushAsync(6);
+    expect(status()).toBe(t("missions.start.team", { team: second.label }));
+    setValue(select, "");
+    expect(status()).toBeUndefined();
     ui.unmount();
+  });
+
+  it("저장된 팀이 없어도 Ctrl+Enter로 목표와 저장소부터 고친 뒤 빠른 설정을 마치고 제출한다", async () => {
+    const client = installMockClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await flushAsync(6);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      const repo = query<HTMLInputElement>(ui, "create-repo");
+      const submit = async () => {
+        await act(async () => { goal.focus(); });
+        pressKey(goal, "Enter", { ctrlKey: true });
+      };
+      for (const [field, message, correction] of [
+        [goal, "missions.create.goalEmpty", "로그인 안내 수정"],
+        [repo, "missions.create.repoRequired", "/fixture"],
+      ] as const) {
+        await submit();
+        expect(document.activeElement === field).toBe(true);
+        expect(field.getAttribute("aria-invalid")).toBe("true");
+        const error = document.getElementById(field.getAttribute("aria-describedby")!);
+        expect(error?.querySelector('[role="alert"]')?.textContent).toContain(t(message));
+        setValue(field, correction);
+        expect(field.hasAttribute("aria-invalid")).toBe(false);
+        expect(error?.isConnected).toBe(false);
+      }
+      await submit();
+      expect(document.activeElement === query(ui, "create-quick-setup")).toBe(true);
+      expect(create).not.toHaveBeenCalled();
+      quickSetupStub.template = await saveTeam(client, "Quick team");
+      click(query(ui, "quick-setup-stub"));
+      await flushAsync(8);
+      await submit();
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
   });
 
   it("팀이 없으면 빠른 설정을 보이고, 만든 팀을 목록에 넣어 고른다", async () => {
@@ -619,9 +4142,21 @@ describe("MissionCreate 팀", () => {
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
     const reason = query<HTMLElement>(ui, "create-submit-reason");
     expect(reason.textContent).toBe(t("missions.create.submitReason.noTeam"));
+    expect(reason.getAttribute("role")).not.toBe("alert");
     expect(query<HTMLButtonElement>(ui, "create-submit").getAttribute("aria-describedby")).toBe(reason.id);
     // 이유는 단추와 같은 (하단 고정) 줄 안에 있다 — 예전에는 양식 맨 아래 스크롤 너머에 있었다.
     expect(reason.parentElement).toBe(query<HTMLButtonElement>(ui, "create-submit").parentElement);
+
+    const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+    const repo = query<HTMLInputElement>(ui, "create-repo");
+    setValue(repo, "/fixture");
+    setValue(goal, "로그인 안내 수정");
+    goal.focus();
+    pressKey(goal, "Enter", { ctrlKey: true });
+    const setup = query<HTMLElement>(ui, "create-quick-setup");
+    expect(document.activeElement === setup).toBe(true);
+    expect(setup.textContent).toContain(t("missions.start.setup"));
+    expect(ui.container.textContent).not.toContain(t("missions.create.teamEmpty"));
 
     // 빠른 설정이 모델 연결과 네 역할 팀을 저장한 뒤 알린 것처럼.
     const created = await saveTeam(client, "Quick team");
@@ -631,11 +4166,17 @@ describe("MissionCreate 팀", () => {
     const select = query<HTMLSelectElement>(ui, "create-team");
     expect(select).not.toBeNull();
     expect(select.value).toBe(created.id);
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("로그인 안내 수정");
+    expect(query<HTMLInputElement>(ui, "create-repo").value).toBe("/fixture");
     expect([...select.options].filter((option) => option.value === created.id)).toHaveLength(1);
     expect(query<HTMLElement>(ui, "create-quick-setup")).toBeNull();
+    const done = t("missions.quickSetup.done", { label: created.label });
+    expect(ui.container.querySelector(".mission-create-team [role=status]")?.textContent).toBe(done);
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
     expect(query<HTMLElement>(ui, "create-submit-reason")).toBeNull();
     expect(query<HTMLButtonElement>(ui, "create-submit").hasAttribute("aria-describedby")).toBe(false);
+    setValue(select, "");
+    expect(ui.container.textContent).not.toContain(done);
     ui.unmount();
   });
 
@@ -653,12 +4194,15 @@ describe("MissionCreate 팀", () => {
     expect(list).toHaveBeenCalledTimes(1);
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
     expect(query<HTMLElement>(ui, "create-submit-reason").textContent).toBe(t("missions.create.submitReason.checking"));
+    const ready = t("missions.start.team", { team: "Test team" });
+    expect(ui.container.textContent).not.toContain(ready);
     expect(query<HTMLElement>(ui, "create-binding-error")).toBeNull();
 
     void rejectList?.(new Error("daemon unavailable"));
     await flushAsync(4);
     const error = query<HTMLElement>(ui, "create-binding-error");
     expect(error).not.toBeNull();
+    expect(ui.container.textContent).not.toContain(ready);
     // 원인은 사람 문장으로, 원문은 자세히에만 둔다.
     expect(error.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(
       t("missions.create.bindingLoadError", { error: t("missions.error.generic") }),
@@ -669,10 +4213,27 @@ describe("MissionCreate 팀", () => {
     expect(query<HTMLElement>(ui, "create-submit-reason")).toBeNull();
     expect(ui.container.querySelectorAll(".mission-binding-missing")).toHaveLength(0);
 
-    click(query<HTMLButtonElement>(ui, "create-binding-retry"));
+    const team = query<HTMLSelectElement>(ui, "create-team");
+    const retry = query<HTMLButtonElement>(ui, "create-binding-retry");
+    const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+    setValue(query(ui, "create-repo"), "/fixture");
+    setValue(goal, "로그인 안내 수정");
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      goal.focus();
+      dispatch(goal, new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...modifier }));
+      expect(document.activeElement === retry).toBe(true);
+    }
+    expect(retry.getAttribute("aria-description")).toBe(error.querySelector("[data-testid=mission-error-message]")?.textContent);
+    expect(list).toHaveBeenCalledTimes(1);
+    click(retry);
+    expect(document.activeElement === team).toBe(true);
+    expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
     await flushAsync(6);
+    expect(document.activeElement === team).toBe(true);
     expect(list).toHaveBeenCalledTimes(2);
     expect(query<HTMLElement>(ui, "create-binding-error")).toBeNull();
+    expect(goal.value).toBe("로그인 안내 수정");
+    expect(ui.container.querySelector(".mission-create-team [role=status]")?.textContent).toBe(ready);
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
     expect(query<HTMLElement>(ui, "create-submit-reason")).toBeNull();
     ui.unmount();
@@ -774,10 +4335,31 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
       setValue(repo, "/other");
       blur(repo);
       await flushAsync();
-      click(query<HTMLButtonElement>(ui, "create-submit"));
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      // 첫 행의 검증 명령과 다음 행의 길이가 모두 잘못되면 화면 순서대로 안내한다.
+      section.open = true;
+      click(query(ui, "create-add-req"));
+      const second = query<HTMLInputElement>(ui, "create-req-1");
+      setValue(second, "가".repeat(683));
+      expect(second.getAttribute("aria-invalid")).toBe("true");
+      section.open = false;
+      submit.focus();
+      click(submit);
+      expect(section.open).toBe(true);
+      expect(document.activeElement === verification).toBe(true);
+      expect(verification.getAttribute("aria-invalid")).toBe("true");
+      expect(document.getElementById(verification.getAttribute("aria-describedby")!)?.textContent)
+        .toContain(t("missions.create.verificationInvalid"));
+      setValue(second, "");
+      section.open = false;
+      submit.focus();
+      click(submit);
       await flushAsync(30);
       expect(create).not.toHaveBeenCalled();
       expect(verification.disabled).toBe(false);
+      expect(document.activeElement).toBe(verification);
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("Fix login");
+      expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
       expect(verification.value).toBe(command.id);
       expect(verification.selectedOptions[0]?.textContent).toBe(t("missions.create.verificationUnavailable"));
       expect([...verification.options].find(option => option.value === "")).toMatchObject({
@@ -788,6 +4370,13 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
       const warning = document.getElementById(verification.getAttribute("aria-describedby")!);
       expect(warning?.textContent).toContain(t("missions.create.verificationInvalid"));
       expect(upload).not.toHaveBeenCalled();
+
+      submit.focus();
+      click(submit);
+      const summary = section.querySelector("summary")!;
+      summary.focus();
+      await flushAsync(30);
+      expect(document.activeElement).toBe(summary);
 
       setValue(verification, "");
       expect(verification.hasAttribute("aria-invalid")).toBe(false);
@@ -801,6 +4390,46 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
         requirements: [{ text: "Required outcome", verification_ids: [] }],
         policy: { allowed_verification_ids: [] },
       });
+    } finally { ui.unmount(); }
+  });
+
+  it.each(["\r", "\u2028", "\u2029"])("AI 목표의 줄 구분자 %j 뒤 내용은 보존하되 제출 제목에서는 제외한다", async separator => {
+    const client = await configuredClient();
+    vi.spyOn(client, "automationAiGet").mockResolvedValue({
+      config: { model: "fixture", base_url: "http://localhost/v1", has_key: false },
+    });
+    const goal = "정렬 수정" + separator + "동점 순서 유지";
+    Object.assign(client, { missionOutline: vi.fn(async () => ({
+      goal, steps: [{ text: "분석", after: [] }], requirements: ["순서 확인"],
+    })) });
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "정렬 개선");
+      click(query(ui, "outline-open"));
+      await flushAsync();
+      click(query(ui, "outline-generate"));
+      await flushAsync();
+      click(query(ui, "outline-apply"));
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toContain("동점 순서 유지");
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0].title).toBe("정렬 수정");
+    } finally { ui.unmount(); }
+  });
+
+  it("목표 첫 줄의 48번째 글자가 이모지여도 제출 제목을 온전한 48자로 보낸다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      const title = "가".repeat(47) + "🚀";
+      await fillAndSubmit(ui, `${title} 실행\n두 번째 줄`);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0].title).toBe(title);
+      expect(query(ui, "create-error")).toBeNull();
     } finally { ui.unmount(); }
   });
 
@@ -826,6 +4455,101 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
     expect(client.missions[0].state).toBe("draft");
     expect(useMissionUiStore.getState().getUi(client.missions[0].id).startRequested).toBe(true);
     ui.unmount();
+  });
+
+  it("완료 조건 추가·삭제 버튼의 이름과 입력란 수, 한도 도달과 해제를 전달한다", async () => {
+    await configuredClient();
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await flushAsync(8);
+      const section = query<HTMLDetailsElement>(ui, "create-requirements");
+      section.open = true;
+      const add = query<HTMLButtonElement>(ui, "create-add-req");
+      const deletes = () => section.querySelectorAll<HTMLButtonElement>(".mission-requirement-row > button");
+      expect(add.textContent).toBe("조건 추가");
+      expect(deletes()).toHaveLength(0);
+      for (let i = 1; i < 32; i++) click(add);
+      expect(add.disabled).toBe(true);
+      expect(deletes()[0].getAttribute("aria-label")).toBe("완료 조건 1 삭제");
+      expect(deletes()[31].getAttribute("aria-label")).toBe("완료 조건 32 삭제");
+      const status = document.getElementById(add.getAttribute("aria-describedby")!);
+      expect(status?.getAttribute("role")).toBe("status");
+      expect(status?.textContent).toBe("완료 조건 입력란 32개, 최대 32개");
+      const next = deletes()[1];
+      click(deletes()[0]);
+      expect(next.getAttribute("aria-label")).toBe("완료 조건 1 삭제");
+      expect(add.disabled).toBe(false);
+      expect(status?.textContent).toBe("완료 조건 입력란 31개, 최대 32개");
+      click(add);
+      expect(status?.textContent).toBe("완료 조건 입력란 32개, 최대 32개");
+    } finally { ui.unmount(); }
+  });
+
+  it("여러 완료 조건이 한도를 넘으면 각 입력란에 오류를 연결하고 Ctrl+Enter로 남은 오류를 찾는다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      const goal = query<HTMLTextAreaElement>(ui, "create-goal");
+      setValue(goal, "검색 개선");
+      const section = query<HTMLDetailsElement>(ui, "create-requirements");
+      section.open = true;
+      click(query(ui, "create-add-req"));
+      const fields = [0, 1].map(i => query<HTMLInputElement>(ui, "create-req-" + i));
+      for (const field of fields) setValue(field, "가".repeat(683));
+      for (const [index, field] of fields.entries()) {
+        expect(field.getAttribute("aria-invalid")).toBe("true");
+        const error = document.getElementById(field.getAttribute("aria-describedby")!);
+        expect(error?.getAttribute("role")).toBe("alert");
+        expect(error?.textContent).toContain(`완료 조건 ${index + 1}번`);
+      }
+      for (const [index, field] of fields.entries()) {
+        section.open = false;
+        goal.focus();
+        pressKey(goal, "Enter", { ctrlKey: true });
+        expect(section.open).toBe(true);
+        expect(document.activeElement).toBe(field);
+        setValue(field, "수정한 조건 " + index);
+        expect(field.hasAttribute("aria-invalid")).toBe(false);
+        expect(field.hasAttribute("aria-describedby")).toBe(false);
+      }
+      expect(section.querySelector('[role="alert"]')).toBeNull();
+      expect(create).not.toHaveBeenCalled();
+    } finally { ui.unmount(); }
+  });
+
+  it("완료 조건이 2048바이트를 넘으면 해당 행으로 돌아가고 공백을 뺀 한도까지 제출한다", async () => {
+    const client = await configuredClient();
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await fillRequired(ui);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "검색 개선");
+      const section = query<HTMLDetailsElement>(ui, "create-requirements");
+      section.open = true;
+      click(query(ui, "create-add-req"));
+      const field = query<HTMLInputElement>(ui, "create-req-1");
+      const limit = "가".repeat(682) + "ab";
+      setValue(field, limit + "c");
+      section.open = false;
+      query<HTMLButtonElement>(ui, "create-submit").focus();
+      click(query(ui, "create-submit"));
+      await flushAsync();
+      expect(upload).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      expect(section.open).toBe(true);
+      expect(document.activeElement).toBe(field);
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      expect(document.getElementById(field.getAttribute("aria-describedby")!)?.textContent).toContain("2,048");
+      setValue(field, " " + limit + " ");
+      expect(field.hasAttribute("aria-invalid")).toBe(false);
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0].requirements[1].text).toBe(limit);
+    } finally { ui.unmount(); }
   });
 
   it("적은 완료 조건이 있으면 기본 조건을 만들지 않는다", async () => {
@@ -920,6 +4644,23 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
     ui.unmount();
   });
 
+  it("비용 상한은 소수 입력 모드를 요청하고 달러 기호가 있는 금액도 유지한다", async () => {
+    await configuredClient();
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    try {
+      await flushAsync(6);
+      query<HTMLDetailsElement>(ui, "create-run-settings").open = true;
+      const cost = query<HTMLInputElement>(ui, "create-cost-cap");
+      expect(cost.getAttribute("inputmode")).toBe("decimal");
+      for (const value of ["3.25", "$3.25"]) {
+        setValue(cost, value);
+        expect(cost.value).toBe(value);
+        expect(query(ui, "create-run-settings-summary").textContent)
+          .toContain(t("missions.create.costCapSummary", { cap: "3.25" }));
+      }
+    } finally { ui.unmount(); }
+  });
+
   it("비용 상한 형식이 틀리면 실행 설정 요약에 금액 대신 오류를 보인다", async () => {
     await configuredClient();
     const ui = renderUi(<MissionCreate onClose={() => undefined} />);
@@ -956,7 +4697,14 @@ describe("MissionCreate 안내 문구", () => {
     setValue(goal, "a".repeat(Math.floor(MISSION_TEXT_MAX_BYTES * 0.9) - 1));
     expect(query<HTMLElement>(ui, "create-goal-bytes")).toBeNull();
     setValue(goal, "a".repeat(Math.ceil(MISSION_TEXT_MAX_BYTES * 0.9)));
-    expect(query<HTMLElement>(ui, "create-goal-bytes").textContent).toContain(MISSION_TEXT_MAX_BYTES.toLocaleString());
+    const counter = query<HTMLElement>(ui, "create-goal-bytes");
+    expect(counter.textContent).toContain(MISSION_TEXT_MAX_BYTES.toLocaleString());
+    const prompt = () => document.getElementById(goal.getAttribute("aria-labelledby") ?? "")?.textContent;
+    expect(prompt()).toBe(t("missions.create.taskPrompt"));
+    expect(document.getElementById(goal.getAttribute("aria-describedby") ?? "")).toBe(counter);
+    setValue(goal, "짧게 수정한 목표");
+    expect(prompt()).toBe(t("missions.create.taskPrompt"));
+    expect(goal.hasAttribute("aria-describedby")).toBe(false);
     ui.unmount();
   });
 
@@ -971,6 +4719,11 @@ describe("MissionCreate 안내 문구", () => {
     const ui = renderUi(<MissionCreate onClose={() => undefined} initialRepositoryPath="/work/app" />);
     await flushAsync(6);
     const error = query<HTMLElement>(ui, "create-repo-error");
+    if (reason === "not_a_repository") {
+      const path = query<HTMLInputElement>(ui, "create-repo");
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      expect(document.getElementById(path.getAttribute("aria-describedby")!)).toBe(error);
+    }
     expect(error.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t(key));
     const button = error.querySelector<HTMLButtonElement>("[data-testid=mission-error-action]");
     if (action === null) {
@@ -1036,7 +4789,7 @@ describe("MissionCreate 시작 실패 뒤 중복 생성 방지", () => {
     ui.unmount();
   });
 
-  it("탭 상한에서 base_changed면 기존 draft를 취소하고 같은 입력으로 새로 만든다", async () => {
+  it.each([1, 3])("탭 상한에서 base_changed 후 다시 만들기를 %i회 눌러도 기존 draft 취소와 재생성은 한 번씩만 한다", async clicks => {
     vi.spyOn(useWorkbenchStore.getState(), "openMissionTab").mockReturnValueOnce(null).mockReturnValueOnce(null);
     const client = await configuredClient();
     const originalControl = client.missionControl.bind(client);
@@ -1053,10 +4806,16 @@ describe("MissionCreate 시작 실패 뒤 중복 생성 방지", () => {
     const create = vi.spyOn(client, "missionCreate");
     const onClose = vi.fn();
     const ui = renderUi(<MissionCreate onClose={onClose} />);
-    await fillAndSubmit(ui, "결제 리팩터링");
+    await fillRequired(ui);
+    setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "결제 리팩터링");
+    const submit = query<HTMLButtonElement>(ui, "create-submit");
+    submit.focus();
+    click(submit);
+    await flushAsync(60);
     expect(create).toHaveBeenCalledTimes(1);
     const startError = query<HTMLElement>(ui, "start-error");
-    expect(startError.textContent).toContain(t("missions.create.startFailedLead"));
+    expect(document.activeElement === startError).toBe(true);
+    expect(startError.querySelector('[role="alert"]')?.textContent).toContain(t("missions.create.startFailedLead"));
     expect(startError.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t("missions.error.reason.baseChanged"));
     // 같은 작업을 다시 시작해도 같은 이유로 거절된다 — 주 버튼은 잠그고 다시 만들기를 권한다.
     expect(query<HTMLButtonElement>(ui, "create-retry-start").disabled).toBe(true);
@@ -1065,8 +4824,12 @@ describe("MissionCreate 시작 실패 뒤 중복 생성 방지", () => {
     const firstId = ((await create.mock.results[0].value) as MutationResult).mission_id;
     const inspectsBefore = inspect.mock.calls.length;
 
-    click(recreate);
+    act(() => {
+      for (let i = 0; i < clicks; i++) recreate.click();
+    });
+    expect(recreate.disabled).toBe(true);
     await flushAsync(60);
+    expect(control.mock.calls.filter(([params]) => params.action === "cancel")).toHaveLength(1);
     expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: "cancel", mission_id: firstId }));
     expect(inspect.mock.calls.length).toBeGreaterThan(inspectsBefore);
     expect(create).toHaveBeenCalledTimes(2);
@@ -1078,7 +4841,7 @@ describe("MissionCreate 시작 실패 뒤 중복 생성 방지", () => {
     expect(second.request_id).not.toBe(first.request_id);
     expect(client.missions.find((mission) => mission.id === firstId)?.state).toBe("cancelled");
     expect(client.missions.filter((mission) => mission.state === "running")).toHaveLength(1);
-    expect(onClose).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
     ui.unmount();
   });
 });
@@ -1144,7 +4907,9 @@ describe("MissionCreate 리뷰 포함/생략(빠른 모드)", () => {
     expect(ui.container.querySelector(".mission-binding-missing")?.textContent).toContain(t("missions.role.reviewer"));
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
 
+    expect(query(ui, "create-team-preview").textContent).toContain("Disabled reviewer");
     click(query<HTMLInputElement>(ui, "create-review-skip"));
+    expect(query(ui, "create-team-preview").textContent).not.toContain("Disabled reviewer");
     await flushAsync(2);
     expect(query<HTMLInputElement>(ui, "create-review-skip").checked).toBe(true);
     expect(ui.container.querySelectorAll(".mission-binding-missing")).toHaveLength(0);
@@ -1231,6 +4996,42 @@ describe("MissionCreate 리뷰 포함/생략(빠른 모드)", () => {
 });
 
 describe("MissionCreate 후속 작업(계약 E)", () => {
+  it.each([
+    ["follow_up_not_accepted", "the previous mission does not exist", "같은 저장소", "same repository"],
+    ["follow_up_base_mismatch", "the accepted result commit is no longer reachable in this repository", "찾을 수 없", "unavailable"],
+  ] as const)("%s 거절 후 확정 결과에서 시작한다고 표시하지 않고 복구 방법을 안내한다", async (reason, detail, ko, en) => {
+    const client = await configuredClient();
+    const previous = fakeMission({ state: "completed", accepted_at: "2026-09-16T00:00:00.000Z", repository_path: "/fixture" });
+    const candidate = fakeCandidate(previous.id);
+    previous.candidate_id = candidate.id;
+    seedStore({ missions: [previous], candidates: [candidate] });
+    const create = vi.spyOn(client, "missionCreate").mockRejectedValue(
+      new RpcClientError("INVALID_ARGUMENT", detail, false, { reason_code: reason }),
+    );
+    const original = useI18nStore.getState().language;
+    try {
+      for (const language of ["ko", "en"] as const) {
+        useI18nStore.setState({ language });
+        const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" initialGoal="이어서 작업"
+          followUpOf={previous.id} onClose={vi.fn()} />);
+        try {
+          await flushAsync(8);
+          expect(query(ui, "create-follow-up-base")).not.toBeNull();
+          click(query(ui, "create-submit"));
+          await flushAsync(60);
+          expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ follow_up_of: previous.id }));
+          const error = query(ui, "create-error");
+          expect(error.querySelector('[role="alert"] p')?.textContent).toContain(language === "ko" ? ko : en);
+          expect(error.querySelector("details")?.textContent).toContain(detail);
+          expect(query(ui, "create-follow-up-base")).toBeNull();
+          expect(query(ui, "create-follow-up-fallback")).toBeNull();
+          expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("이어서 작업");
+        } finally { ui.unmount(); }
+      }
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally { useI18nStore.setState({ language: original }); }
+  });
+
   it("확정된 이전 작업의 결과 commit을 base로 보이고 follow_up_of와 함께 보낸다 — HEAD·변경 경고는 없다", async () => {
     const client = await configuredClient();
     const previous = fakeMission({ state: "completed", accepted_at: "2026-09-16T00:00:00.000Z", repository_id: "repo-follow", repository_path: "/work/app" });

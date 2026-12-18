@@ -353,10 +353,16 @@ export class GlyphRenderer extends Disposable {
     // cell position; backgrounds and cursor rectangles are drawn separately.
     let bufferLength = 0;
     const attributes = this._vertices.attributes;
-    for (let y = 0; y < renderModel.lineLengths.length; y++) {
-      const si = y * this._terminal.cols * INDICES_PER_CELL;
-      const end = si + renderModel.lineLengths[y] * INDICES_PER_CELL;
-      let i = si;
+    const { lineLengths } = renderModel;
+    const cols = this._terminal.cols;
+    for (let y = 0; y < lineLengths.length; y++) {
+      let i = y * cols * INDICES_PER_CELL;
+      // Full rows have no trailing padding. Scan through to the first short row
+      // so a continuous glyph run needs only one view across row boundaries.
+      while (lineLengths[y] === cols && y + 1 < lineLengths.length) {
+        y++;
+      }
+      const end = (y * cols + lineLengths[y]) * INDICES_PER_CELL;
       while (i < end) {
         if (attributes[i + 2] === 0 || attributes[i + 3] === 0) {
           i += INDICES_PER_CELL;

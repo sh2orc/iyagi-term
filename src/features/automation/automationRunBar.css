@@ -101,6 +101,11 @@
     padding-inline: 10px;
   }
 
+  .automation-run-picker select:not(:focus),
+  .automation-run-actions button:not(.automation-run-stop):not(:hover) {
+    border-color: var(--fg-muted);
+  }
+
   .automation-run-stop {
     color: var(--danger);
     border-color: currentColor;

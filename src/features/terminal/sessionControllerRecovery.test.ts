@@ -6,6 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient, DaemonEvent, DaemonEventListener } from "../daemon/client";
+import { RpcClientError } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { t } from "../../i18n";
@@ -38,6 +39,7 @@ function fakeDom(): RegistryDom {
 
 /** 시험이 건드리는 private 상태(맵·메서드) — 다른 시험 파일과 같은 방식의 cast. */
 function internals(controller: SessionController): {
+  attachRetries: Map<string, { timer: ReturnType<typeof setTimeout> | null }>;
   pipelines: Map<string, { dispose(): void }>;
   sessionIndex: Map<string, { viewId: string; leafId: string }>;
   replayStallStrikes: Map<string, number>;
@@ -59,6 +61,7 @@ interface AttachReply {
 
 interface StallHarness {
   controller: SessionController;
+  client: DaemonClient;
   sessionUnsubscribe: ReturnType<typeof vi.fn>;
   attachCount: () => number;
   /** hangFrom 번째 attach부터 응답을 쥐고 있다가 releaseAttach로 풀어준다. */
@@ -154,6 +157,7 @@ async function stalledHarness(options: { hangFrom?: number; lastSeq?: string } =
   await flush();
   return {
     controller,
+    client,
     sessionUnsubscribe,
     attachCount: () => attachCount,
     releaseAttach: (reply) => {
@@ -173,6 +177,35 @@ afterEach(() => {
 });
 
 describe("SessionController replay stall recovery", () => {
+  it.each(["성공", "실패"])("관제에서 같은 세션을 연속으로 열어도 한 번만 연결하고 늦은 %s 응답이 서버 종료 상태를 덮지 않는다", async outcome => {
+    const h = await stalledHarness({ lastSeq: "0" });
+    try {
+      let finish!: () => void;
+      const attach = vi.spyOn(h.client, "sessionAttach").mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finish = () => outcome === "성공"
+          ? resolve({ epoch: "old", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24, exited: false })
+          : reject(new Error("attach failed"));
+      }));
+      const open = () => h.controller.attachSessionAt("session-2", "workload-2", { kind: "new-tab", atIndex: 1 });
+      expect(open()).toBe(true);
+      expect(open()).toBe(false);
+      await flush();
+      expect(attach).toHaveBeenCalledTimes(1);
+      const panes = () => Object.values(useWorkbenchStore.getState().panes).filter(p => p.sessionId === "session-2");
+      expect(panes()).toHaveLength(1);
+      h.emit({ kind: "session.exited", payload: {
+        session_id: "session-2", exit_code: 137, reason: "process_exit", descendants_remaining: false,
+      } } as DaemonEvent);
+      expect(panes()[0].phase).toBe("exited");
+      finish();
+      await flush();
+      expect(panes()[0]).toMatchObject({ phase: "exited", exit: { code: 137 }, error: null });
+      expect(internals(h.controller).attachRetries.has(panes()[0].leafId)).toBe(false);
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
   it("막힘이 거듭되면 세 번째 strike에서 pipeline·세션 경로를 치우고 새 view로 다시 붙는다", async () => {
     const h = await stalledHarness();
     try {
@@ -254,6 +287,30 @@ describe("SessionController replay stall recovery", () => {
 });
 
 describe("SessionController 재생 기한 초과", () => {
+  it("재생 기한 초과로 보류한 붙여넣기가 사라지면 미전송을 알리고 재시도를 허용한다", async () => {
+    const h = await stalledHarness({ hangFrom: 2 });
+    try {
+      const pane = () => useWorkbenchStore.getState().panes["leaf-1"];
+      h.controller.pasteText("echo pending", "leaf-1");
+      await flush();
+      expect(pane().heldInput).toBe(true);
+
+      internals(h.controller).failReplayDeadline("view-1", "leaf-1", "session-1");
+      expect(pane()).toMatchObject({
+        phase: "failed",
+        heldInput: false,
+        error: expect.stringContaining("대기 중인 입력을 보내지 못했습니다"),
+      });
+      h.controller.retryPane("leaf-1");
+      await vi.advanceTimersByTimeAsync(100);
+      h.releaseAttach({ epoch: "epoch-2", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+      await flush();
+      expect(pane()).toMatchObject({ phase: "live", sessionId: "session-1", heldInput: false, error: null });
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
   it("기한을 넘긴 재생은 재접속 없이 실패 오버레이로 끝나고, 수동 재시도로 다시 붙는다", async () => {
     const h = await stalledHarness();
     try {
@@ -288,6 +345,50 @@ describe("SessionController 재생 기한 초과", () => {
 });
 
 describe("SessionController retryPane", () => {
+  it("재연결 오류가 공백뿐이면 연결 실패를 안내하고 같은 세션에 다시 붙을 수 있다", async () => {
+    const h = await stalledHarness({ lastSeq: "0" });
+    try {
+      const pane = () => useWorkbenchStore.getState().panes["leaf-1"];
+      useWorkbenchStore.getState().panePhase("leaf-1", "failed", "offline");
+      vi.spyOn(h.client, "systemSnapshot").mockRejectedValueOnce(new Error(" \n\t "));
+      h.controller.retryPane("leaf-1");
+      await flush();
+      expect(pane()).toMatchObject({
+        phase: "failed", checkingSession: false, sessionId: "session-1", error: t("terminal.session.attachFailed"),
+      });
+      h.controller.retryPane("leaf-1");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(pane()).toMatchObject({ phase: "live", sessionId: "session-1", error: null });
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
+  it.each(["timer", "rpc"])("재연결 중 세션 확인 시간이 초과되면 재시도 방법을 안내하고 같은 세션에 다시 붙는다 (%s)", async source => {
+    const h = await stalledHarness({ lastSeq: "0" });
+    try {
+      const pane = () => useWorkbenchStore.getState().panes["leaf-1"];
+      useWorkbenchStore.getState().panePhase("leaf-1", "failed", "offline");
+      const snapshot = vi.spyOn(h.client, "systemSnapshot");
+      if (source === "timer") snapshot.mockImplementationOnce(() => new Promise(() => {}));
+      else snapshot.mockRejectedValueOnce(new RpcClientError("BUSY", "rpc timed out", true, { reason_code: "rpc_deadline" }));
+      h.controller.retryPane("leaf-1");
+      expect(pane().checkingSession).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(pane()).toMatchObject({ phase: "failed", checkingSession: false, sessionId: "session-1" });
+      const message = pane().error;
+      expect(h.attachCount()).toBe(1);
+      h.controller.retryPane("leaf-1");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(h.attachCount()).toBe(2);
+      expect(pane()).toMatchObject({ phase: "live", sessionId: "session-1", error: null });
+      expect(message).toBe("세션 상태를 확인하는 시간이 초과됐습니다. 호스트 연결을 확인하고 다시 시도하세요.");
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
   it("재생 중(replaying) pane의 수동 재시도는 허용된다 — 떼어 내고 다시 붙인다", async () => {
     const sessionAttach = vi.fn(async () => ({
       epoch: "epoch-1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24,
@@ -504,6 +605,40 @@ describe("SessionController forced re-attach backoff", () => {
     });
   };
   const phase = () => useWorkbenchStore.getState().panes["leaf-1"].phase;
+
+  it.each(["retry", "detach", "stop", "unmount"] as const)("clears the pending attach retry on %s", async action => {
+    const h = await stalledHarness({ lastSeq: "0" });
+    const attach = vi.spyOn(h.client, "sessionAttach").mockRejectedValue(new Error("offline"));
+    try {
+      shed(h);
+      await flush();
+      expect(attach).toHaveBeenCalledOnce();
+      const retries = internals(h.controller).attachRetries;
+      expect(retries.get("leaf-1")?.timer).toBeTruthy();
+      if (action === "retry") {
+        for (const delay of [1, 2, 4, 8, 15, 15, 15, 15]) {
+          await vi.advanceTimersByTimeAsync(delay * 1000);
+        }
+        expect(phase()).toBe("failed");
+        vi.spyOn(h.client, "systemSnapshot").mockRejectedValueOnce(new Error("still offline"));
+        h.controller.retryPane("leaf-1");
+        await flush();
+        expect(useWorkbenchStore.getState().panes["leaf-1"].error).toContain("still offline");
+      } else if (action === "detach") {
+        await h.controller.closePane("leaf-1", false);
+      } else if (action === "stop") {
+        h.controller.stop();
+      } else {
+        h.controller.scheduleDispose();
+      }
+      expect(retries.has("leaf-1")).toBe(false);
+      attach.mockClear();
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(attach).not.toHaveBeenCalled();
+    } finally {
+      h.controller.dispose();
+    }
+  });
 
   it("ignores a late old epoch and cancels a delayed replay after another reattach", async () => {
     const h = await stalledHarness({ lastSeq: "0" });

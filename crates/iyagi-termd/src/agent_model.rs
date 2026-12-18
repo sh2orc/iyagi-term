@@ -675,7 +675,12 @@ pub fn codex_config_model(text: &str, profile_override: Option<&str>) -> ModelOb
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim().trim_matches('"');
+        let key = key.trim();
+        let key = key
+            .strip_prefix('\'')
+            .and_then(|inner| inner.strip_suffix('\''))
+            .or_else(|| key.strip_prefix('"')?.strip_suffix('"'))
+            .unwrap_or(key);
         let target = match table.as_slice() {
             [] => {
                 if key == "profile" {
@@ -1355,6 +1360,26 @@ mod tests {
         assert_eq!(
             codex_rollout_turn("{\"type\":\"session_meta\"}\nnot json task_started event_msg"),
             None
+        );
+    }
+
+    #[test]
+    fn codex_config_respects_literal_keys_in_the_selected_profile() {
+        let text = r#"
+model = "base"
+model_reasoning_effort = "high"
+'profile' = 'fast'
+
+[profiles.'fast']
+'model' = 'selected'
+'model_reasoning_effort' = 'low'
+"#;
+        assert_eq!(
+            codex_config_model(text, None),
+            ModelObservation {
+                model: Some("selected".into()),
+                effort: Some("low".into()),
+            }
         );
     }
 

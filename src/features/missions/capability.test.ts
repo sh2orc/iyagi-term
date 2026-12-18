@@ -4,6 +4,7 @@ import {
   MISSION_PROTOCOL_SUPPORTED,
   missionEntryAvailability,
   missionEntryHidden,
+  missionEntryState,
   missionProtocolVersion,
   missionsAvailable,
   missionUnavailableReasonKey,
@@ -32,6 +33,20 @@ describe("mission feature discovery", () => {
 });
 
 describe("mission entry availability", () => {
+  it("reuses the startup state until the protocol or build mode changes", () => {
+    const preview = missionEntryState(null, false);
+    expect(missionEntryState(null, false)).toBe(preview);
+    expect(preview.hidden).toBe(false);
+    expect(missionEntryState(null, true).hidden).toBe(true);
+
+    const ready = missionEntryState(1, true);
+    expect(ready.enabled).toBe(true);
+    expect(missionEntryState(1, true)).toBe(ready);
+    expect(Object.isFrozen(ready)).toBe(true);
+    expect(missionEntryState(2, true).availability).toBe("update-app");
+    expect(missionEntryState(null, false)).toEqual(preview);
+  });
+
   it("declared protocol → ready, no reason, never hidden", () => {
     expect(missionEntryAvailability(1)).toBe("ready");
     expect(missionUnavailableReasonKey("ready")).toBeNull();

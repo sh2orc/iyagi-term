@@ -35,7 +35,7 @@ function split(path: string, platform: Platform): SplitPath | null {
     return null;
   }
   if (!path.startsWith("/")) return null;
-  return { root: "/", parts: path.split("/").filter(Boolean) };
+  return { root: "/", parts: path.split("/").filter(part => part !== "" && part !== ".") };
 }
 
 function join(root: string, parts: string[], platform: Platform): string {

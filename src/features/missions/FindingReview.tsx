@@ -4,8 +4,9 @@ import type { Finding } from "../../generated/Finding";
 import type { Mission } from "../../generated/Mission";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { MissionFindingResolveParams } from "../../generated/MissionFindingResolveParams";
-import { useI18n } from "../../i18n";
+import { useI18n } from "./resultI18n";
 import { getMissionClient } from "./clientAccess";
+import { isRevisionConflict } from "./errors";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { errorText, newRequestId, useArtifactText } from "./viewUtils";
 import { severityLabel } from "./labels";
@@ -35,7 +36,8 @@ function FindingBody({ source, retryLabel, focusItem }: {
   const [attempt, setAttempt] = useState(0);
   const { text, error } = useArtifactText(source, attempt);
   return <>
-    <pre className="mission-finding-body" aria-busy={!error && text === null} role={text === null ? "status" : undefined}>
+    <pre className="mission-finding-body" tabIndex={text ? 0 : undefined}
+      aria-busy={!error && text === null} role={text === null ? "status" : undefined}>
       {error ? t("missions.finding.bodyError") : text ?? t("missions.result.candidateLoading")}
     </pre>
     {error ? <button type="button" onClick={() => {
@@ -108,9 +110,14 @@ export function FindingReview(props: Props): JSX.Element {
       await client.missionFindingResolve(attempt.params);
     } catch (cause) {
       if (!isCurrent()) return;
-      if (cause && typeof cause === "object" && "code" in cause && cause.code === "REVISION_CONFLICT") attempt.params = undefined;
-      const message = t("missions.finding.saveError", { message: errorText(cause) });
+      const conflict = isRevisionConflict(cause);
+      if (conflict) attempt.params = undefined;
+      const detail = cause instanceof Error ? cause.message : cause;
+      const message = typeof detail === "string" && detail.trim()
+        ? t("missions.finding.saveError", { message: errorText(cause) })
+        : t("missions.finding.saveUnconfirmed", { action: t("missions.finding.dismiss") });
       useReasonDrafts.setState({ [key]: { text: reason, attempt, error: message } });
+      if (conflict) props.onRefresh();
       return;
     }
     // 새 결과가 도착하기 전까지 다시 해제하지 못하도록 완료 상태만 남긴다.
@@ -139,6 +146,7 @@ export function FindingReview(props: Props): JSX.Element {
         onClick={() => { returnFocus.current = true; void dismiss(); }} data-testid="finding-dismiss">
         {t("missions.finding.dismiss")}
       </button>
+      {busy ? <p role="status">{t("missions.common.saving")}</p> : null}
     </div> : null}
     {saved ? <p role="status" data-testid="finding-saved">{t("missions.finding.saved")}</p> : null}
     {error ? <p className="mission-area-error" role="alert">{error}</p> : null}

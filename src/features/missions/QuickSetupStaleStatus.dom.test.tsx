@@ -39,7 +39,10 @@ it("막힌 안내는 모델을 바꾸면 사라진다", async () => {
 
   click(create);
   await flushAsync();
-  expect(card.querySelector("[role=alert]")?.textContent).toBe(t("missions.settings.probeStatus.timed_out"));
+  expect(card.querySelector("[role=alert]")?.textContent).toBe(t("missions.quickSetup.probeFailed", {
+    reason: t("missions.settings.probeStatus.timed_out"),
+    action: t("missions.quickSetup.create"),
+  }));
 
   setValue(card.querySelector<HTMLSelectElement>("[data-testid=quick-setup-model]")!, "gpt-6-astra");
   expect(card.querySelector("[role=alert]")).toBeNull();

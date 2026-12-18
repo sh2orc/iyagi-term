@@ -1,7 +1,9 @@
 //! Private, per-host command library. SQLite holds patterns and delivery receipts.
 //! Only a short-lived, session-bound preview may contain substituted arguments.
 use super::*;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    functions::FunctionFlags, params, Connection, OptionalExtension, TransactionBehavior,
+};
 use std::collections::BTreeMap;
 use term_contracts::{
     automation::{AutomationFieldRisk as Risk, AutomationThreshold},
@@ -43,6 +45,13 @@ fn db_error(_: rusqlite::Error) -> RpcError {
 
 fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
+    // SQLite's built-in lower() only folds ASCII. Match the query's Unicode conversion.
+    db.create_scalar_function(
+        "palette_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+    )?;
     db.busy_timeout(Duration::from_secs(2))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS templates(
@@ -174,7 +183,7 @@ fn search(
     let mut filter = String::new();
     for i in 0..words.len() {
         filter.push_str(if i == 0 { " WHERE " } else { " AND " });
-        filter.push_str("instr(lower(name || ' ' || pattern),?)>0");
+        filter.push_str("instr(palette_lower(name || ' ' || pattern),?)>0");
     }
     let total = tx
         .query_row(
@@ -454,6 +463,21 @@ mod tests {
         assert!(validate("token=shouldnotstore", "pwd").is_err());
         assert!(validate("demo", "echo a\nb").is_err());
         assert!(validate("demo", "export API_KEY=shouldnotstore").is_err());
+    }
+
+    #[test]
+    fn search_matches_unicode_names_and_clears_an_empty_result() {
+        let mut db = open(std::path::Path::new(":memory:")).unwrap();
+        save(&mut db, "ÉCOLE", "echo café", false).unwrap();
+        for (query, expected) in [("absent", 0), ("ÉCOLE", 1), ("école CAFÉ", 1), ("", 1)] {
+            let Reply::Page { entries, total } =
+                search(&mut db, Scope::Templates, query, 0, 50).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(total, expected, "query: {query}");
+            assert_eq!(entries.len(), expected as usize);
+        }
     }
 
     #[test]

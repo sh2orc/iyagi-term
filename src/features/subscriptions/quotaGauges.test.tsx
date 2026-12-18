@@ -18,6 +18,17 @@ const usage = (provider: ProviderId, displayName: string, windows: UsageWindow[]
 });
 
 describe("표시줄 할당량 — 보이지 않는 창이 다 찼을 때", () => {
+  it("Z.ai 월간 MCP 잔여율을 코딩 한도로 표시하지 않는다", () => {
+    const mcp = usageWindow("time_limit-0", 0, null, null);
+    const coding = usageWindow("credit_limit-1", 72, null, null);
+    for (const windows of [[mcp, coding], [coding, mcp]]) {
+      expect(quotaGauges([usage("zai", "Z.ai", windows)], NOW)).toEqual([
+        { provider: "zai", name: "Z.ai", remaining: 72 },
+      ]);
+    }
+    expect(quotaGauges([usage("zai", "Z.ai", [mcp])], NOW)).toEqual([]);
+  });
+
   it("Claude 7일 한도가 다 차면 5시간 창이 남아 있어도 0%다(자동 전환도 막힌 것으로 본다)", () => {
     const claude = usage("claude", "Claude", [usageWindow("five_hour", 57, 300), usageWindow("seven_day", 0, 10_080)]);
     expect(handoffQuota(claude, NOW)).toBe("blocked");

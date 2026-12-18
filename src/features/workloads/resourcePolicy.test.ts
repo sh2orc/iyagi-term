@@ -111,6 +111,17 @@ describe("변경분 정리·합성", () => {
 });
 
 describe("화면 단위 변환·호스트 기본값", () => {
+  it("CPU·메모리 지속 시간을 다시 표시해도 저장한 밀리초 값이 유지된다", () => {
+    for (const seconds of [1.001, 1.25, 599.999]) {
+      const saved = secondsToMs(seconds)!;
+      expect(guardFieldError("sustain_ms", saved)).toBeNull();
+      expect(guardFieldError("rss_sustain_ms", saved)).toBeNull();
+      const displayed = msToSeconds(saved)!;
+      expect(displayed).toBe(seconds);
+      expect(secondsToMs(displayed)).toBe(saved);
+    }
+  });
+
   it("GiB·초 ↔ 바이트·밀리초", () => {
     expect(gibToBytes(2.5)).toBe(String(2.5 * GiB));
     expect(gibToBytes(Number.NaN)).toBeNull();

@@ -3,10 +3,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MockDaemonClient } from "../features/daemon/mockClient";
 import type { SettingsGroupId } from "../features/settings/schema";
+import * as hints from "../features/settings/shortcutHints";
 import { t } from "../i18n";
 import { DEFAULT_PREFERENCES, usePreferences } from "../store/preferences";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { SettingsPage } from "./SettingsPage";
+import { ControllerContext } from "./controllerContext";
+import { ModalHost } from "./Modals";
+import type { SessionController } from "../features/terminal/sessionController";
 
 let container: HTMLElement;
 let root: Root;
@@ -60,6 +64,232 @@ function press(input: HTMLElement, key: string, init: KeyboardEventInit = {}) {
 
 const enter = (input: HTMLInputElement, init: KeyboardEventInit = {}) => press(input, "Enter", init);
 
+it("연동 설정을 처음 불러오는 동안 선택한 검색 결과에도 초점을 옮긴다", async () => {
+  await mount("general");
+  const input = await searchSettings("codexHooks");
+  expect(enter(input)).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const row = container.querySelector('[data-setting-id="codexHooks"]')!;
+  expect(row.contains(document.activeElement)).toBe(true);
+  expect(row.classList.contains("setting-row-highlight")).toBe(true);
+});
+
+it("설정 검색 중에는 숨긴 단축키 목록을 다시 계산하지 않고 단축키 필터에는 반응한다", async () => {
+  const read = vi.spyOn(hints, "shortcutHints");
+  try {
+    await mount("shortcuts");
+    expect(read).toHaveBeenCalled();
+    await openGroup("general");
+    read.mockClear();
+    for (const query of ["a", "ab", "abc", ""]) await searchSettings(query);
+    expect(read).not.toHaveBeenCalled();
+
+    await openGroup("shortcuts");
+    const filter = container.querySelector<HTMLInputElement>(".shortcut-filter input[type=search]")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(filter, "no-such-shortcut");
+      filter.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.textContent).toContain(t("settings.shortcuts.noMatches"));
+  } finally {
+    read.mockRestore();
+  }
+});
+
+it("다른 설정 그룹으로 이동해 검색이 초기화되면 결과를 지운 뒤 검색창으로 초점을 돌린다", async () => {
+  await mount("general");
+  const groups = () => container.querySelectorAll(".settings-nav > button");
+  const total = groups().length;
+  const input = await searchSettings("fontFamily");
+  const result = container.querySelector<HTMLButtonElement>(".settings-results button")!;
+  act(() => result.focus());
+  expect(groups().length).toBeLessThan(total);
+  const onFocus = vi.fn(() => ({
+    value: input.value,
+    expanded: input.getAttribute("aria-expanded"),
+    active: input.getAttribute("aria-activedescendant"),
+    count: groups().length,
+  }));
+  input.addEventListener("focus", onFocus, { once: true });
+  await act(async () => useWorkbenchStore.getState().openSettings("compatibility"));
+  expect(document.activeElement).toBe(input);
+  expect(onFocus).toHaveReturnedWith({ value: "", expanded: "false", active: null, count: total });
+  expect(container.querySelector('.settings-nav [aria-current="page"] span')?.textContent).toBe(t("settings.compatibility"));
+  expect(container.querySelector(".settings-panel:not([hidden])")?.getAttribute("aria-label")).toBe(t("settings.compatibility"));
+  expect(enter(input)).toBe(false);
+});
+
+it("그룹 하나만 검색되면 Enter로 선택하고 검색어를 지워도 그 그룹을 유지한다", async () => {
+  await mount("general");
+  const input = await searchSettings(t("settings.compatibility"));
+  expect(container.querySelector(".settings-results")).toBeNull();
+  expect(useWorkbenchStore.getState().settingsGroup).toBe("general");
+  expect(enter(input, { isComposing: true })).toBe(false);
+  expect(enter(input, { keyCode: 229 })).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(enter(input)).toBe(true);
+  expect(input.getAttribute("aria-keyshortcuts")).toBe("Enter");
+  expect(useWorkbenchStore.getState().settingsGroup).toBe("compatibility");
+  const selected = container.querySelector('.settings-nav > button[aria-current="page"]');
+  expect(document.activeElement).toBe(selected);
+  await searchSettings("");
+  expect(container.querySelector('.settings-nav > button[aria-current="page"]')).toBe(selected);
+  expect(enter(input)).toBe(false);
+});
+
+it("설정 검색은 같은 상태 영역에 항목 수, 그룹만 일치한 경우와 빈 결과를 알린다", async () => {
+  await mount("general");
+  const status = container.querySelector('.settings-nav [role="status"]')!;
+  expect(status.textContent).toBe("");
+  const input = await searchSettings("font");
+  const count = container.querySelectorAll('.settings-results [role="option"]').length;
+  expect(count).toBeGreaterThan(1);
+  expect(status.textContent).toBe(t("settings.searchCount", { count }));
+  await searchSettings(t("settings.compatibility"));
+  expect(container.querySelector(".settings-results")).toBeNull();
+  expect(status.textContent).toBe(t("settings.searchGroupCount", { count: 1 }));
+  await searchSettings("zzzz987654");
+  expect(status.textContent).toBe(t("settings.searchNone"));
+  await searchSettings("   ");
+  expect(status.textContent).toBe("");
+  expect(container.querySelectorAll('.settings-nav [role="status"]')).toHaveLength(1);
+  expect(document.activeElement).toBe(input);
+});
+
+it("방향 반전 저장을 재시도해도 다른 탭이 저장한 탭 순환을 함께 복원한다", async () => {
+  await mount("trackpad");
+  act(() => usePreferences.getState().resetAll());
+  const storage = localStorage;
+  const key = usePreferences.persist.getOptions().name!;
+  const toggle = (id: string) => container.querySelector<HTMLInputElement>(`[data-setting-id="${id}"] input`)!;
+  vi.stubGlobal("localStorage", {
+    getItem: storage.getItem.bind(storage),
+    setItem: vi.fn(storage.setItem.bind(storage)).mockImplementationOnce(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    }),
+  });
+  try {
+    act(() => toggle("tabSwipeReverse").click());
+    expect(toggle("tabSwipeReverse").checked).toBe(true);
+    const retry = container.querySelector<HTMLButtonElement>(".settings-header [role=alert] button")!;
+    const other = JSON.parse(storage.getItem(key)!);
+    other.state.tabSwipe.wrap = true;
+    storage.setItem(key, JSON.stringify(other));
+    act(() => retry.click());
+    expect(container.querySelector(".settings-header [role=alert]")).toBeNull();
+    await act(async () => { await usePreferences.persist.rehydrate(); });
+    expect({ reverse: toggle("tabSwipeReverse").checked, wrap: toggle("tabSwipeWrap").checked })
+      .toEqual({ reverse: true, wrap: true });
+  } finally {
+    vi.stubGlobal("localStorage", storage);
+  }
+});
+
+it("에이전트 색 저장 재시도는 다른 탭에서 저장한 나머지 에이전트 색을 유지한다", async () => {
+  await mount("terminal");
+  act(() => usePreferences.getState().resetAll());
+  const storage = localStorage;
+  const key = usePreferences.persist.getOptions().name!;
+  const color = (name: string) => container.querySelector<HTMLInputElement>(`input[type=color][aria-label$=" — ${name}"]`)!;
+  vi.stubGlobal("localStorage", {
+    getItem: storage.getItem.bind(storage),
+    setItem: vi.fn(storage.setItem.bind(storage)).mockImplementationOnce(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    }),
+  });
+  try {
+    act(() => {
+      const input = color("Kimi");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "#189a6c");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const alert = container.querySelector(".settings-header [role=alert]")!;
+    expect(alert.textContent).toContain(t("settings.saveQuota"));
+    expect(color("Kimi").value).toBe("#189a6c");
+    const other = JSON.parse(storage.getItem(key)!);
+    other.state.agentBackgroundColors.codex = "#a126bf";
+    storage.setItem(key, JSON.stringify(other));
+    act(() => alert.querySelector("button")!.click());
+    expect(container.querySelector(".settings-header [role=alert]")).toBeNull();
+    await act(async () => { await usePreferences.persist.rehydrate(); });
+    expect([color("Kimi").value, color("Codex").value]).toEqual(["#189a6c", "#a126bf"]);
+  } finally {
+    vi.stubGlobal("localStorage", storage);
+  }
+});
+
+it("저장 실패 후 커서 모양을 다시 선택해도 다른 탭에서 저장한 테마를 함께 복원한다", async () => {
+  await mount("terminal");
+  const storage = localStorage;
+  const key = "iyagi.terminal-preferences.v1";
+  const cursor = container.querySelector<HTMLSelectElement>('[data-setting-id="cursorStyle"] select')!;
+  const choose = (value: string) => act(() => {
+    cursor.value = value;
+    cursor.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  act(() => usePreferences.getState().resetAll());
+  let full = true;
+  vi.stubGlobal("localStorage", {
+    getItem: storage.getItem.bind(storage),
+    setItem(name: string, value: string) {
+      if (name === key && full) throw new DOMException("full", "QuotaExceededError");
+      storage.setItem(name, value);
+    },
+  });
+  try {
+    choose("bar");
+    expect(container.querySelector(".settings-header [role=alert]")?.textContent).toContain(t("settings.saveQuota"));
+    const other = JSON.parse(storage.getItem(key)!);
+    other.state.theme = "dark";
+    storage.setItem(key, JSON.stringify(other));
+    full = false;
+    choose("underline");
+    expect(container.querySelector(".settings-header [role=alert]")).toBeNull();
+    await act(async () => { await usePreferences.persist.rehydrate(); });
+    expect(usePreferences.getState()).toMatchObject({ theme: "dark", cursorStyle: "underline" });
+    expect(cursor.value).toBe("underline");
+  } finally {
+    vi.stubGlobal("localStorage", storage);
+  }
+});
+
+it("설정 저장 실패 원인이 바뀌면 재시도 안내를 갱신하고 성공하면 지운다", async () => {
+  await mount("general");
+  const storage = localStorage;
+  const key = "iyagi.terminal-preferences.v1";
+  let failure = "SecurityError";
+  vi.stubGlobal("localStorage", {
+    getItem: storage.getItem.bind(storage),
+    setItem(name: string, value: string) {
+      if (name === key && failure) throw new DOMException("internal detail", failure);
+      storage.setItem(name, value);
+    },
+  });
+  try {
+    act(() => usePreferences.getState().setFontFamily("Consolas"));
+    const alert = () => container.querySelector(".settings-header [role=alert]");
+    expect(alert()?.textContent).toContain(t("settings.saveBlocked"));
+    expect(alert()?.textContent).not.toContain("internal detail");
+    const retry = alert()!.querySelector("button")!;
+    const retryDescription = () => document.getElementById(retry.getAttribute("aria-describedby") ?? "")?.textContent;
+    expect(retryDescription()).toContain(t("settings.saveBlocked"));
+    failure = "QuotaExceededError";
+    act(() => retry.click());
+    expect(alert()?.textContent).toContain(t("settings.saveQuota"));
+    expect(alert()?.textContent).not.toContain(t("settings.saveBlocked"));
+    expect(retryDescription()).toContain(t("settings.saveQuota"));
+    expect(retryDescription()).not.toContain(t("settings.saveBlocked"));
+    failure = "";
+    act(() => retry.click());
+    expect(alert()).toBeNull();
+    expect(retryDescription()).toBeUndefined();
+    expect(container.querySelector(".settings-header [role=status]")?.textContent).toBe(t("settings.retrySaved"));
+    expect(JSON.parse(storage.getItem(key)!).state.fontFamily).toBe("Consolas");
+  } finally {
+    vi.stubGlobal("localStorage", storage);
+  }
+});
+
 it("저장 공간 부족으로 설정 쓰기가 실패해도 입력을 유지하고 재입력 없이 다시 저장한다", async () => {
   useWorkbenchStore.setState({ page: "settings" });
   await mount("terminal");
@@ -86,14 +316,33 @@ it("저장 공간 부족으로 설정 쓰기가 실패해도 입력을 유지하
     expect(header.textContent).not.toContain(t("settings.applied"));
     const retry = header.querySelector<HTMLButtonElement>('[role="alert"] button')!;
     retry.focus();
-    act(() => retry.click());
-    expect(header.querySelector('[role="alert"]')).not.toBeNull();
-    expect(document.activeElement).toBe(retry);
+    // happy-dom에서는 취소되지 않은 Enter의 기본 버튼 활성화를 직접 수행한다.
+    const retryWithEnter = (repeat = false) => {
+      if (!press(retry, "Enter", { repeat })) act(() => retry.click());
+    };
+    for (const count of [1, 2]) {
+      retryWithEnter();
+      const attempts = write.mock.calls.length;
+      retryWithEnter(true);
+      expect(write).toHaveBeenCalledTimes(attempts);
+      const alert = header.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain(t("settings.retrySaveFailed", { count }));
+      expect(alert?.textContent).toContain(t("settings.saveQuota"));
+      expect(document.activeElement).toBe(retry);
+    }
     full = false;
-    act(() => retry.click());
+    const status = header.querySelector('[role="status"]');
+    retryWithEnter();
     expect(header.querySelector('[role="alert"]')).toBeNull();
     expect(JSON.parse(localStorage.getItem(key)!).state.fontFamily).toBe("Consolas");
+    expect(status?.textContent).toBe(t("settings.retrySaved"));
+    expect(header.contains(status)).toBe(true);
     expect(document.activeElement?.id).toBe("settings-title");
+    full = true;
+    act(() => usePreferences.getState().setFontFamily("Menlo"));
+    expect(header.textContent).not.toContain(t("settings.retrySaved"));
+    expect(header.textContent).toContain(t("settings.saveQuota"));
+    expect(header.textContent).not.toContain(t("settings.retrySaveFailed", { count: 2 }));
     const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
     act(() => { document.activeElement!.dispatchEvent(escape); });
     expect(useWorkbenchStore.getState().page).toBe("terminal");
@@ -113,6 +362,70 @@ it("여러 검색 결과에서 고른 설정에 초점을 옮기고, 같은 항�
     expect(field).not.toBeNull();
     expect(document.activeElement).toBe(field);
   }
+});
+
+it("사이드바 결과 단추에 초점을 옮기면 선택 표시와 검색 칸의 Enter 대상이 일치한다", async () => {
+  await mount("general");
+  const input = await searchSettings("font");
+  const buttons = [...container.querySelectorAll<HTMLButtonElement>(".settings-results button")];
+  const family = buttons.find(button => button.querySelector("span")?.textContent === t("settings.item.fontFamily.label"))!;
+  act(() => buttons[0].focus());
+  act(() => family.focus());
+  // 다른 행 위로 포인터만 움직여도 Enter는 여전히 초점을 가진 단추를 누른다.
+  act(() => { buttons[0].dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+  expect(document.activeElement).toBe(family);
+  const selected = container.querySelectorAll('.settings-results [aria-selected="true"]');
+  expect(selected).toHaveLength(1);
+  expect(selected[0]).toBe(family.closest('[role="option"]'));
+  expect(input.getAttribute("aria-activedescendant")).toBe(selected[0].id);
+  input.focus();
+  act(() => { buttons[0].dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+  expect(buttons[0].closest('[role="option"]')?.getAttribute("aria-selected")).toBe("true");
+  act(() => { family.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+  enter(input);
+  expect(document.activeElement).toBe(container.querySelector('[data-setting-id="fontFamily"] input'));
+  expect(container.querySelector('.settings-nav [aria-current="page"] span')?.textContent).toBe(t("settings.terminal"));
+});
+
+it("Tab으로 진입한 설정 결과에서도 방향키로 초점과 선택을 옮기고 활성화한 페이지만 표시한다", async () => {
+  await mount("general");
+  const input = await searchSettings("font");
+  const buttons = [...container.querySelectorAll<HTMLButtonElement>(".settings-results button")];
+  const current = () => container.querySelector('.settings-nav [aria-current="page"]');
+  const before = current();
+  expect(buttons.length).toBeGreaterThan(1);
+  expect(buttons[0].tabIndex).toBe(0);
+  act(() => buttons[0].focus());
+  press(buttons[0], "ArrowDown");
+  expect(document.activeElement).toBe(buttons[1]);
+  expect(buttons[1].closest('[role="option"]')?.getAttribute("aria-selected")).toBe("true");
+  expect(input.getAttribute("aria-activedescendant")).toBe(buttons[1].closest("li")!.id);
+  expect(current()).toBe(before);
+  expect(press(buttons[1], "Tab")).toBe(false);
+  expect(press(buttons[1], "ArrowUp", { altKey: true })).toBe(false);
+  expect(press(buttons[1], "ArrowUp")).toBe(true);
+  expect(document.activeElement).toBe(buttons[0]);
+  await act(async () => buttons[0].click());
+  expect(container.querySelectorAll('.settings-nav [aria-current="page"]')).toHaveLength(1);
+  expect(current()?.querySelector("span")?.textContent).toBe(
+    container.querySelector(".settings-panel:not([hidden])")?.getAttribute("aria-label"),
+  );
+});
+
+it("설정 검색창에서 보조키와 함께 누른 방향키는 기본 동작을 막거나 활성 결과를 바꾸지 않는다", async () => {
+  await mount("general");
+  const input = await searchSettings("font");
+  const options = container.querySelectorAll('.settings-results [role="option"]');
+  expect(options.length).toBeGreaterThan(1);
+  for (const modifier of [{ shiftKey: true }, { metaKey: true }, { ctrlKey: true }, { altKey: true }]) {
+    expect(press(input, "ArrowDown", modifier)).toBe(false);
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
+  }
+  expect(press(input, "ArrowDown")).toBe(true);
+  expect(press(input, "ArrowUp", { shiftKey: true })).toBe(false);
+  expect(input.getAttribute("aria-activedescendant")).toBe(options[1].id);
+  expect(options[1].getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(input);
 });
 
 it("검색 결과가 여럿이면 화살표로 고르고 Enter로 그 설정을 연다 — 초점은 검색 칸에 두고 고른 결과를 낭독기에 알린다", async () => {
@@ -141,7 +454,13 @@ it("검색 결과가 여럿이면 화살표로 고르고 Enter로 그 설정을 
   expect(selected()).toBe(0);
   for (let i = 0; i < target; i++) press(input, "ArrowDown");
   expect(selected()).toBe(target);
-  expect(input.getAttribute("aria-activedescendant")).toBe(options()[target].id);
+  // 검색 조건이 그대로인 편집으로 Enter 대상이 첫 항목으로 돌아가지 않는다.
+  for (const query of ["font ", "FONT ", "Font"]) {
+    await searchSettings(query);
+    expect(input.value).toBe(query);
+    expect(selected()).toBe(target);
+    expect(input.getAttribute("aria-activedescendant")).toBe(options()[target].id);
+  }
   expect(document.activeElement).toBe(input);
   expect(enter(input)).toBe(true);
   const field = container.querySelector<HTMLInputElement>('.settings-panel:not([hidden]) [data-setting-id="fontFamily"] input');
@@ -174,6 +493,75 @@ it("사용법 검색은 접힌 안내의 제목에 초점을 두고, 클라이�
   const guide = container.querySelector<HTMLDetailsElement>('details[data-setting-id="missionGuide"]')!;
   expect(document.activeElement).toBe(guide.querySelector("summary"));
   expect(guide.open).toBe(false);
+});
+
+it("미저장 프로필이 있으면 팔레트의 배치 편집 이동을 확인하고 취소 시 입력을 유지한다", async () => {
+  function Pages() {
+    const page = useWorkbenchStore(s => s.page);
+    return <>
+      {page === "settings" && <SettingsPage client={client} platform="darwin" />}
+      <ModalHost platform="darwin" />
+    </>;
+  }
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  try {
+    useWorkbenchStore.setState({ page: "settings", settingsGroup: "profiles" });
+    await act(async () => root.render(
+      <ControllerContext.Provider value={{} as SessionController}><Pages /></ControllerContext.Provider>,
+    ));
+    const create = [...container.querySelectorAll("button")].find(b => b.textContent === t("profile.new"))!;
+    await act(async () => create.click());
+    const name = () => container.querySelector<HTMLInputElement>(`input[aria-label="${t("profile.form.nameAria")}"]`);
+    const edit = (input: HTMLInputElement, value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    edit(name()!, "작업용 프로필");
+    const leave = () => {
+      act(() => useWorkbenchStore.getState().openModal({ kind: "palette" }));
+      const input = container.querySelector<HTMLInputElement>(".palette-input")!;
+      edit(input, t("layoutEditor.title"));
+      enter(input);
+    };
+    leave();
+    expect(name()?.value).toBe("작업용 프로필");
+    expect(confirm).toHaveBeenCalledWith(t("profile.leaveUnsaved"));
+    leave();
+    expect(useWorkbenchStore.getState().page).toBe("layout");
+    expect(name()).toBeNull();
+  } finally { confirm.mockRestore(); }
+});
+
+it("프로필에서 지원 정보 조회가 실패해도 편집한 이름을 유지하며 다시 조회한다", async () => {
+  const data = await client.systemSnapshot();
+  let resolve!: (value: typeof data) => void;
+  const pending = new Promise<typeof data>(done => { resolve = done; });
+  const snapshot = vi.spyOn(client, "systemSnapshot")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValueOnce(pending);
+  await mount("profiles");
+  const panel = container.querySelector(".settings-panel:not([hidden])")!;
+  const button = (key: string) => [...panel.querySelectorAll("button")].find(b => b.textContent === t(key))!;
+  await act(async () => button("profile.new").click());
+  const name = () => panel.querySelector<HTMLInputElement>(`input[aria-label="${t("profile.form.nameAria")}"]`)!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name(), "작업용 프로필");
+    name().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(panel.textContent).toContain(t("settings.capabilitiesError"));
+  const retry = button("settings.capabilitiesRetry");
+  retry.focus();
+  await act(async () => retry.click());
+  expect(panel.textContent).toContain(t("settings.capabilitiesLoading"));
+  expect(retry.getAttribute("aria-disabled")).toBe("true");
+  act(() => retry.click());
+  expect(snapshot).toHaveBeenCalledTimes(2);
+  await act(async () => resolve(data));
+  expect(panel.querySelector(".capability-reality")).not.toBeNull();
+  expect(panel.textContent).not.toContain(t("settings.capabilitiesError"));
+  expect(button("settings.capabilitiesRetry")).toBeUndefined();
+  expect(document.activeElement).toBe(container.querySelector('.settings-nav [aria-current="page"]'));
+  expect(name().value).toBe("작업용 프로필");
 });
 
 it("호환성 조회 실패 후 기본 표를 유지하며 같은 화면에서 현재 환경을 다시 불러온다", async () => {
@@ -253,6 +641,51 @@ it("관리 실행으로 바로 진입해도 그룹을 왕복하면 실행 인수
   expect(snapshot).toHaveBeenCalledTimes(1);
 });
 
+it("기본값 복원은 다른 창에서 방금 저장한 게이트웨이 차단을 유지한다", async () => {
+  usePreferences.getState().setGatewayBlocked(false);
+  usePreferences.getState().setBaseFontSize(20);
+  await mount("general");
+  await act(async () => container.querySelector<HTMLButtonElement>(".settings-reset-all")!.click());
+  // 다른 창의 저장이 끝났지만 이 창에는 아직 storage 이벤트가 오지 않았다.
+  const key = usePreferences.persist.getOptions().name!;
+  const saved = JSON.parse(localStorage.getItem(key)!);
+  saved.state.gatewayBlocked = true;
+  localStorage.setItem(key, JSON.stringify(saved));
+  expect(usePreferences.getState().gatewayBlocked).toBe(false);
+  await act(async () => container.querySelector<HTMLButtonElement>(".settings-reset-actions button:last-child")!.click());
+  const expected = { gatewayBlocked: true, baseFontSize: DEFAULT_PREFERENCES.baseFontSize };
+  expect(JSON.parse(localStorage.getItem(key)!).state).toMatchObject(expected);
+  expect(usePreferences.getState()).toMatchObject(expected);
+  await act(async () => { await usePreferences.persist.rehydrate(); });
+  expect(usePreferences.getState()).toMatchObject(expected);
+});
+
+it("기본값 저장 중 용량을 초과하면 재실행 시 일부만 초기화되지 않고 이전 설정이 복원된다", async () => {
+  usePreferences.getState().setBaseFontSize(20);
+  usePreferences.getState().setCursorStyle("bar");
+  await mount("general");
+  const storage = localStorage;
+  const key = "iyagi.terminal-preferences.v1";
+  // 글꼴 크기는 두 자리지만 커서가 bar에서 block으로 바뀌면 저장 공간을 초과한다.
+  const limit = storage.getItem(key)!.length;
+  vi.stubGlobal("localStorage", {
+    getItem: storage.getItem.bind(storage),
+    setItem(name: string, value: string) {
+      if (name === key && value.length > limit) throw new DOMException("full", "QuotaExceededError");
+      storage.setItem(name, value);
+    },
+  });
+  try {
+    await act(async () => container.querySelector<HTMLButtonElement>(".settings-reset-all")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".settings-reset-actions button:last-child")!.click());
+    expect(container.querySelector(".settings-header [role=alert]")?.textContent).toContain(t("settings.saveQuota"));
+    await act(async () => { await usePreferences.persist.rehydrate(); });
+    expect(usePreferences.getState()).toMatchObject({ baseFontSize: 20, cursorStyle: "bar" });
+  } finally {
+    vi.stubGlobal("localStorage", storage);
+  }
+});
+
 it("'기본값으로 되돌리기'는 문구가 약속한 값만 되돌리고 연동·단축키·트랙패드는 그대로 둔다", async () => {
   const prefs = usePreferences.getState();
   prefs.setTheme("dark");
@@ -280,6 +713,46 @@ it("'기본값으로 되돌리기'는 문구가 약속한 값만 되돌리고 �
   expect(after.shortcutOverrides["close-pane"]).toEqual({ code: "KeyW", ctrl: false, meta: true, shift: true });
   expect(after.tabSwipe.enabled).toBe(false);
   usePreferences.getState().resetAll();
+});
+
+it("설정 사이드바에서 첫 Esc는 초기화 확인만 닫고 다음 Esc가 터미널로 돌아간다", async () => {
+  usePreferences.getState().setBaseFontSize(20);
+  await mount("terminal");
+  act(() => useWorkbenchStore.setState({ page: "settings" }));
+  const reset = () => container.querySelector<HTMLButtonElement>(".settings-reset-all")!;
+  reset().focus();
+  act(() => reset().click());
+  const cancel = container.querySelector<HTMLButtonElement>(".settings-reset-actions button")!;
+  expect(document.activeElement).toBe(cancel);
+  expect(press(cancel, "Escape")).toBe(true);
+  expect(useWorkbenchStore.getState().page).toBe("settings");
+  expect(useWorkbenchStore.getState().settingsGroup).toBe("terminal");
+  expect(usePreferences.getState().baseFontSize).toBe(20);
+  expect(document.activeElement).toBe(reset());
+  expect(press(reset(), "Escape", { repeat: true })).toBe(false);
+  expect(useWorkbenchStore.getState().page).toBe("settings");
+  press(reset(), "Escape");
+  expect(useWorkbenchStore.getState().page).toBe("terminal");
+});
+
+it.each(["compositionend", "blur"])("설정 검색 조합 중 Esc는 초점을 유지하고 %s 후에만 제목으로 이동한다", async end => {
+  await mount("general");
+  act(() => useWorkbenchStore.setState({ page: "settings" }));
+  const input = await searchSettings("글꼴");
+  input.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+  expect(press(input, "Escape", { keyCode: 27 })).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe("글꼴");
+  if (end === "blur") {
+    input.blur();
+    input.focus();
+  } else {
+    input.dispatchEvent(new Event("compositionend", { bubbles: true }));
+  }
+  expect(press(input, "Escape", { keyCode: 27 })).toBe(true);
+  expect(document.activeElement).toBe(container.querySelector("#settings-title"));
+  expect(input.value).toBe("글꼴");
+  expect(useWorkbenchStore.getState().page).toBe("settings");
 });
 
 it("Esc는 입력 칸에서 초점만 빼고(검색어 유지) 페이지 다른 곳에서는 터미널로 돌아간다", async () => {

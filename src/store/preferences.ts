@@ -12,6 +12,7 @@
 
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { shallow } from "zustand/shallow";
 import { DEFAULT_FONT_SIZE } from "../features/terminal/zoom";
 import {
   DEFAULT_TAB_SWIPE,
@@ -340,12 +341,14 @@ export function clampScrollbackLines(size: number): number {
   return Math.min(MAX_SCROLLBACK_LINES, Math.max(MIN_SCROLLBACK_LINES, Math.round(size)));
 }
 
-/** 글꼴 패밀리 입력 정리: null(자동) 허용, 빈 값도 자동, 상한 200자. */
+export const MAX_FONT_FAMILY_LENGTH = 200;
+
+/** 글꼴 패밀리 입력 정리: null(자동) 허용, 빈 값도 자동. */
 export function sanitizeFontFamily(raw: unknown): string | null {
   if (raw === null) return null;
   if (typeof raw !== "string") return null;
   const family = raw.trim();
-  if (family.length === 0 || family.length > 200) return null;
+  if (family.length === 0 || family.length > MAX_FONT_FAMILY_LENGTH) return null;
   // 레거시 기본 스택이 저장돼 있으면 사용자가 고른 값이 아니라 기본값이
   // 굳은 것(설정 저장 시점에 함께 persist됨) — 자동 선택으로 되돌린다.
   // 따옴표·공백 변형도 잡는다(내장 한글 폰트 계약 복원).
@@ -473,7 +476,7 @@ export function sanitizeTabSwipe(raw: unknown): TabSwipePrefs {
 }
 
 export function isPersistableShortcutCode(code: unknown): code is string {
-  return typeof code === "string" && code.length > 0 && code.length <= 16;
+  return typeof code === "string" && code !== "Unidentified" && code.length > 0 && code.length <= 16;
 }
 
 /** 재정의 구조만 검증(예약·충돌은 플랫폼을 아는 설정 UI에서). */
@@ -567,6 +570,7 @@ export interface PreferencesState extends PreferenceValues {
   setTabSwipe(patch: Partial<TabSwipePrefs>): void;
   /** 한 항목만 기본값으로(설정 행의 "기본값으로" 버튼). */
   resetPreference(key: keyof PreferenceValues): void;
+  resetSettingsDefaults(): void;
   /** 이 스토어가 가진 값 전부를 기본값으로. 프로필·워크스페이스는 건드리지 않는다. */
   resetAll(): void;
 }
@@ -577,11 +581,66 @@ export function isPreferenceChanged(state: PreferenceValues, key: keyof Preferen
 }
 
 // 저장 실패 자체가 다시 저장을 일으키지 않도록 영속화 대상과 분리한다.
-export const usePreferenceSaveFailed = create<boolean>(() => false);
+export const usePreferenceSaveFailed = create<string | null>(() => null);
+
+let lastSaved: PreferenceValues = DEFAULT_PREFERENCES;
+
+const PREFERENCES_KEY = "iyagi.terminal-preferences.v1";
+
+function isPreferenceRecord(value: unknown): boolean {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function mergePendingPreferences(current: PreferencesState): PreferencesState {
+  // 저장 실패 중에는 다른 탭의 storage 이벤트를 건너뛴다. 이 탭에서 바꾼
+  // 항목만 최신 저장본에 덮어써야 재시도가 다른 탭의 변경을 취소하지 않는다.
+  const { name, version } = usePreferences.persist.getOptions();
+  const raw = name && safeLocalStorage.getItem(name);
+  let latest: PreferenceValues | undefined;
+  if (raw) {
+    try {
+      const stored = JSON.parse(raw);
+      if (isPreferenceRecord(stored?.state) && stored.version === version) latest = sanitizePreferences(stored.state);
+    } catch { /* 손상된 저장본은 현재 설정으로 복구한다. */ }
+  }
+  if (!latest) return current;
+  const edited = (Object.keys(DEFAULT_PREFERENCES) as (keyof PreferenceValues)[])
+    .filter(key => current[key] !== lastSaved[key]);
+  const pending = Object.fromEntries(edited.map(key => [key, current[key]]));
+  // 트랙패드의 각 설정 행은 독립적으로 바뀐다. 다른 탭이 저장한 나머지 행은 유지한다.
+  if (edited.includes("tabSwipe")) {
+    const fields = (Object.keys(current.tabSwipe) as (keyof TabSwipePrefs)[])
+      .filter(key => current.tabSwipe[key] !== lastSaved.tabSwipe[key]);
+    pending.tabSwipe = {
+      ...latest.tabSwipe,
+      ...Object.fromEntries(fields.map(key => [key, current.tabSwipe[key]])),
+    };
+  }
+  if (edited.includes("agentBackgroundColors")) {
+    const colors = { ...latest.agentBackgroundColors };
+    for (const key of AGENT_TINT_KEYS) {
+      const color = current.agentBackgroundColors[key];
+      if (color !== lastSaved.agentBackgroundColors[key]) colors[key] = color;
+    }
+    pending.agentBackgroundColors = colors;
+  }
+  if (edited.includes("shortcutOverrides")) {
+    const overrides = { ...latest.shortcutOverrides };
+    for (const action of OVERRIDABLE_ACTIONS) {
+      const binding = current.shortcutOverrides[action];
+      if (shallow(binding, lastSaved.shortcutOverrides[action])) continue;
+      // 기본값 복원은 해당 동작의 재정의를 삭제한다.
+      if (binding === undefined) delete overrides[action];
+      else overrides[action] = binding;
+    }
+    pending.shortcutOverrides = overrides;
+  }
+  lastSaved = latest;
+  return { ...current, ...latest, ...pending };
+}
 
 export function retryPreferenceSave(): void {
-  // persist는 같은 상태를 넘겨도 현재 설정 전체를 다시 쓴다.
-  usePreferences.setState(state => state);
+  usePreferences.setState(mergePendingPreferences);
 }
 
 const safeLocalStorage = {
@@ -595,9 +654,10 @@ const safeLocalStorage = {
   setItem: (key: string, value: string): void => {
     try {
       localStorage.setItem(key, value);
-      usePreferenceSaveFailed.setState(false);
-    } catch {
-      usePreferenceSaveFailed.setState(true);
+      lastSaved = usePreferences.getState();
+      usePreferenceSaveFailed.setState(null);
+    } catch (error) {
+      usePreferenceSaveFailed.setState(error instanceof DOMException && error.name ? error.name : "unknown");
     }
   },
   removeItem: (key: string): void => {
@@ -609,9 +669,21 @@ const safeLocalStorage = {
   },
 };
 
+type PreferenceUpdate = Partial<PreferenceValues> | ((state: PreferencesState) => Partial<PreferenceValues>);
+
+// 다른 탭의 storage 이벤트가 아직 도착하지 않았어도 최신 저장본에 이번 변경을 적용한다.
+function withSaveRecovery(init: (set: (update: PreferenceUpdate) => void) => PreferencesState) {
+  return (write: (update: PreferenceUpdate) => void) => init(update => {
+    write(current => {
+      const merged = mergePendingPreferences(current);
+      return { ...merged, ...(typeof update === "function" ? update(merged) : update) };
+    });
+  });
+}
+
 export const usePreferences = create<PreferencesState>()(
   persist(
-    (set) => ({
+    withSaveRecovery((set) => ({
       ...DEFAULT_PREFERENCES,
       setTheme: (theme) => set({ theme }),
       setCliAutonomy: (kind, enabled) => set(kind === "claude" ? { claudeFullAutonomy: enabled } : { codexFullAutonomy: enabled }),
@@ -679,11 +751,12 @@ export const usePreferences = create<PreferencesState>()(
           },
         })),
       resetPreference: (key) => set({ [key]: DEFAULT_PREFERENCES[key] } as Partial<PreferenceValues>),
+      resetSettingsDefaults: () => set(Object.fromEntries(SETTINGS_RESET_KEYS.map(key => [key, DEFAULT_PREFERENCES[key]]))),
       resetAll: () => set({ ...DEFAULT_PREFERENCES }),
-    }),
+    })),
     {
       // 예전 이름 유지: 이미 저장된 terminateOnClose를 그대로 이어받는다.
-      name: "iyagi.terminal-preferences.v1",
+      name: PREFERENCES_KEY,
       partialize: (state): PersistedPreferences => ({
         theme: state.theme,
         claudeFullAutonomy: state.claudeFullAutonomy,
@@ -719,7 +792,13 @@ export const usePreferences = create<PreferencesState>()(
         shortcutOverrides: state.shortcutOverrides,
         tabSwipe: state.tabSwipe,
       }),
-      merge: (persisted, current) => ({ ...current, ...sanitizePreferences(persisted) }),
+      merge: (persisted, current) => {
+        // 키 삭제와 state 누락 모두 undefined로 전달된다. 실제 삭제만 기본값으로 복원한다.
+        if (!isPreferenceRecord(persisted) &&
+          (persisted !== undefined || safeLocalStorage.getItem(PREFERENCES_KEY) !== null)) return current;
+        lastSaved = sanitizePreferences(persisted);
+        return { ...current, ...lastSaved };
+      },
       storage: createJSONStorage(() => safeLocalStorage),
     },
   ),

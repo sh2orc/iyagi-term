@@ -927,6 +927,11 @@ impl ClientBuilder {
                                 ));
                             }
                             Err(err) => {
+                                // 같은 프로토콜로 재시도하면 버전 불일치가 시간 초과로 가려진다.
+                                if matches!(&err, BridgeError::Rpc(rpc) if rpc.code == ErrorCode::ProtocolMismatch)
+                                {
+                                    return Err(err.into());
+                                }
                                 tracing::warn!(error = %err, "term-client: control connect attempt failed");
                             }
                         }
@@ -1052,6 +1057,58 @@ mod tests {
         peer.write_all(&term_contracts::rpc::encode_frame(&value).unwrap())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_handshake_retries_busy_but_preserves_protocol_mismatch() {
+        use crate::transport::BoxedStream;
+        use std::sync::atomic::AtomicUsize;
+
+        struct Peer(AtomicUsize);
+        impl Transport for Peer {
+            fn connect<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<BoxedStream, BridgeError>> + Send + 'a>,
+            > {
+                let code = match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => ErrorCode::Busy,
+                    1 => ErrorCode::ProtocolMismatch,
+                    _ => panic!("retried a protocol mismatch"),
+                };
+                Box::pin(async move {
+                    let (stream, mut peer) = duplex(8192);
+                    tokio::spawn(async move {
+                        let hello = read_request(&mut peer).await;
+                        let error = term_contracts::error::RpcError::new(code, "version conflict");
+                        send(
+                            &mut peer,
+                            json!({"v": 1, "id": hello["id"], "error": error}),
+                        )
+                        .await;
+                    });
+                    Ok(Box::new(stream) as BoxedStream)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::discovery::runtime_dir(dir.path());
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(runtime.join("endpoint"), "mock").unwrap();
+        std::fs::write(runtime.join("token"), "test").unwrap();
+        let peer = Arc::new(Peer(AtomicUsize::new(0)));
+        let error = ClientBuilder::new()
+            .auto_start(false)
+            .transport(peer.clone())
+            .connect(dir.path())
+            .await
+            .err()
+            .expect("incompatible daemon");
+        assert_eq!(peer.0.load(Ordering::Relaxed), 2);
+        assert_eq!(error.summary(), "protocol mismatch: version conflict");
+        assert!(!error.retryable());
     }
 
     #[tokio::test]

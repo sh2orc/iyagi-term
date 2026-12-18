@@ -35,6 +35,10 @@ function holdingTabId(tabs: ReturnType<typeof useWorkbenchStore.getState>["tabs"
 // 않아, 옮겨 간 탭에 원래 있던 창들이 가려진 채 그 창만 꽉 차 보였다.
 useWorkbenchStore.subscribe((state, prev) => {
   const leafId = useMaximizedPane.getState().leafId;
-  if (leafId === null || state.tabs === prev.tabs) return;
-  if (holdingTabId(state.tabs, leafId) !== holdingTabId(prev.tabs, leafId)) useMaximizedPane.setState({ leafId: null });
+  if (leafId === null) return;
+  // 빈 탭에서는 SplitContainer가 사라져 초점 변경을 관찰할 수 없다.
+  if (state.activeTabId !== prev.activeTabId ||
+      (state.tabs !== prev.tabs && holdingTabId(state.tabs, leafId) !== holdingTabId(prev.tabs, leafId))) {
+    useMaximizedPane.setState({ leafId: null });
+  }
 });

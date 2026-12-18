@@ -99,3 +99,46 @@ test("phone: offers an in-place retry when auto-input status cannot be read", as
   await expect(card.locator(".mobile-automation").getByRole("status")).toContainText("자동 전송 허용 중");
   await expect(card.getByRole("button", { name: "자동 입력 모두 일시정지 · 이 컴퓨터" })).toBeEnabled();
 });
+
+for (const offline of [false, true]) {
+  test(`재개 응답 유실 후 ${offline ? "상태 확인 실패를 알리고 재조회한다" : "실제 자동 전송 상태를 복원한다"}`, async ({ page, browserName }) => {
+    const card = await openMobileHome(page);
+    await page.setViewportSize({ width: 320, height: 667 });
+    const group = card.getByRole("group", { name: "자동 입력" });
+    const button = group.getByRole("button");
+    const status = group.getByRole("status");
+    await expect(button).toBeEnabled();
+    await card.locator("button.primary").press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+    await expect(button).toBeFocused();
+    await page.keyboard.press("Space");
+    await expect(status).toHaveText("모든 자동 전송 일시정지됨");
+
+    const calls = await page.evaluateHandle(failRead => {
+      const client = window.__mockDaemon!.client;
+      const original = client.automationProviders!.bind(client);
+      const actions: string[] = [];
+      client.automationProviders = async request => {
+        actions.push(request.action);
+        if (failRead && actions.length === 3) throw new Error("offline");
+        const result = await original(request);
+        if (request.action === "resume") throw new Error("connection lost");
+        return result;
+      };
+      return actions;
+    }, offline);
+    await page.keyboard.press("Enter");
+    if (offline) {
+      await expect(status).toHaveText("상태 확인 필요");
+      await expect(group.getByRole("alert")).toContainText("상태를 불러오지 못했습니다");
+      await expect(button).toHaveAccessibleName("재시도 · 이 컴퓨터");
+      await expect(button).toBeFocused();
+      await page.keyboard.press("Space");
+    }
+    await expect(status).toHaveText("자동 전송 허용 중");
+    await expect(group.getByRole("alert")).toHaveCount(0);
+    await expect(button).toHaveAccessibleName("자동 입력 모두 일시정지 · 이 컴퓨터");
+    await expect(button).toBeFocused();
+    await expect(button).toBeInViewport({ ratio: 1 });
+    expect(await calls.jsonValue()).toEqual(["read", "resume", "read", ...(offline ? ["read"] : [])]);
+  });
+}

@@ -91,6 +91,16 @@ describe("LayoutDragLayer", () => {
     expect(dwelling).toContain(t("app.drag.dwellMerge", { title: "web" }));
   });
 
+  it("keeps the merge hint inside the drag preview for an unbroken target name", () => {
+    const title = "W".repeat(64);
+    const html = render(view({
+      source: { kind: "tab", tabId: "t1" },
+      dwell: { tabId: "t2", title, rect: { left: 680, top: 8, width: 90, height: 24 }, purpose: "merge" },
+    }));
+    expect(html).toContain(t("app.drag.dwellMerge", { title }));
+    expect(html).toMatch(/class="layout-drag-ghost" style="[^"]*overflow-wrap:anywhere/);
+  });
+
   it("defines every piece it draws in workbench.css and never blocks hit testing", () => {
     for (const selector of [
       ".layout-drag-layer {",

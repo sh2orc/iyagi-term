@@ -49,6 +49,12 @@ export const HANDOFF_TARGET_AGENTS = ["claude", "codex", "opencode", "kimi"] as 
 /** Rust `char::is_control`(Cc: U+0000–U+001F, U+007F–U+009F). */
 const CONTROL = /\p{Cc}/u;
 
+/** 목표 검증과 규칙 미리보기에서 보이지 않는 문자만 있는 줄은 빈 줄로 본다. */
+export function hasGoalText(value: string): boolean {
+  // 데몬의 trim()과 동일하게 U+0085(NEXT LINE)도 공백으로 취급한다.
+  return /[^\p{White_Space}\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
 /** ASCII만 소문자로 접는다 — 데몬의 `eq_ignore_ascii_case`와 같은 규칙(한글은 그대로). */
 function foldAscii(text: string): string {
   return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -67,7 +73,8 @@ export function automationDraftNeedsReview(text: string | null | undefined): boo
     /(?:^|[\s;&|(])["'`]?(?:Remove-Item|ri)(?:\s|$)/i,
     /(?:^|\s)>>?\s*(?:\/|\.{1,2}[\\/]|~[\\/]|["']?[A-Za-z0-9_.-])/,
     /\b(?:sed\s+[^;\n]*-i|perl\s+[^;\n]*-pi)\b/i,
-    /\b(?:git\s+(?:push|reset\s+--hard|clean\s+-[a-z]*f)|docker\s+push)\b/i,
+    /\b(?:git\s+(?:push|reset\s+--hard)|docker\s+push)\b/i,
+    /\bgit\s+clean[ \t]+(?:-[a-z]+[ \t]+)*(?:-[a-z]*f[a-z]*|--force)\b/i,
     /\b(?:(?:npm|pnpm|yarn)\s+run\s+deploy|(?:netlify|flyctl|fly|serverless|sls)\s+deploy)\b/i,
     /\b(?:vercel\s+(?:--prod|deploy)|kubectl\s+(?:apply|delete|replace))\b/i,
     /\b(?:terraform\s+(?:apply|destroy)|pulumi\s+up|helm\s+(?:upgrade|install))\b/i,
@@ -121,7 +128,7 @@ export function automationSpecError(spec: AutomationSpec): string | null {
   if (spec.trigger.kind === "manual_context" && (!writer || !spec.protected)) return "automation.error.writerMixed";
   if (writer !== null) {
     if (spec.text !== "" || steps !== null) return "automation.error.writerMixed";
-    if (writer.goal.trim() === "") return "automation.error.goal";
+    if (!hasGoalText(writer.goal)) return "automation.error.goal";
     if (automationTextIssue(writer.goal, utf8ByteLength(writer.goal), AUTOMATION_LIMITS.GOAL_MAX_BYTES)) {
       return "automation.error.goal";
     }
@@ -191,13 +198,16 @@ export function aiBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "").replace(/\/+chat\/completions$/, "");
 }
 
+/** 모델 조회와 저장 모두 데몬이 거부하는 쿼리·프래그먼트(빈 구분자 포함)를 막는다. */
+export function validAiBaseUrl(raw: string): boolean {
+  const url = raw.trim();
+  return utf8ByteLength(url) <= AUTOMATION_LIMITS.AI_URL_MAX_BYTES
+    && /^https?:\/\/.+/i.test(url) && !CONTROL.test(url) && !WHITESPACE.test(url) && !/[?#]/.test(url);
+}
+
 /** AI 연결 값의 첫 문제(i18n 키) — 데몬 `AutomationAiSetParams::validate`와 같은 순서다. */
 export function aiConnectionError(params: AutomationAiSetParams): string | null {
-  const url = params.base_url.trim();
-  if (utf8ByteLength(url) > AUTOMATION_LIMITS.AI_URL_MAX_BYTES) return "automation.ai.error.url";
-  const rest = /^https?:\/\//i.test(url) ? url.replace(/^https?:\/\//i, "") : null;
-  if (rest === null || rest === "") return "automation.ai.error.url";
-  if (CONTROL.test(url) || WHITESPACE.test(url)) return "automation.ai.error.url";
+  if (!validAiBaseUrl(params.base_url)) return "automation.ai.error.url";
   const model = params.model.trim();
   if (model === "" || utf8ByteLength(model) > AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES || CONTROL.test(model)) {
     return "automation.ai.error.model";
@@ -266,7 +276,7 @@ export function textPreview(text: string, t: TFunc): string {
 /** 보낼 것 미리보기 — 텍스트 하나, 차례대로면 첫 단계와 남은 단계 수, AI가 쓰면 그 목표. */
 export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
   if (spec.writer != null) {
-    const goal = [...(spec.writer.goal.split(/\r\n|\r|\n/).find((line) => line.trim() !== "") ?? "").trim()];
+    const goal = [...(spec.writer.goal.split(/\r\n|\r|\n/).find(hasGoalText) ?? "").trim()];
     return t("automation.list.aiGoal", { goal: goal.length > 40 ? `${goal.slice(0, 40).join("")}…` : goal.join("") });
   }
   const steps = spec.steps ?? null;
@@ -327,7 +337,7 @@ export function contextFailureText(reason: string | null | undefined, t: TFunc):
     case "ai-budget": return t("automation.reason.ai-budget");
     case "ai-rejected": return t("context.rejected");
     case "ai-max-tokens": return t("context.maxTokens");
-    case "ai-empty-reply": return t("automation.reason.ai-empty-reply");
+    case "ai-empty-reply": return t("context.emptyReply");
     case "ai-error": return t("context.failed");
     default: return null;
   }

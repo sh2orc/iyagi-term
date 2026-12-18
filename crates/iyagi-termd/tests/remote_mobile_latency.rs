@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use common::{Client as LocalClient, DaemonProc};
 use serde_json::{json, Value};
+use term_client::transport::device_transport_config;
 use term_client::{remote, Connection, IrohTransport};
 use term_contracts::rpc::{Frame, RpcEventKind};
 use tokio::net::UdpSocket;
@@ -76,6 +77,7 @@ async fn phone_transport(
 ) -> IrohTransport {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(key)
+        .transport_config(device_transport_config())
         .clear_ip_transports()
         .bind_addr("[::1]:0")
         .expect("IPv6 loopback")

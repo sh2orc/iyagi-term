@@ -166,22 +166,29 @@ describe("못 찾은 검색어는 다시 훑지 않는다", () => {
     // 검색어가 앞선 것으로 시작하지 않으면(지운 경우) 직접 찾는다.
     expect(search.search(terminal, "alpha", "next").found).toBe(true);
     expect(addon.findNext).toHaveBeenCalledTimes(1);
+    expect(terminal.listeners()).toBe(0);
   });
 
-  it("못 찾은 뒤 출력이 오거나 창 크기가 바뀌면 다시 찾는다", () => {
+  it("못 찾은 뒤 출력이 오거나 창 크기가 바뀌면 감시를 해제하고 다시 찾는다", () => {
     const terminal = fakeTerminal();
     let text = "alpha beta";
     const addon = textAddon(() => text, terminal);
     const search = createTerminalSearch(() => addon, () => false);
     expect(search.search(terminal, "alphaz", "next")).toEqual(none);
+    expect(terminal.listeners()).toBe(2);
     // 출력에 그 검색어가 들어오면 — 앞선 검색어로 시작해도 직접 찾아야 한다.
     text = "alpha beta alphaze!";
     terminal.write();
+    expect(terminal.listeners()).toBe(0);
     expect(search.search(terminal, "alphaze", "next").found).toBe(true);
+    expect(terminal.listeners()).toBe(0);
     expect(search.search(terminal, "alphazx", "next")).toEqual(none);
+    expect(terminal.listeners()).toBe(2);
     text = "alpha beta alphaze! alphazxy?";
     terminal.resize();
+    expect(terminal.listeners()).toBe(0);
     expect(search.search(terminal, "alphazxy", "next").found).toBe(true);
+    expect(terminal.listeners()).toBe(0);
   });
 
   it("못 찾은 뒤 다시 찾으면 기록이 지워지고, 다른 터미널의 기록은 쓰지 않는다", () => {

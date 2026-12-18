@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { missionsAvailable } from "../features/missions/capability";
+import { keyEvent, mapShortcut, validateShortcutOverrides } from "../features/terminal/shortcuts";
 import { makeLeaf, type SplitNode } from "../features/terminal/splitTree";
 import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "../features/terminal/zoom";
 import type { WorkloadSummary } from "../generated/WorkloadSummary";
@@ -213,6 +214,22 @@ describe("native menu bar model", () => {
     expect(item(bar, "split-row").accelerator).toBeNull();
     expect(item(bar, "split-row").shortcut).toBe("split-row");
   });
+
+  it.each([["KeyQ", "quit"], ["Comma", "settings"]] as const)(
+    "assigns Cmd+%s to the palette without also registering it for %s",
+    (code, command) => {
+      const overrides = { palette: { code, meta: true, ctrl: false, shift: false } };
+      expect(validateShortcutOverrides(overrides, "darwin")).toEqual([]);
+      expect(mapShortcut(keyEvent({ code, metaKey: true }), {
+        platform: "darwin", imeComposing: false, modalOpen: false, hasSelection: false, overrides,
+      })).toBe("palette");
+      const bar = menu({}, { overrides });
+      expect(item(bar, "palette").accelerator).toBe(`Cmd+${code}`);
+      expect(item(bar, command)).toMatchObject({ accelerator: null, enabled: true });
+      const shifted = menu({}, { overrides: { palette: { ...overrides.palette, shift: true } } });
+      expect(item(shifted, command).accelerator).toBe(item(menu(), command).accelerator);
+    },
+  );
 
   it("registers only combos the menu bar can draw", () => {
     expect(menuAccelerator({ code: "IntlBackslash", ctrl: false, meta: true, shift: false }, "darwin")).toBeNull();

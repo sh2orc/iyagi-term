@@ -1,6 +1,6 @@
 /** Team navigation and a single, full-size execution workspace. */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { cyclePanelTab, modalControls } from "../../app/dialogFocus";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
@@ -9,10 +9,12 @@ import type { MissionControlAction } from "../../generated/MissionControlAction"
 import type { Task } from "../../generated/Task";
 import { useI18n, type MessageParams } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { useMissionStore } from "./store";
+import { openMissionFleet } from "./entryPoints";
+import { syncMissionFromHint, useMissionStore } from "./store";
 import {
   selectAutoSelectTaskId,
   selectLiveRunCount,
+  selectMissionRuns,
   selectOpenDecisions,
   selectTaskList,
 } from "./selectors";
@@ -26,6 +28,7 @@ import { LeadConversation } from "./LeadConversation";
 import { PendingMessages } from "./PendingMessages";
 import { RoleInstructions } from "./RoleInstructions";
 import { TeamList } from "./TeamList";
+import { OrchestrationBoard } from "./OrchestrationBoard";
 import { RunDetail } from "./RunDetail";
 import {
   DecisionPanel,
@@ -34,12 +37,13 @@ import {
   isReviewRepairDecision,
   isIntegrationConflictDecision,
 } from "./DecisionPanel";
-import { ResultReview } from "./ResultReview";
 import { PolicyLimitsEditor } from "./CostPolicyEditor";
+import { DraftRepositoryEditor } from "./DraftRepositoryEditor";
 import { MissionTeamEditor } from "./MissionTeamEditor";
 import { getMissionClient } from "./clientAccess";
 import { openNewMissionFrom } from "./followUp";
-import { missionStateLabelKey, phaseLabelKey } from "./labels";
+import { repositoryName } from "./missionStatus";
+import { missionStateLabelKey, phaseLabelKey, runCliNames } from "./labels";
 import { isCostDecision } from "./costs";
 import { approvalText, fileChangeRequest } from "./FileChangeApproval";
 import { MissionErrorNotice, missionError, type MissionErrorAction, type MissionUiError } from "./errors";
@@ -51,6 +55,7 @@ import {
   syncErrorCause,
   syncRetryDelayMs,
   useMissionConnection,
+  useMissionConnectionStore,
 } from "./missionConnection";
 import { showArchiveUndoToast } from "./ArchiveUndoToast";
 import { selectFirstRunAwaitingExit, selectSlotHoldingRunCount } from "./runReconciliation";
@@ -58,6 +63,7 @@ import { formatElapsedTime, newRequestId, useArtifactText } from "./viewUtils";
 import "./missions.css";
 import "./missionPage.css";
 
+const ResultReview = lazy(() => import("./ResultReview").then(m => ({ default: m.ResultReview })));
 const TERMINAL_MISSION_STATES = new Set(["completed", "failed", "cancelled"]);
 const WIDE_MIN = 1100;
 const MEDIUM_MIN = 760;
@@ -70,12 +76,6 @@ export function MissionPage(props: { missionId: string }): JSX.Element {
   // Workbench는 mission 탭을 바꿔도 같은 자리에 이 컴포넌트를 그린다. 결정 패널·
   // 확인창 같은 지역 상태가 다른 mission으로 새지 않게 mission마다 다시 마운트한다.
   return <MissionPageView key={props.missionId} missionId={props.missionId} />;
-}
-
-/** 재연결 뒤 강제 동기화 — 끊김 중에 시작된 동기화에 합류해 실패했으면 한 번 더 뽑는다. */
-async function resyncAfterReconnect(missionId: string): Promise<void> {
-  await useMissionStore.getState().syncMission(missionId);
-  if (useMissionStore.getState().sync[missionId]?.error) await useMissionStore.getState().syncMission(missionId);
 }
 
 /** 모델 변경 행동의 대상 할 일: 막히거나 실패한 첫 할 일, 없으면 현재 선택. */
@@ -124,7 +124,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   useEffect(() => {
     if (loading) return;
     if (syncError === null) syncFailures.current = 0;
-    if (!dirty) return;
+    if (!dirty || classifySyncError(syncError) === "not_found") return;
     if (syncError === null) {
       void syncMission(missionId);
       return;
@@ -147,11 +147,24 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   // 전송 계층 연결 상태 — 끊김과 동기화 지연을 구분하고, 재연결되면 강제 동기화.
   const connection = useMissionConnection();
   const disconnected = connection.status === "disconnected";
+  const [retrying, setRetrying] = useState(false);
   const reconnectsSeen = useRef(connection.reconnects);
   useEffect(() => {
     if (connection.reconnects === reconnectsSeen.current) return;
     reconnectsSeen.current = connection.reconnects;
-    void resyncAfterReconnect(missionId);
+    // 재접속 직후에는 이전 작업 상태가 보이는 동안에도 새 조회를 알린다.
+    setRetrying(true);
+    // 이전 연결의 조회를 대체하고, 실패했을 때의 재시도는 현재 화면에서만 시작한다.
+    let active = true;
+    void useMissionStore.getState().syncMission(missionId, "reconnect").then(() => {
+      const current = useMissionConnectionStore.getState();
+      const error = useMissionStore.getState().sync[missionId]?.error;
+      if (active && current.status === "connected" && current.reconnects === connection.reconnects &&
+          error && classifySyncError(error) !== "not_found") {
+        return useMissionStore.getState().syncMission(missionId);
+      }
+    });
+    return () => { active = false; };
   }, [connection.reconnects, missionId]);
   const syncProblem = classifySyncError(syncError);
   const lastConnectionCheck = useRef<number | null>(null);
@@ -167,6 +180,21 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
 
   // 반응형 폭 측정(05 §7). 로딩 화면 → 본 화면으로 요소가 바뀌어도 다시 관찰한다.
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const composerFocusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(composerFocusTimer.current), [missionId]);
+  const retrySync = () => {
+    // 재시도 버튼은 조회가 시작되면 사라진다. 상세 영역은 결과가 바뀌어도 유지된다.
+    const page = containerRef.current;
+    if (page?.contains(document.activeElement)) page.focus({ preventScroll: true });
+    setRetrying(true);
+    void syncMission(missionId);
+  };
+  useEffect(() => {
+    if (retrying && !loading) setRetrying(false);
+    const page = containerRef.current;
+    if (!syncError || !page || document.activeElement !== page) return;
+    page.querySelector<HTMLButtonElement>('.mission-sync-delayed button, .mission-sync-error [data-action="retry"]')?.focus();
+  }, [syncError, loading, retrying]);
   const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
   const attachContainer = useCallback((element: HTMLDivElement | null) => {
     containerRef.current = element;
@@ -177,6 +205,11 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     if (!containerEl || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) setWidth(entry.contentRect.width);
+      // 높이만 줄어도 초점이 남아 있는 입력창과 전송 버튼을 함께 드러낸다.
+      if (containerEl.classList.contains("mode-narrow")) {
+        containerEl.querySelector<HTMLElement>(".mission-lead .mission-composer-row:focus-within")
+          ?.closest(".mission-composer")?.scrollIntoView?.({ block: "nearest" });
+      }
     });
     observer.observe(containerEl);
     return () => observer.disconnect();
@@ -184,6 +217,30 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const mode: "wide" | "medium" | "narrow" = width >= WIDE_MIN ? "wide" : width >= MEDIUM_MIN ? "medium" : "narrow";
 
   const ui = useMissionUiStore((s) => s.perMission[missionId]);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport || !containerEl || mode !== "narrow") return;
+    // 화면 키보드가 레이아웃 크기를 바꾸지 않으면 ResizeObserver가 동작하지 않는다.
+    const fitComposer = () => {
+      const row = containerEl.querySelector<HTMLElement>(".mission-lead .mission-composer-row:focus-within");
+      if (!row || viewport.scale !== 1 || viewport.height >= window.innerHeight) {
+        containerEl.style.maxHeight = "";
+        return;
+      }
+      const available = viewport.offsetTop + viewport.height - containerEl.getBoundingClientRect().top;
+      containerEl.style.maxHeight = available > 0 ? `${available}px` : "";
+      row.closest(".mission-composer")?.scrollIntoView?.({ block: "nearest" });
+    };
+    viewport.addEventListener("resize", fitComposer);
+    viewport.addEventListener("scroll", fitComposer);
+    containerEl.addEventListener("focusin", fitComposer);
+    return () => {
+      viewport.removeEventListener("resize", fitComposer);
+      viewport.removeEventListener("scroll", fitComposer);
+      containerEl.removeEventListener("focusin", fitComposer);
+      containerEl.style.maxHeight = "";
+    };
+  }, [containerEl, mode, ui?.rightPane]);
   const patchUi = useMissionUiStore((s) => s.patchUi);
   const selectTaskInUi = useMissionUiStore((s) => s.selectTask);
   const selectTeamTask = useCallback((taskId: string) => selectTaskInUi(missionId, taskId), [missionId, selectTaskInUi]);
@@ -202,6 +259,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
 
   // 빈 상태(05 §5): 선택이 없으면 실행 중인 Lead 또는 첫 실행 중 할 일을 고른다.
   const autoTaskId = useMissionStore((s) => selectAutoSelectTaskId(s, missionId));
+  const hasTasks = useMissionStore((s) => selectTaskList(s, missionId).length > 0);
   const selectedTaskId = effectiveUi.selectedTaskId;
   useEffect(() => {
     if (autoTaskId !== null && selectedTaskId === null) autoSelectTask(missionId, autoTaskId);
@@ -220,6 +278,11 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   }, [mode, effectiveUi.sheetOpen, selectedTaskId]);
 
   const [composerJump, setComposerJump] = useState<{ taskId: string | null } | null>(null);
+  const openBoardTask = useCallback((taskId: string, instruct: boolean) => {
+    selectTeamTask(taskId);
+    if (instruct) setComposerJump({ taskId });
+    else containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
+  }, [selectTeamTask]);
   useEffect(() => {
     if (!composerJump) return;
     // The input is locked while the receipt is pending. Focus the group so
@@ -232,7 +295,10 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
 
   // 결정 배너/패널(05 §8): 배너는 현재 질문을 이 페이지 안에서 연다.
   const openDecisions = useMissionStore(useShallow((s) => selectOpenDecisions(s, missionId)));
-  const [decisionPanelId, setDecisionPanelId] = useState<string | null>(null);
+  const { decisionPanelId } = effectiveUi;
+  const setDecisionPanelId = useCallback((id: string | null) => {
+    patchUi(missionId, { decisionPanelId: id });
+  }, [missionId, patchUi]);
   const panelDecision = useMissionStore((s) =>
     decisionPanelId !== null ? s.decisions[decisionPanelId] ?? null : null,
   );
@@ -249,7 +315,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     } else if (nextOpenDecisionId === null) {
       setDecisionPanelId(null);
     }
-  }, [decisionPanelId, panelState, nextOpenDecisionId]);
+  }, [decisionPanelId, panelState, nextOpenDecisionId, setDecisionPanelId]);
   useEffect(() => {
     if (savedNotice === 0) return;
     setSavedVisible(true);
@@ -283,23 +349,28 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     }
   };
 
-  if (!mission) {
-    if (syncProblem === "not_found") {
-      return (
-        <div className="mission-page mission-page-loading mission-not-found" ref={attachContainer} data-testid="mission-not-found">
+  // 재연결한 데몬에 없는 미션은 이전 스냅샷의 카드와 제어 동작을 노출하지 않는다.
+  if (syncProblem === "not_found") {
+    return (
+      <div className="mission-page mission-page-loading mission-not-found" ref={attachContainer} data-testid="mission-not-found"
+        role="main" aria-label={t("missions.notFound.title")} tabIndex={-1}>
+        <div role="alert">
           <h2>{t("missions.notFound.title")}</h2>
           <p className="muted">{t("missions.notFound.body")}</p>
-          <button type="button" onClick={() => closeMissionTab(missionId)} data-testid="not-found-close">
-            {t("missions.notFound.closeTab")}
-          </button>
         </div>
-      );
-    }
+        <button type="button" onClick={() => closeMissionTab(missionId)} data-testid="not-found-close">
+          {t("missions.notFound.closeTab")}
+        </button>
+      </div>
+    );
+  }
+  if (!mission) {
     return (
-      <div className={`mission-page mission-page-loading${disconnected ? " offline" : ""}`} ref={attachContainer}>
-        {syncError === null && !disconnected ? <p className="muted">{t("missions.sync.loading")}</p> : null}
+      <div className={`mission-page mission-page-loading${disconnected ? " offline" : ""}`} ref={attachContainer}
+        role="main" aria-label={t("missions.tabTitle")} tabIndex={-1}>
         <SyncNotice
-          missionId={missionId}
+          initial
+          onRetry={retrySync}
           error={syncError}
           loading={loading}
           disconnected={disconnected}
@@ -333,9 +404,10 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
         input.focus();
         return;
       }
-      if (attempt < 20) setTimeout(() => focusComposer(attempt + 1), 50);
+      if (attempt < 20) composerFocusTimer.current = setTimeout(() => focusComposer(attempt + 1), 50);
     };
-    setTimeout(() => focusComposer(0), 0);
+    clearTimeout(composerFocusTimer.current);
+    composerFocusTimer.current = setTimeout(() => focusComposer(0), 0);
   };
   const onArchived = () => {
     showArchiveUndoToast({ missionId, title: mission.title });
@@ -343,9 +415,22 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   };
 
   const rightPane: RightPane = effectiveUi.rightPane ?? defaultRightPane(mission.phase, mission.state);
+  const paneLabels = {
+    board: t("missions.workspace.board"),
+    lead: t("missions.workspace.lead"),
+    result: t("missions.result.title"),
+  };
   const resultPending = mission.phase === "awaiting_acceptance";
-  const showNavigation = mode !== "narrow" || (rightPane === "detail" && !effectiveUi.sheetOpen);
+  // 목록 요약에는 할 일과 실행이 없다. 첫 스냅샷을 받기 전에는 0건으로 단정하지 않는다.
+  const summaryOnly = syncStatus?.hasSnapshot === false && (loading || syncError !== null);
+  const showNavigation = rightPane !== "board" && (mode !== "narrow" || (rightPane === "detail" && !effectiveUi.sheetOpen));
   const showContent = mode !== "narrow" || !showNavigation;
+  const fleetGuide = !selectedTaskLive && mission.state === "running" && (
+    <p className="muted mission-detail-empty">
+      {t("missions.start.manage")}{" "}
+      <button type="button" onClick={openMissionFleet}>{t("missions.fleet.title")}</button>
+    </p>
+  );
 
   // 끊김이면 이 영역들의 변경 요청 버튼을 한꺼번에 막는다(읽기는 그대로).
   const guarded = (content: JSX.Element) => (
@@ -368,16 +453,18 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       />,
     );
   const resultReview = () =>
-    guarded(
-      <ResultReview
-        mission={mission}
-        onRefresh={() => void syncMission(missionId)}
-        onOpenTask={onOpenTask}
-        onOpenDecision={(decisionId) => setDecisionPanelId(decisionId)}
-        onRequestChanges={onRequestChanges}
-        onArchived={onArchived}
-      />,
-    );
+    <Suspense fallback={<p role="status">{t("agentSessions.loading")}</p>}>
+      {guarded(
+        <ResultReview
+          mission={mission}
+          onRefresh={() => void syncMission(missionId)}
+          onOpenTask={onOpenTask}
+          onOpenDecision={(decisionId) => setDecisionPanelId(decisionId)}
+          onRequestChanges={onRequestChanges}
+          onArchived={onArchived}
+        />,
+      )}
+    </Suspense>;
   const pendingDot = resultPending ? (
     <span className="mission-pending-dot" title={t("missions.page.resultPending")} data-testid="result-pending-dot">
       <span className="mission-visually-hidden">{t("missions.page.resultPending")}</span>
@@ -391,6 +478,9 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       data-mode={mode}
       data-connection={connection.status}
       data-testid="mission-page"
+      role="region"
+      aria-label={mission.title || t("missions.tabTitle")}
+      tabIndex={-1}
     >
       <MissionHeader
         mission={mission}
@@ -400,7 +490,10 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
         onArchived={onArchived}
       />
       <SyncNotice
-        missionId={missionId}
+        initial={summaryOnly}
+        showingBoardSnapshot={rightPane === "board" && syncStatus?.hasSnapshot}
+        retrying={retrying}
+        onRetry={retrySync}
         error={syncError}
         loading={loading}
         disconnected={disconnected}
@@ -415,7 +508,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
         onToggle={() => {
           if (bannerDecision === null) return;
           const id = bannerDecision.id;
-          setDecisionPanelId((current) => (current === id ? null : id));
+          setDecisionPanelId(decisionPanelId === id ? null : id);
         }}
       />
       {decisionPanelId !== null && panelDecision && !disconnected ? (
@@ -425,20 +518,35 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           decision={panelDecision}
           currentDecisionId={nextOpenDecisionId}
           onJumpToCurrent={() => setDecisionPanelId(nextOpenDecisionId)}
+          onAnsweredFocus={() => {
+            if (!nextOpenDecisionId) {
+              containerRef.current?.querySelector<HTMLButtonElement>('.mission-workspace-nav > button[aria-pressed="true"]')?.focus();
+            }
+          }}
           onOpenTask={onOpenTask}
         />
       ) : null}
-      <nav className="mission-workspace-nav" aria-label={mission.title}>
+      {!summaryOnly && <nav className="mission-workspace-nav" aria-label={mission.title.trim() || t("missions.tabTitle")}>
         <button type="button" aria-pressed={rightPane === "detail"} data-testid="toggle-detail"
           onClick={() => { chooseRightPane(missionId, "detail"); if (mode === "narrow") closeSheetInUi(missionId); }}>
           {t("missions.workspace.team")}
         </button>
-        <button type="button" data-testid="toggle-lead" aria-pressed={rightPane === "lead"} onClick={() => chooseRightPane(missionId, "lead")}>
-          {t("missions.workspace.lead")}
+        <button type="button" data-testid="toggle-board" aria-pressed={rightPane === "board"}
+          onClick={() => chooseRightPane(missionId, "board")}>
+          {paneLabels.board}
+        </button>
+        <button type="button" data-testid="toggle-lead" aria-pressed={rightPane === "lead"} onClick={() => {
+          chooseRightPane(missionId, "lead");
+          // 확대 시 열린 결정 패널 아래로 밀린 입력란을 드러내되 탭의 초점은 유지한다.
+          if (mode === "narrow") requestAnimationFrame(() => {
+            containerRef.current?.querySelector<HTMLElement>(".mission-lead .mission-composer")?.scrollIntoView?.({ block: "nearest" });
+          });
+        }}>
+          {paneLabels.lead}
         </button>
         <button type="button" aria-pressed={rightPane === "result"} data-testid="toggle-result"
           onClick={() => chooseRightPane(missionId, "result")}>
-          {t("missions.result.title")}{pendingDot}
+          {paneLabels.result}{pendingDot}
         </button>
         <RoleInstructions key={"instructions-" + missionId} mission={mission}
           currentRole={rightPane === "detail" && showContent ? selectedTaskLive?.role : "lead"} />
@@ -450,31 +558,41 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           }
           if (!sourceId) setComposerJump({ taskId });
         }} />
-      </nav>
-      <div className="mission-body mission-workspace-body">
+      </nav>}
+      {!summaryOnly && <div className="mission-body mission-workspace-body">
         {showNavigation ? (
-          <aside className="mission-workspace-team" aria-label={t("missions.workspace.team")}>
+          <div className="mission-workspace-team" aria-label={t("missions.workspace.team")}
+            role={showContent ? "complementary" : "main"} tabIndex={showContent ? undefined : -1}>
             <TeamList
               missionId={missionId}
               selectedTaskId={rightPane === "detail" ? effectiveUi.selectedTaskId : null}
               filter={effectiveUi.filter}
               search={effectiveUi.search}
               onSelectTask={selectTeamTask}
+              focusOnlyOnMove={mode === "narrow"}
               onFilterChange={(filter) => patchUi(missionId, { filter })}
               onSearchChange={(search) => patchUi(missionId, { search })}
             />
-          </aside>
+            {!showContent && fleetGuide}
+          </div>
         ) : null}
         {showContent ? (
           <main className="mission-workspace-content" data-testid="right-bottom" tabIndex={-1}
-            aria-label={rightPane === "detail" ? selectedTaskLive?.title : undefined}
+            aria-label={rightPane === "detail" ? selectedTaskLive?.title : paneLabels[rightPane]}
             onKeyDown={(event) => {
               if (mode === "narrow" && rightPane === "detail" && event.key === "Escape" && !event.defaultPrevented) {
                 event.preventDefault();
                 closeSheetInUi(missionId);
               }
             }}>
-            {rightPane === "lead" ? (
+            {rightPane === "board" ? (
+              <OrchestrationBoard key={missionId} mission={mission} decisions={openDecisions} disconnected={disconnected}
+                open={openBoardTask}
+                openDecision={setDecisionPanelId}
+                openLead={onRequestChanges}
+                openTab={task => useWorkbenchStore.getState().openAgentViewTab(missionId, task.id, task.title)}
+              />
+            ) : rightPane === "lead" ? (
               <LeadConversation
                 mission={mission}
                 disconnected={disconnected}
@@ -501,32 +619,36 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
                   <p className="muted mission-detail-empty">
                     {mission.state === "draft"
                       ? t("missions.draft.empty", { start: t("missions.draft.start") })
-                      : t("missions.detail.noSelection")}
+                      : hasTasks
+                        ? t("missions.detail.noSelection")
+                        : t("missions.detail.noTasks", { lead: t("missions.workspace.lead") })}
                   </p>
                 )}
+                {fleetGuide}
               </>
             )}
           </main>
         ) : null}
-      </div>
+      </div>}
     </div>
   );
 }
 
 /**
- * 연결·동기화 알림(05 §10): 끊김 > 기록 없음 > 일시 지연 > 실패 순으로 하나만.
+ * 연결·동기화 알림(05 §10): 끊김 > 일시 지연 > 실패 순으로 하나만.
  * 일시 오류(BUSY·timeout·SNAPSHOT_EXPIRED)는 끊김으로 표시하지 않는다.
  */
 function SyncNotice(props: {
-  missionId: string;
+  initial?: boolean;
+  showingBoardSnapshot?: boolean;
+  retrying?: boolean;
+  onRetry: () => void;
   error: string | null;
   loading: boolean;
   disconnected: boolean;
   onAction: (action: MissionErrorAction) => void;
 }): JSX.Element | null {
   const { t } = useI18n();
-  const syncMission = useMissionStore((s) => s.syncMission);
-  const retry = () => void syncMission(props.missionId);
   if (props.disconnected) {
     return (
       <div className="mission-connection-lost" role="alert" data-testid="connection-lost">
@@ -534,23 +656,22 @@ function SyncNotice(props: {
       </div>
     );
   }
-  const problem = classifySyncError(props.error);
-  if (problem === "none" || props.error === null) return null;
-  if (problem === "not_found") {
+  // 첫 조회와 일시 지연 사이에서 같은 라이브 영역을 유지한다.
+  if ((props.initial || (props.retrying && props.loading)) && props.error === null) {
     return (
-      <div className="mission-area-error mission-sync-error" role="alert" data-testid="sync-not-found">
-        <span>{t("missions.notFound.title")}</span>
-        <button type="button" onClick={() => closeMissionTab(props.missionId)} data-testid="not-found-close">
-          {t("missions.notFound.closeTab")}
-        </button>
+      <div className={props.initial ? "mission-sync-loading muted" : "mission-sync-delayed muted"}>
+        <span role="status">{t("missions.sync.loading")}</span>
       </div>
     );
   }
+  const problem = classifySyncError(props.error);
+  if (problem === "none" || props.error === null) return null;
+  const boardNotice = props.showingBoardSnapshot ? t("missions.board.refreshFailed") : undefined;
   if (problem === "transient") {
     return (
       <div className="mission-sync-delayed" data-testid="sync-delayed">
-        <span>{t("missions.sync.delayed")}</span>
-        <button type="button" disabled={props.loading} onClick={retry} data-testid="sync-retry">
+        <span role="status">{boardNotice ?? t("missions.sync.delayed")}</span>
+        <button type="button" disabled={props.loading} onClick={props.onRetry} data-testid="sync-retry">
           {t("missions.sync.tryAgain")}
         </button>
       </div>
@@ -561,8 +682,9 @@ function SyncNotice(props: {
   return (
     <div className="mission-sync-error" data-testid="sync-error">
       <MissionErrorNotice
+        heading={boardNotice}
         error={error.code === null && error.action === null ? { ...error, action: "retry" } : error}
-        onRetry={retry}
+        onRetry={props.onRetry}
         onAction={props.onAction}
       />
     </div>
@@ -600,6 +722,8 @@ function MissionHeader(props: {
   const { t } = useI18n();
   const mission = props.mission;
   const liveRuns = useMissionStore((s) => selectLiveRunCount(s, mission.id));
+  const runs = useMissionStore(s => selectMissionRuns(s, mission.id));
+  const clis = useMemo(() => runCliNames(runs, liveRuns), [runs, liveRuns]);
   // 멈추는 중: 실행 자리를 잡은 실행(live + 종료 증거 없는 불확실 실행)을 센다. 첫 실행 열기는
   // 종료 증거가 없는 실행을 먼저 연다 — 상세에서 "프로세스 종료를 직접 확인했습니다" 동선이 보인다.
   const waitingRuns = useMissionStore((s) => selectSlotHoldingRunCount(s, mission.id));
@@ -607,16 +731,39 @@ function MissionHeader(props: {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirm, setConfirm] = useState<"cancel" | "archive" | "delete-draft" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
+  const [repositoryOpen, setRepositoryOpen] = useState(false);
   const [teamOpen, setTeamOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const startRequested = useMissionUiStore((s) => s.perMission[mission.id]?.startRequested ?? false);
   const [error, setError] = useState<MissionUiError | null>(null);
   const lastAction = useRef<HeaderControl | "delete-draft" | null>(null);
   const draft = mission.state === "draft";
+  const savingDraftTeam = useMissionUiStore(s => draft && s.perMission[mission.id]?.teamSave?.status === "pending");
   const terminal = TERMINAL_MISSION_STATES.has(mission.state);
   const settling = mission.state === "stopping" || mission.state === "pausing";
   const menuRef = useRef<HTMLDivElement | null>(null);
   const controlButton = useRef<HTMLButtonElement>(null);
+  const stateLabel = useRef<HTMLSpanElement>(null);
+  const cancelOpener = useRef("mission-control");
+  const controlPending = useRef(false);
+  const canCancel = controlAllowed(mission, "cancel");
+  // 초안 중단까지 성공했다면 보관 단계만 다시 확인한다.
+  const deleteRetry = draft ? "delete-draft"
+    : mission.state === "cancelled" && mission.archived_at === null ? "archive" : null;
+  useEffect(() => {
+    // 제어 요청 실패와 상태 동기화가 어느 순서로 도착해도 무효한 재시도를 남기지 않는다.
+    if (!canCancel && confirm === "cancel") setConfirm(null);
+    const action = lastAction.current;
+    if (!error || !action) return;
+    if (action === "delete-draft" ? !deleteRetry : !controlAllowed(mission, action)) setError(null);
+  }, [mission, canCancel, confirm, error, deleteRetry]);
+
+  const askToStop = (opener: string) => {
+    cancelOpener.current = opener;
+    setMenuOpen(false);
+    setError(null);
+    setConfirm("cancel");
+  };
   const openAtEnd = useRef(false);
   const enterMenu = useCallback((menu: HTMLDivElement | null) => {
     if (!menu) return;
@@ -666,7 +813,15 @@ function MissionHeader(props: {
   }, [menuOpen]);
 
   const control = async (action: HeaderControl) => {
+    if (controlPending.current) return;
+    if (action === "start" && useMissionUiStore.getState().getUi(mission.id).teamSave?.status === "pending") return;
     lastAction.current = action;
+    // 전송한 중단 요청은 철회할 수 없으므로 확인창 대신 진행 상태를 보여 준다.
+    if (action === "cancel") {
+      setConfirm(null);
+      stateLabel.current?.focus();
+    }
+    if (menuOpen && (action === "pause" || action === "resume")) controlButton.current?.focus();
     setMenuOpen(false);
     const client = getMissionClient();
     if (!client) {
@@ -674,11 +829,14 @@ function MissionHeader(props: {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
+    controlPending.current = true;
     setBusy(true);
     setError(null);
     try {
-      await mutateWithResync(mission.id, (current) =>
-        controlAllowed(current, action)
+      const result = await mutateWithResync(mission.id, (current) =>
+        controlAllowed(current, action) && (action !== "start" ||
+          (current.repository_id === mission.repository_id && current.repository_path === mission.repository_path &&
+            current.base_oid === mission.base_oid))
           ? client.missionControl({
               request_id: newRequestId(),
               mission_id: current.id,
@@ -688,11 +846,26 @@ function MissionHeader(props: {
           : null,
       );
       setConfirm(null);
-      if (action === "archive") props.onArchived();
+      // 변경 이벤트가 누락돼도 응답보다 오래된 화면은 기존 동기화 경로로 갱신한다.
+      if (client === getMissionClient()) {
+        syncMissionFromHint(mission.id, result.event_seq);
+        if (action === "archive") props.onArchived();
+      }
     } catch (cause) {
       setConfirm(null);
+      if (action === "archive" && client !== getMissionClient()) return;
+      // 제어는 처리되고 응답만 유실될 수 있으므로 재시도를 제시하기 전에 상태를 확인한다.
+      if ((action === "start" || action === "cancel" || action === "pause" || action === "resume") && client === getMissionClient()) {
+        const { missions, syncMission } = useMissionStore.getState();
+        if (missions[mission.id] && controlAllowed(missions[mission.id], action)) {
+          await syncMission(mission.id);
+        }
+        const current = useMissionStore.getState().missions[mission.id];
+        if (current && !controlAllowed(current, action)) return;
+      }
       setError(missionError(t, cause));
     } finally {
+      controlPending.current = false;
       setBusy(false);
     }
   };
@@ -700,25 +873,28 @@ function MissionHeader(props: {
   // Creation hands startup to this mounted view so failures use the same
   // retry/recreate controls as any other draft. Consume before dispatching.
   useEffect(() => {
-    if (props.disconnected || !startRequested || !useMissionUiStore.getState().perMission[mission.id]?.startRequested) return;
+    if (props.disconnected || savingDraftTeam || !startRequested || !useMissionUiStore.getState().perMission[mission.id]?.startRequested) return;
     useMissionUiStore.getState().patchUi(mission.id, { startRequested: false });
     if (mission.state === "draft") void control("start");
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot request, not a render-driven retry
-  }, [mission.id, startRequested, props.disconnected]);
+  }, [mission.id, startRequested, props.disconnected, savingDraftTeam]);
 
   /**
    * 초안 삭제: 초안을 중단(cancel)한 뒤 보관한다. 보관은 목록 분류라 되돌리기 토스트가 뜬다.
    * 중단 직후 store가 아직 draft일 수 있어 한 번 동기화하고, 그래도 늦으면 중단 결과의 revision을 쓴다.
    */
   const deleteDraft = async () => {
+    if (controlPending.current) return;
     lastAction.current = "delete-draft";
+    setConfirm(null);
+    stateLabel.current?.focus();
     setMenuOpen(false);
     const client = getMissionClient();
     if (!client) {
-      setConfirm(null);
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
+    controlPending.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -733,7 +909,10 @@ function MissionHeader(props: {
             })
           : null,
       );
+      // 중단한 연결에서만 상태를 다시 읽고 보관을 이어간다.
+      if (client !== getMissionClient()) return;
       await useMissionStore.getState().syncMission(mission.id);
+      if (client !== getMissionClient()) return;
       await mutateWithResync(mission.id, (current) => {
         if (current.archived_at !== null) return null;
         const stale = BigInt(current.revision) < BigInt(cancelled.revision);
@@ -745,20 +924,22 @@ function MissionHeader(props: {
           action: "archive",
         });
       });
-      setConfirm(null);
-      props.onArchived();
+      if (client === getMissionClient()) props.onArchived();
     } catch (cause) {
-      setConfirm(null);
-      setError(missionError(t, cause));
+      if (client === getMissionClient()) setError(missionError(t, cause));
     } finally {
+      controlPending.current = false;
       setBusy(false);
     }
   };
 
-  // 취소는 확인창을 연 단추로 초점을 돌려준다(중단은 메뉴 단추) — 누른 단추가 사라져 문서 맨 앞으로 빠졌다.
+  // 중단 확인을 취소하면 상단 중단 버튼 또는 메뉴를 연 버튼으로 돌아간다.
   const dismissConfirm = (opener: string) => {
     setConfirm(null);
-    menuRef.current?.querySelector<HTMLElement>(`[data-testid='${opener}']`)?.focus();
+    const target = opener === "mission-control" ? cancelOpener.current : opener;
+    const button = menuRef.current?.querySelector<HTMLButtonElement>(`[data-testid='${target}']`) ?? controlButton.current;
+    // 확인 중 연결이 끊기면 비활성화된 버튼 대신 현재 미션 상태로 돌아간다.
+    (button && !button.disabled ? button : stateLabel.current)?.focus();
   };
 
   const closeEditor = () => {
@@ -787,8 +968,7 @@ function MissionHeader(props: {
     if (action === null) return;
     if (action === "delete-draft") {
       setError(null);
-      if (draft) setConfirm("delete-draft");
-      else if (mission.state === "cancelled" && mission.archived_at === null) setConfirm("archive");
+      setConfirm(deleteRetry);
       return;
     }
     // 중단·보관은 다시 확인을 받는다.
@@ -797,29 +977,68 @@ function MissionHeader(props: {
       setConfirm(action);
       return;
     }
+    // 시작·일시정지·재개를 다시 요청하면 오류와 함께 재시도 버튼이 사라진다.
+    controlButton.current?.focus();
     void control(action);
   };
 
-  const blocked = busy || startRequested || props.disconnected;
+  const editingRepository = draft && repositoryOpen;
+  const blocked = busy || startRequested || props.disconnected || editingRepository;
+  const pendingAction = busy ? lastAction.current : null;
 
   return (
     <header className="mission-header">
       <div className="mission-header-title">
         <h2>{mission.title}</h2>
-        <span className={`mission-state state-${mission.state}`}>{t(missionStateLabelKey(mission.state))}</span>
-        <span className="muted">· {t(phaseLabelKey(mission.phase))}</span>
+        <span className="muted mission-header-repo" title={mission.repository_path}>{repositoryName(mission.repository_path)}</span>
+        {clis && <span>{liveRuns ? `CLI · ${clis}` : t("missions.list.cliHistory", { names: clis })}</span>}
+        <span ref={stateLabel} tabIndex={-1} className={`mission-state state-${mission.state}`} role="status">{t(missionStateLabelKey(mission.state))}</span>
+        {!draft && !terminal && <span className="muted" role="status">· {t(phaseLabelKey(mission.phase))}</span>}
         <span className="muted mission-elapsed" data-testid="mission-elapsed" title={t("missions.time.definition")}>
           {t("missions.time.budget", { elapsed: formatElapsedTime(mission.active_time_ms), limit: formatElapsedTime(mission.policy.active_time_limit_ms) })}
         </span>
+        <span role="status">
+          {pendingAction === "start" && draft && t("missions.draft.starting")}
+          {savingDraftTeam && !teamOpen && t("missions.common.saving")}
+          {pendingAction === "pause" && controlAllowed(mission, "pause") && t("missions.control.pausePending")}
+          {pendingAction === "resume" && controlAllowed(mission, "resume") && t("missions.control.resumePending")}
+          {pendingAction === "cancel" && canCancel && <>{t("missions.control.cancelPending")} · ID · <bdi>{mission.id}</bdi></>}
+          {pendingAction === "archive" && t("missions.control.archivePending")}
+          {pendingAction === "delete-draft" && t("missions.draft.deleting")}
+        </span>
       </div>
       <div className="mission-header-actions" ref={menuRef}>
+        {mission.state === "running" || mission.state === "paused" ? (
+          <>
+            <button
+              type="button"
+              className="mission-quick-toggle"
+              disabled={blocked || confirm !== null || limitsOpen || teamOpen}
+              data-testid="mission-quick-toggle"
+              onClick={() => {
+                controlButton.current?.focus();
+                void control(mission.state === "running" ? "pause" : "resume");
+              }}
+            >
+              {t(mission.state === "running" ? "missions.control.pause" : "missions.control.resume")}
+            </button>
+            <button type="button" className="mission-quick-stop" disabled={blocked || limitsOpen || teamOpen}
+              data-testid="mission-quick-stop" onClick={() => askToStop("mission-quick-stop")}>
+              {t("missions.control.stopShort")}
+            </button>
+          </>
+        ) : settling ? (
+          <span className="muted mission-quick-wait" role="status">
+            {t("missions.control.waitingRuns", { count: waitingRuns })}
+          </span>
+        ) : null}
         <button
           ref={controlButton}
           type="button"
           className="mission-control-button"
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          disabled={terminal || props.disconnected}
+          disabled={terminal || props.disconnected || editingRepository}
           title={terminal ? t("missions.control.disabledTerminal") : props.disconnected ? t("missions.control.offline") : undefined}
           onKeyDown={event => {
             if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
@@ -876,16 +1095,25 @@ function MissionHeader(props: {
                   role="menuitem"
                   className="danger"
                   disabled={blocked}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setError(null);
-                    setConfirm("cancel");
-                  }}
+                  onClick={() => askToStop("mission-control")}
                   data-testid="mission-cancel"
                 >
                   {t("missions.control.cancel")}
                 </button>
               </>
+            )}
+            {draft && !mission.archived_at && !mission.base_snapshot && !mission.follow_up_of &&
+              mission.plan_revision === 0 && !runs.length && (
+              <button type="button" role="menuitem" disabled={blocked || confirm !== null}
+                data-testid="mission-change-repo" onClick={() => {
+                  setMenuOpen(false);
+                  setTeamOpen(false);
+                  setLimitsOpen(false);
+                  setError(null);
+                  setRepositoryOpen(true);
+                }}>
+                {t("missions.draft.changeRepo")}
+              </button>
             )}
             {mission.state !== "stopping" ? (
               <button
@@ -922,8 +1150,14 @@ function MissionHeader(props: {
           <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`cancel-title-${mission.id}`}
             aria-describedby={`cancel-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-cancel-confirm">
             <h4 id={`cancel-title-${mission.id}`}>{t("missions.control.cancelTitle")}</h4>
-            <p id={`cancel-body-${mission.id}`}>{t("missions.control.cancelBody", { runs: liveRuns })}</p>
-            <button type="button" className="danger" disabled={blocked} onClick={() => void control("cancel")} data-testid="mission-cancel-ok">
+            <p id={`cancel-body-${mission.id}`} style={{ overflowWrap: "anywhere" }}>
+              <strong>{mission.title || t("missions.tabTitle")}</strong> · <bdi>{mission.repository_path}</bdi>
+              {" · ID · "}<bdi>{mission.id}</bdi>
+              <br />
+              {t("missions.control.cancelBody", { runs: liveRuns })}
+            </p>
+            <button type="button" className="danger" disabled={startRequested || props.disconnected} aria-disabled={blocked}
+              onClick={() => { if (!blocked) void control("cancel"); }} data-testid="mission-cancel-ok">
               {t("missions.common.ok")}
             </button>
             {/* 되돌리기 어려운 동작이라 열리면 안전한 쪽(취소)에 초점을 둔다 — 아래 두 확인창도 같다. */}
@@ -937,7 +1171,11 @@ function MissionHeader(props: {
             aria-describedby={`archive-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-archive-confirm">
             <h4 id={`archive-title-${mission.id}`}>{t("missions.control.archiveTitle")}</h4>
             <p id={`archive-body-${mission.id}`}>{t("missions.control.archiveBody")}</p>
-            <button type="button" className="primary" disabled={blocked} onClick={() => void control("archive")} data-testid="mission-archive-ok">
+            <button type="button" className="primary" disabled={blocked} onClick={() => {
+              // 이미 보낸 보관 요청은 취소할 수 없다. 확인창을 닫고 호출 버튼에 초점을 유지한다.
+              dismissConfirm("mission-archive");
+              void control("archive");
+            }} data-testid="mission-archive-ok">
               {t("missions.control.archive")}
             </button>
             <button type="button" autoFocus onClick={() => dismissConfirm("mission-archive")}>
@@ -945,6 +1183,11 @@ function MissionHeader(props: {
             </button>
           </div>
         ) : null}
+        {editingRepository && <DraftRepositoryEditor key={mission.id} mission={mission}
+          disconnected={props.disconnected} close={() => {
+            setRepositoryOpen(false);
+            requestAnimationFrame(() => controlButton.current?.focus());
+          }} />}
         {limitsOpen ? (
           <div
             className="mission-inline-confirm mission-limits-popover"
@@ -962,6 +1205,7 @@ function MissionHeader(props: {
             className="mission-inline-confirm mission-limits-popover"
             role="dialog"
             aria-label={t("missions.team.title")}
+            aria-describedby={`team-applies-${mission.id}`}
             data-testid="mission-team-popover"
             onKeyDown={panelKeys}
           >
@@ -973,8 +1217,11 @@ function MissionHeader(props: {
             <button
               type="button"
               className="primary"
-              disabled={blocked}
-              onClick={() => void control("start")}
+              disabled={blocked || savingDraftTeam}
+              onClick={() => {
+                controlButton.current?.focus();
+                void control("start");
+              }}
               data-testid="mission-start"
             >
               {busy && lastAction.current === "start" ? t("missions.draft.starting") : t("missions.draft.start")}
@@ -1008,8 +1255,11 @@ function MissionHeader(props: {
         {terminal && mission.archived_at === null ? (
           <button
             type="button"
-            disabled={blocked}
+            disabled={startRequested || props.disconnected}
+            aria-disabled={blocked}
+            aria-busy={busy}
             onClick={() => {
+              if (blocked) return;
               setError(null);
               setConfirm("archive");
             }}
@@ -1020,7 +1270,16 @@ function MissionHeader(props: {
         ) : null}
         {error ? (
           <div className="mission-control-error" data-testid="mission-control-error">
-            <MissionErrorNotice error={error} onRetry={retryLast} onAction={props.onErrorAction} />
+            <MissionErrorNotice error={error} onRetry={retryLast}
+              retryDisabled={blocked || (lastAction.current === "start" && savingDraftTeam)} onAction={props.onErrorAction}
+              heading={lastAction.current === "start" ? t("missions.create.startFailedLead")
+                : lastAction.current === "archive" ? t("missions.control.archiveFailed")
+                : lastAction.current === "cancel" ? `${t("missions.control.cancelFailed")} · ID · ${mission.id}`
+                : lastAction.current === "pause" || lastAction.current === "resume"
+                  ? t("missions.detail.controlFailed", {
+                      task: mission.title || t("missions.tabTitle"), action: t(`missions.control.${lastAction.current}`),
+                    })
+                  : undefined} />
             {lastAction.current === "start" && error.reasonCode !== null && RECREATE_REASONS.has(error.reasonCode) ? (
               <button
                 type="button"

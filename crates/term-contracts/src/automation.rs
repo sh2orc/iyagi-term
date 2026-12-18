@@ -767,10 +767,14 @@ pub struct AutomationUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_confirmation_sha256: Option<String>,
-    // Digest of the exact reviewed edit for draft_status only.
+    // Digest of the exact reviewed edit for draft_status and undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_apply_key: Option<String>,
+    // Last PTY output rendered when the user verified the inserted draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_output_seq: Option<String>,
 }
 
 /// `automation.delete` params.
@@ -1009,7 +1013,10 @@ impl AutomationSpec {
         let full = self.full_access == Some(true);
         (self.submit || full)
             && self.trigger != AutomationTrigger::ManualContext
-            && self.writer.as_ref().is_some_and(|w| w.suggest_commits.unwrap_or(full))
+            && self
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.suggest_commits.unwrap_or(full))
     }
 
     pub fn uses_call_budget(&self) -> bool {
@@ -1097,7 +1104,9 @@ impl AutomationSpec {
             if writer.delegate_commits == Some(true)
                 && (self.full_access != Some(true) || !self.commits_enabled())
             {
-                return Err("AI commit approval requires full access, commit suggestions and submission");
+                return Err(
+                    "AI commit approval requires full access, commit suggestions and submission",
+                );
             }
             if !self.text.is_empty() || self.steps.is_some() {
                 return Err("use either a text, steps or an AI writer");

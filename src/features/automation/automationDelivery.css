@@ -32,9 +32,7 @@
 .automation-delivery-row span {
   display: block;
   color: var(--fg-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .automation-delivery button {

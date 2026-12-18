@@ -10,8 +10,9 @@
 //!   whole string to UTF-8 first and hand the bytes here — encoding is
 //!   therefore applied consistently to the whole string.
 //! * `InputDedup` remembers the last 256 `input_id -> outcome` entries per
-//!   ring — ordinary keystrokes and review-gated writes rotate separately, so
-//!   typing can never evict a person's reviewed send. A duplicate id replays
+//!   ring. Ordinary keystrokes and process/review writes rotate separately.
+//!   Summary drafts retain their results for the session in a separate
+//!   bounded table that never evicts an id. A duplicate id replays
 //!   the remembered outcome instead of writing twice. A write that errors
 //!   mid-way is recorded as `Unknown`.
 //! * `ResizeCoalescer` applies the first resize immediately, then merges
@@ -93,6 +94,8 @@ pub const BRACKETED_PASTE_CLOSE: &[u8] = b"\x1b[201~";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InputQueueError {
+    #[error("draft history full for this terminal; nothing was sent")]
+    DraftHistoryFull,
     #[error("another input was queued after the prompt was read")]
     InputChanged,
     #[error("input chunk of {len} bytes exceeds the {max} byte single-write limit")]
@@ -602,17 +605,20 @@ impl DedupRing {
     }
 }
 
-/// Idempotency records for one session. Ordinary keystrokes and review-gated
-/// writes (`summary.draft_send`, reviewed/process input) rotate in separate
-/// rings: a person's reviewed send must still replay its first outcome after
-/// 256 ordinary ids went through, otherwise a retried send after an ambiguous
-/// answer (connection drop, `INPUT_OUTCOME_UNKNOWN`) becomes a second write.
-/// Both rings are bounded by [`INPUT_DEDUP_ENTRIES`]; a duplicate id replays
-/// from whichever ring remembers it.
+// Charge for both the id bytes and a fixed allowance for each entry, so even
+// very short ids cannot grow the table without bound. No draft text is stored.
+const DRAFT_HISTORY_BUDGET: usize = 1024 * 1024;
+const DRAFT_ENTRY_COST: usize = 64;
+
+/// Ordinary and process/review input rotate independently. A summary draft
+/// may be retried after an ambiguous result even after both rings wrap.
+/// Preserve its exact outcome until the session ends, across all input paths.
 #[derive(Debug, Default)]
 pub struct InputDedup {
     ordinary: DedupRing,
     guarded: DedupRing,
+    drafts: HashMap<Box<str>, InputOutcome>,
+    draft_charge: usize,
 }
 
 impl InputDedup {
@@ -623,10 +629,7 @@ impl InputDedup {
     /// Register an ordinary write attempt. Duplicate ids return the
     /// remembered outcome.
     pub fn begin(&mut self, input_id: &str) -> DedupBegin {
-        if let Some(outcome) = self.guarded.get(input_id) {
-            return DedupBegin::Replay(outcome);
-        }
-        if let Some(outcome) = self.ordinary.get(input_id) {
+        if let Some(outcome) = self.get(input_id) {
             return DedupBegin::Replay(outcome);
         }
         self.ordinary.insert_new(input_id);
@@ -637,14 +640,32 @@ impl InputDedup {
     /// these ids, so a retried reviewed send replays instead of writing
     /// twice.
     pub fn begin_guarded(&mut self, input_id: &str) -> DedupBegin {
-        if let Some(outcome) = self.guarded.get(input_id) {
-            return DedupBegin::Replay(outcome);
-        }
-        if let Some(outcome) = self.ordinary.get(input_id) {
+        if let Some(outcome) = self.get(input_id) {
             return DedupBegin::Replay(outcome);
         }
         self.guarded.insert_new(input_id);
         DedupBegin::New
+    }
+
+    pub(crate) fn begin_draft(&mut self, id: &str) -> Result<DedupBegin, InputQueueError> {
+        if let Some(outcome) = self.get(id) {
+            return Ok(DedupBegin::Replay(outcome));
+        }
+        let charge = id.len().saturating_add(DRAFT_ENTRY_COST);
+        if charge > DRAFT_HISTORY_BUDGET - self.draft_charge {
+            return Err(InputQueueError::DraftHistoryFull);
+        }
+        self.drafts.insert(id.into(), InputOutcome::InFlight);
+        self.draft_charge += charge;
+        Ok(DedupBegin::New)
+    }
+
+    fn finish_guarded(&mut self, id: &str, result: InputOutcome) {
+        if let Some(slot) = self.drafts.get_mut(id) {
+            *slot = result;
+        } else if let Some(slot) = self.guarded.map.get_mut(id) {
+            *slot = result;
+        }
     }
 
     /// Record a completed write (last report wins, so multi-chunk pastes
@@ -660,7 +681,7 @@ impl InputDedup {
 
     /// [`InputDedup::complete`] for a review-gated id.
     pub fn complete_guarded(&mut self, input_id: &str, accepted_bytes: u32) {
-        self.guarded.complete(input_id, accepted_bytes);
+        self.finish_guarded(input_id, InputOutcome::Accepted(accepted_bytes));
     }
 
     /// Record `INPUT_OUTCOME_UNKNOWN` (write error mid-way). Update-only for
@@ -671,7 +692,7 @@ impl InputDedup {
 
     /// [`InputDedup::unknown`] for a review-gated id.
     pub fn unknown_guarded(&mut self, input_id: &str) {
-        self.guarded.unknown(input_id);
+        self.finish_guarded(input_id, InputOutcome::Unknown);
     }
 
     /// Record a refused review-gated write (nothing written), so a duplicate
@@ -682,7 +703,7 @@ impl InputDedup {
 
     /// [`InputDedup::refused`] for a review-gated id.
     pub fn refused_guarded(&mut self, input_id: &str, refusal: GuardRefusal) {
-        self.guarded.refused(input_id, refusal);
+        self.finish_guarded(input_id, InputOutcome::Refused(refusal));
     }
 
     /// Forget an id (used when enqueue failed and the write never reached
@@ -693,27 +714,32 @@ impl InputDedup {
 
     /// [`InputDedup::abort`] for a review-gated id.
     pub fn abort_guarded(&mut self, input_id: &str) {
-        self.guarded.abort(input_id);
+        if self.drafts.remove(input_id).is_some() {
+            self.draft_charge -= input_id.len() + DRAFT_ENTRY_COST;
+        } else {
+            self.guarded.abort(input_id);
+        }
     }
 
     pub fn get(&self, input_id: &str) -> Option<InputOutcome> {
         self.ordinary
             .get(input_id)
             .or_else(|| self.guarded.get(input_id))
+            .or_else(|| self.drafts.get(input_id).copied())
     }
 
-    /// Ordinary ids remembered; the review-gated ring is counted by
+    /// Ordinary ids remembered; guarded ids including drafts are counted by
     /// [`InputDedup::len_guarded`].
     pub fn len(&self) -> usize {
         self.ordinary.len()
     }
 
     pub fn len_guarded(&self) -> usize {
-        self.guarded.len()
+        self.guarded.len() + self.drafts.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ordinary.is_empty() && self.guarded.is_empty()
+        self.ordinary.is_empty() && self.guarded.is_empty() && self.drafts.is_empty()
     }
 }
 
@@ -1079,19 +1105,18 @@ mod tests {
     }
 
     /// R5: 타이핑이 초안 `input_id`를 축출하면, 응답을 못 받은 재요청이
-    /// "처음 보는 요청"이 되어 초안이 두 번 쓰인다. 검토된 쓰기는 자기 링을
-    /// 쓰므로 일반 입력으로는 밀려나지 않는다.
+    /// "처음 보는 요청"이 되어 초안이 두 번 쓰인다. 초안은 별도로 보관한다.
     #[test]
     fn ordinary_input_never_evicts_a_reviewed_send() {
         let mut d = InputDedup::new();
-        assert_eq!(d.begin_guarded("draft"), DedupBegin::New);
+        assert_eq!(d.begin_draft("draft"), Ok(DedupBegin::New));
         d.complete_guarded("draft", 6);
         for i in 0..(INPUT_DEDUP_ENTRIES * 2) {
             d.begin(&format!("key-{i}"));
         }
         assert_eq!(
-            d.begin_guarded("draft"),
-            DedupBegin::Replay(InputOutcome::Accepted(6)),
+            d.begin_draft("draft"),
+            Ok(DedupBegin::Replay(InputOutcome::Accepted(6))),
             "일반 입력이 링을 두 번 돌려도 초안은 재생된다"
         );
     }
@@ -1123,11 +1148,61 @@ mod tests {
     }
 
     #[test]
+    fn draft_results_survive_other_drafts_and_both_rings_wrapping() {
+        let mut d = InputDedup::new();
+        for id in ["written", "partial", "stale", "pending"] {
+            assert_eq!(d.begin_draft(id), Ok(DedupBegin::New));
+        }
+        d.complete_guarded("written", 7);
+        d.unknown_guarded("partial");
+        d.refused_guarded("stale", GuardRefusal::OutputChanged);
+        for i in 0..=INPUT_DEDUP_ENTRIES {
+            d.begin(&format!("key-{i}"));
+            d.begin_guarded(&format!("process-{i}"));
+            let id = format!("draft-{i}");
+            assert_eq!(d.begin_draft(&id), Ok(DedupBegin::New));
+            d.complete_guarded(&id, 1);
+        }
+        for (id, outcome) in [
+            ("written", InputOutcome::Accepted(7)),
+            ("partial", InputOutcome::Unknown),
+            ("stale", InputOutcome::Refused(GuardRefusal::OutputChanged)),
+            ("pending", InputOutcome::InFlight),
+        ] {
+            let replay = DedupBegin::Replay(outcome);
+            assert_eq!(d.begin_draft(id), Ok(replay));
+            assert_eq!(d.begin(id), replay);
+            assert_eq!(d.begin_guarded(id), replay);
+        }
+    }
+
+    #[test]
+    fn draft_limit_preserves_replays_and_failed_enqueue_returns_space() {
+        let mut d = InputDedup::new();
+        d.begin_draft("first").unwrap();
+        d.complete_guarded("first", 3);
+        let id = "x".repeat(DRAFT_HISTORY_BUDGET - d.draft_charge - DRAFT_ENTRY_COST);
+        assert_eq!(d.begin_draft(&id), Ok(DedupBegin::New));
+        assert_eq!(
+            d.begin_draft("next"),
+            Err(InputQueueError::DraftHistoryFull)
+        );
+        assert_eq!(
+            d.begin_draft("first"),
+            Ok(DedupBegin::Replay(InputOutcome::Accepted(3)))
+        );
+        assert_eq!(d.begin("key"), DedupBegin::New);
+        assert_eq!(d.begin_guarded("process"), DedupBegin::New);
+        d.abort_guarded(&id);
+        assert_eq!(d.begin_draft("next"), Ok(DedupBegin::New));
+    }
+
+    #[test]
     fn the_reviewed_ring_evicts_only_reviewed_ids() {
         let mut d = InputDedup::new();
         assert_eq!(d.begin("key"), DedupBegin::New);
         for i in 0..(INPUT_DEDUP_ENTRIES + 1) {
-            d.begin_guarded(&format!("draft-{i}"));
+            d.begin_guarded(&format!("process-{i}"));
         }
         assert_eq!(
             d.len_guarded(),
@@ -1135,9 +1210,9 @@ mod tests {
             "검토 링도 상한이 있다"
         );
         assert_eq!(
-            d.begin_guarded("draft-0"),
+            d.begin_guarded("process-0"),
             DedupBegin::New,
-            "가장 오래된 초안은 축출된다"
+            "가장 오래된 프로세스 입력은 축출된다"
         );
         assert_eq!(
             d.begin("key"),

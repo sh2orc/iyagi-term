@@ -8,6 +8,7 @@
 import { isTauri as detectTauri, tauriIpcAdapter } from "../bridge/ipc";
 
 const ALLOWED_SCHEMES = new Set(["https:", "http:"]);
+const HTTP_PREFIX = /^https?:\/\//i;
 
 /** 시험에서 Tauri 판정과 invoke를 대체하기 위한 주입점. */
 export interface OpenExternalDeps {
@@ -18,7 +19,7 @@ export interface OpenExternalDeps {
 /** https/http가 아니면 null. */
 export function sanitizeUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!/^https?:\/\//i.test(trimmed)) return null;
+  if (!HTTP_PREFIX.test(trimmed)) return null;
   try {
     const url = new URL(trimmed);
     if (!ALLOWED_SCHEMES.has(url.protocol)) return null;
@@ -66,7 +67,7 @@ const AFTER_PATH = new RegExp(`^(https?://[^/?#]*(?:/|[/?#].*[a-z0-9)\\]]))(?:${
 /** 여는 마크다운이 바로 앞에 있을 때의 닫는 기호(조사는 뒤에 올 수 있다). */
 const MARKDOWN_END = new RegExp(`(?:\\*\\*|__|[*_])(?=(?:${PARTICLE})?$)`);
 
-const CLOSING_QUOTES: Record<string, string> = { "“": "”", "‘": "’", "「": "」", "『": "』" };
+const CLOSING_QUOTES: Record<string, string> = { "“": "”", "‘": "’", "「": "」", "『": "』", "〈": "〉", "《": "》" };
 
 /** https/http URL 후보 추출(링크 provider용). */
 export function findUrls(text: string): Array<{ start: number; end: number; url: string }> {
@@ -78,13 +79,19 @@ export function findUrls(text: string): Array<{ start: number; end: number; url:
     let depth = 0;
     let fullwidthDepth = 0;
     let bracketDepth = 0;
+    let inQueryOrFragment = false;
     let end = match[0].length;
     const openingQuote = text.charAt(match.index - 1);
     const closingQuote = CLOSING_QUOTES[openingQuote];
     // ‘it’s’의 아포스트로피와 구분한다. 다음 인용 링크의 여는 기호는 넘지 않는다.
     const quoteEnd = closingQuote ? match[0].split(openingQuote, 1)[0].lastIndexOf(closingQuote) : -1;
     for (let i = 0; i < match[0].length; i++) {
-      if (i === quoteEnd || (openingQuote === "（" && match[0][i] === "）" && fullwidthDepth === 0)) {
+      // 서버 목록은 공백 없이 이어지기도 한다. 쿼리·프래그먼트나 괄호 속 URL은 원래 주소의 일부다.
+      const char = match[0][i];
+      if (char === "?" || char === "#") inQueryOrFragment = true;
+      const separatesUrls = !inQueryOrFragment && depth === 0 && bracketDepth === 0 && fullwidthDepth === 0 &&
+        ",;|，、；".includes(char) && HTTP_PREFIX.test(match[0].slice(i + 1));
+      if (separatesUrls || i === quoteEnd || (openingQuote === "（" && char === "）" && fullwidthDepth === 0)) {
         end = i;
         pattern.lastIndex = match.index + i + 1;
         break;
@@ -112,7 +119,7 @@ export function findUrls(text: string): Array<{ start: number; end: number; url:
       }
     }
     // 문장 끝 구두점("…/repo." "…/a,")과 이어 쓴 조사("…/repo를")는 주소가 아니다 — 밑줄 범위(end)도 같이 줄인다.
-    const candidate = match[0].slice(0, end).replace(/[.,;:!?]+$/, "");
+    const candidate = match[0].slice(0, end).replace(/[.,;:!?。！？]+$/, "");
     const wrapped = /(?:\*\*|__|[*_])$/.test(text.slice(0, match.index));
     const unwrapped = wrapped ? candidate.replace(MARKDOWN_END, "") : candidate;
     const raw = unwrapped.replace(AFTER_HOST, "$1").replace(AFTER_PATH, "$1");

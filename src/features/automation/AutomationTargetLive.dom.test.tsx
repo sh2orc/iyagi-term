@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
-import { useI18nStore } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { AutomationDelivery } from "./AutomationDelivery";
 
 function mount() {
@@ -82,4 +82,25 @@ it("이전 취소를 재생하지 않고 취소 요청과 실제 취소, Enter�
   expect(result.textContent).toContain("build · b");
   expect(result.textContent).toContain("Enter 전송됨");
   expect(result.textContent).not.toContain("private");
+});
+
+it("언어만 바뀌면 처음 조회한 과거 완료를 다시 알리지 않고 새 완료는 공지한다", () => {
+  const { host, render, a, b } = mount();
+  const done = { ...b, phase: "done" as const, in_flight: false, reason_code: "ai-done" };
+  render([a, done]);
+  const status = host.querySelector(".automation-target-live")!;
+  expect(status.textContent).toBe("build · a · AI가 다음 지시를 쓰는 중");
+  act(() => useI18nStore.setState({ language: "en" }));
+  expect(status.textContent).toBe("build · a · the AI is writing the next instruction");
+  render([{ ...done, session_id: a.session_id }, done], "ended");
+  expect(status.textContent).toBe(`build · a · ${t("automation.reason.ai-done")}`);
+});
+
+it("언어를 바꾸면 같은 규칙의 현재 작성 안내도 새 언어로 갱신한다", () => {
+  const { host, render, a } = mount();
+  render([a]);
+  const status = host.querySelector(".automation-target-live")!;
+  expect(status.textContent).toBe("build · a · AI가 다음 지시를 쓰는 중");
+  act(() => useI18nStore.setState({ language: "en" }));
+  expect(status.textContent).toBe("build · a · the AI is writing the next instruction");
 });

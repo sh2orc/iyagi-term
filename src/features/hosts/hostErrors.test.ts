@@ -19,6 +19,22 @@ it.each([
   expect(isConnectionErrorText(t(key))).toBe(true);
 });
 
+it("distinguishes a retryable code, a spent invitation and a device cooldown", () => {
+  const failure = (remaining_attempts: unknown, temporarily_blocked = false) => ({
+    code: "INVALID_ARGUMENT", message: "pairing failed", details: { remaining_attempts, temporarily_blocked },
+  });
+  for (const count of [1, 2, 3, 4]) {
+    const message = hostErrorText(failure(count));
+    expect(message).toBe(t("hosts.pairingRetry", { count }));
+    expect(isConnectionErrorText(message)).toBe(true);
+  }
+  for (const count of [0, -1, 5, 1.5, "4"]) {
+    expect(hostErrorText(failure(count))).toBe(t("hosts.errorPairing"));
+  }
+  expect(hostErrorText(failure(3, true))).toBe(t("hosts.pairingBlocked"));
+  expect(isConnectionErrorText(t("hosts.pairingBlocked"))).toBe(true);
+});
+
 it("does not blame the network for a failure on the host itself", () => {
   // The host uses the same code when its disk is full.
   expect(hostErrorText({ code: "DAEMON_UNAVAILABLE", message: "could not save remote config", retryable: true })).toBe("could not save remote config");

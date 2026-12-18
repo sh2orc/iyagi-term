@@ -41,12 +41,16 @@ export function maskReview(rule: AutomationRule): AutomationRule {
   if (!rule.targets?.length) return rule;
   let changed = false;
   const targets = rule.targets.map(target => {
-    if (target.pending_text != null && (auditText(target.pending_text) === "[redacted]" ||
+    if ((target.pending_text != null || target.draft_preview != null) && (
+        (target.pending_text != null && auditText(target.pending_text) === "[redacted]") ||
+        (target.draft_preview != null && auditText(target.draft_preview) === "[redacted]") ||
         target.safety?.risk === "sensitive" || target.safety?.action === "block" ||
         (target.safety && !validDecision(target.safety)))) {
       changed = true;
-      return { ...target, pending_text: null, review_id: null, review_status: null,
-        reason_code: "ai-sensitive", detail: null, safety: undefined };
+      const policyBlocked = target.draft_preview != null && target.safety?.action === "block"
+        && target.safety.risk !== "sensitive" && validDecision(target.safety);
+      return { ...target, pending_text: null, draft_preview: undefined, review_id: null, review_status: null,
+        reason_code: policyBlocked ? "ai-policy-blocked" : "ai-sensitive", detail: null, safety: undefined };
     }
     // The provider's explanation can mention a key without including a value.
     // Inspect the remaining diagnostic as well, including any trailing fields.

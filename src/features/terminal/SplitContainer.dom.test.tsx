@@ -41,12 +41,20 @@ it.each<SplitAxis>(["row", "column"])("%s 분할선을 옮기고 Enter로 균등
       act(() => { document.activeElement!.dispatchEvent(event); });
       return event.defaultPrevented;
     };
+    // Alt+좌우는 브라우저의 뒤로·앞으로 가기에 맡긴다.
+    for (const key of axis === "row" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"]) {
+      expect(press(key, { altKey: true })).toBe(false);
+      expect(ratios()).toEqual([70, 80, 60]);
+      expect(document.activeElement).toBe(inner);
+    }
     expect(press("Enter", { ctrlKey: true })).toBe(false);
     expect(ratios()).toEqual([70, 80, 60]);
     expect(label).toHaveBeenCalledWith(crossLabel);
     label.mockClear();
     expect(press(axis === "row" ? "ArrowRight" : "ArrowDown")).toBe(true);
     expect(ratios()).toEqual([70, 82, 60]);
+    expect(press(axis === "row" ? "ArrowLeft" : "ArrowUp", { shiftKey: true })).toBe(true);
+    expect(ratios()).toEqual([70, 72, 60]);
     expect(press("Enter")).toBe(true);
     expect(ratios()).toEqual([33, 50, 60]);
     expect(label).not.toHaveBeenCalledWith(crossLabel);

@@ -102,6 +102,15 @@
   align-items: center;
 }
 
+.policy-numbers > label,
+.stepper {
+  max-width: 100%;
+}
+
+.stepper input {
+  min-width: 0;
+}
+
 .env-row {
   margin: 4px 0;
 }
@@ -140,6 +149,17 @@
 .profile-edit {
   margin: 8px 0;
   font-size: 13px;
+}
+
+.profiles-panel > .workload-notice {
+  overflow-wrap: anywhere;
+}
+
+.profile-import-names {
+  max-height: 9em;
+  overflow-y: auto;
+  padding-inline-start: 1.5em;
+  color: var(--fg);
 }
 
 .profiles-panel .profile-list-item {

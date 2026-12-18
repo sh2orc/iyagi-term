@@ -1415,6 +1415,46 @@ fn acceptance_gate_rejection_table() {
     // All gates green: current revision + candidate, verified and reviewed.
     assert_eq!(acceptance_ready(&gate_inputs(&mission, &good)), Ok(()));
 
+    // The first blocker follows checklist order even when evidence arrives in reverse.
+    {
+        let mut m = mission.clone();
+        let second = Id::generate();
+        m.policy.allowed_verification_ids.push(second.clone());
+        m.requirements[0].verification_ids.push(second.clone());
+        let mut checks = tasks.clone();
+        let mut extra = checks[0].clone();
+        extra.id = Id::generate();
+        extra.contract.verification_ids = vec![second];
+        let mut first = verification.clone();
+        first.input_integrity = InputIntegrity::Observed;
+        let mut later = verification.clone();
+        later.id = Id::generate();
+        later.task_id = extra.id.clone();
+        later.input_integrity = InputIntegrity::Unknown;
+        checks.push(extra);
+        let case = GateCase {
+            tasks: &checks,
+            verifications: &[later, first],
+            ..good
+        };
+        for _ in 0..32 {
+            assert_eq!(
+                acceptance_ready(&gate_inputs(&m, &case)),
+                Err(Rejection::ObservedNotAcknowledged {
+                    verification_id: verification.id.clone(),
+                })
+            );
+        }
+        let mut acknowledged = gate_inputs(&m, &case);
+        acknowledged.acknowledged_verification_ids = std::slice::from_ref(&verification.id);
+        assert_eq!(
+            acceptance_ready(&acknowledged),
+            Err(Rejection::IntegrityPolicyUnmet {
+                verification_id: case.verifications[0].id.clone(),
+            })
+        );
+    }
+
     // A validated replacement retires a required task.
     let mut superseded = tasks.clone();
     superseded[2] = gate_task(

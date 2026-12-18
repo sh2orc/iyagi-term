@@ -3,7 +3,9 @@
  * 예전에는 다시 그릴 때마다 모두 풀려 확인을 처음부터 다시 눌러야 했다. 후보가 바뀌면 여전히 풀린다.
  */
 
+import { act } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
 import { ResultReview } from "./ResultReview";
 import { click, fakeCandidate, fakeMission, fakeRef, fakeRun, fakeTask, fakeVerification, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
@@ -74,12 +76,16 @@ it("확정 확인창은 열리면 취소에 초점을 두고, 취소하면 확�
     expect(document.activeElement).toBe(accept);
 
     let fail!: (value: unknown) => void;
-    vi.spyOn(client, "missionAccept").mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    vi.spyOn(client, "missionAccept")
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValueOnce({ mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] });
     click(accept);
     const ok = q("accept-confirm-ok")!;
     ok.focus();
-    click(ok);
+    act(() => { ok.click(); ok.click(); });
+    expect(client.missionAccept).toHaveBeenCalledTimes(1);
     expect(ok.disabled).toBe(true);
+    expect(ok.textContent).toBe(t("missions.result.accepting"));
     // 브라우저는 초점이 있던 단추가 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않으므로 잠깐 둔 칸으로 초점을 떨어뜨린다.
     const sink = document.body.appendChild(document.createElement("input"));
     sink.focus();
@@ -89,7 +95,30 @@ it("확정 확인창은 열리면 취소에 초점을 두고, 취소하면 확�
     fail(new RpcClientError("INTERNAL", "socket closed"));
     await flushAsync();
     expect(q("mission-error")).not.toBeNull();
+    expect(q("mission-error")?.getAttribute("role")).toBe("alert");
+    expect(ui.container.querySelector<HTMLInputElement>('[data-testid="human-check"]')?.checked).toBe(true);
     expect(ok.disabled).toBe(false);
     expect(document.activeElement).toBe(ok);
+
+    // 실패 후 확인을 취소하면 오류 안내의 재시도도 다시 확인을 거쳐야 한다.
+    click(q("accept-confirm-cancel")!);
+    expect(q("accept-confirm")).toBeNull();
+    click(q("mission-error-action")!);
+    await flushAsync();
+    expect(client.missionAccept).toHaveBeenCalledTimes(1);
+    expect(q("accept-confirm")).not.toBeNull();
+    expect(document.activeElement).toBe(q("accept-confirm-cancel"));
+    expect(q("mission-error")).toBeNull();
+    const retryOk = q("accept-confirm-ok")!;
+    retryOk.focus();
+    click(retryOk);
+    await flushAsync();
+    expect(client.missionAccept).toHaveBeenCalledTimes(2);
+    expect(client.missionAccept).toHaveBeenLastCalledWith(expect.objectContaining({
+      candidate_id: candidate.id, human_requirement_ids: ["req-1"],
+    }));
+    expect(q("accept-confirm")).toBeNull();
+    expect(q("mission-error")).toBeNull();
+    expect(document.activeElement === q("result-summary")!.querySelector("h3")).toBe(true);
   } finally { ui.unmount(); }
 });

@@ -50,7 +50,10 @@ test("복원한 AI 규칙에 미전송 입력이 남으면 성공한 터미널�
     });
   }
   async function open(page: Page) {
-    await page.locator(".automation-button").click();
+    // 새로고침이나 재시작으로 자동 입력 화면이 복원되면 툴바는 숨겨진다.
+    const launcher = page.locator(".automation-button:visible");
+    await expect(launcher.or(page.locator(".automation-page:visible")).first()).toBeVisible();
+    if (await launcher.isVisible()) await launcher.click();
     const card = page.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(send).toBeVisible();

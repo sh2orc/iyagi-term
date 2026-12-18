@@ -188,6 +188,72 @@ fn repository_inspection_and_draft_ignore_inherited_git_paths() {
 }
 
 #[test]
+fn mission_list_snapshot_events_and_goal_survive_daemon_restart() {
+    let data = tempfile::tempdir().expect("isolated daemon data");
+    let repo = tempfile::tempdir().expect("isolated repository");
+    let path = repo.path().canonicalize().unwrap();
+    init_repository(&path);
+    let body = b"Restore this mission after restart";
+    let mut first = DaemonProc::spawn_on(data.path().into(), "mission-before", None);
+    let (mut client, _) = Client::control(&first.endpoint, &first.token);
+    let goal = upload_artifact(&mut client, "text/plain", body);
+    let params = create_params(goal.clone(), path.to_str().unwrap(), "Restart check");
+    register_role_bindings(&mut client, &params);
+    let created = client.request("mission.create", params).unwrap();
+    let id = created["mission_id"].as_str().unwrap();
+
+    // Persist a state transition without ever starting a provider.
+    let cancelled = client
+        .request(
+            "mission.control",
+            json!({
+                "request_id": uuid(), "mission_id": id,
+                "expected_revision": created["revision"], "action": "cancel",
+            }),
+        )
+        .unwrap();
+    let snapshot = json!({"mission_id": id, "snapshot_id": null, "cursor": null});
+    let events = json!({"mission_id": id, "after_seq": "0", "limit": 50});
+    let before = client
+        .request("mission.snapshot", snapshot.clone())
+        .unwrap();
+    let history = client.request("mission.events", events.clone()).unwrap();
+    assert_eq!(before["entities"][0]["value"]["state"], "cancelled");
+    assert_eq!(before["revision"], cancelled["revision"]);
+    assert_eq!(before["at_seq"], cancelled["event_seq"]);
+    assert!(history["events"].as_array().unwrap().len() >= 2);
+    drop(client);
+    first.kill();
+
+    let second = DaemonProc::spawn_on(data.path().into(), "mission-after", None);
+    let (mut client, _) = Client::control(&second.endpoint, &second.token);
+    let list = client
+        .request(
+            "mission.list",
+            json!({"cursor": null, "limit": 10, "archived": false}),
+        )
+        .unwrap();
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], id);
+    assert_eq!(items[0]["state"], "cancelled");
+    assert_eq!(items[0]["revision"], cancelled["revision"]);
+    let after = client.request("mission.snapshot", snapshot).unwrap();
+    for field in ["mission_id", "revision", "at_seq", "entities"] {
+        assert_eq!(after[field], before[field], "restored snapshot {field}");
+    }
+    assert_eq!(client.request("mission.events", events).unwrap(), history);
+    let read = client
+        .request(
+            "artifact.read",
+            json!({"artifact_id": goal["id"], "offset": "0", "max_bytes": 4096}),
+        )
+        .unwrap();
+    assert_eq!(read["complete"], true);
+    assert_eq!(read["data_b64"], common::b64(body));
+}
+
+#[test]
 fn mission_create_snapshot_events_and_control_roundtrip() {
     let mut daemon = DaemonProc::spawn("mission-rpc", None);
     let repo = tempfile::tempdir().expect("repo dir");

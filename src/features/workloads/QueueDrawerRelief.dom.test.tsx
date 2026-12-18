@@ -14,7 +14,8 @@ import { ControllerContext } from "../../app/controllerContext";
 import { t, useI18nStore } from "../../i18n";
 import { useHandoffRules } from "../terminal/autoHandoff";
 import { MockDaemonClient } from "../daemon/mockClient";
-import type { SessionController } from "../terminal/sessionController";
+import { SessionController } from "../terminal/sessionController";
+import { TerminalRegistry } from "../terminal/registry";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { QueueDrawer } from "./QueueDrawer";
 
@@ -187,6 +188,72 @@ it("passes the selected host when attaching a running workload with the same ID 
   expect(controller.attachWorkloadTerminal).toHaveBeenCalledWith("shared", { expectedHostId: "remote" });
 });
 
+it("대기 작업 취소 중 중복 요청을 막고 실패하면 다시 취소할 수 있다", async () => {
+  const controller = new SessionController({
+    client: client!, platform: "darwin", registry: new TerminalRegistry({ createTerminal: vi.fn() }),
+  });
+  const toast = vi.spyOn(controller, "toast").mockImplementation(() => {});
+  let fail!: () => void;
+  const cancel = vi.spyOn(client!, "workloadCancelQueued")
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("cancel failed")); }))
+    .mockResolvedValue({ state: "CANCELLED" });
+  useWorkbenchStore.setState({
+    queue: [{ workload_id: "build", request_id: "req-build", priority: 1, effective_priority: 1, queued_at_ms: 0 }],
+    workloads: [{
+      workload_id: "build", title: "build", cwd: "/work", program: "make", state: "QUEUED", mode: "managed",
+      priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe", root_exited: false,
+      cancel_requested: false, connection: "detached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+    }],
+  });
+  render(controller);
+  const button = container!.querySelector<HTMLButtonElement>(".queue-list button")!;
+  const list = container!.querySelector(".queue-list")!;
+  const status = list.querySelector('[role="status"]');
+  button.focus();
+  act(() => button.click());
+  await act(async () => button.click());
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(button.disabled).toBe(true);
+  expect(button.textContent).toBe(t("queue.cancelPending"));
+  expect(button.getAttribute("aria-label")).toContain(t("queue.cancelPending"));
+  await act(async () => fail());
+  expect(toast).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(button);
+  expect(button.disabled).toBe(false);
+  expect(button.textContent).toBe(t("queue.cancel"));
+  await act(async () => button.click());
+  expect(cancel).toHaveBeenCalledTimes(2);
+  expect(button.disabled).toBe(false);
+  act(() => useWorkbenchStore.setState({ queue: [], workloads: [] }));
+  expect(document.activeElement).toBe(list);
+  expect(status?.textContent).toBe(t("queue.empty"));
+  expect(list.querySelector('[role="status"]')).toBe(status);
+});
+
+it("앞 작업이 대기열에서 빠져도 다음 작업의 취소 버튼에 초점이 남는다", async () => {
+  const controller = controllerFor(client!);
+  controller.cancelWorkload = vi.fn(async () => {});
+  const queue = ["first", "second"].map(workload_id => ({
+    workload_id, request_id: "req-" + workload_id, priority: 1 as const, effective_priority: 1 as const, queued_at_ms: 0,
+  }));
+  const workloads = queue.map(({ workload_id }): WorkloadSummary => ({
+    workload_id, title: workload_id, cwd: "/work", program: "make", state: "QUEUED", mode: "managed",
+    priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe", root_exited: false,
+    cancel_requested: false, connection: "detached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+  }));
+  useWorkbenchStore.setState({ workloads, queue });
+  render(controller);
+  const second = container!.querySelectorAll<HTMLButtonElement>(".queue-list button")[1];
+  second.focus();
+  expect(document.activeElement).toBe(second);
+  act(() => useWorkbenchStore.setState({ queue: queue.slice(1), workloads: workloads.slice(1) }));
+  expect(container!.querySelector(".queue-order")?.textContent).toBe("#1");
+  expect(document.activeElement === second).toBe(true);
+  expect(controller.cancelWorkload).not.toHaveBeenCalled();
+  await act(async () => second.click());
+  expect(controller.cancelWorkload).toHaveBeenCalledWith("second", "local");
+});
+
 it("identifies and cancels colliding queued IDs using their recorded hosts", async () => {
   const controller = controllerFor(client!);
   controller.cancelWorkload = vi.fn(async () => {});
@@ -249,6 +316,29 @@ it.each([
   expect(rpc).toHaveBeenCalledTimes(1);
   expect(rpc).toHaveBeenCalledWith({ action, source_id: "original", request_id: "saved" });
   expect(useHandoffRules.getState().rules).toEqual({});
+});
+
+it("인계 예약 100건의 원본 이름을 표시할 때 터미널 목록을 한 번만 순회한다", () => {
+  const panes: Record<string, PaneMeta> = {};
+  const rules: ReturnType<typeof useHandoffRules.getState>["rules"] = {};
+  for (let i = 0; i < 100; i++) {
+    const sessionId = `session-${i}`;
+    panes[sessionId] = {
+      leafId: sessionId, viewId: `view-${i}`, sessionId, workloadId: null, title: `shell ${i}`,
+      cwd: "/work", phase: "live", error: null, usage: null, flowBlocked: false,
+    };
+    rules[sessionId] = { source_id: sessionId, request_id: `req-${i}`, provider: "kimi", status: "review" };
+  }
+  let scans = 0;
+  useWorkbenchStore.setState({ panes: new Proxy(panes, {
+    ownKeys(target) { scans++; return Reflect.ownKeys(target); },
+  }) });
+  useHandoffRules.setState({ rules });
+  render();
+  const entries = container!.querySelectorAll(".queue-entry");
+  expect(entries).toHaveLength(100);
+  expect(entries[99].textContent).toContain("shell 99 (session-99)");
+  expect(scans).toBe(1);
 });
 
 it("같은 폴더와 AI의 예약도 원본 터미널별로 구분하고 동작 이름에 표시한다", async () => {
@@ -356,12 +446,19 @@ it("passes each row's host to guard actions when workload IDs collide", async ()
   expect(controller.resumeWorkload).toHaveBeenCalledWith("shared", "remote");
 });
 
-it("작업 종료는 한 번 더 눌러야 보내고, 잠시 두면 원래대로 돌아간다", async () => {
+it.each(["성공", "실패"])("작업 종료 요청은 중복을 막고 %s 응답 후 대기 상태를 해제한다", async outcome => {
   // 예전에는 "일시정지" 옆 "작업 종료 후 닫기"를 한 번 누르면 실행 중인 터미널이 바로 끝났다.
   vi.useFakeTimers();
   try {
-    const controller = controllerFor(client!);
-    controller.cancelWorkload = vi.fn(async () => {});
+    const controller = new SessionController({
+      client: client!, platform: "darwin", registry: new TerminalRegistry({ createTerminal: vi.fn() }),
+    });
+    const toast = vi.spyOn(controller, "toast").mockImplementation(() => {});
+    vi.spyOn(controller, "cancelWorkload");
+    let finish!: () => void;
+    const cancel = vi.spyOn(client!, "workloadCancel").mockImplementation(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "성공" ? resolve({ state: "STOPPING" }) : reject(new Error("cancel failed"));
+    }));
     useWorkbenchStore.setState({ workloads: [{
       workload_id: "build", session_id: "session", title: "build project", cwd: "/work", program: "make",
       mode: "managed", state: "RUNNING", priority: 1, cpu_slots: 1,
@@ -383,7 +480,18 @@ it("작업 종료는 한 번 더 눌러야 보내고, 잠시 두면 원래대로
     await act(async () => { terminate().click(); });
     expect(controller.cancelWorkload).toHaveBeenCalledTimes(1);
     expect(controller.cancelWorkload).toHaveBeenCalledWith("build", "local", "RUNNING");
+    await act(async () => { terminate().click(); });
+    await act(async () => { terminate().click(); });
+    expect(controller.cancelWorkload).toHaveBeenCalledTimes(1);
+    expect(terminate().disabled).toBe(true);
+    expect(terminate().textContent).toBe(t("queue.terminatePending"));
+    expect(terminate().getAttribute("aria-label")).toContain(t("queue.terminatePending"));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); });
+    expect(toast).toHaveBeenCalledTimes(outcome === "실패" ? 1 : 0);
+    expect(terminate().disabled).toBe(false);
     expect(terminate().textContent).toBe(t("queue.terminate"));
+    expect(terminate().getAttribute("aria-label")).toContain(t("queue.terminate"));
   } finally {
     vi.useRealTimers();
   }

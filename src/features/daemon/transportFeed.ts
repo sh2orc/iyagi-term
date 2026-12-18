@@ -5,7 +5,12 @@
  * `transportStatus()` 결과를 여기에 알리고, mission 화면 등은 따로 폴링하지 않고
  * 이 소식을 구독한다 — 같은 브리지 상태를 두 타이머가 따로 읽지 않게. 창이 숨은
  * 동안은 제어기가 점검을 늦추므로 구독자도 함께 느려진다.
+ *
+ * 예외 하나: 앱 업데이트 뒤 옛 데몬에 처음 붙은 안내(outdatedDaemonNotice)는 구독자로
+ * 묶으면 그 모듈이 이 파일을 다시 가져와 순환이 되므로, publish가 직접 부른다.
  */
+
+import { noticeOutdatedDaemon } from "./outdatedDaemonNotice";
 
 export interface TransportObservation {
   /** 제어·데이터 연결이 모두 살아 있는가. */
@@ -22,6 +27,7 @@ let last: TransportObservation | null = null;
 /** 새 관찰을 알린다(제어기 전용). */
 export function publishTransportStatus(observation: TransportObservation): void {
   last = observation;
+  if (observation.connected) noticeOutdatedDaemon();
   for (const listener of Array.from(listeners)) {
     try {
       listener(observation);

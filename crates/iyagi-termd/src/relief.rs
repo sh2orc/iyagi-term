@@ -384,6 +384,7 @@ impl ReliefController {
             if exempt.contains(workload.session_id.as_str())
                 && record.relief.is_yielded()
                 && !record.manual_yield
+                && !record.unsupported
                 && !record.backing_off(now_ms)
             {
                 ops.push(ReliefOp::Restore {
@@ -459,7 +460,7 @@ impl ReliefController {
                 .filter(|w| !planned.contains(w.workload_id.as_str()))
                 .filter_map(|w| {
                     let record = self.records.get(&w.workload_id)?;
-                    if record.manual_yield || record.backing_off(now_ms) {
+                    if record.manual_yield || record.unsupported || record.backing_off(now_ms) {
                         return None;
                     }
                     let since = record.since_ms()?;
@@ -1608,6 +1609,39 @@ mod tests {
             true,
         );
         assert_eq!(restored_ids(&ops), vec![recent.workload_id.as_str()]);
+    }
+
+    #[test]
+    fn unsupported_restore_does_not_block_other_workloads() {
+        let mut c = controller(true);
+        let live = [running(), running()];
+        let ops = plan_no_hog(&mut c, 0, PressureLevel::Critical, &[], &live, true);
+        settle(&mut c, &ops, 0);
+
+        let first = plan_no_hog(&mut c, 1_000, PressureLevel::Normal, &[], &live, true);
+        assert_eq!(first.len(), 1);
+        let blocked = first[0].workload_id();
+        let other = live.iter().find(|w| &w.workload_id != blocked).unwrap();
+        let error = Err(io::Error::from(io::ErrorKind::Unsupported));
+        assert!(!c.record(&first[0], &error, 1_000));
+        assert!(c.is_unsupported(blocked));
+
+        let now = 1_000 + INTERVAL;
+        let next = plan_no_hog(&mut c, now, PressureLevel::Normal, &[], &live, true);
+        assert_eq!(restored_ids(&next), vec![other.workload_id.as_str()]);
+        settle(&mut c, &next, now);
+        assert_eq!(c.view(&other.workload_id).0, ReliefState::None);
+        assert!(c.view(blocked).0.is_yielded());
+        let focused = live.iter().find(|w| &w.workload_id == blocked).unwrap();
+        assert!(plan_no_hog(
+            &mut c,
+            now + INTERVAL,
+            PressureLevel::Normal,
+            std::slice::from_ref(&focused.session_id),
+            &live,
+            true,
+        )
+        .is_empty());
     }
 
     /// 종료 경로가 시작되면 새 양보를 내지 않는다.

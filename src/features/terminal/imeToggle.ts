@@ -106,7 +106,7 @@ export function createImeToggle(deps: ImeToggleDeps): ImeToggle {
         return null;
       })
       .finally(() => {
-        refreshing = null;
+        if (revision === toggleRevision) refreshing = null;
       });
     return refreshing;
   };
@@ -145,6 +145,8 @@ export function createImeToggle(deps: ImeToggleDeps): ImeToggle {
       .invoke<ImeState>("ime_toggle")
       .then((state) => {
         toggleRevision += 1;
+        // 전환 뒤 열린 창은 무효가 된 이전 조회에 합류하지 않는다.
+        refreshing = null;
         available = state.available;
         family = state.family;
         report(state);

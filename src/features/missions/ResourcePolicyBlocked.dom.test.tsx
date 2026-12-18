@@ -4,10 +4,11 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useI18nStore, t } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RESOURCE_POLICY_BLOCKED } from "./bindingSupport";
 import { RunDetail } from "./RunDetail";
 import { TeamList } from "./TeamList";
-import { compatibleBinding, fakeMission, fakeTask, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
+import { click, compatibleBinding, fakeMission, fakeTask, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
 
 const MISSION_ID = "mission-resource-policy";
 /** 기능 미검증 안내에만 있는 흔적. */
@@ -28,22 +29,29 @@ it.each(["ko", "en"] as const)("%s 실행 상세: 정책 차단은 연결 다시
   const task = fakeTask(MISSION_ID, "blocked", {
     blocked_code: RESOURCE_POLICY_BLOCKED,
     binding_id: binding.id,
+    attempt_count: 0,
     active_run_id: null,
   });
   seedStore({ missions: [mission], tasks: [task] });
   client.bindingList = vi.fn(async () => ({ bindings: [binding] }));
+  const previous = useWorkbenchStore.getState();
   const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="exec" onDetailTabChange={() => {}} />);
   try {
+    expect(ui.container.querySelector("[data-testid=activity-empty]")?.textContent).toBe(t("missions.detail.activityNoRun"));
     const notice = ui.container.querySelector("[data-testid=capability-notice]");
     expect(notice, "the waiting notice is shown").not.toBeNull();
     expect(notice!.textContent).toContain(t("missions.notice.resourcePolicyWaiting"));
     expect(notice!.textContent).toContain(t("missions.compatibility.resourcePolicyWaiting"));
     expect(notice!.textContent).not.toContain(t("missions.compatibility.waiting"));
     expect(notice!.textContent).not.toContain(INSTALLATION_ADVICE[language]);
-    expect(notice!.querySelector("[data-testid=capability-open-settings]")).not.toBeNull();
-    expect(notice!.querySelector("[data-testid=capability-change-model]")).not.toBeNull();
+    const actions = notice!.querySelector('[role="group"]');
+    expect(actions?.getAttribute("aria-labelledby")).toBe(notice!.querySelector("[data-testid=capability-notice-line]")!.id);
+    expect(actions!.querySelector("[data-testid=capability-change-model]")).not.toBeNull();
+    click(actions!.querySelector("[data-testid=capability-open-settings]"));
+    expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "missions" });
   } finally {
     ui.unmount();
+    useWorkbenchStore.setState(previous);
   }
 });
 

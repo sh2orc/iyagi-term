@@ -135,6 +135,29 @@ async function pressRetry() {
 }
 
 describe("이 터미널만 다시 시도와 목록 갱신의 경합", () => {
+  it("재시도 응답을 잃으면 목록을 확인할 때까지 이전 실패의 재시도 안내를 보이지 않는다", async () => {
+    const listed = rule([failed, idle]);
+    const { el, client, automationUpdate, retry } = await render(() => listed, () => listed);
+    const recovery = el.querySelector(".automation-recovery")!;
+    expect(recovery.textContent).toContain("재시도 옵션");
+    let finish!: () => void;
+    vi.mocked(client.automationList!).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ rules: [structuredClone(listed)], history: [] });
+    }));
+    automationUpdate.mockRejectedValueOnce(new Error("reply lost"));
+    await act(async () => { retry.click(); });
+    await settle();
+    expect(el.querySelector(".automation-phase")?.textContent).toBe(t("automation.target.retryUnconfirmed"));
+    expect(recovery.textContent).toContain(t("automation.target.retryUnconfirmed"));
+    expect(recovery.textContent).not.toMatch(/재시도 옵션|다음 시도 예상|자동 재시도 대기/);
+    expect(recovery.textContent).toContain("확인 방법 보기");
+    await act(async () => { finish(); });
+    await settle();
+    expect(recovery.textContent).not.toContain(t("automation.target.retryUnconfirmed"));
+    expect(recovery.textContent).toContain("재시도 옵션");
+    expect(automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
   it("접수 응답보다 먼저 '이미 작성 중' 목록이 와도 거절로 알리지 않는다 — 재시도 접수로 알리고 작성 중 상태를 지킨다", async () => {
     // 데몬의 다음 틱이 접수된 재시도를 가져갔다 — 느린 응답 사이에 그 목록이 먼저 반영된다.
     const { el, lands, reply } = await pressRetry();

@@ -14,9 +14,11 @@ export interface ShellProfileState {
   defaultProfileId: string | null;
   /** 사용자가 추가한 프로필(내장 프로필은 프로브가 제공). */
   custom: ShellProfile[];
-  setDefault: (id: string | null) => void;
+  /** 이번 선택을 기기에 저장했으면 true. */
+  setDefault: (id: string | null) => boolean;
+  hasUnsavedDefault: () => boolean;
   addCustom: (profile: ShellProfile) => boolean;
-  removeCustom: (id: string) => void;
+  removeCustom: (id: string) => boolean;
 }
 
 function isProfile(value: unknown): value is ShellProfile {
@@ -35,6 +37,10 @@ function isProfile(value: unknown): value is ShellProfile {
 export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">) {
   // 다른 창에서 바뀐 목록에 이번 편집만 적용한다. 이 어댑터의 읽기와 수화는 동기식이다.
   let lastRaw: string | null | undefined;
+  let lastWriteSucceeded = false;
+  let rollingBack = false;
+  // null은 기본 셸 해제도 저장해야 한다는 뜻이다. 실패 상태는 기기에 기록하지 않는다.
+  let unsavedDefault: string | null | undefined;
   function refreshBeforeEdit(): void {
     if (!storage) return;
     try {
@@ -49,9 +55,18 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
       (set, get) => ({
         defaultProfileId: null,
         custom: [],
+        hasUnsavedDefault: () => unsavedDefault === get().defaultProfileId,
         setDefault: (id) => {
+          const selected = get().custom.find(profile => profile.id === id);
           refreshBeforeEdit();
+          // 이름에서 만든 ID가 같아도 다른 창에서 실행 파일이나 인자를 바꿨을 수 있다.
+          if (selected) {
+            const current = get().custom.find(profile => profile.id === id);
+            if (!current || JSON.stringify(current) !== JSON.stringify(selected)) return false;
+          }
           set({ defaultProfileId: id });
+          if (!lastWriteSucceeded) unsavedDefault = id;
+          return lastWriteSucceeded;
         },
         addCustom: (profile) => {
           refreshBeforeEdit();
@@ -64,12 +79,23 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
           const selected = get().custom.find((profile) => profile.id === id);
           refreshBeforeEdit();
           // ID는 이름에서 만들어지므로 다른 창에서 같은 이름으로 교체했을 수 있다.
-          const current = get().custom.find((profile) => profile.id === id);
-          if (!selected || !current || JSON.stringify(selected) !== JSON.stringify(current)) return;
+          const { custom, defaultProfileId } = get();
+          const current = custom.find((profile) => profile.id === id);
+          if (!selected || !current || JSON.stringify(selected) !== JSON.stringify(current)) return false;
           set({
-            custom: get().custom.filter((p) => p.id !== id),
-            defaultProfileId: get().defaultProfileId === id ? null : get().defaultProfileId,
+            custom: custom.filter((p) => p.id !== id),
+            defaultProfileId: defaultProfileId === id ? null : defaultProfileId,
           });
+          if (lastWriteSucceeded) return true;
+          // 실패한 삭제를 메모리에서만 되돌린다. 다른 창의 변경을 다시 쓰지 않는다.
+          rollingBack = true;
+          try {
+            // 다른 창의 설정을 읽었어도 삭제 실패 안내가 가리키는 동일한 셸 객체를 복원한다.
+            set({ custom: custom.map(profile => profile === current ? selected : profile), defaultProfileId });
+          } finally {
+            rollingBack = false;
+          }
+          return false;
         },
       }),
       {
@@ -95,11 +121,15 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
           // setDefault/addCustom (the shell dialog closes without opening the terminal). Keep the choice
           // in memory for this run instead, as the preferences store does.
           setItem: (name, value) => {
+            if (rollingBack) return;
+            lastWriteSucceeded = false;
             try {
               if (!storage || storage.getItem(name) !== lastRaw) return;
               const raw = JSON.stringify(value);
               storage.setItem(name, raw);
               lastRaw = raw;
+              lastWriteSucceeded = true;
+              unsavedDefault = undefined;
             } catch {
               /* Storage may be full or disabled. */
             }

@@ -1,0 +1,24 @@
+/* pane 머리글의 로컬 호스트 칩("이 컴퓨터")은 통째로 보이거나 보이지 않는다.
+ *
+ * 칩은 제목과 같이 줄어들어(hosts.css의 .host-badge, 너비 40%까지) 제목이 길면 창이 넓어도 "이 컴…", "이…", "…"로
+ * 잘렸다 — 읽히는 정보는 없으면서 제목 폭만 썼다(1280×800의 2×3 분할에서 여섯 머리글 모두). 로컬 pane은 칩이
+ * 없어도 구분된다(원격 pane만 칩으로 표시한다). 그래서 좁은 머리글에서는 숨기고, 넓으면 줄어들지 않는다.
+ *
+ * 로컬 여부는 파일 끌어다 놓기 권한과 독립적으로 판정한다. */
+
+/* 칩의 너비 규칙은 머리글 너비를 기준으로 한다(컨테이너 쿼리). */
+.pane-header:has(> .host-badge) {
+  container-type: inline-size;
+}
+
+.terminal-pane[data-local-host] .pane-header > .host-badge {
+  flex-shrink: 0;
+}
+
+/* 한 줄에 pane 셋이 들어가는 배치까지(2×3 분할은 창 1610px까지). 거기서 칩을 통째로 지키면 제목이 60px 아래로
+   내려간다(1280×800에서 37px). */
+@container (max-width: 520px) {
+  .terminal-pane[data-local-host] .pane-header > .host-badge {
+    display: none;
+  }
+}

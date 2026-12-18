@@ -4,6 +4,24 @@ import { defaultSafety, validSafety, validDecision, safetyExplanation } from "./
 import type { TFunc } from "../schedule/scheduleText";
 import { maskReview, maskEntry } from "./auditMask";
 import { mockSafety } from "../daemon/mockSafety";
+import { captureDraft } from "./AutomationDraftReview";
+import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
+
+it("차단된 초안은 목록 복원 후 적용 대상으로 열지 않고 정상 초안은 유지한다", () => {
+  const policy = { base_url: "", model: "test", threshold: "always" as const, safety: { ...defaultSafety, low: "block" as const } };
+  const safety = mockSafety("pwd", policy, false, [], false);
+  expect(safety?.action).toBe("block");
+  const target = { session_id: "s", reason_code: "cli-draft", phase: "paused", fires: 0,
+    draft_id: "draft", draft_preview: "pwd" } as const;
+  const rule = { rule_id: "r", rule_revision: "1", status: "paused", targets: [
+    { ...target, safety }, { ...target, session_id: "other", draft_id: "other-draft" },
+  ] } as AutomationRuleSnapshot;
+  const restored = maskReview(rule);
+  expect(captureDraft(restored, "s")).toBeNull();
+  expect(restored.targets[0].reason_code).toBe("ai-policy-blocked");
+  expect(restored.targets[0].draft_preview).toBeUndefined();
+  expect(captureDraft(restored, "other")?.original).toBe("pwd");
+});
 
 it("rejects unsafe auto settings and fractional scores", () => {
   expect(validSafety({ ...defaultSafety, low: "auto", min_confidence: 70 })).toBe(true);

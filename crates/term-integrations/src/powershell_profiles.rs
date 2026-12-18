@@ -591,10 +591,11 @@ fn apply_with_host(
         main_model,
         minimax_model,
     );
+    // 기존 프로필을 읽을 수 없으면 이미 설치된 모델도 바꾸지 않는다.
+    let rc_text = read_text(rc)?.unwrap_or_default();
     if read_text(&script)?.as_deref() != Some(script_text.as_str()) {
         write_profile(&script, &script_text)?;
     }
-    let rc_text = read_text(rc)?.unwrap_or_default();
     let block = render_block(&script.display().to_string());
     let next = if replacing {
         move_block_to_end(&rc_text, &block)
@@ -760,6 +761,47 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_profile_keeps_installed_model_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let binary = data.path().join("iyagi-termd.exe");
+        let profile = root.path().join("profile.ps1");
+        let script = script_path(data.path(), ShellProfileTarget::PowerShell);
+        let apply_model = |model: &str| {
+            apply_with_host(
+                Some(root.path()),
+                data.path(),
+                Some(&binary),
+                model,
+                DEFAULT_MINIMAX_MODEL,
+                false,
+                Some(host(root.path())),
+                false,
+            )
+        };
+        apply_model(DEFAULT_MAIN_MODEL).unwrap();
+        let installed = std::fs::read(&script).unwrap();
+        let original = std::fs::read(&profile).unwrap();
+        let truncated_utf16 = [0xff, 0xfe, 0x41];
+        std::fs::write(&profile, truncated_utf16).unwrap();
+        let next = term_contracts::launch::ZAI_CLAUDE_MAIN_MODELS[1];
+        assert!(matches!(
+            apply_model(next),
+            Err(ShellProfilesError::Read(_))
+        ));
+        assert_eq!(std::fs::read(&profile).unwrap(), truncated_utf16);
+        assert!(
+            std::fs::read(&script).unwrap() == installed,
+            "model changed on failed apply"
+        );
+
+        std::fs::write(&profile, &original).unwrap();
+        assert!(apply_model(next).unwrap().up_to_date);
+        assert!(read_text(&script).unwrap().unwrap().contains(next));
+        assert_eq!(std::fs::read(&profile).unwrap(), original);
+    }
+
+    #[test]
     fn apply_and_remove_preserve_user_lines_and_utf16_profiles() {
         let root = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -769,7 +811,7 @@ mod tests {
         for unit in original.encode_utf16() {
             encoded.extend_from_slice(&unit.to_le_bytes());
         }
-        std::fs::write(&profile, encoded).unwrap();
+        std::fs::write(&profile, &encoded).unwrap();
         let binary = data.path().join("iyagi-termd.exe");
 
         let conflict = apply_with_host(
@@ -784,6 +826,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(conflict, ShellProfilesError::Conflict(_)));
+        assert_eq!(std::fs::read(&profile).unwrap(), encoded);
+        assert!(!script_path(data.path(), ShellProfileTarget::PowerShell).exists());
 
         let applied = apply_with_host(
             Some(root.path()),

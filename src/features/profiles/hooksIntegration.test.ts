@@ -111,6 +111,22 @@ describe("manualSnippet", () => {
 });
 
 describe("addedLines", () => {
+  it("연동 미리보기에 다른 설정값과 관리 대상 밖의 훅을 추가 항목으로 표시하지 않는다", () => {
+    const command = "iyagi-termd hook --agent codex";
+    const proposed = JSON.stringify({
+      label: "Stop",
+      env: { SessionStart: "existing", NOTE: "iyagi-termd hook" },
+      hooks: {
+        PreToolUse: [{ hooks: [{ type: "command", command: "iyagi-termd hook" }] }],
+        Stop: [{ hooks: [{ type: "command", command }] }],
+      },
+    }, null, 2);
+    const lines = addedLines("codex", proposed);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('"Stop":');
+    expect(lines[1]).toContain(command);
+  });
+
   it("proposed가 없으면 빈 배열", () => {
     expect(addedLines("claude", null)).toEqual([]);
   });

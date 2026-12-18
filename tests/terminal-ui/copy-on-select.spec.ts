@@ -50,6 +50,24 @@ test("켜면 마우스로 고른 글을 뗄 때 복사하고, 찾기·오른쪽 
     expect(await copied(page)).toContain("alpha-word");
   }).toPass();
 
+  // 출력 오른쪽의 빈 셀만 선택해도 직전에 복사한 단어가 지워지지 않는다.
+  const afterWord = await copied(page);
+  await page.mouse.move(box.x + box.width * 0.6, firstCell.y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.8, firstCell.y, { steps: 4 });
+  await page.mouse.up();
+  expect(await copied(page)).toEqual(afterWord);
+
+  // 왼쪽 버튼으로 선택한 채 휠 버튼을 눌렀다 떼도 왼쪽 버튼을 놓을 때만 복사한다.
+  await page.mouse.move(firstCell.x, firstCell.y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 240, firstCell.y, { steps: 4 });
+  await page.mouse.down({ button: "middle" });
+  await page.mouse.up({ button: "middle" });
+  expect(await copied(page)).toEqual(afterWord);
+  await page.mouse.up();
+  expect(await copied(page)).toEqual([...afterWord, "alpha-word beta gamma"]);
+
   // 끌다가 터미널 밖(아래 상태 줄)에서 떼도 복사한다.
   const before = (await copied(page)).length;
   await page.mouse.move(firstCell.x, firstCell.y);
@@ -100,4 +118,33 @@ test("웹뷰가 클립보드 쓰기를 거절하면 토스트로 알리고 지�
     await expect(toast).toBeVisible({ timeout: 500 });
   }).toPass();
   await expect(toast).toHaveText(`선택한 글을 복사하지 못했습니다(누른 채 5초가 넘으면 웹뷰가 클립보드를 막습니다). 선택은 남아 있으니 ${darwin ? "⌘C" : "Ctrl+Shift+C"}로 복사하세요.`);
+});
+
+test("창 높이를 줄여도 키보드로 선택한 한 줄의 텍스트를 그대로 복사한다", async ({ page }) => {
+  await prepare(page);
+  const input = page.locator('.pane-body[data-phase="live"] .xterm-helper-textarea:not(.terminal-zoom-preview *)');
+  await expect(input).toBeFocused();
+  await page.evaluate(() => {
+    (window as unknown as CopiedWindow).__copied = [];
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      configurable: true,
+      value: async (text: string) => { (window as unknown as CopiedWindow).__copied.push(text); },
+    });
+  });
+  const darwin = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  await page.keyboard.type("copytest");
+  await page.keyboard.press(darwin ? "Meta+f" : "Control+Shift+f");
+  await expect(page.locator(".search-dialog .palette-input")).toBeFocused();
+  await page.keyboard.type("copytest");
+  await page.keyboard.press("Enter");
+  await expect(page.locator('.search-dialog [role="status"]')).toHaveText("1개 중 1번째");
+  await page.keyboard.press("Escape");
+  await expect(input).toBeFocused();
+  const height = () => page.locator(".terminal-pane .xterm-screen:not(.terminal-zoom-preview *)").first().evaluate(el => el.clientHeight);
+  const initial = await height();
+  await page.setViewportSize({ width: 1200, height: 540 });
+  await expect.poll(height).toBeLessThan(initial);
+  await expect(input).toBeFocused();
+  await page.keyboard.press(darwin ? "Meta+c" : "Control+Shift+c");
+  await expect.poll(() => copied(page), { timeout: 2000 }).toEqual(["copytest"]);
 });

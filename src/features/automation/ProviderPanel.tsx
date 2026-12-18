@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { shallow } from "zustand/shallow";
 import type { AutomationProviderMetrics as Metrics } from "../../generated/AutomationProviderMetrics";
 import type { AutomationProviderOutcome as Outcome } from "../../generated/AutomationProviderOutcome";
 import type { AutomationProviderReport as Report } from "../../generated/AutomationProviderReport";
@@ -20,7 +21,7 @@ function Provider({ row }: { row: Metrics }) {
   const until = number(row.open_until_ms ?? 0);
   const open = until > Date.now();
   const label = typeof row.label === "string" && !/[@?#\r\n]/.test(row.label) ? auditText(row.label) : "[redacted]";
-  const state = open ? "circuit_open" : until ? "probe" : row.in_flight ? "busy" : row.last_outcome;
+  const state = open ? "circuit_open" : row.in_flight ? "busy" : until ? "probe" : row.last_outcome;
   const noData = t("automation.quality.noData");
   const count = number(row.requests);
   const values = {
@@ -59,12 +60,23 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
     try {
       const report = await client.automationProviders(request);
       if (sequence.current === id) {
-        setView({ client, report });
+        setView(previous => {
+          // 폴링 응답의 통계만 바뀌면 펼쳐 둔 요청 기록은 그대로 사용한다.
+          const recent = previous?.client === client ? previous.report?.recent : undefined;
+          if (recent && recent.length === report.recent.length &&
+              recent.every((event, index) => shallow(event, report.recent[index]))) {
+            return { client, report: { ...report, recent } };
+          }
+          return { client, report };
+        });
         onPause(report.paused, report.revision);
       }
     } catch (cause) {
       const conflict = cause instanceof RpcClientError && cause.details?.reason_code === "provider_conflict";
-      if (sequence.current === id) setView({ client, error: true, conflict });
+      if (sequence.current === id) setView(previous => ({
+        client, error: true, conflict,
+        report: request.action === "read" && previous?.client === client ? previous.report : undefined,
+      }));
     } finally {
       if (sequence.current === id) {
         pending.current = false;
@@ -84,20 +96,43 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
     };
   }, [load, onPause]);
   const current = view?.client === client ? view : undefined;
-  const report = current?.report;
+  // 조회 실패 시 요청 기록은 유지하되 이전 상태로 일시정지·재개하지 않는다.
+  const report = current?.error ? undefined : current?.report;
+  const recent = current?.report?.recent;
+  const canTrace = Boolean(trace);
+  const traceRef = useRef(trace);
+  useLayoutEffect(() => { traceRef.current = trace; }, [trace]);
+  const history = useMemo(() => open && recent && (
+    <ol role="list" tabIndex={recent.length ? 0 : -1} aria-label={t("automation.provider.history")}>
+      {recent.slice(0, 100).map((event, i) => <li key={i}>
+        <strong>{t(outcomeKey(event.outcome))}</strong> · {new Date(number(event.at_ms)).toLocaleString(language)}
+        {event.provider_id && <>
+          <div>{t(event.fallback ? "automation.provider.secondary" : "automation.provider.primary")}
+            {" · "}{providerId(event.provider_id)} · #{number(event.attempt)} · {number(event.elapsed_ms)} ms</div>
+          {uuid.test(event.request_id) && <div>{t("automation.provider.id")} <code>{event.request_id}</code></div>}
+        </>}
+        {uuid.test(event.correlation_id) && <div>{t("automation.ops.id")} <code>{event.correlation_id}</code></div>}
+        {canTrace && event.provider_id && uuid.test(event.correlation_id) && <button type="button"
+          aria-label={t("automation.ops.trace") + " · " + event.correlation_id}
+          onClick={() => traceRef.current?.(event.correlation_id)}>{t("automation.ops.trace")}</button>}
+      </li>)}
+    </ol>
+  ), [open, recent, language, t, canTrace]);
   return <section className="automation-providers" aria-label={t("automation.provider.title")}>
     <div className="provider-controls">
-      <span aria-live="polite" aria-atomic="true">
-        {report ? t(report.paused ? "automation.provider.paused" : "automation.provider.running")
-          : !current?.error && t("automation.ops.loading")}
+      <span aria-live="polite" aria-atomic="true" aria-busy={busy}>
+        {report ? <>
+          {t(report.paused ? "automation.provider.paused" : "automation.provider.running")}
+          {busy && <> · {t("automation.provider.busy")}</>}
+        </> : !current?.error && t("automation.ops.loading")}
       </span>
       <button type="button" onKeyDown={e => { if (e.repeat && e.key === "Enter") e.preventDefault(); }}
-        aria-disabled={busy || !report} aria-describedby="provider-control-hint"
+        aria-disabled={busy || !report} aria-busy={busy} aria-describedby="provider-control-hint"
         onClick={() => report && void load({ action: report.paused ? "resume" : "pause", revision: report.revision })}>
         {t(report?.paused ? "automation.provider.resume" : "automation.provider.pause")}
       </button>
     </div>
-    <p id="provider-control-hint">{t("automation.provider.hint")}</p>
+    <p id="provider-control-hint">{t(report?.paused ? "automation.provider.resumeHint" : "automation.provider.hint")}</p>
     {current?.error && <p id="provider-status-error" role="alert">{t(current.conflict ? "automation.provider.conflict" : "automation.provider.error")}</p>}
     <button type="button" aria-disabled={busy} aria-describedby={current?.error ? "provider-status-error" : undefined}
       onClick={() => void load({ action: "read" })}>
@@ -109,21 +144,10 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
         <p>{t("automation.provider.policy")}</p>
         {!report.providers.length && <p>{t("automation.provider.empty")}</p>}
         {report.providers.map(row => <Provider key={row.provider_id} row={row} />)}
+      </>}
+      {open && recent && <>
         <h3>{t("automation.provider.history")}</h3>
-        <ol role="list" tabIndex={0} aria-label={t("automation.provider.history")}>
-          {report.recent.slice(0, 100).map((event, i) => <li key={i}>
-            <strong>{t(outcomeKey(event.outcome))}</strong> · {new Date(number(event.at_ms)).toLocaleString(language)}
-            {event.provider_id && <>
-              <div>{t(event.fallback ? "automation.provider.secondary" : "automation.provider.primary")}
-                {" · "}{providerId(event.provider_id)} · #{number(event.attempt)} · {number(event.elapsed_ms)} ms</div>
-              {uuid.test(event.request_id) && <div>{t("automation.provider.id")} <code>{event.request_id}</code></div>}
-            </>}
-            {uuid.test(event.correlation_id) && <div>{t("automation.ops.id")} <code>{event.correlation_id}</code></div>}
-            {trace && event.provider_id && uuid.test(event.correlation_id) && <button type="button"
-              aria-label={t("automation.ops.trace") + " · " + event.correlation_id}
-              onClick={() => trace(event.correlation_id)}>{t("automation.ops.trace")}</button>}
-          </li>)}
-        </ol>
+        {history}
       </>}
     </details>
   </section>;

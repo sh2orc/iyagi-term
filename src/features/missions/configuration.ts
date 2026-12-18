@@ -2,6 +2,8 @@ import type { Binding } from "../../generated/Binding";
 import type { Policy } from "../../generated/Policy";
 import type { Role } from "../../generated/Role";
 import type { RuntimeKind } from "../../generated/RuntimeKind";
+import type { TeamTemplate } from "../../generated/TeamTemplate";
+import { bindingSupportsRole, isExperimentalBinding, roleTaskKind } from "./bindingSupport";
 import defaults from "../../../docs/orchestration/defaults.json";
 import { newRequestId } from "./viewUtils";
 
@@ -34,6 +36,35 @@ export function requiredMissionRoles(requireReview: boolean, teamRoles: readonly
   return roles;
 }
 
+/** 리뷰어가 연결되어 있고 팀 정책이 독립 리뷰를 요구할 때 기본으로 리뷰를 포함한다. */
+export function teamRequiresReview(template: TeamTemplate): boolean {
+  return template.policy.require_independent_review !== false &&
+    template.role_bindings.some(entry => entry.role === "reviewer");
+}
+
+export function findReadyTeam(templates: TeamTemplate[], bindings: Binding[], preferredId?: string | null) {
+  const ready = (team: TeamTemplate) =>
+    checkTeamRoles(team, bindings, teamRequiresReview(team)).missing.length === 0;
+  const preferred = preferredId ? templates.find(team => team.id === preferredId) : undefined;
+  return preferred && ready(preferred) ? preferred : templates.find(ready);
+}
+
+/** 시작 안내와 작성 패널은 같은 필수 역할과 기본 연결을 검사한다. */
+export function checkTeamRoles(template: TeamTemplate | null, bindings: Binding[] | null, requireReview: boolean) {
+  const missing: Role[] = [];
+  let experimental = false;
+  if (!template || !bindings) return { missing, experimental };
+  const configured = new Map(bindings.map(binding => [binding.id, binding]));
+  const roles = template.role_bindings.map(entry => entry.role);
+  for (const role of requiredMissionRoles(requireReview, roles)) {
+    const entry = template.role_bindings.find(candidate => candidate.role === role);
+    const model = entry && configured.get(entry.primary_binding_id);
+    if (!model || !bindingSupportsRole(model, role)) missing.push(role);
+    else if (isExperimentalBinding(model, roleTaskKind(role))) experimental = true;
+  }
+  return { missing, experimental };
+}
+
 /**
  * 리뷰 포함/생략을 정책에 반영한다(계약 B). 생략이면 독립 리뷰를 끄고 허용 역할에서
  * reviewer를 뺀다 — 역할 연결에서 reviewer를 빼는 일은 missionRoleBindings가 맡는다.
@@ -56,7 +87,7 @@ export function defaultResourcePolicy(): Binding["resource_policy"] {
 export function newBinding(runtime: RuntimeKind = "codex"): Binding {
   const unknown = { supported: false, reason_code: "not_checked" };
   return { id: newRequestId(), revision: "0", label: "", runtime, program: "", runtime_version: null, experimental_version: null, local_evidence: null,
-    provider_id: runtime === "claude" ? "anthropic" : "openai", model_id: "", effort: null, auth_route: runtime === "opencode" ? "api_key" : "subscription",
+    provider_id: runtime === "claude" ? "anthropic" : runtime === "gemini" ? "google" : "openai", model_id: "", effort: null, auth_route: runtime === "opencode" ? "api_key" : "subscription",
     credential_ref: null, endpoint_ref: null, checked_at: null, enabled: true, estimated_run_cost_usd_micros: null,
     resource_policy: defaultResourcePolicy(),
     capabilities: { structured_result: unknown, events: unknown, cancel: unknown, resume: unknown, steer: unknown, approval_reply: unknown,
@@ -88,7 +119,8 @@ export { parseCommandArgs } from "../app/commandArgs";
 export function dollarsToMicros(text: string): string | null {
   if (!text.trim()) return null;
   // A leading $ is how people write a USD amount; the field is labelled USD anyway.
-  const match=/^\$?\s*(\d+)(?:\.(\d{1,6}))?$/.exec(text.trim());
+  const amount = text.trim().replace(/^\$\s*/, "");
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(amount.startsWith(".") ? "0" + amount : amount);
   if (!match) throw new Error("invalid_cost");
   const value=BigInt(match[1])*1_000_000n+BigInt((match[2] ?? "").padEnd(6,"0"));
   if (value<=0n || value>9_223_372_036_854_775_807n) throw new Error("invalid_cost");

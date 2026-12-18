@@ -323,6 +323,7 @@ fn launch_inner(
                             );
                             return Err(ExecError::StopStranded {
                                 exec_id: base.id.clone(),
+                                streams_pending: false,
                                 empty_errors,
                                 force_errors,
                             });

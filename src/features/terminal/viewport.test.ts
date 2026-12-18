@@ -12,6 +12,33 @@ function fixture(viewportY = 40) {
 }
 
 describe("preserveViewport", () => {
+  it("resumes following output when a taller pane makes all scrollback visible", async () => {
+    const terminal = new Terminal({ cols: 80, rows: 5, scrollback: 100, allowProposedApi: true });
+    const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+    try {
+      await write("line\r\n".repeat(8));
+      const buffer = terminal.buffer.active;
+      expect(buffer.viewportY).toBe(buffer.baseY);
+      terminal.scrollToTop();
+      await write("more\r\n");
+      expect(buffer.viewportY).toBe(0);
+      expect(buffer.baseY).toBeGreaterThan(0);
+
+      preserveViewport(terminal, () => terminal.resize(80, 8));
+      await write("still reading\r\n");
+      expect(buffer.viewportY).toBe(0);
+      expect(buffer.baseY).toBeGreaterThan(0);
+
+      preserveViewport(terminal, () => terminal.resize(80, 11));
+      expect(buffer.baseY).toBe(0);
+      await write("latest\r\n");
+      expect(buffer.baseY).toBe(1);
+      expect(buffer.viewportY).toBe(buffer.baseY);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
   it("keeps the last wide character in view when wrapped rows merge", async () => {
     const terminal = new Terminal({ cols: 81, rows: 5, scrollback: 100, allowProposedApi: true });
     try {

@@ -9,6 +9,7 @@ import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import { startScheduleSync, useScheduleStore } from "./scheduleStore";
 import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { t } from "../../i18n";
 
 function command(overrides: Partial<ScheduledCommand> = {}): ScheduledCommand {
   return {
@@ -232,6 +233,47 @@ describe("예약 페이지 이동", () => {
     expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first-updated" }], pageCursor: "" });
   });
 
+  it("끝쪽 예약이 사라지면 비어 있는 페이지를 건너뛰고 가장 가까운 이전 목록을 표시한다", async () => {
+    const empty = { items: [], nextCursor: null, paginationSupported: true };
+    const remaining = command({ schedule_id: "remaining" });
+    const scheduleListPage = vi.fn(async ({ cursor }: { cursor?: string | null } = {}) =>
+      cursor === "second" ? { ...empty, items: [remaining] } : empty);
+    const client = { scheduleList: vi.fn(), scheduleListPage };
+    useScheduleStore.setState({
+      items: [command()], pageCursor: "fourth", previousCursors: ["", "second", "third"], paginationSupported: true,
+    });
+    await useScheduleStore.getState().refresh(client);
+    expect(scheduleListPage.mock.calls.map(([params]) => params?.cursor)).toEqual(["fourth", "third", "second"]);
+    expect(useScheduleStore.getState()).toMatchObject({
+      items: [remaining], pageCursor: "second", previousCursors: [""], nextCursor: null, pageLoading: false,
+    });
+    await useScheduleStore.getState().previousPage(client);
+    expect(useScheduleStore.getState()).toMatchObject({ items: [], pageCursor: "", previousCursors: [] });
+  });
+
+  it("빈 페이지에서 돌아가는 중 첫 페이지를 선택하면 늦은 응답이 선택을 덮지 않는다", async () => {
+    const empty = { items: [], nextCursor: null, paginationSupported: true };
+    let finish!: (page: ScheduleListPage) => void;
+    const delayed = new Promise<ScheduleListPage>(resolve => { finish = resolve; });
+    const client = {
+      scheduleList: vi.fn(),
+      scheduleListPage: vi.fn(async ({ cursor }: { cursor?: string | null } = {}) => {
+        if (cursor === "third") return empty;
+        if (cursor === "second") return delayed;
+        return { ...empty, items: [command({ schedule_id: "first" })] };
+      }),
+    };
+    useScheduleStore.setState({ pageCursor: "third", previousCursors: ["", "second"], paginationSupported: true });
+    const store = useScheduleStore.getState();
+    const pending = store.refresh(client);
+    await Promise.resolve();
+    expect(client.scheduleListPage).toHaveBeenLastCalledWith({ cursor: "second" });
+    await store.firstPage(client);
+    finish({ ...empty, items: [command({ schedule_id: "old" })] });
+    await pending;
+    expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first" }], pageCursor: "", previousCursors: [] });
+  });
+
   it("다음·이전 페이지를 이동하고 실패한 요청은 현재 항목을 보존한다", async () => {
     const first = command({ schedule_id: "first" });
     const second = command({ schedule_id: "second" });
@@ -335,6 +377,42 @@ describe("startScheduleSync", () => {
       stop();
     }
     expect(harness.disposed()).toBe(true);
+  });
+
+  it.each([
+    [undefined, "schedule.toast.failed"],
+    ["delivery-unconfirmed", "schedule.toast.unconfirmed"],
+  ] as const)("토스트가 사라져도 알림 제목에서 예약 실패와 전송 확인 불가를 구별한다 (%s)", (reason, key) => {
+    const harness = listenerCollector();
+    const stop = startScheduleSync(harness.client);
+    try {
+      harness.emit(firedEvent("failed", reason));
+      const summary = t(key, { command: "cargo test" });
+      expect(useWorkbenchStore.getState().toast).toBe(summary);
+      useWorkbenchStore.getState().setToast(null);
+      expect(useNotificationStore.getState().items[0].title).toBe(summary);
+    } finally {
+      stop();
+    }
+  });
+
+  it("입력 줄에 남은 명령은 중복 이벤트가 와도 토스트와 알림에 한 번씩 경고한다", async () => {
+    const harness = listenerCollector();
+    const stop = startScheduleSync(harness.client);
+    try {
+      const event = firedEvent("failed", "left-unsent");
+      harness.emit(event);
+      harness.emit(event);
+      await Promise.resolve();
+      const reason = t("automation.reason.left-unsent");
+      expect(useNotificationStore.getState().items).toMatchObject([{ detail: reason }]);
+      const { toast, toastCount } = useWorkbenchStore.getState();
+      expect(toast).toContain("cargo test");
+      expect(toast).toContain(reason);
+      expect(toastCount).toBe(1);
+    } finally {
+      stop();
+    }
   });
 
   it("같은 예약·같은 결과는 알림에 두 번 쌓이지 않는다(멱등 키)", async () => {

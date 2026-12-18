@@ -6,7 +6,7 @@
  * 데몬이 한 줄 설명을 남긴 AI 실패(끝난 대상·지금 작성 중인 대상은 제외).
  */
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
-import type { AutomationTargetState } from "../../generated/AutomationTargetState";
+import { scheduledQuotaRetryAt, targetFailure } from "./automationSpec";
 
 /** 데몬(writer.rs)이 AI 실패에 남기는 한 줄. 모르는 문구는 원문 그대로 보여 줄 수 있게 unknown. */
 export type AutomationFailureCause =
@@ -71,18 +71,13 @@ export function automationFailureCauseText(cause: AutomationFailureCause, langua
 export interface AutomationLoopStatus {
   /** 데몬이 설명을 남긴 AI 실패가 있는 대상 수(끝난 규칙 제외). */
   failures: number;
-  /** 실패한 대상 가운데 가장 이른 자동 재시도 시각. 사람이 풀어야 하면 null. */
+  /** 사용량 한도 복구를 포함한 가장 이른 자동 재시도 시각. */
   retryAtMs: number | null;
   /** 첫 실패의 원인. */
   cause: AutomationFailureCause;
   /** 실행 중인 AI 작성 규칙 가운데 남은 호출이 가장 적은 값. 예산이 없으면 null. */
   budgetRemaining: number | null;
   budgetLimit: number | null;
-}
-
-/** 실패 판정 — automationSpec.ts의 targetFailure와 같은 정의. */
-function failed(target: AutomationTargetState): boolean {
-  return target.phase !== "done" && !target.in_flight && target.detail != null && target.detail !== "";
 }
 
 export function automationLoopStatus(rules: readonly AutomationRuleSnapshot[], nowMs: number): AutomationLoopStatus {
@@ -92,11 +87,15 @@ export function automationLoopStatus(rules: readonly AutomationRuleSnapshot[], n
   for (const rule of rules) {
     if (rule.status === "ended") continue;
     for (const target of rule.targets) {
-      if (!failed(target)) continue;
-      if (status.cause === "unknown") status.cause = automationFailureCause(target.detail);
-      status.failures += 1;
-      // 자동 재시도는 실행 중인 규칙이 다시 보낼 수 있는 대상에만 있다(보류·멈춤은 사람이 풀어야 한다).
-      const next = rule.status === "active" && target.phase === "watching" ? target.next_fire_at_ms ?? null : null;
+      const failure = targetFailure(target);
+      if (failure) {
+        if (status.cause === "unknown") status.cause = automationFailureCause(failure.detail);
+        status.failures += 1;
+      }
+      if (rule.status !== "active" || target.in_flight) continue;
+      // 한도 복구 예약은 실패 설명 없이도 대상에 남는다.
+      const next = scheduledQuotaRetryAt(target)
+        ?? (failure && target.phase === "watching" ? target.next_fire_at_ms ?? null : null);
       if (next !== null && next > nowMs && (status.retryAtMs === null || next < status.retryAtMs)) status.retryAtMs = next;
     }
     const budget = rule.status === "active" && rule.spec.writer ? rule.call_budget ?? null : null;

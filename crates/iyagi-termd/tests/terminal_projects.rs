@@ -142,6 +142,35 @@ fn reconnect_restart_and_atomic_recovery() {
 }
 
 #[test]
+fn interrupted_uploads_do_not_block_a_single_chunk_recovery_copy() {
+    let daemon = DaemonProc::spawn("project-recovery", None);
+    let (mut c, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut pending = json!({
+        "action":"write", "id":uuid_v4(), "name":"개발", "revision":null,
+        "offset":0, "complete":false, "data_b64":b64(&[b' '; 36000])
+    });
+    for _ in 0..4 {
+        pending["upload"] = json!(uuid_v4());
+        assert_eq!(
+            c.request(METHOD, pending.clone()).unwrap()["kind"],
+            "pending"
+        );
+    }
+    let mut extra = pending.clone();
+    extra["upload"] = json!(uuid_v4());
+    assert!(c.request(METHOD, extra).is_err());
+
+    let empty = br#"{"version":3,"tabs":[],"panes":{}}"#;
+    let copy = upload(&mut c, &uuid_v4(), &Value::Null, empty).unwrap();
+    assert_eq!(copy["kind"], "saved");
+    pending["complete"] = json!(true);
+    pending["data_b64"] = json!(b64(empty));
+    assert!(c.request(METHOD, pending.clone()).is_err());
+    pending["offset"] = json!(36000);
+    assert_eq!(c.request(METHOD, pending).unwrap()["kind"], "saved");
+}
+
+#[test]
 fn capacity_never_evicts_projects_or_terminates_a_running_shell() {
     let daemon = DaemonProc::spawn("project-limit", None);
     let (mut c, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -180,4 +209,175 @@ fn capacity_never_evicts_projects_or_terminates_a_running_shell() {
         common::snapshot_workload(&mut c, &launch["workload_id"]).unwrap()["state"],
         "RUNNING"
     );
+}
+
+#[test]
+fn trash_survives_restart_and_restore_is_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = DaemonProc::spawn_on(dir.path().into(), "trash", None);
+    let (mut c, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let id = uuid_v4();
+    let session = uuid_v4();
+    let launch = json!({"session_id":session, "workload_id":uuid_v4()});
+    let raw = serde_json::to_vec(&layout(&launch, &uuid_v4())).unwrap();
+    let revision = upload(&mut c, &id, &Value::Null, &raw).unwrap()["revision"].clone();
+    let trash = json!({"action":"trash","id":id,"revision":revision});
+    let restore = json!({"action":"restore","id":id,"revision":revision});
+    let key = json!(["local", session]).to_string();
+    let claimed = json!({"action":"claimed","except":"default","keys":[key]});
+    let db = rusqlite::Connection::open(dir.path().join("data/terminal-projects.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_trash BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    assert!(c.request(METHOD, trash.clone()).is_err());
+    assert_eq!(
+        c.request(METHOD, claimed.clone()).unwrap()["keys"],
+        json!([key])
+    );
+    assert_eq!(
+        c.request(METHOD, json!({"action":"list"})).unwrap()["deleted"],
+        json!([])
+    );
+    db.execute_batch("DROP TRIGGER fail_trash").unwrap();
+    assert_eq!(c.request(METHOD, trash).unwrap()["kind"], "deleted");
+    assert_eq!(
+        c.request(METHOD, claimed.clone()).unwrap()["keys"],
+        json!([])
+    );
+    drop(c);
+    daemon.kill();
+    let daemon = DaemonProc::spawn_on(dir.path().into(), "trash-restart", None);
+    let (mut c, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let list = c.request(METHOD, json!({"action":"list"})).unwrap();
+    assert_eq!(list["projects"], json!([]));
+    assert_eq!(list["deleted"][0]["revision"], revision);
+    assert!(c
+        .request(
+            METHOD,
+            json!({"action":"restore","id":id,"revision":uuid_v4()})
+        )
+        .is_err());
+    db.execute_batch("CREATE TRIGGER fail_restore BEFORE DELETE ON deleted_projects BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    assert!(c.request(METHOD, restore.clone()).is_err());
+    assert_eq!(c.request(METHOD, json!({"action":"list"})).unwrap(), list);
+    assert_eq!(
+        c.request(METHOD, claimed.clone()).unwrap()["keys"],
+        json!([])
+    );
+    db.execute_batch("DROP TRIGGER fail_restore").unwrap();
+    let other = uuid_v4();
+    let shared = upload(&mut c, &other, &Value::Null, &raw).unwrap();
+    assert!(c.request(METHOD, restore.clone()).is_err());
+    c.request(
+        METHOD,
+        json!({"action":"delete","id":other,"revision":shared["revision"]}),
+    )
+    .unwrap();
+    let saved = c.request(METHOD, restore.clone()).unwrap();
+    assert_eq!(saved["kind"], "saved");
+    assert_ne!(saved["revision"], revision);
+    assert_eq!(c.request(METHOD, claimed).unwrap()["keys"], json!([key]));
+    assert!(c.request(METHOD, restore).is_err());
+    let mut bytes = Vec::new();
+    for offset in (0..raw.len()).step_by(36000) {
+        let chunk = c
+            .request(
+                METHOD,
+                json!({"action":"read","id":id,"revision":saved["revision"],"offset":offset}),
+            )
+            .unwrap();
+        bytes.extend(unb64(chunk["data_b64"].as_str().unwrap()));
+    }
+    assert_eq!(bytes, raw);
+}
+
+#[test]
+fn trash_rejects_conflicts_capacity_damage_and_expired_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonProc::spawn_on(dir.path().into(), "trash-limits", None);
+    let (mut c, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let empty = br#"{"version":3,"tabs":[],"panes":{}}"#;
+    let id = uuid_v4();
+    let revision = upload(&mut c, &id, &Value::Null, empty).unwrap()["revision"].clone();
+    c.request(
+        METHOD,
+        json!({"action":"trash","id":id,"revision":revision}),
+    )
+    .unwrap();
+    let restore = json!({"action":"restore","id":id,"revision":revision});
+    let replacement = upload(&mut c, &id, &Value::Null, empty).unwrap();
+    assert!(c.request(METHOD, restore.clone()).is_err());
+    c.request(
+        METHOD,
+        json!({"action":"delete","id":id,"revision":replacement["revision"]}),
+    )
+    .unwrap();
+    let other = uuid_v4();
+    let saved = upload(&mut c, &other, &Value::Null, empty).unwrap();
+    for _ in 0..15 {
+        upload(&mut c, &uuid_v4(), &Value::Null, empty).unwrap();
+    }
+    assert!(c.request(METHOD, restore.clone()).is_err());
+    c.request(
+        METHOD,
+        json!({"action":"delete","id":other,"revision":saved["revision"]}),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/terminal-projects.db")).unwrap();
+    db.execute("UPDATE deleted_projects SET name='changed'", [])
+        .unwrap();
+    assert!(c.request(METHOD, restore.clone()).is_err());
+    db.execute("UPDATE deleted_projects SET name='개발',layout=x'7b'", [])
+        .unwrap();
+    assert!(c.request(METHOD, restore.clone()).is_err());
+    assert_eq!(
+        c.request(METHOD, json!({"action":"list"})).unwrap()["deleted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    db.execute("UPDATE deleted_projects SET expires=0", [])
+        .unwrap();
+    assert!(c.request(METHOD, restore).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM deleted_projects", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn full_recovery_store_keeps_the_live_project_until_space_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonProc::spawn_on(dir.path().into(), "trash-full", None);
+    let (mut c, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let empty = br#"{"version":3,"tabs":[],"panes":{}}"#;
+    let mut first = Value::Null;
+    for i in 0..32 {
+        let id = uuid_v4();
+        let saved = upload(&mut c, &id, &Value::Null, empty).unwrap();
+        c.request(
+            METHOD,
+            json!({"action":"trash","id":id,"revision":saved["revision"]}),
+        )
+        .unwrap();
+        if i == 0 {
+            first = json!({"action":"restore","id":id,"revision":saved["revision"]});
+        }
+    }
+    let id = uuid_v4();
+    let saved = upload(&mut c, &id, &Value::Null, empty).unwrap();
+    let request = json!({"action":"trash","id":id,"revision":saved["revision"]});
+    assert!(c.request(METHOD, request.clone()).is_err());
+    let list = c.request(METHOD, json!({"action":"list"})).unwrap();
+    assert_eq!(list["projects"][0]["id"], id);
+    assert_eq!(list["deleted"].as_array().unwrap().len(), 32);
+    let db = rusqlite::Connection::open(dir.path().join("data/terminal-projects.db")).unwrap();
+    db.execute(
+        "UPDATE deleted_projects SET expires=0 WHERE id=?",
+        [first["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    assert!(c.request(METHOD, first).is_err());
+    assert_eq!(c.request(METHOD, request).unwrap()["kind"], "deleted");
 }

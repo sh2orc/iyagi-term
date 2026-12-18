@@ -41,6 +41,14 @@ describe("LayoutEditorPage pieces", () => {
     expect(html).not.toContain("layout-block-state");
   });
 
+  it("keeps literal backslashes in POSIX folder names distinct from nested folders", () => {
+    const html = renderToStaticMarkup(
+      <LayoutBlockView leafId="a" pane={pane({ cwd: "/work/project/api\\v2" })} focused highlighted={false} />,
+    );
+    expect(html).toContain("…/project/api\\v2");
+    expect(tailPath("/work/project/api/v2")).toBe("…/api/v2");
+  });
+
   it("shows the state of a block that is not live", () => {
     const html = renderToStaticMarkup(
       <LayoutBlockView leafId="a" pane={pane({ phase: "exited" })} focused={false} highlighted />,
@@ -76,6 +84,7 @@ describe("LayoutEditorPage pieces", () => {
     expect(tailPath("/Users/me/project/api")).toBe("…/project/api");
     expect(tailPath("/work")).toBe("/work");
     expect(tailPath("C:\\Users\\me\\repo")).toBe("…/me/repo");
+    expect(tailPath("//server/share/me\\repo")).toBe("…/me/repo");
   });
 
   it("defines the classes the page draws, with the card gap the drag session expects", () => {

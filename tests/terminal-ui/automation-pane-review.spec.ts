@@ -207,7 +207,7 @@ async function refreshPaneRules(page: Page) {
   });
 }
 
-test("검토 창을 연 Enter를 계속 눌러도 실행 제안이 승인되지 않는다", async ({ page }) => {
+async function focusPendingReview(page: Page) {
   await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
   const calls = await page.evaluateHandle(async () => {
@@ -234,6 +234,86 @@ test("검토 창을 연 Enter를 계속 눌러도 실행 제안이 승인되지 
   });
   await refreshPaneRules(page);
   await page.locator(".pane-review-open").focus();
+  return calls;
+}
+
+test("검증 실패 뒤 Enter로 다시 검증할 수 있고 승인으로 바뀌지 않는다", async ({ page }) => {
+  const calls = await focusPendingReview(page);
+  const preview = await page.evaluateHandle(() => {
+    const state = { count: 0, fail: () => {} };
+    Object.assign(window.__mockDaemon!.client, {
+      automationFields: () => new Promise((_, reject) => {
+        state.count++;
+        state.fail = () => reject(new Error("offline"));
+      }),
+    });
+    return state;
+  });
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: /AI 입력 검토/ });
+  const status = dialog.getByRole("status");
+  const validate = dialog.getByRole("button", { name: "검증", exact: true });
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("textbox", { name: "1번째 줄" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(validate).toBeFocused();
+  for (const count of [1, 2]) {
+    await page.keyboard.press("Enter");
+    await expect(status).toHaveText("수정 내용을 검증하는 중입니다.");
+    await expect(status).toHaveAttribute("aria-live", "polite");
+    await expect(status).toHaveAttribute("aria-atomic", "true");
+    await expect(validate).toBeFocused();
+    await expect(validate).toBeDisabled();
+    await page.keyboard.press("Enter");
+    expect(await preview.evaluate(state => state.count)).toBe(count);
+    await preview.evaluate(state => state.fail());
+    await expect(status).toContainText("확인하지 못했습니다");
+    await expect(validate).toBeEnabled();
+    await expect(validate).toBeFocused();
+    expect(await calls.jsonValue()).toEqual([]);
+  }
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".pane-review-open")).toBeFocused();
+});
+
+test("거절 실패 후 Enter로 재시도하면 승인 대신 같은 제안을 다시 거절한다", async ({ page }) => {
+  await focusPendingReview(page);
+  const request = await page.evaluateHandle(() => {
+    const state = { actions: [] as string[], fail: () => {} };
+    Object.assign(window.__mockDaemon!.client, {
+      automationUpdate: ({ action }: { action: string }) => new Promise((_, reject) => {
+        state.actions.push(action);
+        state.fail = () => reject(new Error("offline"));
+      }),
+    });
+    return state;
+  });
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: /AI 입력 검토/ });
+  const reject = dialog.getByRole("button", { name: "거절", exact: true });
+  const status = dialog.getByRole("status");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(reject).toBeFocused();
+  await expect(reject).toHaveCSS("outline-style", "solid");
+  for (const count of [1, 2]) {
+    await page.keyboard.press("Enter");
+    await expect.poll(() => request.evaluate(state => state.actions)).toHaveLength(count);
+    expect(await request.evaluate(state => state.actions)).toEqual(Array(count).fill("reject"));
+    await expect(status).toHaveText("거절 요청을 처리하는 중입니다.");
+    await expect(status).toHaveAttribute("aria-live", "polite");
+    await request.evaluate(state => state.fail());
+    await expect(status).toContainText("확인하지 못했습니다");
+    await expect(reject).toBeFocused();
+    await expect(reject).toHaveCSS("outline-style", "solid");
+  }
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".pane-review-open")).toBeFocused();
+});
+
+test("검토 창을 연 Enter를 계속 눌러도 실행 제안이 승인되지 않는다", async ({ page }) => {
+  const calls = await focusPendingReview(page);
   await page.keyboard.down("Enter");
   const dialog = page.locator("dialog.pane-review-dialog");
   await expect(dialog).toBeFocused();

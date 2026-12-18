@@ -325,7 +325,8 @@ pub(crate) fn resolve_mcode(
     session: &crate::mcode_model::McodeSession,
     pid: u32,
 ) -> Option<Resolved> {
-    if !valid_session_id(&session.session_id) || !saved_history(&session.dir.join("messages.jsonl")) {
+    if !valid_session_id(&session.session_id) || !saved_history(&session.dir.join("messages.jsonl"))
+    {
         return None;
     }
     Some(file_session(
@@ -630,14 +631,23 @@ mod tests {
         lock("session_first", 42, 1_100_000);
         assert_eq!(kimi_session_id(home, 42, 1000), None);
         saved("session_first");
-        assert_eq!(kimi_session_id(home, 42, 1000).as_deref(), Some("session_first"));
-        assert_eq!(kimi_session_id(home, 43, 1000).as_deref(), Some("session_other"));
+        assert_eq!(
+            kimi_session_id(home, 42, 1000).as_deref(),
+            Some("session_first")
+        );
+        assert_eq!(
+            kimi_session_id(home, 43, 1000).as_deref(),
+            Some("session_other")
+        );
 
         lock("session_next", 42, 1_200_000);
         saved("session_next");
         assert_eq!(kimi_session_id(home, 42, 1000), None);
         fs::remove_file(locks.join("session_first.lock")).unwrap();
-        assert_eq!(kimi_session_id(home, 42, 1000).as_deref(), Some("session_next"));
+        assert_eq!(
+            kimi_session_id(home, 42, 1000).as_deref(),
+            Some("session_next")
+        );
     }
 
     // -- Claude 레지스트리 ---------------------------------------------------

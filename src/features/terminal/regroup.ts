@@ -97,8 +97,10 @@ export function terminalRoot(tab: TabState): SplitNode | null {
  * 그대로 둔다 — 빈 문자열이 되거나 루트가 아닌 경로로 바뀌지 않는다.
  */
 function stripTrailingSeparators(path: string): string {
+  // POSIX 절대 경로에서 역슬래시는 폴더 이름의 일부다.
+  const posix = path.startsWith("/");
   let end = path.length;
-  while (end > 0 && (path[end - 1] === "/" || path[end - 1] === "\\")) {
+  while (end > 0 && (path[end - 1] === "/" || (!posix && path[end - 1] === "\\"))) {
     end -= 1;
   }
   if (end === 0) return path;
@@ -124,13 +126,11 @@ function projectMatchKey(key: string): string {
   return /^(?:[A-Za-z]:|\\\\)/.test(key) ? key.replace(/\//g, "\\").toLowerCase() : key;
 }
 
-/**
- * 경로의 마지막 조각(탭 이름용). 뒤따르는 구분자는 무시하고 `/`·`\` 둘 다
- * 자른다. 루트(`/`, `C:\`)처럼 조각이 없으면 경로 그대로.
- */
+/** 경로의 마지막 조각(탭 이름용). POSIX 절대 경로는 슬래시로만 나눈다. */
 export function projectTitle(key: string): string {
-  const trimmed = key.replace(/[\\/]+$/, "");
-  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const posix = key.startsWith("/");
+  const trimmed = key.replace(posix ? /\/+$/ : /[\\/]+$/, "");
+  const idx = posix ? trimmed.lastIndexOf("/") : Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   const last = idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
   return last.length > 0 ? last : key;
 }

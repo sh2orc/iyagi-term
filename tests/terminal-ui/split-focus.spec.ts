@@ -66,9 +66,9 @@ test("나눈 탭의 초점 창 머리에 강조 띠가 붙고 초점을 옮기�
   expect((await look(header(0))).shadow).toBe("none");
 });
 
-/** ⋯ 단추의 불투명도와, 그만큼 머리 배경에 섞여 보이는 글자색이 배경과 이루는 대비(WCAG). */
-function menuLook(menu: Locator): Promise<{ opacity: number; contrast: number }> {
-  return menu.evaluate((element) => {
+/** 머리 요소의 불투명도와, 그만큼 머리 배경에 섞여 보이는 글자색이 배경과 이루는 대비(WCAG). */
+function headerContrast(locator: Locator): Promise<{ opacity: number; contrast: number }> {
+  return locator.evaluate((element) => {
     const rgb = (value: string) => (value.match(/\d+(\.\d+)?/g) ?? []).slice(0, 3).map(Number);
     const luminance = ([r, g, b]: number[]) => {
       const f = (c: number) => (c / 255 <= 0.03928 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
@@ -82,7 +82,7 @@ function menuLook(menu: Locator): Promise<{ opacity: number; contrast: number }>
   });
 }
 
-test("나눈 탭의 흐린 창에서도 ⋯는 3:1 넘게 보이고, 머리에 올리면 더 또렷해진다", async ({ page }) => {
+test("나눈 탭의 흐린 창에서도 제목과 잡기 표시, ⋯ 단추의 대비를 유지한다", async ({ page }) => {
   // 흐린 머리 글자(--fg-muted)에 ⋯의 평소 흐림(0.45)이 겹쳐 대비가 다크 2.3, 라이트 2.0까지 떨어졌었다.
   await page.setViewportSize({ width: 1100, height: 640 });
   await prepare(page);
@@ -97,12 +97,18 @@ test("나눈 탭의 흐린 창에서도 ⋯는 3:1 넘게 보이고, 머리에 �
   for (const theme of ["dark", "light"] as const) {
     await setTheme(page, theme);
     await page.mouse.move(825, 400);
-    const resting = await menuLook(menu(0));
+    const title = await headerContrast(panes.first().locator(".pane-title"));
+    const grip = panes.first().locator(".pane-grip");
+    await expect(grip).toBeVisible();
+    const handle = await headerContrast(grip);
+    expect(title.contrast, `${theme} 제목 대비`).toBeGreaterThanOrEqual(4.5);
+    expect.soft(handle.contrast, `${theme} 잡기 표시 대비`).toBeGreaterThanOrEqual(3);
+    const resting = await headerContrast(menu(0));
     expect(resting.contrast, `${theme} 흐린 창 ⋯ 대비`).toBeGreaterThanOrEqual(3);
     // 보고 있는 창의 ⋯는 그대로다.
-    expect((await menuLook(menu(1))).opacity).toBe(0.8);
+    expect((await headerContrast(menu(1))).opacity).toBe(0.8);
     await panes.nth(0).locator(".pane-title").hover();
-    expect((await menuLook(menu(0))).opacity, `${theme} 머리 hover`).toBeGreaterThan(resting.opacity);
+    expect((await headerContrast(menu(0))).opacity, `${theme} 머리 hover`).toBeGreaterThan(resting.opacity);
   }
 });
 

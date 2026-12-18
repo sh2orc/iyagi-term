@@ -43,6 +43,11 @@ export const createWebglRenderer: RendererFactory = (terminal, hooks) => {
   addon.onContextLoss(() => dispose());
   try {
     terminal.loadAddon(addon);
+    // 로드 중 이미 잃은 컨텍스트는 애드온의 3초 복구 대기 동안 빈 화면을 남긴다.
+    if (disposed || addon.isContextLost) {
+      dispose();
+      return null;
+    }
   } catch {
     // "WebGL2 not supported" 등 — DOM 렌더러 그대로.
     dispose();

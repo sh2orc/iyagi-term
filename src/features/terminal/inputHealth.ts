@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { workloadHostId } from "../../store/workloadMemory";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 
 /**
@@ -40,6 +41,8 @@ export function classifyInputRejection(error: Error): InputRejection {
   }
   if (code === "INPUT_OUTCOME_UNKNOWN") return "unknown";
   const reason = details?.reason_code;
+  // 브리지 응답 기한이 지나도 데몬은 이미 입력을 기록했을 수 있다.
+  if (code === "BUSY" && (reason === "rpc_deadline" || (!reason && error.message === "rpc timed out"))) return "unknown";
   if (reason === INPUT_REJECTION_REASONS.stalled) return "stalled";
   if (reason === INPUT_REJECTION_REASONS.guardSuspended) return "suspended";
   // 명시된 다른 원인은 메시지만 보고 막힘·일시정지로 추측하지 않는다.
@@ -101,22 +104,24 @@ export function inputIssueOf(sessionId: string | null | undefined): InputIssue |
  * (종료·회수)은 전이가 아니므로 건드리지 않는다(세션 종료 경로가 정리한다).
  */
 function attachGuardMirrorWatch(): void {
-  let previous: ReadonlyMap<string, boolean> | null = null;
   useWorkbenchStore.subscribe((state, prev) => {
-    if (state.workloads === prev.workloads) return;
-    const next = new Map<string, boolean>();
+    if (state.workloads === prev.workloads || !useInputHealth.getState().issues.size) return;
+    // 같은 ID를 쓰는 다른 호스트의 실행 상태는 재개 근거가 아니다.
+    const suspended = new Map<string, Set<string>>();
+    for (const workload of prev.workloads) {
+      const id = workload.session_id;
+      if (id == null || workload.guard?.kind !== "SUSPENDED" || inputIssueOf(id) !== "suspended") continue;
+      const hosts = suspended.get(id) ?? new Set<string>();
+      hosts.add(workloadHostId(workload));
+      suspended.set(id, hosts);
+    }
+    if (!suspended.size) return;
     for (const workload of state.workloads) {
-      if (workload.session_id == null) continue;
-      next.set(workload.session_id, workload.guard?.kind === "SUSPENDED");
+      const id = workload.session_id;
+      if (id == null || workload.guard?.kind === "SUSPENDED") continue;
+      const hosts = suspended.get(id);
+      if (hosts?.delete(workloadHostId(workload)) && !hosts.size) setInputIssue(id, null);
     }
-    if (previous !== null) {
-      for (const [sessionId, suspended] of next) {
-        if (previous.get(sessionId) === true && !suspended && inputIssueOf(sessionId) === "suspended") {
-          setInputIssue(sessionId, null);
-        }
-      }
-    }
-    previous = next;
   });
 }
 attachGuardMirrorWatch();

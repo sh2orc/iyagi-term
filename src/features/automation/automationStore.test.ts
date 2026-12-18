@@ -15,7 +15,7 @@ import { t } from "../../i18n";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { restoreReviewDraft, saveReviewReload } from "./reviewReload";
 import { defaultForm } from "./automationForm";
-import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, confirmProviderPause, forgetFailureNotices, pauseAllActiveRules, pollAutomation, regenerateReview, resumeAllPausedRules, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
+import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, confirmProviderPause, forgetFailureNotices, pauseAllActiveRules, pollAutomation, refreshReviewIfCurrent, regenerateReview, resumeAllPausedRules, retryTarget, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
 
 const EMPTY: AutomationListResult = { rules: [], history: [] };
 
@@ -62,6 +62,25 @@ afterEach(() => {
 });
 
 describe("useAutomationStore.refresh", () => {
+  it("검토 후 조회가 진행 중이면 같은 연결의 후속 조회를 하나로 합친다", async () => {
+    let release!: () => void;
+    const pending = new Promise<AutomationListResult>(resolve => { release = () => resolve(EMPTY); });
+    const h = harness(() => pending);
+    const stop = startAutomationSync(h.client);
+    try {
+      const first = refreshReviewIfCurrent(h.client);
+      const second = refreshReviewIfCurrent(h.client);
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+      release();
+      await Promise.all([first, second]);
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      stop();
+    }
+  });
+
   it("입력 수정 뒤 늦은 승인이 거부되면 이전 목록으로 재승인할 수 없다", async () => {
     const original = {
       rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
@@ -595,6 +614,35 @@ describe("useAutomationStore.refresh", () => {
     expect(useAutomationStore.getState()).toMatchObject({ loaded: true, history: [] });
   });
 
+  it("대량 규칙의 실행 횟수만 갱신할 때 긴 단계 본문을 직렬화하지 않고 단계 변경은 반영한다", async () => {
+    const rules = Array.from({ length: 32 }, (_, i): AutomationRule => ({
+      rule_id: `bulk-${i}`, status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "driver", target: { kind: "all" }, trigger: { kind: "agent_done" },
+        text: "", submit: true, pause_on_user_input: true,
+        steps: Array.from({ length: 40 }, (_, j) => `step-${i}-${j} ` + "x".repeat(490)) },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
+    }));
+    const { client } = harness(async () => ({ rules: structuredClone(rules), history: [] }));
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const first = useAutomationStore.getState().rules;
+    rules[0].targets[0].fires++;
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      await refresh(client);
+      expect(stringify.mock.results.some(result => result.value?.includes("step-0-39"))).toBe(false);
+    } finally {
+      stringify.mockRestore();
+    }
+    const next = useAutomationStore.getState().rules;
+    expect(next[0].targets[0].fires).toBe(1);
+    expect(next[0].spec).toBe(first[0].spec);
+    expect(next[1]).toBe(first[1]);
+    rules[0].spec.steps![39] = "changed";
+    await refresh(client);
+    expect(useAutomationStore.getState().rules[0].spec.steps![39]).toBe("changed");
+  });
+
   it("같은 조회 결과는 기존 규칙·대상·기록 객체를 재사용하고 바뀐 대상만 새로 만든다", async () => {
     const original = {
       rules: [{
@@ -707,8 +755,9 @@ describe("startAutomationSync", () => {
         expect(state()).toMatchObject({ reviewSyncRequired: true, rules: [], draft: null });
         expect(await submitReview(fresh.client, command)).toBe("superseded");
         await state().refresh(fresh.client);
-        expect(state()).toMatchObject({ reviewSyncRequired: false, rules: [delivered],
-          draft: scenario === "draft" ? draft : null });
+        expect(state()).toMatchObject({ reviewSyncRequired: false, rules: [delivered] });
+        // 저장소를 거친 초안은 값이 없는 선택 필드(`endAtMs`)를 잃는다.
+        expect(state().draft).toEqual(scenario === "draft" ? draft : null);
         expect(await submitReview(fresh.client, command)).toBe("changed");
         expect(fresh.client.automationUpdate).not.toHaveBeenCalled();
         expect(old.client.automationUpdate).toHaveBeenCalledTimes(1);
@@ -893,6 +942,39 @@ describe("startAutomationSync", () => {
       }
     },
   );
+
+  it.each(["연결 해제", "재연결", "세대 변경"])("%s 후 이전 연결의 재시도 응답은 대상 상태를 바꾸지 않는다", async event => {
+    const rule = {
+      rule_id: "r", rule_revision: "spec", execution_revision: "10",
+      status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "retry", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "watching", fires: 0, reason_code: "ai-error", detail: "timeout" }],
+    } satisfies AutomationListResult["rules"][number];
+    const h = harness(async () => ({ rules: [structuredClone(rule)], history: [] }));
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    h.client.automationUpdate = vi.fn(async () => {
+      await gate;
+      if (event === "연결 해제") throw new Error("offline");
+      return rule;
+    });
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      const pending = retryTarget(h.client, "r", "a");
+      expect(h.client.automationUpdate).toHaveBeenCalledTimes(1);
+      if (event !== "세대 변경") publishTransportStatus({ connected: false, generation: 1 });
+      if (event !== "연결 해제") publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(event === "연결 해제" ? 1 : 2);
+      finish();
+      const result = await pending;
+      expect(useAutomationStore.getState().rules[0].targets).toEqual(rule.targets);
+      expect(result).toBe("superseded");
+    } finally { stop(); }
+  });
 
   it("재연결 조회는 끊긴 요청을 기다리지 않고 승인·진행·버전을 한 번에 복원한다", async () => {
     const pending = {
@@ -1136,6 +1218,33 @@ describe("startAutomationSync", () => {
       publishTransportStatus({ connected: true, generation: 3 });
       await settle();
       expect(useNotificationStore.getState().items).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each(["live", "reconnect"])("일회성 컨텍스트 실패 알림은 자동 재시도 대신 재승인을 안내한다 (%s)", async source => {
+    const rule: AutomationRule = {
+      rule_id: "r-1", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "manual_context" }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "watching", fires: 0, reason_code: "ai-rate-limited" }],
+    };
+    const failure: AutomationChangedPayload = {
+      rule_id: rule.rule_id, change: "failed", session_id: "a", reason_code: "ai-rate-limited",
+      name: rule.spec.name, at_ms: 1_800_000_000_000,
+    };
+    const h = harness(async () => ({ rules: [rule], history: [] }));
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.automationList.mockResolvedValue({ rules: [rule], history: [failure] });
+      if (source === "live") h.emit(failure);
+      else publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(useNotificationStore.getState().items).toMatchObject([{ detail: t("context.rateLimited") }]);
+      expect(useWorkbenchStore.getState().toast).toContain(t("context.rateLimited"));
     } finally {
       stop();
     }
@@ -1702,6 +1811,7 @@ describe("startAutomationSync", () => {
 
   it("실시간과 조회 복구가 같은 OS 알림을 공유하되 새 결과와 탭별 알림 센터는 유지한다", async () => {
     const doc = { hidden: true, addEventListener() {}, removeEventListener() {} };
+    vi.stubGlobal("window", new EventTarget());
     vi.stubGlobal("document", doc);
     let saved = "";
     vi.stubGlobal("localStorage", {
@@ -1747,6 +1857,7 @@ describe("startAutomationSync", () => {
       expect(shown).toHaveLength(2);
     } finally {
       stop();
+      useWorkbenchStore.setState({ toast: null });
       vi.unstubAllGlobals();
     }
   });
@@ -1754,6 +1865,7 @@ describe("startAutomationSync", () => {
   it("규칙이 멈추거나(키·요청 거절) 끝나면 창이 숨어 있을 때 데스크톱 알림으로 알린다 — 조용한 변화는 알리지 않는다", async () => {
     // 밤새 돌린 규칙: 창이 숨어 있는 동안 토스트는 보이지 않고 4초면 사라진다. 키가 거절돼
     // 멈추거나 끝낼 시각에 끝난 것은 알림 센터에만 남았다 — 돌아온 사람은 멈춘 줄도 몰랐다.
+    vi.stubGlobal("window", new EventTarget());
     vi.stubGlobal("document", { hidden: true, addEventListener: () => undefined, removeEventListener: () => undefined });
     const shown: Array<[string, string]> = [];
     vi.stubGlobal("Notification", class {
@@ -1788,6 +1900,7 @@ describe("startAutomationSync", () => {
       })]);
     } finally {
       stop();
+      useWorkbenchStore.setState({ toast: null });
       vi.unstubAllGlobals();
     }
   });

@@ -181,10 +181,10 @@ export function secondsToMs(seconds: number): string | null {
   return String(Math.round(seconds * 1000));
 }
 
-/** 밀리초 문자열 → 초(표시용, 소수 첫째 자리까지). */
+/** 저장한 밀리초 정밀도를 유지해 초로 표시한다. */
 export function msToSeconds(ms: string): number | null {
   const value = u64Value(ms);
-  return value === null ? null : Math.round(value / 100) / 10;
+  return value === null ? null : value / 1000;
 }
 
 /**

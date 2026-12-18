@@ -154,6 +154,9 @@ export class RectangleRenderer extends Disposable {
   }
 
   private _renderVertices(vertices: Vertices): void {
+    if (vertices.count === 0) {
+      return;
+    }
     const gl = this._gl;
 
     gl.useProgram(this._program);
@@ -164,7 +167,7 @@ export class RectangleRenderer extends Disposable {
 
     // Bind attributes buffer and draw
     gl.bindBuffer(gl.ARRAY_BUFFER, this._attributesBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, vertices.attributes, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices.attributes.subarray(0, vertices.count * INDICES_PER_RECTANGLE), gl.DYNAMIC_DRAW);
     gl.drawElementsInstanced(this._gl.TRIANGLE_STRIP, 4, gl.UNSIGNED_BYTE, 0, vertices.count);
   }
 

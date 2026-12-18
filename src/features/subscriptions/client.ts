@@ -3,6 +3,10 @@ import type { ApiKeyStatus, ClaudeUsageStatus, ProviderUsage } from "./types";
 
 export const SUBSCRIPTION_REFRESH_EVENT = "iyagi-subscription-refresh";
 
+function validEpochSeconds(seconds: number | null): number | null {
+  return seconds !== null && Number.isFinite(new Date(seconds * 1000).getTime()) ? seconds : null;
+}
+
 /**
  * 구독 사용량을 다시 읽는다. CLI로 읽는 행은 브리지가 짧게 캐시한다 —
  * `force`(사용자가 명시적으로 누른 새로고침, 설정 변경 직후)는 캐시를 건너뛴다.
@@ -16,9 +20,17 @@ export async function refreshSubscriptionUsage(options: { force?: boolean } = {}
     };
     return preview.__mockSubscriptionUsage?.() ?? [];
   }
-  return options.force
+  const providers = await (options.force
     ? tauriIpcAdapter.invoke<ProviderUsage[]>("subscription_usage_refresh", { force: true })
-    : tauriIpcAdapter.invoke<ProviderUsage[]>("subscription_usage_refresh");
+    : tauriIpcAdapter.invoke<ProviderUsage[]>("subscription_usage_refresh"));
+  // 공급자의 초 단위 정수가 Date 범위를 벗어나면 잔여량은 유지하고 시각만 생략한다.
+  for (const provider of providers) {
+    provider.observedAt = validEpochSeconds(provider.observedAt);
+    for (const window of provider.windows) {
+      window.resetsAt = validEpochSeconds(window.resetsAt);
+    }
+  }
+  return providers;
 }
 
 export function refreshUsageSoon(): void {

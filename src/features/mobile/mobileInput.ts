@@ -1,4 +1,7 @@
 import type { Platform } from "../terminal/shortcuts";
+import { preparePaste } from "../security/paste";
+// 좁은 창에서도 첫 레이아웃을 고르기 전에 설정 링크를 복원한다.
+import "../../app/settingsGroupUrl";
 
 export type MobileAuxKey = "esc" | "tab" | "up" | "down" | "left" | "right" | "pipe" | "tilde" | "slash";
 
@@ -6,8 +9,10 @@ export function isMobileLayout(width: number, platform: Platform): boolean {
   return platform === "android" || width <= 600;
 }
 
-export function mobileSubmission(text: string): string {
-  return `${text}\r`;
+export function mobileSubmission(text: string, bracketed = false): string {
+  // 본문의 줄바꿈과 탭은 붙여넣기로 전달하고, 제출용 Enter만 경계 밖에 둔다.
+  const body = bracketed && /[\r\n\t]/.test(text) ? preparePaste(text, true) : text;
+  return `${body}\r`;
 }
 
 export function auxiliaryInput(key: MobileAuxKey, ctrl: boolean, alt: boolean, applicationCursor = false): string {

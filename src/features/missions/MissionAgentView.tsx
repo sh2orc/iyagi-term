@@ -12,9 +12,8 @@ import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { RunDetail } from "./RunDetail";
 import { missionError, MissionErrorNotice } from "./errors";
-import { classifySyncError, syncErrorCause } from "./missionConnection";
+import { classifySyncError, syncErrorCause, useMissionConnection } from "./missionConnection";
 import { useArtifactText } from "./viewUtils";
-import type { ArtifactRef } from "../../generated/ArtifactRef";
 
 const GOAL_PREVIEW_LIMIT = 80;
 const goalSegmenter = typeof Intl.Segmenter === "function"
@@ -39,8 +38,10 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
   const mission = useMissionStore((s) => s.missions[props.missionId] ?? null);
   const task = useMissionStore((s) => s.tasks[props.taskId] ?? null);
   const syncMission = useMissionStore((s) => s.syncMission);
+  const { reconnects } = useMissionConnection();
+  const previousReconnects = useRef(reconnects);
   const syncStatus = useMissionStore((s) => s.sync[props.missionId] ?? null);
-  const detailTab = useMissionUiStore((s) => s.perMission[props.missionId]?.detailTab ?? "activity");
+  const detailTab = useMissionUiStore((s) => s.perMission[props.missionId]?.agentDetailTabs[props.taskId] ?? "activity");
   const patchUi = useMissionUiStore((s) => s.patchUi);
 
   /** 이 보기가 요청한 동기화가 한 번 끝났는가(그 전에는 로딩으로 보인다). */
@@ -48,17 +49,29 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
   useEffect(() => {
     let alive = true;
     setSyncedFor(null);
-    void syncMission(props.missionId).finally(() => {
+    // 연결이 끊긴 동안 변경 알림을 놓칠 수 있다. 이전 연결의 조회가 진행 중이면
+    // syncMission이 그 요청을 공유하므로, 끝난 뒤 새 연결에서 한 번 더 읽는다.
+    const pending = previousReconnects.current !== reconnects && useMissionStore.getState().sync[props.missionId]?.loading;
+    previousReconnects.current = reconnects;
+    void syncMission(props.missionId).then(() => {
+      if (alive && pending) return syncMission(props.missionId);
+    }).finally(() => {
       if (alive) setSyncedFor({ missionId: props.missionId, taskId: props.taskId });
     });
     return () => {
       alive = false;
     };
-  }, [props.missionId, props.taskId, syncMission]);
+  }, [props.missionId, props.taskId, syncMission, reconnects]);
 
-  const goal = useArtifactText(mission ? mission.goal_ref : (null as ArtifactRef | null));
+  const [goalAttempt, setGoalAttempt] = useState(0);
+  const goal = useArtifactText(mission?.goal_ref ?? null, goalAttempt);
   const goalText = goal.error ? "" : goal.text ?? "";
   const goalLine = useMemo(() => goalPreview(goalText), [goalText]);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    // 별도 탭을 연 버튼이 사라진 경우에만 작업 제목에서 탐색을 이어간다.
+    if (document.activeElement === document.body) titleRef.current?.focus();
+  }, [mission?.id, task?.id]);
 
   // mission 기록이 없거나, 이 보기의 snapshot을 다 받았는데(더 새 힌트도 없음) 이 할 일이 없으면
   // 더 기다릴 것이 없다. 동기화가 끝나기 전·진행 중에는 로딩으로 둔다.
@@ -76,7 +89,7 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
     if (!retryFocus.current || !settledSync) return;
     retryFocus.current = false;
     if (document.activeElement !== null && document.activeElement !== document.body) return;
-    loadingRef.current?.querySelector<HTMLElement>('[data-testid="mission-error-action"]')?.focus();
+    loadingRef.current?.querySelector<HTMLButtonElement>('[data-action="retry"]')?.focus();
   }, [settledSync]);
 
   if (notFound) {
@@ -98,37 +111,56 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
     );
   }
 
+  const syncError = settledSync?.error ? missionError(t, syncErrorCause(settledSync.error)) : null;
+  const retrySync = () => {
+    if (!mission || !task) retryFocus.current = true;
+    else titleRef.current?.focus();
+    void syncMission(props.missionId);
+  };
+  const loginRecovery = syncError?.action === "login" ? (
+    <div className="mission-sync-error">
+      <MissionErrorNotice error={syncError} />
+      <button type="button" data-action="retry" onClick={retrySync}>{t("missions.error.action.retry")}</button>
+    </div>
+  ) : null;
+
   if (!mission || !task) {
     return (
       <div className="mission-page mission-page-loading" ref={loadingRef}>
-        {settledSync?.error ? (
-          <MissionErrorNotice
-            error={{ ...missionError(t, syncErrorCause(settledSync.error)), action: "retry" }}
-            onRetry={() => {
-              retryFocus.current = true;
-              void syncMission(props.missionId);
-            }}
-          />
+        {loginRecovery ?? (syncError ? (
+          <MissionErrorNotice error={{ ...syncError, action: "retry" }} onRetry={retrySync} />
         ) : (
           <p className="muted" role="status">{t("missions.sync.loading")}</p>
-        )}
+        ))}
       </div>
     );
   }
 
+  // 재연결 때 인증이 만료돼도 기존 실행 기록을 읽으면서 같은 탭에서 다시 조회할 수 있다.
   return (
     <div className="mission-page mode-wide mission-agent-view" data-testid="mission-agent-view">
       <header className="mission-header">
         <div className="mission-header-title">
-          <h2>{task.title}</h2>
-          <span className="muted" title={goalText || undefined}>· {goalLine}</span>
+          <h2 ref={titleRef} tabIndex={-1}>{task.title}</h2>
+          {goal.error ? <>
+            <span role="alert">{t("missions.agentView.goalFailed")}</span>
+            <button type="button" onClick={() => setGoalAttempt(n => n + 1)}>{t("missions.error.action.retry")}</button>
+          </> : goal.text === null ? (
+            <span className="muted" role="status">{t("missions.agentView.goalLoading")}</span>
+          ) : (
+            <span className="muted" title={goalText || undefined}>· {goalLine}</span>
+          )}
         </div>
       </header>
+      {loginRecovery}
       <RunDetail
         mission={mission}
         task={task}
         detailTab={detailTab}
-        onDetailTabChange={(tab) => patchUi(props.missionId, { detailTab: tab })}
+        onDetailTabChange={(tab) => {
+          const { agentDetailTabs } = useMissionUiStore.getState().getUi(props.missionId);
+          patchUi(props.missionId, { agentDetailTabs: { ...agentDetailTabs, [props.taskId]: tab } });
+        }}
       />
     </div>
   );

@@ -65,7 +65,7 @@ test("전송 접수 후 조회가 끊겨도 다시 보내지 않고 새로고침
 
   offline = false;
   await page.reload();
-  await open.click();
+  await expect(page.locator(".automation-page")).toBeVisible();
   await expect(card).toContainText("AI가 다음 지시를 쓰는 중");
   await expect(send).toBeDisabled();
   await page.locator(".automation-return").click();
@@ -134,7 +134,7 @@ test("영수증 없는 접수 응답도 새로고침 뒤 미해결 상태를 복
   expect(await page.evaluate(() => localStorage.getItem("iyagi.automation.unconfirmed.missing-receipt"))).toBe(calls[0]);
 
   await page.reload();
-  await open.click();
+  await expect(page.locator(".automation-page")).toBeVisible();
   await expect(page.locator(".automation-recovery")).toContainText("중복 실행될 수 있습니다");
   await expect(send).toBeDisabled();
   Object.assign(rule.targets[0], {

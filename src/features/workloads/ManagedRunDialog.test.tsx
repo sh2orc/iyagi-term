@@ -12,7 +12,7 @@ import type { Capabilities } from "../../generated/Capabilities";
 import type { LaunchProfile } from "../profiles/types";
 import { defaultProfilePolicy } from "../profiles/types";
 import { usePreferences } from "../../store/preferences";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { ManagedRunDialog } from "./ManagedRunDialog";
 import { formatLaunchError } from "./managedRunErrors";
 import { RpcClientError } from "../daemon/client";
@@ -90,7 +90,7 @@ describe("관리 실행 대화상자 — 기본 구성", () => {
     const html = renderDialog();
     expect(html).toContain("관리 실행");
     expect(html).toContain("프로필");
-    expect(html).toContain("claude — C:\\Tools\\agent.exe");
+    expect(html).toContain("claude · Claude Code — C:\\Tools\\agent.exe");
     expect(html).toContain("작업 디렉터리");
     expect(html).toContain("추가 인수");
     expect(html).toContain("우선순위");
@@ -262,6 +262,28 @@ describe("Claude 제공자 라우팅(Z.ai) — 대화상자 자체 관문", () =
 });
 
 describe("formatLaunchError — daemon 오류 문구", () => {
+  it.each([
+    ["cwd_missing", "절대 경로", "absolute path"],
+    ["cwd_not_directory", "상위 폴더", "parent directory"],
+    ["cwd_permission_denied", "폴더 권한", "folder permissions"],
+    ["cwd_unavailable", "드라이브 연결", "drive connection"],
+    [undefined, "드라이브 연결", "drive connection"],
+  ] as const)("작업 경로 오류에 코드와 수정 방법을 표시한다 (%s)", (reason, ko, en) => {
+    const previous = useI18nStore.getState().language;
+    const error = new RpcClientError("CWD_UNAVAILABLE", "cwd cannot be canonicalized", false, { reason_code: reason });
+    try {
+      for (const [language, hint] of [["ko", ko], ["en", en]] as const) {
+        useI18nStore.setState({ language });
+        const message = formatLaunchError(error);
+        expect(message).toContain("CWD_UNAVAILABLE");
+        expect(message).toContain(hint);
+        expect(message).not.toContain(error.message);
+      }
+    } finally {
+      useI18nStore.setState({ language: previous });
+    }
+  });
+
   it("CAPABILITY_UNAVAILABLE은 설명 문구로 변환된다", () => {
     const message = formatLaunchError(
       new RpcClientError("CAPABILITY_UNAVAILABLE", "memory_max_bytes 미지원", false),

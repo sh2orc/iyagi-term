@@ -144,6 +144,27 @@ afterEach(() => {
 });
 
 describe("InputHealthBadges — suspended 표시 걷기", () => {
+  it("다른 호스트에 같은 세션 ID가 있어도 로컬 재개 후 일시정지 배지를 지운다", async () => {
+    const remote = { ...workload({ kind: "NONE" })[0], hostId: "remote", workload_id: "remote-workload" };
+    useWorkbenchStore.setState({ panes: { "leaf-1": pane() }, focusedLeafId: null });
+    setWorkloads([...workload(suspendedGuard), remote]);
+    setInputIssue("session-1", "suspended");
+    const html = await renderPane();
+    expect(html.querySelector(".pane-guard-resume")).not.toBeNull();
+
+    act(() => setWorkloads([...workload({ kind: "NONE" }), remote]));
+    expect(html.querySelector(".pane-guard")).toBeNull();
+    expect(inputIssueOf("session-1")).toBeNull();
+  });
+
+  it("정지된 세션이 사라지고 다른 호스트의 같은 ID만 남아도 재개로 간주하지 않는다", () => {
+    const remote = { ...workload({ kind: "NONE" })[0], hostId: "remote", workload_id: "remote-workload" };
+    setWorkloads(workload(suspendedGuard));
+    setInputIssue("session-1", "suspended");
+    setWorkloads([remote]);
+    expect(inputIssueOf("session-1")).toBe("suspended");
+  });
+
   it("미러가 일시정지를 본 뒤 실행으로 풀리면 표시와 issue를 함께 걷는다", async () => {
     useWorkbenchStore.setState({ panes: { "leaf-1": pane() }, focusedLeafId: null });
     setWorkloads(workload(suspendedGuard));

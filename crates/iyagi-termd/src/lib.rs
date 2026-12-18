@@ -305,6 +305,7 @@ impl Daemon {
             remote,
             uploads,
             summary,
+            outlines: Default::default(),
             gateway,
             usage_cache: Mutex::new(std::collections::HashMap::new()),
             focused_sessions: Mutex::new(std::collections::HashMap::new()),
@@ -390,6 +391,11 @@ impl Daemon {
 
     /// Serve until shutdown is signaled. Returns the process exit code.
     pub async fn run(self) -> i32 {
+        self.run_with_idle_exit(true).await
+    }
+
+    /// A service manager can keep the daemon resident even with remote access off.
+    pub async fn run_with_idle_exit(self, idle_exit: bool) -> i32 {
         let state = self.state;
         // Subscribe before anything that can signal shutdown is spawned.
         // `watch::Sender::send` stores nothing while no receiver exists, and
@@ -412,7 +418,9 @@ impl Daemon {
         supervisor::spawn_supervised(&state, "auto-continue", auto_continue::run);
         supervisor::spawn_supervised(&state, "automation", automation::run);
         supervisor::spawn_supervised(&state, "summary", summary::run);
-        supervisor::spawn_supervised(&state, "idle-watcher", lifecycle::run_idle_watcher);
+        if idle_exit {
+            supervisor::spawn_supervised(&state, "idle-watcher", lifecycle::run_idle_watcher);
+        }
         let mission_actor = mission::actor::spawn(Arc::clone(&state));
         // 관측 게이트웨이 수신 루프. `Connection: close` 단발 요청만 다루므로
         // 종료는 accept 루프만 멈추면 된다(진행 중 스트림은 프로세스 퇴장과

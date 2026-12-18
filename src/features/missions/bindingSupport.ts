@@ -86,7 +86,9 @@ export function bindingTrust(binding: Pick<Binding, "capabilities"> | null | und
   if (supports.some((support) => support?.reason_code === EXPERIMENTAL_OPT_IN_REASON)) return "experimental";
   if (!supports.every((support) => support?.supported)) return "unverified";
   if (supports.every((support) => SHIPPED_REASONS.includes(support.reason_code))) return "shipped";
-  if (supports.some((support) => LOCAL_REASONS.includes(support.reason_code))) return "local";
+  if (supports.every(({ reason_code }) => SHIPPED_REASONS.includes(reason_code) || LOCAL_REASONS.includes(reason_code))) {
+    return "local";
+  }
   return "unverified";
 }
 

@@ -3,7 +3,7 @@
  * 되돌리기, 지속화.
  */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LEGACY_DEFAULT_FONT_FAMILY, sanitizeFontFamily } from "./preferences";
 import { createJSONStorage } from "zustand/middleware";
 import { LEGACY_AGENT_TINTS } from "../features/terminal/paneBackground";
@@ -15,8 +15,10 @@ import {
   SETTINGS_RESET_KEYS,
   clampBaseFontSize,
   isPreferenceChanged,
+  retryPreferenceSave,
   sanitizePreferences,
   sanitizeTabSwipe,
+  usePreferenceSaveFailed,
   usePreferences,
 } from "./preferences";
 
@@ -183,6 +185,64 @@ describe("sanitizePreferences", () => {
 
 describe("preferences store", () => {
   afterEach(() => usePreferences.setState({ ...DEFAULT_PREFERENCES }));
+
+  it.each([false, true])("단축키 저장 재시도 시 다른 탭의 변경도 유지한다 (기본값 복원 %s)", async reset => {
+    const original = { code: "KeyG", ctrl: true, meta: false, shift: true };
+    const binding = reset ? null : { ...original, code: "KeyH" };
+    let raw = JSON.stringify({ version: 0, state: { shortcutOverrides: { paste: "pass", palette: original } } });
+    let blocked = true;
+    vi.stubGlobal("localStorage", {
+      getItem: () => raw,
+      setItem: (_key: string, value: string) => {
+        if (blocked) throw new DOMException("full", "QuotaExceededError");
+        raw = value;
+      },
+    });
+    try {
+      await usePreferences.persist.rehydrate();
+      usePreferences.getState().setShortcutOverride("paste", binding);
+      expect(usePreferenceSaveFailed.getState()).toBe("QuotaExceededError");
+
+      // 저장 실패 중 다른 탭에서 팔레트와 검색 단축키를 변경했다.
+      raw = JSON.stringify({ version: 0, state: { shortcutOverrides: { paste: "pass", palette: "pass", search: "pass" } } });
+      blocked = false;
+      retryPreferenceSave();
+      expect(usePreferenceSaveFailed.getState()).toBeNull();
+      const expected = { palette: "pass", search: "pass", ...(binding && { paste: binding }) };
+      expect(JSON.parse(raw).state.shortcutOverrides).toEqual(expected);
+      await usePreferences.persist.rehydrate();
+      expect(usePreferences.getState().shortcutOverrides).toEqual(expected);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([false, true])("손상된 저장본 뒤 커서만 바꿔도 기존 설정을 유지한다 (재복원 %s)", async rehydrate => {
+    const values = new Map<string, string>();
+    const key = usePreferences.persist.getOptions().name!;
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => values.get(k) ?? null,
+      setItem: (k: string, v: string) => values.set(k, v),
+    });
+    try {
+      for (const state of [[], "broken", null, 42, false, undefined]) {
+        values.set(key, JSON.stringify({ version: 0, state: { theme: "light", baseFontSize: 18, hangulToggle: "on" } }));
+        await usePreferences.persist.rehydrate();
+        const expected = { theme: "light", baseFontSize: 18, imeToggle: "on" };
+        expect(usePreferences.getState()).toMatchObject(expected);
+        values.set(key, JSON.stringify({ version: 0, state }));
+        if (rehydrate) await usePreferences.persist.rehydrate();
+        expect(usePreferences.getState()).toMatchObject(expected);
+        usePreferences.getState().setCursorStyle("bar");
+        expect(JSON.parse(values.get(key)!).state).toMatchObject({ ...expected, cursorStyle: "bar" });
+      }
+      values.delete(key);
+      await usePreferences.persist.rehydrate();
+      expect(usePreferences.getState()).toMatchObject(DEFAULT_PREFERENCES);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("clamps through the setter and reports changed items", () => {
     usePreferences.getState().setBaseFontSize(200);

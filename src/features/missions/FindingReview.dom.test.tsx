@@ -119,21 +119,25 @@ it("해제 사유 저장 중 화면을 다시 열어도 중복 전송을 막고 
   const ui = renderUi(<FindingReview {...props} />);
   const field = () => ui.container.querySelector<HTMLTextAreaElement>('[data-testid="finding-reason"]')!;
   const button = () => ui.container.querySelector<HTMLButtonElement>('[data-testid="finding-dismiss"]')!;
+  const status = () => ui.container.querySelector('.mission-finding-form [role="status"]')?.textContent;
   const reopen = () => {
     ui.rerender(<div />);
     ui.rerender(<FindingReview {...props} />);
   };
   setValue(field(), "확인한 근거");
   click(button());
+  expect(status()).toBe(t("missions.common.saving"));
   await flushAsync();
   reopen();
   expect(field().disabled).toBe(true);
   expect(button().disabled).toBe(true);
+  expect(status()).toBe(t("missions.common.saving"));
   fail(new Error("receipt unavailable"));
   await flushAsync();
   expect(field().value).toBe("확인한 근거");
   expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("receipt unavailable");
   expect(button().disabled).toBe(false);
+  expect(status()).toBeFalsy();
   reopen();
   click(button());
   await flushAsync();
@@ -188,6 +192,37 @@ it("해제 사유 칸은 작성 안내를 설명으로 갖고, 너무 긴 사유
   expect(field.getAttribute("aria-invalid")).toBeNull();
   expect(described()).toEqual([t("missions.finding.reasonHelp")]);
   ui.unmount();
+});
+
+it.each([["ko", "  "], ["en", ""]] as const)("%s 저장 오류에 설명이 없어도 재시도를 안내하고 수정한 사유를 새로 저장한다", async (language, message) => {
+  useI18nStore.setState({ language });
+  const { props, resolve } = setup();
+  resolve.mockRejectedValueOnce(new Error(message));
+  const ui = renderUi(<FindingReview {...props} />);
+  try {
+    const field = ui.container.querySelector<HTMLTextAreaElement>("textarea")!;
+    const button = ui.container.querySelector<HTMLButtonElement>('[data-testid="finding-dismiss"]')!;
+    setValue(field, "  First reason  ");
+    click(button);
+    await flushAsync();
+    expect(field.value).toBe("  First reason  ");
+    expect(button.disabled).toBe(false);
+    expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain(t("missions.finding.dismiss"));
+    expect(props.onRefresh).not.toHaveBeenCalled();
+
+    const revised = fakeRef();
+    vi.mocked(uploadTextArtifact).mockResolvedValueOnce(revised);
+    setValue(field, "Revised reason");
+    expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+    click(button);
+    await flushAsync();
+    expect(vi.mocked(uploadTextArtifact).mock.calls[1][1]).toBe("Revised reason");
+    expect(resolve.mock.calls[1][0].reason_ref).toEqual(revised);
+    expect(resolve.mock.calls[1][0].request_id).not.toBe(resolve.mock.calls[0][0].request_id);
+    expect(ui.container.querySelector('[data-testid="finding-saved"]')?.textContent).toBe(t("missions.finding.saved"));
+  } finally {
+    ui.unmount();
+  }
 });
 
 it("응답이 끊긴 저장은 사유와 요청 ID를 유지하여 명시적으로 재시도한다", async () => {
@@ -279,4 +314,33 @@ it("해제를 누른 뒤 초점을 돌려준다 — 저장 중 단추가 비활�
   expect(ui.container.querySelector('[data-testid="finding-saved"]')).not.toBeNull();
   expect(document.activeElement).toBe(ui.container.querySelector('[data-testid="finding-review"]'));
   ui.unmount();
+});
+
+it("지적 해제 시 버전이 충돌하면 최신 작업을 조회하고 같은 사유로 직접 재시도한다", async () => {
+  const { props, resolve, reference } = setup();
+  resolve.mockRejectedValueOnce(Object.assign(new Error("revision conflict"), { code: "REVISION_CONFLICT" }));
+  const ui = renderUi(<FindingReview {...props} />);
+  try {
+    const dismiss = () => click(ui.container.querySelector("[data-testid=finding-dismiss]")!);
+    const reason = "이 경로는 검토한 예외에 해당합니다.";
+    setValue(ui.container.querySelector("textarea")!, reason);
+    dismiss();
+    await flushAsync();
+    expect(props.onRefresh).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("revision conflict");
+
+    ui.rerender(<FindingReview {...props} mission={{ ...props.mission, revision: "6" }} />);
+    expect(ui.container.querySelector("textarea")!.value).toBe(reason);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    dismiss();
+    await flushAsync();
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(resolve.mock.calls[1][0]).toMatchObject({ expected_revision: "6", reason_ref: reference });
+    expect(resolve.mock.calls[1][0].request_id).not.toBe(resolve.mock.calls[0][0].request_id);
+    expect(uploadTextArtifact).toHaveBeenCalledTimes(1);
+    expect(ui.container.querySelector("[data-testid=finding-saved]")).not.toBeNull();
+  } finally {
+    ui.unmount();
+  }
 });

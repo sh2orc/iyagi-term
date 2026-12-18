@@ -1,10 +1,10 @@
 import type { CliCandidate, SystemProbe } from "./probeTypes";
 import { interpreterSuggestionFor } from "./probe";
-import { useProfilesStore, type ProfilesStore } from "./profileStore";
+import type { ProfilesStore } from "./profileStore";
 import type { CliKind, ProfileInterpreter } from "./types";
 import { fileExtension, isAbsolutePath, isWindowsShellShim, normalizeProgramPath } from "./validation";
 
-const BUILTIN_KINDS = new Set<CliKind>(["codex", "claude", "opencode", "kimi", "mcode"]);
+const BUILTIN_KINDS = new Set<CliKind>(["codex", "claude", "opencode", "kimi", "mcode", "gemini"]);
 
 /**
  * Windows의 npm shim(`claude.cmd`·확장자 없는 bash 스크립트)은 관리 실행에서
@@ -52,9 +52,12 @@ async function chooseCandidate(
   return null;
 }
 
-function nodeLocator(probe: SystemProbe): () => Promise<string | null> {
+function nodeLocator(probe: SystemProbe, onError?: (error: unknown) => void): () => Promise<string | null> {
   let nodePromise: Promise<string | null> | undefined;
-  return () => nodePromise ??= probe.locateProgram?.("node.exe").catch(() => null) ?? Promise.resolve(null);
+  return () => nodePromise ??= probe.locateProgram?.("node.exe").catch(error => {
+    onError?.(error);
+    return null;
+  }) ?? Promise.resolve(null);
 }
 
 export async function discoverResumeProgram(
@@ -97,8 +100,19 @@ async function chooseByKind(
 }
 
 /** Resolve the program and any interpreter prefix once per scan. */
-export async function discoverAgentPrograms(probe: SystemProbe): Promise<Map<CliKind, DetectedAgentProgram>> {
-  return chooseByKind(await probe.listClis(), nodeLocator(probe));
+export async function discoverAgentPrograms(probe: SystemProbe, options?: { force?: boolean }): Promise<Map<CliKind, DetectedAgentProgram>> {
+  return (await scanAgentPrograms(probe, options)).programs;
+}
+
+export async function scanAgentPrograms(probe: SystemProbe, options?: { force?: boolean }) {
+  let failure: unknown;
+  const locateNode = nodeLocator(probe, error => { failure = error ?? new Error("Node lookup failed"); });
+  const candidates = await probe.listClis(options);
+  const programs = await chooseByKind(candidates, locateNode);
+  // 실행 가능한 후보가 없을 때만 조회 실패를 알려 빈 목록과 구분한다.
+  if (!programs.size && failure !== undefined) throw failure;
+  const detected = new Set(candidates.map(c => c.kind).filter(kind => BUILTIN_KINDS.has(kind)));
+  return { programs, detected };
 }
 
 /**
@@ -123,10 +137,12 @@ async function programMissing(probe: SystemProbe, program: string): Promise<bool
  */
 export async function autoConfigureDetectedProfiles(
   probe: SystemProbe,
-  store: ProfilesStore = useProfilesStore,
+  profiles?: ProfilesStore,
 ): Promise<number> {
   const candidates = await probe.listClis();
   const chosenByKind = await chooseByKind(candidates, nodeLocator(probe));
+  if (!chosenByKind.size) return 0;
+  const store = profiles ?? (await import("./profileStore")).useProfilesStore;
   // A path the scan just found exists — no need to start it to know that.
   const found = new Set(candidates.flatMap((c) => (c.resolvedTarget ? [c.program, c.resolvedTarget] : [c.program])));
   const builtIns = store.getState().profiles.filter((profile) =>
@@ -135,31 +151,27 @@ export async function autoConfigureDetectedProfiles(
     chosenByKind.has(profile.descriptor.kind),
   );
 
-  const detected = await Promise.all(builtIns.map(async (profile) => {
+  // 관리 실행에서 준비된 프로필은 다른 CLI의 버전 조회를 기다리지 않고 쓸 수 있게 한다.
+  let applied = 0;
+  await Promise.all(builtIns.map(async (profile) => {
     const stored = profile.descriptor.program;
     const path = stored.trim();
-    if (path !== "" && (found.has(path) || !(await programMissing(probe, path)))) return null;
+    if (path !== "" && (found.has(path) || !(await programMissing(probe, path)))) return;
     const chosen = chosenByKind.get(profile.descriptor.kind) as DetectedAgentProgram;
     const version = await probe.queryVersion(chosen.program).catch(() => null);
-    return { id: profile.id, stored, repair: path !== "", ...chosen, version };
-  }));
-
-  let applied = 0;
-  for (const result of detected) {
-    if (!result) continue;
-    const current = store.getState().profileById(result.id);
+    const current = store.getState().profileById(profile.id);
     // Re-check after the async queries so a concurrent user edit wins.
-    if (!current || current.descriptor.program !== result.stored) continue;
-    const update = store.getState().updateProfile(result.id, {
+    if (!current || current.descriptor.program !== stored) return;
+    const update = store.getState().updateProfile(profile.id, {
       descriptor: {
         ...current.descriptor,
-        program: result.program,
-        detected_version: result.version,
+        program: chosen.program,
+        detected_version: version,
       },
       // A repaired program brings its own launcher; the old one belonged to the deleted install.
-      interpreter: result.repair ? result.interpreter : result.interpreter ?? current.interpreter,
+      interpreter: path !== "" ? chosen.interpreter : chosen.interpreter ?? current.interpreter,
     });
     if (update.ok) applied += 1;
-  }
+  }));
   return applied;
 }

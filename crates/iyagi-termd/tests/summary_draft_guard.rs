@@ -187,12 +187,17 @@ fn reviewed_draft_is_sent_only_while_the_screen_is_unchanged() {
     }
 }
 
-/// The same draft id must never write twice, even after the person typed more
-/// input ids than the idempotency ring remembers: ordinary input rotates in
-/// its own ring and cannot evict a reviewed send (R5, 설계 §8).
-#[test]
-fn a_retried_draft_is_never_written_twice_after_ordinary_typing() {
-    let daemon = DaemonProc::spawn("summary-draft-typing", None);
+fn start_shell(
+    tag: &str,
+) -> (
+    DaemonProc,
+    tempfile::TempDir,
+    Client,
+    String,
+    String,
+    Screen,
+) {
+    let daemon = DaemonProc::spawn(tag, None);
     let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
     let dir = tempfile::tempdir().unwrap();
     let script = "stty -echo; echo READY; while read line; do echo \"GOT:$line\"; done";
@@ -226,6 +231,46 @@ fn a_retried_draft_is_never_written_twice_after_ordinary_typing() {
         last_output_seq: 0,
     };
     screen.wait_for("READY");
+    (daemon, dir, client, session, epoch, screen)
+}
+
+#[test]
+fn full_draft_history_refuses_new_ids_and_preserves_the_first_result() {
+    let (_daemon, _dir, mut client, session, epoch, mut screen) = start_shell("summary-draft-full");
+    let seen = screen.settle();
+
+    // Fill 1 MiB with 32 entries including the 64-byte overhead per ID.
+    // Stale requests record a refusal without producing more PTY output.
+    let prefix = "x".repeat(32 * 1024 - 64 - 2);
+    let id = |index: usize| format!("{prefix}{index:02}");
+    let first = draft(&mut client, &session, &epoch, &id(0), "first\r", seen).unwrap();
+    assert_eq!(first["accepted_bytes"], 6);
+    screen.wait_for("GOT:first");
+    let latest = screen.settle();
+    for i in 1..32 {
+        let error = draft(&mut client, &session, &epoch, &id(i), "stale\r", seen).unwrap_err();
+        assert_eq!(error["details"]["reason_code"], "OUTPUT_CHANGED");
+    }
+
+    let error = draft(&mut client, &session, &epoch, "extra", "extra\r", latest).unwrap_err();
+    assert_eq!(error["code"], "INVALID_STATE");
+    assert_eq!(error["details"]["reason_code"], "DRAFT_HISTORY_FULL");
+
+    let replay = draft(&mut client, &session, &epoch, &id(0), "first\r", seen).unwrap();
+    assert_eq!(replay, first);
+    screen.settle();
+    assert_eq!(screen.text.matches("GOT:first").count(), 1);
+    assert!(!screen.text.contains("GOT:extra"));
+    assert!(!screen.text.contains("GOT:stale"));
+}
+
+/// The same draft id must never write twice, even after the person typed more
+/// input ids than the idempotency ring remembers: ordinary input rotates in
+/// its own ring and cannot evict a reviewed send (R5, 설계 §8).
+#[test]
+fn a_retried_draft_is_never_written_twice_after_ordinary_typing() {
+    let (_daemon, _dir, mut client, session, epoch, mut screen) =
+        start_shell("summary-draft-typing");
     let seen = screen.settle();
 
     let sent =

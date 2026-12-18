@@ -37,3 +37,41 @@ it("names each session navigation and resume button in both languages", () => {
     vi.unstubAllGlobals();
   }
 });
+
+it.each(["ko", "en"] as const)("같은 제목의 세션도 이동·재개·제거 버튼에서 폴더와 세션을 구별한다 (%s)", language => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const previousLanguage = useI18nStore.getState().language;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const records = [0, 1, 2, 3].map((index): AgentSessionRecord => ({
+    id: String(index), workload_id: "work-" + index, agent: "claude", agent_session_id: "session-" + index,
+    title: "Build", cwd: index === 0 ? "/frontend" : "/backend", source: "registry",
+    active: index < 2, pty_session_id: index < 2 ? "pty-" + index : null,
+    first_seen_at: "2026-01-01T00:00:00Z", last_seen_at: "2026-01-01T00:00:00Z",
+  }));
+  try {
+    act(() => {
+      useI18nStore.setState({ language });
+      root.render(<ControllerContext.Provider value={{} as SessionController}>
+        <AgentSessionsDialog client={null} records={records} />
+      </ControllerContext.Provider>);
+    });
+    const rows = host.querySelectorAll(".agent-session-actions");
+    expect(rows).toHaveLength(records.length);
+    rows.forEach((row, index) => {
+      const buttons = row.querySelectorAll("button");
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        const name = button.getAttribute("aria-label");
+        expect(name).toContain("Build");
+        expect(name).toContain(records[index].cwd);
+        expect(name).toContain(records[index].agent_session_id);
+      }
+    });
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    useI18nStore.setState({ language: previousLanguage });
+    vi.unstubAllGlobals();
+  }
+});

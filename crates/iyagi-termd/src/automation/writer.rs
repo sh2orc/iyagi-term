@@ -125,7 +125,8 @@ struct StoredConfig {
 
 impl StoredConfig {
     fn account(&self) -> String {
-        self.key_id.map_or_else(|| KEY_ACCOUNT.into(), |id| id.to_string())
+        self.key_id
+            .map_or_else(|| KEY_ACCOUNT.into(), |id| id.to_string())
     }
 
     fn public(&self) -> AutomationAiConfig {
@@ -178,6 +179,28 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    fn mask_input(&self, text: &str) -> String {
+        let clean = mask_prompt(text);
+        match self.key.as_ref().filter(|key| !key.is_empty()) {
+            Some(key) => clean.replace(key.as_str(), MASKED),
+            None => clean,
+        }
+    }
+
+    /// JSON으로 직렬화하기 전에 필드별로 가려 따옴표와 값의 경계를 보존한다.
+    pub(crate) fn mask_request_fields(&self, mut input: Value) -> Value {
+        fn scrub(endpoint: &Endpoint, value: &mut Value) {
+            match value {
+                Value::String(text) => *text = endpoint.mask_input(text),
+                Value::Array(items) => items.iter_mut().for_each(|v| scrub(endpoint, v)),
+                Value::Object(fields) => fields.values_mut().for_each(|v| scrub(endpoint, v)),
+                _ => {}
+            }
+        }
+        scrub(self, &mut input);
+        input
+    }
+
     pub(crate) fn profile(&self, messages: &Value) -> term_core::reservation::ModelKey {
         crate::model_history::chat_key(&self.base_url, &self.model, messages)
     }
@@ -210,7 +233,13 @@ impl AiStore {
     fn result(&self) -> AutomationAiConfigResult {
         AutomationAiConfigResult {
             config: self.config(),
-            endpoints: Some(self.saved.endpoints.iter().map(StoredConfig::public).collect()),
+            endpoints: Some(
+                self.saved
+                    .endpoints
+                    .iter()
+                    .map(StoredConfig::public)
+                    .collect(),
+            ),
             supports_continuous: Some(true),
         }
     }
@@ -244,7 +273,9 @@ impl AiStore {
         }
         if let Some(account) = remove {
             if let Err(error) = self.credentials().and_then(|store| {
-                store.delete(&account).map_err(|error| store_error("delete", &error))
+                store
+                    .delete(&account)
+                    .map_err(|error| store_error("delete", &error))
             }) {
                 if self.saved.save(&self.path).is_ok() {
                     cleanup();
@@ -283,7 +314,8 @@ impl AiStore {
                 return Err(invalid("this API address is already saved"));
             }
             Some(AutomationAiSetMode::Select) => {
-                let entry = previous.filter(|entry| entry.model == model)
+                let entry = previous
+                    .filter(|entry| entry.model == model)
                     .ok_or_else(|| invalid("the saved connection has changed"))?;
                 let public = entry.public();
                 self.commit(next, None, None)?;
@@ -319,12 +351,18 @@ impl AiStore {
             .map(StoredConfig::account);
         let account = entry.account();
         let public = entry.public();
-        if let Some(slot) = next.endpoints.iter_mut().find(|e| e.base_url == entry.base_url) {
+        if let Some(slot) = next
+            .endpoints
+            .iter_mut()
+            .find(|e| e.base_url == entry.base_url)
+        {
             *slot = entry;
         } else {
             next.endpoints.push(entry);
         }
-        let new_key = key.filter(|key| !key.is_empty()).map(|key| (account.as_str(), key));
+        let new_key = key
+            .filter(|key| !key.is_empty())
+            .map(|key| (account.as_str(), key));
         self.commit(next, new_key, remove)?;
         Ok(public)
     }
@@ -339,7 +377,8 @@ impl AiStore {
             return Ok(());
         };
         let mut next = self.saved.clone();
-        next.endpoints.retain(|saved| saved.base_url != entry.base_url);
+        next.endpoints
+            .retain(|saved| saved.base_url != entry.base_url);
         if next.active.as_ref() == Some(&entry.base_url) {
             next.active = None;
         }
@@ -367,7 +406,11 @@ impl AiStore {
         };
         PendingEndpoint {
             config: config.cloned(),
-            cached: if config == current { self.key.clone() } else { None },
+            cached: if config == current {
+                self.key.clone()
+            } else {
+                None
+            },
             credentials: self.credentials.clone(),
         }
     }
@@ -474,14 +517,21 @@ fn save_failed() -> RpcError {
 
 fn read_config(path: &Path) -> Result<SavedConnections, RpcError> {
     // 파일이 없을 때만 빈 목록을 만든다. 읽기 실패나 손상은 재시도할 수 있도록 남긴다.
-    let failed = || RpcError::new(ErrorCode::DaemonUnavailable, "could not read saved AI connections");
+    let failed = || {
+        RpcError::new(
+            ErrorCode::DaemonUnavailable,
+            "could not read saved AI connections",
+        )
+    };
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(_) => return Err(failed()),
     };
     let mut bytes = Vec::new();
-    file.take(CONFIG_MAX + 1).read_to_end(&mut bytes).map_err(|_| failed())?;
+    file.take(CONFIG_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failed())?;
     if bytes.len() as u64 > CONFIG_MAX {
         return Err(failed());
     }
@@ -575,8 +625,11 @@ impl EncryptedCredentialFallback {
         if account == KEY_ACCOUNT {
             return Ok(term_secrets::LocalSecretStore::automation_ai(&self.root));
         }
-        let id = uuid::Uuid::parse_str(account).map_err(|_| Self::local_error("invalid account"))?;
-        Ok(term_secrets::LocalSecretStore::automation_ai_endpoint(&self.root, id))
+        let id =
+            uuid::Uuid::parse_str(account).map_err(|_| Self::local_error("invalid account"))?;
+        Ok(term_secrets::LocalSecretStore::automation_ai_endpoint(
+            &self.root, id,
+        ))
     }
 
     fn local_error(error: &'static str) -> std::io::Error {
@@ -619,7 +672,10 @@ impl CredentialStore for EncryptedCredentialFallback {
                             failure.failure,
                             CredentialFailure::Unavailable | CredentialFailure::Missing
                         )
-                    }) => error,
+                    }) =>
+                {
+                    error
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -639,7 +695,10 @@ impl CredentialStore for EncryptedCredentialFallback {
                 Err(error)
                     if credential_failure(&error).is_some_and(|failure| {
                         failure.failure == CredentialFailure::Unavailable
-                    }) => error,
+                    }) =>
+                {
+                    error
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -703,7 +762,8 @@ fn resolve_endpoint(
         with_store(state, |store| {
             store.remember_key(endpoint, key_id);
             Ok(())
-        }).map_err(|error| error.message)?;
+        })
+        .map_err(|error| error.message)?;
     }
     Ok(resolved)
 }
@@ -718,8 +778,12 @@ pub(super) fn endpoint_for(
         return endpoint(state);
     };
     let pending = with_store(state, |store| {
-        Ok(store.saved.current().map(|_| store.pending_endpoint(Some(&policy.base_url))))
-    }).map_err(|error| error.message)?;
+        Ok(store
+            .saved
+            .current()
+            .map(|_| store.pending_endpoint(Some(&policy.base_url))))
+    })
+    .map_err(|error| error.message)?;
     let Some(pending) = pending else {
         return Ok(None);
     };
@@ -748,7 +812,10 @@ pub fn set(
 }
 
 /// `automation.ai.clear`.
-pub fn clear(state: &DaemonState, base_url: Option<&str>) -> Result<AutomationAiConfigResult, RpcError> {
+pub fn clear(
+    state: &DaemonState,
+    base_url: Option<&str>,
+) -> Result<AutomationAiConfigResult, RpcError> {
     with_store(state, |store| {
         store.clear(base_url)?;
         Ok(store.result())
@@ -959,6 +1026,11 @@ const STOP_ON_DONE: &str = "If the entire goal has been achieved, reply DONE, op
 by a colon and a one-line summary.";
 const KEEP_WORKING: &str = "The user selected continuous work. Choose a concrete remaining \
 step within the goal. Never expand the scope.";
+const REPLAN: &str = "The previous assessment found no next step. Compare the goal with the \
+latest evidence and recent instructions. Pick one unresolved gap and try a different approach. \
+If evidence is missing, ask for one specific read-only inspection that would resolve it. \
+Stay within the goal, respect user constraints and approval requirements, and do not repeat \
+completed work or assume an outstanding action succeeded. If blocked, return NO_STEP.";
 const NO_STEP: &str = "When neither completion nor a new action is supported and no focused \
 observation remains to request, set next to NO_STEP. FULL ACCESS retries automatically.";
 /// 모델이 `HOLD`로 답했을 때 다시 묻는 말.
@@ -1113,6 +1185,7 @@ impl Trace<'_> {
         };
         if let Some(lease) = _lease.as_ref().filter(|_| sent) {
             lease.outcome(match outcome {
+                _ if reply.as_ref().is_err_and(|f| f.proof_denied) => CallOutcome::NotSent,
                 Outcome::Success => CallOutcome::Valid,
                 Outcome::InvalidResponse => CallOutcome::Invalid,
                 Outcome::Timeout => CallOutcome::Timeout,
@@ -1131,6 +1204,9 @@ impl Trace<'_> {
             return Err(Failure::interrupted());
         }
         if let Err(failure) = &mut reply {
+            if failure.proof_denied {
+                return reply;
+            }
             // Never put an upstream body, credentials or a redirect location in rule history.
             failure.message = match failure.kind {
                 FailureKind::RejectedMaxTokens => "provider rejected max_tokens",
@@ -1344,11 +1420,7 @@ fn compose_using(
             });
         }
     }
-    let mut prompt = mask_secrets(&request);
-    // 저장된 키가 터미널에 찍혀 있었으면 그것도 가린다.
-    if let Some(key) = key.filter(|key| !key.is_empty()) {
-        prompt = prompt.replace(key, MASKED);
-    }
+    let prompt = endpoint.mask_input(&request);
     let completion = if input.continuous {
         KEEP_WORKING
     } else {
@@ -1365,10 +1437,14 @@ fn compose_using(
     } else {
         ""
     };
+    let continuous = input.continuous && input.full_access;
     let mut messages = vec![
         json!({ "role": "system", "content": format!("{SYSTEM_PROMPT}\n\n{} {completion} {NO_STEP}{commits}{delegation}", supervisor::FORMAT) }),
         json!({ "role": "user", "content": prompt }),
     ];
+    if continuous && input.retry_no_step {
+        messages[1]["content"] = json!(format!("{prompt}\n\n{REPLAN}"));
+    }
     let mut held = None;
     let mut milestone = None;
     for attempt in 0..2 {
@@ -1410,12 +1486,23 @@ fn compose_using(
         }
         match reply {
             Reply::Plan(_) => return Err(Failure::transient("invalid nested plan")),
+            // Share the single revision with DONE and repeat correction. Scheduled
+            // retries already ask for a new approach on their first call.
+            Reply::NoStep if continuous && !input.retry_no_step && attempt == 0 => {
+                if !keep_going() {
+                    return Err(Failure::interrupted());
+                }
+                milestone = report.commit_message.is_some().then_some(report);
+                messages.push(json!({ "role": "assistant", "content": "NO_STEP" }));
+                messages.push(json!({ "role": "user", "content": REPLAN }));
+            }
             Reply::NoStep => return finish(Next::NoStep, report),
             Reply::Instruction(text) => {
                 // A deliberate manual safety-policy check can re-observe the same
                 // low-risk command. Scheduled writes always pass the repeat guard.
                 let git_write = input.suggest_commits && super::commit::git_write(&text);
-                if !git_write && input.manual_check
+                if !git_write
+                    && input.manual_check
                     && super::safety::risk(&text)
                         == term_contracts::automation::AutomationFieldRisk::Low
                 {
@@ -1469,7 +1556,7 @@ fn compose_using(
                 if !keep_going() {
                     break;
                 }
-                let reason = reason.map(|text| mask_secrets(&text));
+                let reason = reason.map(|text| mask_prompt(&text));
                 messages
                     .push(json!({ "role": "assistant", "content": hold_text(reason.as_deref()) }));
                 messages.push(json!({ "role": "user", "content": NO_HOLD }));
@@ -1491,20 +1578,40 @@ fn hold_text(reason: Option<&str>) -> String {
 }
 
 /// 답 JSON을 가린다. 모델이 거절했거나(`refusal`) 내용 거르개에 걸렸으면 보낼 지시가
-/// 없다 — 잠깐의 실패로 세고 쉬었다 다시 묻는다(다음 화면은 다를 수 있다). 출력 상한에
-/// 걸려 잘린 지시는 보내지 않는다(반쪽 지시가 터미널에 들어가지 않게).
+/// 없다 — 잠깐의 실패로 세고 쉬었다 다시 묻는다(다음 화면은 다를 수 있다). 잘린 지시는
+/// 보내지 않는다(반쪽 지시가 터미널에 들어가지 않게). 끝 이유의 이름은 주소마다 다르다
+/// (`length`·`max_tokens`·`overlength`·`sensitive`·`network_error`·`error` …) — 온전히
+/// 끝났다는 `stop`만 아니면 잘린 것이다. 끝 이유가 없는 답은 예전처럼 받는다.
 fn read_reply(answer: &Value) -> Result<Reply, Failure> {
     let choice = answer.get("choices").and_then(|choices| choices.get(0));
     let message = choice.and_then(|choice| choice.get("message"));
-    let finish = choice
-        .and_then(|choice| choice.get("finish_reason"))
-        .and_then(Value::as_str);
-    let refusal = message
-        .and_then(|message| message.get("refusal"))
-        .and_then(Value::as_str)
-        .map(one_line)
-        .filter(|refusal| !refusal.is_empty());
-    if let Some(refusal) = refusal {
+    // Some providers omit the role. Never use an explicitly non-assistant turn.
+    if let Some(role) = message.and_then(|message| message.get("role")) {
+        if role.as_str() != Some("assistant") {
+            return Err(Failure::transient(
+                "the AI returned an invalid message role",
+            ));
+        }
+    }
+    let finish = match choice.and_then(|choice| choice.get("finish_reason")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => Some(reason.as_str()),
+        Some(_) => {
+            return Err(Failure::transient(
+                "the AI returned an invalid finish_reason",
+            ))
+        }
+    };
+    let refusal = match message.and_then(|message| message.get("refusal")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => Some(one_line(reason)),
+        Some(_) => {
+            return Err(Failure::transient(
+                "the AI returned an invalid refusal field",
+            ))
+        }
+    };
+    if let Some(refusal) = refusal.filter(|reason| !reason.is_empty()) {
         return Err(Failure::transient(clip_detail(&format!(
             "the AI declined: {refusal}"
         ))));
@@ -1515,9 +1622,14 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
         .and_then(|message| message.get("content"))
         .and_then(Value::as_array)
         .and_then(|parts| {
-            parts
-                .iter()
-                .find(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+            parts.iter().find(|part| {
+                part.get("type").and_then(Value::as_str) == Some("refusal")
+                    || match part.get("refusal") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::String(reason)) => !reason.trim().is_empty(),
+                        Some(_) => true,
+                    }
+            })
         })
     {
         let reason = part
@@ -1535,12 +1647,13 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
             "the AI provider's content filter stopped the answer",
         ));
     }
+    // Malformed call fields can accompany partial text, just like pending calls.
     let has_tool_call = message.is_some_and(|message| {
-        message
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .is_some_and(|calls| !calls.is_empty())
-            || message.get("function_call").is_some_and(Value::is_object)
+        message.get("tool_calls").is_some_and(|calls| {
+            !calls.is_null() && calls.as_array().is_none_or(|items| !items.is_empty())
+        }) || message
+            .get("function_call")
+            .is_some_and(|call| !call.is_null())
     });
     if has_tool_call || matches!(finish, Some("tool_calls" | "function_call")) {
         return Err(Failure::transient(
@@ -1549,10 +1662,12 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
     }
     let content = reply_content(answer)?;
     let reply = parse_reply(&content)?;
-    if finish == Some("length") && matches!(reply, Reply::Instruction(_) | Reply::Plan(_)) {
-        return Err(Failure::transient(
-            "the AI's answer was cut off at its output limit (finish_reason: length), so it was not sent",
-        ));
+    let cut_off = finish.is_some_and(|reason| !reason.eq_ignore_ascii_case("stop"));
+    if cut_off && matches!(reply, Reply::Instruction(_) | Reply::Plan(_)) {
+        return Err(Failure::transient(format!(
+            "the AI's answer was cut off (finish_reason: {}), so it was not sent",
+            finish.unwrap_or_default()
+        )));
     }
     Ok(reply)
 }
@@ -1591,10 +1706,17 @@ fn reply_content(answer: &Value) -> Result<String, Failure> {
         Value::Array(parts) => {
             let mut reply = String::new();
             for part in parts {
-                if part.get("type").is_some_and(|kind| !matches!(kind.as_str(), Some("text" | "output_text"))) {
+                if part
+                    .get("type")
+                    .is_some_and(|kind| !matches!(kind.as_str(), Some("text" | "output_text")))
+                {
                     return Err(invalid());
                 }
-                reply.push_str(part.get("text").and_then(Value::as_str).ok_or_else(invalid)?);
+                reply.push_str(
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(invalid)?,
+                );
             }
             Ok(reply)
         }
@@ -1649,13 +1771,23 @@ fn build_prompt(input: &ComposeInput<'_>, key: Option<&str>) -> (String, supervi
 /// 바뀌며 이어진 줄(경과 시간이 도는 상태 줄)은 마지막 것만, 가까이에서 되풀이된 줄(다시
 /// 그린 입력 칸·바닥 줄)은 나중 것만 두고, 뒤에서부터 `max_chars` 글자까지 담는다.
 pub(crate) fn screen_digest(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut lines: Vec<String> = Vec::new();
     for line in raw.lines() {
         let line = squeeze_spaces(trim_frame(line));
         if !line.chars().any(char::is_alphanumeric) {
             continue;
         }
-        let line = keep_tail(&line, SCREEN_LINE_CHARS);
+        // 구분 표시를 무력화하면서 추가되는 공백도 출력 제한에 포함한다.
+        let line = if line.contains("terminal>") {
+            line.replace("<terminal>", "<terminal >")
+                .replace("</terminal>", "</terminal >")
+        } else {
+            line
+        };
+        let line = keep_tail(&line, SCREEN_LINE_CHARS.min(max_chars));
         if lines.last().is_some_and(|last| {
             same_but_digits(last, &line)
                 && continuation::signal(&line).is_none()
@@ -1675,8 +1807,8 @@ pub(crate) fn screen_digest(raw: &str, max_chars: usize) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut total = 0usize;
     for line in lines.iter().rev() {
-        let size = line.chars().count() + 1;
-        if total + size > max_chars && !kept.is_empty() {
+        let size = line.chars().count() + usize::from(!kept.is_empty());
+        if total + size > max_chars {
             break;
         }
         kept.push(line);
@@ -1684,8 +1816,6 @@ pub(crate) fn screen_digest(raw: &str, max_chars: usize) -> String {
     }
     kept.reverse();
     kept.join("\n")
-        .replace("<terminal>", "<terminal >")
-        .replace("</terminal>", "</terminal >")
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,6 +1846,7 @@ pub(super) const TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("glpat-", 20),
     // Slack
     ("xoxb-", 20),
+    ("xoxe.xoxb-", 20),
     ("xoxp-", 20),
     ("xoxa-", 20),
     ("xoxr-", 20),
@@ -1754,28 +1885,39 @@ const SECRET_NAMES: &[&str] = &[
 /// 알려진 키·토큰 꼴(`sk-…`·`ghp_…`·`AKIA…`·JWT …), `Bearer …`·`Basic …`, 이름이 비밀번호·
 /// 토큰·키인 값(`API_KEY=…`·`"password": "…"`), 주소 안의 비밀번호(`://user:pass@`).
 pub(crate) fn mask_secrets(text: &str) -> String {
+    mask_text(text, false)
+}
+
+// -p는 포트·패키지도 지정한다. 외부 요청에서는 가리되 규칙 자체를 민감하다고 판정하지 않는다.
+pub(super) fn mask_prompt(text: &str) -> String {
+    mask_text(text, true)
+}
+
+fn mask_text(text: &str, mask_short_password: bool) -> String {
     let mut out: Vec<String> = Vec::new();
-    let mut in_private_key = false;
+    let mut key_prefix: Option<&str> = None;
     for line in text.split('\n') {
-        let begins = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY");
-        let ends = line.contains("-----END ") && line.contains("PRIVATE KEY");
-        if in_private_key {
-            if ends || key_body(line) {
-                in_private_key = !ends;
+        let marker = |tag| {
+            line.split_once(tag)
+                .filter(|(_, label)| label.contains("PRIVATE KEY"))
+        };
+        let end = marker("-----END ");
+        if let Some(prefix) = key_prefix.take() {
+            // 컨테이너 로그처럼 각 줄에 반복되는 머리말은 키 본문 판정에서 제외한다.
+            if end.is_some() || key_body(line.strip_prefix(prefix).unwrap_or(line)) {
+                key_prefix = end.is_none().then_some(prefix);
                 out.push(String::new());
                 continue;
             }
-            // 키 본문이 아니다(코드 속에 머리 글자만 있었다) — 가리기는 여기서 그친다.
-            in_private_key = false;
         }
-        if begins {
-            in_private_key = !ends;
+        if let Some((prefix, _)) = marker("-----BEGIN ") {
+            key_prefix = end.is_none().then_some(prefix);
             out.push(MASKED_PRIVATE_KEY.into());
-        } else if ends {
+        } else if let Some((prefix, _)) = end {
             // 시작 줄이 앞에서 잘려 나갔다 — 바로 위의 base64 줄들도 그 키다(마지막 줄은
             // 짧을 수 있다).
             for (index, previous) in out.iter_mut().rev().enumerate() {
-                let body = trim_frame(previous);
+                let body = trim_frame(previous.strip_prefix(prefix).unwrap_or(previous));
                 if body.is_empty() || !key_body(body) || (index > 0 && body.len() < 16) {
                     break;
                 }
@@ -1783,7 +1925,7 @@ pub(crate) fn mask_secrets(text: &str) -> String {
             }
             out.push(MASKED_PRIVATE_KEY.into());
         } else {
-            out.push(mask_line(line));
+            out.push(mask_line(line, mask_short_password));
         }
     }
     out.join("\n")
@@ -1801,12 +1943,12 @@ fn key_body(line: &str) -> bool {
 }
 
 /// 한 줄에서 가릴 곳을 모아 가린다.
-fn mask_line(line: &str) -> String {
+fn mask_line(line: &str, mask_short_password: bool) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     token_spans(line, &mut spans);
     auth_scheme_spans(line, &mut spans);
-    assignment_spans(line, &mut spans);
-    url_password_spans(line, &mut spans);
+    assignment_spans(line, &mut spans, mask_short_password);
+    url_userinfo_spans(line, &mut spans);
     if spans.is_empty() {
         return line.to_string();
     }
@@ -1857,22 +1999,38 @@ fn token_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
         }) else {
             continue;
         };
-        if rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && rest.bytes().any(|b| b.is_ascii_digit())
+        // 숫자가 없어도 형식과 길이가 일치하는 키는 가린다.
+        let fixed_format = match (prefix, rest.len()) {
+            ("AKIA" | "ASIA", 16) => rest.bytes().all(|b| b.is_ascii_uppercase()),
+            ("sk_test_" | "sk_live_" | "rk_test_" | "rk_live_", 24) => {
+                rest.bytes().all(|b| b.is_ascii_alphabetic())
+            }
+            ("ghp_" | "npm_", 36) | ("hf_", 34) => rest.bytes().all(|b| b.is_ascii_alphabetic()),
+            ("AIza", 35) | ("glpat-", 20) => true,
+            _ => false,
+        };
+        if (fixed_format || rest.bytes().any(|b| b.is_ascii_digit()))
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             spans.push((start + prefix.len(), start + word.len()));
         }
     }
 }
 
-/// `eyJ….eyJ….…` — base64url 조각 셋.
+/// JWT의 헤더와 본문은 JSON 객체로 시작하는 base64url 조각이다.
 fn is_jwt(word: &str) -> bool {
+    // '{' 다음에 따옴표 대신 공백, LF, CR, 탭이 올 수도 있다.
+    let json_start = |part: &str| {
+        ["eyJ", "eyA", "ewo", "ew0", "ewk"]
+            .iter()
+            .any(|prefix| part.starts_with(prefix))
+    };
     let parts: Vec<&str> = word.split('.').collect();
     parts.len() == 3
-        && parts[0].starts_with("eyJ")
-        && parts[1].starts_with("eyJ")
+        && json_start(parts[0])
+        && json_start(parts[1])
         && parts.iter().all(|part| {
             part.len() >= 8
                 && part
@@ -1881,11 +2039,27 @@ fn is_jwt(word: &str) -> bool {
         })
 }
 
-/// `Bearer …`·`Basic …` 뒤의 값(숫자나 `+/=`가 섞인 8자 이상 — 글 속의 "basic usage"는 두고).
+/// Authorization 헤더의 인증 값은 길이에 관계없이 가린다.
 fn auth_scheme_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
-    for scheme in ["bearer ", "basic "] {
+    // Cookie와 Set-Cookie는 이름만으로 세션 값을 구분할 수 없어 헤더 값 전체를 가린다.
+    for (at, _) in lower.match_indices("cookie") {
+        let prefix = lower[..at].strip_suffix("set-").unwrap_or(&lower[..at]);
+        if prefix.bytes().next_back().is_some_and(is_word_byte) {
+            continue;
+        }
+        let suffix = line[at + "cookie".len()..].trim_start();
+        let Some(value) = suffix.strip_prefix([':', '=']) else {
+            continue;
+        };
+        let value = value.trim_start();
+        if value.contains('=') {
+            spans.push((line.len() - value.len(), line.len()));
+            break;
+        }
+    }
+    for scheme in ["bearer ", "basic ", "token ", "apikey "] {
         for (at, _) in lower.match_indices(scheme) {
             if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
                 continue;
@@ -1902,28 +2076,36 @@ fn auth_scheme_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
                 end += 1;
             }
             let value = &line[start..end];
-            if value.len() >= 8
+            // 헤더 밖에서는 "basic usage" 같은 일반 문장을 보존한다.
+            let header = lower[..at].trim_end().ends_with("authorization:");
+            if !header && matches!(scheme, "token " | "apikey ") {
+                continue;
+            }
+            let token_like = value.len() >= 8
                 && value
                     .bytes()
-                    .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
-            {
+                    .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
+            if !value.is_empty() && (header || token_like) {
                 spans.push((start, end));
             }
         }
     }
 }
 
-/// 이름이 비밀번호·토큰·키인 값: `NAME=value`·`name: value`·`"name": "value"`.
-fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
+/// 이름이 비밀번호·토큰·키인 값: `NAME=value`·`name: value`·`"name": "value"`·`--name value`.
+fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>, mask_short_password: bool) {
     let bytes = line.as_bytes();
+    let has_flags = line.contains("--") || (mask_short_password && line.contains("-p"));
     for (at, &separator) in bytes.iter().enumerate() {
-        if separator != b'=' && separator != b':' {
+        let flag =
+            has_flags && separator.is_ascii_whitespace() && at > 0 && is_word_byte(bytes[at - 1]);
+        if !flag && separator != b'=' && separator != b':' {
             continue;
         }
         let next = bytes.get(at + 1).copied();
         let previous = at.checked_sub(1).map(|i| bytes[i]);
         // 비교(`==`·`!=`·`<=`)·대입 연산(`+=`)·경로(`::`)·주소(`://`)는 아니다.
-        if next == Some(separator)
+        if (!flag && next == Some(separator))
             || previous == Some(separator)
             || (separator == b'=' && previous.is_some_and(|b| b"!<>+-*/%&|^".contains(&b)))
             || (separator == b':' && next == Some(b'/'))
@@ -1942,46 +2124,115 @@ fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
         while start > 0 && is_word_byte(bytes[start - 1]) {
             start -= 1;
         }
+        let short_password = mask_short_password && flag && &line[start..end] == "-p";
+        let cli_option = short_password || line[start..end].starts_with("--");
+        if flag && !cli_option {
+            continue;
+        }
         let name: String = line[start..end]
             .chars()
             .filter(|c| !matches!(c, '_' | '-' | '.'))
             .flat_map(char::to_lowercase)
             .collect();
-        if name.is_empty() || !SECRET_NAMES.iter().any(|secret| name.ends_with(secret)) {
-            continue;
-        }
         // 값: 따옴표 안, 아니면 공백·구분 글자까지.
         let mut value_start = at + 1;
-        while value_start < bytes.len() && bytes[value_start] == b' ' {
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
             value_start += 1;
         }
         let quote = bytes
             .get(value_start)
             .copied()
             .filter(|b| matches!(b, b'"' | b'\''));
+        let cookie = matches!(name.as_str(), "cookie" | "setcookie");
+        if cookie && bytes.get(value_start) == Some(&b'[') {
+            // 여러 쿠키를 담은 JSON 배열만 가린다. 잘린 배열은 줄 끝까지 가린다.
+            let raw = &line[value_start..];
+            if !raw.starts_with(MASKED) {
+                let mut values =
+                    serde_json::Deserializer::from_str(raw).into_iter::<serde::de::IgnoredAny>();
+                let end = match values.next() {
+                    Some(Ok(_)) => value_start + values.byte_offset(),
+                    _ => line.len(),
+                };
+                spans.push((value_start, end));
+            }
+            continue;
+        }
+        let header = matches!(name.as_str(), "authorization" | "proxyauthorization")
+            || (quote.is_some() && cookie);
+        // .npmrc의 _auth만 구분해 always-auth 같은 일반 설정은 보존한다.
+        let npm_auth = separator == b'=' && line[start..end].eq_ignore_ascii_case("_auth");
+        if !header
+            && !short_password
+            && !npm_auth
+            && !SECRET_NAMES.iter().any(|secret| name.ends_with(secret))
+        {
+            continue;
+        }
+        if header && quote.is_none() {
+            // Go의 HTTP 헤더 로그는 Authorization:[Bearer 값]처럼 목록으로 출력한다.
+            let raw = line[value_start..].trim_start_matches('[').trim_start();
+            // 인증 방식이 있으면 그 다음 값만 가려 뒤따르는 로그 필드를 보존한다.
+            if let Some((scheme, rest)) = raw.split_once(char::is_whitespace) {
+                if matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "bearer" | "basic" | "token" | "apikey"
+                ) {
+                    value_start = line.len() - rest.trim_start().len();
+                }
+            }
+        }
         let (value_start, value_end) = match quote {
             Some(quote) => {
                 let inner = value_start + 1;
-                let close = bytes[inner..]
-                    .iter()
-                    .position(|&b| b == quote)
-                    .map_or(bytes.len(), |offset| inner + offset);
+                // 이스케이프된 따옴표 뒤의 값까지 가린다.
+                let mut close = inner;
+                while close < bytes.len() && bytes[close] != quote {
+                    if bytes[close] == b'\\' && close + 1 < bytes.len() {
+                        close += 1;
+                    }
+                    close += 1;
+                }
                 (inner, close)
             }
             None => {
-                let close = bytes[value_start..]
+                // 환경 변수 대입에서는 쉼표도 값의 일부다 (API_KEY=one,two).
+                let env_assignment = separator == b'='
+                    && end == at
+                    && value_start == at + 1
+                    && (start == 0 || bytes[start - 1].is_ascii_whitespace())
+                    && bytes[start..end]
+                        .iter()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+                // 이미 가린 문맥을 다시 검사할 때 [redacted]의 닫는 괄호를 분리하지 않는다.
+                let scan_start = if line[value_start..].starts_with(MASKED) {
+                    value_start + MASKED.len()
+                } else {
+                    value_start
+                };
+                let close = bytes[scan_start..]
                     .iter()
-                    .position(|&b| b.is_ascii_whitespace() || b",;&)}]<>\"'`".contains(&b))
-                    .map_or(bytes.len(), |offset| value_start + offset);
+                    .position(|&b| {
+                        b.is_ascii_whitespace()
+                            || !cli_option
+                                && (b";&)}]<>\"'`".contains(&b) || b == b',' && !env_assignment)
+                    })
+                    .map_or(bytes.len(), |offset| scan_start + offset);
                 (value_start, close)
             }
         };
         let value = &line[value_start..value_end];
-        let reference = value.starts_with(['$', '{', '<', '%']) || value.contains('(');
-        // 따옴표 없는 `이름: 값`은 글 속에도 흔하다("the token: expired") — 숫자나 기호가
-        // 섞인 6자 이상만.
+        let reference = !cli_option
+            && quote.is_none()
+            && (value.starts_with(['$', '{', '<', '%']) || value.contains('('));
+        // YAML 목록, 로그 태그, HTTP 추적 표시 뒤의 키도 줄 첫 설정 키처럼 처리한다.
+        // 문장 속 "the token: expired"는 보존한다.
+        let prefix = line[..start].trim_end();
         let prose = separator == b':'
             && quote.is_none()
+            && !header
+            && !prefix.is_empty()
+            && !prefix.ends_with(['-', ']', '>'])
             && (value.len() < 6 || value.chars().all(char::is_alphabetic));
         if !value.is_empty() && value != MASKED && !reference && !prose {
             spans.push((value_start, value_end));
@@ -1989,8 +2240,8 @@ fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// 주소 안의 비밀번호: `scheme://user:password@host`.
-fn url_password_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
+/// HTTP(S)는 토큰이 사용자명 자리에 올 수 있어 사용자 정보 전체를 가린다.
+fn url_userinfo_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
     let bytes = line.as_bytes();
     for (at, _) in line.match_indices("://") {
         let start = at + 3;
@@ -2002,7 +2253,15 @@ fn url_password_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
         let Some(user_end) = authority.rfind('@') else {
             continue;
         };
-        if let Some(colon) = authority[..user_end].find(':') {
+        let scheme = line[..at]
+            .rsplit(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or_default();
+        if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+            if user_end > 0 {
+                spans.push((start, start + user_end));
+            }
+        } else if let Some(colon) = authority[..user_end].find(':') {
             if colon + 1 < user_end {
                 spans.push((start + colon + 1, start + user_end));
             }
@@ -2038,7 +2297,7 @@ fn keep_tail(line: &str, max_chars: usize) -> String {
     if count <= max_chars {
         return line.to_string();
     }
-    let tail: String = line.chars().skip(count - max_chars).collect();
+    let tail: String = line.chars().skip(count - max_chars + 1).collect();
     format!("…{tail}")
 }
 
@@ -2057,15 +2316,24 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, Failure> {
     let without_thinking = strip_thinking(raw);
     let text = unwrap_fence(without_thinking.trim());
     // Never let a partial plan or a provider's explanatory wrapper reach the PTY.
+    let has_field = |body: &str, field: &str| {
+        body.split(field)
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with(':'))
+    };
     if text.starts_with('{')
-        || text.starts_with("[{")
+        || text
+            .strip_prefix('[')
+            .is_some_and(|rest| rest.trim_start().starts_with('{'))
+        // Common labels such as "task" can also occur in ordinary prose.
+        || text.split_once('{').is_some_and(|(_, body)| {
+            ["\"completed\"", "\"blocker\"", "\"basis\"", "\"task\""]
+                .iter()
+                .any(|field| has_field(body, field))
+        })
         || ["\"outcome\"", "\"next\"", "\"evidence\"", "\"remaining\"", "\"commit_message\"", "\"approve_commit_paths\""]
             .iter()
-            .any(|field| {
-                text.split(*field)
-                    .skip(1)
-                    .any(|rest| rest.trim_start().starts_with(':'))
-            })
+            .any(|field| has_field(text, field))
     {
         return serde_json::from_str(text)
             .map(Reply::Plan)
@@ -2164,7 +2432,7 @@ fn unwrap_fence(text: &str) -> &str {
     else {
         return text;
     };
-    match inner.split_once('\n') {
+    match inner.split_once(['\r', '\n']) {
         Some((first, rest)) if !first.trim().contains(' ') => rest.trim(),
         _ => inner.trim(),
     }
@@ -2253,6 +2521,7 @@ pub(crate) struct Failure {
     timeout: bool,
     circuit: bool,
     admission: bool,
+    proof_denied: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2285,11 +2554,21 @@ impl Failure {
             timeout: false,
             circuit: false,
             admission: false,
+            proof_denied: false,
         }
     }
 
     pub(super) fn transient(message: impl Into<String>) -> Self {
         Self::new(FailureKind::Transient, message)
+    }
+
+    fn dispatch_denied() -> Self {
+        // A started provider trace must close without recording a bad response.
+        // Unlike admission before the attempt, this must not trigger failover.
+        Self {
+            proof_denied: true,
+            ..Self::transient("dispatch proof unavailable")
+        }
     }
 
     fn empty_reply() -> Self {
@@ -2323,6 +2602,7 @@ impl Failure {
             | FailureKind::QuotaExhausted
             | FailureKind::BudgetExhausted => Outcome::Rejected,
             FailureKind::RateLimited(_) => Outcome::RateLimit,
+            FailureKind::Transient if self.proof_denied => Outcome::Cancelled,
             FailureKind::Transient if self.circuit => Outcome::CircuitOpen,
             FailureKind::Transient if self.timeout => Outcome::Timeout,
             FailureKind::Transient if self.retry => Outcome::Unavailable,
@@ -2376,27 +2656,35 @@ const UNSCHEDULABLE: &str = "local scheduler cannot admit this model call";
 pub(crate) fn post_chat(
     endpoint: &Endpoint,
     messages: &Value,
+    max_output_tokens: Option<u32>,
     timeout: Duration,
+    keep_going: Option<&dyn Fn() -> bool>,
     lease: Option<&crate::state::ModelLease>,
 ) -> Result<Value, Failure> {
-    // 별도 정책을 쓰는 세션 요약·인계 요청에는 자동 입력용 상한을 적용하지 않는다.
-    let body = json!({ "model": endpoint.model, "messages": messages });
-    send_chat(endpoint, body, timeout, None, None, lease)
+    let body = chat_payload(endpoint, messages, max_output_tokens);
+    send_chat(endpoint, body, timeout, None, keep_going, lease)
 }
 
 fn automation_payload(endpoint: &Endpoint, messages: &Value) -> Value {
+    chat_payload(endpoint, messages, Some(MAX_OUTPUT_TOKENS))
+}
+
+fn chat_payload(endpoint: &Endpoint, messages: &Value, max_output_tokens: Option<u32>) -> Value {
     let mut body = json!({
         "model": endpoint.model,
         "messages": messages,
     });
+    let Some(limit) = max_output_tokens else {
+        return body;
+    };
     let parameter = if uses_max_completion_tokens(&endpoint.model) {
         "max_completion_tokens"
     } else {
         "max_tokens"
     };
     body.as_object_mut()
-        .expect("automation payload is an object")
-        .insert(parameter.into(), MAX_OUTPUT_TOKENS.into());
+        .expect("chat payload is an object")
+        .insert(parameter.into(), limit.into());
     body
 }
 
@@ -2433,6 +2721,7 @@ fn send_chat(
     keep_going: Option<&dyn Fn() -> bool>,
     lease: Option<&crate::state::ModelLease>,
 ) -> Result<Value, Failure> {
+    let mut cancelled = false;
     let send = || {
         if timeout.is_zero() {
             return Err(Failure::transient("model call deadline elapsed").timed_out());
@@ -2462,13 +2751,19 @@ fn send_chat(
         // send()는 헤더만 기다린다. 본문을 다 읽을 때까지 같은 취소 범위에 둔다.
         // HTTP 미래를 별도 작업으로 spawn하지 않아 취소 뒤에도 남는 요청이 없다.
         let (body, revision) = http.runtime.block_on(async {
-            let receive = async {
-                if let Some(call) = lease {
-                    if !call.proof_allows_send(false) {
-                        return Err(Failure::transient("dispatch proof unavailable"));
-                    }
-                    call.outcome(CallOutcome::Cancelled);
+            if let Some(call) = lease {
+                if !call.proof_allows_send(false) {
+                    return Err(Failure::dispatch_denied());
                 }
+                call.outcome(CallOutcome::Cancelled);
+            }
+            // 전송 허가와 상태 기록이 원장 잠금을 기다리는 동안에도 취소될 수 있다.
+            if keep_going.is_some_and(|wanted| !wanted()) {
+                cancelled = true;
+                return Err(Failure::transient("request cancelled"));
+            }
+            let receive = async {
+                let started = Instant::now();
                 let response = request
                     .send()
                     .await
@@ -2477,9 +2772,15 @@ fn send_chat(
                     call.note_peer(&response);
                 }
                 let revision = crate::model_history::headers(response.headers());
-                read_body(response, endpoint, RESPONSE_MAX, lease)
-                    .await
-                    .map(|body| (body, revision))
+                read_body(
+                    response,
+                    endpoint,
+                    RESPONSE_MAX,
+                    lease,
+                    ProviderHttp::Chat(started),
+                )
+                .await
+                .map(|body| (body, revision))
             };
             let Some(wanted) = keep_going else {
                 return receive.await;
@@ -2493,7 +2794,10 @@ fn send_chat(
                             break;
                         }
                     }
-                } => Err(Failure::transient("the automation target changed")),
+                } => {
+                    cancelled = true;
+                    Err(Failure::transient("the automation target changed"))
+                },
                 result = receive => result,
             }
         })?;
@@ -2515,6 +2819,8 @@ fn send_chat(
             let result = call.measure_result(send);
             call.outcome(match &result {
                 Ok(_) => CallOutcome::Unrated,
+                Err(f) if f.proof_denied => CallOutcome::NotSent,
+                Err(_) if cancelled => CallOutcome::Cancelled,
                 Err(f) if f.timeout => CallOutcome::Timeout,
                 Err(f) if f.outcome() == Outcome::InvalidResponse => CallOutcome::Invalid,
                 Err(_) => CallOutcome::Failed,
@@ -2627,6 +2933,27 @@ fn http_client() -> Result<Arc<Http>, Failure> {
     Ok(http)
 }
 
+// 완료된 본문만 기록한다. 요청 경로와 응답 내용은 로그 필드로 받지 않는다.
+pub(crate) enum ProviderHttp {
+    Chat(Instant),
+    Models(Instant),
+    Gateway(Instant),
+}
+
+impl ProviderHttp {
+    pub(crate) fn complete(self, success: bool) {
+        let (started, event) = match (self, success) {
+            (Self::Chat(t), true) => (t, "ai.chat.http"),
+            (Self::Chat(t), false) => (t, "ai.chat.http_error"),
+            (Self::Models(t), true) => (t, "ai.models.http"),
+            (Self::Models(t), false) => (t, "ai.models.http_error"),
+            (Self::Gateway(t), true) => (t, "ai.gateway.http"),
+            (Self::Gateway(t), false) => (t, "ai.gateway.http_error"),
+        };
+        tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "{event}");
+    }
+}
+
 /// 응답을 읽는다: 3xx·상한 초과·오류 상태는 사람이 읽는 한 줄과 그 갈래로 알린다(키는
 /// 가린다).
 async fn read_body(
@@ -2634,32 +2961,39 @@ async fn read_body(
     endpoint: &Endpoint,
     max: u64,
     lease: Option<&crate::state::ModelLease>,
+    timing: ProviderHttp,
 ) -> Result<Vec<u8>, Failure> {
-    let scrub = |message: String| scrub_key(&message, endpoint);
     let status = response.status();
     if status.is_redirection() {
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
-            .map(one_line)
+            .map(|url| one_line(&scrub_key(url, endpoint)))
             .unwrap_or_default();
-        return Err(Failure::new(
-            FailureKind::Rejected,
-            scrub(if location.is_empty() {
-                format!("HTTP {status}: the API address redirects — check the address")
-            } else {
-                format!("HTTP {status}: the API address redirects to {location} — use that address")
-            }),
-        ));
+        let message = if location.is_empty() {
+            format!("HTTP {status}: the API address redirects — check the address")
+        } else {
+            format!("HTTP {status}: the API address redirects to {location} — use that address")
+        };
+        return Err(Failure::new(FailureKind::Rejected, clip_detail(&message)));
     }
     let wait = retry_after(response.headers());
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
-        let failure = Failure::transient(scrub(format!(
-            "reading the answer failed: {}",
-            root_cause(&error)
-        )));
+        // 오류 본문이 끊겨도 이미 받은 상태 코드와 Retry-After에 따라 재시도한다.
+        if !status.is_success() {
+            return status_failure(
+                status,
+                &[],
+                wait,
+                format!("HTTP {status}: could not read the error response"),
+            );
+        }
+        let failure = Failure::transient(scrub_key(
+            &format!("reading the answer failed: {}", root_cause(&error)),
+            endpoint,
+        ));
         if error.is_timeout() {
             failure.timed_out()
         } else {
@@ -2667,18 +3001,25 @@ async fn read_body(
         }
     })? {
         if body.len().saturating_add(chunk.len()) as u64 > max {
-            return Err(Failure::transient(format!(
-                "the API answer exceeds {} MiB",
-                max / (1024 * 1024)
-            )));
+            let message = format!("the API answer exceeds {} MiB", max / (1024 * 1024));
+            if !status.is_success() {
+                return Err(status_failure(
+                    status,
+                    &[],
+                    wait,
+                    format!("HTTP {status}: {message}"),
+                ));
+            }
+            return Err(Failure::transient(message));
         }
         body.extend_from_slice(&chunk);
         if let Some(call) = lease {
             call.buffers(body.capacity());
         }
     }
+    timing.complete(status.is_success());
     if !status.is_success() {
-        let message = scrub(format!("HTTP {status}: {}", api_error(&body)));
+        let message = clip_detail(&format!("HTTP {status}: {}", api_error(&body, endpoint)));
         return Err(status_failure(status, &body, wait, message));
     }
     Ok(body)
@@ -2743,8 +3084,7 @@ fn out_of_credit(body: &[u8]) -> bool {
     })
 }
 
-/// 서버가 알린 기다릴 시간(`retry-after-ms`, 없으면 `retry-after`의 초). 날짜 꼴은 읽지 않는다
-/// (그러면 엔진의 쉬는 시간만큼 기다린다).
+/// 서버가 알린 기다릴 시간(`retry-after-ms`, 없으면 `retry-after`의 초 또는 HTTP 날짜).
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let number = |name: &str| {
         headers
@@ -2758,7 +3098,15 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     };
     let seconds = number("retry-after-ms")
         .map(|ms| ms / 1000.0)
-        .or_else(|| number("retry-after"))?;
+        .or_else(|| number("retry-after"));
+    let Some(seconds) = seconds else {
+        let date = headers.get("retry-after")?.to_str().ok()?.trim();
+        let wait = httpdate::parse_http_date(date)
+            .ok()?
+            .duration_since(std::time::SystemTime::now())
+            .ok()?;
+        return Some(wait.min(RETRY_AFTER_MAX));
+    };
     Some(Duration::from_secs_f64(
         seconds.min(RETRY_AFTER_MAX.as_secs_f64()),
     ))
@@ -2785,6 +3133,7 @@ fn list_models(
         if lease.is_some_and(|l| !l.proof_allows_send(false)) {
             return Err("dispatch proof unavailable".to_owned());
         }
+        let started = Instant::now();
         let response = request
             .send()
             .await
@@ -2792,9 +3141,15 @@ fn list_models(
         if let Some(call) = lease {
             call.note_peer(&response);
         }
-        read_body(response, endpoint, MODELS_RESPONSE_MAX, lease)
-            .await
-            .map_err(|failure| failure.message)
+        read_body(
+            response,
+            endpoint,
+            MODELS_RESPONSE_MAX,
+            lease,
+            ProviderHttp::Models(started),
+        )
+        .await
+        .map_err(|failure| failure.message)
     })?;
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| "the API answered with something other than JSON".to_string())?;
@@ -2822,7 +3177,7 @@ fn model_ids(value: &Value) -> Vec<String> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut ids: Vec<String> = items
+    let mut ids: Vec<&str> = items
         .iter()
         .filter_map(|item| match item {
             Value::String(id) => Some(id.as_str()),
@@ -2837,12 +3192,11 @@ fn model_ids(value: &Value) -> Vec<String> {
                 && id.len() <= limits::AI_MODEL_MAX_BYTES
                 && !id.chars().any(char::is_control)
         })
-        .map(str::to_string)
         .collect();
     ids.sort_unstable();
     ids.dedup();
     ids.truncate(MODELS_MAX);
-    ids
+    ids.into_iter().map(str::to_owned).collect()
 }
 
 /// 보내기가 실패했다: 시간 초과는 이미 오래 기다렸으니 이 부름에서는 그만두고, 연결
@@ -2860,7 +3214,7 @@ fn send_failure(error: &reqwest::Error, endpoint: &Endpoint, timeout: Duration) 
 
 fn send_error(error: &reqwest::Error, endpoint: &Endpoint, timeout: Duration) -> String {
     if error.is_timeout() {
-        return format!("the API did not answer within {} s", timeout.as_secs());
+        return format!("the API did not answer within {} s", timeout.as_secs_f64());
     }
     let host = reqwest::Url::parse(&endpoint.base_url)
         .ok()
@@ -2882,18 +3236,24 @@ fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// 오류 응답 본문에서 사람이 읽을 한 줄(OpenAI 꼴 `{"error":{"message":…}}` 등).
-fn api_error(body: &[u8]) -> String {
-    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+fn api_error(body: &[u8], endpoint: &Endpoint) -> String {
+    // 먼저 자르면 경계에 걸친 키의 일부가 그대로 남는다.
+    let detail = |text: &str| one_line(&scrub_key(text, endpoint));
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    if let Some(value) = &parsed {
         for pointer in ["/error/message", "/error", "/message", "/detail"] {
             if let Some(text) = value.pointer(pointer).and_then(Value::as_str) {
-                let line = one_line(text);
+                let line = detail(text);
                 if !line.is_empty() {
                     return line;
                 }
             }
         }
     }
-    let line = one_line(&String::from_utf8_lossy(body));
+    let line = match parsed.as_ref().and_then(Value::as_str) {
+        Some(text) => detail(text),
+        None => detail(&String::from_utf8_lossy(body)),
+    };
     if line.is_empty() {
         "no details".into()
     } else {
@@ -2906,7 +3266,7 @@ fn scrub_key(message: &str, endpoint: &Endpoint) -> String {
     if let Some(key) = endpoint.key.as_ref().filter(|key| !key.is_empty()) {
         text = text.replace(key.as_str(), "***");
     }
-    clip_detail(&mask_secrets(&text))
+    clip_detail(&mask_prompt(&text))
 }
 
 #[cfg(test)]
@@ -2967,7 +3327,8 @@ mod tests {
         let mut store = AiStore::open(
             dir.path(),
             Some(credentials.clone() as Arc<dyn CredentialStore>),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(store.config(), None);
         assert!(store.endpoint().unwrap().is_none());
 
@@ -3015,7 +3376,8 @@ mod tests {
         let mut reopened = AiStore::open(
             dir.path(),
             Some(credentials.clone() as Arc<dyn CredentialStore>),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(reopened.config(), Some(saved.clone()));
         let endpoint = reopened.endpoint().unwrap().unwrap();
         assert_eq!(
@@ -3088,7 +3450,10 @@ mod tests {
         assert_eq!(result.endpoints.unwrap(), [result.config.unwrap()]);
         assert_eq!(*keys.reads.lock().unwrap(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
-        assert_eq!(store.endpoint().unwrap().unwrap().key.unwrap().as_str(), "old-value");
+        assert_eq!(
+            store.endpoint().unwrap().unwrap().key.unwrap().as_str(),
+            "old-value"
+        );
 
         let mut create = set_params(second, "n", Some("second-value"));
         create.mode = Some(AutomationAiSetMode::Create);
@@ -3098,13 +3463,26 @@ mod tests {
         assert_eq!(store.config().unwrap().label.as_deref(), Some("두 번째"));
         let mut store = open();
         let pending = store.pending_endpoint(Some(first));
-        assert_eq!(pending.resolve().unwrap().unwrap().key.unwrap().as_str(), "old-value");
-        assert!(store.pending_endpoint(Some("https://example.test/other")).resolve().unwrap().is_none());
-        assert_eq!(store.endpoint().unwrap().unwrap().key.unwrap().as_str(), "second-value");
+        assert_eq!(
+            pending.resolve().unwrap().unwrap().key.unwrap().as_str(),
+            "old-value"
+        );
+        assert!(store
+            .pending_endpoint(Some("https://example.test/other"))
+            .resolve()
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.endpoint().unwrap().unwrap().key.unwrap().as_str(),
+            "second-value"
+        );
         let mut select = set_params(first, "m", None);
         select.mode = Some(AutomationAiSetMode::Select);
         store.set(&select).unwrap();
-        assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "old-value");
+        assert_eq!(
+            open().endpoint().unwrap().unwrap().key.unwrap().as_str(),
+            "old-value"
+        );
 
         let mut update = set_params(first, "m2", Some("replacement-value"));
         update.mode = Some(AutomationAiSetMode::Update);
@@ -3112,7 +3490,10 @@ mod tests {
         assert!(!keys.items.lock().unwrap().contains_key(KEY_ACCOUNT));
         assert_eq!(keys.items.lock().unwrap().len(), 2);
         assert!(store.set(&select).is_err(), "stale model selection");
-        assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "replacement-value");
+        assert_eq!(
+            open().endpoint().unwrap().unwrap().key.unwrap().as_str(),
+            "replacement-value"
+        );
         let public = serde_json::to_string(&store.result()).unwrap();
         assert!(!public.contains("key_id") && !public.contains("-value"));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("-value"));
@@ -3125,7 +3506,10 @@ mod tests {
         select.model = "n".into();
         store.set(&select).unwrap();
         store.clear(Some(first)).unwrap();
-        assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "second-value");
+        assert_eq!(
+            open().endpoint().unwrap().unwrap().key.unwrap().as_str(),
+            "second-value"
+        );
         store.clear(Some(second)).unwrap();
         assert!(!path.exists());
         assert!(keys.items.lock().unwrap().is_empty());
@@ -3156,12 +3540,18 @@ mod tests {
         store.set(&set_params(url, "m", Some("original"))).unwrap();
         let original = store.result();
         for key in ["replacement", ""] {
-            refuse(&keys.reject_delete, refused(CredentialFailure::Denied, None));
+            refuse(
+                &keys.reject_delete,
+                refused(CredentialFailure::Denied, None),
+            );
             assert!(store.set(&set_params(url, "changed", Some(key))).is_err());
             assert_eq!(store.result(), original);
             assert_eq!(open().result(), original);
             assert_eq!(keys.items.lock().unwrap().len(), 1);
-            assert_eq!(open().endpoint().unwrap().unwrap().key.unwrap().as_str(), "original");
+            assert_eq!(
+                open().endpoint().unwrap().unwrap().key.unwrap().as_str(),
+                "original"
+            );
         }
         // 목록을 쓰지 못한 경우에도 새 계정이 남지 않아야 한다.
         std::fs::create_dir(dir.path().join(CONFIG_FILE).with_extension("json.tmp")).unwrap();
@@ -3174,12 +3564,18 @@ mod tests {
     fn saved_connections_never_report_an_unreachable_keychain_key_as_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let keys = Arc::new(MemoryCredentials::default());
-        let primary = Arc::new(EncryptedCredentialFallback::new(dir.path(), Some(keys.clone())));
+        let primary = Arc::new(EncryptedCredentialFallback::new(
+            dir.path(),
+            Some(keys.clone()),
+        ));
         let mut store = AiStore::open(dir.path(), Some(primary)).unwrap();
         let url = "https://example.test/v1";
         store.set(&set_params(url, "m", Some("original"))).unwrap();
         let saved = store.result();
-        refuse(&keys.reject_delete, refused(CredentialFailure::Unavailable, None));
+        refuse(
+            &keys.reject_delete,
+            refused(CredentialFailure::Unavailable, None),
+        );
         assert!(store.clear(Some(url)).is_err());
         assert_eq!(store.result(), saved);
         let local = Arc::new(EncryptedCredentialFallback::new(dir.path(), None));
@@ -3332,7 +3728,10 @@ mod tests {
             .unwrap();
 
         // 다시 연다 — 쓰기 직후에는 읽어 둔 키를 쓰므로 저장소를 다시 읽지 않는다.
-        let read = || match AiStore::open(dir.path(), Some(shared(&credentials))).unwrap().endpoint() {
+        let read = || match AiStore::open(dir.path(), Some(shared(&credentials)))
+            .unwrap()
+            .endpoint()
+        {
             Err(reason) => reason,
             Ok(_) => panic!("the refused read must fail"),
         };
@@ -3364,6 +3763,31 @@ mod tests {
             without_store,
             "the OS credential store is unavailable, so the API key cannot be saved or read (credential_unavailable)"
         );
+    }
+
+    #[test]
+    fn spaced_object_arrays_are_not_terminal_instructions() {
+        for content in [
+            r#"[{"instruction":"check"}]"#,
+            "[ \n  {\"instruction\":\"check\"}\n]",
+        ] {
+            let answer = json!({"choices": [{"message": {"content": content}}]});
+            let failure = read_reply(&answer).expect_err("array leaked into the instruction");
+            assert_eq!(failure.kind, FailureKind::Transient);
+        }
+    }
+
+    #[test]
+    fn wrapped_partial_plan_fields_are_not_terminal_instructions() {
+        for field in ["completed", "blocker", "basis", "task"] {
+            let content = format!("Here is the plan:\n{{ \"{field}\" : \"Check the importer\"");
+            let answer = json!({"choices": [{"message": {"content": content}}]});
+            let failure =
+                read_reply(&answer).expect_err("partial plan leaked into the instruction");
+            assert_eq!(failure.kind, FailureKind::Transient);
+        }
+        let text = r#"Check the label "task": it should be translated."#;
+        assert_eq!(parse_reply(text), Ok(Reply::Instruction(text.into())));
     }
 
     #[test]
@@ -3419,6 +3843,20 @@ mod tests {
     }
 
     #[test]
+    fn fenced_instructions_preserve_line_count_across_line_endings() {
+        let body = (1..=32).map(|n| n.to_string()).collect::<Vec<_>>();
+        for newline in ["\n", "\r\n", "\r"] {
+            let raw = format!("```text{newline}{}{newline}```", body.join(newline));
+            assert_eq!(parse_reply(&raw), Ok(Reply::Instruction(body.join("\n"))));
+            let empty = format!("```text{newline}  {newline}```");
+            assert_eq!(
+                parse_reply(&empty).unwrap_err().kind,
+                FailureKind::EmptyReply
+            );
+        }
+    }
+
+    #[test]
     fn instructions_lose_control_characters_and_stay_within_the_text_limit() {
         let Reply::Instruction(text) =
             parse_reply("Fix\x1b[31m it\tnow\r\n\r\n\r\n\r\nthen\x07 commit").unwrap()
@@ -3438,6 +3876,32 @@ mod tests {
             panic!("an instruction");
         };
         assert!(text.len() <= limits::TEXT_MAX_BYTES);
+    }
+
+    #[test]
+    fn screen_digest_counts_escaped_delimiters_and_ellipsis_in_character_limits() {
+        let screen = ('a'..='l')
+            .map(|suffix| format!("{}{suffix}", "<terminal>".repeat(99)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = user_prompt(&input(&screen, &[]), None);
+        let (_, output) = prompt.split_once("<terminal>\n").unwrap();
+        let output = output.strip_suffix("\n</terminal>").unwrap();
+        assert!(output.chars().count() <= SCREEN_CHARS);
+        assert!(output
+            .lines()
+            .all(|line| line.chars().count() <= SCREEN_LINE_CHARS));
+        assert!(output.ends_with("<terminal >l"));
+        assert!(!output.contains("<terminal>"));
+
+        assert!(user_prompt(&input("", &[]), None).contains("(no new visible output)"));
+        assert_eq!(screen_digest("가나", 0), "");
+        assert_eq!(screen_digest("가나\n다라", 5), "가나\n다라");
+        let long = "가".repeat(SCREEN_LINE_CHARS + 1);
+        assert_eq!(
+            screen_digest(&long, SCREEN_CHARS).chars().count(),
+            SCREEN_LINE_CHARS
+        );
     }
 
     #[test]
@@ -3544,6 +4008,7 @@ Tests:  12 passed
     /// 연결마다 차례로 답하는 가짜 서버(`(상태 줄[+머리], 본문)`). 받은 요청들을 돌려준다.
     fn serve_seq(answers: &[(&str, &str)]) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let responses: Vec<String> = answers
             .iter()
@@ -3555,10 +4020,28 @@ Tests:  12 passed
             })
             .collect();
         let handle = std::thread::spawn(move || {
-            responses
-                .iter()
-                .map(|response| answer_one(listener.accept().unwrap().0, response))
-                .collect()
+            let mut requests = Vec::new();
+            for response in responses {
+                // 전송 전에 취소된 요청은 오지 않는다. 실제 받은 건수만 돌려준다.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            requests.push(answer_one(stream, &response));
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return requests;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("mock server accept: {e}"),
+                    }
+                }
+            }
+            requests
         });
         (base, handle)
     }
@@ -3613,6 +4096,11 @@ Tests:  12 passed
             };
             assert_eq!(body[parameter], MAX_OUTPUT_TOKENS, "{model}: {body}");
             assert!(body.get(other).is_none(), "{model}: {body}");
+            let custom = chat_payload(&endpoint, &messages, Some(512));
+            assert_eq!(custom[parameter], 512);
+            assert!(custom.get(other).is_none());
+            let uncapped = chat_payload(&endpoint, &messages, None);
+            assert_eq!(uncapped, json!({"model": model, "messages": messages}));
         }
     }
 
@@ -3621,7 +4109,12 @@ Tests:  12 passed
         let check = |content: Value| {
             let answer = json!({"choices":[{"message":{"content":content}}]});
             let (base, server) = serve_once("200 OK", &answer.to_string());
-            let result = probe(&endpoint_at(&base, None), &probe_messages(), TEST_TIMEOUT, None);
+            let result = probe(
+                &endpoint_at(&base, None),
+                &probe_messages(),
+                TEST_TIMEOUT,
+                None,
+            );
             server.join().unwrap();
             result
         };
@@ -3632,7 +4125,10 @@ Tests:  12 passed
             Value::Null,
             json!("<think>reasoning only</think>"),
         ] {
-            assert_eq!(check(content).unwrap_err(), "the AI returned an empty reply");
+            assert_eq!(
+                check(content).unwrap_err(),
+                "the AI returned an empty reply"
+            );
         }
         let broken = json!([{"type":"text","text":"OK"}, {"type":"text","text":null}]);
         assert!(check(broken).unwrap_err().contains("invalid text field"));
@@ -3733,7 +4229,8 @@ Tests:  12 passed
             &request,
             &|| true,
             &|| true,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(matches!(decision.next, Next::Instruction(_)));
         assert!(!server.join().unwrap().contains("approve_commit_paths"));
         assert!(store.lock().as_ref().unwrap().exhausted(&rule));
@@ -3799,6 +4296,12 @@ Tests:  12 passed
             let (base, server) = serve_seq(&[(status, body)]);
             let error = ask(&endpoint_at(&base, Some("sk-key-0000")), &input("", &[])).unwrap_err();
             assert_eq!(server.join().unwrap().len(), 1);
+            let status_line = status.lines().next().unwrap();
+            assert!(error.message.starts_with(&format!("HTTP {status_line}: ")));
+            let response: Value = serde_json::from_str(body).unwrap();
+            if let Some(detail) = response["error"]["message"].as_str() {
+                assert_eq!(error.message, format!("HTTP {status_line}: {detail}"));
+            }
             assert!(!error.message.contains("sk-key-0000"), "{error:?}");
             error.kind
         };
@@ -3827,6 +4330,62 @@ Tests:  12 passed
     }
 
     #[test]
+    fn repeated_http_errors_preserve_classification_message_and_attempt_count() {
+        use FailureKind::{Auth, QuotaExhausted, RateLimited, Rejected, Transient};
+
+        for (status, code, kind, attempts) in [
+            ("400 Bad Request", "invalid_request", Rejected, 1),
+            (
+                "402 Payment Required",
+                "insufficient_credits",
+                QuotaExhausted,
+                1,
+            ),
+            ("403 Forbidden", "access_denied", Auth, 1),
+            ("408 Request Timeout", "timeout", Transient, 3),
+            ("409 Conflict", "conflict", Transient, 3),
+            ("425 Too Early", "too_early", Transient, 3),
+            ("429 Too Many Requests", "rate_limit", RateLimited(None), 3),
+            (
+                "429 Too Many Requests",
+                "insufficient_quota",
+                QuotaExhausted,
+                1,
+            ),
+            ("500 Internal Server Error", "internal", Transient, 3),
+            ("503 Service Unavailable", "overloaded", Transient, 3),
+        ] {
+            let body = json!({"error": {"code": code, "message": "Request failed"}}).to_string();
+            // 재시도하지 않아야 할 경우에도 서버는 추가 요청을 받을 수 있게 둔다.
+            let (base, server) = serve_seq(&[(status, body.as_str()); 3]);
+            let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+            assert_eq!(server.join().unwrap().len(), attempts, "{status} {code}");
+            assert_eq!(failure.kind, kind, "{status} {code}");
+            assert_eq!(failure.message, format!("HTTP {status}: Request failed"));
+        }
+    }
+
+    #[test]
+    fn rate_limit_respects_http_date() {
+        let now = std::time::SystemTime::now();
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(120));
+        let status = format!("429 Too Many Requests\r\nRetry-After: {date}");
+        let (base, server) = serve_seq(&[(&status, "Slow down")]);
+        let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(failure.message, "HTTP 429 Too Many Requests: Slow down");
+        let deadline = httpdate::parse_http_date(&date).unwrap();
+        let remaining = deadline
+            .duration_since(std::time::SystemTime::now())
+            .unwrap();
+        assert!(
+            matches!(failure.kind, FailureKind::RateLimited(Some(wait))
+                if wait >= remaining && wait <= Duration::from_secs(120)),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
     fn exhausted_quota_preserves_the_server_retry_time() {
         let (base, server) = serve_seq(&[(
             "429 Too Many Requests\r\nRetry-After: 120",
@@ -3835,6 +4394,7 @@ Tests:  12 passed
         let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
         assert_eq!(server.join().unwrap().len(), 1);
         assert_eq!(failure.kind, FailureKind::QuotaExhausted);
+        assert!(failure.message.starts_with("HTTP 429 Too Many Requests: "));
         assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
     }
 
@@ -4141,6 +4701,9 @@ Tests:  12 passed
 
     #[test]
     fn a_local_refusal_is_not_a_provider_failure() {
+        let denied = Failure::dispatch_denied();
+        assert_eq!(denied.outcome(), Outcome::Cancelled);
+        assert!(!denied.retry && !denied.may_fallback());
         assert!(Failure::admission().is_admission());
         assert!(!Failure::transient("provider unavailable").is_admission());
         assert!(!Failure::circuit(1_000).is_admission());
@@ -4185,22 +4748,172 @@ Tests:  12 passed
 
         // 그만두라고 하면 다시 하지 않는다.
         let (base, server) = serve_seq(&[("503 Service Unavailable", "{}")]);
-        let error = compose(&endpoint_at(&base, None), &input("", &[]), &|| false).unwrap_err();
+        // 첫 HTTP 응답은 받은 뒤 재시도만 취소한다.
+        let endpoint = endpoint_at(&base, None);
+        let error = retry(&|| false, |attempt| {
+            assert_eq!(attempt, 1);
+            post_chat(&endpoint, &json!([]), None, TEST_TIMEOUT, None, None)
+        })
+        .unwrap_err();
         assert_eq!(server.join().unwrap().len(), 1);
         assert!(error.message.starts_with("HTTP 503"), "{error:?}");
     }
 
     #[test]
+    fn oversized_error_body_keeps_http_status_and_retry_guidance() {
+        let body = "x".repeat(RESPONSE_MAX as usize + 1);
+        for (status, kind, wait) in [
+            ("401 Unauthorized", FailureKind::Auth, None),
+            (
+                "503 Service Unavailable",
+                FailureKind::Transient,
+                Some(Duration::from_secs(120)),
+            ),
+        ] {
+            let (base, server) = serve_once(&format!("{status}\r\nRetry-After: 120"), &body);
+            let endpoint = endpoint_at(&base, None);
+            let failure =
+                post_chat(&endpoint, &json!([]), None, TEST_TIMEOUT, None, None).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.retry_after, wait);
+            assert_eq!(failure.retry, wait.is_some());
+            assert!(failure.message.starts_with(&format!("HTTP {status}")));
+            assert!(failure.message.contains("exceeds 1 MiB"));
+        }
+    }
+
+    #[test]
+    fn provider_http_timing_logs_only_elapsed_ms_after_the_complete_body() {
+        use std::io::Seek;
+
+        // tracing caches callsite interest process-wide. Other tests install subscribers
+        // with different filters in parallel, so run this subscriber assertion in isolation.
+        const CHILD: &str = "IYAGI_HTTP_TIMING_LOG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "automation::writer::tests::provider_http_timing_logs_only_elapsed_ms_after_the_complete_body",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated timing log test failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        for (models, status, complete, event) in [
+            (false, "200 OK", true, "ai.chat.http"),
+            (false, "401 Unauthorized", true, "ai.chat.http_error"),
+            (false, "200 OK", false, ""),
+            (true, "200 OK", true, "ai.models.http"),
+            (true, "401 Unauthorized", true, "ai.models.http_error"),
+            (true, "200 OK", false, ""),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let body = r#"{"message":"private-response","models":["fixture"]}"#;
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                answer_one(socket.try_clone().unwrap(), &headers);
+                if complete {
+                    std::thread::sleep(Duration::from_millis(30));
+                    socket.write_all(body.as_bytes()).unwrap();
+                }
+            });
+            let mut log = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_target(false)
+                .with_level(false)
+                .with_writer(Mutex::new(log.try_clone().unwrap()))
+                .finish();
+            let result = tracing::subscriber::with_default(subscriber, || {
+                let endpoint = endpoint_at(&base, Some("private-key"));
+                if models {
+                    return list_models(&endpoint, TEST_TIMEOUT, None).is_ok();
+                }
+                post_chat(
+                    &endpoint,
+                    &json!([{"role":"user","content":"private-request"}]),
+                    None,
+                    TEST_TIMEOUT,
+                    None,
+                    None,
+                )
+                .is_ok()
+            });
+            server.join().unwrap();
+            assert_eq!(result, complete && status == "200 OK");
+            log.rewind().unwrap();
+            let mut text = String::new();
+            log.read_to_string(&mut text).unwrap();
+            if complete {
+                let ms = text
+                    .trim()
+                    .strip_prefix(&format!("{event} elapsed_ms="))
+                    .unwrap_or_else(|| panic!("expected {event}, got {text:?}"));
+                assert!(ms.parse::<u64>().unwrap() >= 30);
+            } else {
+                assert!(text.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_error_body_keeps_http_status_and_retry_guidance() {
+        for (status, kind, wait) in [
+            (
+                "503 Service Unavailable",
+                FailureKind::Transient,
+                Some(Duration::from_secs(120)),
+            ),
+            ("401 Unauthorized", FailureKind::Auth, None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                answer_one(stream, &format!(
+                    "HTTP/1.1 {status}\r\nRetry-After: 120\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial"
+                ))
+            });
+            let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+            assert!(server
+                .join()
+                .unwrap()
+                .starts_with("POST /v1/chat/completions "));
+            assert!(
+                failure.message.starts_with(&format!("HTTP {status}")),
+                "{failure:?}"
+            );
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.retry_after, wait);
+        }
+    }
+
+    #[test]
     fn service_unavailable_respects_retry_after_without_misreporting_a_rate_limit() {
-        let (base, server) = serve_once("503 Service Unavailable\r\nRetry-After: 120", "{}");
+        let (base, server) = serve_seq(&[("503 Service Unavailable\r\nRetry-After: 120", "Busy")]);
         let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
-        assert!(server
-            .join()
-            .unwrap()
-            .starts_with("POST /v1/chat/completions "));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/chat/completions "));
         assert_eq!(failure.kind, FailureKind::Transient);
         assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
-        assert!(failure.message.starts_with("HTTP 503"));
+        assert_eq!(failure.message, "HTTP 503 Service Unavailable: Busy");
 
         let (base, server) = serve_seq(&[
             ("503 Service Unavailable\r\nRetry-After: 0", "{}"),
@@ -4221,22 +4934,31 @@ Tests:  12 passed
             "409 Conflict",
             "425 Too Early",
         ] {
-            let (base, server) = serve_once(&format!("{status}\r\nRetry-After: 120"), "{}");
+            let headers = format!("{status}\r\nRetry-After: 120");
+            let (base, server) = serve_seq(&[(&headers, "Try later")]);
             let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1, "{status}");
             assert!(
-                server
-                    .join()
-                    .unwrap()
-                    .starts_with("POST /v1/chat/completions "),
+                requests[0].starts_with("POST /v1/chat/completions "),
                 "{status}"
             );
             assert_eq!(failure.kind, FailureKind::Transient, "{status}");
+            assert_eq!(failure.message, format!("HTTP {status}: Try later"));
             assert_eq!(
                 failure.retry_after,
                 Some(Duration::from_secs(120)),
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn cancellation_before_dispatch_leaves_mock_server_without_requests() {
+        let (base, server) = serve_seq(&[("200 OK", INSTRUCTION_ANSWER)]);
+        let error = compose(&endpoint_at(&base, None), &input("", &[]), &|| false).unwrap_err();
+        assert!(server.join().unwrap().is_empty());
+        assert_eq!(error.message, "request cancelled");
     }
 
     #[test]
@@ -4297,7 +5019,8 @@ Tests:  12 passed
         )
         .unwrap_err();
         assert_eq!(error.kind, FailureKind::Transient);
-        assert!(error.message.contains("did not answer"), "{error:?}");
+        assert_eq!(error.outcome(), Outcome::Timeout);
+        assert_eq!(error.message, "the API did not answer within 0.1 s");
         listener.set_nonblocking(true).unwrap();
         let _first_request = listener.accept().expect("one timed-out request");
         assert_eq!(
@@ -4354,7 +5077,7 @@ Tests:  12 passed
     #[test]
     fn a_hold_answer_is_asked_again_and_never_stops_the_rule() {
         assert!(!SYSTEM_PROMPT.contains("HOLD"));
-        let hold = r#"{"choices":[{"message":{"content":"HOLD: the agent asks which database to use"},"finish_reason":"stop"}]}"#;
+        let hold = r#"{"choices":[{"message":{"content":"HOLD: the agent asks which database to use: client -p HoldDummy42"},"finish_reason":"stop"}]}"#;
         let (base, server) = serve_seq(&[("200 OK", hold), ("200 OK", INSTRUCTION_ANSWER)]);
         let next = ask(&endpoint_at(&base, None), &input("Which database?", &[])).unwrap();
         assert_eq!(
@@ -4369,7 +5092,7 @@ Tests:  12 passed
         assert_eq!(messages.len(), 4);
         assert_eq!(
             messages[2]["content"],
-            "HOLD: the agent asks which database to use"
+            "HOLD: the agent asks which database to use: client -p [redacted]"
         );
         assert_eq!(messages[3]["content"], NO_HOLD);
 
@@ -4386,9 +5109,23 @@ Tests:  12 passed
 
         // 그사이 규칙을 멈췄거나 터미널이 움직였으면 다시 묻지 않는다.
         let (base, server) = serve_seq(&[("200 OK", hold)]);
-        let error = compose(&endpoint_at(&base, None), &input("", &[]), &|| false).unwrap_err();
+        let endpoint = endpoint_at(&base, None);
+        let result = compose_using(&endpoint, &input("", &[]), &|| false, |messages| {
+            read_reply(&post_chat(
+                &endpoint,
+                messages,
+                None,
+                TEST_TIMEOUT,
+                None,
+                None,
+            )?)
+        });
+        let Err(error) = result else {
+            panic!("cancelled HOLD must not produce a decision");
+        };
         assert_eq!(server.join().unwrap().len(), 1);
         assert_eq!(error.kind, FailureKind::Transient);
+        assert!(error.message.contains("asked to wait for the user"));
     }
 
     #[test]
@@ -4497,13 +5234,25 @@ Tests:  12 passed
             };
             compose_using(&endpoint, &request, &|| true, |_| {
                 parse_reply(&plan.to_string())
-            }).unwrap()
+            })
+            .unwrap()
         };
-        assert!(decide(&plan, false, &sent).report.unwrap().commit_message.is_none());
-        assert!(decide(&plan, true, &[]).report.unwrap().commit_message.is_none());
+        assert!(decide(&plan, false, &sent)
+            .report
+            .unwrap()
+            .commit_message
+            .is_none());
+        assert!(decide(&plan, true, &[])
+            .report
+            .unwrap()
+            .commit_message
+            .is_none());
         let choice = decide(&plan, true, &sent);
         assert!(matches!(choice.next, Next::Done(_)));
-        assert_eq!(choice.report.unwrap().commit_message.as_deref(), Some("fix: handle quoted CSV fields"));
+        assert_eq!(
+            choice.report.unwrap().commit_message.as_deref(),
+            Some("fix: handle quoted CSV fields")
+        );
         plan["next"] = json!("git add . && git commit -m done");
         assert_eq!(decide(&plan, true, &sent).next, Next::NoStep);
         let request = ComposeInput {
@@ -4520,17 +5269,32 @@ Tests:  12 passed
             assert!(prompt.contains("Revision request"));
             assert!(!prompt.contains("git add ."));
             Ok(Reply::Instruction("Skip empty CSV rows".into()))
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(calls, 2);
-        assert_eq!(revised.next, Next::Instruction("Skip empty CSV rows".into()));
+        assert_eq!(
+            revised.next,
+            Next::Instruction("Skip empty CSV rows".into())
+        );
         let report = revised.report.unwrap();
         assert_eq!(report.progress(&sent).completed, "Fixed quoting");
-        assert_eq!(report.commit_message.as_deref(), Some("fix: handle quoted CSV fields"));
+        assert_eq!(
+            report.commit_message.as_deref(),
+            Some("fix: handle quoted CSV fields")
+        );
         plan["evidence"] = json!("no such output");
-        assert!(decide(&plan, true, &sent).report.unwrap().commit_message.is_none());
+        assert!(decide(&plan, true, &sent)
+            .report
+            .unwrap()
+            .commit_message
+            .is_none());
         plan["evidence"] = json!("CSV quoting fixed");
         plan["outcome"] = json!("failed");
-        assert!(decide(&plan, true, &sent).report.unwrap().commit_message.is_none());
+        assert!(decide(&plan, true, &sent)
+            .report
+            .unwrap()
+            .commit_message
+            .is_none());
     }
 
     #[test]
@@ -4548,7 +5312,10 @@ Tests:  12 passed
                 let system = messages[0]["content"].as_str().unwrap();
                 assert_eq!(system.contains("approve_commit_paths"), delegate);
                 parse_reply(&plan.to_string())
-            }).unwrap().report.unwrap()
+            })
+            .unwrap()
+            .report
+            .unwrap()
         };
         let mut plan = json!({
             "outcome": "success", "evidence": "CSV quoting fixed", "completed": "Fixed quoting",
@@ -4570,7 +5337,8 @@ Tests:  12 passed
                 return parse_reply(&plan.to_string());
             }
             Ok(Reply::Instruction("Skip empty CSV rows".into()))
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(revised.report.unwrap().approved_paths, ["src/parser.rs"]);
         for (field, bad) in [
@@ -4584,6 +5352,58 @@ Tests:  12 passed
             plan[field] = bad;
             assert!(decide(&plan, true).approved_paths.is_empty());
             plan[field] = previous;
+        }
+    }
+
+    fn generated_work_plan() -> Value {
+        json!({
+            "outcome": "unknown", "evidence": "", "completed": "", "remaining": "",
+            "blocker": "", "basis": "", "task": "fix CSV", "next": "Fix CSV quoting"
+        })
+    }
+
+    #[test]
+    fn generated_plan_requires_named_fields_and_known_outcome() {
+        let plan = generated_work_plan();
+        assert!(matches!(parse_reply(&plan.to_string()), Ok(Reply::Plan(_))));
+        for field in plan.as_object().unwrap().keys() {
+            let mut bad = plan.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(parse_reply(&bad.to_string()).is_err(), "missing {field}");
+            bad[field] = json!(42);
+            assert!(parse_reply(&bad.to_string()).is_err(), "numeric {field}");
+        }
+        let mut bad = plan.clone();
+        bad["outcome"] = json!("invalid");
+        assert!(parse_reply(&bad.to_string()).is_err());
+        let mut extra = plan;
+        extra["unexpected"] = json!("extra");
+        assert!(parse_reply(&extra.to_string()).is_err());
+    }
+
+    #[test]
+    fn generated_plan_obeys_prompt_character_limit() {
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = input("CSV tests passed", &[]);
+        let accepts = |field: &str, length| {
+            let mut plan = generated_work_plan();
+            plan[field] = json!("가".repeat(length));
+            compose_using(&endpoint, &request, &|| true, |_| {
+                parse_reply(&plan.to_string())
+            })
+            .is_ok()
+        };
+        for field in [
+            "next",
+            "evidence",
+            "completed",
+            "remaining",
+            "blocker",
+            "basis",
+            "task",
+        ] {
+            assert!(accepts(field, 139), "{field} at 139 characters");
+            assert!(!accepts(field, 140), "{field} at 140 characters");
         }
     }
 
@@ -4779,6 +5599,38 @@ Tests:  12 passed
     }
 
     #[test]
+    fn continuous_no_step_replans_once_and_respects_cancellation() {
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = ComposeInput {
+            continuous: true,
+            full_access: true,
+            ..input("CSV import fails on an empty file", &[])
+        };
+        let mut calls = 0;
+        let decision = compose_using(&endpoint, &request, &|| true, |messages| {
+            calls += 1;
+            if calls == 1 {
+                return Ok(Reply::NoStep);
+            }
+            assert_eq!(messages[3]["content"], REPLAN);
+            Ok(Reply::Instruction("Inspect the empty file branch".into()))
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            decision.next,
+            Next::Instruction("Inspect the empty file branch".into())
+        );
+        let mut cancelled_calls = 0;
+        assert!(compose_using(&endpoint, &request, &|| false, |_| {
+            cancelled_calls += 1;
+            Ok(Reply::NoStep)
+        })
+        .is_err());
+        assert_eq!(cancelled_calls, 1);
+    }
+
+    #[test]
     fn a_scheduled_continuous_retry_can_act_on_an_unchanged_terminal() {
         let endpoint = endpoint_at("http://localhost/v1", None);
         let request = ComposeInput {
@@ -4798,7 +5650,9 @@ Tests:  12 passed
         let calls = std::cell::Cell::new(0);
         let decision = compose_using(&endpoint, &retry, &|| true, |_| {
             calls.set(calls.get() + 1);
-            Ok(Reply::Instruction("Inspect keyboard navigation next".into()))
+            Ok(Reply::Instruction(
+                "Inspect keyboard navigation next".into(),
+            ))
         })
         .unwrap();
         assert_eq!(
@@ -4862,7 +5716,7 @@ Tests:  12 passed
         assert_eq!(
             retry_after(&headers(&[(
                 "retry-after",
-                "Wed, 21 Oct 2026 07:28:00 GMT"
+                "Sun, 06 Nov 1994 08:49:37 GMT"
             )])),
             None
         );
@@ -4880,6 +5734,33 @@ Tests:  12 passed
     }
 
     #[test]
+    fn non_assistant_messages_cannot_supply_an_instruction_or_complete_a_rule() {
+        for role in [
+            json!("user"),
+            json!("system"),
+            json!("tool"),
+            json!(42),
+            Value::Null,
+        ] {
+            for content in ["Review the build.", "DONE"] {
+                let answer = json!({"choices": [{"message": {"role": role, "content": content}}]});
+                let error = read_reply(&answer).expect_err("unexpected message role was ignored");
+                assert_eq!(error.kind, FailureKind::Transient);
+            }
+        }
+        for message in [
+            json!({"role": "assistant", "content": "Review the build."}),
+            json!({"content": "Review the build."}),
+        ] {
+            let answer = json!({"choices": [{"message": message}]});
+            assert_eq!(
+                read_reply(&answer),
+                Ok(Reply::Instruction("Review the build.".into()))
+            );
+        }
+    }
+
+    #[test]
     fn malformed_content_cannot_be_spliced_into_done_or_an_instruction() {
         for content in [
             json!([{"text":"DO"}, {"type":"text","text":null}, {"text":"NE"}]),
@@ -4893,6 +5774,55 @@ Tests:  12 passed
         }
         let answer = json!({"choices":[{"message":{"content":[{"text":"DO"},{"type":"text","text":"NE"}]}}]});
         assert_eq!(read_reply(&answer), Ok(Reply::Done(None)));
+    }
+
+    #[test]
+    fn malformed_message_refusal_cannot_supply_an_instruction_or_complete_a_rule() {
+        for refusal in [
+            json!({"reason": "declined"}),
+            json!(["declined"]),
+            json!(true),
+            json!(1),
+        ] {
+            for content in ["Review the build.", "DONE"] {
+                let answer = json!({"choices": [{"message": {
+                    "content": content, "refusal": refusal
+                }}]});
+                let error = read_reply(&answer).expect_err("malformed refusal was ignored");
+                assert_eq!(error.kind, FailureKind::Transient);
+                assert!(error.message.contains("refusal"));
+            }
+        }
+        for refusal in [Value::Null, json!("  ")] {
+            let answer = json!({"choices": [{"message": {
+                "content": "Review the build.", "refusal": refusal
+            }}]});
+            assert_eq!(
+                read_reply(&answer),
+                Ok(Reply::Instruction("Review the build.".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn content_refusal_with_missing_or_wrong_type_cannot_supply_text() {
+        for part in [
+            json!({"text": "tests.", "refusal": "Cannot continue"}),
+            json!({"type": "text", "text": "tests.", "refusal": true}),
+        ] {
+            let answer = json!({"choices": [{"message": {
+                "content": [{"text": "Run the "}, part]
+            }}]});
+            let failure = read_reply(&answer).expect_err("refused content became an instruction");
+            assert_eq!(failure.kind, FailureKind::Transient);
+        }
+        let answer = json!({"choices": [{"message": {
+            "content": [{"text": "Run the ", "refusal": null}, {"text": "tests.", "refusal": " "}]
+        }}]});
+        assert_eq!(
+            read_reply(&answer),
+            Ok(Reply::Instruction("Run the tests.".into()))
+        );
     }
 
     #[test]
@@ -4921,6 +5851,22 @@ Tests:  12 passed
             read_reply(&answer),
             Ok(Reply::Instruction("Run the tests.".into()))
         );
+    }
+
+    #[test]
+    fn malformed_tool_call_fields_cannot_supply_an_instruction_or_complete_a_rule() {
+        for (field, value) in [
+            ("tool_calls", json!({"type": "function"})),
+            ("function_call", json!([{"name": "check_build"}])),
+        ] {
+            for content in ["Checking the build now.", "DONE"] {
+                let answer = json!({"choices": [{"message": {
+                    "content": content, (field): value
+                }}]});
+                let error = read_reply(&answer).expect_err("malformed tool call was ignored");
+                assert_eq!(error.kind, FailureKind::Transient);
+            }
+        }
     }
 
     #[test]
@@ -4954,12 +5900,27 @@ Tests:  12 passed
     /// 잘린 지시는 보내지 않는다(DONE은 잘려도 뜻이 같다). 생각만 돌아온 답은 그렇다고 알린다.
     #[test]
     fn empty_ai_reply_is_distinct_from_invalid_responses_and_no_step() {
-        for content in [json!(""), json!("  "), json!("<think>only thinking"), json!([]), Value::Null] {
+        for content in [
+            json!(""),
+            json!("  "),
+            json!("<think>only thinking"),
+            json!([]),
+            Value::Null,
+        ] {
             let answer = json!({"choices":[{"message":{"content":content}}]});
-            assert_eq!(read_reply(&answer).unwrap_err().kind, FailureKind::EmptyReply);
+            assert_eq!(
+                read_reply(&answer).unwrap_err().kind,
+                FailureKind::EmptyReply
+            );
         }
-        for answer in [json!({"choices":[]}), json!({"choices":[{"message":{"content":"{"}}]})] {
-            assert_eq!(read_reply(&answer).unwrap_err().kind, FailureKind::Transient);
+        for answer in [
+            json!({"choices":[]}),
+            json!({"choices":[{"message":{"content":"{"}}]}),
+        ] {
+            assert_eq!(
+                read_reply(&answer).unwrap_err().kind,
+                FailureKind::Transient
+            );
         }
         let no_step = json!({"choices":[{"message":{"content":"NO_STEP"}}]});
         assert_eq!(read_reply(&no_step), Ok(Reply::NoStep));
@@ -5009,6 +5970,101 @@ Tests:  12 passed
         );
     }
 
+    /// 끝 이유의 이름은 주소마다 다르다 — Z.ai·MiniMax `sensitive`·`network_error`,
+    /// Anthropic 계열 `max_tokens`, 집계기의 `error`. `length`만 믿으면 그런 반쪽 답이
+    /// 온전한 지시처럼 터미널에 들어간다.
+    #[test]
+    fn an_answer_cut_off_under_another_finish_reason_is_not_an_instruction() {
+        for reason in [
+            "sensitive",
+            "network_error",
+            "max_tokens",
+            "overlength",
+            "error",
+            "unknown",
+            "",
+        ] {
+            let answer = json!({"choices":[{"message":{"content":"Now delete the"},"finish_reason":reason}]});
+            let cut = read_reply(&answer).expect_err("a cut-off answer is not typed");
+            assert_eq!(cut.kind, FailureKind::Transient, "{reason}");
+            assert!(
+                cut.message.contains(&format!("finish_reason: {reason}")),
+                "{cut:?}"
+            );
+        }
+        // 온전히 끝났다는 뜻의 `stop`은 대소문자를 가리지 않는다.
+        for reason in ["stop", "STOP", "Stop"] {
+            let answer = json!({"choices":[{"message":{"content":"Run the tests."},"finish_reason":reason}]});
+            assert_eq!(
+                read_reply(&answer),
+                Ok(Reply::Instruction("Run the tests.".into())),
+                "{reason}"
+            );
+        }
+        // 끝 이유가 없는 답은 예전처럼 받는다. 입력이 아닌 답은 잘렸어도 그대로 읽는다.
+        assert_eq!(
+            read_reply(&json!({"choices":[{"message":{"content":"Run the tests."}}]})),
+            Ok(Reply::Instruction("Run the tests.".into()))
+        );
+        assert_eq!(
+            read_reply(
+                &json!({"choices":[{"message":{"content":"NO_STEP"},"finish_reason":"sensitive"}]})
+            ),
+            Ok(Reply::NoStep)
+        );
+    }
+
+    #[test]
+    fn malformed_finish_reason_cannot_turn_partial_text_into_an_instruction() {
+        for reason in [
+            json!({"reason": "length"}),
+            json!(["stop"]),
+            json!(42),
+            json!(false),
+        ] {
+            let answer = json!({"choices": [{"finish_reason": reason, "message": {
+                "content": "Run the failing test and fix the imp"
+            }}]});
+            let failure = read_reply(&answer).expect_err("an invalid finish reason is not absent");
+            assert_eq!(failure.kind, FailureKind::Transient);
+            assert!(failure.message.contains("finish_reason"));
+        }
+        let answer = json!({"choices": [{"finish_reason": null, "message": {
+            "content": "Run the tests."
+        }}]});
+        assert_eq!(
+            read_reply(&answer),
+            Ok(Reply::Instruction("Run the tests.".into()))
+        );
+    }
+
+    /// 생성이 도중에 끊긴 답은 지시도 초안도 아니다 — 쓰는 쪽이 받는 것은 실패뿐이다.
+    #[test]
+    fn a_cut_off_answer_never_reaches_the_terminal_as_an_instruction() {
+        for reason in ["sensitive", "network_error", "max_tokens", "error"] {
+            let answer = json!({"choices": [{"finish_reason": reason, "message": {
+                "content": "Run the failing test and fix the imp"
+            }}]})
+            .to_string();
+            let (base, server) = serve_once("200 OK", &answer);
+            let reply = ask(&endpoint_at(&base, None), &input("", &[]));
+            server.join().unwrap();
+            let failure = reply.expect_err("a cut-off answer must not become an instruction");
+            assert_eq!(failure.kind, FailureKind::Transient, "{reason}");
+        }
+        let answer = json!({"choices": [{"finish_reason": "stop", "message": {
+            "content": "Now add tests for empty files."
+        }}]})
+        .to_string();
+        let (base, server) = serve_once("200 OK", &answer);
+        let reply = ask(&endpoint_at(&base, None), &input("Importer written.", &[]));
+        server.join().unwrap();
+        assert_eq!(
+            reply,
+            Ok(Next::Instruction("Now add tests for empty files.".into()))
+        );
+    }
+
     /// 외부 API로 보내는 터미널 출력에서 비밀로 보이는 값은 가린다 — 키·토큰 꼴, 이름이
     /// 비밀인 값, 인증 머리, 주소 안의 비밀번호, 개인 키 블록. 비밀이 아닌 글은 그대로다.
     #[test]
@@ -5036,7 +6092,11 @@ Tests:  12 passed
                 r#"{"password": "[redacted]", "user": "kim"}"#,
             ),
             ("DB_PASSWORD = 's3cr3t!' # local", "DB_PASSWORD = '[redacted]' # local"),
+            ("client --password=one,two --verbose", "client --password=[redacted] --verbose"),
+            (r#"client --password="one\"two" --verbose"#, r#"client --password="[redacted]" --verbose"#),
+            ("export DB_PASSWORD='one(two)'", "export DB_PASSWORD='[redacted]'"),
             ("client_secret: a1b2c3d4e5", "client_secret: [redacted]"),
+            ("authorization: Basic YTpi", "authorization: Basic [redacted]"),
             (
                 "postgres://app:Pa55word@db.internal:5432/app",
                 "postgres://app:[redacted]@db.internal:5432/app",
@@ -5071,6 +6131,12 @@ Tests:  12 passed
         );
         let tail = "Done\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nAAAAAAABAAAAMwAA==\n-----END RSA PRIVATE KEY-----\nnext";
         assert_eq!(mask_secrets(tail), "Done\n\n\n[redacted private key]\nnext");
+        let log_tail =
+            "worker | Ready\nworker | Rml4dHVyZVRhaWw=\nworker | -----END RSA PRIVATE KEY-----";
+        assert_eq!(
+            mask_secrets(log_tail),
+            "worker | Ready\n\n[redacted private key]"
+        );
         // 코드 속의 머리 글자는 그 줄만 — 뒤의 코드는 그대로 간다.
         let code = "if pem.starts_with(\"-----BEGIN RSA PRIVATE KEY-----\") {\n    return Err(Unsupported);\n}";
         assert_eq!(
@@ -5082,8 +6148,20 @@ Tests:  12 passed
     /// AI에게 보내는 글에는 터미널에 찍힌 비밀도, 저장된 API 키도 실리지 않는다.
     #[test]
     fn compose_sends_the_screen_with_secrets_masked() {
+        assert_eq!(
+            mask_secrets("cargo test -p example"),
+            "cargo test -p example"
+        );
         let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
         let screen = "$ cat .env\nGITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234\n\
+                      client --password 'fixture pass' --token fixture-token-456 --verbose\n\
+                      client --password LongDummy456 --verbose\n\
+                      client -p ShortDummy789 --verbose\n\
+                      client -p 'Quoted Dummy' --verbose\n\
+                      client --password=plainFixture --token='quoted Fixture'\n\
+                      client --password=prefix,commaFixture --verbose\n\
+                      client --password=\"prefix\\\"escapedFixture\" --verbose\n\
+                      export DB_PASSWORD='local(envFixture)' API_TOKEN=envTokenFixture\n\
                       echo local-key-12345678\nlocal-key-12345678\n⏺ Loaded the config.";
         ask(
             &endpoint_at(&base, Some("local-key-12345678")),
@@ -5092,10 +6170,466 @@ Tests:  12 passed
         .unwrap();
         let request = server.join().unwrap();
         let body = request.split("\r\n\r\n").nth(1).unwrap();
+        assert!(!body.contains("fixture pass"));
+        assert!(!body.contains("fixture-token-456"));
+        assert!(!body.contains("LongDummy456"));
+        assert!(body.contains("client --password [redacted] --verbose"));
+        assert!(!body.contains("ShortDummy789"));
+        assert!(!body.contains("Quoted Dummy"));
+        assert!(body.contains("client -p [redacted] --verbose"));
+        assert!(body.contains("client -p '[redacted]' --verbose"));
+        assert!(!body.contains("Fixture"), "{body}");
+        assert!(body.contains("client --password=[redacted] --verbose"));
+        assert!(body.contains("export DB_PASSWORD='[redacted]'"));
+        assert!(body.contains("client --password '[redacted]' --token [redacted] --verbose"));
         assert!(!body.contains("ghp_ABCDEFGH"), "{body}");
         assert!(!body.contains("local-key-12345678"), "{body}");
         assert!(body.contains("GITHUB_TOKEN=[redacted]"), "{body}");
         assert!(body.contains("Loaded the config."), "{body}");
+    }
+
+    #[test]
+    fn structured_prompts_mask_values_before_posting_nested_json() {
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        let endpoint = endpoint_at(&base, Some("opaque-test-key"));
+        let input = endpoint.mask_request_fields(json!({
+            "terminal_log": "client -p 'handoff fixture'",
+            "automation_goal": "check opaque-test-key",
+            "current": {
+                "goal": "Authorization: Bearer FictionalAlphabeticToken",
+                "steps": [{"text": "client -p StepDummy42", "after": [1]}],
+                "requirements": ["Keep basic usage examples"],
+            },
+            "requested_change": "client --password=ChangeDummy42",
+            "top_level_names": ["client -p FileDummy42"],
+        }));
+        let messages = json!([{"role":"user", "content":input.to_string()}]);
+        post_chat(&endpoint, &messages, None, TEST_TIMEOUT, None, None).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        let sent: Value =
+            serde_json::from_str(body["messages"][0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(sent["terminal_log"], "client -p '[redacted]'");
+        assert_eq!(sent["automation_goal"], "check [redacted]");
+        assert_eq!(sent["current"]["goal"], "Authorization: Bearer [redacted]");
+        assert_eq!(
+            sent["current"]["requirements"][0],
+            "Keep basic usage examples"
+        );
+        assert_eq!(sent["current"]["steps"][0]["text"], "client -p [redacted]");
+        assert_eq!(sent["current"]["steps"][0]["after"], json!([1]));
+        assert_eq!(sent["requested_change"], "client --password=[redacted]");
+        assert_eq!(sent["top_level_names"][0], "client -p [redacted]");
+    }
+
+    #[test]
+    fn compose_masks_token_and_apikey_authorization_in_screen_and_history() {
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        let mut sent = Vec::new();
+        remember_sent(
+            &mut sent,
+            "Authorization: ApiKey SyntheticHistory42",
+            None,
+            true,
+        );
+        let screen = "> Authorization: Token SyntheticScreen73\nLoaded token metadata42.";
+        ask(&endpoint_at(&base, None), &input(screen, &sent)).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(!body.contains("SyntheticScreen73"));
+        assert!(!body.contains("SyntheticHistory42"));
+        assert!(body.contains("Authorization: Token [redacted]"));
+        assert!(body.contains("Authorization: ApiKey [redacted]"));
+        assert!(body.contains("Loaded token metadata42."));
+    }
+
+    #[test]
+    fn compose_masks_environment_and_database_secrets_in_terminal_context() {
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        let screen = "export API_KEY=EnvSample42,SecondPart73 MODE=test\n\
+                      postgres://app:DbSample48%40local@db.example/test\n\
+                      password: 'Pass Sample59'\n\
+                      The token: expired, so log in again.";
+        ask(&endpoint_at(&base, None), &input(screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        for secret in ["EnvSample42", "DbSample48", "Pass Sample59", "SecondPart73"] {
+            assert!(!body.contains(secret), "unmasked fixture: {secret}");
+        }
+        assert!(body.contains("export API_KEY=[redacted] MODE=test"));
+        assert!(body.contains("postgres://app:[redacted]@db.example/test"));
+        assert!(body.contains("password: '[redacted]'"));
+        assert!(body.contains("The token: expired, so log in again."));
+    }
+
+    #[test]
+    fn compose_masks_jwt_and_pem_in_terminal_context() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let compact = URL_SAFE_NO_PAD.encode(r#"{"sub":"fixture-a"}"#);
+        let spaced = URL_SAFE_NO_PAD.encode("{\n  \"sub\": \"fixture-b\"\n}");
+        let signature = URL_SAFE_NO_PAD.encode([42u8; 32]);
+        let screen = format!(
+            "Build version 1.2.3 is ready.\n\
+             First: {header}.{compact}.{signature}.\n\
+             Second: {header}.{spaced}.{signature}.\n\
+             -----BEGIN PRIVATE KEY-----\n\
+             U3ludGhldGljUGVtTGluZU9uZQ==\n\
+             -----END PRIVATE KEY-----\n\
+             The example is complete."
+        );
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        ask(&endpoint_at(&base, None), &input(&screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(!body.contains("U3ludGhldGljUGVtTGluZU9uZQ"));
+        assert!(body.contains("[redacted private key]"));
+        assert!(!body.contains(&compact));
+        assert!(!body.contains(&spaced));
+        assert!(!body.contains(&header) && !body.contains(&signature));
+        assert!(body.contains("First: [redacted]."));
+        assert!(body.contains("Second: [redacted]."));
+        assert!(body.contains("Build version 1.2.3 is ready."));
+        assert!(body.contains("The example is complete."));
+    }
+
+    #[test]
+    fn compose_masks_private_key_blocks_in_prefixed_terminal_logs() {
+        use crate::automation::{SessionWatch, WorkloadId};
+
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_output(1, b"Before export\n-----BEGIN PRIVATE KEY-----\n");
+        watch.on_output(
+            2,
+            b"U3ludGhldGljUGVtTGluZU9uZQ==\n-----END PRIVATE KEY-----\n",
+        );
+        watch.on_output(
+            3,
+            b"worker | -----BEGIN RSA PRIVATE KEY-----\nworker | Rml4dHVy",
+        );
+        watch.on_output(4, b"ZUJvZHkK\nworker | Rml4dHVyZVRhaWw=\n");
+        watch.on_output(
+            5,
+            b"worker | -----END RSA PRIVATE KEY-----\nworker | Export finished\n",
+        );
+        let endpoint = endpoint_at("https://example.test", None);
+        compose_using(
+            &endpoint,
+            &input(watch.context(), &[]),
+            &|| true,
+            |messages| {
+                let body = automation_payload(&endpoint, messages);
+                let prompt = body["messages"][1]["content"].as_str().unwrap();
+                assert!(prompt.contains("Before export"));
+                assert!(prompt.contains("Export finished"));
+                assert!(prompt.contains(MASKED_PRIVATE_KEY));
+                let serialized = body.to_string();
+                assert!(!serialized.contains("U3ludGhldGlj"));
+                assert!(!serialized.contains("Rml4dHVy"), "{prompt}");
+                Ok(Reply::NoStep)
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn compose_masks_cloud_and_repository_tokens_without_digits() {
+        let cases = [
+            ("AKIA", "ABCDEFGHIJKLMNOP"),
+            ("ASIA", "QRSTUVWXYZABCDEF"),
+            ("AIza", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"),
+            ("ghp_", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"),
+            ("glpat-", "abcdefghijklmnopqrst"),
+        ];
+        let mut screen = String::from("AKIA is a prefix. See ghp_examples and glpat-notes.\n");
+        for (prefix, suffix) in cases {
+            screen.push_str(&format!("Checked {prefix}{suffix}. Continue testing.\n"));
+        }
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        ask(&endpoint_at(&base, None), &input(&screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let exposed: Vec<_> = cases
+            .iter()
+            .filter_map(|&(prefix, suffix)| body.contains(suffix).then_some(prefix))
+            .collect();
+        assert!(exposed.is_empty(), "unmasked token prefixes: {exposed:?}");
+        for (prefix, _) in cases {
+            assert!(body.contains(&format!("Checked {prefix}[redacted]. Continue testing.")));
+        }
+        assert!(body.contains("AKIA is a prefix. See ghp_examples and glpat-notes."));
+    }
+
+    #[test]
+    fn compose_masks_package_and_model_tokens_without_digits() {
+        let npm = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
+        let hf = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh";
+        let screen = format!(
+            "Package access npm_{npm} checked.\nModel access hf_{hf} checked.\n\
+             Read npm_config_cache and hf_hub_download documentation."
+        );
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        ask(&endpoint_at(&base, None), &input(&screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert_eq!((body.contains(npm), body.contains(hf)), (false, false));
+        assert!(body.contains("Package access npm_[redacted] checked."));
+        assert!(body.contains("Model access hf_[redacted] checked."));
+        assert!(body.contains("Read npm_config_cache and hf_hub_download documentation."));
+    }
+
+    #[test]
+    fn compose_masks_stripe_test_key_without_digits() {
+        let suffix = "ABCDEFGHIJKLMNOPQRSTUVWX";
+        let screen = format!(
+            "Checked sk_test_{suffix}. Continue the checkout test.\n\
+             See sk_test_examples for setup instructions."
+        );
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        ask(&endpoint_at(&base, None), &input(&screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(!body.contains(suffix));
+        assert!(body.contains("Checked sk_test_[redacted]. Continue the checkout test."));
+        assert!(body.contains("See sk_test_examples for setup instructions."));
+    }
+
+    #[test]
+    fn compose_masks_stripe_live_and_restricted_keys() {
+        let cases = [
+            ("sk_live_", "ABCDEFGHIJKLMNOPQRSTUVWX"),
+            ("rk_live_", "abcdefghijklmnopqrstuvwx"),
+            ("rk_test_", "ZYXWVUTSRQPONMLKJIHGFEDC"),
+        ];
+        let mut screen = String::from("Read the rk_test_examples before checkout.\n");
+        for (prefix, suffix) in cases {
+            screen.push_str(&format!("Checked {prefix}{suffix}. Continue checkout.\n"));
+        }
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        ask(&endpoint_at(&base, None), &input(&screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let exposed: Vec<_> = cases
+            .iter()
+            .filter_map(|&(prefix, suffix)| body.contains(suffix).then_some(prefix))
+            .collect();
+        assert!(exposed.is_empty(), "unmasked prefixes: {exposed:?}");
+        for (prefix, _) in cases {
+            assert!(body.contains(&format!("Checked {prefix}[redacted]. Continue checkout.")));
+        }
+        assert!(body.contains("Read the rk_test_examples before checkout."));
+    }
+
+    #[test]
+    fn compose_masks_slack_bot_tokens_in_terminal_context() {
+        let bot = "111111111111-222222222222-SyntheticBotValueABCDEF1";
+        let rotating = "1-SyntheticRotatingBotValueABCDEF2";
+        let screen = format!(
+            "Bot xoxb-{bot} connected.\n\
+             Refreshed xoxe.xoxb-{rotating}. Continue syncing.\n\
+             See the xoxb-examples section for details."
+        );
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        ask(&endpoint_at(&base, None), &input(&screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(!body.contains("SyntheticBotValue"));
+        assert!(!body.contains("SyntheticRotatingBotValue"));
+        assert!(body.contains("Bot xoxb-[redacted] connected."));
+        assert!(body.contains("Refreshed xoxe.xoxb-[redacted]. Continue syncing."));
+        assert!(body.contains("See the xoxb-examples section for details."));
+    }
+
+    #[test]
+    fn compose_masks_cookie_headers_before_sending_terminal_output() {
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        let screen = "> cOoKiE: sid=FixtureSession42; prefs=FixturePrefs73\n\
+                      < Set-Cookie: id=FixtureLogin58; Path=/; HttpOnly\n\
+                      Loaded the cookie settings.";
+        ask(&endpoint_at(&base, None), &input(screen, &[])).unwrap();
+        let request = server.join().unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(body.contains("Loaded the cookie settings."));
+        assert!(!body.contains("FixtureSession42"));
+        assert!(!body.contains("FixturePrefs73"));
+        assert!(!body.contains("FixtureLogin58"));
+        assert!(body.contains("cOoKiE: [redacted]"));
+        assert!(body.contains("Set-Cookie: [redacted]"));
+    }
+
+    #[test]
+    fn compose_masks_cookie_header_lists_in_terminal_logs() {
+        use crate::automation::{SessionWatch, WorkloadId};
+
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_output(1, b"> Cookie: sid=FixturePlain; prefs=FixturePrefs\n");
+        watch.on_output(2, b"< Set-Cookie: sid=FixtureLogin; HttpOnly\n");
+        watch.on_output(
+            3,
+            br#"{"cookie":["sid=FixtureRequest"],"Set-Cookie":["sid=FixtureResponse; Path=/","refresh=FixtureRefresh; HttpOnly"],"status":200}"#,
+        );
+        watch.on_output(4, b"\n{\"Set-Cookie\":[\"sid=FixtureTruncated");
+        let endpoint = endpoint_at("https://example.test", None);
+        compose_using(
+            &endpoint,
+            &input(watch.context(), &[]),
+            &|| true,
+            |messages| {
+                let body = automation_payload(&endpoint, messages);
+                let prompt = body["messages"][1]["content"].as_str().unwrap();
+                assert!(prompt.contains("Cookie: [redacted]"));
+                assert!(prompt.contains("Set-Cookie: [redacted]"));
+                assert!(prompt.contains(r#""cookie":[redacted],"Set-Cookie":[redacted]"#));
+                assert!(prompt.contains(r#""status":200"#));
+                assert!(!body.to_string().contains("Fixture"), "{prompt}");
+                Ok(Reply::NoStep)
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn compose_limits_payload_to_selected_session_and_masks_json_headers() {
+        use crate::automation::{session_context, watches, SessionId, SessionWatch, WorkloadId};
+
+        let selected = SessionId::generate();
+        let other = SessionId::generate();
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_output(1, br#"ProjectAlpha build ready
+{"Authorization":"Bearer FixtureBearer","Cookie":"sid=FixtureCookie","Set-Cookie":"sid=FixtureLogin","password":"FixturePassword","status":"ok"}
+API_KEY=FixtureToken
+Loaded FixtureKey
+"#);
+        let mut unrelated = SessionWatch::new(WorkloadId::generate());
+        unrelated.on_output(1, b"ProjectBeta private notes\n");
+        {
+            let mut guard = watches();
+            let map = guard.get_or_insert_with(Default::default);
+            map.insert(selected.clone(), watch);
+            map.insert(other.clone(), unrelated);
+        }
+        let (screen, _) = session_context(&selected);
+        {
+            let mut guard = watches();
+            let map = guard.as_mut().unwrap();
+            map.remove(&selected);
+            map.remove(&other);
+        }
+        let endpoint = endpoint_at("https://example.test", Some("FixtureKey"));
+        compose_using(&endpoint, &input(&screen, &[]), &|| true, |messages| {
+            let body = automation_payload(&endpoint, messages);
+            assert_eq!(body["model"], "gpt-test");
+            assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
+            assert_eq!(body.as_object().unwrap().len(), 3);
+            assert_eq!(messages.as_array().unwrap().len(), 2);
+            let prompt = body["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains("Finish the importer"));
+            assert!(prompt.contains("ProjectAlpha build ready"));
+            assert!(prompt.contains(r#""status":"ok""#));
+            assert!(!body.to_string().contains("ProjectBeta"));
+            assert!(!body.to_string().contains("Fixture"));
+            Ok(Reply::NoStep)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn compose_masks_plain_config_and_log_secrets() {
+        use crate::automation::{SessionWatch, WorkloadId};
+
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_output(1, b"database:\n  password: FixtureAlpha\n  api_key: a7Q\n");
+        watch.on_output(2, b"DB_PASSWORD=FixtureEnv\nclient_secret = 'FixtureIni'\n");
+        watch.on_output(3, b"INFO Authorization=Bearer FixtureBearer status=ok\n");
+        watch.on_output(4, b"DEBUG Cookie=sid=FixtureSession; prefs=FixturePrefs\n");
+        watch.on_output(5, b"Set-Cookie = id=FixtureLogin; Path=/\n");
+        watch.on_output(
+            6,
+            b"Authorization: FixtureOpaque\nThe token: expired, so log in again.\n",
+        );
+        watch.on_output(7, b"  - password: FixtureList\n    user: alice\n");
+        watch.on_output(8, b"[INFO] access_token: FixtureLog status=ready\n");
+        watch.on_output(
+            9,
+            b"> X-Api-Key: k9Z\nProxy-Authorization=Bearer FixtureProxy\n",
+        );
+        watch.on_output(
+            10,
+            b"//registry.example.test/:_auth=ZGVtbzpkdW1teVBhc3M=\nalways-auth=true\n",
+        );
+        watch.on_output(11, b"Authorization: Bearer FixturePlain+/a.x==\n");
+        watch.on_output(12, b"curl -H 'authorization: bEaReR   FixtureCurl'\n");
+        watch.on_output(
+            13,
+            b"map[Authorization:[Bearer FixtureMap] Accept:[text/plain]]\n",
+        );
+        let endpoint = endpoint_at("https://example.test", None);
+        compose_using(
+            &endpoint,
+            &input(watch.context(), &[]),
+            &|| true,
+            |messages| {
+                let body = automation_payload(&endpoint, messages);
+                let prompt = body["messages"][1]["content"].as_str().unwrap();
+                assert!(prompt.contains("database:"));
+                assert!(prompt.contains("status=ok"));
+                assert!(prompt.contains("The token: expired, so log in again."));
+                assert!(prompt.contains("user: alice"));
+                assert!(prompt.contains("status=ready"));
+                assert!(prompt.contains("- password: [redacted]"));
+                assert!(prompt.contains("[INFO] access_token: [redacted]"));
+                assert!(prompt.contains("> X-Api-Key: [redacted]"));
+                assert!(prompt.contains("Proxy-Authorization=Bearer [redacted]"));
+                assert!(!body.to_string().contains("ZGVtbzpkdW1teVBhc3M"));
+                assert!(prompt.contains("//registry.example.test/:_auth=[redacted]"));
+                assert!(prompt.contains("always-auth=true"));
+                assert!(prompt.contains("Authorization: Bearer [redacted]"));
+                assert!(prompt.contains("curl -H 'authorization: bEaReR"));
+                assert!(
+                    prompt.contains("map[Authorization:[Bearer [redacted]] Accept:[text/plain]]")
+                );
+                assert!(!body.to_string().contains("k9Z"));
+                assert!(!body.to_string().contains("Fixture"), "{prompt}");
+                assert!(!body.to_string().contains("a7Q"));
+                Ok(Reply::NoStep)
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn compose_masks_url_userinfo_in_terminal_output() {
+        use crate::automation::{SessionWatch, WorkloadId};
+
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_output(
+            1,
+            b"https://FixtureUser:FixturePass%40word@git.example:8443/a\n",
+        );
+        watch.on_output(2, b"https://FixtureToken@git.example/b\n");
+        watch.on_output(3, b"HTTP://FixtureKey:x-oauth-basic@git.example/c\n");
+        watch.on_output(4, b"https://git.example:443/path/@team?ref=main\n");
+        watch.on_output(5, b"postgres://app:FixtureDb@db.example/test\n");
+        let endpoint = endpoint_at("https://example.test", None);
+        compose_using(
+            &endpoint,
+            &input(watch.context(), &[]),
+            &|| true,
+            |messages| {
+                let body = automation_payload(&endpoint, messages);
+                let prompt = body["messages"][1]["content"].as_str().unwrap();
+                assert!(!body.to_string().contains("Fixture"), "{prompt}");
+                assert!(prompt.contains("https://[redacted]@git.example:8443/a"));
+                assert!(prompt.contains("https://[redacted]@git.example/b"));
+                assert!(prompt.contains("HTTP://[redacted]@git.example/c"));
+                assert!(prompt.contains("https://git.example:443/path/@team?ref=main"));
+                assert!(prompt.contains("postgres://app:[redacted]@db.example/test"));
+                Ok(Reply::NoStep)
+            },
+        )
+        .unwrap();
     }
 
     fn endpoint_at(base_url: &str, key: Option<&str>) -> Endpoint {
@@ -5175,6 +6709,53 @@ Tests:  12 passed
     }
 
     #[test]
+    fn provider_errors_mask_echoed_values_before_shortening() {
+        let key = "OpaqueDummyKey123456789";
+        let message = format!("{} {key}", "x".repeat(188));
+        let body = json!({"error": {"message": message}}).to_string();
+        let (base, server) = serve_once("401 Unauthorized", &body);
+        let error = probe(
+            &endpoint_at(&base, Some(key)),
+            &probe_messages(),
+            TEST_TIMEOUT,
+            None,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.starts_with("HTTP 401 Unauthorized"));
+        assert!(!error.contains("OpaqueDummy"));
+        assert!(error.ends_with("***"));
+    }
+
+    #[test]
+    fn model_list_errors_mask_short_password_options() {
+        let (base, server) = serve_once(
+            "503 Service Unavailable",
+            "try later: client -p DummyPass42",
+        );
+        let error = list_models(&endpoint_at(&base, None), MODELS_TIMEOUT, None).unwrap_err();
+        server.join().unwrap();
+        assert!(!error.contains("DummyPass42"));
+        assert!(error.contains("HTTP 503 Service Unavailable: try later: client -p [redacted]"));
+    }
+
+    #[test]
+    fn json_string_error_is_decoded_without_retrying_auth_failure() {
+        let (base, server) = serve_seq(&[(
+            "401 Unauthorized",
+            r#""Access denied\nCheck the model connection""#,
+        )]);
+        let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(failure.kind, FailureKind::Auth);
+        assert!(!failure.retry);
+        assert_eq!(
+            failure.message,
+            "HTTP 401 Unauthorized: Access denied Check the model connection"
+        );
+    }
+
+    #[test]
     fn api_errors_become_one_readable_line_without_the_key() {
         let (base, server) = serve_once(
             "401 Unauthorized",
@@ -5229,6 +6810,29 @@ Tests:  12 passed
             "{error:?}"
         );
         assert_eq!(error.kind, FailureKind::Transient);
+    }
+
+    #[test]
+    fn chat_accepts_one_mib_and_rejects_one_extra_byte() {
+        let request = |body: &str| {
+            let (base, server) = serve_once("200 OK", body);
+            let endpoint = endpoint_at(&base, None);
+            let result = post_chat(&endpoint, &json!([]), None, TEST_TIMEOUT, None, None);
+            server.join().unwrap();
+            result
+        };
+
+        // 두 응답 모두 유효한 JSON이 되도록 공백으로 본문 크기만 조절한다.
+        let mut body = String::from(INSTRUCTION_ANSWER);
+        body.push_str(&" ".repeat(1024 * 1024 - body.len()));
+        let expected: Value = serde_json::from_str(INSTRUCTION_ANSWER).unwrap();
+        assert_eq!(request(&body).unwrap(), expected);
+
+        body.push(' ');
+        assert_eq!(
+            request(&body).unwrap_err().message,
+            "the API answer exceeds 1 MiB"
+        );
     }
 
     #[test]
@@ -5303,6 +6907,116 @@ Tests:  12 passed
         assert!(reopened.get(KEY_ACCOUNT).is_err());
     }
 
+    #[cfg(unix)]
+    fn check_headless_ai_store(root: &Path, primary: Arc<dyn CredentialStore>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let open = || {
+            let credentials = EncryptedCredentialFallback::new(root, Some(primary.clone()));
+            AiStore::open(root, Some(Arc::new(credentials))).unwrap()
+        };
+        let secret = uuid::Uuid::new_v4().to_string();
+        let url = "https://example.test/v1";
+        let mut store = open();
+        store.set(&set_params(url, "test", Some(&secret))).unwrap();
+        let id = store.saved.current().unwrap().key_id.unwrap();
+        drop(store);
+
+        let directory = root.join("secrets");
+        let encrypted = directory.join(format!("automation-ai-{id}.enc"));
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&directory.join("master.key")), 0o600);
+        assert_eq!(mode(&encrypted), 0o600);
+        for path in [root.join(CONFIG_FILE), encrypted.clone()] {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(!bytes
+                .windows(secret.len())
+                .any(|part| part == secret.as_bytes()));
+        }
+        let mut reopened = open();
+        let endpoint = reopened.endpoint().unwrap().unwrap();
+        assert!(endpoint.key.unwrap().as_str() == secret);
+        reopened.clear(Some(url)).unwrap();
+        assert!(!encrypted.exists());
+        assert!(open().endpoint().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_ai_store_in_isolated_process() {
+        // keyring caches the default store process-wide. Never change the test
+        // runner's environment or try to open the user's real session bus.
+        const BUS: &str = "unix:path=/dev/null";
+        if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(BUS) {
+            let module = module_path!().split_once("::").unwrap().1;
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(format!("{module}::headless_ai_store_in_isolated_process"))
+                .env("DBUS_SESSION_BUS_ADDRESS", BUS)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let primary = Arc::new(OsCredentialStore::for_automation(dir.path()).unwrap());
+        let error = primary.get(KEY_ACCOUNT).unwrap_err();
+        assert_eq!(
+            credential_failure(&error).unwrap().failure,
+            CredentialFailure::Unavailable
+        );
+        check_headless_ai_store(dir.path(), primary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_ai_store_uses_private_files_when_os_calls_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = refusing();
+        for operation in [&primary.save, &primary.read, &primary.delete] {
+            refuse(operation, refused(CredentialFailure::Unavailable, None));
+        }
+        check_headless_ai_store(dir.path(), shared(&primary));
+        for operation in [&primary.save, &primary.read, &primary.delete] {
+            assert!(operation.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn headless_ai_store_never_bypasses_os_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = refusing();
+        let store = EncryptedCredentialFallback::new(dir.path(), Some(shared(&primary)));
+        let account = uuid::Uuid::new_v4().to_string();
+        refuse(&primary.save, refused(CredentialFailure::Unavailable, None));
+        store.put(&account, "original").unwrap();
+        for failure in [
+            CredentialFailure::Locked,
+            CredentialFailure::Denied,
+            CredentialFailure::Failed,
+        ] {
+            for operation in [&primary.save, &primary.read, &primary.delete] {
+                refuse(operation, refused(failure, None));
+            }
+            for error in [
+                store.put(&account, "replacement").unwrap_err(),
+                store.get(&account).unwrap_err(),
+                store.delete(&account).unwrap_err(),
+            ] {
+                assert_eq!(credential_failure(&error).unwrap().failure, failure);
+            }
+            refuse(&primary.read, refused(CredentialFailure::Missing, None));
+            assert!(store.get(&account).unwrap().as_str() == "original");
+        }
+    }
+
     #[test]
     fn model_ids_accepts_other_list_shapes() {
         assert_eq!(
@@ -5314,5 +7028,18 @@ Tests:  12 passed
             vec!["a".to_string(), "b".to_string()]
         );
         assert!(model_ids(&json!({"data":"nope"})).is_empty());
+    }
+
+    #[test]
+    fn model_ids_limits_only_after_sorting_and_deduplication() {
+        let mut items: Vec<_> = (0..=MODELS_MAX)
+            .rev()
+            .map(|i| json!({"id": format!("model-{i:04}")}))
+            .collect();
+        items.push(json!({"name": " model-0000 "}));
+        items.push(json!({"model": "model-0001"}));
+        let ids = model_ids(&json!({"data": items}));
+        let expected: Vec<_> = (0..MODELS_MAX).map(|i| format!("model-{i:04}")).collect();
+        assert_eq!(ids, expected);
     }
 }

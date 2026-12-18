@@ -13,11 +13,13 @@ import {
   fakeMission,
   fakeRun,
   fakeTask,
+  installMockClient,
   renderUi,
   resetAllMissionState,
   seedStore,
 } from "./testSupport";
-import { useMissionStore } from "./store";
+import { startMissionSync, useMissionStore } from "./store";
+import * as labels from "./labels";
 import { blockedReasonLabel, runStateLabel } from "./labels";
 import { t } from "../../i18n";
 
@@ -114,14 +116,52 @@ describe("TeamList 필터와 검색", () => {
       act(() => { seedTeam(); });
       expect(notice()?.textContent).not.toContain(t("missions.team.empty"));
       expect(notice()?.textContent).toContain(t("missions.team.noMatch"));
+      const input = container.querySelector<HTMLInputElement>(".mission-team-search")!;
+      const status = notice()!.querySelector('[role="status"]');
+      expect(status?.textContent).toBe(t("missions.team.noMatch"));
+      expect(document.getElementById(input.getAttribute("aria-describedby")!)).toBe(status);
       const reset = notice()!.querySelector("button");
       expect(reset?.textContent).toBe(t("missions.team.resetFilters"));
+      reset!.focus();
+      const onFocus = vi.fn(() => [input.value, input.getAttribute("aria-describedby"), status?.textContent]);
+      input.addEventListener("focus", onFocus);
       click(reset);
-      const input = container.querySelector<HTMLInputElement>(".mission-team-search");
+      expect(onFocus).toHaveReturnedWith(["", null, ""]);
+      expect(input.hasAttribute("aria-describedby")).toBe(false);
+      expect(status?.isConnected).toBe(true);
+      expect(status?.textContent).toBe("");
       expect(input?.value).toBe("");
       expect(document.activeElement).toBe(input);
       expect(container.querySelector('[data-testid="filter-all"]')?.getAttribute("aria-pressed")).toBe("true");
       expect(container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(6);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("검색 결과가 없을 때 Esc는 조합 중인 입력과 상태 필터를 보존하고 검색어만 지운다", () => {
+    seedTeam();
+    function SearchableTeam() {
+      const [filter, setFilter] = useState<TeamListProps["filter"]>("running");
+      const [search, setSearch] = useState("missing");
+      return <TeamList missionId={MISSION_ID} selectedTaskId={null} onSelectTask={() => undefined}
+        filter={filter} search={search} onFilterChange={setFilter} onSearchChange={setSearch} />;
+    }
+    const { container, unmount } = renderUi(<SearchableTeam />);
+    try {
+      const input = container.querySelector<HTMLInputElement>(".mission-team-search")!;
+      const escape = (isComposing: boolean) => act(() => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing }));
+      });
+      input.focus();
+      escape(true);
+      expect(input.value).toBe("missing");
+      expect(container.querySelector(".mission-team-empty")?.textContent).toContain(t("missions.team.noMatch"));
+      escape(false);
+      expect(input.value).toBe("");
+      expect(document.activeElement).toBe(input);
+      expect(container.querySelector('[data-testid="filter-running"]')?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(2);
     } finally {
       unmount();
     }
@@ -166,6 +206,44 @@ describe("TeamList 필터와 검색", () => {
     expect(rows.length).toBe(2);
     expect(handle.container.textContent).not.toContain(t("missions.taskStatus.planned"));
     handle.unmount();
+  });
+
+  it("2,000건에서 연속 검색과 필터 전환 시 전체 작업의 역할명을 다시 계산하지 않는다", () => {
+    const tasks = Array.from({ length: 2000 }, (_, i) =>
+      fakeTask(MISSION_ID, i % 2 ? "running" : "planned", { title: "결제 API 작업 " + i }));
+    seedStore({ missions: [fakeMission({ id: MISSION_ID })], tasks });
+    const view = (search: string, filter: TeamListProps["filter"]) =>
+      <TeamList missionId={MISSION_ID} selectedTaskId={null} filter={filter} search={search}
+        onSelectTask={() => undefined} onFilterChange={() => undefined} onSearchChange={() => undefined} />;
+    const ui = renderUi(view("결제", "all"));
+    const role = vi.spyOn(labels, "roleLabel");
+    try {
+      ui.rerender(view("결제 199", "all"));
+      expect(ui.container.querySelectorAll("[data-testid=team-row]")).toHaveLength(12);
+      ui.rerender(view("결제 199", "running"));
+      expect(ui.container.querySelectorAll("[data-testid=team-row]")).toHaveLength(7);
+      expect(role.mock.calls.length).toBeLessThanOrEqual(12 + 7);
+    } finally {
+      role.mockRestore();
+      ui.unmount();
+    }
+  });
+
+  it("할 일 검색은 제목과 모델에 걸친 단어를 같은 행에서 모두 찾는다", () => {
+    const { running } = seedTeam();
+    const view = (search: string) => <TeamList missionId={MISSION_ID} selectedTaskId={null} filter="all" search={search}
+      onSelectTask={() => undefined} onFilterChange={() => undefined} onSearchChange={() => undefined} />;
+    const ui = renderUi(view("  glm-5.3   API  "));
+    const matches = () => Array.from(ui.container.querySelectorAll("[data-testid=team-row]"), row => row.getAttribute("data-task-id"));
+    try {
+      expect(matches()).toEqual([running.id]);
+      ui.rerender(view("API Claude-Sonnet-4"));
+      expect(matches()).toEqual([]);
+      ui.rerender(view("구현  api".normalize("NFD")));
+      expect(matches()).toEqual([running.id]);
+    } finally {
+      ui.unmount();
+    }
   });
 
   it("검색은 제목·모델로 좁힌다", () => {
@@ -253,6 +331,49 @@ describe("TeamList 정렬 안정성(05 §5: 재정렬 금지)", () => {
 });
 
 describe("TeamList 키보드 선택", () => {
+  it("마지막 표시 행에서 ArrowDown으로 다음 12행을 펼치고 첫 추가 행으로 이동한다", () => {
+    const tasks = Array.from({ length: 25 }, (_, ordinal) => fakeTask(MISSION_ID, "planned", { ordinal }));
+    seedStore({ missions: [fakeMission({ id: MISSION_ID })], tasks });
+    const onSelectTask = vi.fn();
+    const handle = renderTeam({ onSelectTask });
+    try {
+      const rows = () => handle.container.querySelectorAll<HTMLButtonElement>("[data-task-id]");
+      const move = (index: number, key: string) => {
+        act(() => { rows()[index].dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); });
+      };
+      expect(rows()).toHaveLength(12);
+      rows()[11].focus();
+      move(11, "ArrowDown");
+      expect(onSelectTask.mock.calls).toEqual([[tasks[12].id]]);
+      expect(rows()).toHaveLength(24);
+      expect(document.activeElement).toBe(rows()[12]);
+      move(12, "ArrowUp");
+      expect(document.activeElement).toBe(rows()[11]);
+      move(23, "ArrowDown");
+      expect(rows()).toHaveLength(25);
+      expect(document.activeElement).toBe(rows()[24]);
+      expect(handle.container.querySelector("[data-testid='team-more']")).toBeNull();
+    } finally { handle.unmount(); }
+  });
+
+  it.each([
+    ["ArrowDown", 3],
+    ["ArrowUp", 1],
+  ] as const)("Tab으로 다른 행에 초점을 옮긴 뒤 %s 키를 누르면 그 행의 이웃을 선택한다", (key, next) => {
+    const { running } = seedTeam();
+    const onSelectTask = vi.fn();
+    const handle = renderTeam({ selectedTaskId: running.id, onSelectTask });
+    try {
+      const rows = handle.container.querySelectorAll<HTMLButtonElement>("[data-task-id]");
+      expect(rows[0].getAttribute("aria-current")).toBe("true");
+      rows[2].focus();
+      expect(onSelectTask).not.toHaveBeenCalled();
+      rows[2].dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      expect(onSelectTask.mock.calls).toEqual([[rows[next].dataset.taskId]]);
+      expect(document.activeElement).toBe(rows[next]);
+    } finally { handle.unmount(); }
+  });
+
   it("ArrowDown으로 선택이 이동한다", () => {
     const seeded = seedTeam();
     let selected: string | null = null;
@@ -399,6 +520,93 @@ describe("TeamList 보조 정보(05 §5)", () => {
     handle.unmount();
   });
 
+  it("선행 작업 제목을 갱신하면 의존 링크는 바뀌고 무관한 완료 300행은 다시 그리지 않는다", () => {
+    const completed = Array.from({ length: 300 }, () => fakeTask(MISSION_ID, "succeeded"));
+    const upstream = fakeTask(MISSION_ID, "failed", { title: "이전 제목" });
+    const blocked = fakeTask(MISSION_ID, "blocked", { blocked_code: "dependency_failed", depends_on: [upstream.id] });
+    seedStore({ missions: [fakeMission({ id: MISSION_ID })], tasks: [...completed, upstream, blocked] });
+    const handle = renderTeam({ selectedTaskId: blocked.id });
+    const display = vi.spyOn(labels, "taskStatusDisplay");
+    try {
+      expect(handle.container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(302);
+      const link = () => handle.container.querySelector('[data-testid="dependency-link"]')?.textContent;
+      expect(link()).toBe("이전 제목");
+      act(() => useMissionStore.setState(state => ({
+        tasks: { ...state.tasks, [upstream.id]: { ...upstream, title: "최신 제목" } },
+      })));
+      expect(link()).toBe("최신 제목");
+      expect(display.mock.calls.filter(([state]) => state === "succeeded")).toHaveLength(0);
+    } finally {
+      display.mockRestore();
+      handle.unmount();
+    }
+  });
+
+  it("검색 중 실행 한 건의 모델을 동기화할 때 나머지 199행의 검색 문자열과 화면을 다시 만들지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ id: MISSION_ID });
+    const completed = Array.from({ length: 199 }, () => fakeTask(MISSION_ID, "succeeded"));
+    const running = fakeTask(MISSION_ID, "running");
+    const run = fakeRun(MISSION_ID, running, "running");
+    const tasks = [...completed, running];
+    seedStore({ missions: [mission], tasks, runs: [run] });
+    vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+      snapshot_id: "updated", mission_id: MISSION_ID, at_seq: "10", revision: mission.revision,
+      next_cursor: null, expires_at: mission.created_at,
+      entities: [
+        { kind: "mission", value: mission },
+        ...structuredClone(tasks).map(value => ({ kind: "task" as const, value })),
+        { kind: "run", value: { ...run, observed_model: "updated-model" } },
+      ],
+    });
+    const stop = startMissionSync(client);
+    const handle = renderTeam({ selectedTaskId: running.id, search: "API" });
+    const display = vi.spyOn(labels, "taskStatusDisplay");
+    const role = vi.spyOn(labels, "roleLabel");
+    try {
+      expect(handle.container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(200);
+      await act(async () => useMissionStore.getState().syncMission(MISSION_ID));
+      expect(handle.container.querySelector('[aria-current="true"]')?.textContent).toContain("updated-model");
+      expect(display.mock.calls.filter(([state]) => state === "succeeded")).toHaveLength(0);
+      // 변경된 작업의 검색 문자열과 행 제목에서만 역할명이 필요하다.
+      expect(role.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      role.mockRestore();
+      display.mockRestore();
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it("실행 시간 갱신 때 펼쳐진 목록의 완료 행을 다시 그리지 않는다", () => {
+    vi.useFakeTimers();
+    const display = vi.spyOn(labels, "taskStatusDisplay");
+    const completed = Array.from({ length: 300 }, () => fakeTask(MISSION_ID, "succeeded"));
+    const running = fakeTask(MISSION_ID, "running");
+    const run = fakeRun(MISSION_ID, running, "running", {
+      started_at: minutesAgo(5),
+      last_activity_at: new Date(Date.now() - 150_000).toISOString(),
+    });
+    seedStore({ missions: [fakeMission({ id: MISSION_ID })], tasks: [...completed, running], runs: [run] });
+    const handle = renderTeam({ selectedTaskId: running.id });
+    try {
+      expect(handle.container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(completed.length + 1);
+      const activity = () => handle.container.querySelector('[data-testid="running-activity"]');
+      expect(activity()?.getAttribute("data-stale")).toBe("false");
+      const completedRenders = () => display.mock.calls.filter(([state]) => state === "succeeded").length;
+      expect(completedRenders()).toBeGreaterThanOrEqual(completed.length);
+      display.mockClear();
+      act(() => { vi.advanceTimersByTime(30_000); });
+      expect(activity()?.getAttribute("data-stale")).toBe("true");
+      expect(completedRenders()).toBe(0);
+    } finally {
+      handle.unmount();
+      display.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("활동이 3분 이상 없을 때만 상태 확인 중, 그 전에는 실행 중 경과를 보인다", () => {
     const mission = fakeMission({ id: MISSION_ID });
     const fresh = fakeTask(MISSION_ID, "running", { title: "활발" });
@@ -435,6 +643,25 @@ describe("TeamList 보조 정보(05 §5)", () => {
     expect(reason).toBe(t("missions.team.readyReason"));
     expect(reason.toLowerCase()).not.toContain("slot");
     handle.unmount();
+  });
+
+  it("시도 이력에 표시할 기록이 없으면 안내하고 기록이 도착하면 펼친 채 갱신한다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    const task = fakeTask(MISSION_ID, "failed", { attempt_count: 2, active_run_id: null });
+    seedStore({ missions: [mission], tasks: [task] });
+    const handle = renderTeam();
+    try {
+      const toggle = handle.container.querySelector<HTMLButtonElement>('[data-testid="attempt-toggle"]')!;
+      toggle.focus();
+      click(toggle);
+      const history = () => handle.container.querySelector('[data-testid="attempt-list"]');
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(history()?.querySelector('[role="status"]')?.textContent).toBe("표시할 실행 기록이 없습니다.");
+      act(() => seedStore({ runs: [fakeRun(MISSION_ID, task, "failed", { attempt: 2 })] }));
+      expect(history()?.querySelector('[role="status"]')).toBeNull();
+      expect(history()?.textContent).toContain(runStateLabel(t, "failed"));
+      expect(document.activeElement).toBe(toggle);
+    } finally { handle.unmount(); }
   });
 
   it("시도 이력의 실행 상태는 원문 대신 사람 문구로 보인다", () => {

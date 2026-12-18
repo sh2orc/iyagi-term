@@ -24,7 +24,7 @@ export interface HostTransportStatus {
   generation?: number | null;
 }
 
-type Listener = () => void;
+type Listener = (registeredHostId?: string) => void;
 type EventListener = (event: DaemonEvent, hostId: string) => void;
 type StatusProbe = Promise<Awaited<ReturnType<NonNullable<DaemonClient["transportStatus"]>>> | undefined>;
 const STATUS_TIMEOUT_MS = 5_000;
@@ -84,10 +84,12 @@ export function placementTransportStatus(client: DaemonClient): Promise<Placemen
 export class HostClientManager {
   private readonly clients = new Map<string, DaemonClient>();
   private readonly descriptors = new Map<string, HostDescriptor>();
+  private readonly registrations = new Map<string, symbol>();
   private readonly listeners = new Set<Listener>();
   private readonly eventListeners = new Set<EventListener>();
   private readonly eventSubscriptions = new Map<string, { dispose(): void }>();
   private readonly statusProbes = new WeakMap<DaemonClient, StatusProbe>();
+  private readonly timedOutProbes = new WeakSet<StatusProbe>();
   private snapshot: HostDescriptor[] = [];
   private revision = 0;
   private refreshRequest = 0;
@@ -113,6 +115,10 @@ export class HostClientManager {
     return this.clients.has(hostId);
   }
 
+  registrationToken(hostId: string): symbol | undefined {
+    return this.registrations.get(hostId);
+  }
+
   hostIds(): string[] {
     return [...this.clients.keys()];
   }
@@ -136,8 +142,9 @@ export class HostClientManager {
     if (hostId === LOCAL_HOST_ID || this.eventSubscriptions.has(hostId) || this.eventListeners.size === 0) return;
     const client = this.clients.get(hostId);
     if (!client) return;
+    const isCurrent = this.registrationGuard(hostId, client);
     this.eventSubscriptions.set(hostId, client.events.subscribe((event) => {
-      if (this.clients.get(hostId) !== client) return;
+      if (!isCurrent()) return;
       for (const listener of this.eventListeners) {
         try {
           listener(event, hostId);
@@ -161,9 +168,16 @@ export class HostClientManager {
     if (import.meta.env.DEV && !isTauri() && this.ipc === tauriIpcAdapter) return;
     const revision = this.revision;
     const request = ++this.refreshRequest;
-    const hosts = await this.ipc.invoke<HostDescriptor[]>("hosts_list");
-    // A slow list response must not undo a newer list or a completed edit.
-    if (revision !== this.revision || request !== this.refreshRequest) return;
+    // A newer list or completed edit supersedes both the result and its error.
+    const superseded = () => revision !== this.revision || request !== this.refreshRequest;
+    let hosts: HostDescriptor[];
+    try {
+      hosts = await this.ipc.invoke<HostDescriptor[]>("hosts_list");
+    } catch (error) {
+      if (superseded()) return;
+      throw error;
+    }
+    if (superseded()) return;
     const wanted = new Set(hosts.map((host) => host.host_id));
     for (const host of hosts) this.install(host.host_id);
     for (const [hostId, client] of this.clients) {
@@ -172,15 +186,35 @@ export class HostClientManager {
       this.eventSubscriptions.delete(hostId);
       client.dispose?.();
       this.clients.delete(hostId);
+      this.registrations.delete(hostId);
+    }
+    // 자동 조회는 진행 중인 요청을 공유하되, 목록 새로고침·재연결 뒤에는
+    // 시간 초과된 요청을 버리고 구독자가 새 상태를 조회할 수 있게 한다.
+    for (const client of this.clients.values()) {
+      const probe = this.statusProbes.get(client);
+      if (probe && this.timedOutProbes.has(probe)) this.statusProbes.delete(client);
     }
     this.setDescriptors(hosts);
   }
 
-  private install(hostId: string): DaemonClient {
+  private install(hostId: string, reRegister = false): DaemonClient {
     let client = this.clients.get(hostId);
     if (!client) {
       client = this.factory(hostId);
       this.clients.set(hostId, client);
+      reRegister = true;
+    }
+    // 목록에서 복원하거나 같은 ID를 다시 등록하면 기존 클라이언트도 새 등록으로 취급한다.
+    if (reRegister) {
+      this.registrations.set(hostId, Symbol());
+      // 이미 대기 중인 콜백은 등록 표식으로 거르고 새 이벤트는 새 구독으로 받는다.
+      this.eventSubscriptions.get(hostId)?.dispose();
+      this.eventSubscriptions.delete(hostId);
+      this.statusProbes.delete(client);
+      placementInfoProbes.delete(client);
+      placementShellProbes.delete(client);
+      placementSnapshotProbes.delete(client);
+      placementTransportProbes.delete(client);
     }
     this.listenHost(hostId);
     return client;
@@ -194,15 +228,29 @@ export class HostClientManager {
       name: input.name ?? null,
     });
     this.revision += 1;
-    this.install(host.host_id);
+    this.install(host.host_id, true);
     this.descriptors.set(host.host_id, host);
     this.snapshot = [...this.descriptors.values()];
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) listener(host.host_id);
     return host;
   }
 
+  private registrationGuard(hostId: string, client: DaemonClient | undefined) {
+    // 재등록 시 클라이언트를 재사용해도 이전 요청의 결과와 오류는 적용하지 않는다.
+    const registration = this.registrations.get(hostId);
+    return () => this.clients.get(hostId) === client && this.registrations.get(hostId) === registration;
+  }
+
   async rename(hostId: string, name: string): Promise<void> {
-    const host = await this.ipc.invoke<HostDescriptor>("hosts_rename", { hostId, name });
+    const isCurrent = this.registrationGuard(hostId, this.get(hostId));
+    let host: HostDescriptor;
+    try {
+      host = await this.ipc.invoke<HostDescriptor>("hosts_rename", { hostId, name });
+    } catch (error) {
+      if (!isCurrent()) return;
+      throw error;
+    }
+    if (!isCurrent()) return;
     this.revision += 1;
     this.descriptors.set(hostId, host);
     this.snapshot = [...this.descriptors.values()];
@@ -210,11 +258,19 @@ export class HostClientManager {
   }
 
   async remove(hostId: string): Promise<void> {
-    await this.ipc.invoke<boolean>("hosts_remove", { hostId });
+    const client = this.clients.get(hostId);
+    const isCurrent = this.registrationGuard(hostId, client);
+    try {
+      await this.ipc.invoke<boolean>("hosts_remove", { hostId });
+    } catch (error) {
+      if (!isCurrent()) return;
+      throw error;
+    }
+    if (!isCurrent()) return;
     this.revision += 1;
     this.eventSubscriptions.get(hostId)?.dispose();
     this.eventSubscriptions.delete(hostId);
-    const client = this.clients.get(hostId);
+    this.registrations.delete(hostId);
     client?.dispose?.();
     this.clients.delete(hostId);
     this.descriptors.delete(hostId);
@@ -234,22 +290,29 @@ export class HostClientManager {
     return probe;
   }
 
-  async statuses(): Promise<HostTransportStatus[]> {
-    return Promise.all([...this.clients].map(async ([hostId, client]) => {
+  async statuses(onStatus?: (status: HostTransportStatus) => void): Promise<HostTransportStatus[]> {
+    const checks = await Promise.all([...this.clients].map(async ([hostId, client]) => {
+      const isCurrent = this.registrationGuard(hostId, client);
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let result: HostTransportStatus;
       try {
+        const probe = this.statusProbe(client);
         const status = await Promise.race([
-          this.statusProbe(client),
+          probe,
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("Host status timed out")), STATUS_TIMEOUT_MS);
+            timer = setTimeout(() => {
+              this.timedOutProbes.add(probe);
+              reject(new Error("Host status timed out"));
+            }, STATUS_TIMEOUT_MS);
           }),
         ]);
-        if (this.clients.get(hostId) !== client) throw new Error("Host client changed during status check");
+        // 뒤늦게 같은 요청을 공유한 회차도 첫 시간 제한을 넘긴 응답으로 연결을 복구하지 않는다.
+        if (this.timedOutProbes.has(probe)) throw new Error("Host status timed out");
         if (hostId !== LOCAL_HOST_ID && (!status || typeof status.controlAlive !== "boolean" ||
           typeof status.dataAlive !== "boolean" || typeof status.daemonOutdated !== "boolean")) {
           throw new Error("Remote transport status unavailable");
         }
-        return {
+        result = {
           hostId,
           controlAlive: status?.controlAlive ?? true,
           dataAlive: status?.dataAlive ?? true,
@@ -258,7 +321,7 @@ export class HostClientManager {
           error: null,
         };
       } catch (error) {
-        return {
+        result = {
           hostId,
           controlAlive: false,
           dataAlive: false,
@@ -268,7 +331,15 @@ export class HostClientManager {
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
+      const currentStatus = (): HostTransportStatus => isCurrent() ? result : {
+        hostId, controlAlive: false, dataAlive: false, daemonOutdated: false,
+        error: "Host client changed during status check",
+      };
+      onStatus?.(currentStatus());
+      return currentStatus;
     }));
+    // 느린 호스트를 기다리는 동안 먼저 응답한 호스트가 재등록될 수 있다.
+    return checks.map(currentStatus => currentStatus());
   }
 
   dispose(): void {
@@ -278,6 +349,7 @@ export class HostClientManager {
       if (hostId !== LOCAL_HOST_ID) client.dispose?.();
     }
     this.clients.clear();
+    this.registrations.clear();
     this.clients.set(LOCAL_HOST_ID, this.local);
     this.listeners.clear();
     this.eventListeners.clear();

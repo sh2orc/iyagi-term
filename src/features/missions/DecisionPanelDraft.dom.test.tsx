@@ -136,3 +136,51 @@ it("오류 알림의 다시 시도도 실패하면 새 알림의 다시 시도�
   expect(document.activeElement).toBe(next);
   ui.unmount();
 });
+
+it.each(["성공", "실패"])("답변 전송 중 결정 패널을 다시 열어도 중복 요청 없이 결과를 반영한다 (%s)", async outcome => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const decision = fakeDecision(mission.id, { kind: "product", options: [], question_ref: await uploadMockText(client, "배포 환경은?") });
+  seedStore({ missions: [mission], decisions: [decision] });
+  client.artifactBegin = vi.fn(async () => ({ upload_id: "upload-1", chunk_bytes: 4096 }));
+  client.artifactWrite = vi.fn(async () => ({ next_offset: "7" }));
+  client.artifactCommit = vi.fn(async () => ({ id: "answer", sha256: "0".repeat(64), bytes: "7", media_type: "text/plain; charset=utf-8" }));
+  const result = { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] };
+  let finish!: () => void;
+  const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(result)
+    .mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "성공" ? resolve(result) : reject(new Error("socket closed"));
+    }));
+  const open = async () => {
+    const ui = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
+    await flushAsync();
+    return { ...ui, field: ui.container.querySelector<HTMLTextAreaElement>("[data-testid=decision-text]")! };
+  };
+  const first = await open();
+  setValue(first.field, "staging");
+  pressKey(first.field, "Enter", { ctrlKey: true });
+  await flushAsync();
+  first.unmount();
+  const reopened = await open();
+  try {
+    expect(reopened.field.value).toBe("staging");
+    expect.soft(reopened.field.readOnly).toBe(true);
+    pressKey(reopened.field, "Enter", { ctrlKey: true });
+    await flushAsync();
+    expect.soft(client.artifactBegin).toHaveBeenCalledTimes(1);
+    expect.soft(answer).toHaveBeenCalledTimes(1);
+    finish();
+    await flushAsync();
+    expect(reopened.field.readOnly).toBe(false);
+    if (outcome === "실패") {
+      expect(reopened.field.value).toBe("staging");
+      expect(reopened.container.querySelector("[data-testid=mission-error]")).not.toBeNull();
+      pressKey(reopened.field, "Enter", { ctrlKey: true });
+      await flushAsync();
+      expect(answer).toHaveBeenCalledTimes(2);
+    }
+    expect(reopened.field.value).toBe("");
+  } finally {
+    reopened.unmount();
+  }
+});

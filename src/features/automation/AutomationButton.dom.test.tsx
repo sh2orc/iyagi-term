@@ -5,11 +5,12 @@ import { ControllerContext } from "../../app/controllerContext";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
 import { RpcClientError, type DaemonClient } from "../daemon/client";
+import { MockDaemonClient } from "../daemon/mockClient";
 import type { SessionController } from "../terminal/sessionController";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { AutomationButton } from "./AutomationButton";
-import { useAutomationStore } from "./automationStore";
+import { startAutomationSync, useAutomationStore } from "./automationStore";
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
@@ -90,6 +91,24 @@ it("실행·멈춤이 섞이면 실행 수를 보이고 전체 요약은 설명�
   expect(host!.querySelector(".automation-global-badge")).toBeNull();
 });
 
+it("AI 호출 잔량이 64회 중 7회에서 6회로 줄어 10% 이하가 될 때만 곧 멈춤을 알린다", () => {
+  const ai = (remaining: number) => ({
+    ...rule(),
+    spec: { ...rule().spec, text: "", writer: { goal: "작업 검토" } },
+    call_budget: { remaining, limit: 64 },
+  });
+  const open = render([ai(7)]);
+  const badge = () => host!.querySelector(".automation-global-badge")!;
+  expect(open.title).toContain("7/64");
+  expect(badge().textContent).not.toContain("곧 멈춤");
+  expect(badge().getAttribute("role")).toBeNull();
+
+  act(() => useAutomationStore.setState({ rules: [ai(6)] }));
+  expect(open.title).toContain("6/64");
+  expect(badge().textContent).toContain("곧 멈춤");
+  expect(badge().getAttribute("role")).toBe("status");
+});
+
 it("전체 자동 실행 일시정지는 개별 규칙 실행 수보다 우선해 보인다", () => {
   const open = render([rule()]);
   act(() => useAutomationStore.setState({ providerPaused: true }));
@@ -153,6 +172,24 @@ it("상단에서 전체 실행을 한 번만 정지·재개하고 데몬이 확�
   expect(host!.querySelector(".automation-global-badge")?.textContent).toBe(t("automation.global.running", { n: 1 }));
 });
 
+it("워크벤치 진입 시 상단 버튼과 동기화가 전체 실행 상태를 한 번만 읽는다", async () => {
+  const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+  const read = vi.spyOn(client, "automationProviders").mockResolvedValue({
+    revision: 4, paused: true, providers: [], recent: [],
+  });
+  let stop: (() => void) | undefined;
+  try {
+    render([], client);
+    await act(async () => { stop = startAutomationSync(client); });
+    expect(read.mock.calls).toEqual([[{ action: "read" }]]);
+    expect(useAutomationStore.getState().providerRevision).toBe(4);
+    expect(host!.querySelector(".automation-global-toggle")?.getAttribute("aria-label")).toBe(t("automation.provider.resume"));
+  } finally {
+    stop?.();
+    client.dispose();
+  }
+});
+
 it("데몬에 저장된 전체 일시정지를 초기 표시에 반영하고 첫 클릭에서 재개한다", async () => {
   let report = { revision: 4, paused: true, providers: [], recent: [] };
   const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
@@ -176,6 +213,25 @@ it("데몬에 저장된 전체 일시정지를 초기 표시에 반영하고 첫
   expect(useAutomationStore.getState().providerPaused).toBe(false);
 });
 
+it.each([false, true])("전체 실행 상태가 이미 바뀌었으면 버튼과 반대되는 요청을 보내지 않는다 (기존 일시정지 %s)", async paused => {
+  let report = { revision: 1, paused, providers: [], recent: [] };
+  const automationProviders = vi.fn(async (_request: AutomationProviderRequest) => structuredClone(report));
+  render([rule()], { automationProviders });
+  await act(async () => { await Promise.resolve(); });
+  const toggle = host!.querySelector<HTMLButtonElement>(".automation-global-toggle")!;
+  expect(toggle.getAttribute("aria-label")).toBe(t(paused ? "automation.provider.resume" : "automation.provider.pause"));
+  expect(toggle.title).toContain(t(paused ? "automation.provider.resumeHint" : "automation.provider.hint"));
+
+  // 다른 창에서 같은 조작을 먼저 완료했지만 상단 버튼에는 아직 반영되지 않았다.
+  report = { ...report, revision: 2, paused: !paused };
+  automationProviders.mockClear();
+  await act(async () => { toggle.click(); });
+  expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read"]);
+  expect(toggle.getAttribute("aria-label")).toBe(t(paused ? "automation.provider.pause" : "automation.provider.resume"));
+  expect(toggle.disabled).toBe(false);
+  expect(useAutomationStore.getState().providerRevision).toBe(2);
+});
+
 it("provider_conflict 거절이면 충돌 문구만 토스트로 알리고 일반 실패 문구는 띄우지 않는다", async () => {
   const report = { revision: 1, paused: false, providers: [], recent: [] };
   const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
@@ -197,6 +253,32 @@ it("provider_conflict 거절이면 충돌 문구만 토스트로 알리고 일�
   expect(toast).not.toContain(t("automation.provider.error"));
   useWorkbenchStore.setState({ toast: null });
 });
+it("사용량 한도 재시도는 상세 오류가 없어도 상단에서 가장 이른 예약을 안내하고 작성이 시작되면 갱신한다", () => {
+  const first = Date.now() + 60_000;
+  const second = first + 120_000;
+  const current: AutomationRule = {
+    ...rule(),
+    spec: { ...rule().spec, writer: { goal: "g" } },
+    targets: [
+      { session_id: "a", phase: "paused", fires: 0, reason_code: "ai-quota", next_fire_at_ms: second },
+      { session_id: "b", phase: "held", fires: 0, reason_code: "cli-quota", next_fire_at_ms: first },
+    ],
+  };
+  const open = render([current]);
+  const description = () => document.getElementById(open.getAttribute("aria-describedby")!)!.textContent;
+  const retry = (at: number) => `약 ${new Date(at).toLocaleTimeString("ko")}에 다시 시도`;
+  expect(open.title).toContain(retry(first));
+  expect(description()).toContain(retry(first));
+  expect(description()).not.toContain("AI 오류");
+  act(() => useAutomationStore.setState({ rules: [{ ...current, targets: [
+    current.targets[0], { ...current.targets[1], in_flight: true },
+  ] }] }));
+  expect(description()).toContain(retry(second));
+  expect(open.title).not.toContain(retry(first));
+  act(() => useAutomationStore.setState({ rules: [rule()] }));
+  expect(description()).not.toContain("다시 시도");
+});
+
 it("AI 실패가 있으면 설명에 원인을 우리말로 싣는다 — 모르는 원인은 실패 수만 알린다", () => {
   const failed = (detail: string): AutomationRule => ({
     ...rule(),

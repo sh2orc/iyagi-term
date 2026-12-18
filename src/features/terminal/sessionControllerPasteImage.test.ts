@@ -24,7 +24,7 @@ interface Harness {
   saved: Array<{ bytes: Uint8Array; mime: string }>;
 }
 
-function setup(options: { platform?: Platform; save?: PasteImagePort["save"] } = {}): Harness {
+function setup(options: { platform?: Platform; save?: PasteImagePort["save"]; hosts?: SessionController["hostManager"] } = {}): Harness {
   useWorkbenchStore.setState({
     focusedLeafId: options.save ? "leaf-1" : null,
     panes: { "leaf-1": {
@@ -51,6 +51,7 @@ function setup(options: { platform?: Platform; save?: PasteImagePort["save"] } =
     }),
     platform: options.platform ?? "linux",
     savePasteImage: port,
+    hosts: options.hosts,
   });
   // 붙여넣기 페이로드만 본다 — bracketed paste·큐 규칙은 sendPaste의 몫이고
   // 여기서 확인할 것은 "무엇을 붙여넣기로 넘겼는가"다.
@@ -168,6 +169,39 @@ describe("SessionController.pasteImage", () => {
     expect(useWorkbenchStore.getState().toast).toBe(t("terminal.paste.imageFailed"));
   });
 
+  it.each(["missing", "switched", "switched before finish", "switched then failed", "failed"])("recovers from a remote upload interrupted by %s", async reason => {
+    const switched = reason.startsWith("switched");
+    const begin = vi.fn().mockResolvedValueOnce("first").mockResolvedValue("retry");
+    const chunk = vi.fn(async () => {});
+    const end = vi.fn(async () => "/tmp/recovered.png");
+    const remote = { hostUploadBegin: begin, hostUploadChunk: chunk, hostUploadEnd: end };
+    const get = vi.fn(() => remote);
+    if (reason === "missing") get.mockImplementationOnce(() => { throw new Error("Unknown host"); });
+    if (reason === "failed") chunk.mockRejectedValueOnce(new Error("offline"));
+    if (switched) chunk.mockImplementationOnce(async () => {
+      useWorkbenchStore.setState({ focusedLeafId: "leaf-2" });
+      if (reason === "switched then failed") throw new Error("offline");
+    });
+    const h = setup({ hosts: { get } as unknown as SessionController["hostManager"] });
+    useWorkbenchStore.setState(s => ({
+      focusedLeafId: "leaf-1", panes: { "leaf-1": { ...s.panes["leaf-1"], hostId: "remote" } },
+    }));
+    const bytes = new Uint8Array(reason === "switched before finish" ? 1 : 32769);
+    const paste = () => h.controller.pasteImage(image(bytes), "leaf-1");
+    await expect(paste()).resolves.toBe(true);
+    expect(chunk).toHaveBeenCalledTimes(reason === "missing" ? 0 : 1);
+    expect(end).not.toHaveBeenCalled();
+    expect(h.pasted).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t(switched
+      ? "terminal.clipboard.targetChanged" : "terminal.paste.imageFailed"));
+
+    useWorkbenchStore.setState({ focusedLeafId: "leaf-1" });
+    await paste();
+    expect(end).toHaveBeenCalledOnce();
+    expect(end).toHaveBeenCalledWith(reason === "missing" ? "first" : "retry");
+    expect(h.pasted).toEqual([{ text: "/tmp/recovered.png", leafId: "leaf-1" }]);
+  });
+
   it("skips an empty image instead of writing a zero-byte file", async () => {
     const harness = setup({ save: async () => "/tmp/never.png" });
     await expect(harness.controller.pasteImage(image(new Uint8Array(0)))).resolves.toBe(false);
@@ -192,5 +226,24 @@ describe("SessionController.pasteDroppedPaths", () => {
     harness.controller.pasteDroppedPaths([], "leaf-2");
     expect(harness.pasted).toEqual([]);
     expect(useWorkbenchStore.getState().focusedLeafId).toBeNull();
+  });
+});
+
+describe("file drop path integrity", () => {
+  it.each(["\n", "\r", "\t", "\x1b", "\x7f"])("rejects the entire drop when a path contains %j", control => {
+    const { controller, pasted } = setup();
+    controller.pasteDroppedPaths(["/tmp/ok.txt", `/tmp/part${control}two.txt`], "leaf-1");
+
+    expect(pasted).toEqual([]);
+    expect(useWorkbenchStore.getState().focusedLeafId).toBeNull();
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.paste.dropControlCharacter"));
+  });
+
+  it("preserves spaces and Unicode in a normal drop", () => {
+    const { controller, pasted } = setup();
+    controller.pasteDroppedPaths(["/tmp/작업 기록.txt", "/tmp/data.csv"], "leaf-1");
+
+    expect(pasted).toEqual([{ text: "'/tmp/작업 기록.txt' /tmp/data.csv ", leafId: "leaf-1" }]);
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-1");
   });
 });

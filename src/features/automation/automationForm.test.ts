@@ -264,6 +264,27 @@ describe("specFromForm", () => {
     expect(formFromRule(rule, liveTerminals(tabs, panes), NOW).endAt).toBe(toLocalInputValue(later));
   });
 
+  it.each([
+    "2027-11-07T01:30:00-05:00", // 뉴욕에서 서머타임 종료 후 두 번째 01:30
+    "2027-11-08T12:30:00.456-05:00",
+  ])("AI 규칙 이름만 바꾸면 기존 종료 시각을 그대로 저장한다 (%s)", iso => {
+    const end = Date.parse(iso);
+    const now = end - 30 * 60_000;
+    const spec = specFromForm(base({ textMode: "ai", goal: "테스트 결과 요약" }));
+    const rule: AutomationRule = {
+      rule_id: "ai", spec: { ...spec, end_at_ms: end }, status: "active",
+      created_at_ms: 1, updated_at_ms: 2, ended_reason: null, targets: [],
+    };
+    const form = formFromRule(rule, liveTerminals(tabs, panes), now);
+    form.name = "새 이름";
+    expect(specFromForm(form).end_at_ms).toBe(end);
+    expect(ruleFormError(form, now)).toBeNull();
+    expect(ruleFormError(form, end)).toBe("automation.error.endPast");
+    const changed = Date.parse("2027-11-10T12:00:00-05:00");
+    expect(specFromForm({ ...form, endAt: toLocalInputValue(changed) }).end_at_ms).toBe(changed);
+    expect(specFromForm({ ...form, endAt: "" }).end_at_ms).toBeNull();
+  });
+
   it("'아침 7시'는 지금 뒤에 처음 오는 7시 정각이다", () => {
     expect(nextLocalHour(new Date(2026, 11, 3, 23, 30).getTime(), 7)).toBe(new Date(2026, 11, 4, 7, 0).getTime());
     expect(nextLocalHour(new Date(2026, 11, 3, 6, 15).getTime(), 7)).toBe(new Date(2026, 11, 3, 7, 0).getTime());

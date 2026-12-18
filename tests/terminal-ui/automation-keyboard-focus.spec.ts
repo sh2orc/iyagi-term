@@ -41,7 +41,9 @@ test("직접 보내기 요청 중에도 규칙 상태에 초점을 두고 Esc로
   await page.evaluate(() => window.dispatchEvent(new Event("start-writing")));
   const phase = page.locator(".automation-phase");
   await expect(phase).toHaveAccessibleName(/검토 · .+ · .*AI가 다음 지시를 쓰는 중/);
-  await expect(phase).toHaveAttribute("aria-live", "polite");
+  const live = page.locator(".automation-target-live");
+  await expect(live).toHaveAttribute("aria-live", "polite");
+  await expect(live).toContainText(/검토 · .+ · AI가 다음 지시를 쓰는 중/);
   await expect(status).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.locator(".xterm-helper-textarea:focus")).toHaveCount(1);

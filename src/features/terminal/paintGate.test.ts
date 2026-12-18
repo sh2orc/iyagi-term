@@ -26,6 +26,23 @@ describe("covered terminal painting", () => {
     expect(term.refresh).not.toHaveBeenCalled(); // No extra paint after commit.
   });
 
+  it("retries all skipped rows if the first paint after a pane resize fails", () => {
+    let covered = true;
+    const paint = vi.fn().mockImplementationOnce(() => { throw new Error("paint failed"); });
+    const service = { _renderRows: paint };
+    const term = { rows: 24, refresh: vi.fn(), _core: { _renderService: service } };
+    const gate = deferTerminalPaints(term, () => covered);
+    service._renderRows(2, 10);
+    covered = false;
+    expect(() => service._renderRows(0, 0)).toThrow("paint failed");
+    term.rows = 30;
+    service._renderRows(3, 3);
+    service._renderRows(4, 4);
+    expect(paint.mock.calls).toEqual([[0, 23], [0, 29], [4, 4]]);
+    gate.dispose();
+    expect(term.refresh).not.toHaveBeenCalled();
+  });
+
   it("remains transparent to renderer replacement and disposal is idempotent", () => {
     let renderer = vi.fn();
     const service = { _renderRows(start: number, end: number) { renderer(start, end); } };

@@ -85,12 +85,13 @@ describe("MissionAgentView 기록 없음 판단", () => {
 
 describe("MissionAgentView 조회 실패 복구", () => {
   it.each([
+    { error: new RpcClientError("AUTH_REQUIRED", "session expired"), message: "missions.error.code.authRequired" },
     { error: new RpcClientError("BUSY", "snapshot is busy"), message: "missions.error.code.busy" },
     { error: new Error("snapshot read failed"), message: "missions.error.generic" },
   ])("첫 조회 실패($message)를 알리고 같은 탭에서 다시 조회한다", async ({ error, message }) => {
-    const mission = fakeMission();
-    const task = fakeTask(mission.id, "running");
     const client = installMockClient();
+    const mission = fakeMission({ goal_ref: await uploadMockText(client, "작업 목표") });
+    const task = fakeTask(mission.id, "running");
     const snapshot = vi.spyOn(client, "missionSnapshot").mockRejectedValueOnce(error).mockResolvedValueOnce({
       snapshot_id: "snapshot-2",
       mission_id: mission.id,
@@ -110,7 +111,14 @@ describe("MissionAgentView 조회 실패 복구", () => {
       expect(alert?.querySelector("details")?.textContent).toContain(error.message);
       expect(snapshot).toHaveBeenCalledTimes(1);
 
-      const retry = alert?.querySelector("button");
+      if (message === "missions.error.code.authRequired") {
+        const login = alert?.querySelector('[data-action="login"]');
+        expect(login?.textContent).toBe(t("missions.error.action.login"));
+        click(login!);
+        expect(alert?.textContent).toContain(t("missions.error.loginHelp"));
+        expect(snapshot).toHaveBeenCalledTimes(1);
+      }
+      const retry = ui.container.querySelector('[data-action="retry"]');
       expect(retry?.textContent).toBe(t("missions.error.action.retry"));
       click(retry!);
       expect(ui.container.textContent).toContain(t("missions.sync.loading"));
@@ -128,17 +136,17 @@ describe("MissionAgentView 조회 실패 복구", () => {
 });
 
 describe("MissionAgentView 다시 시도 초점", () => {
-  it("다시 시도가 또 실패하면 새 알림의 다시 시도로 초점을 옮긴다 — 예전에는 문서로 빠져 Enter가 먹히지 않았다", async () => {
+  it.each(["INTERNAL", "AUTH_REQUIRED"] as const)("%s로 다시 실패하면 새 알림의 다시 시도로 초점을 옮긴다", async code => {
     const mission = fakeMission();
     const task = fakeTask(mission.id, "running");
     const client = installMockClient();
-    const refused = new RpcClientError("INTERNAL", "socket closed");
+    const refused = new RpcClientError(code, code === "AUTH_REQUIRED" ? "session expired" : "socket closed");
     vi.spyOn(client, "missionSnapshot").mockRejectedValueOnce(refused).mockRejectedValueOnce(refused);
     const stop = startMissionSync(client);
     const ui = renderUi(<MissionAgentView missionId={mission.id} taskId={task.id} />);
     try {
       await flushAsync(2);
-      const retry = ui.container.querySelector<HTMLButtonElement>('[data-testid="mission-error-action"]')!;
+      const retry = ui.container.querySelector<HTMLButtonElement>('[data-action="retry"]')!;
       retry.focus();
       click(retry);
       expect(retry.isConnected).toBe(false);
@@ -147,7 +155,7 @@ describe("MissionAgentView 다시 시도 초점", () => {
       sink.focus();
       sink.remove();
       await flushAsync(2);
-      const again = ui.container.querySelector<HTMLButtonElement>('[data-testid="mission-error-action"]');
+      const again = ui.container.querySelector<HTMLButtonElement>('[data-action="retry"]');
       expect(again).not.toBeNull();
       expect(document.activeElement).toBe(again);
     } finally {
@@ -158,6 +166,34 @@ describe("MissionAgentView 다시 시도 초점", () => {
 });
 
 describe("MissionAgentView 머리글 목표", () => {
+  it("목표 조회 실패를 알리고 상세를 유지한 채 목표만 다시 읽는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ goal_ref: await uploadMockText(client, "복구된 목표") });
+    const task = fakeTask(mission.id, "running");
+    seedStore({ missions: [mission], tasks: [task] });
+    const syncMission = vi.fn(async () => settledStatus(mission.id));
+    useMissionStore.setState({ syncMission });
+    const read = vi.spyOn(client, "artifactRead").mockRejectedValueOnce(new Error("offline"));
+    const ui = renderUi(<MissionAgentView missionId={mission.id} taskId={task.id} />);
+    try {
+      const header = ui.container.querySelector(".mission-header-title")!;
+      const detail = ui.container.querySelector("[data-testid=run-detail]");
+      expect(detail).not.toBeNull();
+      expect.soft(header.querySelector('[role="status"]')?.textContent).toBe(t("missions.agentView.goalLoading"));
+      await flushAsync(4);
+      expect(header.querySelector('[role="alert"]')?.textContent).toContain(t("missions.agentView.goalFailed"));
+      expect(read).toHaveBeenCalledTimes(1);
+      click(header.querySelector("button")!);
+      expect(header.querySelector('[role="status"]')?.textContent).toBe(t("missions.agentView.goalLoading"));
+      await flushAsync(4);
+      expect(header.textContent).toContain("복구된 목표");
+      expect(header.querySelector('[role="alert"], button')).toBeNull();
+      expect(ui.container.querySelector("[data-testid=run-detail]")).toBe(detail);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(syncMission).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
   async function headerGoal(goal: string): Promise<Element> {
     const client = installMockClient();
     const mission = fakeMission({ goal_ref: await uploadMockText(client, goal) });

@@ -108,16 +108,17 @@ fn validate(spec: &AutomationSpec, live: &[Live]) -> Result<(), RpcError> {
     if p.timeout_secs.is_some_and(|n| !(1..=120).contains(&n)) {
         return Err(issue("version_provider"));
     }
+    let primary = validate_provider(&p.base_url, &p.model)?;
     if let Some(f) = &p.fallback {
-        if f.base_url == p.base_url && f.model == p.model {
+        let fallback = validate_provider(&f.base_url, &f.model)?;
+        if fallback == primary && f.model == p.model {
             return Err(issue("version_provider"));
         }
-        validate_provider(&f.base_url, &f.model)?;
     }
-    validate_provider(&p.base_url, &p.model)
+    Ok(())
 }
 
-fn validate_provider(base_url: &str, model: &str) -> Result<(), RpcError> {
+fn validate_provider(base_url: &str, model: &str) -> Result<reqwest::Url, RpcError> {
     AutomationAiSetParams {
         base_url: base_url.to_owned(),
         model: model.to_owned(),
@@ -134,7 +135,7 @@ fn validate_provider(base_url: &str, model: &str) -> Result<(), RpcError> {
     {
         return Err(issue("version_provider"));
     }
-    Ok(())
+    Ok(url)
 }
 
 fn effective(state: &DaemonState, mut spec: AutomationSpec) -> Result<AutomationSpec, RpcError> {
@@ -680,6 +681,30 @@ mod tests {
         let mut changed = spec();
         changed.submit = true;
         assert_ne!(fingerprint(&Some(spec())), fingerprint(&Some(changed)));
+    }
+
+    #[test]
+    fn rejects_equivalent_fallback_for_the_same_model() {
+        for (url, model, duplicate) in [
+            ("https://EXAMPLE.org/v1", "demo", true),
+            ("https://example.org:443/v1", "demo", true),
+            ("https://example.org/v1", "other", false),
+            ("https://example.org/V1", "demo", false),
+        ] {
+            let mut s = spec();
+            s.writer.as_mut().unwrap().policy.as_mut().unwrap().fallback =
+                Some(term_contracts::automation::AutomationFallback {
+                    base_url: url.into(),
+                    model: model.into(),
+                });
+            let result = validate(&s, &[]);
+            if duplicate {
+                let err = result.unwrap_err();
+                assert_eq!(err.details.unwrap()["reason_code"], "version_provider");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]

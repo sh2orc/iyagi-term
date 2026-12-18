@@ -15,7 +15,7 @@ vi.mock("./MobileTerminal", () => ({
   ),
 }));
 
-it("does not switch terminals on vertical or cancelled gestures, but still accepts a horizontal swipe", async () => {
+it("only switches terminals on a single-finger horizontal swipe, ignoring vertical, multi-touch and cancelled gestures", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const local = new MockDaemonClient({ resourceIntervalMs: 0 });
   const hosts: HostDescriptor[] = [{ host_id: "remote", name: "Remote", direct_addr: "host:1234",
@@ -31,15 +31,34 @@ it("does not switch terminals on vertical or cancelled gestures, but still accep
   const root = createRoot(container);
   try {
     await act(async () => { root.render(<MobileApp manager={manager} />); });
-    act(() => container.querySelectorAll<HTMLButtonElement>(".mobile-session-open")[0].click());
+    await act(async () => container.querySelectorAll<HTMLButtonElement>(".mobile-session-open")[0].click());
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="terminal"] button')!.click(); });
     act(() => container.querySelectorAll<HTMLButtonElement>(".mobile-session-open")[1].click());
     const terminal = () => container.querySelector('[data-testid="terminal"]')?.textContent;
-    const touch = (type: string, x: number, y: number, target = ".mobile-app") => act(() => {
+    const fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
+    const touch = (type: string, x: number, y: number, target = ".mobile-app", identifier = 1) => act(() => {
+      const point = { identifier, clientX: x, clientY: y };
+      if (type === "touchstart") fingers.set(identifier, point);
+      else fingers.delete(identifier);
       const event = new Event(type, { bubbles: true });
-      Object.defineProperty(event, "changedTouches", { value: [{ clientX: x, clientY: y }] });
+      Object.defineProperty(event, "changedTouches", { value: [point] });
+      Object.defineProperty(event, "touches", { value: [...fingers.values()] });
       container.querySelector(target)!.dispatchEvent(event);
     });
+
+    // Neither finger moves. Lifting the right finger first must not combine two taps into a swipe.
+    touch("touchstart", 220, 80);
+    touch("touchstart", 80, 80, ".mobile-app", 2);
+    touch("touchend", 220, 80);
+    touch("touchend", 80, 80, ".mobile-app", 2);
+    expect(terminal()).toContain("two");
+
+    // A second finger moving horizontally is still part of a multi-touch gesture.
+    touch("touchstart", 220, 80);
+    touch("touchstart", 80, 80, ".mobile-app", 2);
+    touch("touchend", 170, 80, ".mobile-app", 2);
+    touch("touchend", 220, 80);
+    expect(terminal()).toContain("two");
 
     // Sliding the key row scrolls it.
     touch("touchstart", 100, 10, ".mobile-aux");

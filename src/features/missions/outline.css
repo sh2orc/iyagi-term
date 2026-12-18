@@ -1,0 +1,120 @@
+.mission-outline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  flex: none;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mission-outline:has(.outline-request) {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.outline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mission-outline button {
+  min-height: 28px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-outline button:disabled { opacity: .55; }
+.mission-outline [data-testid="outline-open"],
+.mission-outline [data-testid="outline-generate"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+}
+.mission-outline small { font-size: 11px; }
+.mission-outline summary { cursor: pointer; }
+.outline-parallel summary { padding-block: 6px; font-weight: 600; }
+@media (any-pointer: coarse) {
+  .mission-outline .outline-parallel button { min-height: 44px; }
+}
+.mission-outline input[type="text"], .mission-outline .outline-request textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 30px;
+  min-width: 0;
+  padding: 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font: inherit;
+  resize: vertical;
+}
+.mission-outline .outline-request textarea { min-height: 64px; }
+.mission-outline .outline-actions input { flex: 1 1 100px; }
+.mission-outline label, .mission-outline del { display: block; }
+.mission-outline del { color: var(--fg-muted); }
+.mission-outline [role="alert"] { color: var(--warn); margin: 0; }
+.outline-step {
+  margin: 0;
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  padding: 4px 0;
+}
+.outline-step legend { font-weight: 600; }
+.outline-step details, .mission-outline details > div { margin-top: 5px; }
+.outline-step .outline-actions, .outline-preview .outline-actions { margin-top: 6px; }
+.outline-preview {
+  padding: 8px;
+  background: var(--bg-elevated);
+  border-radius: 6px;
+}
+/* Chromium에서 공백 없는 긴 목표를 줄바꿈할 때 커닝 계산으로 화면이 멈추는 것을 피한다. */
+.outline-preview p, .outline-preview .outline-request textarea { font-kerning: none; }
+.outline-preview p { white-space: pre-wrap; margin: 6px 0; }
+.outline-preview ul, .outline-preview ol { padding-left: 20px; margin: 4px 0; }
+.outline-preview .changed { border-left: 2px solid var(--accent); padding-left: 6px; }
+
+.outline-review {
+  margin: 8px 0;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+}
+.outline-review legend { padding: 0; font-weight: 600; }
+.outline-review-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+}
+.outline-review-title label { color: var(--fg-muted); }
+@media (max-width: 620px), (max-height: 480px) and (any-pointer: coarse) {
+  .outline-preview summary,
+  .outline-review-title label { min-height: 24px; }
+}
+.outline-review .outline-review-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 5px 0;
+}
+.outline-review input { flex: none; margin: 3px 3px 0 0; accent-color: var(--accent); }
+.outline-review label { cursor: pointer; }
+.outline-review [data-omitted] { text-decoration: line-through; color: var(--fg-muted); }
+.outline-review .outline-actions { justify-content: space-between; }
+
+.mission-outline .outline-compact-step {
+  display: grid;
+  grid-template-columns: 2em minmax(0, 1fr);
+  gap: 4px;
+  align-items: baseline;
+  padding: 6px;
+  text-align: left;
+}
+.outline-compact-step strong { color: var(--accent); text-align: center; }

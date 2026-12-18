@@ -58,7 +58,8 @@ function queueRow(
   running?: ReadonlyMap<string, number>,
 ): { workload: WorkloadSummary | undefined; context: QueueWaitContext } {
   const matches = workloads.filter((workload) => workload.workload_id === entry.workload_id && queueMatchesWorkload(entry, workload));
-  if (matches.length !== 1) {
+  // 작업 상태가 queue.changed보다 먼저 도착하면 대기 취소 대상에서 제외한다.
+  if (matches.length !== 1 || matches[0].state !== "QUEUED") {
     return { workload: undefined, context: { runningManaged: null, needBytes: null, safeAvailableBytes: null } };
   }
   const workload = matches[0];

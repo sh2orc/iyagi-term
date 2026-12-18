@@ -189,6 +189,29 @@ describe("SessionController paste", () => {
     expect(sent["view-1"]).toEqual(["pwd"]);
   });
 
+  it.each([0, 1])("여러 줄 클립보드의 UTF-8 한도를 넘으면 본문을 읽기 전에 거절한다 (1 MiB + %i)", async extra => {
+    const save = vi.fn(async () => "/tmp/image.png");
+    const { controller, sent } = setup({ save });
+    const text = "한\n".repeat(PASTE_MAX_BYTES / 4) + "x".repeat(extra);
+    const blob = new Blob([text], { type: "text/plain" });
+    const decode = vi.spyOn(blob, "text");
+    const item = { types: ["text/plain", "image/png"], getType: async () => blob };
+    const readText = vi.fn(async () => "replacement");
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item], readText } });
+
+    await controller.pasteFromClipboard();
+
+    expect(readText).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    if (extra) {
+      expect(decode).not.toHaveBeenCalled();
+      expect(useWorkbenchStore.getState().modal).toMatchObject({ kind: "notice", message: expect.stringContaining("1 MiB") });
+      expect(sent["view-1"]).toEqual([]);
+    } else {
+      expect(sent["view-1"]).toEqual([text.replaceAll("\n", "\r")]);
+    }
+  });
+
   it("pastes the original multiline clipboard item even if the clipboard changes before a second read", async () => {
     const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
     const readText = vi.fn(async () => "echo replacement\n");
@@ -201,6 +224,44 @@ describe("SessionController paste", () => {
     await controller.pasteFromClipboard();
 
     expect(sent["view-1"]).toEqual(["first\rsecond"]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("문자셋이 붙은 일반 텍스트도 원래 형식 이름으로 읽어 이미지보다 우선한다", async () => {
+    const save = vi.fn(async () => "/tmp/image.png");
+    const { controller, sent } = setup({ save });
+    const plain = "text/plain;charset=utf-8";
+    const getType = vi.fn(async (type: string) =>
+      new Blob([type === plain ? "작업 메모" : Uint8Array.of(1)], { type }));
+    const readText = vi.fn(async () => "replacement");
+    vi.stubGlobal("navigator", { clipboard: {
+      read: async () => [{ types: ["image/png", plain], getType }], readText,
+    } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual(["작업 메모"]);
+    expect(getType.mock.calls).toEqual([[plain]]);
+    expect(save).not.toHaveBeenCalled();
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("첫 항목의 글이 비어도 같은 클립보드의 다음 글을 그림보다 먼저 붙여넣는다", async () => {
+    const save = vi.fn(async () => "/tmp/image.png");
+    const { controller, sent } = setup({ save });
+    const read = vi.fn(async () => [
+      { types: ["text/plain", "image/png"], getType: async (type: string) =>
+        new Blob([type === "text/plain" ? "" : Uint8Array.of(1)], { type }) },
+      { types: ["text/plain"], getType: async () => new Blob(["first\r\nsecond"]) },
+    ]);
+    const readText = vi.fn(async () => "replacement");
+    vi.stubGlobal("navigator", { clipboard: { read, readText } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual(["first\rsecond"]);
+    expect(save).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledOnce();
     expect(readText).not.toHaveBeenCalled();
   });
 
@@ -243,6 +304,90 @@ describe("SessionController paste", () => {
     expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.readFailed"));
   });
 
+  it.each(["getType", "arrayBuffer", "empty"])("이미지 읽기 실패(%s) 후 새로 복사한 명령을 보내지 않는다", async failure => {
+    vi.useFakeTimers();
+    const save = vi.fn(async () => "/tmp/image.png");
+    const { controller, sent } = setup({ save });
+    const readText = vi.fn(async () => "echo replacement\n");
+    const item = {
+      types: ["image/png"],
+      getType: async () => {
+        if (failure === "getType") throw new Error("clipboard changed");
+        return {
+          type: "image/png",
+          arrayBuffer: async () => {
+            if (failure === "arrayBuffer") throw new Error("unreadable");
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    };
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item], readText } });
+
+    await controller.pasteFromClipboard();
+
+    expect(sent["view-1"]).toEqual([]);
+    expect(readText).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.readFailed"));
+  });
+
+  it("처음 읽은 클립보드가 비어 있어도 새로 복사한 명령으로 대체하지 않는다", async () => {
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const readText = vi.fn(async () => "echo replacement\n");
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [], readText } });
+    await controller.pasteFromClipboard();
+    expect(sent["view-1"]).toEqual([]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("클립보드 접근 자체가 차단되면 알리고 다음 붙여넣기에서만 새 내용을 보낸다", async () => {
+    vi.useFakeTimers();
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const readText = vi.fn(async () => "다시 복사한 내용");
+    const getClipboard = vi.fn(() => ({ readText })).mockImplementationOnce(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    vi.stubGlobal("navigator", { get clipboard() { return getClipboard(); } });
+
+    await controller.pasteFromClipboard();
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.readFailed"));
+    expect(readText).not.toHaveBeenCalled();
+    expect(sent["view-1"]).toEqual([]);
+
+    await controller.pasteFromClipboard();
+    expect(sent["view-1"]).toEqual(["다시 복사한 내용"]);
+    expect(sent["view-2"]).toEqual([]);
+  });
+
+  it("항목 조회 자체가 거부되면 기존 텍스트 읽기로 붙여넣는다", async () => {
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const read = async () => { throw new Error("denied"); };
+    vi.stubGlobal("navigator", { clipboard: { read, readText: async () => "pwd" } });
+    await controller.pasteFromClipboard();
+    expect(sent["view-1"]).toEqual(["pwd"]);
+  });
+
+  it("권한 거부 전에 대상이 바뀌면 다시 읽지 않고 새 붙여넣기 요청만 처리한다", async () => {
+    const { controller, sent } = setup({ save: async () => "/tmp/image.png" });
+    const read = vi.fn(async () => {
+      throw new DOMException("denied", "NotAllowedError");
+    });
+    const readText = vi.fn(async () => "pwd");
+    vi.stubGlobal("navigator", { clipboard: { read, readText } });
+
+    const pending = controller.pasteFromClipboard();
+    useWorkbenchStore.setState({ focusedLeafId: "leaf-2" });
+    await pending;
+    expect(readText).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.targetChanged"));
+    expect(sent).toEqual({ "view-1": [], "view-2": [] });
+
+    await controller.pasteFromClipboard();
+    expect(readText).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual({ "view-1": [], "view-2": ["\x1b[200~pwd\x1b[201~"] });
+  });
+
   it("does not send a pending clipboard read to newly enabled broadcast recipients", async () => {
     const { controller, sent } = setup();
     vi.stubGlobal("navigator", { clipboard: { readText: async () => {
@@ -264,6 +409,28 @@ describe("SessionController paste", () => {
     expect(useWorkbenchStore.getState().toast).toBe(t("terminal.paste.readOnly"));
     controller.pasteText("pwd", "leaf-1");
     expect(sent["view-1"]).toEqual([]);
+  });
+
+  it.each(["view-1", "view-2"])("클립보드를 읽는 동안 %s에 입력하면 대기 중인 붙여넣기 전체를 취소한다", async viewId => {
+    const { controller, pipelines, sent } = setup();
+    if (viewId === "view-2") enableBroadcast();
+    const pipeline = replayingPipeline(viewId, false, sent);
+    pipelines.set(viewId, pipeline);
+    const paste = vi.spyOn(controller, "pasteText");
+    try {
+      await pipeline.attach();
+      vi.stubGlobal("navigator", { clipboard: { readText: async () => {
+        await pipeline.sendLargeInput("new input");
+        return "old command\n";
+      } } });
+      await controller.pasteFromClipboard();
+      expect(paste).not.toHaveBeenCalled();
+      expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.inputChanged"));
+      pipeline.handleOutput(replayRecord(viewId));
+      await vi.waitFor(() => expect(sent[viewId]).toEqual(["new input"]));
+    } finally {
+      pipeline.dispose();
+    }
   });
 
   it("cancels a pending clipboard read when the user selects another pane", async () => {
@@ -324,16 +491,19 @@ describe("SessionController paste", () => {
     expect(sent["view-1"]).toEqual([]);
   });
 
-  it("pasteText into a pane that is still replaying is sent once the pane is live", async () => {
+  it.each(["pwd", "pwd\nls", "pwd\r\n"])("재생 뒤 실제 입력 큐에 들어간 줄바꿈만 알린다 (%j)", async text => {
     const { controller, pipelines, sent } = setup();
     const pipeline = replayingPipeline("view-1", false, sent);
     pipelines.set("view-1", pipeline);
     await pipeline.attach();
-    controller.pasteText("pwd", "leaf-1");
+    const toast = vi.spyOn(controller, "toast").mockImplementation(() => {});
+    controller.pasteText(text, "leaf-1");
     expect(sent["view-1"]).toEqual([]);
+    expect(toast).not.toHaveBeenCalled();
     pipeline.handleOutput(replayRecord("view-1"));
-    await vi.waitFor(() => expect(sent["view-1"]).toEqual(["pwd"]));
+    await vi.waitFor(() => expect(sent["view-1"]).toEqual([text.replace(/\r?\n/g, "\r")]));
     pipeline.dispose();
+    expect(toast).toHaveBeenCalledTimes(text === "pwd" ? 0 : 1);
   });
 
   it("다른 탭으로 전환한 뒤에는 숨은 탭의 다른 pane으로 동기 입력을 본내지 않는다", () => {
@@ -418,6 +588,18 @@ describe("SessionController paste", () => {
     expect(useWorkbenchStore.getState().toast).toBe(t("terminal.input.broadcastPathSkipped"));
     controller.pasteText("pwd");
     expect(sent["view-2"]).toEqual(["\x1b[200~pwd\x1b[201~"]);
+  });
+
+  it("읽기 전용 창에 파일을 놓으면 기존 초점을 유지하고 경로를 어느 창에도 보내지 않는다", () => {
+    const { controller, sent } = setup();
+    enableBroadcast();
+    useWorkbenchStore.setState(({ panes }) => ({
+      panes: { ...panes, "leaf-2": { ...panes["leaf-2"], readOnly: true } },
+    }));
+    controller.pasteDroppedPaths(["/tmp/report.txt"], "leaf-2");
+    expect(sent).toEqual({ "view-1": [], "view-2": [] });
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.paste.readOnly"));
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-1");
   });
 
   it("broadcasts dropped paths to panes on the same host", () => {

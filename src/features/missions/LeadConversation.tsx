@@ -25,6 +25,7 @@ import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
+import { copyText } from "../copyText";
 import { useMissionStore } from "./store";
 import {
   isUserFacingTask,
@@ -58,6 +59,7 @@ export interface LeadConversationProps {
 
 /** 이 요소들 안의 변화는 사용자가 직접 펼친 것 — 끝으로 끌어내리지 않는다. */
 const INTERACTIVE_REGIONS = ".mission-plan-card, .mission-goal-card, .mission-outcome-card, .mission-message-recovery";
+const FOLLOW_THRESHOLD_PX = 48;
 
 export function LeadConversation(props: LeadConversationProps): JSX.Element {
   const { t } = useI18n();
@@ -75,20 +77,34 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
     () => tasks.filter(isUserFacingTask).map((task) => ({ id: task.id, title: task.title })),
     [tasks],
   );
+  // 마지막으로 커밋한 목록만 보관해 꼬리 갱신 때 이전 행의 JSX를 다시 만들지 않는다.
+  type Row = React.ReactElement<React.ComponentProps<typeof LeadMessage>>;
+  const previousRows = useRef<Row[]>([]);
   const messageRows = useMemo(() => {
-    const byId = new Map(messages.map(message => [message.id, message]));
     const replacement = new Map(messages.filter(message => message.supersedes_message_id).map(message => [message.supersedes_message_id!, message]));
-    return messages.map((message) => (
-      <LeadMessage
-        key={message.id}
-        message={message}
-        mission={rowMission}
-        original={byId.get(message.supersedes_message_id ?? "")}
-        replacement={replacement.get(message.id)}
-        onOpenRun={openRun}
-      />
-    ));
+    const byId = replacement.size ? new Map(messages.map(message => [message.id, message])) : null;
+    return messages.map((message, index): Row => {
+      const original = byId?.get(message.supersedes_message_id ?? "");
+      const next = replacement.get(message.id);
+      const recoverable = message.role === "user" && (message.delivery === "unknown" || message.delivery === "rejected");
+      const recoveryMission = original || next || recoverable ? rowMission : null;
+      const row = previousRows.current[index];
+      if (row?.props.message === message && row.props.original === original &&
+          row.props.replacement === next && row.props.recoveryMission === recoveryMission &&
+          row.props.onOpenRun === openRun) return row;
+      return (
+        <LeadMessage
+          key={message.id}
+          message={message}
+          recoveryMission={recoveryMission}
+          original={original}
+          replacement={next}
+          onOpenRun={openRun}
+        />
+      );
+    });
   }, [messages, rowMission, openRun]);
+  useEffect(() => { previousRows.current = messageRows; }, [messageRows]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   // follow 판정은 ref로 동기에 내린다 — 스크롤 이벤트와 메시지 effect가
@@ -131,6 +147,17 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
     setPendingCount(Math.max(0, messages.length - seenCountRef.current));
   }, [messages]);
 
+  const previousHeight = useRef(0);
+  // 브라우저의 스크롤 보정이 ResizeObserver보다 먼저 scroll을 발생시킬 수 있다.
+  const followResize = useCallback((el: HTMLElement) => {
+    const before = previousHeight.current;
+    const height = el.clientHeight;
+    previousHeight.current = height;
+    if (height < before && followRef.current && el.scrollHeight - el.scrollTop - before < FOLLOW_THRESHOLD_PX) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
   // 본문이 늦게 채워지거나 교체돼 높이가 바뀌어도 화면이 튀지 않게 한다:
   // 따라가는 중이면 끝에 붙이고, 위를 읽는 중이면 기준 요소의 위치를 되돌린다.
   useEffect(() => {
@@ -151,13 +178,20 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
       if (Math.abs(el.scrollTop - target) >= 1) el.scrollTop = target;
     });
     observer.observe(el, { childList: true, subtree: true, characterData: true });
-    return () => observer.disconnect();
-  }, []);
+    // 창이나 작성기 크기가 바뀌면 본문 변경 없이도 마지막 메시지가 화면 밖으로 밀린다.
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => followResize(el));
+    resize?.observe(el);
+    return () => {
+      observer.disconnect();
+      resize?.disconnect();
+    };
+  }, [followResize]);
 
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    followResize(el);
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_THRESHOLD_PX;
     if (nearBottom) {
       anchorRef.current = null;
       if (!followRef.current) {
@@ -236,7 +270,9 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
             mission.phase === "planning" && mission.state === "running" ? (
               <PlanningEmpty mission={mission} />
             ) : (
-              <p className="mission-lead-empty muted">{t("missions.lead.empty")}</p>
+              <p className="mission-lead-empty muted" role="status">
+                {t(syncLoading ? "missions.sync.loading" : "missions.lead.empty")}
+              </p>
             )
           ) : (
             messageRows
@@ -336,11 +372,21 @@ function useNow(intervalMs: number): number {
 /** 사용자 목표 카드 — mission.goal_ref 본문(05 §1 "사용자 목표"). */
 function GoalCard(props: { mission: Mission }): JSX.Element {
   const { t } = useI18n();
-  const body = useArtifactText(props.mission.goal_ref);
+  const [attempt, setAttempt] = useState(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const body = useArtifactText(props.mission.goal_ref, attempt);
   return (
     <section className="mission-card mission-goal-card">
-      <h3 className="mission-card-title">{t("missions.lead.goal")}</h3>
-      <MessageBody text={body.text} error={body.error} />
+      <h3 className="mission-card-title" ref={heading} tabIndex={-1}>{t("missions.lead.goal")}</h3>
+      {body.error ? <>
+        <p className="mission-body-error" role="alert">{t("missions.agentView.goalFailed")}</p>
+        <button type="button" onClick={() => {
+          heading.current?.focus({ preventScroll: true });
+          setAttempt(n => n + 1);
+        }}>{t("missions.error.action.retry")}</button>
+      </> : body.text === null ? (
+        <p className="muted" role="status">{t("missions.agentView.goalLoading")}</p>
+      ) : <MessageBody text={body.text} />}
     </section>
   );
 }
@@ -441,13 +487,17 @@ function summarize(text: string, limit = 160): string {
   return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : flat;
 }
 
-const LeadMessage = memo(function LeadMessage(props: { message: Message; mission: Mission; original?: Message; replacement?: Message; onOpenRun: (run: Run) => void }): JSX.Element {
+const LeadMessage = memo(function LeadMessage(props: { message: Message; recoveryMission: Mission | null; original?: Message; replacement?: Message; onOpenRun: (run: Run) => void }): JSX.Element {
   const { t } = useI18n();
   const message = props.message;
-  const body = useArtifactText(message.body_ref);
+  const [bodyAttempt, setBodyAttempt] = useState(0);
+  const body = useArtifactText(message.body_ref, bodyAttempt);
+  const retryBody = body.error ? () => setBodyAttempt(attempt => attempt + 1) : undefined;
   const roleKey =
     message.role === "user" ? "missions.lead.role.user" : message.role === "agent" ? "missions.lead.role.agent" : "missions.lead.role.system";
-  const run = useMissionStore((s) => (message.run_id ? s.runs[message.run_id] ?? null : null));
+  // 실행 정보가 바뀌어도 링크의 활성 여부가 같으면 과거 메시지를 다시 그리지 않는다.
+  const runId = message.run_id;
+  const hasRun = useMissionStore((s) => !!runId && !!s.runs[runId]);
   const linkedDecision = useMissionStore((s) =>
     message.role === "system" ? selectDecisionByAnswerMessage(s, message.mission_id, message.id) : null,
   );
@@ -461,19 +511,25 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; mission
       <header className="mission-msg-header">
         <span className="mission-msg-role">{t(roleKey)}</span>
         <span className="mission-msg-time muted">{formatClock(message.created_at)}</span>
+        {!isDecisionAnswer && !body.error && body.text ? (
+          <MessageCopy key={message.body_ref.id} text={body.text} author={t(roleKey)} />
+        ) : null}
         {/* 결정 답변은 승인 응답만 전달 상태가 갱신되고 나머지는 queued로 남는다 — 실패만 보인다. */}
         {message.role === "user" || (isDecisionAnswer && message.delivery === "rejected") ? (
           <span className={`mission-msg-delivery delivery-${message.delivery}`}>
             {t(deliveryLabelKey(message.delivery))}
           </span>
         ) : null}
-        {message.run_id ? (
+        {runId ? (
           <button
             type="button"
             className="mission-msg-run-link"
             title={t("missions.lead.runLink")}
-            disabled={run === null}
-            onClick={() => run && props.onOpenRun(run)}
+            disabled={!hasRun}
+            onClick={() => {
+              const run = useMissionStore.getState().runs[runId];
+              if (run) props.onOpenRun(run);
+            }}
             data-testid="msg-run-link"
           >
             ▸ {t("missions.detail.tab.activity")}
@@ -493,14 +549,42 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; mission
                 : null
           }
           loading={body.text === null && !body.error}
+          retryBody={retryBody}
         />
       ) : (
-        <MessageBody text={body.text} error={body.error} />
+        <MessageBody text={body.text} retryBody={retryBody} />
       )}
-      <MessageRecovery mission={props.mission} message={message} text={body.text} bodyError={body.error} original={props.original} replacement={props.replacement} />
+      {props.recoveryMission ? (
+        <MessageRecovery mission={props.recoveryMission} message={message} text={body.text} bodyError={body.error} original={props.original} replacement={props.replacement} />
+      ) : null}
     </article>
   );
 });
+
+function MessageCopy({ text, author }: { text: string; author: string }): JSX.Element {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  return <>
+    <button type="button" className="mission-msg-run-link"
+      aria-label={t("missions.lead.copyMessage", { author })} aria-disabled={status === "copying"}
+      onClick={async () => {
+        if (status === "copying") return;
+        setStatus("copying");
+        setStatus(await copyText(text) ? "copied" : "failed");
+      }}>{t("missions.result.copy")}</button>
+    <span role="status" aria-atomic="true">
+      {status === "copied" ? t("missions.result.copied") : status === "failed" ? t("missions.lead.copyFallback") : null}
+    </span>
+    {status === "failed" && <textarea readOnly value={text} aria-label={t("missions.lead.copyMessage", { author })}
+      onFocus={event => {
+        // WebKit resets selection after keyboard focus moves into the field.
+        const field = event.currentTarget;
+        requestAnimationFrame(() => {
+          if (document.activeElement === field) field.select();
+        });
+      }} />}
+  </>;
+}
 
 /** `결정: {선택지 라벨}` 카드(+자유 입력 요약). */
 function DecisionAnswer(props: {
@@ -510,6 +594,7 @@ function DecisionAnswer(props: {
   optionLabel: string | null;
   note: string | null;
   loading: boolean;
+  retryBody?: () => void;
 }): JSX.Element {
   const { t } = useI18n();
   // 라벨: 선택지 id 번역 → 결정의 선택지 label → 답변 문서의 option_label → id.
@@ -524,13 +609,24 @@ function DecisionAnswer(props: {
       <p className="mission-decision-answer-title">{t("missions.lead.decisionAnswer", { option: label })}</p>
       {note ? <p className="muted mission-decision-answer-note">{t("missions.lead.decisionNote", { text: note })}</p> : null}
       {props.loading && note === null && props.decision?.answer_ref ? <p className="muted">…</p> : null}
+      {props.retryBody && <BodyReadError retry={props.retryBody} />}
     </div>
   );
 }
 
-function MessageBody(props: { text: string | null; error: boolean }): JSX.Element | null {
+function BodyReadError({ retry }: { retry: () => void }): JSX.Element {
   const { t } = useI18n();
-  if (props.error) return <p className="mission-body-error">{t("missions.lead.bodyError")}</p>;
+  return <>
+    <p role="alert" className="mission-body-error">{t("missions.lead.bodyError")}</p>
+    <button type="button" onClick={event => {
+      event.currentTarget.closest("article")?.focus({ preventScroll: true });
+      retry();
+    }}>{t("missions.error.action.retry")}</button>
+  </>;
+}
+
+function MessageBody(props: { text: string | null; retryBody?: () => void }): JSX.Element | null {
+  if (props.retryBody) return <BodyReadError retry={props.retryBody} />;
   if (props.text === null) return <p className="muted">…</p>;
   if (props.text.length === 0) return null;
   return <p className="mission-msg-body">{props.text}</p>;

@@ -195,7 +195,18 @@ fn prepare(
         audit.submit = job.submit;
         audit.duplicate = duplicate.then_some(true);
         audit.safety = safety;
-        audit.fields = Some(decisions);
+        if let Some(previous) = &mut audit.fields {
+            // After interrupted delivery only retained lines are shown again.
+            // History and confidence still refer to the original proposal.
+            let retained = previous.iter_mut().filter(|d| **d != Decision::Rejected);
+            for (prior, decision) in retained.zip(decisions) {
+                if decision != Decision::Accepted {
+                    *prior = decision;
+                }
+            }
+        } else {
+            audit.fields = Some(decisions);
+        }
     }
     report.confirmation = versions::needs_confirmation(&job);
     let next = (req.action != Action::Preview).then(|| PendingReview {
@@ -325,6 +336,69 @@ mod tests {
         Choice::Edit {
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn reapplying_after_interrupted_delivery_keeps_original_field_positions() {
+        let job = FireJob {
+            config_version: None,
+            correlation_id: uuid::Uuid::new_v4(),
+            started: std::time::Instant::now(),
+            audit: Some(AutomationAudit {
+                fields: None,
+                safety: None,
+                proposal_id: "proposal".into(),
+                submit: false,
+                trigger: "manual".into(),
+                feedback: None,
+                duplicate: None,
+            }),
+            rule_id: AutomationId::generate(),
+            generation: 1,
+            decided_at: 0,
+            session_id: SessionId::generate(),
+            workload_id: WorkloadId::generate(),
+            text: "one\ntwo\nthree".into(),
+            submit: false,
+            probe: None,
+            writer: None,
+            agent_pid: None,
+            agent_identity: None,
+            protected: true,
+            approved: true,
+            full_access: false,
+            approve_only: false,
+        };
+        let apply = |job: FireJob, choices| {
+            let req = Request {
+                rule_id: job.rule_id.clone(),
+                session_id: job.session_id.clone(),
+                review_id: "review".into(),
+                action: Action::Apply,
+                choices,
+                submit: false,
+            };
+            let pending = PendingReview {
+                id: req.review_id.clone(),
+                original: None,
+                job,
+            };
+            prepare(&VecDeque::new(), &pending, &req)
+                .unwrap()
+                .1
+                .unwrap()
+                .job
+        };
+        let first = apply(job, vec![Choice::Reject {}, edit("new"), Choice::Accept {}]);
+        let retry = apply(
+            safety::interrupted(&first),
+            vec![Choice::Accept {}, edit("last")],
+        );
+        assert_eq!(retry.text, "new\nlast");
+        assert_eq!(
+            retry.audit.unwrap().fields.unwrap(),
+            vec![Decision::Rejected, Decision::Edited, Decision::Edited]
+        );
     }
 
     #[test]

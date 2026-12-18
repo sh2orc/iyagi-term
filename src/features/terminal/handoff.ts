@@ -1,7 +1,7 @@
 import { CLI_MODEL_DEFAULT, usePreferences, validHandoffModel, type HandoffProvider, type HandoffModel } from "../../store/preferences";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { t } from "../../i18n";
-import type { HandoffContext, HandoffRoutes } from "../daemon/client";
+import type { DaemonClient, HandoffContext, HandoffRoutes } from "../daemon/client";
 import { discoverAgentPrograms, type DetectedAgentProgram } from "../profiles/autoDiscovery";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import { refreshSubscriptionUsage } from "../subscriptions/client";
@@ -115,12 +115,25 @@ export function withHandoffModel(candidate: HandoffCandidate, selection: Handoff
 /** Claude Code runs on the provider the launch routing names, so the switch checks that account's quota. */
 export const CLAUDE_ROUTE_PROVIDERS = { anthropic: "claude", "zai-coding-plan": "zai", "minimax-m-plan": "minimax" } as const;
 
+const pendingRoutes = new WeakMap<DaemonClient, Promise<HandoffRoutes | undefined>>();
+
+function loadRoutes(client: DaemonClient, force: boolean) {
+  const pending = pendingRoutes.get(client);
+  if (pending && !force) return pending;
+  const request = client.handoffRoutes().catch(() => undefined).finally(() => {
+    // A manual refresh may have replaced this lookup while it was pending.
+    if (pendingRoutes.get(client) === request) pendingRoutes.delete(client);
+  });
+  pendingRoutes.set(client, request);
+  return request;
+}
+
 export async function handoffCandidates(source: HandoffSource | null, force = false): Promise<HandoffCandidate[]> {
-  const probe = getManagedRunDeps()?.probe;
-  if (!probe) return [];
+  const deps = getManagedRunDeps();
+  if (!deps?.probe) return [];
   const [programs, usage, routes] = await Promise.all([
-    discoverAgentPrograms(probe), refreshSubscriptionUsage({ force }).catch(() => []),
-    getManagedRunDeps()?.client.handoffRoutes().catch(() => undefined),
+    discoverAgentPrograms(deps.probe), refreshSubscriptionUsage({ force }).catch(() => []),
+    loadRoutes(deps.client, force),
   ]);
   const targets: HandoffCandidate[] = [];
   for (const kind of ["codex", "claude", "opencode", "kimi"] as const) {

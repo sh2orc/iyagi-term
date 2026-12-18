@@ -70,6 +70,24 @@ afterEach(() => {
 });
 
 describe("DaemonRestartRow", () => {
+  it.each(["성공", "실패"])("재시작 중 이동한 설정에 초점을 유지한다 (%s)", async outcome => {
+    let finish!: () => void;
+    const restartDaemon = () => new Promise<void>((resolve, reject) => {
+      finish = () => outcome === "성공" ? resolve() : reject(new Error("timeout"));
+    });
+    const el = await render(fakeClient({ restartDaemon }));
+    await click(el.querySelector("[data-testid='daemon-restart']"));
+    await click(el.querySelector("[data-testid='daemon-restart-confirm']"));
+    const restart = el.querySelector<HTMLButtonElement>("[data-testid='daemon-restart']")!;
+    expect(restart.disabled).toBe(true);
+    const language = el.querySelector<HTMLSelectElement>("[data-setting-id='language'] select")!;
+    language.focus();
+    expect(document.activeElement).toBe(language);
+    await act(async () => finish());
+    expect(restart.disabled).toBe(false);
+    expect(document.activeElement).toBe(language);
+  });
+
   it("재시작 확인 중 현재 창에 연결된 로컬 세션만 중복 없이 세고 연결 변화를 반영한다", async () => {
     const previous = useWorkbenchStore.getState().panes;
     const pane = (id: string, sessionId: string | null, phase: PaneMeta["phase"], hostId?: string): PaneMeta => ({
@@ -150,6 +168,29 @@ describe("DaemonRestartRow", () => {
     await click(el.querySelector("[data-testid='daemon-restart-confirm']"));
     expect(el.querySelector("[role='alert']")?.textContent).toBe(t("settings.item.daemonRestart.failed"));
     expect(status(el)).toBeUndefined();
+  });
+
+  it("재시작 전의 늦은 조회가 연결이 끊긴 뒤 버전 표시를 되살리지 않는다", async () => {
+    let release!: () => void;
+    const initial = new Promise<void>(resolve => { release = resolve; });
+    let connected = true;
+    const el = await render(fakeClient({
+      transportStatus: async () => {
+        const controlAlive = connected;
+        if (controlAlive) await initial;
+        return { controlAlive, dataAlive: false, generation: 0, daemonOutdated: false };
+      },
+      restartDaemon: async () => {
+        connected = false;
+        throw new Error("reconnect timed out");
+      },
+    }));
+    await click(el.querySelector("[data-testid='daemon-restart']"));
+    await click(el.querySelector("[data-testid='daemon-restart-confirm']"));
+    expect(status(el)).toBeUndefined();
+    await act(async () => release());
+    expect(status(el)).toBeUndefined();
+    expect(el.querySelector("[role='alert']")?.textContent).toBe(t("settings.item.daemonRestart.failed"));
   });
 
   it("최신 데몬도 재시작할 수 있고, 실패하면 오류를 보인다", async () => {

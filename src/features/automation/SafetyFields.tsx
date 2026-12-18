@@ -8,6 +8,7 @@ export function SafetyFields({ policy, change, cap }: {
 }) {
   const { t } = useI18n();
   const id = useId();
+  const invalid = !!policy && !validSafety(policy);
   return <fieldset className="automation-safety">
     <legend>{t("automation.ver.field.safety")}</legend>
     <label><input type="checkbox" checked={!!policy} aria-describedby={id}
@@ -16,12 +17,13 @@ export function SafetyFields({ policy, change, cap }: {
     <p id={id}>{t("automation.safe.scope")}</p>
     {policy && <>
       <label>{t("automation.safe.minimum")}
-        <input type="number" min={70} max={95} step={1} aria-invalid={!validSafety(policy)}
-          aria-describedby={id + "-hint"} value={Number.isFinite(policy.min_confidence) ? policy.min_confidence : ""}
+        <input type="number" min={70} max={95} step={1} aria-invalid={invalid}
+          aria-describedby={invalid ? id + "-error " + id + "-hint" : id + "-hint"}
+          value={Number.isFinite(policy.min_confidence) ? policy.min_confidence : ""}
           onChange={e => change({ ...policy, min_confidence: e.currentTarget.valueAsNumber })}/>
       </label>
       <p id={id + "-hint"}>{t("automation.safe.evidence")}</p>
-      {!validSafety(policy) && <p role="alert">{t("automation.ver.version_safety")}</p>}
+      {invalid && <p id={id + "-error"} role="alert">{t("automation.ver.version_safety")}</p>}
       {levels.map(key => <label key={key}>{t(`automation.safe.${key}`)}
         <select value={policy[key]} aria-describedby={id + "-types"}
           onChange={e => change({ ...policy, [key]: e.currentTarget.value })}>

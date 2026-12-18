@@ -1,13 +1,15 @@
 /** xterm buffer APIs needed to keep the same text in view during zoom/reflow. */
 export interface ViewportTerminal {
   cols?: number;
+  getSelectionPosition?(): { start: { x: number; y: number }; end: { x: number; y: number } } | undefined;
+  select?(column: number, row: number, length: number): void;
   buffer?: {
     active: {
       type: "normal" | "alternate";
       baseY: number;
       viewportY: number;
       cursorY: number;
-      getLine(index: number): { isWrapped: boolean } | undefined;
+      getLine(index: number): { isWrapped: boolean; translateToString?(trim: boolean, start?: number, end?: number): string } | undefined;
     };
   };
   registerMarker?(cursorYOffset: number): { line: number; isDisposed: boolean; dispose(): void } | undefined;
@@ -74,13 +76,34 @@ function findAnchor(
   }
 }
 
+export function preserveViewport(terminal: ViewportTerminal, change: () => void): void {
+  // xterm clears selection on row-count changes. Restore only a single
+  // unchanged span on the same buffer line, never text that replaced it.
+  const buffer = terminal.buffer?.active;
+  const range = terminal.getSelectionPosition?.();
+  if (!range || range.start.y !== range.end.y || buffer?.type !== "normal" || !terminal.select) {
+    return preserveScroll(terminal, change);
+  }
+  const { start, end } = range;
+  const line = buffer.getLine(start.y);
+  const anchor = lineIdentity(line);
+  const text = line?.translateToString?.(false, start.x, end.x);
+  preserveScroll(terminal, change);
+  if (!anchor || !text || terminal.buffer?.active !== buffer || terminal.getSelectionPosition?.() ||
+      end.x > (terminal.cols ?? 0)) return;
+  const current = buffer.getLine(start.y);
+  if (lineIdentity(current) === anchor && current?.translateToString?.(false, start.x, end.x) === text) {
+    terminal.select(start.x, start.y, end.x - start.x);
+  }
+}
+
 /**
  * xterm adjusts viewportY with the screen's row count during resize, even when
  * the reader is in scrollback. Anchor the logical line instead: markers follow
  * reflow and scrollback trimming, whereas a saved numeric viewportY does not.
  * The live bottom and alternate screen retain xterm's cursor-based behavior.
  */
-export function preserveViewport(terminal: ViewportTerminal, change: () => void): void {
+function preserveScroll(terminal: ViewportTerminal, change: () => void): void {
   const buffer = terminal.buffer?.active;
   if (!buffer || buffer.type !== "normal" || buffer.viewportY >= buffer.baseY ||
     !terminal.registerMarker || !terminal.scrollToLine) {
@@ -97,6 +120,12 @@ export function preserveViewport(terminal: ViewportTerminal, change: () => void)
   try {
     change();
     if (terminal.buffer?.active === buffer) {
+      if (buffer.baseY === 0) {
+        // With no scrollback left, xterm 6 sees no pixel movement and keeps
+        // its user-scroll flag. Recheck the bottom without moving the buffer.
+        const core = (terminal as { _core?: { _bufferService?: { scrollLines(delta: number): void } } })._core;
+        core?._bufferService?.scrollLines(0);
+      }
       let target = marker && !marker.isDisposed ? marker.line : undefined;
       if (anchor && (target === undefined || lineIdentity(buffer.getLine(target)) !== anchor)) {
         target = findAnchor(buffer, anchor, target);

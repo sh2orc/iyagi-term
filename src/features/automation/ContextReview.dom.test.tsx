@@ -1,4 +1,9 @@
 import { act } from "react";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
+import { ControllerContext } from "../../app/controllerContext";
+import { ProjectFiles } from "../../app/ProjectFiles";
+import { saveFile } from "../../store/projectFiles";
+import type { SessionController } from "../terminal/sessionController";
 import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { AutomationContextResult } from "../../generated/AutomationContextResult";
@@ -40,15 +45,17 @@ function client() {
   };
 }
 
-function mount(connection: ReturnType<typeof client>) {
+function mount(connection: ReturnType<typeof client>, snapshot = rule, labelFor = (id: string) => id, controller: SessionController | null = null) {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   onTestFinished(() => {
     act(() => root.unmount());
     host.remove();
   });
-  function render(next: typeof connection | null) {
-    act(() => root.render(next && <ContextReview client={next} rule={rule} labelFor={id => id} blocked={false} />));
+  function render(next: typeof connection | null, nextRule = snapshot) {
+    act(() => root.render(next && <ControllerContext.Provider value={controller}>
+      <ContextReview client={next} rule={nextRule} labelFor={labelFor} blocked={false} />
+    </ControllerContext.Provider>));
   }
   render(connection);
   const panel = host.querySelector("details")!;
@@ -64,6 +71,136 @@ function mount(connection: ReturnType<typeof client>) {
   };
   return { panel, render, toggle, click, start: () => click("fieldset button"), status: panel.querySelector('[role="status"]')! };
 }
+
+it("편집기 파일은 선택한 경우에만 최신 본문을 보내고 편집·파일 전환 시 이전 승인을 해제한다", async () => {
+  vi.stubGlobal("indexedDB", new IDBFactory());
+  vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+  const controller = { projects: { id: "p", name: "Project" } } as SessionController;
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  onTestFinished(() => {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  });
+  for (const file of ["A.txt", "B.txt"]) await saveFile("p", file, "saved " + file);
+  act(() => root.render(<ProjectFiles projects={controller.projects!} id="p" />));
+  act(() => { host.querySelector("details")!.open = true; });
+  async function settle() {
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+      expect(host.querySelector("button:not([disabled])")).not.toBeNull();
+    });
+  }
+  async function fileAction(label: string) {
+    act(() => [...host.querySelectorAll("button")].find(b => b.textContent === label)!.click());
+    await settle();
+  }
+  const type = (text: string) => act(() => {
+    const field = host.querySelector("textarea")!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await settle();
+  await fileAction("A.txt");
+  type("early A");
+  const daemon = client();
+  const { panel, start } = mount(daemon, rule, undefined, controller);
+  const checkbox = () => [...panel.querySelectorAll<HTMLInputElement>('fieldset input[type="checkbox"]')]
+    .find(input => /[AB]\.txt/.test(input.parentElement!.textContent!))!;
+  const submit = async (ticket: string) => {
+    daemon.automationContext.mockResolvedValueOnce(preview(ticket));
+    await start();
+    return daemon.automationContext.mock.calls.at(-1)![0];
+  };
+  expect(checkbox().checked).toBe(false);
+  expect(await submit("default")).not.toHaveProperty("editor");
+  act(() => checkbox().click());
+  type("latest A");
+  expect(await submit("a")).toMatchObject({ editor: { name: "A.txt", text: "latest A" } });
+  act(() => panel.querySelector<HTMLInputElement>("section input")!.click());
+  type("newer A");
+  expect(panel.querySelector("section")).toBeNull();
+  expect(daemon.automationContext).toHaveBeenCalledWith({ action: "cancel", ticket: "a" });
+  type("한".repeat(2731));
+  const calls = daemon.automationContext.mock.calls.length;
+  await start();
+  expect(daemon.automationContext).toHaveBeenCalledTimes(calls);
+  expect(panel.querySelector('[role="status"]')?.textContent).toBe(t("context.limit"));
+  await fileAction(t("project.fileDiscard"));
+  await fileAction("B.txt");
+  type("latest B\n두 번째 줄");
+  act(() => root.render(null));
+  expect(checkbox().parentElement?.textContent).toContain("B.txt");
+  expect(checkbox().checked).toBe(false);
+  act(() => checkbox().click());
+  const request = await submit("b");
+  expect(request).toHaveProperty("editor", { name: "B.txt", text: "latest B\n두 번째 줄" });
+  expect(JSON.stringify(request)).not.toMatch(/A\.txt|latest A|newer A|saved B/);
+});
+
+it("추가 경로 입력은 대상 세션 목록을 다시 만들지 않고 대상 변경은 반영한다", () => {
+  const daemon = client();
+  const targets = Array.from({ length: 500 }, (_, i) => ({ ...rule.targets[0], session_id: `session-${i}` }));
+  const labelFor = vi.fn((id: string) => id);
+  const { panel, render } = mount(daemon, { ...rule, targets }, labelFor);
+  const select = panel.querySelector("select")!;
+  expect(select.options.length).toBe(targets.length);
+  expect(labelFor).toHaveBeenCalledTimes(targets.length);
+  labelFor.mockClear();
+  const paths = panel.querySelector("textarea")!;
+  for (const char of "src/example/index.ts") {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(paths, paths.value + char);
+      paths.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  expect(labelFor).not.toHaveBeenCalled();
+  render(daemon, rule);
+  expect(select.querySelector('option[value="s"]')).not.toBeNull();
+  expect(paths.value).toBe("src/example/index.ts");
+});
+
+it("뒤늦게 도착한 첫 세션은 미리볼 수 있고 선택 대상이 사라져도 다른 세션으로 바꾸지 않는다", async () => {
+  const daemon = client();
+  const { panel, render, start } = mount(daemon, { ...rule, targets: [] });
+  const button = panel.querySelector<HTMLButtonElement>("fieldset button")!;
+  const select = panel.querySelector("select")!;
+  expect(button.disabled).toBe(true);
+  render(daemon, rule);
+  expect(select.value).toBe("s");
+  expect(button.disabled).toBe(false);
+  expect(daemon.automationContext).not.toHaveBeenCalled();
+  daemon.automationContext.mockResolvedValueOnce(preview("first"));
+  await start();
+  expect(daemon.automationContext).toHaveBeenCalledWith(expect.objectContaining({ action: "preview", session_id: "s" }));
+  render(daemon, { ...rule, targets: [{ ...rule.targets[0], session_id: "other" }] });
+  expect(select.value).not.toBe("other");
+  expect(button.disabled).toBe(true);
+});
+
+it("중복 경로는 입력 그대로 두고 문서와 추가 파일을 한 번씩만 집계해 미리본다", async () => {
+  const daemon = client();
+  daemon.automationContext.mockResolvedValueOnce(preview("unique"));
+  const { panel, click, start } = mount(daemon);
+  await click(".context-docs input");
+  const paths = panel.querySelector("textarea")!;
+  const value = "src/main.ts\nREADME.md\nlib/util.ts\n src/main.ts \ntests/main.ts";
+  const edit = (text: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(paths, text);
+    paths.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const button = panel.querySelector<HTMLButtonElement>("fieldset button")!;
+  edit(value + "\nsrc/extra.ts");
+  expect(button.disabled).toBe(true);
+  edit(value);
+  expect(paths.value).toBe(value);
+  expect(panel.querySelector("fieldset small")?.textContent).toContain("(4/4)");
+  expect(button.disabled).toBe(false);
+  await start();
+  expect(daemon.automationContext).toHaveBeenCalledWith(expect.objectContaining({
+    action: "preview", documents: ["README.md"], files: ["src/main.ts", "lib/util.ts", "tests/main.ts"],
+  }));
+});
 
 it("단가 설정을 접어도 잘못된 항목을 알리고 두 단가를 고치면 미리보기를 허용한다", async () => {
   const daemon = client();
@@ -189,6 +326,30 @@ it("승인 대기 중 취소하면 늦은 승인 결과가 취소 잠금을 풀�
   await start();
   expect(panel.querySelector("pre")?.textContent).toContain("user\nB");
   expect(panel.querySelector<HTMLInputElement>("section input")!.checked).toBe(false);
+  expect(rpc.mock.calls.map(([request]) => request.action)).toEqual(["preview", "approve", "cancel", "status", "preview"]);
+});
+
+it.each(["", undefined])("취소 응답의 상태가 비면 같은 요청을 확인한 뒤 새 미리보기로만 재시도한다 (%j)", async value => {
+  const daemon = client();
+  const rpc = daemon.automationContext;
+  rpc.mockResolvedValueOnce(preview("A"))
+    .mockResolvedValueOnce({ kind: "status", status: "sending" })
+    .mockResolvedValueOnce({ kind: "status", status: value } as AutomationContextResult)
+    .mockResolvedValueOnce({ kind: "status", status: "cancelled" })
+    .mockResolvedValueOnce(preview("B"));
+  const { panel, click, start, status } = mount(daemon);
+  await start();
+  await click("section input");
+  await click("section button");
+  await click('[role="status"] + button');
+  expect(status.textContent).toBe(t("context.unknown"));
+  expect(panel.querySelector("fieldset")!.disabled).toBe(true);
+  await click('[role="status"] + button');
+  expect(rpc).toHaveBeenLastCalledWith({ action: "status", ticket: "A" });
+  expect(status.textContent).toBe(t("context.cancelled"));
+  await start();
+  expect(panel.querySelector("pre")?.textContent).toContain("user\nB");
+  expect(panel.querySelector<HTMLButtonElement>("section button")!.disabled).toBe(true);
   expect(rpc.mock.calls.map(([request]) => request.action)).toEqual(["preview", "approve", "cancel", "status", "preview"]);
 });
 
@@ -424,14 +585,17 @@ it.each(["cancel", "summary", "outside"] as const)(
   },
 );
 
-it("생성 실패 원인은 같은 티켓에서만 읽고 재시도에는 새 미리보기와 동의를 요구한다", async () => {
+it.each([
+  ["ai-rate-limited", "context.rateLimited"],
+  ["ai-empty-reply", "context.emptyReply"],
+] as const)("생성 실패 원인은 같은 티켓에서만 읽고 재시도에는 새 미리보기와 동의를 요구한다 (%s)", async (reason, key) => {
   vi.useFakeTimers();
   onTestFinished(() => { vi.useRealTimers(); });
   const daemon = client();
   const rpc = daemon.automationContext;
   rpc.mockResolvedValueOnce(preview("first"))
     .mockResolvedValueOnce({ kind: "status", status: "queued" })
-    .mockResolvedValueOnce({ kind: "status", status: "failed", reason_code: "ai-rate-limited" })
+    .mockResolvedValueOnce({ kind: "status", status: "failed", reason_code: reason })
     .mockResolvedValueOnce(preview("next"))
     .mockResolvedValueOnce({ kind: "status", status: "failed", reason_code: "unknown-private-value" });
   const { panel, click, start, status } = mount(daemon);
@@ -440,7 +604,8 @@ it("생성 실패 원인은 같은 티켓에서만 읽고 재시도에는 새 �
   await click("section input");
   await click("section button");
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-  expect(status.textContent).toBe(t("context.rateLimited"));
+  expect(status.textContent).toBe(t(key));
+  if (reason === "ai-empty-reply") expect(status.textContent).toContain(t("context.retry"));
   expect(panel.querySelector("section")).toBeNull();
   expect(panel.querySelector("fieldset button")?.textContent).toBe(t("context.retry"));
   expect(rpc).toHaveBeenCalledTimes(3);
@@ -460,7 +625,7 @@ it("생성 실패 원인은 같은 티켓에서만 읽고 재시도에는 새 �
 it.each([
   ["ai-auth", "context.authFailed"],
   ["ai-rejected", "context.rejected"],
-  ["ai-empty-reply", "automation.reason.ai-empty-reply"],
+  ["ai-empty-reply", "context.emptyReply"],
   ["ai-max-tokens", "context.maxTokens"],
   ["ai-quota", "context.quotaExhausted"],
   [undefined, "context.failed"],
@@ -477,6 +642,25 @@ it.each([
   await click('[role="status"] + button');
   expect(status.textContent).toBe(t(key));
   expect(daemon.automationContext).toHaveBeenCalledTimes(3);
+});
+
+it.each(["", "  \n ", undefined])("승인 티켓이 비어 있거나 누락된 미리보기는 재시도 후 새 티켓으로만 승인한다 (%j)", async ticket => {
+  const daemon = client();
+  const invalid = { ...preview("검토할 내용"), ticket } as AutomationContextResult;
+  daemon.automationContext.mockResolvedValueOnce(invalid)
+    .mockResolvedValueOnce(preview("new"))
+    .mockResolvedValueOnce({ kind: "status", status: "completed" });
+  const { panel, start, click, status } = mount(daemon);
+  await start();
+  expect(status.textContent).toBe(t("context.failed"));
+  expect(panel.querySelector("section")).toBeNull();
+  expect(panel.querySelector("fieldset button")?.textContent).toBe(t("context.retry"));
+  await start();
+  expect(panel.querySelector<HTMLButtonElement>("section button")?.disabled).toBe(true);
+  await click("section input");
+  await click("section button");
+  expect(daemon.automationContext.mock.calls.map(([request]) => request.action)).toEqual(["preview", "preview", "approve"]);
+  expect(daemon.automationContext).toHaveBeenLastCalledWith({ action: "approve", ticket: "new" });
 });
 
 it("미리보기 실패는 오류 상태로 초점을 복구하고 화면 밖으로 이동한 초점은 빼앗지 않는다", async () => {
@@ -560,4 +744,53 @@ it("호환되지 않는 컨텍스트 프로토콜은 업데이트를 안내하�
   expect(document.activeElement).toBe(status);
   expect(panel.querySelector<HTMLButtonElement>("fieldset button")!.disabled).toBe(true);
   expect(daemon.automationContext).toHaveBeenCalledTimes(1);
+});
+
+it("세션별로 AI 자료 선택을 분리하고 돌아오면 선택만 복원한다", async () => {
+  const daemon = client();
+  const rpc = daemon.automationContext;
+  rpc.mockImplementation(async request => {
+    if (request.action === "preview") return preview(request.session_id);
+    if (request.action === "cancel") return { kind: "status", status: "cancelled" } as const;
+    throw Error("Unexpected approval");
+  });
+  const { panel, start, click } = mount(daemon, {
+    ...rule, targets: [...rule.targets, { session_id: "other", phase: "watching", fires: 0 }],
+  });
+  const select = panel.querySelector("select")!;
+  const paths = panel.querySelector("textarea")!;
+  const switchTo = (session: string) => act(() => {
+    select.value = session;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const edit = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(paths, value);
+    paths.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  await click('fieldset input[type="checkbox"]');
+  await click(".context-docs input");
+  edit("src/main.ts");
+  await start();
+  await click("section input");
+  expect(panel.querySelector<HTMLButtonElement>("section button")!.disabled).toBe(false);
+  switchTo("other");
+  expect(rpc).toHaveBeenLastCalledWith({ action: "cancel", ticket: "s" });
+  expect(panel.querySelector("section")).toBeNull();
+  expect(paths.value).toBe("");
+  expect(panel.querySelectorAll("fieldset input:checked")).toHaveLength(0);
+  edit("lib/other.ts");
+  await start();
+  expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "preview", session_id: "other", output: false, documents: [], files: ["lib/other.ts"],
+  }));
+
+  switchTo("s");
+  expect(paths.value).toBe("src/main.ts");
+  await start();
+  expect(rpc).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "preview", session_id: "s", output: true, documents: ["README.md"], files: ["src/main.ts"],
+  }));
+  expect(panel.querySelector<HTMLButtonElement>("section button")!.disabled).toBe(true);
+  expect(rpc.mock.calls.some(([request]) => request.action === "approve")).toBe(false);
 });

@@ -118,6 +118,41 @@ test.beforeEach(async ({ page }) => {
   await recordInput(page);
 });
 
+for (const { keyCode, isComposing } of [
+  { keyCode: 13, isComposing: true },
+  { keyCode: 13, isComposing: false },
+  { keyCode: 229, isComposing: false },
+]) {
+  test(`한글 조합 확정용 Enter는 명령을 제출하지 않고 다음 Enter만 전송한다 (keyCode=${keyCode}, isComposing=${isComposing})`, async ({ page, browserName }) => {
+    await expectTyped(page, "한\r", async () => {
+      const commit = await beginComposition(page, browserName, "한");
+      await page.locator(".xterm-helper-textarea:focus").dispatchEvent("keydown", {
+        key: "Enter", code: "Enter", keyCode, isComposing,
+      });
+      expect((await received(page)).map(entry => entry.data).join("")).not.toMatch(/[\r\n]/);
+      await commit();
+      await expect.poll(async () => (await received(page)).map(entry => entry.data).join("")).toContain("한");
+      expect((await received(page)).map(entry => entry.data).join("")).toBe("한");
+      await page.keyboard.press("Enter");
+    });
+  });
+}
+
+for (const key of ["Enter", "Shift+Enter"]) {
+  test(`한글 조합 중 누른 ${key}의 기본 개행이 확정 본문에 섞이지 않는다`, async ({ page, browserName }) => {
+    await expectTyped(page, "한\n\r", async () => {
+      const commit = await beginComposition(page, browserName, "한");
+      await page.keyboard.press(key);
+      await commit();
+      const text = async () => (await received(page)).map(entry => entry.data).join("");
+      await expect.poll(text).toContain("한");
+      expect(await text()).toBe("한");
+      await page.keyboard.press("Shift+Enter");
+      await page.keyboard.press("Enter");
+    });
+  });
+}
+
 test("터미널에서 물음표는 도움말을 열지 않고 셸에 한 번 입력된다", async ({ page }) => {
   await expectTyped(page, "?", () => page.keyboard.press("Shift+Slash"));
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -351,6 +386,22 @@ test("the notification panel never strands the keyboard focus", async ({ page })
   await expect(bell).toBeFocused();
 });
 
+test("동시 입력을 끌 때 Enter를 길게 눌러도 다른 창에 입력이 전송되지 않는다", async ({ page }) => {
+  await page.keyboard.press((await shortcuts(page)).split);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(2);
+  const toggle = page.locator(".broadcast-toggle");
+  await toggle.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.down("Enter");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  // 키를 떼지 않고 다시 down을 보내 브라우저의 자동 반복을 재현한다.
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  expect(await toggle.getAttribute("aria-pressed")).toBe("false");
+  await page.locator(".terminal-view").last().click();
+  await expectTyped(page, "only here");
+});
+
 test("the broadcast and language toggles leave the keyboard focus in the terminal", async ({ page }) => {
   // A mouse click on a toolbar toggle must not leave the focus on the button.
   const broadcast = page.locator(".broadcast-toggle");
@@ -380,21 +431,110 @@ test("the broadcast and language toggles leave the keyboard focus in the termina
   await expect(broadcast).toHaveAttribute("aria-pressed", "false");
 });
 
-test("키보드로 작업 대기 사이드바에 들어가 Esc로 닫으면 호출 버튼으로 돌아온다", async ({ page, browserName }) => {
+test("터미널 관제에서 같은 이름의 분할 창을 구별하고 Tab 순서대로 이동해 키보드로 연다", async ({ page }) => {
+  await page.keyboard.press((await shortcuts(page)).split);
+  const panes = page.locator('.pane-body[data-phase="live"]');
+  await expect(panes).toHaveCount(2);
+  const opener = page.getByRole("button", { name: /^(터미널 관제|Terminal overview)$/ });
+  const overview = page.locator(".terminal-overview");
+  const actions = overview.getByRole("article").getByRole("button");
+  for (const [index, key] of [[0, "Enter"], [1, "Space"]] as const) {
+    await opener.press("Enter");
+    await expect(overview.getByRole("searchbox")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(overview.getByRole("combobox")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(actions.first()).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(actions.nth(1)).toBeFocused();
+    if (index === 0) {
+      await page.keyboard.press("Shift+Tab");
+      await expect(actions.first()).toBeFocused();
+    }
+    await expect(actions).toHaveCount(2);
+    await expect(actions.nth(index)).toHaveAccessibleName(/^(터미널로 이동|Go to terminal).*zsh/);
+    await expect(actions.nth(1)).not.toHaveAccessibleName((await actions.first().getAttribute("aria-label"))!);
+    await page.keyboard.press(key);
+    await expect(overview).toBeHidden();
+    const focused = await expectPaneFocused(page);
+    await expect(page.locator(".terminal-pane").nth(index)).toHaveAttribute("data-leaf-id", focused.leafId);
+  }
+  expect(await received(page)).toEqual([]);
+});
+
+test("터미널 관제에서 키보드로 검색을 초기화하면 검색창에서 계속 입력하고 Escape로 돌아간다", async ({ page, browserName }) => {
+  const opener = page.getByRole("button", { name: /^(터미널 관제|Terminal overview)$/ });
+  await opener.press("Enter");
+  const overview = page.locator(".terminal-overview");
+  const search = overview.getByRole("searchbox");
+  const reset = overview.getByRole("button", { name: /검색·필터 초기화|Clear search and filter/ });
+  await expect(search).toBeFocused();
+  await page.keyboard.type("no-match");
+  const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  await page.keyboard.press(tab);
+  await page.keyboard.press(tab);
+  await expect(reset).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(reset).toBeDisabled();
+  await expect(search).toHaveValue("");
+  await page.keyboard.type("zsh");
+  await expect(search).toHaveValue("zsh");
+  await expect(search).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(opener).toBeFocused();
+  expect(await received(page)).toEqual([]);
+});
+
+test("작업 대기 사이드바에서 Shift+Tab으로 닫기 버튼에 도달하고 접으면 호출 버튼으로 돌아온다", async ({ page }) => {
   const trigger = page.locator(".strip-managed");
   const drawer = page.locator(".queue-drawer");
+  const close = drawer.getByRole("button", { name: /^(대기열 닫기|Close queue)$/ });
+  await expect(trigger).toHaveAccessibleName(/^(작업 대기열 열기|Open workload queue)$/);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
   await trigger.press("Enter");
   await expect(drawer).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  await expect(trigger).toHaveAccessibleName(/^(대기열 닫기|Close queue)$/);
   await expect(trigger).toBeFocused();
-  for (let i = 0; i < 12 && !await drawer.evaluate(el => el.contains(document.activeElement)); i++) {
-    await page.keyboard.press(browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
+  for (let i = 0; i < 12 && !await close.evaluate(el => el === document.activeElement); i++) {
+    await page.keyboard.press("Shift+Tab");
   }
-  await expect(drawer.locator(":focus")).toHaveCount(1);
-  await drawer.locator(":focus").dispatchEvent("keydown", { key: "Escape", repeat: true });
+  await expect(close).toBeFocused();
+  await close.dispatchEvent("keydown", { key: "Escape", repeat: true });
   await expect(drawer).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(drawer).toHaveCount(0, { timeout: 1500 });
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
   await expect(trigger).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(drawer).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("Space");
+  await expect(drawer).toHaveCount(0);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await expect(trigger).toBeFocused();
+});
+
+test("셸 프로필 메뉴를 Enter로 길게 열어도 항목을 이동하고 Escape로 복귀할 수 있다", async ({ page }) => {
+  const toggle = page.locator(".shell-picker-toggle");
+  const items = page.locator(".shell-picker-menu .shell-picker-start");
+  await toggle.focus();
+  await page.keyboard.down("Enter");
+  await expect(items.first()).toBeVisible();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true", { timeout: 1000 });
+  await page.keyboard.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle).toBeFocused();
 });
 
 test("strip panels keep the terminal's focus; the quota popover and the shell menu hand it back when they close", async ({ page }) => {

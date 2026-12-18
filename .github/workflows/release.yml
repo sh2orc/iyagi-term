@@ -54,7 +54,7 @@ jobs:
         run: CARGO_TARGET_DIR="$PWD/target/daemon" npm run build:stage-daemon
       - run: >
           npm run tauri -- build --bundles app
-          --config '{"build":{"beforeBuildCommand":"npm run build:frontend"}}'
+          --config '{"build":{"beforeBuildCommand":"npm run build:frontend -- --config scripts/vite.webgl.config.mjs"}}'
       # tar keeps the executable bits; the artifact zip does not.
       - run: tar -C target/release/bundle/macos -cf app.tar "IYAGI Term.app"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

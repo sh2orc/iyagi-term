@@ -163,6 +163,28 @@ describe("새 터미널: 고른 셸을 쓸 수 없을 때", () => {
     } finally { controller.dispose(); }
   });
 
+  it("미션 터미널 시작이 거절돼도 재시도하면 지정한 저장소 경로에서 열린다", async () => {
+    const cwd = `${ROOT}/.worktrees/mission`;
+    let first = true;
+    const { controller, launches } = setup({
+      failFor: () => {
+        if (!first) return null;
+        first = false;
+        return new RpcClientError("BUSY", "no slot", true);
+      },
+    });
+    try {
+      controller.createFirstPane(controller.newTab(), cwd);
+      await vi.waitFor(() => expect(panes()[0]?.phase).toBe("failed"));
+      const { leafId, error } = panes()[0];
+      expect(error).toContain(t("terminal.session.launchFailed"));
+      controller.retryPane(leafId);
+      await vi.waitFor(() => expect(panes()[0]?.sessionId).toBe("s-2"));
+      expect(launches.map(request => request.cwd)).toEqual([cwd, cwd]);
+      expect(panes()[0]).toMatchObject({ leafId, cwd, error: null });
+    } finally { controller.dispose(); }
+  });
+
   it("생성 실패 후 다시 시도하면 그 창에서 고른 셸과 인자를 유지한다", async () => {
     let first = true;
     const { controller, launches } = setup({
@@ -233,6 +255,20 @@ describe("새 터미널: 고른 셸을 쓸 수 없을 때", () => {
 });
 
 describe("바꿔서도 안 되는 실패는 다시 시도하지 않고 할 일을 알린다", () => {
+  it("새 터미널 시작 응답이 끊기면 시작 실패로 단정하지 않고 다시 열기 전 확인 방법을 안내한다", async () => {
+    const { controller, launches } = setup({
+      failWith: new RpcClientError("DAEMON_UNAVAILABLE", "reply lost", true),
+    });
+    try {
+      controller.newTerminal();
+      await vi.waitFor(() => expect(panes()[0]?.phase).toBe("failed"));
+      expect(launches).toHaveLength(1);
+      expect(panes()[0].error).toContain(t("terminal.overlay.launchUncertain"));
+      expect(panes()[0].error).not.toContain(t("terminal.session.launchFailed"));
+      expect(panes()[0].error).toContain("DAEMON_UNAVAILABLE");
+    } finally { controller.dispose(); }
+  });
+
   it("호스트 자원 고갈(PTY·프로세스·파일 한도)은 다른 셸로 다시 시도하지 않는다", async () => {
     const { controller, launches } = setup({
       failWith: new RpcClientError("SPAWN_FAILED", "pty spawn failed", false, { reason_code: "spawn_host_exhausted" }),

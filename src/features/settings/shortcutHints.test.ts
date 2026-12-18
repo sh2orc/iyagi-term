@@ -4,10 +4,14 @@
  * 방법이다).
  */
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { t } from "../../i18n";
 import { ko } from "../../i18n/sections/settings";
 import { mapShortcut, shortcutHint, type Platform, type ShortcutContext } from "../terminal/shortcuts";
 import { shortcutHints, type ShortcutHint } from "./shortcutHints";
+import { ShortcutTable } from "./ShortcutTable";
 
 const platforms: Platform[] = ["darwin", "windows", "linux"];
 
@@ -20,6 +24,15 @@ const context = (platform: Platform, hasSelection: boolean): ShortcutContext => 
 
 describe.each(platforms)("shortcut hints (%s)", (platform) => {
   const hints = shortcutHints(platform);
+
+  it("복사 조합의 인식 방식과 관계없이 실제 복사에 필요한 선택 영역을 안내한다", () => {
+    const copy = hints.find(hint => hint.action === "copy")!;
+    expect(mapShortcut(copy.event, context(platform, false))).toBe(platform === "darwin" ? null : "copy");
+    const html = renderToStaticMarkup(createElement(ShortcutTable, {
+      platform, visible: new Set([copy.action]), showHelp: false,
+    }));
+    expect(html).toContain(t("settings.shortcuts.needsSelection"));
+  });
 
   it("표시한 조합이 정말 그 동작을 부른다", () => {
     for (const hint of hints) {

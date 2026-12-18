@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  detectPlatform,
   effectiveBinding,
   isReservedForTerminal,
   keyEvent,
@@ -20,6 +21,29 @@ const winCtx: ShortcutContext = {
 
 const macCtx: ShortcutContext = { ...winCtx, platform: "darwin" };
 const linuxCtx: ShortcutContext = { ...winCtx, platform: "linux" };
+
+describe("플랫폼별 새 탭 단축키", () => {
+  it.each([
+    ["Mozilla/5.0", "Darwin"],
+    ["IYAGI/1.0 Darwin/24.0.0", "MacIntel"],
+  ])("Darwin을 Windows로 오인하지 않고 ⌘T를 안내하고 실행한다 (%s, %s)", (ua, platformString) => {
+    const platform = detectPlatform(ua, platformString);
+    const ctx = { ...macCtx, platform };
+    expect(mapShortcut(keyEvent({ code: "KeyT", metaKey: true }), ctx)).toBe("new-tab");
+    expect(shortcutHint("new-tab", platform)).toBe("⌘T");
+    expect(mapShortcut(keyEvent({ code: "KeyT", ctrlKey: true, shiftKey: true }), ctx)).toBeNull();
+  });
+
+  it.each([
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "", "windows"],
+    ["", "Win32", "windows"],
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X)", "MacIntel", "darwin"],
+    ["Mozilla/5.0 (X11; Linux x86_64)", "Linux x86_64", "linux"],
+    ["Mozilla/5.0 (Linux; Android 15)", "Linux armv8l", "android"],
+  ])("기존 플랫폼 판정을 유지한다 (%s, %s)", (ua, platformString, expected) => {
+    expect(detectPlatform(ua, platformString)).toBe(expected);
+  });
+});
 
 describe("mapShortcut — splits and clipboard (windows/linux)", () => {
   it("maps Ctrl+Shift+D/E/W/P/C/V", () => {

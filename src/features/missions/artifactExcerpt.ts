@@ -9,6 +9,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { DaemonClient } from "../daemon/client";
+import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 
 /** 이 크기 이하는 전체를 보여 준다. */
@@ -124,15 +125,39 @@ export function useArtifactExcerpt(ref: ArtifactRef | null): ArtifactExcerptStat
     setState(null);
     if (!ref || !client) return;
     let alive = true;
-    readArtifactExcerpt(client, ref)
-      .then((excerpt) => {
-        if (alive) setState({ id: ref.id, client, value: { excerpt, error: false } });
-      })
-      .catch(() => {
-        if (alive) setState({ id: ref.id, client, value: { excerpt: null, error: true } });
-      });
+    let previous = lastTransportStatus();
+    let failed = false;
+    let recoveredDuringRead = false;
+    const read = async () => {
+      failed = recoveredDuringRead = false;
+      try {
+        const excerpt = await readArtifactExcerpt(client, ref);
+        if (!alive) return;
+        unsubscribe();
+        setState({ id: ref.id, client, value: { excerpt, error: false } });
+      } catch {
+        if (!alive) return;
+        // 끊어진 요청의 실패가 재연결보다 늦게 도착해도 한 번 다시 읽는다.
+        if (recoveredDuringRead) return void read();
+        failed = true;
+        setState({ id: ref.id, client, value: { excerpt: null, error: true } });
+      }
+    };
+    const unsubscribe = subscribeTransportStatus(next => {
+      const recovered = next.connected && previous && (!previous.connected || next.generation !== previous.generation);
+      previous = next;
+      if (!recovered) return;
+      if (!failed) {
+        recoveredDuringRead = true;
+        return;
+      }
+      setState(null);
+      void read();
+    });
+    void read();
     return () => {
       alive = false;
+      unsubscribe();
     };
     // 같은 client의 artifact는 불변이지만, 다른 client의 같은 ID는 다른 본문일 수 있다.
     // eslint-disable-next-line react-hooks/exhaustive-deps

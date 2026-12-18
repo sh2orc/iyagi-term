@@ -1,9 +1,18 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { IpcAdapter } from "../bridge/ipc";
 import type { ImeToggleMode } from "../../store/preferences";
-import { attachWebKitImeBridge, shiftEnterAction, windowsPtyOption } from "./xtermSetup";
+import { createDefaultTerminalFactory, attachWebKitImeBridge, shiftEnterAction, windowsPtyOption } from "./xtermSetup";
 import { DEL, HOLD_IME_WAIT_MS, HOLD_WINDOW_MS, detectImeEngine } from "./imeBridge";
 import { createImeToggle, type ImeFamily } from "./imeToggle";
+
+beforeAll(async () => {
+  vi.stubGlobal("navigator", { vendor: "Apple Computer, Inc.", userAgent: "Safari" });
+  try {
+    await createDefaultTerminalFactory().prepare!();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 class FakeHost {
   private readonly listeners = new Map<string, EventListenerOrEventListenerObject[]>();

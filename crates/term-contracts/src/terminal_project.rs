@@ -25,6 +25,14 @@ pub enum TerminalProjectRequest {
         id: String,
         revision: String,
     },
+    Trash {
+        id: String,
+        revision: String,
+    },
+    Restore {
+        id: String,
+        revision: String,
+    },
     Claimed {
         except: String,
         keys: Vec<String>,
@@ -43,15 +51,35 @@ pub struct TerminalProject {
 }
 
 #[derive(Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeletedProject {
+    pub id: String,
+    pub revision: String,
+    pub name: String,
+    pub expires_ms: f64,
+}
+
+#[derive(Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum TerminalProjectResult {
-    List { projects: Vec<TerminalProject> },
-    Chunk { data_b64: String },
+    List {
+        projects: Vec<TerminalProject>,
+        #[ts(optional)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deleted: Option<Vec<DeletedProject>>,
+    },
+    Chunk {
+        data_b64: String,
+    },
     Pending,
-    Saved { revision: String },
+    Saved {
+        revision: String,
+    },
     Deleted,
-    Claimed { keys: Vec<String> },
+    Claimed {
+        keys: Vec<String>,
+    },
 }
 
 #[test]

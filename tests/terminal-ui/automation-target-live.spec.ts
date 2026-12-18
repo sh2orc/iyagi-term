@@ -35,7 +35,13 @@ test("검색 밖의 AI 대상도 대기·작성·실패·검토·중단·Enter �
     });
     return { calls, update: async (phase: string) => {
       if (phase === "queued") Object.assign(first, { phase: "watching", reason_code: "writer-queued" });
-      if (phase === "start") Object.assign(first, { phase: "watching", reason_code: "ai-writing", in_flight: true });
+      if (phase === "start") Object.assign(first, {
+        phase: "watching", reason_code: "ai-writing", in_flight: true, detail: null, next_fire_at_ms: null,
+      });
+      if (phase === "unavailable") Object.assign(first, {
+        phase: "watching", reason_code: "ai-error", in_flight: false,
+        detail: "provider temporarily unavailable", next_fire_at_ms: Date.now() + 60_000,
+      });
       if (phase === "failed") Object.assign(first, { phase: "paused", reason_code: "ai-auth", in_flight: false });
       if (phase === "cancelled") Object.assign(first, { reason_code: "ai-cancelled", in_flight: false });
       if (phase === "second") {
@@ -73,18 +79,30 @@ test("검색 밖의 AI 대상도 대기·작성·실패·검토·중단·Enter �
   await expect(phases).toHaveCount(2);
   await expect(phases.and(page.locator("[aria-live]"))).toHaveCount(0);
   await search.fill("unmatched");
-  await update("start");
-  await expect(live).toContainText(`검증 · ${first} · AI가 다음 지시를 쓰는 중`);
-  await update("failed");
+  const writing = `검증 · ${first} · AI가 다음 지시를 쓰는 중`;
   const failure = page.locator('.automation-recovery [aria-live="polite"] [aria-atomic="true"]');
-  await expect(failure).toContainText(first);
-  expect(await failure.ariaSnapshot()).toContain("AI 작성 실패");
-  await expect(live).toBeEmpty();
-  await expect(search).toBeFocused();
   await update("start");
-  await expect(live).toContainText(`검증 · ${first} · AI가 다음 지시를 쓰는 중`);
-  await expect(failure).toHaveCount(0);
-  await expect(search).toBeFocused();
+  await expect(live).toContainText(writing);
+  expect(await live.ariaSnapshot()).toContain(writing);
+  for (const phase of ["unavailable", "failed"]) {
+    await update(phase);
+    await expect(failure).toContainText(first);
+    const announcement = await failure.ariaSnapshot();
+    if (phase === "unavailable") {
+      expect(announcement).toContain("자동 재시도 대기");
+      expect(announcement).toContain("AI 공급자가 일시적으로 응답하지 않습니다");
+      expect(announcement).toContain("다음 시도 예상");
+    } else {
+      expect(announcement).toContain("AI 작성 실패");
+      expect(announcement).toContain("API 키를 고치면 다시 시작합니다");
+    }
+    await expect(live).toBeEmpty();
+    await expect(search).toBeFocused();
+    await update("start");
+    await expect(live).toContainText(writing);
+    await expect(failure).toHaveCount(0);
+    await expect(search).toBeFocused();
+  }
 
   await page.setViewportSize({ width: 390, height: 844 });
   const bar = page.locator(".automation-run-bar");

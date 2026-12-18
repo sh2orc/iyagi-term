@@ -34,3 +34,9 @@
     padding-bottom: 24px;
   }
 }
+
+/* 낮은 창에서도 고정된 확인 영역 위에 수동 복사 입력란을 남긴다. */
+@media (max-height: 340px) {
+  .modal.about-modal .about-dialog { padding-top: 12px; }
+  .modal.about-modal .about-footer { padding-block: 8px; }
+}

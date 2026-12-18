@@ -70,7 +70,7 @@
   border: 1px solid var(--border);
   border-radius: 3px;
   font-size: 11px;
-  line-height: 16px;
+  line-height: max(16px, 1.3em);
   white-space: nowrap;
 }
 
@@ -578,6 +578,11 @@
   background: transparent;
 }
 
+.mode-narrow .mission-filter-chip,
+.mode-narrow .mission-team-search {
+  min-height: 24px;
+}
+
 .mission-filter-chip.active {
   background: var(--bg-elevated);
   border-color: var(--accent);
@@ -589,9 +594,14 @@
   font-size: 12px;
   padding: 2px 8px;
   border-radius: 4px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--fg-muted);
   background: var(--bg-elevated);
   color: var(--fg);
+}
+
+.mission-team-search::placeholder {
+  color: var(--fg-muted);
+  opacity: 1;
 }
 
 .mission-team-list {
@@ -611,6 +621,7 @@
 }
 
 .mission-team-row {
+  --task-status-width: max(14px, 1em);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -641,7 +652,7 @@
 
 .mission-task-status {
   flex: 0 0 auto;
-  width: 14px;
+  width: var(--task-status-width);
   text-align: center;
 }
 
@@ -791,6 +802,7 @@
 
 .mission-detail-meta dd {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .mission-detail-tabs {
@@ -809,6 +821,14 @@
   padding: 3px 10px;
   border-radius: 3px 3px 0 0;
   color: var(--fg-muted);
+}
+
+.mode-narrow .mission-detail-tabs {
+  gap: 4px;
+}
+
+.mode-narrow .mission-detail-tab {
+  min-height: 28px;
 }
 
 .mission-detail-tab.active {
@@ -852,6 +872,7 @@
 
 .mission-changes-list {
   list-style: none;
+  white-space: pre-wrap;
   margin: 6px 0 0;
   padding: 0;
   font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
@@ -897,6 +918,7 @@
 
 .mission-instruct-toggle {
   align-self: flex-start;
+  flex-shrink: 0;
   font-size: 12px;
 }
 
@@ -1341,6 +1363,7 @@
   .mission-settings-card { padding: 18px 16px; }
 }
 
+.mission-findings-list > li { overflow-wrap: anywhere; }
 .mission-finding-body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

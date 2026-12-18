@@ -54,6 +54,13 @@ test("위로 올라가 있는 동안 온 출력을 알리고, 누르면 맨 아�
   expect(pill.y + pill.height).toBeLessThanOrEqual(box.y + box.height);
   expect(pill.x).toBeGreaterThan(box.x + box.width / 2);
 
+  // 다른 탭을 보는 동안 출력이 멈춰도 아직 읽지 않은 마지막 출력으로 이동할 수 있다.
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-project")).toBeVisible();
+  await page.locator('.tab-bar [role="tab"]').first().click();
+  await expect(terminal).toBeVisible();
+  await expect(button).toBeVisible();
+
   await button.click();
   await expect(button).toHaveCount(0);
   await expect(announcement).toHaveText("");

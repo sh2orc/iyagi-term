@@ -5,7 +5,7 @@
 
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
-import { metricNumber, parseU64 } from "./format";
+import { metricNumber } from "./format";
 
 export const HOST_RESERVE_MIN_BYTES = 2147483648;
 export const HOST_RESERVE_PERCENT = 0.15;
@@ -34,8 +34,10 @@ export function hostReserveBytes(totalBytes: number | null): number | null {
 
 /** 예비를 뺀 안전 여유(0 하한) — 측정값이 없으면 null(0으로 대체하지 않는다). */
 export function safeAvailableBytes(host: HostSample | null): number | null {
-  const total = parseU64(host?.physical_total_bytes?.value ?? null);
-  const available = parseU64(host?.physical_available_bytes?.value ?? null);
+  if (!host?.physical_total_bytes || !host.physical_available_bytes) return null;
+  const total = metricNumber(host.physical_total_bytes);
+  const available = metricNumber(host.physical_available_bytes);
+  if (total === null || available === null || available > total) return null;
   const reserve = hostReserveBytes(total);
-  return available !== null && reserve !== null ? Math.max(0, available - reserve) : null;
+  return reserve !== null ? Math.max(0, available - reserve) : null;
 }

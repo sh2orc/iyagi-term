@@ -141,6 +141,19 @@ describe("설정 검색", () => {
     expect(searchItems("FONT", t).map((i) => i.id)).toEqual(searchItems("font", t).map((i) => i.id));
   });
 
+  it("자모가 분리된 한글을 붙여 넣어도 같은 설정 항목과 그룹을 찾는다", () => {
+    const query = "글꼴".normalize("NFD");
+    expect(searchItems(query, t)).toEqual(searchItems("글꼴", t));
+    expect(searchGroups(query, t).map(group => group.id)).toEqual(["terminal"]);
+    expect(searchGroups("호환성".normalize("NFD"), t).map(group => group.id)).toEqual(["compatibility"]);
+  });
+
+  it("번역 문구의 한글이 분리되어 있어도 완성형으로 검색할 수 있다", () => {
+    const decomposed = (key: string) => t(key).normalize("NFD");
+    expect(searchItems("글꼴", decomposed).map(item => item.id)).toContain("fontFamily");
+    expect(searchGroups("호환성", decomposed).map(group => group.id)).toEqual(["compatibility"]);
+  });
+
   it("항목이 맞으면 그 항목의 그룹이 목록에 남는다", () => {
     expect(searchGroups("글꼴", t).map((g) => g.id)).toEqual(["terminal"]);
   });
@@ -149,6 +162,11 @@ describe("설정 검색", () => {
     expect(searchItems("스와이프", t).map((i) => i.id)).toContain("tabSwipe");
     expect(searchItems("swipe", t).map((i) => i.id)).toContain("tabSwipe");
     expect(searchGroups("트랙패드", t).map((g) => g.id)).toEqual(["trackpad"]);
+  });
+
+  it.each(["자원  관리", "자원\u00a0관리"])("단어 사이 공백이 달라도 같은 항목과 그룹을 찾는다 (%s)", (query) => {
+    expect(searchItems(query, t).map(item => item.id)).toContain("resourceRssLimit");
+    expect(searchGroups(query, t).map(group => group.id)).toContain("resources");
   });
 
   it("자원 관리 항목은 한/영 낱말로 찾힌다", () => {

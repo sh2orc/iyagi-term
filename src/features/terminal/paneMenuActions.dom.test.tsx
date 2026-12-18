@@ -91,6 +91,23 @@ it("취소할 때 다른 입력란으로 옮긴 초점을 빼앗지 않는다", 
   other.remove();
 });
 
+it.each(["cancel", "change"])("탭 이름 편집 중 색 선택기에서 %s 발생 시 터미널로 초점을 옮기지 않는다", (event) => {
+  const { renamingTabId } = useWorkbenchStore.getState();
+  try {
+    pickerStart(null);
+    const input = document.querySelector<HTMLInputElement>('input[type="color"]')!;
+    input.focus();
+    // 이름 편집 요청이 먼저 반영되고 편집 입력란이 아직 마운트되지 않은 시점.
+    useWorkbenchStore.setState({ renamingTabId: "tab-1" });
+    input.dispatchEvent(new Event(event));
+    expect(input.isConnected).toBe(false);
+    expect(controller.setPaneBackgroundColor).toHaveBeenCalledTimes(event === "change" ? 1 : 0);
+    expect(controller.focusPaneTerminal).not.toHaveBeenCalled();
+  } finally {
+    useWorkbenchStore.setState({ renamingTabId });
+  }
+});
+
 it("색 선택 중 다른 pane으로 옮겼으면 새 pane을 방해하지 않는다", () => {
   pickerStart(null);
   const input = document.querySelector<HTMLInputElement>('input[type="color"]')!;

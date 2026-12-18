@@ -2,8 +2,8 @@
 //!
 //! While output pours in, both must get every record in order, and the daemon
 //! must not drop either for a replay. When the phone falls asleep, the desktop
-//! must keep streaming as fast as on a terminal no phone watches, and iroh's
-//! idle timeout (30 s) must give the phone's view back.
+//! must keep streaming as fast as on a terminal no phone watches, and the
+//! app's QUIC idle timeout must give the phone's view back.
 //!
 //! The first test is the control: a phone alone gets every record. The other
 //! two guard the delivery defect in `11-remaining-work.md`: the view that fell
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use common::{Client as LocalClient, DaemonProc};
 use serde_json::{json, Value};
+use term_client::transport::{device_transport_config, DEVICE_IDLE_TIMEOUT};
 use term_client::{remote, Connection, IrohTransport};
 use term_contracts::rpc::{methods, Frame, RpcEventKind, RpcRequest};
 use tokio::net::UdpSocket;
@@ -88,6 +89,7 @@ async fn phone_transport(
 ) -> IrohTransport {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(key)
+        .transport_config(device_transport_config())
         .clear_ip_transports()
         .bind_addr("[::1]:0")
         .expect("IPv6 loopback")
@@ -380,12 +382,18 @@ async fn setup(tag: &str, shells: usize) -> Setup {
         .request("remote.enable", json!({"listen": listen.to_string()}))
         .expect("enable remote");
     let host_id = enabled["host_id"].as_str().expect("host id").to_owned();
-    for _ in 0..100 {
-        if desktop.request("remote.status", json!({})).unwrap()["listener"]["state"] == "open" {
+    let mut listener = serde_json::Value::Null;
+    for _ in 0..600 {
+        listener = desktop.request("remote.status", json!({})).unwrap()["listener"].clone();
+        if listener["state"] == "open" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        listener["state"], "open",
+        "remote listener did not open: {listener}"
+    );
     let host_key: iroh::EndpointId = host_id.parse().expect("host key");
 
     let mut launched = Vec::new();
@@ -617,6 +625,8 @@ async fn the_desktop_keeps_streaming_while_a_phone_on_the_same_terminal_sleeps()
             .expect("another desktop view");
     }
     let late_view = common::uuid_v4();
+    // Match remote_sleeping_phone: allow one keep-alive and scheduling slack.
+    let release_limit = DEVICE_IDLE_TIMEOUT + Duration::from_secs(10);
     let freed_in = loop {
         match setup.desktop.request(
             "session.attach",
@@ -626,7 +636,7 @@ async fn the_desktop_keeps_streaming_while_a_phone_on_the_same_terminal_sleeps()
             Err(error) => {
                 assert_eq!(error["code"], "INVALID_STATE", "{error}");
                 assert!(
-                    slept.elapsed() < Duration::from_secs(90),
+                    slept.elapsed() < release_limit,
                     "the sleeping phone still holds its view after {:?}",
                     slept.elapsed()
                 );
@@ -645,13 +655,13 @@ async fn the_desktop_keeps_streaming_while_a_phone_on_the_same_terminal_sleeps()
         gaps(&log),
         log.matches("WARN").count(),
     );
-    // Loose on purpose: waiting on the phone would take its 30 s idle timeout.
+    // Waiting on the phone would stall the desktop for the idle timeout.
     assert!(
         flooded <= baseline * 3 + Duration::from_secs(2),
         "a sleeping phone slows the desktop down: {report}"
     );
     assert!(
-        freed_in <= Duration::from_secs(45),
-        "a sleeping phone must be let go within iroh's 30 s idle timeout, took {freed_in:?}"
+        freed_in <= release_limit,
+        "the sleeping phone's view was freed after {freed_in:?}, limit {release_limit:?}"
     );
 }

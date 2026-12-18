@@ -55,6 +55,19 @@ describe("buildCompatRows — R1 기본표 (03 §5–§7)", () => {
     expect(mac.notice).toBe(MACOS_OBSERVE_ONLY);
   });
 
+  it("macOS 기본 행과 현재 실행 행 모두 관측 트리 회계를 지원으로 표시한다", () => {
+    const rows = buildCompatRows(liveCaps({
+      platform: "macos-observed-tree",
+      cpu_quota: { support: "unsupported" },
+      process_count_limit: { support: "unsupported" },
+      tree_accounting: { support: "supported", reason: "observed tree" },
+    }));
+    for (const row of [rows[1], rows[3]]) {
+      expect(row.cells[3]).toMatchObject({ support: "supported", text: "지원" });
+    }
+    expect(rows[1].cells[3].reason).toContain("observed_tree/partial");
+  });
+
   it("Linux는 조건부(cgroup 위임)로 표시된다", () => {
     const linux = buildCompatRows(null)[2];
     expect(linux.cells.slice(0, 4).every((c) => c.support === "conditional" && c.text === "조건부")).toBe(true);

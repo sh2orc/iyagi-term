@@ -1380,6 +1380,7 @@ pub struct JournalReader {
     record_count: u64,
     first_seq: u64,
     last_seq: u64,
+    last_size: Option<(u16, u16)>,
     file_len: u64,
 }
 
@@ -1404,6 +1405,7 @@ impl JournalReader {
         let mut record_count = 0u64;
         let mut first_seq = 0u64;
         let mut last_seq = 0u64;
+        let mut last_size = None;
         loop {
             match scanner.scan_next()? {
                 Scanned::Record(record) => {
@@ -1412,6 +1414,9 @@ impl JournalReader {
                     }
                     record_count += 1;
                     last_seq = record.seq;
+                    if let Some(size) = record.resize_dims() {
+                        last_size = Some(size);
+                    }
                 }
                 Scanned::CleanEof => break,
                 Scanned::TailTruncated => {
@@ -1431,6 +1436,7 @@ impl JournalReader {
             record_count,
             first_seq,
             last_seq,
+            last_size,
             file_len,
         })
     }
@@ -1462,6 +1468,11 @@ impl JournalReader {
     /// rotated segment that starts mid-stream).
     pub fn first_seq(&self) -> u64 {
         self.first_seq
+    }
+
+    /// Last verified resize in this segment, excluding a torn tail.
+    pub fn last_size(&self) -> Option<(u16, u16)> {
+        self.last_size
     }
 
     /// File size in bytes at scan time.

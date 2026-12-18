@@ -68,9 +68,20 @@ export function leafIdAtPoint(x: number, y: number, doc: Document): string | nul
   return header?.closest(".terminal-pane[data-leaf-id]")?.getAttribute("data-leaf-id") ?? null;
 }
 
+const dragPanes = new WeakMap<Document, HTMLElement>();
+
 /** 끄는 동안 대상 pane만 테두리로 표시한다(null이면 전부 지운다). */
 export function markDropTarget(leafId: string | null, doc: Document): void {
+  const current = dragPanes.get(doc);
+  if (current?.isConnected && current.dataset.leafId === leafId) {
+    current.classList.toggle("drop-target", !current.hasAttribute("data-file-drop-disabled"));
+    return;
+  }
+  dragPanes.delete(doc);
   for (const pane of Array.from(doc.querySelectorAll<HTMLElement>("[data-leaf-id]"))) {
-    pane.classList.toggle("drop-target", leafId !== null && pane.dataset.leafId === leafId);
+    const target = leafId !== null && pane.dataset.leafId === leafId;
+    if (target) dragPanes.set(doc, pane);
+    // 원격 창도 실제 드롭 시에는 지원하지 않는다는 안내를 받을 수 있도록 강조만 제외한다.
+    pane.classList.toggle("drop-target", target && !pane.hasAttribute("data-file-drop-disabled"));
   }
 }

@@ -172,11 +172,14 @@ export function shellQuote(value: string): string {
 }
 
 /** rc에 들어가는 3줄 표식 블록(표시용 폴백 — 실제 값은 proposedBlock). */
-export function rcBlock(scriptPath: string): string {
-  const quoted = shellQuote(scriptPath);
+export function rcBlock(scriptPath: string, target: ShellProfileTarget = "zsh"): string {
+  // 최신 블록을 충돌 정의 아래로 옮길 때는 데몬이 proposedBlock을 생략한다.
+  const quoted = target === "zsh" ? shellQuote(scriptPath) : `'${scriptPath.replace(/'/g, "''")}'`;
   return [
     BLOCK_BEGIN_MARKER,
-    `[ -r ${quoted} ] && source ${quoted}`,
+    target === "zsh"
+      ? `[ -r ${quoted} ] && source ${quoted}`
+      : `if (Test-Path -LiteralPath ${quoted} -PathType Leaf) { . ${quoted} }`,
     BLOCK_END_MARKER,
   ].join("\n");
 }
@@ -189,7 +192,7 @@ export function rcBlock(scriptPath: string): string {
 export function manualSnippet(status: ShellProfilesStatus | null): string {
   const scriptPath = status?.scriptPath ?? FALLBACK_SCRIPT_PATH;
   const rcPath = status?.rcPath ?? FALLBACK_RC_PATH;
-  const block = status?.proposedBlock ?? rcBlock(scriptPath);
+  const block = status?.proposedBlock ?? rcBlock(scriptPath, status?.target);
   const script = status?.scriptPreview.trim() ? status.scriptPreview.trimEnd() : null;
   const sections = script === null
     ? [`# ${rcPath}`, block]

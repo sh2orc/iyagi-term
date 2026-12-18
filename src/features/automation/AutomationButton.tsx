@@ -2,13 +2,13 @@
 import { useContext, useEffect, useId, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ControllerContext } from "../../app/controllerContext";
-import { automationPageEvents } from "../../app/pageRoutes";
+import { automationPageEvents, confirmPageNavigation } from "../../app/pageRoutes";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
 import { automationFailureCauseText, automationLoopStatus } from "./automationLoopStatus";
 import { globalAutomationSummary } from "./automationSpec";
-import { useAutomationStore, confirmProviderPause } from "./automationStore";
+import { useAutomationStore, confirmProviderPause, readInitialProviders } from "./automationStore";
 import "./automationBadge.css";
 
 /** 루프 상태(AI 오류·자동 재시도·남은 호출) 문구 — 규칙 화면을 열지 않고 상단 바에서 읽는다. */
@@ -40,12 +40,11 @@ export function AutomationButton(): JSX.Element {
   const providerGeneration = useRef(0);
   const [providerBusy, setProviderBusy] = useState(false);
   useEffect(() => {
-    const api = client?.automationProviders;
-    if (!api) return;
+    if (!client?.automationProviders) return;
     const generation = ++providerGeneration.current;
-    void api.call(client, { action: "read" }).then(report => {
+    void readInitialProviders(client).then(report => {
       if (providerGeneration.current === generation && latestClient.current === client) {
-        useAutomationStore.setState({ providerPaused: report.paused });
+        confirmProviderPause(report);
       }
     }).catch(() => {});
     return () => { providerGeneration.current += 1; };
@@ -55,9 +54,9 @@ export function AutomationButton(): JSX.Element {
   const providerPaused = useAutomationStore(s => s.providerPaused);
   // AI 오류가 났는지, 규칙이 스스로 다시 시도하는지, AI 호출 예산이 얼마나 남았는지.
   const loop = useAutomationStore(useShallow(s => automationLoopStatus(s.rules, Date.now())));
-  // 예산이 10% 아래로 내려가면 곧 멈춘다 — 멈추기 전에 한 번 알린다(숫자는 설명에 둔다).
+  // 규칙 상세의 호출 잔량 표시와 같은 기준으로 10% 이하에서 경고한다.
   const lowBudget = loop.budgetLimit !== null && loop.budgetRemaining !== null
-    && loop.budgetRemaining <= Math.ceil(loop.budgetLimit / 10);
+    && loop.budgetRemaining * 10 <= loop.budgetLimit;
   const attention = summary.kind === "review" || summary.kind === "held" || summary.kind === "unconfirmed" || lowBudget;
   const hasStatus = providerPaused || summary.kind !== "none";
   const badgeKind = providerPaused && !attention ? "paused" : summary.kind;
@@ -75,6 +74,7 @@ export function AutomationButton(): JSX.Element {
   const loopBadge = [loop.failures > 0 ? copy.errorShort(loop.failures) : "", lowBudget ? copy.low : ""].filter(Boolean).join(" · ");
   const toggleProviders = async () => {
     if (!client?.automationProviders || providerRequest.current) return;
+    const action = providerPaused ? "resume" : "pause";
     const providers = client.automationProviders.bind(client);
     providerRequest.current = true;
     providerGeneration.current += 1;
@@ -83,7 +83,9 @@ export function AutomationButton(): JSX.Element {
       const current = await providers({ action: "read" });
       if (latestClient.current !== client) return;
       confirmProviderPause(current);
-      const updated = await providers({ action: current.paused ? "resume" : "pause", revision: current.revision });
+      // 다른 창에서 이미 같은 조작을 마쳤다면 표시만 갱신한다.
+      if (current.paused !== providerPaused) return;
+      const updated = await providers({ action, revision: current.revision });
       if (latestClient.current === client) confirmProviderPause(updated);
     } catch (cause) {
       const conflict = cause instanceof RpcClientError && cause.details?.reason_code === "provider_conflict";
@@ -103,7 +105,7 @@ export function AutomationButton(): JSX.Element {
         {...automationPageEvents}
         aria-label={t(attention ? "automation.openAttention" : "automation.open")}
         title={[t(attention ? "automation.openAttention" : "automation.openHint"), description].filter(Boolean).join("\n")}
-        onClick={() => useWorkbenchStore.getState().openAutomation()}
+        onClick={() => { if (confirmPageNavigation()) useWorkbenchStore.getState().openAutomation(); }}
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <polyline points="17 1 21 5 17 9" />
@@ -115,7 +117,7 @@ export function AutomationButton(): JSX.Element {
       {client?.automationProviders && (
         <button type="button" className="automation-global-toggle icon-button"
           aria-label={t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}
-          title={`${t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}\n${t("automation.provider.hint")}`}
+          title={`${t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}\n${t(providerPaused ? "automation.provider.resumeHint" : "automation.provider.hint")}`}
           aria-busy={providerBusy} disabled={providerBusy} onClick={() => void toggleProviders()}>
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             {providerPaused

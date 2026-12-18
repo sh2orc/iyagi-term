@@ -399,7 +399,7 @@ pub struct PrintRunDriver {
     session_id: Option<String>,
     envelope: Option<ResultEnvelope>,
     duplicate_final: bool,
-    requires_structured_result: bool,
+    pub(super) requires_structured_result: bool,
     first_error: Option<(MissionErrorCode, String)>,
     /// `error` slug of the assistant message that ended the turn on an API failure.
     turn_error: Option<String>,
@@ -641,7 +641,7 @@ impl PrintRunDriver {
         if envelope.is_success() && exit == Some(0) {
             let result = if self.requires_structured_result && envelope.structured_output.is_none()
             {
-                Err("Claude returned no structured ProviderResult".into())
+                Err("CLI returned no structured ProviderResult".into())
             } else {
                 envelope.provider_result()
             };
@@ -655,7 +655,7 @@ impl PrintRunDriver {
                     run_id: self.run_id.clone(),
                     fencing_token: self.fencing_token,
                     code: MissionErrorCode::ResultInvalid,
-                    message: "Claude returned no valid structured ProviderResult".into(),
+                    message: "CLI returned no valid structured ProviderResult".into(),
                     rejected_result: envelope.structured_output.map(|value| value.to_string()),
                 }),
             }
@@ -669,7 +669,7 @@ impl PrintRunDriver {
             self.emit_failed(
                 code,
                 format!(
-                    "claude result reported error (subtype {}, is_error {}, error {})",
+                    "CLI result reported error (subtype {}, is_error {}, error {})",
                     envelope.subtype.as_deref().unwrap_or("(absent)"),
                     envelope.is_error,
                     self.turn_error.as_deref().unwrap_or("(absent)")
@@ -950,7 +950,7 @@ fn spawn_exec_child(
     } else {
         supervisor.spawn_on(request, runtime)
     }
-    .map_err(|e| super::retry::launch_error(&e, "Claude process launch failed"))?;
+    .map_err(|e| super::retry::launch_error(&e, "CLI process launch failed"))?;
     let inner = ExecChildSource {
         handle: handle.clone(),
         lines,
@@ -1038,9 +1038,26 @@ struct RunSlot {
     stop: Mutex<Option<std::thread::JoinHandle<bool>>>,
 }
 
+impl RunSlot {
+    fn spawn_stop(exec: &ExecHandle) -> std::thread::JoinHandle<bool> {
+        let exec = exec.clone();
+        std::thread::spawn(move || {
+            exec.stop_blocking(Duration::from_secs(10), Duration::from_secs(5))
+                .is_ok()
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintProtocol {
+    Claude,
+    ClaudeFixture,
+    Gemini,
+}
+
 struct Inner {
     config: ClaudeAdapterConfig,
-    authenticated: bool,
+    protocol: PrintProtocol,
     connections: Option<Arc<crate::connections::ConnectionStore>>,
     claimed_runs: Mutex<HashSet<Id>>,
     bus: Arc<FanOut>,
@@ -1104,8 +1121,26 @@ impl ClaudePrintAdapter {
                 }),
                 version_probe: Arc::new(probe_version_via_cli),
             },
-            true,
+            PrintProtocol::Claude,
             connections,
+        )
+    }
+    /// Gemini shares process supervision, fencing and cancellation with print runs.
+    pub(super) fn gemini(
+        supervisor: Arc<ExecSupervisor>,
+        runtime: tokio::runtime::Handle,
+    ) -> Arc<Self> {
+        Self::with_auth_config(
+            ClaudeAdapterConfig {
+                config_root: PathBuf::new(),
+                secrets_root: None,
+                source_factory: Arc::new(move |run, plan, cancel| {
+                    spawn_exec_child(run, plan, &supervisor, &runtime, cancel)
+                }),
+                version_probe: Arc::new(probe_version_via_cli),
+            },
+            PrintProtocol::Gemini,
+            None,
         )
     }
     /// Legacy text-input seam using the shared process lifecycle. The daemon
@@ -1127,11 +1162,11 @@ impl ClaudePrintAdapter {
     /// Tests / offline replay: bring your own source factory and version
     /// probe — no CLI is ever spawned.
     pub fn with_config(config: ClaudeAdapterConfig) -> Arc<Self> {
-        Self::with_auth_config(config, false, None)
+        Self::with_auth_config(config, PrintProtocol::ClaudeFixture, None)
     }
     fn with_auth_config(
         config: ClaudeAdapterConfig,
-        authenticated: bool,
+        protocol: PrintProtocol,
         connections: Option<Arc<crate::connections::ConnectionStore>>,
     ) -> Arc<Self> {
         let bus = Arc::new(FanOut::default());
@@ -1139,7 +1174,7 @@ impl ClaudePrintAdapter {
         Arc::new(ClaudePrintAdapter {
             inner: Arc::new(Inner {
                 config,
-                authenticated,
+                protocol,
                 connections,
                 claimed_runs: Mutex::new(HashSet::new()),
                 bus,
@@ -1177,7 +1212,7 @@ impl ClaudePrintAdapter {
         FanOut::start_flusher(&bus);
         Ok(Arc::new(ClaudePrintAdapter {
             inner: Arc::new(Inner {
-                authenticated: false,
+                protocol: PrintProtocol::ClaudeFixture,
                 connections: None,
                 claimed_runs: Mutex::new(HashSet::new()),
                 config: ClaudeAdapterConfig {
@@ -1219,18 +1254,24 @@ impl ClaudePrintAdapter {
                 )));
             }
         }
-        let mut plan = build_launch_plan(&run, resume_session, &self.inner.config.config_root)?;
-        if self.inner.authenticated {
-            auth::configure(
-                &run,
-                &mut plan,
-                self.inner.connections.as_deref(),
-                self.inner.config.secrets_root.as_deref(),
-                &self.inner.config.config_root,
-            )?;
+        let gemini = self.inner.protocol == PrintProtocol::Gemini;
+        let plan = if gemini {
+            super::gemini::launch_plan(&run)?
         } else {
-            std::fs::create_dir_all(&plan.config_dir)?;
-        }
+            let mut plan = build_launch_plan(&run, resume_session, &self.inner.config.config_root)?;
+            if self.inner.protocol == PrintProtocol::Claude {
+                auth::configure(
+                    &run,
+                    &mut plan,
+                    self.inner.connections.as_deref(),
+                    self.inner.config.secrets_root.as_deref(),
+                    &self.inner.config.config_root,
+                )?;
+            } else {
+                std::fs::create_dir_all(&plan.config_dir)?;
+            }
+            plan
+        };
         if !self
             .inner
             .claimed_runs
@@ -1238,7 +1279,7 @@ impl ClaudePrintAdapter {
             .unwrap_or_else(|p| p.into_inner())
             .insert(run.run_id.clone())
         {
-            return Err(invalid_input("Claude run was already started"));
+            return Err(invalid_input("CLI run was already started"));
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
@@ -1281,28 +1322,38 @@ impl ClaudePrintAdapter {
         let thread_slot = Arc::clone(&slot);
         let mut source = process.source;
         let thread = std::thread::Builder::new()
-            .name(format!("claude-run-{run_id}"))
+            .name(format!("{}-run-{run_id}", self.name()))
             .spawn(move || {
                 let mut driver = PrintRunDriver::new(run_id, token, bus);
-                driver.requires_structured_result = source.requires_structured_result();
+                let mut stream = gemini.then(super::gemini::Stream::default);
+                driver.requires_structured_result = gemini || source.requires_structured_result();
                 let initialization = source.initialize();
                 if initialization.is_ok() {
                     while let Some(line) = source.next_line() {
                         if thread_slot.cancel.load(Ordering::Acquire) {
                             break;
                         }
-                        driver.feed_line(&line);
+                        if let Some(stream) = &mut stream {
+                            stream.feed(&mut driver, &line);
+                        } else {
+                            driver.feed_line(&line);
+                        }
                     }
                 }
-                let interrupted = thread_slot.cancel.load(Ordering::Acquire)
-                    || thread_slot.interrupt_requested.load(Ordering::Acquire);
-                let exit = if interrupted {
+                let is_interrupted = || {
+                    thread_slot.cancel.load(Ordering::Acquire)
+                        || thread_slot.interrupt_requested.load(Ordering::Acquire)
+                };
+                let exit = if is_interrupted() {
                     // Interrupted runs are not normal results; the ladder
                     // (not the exit code) ends them.
                     None
                 } else {
                     source.exit_code()
                 };
+                // EOF can precede process exit. An interrupt accepted during
+                // that wait supersedes even a complete success envelope.
+                let interrupted = is_interrupted();
                 if let Some((code, message)) = source
                     .failure()
                     .or_else(|| initialization.err())
@@ -1436,7 +1487,10 @@ pub fn parse_cli_version(raw: &str) -> Option<CliVersion> {
 
 impl AgentAdapter for ClaudePrintAdapter {
     fn name(&self) -> &'static str {
-        "claude-print"
+        match self.inner.protocol {
+            PrintProtocol::Gemini => "gemini",
+            _ => "claude-print",
+        }
     }
 
     fn start(&self, run: RunStart) -> std::io::Result<()> {
@@ -1491,17 +1545,15 @@ impl AgentAdapter for ClaudePrintAdapter {
                 reason: CancelRejected::AlreadyTerminal,
             };
         }
-        slot.interrupt_requested.store(true, Ordering::Release);
+        if slot.interrupt_requested.swap(true, Ordering::AcqRel) {
+            return CancelReceipt::Accepted;
+        }
         slot.cancel.store(true, Ordering::Release);
         if let Some(exec) = &slot.exec {
-            // Windows piped child: no SIGINT — request the exec stop
-            // ladder on its own thread (interrupt grace → terminate
-            // taskkill /T /F → kill). Accepted until termination is
-            // confirmed (02 §9).
-            let exec = exec.clone();
-            std::thread::spawn(move || {
-                let _ = exec.stop_blocking(Duration::from_secs(10), Duration::from_secs(5));
-            });
+            // The actor can repeat interrupt after startup. Share the same
+            // stop ladder with close until the durable exit is confirmed.
+            let mut stop = slot.stop.lock().unwrap_or_else(|p| p.into_inner());
+            stop.get_or_insert_with(|| RunSlot::spawn_stop(exec));
         }
         CancelReceipt::Accepted
     }
@@ -1534,18 +1586,9 @@ impl AgentAdapter for ClaudePrintAdapter {
         let exit = if let Some(exec) = &slot.exec {
             let mut stop = slot.stop.lock().unwrap_or_else(|p| p.into_inner());
             let handle = match stop.take() {
-                Some(running) if !running.is_finished() => running,
-                // A finished stop is redone: at once when it confirmed the
-                // exit, otherwise as a retry of the durable Exited commit.
-                finished => {
-                    if let Some(done) = finished {
-                        let _ = done.join();
-                    }
-                    let exec = exec.clone();
-                    let fresh = std::thread::spawn(move || {
-                        exec.stop_blocking(Duration::from_secs(10), Duration::from_secs(5))
-                            .is_ok()
-                    });
+                Some(running) => running,
+                None => {
+                    let fresh = RunSlot::spawn_stop(exec);
                     // A run that already exited stops at once: confirm it in
                     // this call. Later calls never wait for a running stop.
                     let started = std::time::Instant::now();
@@ -1661,10 +1704,13 @@ mod driver_tests {
     use super::*;
 
     #[cfg(unix)]
-    #[test]
-    fn dropping_adapter_stops_its_owned_running_child() {
+    fn running_child() -> (
+        tempfile::TempDir,
+        tokio::runtime::Runtime,
+        Arc<ClaudePrintAdapter>,
+        Id,
+    ) {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::Instant;
 
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("claude-fixture");
@@ -1700,6 +1746,44 @@ mod driver_tests {
         };
         let run_id = run.run_id.clone();
         adapter.start(run).unwrap();
+        (dir, runtime, adapter, run_id)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_claude_interrupt_shares_stop_worker_with_close() {
+        let (_dir, _runtime, adapter, id) = running_child();
+        let slot = adapter.slot(&id).unwrap();
+        assert_eq!(adapter.interrupt(&id), CancelReceipt::Accepted);
+        let worker = || slot.stop.lock().unwrap().as_ref().unwrap().thread().id();
+        let first = worker();
+        assert!(matches!(
+            adapter.interrupt(&id),
+            CancelReceipt::Accepted
+                | CancelReceipt::Rejected {
+                    reason: CancelRejected::AlreadyTerminal
+                }
+        ));
+        assert_eq!(worker(), first);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(adapter.close(&id), CancelReceipt::Confirmed { .. }) {
+            assert!(std::time::Instant::now() < deadline, "stop not confirmed");
+            assert_eq!(worker(), first);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            slot.exec.as_ref().unwrap().inspect(),
+            ExecProbe::Finished { .. }
+        ));
+        assert_eq!(adapter.inspect(&id), RunProbe::Absent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_adapter_stops_its_owned_running_child() {
+        use std::time::Instant;
+
+        let (_dir, _runtime, adapter, run_id) = running_child();
         let exec = adapter.slot(&run_id).unwrap().exec.clone().unwrap();
         assert!(matches!(exec.inspect(), ExecProbe::Running));
         drop(adapter);

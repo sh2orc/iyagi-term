@@ -1,7 +1,8 @@
 /** CLI integrations. Settings-file mutations always require an explicit click. */
 
-import { useCallback, useContext, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { isTauri, tauriIpcAdapter } from "../bridge/ipc";
+import { confirmationKeys, dismissConfirmation, showConfirmation } from "../../app/dialogFocus";
 import { useI18n } from "../../i18n";
 import {
   isValidZaiMainModel,
@@ -55,10 +56,6 @@ import {
 
 export function IntegrationPanel(): JSX.Element {
   const { t } = useI18n();
-  // 컨트롤러는 앱 안에서만 산다(테스트 렌더에는 없다) — 없으면 게이트웨이
-  // 카드를 데스크톱 전용 안내로 접는다. 상태 폴은 두 카드가 공유한다.
-  const controller = useContext(ControllerContext);
-  const gateway = useGatewayStatus(controller);
   return (
     <>
       <AutonomyToggle kind="claude" description />
@@ -80,8 +77,7 @@ export function IntegrationPanel(): JSX.Element {
         }}>
         {(key) => <MinimaxRoute {...key} />}
       </ApiKeyPanel>
-      <GatewayPanel controller={controller} gateway={gateway} />
-      <KeyPoolPanel controller={controller} gateway={gateway} />
+      <GatewayCards />
       <HooksPanel
         cli="claude"
         settingId="claudeHooks"
@@ -131,11 +127,20 @@ function ClaudeUsagePanel(): JSX.Element {
   const { t } = useI18n();
   const available = isTauri();
   const [status, setStatus] = useState<ClaudeUsageStatus | null>(null);
+  const actionPending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const actionButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  useEffect(() => {
+    if (busy || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    if (document.activeElement === document.body) actionButton.current?.focus();
+  }, [busy, status, error]);
 
   const refresh = useCallback(async () => {
     if (!available) return;
+    restoreFocus.current = document.activeElement === actionButton.current;
     setBusy(true);
     setError(null);
     try { setStatus(await getClaudeUsageStatus()); }
@@ -146,47 +151,68 @@ function ClaudeUsagePanel(): JSX.Element {
   useEffect(() => { void refresh(); }, [refresh]);
 
   const run = async (action: "apply" | "remove") => {
+    if (actionPending.current) return;
+    actionPending.current = true;
+    restoreFocus.current = document.activeElement === actionButton.current;
     setBusy(true);
     setError(null);
     try {
       setStatus(await (action === "apply" ? applyClaudeUsage() : removeClaudeUsage()));
       refreshUsageSoon();
     } catch (value) { setError(errorText(value)); }
-    finally { setBusy(false); }
+    finally {
+      actionPending.current = false;
+      setBusy(false);
+    }
   };
 
   return (
     <section className="integration-block" data-setting-id="claudeUsage">
       <h2>{t("settings.item.claudeUsage.label")}</h2>
       <p>{t("settings.item.claudeUsage.description")}</p>
+      {available && status && <p role="status">
+        {busy ? t("settings.hooks.busy") : error === null && t(status.active ? "settings.claudeUsage.active" : "settings.claudeUsage.inactive")}
+      </p>}
       {!available ? (
         <p className="muted">{t("settings.usage.desktopOnly")}</p>
       ) : status === null ? (
         error === null
           ? <p className="muted" role="status">{t("settings.hooks.busy")}</p>
-          : <button type="button" onClick={() => void refresh()}>{t("settings.hooks.refresh")}</button>
+          : <button ref={actionButton} type="button" onClick={() => void refresh()}>{t("settings.hooks.refresh")}</button>
       ) : status.active ? (
-        <>
-          <p role="status">{t("settings.claudeUsage.active")}</p>
-          <button type="button" disabled={busy} onClick={() => void run("remove")}>{t("settings.claudeUsage.remove")}</button>
-        </>
+        <button ref={actionButton} type="button" disabled={busy} onClick={() => void run("remove")}>{t("settings.claudeUsage.remove")}</button>
       ) : (
         <>
           {status.proposed ? (
             <>
               <p>{t("settings.claudeUsage.preview")}</p>
-              <pre className="hooks-diff">{addedLines("claude", status.proposed).map((line) => `+ ${line}`).join("\n")}</pre>
+              <pre className="hooks-diff">{claudeUsagePreview(status)}</pre>
             </>
           ) : null}
           <p className="muted">{t("settings.claudeUsage.consent")}</p>
-          <button type="button" className="primary" disabled={busy} onClick={() => void run("apply")}>
+          <button ref={actionButton} type="button" className="primary" disabled={busy} onClick={() => void run("apply")}>
             {t("settings.claudeUsage.apply")}
           </button>
         </>
       )}
-      {error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
+      {error !== null && (
+        <p className="setting-error" role="alert">
+          {error.trim() ? t("settings.usage.error", { message: error }) : t("settings.claudeUsage.unknownError")}
+        </p>
+      )}
     </section>
   );
+}
+
+function claudeUsagePreview(status: ClaudeUsageStatus): string {
+  // proposed에는 사용자 설정 전체가 포함되므로 변경할 statusLine만 표시한다.
+  try {
+    const line = JSON.parse(status.proposed ?? "{}").statusLine;
+    if (line) return `+ "statusLine": ${JSON.stringify(line, null, 2)}`;
+  } catch {
+    // 설정 미리보기를 읽지 못해도 연결 명령은 확인할 수 있게 한다.
+  }
+  return `+ ${status.command}`;
 }
 
 /** 주 모델 프리셋의 표시 이름(제품명이라 번역하지 않는다). */
@@ -228,11 +254,16 @@ function ZaiPanel(): JSX.Element {
   const available = isTauri();
   const routeId = useId();
   const modelId = useId();
+  const modelSelect = useRef<HTMLSelectElement>(null);
+  const focusAppliedPreset = useRef(false);
   const claudeProvider = usePreferences((s) => s.claudeProvider);
   const zaiMainModel = usePreferences((s) => s.zaiMainModel);
   const setClaudeProvider = usePreferences((s) => s.setClaudeProvider);
   const setZaiMainModel = usePreferences((s) => s.setZaiMainModel);
   const routingCapability = useWorkbenchStore((s) => s.claudeProviderRouting);
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const removeButton = useRef<HTMLButtonElement>(null);
+  const restoreRemovalFocus = useRef(false);
   const [configured, setConfigured] = useState(false);
   const [keyLoaded, setKeyLoaded] = useState(false);
   const [keyCheck, setKeyCheck] = useState(0);
@@ -246,6 +277,7 @@ function ZaiPanel(): JSX.Element {
   const presetModel = ZAI_MAIN_MODELS.includes(zaiMainModel);
   const [customModel, setCustomModel] = useState(!presetModel);
   const [modelDraft, setModelDraft] = useState(presetModel ? "" : zaiMainModel);
+  const [missingModel, setMissingModel] = useState(false);
   const routed = claudeProvider === "zai-coding-plan";
   // 키 상태를 아직 모르거나, 키가 없거나, 데몬이 라우팅을 모르면 켤 수 없다
   // (사유는 아래 문구). 끄는 쪽은 잠그지 않는다 — 스위치의 disabled 참고.
@@ -253,7 +285,7 @@ function ZaiPanel(): JSX.Element {
   const modelLocked = busy || routingLocked || !routed;
   const normalizedDraft = normalizeZaiMainModel(modelDraft);
   const draftValid = isValidZaiMainModel(normalizedDraft);
-  const modelErrorId = normalizedDraft && !draftValid ? modelId + "-error" : undefined;
+  const modelErrorId = !draftValid && (normalizedDraft || missingModel) ? modelId + "-error" : undefined;
   const draftPending = customModel && normalizedDraft !== zaiMainModel;
 
   // 저장된 모델이 바뀌면(적용·설정 되돌리기·다른 창) 선택 상태를 그 값에 맞춘다:
@@ -264,8 +296,19 @@ function ZaiPanel(): JSX.Element {
     setModelDraft(preset ? "" : zaiMainModel);
   }, [zaiMainModel]);
 
+  useEffect(() => {
+    if (customModel || !focusAppliedPreset.current) return;
+    focusAppliedPreset.current = false;
+    modelSelect.current?.focus();
+  }, [customModel]);
+
   const applyCustomModel = () => {
+    if (!normalizedDraft) {
+      setMissingModel(true);
+      return;
+    }
     if (!draftValid || !draftPending) return;
+    focusAppliedPreset.current = ZAI_MAIN_MODELS.includes(normalizedDraft);
     setZaiMainModel(normalizedDraft);
     setModelDraft(normalizedDraft);
   };
@@ -311,7 +354,16 @@ function ZaiPanel(): JSX.Element {
     finally { setBusy(false); }
   };
 
+  useEffect(() => {
+    if (busy || confirmRemoval || !restoreRemovalFocus.current) return;
+    restoreRemovalFocus.current = false;
+    if (document.activeElement !== document.body) return;
+    const target = configured ? removeButton.current : entryActions.current?.querySelector("input");
+    target?.focus();
+  }, [busy, confirmRemoval, configured]);
+
   const remove = async () => {
+    setConfirmRemoval(false);
     setBusy(true);
     setError(null);
     setSaved(false);
@@ -324,7 +376,7 @@ function ZaiPanel(): JSX.Element {
       setApiKey("");
       setEditing(false);
       refreshUsageSoon();
-    } catch (value) { setError(errorText(value)); }
+    } catch (value) { setError(keySaveErrorText(t, value)); }
     finally { setBusy(false); }
   };
 
@@ -340,10 +392,11 @@ function ZaiPanel(): JSX.Element {
             <>
               <p role="status">{saved ? t("settings.zai.saved") : t("settings.zai.configured")}</p>
               <div className="integration-actions">
-                <button autoFocus={saved && focusEdit}
+                <button autoFocus={focusEdit}
                   type="button"
                   disabled={busy}
                   onClick={() => {
+                    setConfirmRemoval(false);
                     setSaved(false);
                     setError(null);
                     setEditing(true);
@@ -351,15 +404,28 @@ function ZaiPanel(): JSX.Element {
                 >
                   {t("settings.zai.edit")}
                 </button>
-                <button type="button" disabled={busy} onClick={() => void remove()}>{t("settings.zai.remove")}</button>
+                <button ref={removeButton} type="button" disabled={busy} onClick={() => setConfirmRemoval(!confirmRemoval)}>
+                  {t(confirmRemoval ? "settings.cancel" : "settings.zai.remove")}
+                </button>
               </div>
+              {confirmRemoval && (
+                <>
+                  <p role="status" id={`${routeId}-remove`}>{t("settings.zai.removeWarning")}</p>
+                  <button type="button" aria-describedby={`${routeId}-remove`} onClick={event => {
+                    restoreRemovalFocus.current = document.activeElement === event.currentTarget;
+                    void remove();
+                  }}>
+                    {t("settings.keyPool.confirmRemove")}
+                  </button>
+                </>
+              )}
             </>
           ) : (
             <>
               <p role="status">{busy ? t("settings.zai.saving") : configured ? t("settings.zai.editing") : t("settings.zai.notConfigured")}</p>
               <div className="integration-actions" ref={entryActions}>
-                <ApiKeyEntry provider="zai" configured={configured} busy={busy}
-                  value={apiKey} onChange={setApiKey} save={save} />
+                <ApiKeyEntry provider="zai" configured={configured} busy={busy} saveErrorId={error ? `${routeId}-key-error` : undefined}
+                  value={apiKey} onChange={value => { setApiKey(value); setError(null); }} save={save} />
                 {configured ? (
                   <button
                     type="button"
@@ -367,6 +433,7 @@ function ZaiPanel(): JSX.Element {
                     onClick={() => {
                       setApiKey("");
                       setError(null);
+                      setFocusEdit(true);
                       setEditing(false);
                     }}
                   >
@@ -376,6 +443,7 @@ function ZaiPanel(): JSX.Element {
               </div>
             </>
           )}
+          {keyLoaded && error ? <p id={`${routeId}-key-error`} className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
           <p className="muted">{t("settings.zai.security")}</p>
           <div className="zai-route">
             <label className="zai-route-switch" htmlFor={routeId}>
@@ -403,6 +471,7 @@ function ZaiPanel(): JSX.Element {
               <span>{t("settings.zai.route.mainModel")}</span>
               <select
                 id={modelId}
+                ref={modelSelect}
                 className="setting-select"
                 value={customModel ? ZAI_CUSTOM_MODEL : zaiMainModel}
                 disabled={modelLocked}
@@ -410,6 +479,7 @@ function ZaiPanel(): JSX.Element {
                   const value = event.target.value;
                   if (value === ZAI_CUSTOM_MODEL) {
                     setCustomModel(true);
+                    setMissingModel(false);
                     setModelDraft("");
                   } else {
                     setCustomModel(false);
@@ -441,9 +511,15 @@ function ZaiPanel(): JSX.Element {
                     aria-describedby={modelErrorId}
                     aria-errormessage={modelErrorId}
                     disabled={modelLocked}
-                    onChange={(event) => setModelDraft(event.target.value)}
+                    onChange={(event) => {
+                      setMissingModel(false);
+                      setModelDraft(event.target.value);
+                    }}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.nativeEvent.isComposing) applyCustomModel();
+                      if (event.key !== "Enter" || event.defaultPrevented || event.nativeEvent.isComposing ||
+                          event.nativeEvent.keyCode === 229) return;
+                      event.preventDefault();
+                      if (!event.repeat) applyCustomModel();
                     }}
                   />
                   <button
@@ -456,7 +532,10 @@ function ZaiPanel(): JSX.Element {
                   </button>
                 </div>
                 {modelErrorId ? (
-                  <p id={modelErrorId} className="setting-error" role="alert">{t("settings.zai.route.customInvalid", { max: ZAI_MAIN_MODEL_MAX_LENGTH })}</p>
+                  <p id={modelErrorId} className="setting-error" role="alert">
+                    {normalizedDraft ? t("settings.zai.route.customInvalid", { max: ZAI_MAIN_MODEL_MAX_LENGTH })
+                      : t("settings.zai.route.customRequired")}
+                  </p>
                 ) : null}
                 <p className="muted">{t("settings.zai.route.customHint", { model: zaiMainModel })}</p>
               </>
@@ -470,12 +549,18 @@ function ZaiPanel(): JSX.Element {
           </div>
         </>
       )}
-      {keyLoaded && error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
     </section>
   );
 }
 
-function ApiKeyEntry({ provider, configured, busy, value, onChange, save }: {
+function apiKeyIssue(value: string) {
+  const trimmed = value.trim();
+  return /\p{Cc}/u.test(trimmed) || new TextEncoder().encode(trimmed).length > 1024
+    ? "settings.apiKey.invalidFormat" : trimmed.length < 8 ? "settings.apiKey.tooShort" : null;
+}
+
+function ApiKeyEntry({ provider, configured, busy, value, onChange, save, saveErrorId }: {
+  saveErrorId?: string;
   provider: "zai" | "kimi" | "minimax";
   configured: boolean;
   busy: boolean;
@@ -487,14 +572,15 @@ function ApiKeyEntry({ provider, configured, busy, value, onChange, save }: {
   const input = useRef<HTMLInputElement>(null);
   const errorId = useId();
   const [attempted, setAttempted] = useState(false);
-  const tooShort = value.trim().length < 8;
-  const invalid = attempted && tooShort;
+  const issue = apiKeyIssue(value);
+  const invalid = attempted && issue !== null;
   return (
     <>
       <input
         ref={input}
         className="integration-key-field"
         type="password"
+        autoFocus={configured}
         required
         readOnly={busy}
         value={value}
@@ -502,23 +588,25 @@ function ApiKeyEntry({ provider, configured, busy, value, onChange, save }: {
         spellCheck={false}
         aria-label={t(`settings.${provider}.apiKey`)}
         aria-invalid={invalid || undefined}
-        aria-describedby={invalid ? errorId : undefined}
+        aria-describedby={invalid ? errorId : saveErrorId}
         placeholder={t(`settings.${provider}.${configured ? "replacePlaceholder" : "placeholder"}`)}
         onChange={event => onChange(event.target.value)}
-        onBlur={() => { if (value && tooShort) setAttempted(true); }}
+        onBlur={() => { if (value && issue) setAttempted(true); }}
         onKeyDown={event => {
-          if (event.key !== "Enter" || busy || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-          if (tooShort) setAttempted(true);
+          if (event.key !== "Enter" || event.repeat || busy || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          // 저장 직후 초점을 받은 편집 버튼에 같은 Enter가 다시 전달되지 않도록 한다.
+          event.preventDefault();
+          if (issue) setAttempted(true);
           else void save();
         }}
       />
-      <button type="button" className="primary" disabled={busy || tooShort} onClick={event => {
+      <button type="button" className="primary" disabled={busy || !!issue} onClick={event => {
         if (document.activeElement === event.currentTarget) input.current?.focus();
         void save();
       }}>
         {t(`settings.${provider}.save`)}
       </button>
-      {invalid && <span className="setting-error" id={errorId} role="alert">{t("settings.apiKey.tooShort")}</span>}
+      {invalid && <span className="setting-error" id={errorId} role="alert">{t(issue)}</span>}
     </>
   );
 }
@@ -583,8 +671,17 @@ function MinimaxRoute({ configured, keyLoaded, busy }: KeyState): JSX.Element {
   );
 }
 
+// 열기와 취소 사이에서 초점이 바뀌어도 누르고 있던 Enter로 다음 버튼을 실행하지 않는다.
+function preventRepeatedEnter(event: React.KeyboardEvent<HTMLButtonElement>) {
+  if (event.key === "Enter" && event.repeat) event.preventDefault();
+}
+
 function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }: ApiKeyPanelProps): JSX.Element {
   const { t } = useI18n();
+  const errorId = useId();
+  const removeDialog = useRef<HTMLDialogElement>(null);
+  const removeButton = useRef<HTMLButtonElement>(null);
+  const dismiss = () => dismissConfirmation(removeDialog.current, removeButton.current);
   const available = isTauri();
   const [configured, setConfigured] = useState(false);
   const [keyLoaded, setKeyLoaded] = useState(false);
@@ -665,35 +762,49 @@ function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }:
             <>
               <p role="status">{saved ? t(`settings.${id}.saved`) : t(`settings.${id}.configured`)}</p>
               <div className="integration-actions">
-                <button autoFocus={saved && focusEdit} type="button" disabled={busy} onClick={() => {
+                <button autoFocus={focusEdit} type="button" disabled={busy} onClick={() => {
                   setSaved(false);
                   setError(null);
                   setEditing(true);
                 }}>{t(`settings.${id}.edit`)}</button>
-                <button type="button" disabled={busy} onClick={() => void remove()}>{t(`settings.${id}.remove`)}</button>
+                <button ref={removeButton} type="button" disabled={busy} aria-haspopup="dialog"
+                  onKeyDown={preventRepeatedEnter}
+                  onClick={() => showConfirmation(removeDialog.current!)}>{t(`settings.${id}.remove`)}</button>
               </div>
+              <dialog ref={removeDialog} aria-labelledby={errorId + "-remove"} {...confirmationKeys(dismiss)}>
+                <p id={errorId + "-remove"}>{t("settings.keyPool.removeWarning", { label: t(`settings.item.${id}.label`) })}</p>
+                <button type="button" aria-keyshortcuts="Escape" onKeyDown={preventRepeatedEnter} onClick={dismiss}>
+                  {t("settings.cancel")}
+                </button>
+                <button type="button" onClick={() => {
+                  if (!removeDialog.current?.open || busy) return;
+                  dismiss();
+                  void remove();
+                }}>{t("settings.keyPool.confirmRemove")}</button>
+              </dialog>
             </>
           ) : (
             <>
               <p role="status">{busy ? t("settings.zai.saving") : configured ? t(`settings.${id}.editing`) : t(`settings.${id}.notConfigured`)}</p>
               <div className="integration-actions" ref={entryActions}>
-                <ApiKeyEntry provider={id} configured={configured} busy={busy}
-                  value={apiKey} onChange={setApiKey} save={save} />
+                <ApiKeyEntry provider={id} configured={configured} busy={busy} saveErrorId={error ? errorId : undefined}
+                  value={apiKey} onChange={value => { setApiKey(value); setError(null); }} save={save} />
                 {configured ? (
                   <button type="button" disabled={busy} onClick={() => {
                     setApiKey("");
                     setError(null);
+                    setFocusEdit(true);
                     setEditing(false);
                   }}>{t("settings.cancel")}</button>
                 ) : null}
               </div>
             </>
           )}
+          {keyLoaded && error ? <p id={errorId} className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
           <p className="muted">{t(`settings.${id}.security`)}</p>
           {children?.({ configured, keyLoaded, busy })}
         </>
       )}
-      {keyLoaded && error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
     </section>
   );
 }
@@ -741,7 +852,10 @@ function HooksPanel({
     setBusy(true);
     setError(null);
     try { setStatus(await tauriIpcAdapter.invoke<HooksStatus>(statusCommand)); }
-    catch (value) { setError(errorText(value)); }
+    catch (value) {
+      setStatus(null);
+      setError(errorText(value));
+    }
     finally { setBusy(false); setLoaded(true); }
   }, [available, statusCommand]);
 
@@ -804,6 +918,18 @@ function HooksPanel({
   );
 }
 
+// 상태를 공유하는 두 카드만 주기적으로 다시 그린다.
+function GatewayCards(): JSX.Element {
+  const controller = useContext(ControllerContext);
+  const gateway = useGatewayStatus(controller);
+  return (
+    <>
+      <GatewayPanel controller={controller} gateway={gateway} />
+      <KeyPoolPanel controller={controller} gateway={gateway} />
+    </>
+  );
+}
+
 /** 게이트웨이 상태 폴 주기(사용량은 이벤트가 없고 폴로 읽는다). */
 const GATEWAY_POLL_MS = 2000;
 
@@ -822,7 +948,7 @@ interface GatewayFeed {
 }
 
 /**
- * `gateway.status` 폴링을 한 곳에서 돌린다(연동 패널이 한 번만 부른다).
+ * `gateway.status` 폴링을 한 곳에서 돌린다(GatewayCards가 한 번만 부른다).
  *
  * - 순번 가드: 응답은 마지막으로 보낸 조회의 것만 반영한다. 정책 변경이
  *   시작되면 순번을 올려 진행 중인 폴을 무효로 만든다 — 늦게 도착한 옛
@@ -933,7 +1059,7 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
   };
 
   const toggleBlock = async () => {
-    if (!controller || !status) return;
+    if (busy || !controller || !status) return;
     setBusy(true);
     setError(null);
     try {
@@ -944,6 +1070,10 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
   };
 
   const switchId = useId();
+  const descriptionId = switchId + "-description";
+  const routingHintId = routed ? undefined : switchId + "-routing";
+  // 정책을 바꾸는 중에는 이전 상태로 불일치를 안내하지 않는다.
+  const mismatchId = status && !busy && status.enabled !== enabled ? switchId + "-mismatch" : undefined;
   // 시스템이 아닌 앱 언어로 — 독일어 시스템의 영어 화면에 1.234.567이 나왔다.
   const fmt = (n: number): string => n.toLocaleString(language);
   const totals = status?.totals;
@@ -965,21 +1095,21 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
                 type="checkbox"
                 role="switch"
                 aria-checked={enabled}
+                aria-describedby={[descriptionId, routingHintId, mismatchId].filter(Boolean).join(" ")}
                 checked={enabled}
                 disabled={busy}
                 onChange={(event) => void toggle(event.currentTarget.checked)}
               />
               <span>{t("settings.gateway.toggle.label")}</span>
             </label>
-            <p className="muted">{t("settings.gateway.toggle.description")}</p>
-            {!routed ? <p className="muted zai-route-hint">{t("settings.gateway.needsRouting")}</p> : null}
-            {/* 저장된 선호와 데몬이 어긋남(재적용 실패 등) — 바꾸는 중에는 단정하지 않는다. */}
-            {status && !busy && status.enabled !== enabled ? (
-              <p className="setting-error">{t("settings.gateway.policyMismatch")}</p>
+            <p id={descriptionId} className="muted">{t("settings.gateway.toggle.description")}</p>
+            {routingHintId ? <p id={routingHintId} className="muted zai-route-hint">{t("settings.gateway.needsRouting")}</p> : null}
+            {mismatchId ? (
+              <p id={mismatchId} className="setting-error">{t("settings.gateway.policyMismatch")}</p>
             ) : null}
           </div>
-          {status ? (
-            <div className="gateway-status">
+          <div className="gateway-status">
+            {status ? <>
               <p role="status">
                 {status.listening
                   ? t("settings.gateway.status.listening", { port: status.port })
@@ -1003,43 +1133,30 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
               {status.sessions.length > 0 ? (
                 <>
                   <p className="muted">{t("settings.gateway.sessions", { count: status.sessions.length })}</p>
-                  <ul className="gateway-sessions">
-                    {status.sessions.map((session) => (
-                      <li key={session.workload_id}>
-                        <code>{session.model ?? "—"}</code>{" "}
-                        {t("settings.gateway.sessionRow", {
-                          input: fmt(session.usage.input_tokens),
-                          output: fmt(session.usage.output_tokens),
-                          requests: session.usage.requests,
-                        })}
-                        {session.usage.failures > 0
-                          ? ` · ${t("settings.gateway.failures", { count: session.usage.failures })}`
-                          : ""}
-                      </li>
-                    ))}
-                  </ul>
+                  <GatewaySessions sessions={status.sessions} />
                 </>
               ) : null}
+            </> : <p role="status">{t("settings.gateway.checking")}</p>}
+            {status || gateway.error ? (
               <div className="integration-actions">
                 {/* 라우팅이 꺼져 있으면 막을 요청이 없다 — 차단만 잠그고 해제는 열어 둔다. */}
-                <button
+                {status ? <button
                   type="button"
-                  disabled={busy || (!status.blocked && !status.enabled)}
+                  disabled={!status.blocked && !status.enabled}
+                  aria-disabled={busy || undefined}
                   onClick={() => void toggleBlock()}
                 >
                   {status.blocked ? t("settings.gateway.unblock") : t("settings.gateway.block")}
-                </button>
+                </button> : null}
                 <button type="button" disabled={busy} onClick={() => void gateway.refresh()}>
                   {t("settings.gateway.refresh")}
                 </button>
               </div>
-              {!status.enabled ? (
-                <p className="muted zai-route-hint">{t("settings.gateway.blockNeedsGateway")}</p>
-              ) : null}
-            </div>
-          ) : (
-            <p role="status">{t("settings.gateway.checking")}</p>
-          )}
+            ) : null}
+            {status && !status.enabled ? (
+              <p className="muted zai-route-hint">{t("settings.gateway.blockNeedsGateway")}</p>
+            ) : null}
+          </div>
         </>
       )}
       {shownError ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: shownError })}</p> : null}
@@ -1049,6 +1166,35 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
 
 /** 백엔드 풀 저장소의 별명 상한(바이트, term-secrets pool). */
 const KEY_POOL_LABEL_MAX_BYTES = 64;
+
+const GatewaySessions = memo(function GatewaySessions({ sessions }: { sessions: GatewayStatus["sessions"] }) {
+  return (
+    <ul className="gateway-sessions">
+      {sessions.map(({ workload_id, model, usage }) => (
+        <GatewaySessionRow key={workload_id} model={model} input={usage.input_tokens}
+          output={usage.output_tokens} requests={usage.requests} failures={usage.failures} />
+      ))}
+    </ul>
+  );
+});
+
+// 폴링마다 새 객체가 오므로 행에 표시하는 값만 비교한다.
+const GatewaySessionRow = memo(function GatewaySessionRow({ model, input, output, requests, failures }: {
+  model: string | null; input: number; output: number; requests: number; failures: number;
+}) {
+  const { t, language } = useI18n();
+  return (
+    <li>
+      <code>{model ?? "—"}</code>{" "}
+      {t("settings.gateway.sessionRow", {
+        input: input.toLocaleString(language),
+        output: output.toLocaleString(language),
+        requests,
+      })}
+      {failures > 0 ? ` · ${t("settings.gateway.failures", { count: failures })}` : ""}
+    </li>
+  );
+});
 
 function keySaveErrorText(t: ReturnType<typeof useI18n>["t"], value: unknown): string {
   const message = errorText(value);
@@ -1080,67 +1226,113 @@ function KeyPoolPanel({ controller, gateway }: { controller: SessionController |
   const available = isTauri();
   const strategy = usePreferences((s) => s.gatewayPoolStrategy);
   const setStrategy = usePreferences((s) => s.setGatewayPoolStrategy);
+  const [strategyDraft, setStrategyDraft] = useState<{ value: GatewayPoolStrategy; error?: string } | null>(null);
   const [keys, setKeys] = useState<PoolKeyView[] | null>(null);
+  const [pendingRemoval, setPendingRemoval] = useState<PoolKeyView | null>(null);
+  const [failedRemoval, setFailedRemoval] = useState<string | null>(null);
+  const retryRemoval = useRef<HTMLButtonElement>(null);
+  const poolHeading = useRef<HTMLHeadingElement>(null);
+  const restoreRemovalFocus = useRef(false);
+  const [listError, setListError] = useState<string | null>(null);
   const [label, setLabel] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [busy, setBusy] = useState(false);
+  const edits = useRef({ label: 0, key: 0 });
+  const keyInput = useRef<HTMLInputElement>(null);
+  const [addError, setAddError] = useState<{ message: string; previous: boolean } | null>(null);
+  const addPending = useRef(false);
+  const [operation, setOperation] = useState<"add" | "remove" | "strategy" | null>(null);
+  const busy = operation !== null;
   const [error, setError] = useState<string | null>(null);
   const keyId = useId();
   const { status } = gateway;
-  const poolStates = status?.pool ?? [];
+  const poolStates = useMemo(() => new Map(status?.pool?.map(key => [key.id, key])), [status?.pool]);
   // 풀은 게이트웨이를 거치는 요청에만 쓰인다 — 켜져 있고 실제로 수신 중이어야 한다.
   const poolLive = status !== null && status.enabled && status.listening;
   // 상태를 아직 모르는 동안(첫 조회 중)은 안내를 단정하지 않는다.
   const showPoolOff = !gateway.available || gateway.unsupported || (status !== null && !poolLive);
   const labelTooLong = new TextEncoder().encode(label).length > KEY_POOL_LABEL_MAX_BYTES;
+  const labelErrorId = labelTooLong ? keyId + "-label-error" : undefined;
+  const [keyAttempted, setKeyAttempted] = useState(false);
+  const keyIssue = apiKeyIssue(apiKey);
+  const invalidKey = keyAttempted && keyIssue !== null;
 
   const poolError = (value: unknown): string => keyPoolErrorText(t, value);
 
+  useEffect(() => {
+    if (busy || !restoreRemovalFocus.current) return;
+    restoreRemovalFocus.current = false;
+    if (document.activeElement === document.body) (retryRemoval.current ?? poolHeading.current)?.focus();
+  }, [busy, keys, failedRemoval, error]);
+
   const refresh = useCallback(async () => {
     if (!available) return;
+    setListError(null);
     try {
-      setKeys(await listZaiKeyPool());
+      const loaded = await listZaiKeyPool();
+      // 조회 중 추가한 키 목록을 이전 응답으로 덮어쓰지 않는다.
+      setKeys(current => current ?? loaded);
     } catch (value) {
-      // 첫 조회가 실패해도 "확인하는 중"에 머물지 않게 빈 목록으로 접는다.
-      setKeys((current) => current ?? []);
-      setError(keyPoolErrorText(t, value));
+      setListError(errorText(value));
     }
-  }, [available, t]);
+  }, [available]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
   const add = async () => {
-    setBusy(true);
+    // Enter와 클릭이 같은 렌더 사이에 들어와도 한 번만 저장한다.
+    if (busy || addPending.current) return;
+    if (keyIssue) {
+      setKeyAttempted(true);
+      return;
+    }
+    setKeyAttempted(false);
+    addPending.current = true;
+    const submitted = { ...edits.current };
+    setAddError(null);
+    setFailedRemoval(null);
+    setOperation("add");
     setError(null);
     try {
       setKeys(await addZaiKeyPoolKey(label, apiKey));
-      setLabel("");
-      setApiKey("");
-    } catch (value) { setError(poolError(value)); }
-    finally { setBusy(false); }
+      // 다음 키를 입력하는 중이면 저장 이후 편집하지 않은 칸만 비운다.
+      if (edits.current.label === submitted.label) setLabel("");
+      if (edits.current.key === submitted.key) setApiKey("");
+    } catch (value) {
+      const previous = edits.current.label !== submitted.label || edits.current.key !== submitted.key;
+      setAddError({ message: poolError(value), previous });
+    } finally {
+      addPending.current = false;
+      setOperation(null);
+    }
   };
 
   const remove = async (id: string) => {
-    setBusy(true);
+    setAddError(null);
+    setFailedRemoval(null);
+    setPendingRemoval(null);
+    setOperation("remove");
     setError(null);
     try { setKeys(await removeZaiKeyPoolKey(id)); }
-    catch (value) { setError(poolError(value)); }
-    finally { setBusy(false); }
+    catch (value) { setFailedRemoval(id); setError(poolError(value)); }
+    finally { setOperation(null); }
   };
 
   const changeStrategy = async (value: GatewayPoolStrategy) => {
     if (!controller) return;
-    setBusy(true);
-    setError(null);
+    setStrategyDraft({ value });
+    setOperation("strategy");
     try {
       const policy = await gateway.setPolicy({ enabled: null, blocked: null, pool_strategy: value });
       setStrategy(policy.pool_strategy);
-    } catch (value_) { setError(errorText(value_)); }
-    finally { setBusy(false); }
+      setStrategyDraft(null);
+    } catch (cause) {
+      setStrategyDraft({ value, error: errorText(cause) });
+    }
+    finally { setOperation(null); }
   };
 
   const stateOf = (id: string): string => {
-    const found = poolStates.find((key) => key.id === id);
+    const found = poolStates.get(id);
     if (!found) return t("settings.keyPool.stateUnknown");
     switch (found.state) {
       case "cooling": return t("settings.keyPool.stateCooling", { seconds: Math.ceil((found.cooldown_remaining_ms ?? 0) / 1000) });
@@ -1152,29 +1344,51 @@ function KeyPoolPanel({ controller, gateway }: { controller: SessionController |
 
   return (
     <section className="integration-block" data-setting-id="apiKeyPool">
-      <h2>{t("settings.item.apiKeyPool.label")}</h2>
+      <h2 ref={poolHeading} tabIndex={-1}>{t("settings.item.apiKeyPool.label")}</h2>
       <p>{t("settings.item.apiKeyPool.description")}</p>
       {!available ? <p className="muted">{t("settings.usage.desktopOnly")}</p> : (
         <>
           {showPoolOff ? <p className="muted zai-route-hint">{t("settings.keyPool.gatewayOff")}</p> : null}
-          {keys === null ? (
+          {keys === null && listError !== null ? (
+            <KeyCheckFailed error={listError} retry={() => void refresh()} />
+          ) : keys === null ? (
             <p role="status">{t("settings.keyPool.checking")}</p>
           ) : keys.length === 0 ? (
             <p className="muted">{t("settings.keyPool.empty")}</p>
           ) : (
             <ul className="gateway-sessions key-pool-list">
               {keys.map((key) => (
-                <li key={key.id}>
+                <li key={key.id} style={pendingRemoval === key || failedRemoval === key.id ? { flexWrap: "wrap" } : undefined}>
                   <code title={key.label}>{key.label}</code>
                   <span className="muted"> · {stateOf(key.id)}</span>
                   <button
                     type="button"
                     className="key-pool-remove"
+                    ref={failedRemoval === key.id ? retryRemoval : undefined}
+                    aria-describedby={failedRemoval === key.id ? keyId + "-remove-error" : undefined}
                     disabled={busy}
-                    onClick={() => void remove(key.id)}
+                    aria-expanded={pendingRemoval === key}
+                    aria-label={`${t(pendingRemoval === key ? "settings.cancel" : "settings.keyPool.remove")} · ${key.label}`}
+                    onClick={() => setPendingRemoval(pendingRemoval === key ? null : key)}
                   >
-                    {t("settings.keyPool.remove")}
+                    {t(pendingRemoval === key ? "settings.cancel" : "settings.keyPool.remove")}
                   </button>
+                  {failedRemoval === key.id && error && (
+                    <p id={keyId + "-remove-error"} className="setting-error" role="alert" style={{ flexBasis: "100%" }}>
+                      {t("settings.usage.error", { message: error })}
+                    </p>
+                  )}
+                  {pendingRemoval === key && (
+                    <div style={{ flexBasis: "100%", overflowWrap: "anywhere" }}>
+                      <p role="status">{t("settings.keyPool.removeWarning", { label: key.label })}</p>
+                      <button type="button" disabled={busy} onClick={event => {
+                        restoreRemovalFocus.current = document.activeElement === event.currentTarget;
+                        void remove(key.id);
+                      }}>
+                        {t("settings.keyPool.confirmRemove")}
+                      </button>
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>
@@ -1184,11 +1398,15 @@ function KeyPoolPanel({ controller, gateway }: { controller: SessionController |
               className="integration-key-field key-pool-label"
               type="text"
               value={label}
-              maxLength={KEY_POOL_LABEL_MAX_BYTES}
               placeholder={t("settings.keyPool.labelPlaceholder")}
               aria-label={t("settings.keyPool.labelField")}
               aria-invalid={labelTooLong}
-              onChange={(event) => setLabel(event.target.value)}
+              aria-describedby={labelErrorId}
+              onChange={(event) => {
+                edits.current.label++;
+                setAddError(null);
+                setLabel(event.target.value);
+              }}
             />
             <input
               className="integration-key-field"
@@ -1197,31 +1415,50 @@ function KeyPoolPanel({ controller, gateway }: { controller: SessionController |
               autoComplete="off"
               spellCheck={false}
               aria-label={t("settings.keyPool.apiKey")}
+              ref={keyInput}
+              aria-invalid={invalidKey || undefined}
+              aria-describedby={invalidKey ? keyId + "-key-error" : addError && !addError.previous ? keyId + "-add-error" : undefined}
               placeholder={t("settings.keyPool.placeholder")}
-              onChange={(event) => setApiKey(event.target.value)}
+              onChange={(event) => {
+                edits.current.key++;
+                setAddError(null);
+                setApiKey(event.target.value);
+              }}
+              onBlur={() => { if (apiKey && keyIssue) setKeyAttempted(true); }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && !labelTooLong && apiKey.trim().length >= 8) void add();
+                if (event.key === "Enter" && !event.repeat && !event.nativeEvent.isComposing && !labelTooLong) void add();
               }}
             />
             <button
               type="button"
               className="primary"
-              disabled={busy || labelTooLong || apiKey.trim().length < 8}
-              onClick={() => void add()}
+              disabled={busy || labelTooLong || !!keyIssue}
+              onClick={event => {
+                if (document.activeElement === event.currentTarget) keyInput.current?.focus();
+                void add();
+              }}
             >
               {t("settings.keyPool.add")}
             </button>
           </div>
-          {/* maxLength는 글자 수라 한글 별명(글자당 3바이트)은 바이트 상한을 먼저 넘는다. */}
+          {operation === "add" && <p role="status">{t("settings.zai.saving")}</p>}
+          {invalidKey && <p id={keyId + "-key-error"} className="setting-error" role="alert">{t(keyIssue)}</p>}
+          {addError && <p id={keyId + "-add-error"} className="setting-error" role="alert">
+            {addError.previous
+              ? <>{t("settings.keyPool.previousAddFailed")} {addError.message}</>
+              : t("settings.usage.error", { message: addError.message })}
+          </p>}
+          {/* maxLength로 별명을 조용히 자르지 않고 입력 전체의 UTF-8 바이트 수를 검사한다. */}
           {labelTooLong ? (
-            <p className="setting-error">{t("settings.keyPool.labelTooLong", { max: KEY_POOL_LABEL_MAX_BYTES })}</p>
+            <p id={labelErrorId} className="setting-error" role="alert">{t("settings.keyPool.labelTooLong", { max: KEY_POOL_LABEL_MAX_BYTES })}</p>
           ) : null}
           <label className="zai-route-model" htmlFor={keyId}>
             <span>{t("settings.keyPool.strategy")}</span>
             <select
               id={keyId}
               className="setting-select"
-              value={strategy}
+              value={strategyDraft?.value ?? strategy}
+              aria-describedby={strategyDraft?.error !== undefined ? keyId + "-strategy-error" : undefined}
               disabled={busy || !controller || !poolLive}
               onChange={(event) => void changeStrategy(event.target.value as GatewayPoolStrategy)}
             >
@@ -1229,11 +1466,23 @@ function KeyPoolPanel({ controller, gateway }: { controller: SessionController |
               <option value="fill_first">{t("settings.keyPool.strategy.fillFirst")}</option>
             </select>
           </label>
+          {strategyDraft?.error !== undefined && <>
+            <p id={keyId + "-strategy-error"} className="setting-error" role="alert">
+              {t("settings.keyPool.strategy.failed", {
+                message: strategyDraft.error,
+                current: t(strategy === "round_robin" ? "settings.keyPool.strategy.roundRobin" : "settings.keyPool.strategy.fillFirst"),
+              })}
+            </p>
+            <button type="button" disabled={busy || !controller || !poolLive}
+              onClick={() => void changeStrategy(strategyDraft.value)}>
+              {t("settings.keyPool.strategy.retry")}
+            </button>
+          </>}
           <p className="muted">{t("settings.keyPool.strategy.note")}</p>
           <p className="muted">{t("settings.keyPool.security")}</p>
         </>
       )}
-      {error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
+      {error && !failedRemoval ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}
     </section>
   );
 }

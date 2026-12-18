@@ -6893,7 +6893,7 @@ var WebglRenderer = class extends Disposable {
     }
   }
   _updateCursorBlink() {
-    if (this._coreService.decPrivateModes.cursorBlink ?? this._terminal.options.cursorBlink) {
+    if (this._terminal.options.cursorBlink && this._coreService.decPrivateModes.cursorBlink !== false) {
       this._cursorBlinkStateManager.value = new CursorBlinkStateManager(() => {
         this._requestRedrawCursor();
       }, this._coreBrowserService);
@@ -6967,7 +6967,6 @@ var WebglRenderer = class extends Disposable {
             lastCharX = range[1] - 1;
           }
         }
-        chars = cell.getChars();
         code = cell.getCode();
         i = (y * terminal.cols + x) * RENDER_MODEL_INDICIES_PER_CELL;
         this._cellColorResolver.resolve(cell, x, row, this.dimensions.device.cell.width);
@@ -6995,6 +6994,7 @@ var WebglRenderer = class extends Disposable {
           continue;
         }
         modelUpdated = true;
+        chars = cell.getChars();
         if (chars.length > 1) {
           code |= COMBINED_CHAR_BIT_MASK;
         }

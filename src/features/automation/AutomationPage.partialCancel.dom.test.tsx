@@ -191,6 +191,43 @@ afterEach(() => {
 });
 
 describe("일부만 보낸 뒤 멈추기", () => {
+  it("첫 저장 실패 후 복구 기록을 저장하면 다른 탭의 결과 확인도 반영한다", async () => {
+    const h = await open({ loseReply: true });
+    const key = "iyagi.automation.unconfirmed.r-1";
+    const storage = localStorage;
+    let failed = false;
+    vi.stubGlobal("localStorage", new Proxy(storage, {
+      get(target, prop) {
+        if (prop === "setItem") return (name: string, value: string) => {
+          if (name === key && !failed) {
+            failed = true;
+            throw new DOMException("Storage full", "QuotaExceededError");
+          }
+          target.setItem(name, value);
+        };
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }));
+    await h.sendFirstTerminal();
+    expect(failed).toBe(true);
+    const request = h.automationUpdate.mock.calls[0][0].request_id!;
+    expect(localStorage.getItem(key)).toBe(request);
+    await h.press(t("automation.list.pause"));
+    h.daemon.finish("sess-b", "cancelled");
+    await h.refresh();
+    await h.press(t("automation.list.resume"));
+    expect(h.notices()).toContain(t("automation.recovery.unconfirmed"));
+    expect(h.send()?.disabled).toBe(true);
+
+    // 다른 탭에서 결과를 확인하고 안내를 닫으면 이 탭에는 storage 이벤트가 온다.
+    localStorage.removeItem(key);
+    act(() => { window.dispatchEvent(new StorageEvent("storage", { key, oldValue: request, newValue: null })); });
+    expect(h.notices()).not.toContain(t("automation.recovery.unconfirmed"));
+    expect(h.send()?.disabled).toBe(false);
+    expect(h.actions()).toEqual(["fire_now", "pause", "resume"]);
+  });
+
   it("보낸 터미널은 입력 완료로, 쓰기 중이던 터미널은 취소 중 → 취소됨(입력 없음)으로 보이고 그동안 전체 실행을 막는다", async () => {
     const h = await open();
     await h.sendFirstTerminal();

@@ -2,7 +2,7 @@
 //! cache, and the channel fan-out toward the frontend.
 //!
 //! Lifecycle (`02-runner.md` §1): resolve data dir → spawn daemon if its
-//! runtime files are missing → poll endpoint/token (100 ms, ≤ 10 s) →
+//! runtime files are missing → poll endpoint/token (20 ms initially, then 100 ms, ≤ 10 s) →
 //! connect + hello (control) → `bridge_open_data` consumes the single-use
 //! `data_token` (TTL 5 s, `01-contracts.md` §3).
 
@@ -1280,6 +1280,73 @@ mod tests {
         .await
         .expect("shell output must reach the frontend channel");
         state.inner.lock().await.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_check_preserves_existing_control_without_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NoSpawn;
+        impl DaemonSpawner for NoSpawn {
+            fn spawn_detached(
+                &self,
+                _: &std::path::Path,
+                _: &std::path::Path,
+            ) -> std::io::Result<()> {
+                panic!("version checks must not start a replacement daemon");
+            }
+        }
+
+        let app = crate::bridge::connection::app_build_version();
+        for (output, running, outdated) in [
+            ("warning only", app.as_str(), false),
+            ("warning only", "0.1.0 (old)", true),
+            ("iyagi-termd 99.0.0 (new)", app.as_str(), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("runtime")).unwrap();
+            std::fs::write(endpoint_file(dir.path()), "fake://existing").unwrap();
+            std::fs::write(token_file(dir.path()), "fake-token").unwrap();
+            let binary = dir.path().join("iyagi-termd");
+            std::fs::write(&binary, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let transport = Arc::new(FakeTransport::default());
+            let (client, mut daemon) = tokio::io::duplex(16 * 1024);
+            transport.push(client);
+            let state = BridgeState::with_io(
+                transport,
+                Arc::new(NoSpawn),
+                Arc::new(move || Some(binary.clone())),
+            );
+            let mut hello = hello_result();
+            hello["daemon_version"] = json!(running);
+            let peer = tokio::spawn(async move {
+                for (method, result) in [("hello", hello), ("automation.ai.get", json!({}))] {
+                    let request = read_json_frame(&mut daemon).await.unwrap();
+                    assert_eq!(request["method"], method);
+                    write_json_frame(
+                        &mut daemon,
+                        json!({"v": 1, "id": request["id"], "result": result}),
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+            let mut inner = state.inner.lock().await;
+            let data_dir = dir.path().to_str().unwrap();
+            inner.connect(Some(data_dir)).await.unwrap();
+            assert_eq!(inner.daemon_outdated(), outdated);
+            let control = inner.control().unwrap();
+            inner.connect(Some(data_dir)).await.unwrap();
+            assert!(Arc::ptr_eq(&control, &inner.control().unwrap()));
+            control
+                .call("check", "automation.ai.get", json!({}))
+                .await
+                .unwrap();
+            peer.await.unwrap();
+        }
     }
 
     #[tokio::test]

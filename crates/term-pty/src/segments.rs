@@ -434,9 +434,13 @@ impl JournalSet {
         while start > 0 {
             let prev = &self.segments[start - 1];
             let next = &self.segments[start];
+            // Rotation may have written the new header but not its initial
+            // resize yet. The preceding verified segment still holds the tail.
+            let header_only =
+                next.active && next.status == ScanStatus::Ok && next.bytes == HEADER_LEN as u64;
             let contiguous = prev.status == ScanStatus::Ok
                 && prev.last_seq > 0
-                && next.first_seq == prev.last_seq + 1;
+                && (header_only || next.first_seq == prev.last_seq + 1);
             if !contiguous {
                 break;
             }
@@ -451,9 +455,13 @@ impl JournalSet {
         self.usable()[0].first_seq.max(1)
     }
 
-    /// Last verified seq of the active segment.
+    /// Last verified seq across the usable segments.
     pub fn last_seq(&self) -> u64 {
-        self.segments[self.segments.len() - 1].last_seq
+        let last = self.segments[self.segments.len() - 1].last_seq;
+        if last == 0 {
+            return self.usable().iter().rev().nth(1).map_or(0, |s| s.last_seq);
+        }
+        last
     }
 
     /// Scan status of the active segment (closed damage shows up as a

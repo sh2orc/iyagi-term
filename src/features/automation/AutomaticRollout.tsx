@@ -28,7 +28,7 @@ export function DecisionReport({ decision: d, live = false }: { decision: Decisi
   const rate = (n: number, total: number) => total
     ? <>{percent.format(n / total)}<br /><small>({n}/{total})</small></> : "—";
   const limits = d.policy;
-  return <section className="rollout-decision" aria-label={t("automation.auto.title")}>
+  return <section className="rollout-decision" aria-label={`${t("automation.auto.title")} · v${d.candidate.version}`}>
     <p aria-live={live ? "polite" : "off"} aria-atomic="true">
       <strong>{t("automation.auto.title")}</strong> · {t(`automation.auto.reason.${d.reason}`)}
     </p>

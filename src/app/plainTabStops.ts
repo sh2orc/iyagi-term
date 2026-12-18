@@ -12,15 +12,20 @@ const SKIPPED_WITHOUT_TABINDEX = "button, input:is([type=checkbox], [type=radio]
  */
 export function keepTabStops(root: ParentNode | null): () => void {
   if (!root) return () => undefined;
-  const markDescendants = (scope: ParentNode) => {
-    for (const control of scope.querySelectorAll(SKIPPED_WITHOUT_TABINDEX)) {
-      if (!control.hasAttribute("tabindex")) control.setAttribute("tabindex", "0");
-    }
-  };
+  const automatic = new WeakSet<Element>();
   const markControl = (control: Element) => {
-    if (!control.hasAttribute("tabindex") && control.matches(SKIPPED_WITHOUT_TABINDEX)) {
+    const index = control.getAttribute("tabindex");
+    if (index !== "0") automatic.delete(control);
+    if (!control.matches(SKIPPED_WITHOUT_TABINDEX)) {
+      // href가 사라진 링크 등에 직접 부여한 탭 순서만 거둔다.
+      if (automatic.delete(control)) control.removeAttribute("tabindex");
+    } else if (index === null) {
+      automatic.add(control);
       control.setAttribute("tabindex", "0");
     }
+  };
+  const markDescendants = (scope: ParentNode) => {
+    for (const control of scope.querySelectorAll(SKIPPED_WITHOUT_TABINDEX)) markControl(control);
   };
   markDescendants(root);
   // 초기 조회로 일부만 바뀌거나 직접 쓴 tabindex가 다시 관찰돼도 화면 전체를 훑지 않는다.

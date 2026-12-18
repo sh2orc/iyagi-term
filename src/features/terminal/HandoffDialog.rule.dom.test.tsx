@@ -66,6 +66,30 @@ async function open(props: { automationRuleId?: string } = {}) {
 }
 
 describe("HandoffDialog · a terminal an auto-input rule drives", () => {
+  const manual = rule("manual", {
+    spec: { name: "Review", trigger: { kind: "manual_context" }, protected: true, writer: { goal: "review" } },
+    targets: [{ session_id: "s-1", phase: "watching", fires: 0 }],
+  });
+
+  it("does not advertise automatic input for a manual context rule", async () => {
+    useAutomationStore.setState({ rules: [manual] });
+    await open();
+    expect(host.textContent).not.toContain(t("handoff.drivingRule"));
+    expect(withRule()).toBeUndefined();
+  });
+
+  it("still offers the automatic rule when a manual context rule watches the same terminal", async () => {
+    const automatic = rule("auto", {
+      spec: { name: "Loop", trigger: { kind: "idle", quiet_ms: 300_000 }, writer: { goal: "ship" } },
+      targets: [{ session_id: "s-1", phase: "watching", fires: 0 }],
+    });
+    useAutomationStore.setState({ rules: [manual, automatic] });
+    await open();
+    expect(withRule()?.disabled).toBe(false);
+    act(() => withRule()!.click());
+    expect(useWorkbenchStore.getState().modal).toEqual({ kind: "handoff", source, automationRuleId: "auto" });
+  });
+
   it("says the one-shot launch leaves the rule behind and opens the rule’s own switch", async () => {
     useAutomationStore.setState({ rules: [rule("rule-1", { spec: { name: "Kimi loop", writer: { goal: "ship" } } })] });
     await open();

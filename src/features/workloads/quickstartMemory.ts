@@ -19,7 +19,9 @@ export function getLastQuickstart(): string | null {
 
 export function rememberQuickstart(program: string): void {
   try {
-    if (program.length > 0 && program.length <= MAX_LEN) localStorage.setItem(KEY, program);
+    // 새 경로를 저장할 수 없으면 이전 CLI를 우선하지 않고 기본 순서로 돌아간다.
+    if (program.length > MAX_LEN) localStorage.removeItem(KEY);
+    else if (program.length > 0) localStorage.setItem(KEY, program);
   } catch {
     // 저장 실패는 정렬 순서 기본값으로 충분하다.
   }

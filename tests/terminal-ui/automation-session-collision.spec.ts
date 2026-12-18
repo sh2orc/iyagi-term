@@ -84,7 +84,7 @@ test("AI 규칙 생성 응답을 기다리며 다른 세션에 입력하고 돌�
   await expect.poll(() => readLog(page)).toEqual({ typed: { [first]: "manual-A" }, actions: [] });
   await page.locator(".automation-button").click();
   await expect(goal).toHaveValue("빌드 결과 검토");
-  await expect(page.locator(".automation-ai")).toContainText("fake · localhost:11434");
+  await expect(page.locator(".automation-ai")).toContainText("fake · http://localhost:11434/v1");
   await expect(create).toBeDisabled();
   await expect(create).toHaveAccessibleDescription(/이 규칙을 만드는 중/);
   await page.locator(".automation-form").evaluate(form => (form as HTMLFormElement).requestSubmit());

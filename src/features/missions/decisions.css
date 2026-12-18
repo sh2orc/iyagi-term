@@ -126,6 +126,13 @@
   border-top: 1px solid color-mix(in srgb, var(--warn) 30%, var(--border));
 }
 
+/* 낮은 창에서는 여러 줄의 선택지가 질문을 덮지 않도록 함께 스크롤한다. */
+@media (max-height: 640px) {
+  .mission-decision[data-decision-kind="product"] .mission-decision-footer {
+    position: static;
+  }
+}
+
 .mission-decision-footer .mission-decision-options {
   align-items: flex-start;
 }
@@ -213,6 +220,11 @@
   box-sizing: border-box;
 }
 
+:root:not([data-theme="light"]) .mission-decision-text textarea::placeholder {
+  color: color-mix(in srgb, var(--fg-muted) 80%, var(--fg));
+  opacity: 1;
+}
+
 .mission-decision .mission-inline-confirm,
 .mission-task-actions .mission-reassign-picker {
   position: static;
@@ -280,7 +292,8 @@
   gap: 2px 8px;
 }
 
-.mission-limits-row label {
+.mission-limits-row label,
+.mission-limits-time {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -294,6 +307,19 @@
 
 .mission-limits-row input.mission-limits-cost {
   width: 9em;
+}
+
+@media (max-width: 400px) {
+  /* 좁은 창에서 상단 도구 모음이 가로로 이동해도 한도 창은 화면 안에 둔다. */
+  .mission-limits-popover:has(> .mission-limits-editor) {
+    position: fixed;
+    inset: 15vh 0 auto;
+    margin-inline: auto;
+  }
+
+  .mission-limits-row:has(.mission-limits-cost) {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .mission-limits-usage {

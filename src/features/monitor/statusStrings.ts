@@ -34,6 +34,9 @@ export function queueWaitText(reason: QueueReason | null | undefined, ctx: Queue
     case "WAIT_MEMORY_HEADROOM": {
       const need = ctx.needBytes !== null ? formatGiB(ctx.needBytes) : "—";
       const safe = ctx.safeAvailableBytes !== null ? formatGiB(ctx.safeAvailableBytes) : "—";
+      if (need === safe && ctx.needBytes !== null && ctx.safeAvailableBytes !== null && ctx.needBytes > ctx.safeAvailableBytes) {
+        return t("monitor.queue.memoryShortfall", { need, gap: formatGiB(ctx.needBytes - ctx.safeAvailableBytes) });
+      }
       return t("monitor.queue.memoryHeadroom", { need, safe });
     }
     case "WAIT_TELEMETRY":

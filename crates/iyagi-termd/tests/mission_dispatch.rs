@@ -154,6 +154,62 @@ impl Rig {
 }
 
 #[test]
+fn fleet_list_wire_contract() {
+    use term_contracts::ids::ConnectionId;
+    // MissionFleet.wire.dom.test.tsx replays these RPC results through the UI bridge.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/mission-fleet.json")).unwrap();
+    let rig = Rig::new();
+    rig.seed(MissionState::Running, 1, 64);
+    let conn = ConnectionId::generate();
+    let list = rig
+        .service
+        .handle(
+            &conn,
+            "mission.list",
+            &json!({"cursor": null, "limit": 50, "archived": false}),
+        )
+        .unwrap()
+        .result;
+    let mut snapshot = rig
+        .service
+        .handle(
+            &conn,
+            "mission.snapshot",
+            &json!({"mission_id": list["items"][0]["id"], "snapshot_id": null, "cursor": null}),
+        )
+        .unwrap()
+        .result;
+    // Export the original response order before normalizing the fixture comparison.
+    if std::env::var_os("IYAGI_FLEET_WIRE").is_some() {
+        println!("FLEET_WIRE={}", json!({"list": list, "snapshot": snapshot}));
+    }
+    snapshot["entities"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|entity| entity["kind"] != "mission");
+    // Substitute generated identifiers consistently, preserving cross-entity references.
+    let actual = json!({"list": list, "snapshot": snapshot});
+    let mut expected = fixture.to_string();
+    for pointer in [
+        "/list/items/0/id",
+        "/list/items/0/repository_id",
+        "/list/items/0/goal_ref/id",
+        "/list/items/0/policy/allowed_binding_ids/0",
+        "/snapshot/snapshot_id",
+        "/snapshot/expires_at",
+        "/snapshot/entities/1/value/id",
+    ] {
+        expected = expected.replace(
+            fixture.pointer(pointer).unwrap().as_str().unwrap(),
+            actual.pointer(pointer).unwrap().as_str().unwrap(),
+        );
+    }
+    let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn dispatches_multiple_tasks_with_fresh_revisions_and_complete_model_snapshots() {
     let rig = Rig::new();
     let id = rig.seed(MissionState::Running, 3, 64);
@@ -449,6 +505,67 @@ fn pause_holds_unsent_runs_and_cancel_confirms_them_without_starting() {
         .tasks
         .iter()
         .all(|task| task.state == TaskState::Cancelled && task.active_run_id.is_none()));
+}
+
+#[test]
+fn cancel_is_scoped_to_the_requested_mission_on_a_shared_binding() {
+    let rig = Rig::new();
+    let other = rig.seed(MissionState::Running, 1, 64);
+    let target = rig.seed(MissionState::Running, 1, 64);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
+    for id in [&other, &target] {
+        let mut snapshot = workflow::load_entities(&rig.storage, id).unwrap();
+        let mut run = snapshot.runs.remove(0);
+        run.state = RunState::Running;
+        run.dispatch_state = RunDispatchState::Acknowledged;
+        workflow::commit_upserts(
+            &rig.service,
+            snapshot.mission,
+            "fixture.sent",
+            "sent",
+            MissionEventType::Changed,
+            vec![Entity::Run(Box::new(run))],
+        )
+        .unwrap();
+    }
+    let untouched = rig.storage.mission_snapshot(&other).unwrap().unwrap();
+    let before = workflow::load_entities(&rig.storage, &target).unwrap();
+    let conn = term_contracts::ids::ConnectionId::generate();
+    let mut params = json!({
+        "request_id": Id::generate(), "mission_id": target,
+        "expected_revision": before.mission.revision, "action": "cancel"
+    });
+    let reply = rig
+        .service
+        .handle(&conn, "mission.control", &params)
+        .unwrap();
+    assert_eq!(reply.result["mission_id"], json!(target));
+    assert_eq!(reply.notify.unwrap().0, target);
+    let after = workflow::load_entities(&rig.storage, &target).unwrap();
+    assert_eq!(after.mission.state, MissionState::Stopping);
+    assert_eq!(after.runs[0].state, RunState::Stopping);
+    assert_eq!(after.tasks[0].state, TaskState::Cancelled);
+
+    // Reusing a request ID for a different mission must never replay the first reply.
+    params["mission_id"] = json!(other);
+    assert!(matches!(
+        rig.service.handle(&conn, "mission.control", &params),
+        Err(e) if e.code == term_contracts::mission::MissionErrorCode::RequestConflict
+    ));
+    assert_eq!(
+        rig.storage.mission_snapshot(&other).unwrap().unwrap(),
+        untouched
+    );
+    let cancels: Vec<_> = rig
+        .storage
+        .mission_outbox()
+        .unwrap()
+        .into_iter()
+        .filter(|intent| intent.operation == term_storage::mission::types::OutboxOperation::Cancel)
+        .collect();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].mission_id, target);
+    assert_eq!(cancels[0].run_id.as_ref(), Some(&before.runs[0].id));
 }
 
 #[test]

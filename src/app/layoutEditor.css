@@ -3,6 +3,7 @@
    .layout-drag-* / .layout-drop-* 조각이 그린다. */
 
 .layout-editor-page {
+  container: layout-editor-page / inline-size;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -61,7 +62,7 @@
 .layout-board {
   display: grid;
   flex: 1;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   grid-auto-rows: minmax(240px, auto);
   align-content: start;
   gap: 16px;
@@ -393,11 +394,15 @@
   width: 100%;
   margin-top: 10px;
   padding: 6px 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--fg-muted);
   border-radius: 6px;
   background: var(--bg-elevated);
   color: var(--fg);
   font: inherit;
+}
+
+:root:not([data-theme="light"]) .layout-roster-filter::placeholder {
+  color: var(--fg-muted);
 }
 
 .layout-roster-hint,
@@ -442,6 +447,10 @@
   background: transparent;
 }
 
+.layout-roster-item.unplaced[hidden] {
+  display: none;
+}
+
 .layout-roster-item.unplaced .layout-roster-meta {
   grid-column: 1;
 }
@@ -450,6 +459,14 @@
   grid-column: 2;
   grid-row: 1 / span 2;
   align-self: center;
+}
+
+@container layout-editor-page (600px < width <= 900px) {
+  .layout-roster-open {
+    grid-column: 1 / -1;
+    grid-row: auto;
+    justify-self: start;
+  }
 }
 
 .layout-roster-chip {
@@ -462,6 +479,7 @@
   text-overflow: ellipsis;
 }
 
+.layout-editor-header h1:focus-visible,
 .layout-editor-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -474,8 +492,61 @@
   outline-offset: -2px;
 }
 
-@media (max-width: 900px) {
+@container layout-editor-page (max-width: 900px) {
   .layout-roster {
     width: 240px;
+  }
+}
+
+@container layout-editor-page (max-width: 760px) {
+  .layout-editor-header {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    max-height: 35%;
+    overflow: auto;
+  }
+
+  .layout-editor-actions { flex: 1 1 auto; flex-wrap: wrap; }
+  .layout-editor-actions button { white-space: normal; }
+  .layout-board { padding: 12px; }
+}
+
+/* 낮은 가로 화면에서는 설명 옆에 버튼을 쌓아 보드 높이를 유지한다. */
+@media (max-height: 480px) {
+  /* 설명이 여러 줄이면 정리·복귀 버튼이 머리 영역 아래로 밀리므로 제목 바로 뒤에 둔다. */
+  @container layout-editor-page (width < 440px) {
+    .layout-editor-header > div:first-child { display: contents; }
+    .layout-editor-header h1 { order: -2; }
+    .layout-editor-actions { order: -1; flex-basis: 100%; }
+    .layout-editor-actions button { padding-inline: 6px; }
+    .layout-editor-header p { margin-top: 0; }
+  }
+
+  @container layout-editor-page (440px <= width <= 760px) {
+    .layout-editor-header {
+      flex-wrap: nowrap;
+      padding-block: 6px;
+    }
+    .layout-editor-header p { margin-top: 4px; }
+    .layout-editor-actions {
+      flex: 0 0 auto;
+      flex-direction: column;
+      max-width: 42%;
+    }
+  }
+}
+
+@container layout-editor-page (max-width: 600px) {
+  .layout-editor-body { flex-direction: column; }
+  /* 초점 테두리 4px와 스크롤 반올림 여유를 두고, 순서 버튼까지 카드 안에 담는다. */
+  .layout-board { min-height: 0; scroll-padding-block: 5px; }
+  .layout-group { min-height: min-content; scroll-padding-block: 5px; }
+  .layout-roster {
+    width: 100%;
+    flex: 0 0 35%;
+    min-height: 0;
+    border-left: none;
+    border-top: 1px solid var(--border);
   }
 }

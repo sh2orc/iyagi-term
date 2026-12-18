@@ -129,12 +129,21 @@ test("멈춤 미확인 규칙을 검색 밖에서도 찾아 상태를 확인한 
   await expect(status).toBeFocused();
 });
 
-test("같은 터미널의 실패 원인을 키보드로 펼쳐 보고 규칙별로 재시도한다", async ({ page }) => {
+test("같은 터미널의 실패 원인을 키보드로 펼쳐 보고 규칙별로 재시도한다", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 901, height: 560 });
   await setup(page);
   const card = page.locator(".automation-rule").nth(1);
   const disclosure = card.locator(".automation-failure-detail");
   await card.locator(".automation-rule-toggle").press("Enter");
+  if (browserName === "chromium") {
+    // 처음부터 접혀 있는 details 본문은 Chromium의 실제 설명 계산에서 빠질 수 있다.
+    const session = await page.context().newCDPSession(page);
+    const { nodes } = await session.send("Accessibility.getFullAXTree");
+    await session.detach();
+    const button = nodes.find(node => node.role?.value === "button"
+      && node.name?.value.startsWith("이 터미널만 다시 시도 · 배포 · "));
+    expect(button?.description?.value).toContain(detail);
+  }
   await disclosure.locator("summary").press("Enter");
   await expect(disclosure.locator("p")).toHaveText(detail);
   await expect(disclosure.locator("p")).toBeVisible();

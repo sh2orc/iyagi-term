@@ -84,6 +84,73 @@ function settle(page: Page): Promise<void> {
 }
 
 for (const theme of ["dark", "light"] as const) {
+  test(`본문 바로가기로 상단 탐색을 건너뛰면 본문 둘레에 초점이 보인다 (${theme})`, async ({ page, browserName }) => {
+    await page.addInitScript(value => {
+      localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { theme: value }, version: 0 }));
+    }, theme);
+    await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+    await settle(page);
+    const skip = page.getByRole("link", { name: "본문으로 건너뛰기" });
+    const main = page.locator("#workbench-main");
+    const { area, need } = await ringArea(page, main, async () => {
+      await page.locator('.tab-bar [role="tab"][aria-selected="true"]').focus();
+      await page.keyboard.press(browserName === "webkit" ? "Shift+Alt+Tab" : "Shift+Tab");
+      await expect(skip).toBeFocused();
+      await expect(skip).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Enter");
+    });
+    expect(area).toBeGreaterThanOrEqual(need);
+  });
+
+  test(`모바일 홈 세션을 Tab과 Shift+Tab으로 탐색할 때 초점 링이 카드에 잘리지 않는다 (${theme})`, async ({ page, browserName }) => {
+    await page.addInitScript(value => {
+      localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { theme: value }, version: 0 }));
+    }, theme);
+    const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+    await page.setViewportSize({ width: 320, height: 667 });
+    await page.goto("/");
+    await page.locator(".mobile-host-card button.primary").first().press("Enter");
+    await expect(page.locator(".mobile-input textarea")).toBeEnabled();
+    await page.locator(".mobile-terminal-header button").first().press("Enter");
+    const row = page.locator(".mobile-session-open").first();
+    await expect(row).toBeVisible();
+    await settle(page);
+    const manage = page.locator(".mobile-home > button");
+    const { area, need } = await ringArea(page, row, async () => {
+      await manage.focus();
+      await page.keyboard.press(`Shift+${tab}`);
+    });
+    await page.keyboard.press(tab);
+    await expect(manage).toBeFocused();
+    expect(area).toBeGreaterThanOrEqual(need);
+  });
+
+  test(`창 메뉴와 닫기 사이를 Tab으로 오갈 때 초점 링 위아래가 잘리지 않는다 (${theme})`, async ({ page, browserName }) => {
+    await page.addInitScript(value => {
+      localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { theme: value }, version: 0 }));
+    }, theme);
+    await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+    await settle(page);
+    const menu = page.locator(".pane-menu");
+    const close = page.locator(".pane-close");
+    const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+    for (const [from, to, key] of [[menu, close, tab], [close, menu, "Shift+" + tab]] as const) {
+      const { area, need } = await ringArea(page, to, () => from.press(key));
+      expect.soft(area).toBeGreaterThanOrEqual(need);
+      const clipped = await to.evaluate(button => {
+        const header = button.closest(".pane-header")!;
+        const style = getComputedStyle(button);
+        const edge = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+        const rect = button.getBoundingClientRect();
+        const top = header.getBoundingClientRect().top + header.clientTop;
+        return Math.max(top - rect.top + edge, rect.bottom + edge - top - header.clientHeight);
+      });
+      expect.soft(clipped, key).toBeLessThanOrEqual(0);
+    }
+  });
+
   test(`화살표로 이동한 비활성 탭의 초점 링과 Enter 선택 (${theme})`, async ({ page }) => {
     await page.addInitScript(value => {
       localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { theme: value }, version: 0 }));

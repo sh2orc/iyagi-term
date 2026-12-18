@@ -1,4 +1,5 @@
 .settings-page {
+  container: settings-page / inline-size;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -29,9 +30,11 @@
 .settings-nav {
   width: 230px;
   flex: 0 0 auto;
-  /* 위쪽 결과로 이동할 때 고정된 검색창 아래에 선택한 행을 표시한다. */
-  scroll-padding-top: calc(1lh + 24px);
-  padding: 20px 12px;
+  /* 고정 검색창은 내비게이션 안쪽 여백에서 시작한다. 입력 높이와 행 주변 여유도 확보한다. */
+  --nav-padding: 20px;
+  /* 단추 바깥의 초점 링 5px와 스크롤 위치 반올림 여유를 둔다. */
+  scroll-padding-block: calc(var(--nav-padding) + 1lh + 22px) 6px;
+  padding: var(--nav-padding) 12px;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
   overflow-y: auto;
@@ -50,7 +53,7 @@
 .settings-nav button[aria-current="page"] { background: var(--bg-elevated); border-color: var(--accent); }
 .settings-nav button span { font-weight: 600; }
 .settings-nav small { color: var(--fg-muted); line-height: 1.5; }
-.settings-content { flex: 1; min-width: 0; overflow: auto; padding: 28px 32px; }
+.settings-content { flex: 1; min-width: 0; overflow: auto; scroll-padding-block: 6px; padding: 28px 32px; }
 .settings-panel { max-width: 1000px; }
 .settings-panel[hidden] { display: none; }
 .settings-panel h2 { margin-top: 0; font-size: 17px; }
@@ -58,6 +61,7 @@
 .settings-panel .profile-list-item { flex-wrap: wrap; padding: 12px 0; }
 .settings-panel .profile-list-item code { overflow-wrap: anywhere; }
 .settings-page button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.settings-page .compat-column-tools button:focus-visible { outline-offset: -2px; }
 .settings-panel input, .settings-panel select, .settings-panel textarea { max-width: 100%; }
 .settings-panel input:not([type="radio"]):not([type="checkbox"]),
 .settings-panel select, .settings-panel textarea {
@@ -69,6 +73,10 @@
   font: inherit;
 }
 .settings-panel textarea { width: 100%; min-height: 70px; resize: vertical; }
+
+.settings-panel :is([data-setting-id="language"], [data-setting-id="theme"]) select {
+  border-color: var(--fg-muted);
+}
 
 /* AI 작업 패널만 폼 밀도가 높다(연결·팀·검증을 한 화면에서 만든다). 기본 행보다
    컨트롤을 한 뼘 키워 라벨과 입력이 맞붙어 보이지 않게 한다. 기본 규칙과 같은
@@ -91,9 +99,9 @@
   outline-offset: 1px;
 }
 .settings-panel .enforcement-segment label { flex-direction: row; align-items: center; gap: 6px; }
-@media (max-width: 760px) {
+@container settings-page (max-width: 760px) {
   .settings-header { padding: 16px; gap: 12px; }
-  .settings-nav { width: 165px; padding: 12px 8px; }
+  .settings-nav { width: 165px; --nav-padding: 12px; padding-inline: 8px; }
   .settings-content { padding: 20px 16px; }
 }
 
@@ -108,10 +116,12 @@
   padding: 7px 9px;
   background: var(--bg);
   color: var(--fg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--fg-muted);
   border-radius: 4px;
   font: inherit;
 }
+
+.settings-search::placeholder { color: var(--fg-muted); }
 
 .settings-search-none { padding: 0 4px; }
 
@@ -166,17 +176,26 @@
 
 .setting-select { min-width: 190px; }
 .setting-toggle { display: inline-flex; align-items: center; gap: 7px; }
+@media (any-pointer: coarse) {
+  label.setting-toggle { min-width: 44px; min-height: 44px; }
+}
 .setting-toggle-state { color: var(--fg-muted); min-width: 2.4em; }
 
 .setting-number { display: inline-flex; align-items: center; gap: 10px; }
 .setting-number input[type="range"] { width: 170px; accent-color: var(--accent); }
 .setting-number-input { width: 5em; }
+.setting-number:has(> .setting-error) { flex-wrap: wrap; width: 300px; }
+.setting-number > .setting-error { flex-basis: 100%; margin: 0; }
 .setting-unit { color: var(--fg-muted); }
 
 /* 에이전트별 배경 색조(paneBackground.ts) — 에이전트 이름과 색 고르기를
    가로로 나란히 둔다(stacked 행 안에서 폭 전체를 쓴다). */
 .agent-tint-row { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .agent-tint { display: inline-flex; align-items: center; gap: 6px; }
+@media (any-pointer: coarse) {
+  .agent-tint { min-height: 44px; }
+  .agent-tint-row + .setting-reset { margin-top: 8px; }
+}
 /* 고른 색조가 아니라 실제로 칠해질 배경 — 피커 옆에 붙여 둘을 나란히 본다. */
 .agent-tint-preview {
   width: 22px;
@@ -195,6 +214,12 @@
 }
 
 .setting-error { margin: 8px 0 0; color: var(--danger); }
+
+.settings-panel [data-setting-id="fontFamily"] input.setting-input,
+.settings-panel [data-setting-id="cursorStyle"] select.setting-select,
+.settings-panel [data-setting-id="scrollback"] input.setting-number-input {
+  border-color: var(--fg-muted);
+}
 
 /* 스크롤백 메모리 어림 — 컨트롤 아래 작은 안내(2만 줄 초과는 경고색). */
 .setting-scrollback,
@@ -241,9 +266,44 @@
 .custom-shell-name { font-weight: 600; overflow-wrap: anywhere; }
 .custom-shell-list code { color: var(--fg-muted); overflow-wrap: anywhere; flex: 1; }
 
-@media (max-width: 760px) {
+@container settings-page (max-width: 760px) {
   .setting-row-inline { flex-direction: column; gap: 10px; }
-  .setting-control { width: 100%; }
+  .setting-control { width: 100%; flex-wrap: wrap; }
+  .setting-control > *, .setting-number { min-width: 0; max-width: 100%; }
+  .setting-number { flex-wrap: wrap; }
+}
+
+@container settings-page (max-width: 600px) {
+  .settings-header { flex-wrap: wrap; padding: 10px 12px; gap: 6px; max-height: 30%; overflow: auto; }
+  .settings-layout { flex-direction: column; }
+  .settings-nav {
+    width: 100%;
+    flex: 0 0 35%;
+    min-height: 0;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-content { min-height: 0; padding: 12px; overflow-wrap: anywhere; }
+}
+
+/* 가로로 돌린 작은 화면에서도 고정 검색창 아래에 그룹 한 행이 온전히 보여야 한다. */
+@media (max-height: 480px) {
+  /* 두 열을 놓을 수 없을 때는 검색창도 함께 스크롤해 그룹을 가리지 않는다. */
+  @container settings-page (width < 480px) {
+    .settings-search[aria-expanded="false"] { position: static; }
+    .settings-nav:not(:has(.settings-results)) { scroll-padding-block: 6px; }
+    /* 결과로 자동 스크롤할 때 검색어와 선택한 행이 함께 보일 공간을 확보한다. */
+    .settings-nav:has(.settings-results) { --nav-padding: 4px; }
+    .settings-results button { padding-block: 4px; }
+  }
+  @container settings-page (480px <= width <= 600px) {
+    /* 복귀 버튼이 헤더 아래로 밀리지 않도록 안내문만 줄바꿈한다. */
+    .settings-header { flex-wrap: nowrap; padding-block: 6px; }
+    .settings-header > div { min-width: 0; overflow-wrap: anywhere; }
+    .settings-header p { margin-top: 4px; }
+    .settings-layout { flex-direction: row; }
+    .settings-nav { flex-basis: 165px; border-right: 1px solid var(--border); border-bottom: none; }
+  }
 }
 
 /* 팔레트 키보드 선택(W2) — 마우스 호버와 같은 강조 */
@@ -360,6 +420,10 @@
   align-items: center;
   gap: 8px;
   cursor: pointer;
+}
+
+[data-setting-id="gatewayObservability"] .zai-route-switch {
+  min-height: 44px;
 }
 
 .zai-route-switch input[type="checkbox"] {

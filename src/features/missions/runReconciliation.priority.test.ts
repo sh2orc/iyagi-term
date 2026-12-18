@@ -18,6 +18,17 @@ it("opens an actionable uncertain run before an older supervised one", () => {
   expect(selectFirstRunAwaitingExit({ runs: { supervised: runs.supervised }, execs: { exec: supervised } }, "mission")).toBe("supervised");
 });
 
+it("opens a run awaiting user confirmation before one whose exit was already observed", () => {
+  const observed = run("observed", "exec", "2026-01-01");
+  const actionable = run("actionable", null, "2026-01-02");
+  const exec: ExecRecord = {
+    ...supervised, run_id: observed.id, state: "exited", ended_at: "2026-01-01T01:00:00.000Z", group_identity: null,
+  };
+  const execs = { exec };
+  expect(selectFirstRunAwaitingExit({ runs: { observed, actionable }, execs }, "mission")).toBe(actionable.id);
+  expect(selectFirstRunAwaitingExit({ runs: { observed }, execs }, "mission")).toBe(observed.id);
+});
+
 it("does not treat another mission's exec as supervision of this run", () => {
   const runs = { supervised: run("supervised", "exec", "2026-01-01"), actionable: run("actionable", null, "2026-01-02") };
   expect(selectFirstRunAwaitingExit({ runs, execs: { exec: { ...supervised, mission_id: "other" } } }, "mission")).toBe("supervised");

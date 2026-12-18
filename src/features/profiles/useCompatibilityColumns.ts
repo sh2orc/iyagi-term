@@ -42,9 +42,18 @@ export function useCompatibilityColumns() {
   }, [automatic]);
 
   useEffect(() => {
-    if (row.current?.contains(document.activeElement)) {
-      document.activeElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
+    const reveal = () => {
+      if (!drag.current && row.current?.contains(document.activeElement)) {
+        document.activeElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
+    reveal();
+    // 열 너비가 고정돼도 창을 줄이면 표를 볼 수 있는 영역은 좁아진다.
+    const viewport = row.current?.closest(".compat-table-scroll");
+    if (!viewport) return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(viewport);
+    return () => observer.disconnect();
   }, [committed]);
 
   function commit(next: number[] | null) {
@@ -131,5 +140,5 @@ export function useCompatibilityColumns() {
     row.current?.querySelector<HTMLElement>('[role="separator"]')?.focus();
   }
 
-  return { row, widths, handle, reset, canReset: !!committed, saveFailed };
+  return { row, widths, handle, reset, canReset: !!committed || saveFailed, saveFailed };
 }

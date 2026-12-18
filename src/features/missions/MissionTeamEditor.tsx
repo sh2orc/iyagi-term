@@ -14,17 +14,18 @@
  * - 저장은 mutateWithResync, 오류는 MissionErrorNotice.
  */
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { Binding } from "../../generated/Binding";
 import type { Mission } from "../../generated/Mission";
 import type { Role } from "../../generated/Role";
 import type { RoleBinding } from "../../generated/RoleBinding";
 import { useI18n } from "../../i18n";
 import { bindingSupportsRole } from "./bindingSupport";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { MissionErrorNotice, missionError, StaleActionError, type MissionUiError } from "./errors";
-import { roleLabel } from "./labels";
+import { roleLabel, runtimeNames } from "./labels";
 import { mutateWithResync } from "./mutation";
+import { useMissionUiStore, type TeamEdits } from "./uiStore";
 import { newRequestId } from "./viewUtils";
 import "./decisions.css";
 
@@ -53,7 +54,7 @@ function primaryFor(bindings: RoleBinding[], role: Role): string | null {
   return bindings.find((binding) => binding.role === role)?.primary_binding_id ?? null;
 }
 
-type TeamEdits = Partial<Record<Role, { previous: string | null; value: string | null }>>;
+const EMPTY_EDITS: TeamEdits = {};
 
 function withoutRoles(edits: TeamEdits, roles: Role[]): TeamEdits {
   if (!roles.length) return edits;
@@ -70,7 +71,8 @@ export function requiredTeamRole(mission: Mission, role: Role): boolean {
 
 export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   // 저장 응답이 스토어보다 먼저 오면 다음 편집과 저장은 방금 확정된 배정을 기준으로 한다.
-  const [confirmed, setConfirmed] = useState<Pick<Mission, "id" | "revision" | "policy" | "role_bindings"> | null>(null);
+  const teamSave = useMissionUiStore(s => s.perMission[props.mission.id]?.teamSave);
+  const confirmed = teamSave?.confirmed;
   const withConfirmedTeam = (snapshot: Mission) =>
     confirmed?.id === snapshot.id && BigInt(confirmed.revision) > BigInt(snapshot.revision)
       ? { ...snapshot, ...confirmed }
@@ -78,14 +80,24 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const mission = withConfirmedTeam(props.mission);
   const { t } = useI18n();
   const titleId = useId();
+  const missingRequiredId = useId();
   const [bindings, setBindings] = useState<Binding[] | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [loadError, setLoadError] = useState<MissionUiError | null>(null);
-  const [edits, setEdits] = useState<TeamEdits>({});
-  const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const [error, setError] = useState<MissionUiError | null>(null);
+  const edits = useMissionUiStore(s => s.perMission[mission.id]?.teamEdits ?? EMPTY_EDITS);
+  const setEdits = useCallback((change: (current: TeamEdits) => TeamEdits) => {
+    const store = useMissionUiStore.getState();
+    const current = store.getUi(mission.id).teamEdits ?? EMPTY_EDITS;
+    const next = change(current);
+    if (next !== current) store.patchUi(mission.id, { teamEdits: next });
+  }, [mission.id]);
+  const busy = teamSave?.status === "pending";
+  const saved = teamSave?.status === "saved";
+  const error = teamSave?.error;
   const sectionRef = useRef<HTMLElement>(null);
+  const saveButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const emptyNotice = useRef<HTMLParagraphElement>(null);
   const editable = EDITABLE_STATES.includes(mission.state);
   // 허용 역할 + 이미 배정된 역할(정책과 어긋난 기록도 저장에서 잃지 않는다).
   const roles = ROLE_ORDER.filter(
@@ -102,6 +114,10 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
       setLoadError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
+    const unsubscribe = subscribeMissionClient(() => {
+      alive = false;
+      setLoadAttempt(attempt => attempt + 1);
+    });
     client.bindingList().then(
       (result) => {
         if (alive) setBindings(result.bindings.filter((binding) => binding.enabled));
@@ -115,16 +131,23 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     );
     return () => {
       alive = false;
+      unsubscribe();
     };
-    // 선택지 목록은 편집기를 열거나 조회를 다시 시도할 때 읽는다.
+    // 편집기 진입과 연결 교체, 수동 재시도 때만 선택지를 읽는다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mission.id, loadAttempt]);
 
-  // 메뉴 항목에서 열면 그 항목이 사라져 초점이 문서 맨 앞에 남는다(Esc도 닿지 않았다) — 목록을 읽은 뒤
-  // 첫 칸으로 옮긴다. 사용자가 이미 다른 곳에 둔 초점은 빼앗지 않는다.
+  // 메뉴가 사라져도 조회 중 Esc와 Tab을 받는다. 사용자가 옮긴 초점은 응답 후에도 유지한다.
   useEffect(() => {
-    if (bindings === null || (document.activeElement !== null && document.activeElement !== document.body)) return;
-    sectionRef.current?.querySelector<HTMLElement>("select:not(:disabled), button:not(:disabled)")?.focus();
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== sectionRef.current) return;
+    if (bindings === null) {
+      sectionRef.current?.focus();
+      return;
+    }
+    (emptyNotice.current
+      ?? sectionRef.current?.querySelector<HTMLSelectElement>('select[aria-invalid="true"]:enabled')
+      ?? sectionRef.current?.querySelector<HTMLElement>("select:not(:disabled), button:not(:disabled)"))?.focus();
   }, [bindings]);
 
   // 저장 결과가 스토어에 반영된 역할은 이후의 원격 변경도 그대로 따라간다.
@@ -133,24 +156,47 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
       const applied = ROLE_ORDER.filter((role) => current[role]?.value === primaryFor(mission.role_bindings, role));
       return withoutRoles(current, applied);
     });
-  }, [mission.role_bindings]);
+  }, [mission.role_bindings, setEdits]);
 
   const pickFor = (role: Role) => edits[role] ? edits[role].value : primaryFor(mission.role_bindings, role);
   const dirty = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role));
+  const showSaved = saved && confirmed?.id === mission.id && ROLE_ORDER.every(
+    role => primaryFor(confirmed.role_bindings, role) === primaryFor(mission.role_bindings, role),
+  );
   const missingRequired = roles.filter((role) => requiredTeamRole(mission, role) && !pickFor(role));
+  // 저장 시 선택 역할까지 모든 배정을 보내므로 기존 연결도 사용 가능해야 한다.
+  const missingBindings = roles.filter((role) => {
+    const picked = pickFor(role);
+    return picked && !bindings?.some((binding) => binding.id === picked);
+  });
   const disabled = busy || !editable || bindings === null || loadError !== null;
-  const canSave = !disabled && dirty && missingRequired.length === 0;
+  const canSave = !disabled && dirty && missingRequired.length === 0 && missingBindings.length === 0;
+
+  // 재시도 버튼이 사라지거나 저장 버튼이 비활성화되어 초점을 잃은 경우만 복귀한다.
+  useEffect(() => {
+    if (busy || (document.activeElement !== document.body && document.activeElement !== saveButton.current)) return;
+    if (saved) closeButton.current?.focus();
+    else if (error && canSave) saveButton.current?.focus();
+  }, [busy, saved, error, canSave]);
 
   const save = async () => {
-    if (!canSave) return;
+    const store = useMissionUiStore.getState();
+    if (!canSave || store.getUi(mission.id).teamSave?.status === "pending") return;
+    const fail = (cause: unknown) => store.patchUi(mission.id, {
+      teamSave: { status: "failed", confirmed, error: missionError(t, cause) },
+    });
     const client = getMissionClient();
     if (!client) {
-      setError(missionError(t, new Error(t("missions.sync.noClient"))));
+      fail(new Error(t("missions.sync.noClient")));
       return;
     }
-    setBusy(true);
-    setError(null);
-    setSaved(false);
+    // 저장 중 닫고 다시 편집한 역할은 이전 요청의 응답으로 지우지 않는다.
+    const clearSubmitted = (roles: readonly Role[]) => setEdits(current =>
+      withoutRoles(current, roles.filter(role => edits[role] && current[role] === edits[role])),
+    );
+    const pending = { status: "pending" as const, confirmed };
+    store.patchUi(mission.id, { teamSave: pending });
+    const current = () => store.getUi(mission.id).teamSave === pending;
     try {
       const team = await mutateWithResync(mission.id, async (snapshot) => {
         const latest = withConfirmedTeam(snapshot);
@@ -162,7 +208,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           return primary !== edit.previous && primary !== edit.value;
         });
         if (conflicts.length) {
-          setEdits((current) => withoutRoles(current, conflicts));
+          clearSubmitted(conflicts);
           throw new StaleActionError();
         }
         // 다른 편집자가 방금 등록한 fallback도 현재 연결 목록으로 확인한다.
@@ -196,19 +242,21 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
         });
         return { id: latest.id, revision: result.revision, policy, role_bindings: chosen };
       });
-      setConfirmed(team);
-      setSaved(true);
+      if (!current()) return;
+      store.patchUi(mission.id, { teamSave: { status: "saved", confirmed: team } });
+      // 저장 중에는 입력이 잠긴다. 외부 변경으로 저장한 버전을 건너뛰어도
+      // 확정된 초안이 더 최신 배정을 가리지 않도록 여기서 비운다.
+      clearSubmitted(ROLE_ORDER);
       props.onSaved?.();
     } catch (cause) {
-      setError(missionError(t, cause));
-    } finally {
-      setBusy(false);
+      if (current()) fail(cause);
     }
   };
 
   const roleRow = (role: Role) => {
     const picked = pickFor(role);
-    const known = (bindings ?? []).some((binding) => binding.id === picked);
+    const missing = missingBindings.includes(role);
+    const unassigned = missingRequired.includes(role);
     return (
       // 팀 목록의 할 일 행(단추)과 class를 나누어 쓴다 — 같은 이름이면 손가락 커서·강조 테두리가 붙고 격자가 덮였다.
       <div className="mission-team-editor-row" key={role} data-testid={`team-row-${role}`}>
@@ -217,12 +265,13 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           <select
             value={picked ?? NONE}
             disabled={disabled}
+            aria-invalid={missing || unassigned || undefined}
+            aria-describedby={unassigned ? missingRequiredId : undefined}
             data-testid={`team-pick-${role}`}
             onChange={(event) => {
               const value = event.target.value || null;
               const previous = primaryFor(mission.role_bindings, role);
-              setSaved(false);
-              setError(null);
+              useMissionUiStore.getState().patchUi(mission.id, { teamSave: { status: "editing", confirmed } });
               setEdits((current) => {
                 if (value === previous) return withoutRoles(current, [role]);
                 return { ...current, [role]: { previous, value } };
@@ -236,7 +285,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
             ) : (
               <option value={NONE}>{t("missions.team.unassigned")}</option>
             )}
-            {picked && !known ? (
+            {picked && missing ? (
               <option value={picked}>{t("missions.team.missingBinding")}</option>
             ) : null}
             {(bindings ?? []).map((binding) => {
@@ -245,9 +294,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
               return (
                 <option key={binding.id} value={binding.id} disabled={!supported}>
                   {supported
-                    ? binding.label
-                      ? `${binding.label} · ${binding.model_id}`
-                      : binding.model_id
+                    ? [runtimeNames[binding.runtime], binding.label, binding.model_id].filter(Boolean).join(" · ")
                     : t("missions.team.unsupportedOption", { model: name })}
                 </option>
               );
@@ -264,18 +311,22 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   };
 
   return (
-    <section ref={sectionRef} className="mission-team-editor" aria-labelledby={titleId} data-testid="mission-team-editor">
+    <section ref={sectionRef} tabIndex={-1} className="mission-team-editor" aria-labelledby={titleId} data-testid="mission-team-editor">
       <h4 id={titleId}>{t("missions.team.title")}</h4>
-      <p className="muted">{t("missions.team.applies")}</p>
-      {bindings === null ? <p className="muted">…</p> : loadError === null ? roles.map(roleRow) : null}
+      <p id={`team-applies-${mission.id}`} className="muted">{t("missions.team.applies")}</p>
+      {bindings === null ? (
+        <p className="muted" role="status">{t("missions.detail.reassignLoading")}</p>
+      ) : loadError === null ? roles.map(roleRow) : null}
       {bindings !== null && loadError === null && bindings.length === 0 ? (
-        <p className="muted" data-testid="team-no-bindings">{t("missions.detail.noModel")}</p>
+        <p ref={emptyNotice} className="muted" role="status" tabIndex={-1} data-testid="team-no-bindings">
+          {t("missions.error.reason.bindingsMissing")}
+        </p>
       ) : null}
       {loadError ? <MissionErrorNotice error={{ ...loadError, action: "retry" }}
         onRetry={() => setLoadAttempt((attempt) => attempt + 1)} /> : null}
       {!editable ? <p className="muted" data-testid="team-not-editable">{t("missions.team.notEditable")}</p> : null}
       {missingRequired.length > 0 ? (
-        <p className="mission-area-error" role="alert" data-testid="team-missing-required">
+        <p id={missingRequiredId} className="mission-area-error" role="alert" data-testid="team-missing-required">
           {t("missions.team.missingRequired", { roles: missingRequired.map((role) => roleLabel(t, role)).join(", ") })}
         </p>
       ) : null}
@@ -285,17 +336,21 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           className="primary"
           disabled={!canSave}
           onClick={() => void save()}
+          ref={saveButton}
           data-testid="team-save"
         >
           {t("missions.team.save")}
         </button>
         {props.onClose ? (
-          <button type="button" onClick={props.onClose} data-testid="team-close">
+          <button ref={closeButton} type="button" onClick={props.onClose} data-testid="team-close">
             {t("missions.common.close")}
           </button>
         ) : null}
+        <span role="status" data-testid={showSaved ? "team-saved" : undefined}>
+          {busy ? t("missions.common.saving") : showSaved ? t("missions.team.saved")
+            : dirty ? t("missions.team.unsaved") : null}
+        </span>
       </div>
-      {saved ? <p role="status" data-testid="team-saved">{t("missions.team.saved")}</p> : null}
       {error ? (
         <MissionErrorNotice error={error} onRetry={canSave ? () => void save() : undefined} />
       ) : null}

@@ -110,8 +110,8 @@ export function runNativeMenuCommand(target: NativeMenuTarget, deps: NativeMenuC
     case "command": {
       const { command } = target;
       if (modalOpen && command !== "about" && command !== "quit") return;
-      // 메뉴 갱신 전에 탭이 바뀌었을 수 있다 — 찾을 터미널이 없으면 화면도 바꾸지 않는다.
-      if (command === "find" && !focusedPaneInActiveTab()) return;
+      // 메뉴 갱신 전에 탭이 바뀌었을 수 있다 — 찾기·복사 대상이 없으면 화면도 바꾸지 않는다.
+      if ((command === "find" || command === "copy-selection") && !focusedPaneInActiveTab()) return;
       const run = () => runCommand(command, deps);
       if (TERMINAL_PAGE_COMMANDS.has(command)) runOnTerminalPage(run)();
       else run();

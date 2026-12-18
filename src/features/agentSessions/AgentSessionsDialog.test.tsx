@@ -191,7 +191,7 @@ describe("AgentSessionsDialog 행 동작", () => {
         title: "iyagi",
         program: "/opt/bin/claude",
       },
-      { newPane: true },
+      { newPane: true, hostId: "local" },
     );
     expect(d.close).toHaveBeenCalled();
   });
@@ -240,7 +240,7 @@ describe("AgentSessionsDialog 행 동작", () => {
   it("이동은 기록된 PTY 세션의 pane으로 보낸다", () => {
     const d = deps();
     agentSessionActions(d).focus(record({ active: true, pty_session_id: "s-live" }));
-    expect(d.controller.focusSessionPane).toHaveBeenCalledWith("s-live");
+    expect(d.controller.focusSessionPane).toHaveBeenCalledWith("s-live", "local");
     expect(d.controller.attachSessionAt).not.toHaveBeenCalled();
     expect(d.close).toHaveBeenCalledOnce();
   });

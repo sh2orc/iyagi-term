@@ -1,0 +1,95 @@
+.modal[data-kind="terminal-overview"] {
+  width: 960px;
+  max-width: calc(100vw - 24px);
+  max-height: 86vh;
+  box-sizing: border-box;
+}
+
+.terminal-overview header,
+.terminal-overview-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.terminal-overview h2,
+.terminal-overview h3 {
+  margin: 0;
+  color: var(--fg);
+  font-size: 1.12em;
+}
+
+.terminal-overview output {
+  margin-right: auto;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-overview-phase-summary {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.terminal-overview-tools {
+  margin: 14px 0;
+  flex-wrap: wrap;
+}
+
+.terminal-overview-tools input {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.terminal-overview :is(button, select) {
+  padding: 6px 10px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.terminal-overview button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.terminal-overview button:enabled:hover { border-color: var(--accent); }
+.terminal-overview :focus-visible { outline: 2px solid var(--accent); }
+
+.terminal-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+  gap: 10px;
+}
+
+.terminal-overview article {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.terminal-overview article header { justify-content: space-between; }
+.terminal-overview article b { color: var(--fg); }
+.terminal-overview article button { margin-top: auto; }
+.terminal-overview [data-phase] { white-space: nowrap; }
+.terminal-overview [data-phase]::before { content: "● "; font-size: 0.8em; }
+.terminal-overview [data-phase="live"] { color: var(--ok); }
+.terminal-overview :is([data-phase="failed"], [role="alert"]) { color: var(--danger); }
+.terminal-overview :is([data-phase="starting"], [data-phase="replaying"]) { color: var(--warn); }
+
+@media (max-width: 600px) {
+  .terminal-overview :is(button, input, select) { min-height: 44px; }
+  .terminal-overview select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; background-size: 5px 5px; background-repeat: no-repeat; padding-right: 28px; }
+}

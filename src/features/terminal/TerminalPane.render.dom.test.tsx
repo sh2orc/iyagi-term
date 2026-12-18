@@ -11,9 +11,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
-import type { SessionController } from "./sessionController";
+import { SessionController } from "./sessionController";
+import { TerminalRegistry } from "./registry";
+import { MockDaemonClient } from "../daemon/mockClient";
+import { resetTransportFeedForTests } from "../daemon/transportFeed";
 import { makeLeaf } from "./splitTree";
 import { TerminalPane } from "./TerminalPane";
+import { markDropTarget } from "./dropPaste";
 
 const probe = vi.hoisted(() => ({ renders: 0 }));
 // TerminalView는 TerminalPane의 자식이라 머리글이 그려질 때마다 함께 그려진다 — 머리글 렌더 수.
@@ -78,6 +82,31 @@ const setTitle = (title: string): void => {
   act(() => { useWorkbenchStore.getState().paneTerminalTitle("a", title); });
 };
 
+it("파일을 끄는 동안 로컬 창이 읽기 전용이면 강조하지 않고 입력 권한이 돌아오면 다시 강조한다", () => {
+  const target = host!.querySelector(".terminal-pane")!;
+  for (const readOnly of [false, true, false]) {
+    act(() => { useWorkbenchStore.setState({ panes: { a: { ...pane("local"), readOnly } } }); });
+    markDropTarget("a", document);
+    expect(target.classList.contains("drop-target")).toBe(!readOnly);
+  }
+});
+
+it("파일을 로컬 창에서 원격 창으로 끌면 이전 강조를 지우고 원격 창은 강조하지 않는다", () => {
+  act(() => {
+    useWorkbenchStore.setState({ panes: {
+      a: pane("local"),
+      b: { ...pane("remote"), leafId: "b", viewId: "view-b", sessionId: "sess-b", hostId: "remote" },
+    } });
+    root!.render(<ControllerContext.Provider value={{} as SessionController}>
+      <TerminalPane leafId="a" /><TerminalPane leafId="b" />
+    </ControllerContext.Provider>);
+  });
+  markDropTarget("a", document);
+  expect(host!.querySelector(".drop-target")?.getAttribute("data-leaf-id")).toBe("a");
+  markDropTarget("b", document);
+  expect(host!.querySelectorAll(".drop-target")).toHaveLength(0);
+});
+
 it("여러 창의 닫기 버튼이 각 제목을 현재 언어로 알리고 제목 변경을 반영한다", () => {
   const previousLanguage = useI18nStore.getState().language;
   try {
@@ -102,7 +131,7 @@ it("여러 창의 닫기 버튼이 각 제목을 현재 언어로 알리고 제�
   }
 });
 
-it("한도에 걸린 터미널을 우클릭하면 당시의 대화를 대상으로 AI 전환 창을 연다", () => {
+it("한도에 걸린 터미널을 우클릭하면 당시의 대화를 대상으로 AI 전환 창을 연다", async () => {
   const controller = {
     paneMouseTrackingActive: () => true, paneHoveredLink: () => null, clearInterventionBadge: vi.fn(),
     paneHasSelection: () => false, paneFontSize: () => 13, focusPaneTerminal: vi.fn(),
@@ -118,6 +147,7 @@ it("한도에 걸린 터미널을 우클릭하면 당시의 대화를 대상으�
   act(() => {
     host!.querySelector(".terminal-pane")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 }));
   });
+  await act(async () => vi.dynamicImportSettled());
   const first = document.querySelector<HTMLButtonElement>(".context-menu-item")!;
   expect(first.dataset.id).toBe("handoff");
   expect(useWorkbenchStore.getState().modal).toBeNull();
@@ -228,6 +258,67 @@ it("초점 pane이 실패·종료되면 첫 단추(다시 시도)로 초점을 �
   elsewhere.remove();
 });
 
+it("읽기 전용 원격 세션이 종료되면 입력 가져오기 대신 종료 사유와 다시 시작을 보인다", () => {
+  act(() => useWorkbenchStore.setState(s => ({ panes: { a: {
+    ...s.panes.a, hostId: "remote", readOnly: true, ownerViewId: "phone",
+  } } })));
+  expect(host!.querySelector(".pane-owner button")?.textContent).toBe(t("hosts.takeControl"));
+
+  act(() => {
+    const store = useWorkbenchStore.getState();
+    store.panePhase("a", "exited");
+    store.paneExit("a", { reason: "process_exit", code: 1, detail: null });
+  });
+  expect(host!.querySelector(".pane-owner")).toBeNull();
+  expect(host!.querySelector(".pane-exit-reason")?.textContent).toBe(t("monitor.exit.processExit", { code: 1 }));
+  expect(host!.querySelector(".pane-overlay-exited button")?.textContent).toBe(t("terminal.overlay.restart"));
+});
+
+it("로컬 연결 상태 조회 중 재시도 버튼을 누르면 대기 시간 없이 한 번 재접속한다", async () => {
+  vi.useFakeTimers();
+  const status = { controlAlive: false, dataAlive: false, generation: 1, daemonOutdated: false };
+  const transportStatus = vi.fn(async () => status);
+  const reconnectTransport = vi.fn(async () => { throw new Error("offline"); });
+  const client = Object.assign(new MockDaemonClient({ resourceIntervalMs: 0 }), { transportStatus, reconnectTransport });
+  const registry = new TerminalRegistry({ createTerminal: () => { throw new Error("unexpected new view"); } });
+  const controller = new SessionController({ client, registry, platform: "darwin" });
+  const state = controller as unknown as {
+    sessionIndex: Map<string, { leafId: string; viewId: string }>;
+    pipelines: Map<string, unknown>;
+    checkTransport(): Promise<void>;
+  };
+  state.sessionIndex.set("sess-a", { leafId: "a", viewId: "view-a" });
+  state.pipelines.set("view-a", { holdInputUntilAttach() {} });
+  try {
+    act(() => root!.render(
+      <ControllerContext.Provider value={controller}><TerminalPane leafId="a" /></ControllerContext.Provider>,
+    ));
+    for (const delay of [0, 2000, 4000, 8000, 16000, 32000]) {
+      vi.setSystemTime(Date.now() + delay);
+      await act(async () => { await state.checkTransport(); });
+    }
+    expect(reconnectTransport).toHaveBeenCalledTimes(6);
+    const retry = () => [...host!.querySelectorAll<HTMLButtonElement>('[role="alert"] button')]
+      .find(button => button.textContent === t("terminal.overlay.retry"));
+    expect(retry()?.disabled).toBe(false);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    transportStatus.mockImplementationOnce(async () => { await pending; return status; });
+    const check = state.checkTransport();
+    act(() => retry()!.click());
+    expect(retry()).toBeUndefined();
+    await act(async () => { release(); await check; });
+    expect(transportStatus).toHaveBeenCalledTimes(7);
+    expect(reconnectTransport).toHaveBeenCalledTimes(7);
+    expect(retry()?.disabled).toBe(false);
+  } finally {
+    state.pipelines.clear();
+    controller.dispose();
+    client.dispose();
+    resetTransportFeedForTests();
+  }
+});
+
 it("자원 예약 결과가 불확실하면 재시도 대신 호스트 확인을 안내하고 닫기에 초점을 둔다", () => {
   act(() => useWorkbenchStore.setState(s => ({ panes: { a: {
     ...s.panes.a, sessionId: null, workloadId: null, reservedPlacement: true,
@@ -240,4 +331,30 @@ it("자원 예약 결과가 불확실하면 재시도 대신 호스트 확인을
   expect(close.textContent).toBe(t("terminal.overlay.close"));
   expect(document.activeElement).toBe(close);
   expect(close.getAttribute("aria-describedby")).toBe(overlay.querySelector("p")!.id);
+});
+
+it("창 메뉴가 닫혀 있으면 제목 스피너 갱신마다 탭을 순회하지 않는다", () => {
+  const controller = { clearInterventionBadge: vi.fn() } as unknown as SessionController;
+  let reads = 0;
+  const tabs = Array.from({ length: 10 }, (_, index) => ({
+    get kind(): "terminal" { reads++; return "terminal"; },
+    id: `tab-${10 - index}`,
+    title: "work",
+    root: makeLeaf(index === 9 ? "a" : `other-${index}`, `view-${index}`),
+  }));
+  act(() => {
+    useWorkbenchStore.setState({ tabs });
+    root!.render(<ControllerContext.Provider value={controller}><TerminalPane leafId="a" /></ControllerContext.Provider>);
+  });
+  reads = 0;
+  for (let i = 0; i < 10; i++) setTitle(`${i % 2 ? FRAME_A : FRAME_B} ${TASK}`);
+  expect.soft(reads).toBe(0);
+
+  act(() => host!.querySelector<HTMLButtonElement>(".pane-menu")!.click());
+  const item = (label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+    .find(button => button.textContent === label)!;
+  expect(item(t("app.paneMenu.detach")).disabled).toBe(true);
+  expect(item(t("app.paneMenu.moveTo")).disabled).toBe(false);
+  act(() => useWorkbenchStore.setState({ tabs: [tabs[9]] }));
+  expect(item(t("app.paneMenu.moveTo")).disabled).toBe(true);
 });

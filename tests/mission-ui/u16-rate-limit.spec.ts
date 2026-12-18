@@ -25,6 +25,17 @@ async function openRateLimitDetail(page: Page, layout: "700" | "zoom200", height
   return notice;
 }
 
+test("대기 안내의 모델 변경 버튼에 키보드로 돌아오면 한도와 해제 시각을 함께 안내한다", async ({ page }) => {
+  const notice = await openRateLimitDetail(page, "700");
+  const change = notice.getByRole("button", { name: "모델 변경", exact: true });
+  await notice.locator("summary").focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(change).toBeFocused();
+  await expect(change).toHaveAccessibleDescription(await notice.getByTestId("rate-limit-notice-line").innerText());
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("reassign-picker")).toBeVisible();
+});
+
 test("200% 확대에서 키보드로 자세히를 펼치면 초점과 설명이 함께 보이고 다시 접을 수 있다", async ({ page }) => {
   const notice = await openRateLimitDetail(page, "zoom200", 720);
   const details = notice.locator("details");

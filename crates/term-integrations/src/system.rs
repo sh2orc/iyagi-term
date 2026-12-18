@@ -62,7 +62,7 @@ pub fn hide_console_std(command: &mut std::process::Command) -> &mut std::proces
 pub struct CliCandidate {
     /// Absolute executable path as discovered.
     pub program: String,
-    /// `codex` | `claude` | `opencode` | `kimi` | `mcode` (only these five are scanned).
+    /// `codex` | `claude` | `opencode` | `kimi` | `mcode` | `gemini` (only these six are scanned).
     pub kind: &'static str,
     /// Symlink-resolved canonical target (verbatim `\\?\` prefix stripped).
     pub resolved_target: Option<String>,
@@ -289,12 +289,13 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(value.to_string())
 }
 
-const CLI_NAMES: [(&str, &str); 5] = [
+const CLI_NAMES: [(&str, &str); 6] = [
     ("codex", "codex"),
     ("claude", "claude"),
     ("opencode", "opencode"),
     ("kimi", "kimi"),
     ("mcode", "mcode"),
+    ("gemini", "gemini"),
 ];
 
 /// Windows lookup order: a real `.exe`, then the `cmd.exe`-runnable shims,
@@ -316,9 +317,21 @@ pub fn scan_clis() -> Vec<CliCandidate> {
 
 /// Scan the supplied installation directories, in order, without running any CLI.
 pub fn scan_clis_in_dirs(dirs: &[PathBuf]) -> Vec<CliCandidate> {
+    scan_clis_with(dirs, is_program_file)
+}
+
+fn scan_clis_with(
+    dirs: &[PathBuf],
+    mut is_program_file: impl FnMut(&Path) -> bool,
+) -> Vec<CliCandidate> {
+    let mut seen_dirs = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for dir in dirs.iter().filter(|p| p.is_absolute()) {
+        // PATH and the default install directories often overlap.
+        if !seen_dirs.insert(dir.as_os_str()) {
+            continue;
+        }
         for (name, kind) in CLI_NAMES {
             for suffix in EXE_SUFFIXES {
                 let file = dir.join(format!("{name}{suffix}"));
@@ -690,7 +703,14 @@ fn unix_user_install_dirs(home: &Path) -> Vec<PathBuf> {
         home.join(".npm-global/bin"),
         home.join(".local/share/pnpm"),
     ];
-    dirs.extend(versioned_bin_dirs(&home.join(".nvm/versions/node"), "bin"));
+    dirs.extend(node_manager_bin_dirs(home));
+    dirs
+}
+
+/// Node version managers install global CLI launchers beside each Node version.
+#[cfg(not(windows))]
+pub fn node_manager_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = versioned_bin_dirs(&home.join(".nvm/versions/node"), "bin");
     dirs.extend(versioned_bin_dirs(
         &home.join(".local/share/fnm/node-versions"),
         "installation/bin",
@@ -942,6 +962,22 @@ mod tests {
         // still loses to nothing — but never to a later dir's `.exe`).
         let found = locate_in_dirs("node", &dirs, |p| p == in_first || p == in_second);
         assert_eq!(found.as_deref(), Some(in_first.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn cli_discovery_probes_overlapping_install_dirs_only_once_in_path_order() {
+        let first = std::env::temp_dir().join("first");
+        let second = std::env::temp_dir().join("second");
+        let dirs = [first.clone(), second.clone(), first.clone(), second.clone()];
+        let mut probes = Vec::new();
+        scan_clis_with(&dirs, |file| {
+            probes.push(file.parent().unwrap().to_owned());
+            false
+        });
+        let per_dir = CLI_NAMES.len() * EXE_SUFFIXES.len();
+        assert_eq!(probes.len(), 2 * per_dir);
+        assert_eq!(probes[..per_dir], vec![first; per_dir]);
+        assert_eq!(probes[per_dir..], vec![second; per_dir]);
     }
 
     #[cfg(unix)]

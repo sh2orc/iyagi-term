@@ -49,10 +49,12 @@ export function watchRendererRecovery(recover: () => void, source: VisibilitySou
       return;
     }
     const hiddenFor = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+    // 잠자기 후 첫 타이머보다 숨김 이벤트가 먼저 오면 복귀 시 그 공백도 확인한다.
+    const missedWake = hiddenAt !== null && hiddenAt - lastTick >= WAKE_GAP_MS;
     hiddenAt = null;
     // 숨은 동안 늦춰진 타이머가 돌아온 뒤 잠자기로 한 번 더 세지 않게 한다.
     lastTick = Date.now();
-    if (hiddenFor >= HIDDEN_RECOVERY_MS) recover();
+    if (missedWake || hiddenFor >= HIDDEN_RECOVERY_MS) recover();
     startTimer();
   };
 

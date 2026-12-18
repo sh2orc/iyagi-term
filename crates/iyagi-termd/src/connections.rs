@@ -1,6 +1,7 @@
 //! Daemon-owned, immutable provider connections. Only opaque refs and public
 //! endpoint metadata leave this module. API keys are provisioned locally on
-//! stdin into the OS credential store, never through the mission RPC.
+//! stdin, never through the mission RPC. Headless Linux can use encrypted
+//! local storage when the OS credential store is unavailable.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -206,6 +207,22 @@ impl OsCredentialStore {
         })
     }
     fn entry(&self, account: &str) -> io::Result<keyring::v1::Entry> {
+        // Entry::new collapses even a D-Bus access denial into NoDefaultStore.
+        #[cfg(target_os = "linux")]
+        if let Err(error) = keyring::v1::Entry::store_status() {
+            let failure = linux_initialization_failure(error);
+            tracing::warn!(
+                failure = failure.reason_code(),
+                "OS credential store initialization failed"
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                CredentialError {
+                    failure,
+                    os_status: None,
+                },
+            ));
+        }
         keyring::v1::Entry::new(&self.service, account).map_err(|error| store_error("open", &error))
     }
 }
@@ -236,6 +253,76 @@ struct StoredCredential {
     key: Zeroizing<String>,
 }
 
+// Each connection gets a fresh immutable ID. A key is written once, to one
+// backend only. Never bypass a locked store or an explicit access denial.
+#[cfg(any(target_os = "linux", test))]
+struct LinuxConnectionCredentials {
+    primary: Arc<dyn CredentialStore>,
+    data_root: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxConnectionCredentials {
+    fn unavailable(error: &io::Error) -> bool {
+        credential_failure(error).is_some_and(|e| e.failure == CredentialFailure::Unavailable)
+    }
+
+    fn local(&self, account: &str) -> io::Result<term_secrets::LocalSecretStore> {
+        let id = credential_id(account)?;
+        let uuid =
+            uuid::Uuid::parse_str(id.as_str()).map_err(|_| invalid("invalid connection id"))?;
+        Ok(term_secrets::LocalSecretStore::mission_connection(
+            &self.data_root,
+            uuid,
+        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CredentialStore for LinuxConnectionCredentials {
+    fn put(&self, account: &str, value: &str) -> io::Result<()> {
+        match self.primary.put(account, value) {
+            Err(error) if Self::unavailable(&error) => {
+                self.local(account)?.write(value).map_err(io::Error::other)
+            }
+            result => result,
+        }
+    }
+
+    fn get(&self, account: &str) -> io::Result<Zeroizing<String>> {
+        let error = match self.primary.get(account) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if !matches!(
+            credential_failure(&error).map(|e| e.failure),
+            Some(CredentialFailure::Unavailable | CredentialFailure::Missing)
+        ) {
+            return Err(error);
+        }
+        self.local(account)?
+            .read_zeroizing()
+            .map_err(io::Error::other)?
+            .ok_or(error)
+    }
+
+    fn delete(&self, account: &str) -> io::Result<()> {
+        let local = self.local(account)?;
+        let unavailable = match self.primary.delete(account) {
+            Ok(()) => return local.remove().map_err(io::Error::other),
+            Err(error) if Self::unavailable(&error) => error,
+            Err(error) => return Err(error),
+        };
+        // A missing OS entry counts as success in OsCredentialStore. When
+        // offline, only confirm revocation if we actually removed a local key.
+        if local.remove_if_present().map_err(io::Error::other)? {
+            Ok(())
+        } else {
+            Err(unavailable)
+        }
+    }
+}
+
 pub struct ConnectionStore {
     root: PathBuf,
     credentials: Arc<dyn CredentialStore>,
@@ -245,6 +332,11 @@ impl ConnectionStore {
         let root = data_root.join("config/connections");
         private_directory(&root)?;
         let credentials = Arc::new(OsCredentialStore::for_directory(&root)?);
+        #[cfg(target_os = "linux")]
+        let credentials = Arc::new(LinuxConnectionCredentials {
+            primary: credentials,
+            data_root: data_root.to_owned(),
+        });
         Ok(Self::with_credentials(root, credentials))
     }
     pub fn with_credentials(root: PathBuf, credentials: Arc<dyn CredentialStore>) -> Self {
@@ -587,6 +679,44 @@ pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "linux")]
+fn linux_initialization_failure(error: &keyring::v1::Error) -> CredentialFailure {
+    use secret_service::Error as ServiceError;
+    use zbus::DBusError;
+    use CredentialFailure::{Denied, Failed, Locked, Unavailable};
+
+    let keyring::v1::Error::PlatformFailure(cause) = error else {
+        return classify(error).0;
+    };
+    // Match protocol identifiers, never localized diagnostics or secret data.
+    let bus_failure = |name: &str| match name {
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+        | "org.freedesktop.DBus.Error.NameHasNoOwner" => Unavailable,
+        "org.freedesktop.DBus.Error.AccessDenied" | "org.freedesktop.DBus.Error.AuthFailed" => {
+            Denied
+        }
+        "org.freedesktop.Secret.Error.IsLocked" => Locked,
+        _ => Failed,
+    };
+    match cause.downcast_ref::<ServiceError>() {
+        Some(ServiceError::Unavailable) => Unavailable,
+        Some(ServiceError::Locked) => Locked,
+        Some(ServiceError::Prompt) => Denied,
+        Some(ServiceError::Zbus(
+            zbus::Error::InputOutput(err) | zbus::Error::Connection(err, _),
+        )) => match err.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Unavailable,
+            io::ErrorKind::PermissionDenied => Denied,
+            _ if err.raw_os_error() == Some(libc::ENOTSOCK) => Unavailable,
+            _ => Failed,
+        },
+        Some(ServiceError::Zbus(zbus::Error::MethodError(name, ..))) => bus_failure(name.as_str()),
+        Some(ServiceError::Zbus(zbus::Error::FDO(err))) => bus_failure(err.name().as_str()),
+        Some(ServiceError::ZbusFdo(err)) => bus_failure(err.name().as_str()),
+        _ => Failed,
+    }
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -740,6 +870,117 @@ pub fn run_cli(root: &Path, command: ConnectionCommand) -> i32 {
 mod credential_failure_tests {
     use super::*;
     use keyring::v1::Error as StoreError;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_initialization_only_falls_back_for_an_absent_service() {
+        use secret_service::Error as ServiceError;
+        use zbus::fdo::Error as BusError;
+        use CredentialFailure::{Denied, Failed, Locked, Unavailable};
+
+        let connection = |code| {
+            ServiceError::Zbus(zbus::Error::Connection(
+                io::Error::from_raw_os_error(code).into(),
+                "unix:path=/dev/null".parse().unwrap(),
+            ))
+        };
+        for (cause, expected) in [
+            (connection(libc::EACCES), Denied),
+            (connection(libc::ENOENT), Unavailable),
+            (connection(libc::ECONNREFUSED), Unavailable),
+            (connection(libc::ENOTSOCK), Unavailable),
+            (ServiceError::Unavailable, Unavailable),
+            (ServiceError::Locked, Locked),
+            (ServiceError::Prompt, Denied),
+            (ServiceError::PromptDisconnected, Failed),
+            (
+                ServiceError::ZbusFdo(BusError::ServiceUnknown(String::new())),
+                Unavailable,
+            ),
+            (
+                ServiceError::ZbusFdo(BusError::AccessDenied(String::new())),
+                Denied,
+            ),
+            (
+                ServiceError::Zbus(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+                Denied,
+            ),
+            (
+                ServiceError::Zbus(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
+                Unavailable,
+            ),
+        ] {
+            let error = StoreError::PlatformFailure(Box::new(cause));
+            assert_eq!(linux_initialization_failure(&error), expected);
+        }
+    }
+
+    struct RefusingStore(CredentialFailure);
+
+    impl RefusingStore {
+        fn error(&self) -> io::Error {
+            io::Error::other(CredentialError {
+                failure: self.0,
+                os_status: None,
+            })
+        }
+    }
+
+    impl CredentialStore for RefusingStore {
+        fn put(&self, _: &str, _: &str) -> io::Result<()> {
+            Err(self.error())
+        }
+        fn get(&self, _: &str) -> io::Result<Zeroizing<String>> {
+            Err(self.error())
+        }
+        fn delete(&self, _: &str) -> io::Result<()> {
+            Err(self.error())
+        }
+    }
+
+    #[test]
+    fn headless_connections_survive_reopen_and_respect_os_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |failure| {
+            ConnectionStore::with_credentials(
+                dir.path().join("config/connections"),
+                Arc::new(LinuxConnectionCredentials {
+                    primary: Arc::new(RefusingStore(failure)),
+                    data_root: dir.path().to_owned(),
+                }),
+            )
+        };
+        let key = "\"".repeat(MAX_KEY);
+        let info = open(CredentialFailure::Unavailable)
+            .create(ConnectionPreset::ZaiCoding, Zeroizing::new(key.clone()))
+            .unwrap();
+        let mut binding = crate::agent_runtime::fake::fake_binding();
+        binding.runtime = RuntimeKind::Opencode;
+        binding.provider_id = info.provider_id;
+        binding.auth_route = info.auth_route;
+        binding.credential_ref = Some(info.credential_ref);
+        binding.endpoint_ref = Some(info.endpoint_ref.clone());
+        for failure in [
+            CredentialFailure::Locked,
+            CredentialFailure::Denied,
+            CredentialFailure::Failed,
+        ] {
+            let store = open(failure);
+            assert!(store
+                .create(ConnectionPreset::ZaiCoding, Zeroizing::new(key.clone()))
+                .is_err());
+            assert!(store.resolve_opencode(&binding).is_err());
+            assert!(store.revoke(&info.endpoint_ref).is_err());
+        }
+        for failure in [CredentialFailure::Unavailable, CredentialFailure::Missing] {
+            let resolved = open(failure).resolve_opencode(&binding).unwrap();
+            assert_eq!(resolved.environment()["IYAGI_PROVIDER_API_KEY"], key);
+        }
+        let store = open(CredentialFailure::Unavailable);
+        store.revoke(&info.endpoint_ref).unwrap();
+        assert!(store.resolve_opencode(&binding).is_err());
+        assert!(store.revoke(&info.endpoint_ref).is_err());
+    }
 
     /// 잡은 로그(이 스레드의 기본 구독자 — 다른 시험과 섞이지 않는다).
     #[derive(Clone, Default)]

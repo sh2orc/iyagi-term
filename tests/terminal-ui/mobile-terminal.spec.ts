@@ -46,6 +46,59 @@ test("phone: an open terminal rejoins its host by itself and accepts input again
   await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("echo back\r");
 });
 
+async function retryWithKeyboard(page: Page, direct: boolean) {
+  const editor = await openPhoneTerminal(page);
+  await editor.fill("echo pending");
+  const input = direct ? page.locator(".mobile-terminal-view").getByRole("textbox", { name: "터미널 입력" }) : editor;
+  if (direct) {
+    await page.getByRole("button", { name: "직접 입력", exact: true }).click();
+    await expect(input).toBeFocused();
+  }
+  await page.evaluate(() => {
+    const hosts = window.__mockHosts!;
+    const client = hosts.client("host-a");
+    const reconnect = client.reconnectTransport!.bind(client);
+    let first = true;
+    client.reconnectTransport = async () => {
+      if (!first) await new Promise(resolve => window.addEventListener("finish-redial", resolve, { once: true }));
+      first = false;
+      await reconnect();
+    };
+    hosts.setConnected("host-a", false);
+  });
+  const retry = page.locator(".mobile-owner button");
+  await expect(retry).toBeVisible();
+  if (!direct) await expect(editor).toBeDisabled();
+  await retry.focus();
+  for (const connected of [false, true]) {
+    await page.keyboard.press("Enter");
+    await expect(retry).toHaveCount(0);
+    await page.evaluate(online => {
+      window.__mockHosts!.setConnected("host-a", online);
+      window.dispatchEvent(new Event("finish-redial"));
+    }, connected);
+    await expect(connected ? input : retry).toBeFocused({ timeout: 1500 });
+    if (!direct) await expect(editor).toHaveValue("echo pending");
+    expect(await page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("");
+  }
+  return editor;
+}
+
+test("phone: keyboard retry keeps the draft and restores focus after failure and reconnection", async ({ page }) => {
+  const editor = await retryWithKeyboard(page, false);
+  await page.keyboard.press("End");
+  await page.keyboard.type("!");
+  await expect(editor).toHaveValue("echo pending!");
+});
+
+test("phone: keyboard retry restores direct input without sending the saved draft", async ({ page }) => {
+  const editor = await retryWithKeyboard(page, true);
+  await page.keyboard.type("x");
+  await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("x");
+  await page.getByRole("button", { name: "입력창 모드", exact: true }).click();
+  await expect(editor).toHaveValue("echo pending");
+});
+
 test("phone: long session titles fit the home card and remain tappable", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto("/");
@@ -104,6 +157,120 @@ test("phone: a long owner ID leaves the take-control button fully reachable", as
 test.describe("320px 터미널 터치 탐색", () => {
   test.use({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 568 } });
 
+  test("보조 키의 기호를 이름으로 찾아 키보드로 입력한다", async ({ page, browserName }) => {
+    await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 320, height: 568 });
+    const group = page.getByRole("group", { name: "보조 키" });
+    const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+    await group.getByRole("button", { name: "오른쪽 화살표" }).focus();
+    for (const [symbol, name] of [["|", "파이프"], ["~", "물결표"], ["/", "슬래시"]]) {
+      await page.keyboard.press(tab);
+      const key = group.locator("button:focus");
+      await expect(key).toHaveText(symbol);
+      await expect.soft(key).toHaveAccessibleName(new RegExp(name), { timeout: 500 });
+      await page.keyboard.press("Space");
+    }
+    await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("|~/");
+  });
+
+  test("직접 입력 중 왼쪽 화살표를 터치한 뒤 터미널을 다시 누르지 않고 입력한다", async ({ page }) => {
+    await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.getByRole("button", { name: "직접 입력", exact: true }).tap();
+    const direct = page.locator(".mobile-terminal-view .xterm-helper-textarea:not([readonly])");
+    await expect(direct).toBeFocused();
+    const received = () => page.evaluate(() => window.__mockHosts!.input("host-a"));
+    await page.keyboard.type("ab");
+    await page.getByRole("button", { name: "왼쪽 화살표" }).tap();
+    await expect.poll(received).toBe("ab\x1b[D");
+    await page.keyboard.type("x");
+    await expect.poll(received, { timeout: 1000 }).toBe("ab\x1b[Dx");
+    await expect(direct).toBeFocused();
+  });
+
+  test("화면 방향키로 셸 이력을 탐색한 뒤 키보드로 이어서 탐색하고 초안을 편집한다", async ({ page }) => {
+    const editor = await openPhoneTerminal(page);
+    const received = () => page.evaluate(() => window.__mockHosts!.input("host-a"));
+    await editor.tap();
+    await page.getByRole("button", { name: "위쪽 화살표" }).tap();
+    await expect.poll(received).toBe("\x1b[A");
+    await expect(editor).toBeFocused({ timeout: 1000 });
+    await page.keyboard.press("ArrowDown");
+    await expect.poll(received).toBe("\x1b[A\x1b[B");
+
+    await editor.fill("echo draft");
+    await editor.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(5, 5));
+    await page.getByRole("button", { name: "아래쪽 화살표" }).tap();
+    await expect.poll(received).toBe("\x1b[A\x1b[B\x1b[B");
+    await page.keyboard.type("my ");
+    await expect(editor).toHaveValue("echo my draft");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowDown");
+    expect(await received()).toBe("\x1b[A\x1b[B\x1b[B");
+  });
+
+  test("가로 화면에서 세션 상세의 홈 복귀와 입력 모드 전환 버튼이 좌우 안전 영역 안에 남는다", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "안전 영역 재현에 Chromium CDP 사용");
+    await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 568, height: 320 });
+    const cdp = await page.context().newCDPSession(page);
+    const insets = { left: 44, right: 24 };
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+    const back = page.getByRole("button", { name: "호스트 홈으로" });
+    const direct = page.getByRole("button", { name: "직접 입력", exact: true });
+    expect.soft(await back.evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(insets.left);
+    expect.soft(await direct.evaluate(el => window.innerWidth - el.getBoundingClientRect().right)).toBeGreaterThanOrEqual(insets.right);
+    await direct.tap();
+    await expect(page.getByRole("button", { name: "입력창 모드", exact: true })).toBeVisible();
+    await back.tap();
+    await expect(page.locator(".mobile-home-header")).toBeVisible();
+  });
+
+  test("가로 화면에서 고정 입력창과 전송 버튼이 좌우 안전 영역 안에 남는다", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "안전 영역 재현에 Chromium CDP 사용");
+    const editor = await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 568, height: 320 });
+    const cdp = await page.context().newCDPSession(page);
+    const insets = { left: 44, right: 24 };
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+    const send = page.locator(".mobile-input button.primary");
+    expect.soft(await editor.evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(insets.left);
+    expect(await send.evaluate(el => window.innerWidth - el.getBoundingClientRect().right)).toBeGreaterThanOrEqual(insets.right);
+  });
+
+  test("가로 화면에서 보조 키를 양 끝까지 스크롤하면 Ctrl과 / 키가 노치에 가리지 않는다", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "안전 영역 재현에 Chromium CDP 사용");
+    await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 480, height: 320 });
+    const cdp = await page.context().newCDPSession(page);
+    const insets = { left: 44, right: 24 };
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+    const row = page.locator(".mobile-aux");
+    const ctrl = row.getByRole("button", { name: "Ctrl", exact: true });
+    const slash = row.getByRole("button", { name: "/ 슬래시", exact: true });
+    expect.soft(await ctrl.evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(insets.left);
+    await ctrl.tap();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    await ctrl.tap();
+    await row.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+    expect.soft(await slash.evaluate(el => window.innerWidth - el.getBoundingClientRect().right)).toBeGreaterThanOrEqual(insets.right);
+    await slash.tap();
+    await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("/");
+  });
+
+  test("직접 입력 모드에서도 보조 키가 하단 안전 영역을 침범하지 않는다", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "안전 영역 재현에 Chromium CDP 사용");
+    await openPhoneTerminal(page);
+    const cdp = await page.context().newCDPSession(page);
+    const bottom = 34;
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { bottom } });
+    await expect(page.locator(".mobile-input")).toHaveCSS("padding-bottom", `${bottom}px`);
+    await page.getByRole("button", { name: "직접 입력", exact: true }).tap();
+    await expect(page.locator(".mobile-input")).toHaveCount(0);
+    const ctrl = page.getByRole("button", { name: "Ctrl", exact: true });
+    expect(await ctrl.evaluate(key => window.innerHeight - key.getBoundingClientRect().bottom)).toBeGreaterThanOrEqual(bottom);
+  });
+
   test("가상 키보드가 열린 채 직접 입력을 누르면 추가 탭 없이 입력하고 기존 초안으로 돌아간다", async ({ page }) => {
     const keyboard = await installPhoneViewport(page);
     const editor = await openPhoneTerminal(page);
@@ -153,6 +320,51 @@ test.describe("320px 터미널 터치 탐색", () => {
     await expect(editor).toHaveValue("echo draft");
     await swipe(".mobile-terminal-view");
     await expect(header).toContainText("Host A");
+  });
+});
+
+test.describe("모바일 터미널 명령 검색", () => {
+  test.use({ isMobile: true, hasTouch: true });
+
+  test("새 명령을 저장하지 않고 목록으로 돌아오면 검색어를 유지하고 지울 수 있다", async ({ page }) => {
+    await openPhoneTerminal(page);
+    await page.locator(".mobile-terminal-header [aria-haspopup=dialog]").tap();
+    const dialog = page.locator("dialog.mobile-library");
+    const search = dialog.getByRole("combobox");
+    const clear = dialog.getByRole("button", { name: "검색어 지우기" });
+    await search.fill("no_match_321");
+    await expect(clear).toBeVisible();
+    await dialog.getByRole("button", { name: "+ 새 명령" }).tap();
+    await dialog.getByRole("button", { name: "← 목록" }).tap();
+    await expect(search).toHaveValue("no_match_321");
+    await clear.tap();
+    await expect(search).toHaveValue("");
+    await expect(search).toBeFocused();
+  });
+
+  test("좁은 화면에서 검색 범위와 검색어 지우기를 44px 이상의 터치 영역으로 조작한다", async ({ page }) => {
+    await openPhoneTerminal(page);
+    const dialog = page.locator("dialog.mobile-library");
+    const search = dialog.getByRole("combobox");
+    const recent = dialog.getByRole("button", { name: "최근 실행" });
+    const clear = dialog.getByRole("button", { name: "검색어 지우기" });
+    for (const width of [320, 360, 375]) {
+      await page.setViewportSize({ width, height: 568 });
+      await page.locator(".mobile-terminal-header [aria-haspopup=dialog]").tap();
+      await recent.tap();
+      await expect(recent).toHaveAttribute("aria-pressed", "true");
+      await search.tap();
+      await search.fill("no_match_321");
+      await expect(clear).toBeVisible();
+      for (const control of await dialog.locator("button, .palette-input").all()) {
+        const box = (await control.boundingBox())!;
+        expect(Math.min(box.width, box.height), width + "px " + await control.textContent()).toBeGreaterThanOrEqual(44);
+      }
+      await clear.tap();
+      await expect(search).toHaveValue("");
+      await dialog.locator(":scope > button").tap();
+      await expect(dialog).toBeHidden();
+    }
   });
 });
 
@@ -279,6 +491,76 @@ test("phone: the terminal and the input box stay above the on-screen keyboard", 
   await expectTerminalFits(page);
 });
 
+test("phone: keyboard send keeps focus through a delayed failure and retry", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.locator(".mobile-host-card").first().locator("button.primary").click();
+  const editor = page.locator(".mobile-input textarea");
+  const send = page.locator(".mobile-input button.primary");
+  await editor.fill("echo retry");
+  const probe = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const input = client.sessionInput.bind(client);
+    const state = { calls: 0, fail: () => {} };
+    client.sessionInput = request => {
+      if (++state.calls > 1) return input(request);
+      return new Promise<never>((_, reject) => {
+        state.fail = () => reject(new Error("mock rejection"));
+      });
+    };
+    return state;
+  });
+  await send.press("Enter");
+  await expect.poll(() => probe.evaluate(state => state.calls)).toBe(1);
+  await expect(send).toBeDisabled();
+  await expect.soft(send).toBeFocused({ timeout: 1000 });
+  await page.keyboard.press("Space");
+  await probe.evaluate(state => state.fail());
+  await expect(page.locator(".mobile-error")).toHaveText("mock rejection");
+  await expect(editor).toHaveValue("echo retry");
+  await expect(send).toBeFocused({ timeout: 1000 });
+  expect(await probe.evaluate(state => state.calls)).toBe(1);
+  await page.keyboard.press("Enter");
+  await expect(editor).toHaveValue("");
+  expect(await probe.evaluate(state => state.calls)).toBe(2);
+});
+
+for (const gesture of ["double click", "held Enter"]) {
+  test(`phone: ${gesture} cannot resubmit a rejected draft before an explicit retry`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.locator(".mobile-host-card").first().locator("button.primary").click();
+    const editor = page.locator(".mobile-input textarea");
+    const send = page.locator(".mobile-input button.primary");
+    await editor.fill("mock-input");
+    const calls = await page.evaluateHandle(() => {
+      const payloads: string[] = [];
+      window.__mockDaemon!.client.sessionInput = async request => {
+        const text = atob(request.data_b64);
+        payloads.push(text);
+        if (payloads.length === 1) throw new Error("mock rejection");
+        return { input_id: request.input_id, accepted_bytes: text.length };
+      };
+      return payloads;
+    });
+    const submit = async () => {
+      if (gesture === "double click") return send.dblclick();
+      await send.focus();
+      await page.keyboard.down("Enter");
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+    };
+    await submit();
+    expect(await calls.jsonValue()).toEqual(["mock-input\r"]);
+    await expect(editor).toHaveValue("mock-input");
+    await expect(page.locator(".mobile-error")).toHaveText("mock rejection");
+    await submit();
+    await expect(editor).toHaveValue("");
+    await expect(page.locator(".mobile-error")).toHaveCount(0);
+    expect(await calls.jsonValue()).toEqual(["mock-input\r", "mock-input\r"]);
+  });
+}
+
 test("phone: long send errors stay readable without pushing retry controls off screen", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto("/");
@@ -316,6 +598,79 @@ test("phone: long send errors stay readable without pushing retry controls off s
   await expect(error).toHaveCount(0);
 });
 
+test("phone: terminal output remains readable above the draft in a narrow keyboard viewport", async ({ page }) => {
+  const keyboard = await installPhoneViewport(page);
+  const editor = await openPhoneTerminal(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await keyboard(220, 0);
+  await editor.fill("echo draft");
+  await expect(page.locator(".mobile-input small[role=status]")).toBeVisible();
+  const terminal = page.locator(".mobile-terminal");
+  await terminal.evaluate(el => { el.scrollTop = 0; });
+  await expectTerminalFits(page);
+  const screen = page.locator(".mobile-terminal-view .xterm-screen").first();
+  await expect(screen).toBeVisible();
+  const output = (await screen.boundingBox())!;
+  expect(output.y).toBeGreaterThanOrEqual(0);
+  expect(output.y + output.height).toBeLessThanOrEqual((await page.locator(".mobile-input").boundingBox())!.y);
+  const send = (await page.locator(".mobile-input button.primary").boundingBox())!;
+  expect(send.y + send.height).toBeLessThanOrEqual(220);
+  await expect(editor).toBeFocused();
+});
+
+test("좁은 화면에서 가상 키보드가 열려도 초안 입력창에서 이전 보조 키로 이동하면 포커스가 보인다", async ({ page, browserName }) => {
+  const keyboard = await installPhoneViewport(page);
+  const editor = await openPhoneTerminal(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await editor.fill("echo draft");
+  await keyboard(220, 0);
+  await expect(page.locator(".mobile-terminal")).toHaveCSS("height", "220px");
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
+  const key = page.locator(".mobile-aux button").last();
+  await expect(key).toBeFocused();
+  const bounds = (await key.boundingBox())!;
+  expect(bounds.y).toBeGreaterThanOrEqual(0);
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual((await page.locator(".mobile-input").boundingBox())!.y);
+  expect(await key.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === el;
+  })).toBe(true);
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue("echo draft");
+  const send = (await page.locator(".mobile-input button.primary").boundingBox())!;
+  expect(send.y + send.height).toBeLessThanOrEqual(220);
+});
+
+test("키보드 위 320×130 화면에서 초안 안내가 입력 모드 전환을 가리지 않는다", async ({ page }) => {
+  const keyboard = await installPhoneViewport(page);
+  const editor = await openPhoneTerminal(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await editor.fill("echo draft");
+  await keyboard(130, 0);
+  const terminal = page.locator(".mobile-terminal");
+  await expect(terminal).toHaveCSS("height", "130px");
+  await terminal.evaluate(el => { el.scrollTop = 0; });
+  const direct = page.getByRole("button", { name: "직접 입력", exact: true });
+  const button = (await direct.boundingBox())!;
+  expect(button.y + button.height).toBeLessThanOrEqual((await page.locator(".mobile-input").boundingBox())!.y);
+  expect(await page.locator(".mobile-input small[role=status]").evaluate(el => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+  })).toBe(true);
+  await direct.click();
+  await page.getByRole("button", { name: "입력창 모드", exact: true }).click();
+  await expect(editor).toHaveValue("echo draft");
+  const send = page.locator(".mobile-input button.primary");
+  for (const control of [editor, send]) {
+    const box = (await control.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(130);
+  }
+  await send.click();
+  await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("echo draft\r");
+});
+
 test("phone: a short visual viewport keeps the focused editor and send button reachable", async ({ page }) => {
   const keyboard = await installPhoneViewport(page);
   const editor = await openPhoneTerminal(page);
@@ -350,4 +705,73 @@ test("phone: a short visual viewport keeps the focused editor and send button re
   await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("echo short\r");
   await keyboard(844, 0);
   await expectTerminalFits(page);
+});
+
+test("320px에서 입력 권한 재시도 후 키보드로 미전송 초안을 이어 쓴다", async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 320, height: 667 });
+  await page.goto("/");
+  await page.locator(".mobile-host-card").first().locator("button.primary").press("Enter");
+  const editor = page.locator(".mobile-input textarea");
+  await expect(editor).toBeEnabled();
+  await editor.press("a");
+  const attempts = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client;
+    const snapshot = await client.systemSnapshot();
+    const session = snapshot.workloads.find(workload => workload.session_id)!;
+    const take = client.sessionTakeControl.bind(client);
+    let calls = 0;
+    client.sessionTakeControl = async params => {
+      if (++calls === 1) throw new Error("control refused");
+      return take(params);
+    };
+    await client.sessionAttach({ session_id: session.session_id!, view_id: "desktop", access: "writer" });
+    return () => calls;
+  });
+  await expect(editor).toBeDisabled();
+  const take = page.locator(".mobile-owner button");
+  // Disabling the editor can leave WebKit's tab sequence outside the document.
+  await page.locator(".mobile-terminal-header button").last().focus();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(take).toBeFocused({ timeout: 1000 });
+  await page.keyboard.down("Enter");
+  const error = page.locator(".mobile-error[role=alert]");
+  await expect(error).toBeInViewport();
+  await expect(take).toBeFocused();
+  // 거절 뒤에도 누르고 있던 Enter의 자동 반복은 새 권한 요청이 아니다.
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  expect(await attempts.evaluate(count => count())).toBe(1);
+  await expect(editor).toBeDisabled();
+  await expect(error).toBeVisible();
+  await expect(editor).toHaveValue("a");
+  await page.keyboard.press("Enter");
+  await expect(editor).toBeEnabled();
+  await expect(error).toHaveCount(0);
+  expect(await attempts.evaluate(count => count())).toBe(2);
+  await expect(editor).toBeFocused();
+  await page.keyboard.press("b");
+  await expect(editor).toHaveValue("ab");
+});
+
+test("320×667에서 초안과 명령 팔레트 사이를 양방향으로 탐색할 때 xterm에 갇히지 않는다", async ({ page, browserName }) => {
+  const editor = await openPhoneTerminal(page);
+  await page.setViewportSize({ width: 320, height: 667 });
+  await editor.fill("미전송 초안");
+  const palette = page.getByRole("button", { name: "명령 팔레트" });
+  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
+  for (let i = 0; i < 18 && !await palette.evaluate(el => el === document.activeElement); i++) {
+    await page.keyboard.press("Shift+" + tab);
+  }
+  await expect(palette).toBeFocused();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "명령 팔레트" });
+  await expect(dialog.getByRole("combobox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeFocused();
+  for (let i = 0; i < 18 && !await editor.evaluate(el => el === document.activeElement); i++) {
+    await page.keyboard.press(tab);
+  }
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue("미전송 초안");
+  expect(await page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("");
 });

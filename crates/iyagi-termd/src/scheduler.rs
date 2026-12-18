@@ -499,7 +499,7 @@ mod tests {
             });
             match waiter.acquire_terminal(
                 candidate.workload_id.clone(),
-                requests[&candidate.workload_id],
+                requests[candidate.workload_id],
                 || state.admission_host(),
             ) {
                 Ok(_) => QueueReason::Admit,
@@ -515,12 +515,7 @@ mod tests {
         (outcome, evaluated)
     }
 
-    /// A managed terminal queue whose big head outlasts the bypass limit.
-    /// Returns the queue, its clock, the big and the small workload, and the
-    /// long-lived owner the big request cannot share the budget with.
-    fn starved_head_queue(
-        state: &DaemonState,
-    ) -> (
+    type StarvedHeadQueue = (
         term_core::queue::WorkloadQueue<term_core::FakeClock>,
         term_core::FakeClock,
         WorkloadId,
@@ -528,7 +523,12 @@ mod tests {
         HashMap<WorkloadId, AdmissionRequest>,
         WorkloadId,
         HashMap<WorkloadId, ResourceWaiter>,
-    ) {
+    );
+
+    /// A managed terminal queue whose big head outlasts the bypass limit.
+    /// Returns the queue, its clock, the big and the small workload, and the
+    /// long-lived owner the big request cannot share the budget with.
+    fn starved_head_queue(state: &DaemonState) -> StarvedHeadQueue {
         use term_core::queue::HOL_BYPASS_LIMIT_MS;
         use term_core::FakeClock;
         let gib = 1u64 << 30;
@@ -742,11 +742,7 @@ mod tests {
         let key = crate::model_history::key("https://auto-input.invalid", "model", 0);
         for ranked in [false, true] {
             let mut streams: Vec<_> = (0..2)
-                .map(|_| {
-                    gateway_call(&gateway)
-                        .ok()
-                        .expect("a gateway request starts")
-                })
+                .map(|_| gateway_call(&gateway).expect("a gateway request starts"))
                 .collect();
             let ask = |auto_input: &DaemonState| {
                 if ranked {

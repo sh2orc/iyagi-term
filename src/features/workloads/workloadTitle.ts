@@ -17,8 +17,10 @@ import { persistedTitle } from "../terminal/osc";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { normalizeHostId } from "../bridge/hostKeys";
 
+type ListedWorkload = Pick<WorkloadSummary, "workload_id" | "session_id" | "title"> & { hostId?: string };
+
 export function workloadListTitle(
-  workload: Pick<WorkloadSummary, "workload_id" | "session_id" | "title"> & { hostId?: string },
+  workload: ListedWorkload,
   panes: Record<string, PaneMeta>,
   memory: WorkloadMemory,
 ): string {
@@ -30,14 +32,62 @@ export function workloadListTitle(
     const sameWorkload =
       pane.workloadId === workload.workload_id || (sessionId !== null && pane.sessionId === sessionId);
     if (sameWorkload && pane.terminalTitle && !isShellExitTitle(pane.terminalTitle)) {
-      // 작업 중 에이전트가 프레임마다 바꾸는 맨 앞 스피너는 뗀다 — 목록 행이 프레임마다 다시 그려지지 않고,
-      // 다시 켠 뒤의 기억한 이름(같은 규칙으로 저장된다)과 같다. 고정 접두사(✳)는 남는다.
-      return terminalDisplayTitle(persistedTitle(pane.terminalTitle));
+      return displayTitle(workload, memory, pane.terminalTitle);
     }
   }
-  const remembered = rememberedWorkload(memory, workload.workload_id, hostId)?.title;
-  // 이번 실행 중에 기억한 제목은 닫던 순간의 스피너 프레임을 달고 있다 — 멈춘 스피너는 작업 중처럼 보인다.
-  return terminalDisplayTitle(persistedTitle(remembered ?? workload.title));
+  return displayTitle(workload, memory);
+}
+
+export function displayTitle(workload: ListedWorkload, memory: WorkloadMemory, liveTitle?: string): string {
+  const title = liveTitle ?? rememberedWorkload(memory, workload.workload_id, workloadHostId(workload))?.title ?? workload.title;
+  // 실행 중인 제목과 기억한 제목 모두 스피너 프레임을 제거하되 고정 접두사는 남긴다.
+  return terminalDisplayTitle(persistedTitle(title));
+}
+
+/** 대기열 전체에서 공유한다. 작업 ID와 세션 ID가 서로 다른 창에 맞으면 먼저 나온 유효한 제목을 쓴다. */
+export function indexWorkloadPanes(panes: Record<string, PaneMeta>) {
+  type Title = { order: number; text: string };
+  const byWorkload = new Map<string, PaneMeta>();
+  const handoffSources = new Map<string, PaneMeta>();
+  const attached = new Set<string>();
+  const workloadTitles = new Map<string, Title>();
+  const sessionTitles = new Map<string, Title>();
+  const key = (host: string, id: string) => JSON.stringify([host, id]);
+
+  for (const [order, pane] of Object.values(panes).entries()) {
+    // 인계 예약에는 세션 ID만 있다. 기존 find와 같이 먼저 나온 창을 사용한다.
+    if (pane.sessionId != null && !handoffSources.has(pane.sessionId)) {
+      handoffSources.set(pane.sessionId, pane);
+    }
+    const host = normalizeHostId(pane.hostId);
+    const job = pane.workloadId == null ? null : key(host, pane.workloadId);
+    const session = pane.sessionId == null ? null : key(host, pane.sessionId);
+    if (job && !byWorkload.has(job)) byWorkload.set(job, pane);
+    if (session) attached.add(session);
+    if (!pane.terminalTitle || isShellExitTitle(pane.terminalTitle)) continue;
+    const title = { order, text: pane.terminalTitle };
+    if (job && !workloadTitles.has(job)) workloadTitles.set(job, title);
+    if (session && !sessionTitles.has(session)) sessionTitles.set(session, title);
+  }
+
+  return {
+    handoffSource(sourceId: string) {
+      return handoffSources.get(sourceId);
+    },
+    paneFor(workload: ListedWorkload) {
+      return byWorkload.get(key(workloadHostId(workload), workload.workload_id));
+    },
+    isAttached(workload: ListedWorkload) {
+      return workload.session_id != null && attached.has(key(workloadHostId(workload), workload.session_id));
+    },
+    titleFor(workload: ListedWorkload, memory: WorkloadMemory) {
+      const host = workloadHostId(workload);
+      const job = workloadTitles.get(key(host, workload.workload_id));
+      const session = workload.session_id == null ? undefined : sessionTitles.get(key(host, workload.session_id));
+      const first = session && (!job || session.order < job.order) ? session : job;
+      return displayTitle(workload, memory, first?.text);
+    },
+  };
 }
 
 /**

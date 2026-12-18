@@ -218,9 +218,17 @@ fn parse(raw: &[u8]) -> Option<Layout> {
         match tab["kind"].as_str()? {
             "terminal"
                 if only(tab, "kind id title root titleEdited")
-                    && safe(tab["title"].as_str()?, 4096)
                     && (tab["titleEdited"].is_null() || tab["titleEdited"].is_boolean()) =>
             {
+                // workspaceStorage bounds user-entered titles by the whole checkpoint.
+                let limit = if tab["titleEdited"] == true {
+                    super::MAX
+                } else {
+                    4096
+                };
+                if !safe(tab["title"].as_str()?, limit) {
+                    return None;
+                }
                 let count = refs.views.len();
                 if !tab["root"].is_null() {
                     refs.visit(&tab["root"], panes, 0)?;
@@ -276,6 +284,22 @@ mod tests {
                 "environment":{"LANG":"ko_KR.UTF-8"}, "scrollOffset":17
             }}
         })
+    }
+
+    #[test]
+    fn switching_projects_preserves_a_long_user_edited_tab_title() {
+        let mut state = fixture();
+        let title = "작업".repeat(700);
+        state["tabs"][0]["title"] = json!(title);
+        assert!(validate(&serde_json::to_vec(&state).unwrap()).is_err());
+        state["tabs"][0]["titleEdited"] = json!(true);
+        let saved = validate(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved.raw).unwrap(), state);
+
+        state["tabs"][0]["title"] = json!(format!("{title} token=private"));
+        assert!(validate(&serde_json::to_vec(&state).unwrap()).is_err());
+        state["tabs"][0]["title"] = json!("a".repeat(super::super::MAX));
+        assert!(validate(&serde_json::to_vec(&state).unwrap()).is_err());
     }
 
     #[test]

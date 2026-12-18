@@ -8,7 +8,7 @@ import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { t } from "../../i18n";
 
-function event(state: "armed" | "fired" | "disarmed", reason?: string): DaemonEvent {
+function event(state: "armed" | "fired" | "disarmed", reason?: string, atMs = 1_800_000_000_000): DaemonEvent {
   return {
     kind: "auto_continue.changed",
     payload: {
@@ -16,7 +16,7 @@ function event(state: "armed" | "fired" | "disarmed", reason?: string): DaemonEv
       workload_id: "wl-1",
       state,
       reason: reason ?? null,
-      at_ms: 1_800_000_000_000,
+      at_ms: atMs,
     },
   } as DaemonEvent;
 }
@@ -55,6 +55,33 @@ describe("autoContinueReasonText", () => {
 });
 
 describe("startAutoContinueSync", () => {
+  it("같은 회복 이벤트가 다시 와도 최근 오류 안내를 덮거나 데스크톱 알림을 반복하지 않는다", () => {
+    const notify = Object.assign(vi.fn(), { permission: "granted" });
+    vi.stubGlobal("Notification", notify);
+    const h = harness();
+    const stop = startAutoContinueSync(h.client);
+    try {
+      h.emit(event("fired"));
+      expect(notify).toHaveBeenCalledTimes(1);
+      h.emit(event("disarmed", "delivery-unconfirmed", 1_800_000_001_000));
+      const warning = t("autoContinue.disarmed", { reason: t("autoContinue.reason.delivery-unconfirmed") });
+      expect(useWorkbenchStore.getState().toast).toBe(warning);
+
+      h.emit(event("fired"));
+      expect(useWorkbenchStore.getState().toast).toBe(warning);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+
+      h.emit(event("fired", undefined, 1_800_000_002_000));
+      expect(useWorkbenchStore.getState().toast).toBe(t("autoContinue.fired"));
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(useNotificationStore.getState().items).toHaveLength(2);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("armed는 토스트만, fired는 토스트+알림, disarmed는 사유 토스트", () => {
     const h = harness();
     const stop = startAutoContinueSync(h.client);

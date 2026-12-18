@@ -4,13 +4,14 @@ import type { AutomationQuality as Quality } from "../../generated/AutomationQua
 // Development daemon only. Production receives compact, ranked rows from Rust.
 export function mockQuality(history: Entry[]): Quality[] {
   const rows = new Map<string, Quality>();
+  const suppressed = new Set<string>();
   const samples = new Map<string, { row: Quality; decision?: Entry; outcome?: Entry }>();
   for (const event of [...history].reverse()) {
     if (!event.audit) continue;
     const key = JSON.stringify([event.rule_id, event.session_id, event.audit.proposal_id]);
     const code = event.reason_code;
     if (code === "ai-approval" || code === "ai-duplicate") {
-      if (samples.has(key)) continue;
+      if (samples.has(key) || suppressed.has(key)) continue;
       const row = rows.get(event.rule_id) ?? {
         rule_id: event.rule_id, name: null, proposed: 0, approved: 0, rejected: 0, sent: 0, failed: 0,
         delivered: 0, unresolved: 0, duplicates: 0, suppressed: 0, false_positives: 0, wrong_context: 0,
@@ -20,8 +21,10 @@ export function mockQuality(history: Entry[]): Quality[] {
       row.name = event.name ?? null;
       rows.set(row.rule_id, row);
       if (event.audit.duplicate || code === "ai-duplicate") row.duplicates++;
-      if (code === "ai-duplicate") row.suppressed++;
-      else {
+      if (code === "ai-duplicate") {
+        suppressed.add(key);
+        row.suppressed++;
+      } else {
         row.proposed++;
         samples.set(key, { row });
       }

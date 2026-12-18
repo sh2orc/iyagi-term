@@ -205,7 +205,11 @@ mod tests {
             .unwrap();
         assert!(pid > 1);
         // Signal zero also detects a dead child that is still a zombie.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "probe {pid} still exists");
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "probe {pid} still exists"
+        );
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 

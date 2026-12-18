@@ -5,7 +5,7 @@
  * onSelect로 돌려준다. 무엇을 보일지·활성 여부는 모델이 정한다.
  *
  * - 열리면 첫 항목이 초점을 받는다. 화살표·Home/End·Enter/Space·Esc·Tab,
- *   첫 글자 이동(type-ahead). 비활성 항목은 보이되 이동·선택에서 빠진다.
+ *   첫 글자·접두사 이동(type-ahead). 비활성 항목은 보이되 이동·선택에서 빠진다.
  * - 먼저 화면 왼쪽 위에 숨긴 채 그려 실제 크기를 재고, 커서 자리에서 화면
  *   밖으로 넘치면 커서 반대쪽으로 뒤집은 뒤 보인다.
  * - 바깥 mousedown·창 blur·resize·wheel이면 닫힌다. 앱 단축키(Cmd/Ctrl 조합)는
@@ -33,6 +33,9 @@ const MENU_MARGIN_PX = 8;
 
 /** 수정키 단독 keydown — 조합을 누르는 도중이라 메뉴를 닫지 않는다. */
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(["Control", "Meta", "Shift", "Alt", "OS"]);
+
+/** 이 간격 안에 이어 친 글자만 한 접두사다("c", "l" → "cl"). 그 사이에 쉬면 다시 한 글자부터다. */
+export const TYPEAHEAD_PREFIX_MS = 1_000;
 
 /**
  * 메뉴가 닫힌 까닭.
@@ -149,6 +152,9 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
     onSelect(item.id);
   };
 
+  // 이어 친 글자로 만든 접두사와 마지막으로 친 시각. 방향키로 옮기면 비운다.
+  const typed = useRef<{ prefix: string; at: number }>({ prefix: "", at: -Infinity });
+
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     // App shortcuts also use arrow and navigation keys, so check modifiers before
     // treating those keys as menu navigation.
@@ -158,26 +164,44 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
     }
     const navigate = (id: string | null) => {
       onActiveChange?.(id);
+      // 비활성 항목에 초점만 옮겨진 경우 같은 ID로는 초점 복원 효과가 다시 실행되지 않는다.
+      if (id !== null && id === activeId) {
+        event.currentTarget.querySelector<HTMLElement>('button[tabindex="0"]')?.focus({ preventScroll: true });
+      }
       if (id !== null && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
         event.currentTarget.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`)
           ?.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
     };
+    // 한 글자는 지금 자리부터 돌며 찍고, 이어 친 글자는 접두사가 되어 처음부터 찾는다.
+    // 접두사에 맞는 항목이 없으면(같은 글자를 다시 친 경우 포함) 방금 글자부터 다시 시작한다.
+    const typeAhead = (char: string): string | null => {
+      const now = Date.now();
+      const letter = char.toLocaleLowerCase();
+      const prefix = now - typed.current.at <= TYPEAHEAD_PREFIX_MS ? `${typed.current.prefix}${letter}` : letter;
+      const target = prefix.length > 1 ? typeAheadId(entries, null, prefix) : null;
+      typed.current = { prefix: target === null ? letter : prefix, at: now };
+      return target ?? typeAheadId(entries, activeId, letter);
+    };
+    const move = (id: string | null) => {
+      typed.current = { prefix: "", at: -Infinity };
+      navigate(id);
+    };
     let handled = true;
     switch (event.key) {
       case "ArrowDown":
       case "ArrowRight":
-        navigate(nextNavigableId(entries, activeId, 1));
+        move(nextNavigableId(entries, activeId, 1));
         break;
       case "ArrowUp":
       case "ArrowLeft":
-        navigate(nextNavigableId(entries, activeId, -1));
+        move(nextNavigableId(entries, activeId, -1));
         break;
       case "Home":
-        navigate(nextNavigableId(entries, null, 1));
+        move(nextNavigableId(entries, null, 1));
         break;
       case "End":
-        navigate(nextNavigableId(entries, null, -1));
+        move(nextNavigableId(entries, null, -1));
         break;
       case "Enter":
       case " ": {
@@ -194,7 +218,7 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
       default:
         // 수정키 없는 글자 하나만 type-ahead다.
         if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-          const id = typeAheadId(entries, activeId, event.key);
+          const id = typeAhead(event.key);
           if (id) navigate(id);
         } else {
           handled = false;

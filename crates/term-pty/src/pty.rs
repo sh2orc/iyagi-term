@@ -69,13 +69,20 @@ impl PtyError {
     }
 }
 
-/// Classify a failed `spawn_command`: an OS resource errno means the host is
-/// exhausted (see [`PtyError::is_host_exhausted`]); anything else — missing or
-/// non-executable program, bad cwd — belongs to this launch.
 fn spawn_error(error: anyhow::Error) -> PtyError {
+    launch_error(error, PtyError::Spawn)
+}
+
+fn writer_error(error: anyhow::Error) -> PtyError {
+    launch_error(error, PtyError::Io)
+}
+
+/// Both writer setup and child stdio creation duplicate descriptors.
+/// portable-pty can wrap the OS error in filedescriptor::Error::Dup.
+fn launch_error(error: anyhow::Error, fallback: fn(String) -> PtyError) -> PtyError {
     let errno = error
-        .downcast_ref::<std::io::Error>()
-        .and_then(std::io::Error::raw_os_error);
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error());
     #[cfg(unix)]
     let exhausted = errno.is_some_and(|code| {
         matches!(
@@ -91,7 +98,7 @@ fn spawn_error(error: anyhow::Error) -> PtyError {
     if exhausted {
         PtyError::SpawnExhausted(error.to_string())
     } else {
-        PtyError::Spawn(error.to_string())
+        fallback(error.to_string())
     }
 }
 
@@ -604,11 +611,7 @@ impl PtyHandle {
         // Acquire the fallible writer before creating a child: otherwise a
         // writer error can leave an untracked process after returning Err.
         let (writer, child) = spawn_order::writer_before_spawn(
-            || {
-                pair.master
-                    .take_writer()
-                    .map_err(|e| PtyError::Io(e.to_string()))
-            },
+            || pair.master.take_writer().map_err(writer_error),
             || pair.slave.spawn_command(cmd).map_err(spawn_error),
         )?;
         // The first child now owns the slave side; keeping our slave open
@@ -1295,6 +1298,26 @@ mod tests {
             Ok(Ok(0)),
             "the flag still ends the read on the bounded step"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_duplication_preserves_host_exhaustion_through_a_wrapped_errno() {
+        // Like filedescriptor::Error::Dup, the wrapper does not print the errno.
+        #[derive(Debug, thiserror::Error)]
+        #[error("dup of fd 7 failed")]
+        struct DupError(#[source] std::io::Error);
+
+        for errno in [libc::EMFILE, libc::ENFILE, libc::EACCES] {
+            for classify in [spawn_error, writer_error] {
+                let error = DupError(std::io::Error::from_raw_os_error(errno));
+                assert_eq!(
+                    classify(error.into()).is_host_exhausted(),
+                    errno != libc::EACCES,
+                    "errno {errno}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -87,6 +87,26 @@ it("새 하위 영역과 조작 대상이 된 요소만 맞추고 이미 빠진 
   stop();
 });
 
+it("링크가 비활성화되면 자동으로 추가한 탭 정지만 제거하고 다시 활성화하면 복원한다", async () => {
+  const page = render('<a href="#help">도움말</a><a href="#next" tabindex="0">다음</a><a href="#back">이전</a>');
+  const stop = keepTabStops(page);
+  const [help, next, back] = page.querySelectorAll("a");
+  try {
+    expect(help.getAttribute("tabindex")).toBe("0");
+    back.setAttribute("tabindex", "-1");
+    for (const link of [help, next, back]) link.removeAttribute("href");
+    await Promise.resolve();
+    expect(help.hasAttribute("tabindex")).toBe(false);
+    expect(next.getAttribute("tabindex")).toBe("0");
+    expect(back.getAttribute("tabindex")).toBe("-1");
+    help.href = "#help";
+    await Promise.resolve();
+    expect(help.getAttribute("tabindex")).toBe("0");
+  } finally {
+    stop();
+  }
+});
+
 it("돌려받은 함수를 부르면 더 맞추지 않는다", async () => {
   const page = render(`<button id="one">하나</button>`);
   const stop = keepTabStops(page);

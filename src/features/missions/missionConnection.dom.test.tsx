@@ -57,6 +57,28 @@ describe("useMissionConnection", () => {
     expect(transportStatus).not.toHaveBeenCalled();
   });
 
+  it("직접 확인한 복구 상태를 다시 열 때 이전 끊김 기록으로 되돌리지 않는다", async () => {
+    const transportStatus = vi.fn(async () => ({ controlAlive: true, dataAlive: true, generation: 4, daemonOutdated: false }));
+    setMissionClient({ transportStatus } as unknown as DaemonClient);
+    publishTransportStatus({ connected: false, generation: 3 });
+    mount();
+    await act(async () => { await checkMissionConnection(); });
+    const recovered = { status: "connected", generation: 4, reconnects: 1 };
+    expect(useMissionConnectionStore.getState()).toMatchObject(recovered);
+
+    act(() => root?.render(null));
+    act(() => root?.render(<Probe />));
+    expect(useMissionConnectionStore.getState()).toMatchObject(recovered);
+    act(() => publishTransportStatus({ connected: true, generation: 4 }));
+    expect(useMissionConnectionStore.getState()).toMatchObject(recovered);
+
+    act(() => root?.render(null));
+    publishTransportStatus({ connected: false, generation: 4 });
+    act(() => root?.render(<Probe />));
+    expect(useMissionConnectionStore.getState().status).toBe("disconnected");
+    expect(transportStatus).toHaveBeenCalledTimes(1);
+  });
+
   it("아직 관찰이 없으면 처음 한 번만 직접 읽는다", async () => {
     const transportStatus = vi.fn(async () => ({ controlAlive: true, dataAlive: false, generation: 3, daemonOutdated: false }));
     setMissionClient({ transportStatus } as unknown as DaemonClient);

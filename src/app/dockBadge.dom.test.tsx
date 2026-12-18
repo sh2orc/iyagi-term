@@ -120,6 +120,27 @@ describe("startDockBadgeSync", () => {
     expect(setBadge.mock.calls).toEqual([[1]]);
   });
 
+  it.each([false, true])("Dock 배지 지우기 실패 후 추가 활동이 없어도 한 번만 재시도한다 (재시도 실패=%s)", async failAgain => {
+    useNotificationStore.getState().push(request("p1", "s1", { awaitingVisit: true }));
+    await vi.advanceTimersByTimeAsync(BADGE_SETTLE_MS);
+    setBadge.mockRejectedValueOnce(new Error("temporarily unavailable"));
+    if (failAgain) setBadge.mockRejectedValueOnce(new Error("still unavailable"));
+    useNotificationStore.getState().visitSessions(["s1"]);
+    await vi.advanceTimersByTimeAsync(BADGE_SETTLE_MS * 5);
+    expect(setBadge.mock.calls).toEqual([[1], [undefined], [undefined]]);
+  });
+
+  it("Dock 배지 지우기 실패 뒤 새 요청이 오면 이전 지우기를 재시도하지 않는다", async () => {
+    useNotificationStore.getState().push(request("p1", "s1", { awaitingVisit: true }));
+    await vi.advanceTimersByTimeAsync(BADGE_SETTLE_MS);
+    setBadge.mockRejectedValueOnce(new Error("temporarily unavailable"));
+    useNotificationStore.getState().visitSessions(["s1"]);
+    await vi.advanceTimersByTimeAsync(BADGE_SETTLE_MS);
+    useNotificationStore.getState().push(request("p2", "s2", { awaitingVisit: true }));
+    await vi.advanceTimersByTimeAsync(BADGE_SETTLE_MS * 3);
+    expect(setBadge.mock.calls).toEqual([[1], [undefined], [1]]);
+  });
+
   it("배지를 그리지 못해도(미지원 플랫폼) 앱은 그대로이고, 멈추면 배지를 지운다", async () => {
     setBadge.mockRejectedValue(new Error("unsupported"));
     useNotificationStore.getState().push(request("r1", "s1", { awaitingVisit: true }));

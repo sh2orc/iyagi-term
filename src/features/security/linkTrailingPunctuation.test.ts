@@ -7,6 +7,9 @@ it.each([
   ["Docs: https://example.com/a, then", "https://example.com/a"],
   ["Done! https://example.com/z!", "https://example.com/z"],
   ["Is it https://example.com/q?", "https://example.com/q"],
+  ["詳細は https://example.com/docs。", "https://example.com/docs"],
+  ["打开 https://example.com/文档！", "https://example.com/文档"],
+  ["確認 https://example.com/search?q=文書？", "https://example.com/search?q=文書"],
   ["Open `https://example.com/x` now", "https://example.com/x"],
 ])("문장 끝 구두점과 백틱은 링크에 넣지 않는다: %s", (text, url) => {
   const [found] = findUrls(text);
@@ -31,6 +34,26 @@ it("붙어 있는 두 인용 링크를 구분하고 경로 안의 아포스트�
     "https://example.com/it’s",
     "https://example.org/next",
   ]);
+});
+
+it.each([",", ";", "|", "，", "、", "；"])("공백 없이 %s로 나열한 서버 주소를 각각 열 수 있다", separator => {
+  const urls = ["http://localhost:3000", "HTTP://[::1]:8080/api", "https://example.com/문서?q=1"];
+  const text = `서버: ${urls.join(separator)}.`;
+  expect(findUrls(text)).toEqual(urls.map(raw => ({
+    start: text.indexOf(raw),
+    end: text.indexOf(raw) + raw.length,
+    url: new URL(raw).toString(),
+  })));
+});
+
+it.each([
+  "https://example.com/a,b;c",
+  "https://example.com/?urls=https://one.test,https://two.test",
+  "https://example.com/#refs=a;https://two.test",
+  "https://example.com/compare(a,https://two.test)",
+  "https://example.com/[a,https://two.test]",
+])("주소 내부의 구분자는 클릭 범위를 나누지 않는다: %s", raw => {
+  expect(findUrls(raw)).toEqual([{ start: 0, end: raw.length, url: new URL(raw).toString() }]);
 });
 
 it("주소 안의 구두점·질의는 그대로 둔다", () => {

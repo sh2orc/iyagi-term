@@ -52,10 +52,19 @@ test("초대 QR 이미지 읽기에 실패하면 작성 중인 코드를 보존�
   await expect(card.locator(".host-preview")).toContainText("100.64.4.5:47391");
   await expect(input).toHaveValue(invite);
   await expect(card.getByRole("alert")).toHaveCount(0);
-  await expect(card.getByRole("button", { name: "이 호스트에 연결" })).toBeEnabled();
+  const connect = card.getByRole("button", { name: "이 호스트에 연결" });
+  await expect(connect).toBeEnabled();
+  await expect(connect).toBeFocused({ timeout: 1500 });
+  await expect(connect).toHaveAccessibleDescription(/100\.64\.4\.5:47391/);
 
   await card.getByRole("button", { name: "지우기" }).click();
   await expect(input).toHaveValue("");
   await expect(card.locator(".host-preview")).toHaveCount(0);
   await expect(openImage).toBeEnabled();
+
+  const manual = card.locator("details:last-child summary");
+  await manual.focus();
+  await card.locator('input[type="file"]').first().setInputFiles({ name: "invite.png", mimeType: "image/png", buffer: valid });
+  await expect(connect).toBeEnabled();
+  await expect(manual).toBeFocused();
 });

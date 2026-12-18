@@ -129,17 +129,20 @@ fn scan_file(
                 match_cap_hit = true;
                 break;
             }
-            let display: &str = if boundary == original_boundary && haystack.len() == text.len() {
-                &text
-            } else {
-                haystack
-            };
             // 현재 레코드 안의 일치는 기존처럼 해당 레코드만 발췌한다.
-            let from = if at >= boundary { boundary } else { 0 };
-            outcome.matches.push((
-                record.seq,
-                context_line(&display[from..], at - from, needle.len()),
-            ));
+            let (display, offset) = if at >= boundary {
+                (&text[original_boundary..], at - boundary)
+            } else {
+                (text.as_str(), at)
+            };
+            let (start, len) = if params.case_sensitive || display.is_ascii() {
+                (offset, needle.len())
+            } else {
+                original_span(display, offset, needle.len())
+            };
+            outcome
+                .matches
+                .push((record.seq, context_line(display, start, len)));
         }
         let suffix = &text[text.ceil_char_boundary(text.len().saturating_sub(tail_limit))..];
         tail.clear();
@@ -151,6 +154,22 @@ fn scan_file(
         return false;
     }
     true
+}
+
+/// 소문자로 펼쳐진 글자의 일부만 일치해도 발췌는 원문 글자 전체를 포함한다.
+fn original_span(text: &str, at: usize, len: usize) -> (usize, usize) {
+    let mut folded = 0;
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        if folded <= at {
+            start = index;
+        }
+        folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if folded >= at + len {
+            return (start, index + ch.len_utf8() - start);
+        }
+    }
+    (start, text.len() - start)
 }
 
 /// 출력 바이트를 화면에 보이는 글자로 바꾼다(검색·발췌용). 이스케이프 시퀀스(색·모드·
@@ -511,6 +530,18 @@ mod tests {
         drop(writer);
         let outcome = scan_journal(&base, &params(), &query.to_lowercase());
         outcome.matches.into_iter().map(|(_, line)| line).collect()
+    }
+
+    #[test]
+    fn case_insensitive_excerpt_preserves_original_unicode_offsets() {
+        // İ 두 개가 각각 한 바이트 늘고 K가 두 바이트 줄어 전체 길이는 같다.
+        let line = "İİA한K";
+        assert_eq!(search_outputs(&[line.as_bytes()], "a"), [line]);
+        assert_eq!(search_outputs(&["İ한".as_bytes()], "i"), ["İ한"]);
+        assert_eq!(
+            search_outputs(&["İA".as_bytes(), "한K".as_bytes()], "a한"),
+            ["İA한K"]
+        );
     }
 
     /// 색·굵기 코드 사이의 글도 화면에 보이는 그대로 찾고, 발췌에 이스케이프가 남지 않는다.

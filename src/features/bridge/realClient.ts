@@ -46,6 +46,7 @@ import type { HandoffContext, HandoffPreview, HandoffRule, HandoffRuleAction, Ha
 import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { MissionOutline, OutlineRequest } from "../missions/outline";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
 import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
 import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
@@ -165,7 +166,7 @@ import type {
   UpdatePolicyParams,
   UpdatePolicyResult,
 } from "../daemon/client";
-import { RpcClientError } from "../daemon/client";
+import { isOutlineUnsupportedError, RpcClientError } from "../daemon/client";
 import type { AttachParams } from "../../generated/AttachParams";
 import type { AttachResult } from "../../generated/AttachResult";
 import type { InputParams } from "../../generated/InputParams";
@@ -175,6 +176,7 @@ import type { ResizeParams } from "../../generated/ResizeParams";
 import type { ResizeResult } from "../../generated/ResizeResult";
 import type { SessionAck } from "../../generated/SessionAck";
 import { MockDaemonClient } from "../daemon/mockClient";
+import { t } from "../../i18n";
 import type { IpcAdapter } from "./ipc";
 import { isTauri, tauriIpcAdapter } from "./ipc";
 
@@ -195,11 +197,16 @@ interface RpcErrorShape {
 
 type EventPayload<K extends DaemonEvent["kind"]> = Extract<DaemonEvent, { kind: K }>["payload"];
 
-/** Per-call hooks for the single transparent retry. */
+/** Per-call transport hooks. */
 interface RpcHooks {
+  /** A reviewed input must not wait for or cross a reconnect. */
+  requiredGeneration?: number;
+  cancellation?: { signal: AbortSignal; method: string; generation?: string };
   /** Runs after a DAEMON_UNAVAILABLE reconnect, before the retried call. */
   afterReconnect?: () => Promise<void>;
 }
+
+type TransportStatus = Awaited<ReturnType<NonNullable<DaemonClient["transportStatus"]>>>;
 
 export class RealDaemonClient implements DaemonClient {
   readonly events = {
@@ -219,9 +226,16 @@ export class RealDaemonClient implements DaemonClient {
   private readonly sessionChannelIds = new Map<string, number>();
   private connectPromise: Promise<void> | null = null;
   private reconnectPromise: Promise<void> | null = null;
+  // Invalidate pending IPC responses as soon as a reconnect starts, before the next hello.
+  private connectionAttempt = 0;
+  private statusRequest = 0;
+  private lastStatus: { request: number; attempt: number; value: TransportStatus } | null = null;
   private remoteUpdateRequired = false;
   private eventChannel: unknown = null;
   private transportGeneration = 0;
+  private outlineGenerationSupportedOn?: number;
+  private daemonId?: string;
+  private outlineUnavailable?: { daemon: string | number; error: RpcClientError };
   /** Control connection behind `transportGeneration` (daemon hello id). */
   private transportConnectionId: string | null = null;
   private disposed = false;
@@ -243,39 +257,50 @@ export class RealDaemonClient implements DaemonClient {
 
   // ---------------------------------------------------------------- lifecycle
 
-  private async ensureConnected(): Promise<void> {
+  private ensureConnected(): Promise<void> {
+    return this.reconnectPromise ?? this.connect();
+  }
+
+  private async connect(): Promise<void> {
     if (this.disposed) throw new Error("daemon client disposed");
     if (!this.connectPromise) {
+      const attempt = ++this.connectionAttempt;
+      const checkCurrent = () => {
+        if (this.disposed) throw new Error("daemon client disposed");
+        if (attempt !== this.connectionAttempt) throw new Error("daemon connection superseded");
+      };
       this.connectPromise = (async () => {
         // bridge_connect returns HelloResult; the data_token TTL is 5s, so
         // the data connection opens immediately after it (01 §3).
-        const hello = await this.ipc.invoke<{ connection_id?: unknown } | undefined>("bridge_connect");
+        const hello = await this.ipc.invoke<{ connection_id?: unknown; daemon_id?: string } | undefined>("bridge_connect");
+        checkCurrent();
         this.noteTransportConnection(hello?.connection_id);
+        this.daemonId = hello?.daemon_id || undefined;
         await this.ipc.invoke("bridge_open_data");
-        if (this.disposed) throw new Error("daemon client disposed");
+        checkCurrent();
         if (this.eventChannel === null) {
-          const channel = this.ipc.channel<BridgeEventEnvelope>((message) =>
-            this.dispatchEnvelope(message),
-          );
+          const channel = this.ipc.channel<BridgeEventEnvelope>((message) => {
+            if (!this.disposed && attempt === this.connectionAttempt) this.dispatchEnvelope(message);
+          });
           await this.ipc.invoke("bridge_subscribe_events", { onEvent: channel });
-          if (this.disposed) throw new Error("daemon client disposed");
+          checkCurrent();
           this.eventChannel = channel;
         }
         this.remoteUpdateRequired = false;
       })().catch(async (error: unknown) => {
+        checkCurrent();
         if (this.hostId !== "local" && asRpcError(error)?.code === "PROTOCOL_MISMATCH") {
           this.remoteUpdateRequired = true;
         }
-        this.connectPromise = null;
         this.eventChannel = null;
         // A half-open bridge (control up, data token already minted/burned)
         // would make every later bridge_open_data fail with INVALID_STATE;
         // tear it down so the next attempt re-hellos with a fresh token.
         // A replacement client may already be using this shared host bridge.
         // Disposing this client must not disconnect that newer connection.
-        if (!this.disposed) {
-          await this.ipc.invoke("bridge_disconnect").catch(() => undefined);
-        }
+        await this.ipc.invoke("bridge_disconnect").catch(() => undefined);
+        checkCurrent();
+        this.connectPromise = null;
         throw toClientError(error);
       });
     }
@@ -287,11 +312,12 @@ export class RealDaemonClient implements DaemonClient {
     if (this.disposed) return Promise.reject(new Error("daemon client disposed"));
     if (!this.reconnectPromise) {
       this.reconnectPromise = (async () => {
+        this.connectionAttempt += 1;
         this.connectPromise = null;
         this.eventChannel = null;
         await this.ipc.invoke("bridge_disconnect").catch(() => undefined);
         const before = this.transportGeneration;
-        await this.ensureConnected();
+        await this.connect();
         if (this.transportGeneration === before) this.transportGeneration += 1;
       })().finally(() => {
         this.reconnectPromise = null;
@@ -304,25 +330,33 @@ export class RealDaemonClient implements DaemonClient {
     return this.ipc.invoke("macos_login_agent", { enabled: enabled ?? null });
   }
 
-  async transportStatus(): Promise<{
-    controlAlive: boolean;
-    dataAlive: boolean;
-    generation: number;
-    daemonOutdated: boolean;
-  }> {
+  async transportStatus(): Promise<TransportStatus> {
+    const request = ++this.statusRequest;
+    const attempt = this.connectionAttempt;
+    const generation = this.transportGeneration;
     const status = await this.ipc.invoke<{
       control_alive: boolean;
       data_alive: boolean;
       daemon_outdated?: boolean;
       connection_id?: string | null;
     }>("bridge_connection_status");
+    if (this.disposed) throw new Error("daemon client disposed");
+    // A poll can outlive a disconnect or be overtaken by another status check.
+    const latest = this.lastStatus;
+    if (latest && latest.request > request && latest.attempt === this.connectionAttempt &&
+        latest.value.generation === this.transportGeneration) return { ...latest.value };
+    if (attempt !== this.connectionAttempt || generation !== this.transportGeneration) {
+      return this.transportStatus();
+    }
     if (status.control_alive) this.noteTransportConnection(status.connection_id);
-    return {
+    const value = {
       controlAlive: status.control_alive,
       dataAlive: status.data_alive,
       generation: this.transportGeneration,
       daemonOutdated: status.daemon_outdated === true || this.remoteUpdateRequired,
     };
+    this.lastStatus = { request, attempt, value };
+    return { ...value };
   }
 
   async reconnectTransport(): Promise<void> {
@@ -359,8 +393,8 @@ export class RealDaemonClient implements DaemonClient {
     return result.revoked;
   }
 
-  hostInfo(): Promise<HostInfo> {
-    return this.rpc("host.info", {});
+  hostInfo(target?: import("../daemon/client").MissionQueueTarget): Promise<HostInfo> {
+    return this.rpc("host.info", target ? { mission_queue_v1: target } : {});
   }
 
   hostListShells(): Promise<DetectedShell[]> {
@@ -473,32 +507,83 @@ export class RealDaemonClient implements DaemonClient {
     hooks: RpcHooks = {},
     retryAllowed = true,
   ): Promise<T> {
+    const checkConnection = (dispatched = false) => {
+      if (hooks.requiredGeneration !== undefined &&
+          (this.disposed || this.reconnectPromise || hooks.requiredGeneration !== this.transportGeneration)) {
+        if (dispatched) {
+          // The old daemon may already have written the input. Keep the draft for review.
+          throw new RpcClientError("INPUT_OUTCOME_UNKNOWN", "Connection changed during draft dispatch", false);
+        }
+        throw new RpcClientError("INVALID_STATE", "Connection changed before dispatch", false, { reason_code: "connection_changed" });
+      }
+    };
+    checkConnection();
     await this.ensureConnected();
     if (this.disposed) throw new Error("daemon client disposed");
+    checkConnection();
+    const cancel = hooks.cancellation;
+    cancel?.signal.throwIfAborted();
+    // Reconnecting to the same process cannot add an RPC. Older hellos without
+    // a daemon id can only be identified for the current transport generation.
+    const daemon = this.daemonId ?? this.transportGeneration;
+    if (method === "automation.ai.outline" && this.outlineUnavailable?.daemon === daemon) {
+      throw this.outlineUnavailable.error;
+    }
     const id = this.uuid();
+    let unsubscribe: (() => void) | undefined;
     try {
-      return await this.ipc.invoke<T>("bridge_rpc", { id, method, params });
+      const request = this.ipc.invoke<T>("bridge_rpc", { id, method, params });
+      const response = hooks.requiredGeneration === undefined ? request : request.finally(() => checkConnection(true));
+      if (!cancel) return await response;
+      const aborted = new Promise<never>((_, reject) => {
+        const abort = () => {
+          reject(cancel.signal.reason);
+          // Target the original RPC on this host without retrying or reconnecting.
+          void this.ipc.invoke("bridge_rpc", {
+            id: this.uuid(), method: cancel.method,
+            params: { request_id: id, ...(cancel.generation && { generation: cancel.generation }) },
+          }).catch(() => undefined);
+        };
+        if (cancel.signal.aborted) return abort();
+        cancel.signal.addEventListener("abort", abort, { once: true });
+        unsubscribe = () => cancel.signal.removeEventListener("abort", abort);
+      });
+      return await Promise.race([response, aborted]);
     } catch (error) {
+      cancel?.signal.throwIfAborted();
       const rpcError = asRpcError(error);
       if (this.hostId !== "local" && rpcError && (
         rpcError.code === "PROTOCOL_MISMATCH" || rpcError.code === "METHOD_NOT_FOUND"
         || (rpcError.code === "INVALID_ARGUMENT" && rpcError.message.startsWith("unknown method "))
       )) this.remoteUpdateRequired = true;
+      if (method === "automation.ai.outline" && rpcError && isOutlineUnsupportedError(rpcError)) {
+        const unavailable = new RpcClientError("INVALID_ARGUMENT", 'unknown method "automation.ai.outline"');
+        if (daemon === (this.daemonId ?? this.transportGeneration)) {
+          this.outlineUnavailable = { daemon, error: unavailable };
+        }
+        throw unavailable;
+      }
       if (rpcError && retryAllowed && rpcError.retryable) {
         if (rpcError.code === "DAEMON_UNAVAILABLE") {
           await this.reconnect().catch(() => undefined);
           if (this.disposed) throw new Error("daemon client disposed");
+          // Input may already have reached the PTY. Replaying the old epoch
+          // after reconnect can mask a lost reply with STALE_EPOCH.
+          if (method === "session.input") throw toClientError(error);
           // A reconnect clears the bridge's session-channel table; calls
           // that depend on a channel re-register it before retrying, or
           // the retried attach would succeed daemon-side with no route for
           // its output (a silently black terminal).
-          await hooks.afterReconnect?.().catch(() => undefined);
+          // Let the controller retry the whole attach if the data channel is not ready.
+          await hooks.afterReconnect?.();
         }
         // The retried call reuses its own fresh id; params carry the real
         // idempotency keys (request_id / input_id), 01 §7.
         return this.rpc<T>(method, params, hooks, false);
       }
       throw toClientError(error);
+    } finally {
+      unsubscribe?.();
     }
   }
 
@@ -535,6 +620,7 @@ export class RealDaemonClient implements DaemonClient {
   private noteTransportConnection(id: unknown): void {
     if (typeof id !== "string" || !id || id === this.transportConnectionId) return;
     if (this.transportConnectionId !== null) this.transportGeneration += 1;
+    this.daemonId = undefined;
     this.transportConnectionId = id;
   }
 
@@ -763,6 +849,25 @@ export class RealDaemonClient implements DaemonClient {
     // 구 데몬이 protected 필드를 무시하고 바로 입력하지 못하게 한다. 구 메서드로 재시도하지 않는다.
     const method = params.spec.protected ? "automation.create_protected" : "automation.create";
     const result = await this.rpc<AutomationRuleResult>(method, params, {}, false);
+    if (params.spec.writer) {
+      // 잘못된 중첩 응답을 저장 성공으로 전달하면 작성 중인 초안이 지워진다.
+      const policy = result?.rule?.spec?.writer?.policy;
+      const targets = result?.rule?.targets;
+      if (policy != null && (typeof policy.base_url !== "string" || typeof policy.model !== "string"
+        || !["risky", "submit", "always"].includes(policy.threshold))) {
+        throw new Error(t("automation.provider.invalid_response"));
+      }
+      if (!Array.isArray(targets) || targets.some(target => {
+        if (!target || (target.risk_confirmation_required != null && typeof target.risk_confirmation_required !== "boolean")) return true;
+        const progress = target.progress;
+        if (progress == null) return false;
+        return typeof progress.completed !== "string" || typeof progress.remaining !== "string"
+          || typeof progress.blocker !== "string" || typeof progress.basis !== "string"
+          || typeof progress.strategy_change !== "boolean" || !Array.isArray(progress.steps)
+          || progress.steps.some(step => typeof step?.instruction !== "string" || typeof step.submitted !== "boolean"
+            || !["unknown", "success", "partial", "failed"].includes(step.outcome));
+      })) throw new Error(t("automation.provider.invalid_response"));
+    }
     return result.rule;
   }
 
@@ -829,6 +934,7 @@ export class RealDaemonClient implements DaemonClient {
     const method = params.spec?.protected ? "automation.update_protected" : "automation.update";
     const retryAllowed = params.spec == null && params.action === "pause";
     const result = await this.rpc<AutomationRuleResult>(method, params, {}, retryAllowed);
+    if (params.spec?.writer && !result?.rule) throw new Error(t("automation.provider.invalid_response"));
     return result.rule;
   }
 
@@ -837,7 +943,15 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async automationAiGet(): Promise<AutomationAiConfigResult> {
-    return this.rpc<AutomationAiConfigResult>("automation.ai.get", {});
+    let generation = this.transportGeneration;
+    const config = await this.rpc<AutomationAiConfigResult & { supports_outline_generation?: boolean }>("automation.ai.get", {}, {
+      afterReconnect: async () => { generation = this.transportGeneration; },
+    });
+    // A late reply from the previous daemon must not change the new daemon's outline payload.
+    if (generation === this.transportGeneration) {
+      this.outlineGenerationSupportedOn = config.supports_outline_generation === true ? generation : undefined;
+    }
+    return config;
   }
 
   async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
@@ -846,6 +960,18 @@ export class RealDaemonClient implements DaemonClient {
 
   async automationAiClear(params: AutomationAiClearParams = {}): Promise<AutomationAiConfigResult> {
     return this.rpc<AutomationAiConfigResult>("automation.ai.clear", params);
+  }
+
+  get outlineUnsupported(): boolean {
+    return this.outlineUnavailable?.daemon === (this.daemonId ?? this.transportGeneration);
+  }
+
+  missionOutline(params: OutlineRequest, signal?: AbortSignal): Promise<MissionOutline> {
+    // Older daemons reject unknown outline fields. Negotiate in the existing config lookup.
+    const generation = this.outlineGenerationSupportedOn === this.transportGeneration ? crypto.randomUUID() : undefined;
+    return this.rpc<MissionOutline>("automation.ai.outline", generation ? { ...params, generation } : params, {
+      cancellation: signal && { signal, method: "automation.ai.outline_cancel", generation },
+    }, false);
   }
 
   async automationAiTest(): Promise<AutomationAiTestResult> {
@@ -865,13 +991,23 @@ export class RealDaemonClient implements DaemonClient {
     return this.rpc("summary.set", { session_id: sessionId, enabled });
   }
 
-  summaryRunNow(sessionId: string): Promise<SummaryRecord> {
-    return this.rpc("summary.run_now", { session_id: sessionId }, {}, false);
+  summaryRunNow(sessionId: string, signal?: AbortSignal): Promise<SummaryRecord> {
+    return this.rpc("summary.run_now", { session_id: sessionId }, {
+      cancellation: signal && { signal, method: "summary.cancel" },
+    }, false);
+  }
+
+  draftConnectionGuard(): () => boolean {
+    if (this.disposed || this.reconnectPromise) return () => false;
+    const generation = this.transportGeneration;
+    const attempt = this.connectionAttempt;
+    return () => !this.disposed && !this.reconnectPromise &&
+      generation === this.transportGeneration && attempt === this.connectionAttempt;
   }
 
   /** Never retried here: a reconnect changes the epoch and the caller reports the outcome. */
   summaryDraftSend(params: SummaryDraftSendParams): Promise<InputResult> {
-    return this.rpc<InputResult>("summary.draft_send", params, {}, false);
+    return this.rpc<InputResult>("summary.draft_send", params, { requiredGeneration: this.transportGeneration }, false);
   }
 
   summaryConfigGet(): Promise<SummaryConfig> {
@@ -1129,6 +1265,15 @@ function toErrorDetails(value: unknown): RpcErrorDetails | undefined {
   const raw = value as Record<string, unknown>;
   const details: RpcErrorDetails = {};
   let known = false;
+  if (Array.isArray(raw.missing) && raw.missing.length > 0 &&
+      raw.missing.every(limit => limit === "memory_max_bytes" || limit === "cpu_max_cores" || limit === "pids_max")) {
+    details.missing = raw.missing;
+    known = true;
+  }
+  if (typeof raw.temporarily_blocked === "boolean") {
+    details.temporarily_blocked = raw.temporarily_blocked;
+    known = true;
+  }
   if (typeof raw.current_revision === "string") {
     details.current_revision = raw.current_revision;
     known = true;

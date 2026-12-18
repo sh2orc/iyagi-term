@@ -19,6 +19,32 @@ test.beforeEach(async ({ page }) => {
   await prepare(page);
 });
 
+for (const viewport of [{ width: 320, height: 667 }, { width: 1280, height: 800 }]) {
+  test(`${viewport.width}px 팀 목록에서 더 보기 후 첫 추가 행부터 양방향으로 탐색한다`, async ({ page }) => {
+    await seedAndOpen(page, { agents: 14 });
+    await page.setViewportSize(viewport);
+    await page.getByTestId("toggle-detail").press("Enter");
+    const rows = page.getByTestId("team-row");
+    await expect(rows).toHaveCount(12);
+    await rows.last().focus();
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("team-more")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(rows).toHaveCount(14);
+    const firstAdded = rows.nth(12);
+    await expect(firstAdded).toBeFocused();
+    await expect(firstAdded).toBeInViewport({ ratio: 1 });
+    expect(await firstAdded.evaluate(el =>
+      el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none")).toBe(true);
+    await page.keyboard.press("Shift+Tab");
+    await expect(rows.nth(11)).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(firstAdded).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(rows.last()).toBeFocused();
+  });
+}
+
 test("U03: 작업이 1→4→12로 늘어나도 탭을 만들거나 포커스를 훔치지 않는다", async ({ page }) => {
   const missionId = await seedAndOpen(page, { agents: 1 });
   await expect(page.getByTestId("team-row")).toHaveCount(1);
@@ -62,6 +88,57 @@ test("U06: 이 할 일에 추가 지시 — 수신자 고정 + Lead draft와 분
   await expect(page.getByTestId("lead-composer")).toHaveValue("");
 });
 
+test("320px에서 추가 지시 업로드 실패 후 키보드로 수정해 같은 할 일에 한 번만 보낸다", async ({ page }) => {
+  const id = await seedAndOpen(page, { agents: 2 });
+  await page.setViewportSize({ width: 320, height: 667 });
+  const probe = await page.evaluateHandle(async missionId => {
+    const client = window.__mockDaemon!.client;
+    const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
+    const task = snapshot.entities.find(e => e.kind === "task" && e.value.title === "작업 1");
+    if (task?.kind !== "task") throw new Error("작업 1 없음");
+    const begin = client.artifactBegin.bind(client);
+    client.artifactBegin = async () => {
+      client.artifactBegin = begin;
+      throw new Error("upload offline");
+    };
+    const send = client.missionMessage.bind(client);
+    const targets: (string | null)[] = [];
+    client.missionMessage = params => {
+      targets.push(params.target_task_id);
+      return send(params);
+    };
+    return { id: task.value.id, targets };
+  }, id);
+  await page.getByTestId("team-row").filter({ hasText: "작업 1" }).press("Enter");
+  await page.getByTestId("instruct-toggle").press("Enter");
+  const input = page.getByTestId("task-composer-input");
+  const send = page.getByTestId("task-composer-send");
+  const alert = page.getByTestId("task-composer").getByRole("alert");
+  await page.keyboard.press("Tab");
+  await expect(input).toBeFocused();
+  await page.keyboard.insertText("입력 확인");
+  const submit = async () => {
+    await expect(send).toBeEnabled();
+    await page.keyboard.press("Tab");
+    await expect(send).toBeFocused();
+    await page.keyboard.press("Enter");
+  };
+  await submit();
+  await expect(alert).toContainText("upload offline");
+  await expect(input).toHaveValue("입력 확인");
+  await expect(input).toBeFocused();
+  expect(await probe.evaluate(p => p.targets)).toEqual([]);
+  await page.keyboard.press("End");
+  await page.keyboard.insertText(" 부탁합니다");
+  await expect(input).toHaveValue("입력 확인 부탁합니다");
+  await submit();
+  await expect(input).toHaveValue("");
+  await expect(input).toBeFocused();
+  await expect(alert).toHaveCount(0);
+  const result = await probe.jsonValue();
+  expect(result.targets).toEqual([result.id]);
+});
+
 test("U07: queued/unknown 전달 상태를 정직하게 표시한다(queued ≠ delivered)", async ({ page }) => {
   const missionId = await seedAndOpen(page, { agents: 1 });
   await harnessAddMessage(page, missionId, { role: "user", text: "이 지시는 아직 대기 중", delivery: "queued" });
@@ -99,3 +176,27 @@ test("U06: 두 입력창의 메시지를 전송하고 갱신된 대화를 계속
   await page.getByTestId("toggle-lead").click();
   await expect(page.getByTestId("lead-recipient")).toHaveText("AI 작업 전체에 요청");
 });
+
+for (const condition of ["상태 필터", "검색어"]) {
+  test(`팀 목록을 더 본 뒤 ${condition} 변경 시 계획 순서의 첫 결과부터 표시한다`, async ({ page }) => {
+    await seedAndOpen(page, { agents: 24 });
+    await page.setViewportSize({ width: 320, height: 667 });
+    await page.getByTestId("toggle-detail").press("Enter");
+    const search = page.getByTestId("team-search");
+    const running = page.getByTestId("filter-running");
+    if (condition === "상태 필터") await search.fill("작업");
+    else await running.click();
+    const rows = page.getByTestId("team-row");
+    await page.getByTestId("team-more").click();
+    await expect(rows).toHaveCount(24);
+    await rows.last().scrollIntoViewIfNeeded();
+    await expect(rows.first()).not.toBeInViewport();
+    if (condition === "상태 필터") await running.click();
+    else await search.fill("작업");
+    await expect(search).toHaveValue("작업");
+    await expect(running).toHaveAttribute("aria-pressed", "true");
+    await expect(rows).toHaveCount(12);
+    await expect(rows.first().locator(".mission-task-title")).toHaveText("작업 1");
+    await expect(rows.first()).toBeInViewport({ ratio: 1, timeout: 1500 });
+  });
+}

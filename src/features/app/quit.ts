@@ -46,6 +46,8 @@ export function tauriQuitPort(ipc: IpcAdapter = tauriIpcAdapter): QuitPort {
         // theme.ts와 같은 이유로 동적 import — node 시험에서 창 모듈을 싣지 않는다.
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         const window = getCurrentWindow();
+        // 트레이의 ‘열기’와 같은 순서로 복원한다. 복원에 실패해도 숨긴 창은 표시한다.
+        await window.unminimize().catch(() => undefined);
         await window.show();
         await window.setFocus();
       } catch {

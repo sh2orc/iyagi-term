@@ -11,11 +11,12 @@ import type { TerminalProjects } from "../../store/terminalProjects";
 import { safeEnvironment } from "../../store/metadata";
 import { scrollToAnchor } from "./viewport";
 import { getWorkspaceSaveIssue, retryWorkspaceSave } from "../../store/workspaceStorage";
-import { JOURNAL_DISK_FLOOR_BYTES, SHELL_CPU_SLOTS, SHELL_RESERVATION_BYTES, validPlacementCpuSlots, validPlacementMemoryBytes, type PlacementArchitecture } from "./hostPlacement";
+import { JOURNAL_DISK_FLOOR_BYTES, SHELL_CPU_SLOTS, SHELL_RESERVATION_BYTES, placementTransportReady, validJournalMount, validPlacementCpuSlots, validPlacementMemoryBytes, type PlacementArchitecture } from "./hostPlacement";
 import { RESERVED_LAUNCH_UNCERTAIN_MESSAGE, ReservedLaunchUncertainError } from "./reservedLaunchSafety";
 import { rememberedWorkload, workloadHostId } from "../../store/workloadMemory";
 import { isFinishedWorkload } from "../../store/workloadState";
 import { isAbsolutePath } from "../profiles/validation";
+import { hostErrorText, isConnectionErrorText } from "../hosts/hostErrors";
 import { cleanShellCommand, terminalDisplayTitle } from "./shellEnvironment";
 import { activitySessionKey, clearTerminalActivity, markTerminalActivity, recordSessionOutput } from "./activity";
 import { classifyInputRejection, inputIssueOf, setInputIssue } from "./inputHealth";
@@ -78,7 +79,7 @@ import { paneProjectKey, planRegroup, projectTitle, uniqueTitle, type RegroupPla
 import type { LayoutDropAction, LayoutPlacement } from "./layoutDrag";
 import { isTerminalModeReport, isTerminalReport } from "./broadcast";
 import { paneLimitText, splitNoSpaceText } from "../monitor/statusStrings";
-import { inspectPaste, preparePaste, bracketedPaste, bracketedPasteEnabled } from "../security/paste";
+import { inspectPaste, preparePaste, bracketedPaste, bracketedPasteEnabled, PASTE_MAX_BYTES } from "../security/paste";
 import { acceptReportedCwd } from "./osc";
 import { ancestorDirs, filesystemRoot } from "./cwdFallback";
 import { isCleanExit, pasteTooLargeText, type PanePhase } from "../monitor/statusStrings";
@@ -88,12 +89,14 @@ import {
   showOwnedToast,
   useWorkbenchStore,
   type PaneMeta,
+  type TabState,
 } from "../../store/workbenchStore";
 import {
   interventionKindKey,
   isAwaitingAnswer,
   maybeDesktopNotify,
   oldestAwaitingSession,
+  restoredUnreadReports,
   useNotificationStore,
 } from "../notifications/notificationStore";
 import { workloadStateText } from "../monitor/statusStrings";
@@ -215,6 +218,12 @@ export interface ControllerDeps {
   replaySnapshots?: ReplaySnapshotStore;
   /** xterm 화면 직렬화(xtermSetup.serializeTerminalState). */
   serializeTerminal?: (terminal: unknown) => { data: string; cols: number; rows: number } | null;
+}
+
+// 한 화면을 재사용해도 호스트·세션·작업 중 하나가 바뀌면 기존 종료 요청의 대상이 아니다.
+function sameCloseTarget(current: PaneMeta | undefined, target: PaneMeta): boolean {
+  return current?.viewId === target.viewId && current.sessionId === target.sessionId &&
+    current.workloadId === target.workloadId && normalizeHostId(current.hostId) === normalizeHostId(target.hostId);
 }
 
 const SESSIONS_LIMIT = 32; // defaults.json limits.sessions
@@ -405,6 +414,13 @@ function defaultShellPolicy(): LaunchRequest["policy"] {
   };
 }
 
+interface ShellLaunchTarget {
+  client: DaemonClient;
+  isCurrent: () => boolean;
+  canReplay: () => Promise<boolean>;
+  lastAttempt?: { shell: ShellSpec; request: LaunchRequest };
+}
+
 /** 받아들여진 시작 요청: 데몬 응답, 실제로 연 경로, 대체 경로로 간 첫 사유(없으면 null). */
 interface LaunchAttempt {
   outcome: Awaited<ReturnType<DaemonClient["workloadLaunch"]>>;
@@ -539,9 +555,9 @@ export class SessionController {
     try { this.hostQueueClients.set(hostId, this.clientForHost(hostId)); }
     catch { this.hostQueueClients.delete(hostId); }
   }
-  private readonly retrySnapshotProbes = new WeakMap<DaemonClient, { version: number; promise: Promise<Snapshot> }>();
+  private readonly retrySnapshotProbes = new WeakMap<DaemonClient, { registration: symbol | undefined; version: number; promise: Promise<Snapshot>; expired: boolean }>();
   private readonly remoteSampleTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly remoteHealth = new Map<string, { generation: number | null; busy: boolean; pending: boolean; attempts: number; retryAt: number }>();
+  private readonly remoteHealth = new Map<string, { registration: symbol | undefined; generation: number | null; busy: boolean; pending: boolean; attempts: number; retryAt: number }>();
   private readonly ownerEvents = new Map<string, number>();
   private readonly takingControl = new Set<string>();
   private readonly sessionIndex = new Map<string, { viewId: string; leafId: string }>();
@@ -600,10 +616,11 @@ export class SessionController {
       if (!this.disposed) useWorkbenchStore.getState().panePendingStart(leafId, wait);
     },
   });
-  private cancelToastTimer: (() => void) | null = null;
+  private cancelToastTimer: ReturnType<typeof showOwnedToast> | null = null;
+  private restoreErrorToast: ReturnType<typeof showOwnedToast> | null = null;
   private transportTimer: ReturnType<typeof setInterval> | null = null;
   private deferredDisposeTimer: ReturnType<typeof setTimeout> | null = null;
-  private transportCheckInFlight = false;
+  private transportCheckInFlight: { manualRetry: boolean } | null = null;
   private journalMountRequest = 0;
   private transportGeneration: number | null = null;
   private transportRecovery: Promise<void> | null = null;
@@ -613,7 +630,7 @@ export class SessionController {
   private readonly daemonRestartedSessions = new Set<string>();
   private detachedPendingLaunches = new Set<string>();
   // 세션 생성에 실패한 창에서만 일회성 셸 선택을 다시 사용한다.
-  private readonly retryShellByView = new Map<string, ShellSpec>();
+  private readonly retryShellByView = new Map<string, { shell: ShellSpec; client: DaemonClient; request?: LaunchRequest }>();
   /** 세션별 마지막으로 저장(또는 복원)한 스냅샷 seq·시각 — 바뀐 화면만 다시 뜬다. */
   private readonly snapshotMarks = new Map<string, { seq: SequenceValue; at: number }>();
   /** 세션별 다음 스냅샷 시도 가능 시각(뜨지 못한 세션의 쉼 — SNAPSHOT_*_BACKOFF_MS). */
@@ -749,10 +766,10 @@ export class SessionController {
   async takePaneControl(leafId: string): Promise<void> {
     const { panes, activeTabId } = useWorkbenchStore.getState();
     const pane = panes[leafId];
-    if (!pane?.sessionId) return;
+    if (!pane?.sessionId || this.takingControl.has(pane.viewId)) return;
     const trigger = globalThis.document?.activeElement;
     try {
-      await this.acquirePaneControl(pane);
+      if (!await this.acquirePaneControl(pane)) return;
       // 권한을 기다리는 사이 다른 창이나 입력 칸으로 옮긴 초점은 유지한다.
       const state = useWorkbenchStore.getState();
       const active = globalThis.document?.activeElement;
@@ -766,33 +783,65 @@ export class SessionController {
     }
   }
 
-  private async acquirePaneControl(pane: PaneMeta): Promise<void> {
-    if (!pane.sessionId || this.takingControl.has(pane.viewId)) throw new Error(t("terminal.session.attachFailed"));
+  private async acquirePaneControl(pane: PaneMeta): Promise<boolean> {
+    if (!pane.sessionId) throw new Error(t("terminal.session.attachFailed"));
     const pipeline = this.pipelines.get(pane.viewId);
     if (!pipeline) throw new Error(t("terminal.session.attachFailed"));
-    if (pipeline.isAttachPending || this.remoteHealth.get(normalizeHostId(pane.hostId))?.pending) {
+    // 종료된 세션은 기록 재생 중에도 같은 뷰와 파이프라인을 유지할 수 있다.
+    const ended = (current: PaneMeta) => current.phase === "exited" || pipeline.sessionEnded;
+    if (ended(pane)) return false;
+    const hostId = normalizeHostId(pane.hostId);
+    const health = this.remoteHealth.get(hostId);
+    if (pipeline.isAttachPending || health?.pending) {
       throw new Error(t("hosts.reconnecting"));
     }
+    const generation = health?.generation;
+    const client = this.clientForHost(hostId);
+    // 같은 호스트 ID와 클라이언트를 재사용해도 이전 등록의 권한 요청은 이어받지 않는다.
+    const registration = () => hostId === "local" ? undefined : this.deps.hosts?.registrationToken?.(hostId);
+    const originalRegistration = registration();
+    const currentPane = () => {
+      const current = useWorkbenchStore.getState().panes[pane.leafId];
+      if (current?.viewId !== pane.viewId || current.sessionId !== pane.sessionId ||
+          normalizeHostId(current.hostId) !== hostId || this.pipelines.get(pane.viewId) !== pipeline ||
+          registration() !== originalRegistration || this.paletteClient(hostId) !== client) {
+        throw new Error(t("terminal.session.attachFailed"));
+      }
+      // 권한 승인과 쓰기 연결 사이에 복구가 끝나도 이전 연결의 응답은 적용하지 않는다.
+      const latest = this.remoteHealth.get(hostId);
+      if (latest?.pending || (generation != null && latest?.generation !== generation)) {
+        throw new Error(t("hosts.reconnecting"));
+      }
+      return current;
+    };
     const ownerVersion = this.ownerEvents.get(pane.sessionId) ?? 0;
     this.takingControl.add(pane.viewId);
     try {
       // A previous take-control can succeed even if its replay attach fails.
       // In that case retry the guarded attach instead of taking control twice.
       const owner = pane.ownerViewId === pane.viewId ? pane.viewId
-        : (await this.clientForPane(pane.leafId).sessionTakeControl({
+        : (await client.sessionTakeControl({
           session_id: pane.sessionId, view_id: pane.viewId, expected_owner: pane.ownerViewId ?? null,
         })).owner_view_id;
+      if (ended(currentPane())) return false;
+      const beforeAttach = this.ownerEvents.get(pane.sessionId) ?? 0;
       const attached = await pipeline.attach(true, this.currentSnapshot(pane.viewId), {
         access: "writer", requireCurrentOwner: true,
       });
-      const current = useWorkbenchStore.getState().panes[pane.leafId];
-      if (!current || current.viewId !== pane.viewId || this.pipelines.get(pane.viewId) !== pipeline
-        || (attached.owner_view_id != null && attached.owner_view_id !== pane.viewId)
-        || ((this.ownerEvents.get(pane.sessionId) ?? 0) !== ownerVersion
+      const current = currentPane();
+      if (ended(current)) return false;
+      const latestOwnerVersion = this.ownerEvents.get(pane.sessionId) ?? 0;
+      // 연결 중 더 최근 소유권 이벤트가 없으면 응답의 소유자로 표시와 다음 expected_owner를 갱신한다.
+      if (attached.owner_view_id !== pane.viewId && latestOwnerVersion === beforeAttach) {
+        this.setPaneOwner(pane.leafId, pane.viewId, attached.owner_view_id ?? null, attached.owner_label ?? null, true);
+      }
+      if (attached.owner_view_id !== pane.viewId
+        || (latestOwnerVersion !== ownerVersion
           && current.ownerViewId !== pane.viewId)) {
         throw new Error(t("terminal.session.attachFailed"));
       }
       this.setPaneOwner(pane.leafId, pane.viewId, owner, null, false);
+      return true;
     } finally {
       this.takingControl.delete(pane.viewId);
     }
@@ -1064,6 +1113,7 @@ export class SessionController {
     this.restorePromise = null;
     if (this.restoreCancelled) return;
     this.toast(message);
+    this.restoreErrorToast = this.cancelToastTimer;
     const panes = useWorkbenchStore.getState().panes;
     for (const pane of Object.values(panes)) {
       if (pane.phase !== "replaying" || !pane.viewId) continue;
@@ -1076,6 +1126,8 @@ export class SessionController {
   restoreWorkspace(): Promise<void> {
     if (!this.restorePromise) {
       this.restorePromise = this.restoreExistingSessions().then(() => {
+        this.restoreErrorToast?.("dismiss");
+        this.restoreErrorToast = null;
         if (!this.restoreCancelled) this.projects?.watch(useWorkbenchStore.getState());
       });
       // 실패한 promise를 cache에 두면 이후 호출이 영원히 같은 실패만 돌려준다 —
@@ -1108,13 +1160,65 @@ export class SessionController {
     if (host) resourceHistory.refreshDisk(host, mount);
   }
 
+  private historyOwner: symbol | null = null;
+
+  async restoreInterventionHistory(): Promise<void> {
+    const { history } = useNotificationStore.getState();
+    if (this.restoreCancelled || (history?.status === "loading" && history.owner === this.historyOwner)) return;
+    // 다른 컨트롤러의 조회를 거쳐 재시도해도 이전 응답과 구분한다.
+    const owner = Symbol("intervention.list");
+    this.historyOwner = owner;
+    useNotificationStore.setState({ history: { owner, status: "loading" } });
+    // 재시작 전 개입 알림 복원(W1-5): 놓친 승인 요청을 알림센터에서 다시 본다.
+    try {
+      const notices = await this.deps.client.interventionList();
+      if (this.restoreCancelled || useNotificationStore.getState().history?.owner !== owner) return;
+      const notifications = useNotificationStore.getState();
+      const unread = restoredUnreadReports();
+      notifications.finishHistory(owner, [...notices].reverse().map(notice => {
+        const text = this.interventionText(notice);
+        return {
+          id: notice.report_id,
+          kind: "intervention",
+          title: text.title,
+          detail: text.detail,
+          at: notice.reported_at,
+          hostId: "local",
+          sessionId: this.interventionSession(notice),
+          interventionKind: notice.kind,
+          notificationType: notice.notification_type ?? null,
+          restored: true,
+          acknowledged: !unread.has(notice.report_id),
+        };
+      }));
+    } catch (error) {
+      if (this.restoreCancelled || useNotificationStore.getState().history?.owner !== owner) return;
+      // 조회를 지원하지 않는 구 데몬에는 재시도를 제안하지 않는다.
+      const unsupported = error instanceof RpcClientError && String(error.code) === "METHOD_NOT_FOUND";
+      useNotificationStore.setState({ history: unsupported ? null : { owner, status: "failed" } });
+    }
+  }
+
   private async restoreExistingSessions(): Promise<void> {
     void this.refreshJournalMount();
     if (this.projects) {
       const initial = useWorkbenchStore.getState();
       const recovered = await this.projects.prepare(initial);
       if (this.restoreCancelled) return;
-      if (recovered && initial.tabs === useWorkbenchStore.getState().tabs) useWorkbenchStore.setState(recovered);
+      const current = useWorkbenchStore.getState();
+      if (recovered && initial.tabs === current.tabs) {
+        // 탭·분할 창 선택은 tabs 배열을 바꾸지 않는다. 복원 중 선택한 대상이 남아 있으면 유지한다.
+        const moved = initial.activeTabId !== current.activeTabId || initial.focusedLeafId !== current.focusedLeafId;
+        const selected = moved && recovered.tabs.find(tab => tab.id === current.activeTabId);
+        if (selected) {
+          const root = selected.kind === "terminal" ? selected.root : null;
+          const focusedLeafId = current.focusedLeafId && findLeaf(root, current.focusedLeafId)
+            ? current.focusedLeafId : listLeaves(root)[0]?.id ?? null;
+          useWorkbenchStore.setState({ ...recovered, activeTabId: selected.id, focusedLeafId });
+        } else {
+          useWorkbenchStore.setState(recovered);
+        }
+      }
     }
     const savedPanes = Object.values(useWorkbenchStore.getState().panes);
     if (this.deps.hosts) await this.deps.hosts.ready;
@@ -1288,31 +1392,12 @@ export class SessionController {
     this.refreshPaneAgents();
     if (localSnapshot) {
       const host = localSample?.host ?? localSnapshot.host;
-      resourceHistory.push(host, useWorkbenchStore.getState().journalDiskMount);
+      // 복원 중 받은 실시간 표본은 resource.snapshot 처리 때 이미 그래프에 기록했다.
+      if (!localSample) resourceHistory.push(host, useWorkbenchStore.getState().journalDiskMount);
       this.deps.registry.setMemoryPressure?.(host.pressure);
     }
-    // 재시작 전 개입 알림 복원(W1-5): 놓친 승인 요청을 알림센터에서 다시 본다.
-    try {
-      const notices = await this.deps.client.interventionList();
-      if (this.restoreCancelled) return;
-      const notifications = useNotificationStore.getState();
-      for (const notice of [...notices].reverse()) {
-        const text = this.interventionText(notice);
-        notifications.push({
-          id: notice.report_id,
-          kind: "intervention",
-          title: text.title,
-          detail: text.detail,
-          at: notice.reported_at,
-          sessionId: this.interventionSession(notice),
-          interventionKind: notice.kind,
-          notificationType: notice.notification_type ?? null,
-          acknowledged: true, // 이미 사용자가 봤을 수 있는 과거 항목 — 읽음으로 시작
-        });
-      }
-    } catch {
-      // 구 데몬은 메서드가 없다 — 알림센터는 비어 시작한다.
-    }
+    // 과거 알림 조회가 지연돼도 세션 연결과 첫 화면 준비를 계속한다.
+    void this.restoreInterventionHistory();
     if (this.restoreCancelled) return;
     const active = snapshot.workloads.filter(w => ["STARTING", "RUNNING", "STOPPING", "DRAINING"].includes(w.state));
     const availableHosts = new Set(snapshots.map(({ hostId }) => hostId));
@@ -1384,7 +1469,6 @@ export class SessionController {
     const state = useWorkbenchStore.getState();
     const known = new Set(Object.values(state.panes).map(p => JSON.stringify([normalizeHostId(p.hostId), p.sessionId])));
     const sessionKey = (w: WorkloadSummary) => JSON.stringify([workloadHostId(w), w.session_id]);
-    const activeTabId = state.activeTabId, focusedLeafId = state.focusedLeafId;
     // 저장된 배치에 없는 살아 있는 세션(04-ui §4): 세션마다 탭 하나가 아니라
     // 작업 cwd별로 한 탭에 모은다(04-ui §2-5). 복원 시점에는 git 최상위를
     // 아직 조회하지 않았으므로 cwd가 유일한 프로젝트 근거다.
@@ -1416,8 +1500,9 @@ export class SessionController {
       useWorkbenchStore.setState(s => ({
         tabs: [...s.tabs, { kind: "terminal" as const, id: tabId, title: group.title, root }],
         panes: { ...s.panes, ...panes },
-        activeTabId: activeTabId ?? s.activeTabId ?? tabId,
-        focusedLeafId: focusedLeafId ?? s.focusedLeafId ?? leaves[0].id,
+        // 프로젝트 조회 중 바뀐 선택을 유지한다. 빈 탭의 입력 대상은 null이어야 한다.
+        activeTabId: s.activeTabId ?? tabId,
+        focusedLeafId: s.activeTabId === null ? leaves[0].id : s.focusedLeafId,
       }));
     }
     // Old daemons omit session IDs. Cached references still work, but absence
@@ -1612,7 +1697,9 @@ export class SessionController {
     this.replayStallStrikes.delete(leafId);
     this.clearReattachBackoff(leafId);
     this.cancelHealthyTimer(leafId);
-    useWorkbenchStore.getState().panePhase(leafId, "failed", t("terminal.session.replayDeadline"));
+    if (pane.heldInput) useWorkbenchStore.getState().paneHeldInput(leafId, false);
+    useWorkbenchStore.getState().panePhase(leafId, "failed", t(pane.heldInput
+      ? "terminal.session.replayDeadlineWithInput" : "terminal.session.replayDeadline"));
     this.foregroundReplayDone(leafId);
   }
 
@@ -1794,6 +1881,7 @@ export class SessionController {
     this.resourcePrefsSub = null;
     for (const leafId of Array.from(this.healthyTimers.keys())) this.cancelHealthyTimer(leafId);
     for (const leafId of Array.from(this.reattachBackoff.keys())) this.clearReattachBackoff(leafId);
+    for (const leafId of this.attachRetries.keys()) this.clearAttachRetry(leafId);
   }
 
   /**
@@ -1814,8 +1902,22 @@ export class SessionController {
     const state = useWorkbenchStore.getState();
     const focusedHost = state.focusedLeafId ? normalizeHostId(state.panes[state.focusedLeafId]?.hostId) : "local";
     const hostIds = this.deps.hosts?.hostIds() ?? ["local"];
+    // 호스트 등록 전인 세션이 있을 때만 보고 한 번에 한해 창 목록을 색인한다.
+    // 같은 세션 ID가 여러 호스트에 있으면 기존 find처럼 첫 창을 따른다.
+    let paneHosts: Map<string, string> | undefined;
+    const visibleHost = (id: string) => {
+      const known = this.sessionHosts.get(id);
+      if (known !== undefined) return normalizeHostId(known);
+      if (!paneHosts) {
+        paneHosts = new Map();
+        for (const { sessionId, hostId } of Object.values(state.panes)) {
+          if (sessionId && !paneHosts.has(sessionId)) paneHosts.set(sessionId, normalizeHostId(hostId));
+        }
+      }
+      return normalizeHostId(paneHosts.get(id));
+    };
     for (const hostId of hostIds) {
-      const hostVisible = visible.filter((id) => normalizeHostId(this.sessionHosts.get(id) ?? Object.values(state.panes).find((pane) => pane.sessionId === id)?.hostId) === hostId);
+      const hostVisible = visible.filter(id => visibleHost(id) === hostId);
       const hostSession = focusedHost === hostId ? sessionId : null;
       const key = `${hostSession ?? ""}|${hostVisible.join(",")}`;
       if (key === this.reportedFocusKeys.get(hostId)) continue;
@@ -1832,15 +1934,17 @@ export class SessionController {
   private focusReport(): { sessionId: string | null; visible: string[] } {
     const store = useWorkbenchStore.getState();
     if (documentHidden() || store.page !== "terminal") return { sessionId: null, visible: [] };
-    const sessionId =
-      (store.focusedLeafId ? store.panes[store.focusedLeafId]?.sessionId : null) ?? null;
+    const focused = store.focusedLeafId ? store.panes[store.focusedLeafId] : null;
+    // 종료 화면은 선택할 수 있지만 종료된 세션을 보내면 데몬이 표시 목록까지 거절한다.
+    const sessionId = focused?.phase === "exited" ? null : focused?.sessionId ?? null;
     const visible = new Set<string>();
     if (sessionId) visible.add(sessionId);
     const tab = store.tabs.find((candidate) => candidate.id === store.activeTabId);
     if (tab?.kind === "terminal") {
       for (const leaf of listLeaves(tab.root)) {
         const pane = store.panes[leaf.id];
-        if (pane?.sessionId && pane.phase === "live") visible.add(pane.sessionId);
+        const id = pane?.sessionId;
+        if (id && pane.phase === "live") visible.add(id);
       }
     }
     return { sessionId, visible: [...visible].sort() };
@@ -1883,6 +1987,9 @@ export class SessionController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (useNotificationStore.getState().history?.owner === this.historyOwner) {
+      useNotificationStore.setState({ history: null });
+    }
     this.projects?.dispose();
     for (const listener of this.scrollListeners.values()) listener.dispose();
     this.scrollListeners.clear();
@@ -1902,8 +2009,6 @@ export class SessionController {
     if (this.deferredAttachTimer) clearTimeout(this.deferredAttachTimer);
     this.deferredAttachTimer = null;
     this.deferredAttaches.clear();
-    for (const state of this.attachRetries.values()) if (state.timer) clearTimeout(state.timer);
-    this.attachRetries.clear();
     this.foregroundReplays.clear();
     this.snapshotMarks.clear();
     this.snapshotBackoff.clear();
@@ -1937,23 +2042,30 @@ export class SessionController {
     this.deps.registry.disposeAll();
   }
 
-  private async checkTransport(): Promise<void> {
+  private async checkTransport(manualRetry = false): Promise<void> {
     const statusFn = this.deps.client.transportStatus;
     const reconnect = this.deps.client.reconnectTransport;
-    if (!statusFn || !reconnect || this.disposed || this.transportCheckInFlight) return;
-    this.transportCheckInFlight = true;
+    if (!statusFn || !reconnect || this.disposed) return;
+    if (this.transportCheckInFlight) {
+      // 상태 조회 중 누른 재시도는 진행 중인 점검에서 대기 시간을 건너뛴다.
+      if (manualRetry) this.transportCheckInFlight.manualRetry = true;
+      return;
+    }
+    const check = { manualRetry };
+    this.transportCheckInFlight = check;
     this.lastTransportCheckAt = Date.now();
     try {
       const status = await statusFn.call(this.deps.client);
       if (this.disposed) return;
       // 같은 관찰을 mission 화면 등과 나눈다 — 그쪽이 따로 폴링하지 않게(transportFeed).
-      publishTransportStatus({ connected: status.controlAlive && status.dataAlive, generation: status.generation });
+      const channelsReady = status.controlAlive === true && status.dataAlive === true;
+      publishTransportStatus({ connected: channelsReady, generation: status.generation });
       const generationChanged =
         this.transportGeneration !== null && status.generation !== this.transportGeneration;
       // 재접속이 실제로 시작되는 pane만 replaying으로 바뀐다 — 연결 흔들림에
       // 모든 터미널이 한 번에 꺼지는 깜빡임을 없앤다. 각 pane의 단계는
       // recoverAttachedPanes의 attach가 시작될 때 그 pane의 onModeChange가 바꾼다.
-      const unhealthy = !status.controlAlive || !status.dataAlive;
+      const unhealthy = !channelsReady;
       if (unhealthy || generationChanged || this.transportRecoveryPending) {
         // 연결을 다시 여는 동안에도 새 입력은 같은 세션의 다음 attach까지 보관한다.
         // 복구가 미뤄지거나 중간에 실패하면 다음 점검에서 이어간다.
@@ -1964,18 +2076,27 @@ export class SessionController {
             const pane = panes[leafId];
             if (pane?.viewId === viewId && normalizeHostId(pane.hostId) === "local") {
               this.pipelines.get(viewId)?.holdInputUntilAttach();
+              // 조회 실패가 누적돼 실패 화면까지 뜬 창도 실제 복구가 시작되면 이전 오류를 걷는다.
+              if ((pane.phase === "detached" || pane.phase === "failed") &&
+                  this.interruptedViews.get(leafId) === viewId) {
+                useWorkbenchStore.getState().panePhase(leafId, "replaying", null, "recoveringTransport");
+              }
             }
           }
         }
-        if (!this.transportRecoveryDue()) return;
+        if (!this.transportRecoveryDue(check.manualRetry)) return;
         if (unhealthy) {
           await reconnect.call(this.deps.client);
+          if (this.disposed) return;
           const reconnected = await statusFn.call(this.deps.client);
+          if (this.disposed) return;
           this.transportGeneration = reconnected.generation;
-          publishTransportStatus({
-            connected: reconnected.controlAlive && reconnected.dataAlive,
-            generation: reconnected.generation,
-          });
+          const connected = reconnected.controlAlive === true && reconnected.dataAlive === true;
+          publishTransportStatus({ connected, generation: reconnected.generation });
+          if (!connected) {
+            this.markAttachedPanesFailed(new Error(t("terminal.session.attachFailed")));
+            return;
+          }
         } else {
           this.transportGeneration = status.generation;
         }
@@ -2008,12 +2129,33 @@ export class SessionController {
         this.markAttachedPanesFailed(error);
       }
     } finally {
-      this.transportCheckInFlight = false;
+      this.transportCheckInFlight = null;
     }
   }
 
   private pruneRemovedHostState(hostIds: ReadonlySet<string>): void {
     for (const id of this.remoteHealth.keys()) if (!hostIds.has(id)) this.remoteHealth.delete(id);
+    // A pipeline holds the removed client's connection. Keep the pane and its
+    // terminal, but let recovery build a reader on the newly added client.
+    for (const [viewId, pipeline] of this.pipelines) {
+      const hostId = this.viewHosts.get(viewId);
+      if (!hostId || hostId === "local" || hostIds.has(hostId)) continue;
+      const ref = this.sessionIndex.get(pipeline.sessionId);
+      if (ref?.viewId !== viewId) continue;
+      const pane = useWorkbenchStore.getState().panes[ref.leafId];
+      if (!pane || pane.viewId !== viewId || pane.phase === "exited") continue;
+      this.clearAttachRetry(ref.leafId);
+      this.clearReattachBackoff(ref.leafId);
+      this.cancelHealthyTimer(ref.leafId);
+      this.setPaneOwner(ref.leafId, viewId, null, null, true);
+      pipeline.dispose();
+      this.pipelines.delete(viewId);
+      this.sessionIndex.delete(pipeline.sessionId);
+      this.deps.registry.setFitHandler(viewId, null);
+      this.dismissKimiHandoff(viewId);
+      useWorkbenchStore.getState().panePhase(ref.leafId, "failed", t("hosts.notConnected"));
+      this.foregroundReplayDone(ref.leafId);
+    }
     for (const id of this.guardSeen.keys()) if (id !== "local" && !hostIds.has(id)) this.guardSeen.delete(id);
     for (const id of this.hostSchedulingVersions.keys()) if (id !== "local" && !hostIds.has(id)) this.hostSchedulingVersions.delete(id);
     for (const id of this.hostQueueVersions.keys()) if (id !== "local" && !hostIds.has(id)) this.hostQueueVersions.delete(id);
@@ -2031,34 +2173,41 @@ export class SessionController {
   }
 
   /** Each remote transport recovers independently of the local daemon. */
-  private checkRemoteTransports(): void {
+  private checkRemoteTransports(retryHostId?: string): void {
     const hosts = this.deps.hosts;
     if (!hosts || this.disposed) return;
     const hostIds = new Set(hosts.hostIds().filter((id) => id !== "local"));
     this.pruneRemovedHostState(hostIds);
     for (const hostId of hostIds) {
+      if (retryHostId && hostId !== retryHostId) continue;
       const panes = Object.values(useWorkbenchStore.getState().panes).filter((pane) =>
         normalizeHostId(pane.hostId) === hostId && pane.sessionId && pane.phase !== "exited");
       if (panes.length === 0) continue;
+      const registration = hosts.registrationToken?.(hostId);
       let health = this.remoteHealth.get(hostId);
-      if (!health) {
-        health = { generation: null, busy: false, pending: false, attempts: 0, retryAt: 0 };
+      if (!health || health.registration !== registration) {
+        // 새 등록은 이전 조회나 재시도 대기를 물려받지 않는다. 이미 복구 중인 창은 계속 붙인다.
+        health = { registration, generation: health?.generation ?? null, busy: false,
+          pending: panes.some(pane => pane.reconnecting), attempts: 0, retryAt: 0 };
         this.remoteHealth.set(hostId, health);
       }
-      if (health.busy || Date.now() < health.retryAt) continue;
+      if (health.busy || (hostId !== retryHostId && Date.now() < health.retryAt)) continue;
       const state = health;
+      const isCurrent = () => !this.disposed && !!this.eventSub && this.remoteHealth.get(hostId) === state &&
+        hosts.registrationToken?.(hostId) === registration;
       state.busy = true;
       void (async () => {
         try {
           if (this.restorePromise) await this.restorePromise.catch(() => undefined);
-          if (this.disposed || !this.eventSub || this.remoteHealth.get(hostId) !== state) return;
+          if (!isCurrent()) return;
           const client = hosts.get(hostId);
           if (!client.transportStatus || !client.reconnectTransport) return;
           let status = await client.transportStatus();
-          if (this.disposed || !this.eventSub || this.remoteHealth.get(hostId) !== state) return;
+          if (!isCurrent()) return;
           const currentPanes = Object.values(useWorkbenchStore.getState().panes).filter((pane) =>
             normalizeHostId(pane.hostId) === hostId && pane.sessionId && pane.phase !== "exited");
-          const needsRecovery = !status.controlAlive || !status.dataAlive || state.pending
+          const channelsReady = status?.controlAlive === true && status.dataAlive === true;
+          const needsRecovery = !channelsReady || state.pending
             || (state.generation !== null && state.generation !== status.generation)
             || currentPanes.some((pane) => pane.phase === "failed" && !this.pipelines.has(pane.viewId));
           if (needsRecovery) {
@@ -2066,33 +2215,45 @@ export class SessionController {
             state.pending = true;
             // A different device may have acquired control while disconnected.
             for (const pane of currentPanes) {
+              if (pane.phase === "failed" && pane.reconnecting) {
+                useWorkbenchStore.getState().panePhase(pane.leafId, "replaying");
+              }
               this.setPaneOwner(pane.leafId, pane.viewId, pane.ownerViewId ?? null, pane.ownerLabel ?? null, true);
             }
-            if (!status.controlAlive || !status.dataAlive) {
+            if (!channelsReady) {
               await client.reconnectTransport();
+              if (!isCurrent()) return;
               status = await client.transportStatus();
-              if (!status.controlAlive || !status.dataAlive) throw new Error("remote transport unavailable");
+              if (!isCurrent()) return;
+              if (status?.controlAlive !== true || status.dataAlive !== true) throw new Error(t("hosts.errorUnreachable"));
             }
-            await this.recoverRemoteHost(hostId, client);
-            if (this.disposed || !this.eventSub || this.remoteHealth.get(hostId) !== state) return;
+            await this.recoverRemoteHost(hostId, client, hostId === retryHostId);
+            if (!isCurrent()) return;
             state.pending = false;
+            for (const pane of Object.values(useWorkbenchStore.getState().panes)) {
+              if (pane.hostId === hostId && pane.reconnecting) {
+                this.setPaneOwner(pane.leafId, pane.viewId, pane.ownerViewId ?? null, pane.ownerLabel ?? null, !!pane.readOnly);
+              }
+            }
             state.attempts = 0;
             state.retryAt = 0;
           }
           state.generation = status.generation;
         } catch (error) {
-          if (this.disposed || !this.eventSub || this.remoteHealth.get(hostId) !== state) return;
+          if (!isCurrent()) return;
           this.clearRemoteSample(hostId);
           state.pending = true;
           state.attempts += 1;
           state.retryAt = Date.now() + Math.min(TRANSPORT_RECOVER_BACKOFF_MAX_MS,
             TRANSPORT_RECOVER_BACKOFF_BASE_MS * 2 ** Math.min(state.attempts - 1, 5));
+          const failed = state.attempts > TRANSPORT_QUIET_FAILURES;
+          const guidance = failed ? hostErrorText(error) : null;
+          const message = failed && !isConnectionErrorText(guidance)
+            ? errorMessage(error, t("terminal.session.attachFailed")) : guidance;
           for (const pane of Object.values(useWorkbenchStore.getState().panes)) {
             if (normalizeHostId(pane.hostId) !== hostId || !pane.sessionId || pane.phase === "exited") continue;
             this.setPaneOwner(pane.leafId, pane.viewId, pane.ownerViewId ?? null, pane.ownerLabel ?? null, true);
-            useWorkbenchStore.getState().panePhase(pane.leafId,
-              state.attempts > TRANSPORT_QUIET_FAILURES ? "failed" : "replaying",
-              state.attempts > TRANSPORT_QUIET_FAILURES ? errorMessage(error, t("terminal.session.attachFailed")) : null);
+            useWorkbenchStore.getState().panePhase(pane.leafId, failed ? "failed" : "replaying", message);
           }
         } finally {
           state.busy = false;
@@ -2101,16 +2262,21 @@ export class SessionController {
     }
   }
 
-  private async recoverRemoteHost(hostId: string, client: DaemonClient): Promise<void> {
+  private async recoverRemoteHost(hostId: string, client: DaemonClient, manual: boolean): Promise<void> {
     const version = this.hostSchedulingVersions.get(hostId) ?? 0;
-    const snapshot = await this.retryHostSnapshot(client, version);
+    const registration = this.deps.hosts?.registrationToken?.(hostId);
+    const snapshot = await this.retryHostSnapshot(client, version, registration, manual);
     if (this.disposed || !this.eventSub || !this.deps.hosts?.has(hostId)) return;
     try {
       if (this.deps.hosts.get(hostId) !== client) return;
     } catch {
       return;
     }
-    if ((this.hostSchedulingVersions.get(hostId) ?? 0) !== version) throw new Error("Host state changed during recovery");
+    if (this.deps.hosts.registrationToken?.(hostId) !== registration ||
+        (this.hostSchedulingVersions.get(hostId) ?? 0) !== version) throw new Error("Host state changed during recovery");
+    const hosts = this.deps.hosts;
+    const isCurrent = () => !this.disposed && !!this.eventSub && hosts.has(hostId) &&
+      hosts.registrationToken?.(hostId) === registration && hosts.get(hostId) === client;
     this.setHostQueue(hostId, snapshot.queue);
     useWorkbenchStore.getState().setQueue([...this.hostQueues.values()].flat());
     for (const workload of snapshot.workloads) {
@@ -2120,33 +2286,55 @@ export class SessionController {
       useWorkbenchStore.getState().upsertWorkload(remoteWorkload);
     }
     for (const pane of Object.values(useWorkbenchStore.getState().panes)) {
-      if (this.disposed || !this.eventSub || !this.deps.hosts?.has(hostId)) return;
+      if (!isCurrent()) return;
       if (normalizeHostId(pane.hostId) !== hostId || !pane.sessionId || pane.phase === "exited") continue;
+      // 앞 창의 복구를 기다리는 동안 다음 세션이 종료되거나 교체될 수 있다.
+      const stillActive = () => {
+        const current = useWorkbenchStore.getState().panes[pane.leafId];
+        return current?.viewId === pane.viewId && current.sessionId === pane.sessionId && current.phase !== "exited";
+      };
+      if (!stillActive()) continue;
       const pipeline = this.pipelines.get(pane.viewId);
       if (!pipeline) {
         await this.attachPane(pane.leafId, pane.sessionId, pane.workloadId, true);
         continue;
       }
-      if (pipeline.isAttachPending) await pipeline.attach().catch(() => undefined);
-      if (this.disposed || this.pipelines.get(pane.viewId) !== pipeline) continue;
+      if (pipeline.isAttachPending) {
+        await pipeline.attach().catch(() => undefined);
+        if (!isCurrent()) return;
+      }
+      if (this.pipelines.get(pane.viewId) !== pipeline || !stillActive()) continue;
       const before = this.ownerEvents.get(pane.sessionId) ?? 0;
-      const result = await pipeline.attach(true, this.currentSnapshot(pane.viewId), {
-        access: "reader", maxReplayBytes: this.replayBudget(pane.sessionId, pane.workloadId),
-      });
+      // 재연결 중 닫거나 교체한 창의 응답은 같은 호스트의 나머지 창 복구를 막지 않는다.
+      let result;
+      try {
+        result = await pipeline.attach(true, this.currentSnapshot(pane.viewId), {
+          access: "reader", maxReplayBytes: this.replayBudget(pane.sessionId, pane.workloadId),
+        });
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (this.pipelines.get(pane.viewId) !== pipeline || !stillActive()) continue;
+        throw error;
+      }
+      if (!isCurrent()) return;
+      if (this.pipelines.get(pane.viewId) !== pipeline || !stillActive()) continue;
       if ((this.ownerEvents.get(pane.sessionId) ?? 0) === before) {
         this.setPaneOwner(pane.leafId, pane.viewId, result.owner_view_id ?? null, result.owner_label ?? null, true);
       }
       this.deps.registry.get(pane.viewId)?.refit();
     }
+    if (!isCurrent()) return;
     this.reportedFocusKeys.delete(hostId);
     this.reportFocus();
   }
 
   private setPaneOwner(leafId: string, viewId: string, owner: string | null, label: string | null, readOnly: boolean): void {
-    if (useWorkbenchStore.getState().panes[leafId]?.viewId !== viewId) return;
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    if (pane?.viewId !== viewId) return;
+    const reconnecting = readOnly && this.remoteHealth.get(normalizeHostId(pane.hostId))?.pending === true;
     this.pipelines.get(viewId)?.setReadOnly(readOnly);
     useWorkbenchStore.setState((state) => ({ panes: { ...state.panes,
-      [leafId]: { ...state.panes[leafId], ownerViewId: owner, ownerLabel: label, readOnly },
+      [leafId]: { ...state.panes[leafId], ownerViewId: owner, ownerLabel: label, readOnly, reconnecting },
     } }));
   }
 
@@ -2156,7 +2344,7 @@ export class SessionController {
    * 2초·4초·8초…(상한 60초) 간격을 둔다 — 복구 자체가 데몬을 다시 끊는
    * 순환에서 모든 pane이 2초마다 reset+재생으로 깜빡이지 않게.
    */
-  private transportRecoveryDue(): boolean {
+  private transportRecoveryDue(manualRetry = false): boolean {
     const now = Date.now();
     if (this.transportRecoverAt > 0 && now - this.transportRecoverAt >= TRANSPORT_HEALTHY_MS) {
       this.transportRecoverStreak = 0;
@@ -2167,14 +2355,16 @@ export class SessionController {
           TRANSPORT_RECOVER_BACKOFF_MAX_MS,
           TRANSPORT_RECOVER_BACKOFF_BASE_MS * 2 ** (this.transportRecoverStreak - 1),
         );
-    if (now - this.transportRecoverAt < delay) return false;
+    if (!manualRetry && now - this.transportRecoverAt < delay) return false;
     this.transportRecoverAt = now;
     this.transportRecoverStreak += 1;
     return true;
   }
 
   private markAttachedPanesFailed(error: unknown): void {
-    const message = errorMessage(error, t("terminal.session.attachFailed"));
+    const summary = t(this.transportRecoveryPending ? "terminal.session.attachFailed" : "terminal.session.statusCheckFailed");
+    const detail = errorMessage(error, summary);
+    const message = detail.startsWith(summary) ? detail : `${summary}: ${detail}`;
     const store = useWorkbenchStore.getState();
     // 전송 복구는 backoff로 계속 다시 시도한다 — 잠깐의 끊김으로 모든 창을 실패로 바꾸지
     // 않는다. 한동안(약 1분) 잇달아 실패한 뒤에만 사유를 보인다(복구되면 스스로 걷힌다).
@@ -2195,7 +2385,7 @@ export class SessionController {
       }
       if (!quiet) store.panePhase(leafId, "failed", message);
       // 붙어 있던 창만 "다시 붙는 중"으로 보인다(시작 중·떼어 둔 창의 단계는 건드리지 않는다).
-      else if (pane.phase === "live") store.panePhase(leafId, "replaying");
+      else if (pane.phase === "live") store.panePhase(leafId, "replaying", null, "recoveringTransport");
     }
   }
 
@@ -2718,6 +2908,7 @@ export class SessionController {
           title: remoteHost === null ? text.title : `${remoteHost} · ${text.title}`,
           detail: text.detail,
           at: notice.reported_at,
+          hostId,
           sessionId,
           interventionKind: notice.kind,
           notificationType: notice.notification_type ?? null,
@@ -3559,7 +3750,7 @@ export class SessionController {
     // 같은 그룹을 두 번 지우지 않는다(detach 왕복을 기다리는 사이 ×를 또 눌러도).
     if (!initial || initial.kind !== "terminal" || this.ungroupingTabs.has(tabId)) return;
     if (listLeaves(initial.root).some((leaf) => this.pendingReservedLaunch(useWorkbenchStore.getState().panes[leaf.id]))) {
-      this.toast("Reserved shell is still starting. Wait for its result before closing this pane.");
+      this.toast(t("layoutEditor.groupDeletePending"));
       return;
     }
     this.ungroupingTabs.add(tabId);
@@ -3592,6 +3783,47 @@ export class SessionController {
       this.ungroupingTabs.delete(tabId);
     }
     if (keptRunning > 0) this.toast(t("layoutEditor.groupDeleted", { n: keptRunning }));
+  }
+
+  /** 그룹 삭제 취소. 이미 폐기한 view 대신 새 view로 같은 세션에 붙인다. */
+  restoreLayoutGroup({ tab, index, panes, active, focus }: {
+    tab: Extract<TabState, { kind: "terminal" }>; index: number; panes: PaneMeta[];
+    active: boolean; focus: string | null;
+  }): boolean {
+    const state = useWorkbenchStore.getState();
+    if (this.disposed || state.tabs.some(t => t.id === tab.id)) return false;
+    const placed = new Set(Object.values(state.panes).map(p => p.sessionId));
+    if (panes.some(p => !p || state.panes[p.leafId] ||
+        (p.sessionId && (placed.has(p.sessionId) || this.sessionIndex.has(p.sessionId))))) {
+      this.toast(t("terminal.move.failed"));
+      return false;
+    }
+    const restored = { ...state.panes };
+    const rebuild = (node: SplitNode): SplitNode => {
+      if (node.kind === "split") return { ...node, first: rebuild(node.first), second: rebuild(node.second) };
+      const pane = panes.find(p => p.leafId === node.id)!;
+      const viewId = this.uuid();
+      const reconnect = pane.sessionId && pane.phase !== "exited";
+      restored[node.id] = {
+        ...pane, viewId, checkingSession: false, flowBlocked: false,
+        ...(reconnect ? { phase: "replaying", error: null } :
+          pane.phase === "starting" ? { phase: "failed", error: t("terminal.session.restoreFailed") } : {}),
+      };
+      return makeLeaf(node.id, viewId, pane.sessionId, pane.hostId);
+    };
+    const tabs = [...state.tabs];
+    tabs.splice(index, 0, { ...tab, root: tab.root && rebuild(tab.root) });
+    useWorkbenchStore.setState({
+      tabs, panes: restored,
+      ...(active || !state.activeTabId ? {
+        activeTabId: tab.id,
+        focusedLeafId: panes.find(p => p.leafId === focus)?.leafId ?? panes[0]?.leafId ?? null,
+      } : {}),
+    });
+    for (const pane of panes) {
+      if (pane.sessionId && pane.phase !== "exited") void this.attachPane(pane.leafId, pane.sessionId, pane.workloadId);
+    }
+    return true;
   }
 
   /** 지우는 중인 그룹(탭) — 그 사이 끌어 놓기로 넣거나 빼지 않는다. */
@@ -3650,8 +3882,14 @@ export class SessionController {
 
   private createTab(): string {
     const tabId = this.uuid();
-    useWorkbenchStore.getState().addTab(tabId, t("app.tabTitle", { index: useWorkbenchStore.getState().tabs.length + 1 }));
-    useWorkbenchStore.getState().setActiveTab(tabId);
+    const store = useWorkbenchStore.getState();
+    // 가운데 탭을 닫아도 남은 탭의 번호는 바뀌지 않는다.
+    const titles = new Set(store.tabs.map(tab => tab.title));
+    let index = store.tabs.length + 1;
+    let title = t("app.tabTitle", { index });
+    while (titles.has(title)) title = t("app.tabTitle", { index: ++index });
+    store.addTab(tabId, title);
+    store.setActiveTab(tabId);
     return tabId;
   }
 
@@ -3695,7 +3933,7 @@ export class SessionController {
           sessionId: null,
           workloadId: null,
           title: options.shell?.label || t("terminal.newTerminal"),
-          cwd: null,
+          cwd: cwd ?? null,
           phase: "starting",
           error: null,
           usage: null,
@@ -3804,9 +4042,10 @@ export class SessionController {
     }
     const leafId = this.uuid();
     const viewId = this.uuid();
-    const hostId = options.hostId ?? store.panes[focusedLeafId].hostId ?? "local";
-    const sourceHost = normalizeHostId(store.panes[focusedLeafId].hostId);
-    const cwd = cwdOverride ?? (hostId === "local" ? this.pickCwd(sourceHost === "local" ? store.panes[focusedLeafId].cwd : null) : "");
+    const source = store.panes[focusedLeafId];
+    const hostId = options.hostId ?? source.hostId ?? "local";
+    const inheritedCwd = hostId === normalizeHostId(source.hostId) ? source.cwd : null;
+    const cwd = cwdOverride ?? (hostId === "local" ? this.pickCwd(inheritedCwd) : "");
     const ok = useWorkbenchStore.getState().applySplit(
       tab.id,
       focusedLeafId,
@@ -3818,7 +4057,11 @@ export class SessionController {
     if (options.reserved) useWorkbenchStore.setState((s) => ({
       panes: { ...s.panes, [leafId]: { ...s.panes[leafId], reservedPlacement: true, ...(options.architecture ? { reservedArchitecture: options.architecture } : {}), ...(options.cpuSlots !== undefined ? { reservedCpuSlots: options.cpuSlots } : {}), ...(options.requireGpu ? { reservedGpu: true } : {}), ...(options.memoryBytes !== undefined ? { reservedMemoryBytes: options.memoryBytes } : {}), ...(options.diskBytes !== undefined ? { reservedDiskBytes: options.diskBytes } : {}) } },
     }));
-    if (!options.deferLaunch) void this.launchShell(leafId, cwd, { shell: options.shell, transportGeneration: options.transportGeneration });
+    if (!options.deferLaunch) void this.launchShell(leafId, cwd, {
+      shell: options.shell,
+      transportGeneration: options.transportGeneration,
+      remoteSplitCwd: !options.reserved && cwdOverride === undefined ? inheritedCwd : null,
+    });
     return true;
   }
 
@@ -3841,6 +4084,9 @@ export class SessionController {
     cwd: string,
     options: {
       fallbackCwds?: readonly string[];
+      /** 원격 작업 경로는 대상 호스트의 OS를 확인한 뒤 판정한다. */
+      remoteSplitCwd?: string | null;
+      retryRequest?: LaunchRequest;
       grid?: { cols: number; rows: number } | null;
       shell?: ShellSpec;
       transportGeneration?: number;
@@ -3871,41 +4117,46 @@ export class SessionController {
       return;
     }
     const remote = normalizeHostId(pane.hostId) !== "local";
-    let reservedClient: DaemonClient | undefined;
-    if (reserved) {
+    let launchClient: DaemonClient | undefined;
+    if (reserved || remote) {
       try {
-        reservedClient = this.clientForHost(pane.hostId);
+        launchClient = this.clientForHost(pane.hostId);
       } catch (error) {
         useWorkbenchStore.getState().panePhase(leafId, "failed", errorMessage(error, t("terminal.session.launchFailed")));
         return;
       }
     }
-    const reservedClientCurrent = () => {
-      try { return !reservedClient || this.clientForHost(pane.hostId) === reservedClient; }
+    // 같은 JS 클라이언트가 재등록된 호스트로 요청을 전달할 수 있다.
+    const registration = () => remote ? this.deps.hosts?.registrationToken?.(normalizeHostId(pane.hostId)) : undefined;
+    const originalRegistration = registration();
+    const launchClientCurrent = () => {
+      try { return !launchClient || (registration() === originalRegistration && this.clientForHost(pane.hostId) === launchClient); }
       catch { return false; }
     };
     const canReplayReservedLaunch = async () => {
-      if (this.disposed || useWorkbenchStore.getState().panes[leafId]?.viewId !== pane.viewId || !reservedClientCurrent()) return false;
+      if (this.disposed || useWorkbenchStore.getState().panes[leafId]?.viewId !== pane.viewId || !launchClientCurrent()) return false;
       // A remote client object can outlive its connection. Without the
       // selected generation, the request may reach a different daemon's
       // idempotency ledger after the original reply was lost.
       if (options.transportGeneration === undefined) return !remote;
       try {
-        const status = await placementTransportStatus(reservedClient!);
+        const status = await placementTransportStatus(launchClient!);
         return !this.disposed && useWorkbenchStore.getState().panes[leafId]?.viewId === pane.viewId &&
-          reservedClientCurrent() && status.generation === options.transportGeneration &&
-          status.controlAlive && status.dataAlive && !status.daemonOutdated;
+          launchClientCurrent() && status.generation === options.transportGeneration && placementTransportReady(status);
       } catch { return false; }
     };
     let platform = this.deps.platform;
     let remoteHome: string | null = null;
+    const shellClient = launchClient ?? this.deps.client;
     if (remote) {
       try {
-        const info = await (reservedClient ?? this.clientForPane(leafId)).hostInfo?.();
+        const info = await shellClient.hostInfo?.();
+        if (!launchClientCurrent()) throw new Error("Host changed before shell launch");
         if (!info) throw new Error("host.info unavailable");
         platform = hostPlatform(info.os);
         this.hostPlatforms.set(normalizeHostId(pane.hostId), platform);
         remoteHome = info.home_dir;
+        if (!cwd && options.remoteSplitCwd) cwd = acceptReportedCwd(options.remoteSplitCwd, platform) ?? "";
         if (!cwd) {
           if (!info.home_dir) throw new Error("Host home directory unavailable");
           cwd = info.home_dir;
@@ -3921,8 +4172,8 @@ export class SessionController {
         return;
       }
     }
-    if (!reservedClientCurrent()) {
-      useWorkbenchStore.getState().panePhase(leafId, "failed", "Host changed before reserved shell launch");
+    if (!launchClientCurrent()) {
+      useWorkbenchStore.getState().panePhase(leafId, "failed", "Host changed before shell launch");
       return;
     }
     const shell: ShellSpec = options.shell ?? (remote ? undefined : this.deps.resolveShell?.()) ?? {
@@ -3940,10 +4191,10 @@ export class SessionController {
     const grid = options.grid ?? (await this.measuredGrid(pane.viewId));
     if (options.transportGeneration !== undefined) {
       try {
-        if (!reservedClient) throw new Error("Reserved host is unavailable");
-        const status = await placementTransportStatus(reservedClient);
+        if (!launchClient) throw new Error("Reserved host is unavailable");
+        const status = await placementTransportStatus(launchClient);
         if (this.disposed || useWorkbenchStore.getState().panes[leafId]?.viewId !== pane.viewId) return;
-        if (!reservedClientCurrent() || status.generation !== options.transportGeneration || !status.controlAlive || !status.dataAlive || status.daemonOutdated) {
+        if (!launchClientCurrent() || status.generation !== options.transportGeneration || !placementTransportReady(status)) {
           throw new RpcClientError("INVALID_STATE", "Host transport changed before reserved shell launch", false, { reason_code: "connection_changed" });
         }
       } catch (error) {
@@ -3951,7 +4202,7 @@ export class SessionController {
         return;
       }
     }
-    const request: LaunchRequest = {
+    const request: LaunchRequest = options.retryRequest ?? {
       request_id: this.uuid(),
       profile_id: "shell",
       cwd,
@@ -4010,8 +4261,9 @@ export class SessionController {
         return;
       }
     }
+    const target: ShellLaunchTarget = { client: shellClient, isCurrent: launchClientCurrent, canReplay: canReplayReservedLaunch };
     try {
-      const launched = await this.launchWithFallbacks(request, shells, fallbackCwds, pane.hostId, platform, reserved, architecture, gpu, pane.reservedDiskBytes, reservedClient, canReplayReservedLaunch, options.transportGeneration).catch(async (error) => {
+      const launched = await this.launchWithFallbacks(request, shells, fallbackCwds, pane.hostId, platform, reserved, architecture, gpu, pane.reservedDiskBytes, target, options.transportGeneration).catch(async (error) => {
         // A Windows installer can move a previously recorded native executable during an upgrade.
         const resume = pane.resume;
         if (remote || platform !== "windows" || !resuming || !resume || resume.program !== shell.program ||
@@ -4021,10 +4273,13 @@ export class SessionController {
           useWorkbenchStore.getState().panes[leafId]?.viewId !== pane.viewId) throw error;
         return this.launchWithFallbacks({
           ...request, request_id: this.uuid(), ...cleanShellCommand(platform, replacement),
-        }, [replacement], [], pane.hostId, platform, reserved, architecture, gpu, pane.reservedDiskBytes, reservedClient, canReplayReservedLaunch, options.transportGeneration);
+        }, [replacement], [], pane.hostId, platform, reserved, architecture, gpu, pane.reservedDiskBytes, target, options.transportGeneration);
       });
       const { outcome } = launched;
-      if (reserved && !reservedClientCurrent()) throw new ReservedLaunchUncertainError("Host changed while the reserved shell was starting; launch outcome is unknown");
+      if (!launchClientCurrent()) {
+        if (reserved) throw new ReservedLaunchUncertainError("Host changed while the reserved shell was starting; launch outcome is unknown");
+        throw new Error("Host changed while the shell was starting; launch outcome is unknown");
+      }
       if (reserved && (!outcome || typeof outcome.workload_id !== "string" || !outcome.workload_id)) {
         throw new ReservedLaunchUncertainError();
       }
@@ -4036,12 +4291,14 @@ export class SessionController {
       if (reserved && (outcome.state !== "RUNNING" || typeof outcome.session_id !== "string" || !outcome.session_id ||
           outcome.effective_policy?.reservation_bytes !== request.policy.reservation_bytes ||
           outcome.effective_policy?.cpu_slots !== request.policy.cpu_slots ||
-          (pane.reservedDiskBytes !== undefined && (outcome.disk_reservation?.bytes !== String(pane.reservedDiskBytes) || typeof outcome.disk_reservation?.mount !== "string" || !outcome.disk_reservation.mount)) ||
-          (gpu && (typeof outcome.gpu_device_id !== "string" || !outcome.gpu_device_id)))) {
+          (pane.reservedDiskBytes !== undefined && (outcome.disk_reservation?.bytes !== String(pane.reservedDiskBytes) ||
+            !validJournalMount(outcome.disk_reservation?.mount))) ||
+          (gpu && (typeof outcome.gpu_device_id !== "string" || !outcome.gpu_device_id.trim() ||
+            outcome.gpu_device_id.includes("\0"))))) {
         let cancelTimer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
-            reservedClient!.workloadCancel({ request_id: this.uuid(), workload_id: outcome.workload_id }),
+            launchClient!.workloadCancel({ request_id: this.uuid(), workload_id: outcome.workload_id }),
             new Promise<never>((_, reject) => {
               cancelTimer = setTimeout(() => reject(new Error("Reservation cancellation timed out")), RESERVED_CANCEL_TIMEOUT_MS);
             }),
@@ -4064,7 +4321,8 @@ export class SessionController {
         }
         // 시작하는 동안 pane이 닫혔다 — 방금 생긴 session도 같이 끝낸다
         // (닫힌 터미널의 작업을 daemon에 남기지 않는다).
-        await this.terminateWorkload(outcome.workload_id, outcome.session_id);
+        // 다른 호스트에 같은 작업 ID가 있어도 방금 실행한 클라이언트는 확인돼 있다.
+        await this.terminateWorkload(outcome.workload_id, outcome.session_id, false, shellClient);
         return;
       }
       useWorkbenchStore.getState().paneSessionAssigned(leafId, outcome.session_id, outcome.workload_id);
@@ -4111,13 +4369,20 @@ export class SessionController {
       await this.attachPane(leafId, outcome.session_id);
     } catch (error) {
       this.detachedPendingLaunches.delete(leafId);
-      if (options.shell && !resuming && !remote && !reserved && !this.disposed) {
+      // 로컬 셸의 응답만 유실됐을 수 있다. 대체 셸·경로까지 실제 전송한 요청 그대로 재시도해야
+      // 데몬이 같은 request_id로 이미 생성한 세션을 돌려준다.
+      const retry = !remote && error instanceof RpcClientError &&
+        (error.code === "DAEMON_UNAVAILABLE" || (error.code === "BUSY" && error.details?.reason_code === "rpc_deadline"))
+        ? target.lastAttempt : undefined;
+      if ((options.shell || retry) && !resuming && !reserved && !this.disposed && launchClientCurrent()) {
         const current = useWorkbenchStore.getState().panes[leafId];
-        if (current?.viewId === pane.viewId && !current.sessionId) this.retryShellByView.set(pane.viewId, shell);
+        if (current?.viewId === pane.viewId && !current.sessionId) {
+          this.retryShellByView.set(pane.viewId, { shell: retry?.shell ?? shell, client: shellClient, request: retry?.request });
+        }
       }
       // 앱에 키가 없는 등으로 그 제공자로 라우팅할 수 없으면 설정을 따른다 — 사용자가 자기
       // 환경 변수로 붙인 GLM 대화는 앱 키 없이 돌고 있었으므로 라우팅 없이 열어야 한다.
-      if (ownProvider && claudeProviderErrorMessage(error) !== null) {
+      if (ownProvider && launchClientCurrent() && claudeProviderErrorMessage(error) !== null) {
         return this.launchShell(leafId, cwd, { ...options, followClaudeSetting: true });
       }
       if (reserved) {
@@ -4166,8 +4431,7 @@ export class SessionController {
     architecture?: PlacementArchitecture,
     gpu = false,
     diskBytes?: number,
-    reservedClient?: DaemonClient,
-    canReplayReservedLaunch?: () => Promise<boolean>,
+    target?: ShellLaunchTarget,
     placementGeneration?: number,
   ): Promise<LaunchAttempt & { shell: ShellSpec }> {
     for (let index = 0; ; index += 1) {
@@ -4175,8 +4439,9 @@ export class SessionController {
       const attempt = index === 0
         ? request
         : { ...request, request_id: this.uuid(), ...cleanShellCommand(platform, shell) };
+      if (target) target.lastAttempt = { shell, request: attempt };
       try {
-        return { ...(await this.launchInAvailableCwd(attempt, fallbackCwds, hostId, reserved, architecture, gpu, diskBytes, reservedClient, canReplayReservedLaunch, placementGeneration)), shell };
+        return { ...(await this.launchInAvailableCwd(attempt, fallbackCwds, hostId, reserved, architecture, gpu, diskBytes, target, placementGeneration)), shell };
       } catch (error) {
         const shellFailed = error instanceof RpcClientError &&
           (error.code === "PROGRAM_NOT_FOUND" ||
@@ -4199,11 +4464,10 @@ export class SessionController {
     architecture?: PlacementArchitecture,
     gpu = false,
     diskBytes?: number,
-    reservedClient?: DaemonClient,
-    canReplayReservedLaunch?: () => Promise<boolean>,
+    target?: ShellLaunchTarget,
     placementGeneration?: number,
   ): Promise<LaunchAttempt> {
-    const client = reservedClient ?? this.clientForHost(hostId);
+    const client = target?.client ?? this.clientForHost(hostId);
     // An automatic placement passes the transport generation it was decided on;
     // the client then binds the launch to that connection for the daemon to check.
     const launch = diskBytes !== undefined
@@ -4215,11 +4479,8 @@ export class SessionController {
       : reserved ? client.workloadLaunchReservedShell && ((attempt: LaunchRequest) => client.workloadLaunchReservedShell!(attempt, placementGeneration)) : client.workloadLaunch.bind(client);
     if (!launch) throw new Error("Atomic shell reservation is unavailable on this host");
     const send = async (attempt: LaunchRequest): Promise<LaunchAttempt["outcome"]> => {
-      if (reservedClient) {
-        let current: DaemonClient | undefined;
-        try { current = this.clientForHost(hostId); } catch { /* host was removed */ }
-        if (current !== reservedClient) throw new Error("Host changed before reserved shell launch");
-      }
+      if (target && !target.isCurrent()) throw new Error("Host changed before shell launch");
+      if (target?.lastAttempt) target.lastAttempt.request = attempt;
       try {
         return await launch(attempt);
       } catch (error) {
@@ -4227,7 +4488,7 @@ export class SessionController {
         // transactionally. Replay only an ambiguous transport failure, with the
         // identical request and client; any replay failure stays uncertain.
         if (reserved && diskBytes !== undefined && error instanceof RpcClientError && error.code === "DAEMON_UNAVAILABLE") {
-          if (!canReplayReservedLaunch || !await canReplayReservedLaunch()) throw new ReservedLaunchUncertainError();
+          if (!target || !await target.canReplay() || !target.isCurrent()) throw new ReservedLaunchUncertainError();
           try { return await launch(attempt); }
           catch { throw new ReservedLaunchUncertainError(); }
         }
@@ -4329,6 +4590,8 @@ export class SessionController {
         if (options?.agentOnly) return false;
         return this.recoverShell(workload, sessionId);
       }
+      // 일괄 재개 확인 중 종료 목록에서 빠진 작업은 일반 세션 연결로 전환하지 않는다.
+      if (options?.agentOnly) return false;
       if (!sessionId) {
         this.toast(t("terminal.session.noSessionToAttach"));
         return false;
@@ -4356,7 +4619,11 @@ export class SessionController {
    * 먼저 사용자 확인을 받는다(ModalState "resume-agents").
    */
   async resumeAgentWorkloads(workloadIds: string[]): Promise<void> {
-    if (this.disposed || this.resumingAgents || workloadIds.length === 0) return;
+    if (this.disposed || workloadIds.length === 0) return;
+    if (this.resumingAgents) {
+      this.toast(t("queue.resumeAll.busy"));
+      return;
+    }
     this.resumingAgents = true;
     let resumed = 0;
     const failedTitles: string[] = [];
@@ -4746,9 +5013,21 @@ export class SessionController {
     const pane = useWorkbenchStore.getState().panes[leafId];
     if (!pane) return;
     const hostId = normalizeHostId(pane.hostId);
+    const registration = hostId === "local" ? undefined : this.deps.hosts?.registrationToken?.(hostId);
+    const sameRegistration = () => hostId === "local" || this.deps.hosts?.registrationToken?.(hostId) === registration;
+    try {
+      const pending = this.deps.registry.prepareTerminal?.();
+      if (pending) await pending;
+    } catch (error) {
+      if (!this.disposed && sameRegistration() && useWorkbenchStore.getState().panes[leafId]?.viewId === pane.viewId) {
+        this.paneAttachFailed(leafId, error);
+      }
+      return;
+    }
+    if (this.disposed || !sameRegistration() || useWorkbenchStore.getState().panes[leafId]?.viewId !== pane.viewId) return;
     if (hostId !== "local" && (!this.hostPlatforms.has(hostId) || pane.homeDir === undefined)) {
       void this.clientForPane(leafId).hostInfo?.().then((info) => {
-        if (this.disposed) return;
+        if (this.disposed || !sameRegistration()) return;
         this.hostPlatforms.set(hostId, hostPlatform(info.os));
         useWorkbenchStore.setState((state) => ({
           panes: state.panes[leafId]?.viewId === pane.viewId
@@ -4960,19 +5239,19 @@ export class SessionController {
       // 같은 PTY의 이전 view가 writer 자리를 반환한 뒤 새 view를 붙인다.
       const detach = this.pendingViewDetaches.get(sessionId);
       if (detach) await detach.promise;
-      if (this.disposed || this.pipelines.get(pane.viewId) !== pipeline) return;
+      if (this.disposed || this.pipelines.get(pane.viewId) !== pipeline || !sameRegistration()) return;
       const ownerEvents = this.ownerEvents.get(sessionId) ?? 0;
       const result = await pipeline.attach(false, snapshot, {
         ...(readOnly ? { access: "reader" as const } : {}),
         maxReplayBytes: this.replayBudget(sessionId, workloadId ?? pane.workloadId),
       });
-      if (readOnly && (this.ownerEvents.get(sessionId) ?? 0) === ownerEvents) {
+      if (this.disposed || this.pipelines.get(pane.viewId) !== pipeline) return;
+      if (readOnly && sameRegistration() && (this.ownerEvents.get(sessionId) ?? 0) === ownerEvents) {
         this.setPaneOwner(leafId, pane.viewId, result.owner_view_id ?? null, result.owner_label ?? null, true);
       }
       if (snapshot && parseSequence(result.replay_from_seq) === (parseSequence(snapshot.seq) ?? -1n) + 1n) {
         this.snapshotMarks.set(sessionId, { seq: snapshot.seq, at: Date.now() });
       }
-      if (this.disposed || this.pipelines.get(pane.viewId) !== pipeline) return;
       // Mount/ResizeObserver may finish before launch installs the fit handler,
       // or its resize request may expire while attach has no epoch yet.
       // Refit once the session can accept it, through the ordered resize path.
@@ -4981,8 +5260,10 @@ export class SessionController {
       if (this.disposed) return;
       // 그 사이 이 pane이 새 view로 다시 붙었거나(재생 중 수동 재시도) 닫혔으면 지난 시도의
       // 실패다 — 늦게 온 거절(attach 시간 초과 등)이 지금 붙어 있는 view를 실패로 덮지 않게 한다.
-      if (this.pipelines.get(pane.viewId) !== pipeline) return;
-      const retrying = this.paneAttachFailed(leafId, error);
+      if (this.pipelines.get(pane.viewId) !== pipeline || !sameRegistration()) return;
+      // 연결을 기다리던 중 session.exited가 도착했다면 종료 표시를 유지하고 재시도하지 않는다.
+      const retrying = useWorkbenchStore.getState().panes[leafId]?.phase !== "exited"
+        && this.paneAttachFailed(leafId, error);
       this.foregroundReplayDone(leafId);
       // 이전 출력을 못 열었어도 복구는 새 셸로 잇는다(다시 붙는 중이면 그 결과를 기다린다).
       if (!retrying) this.resumePendingShellRecovery(leafId, sessionId);
@@ -5205,6 +5486,30 @@ export class SessionController {
     // 사용자가 직접 재시도하는 것은 막힌 재생을 푸는 탈출구다 — 재생 중이라도 허용한다.
     if (pane.phase === "starting") return;
     if (pane.phase === "failed" && pane.sessionId) {
+      // 수동 복구가 실패해도 이전 자동 재시도가 새 오류를 덮지 않게 한다.
+      this.clearAttachRetry(leafId);
+      // 끊긴 연결에서는 스냅샷도 읽을 수 없다. 이 호스트만 대기 시간을 건너뛰고 복구한다.
+      const hostId = normalizeHostId(pane.hostId);
+      const pipeline = this.pipelines.get(pane.viewId);
+      if (!options.newShell && hostId === "local" && pipeline &&
+          this.sessionIndex.get(pane.sessionId)?.viewId === pane.viewId) {
+        // 상태 조회만 실패한 창은 살아 있는 입력 큐를 유지한 채 자동 점검과 같은 경로로 복구한다.
+        const statusOnly = this.interruptedViews.get(leafId) === pane.viewId &&
+          pipeline.currentMode === "live" && !pipeline.isAttachPending;
+        if (this.transportRecoveryPending || statusOnly) {
+          if (this.transportRecoveryPending) {
+            useWorkbenchStore.getState().panePhase(leafId, "replaying", null, "recoveringTransport");
+          }
+          void this.checkTransport(true);
+          return;
+        }
+      }
+      if (!options.newShell && this.remoteHealth.get(hostId)?.pending) {
+        // 재시도 중에는 이전 오류를 걷고, 같은 오류로 다시 실패해도 새로 알린다.
+        useWorkbenchStore.getState().panePhase(leafId, "replaying");
+        this.checkRemoteTransports(hostId);
+        return;
+      }
       // 연결 실패(데몬 재시작·타임아웃) 뒤의 재시도: 스토어의 작업 상태가 낡았을 수
       // 있으니 최신 스냅샷으로 먼저 판단한다 — 끝난 에이전트 대화면 곧바로 이어서
       // 연다(다시 붙었다가 종료 오버레이의 "이어서 열기"를 또 누르게 하지 않는다).
@@ -5213,7 +5518,8 @@ export class SessionController {
         .finally(() => this.pendingPaneRestarts.delete(leafId));
       return;
     }
-    const workload = useWorkbenchStore.getState().workloads.find(w => w.workload_id === pane.workloadId);
+    const workload = useWorkbenchStore.getState().workloads.find(w =>
+      w.workload_id === pane.workloadId && workloadHostId(w) === normalizeHostId(pane.hostId));
     if (pane.sessionId && pane.phase !== "exited" && !(workload && isFinishedWorkload(workload.state))) {
       this.reattachWithFreshView(pane);
       return;
@@ -5258,19 +5564,31 @@ export class SessionController {
    *  - 그 밖(아직 살아 있거나 일반 셸)은 새 view로 다시 붙는다(기록 재생).
    * 데몬이 아직 안 올라왔으면 실패 오버레이를 유지한다(다시 재시도할 수 있게).
    */
-  private retryHostSnapshot(client: DaemonClient, version: number): Promise<Snapshot> {
+  private retryHostSnapshot(client: DaemonClient, version: number, registration: symbol | undefined, manual: boolean): Promise<Snapshot> {
     const existing = this.retrySnapshotProbes.get(client);
-    if (existing) return existing.version === version ? existing.promise : Promise.reject(new Error("Host state changed during terminal retry"));
+    // 같은 클라이언트로 호스트를 다시 등록하면 이전 조회를 기다리거나 재사용하지 않는다.
+    // 자동 복구는 미응답 조회를 중복하지 않는다. 직접 재시도할 때만 기한이 지난 조회를 교체한다.
+    if (existing && existing.registration === registration && !(manual && existing.expired)) {
+      return existing.version === version ? existing.promise : Promise.reject(new Error("Host state changed during terminal retry"));
+    }
     const raw = Promise.resolve().then(() => client.systemSnapshot());
     let timer: ReturnType<typeof setTimeout>;
     const promise = new Promise<Snapshot>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("Host snapshot timed out")), RETRY_SNAPSHOT_TIMEOUT_MS);
+      const timeout = () => {
+        probe.expired = true;
+        reject(new Error(t("terminal.session.checkTimeout")));
+      };
+      timer = setTimeout(timeout, RETRY_SNAPSHOT_TIMEOUT_MS);
       void raw.then(
         (snapshot) => { clearTimeout(timer); resolve(snapshot); },
-        (error) => { clearTimeout(timer); reject(error); },
+        (error) => {
+          clearTimeout(timer);
+          if (error instanceof RpcClientError && error.code === "BUSY" && error.details?.reason_code === "rpc_deadline") timeout();
+          else reject(error);
+        },
       );
     });
-    const probe = { version, promise };
+    const probe = { registration, version, promise, expired: false };
     this.retrySnapshotProbes.set(client, probe);
     const clear = () => { if (this.retrySnapshotProbes.get(client) === probe) this.retrySnapshotProbes.delete(client); };
     void raw.then(clear, clear);
@@ -5282,16 +5600,19 @@ export class SessionController {
     const hostId = normalizeHostId(pane.hostId);
     const samePane = (): PaneMeta | null => {
       const current = useWorkbenchStore.getState().panes[leafId];
-      return current && current.viewId === pane.viewId && current.sessionId === pane.sessionId ? current : null;
+      // 조회 중 session.exited가 도착하면 같은 뷰라도 재연결 결과로 종료 화면을 덮지 않는다.
+      return current && current.phase !== "exited" && current.viewId === pane.viewId && current.sessionId === pane.sessionId ? current : null;
     };
-    useWorkbenchStore.getState().panePhase(leafId, "replaying", null, true);
+    useWorkbenchStore.getState().panePhase(leafId, "replaying", null, "checkingSession");
     let snapshot: Snapshot;
+    const registration = () => hostId === "local" ? undefined : this.deps.hosts?.registrationToken?.(hostId);
+    const initialRegistration = registration();
     try {
       const client = this.clientForHost(hostId);
       const version = this.hostSchedulingVersions.get(hostId) ?? 0;
-      snapshot = await this.retryHostSnapshot(client, version);
+      snapshot = await this.retryHostSnapshot(client, version, initialRegistration, true);
       if (this.disposed || !samePane()) return;
-      if (this.clientForHost(hostId) !== client) throw new Error("Host changed during terminal retry");
+      if (registration() !== initialRegistration || this.clientForHost(hostId) !== client) throw new Error("Host changed during terminal retry");
       if ((this.hostSchedulingVersions.get(hostId) ?? 0) !== version) throw new Error("Host state changed during terminal retry; please retry");
       if (hostId === "local") {
         this.applyLocalSnapshot(snapshot);
@@ -5307,6 +5628,7 @@ export class SessionController {
       this.refreshPaneAgents();
     } catch (error) {
       if (this.disposed || !samePane()) return;
+      if (registration() !== initialRegistration && samePane()?.phase !== "replaying") return;
       useWorkbenchStore
         .getState()
         .panePhase(leafId, "failed", errorMessage(error, t("terminal.session.attachFailed")));
@@ -5374,9 +5696,17 @@ export class SessionController {
     // 재개에 실패한 창은 아직 경로가 없을 수 있다 — 그 대화의 경로(→ 상위)를 잇는다.
     const remote = normalizeHostId(current.hostId) !== "local";
     const cwds = remote ? [current.cwd || current.resume?.cwd || ""] : this.cwdCandidates(current.cwd, current.resume?.cwd);
-    const shell = newShell ? undefined : this.retryShellByView.get(current.viewId);
-    this.resetPaneForFreshPty(pane.leafId, current);
-    await this.launchShell(pane.leafId, cwds[0], remote ? {} : { shell, fallbackCwds: cwds.slice(1) });
+    // 같은 ID로 다시 등록한 호스트에는 이전 셸 경로와 인자를 넘기지 않는다.
+    const retry = newShell ? undefined : this.retryShellByView.get(current.viewId);
+    const shell = retry && retry.client === this.clientForHost(current.hostId) ? retry.shell : undefined;
+    // 최근 종료에서 새 셸 시작만 실패했다면 이미 재생한 출력과 구분선을 그대로 잇는다.
+    const keepView = !newShell && current.phase === "failed" && !current.sessionId &&
+      !current.resume && this.recoveryOrigins.has(current.leafId);
+    const grid = keepView ? this.terminalGrid(current.viewId) : undefined;
+    this.resetPaneForFreshPty(pane.leafId, current, { keepView });
+    await this.launchShell(pane.leafId, cwds[0], remote ? { shell, grid } : {
+      shell, grid, fallbackCwds: cwds.slice(1), retryRequest: shell ? retry?.request : undefined,
+    });
   }
 
   /**
@@ -5457,13 +5787,15 @@ export class SessionController {
    */
   async resumeAgentSession(
     info: AgentResumeInfo,
-    target: { leafId: string } | { newPane: true },
+    target: { leafId: string } | { newPane: true; hostId?: string },
   ): Promise<void> {
     if (this.disposed) return;
     const state = useWorkbenchStore.getState();
     const pane = "leafId" in target ? state.panes[target.leafId] ?? null : null;
     if ("leafId" in target && !pane) return;
-    const hostId = normalizeHostId(pane ? pane.hostId : (state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId : undefined));
+    const hostId = normalizeHostId("newPane" in target
+      ? target.hostId ?? (state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId : undefined)
+      : pane?.hostId);
     const key = agentResumeKey(info, hostId);
     const pending = this.pendingAgentResumes.get(key);
     if (pending !== undefined) {
@@ -5715,12 +6047,12 @@ export class SessionController {
       // Capture every target before waiting: a queued leaf can be reattached
       // with a different view while another host is still responding.
       const panes = useWorkbenchStore.getState().panes;
-      const targets = [...new Set(leafIds)].flatMap((leafId) => panes[leafId] ? [{ leafId, viewId: panes[leafId].viewId }] : []);
+      const targets = [...new Set(leafIds)].flatMap((leafId) => panes[leafId] ? [panes[leafId]] : []);
       let next = 0;
       const worker = async (): Promise<void> => {
         while (next < targets.length) {
           const target = targets[next++];
-          if (useWorkbenchStore.getState().panes[target.leafId]?.viewId !== target.viewId) continue;
+          if (!sameCloseTarget(useWorkbenchStore.getState().panes[target.leafId], target)) continue;
           await this.closePane(target.leafId, true);
         }
       };
@@ -5767,7 +6099,7 @@ export class SessionController {
 
   private async closePaneOnce(leafId: string, terminate: boolean, pane: PaneMeta): Promise<void> {
     const initial = useWorkbenchStore.getState().panes[leafId];
-    if (initial?.viewId !== pane.viewId || initial.sessionId !== pane.sessionId || initial.workloadId !== pane.workloadId) return;
+    if (!sameCloseTarget(initial, pane)) return;
     if (this.pendingReservedLaunch(pane)) {
       this.toast("Reserved shell is still starting. Wait for its result before closing this pane.");
       return;
@@ -5779,7 +6111,7 @@ export class SessionController {
       const accepted = await this.terminateWorkload(pane.workloadId, pane.sessionId, requireAcknowledgement);
       if (!accepted && requireAcknowledgement) return;
       const current = useWorkbenchStore.getState().panes[leafId];
-      if (current?.viewId !== pane.viewId || current.sessionId !== pane.sessionId || current.workloadId !== pane.workloadId) return;
+      if (!sameCloseTarget(current, pane)) return;
     }
     // 종료가 거절되면 복구를 유지한다. 닫기가 확정되면 detach 대기 중 새 view가 생기지 않게 한다.
     this.clearAttachRetry(leafId);
@@ -5809,10 +6141,15 @@ export class SessionController {
     // 종료·detach를 기다리는 동안 같은 자리에 다시 연결한 pane은 새 작업이다.
     // 이전 요청이 뒤늦게 끝나도 그 view와 화면 상태를 닫지 않는다.
     const current = useWorkbenchStore.getState().panes[leafId];
-    if (current?.viewId === pane.viewId && current.sessionId === pane.sessionId) {
+    if (sameCloseTarget(current, pane)) {
       // 창만 닫으면 응답을 기다리는 동안에도 최근 세션에서 이미 닫은 창을 고르지 않게 한다.
       this.disposeView(pane.viewId);
-      useWorkbenchStore.getState().applyClose(leafId);
+      // 종료 응답을 기다리는 동안 새 탭으로 옮긴 창도 마지막 창이면 그 탭과 함께 닫는다.
+      const store = useWorkbenchStore.getState();
+      const lastPaneTab = terminate && store.tabs.find(tab =>
+        tab.kind === "terminal" && tab.root?.kind === "leaf" && tab.root.id === leafId);
+      if (lastPaneTab) store.closeTab(lastPaneTab.id);
+      else store.applyClose(leafId);
     }
     return detach;
   }
@@ -5888,19 +6225,21 @@ export class SessionController {
 
   // ------------------------------------------------------------------ quit
 
-  /** 살아 있는 작업(터미널) id — 종료 확인의 근거이자 "터미널도 종료"의 대상. */
+  /** 종료 확인용 작업 ID. 같은 호스트의 목록과 창에 중복된 작업만 한 번 센다. */
   activeWorkloadIds(): string[] {
     const state = useWorkbenchStore.getState();
-    const ids = new Set<string>();
+    const ids = new Map<string, string>();
     for (const workload of state.workloads) {
-      if (!isFinishedWorkload(workload.state)) ids.add(workload.workload_id);
+      if (!isFinishedWorkload(workload.state)) {
+        ids.set(scopedWorkloadKey(workloadHostId(workload), workload.workload_id), workload.workload_id);
+      }
     }
     for (const pane of Object.values(state.panes)) {
       if (pane.workloadId && pane.phase !== "exited" && pane.phase !== "failed") {
-        ids.add(pane.workloadId);
+        ids.set(scopedWorkloadKey(pane.hostId, pane.workloadId), pane.workloadId);
       }
     }
-    return [...ids];
+    return [...ids.values()];
   }
 
   /**
@@ -5912,6 +6251,11 @@ export class SessionController {
     if (this.disposed) return;
     void this.deps.quit?.ack();
     if (this.quitInFlight) return;
+    if (useWorkbenchStore.getState().modal?.kind === "quit") {
+      // 확인 중 창을 숨긴 뒤 다시 종료를 요청하면 기존 선택을 유지한 채 창만 앞으로 가져온다.
+      void this.deps.quit?.reveal();
+      return;
+    }
     const active = this.activeWorkloadIds();
     const behavior = usePreferences.getState().quitBehavior;
     if (active.length === 0 || behavior === "keep") {
@@ -5922,9 +6266,11 @@ export class SessionController {
       void this.confirmQuit(true);
       return;
     }
-    const store = useWorkbenchStore.getState();
-    if (store.modal?.kind === "quit") return;
-    store.openModal({ kind: "quit", sessions: active.length });
+    this.showQuitDialog(active.length);
+  }
+
+  private showQuitDialog(sessions: number): void {
+    useWorkbenchStore.getState().openModal({ kind: "quit", sessions });
     // 트레이에 숨어 있던 창이면 대화상자가 보이도록 앞으로 가져온다.
     void this.deps.quit?.reveal();
   }
@@ -5958,6 +6304,10 @@ export class SessionController {
       const store = useWorkbenchStore.getState();
       if (store.modal?.kind === "quit") store.closeModal();
     })().catch((error) => {
+      // 자동 종료가 실패하면 저장한 선택을 바꾸지 않고 이번만 앱을 닫을 수 있게 한다.
+      if (terminate && !this.disposed && useWorkbenchStore.getState().modal?.kind !== "quit") {
+        this.showQuitDialog(this.activeWorkloadIds().length);
+      }
       this.toast(errorMessage(error, t("quit.failed")));
     }).finally(() => {
       this.quitInFlight = null;
@@ -6083,9 +6433,10 @@ export class SessionController {
   }
 
   /** Returns whether cancellation was accepted and reports any failure. */
-  private async terminateWorkload(workloadId: string, sessionId: string | null, requireAcknowledgement = false): Promise<boolean> {
+  private async terminateWorkload(workloadId: string, sessionId: string | null, requireAcknowledgement = false, launchClient?: DaemonClient): Promise<boolean> {
     try {
-      const result = await this.clientForWorkload(workloadId).workloadCancel({ request_id: this.uuid(), workload_id: workloadId });
+      const client = launchClient ?? this.clientForWorkload(workloadId);
+      const result = await client.workloadCancel({ request_id: this.uuid(), workload_id: workloadId });
       if (requireAcknowledgement && (!result || (result.state !== "STOPPING" && result.state !== "DRAINING" && !isFinishedWorkload(result.state)))) {
         this.toast(t("terminal.close.unconfirmed"));
         return false;
@@ -6216,9 +6567,14 @@ export class SessionController {
     }
   }
 
-  private workloadTransitions = new Map<string, { action: "suspend" | "resume"; client: DaemonClient; promise: Promise<unknown> }>();
+  private workloadTransitions = new Map<string, {
+    action: "suspend" | "resume";
+    client: DaemonClient;
+    registration: symbol | undefined;
+    promise: Promise<unknown>;
+  }>();
 
-  /** 같은 전이는 한 번만 볼내고, 반대 전이는 누른 순서대로 실행한다. 다른 workload는 병렬로 진행한다. */
+  /** 같은 등록의 작업에 한해 중복 전이는 한 번만 보내고 반대 전이는 누른 순서대로 실행한다. */
   private queueWorkloadTransition(
     workloadId: string,
     action: "suspend" | "resume",
@@ -6234,17 +6590,22 @@ export class SessionController {
     };
     const hostId = resolveHost();
     const client = this.clientForHost(hostId);
+    const registrationForHost = () => hostId === "local" ? undefined : this.deps.hosts?.registrationToken?.(hostId);
+    const registration = registrationForHost();
     const key = JSON.stringify([hostId, workloadId]);
     const current = this.workloadTransitions.get(key);
-    if (current?.action === action && current.client === client) return current.promise;
-    const previous = current?.promise ?? Promise.resolve();
+    const pending = current?.client === client && current.registration === registration ? current : undefined;
+    if (pending?.action === action) return pending.promise;
+    const previous = pending?.promise ?? Promise.resolve();
     const task = () => {
-      if (resolveHost() !== hostId || this.clientForHost(hostId) !== client) throw new Error("Workload host changed before transition");
+      if (resolveHost() !== hostId || this.clientForHost(hostId) !== client || registrationForHost() !== registration) {
+        throw new Error("Workload host changed before transition");
+      }
       const request = { request_id: this.uuid(), workload_id: workloadId };
       return action === "suspend" ? client.workloadSuspend(request) : client.workloadResume(request);
     };
     const run = previous.then(task, task);
-    this.workloadTransitions.set(key, { action, client, promise: run });
+    this.workloadTransitions.set(key, { action, client, registration, promise: run });
     void run.finally(() => {
       if (this.workloadTransitions.get(key)?.promise === run) this.workloadTransitions.delete(key);
     }).catch(() => undefined);
@@ -6328,7 +6689,7 @@ export class SessionController {
     /** Claude 제공자 선택자(claudeProviderFor 결과). 없거나 null이면 라우팅하지 않는다. */
     claudeProvider?: ClaudeProvider | null;
     hostId?: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const focused = useWorkbenchStore.getState().focusedLeafId;
     const hostId = input.hostId ?? (focused ? useWorkbenchStore.getState().panes[focused]?.hostId : undefined) ?? "local";
     const request: LaunchRequest = {
@@ -6351,8 +6712,12 @@ export class SessionController {
       this.workloadHosts.set(outcome.workload_id, hostId);
       if (outcome.session_id) this.sessionHosts.set(outcome.session_id, hostId);
       useWorkbenchStore.getState().toggleQueueDrawer(true);
+      return true;
     } catch (error) {
-      this.toast(errorMessage(error, t("terminal.workload.managedFailed")));
+      const fallback = t("terminal.workload.managedFailed");
+      const message = errorMessage(error, fallback);
+      this.toast(message.trim() ? message : fallback);
+      return false;
     }
   }
 
@@ -6472,10 +6837,13 @@ export class SessionController {
     return this.deps.registry.get(pane.viewId)?.terminal ?? null;
   }
 
-  async copySelection(): Promise<boolean> {
+  focusedSelectionText(): string {
     const term = this.focusedTerminal();
-    if (!term) return false;
-    const selection = term.hasSelection() ? term.getSelection() : "";
+    return term?.hasSelection() ? term.getSelection() : "";
+  }
+
+  async copySelection(): Promise<boolean> {
+    const selection = this.focusedSelectionText();
     if (!selection) return false;
     return this.copyText(selection);
   }
@@ -6492,13 +6860,14 @@ export class SessionController {
     const leafId = initial.focusedLeafId;
     const pane = leafId ? initial.panes[leafId] : undefined;
     if (!leafId || !pane) return;
-    const stillTarget = this.capturePasteTarget(leafId);
+    const stillTarget = this.capturePasteTarget(leafId, { cancelOnInput: true });
     if (!stillTarget()) return;
-    // 그림도 지원하면 한 번 읽은 항목에서 글 또는 그림을 가져온다.
-    if (await this.pasteClipboardItem(leafId, stillTarget)) return;
     let text: string;
     try {
-      text = await navigator.clipboard.readText();
+      const clipboard = navigator.clipboard;
+      // 그림도 지원하면 한 번 읽은 항목에서 글 또는 그림을 가져온다.
+      if (await this.pasteClipboardItem(clipboard, leafId, stillTarget)) return;
+      text = await clipboard.readText();
     } catch {
       this.toast(t("terminal.clipboard.readFailed"));
       return;
@@ -6507,17 +6876,25 @@ export class SessionController {
     if (stillTarget()) this.pasteText(text, leafId);
   }
 
-  /** 클립보드 읽기·그림 저장을 기다리는 중 수신자가 바뀌면 새 터미널에 넘기지 않는다. */
-  private capturePasteTarget(leafId: string): () => boolean {
+  /**
+   * 클립보드 읽기·그림 저장을 기다리는 중 수신자가 바뀌면 새 터미널에 넘기지 않는다.
+   *
+   * `cancelOnInput`: 읽는 동안 새 입력이 들어오면 뒤늦게 끼워 넣지 않는다. 큐에 밀린 붙여넣기를
+   * 형제 pane에 배분할 때는 끈다 — 그 뒤에 친 글은 같은 줄에 이어질 차례인데 배분을 취소하면
+   * 원본 pane과 형제 pane의 입력이 어긋난다.
+   */
+  private capturePasteTarget(leafId: string, { cancelOnInput = false }: { cancelOnInput?: boolean } = {}): () => boolean {
     const { activeTabId, focusedLeafId, page, broadcastInput } = useWorkbenchStore.getState();
     const generation = this.broadcastGeneration;
     const recipientIds = () => broadcastInput
       ? [leafId, ...this.siblingViews(leafId).map(view => view.leafId)]
       : [leafId];
     const { panes } = useWorkbenchStore.getState();
+    const revisions = new Map<SessionPipeline, number>();
     const original = new Map(recipientIds().map(id => {
       const pane = panes[id];
       const pipeline = pane && this.pipelines.get(pane.viewId);
+      if (pipeline) revisions.set(pipeline, pipeline.userInputRevision);
       return [id, (next: PaneMeta | undefined) => !!pane && !!next &&
         next.viewId === pane.viewId && next.sessionId === pane.sessionId &&
         next.workloadId === pane.workloadId && next.hostId === pane.hostId &&
@@ -6534,6 +6911,12 @@ export class SessionController {
           ids.some(id => !original.get(id)?.(current.panes[id]))) {
         this.toast(t("terminal.clipboard.targetChanged"));
         return false;
+      }
+      for (const [pipeline, revision] of cancelOnInput ? revisions : []) {
+        if (pipeline.userInputRevision !== revision) {
+          this.toast(t("terminal.clipboard.inputChanged"));
+          return false;
+        }
       }
       if (pane.readOnly) {
         this.toast(t("terminal.paste.readOnly"));
@@ -6553,6 +6936,20 @@ export class SessionController {
     return useDraftStore.getState().stage(pane.hostId, pane.sessionId, text, origin);
   }
 
+  /** Last rendered PTY record for a live view. */
+  draftOutputSeq(viewId: string): SequenceValue | null {
+    const pipeline = this.pipelines.get(viewId);
+    return pipeline?.currentMode === "live" && !pipeline.sessionEnded ? pipeline.snapshotSeq : null;
+  }
+
+  /** An intervening keystroke or paste need not produce any terminal output. */
+  draftInputGuard(viewId: string): () => boolean {
+    const pipeline = this.pipelines.get(viewId);
+    if (!pipeline) return () => false;
+    const revision = pipeline.userInputRevision;
+    return () => this.pipelines.get(viewId) === pipeline && pipeline.userInputRevision === revision;
+  }
+
   /**
    * Called only after a person submits the draft editor: the reviewed text goes
    * through `summary.draft_send` alone, written only while the terminal shows
@@ -6561,19 +6958,32 @@ export class SessionController {
   async sendDraft(leafId: string, text: string, beforeSend: () => boolean, reviewedSeq: SequenceValue): Promise<void> {
     const pane = useWorkbenchStore.getState().panes[leafId];
     const pipeline = pane?.sessionId ? this.pipelines.get(pane.viewId) : undefined;
-    if (!pane || !pipeline) throw new Error(t("summary.noPane"));
+    if (!pane?.sessionId || !pipeline) throw new Error(t("summary.noPane"));
     // Another device owns input: refuse here instead of taking control.
     if (pane.readOnly || (pane.ownerViewId != null && pane.ownerViewId !== pane.viewId)) throw new Error(t("summary.sendNotOwner"));
     const { submitReviewedDraft } = await import("../summary/draftSubmission");
-    return submitReviewedDraft(pipeline, text, reviewedSeq, beforeSend);
+    return submitReviewedDraft(pipeline, text, reviewedSeq, beforeSend, scopedSessionKey(pane.hostId, pane.sessionId));
   }
 
-  pasteText(text: string, leafId?: string, scope: "all" | "sameHost" = "all"): void {
+  private notifyPasteTooLarge(): void {
+    useWorkbenchStore.getState().openModal({ kind: "notice", message: pasteTooLargeText(PASTE_MAX_BYTES) });
+  }
+
+  pasteText(text: string | DataTransferItem, leafId?: string, scope: "all" | "sameHost" = "all"): void {
     const store = useWorkbenchStore.getState();
     if (store.modal || !text) return;
+    if (typeof text !== "string") {
+      const target = leafId ?? store.focusedLeafId;
+      if (!target) return;
+      const stillTarget = this.capturePasteTarget(target, { cancelOnInput: true });
+      text.getAsString(value => {
+        if (value && stillTarget()) this.pasteText(value, target, scope);
+      });
+      return;
+    }
     const decision = inspectPaste(text);
     if (decision.kind === "reject") {
-      store.openModal({ kind: "notice", message: pasteTooLargeText(1048576) });
+      this.notifyPasteTooLarge();
       return;
     }
     this.sendPaste(text, leafId ?? store.focusedLeafId, scope);
@@ -6590,8 +7000,18 @@ export class SessionController {
       this.toast(t("hosts.dropUnsupported"));
       return;
     }
+    // 일반 붙여넣기는 개행을 Enter로 바꾸고 일부 제어 문자를 지운다.
+    // 경로가 달라지거나 일부 파일만 전달되지 않도록 초점을 옮기기 전에 모두 확인한다.
+    if (paths.some(path => /\p{Cc}/u.test(path))) {
+      this.toast(t("terminal.paste.dropControlCharacter"));
+      return;
+    }
     const payload = dropPayload(paths, this.deps.platform);
     if (!payload) return;
+    if (pane?.readOnly) {
+      this.toast(t("terminal.paste.readOnly"));
+      return;
+    }
     useWorkbenchStore.getState().focusPane(leafId);
     this.pasteText(payload, leafId, "sameHost");
   }
@@ -6606,12 +7026,18 @@ export class SessionController {
   async pasteImage(image: PasteImageSource, leafId?: string): Promise<boolean> {
     const target = leafId ?? useWorkbenchStore.getState().focusedLeafId;
     if (!target) return false;
-    const stillTarget = this.capturePasteTarget(target);
+    const stillTarget = this.capturePasteTarget(target, { cancelOnInput: true });
     if (!stillTarget()) return true;
     const pane = useWorkbenchStore.getState().panes[target];
-    const port = normalizeHostId(pane.hostId) !== "local"
-      ? remotePasteImagePort(this.clientForPane(pane.leafId))
-      : this.deps.savePasteImage;
+    let port = this.deps.savePasteImage;
+    if (normalizeHostId(pane.hostId) !== "local") {
+      try {
+        port = remotePasteImagePort(this.clientForPane(pane.leafId), stillTarget);
+      } catch {
+        this.toast(t("terminal.paste.imageFailed"));
+        return true;
+      }
+    }
     if (!port) return false;
     const reportTooLarge = () => {
       this.toast(t("terminal.paste.imageTooLarge", { max: PASTE_IMAGE_MAX_BYTES / (1024 * 1024) }));
@@ -6629,10 +7055,10 @@ export class SessionController {
     try {
       if (!stillTarget()) return true;
       const path = await port.save(bytes, image.type);
-      if (stillTarget()) this.pasteText(quoteDropPath(path, this.deps.platform), target, "sameHost");
+      if (path !== null && stillTarget()) this.pasteText(quoteDropPath(path, this.deps.platform), target, "sameHost");
       return true;
     } catch {
-      this.toast(t("terminal.paste.imageFailed"));
+      if (stillTarget()) this.toast(t("terminal.paste.imageFailed"));
       return true;
     }
   }
@@ -6643,24 +7069,31 @@ export class SessionController {
    * 글을 넣는 동작이고, 그림은 글이 없을 때의 대안이어야 놀랍지 않다.
    *
    * `navigator.clipboard.read`는 엔진·권한에 따라 없거나 거절될 수 있다.
-   * 그때는 false로 돌아가 기존 `readText` 경로를 그대로 탄다.
+   * 그때는 false로 돌아가 기존 `readText` 경로를 그대로 탄다. 조회에 성공한
+   * 뒤에는 항목이 비었거나 읽을 수 없어도 다시 읽지 않는다. 그 사이 복사한
+   * 다른 명령이 터미널로 전달될 수 있다.
    */
-  private async pasteClipboardItem(leafId: string, stillTarget: () => boolean): Promise<boolean> {
-    const canRead =
-      typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function";
-    if (!this.deps.savePasteImage || !canRead) return false;
+  private async pasteClipboardItem(clipboard: Clipboard, leafId: string, stillTarget: () => boolean): Promise<boolean> {
+    if (!this.deps.savePasteImage || typeof clipboard.read !== "function") return false;
     let items: ClipboardItems;
     try {
-      items = await navigator.clipboard.read();
+      items = await clipboard.read();
     } catch {
+      // 권한 응답을 기다리는 사이 취소된 요청은 readText로 다시 권한을 묻지 않는다.
+      if (!stillTarget()) return true;
       return false;
     }
-    const plain = items.find(item => item.types.includes("text/plain"));
-    if (plain) {
-      // readText()로 다시 읽으면 그 사이 복사한 다른 명령이 실행될 수 있다.
+    for (const item of items) {
+      const plainType = item.types.find(type => type.split(";", 1)[0]?.trim().toLowerCase() === "text/plain");
+      if (!plainType) continue;
       let text: string;
       try {
-        text = await (await plain.getType("text/plain")).text();
+        const blob = await item.getType(plainType);
+        if (blob.size > PASTE_MAX_BYTES) {
+          if (stillTarget()) this.notifyPasteTooLarge();
+          return true;
+        }
+        text = await blob.text();
       } catch {
         this.toast(t("terminal.clipboard.readFailed"));
         return true;
@@ -6676,12 +7109,13 @@ export class SessionController {
         if (type === null) continue;
         const image = await item.getType(type);
         if (!stillTarget()) return true;
-        return await this.pasteImage(image, leafId) || plain !== undefined;
+        if (!await this.pasteImage(image, leafId)) this.toast(t("terminal.clipboard.readFailed"));
+        return true;
       }
     } catch {
-      return plain !== undefined;
+      this.toast(t("terminal.clipboard.readFailed"));
     }
-    return plain !== undefined;
+    return true;
   }
 
   private sendPaste(text: string, leafId: string | null, scope: "all" | "sameHost"): void {
@@ -6705,11 +7139,13 @@ export class SessionController {
     // 앞선 키가 큐 용량을 기다리는 중이면 붙여넣기도 같은 순서로 배분한다.
     const broadcast = useWorkbenchStore.getState().broadcastInput && pipeline.canAcceptLargeInput(body);
     const delayedTarget = broadcast && pipeline.inputEnqueuePending ? this.capturePasteTarget(leafId) : null;
+    const multiline = body.includes("\r");
     void pipeline
       .sendLargeInput(body, {
         bracketed: () => bracketedPasteEnabled(this.paneTerminal(leafId)),
-        onQueued: delayedTarget ? () => {
-          if (delayedTarget()) this.broadcastPaste(leafId, body, scope);
+        onQueued: delayedTarget || multiline ? () => {
+          if (multiline) this.toast(t("terminal.paste.multiline"));
+          if (delayedTarget?.()) this.broadcastPaste(leafId, body, scope);
         } : undefined,
       })
       .then((ok) => {
@@ -6789,6 +7225,7 @@ export class SessionController {
       return;
     }
     if (isTerminalReport(data) || isTerminalModeReport(data)) return;
+    const generation = this.broadcastGeneration;
     const unavailable = new Set<string>();
     for (const { leafId, viewId } of this.siblingViews(originLeafId)) {
       const pane = store.panes[leafId];
@@ -6807,6 +7244,7 @@ export class SessionController {
         continue;
       }
       void pipeline.sendLargeInput(data).then(ok => {
+        if (generation !== this.broadcastGeneration) return;
         if (this.pipelines.get(viewId) !== pipeline || !useWorkbenchStore.getState().broadcastInput) return;
         if (ok) {
           this.broadcastRejectedViews.delete(viewId);
@@ -6980,21 +7418,27 @@ export class SessionController {
     }
   }
 
+  // 권한 응답이 뒤늦게 도착해도 마지막 복사 요청만 결과를 안내한다.
+  private diagnosticsCopyAttempt = 0;
+
   /**
    * 메모리 진단(W1-11): 살아 있는 터미널·scrollback 설정·JS 힙을 모아
    * 클립보드로 복사한다. 사용자가 매트릭스 실측 근거로 이슈에 붙인다.
    */
   async copyMemoryDiagnostics(): Promise<boolean> {
+    const attempt = ++this.diagnosticsCopyAttempt;
     const state = useWorkbenchStore.getState();
     const prefs = usePreferences.getState();
     const diagnostics = collectMemoryDiagnostics(state, prefs);
     const text = formatMemoryDiagnostics(diagnostics);
     try {
       await navigator.clipboard.writeText(text);
-      if (!this.disposed) this.toast(t("diagnostics.memory.copied", { count: diagnostics.liveTerminals }));
+      if (!this.disposed && attempt === this.diagnosticsCopyAttempt) {
+        this.toast(t("diagnostics.memory.copied", { count: diagnostics.liveTerminals }));
+      }
       return true;
     } catch {
-      if (this.disposed) return false;
+      if (this.disposed || attempt !== this.diagnosticsCopyAttempt) return false;
       const store = useWorkbenchStore.getState();
       if (store.modal === null) store.openModal({ kind: "memory-diagnostics", report: text });
       else this.toast(t("terminal.contextMenu.copyFailed"));
@@ -7002,11 +7446,22 @@ export class SessionController {
     }
   }
 
+  private clearSelectedMatch?: () => void;
+
   /** 현재 scrollback 검색(다음/이전 결과 이동 — 04 §6 R1). */
   searchFocused(query: string, direction: "next" | "previous", flags?: SearchFlags): SearchOutcome {
     const term = this.focusedTerminal();
     if (!term || !this.deps.searchHandler || !query) return NO_SEARCH_MATCH;
-    return this.deps.searchHandler(term, query, direction, flags);
+    const result = this.deps.searchHandler(term, query, direction, flags);
+    const match = result.found && term.getSelectionPosition?.();
+    // 검색어를 비울 때만 검색이 만든 선택을 걷는다. 이후 사용자가 선택한 다른 범위는 보존한다.
+    this.clearSelectedMatch = match ? () => {
+      if (this.focusedTerminal() !== term) return;
+      const current = term.getSelectionPosition?.();
+      if (current && current.start.x === match.start.x && current.start.y === match.start.y &&
+          current.end.x === match.end.x && current.end.y === match.end.y) term.clearSelection?.();
+    } : undefined;
+    return result;
   }
 
   /**
@@ -7033,7 +7488,9 @@ export class SessionController {
     };
   }
 
-  clearSearchHighlights(): void {
+  clearSearchHighlights(clearMatch = false): void {
+    if (clearMatch) this.clearSelectedMatch?.();
+    this.clearSelectedMatch = undefined;
     this.deps.clearSearchHighlights?.();
   }
 
@@ -7061,12 +7518,8 @@ export class SessionController {
 
   async gitBranchForPane(leafId: string, cwd: string): Promise<{ name: string; detached: boolean; top_level?: string | null } | null> {
     const client = this.clientForPane(leafId);
-    if (!client.hostGitBranch) return null;
-    try {
-      return await client.hostGitBranch(cwd);
-    } catch {
-      return null;
-    }
+    // BranchWatch가 조회 실패를 저장소 밖(null)과 구분해 실패는 캐시하지 않는다.
+    return client.hostGitBranch ? client.hostGitBranch(cwd) : null;
   }
 
   async readHandoff(source: HandoffSource, preview?: HandoffContext): Promise<HandoffContext> {
@@ -7288,8 +7741,9 @@ export class SessionController {
   }
 
   /** 저널 검색 결과 클릭 → 해당 세션의 pane으로 이동(살아 있을 때만). */
-  focusSessionPane(sessionId: string): boolean {
-    const pane = Object.values(useWorkbenchStore.getState().panes).find((p) => p.sessionId === sessionId);
+  focusSessionPane(sessionId: string, hostId?: string): boolean {
+    const pane = Object.values(useWorkbenchStore.getState().panes).find((p) =>
+      p.sessionId === sessionId && (hostId === undefined || normalizeHostId(p.hostId) === hostId));
     if (!pane) return false;
     this.focusLeaf(pane.leafId);
     return true;
@@ -7301,7 +7755,7 @@ export class SessionController {
    */
   focusAgentToResume(sessionId: string): boolean {
     const pane = Object.values(useWorkbenchStore.getState().panes).find(
-      (p) => p.sessionId === sessionId,
+      (p) => p.sessionId === sessionId && p.phase !== "exited" && p.phase !== "failed",
     );
     if (!pane) return false;
     this.focusLeaf(pane.leafId);
@@ -7384,7 +7838,7 @@ function errorMessage(error: unknown, fallback: string): string {
   const routed = claudeProviderErrorMessage(error);
   if (routed) return routed;
   if (error instanceof RpcClientError) return `${fallback} (${error.code}): ${error.message}`;
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error && error.message?.trim()) return error.message;
   return fallback;
 }
 
@@ -7424,6 +7878,9 @@ function launchFailureMessage(
   if (!(error instanceof RpcClientError)) return errorMessage(error, failed);
   let hint: string | null = null;
   switch (error.code) {
+    case "DAEMON_UNAVAILABLE":
+      // 시작 요청이 처리된 뒤 응답만 유실됐을 수 있다.
+      return errorMessage(error, t("terminal.overlay.launchUncertain"));
     case "CWD_UNAVAILABLE":
       hint = context.resuming
         ? t("terminal.resume.cwdUnavailable", { cwd: context.cwd })
@@ -7443,6 +7900,11 @@ function launchFailureMessage(
     case "JOURNAL_LIMIT":
     case "DISK_FULL":
       hint = t("terminal.session.storageFull");
+      break;
+    case "BUSY":
+      if (error.details?.reason_code === "rpc_deadline") {
+        return errorMessage(error, t("terminal.overlay.launchUncertain"));
+      }
       break;
   }
   return hint ? `${failed} — ${hint} (${error.code})` : errorMessage(error, failed);

@@ -56,18 +56,58 @@ it("필수 역할은 비울 수 없고 선택 역할만 `맡기지 않음`을 �
   ui.unmount();
 });
 
-it("독립 리뷰가 켜져 있으면 reviewer도 필수이고, 비어 있으면 저장을 막는다", async () => {
-  const { mission } = teamRig();
+it("독립 리뷰가 켜져 있으면 필수 reviewer에 오류를 연결하고 배정 후 저장을 허용한다", async () => {
+  const { mission, other } = teamRig();
   const reviewed = { ...mission, policy: { ...mission.policy, require_independent_review: true } };
   seedStore({ missions: [reviewed] });
   const ui = renderUi(<MissionTeamEditor mission={reviewed} />);
   await flushAsync();
   const options = [...ui.container.querySelectorAll<HTMLOptionElement>("[data-testid=team-pick-reviewer] option")];
   expect(options.map((o) => o.textContent)).not.toContain(t("missions.team.unassigned"));
-  expect(ui.container.querySelector("[data-testid=team-missing-required]")!.textContent)
+  const alert = ui.container.querySelector('[data-testid=team-missing-required][role="alert"]')!;
+  expect(alert.textContent)
     .toBe(t("missions.team.missingRequired", { roles: t("missions.role.reviewer") }));
-  expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!.disabled).toBe(true);
+  const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+  const reviewer = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-reviewer]")!;
+  expect(save.disabled).toBe(true);
+  expect(reviewer.getAttribute("aria-invalid")).toBe("true");
+  expect(document.getElementById(reviewer.getAttribute("aria-describedby")!)).toBe(alert);
+  expect(ui.container.querySelector("[data-testid=team-pick-builder]")!.hasAttribute("aria-invalid")).toBe(false);
+  setValue(reviewer, other.id);
+  expect(alert.isConnected).toBe(false);
+  expect(reviewer.hasAttribute("aria-invalid")).toBe(false);
+  expect(reviewer.hasAttribute("aria-describedby")).toBe(false);
+  expect(save.disabled).toBe(false);
   ui.unmount();
+});
+
+it("사라진 연결을 교체하거나 배정 해제하기 전에는 다른 역할을 바꿔도 저장할 수 없다", async () => {
+  const { mission, lead, other } = teamRig();
+  const gone = compatibleBinding();
+  mission.policy.allowed_binding_ids.push(gone.id);
+  mission.role_bindings = [
+    { ...mission.role_bindings[0], primary_binding_id: gone.id },
+    mission.role_bindings[1],
+    { role: "integrator", primary_binding_id: gone.id, fallback_binding_ids: [] },
+  ];
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const pick = (role: string) => ui.container.querySelector<HTMLSelectElement>(`[data-testid=team-pick-${role}]`)!;
+    const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+    setValue(pick("builder"), other.id);
+    expect(save.disabled).toBe(true);
+    expect(pick("lead").getAttribute("aria-invalid")).toBe("true");
+    setValue(pick("lead"), lead.id);
+    expect(save.disabled).toBe(true);
+    expect(pick("integrator").getAttribute("aria-invalid")).toBe("true");
+    setValue(pick("integrator"), "");
+    expect(save.disabled).toBe(false);
+    expect(ui.container.querySelector('[aria-invalid="true"]')).toBeNull();
+    expect(pick("builder").value).toBe(other.id);
+  } finally {
+    ui.unmount();
+  }
 });
 
 it("역할이 맡는 할 일을 지원하지 않는 연결은 고를 수 없다", async () => {
@@ -79,6 +119,32 @@ it("역할이 맡는 할 일을 지원하지 않는 연결은 고를 수 없다"
   expect(option.disabled).toBe(true);
   expect(option.textContent).toBe(t("missions.team.unsupportedOption", { model: "Unverified" }));
   ui.unmount();
+});
+
+it("이름과 모델이 같은 연결을 CLI로 구분해 선택한 Builder 연결만 저장한다", async () => {
+  const { client, mission, lead, other } = teamRig();
+  const shared = { label: "Project", model_id: "shared-model" };
+  client.bindingList = vi.fn(async () => ({ bindings: [
+    { ...lead, ...shared },
+    { ...other, ...shared, runtime: "opencode" as const },
+  ] }));
+  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const builder = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+    expect(builder.selectedOptions[0].textContent).toBe("Codex · Project · shared-model");
+    const option = [...builder.options].find(item => item.textContent === "OpenCode · Project · shared-model");
+    expect(option?.disabled).toBe(false);
+    setValue(builder, option!.value);
+    click(ui.container.querySelector("[data-testid=team-save]")!);
+    await flushAsync();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][0].role_bindings).toEqual([
+      { role: "lead", primary_binding_id: lead.id, fallback_binding_ids: [] },
+      { role: "builder", primary_binding_id: other.id, fallback_binding_ids: [] },
+    ]);
+  } finally { ui.unmount(); }
 });
 
 it("모델을 바꾸면 새 연결을 허용 목록에 더해 policy.update로 저장한다", async () => {
@@ -102,6 +168,76 @@ it("모델을 바꾸면 새 연결을 허용 목록에 더해 policy.update로 �
   expect([...params.policy.allowed_binding_ids].sort()).toEqual([lead.id, other.id].sort());
   expect(ui.container.querySelector("[data-testid=team-saved]")!.textContent).toBe(t("missions.team.saved"));
   ui.unmount();
+});
+
+it("팀 저장 중 다시 열어도 중복 제출하지 않고 실패 후 같은 배정을 재시도한다", async () => {
+  const { client, mission, other } = teamRig();
+  let fail!: () => void;
+  const update = vi.spyOn(client, "missionPolicyUpdate")
+    .mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new RpcClientError("INTERNAL", "offline"));
+    }))
+    .mockResolvedValue(result(mission.id));
+  const mount = () => renderUi(<MissionTeamEditor mission={mission} />);
+  let ui = mount();
+  const builder = () => ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+  const save = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+  try {
+    await flushAsync();
+    setValue(builder(), other.id);
+    click(save());
+    ui.unmount();
+    ui = mount();
+    await flushAsync();
+    click(save());
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(save().disabled).toBe(true);
+    fail();
+    await flushAsync();
+    expect(builder().value).toBe(other.id);
+    expect(save().disabled).toBe(false);
+    click(ui.container.querySelector("[data-action=retry]"));
+    await flushAsync();
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update.mock.calls[1][0].role_bindings).toEqual(update.mock.calls[0][0].role_bindings);
+    expect(ui.container.querySelector("[data-testid=team-saved]")).not.toBeNull();
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("팀 저장 재시도도 실패하면 편집값과 저장 초점을 유지해 다시 저장할 수 있다", async () => {
+  const { client, mission, other } = teamRig();
+  const update = vi.spyOn(client, "missionPolicyUpdate")
+    .mockRejectedValueOnce(new RpcClientError("INTERNAL", "socket closed"))
+    .mockRejectedValueOnce(new RpcClientError("INTERNAL", "still offline"))
+    .mockResolvedValueOnce(result(mission.id));
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const builder = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+    const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+    setValue(builder, other.id);
+    click(save);
+    await flushAsync();
+    expect(builder.value).toBe(other.id);
+    const retry = ui.container.querySelector<HTMLButtonElement>("[data-action=retry]")!;
+    retry.focus();
+    click(retry);
+    await flushAsync();
+    expect(builder.value).toBe(other.id);
+    expect(save.disabled).toBe(false);
+    expect(document.activeElement === save).toBe(true);
+    click(save);
+    await flushAsync();
+    expect(update.mock.calls.map(([request]) =>
+      request.role_bindings.find(binding => binding.role === "builder")?.primary_binding_id,
+    )).toEqual([other.id, other.id, other.id]);
+    expect(ui.container.querySelector("[data-testid=team-saved]")).not.toBeNull();
+    expect(ui.container.querySelector("[data-action=retry]")).toBeNull();
+  } finally {
+    ui.unmount();
+  }
 });
 
 it("저장 실패 후 배정을 원래대로 되돌리면 이전 요청을 재시도하지 않고 새 변경만 저장한다", async () => {
@@ -196,6 +332,42 @@ it.each(["before", "after"])("저장 응답 뒤 원래 모델로 다시 바꾼 �
       id: mission.id, revision: snapshot.revision, role_bindings: mission.role_bindings,
     });
   } finally {
+    ui.unmount();
+  }
+});
+
+it.each(["before", "after"])("저장 응답 전후에 더 최신 배정이 오면 저장한 초안 대신 최신 모델을 표시한다 (%s)", async timing => {
+  const { client, mission, lead, other } = teamRig();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const update = vi.spyOn(client, "missionPolicyUpdate").mockImplementation(async () => {
+    await pending;
+    return result(mission.id); // revision 6
+  });
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const builder = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+    const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+    setValue(builder, other.id);
+    click(save);
+    await flushAsync();
+    expect(update).toHaveBeenCalledOnce();
+    // 다른 편집자가 Builder를 원래 모델로 되돌린 최신 스냅샷만 수신한다.
+    const refresh = () => {
+      const latest = { ...mission, revision: "7", role_bindings: [...mission.role_bindings] };
+      seedStore({ missions: [latest] });
+      ui.rerender(<MissionTeamEditor mission={latest} />);
+    };
+    if (timing === "before") refresh();
+    finish();
+    await flushAsync();
+    if (timing === "after") refresh();
+    expect(builder.value).toBe(lead.id);
+    expect(save.disabled).toBe(true);
+    expect(ui.container.querySelector("[data-testid=team-saved]")).toBeNull();
+  } finally {
+    finish();
     ui.unmount();
   }
 });

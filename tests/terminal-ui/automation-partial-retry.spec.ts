@@ -26,13 +26,21 @@ for (const reason of ["ai-error", "ai-auth"] as const) {
       failed.detail = reason === "ai-auth" ? "HTTP 401" : "AI timeout";
       client.seedAutomationRules([rule]);
       const update = client.automationUpdate.bind(client);
+      const list = client.automationList.bind(client);
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
       const calls: string[] = [];
+      client.automationList = async (...args) => {
+        if (calls.length === 1) await pending;
+        return list(...args);
+      };
       client.automationUpdate = async params => {
         calls.push(params.action === "retry_target" && params.session_id === failed.session_id ? "failed-only" : params.action ?? "edit");
         if (calls.length === 1 && params.action === "retry_target") throw new Error("rpc timed out");
         return update(params);
       };
       return {
+        release,
         async read() {
           const { rules } = await client.automationList();
           return { calls, fires: rules[0].targets.map(t => t.fires) };
@@ -49,7 +57,12 @@ for (const reason of ["ai-error", "ai-auth"] as const) {
     await expect(send).toBeDisabled();
     await expect(send).toHaveAccessibleDescription(/이 터미널만 다시 시도/);
     await retry.press("Enter");
-    await expect(card.getByRole("alert").first()).toContainText("rpc timed out");
+    await expect(card.getByRole("alert").first()).toContainText(
+      "재시도 접수를 확인하지 못했습니다. 현재 상태를 확인하기 전까지 이 대상은 다시 시도할 수 없습니다.",
+    );
+    await probe.evaluate(p => p.release());
+    await expect(retry).toBeEnabled();
+    await expect(card).not.toContainText("재시도 접수를 확인하지 못했습니다.");
     await expect(send).toBeDisabled();
     await send.evaluate(button => (button as HTMLButtonElement).click());
     expect(await read()).toEqual({ calls: ["failed-only"], fires: [1, 0] });

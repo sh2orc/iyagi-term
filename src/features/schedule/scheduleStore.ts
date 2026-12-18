@@ -55,11 +55,22 @@ export const useScheduleStore = create<ScheduleState>((set, get) => {
       let page: ScheduleListPage;
       if (client.scheduleListPage) {
         page = await client.scheduleListPage({ cursor });
+        // 목록이 줄어 끝 페이지가 비었으면 방문 기록을 거슬러 올라간다.
+        // 중간의 빈 목록은 표시하지 않고 새 요청이 시작되면 추가 조회도 멈춘다.
+        while (sequence === refreshSequence && page.paginationSupported && page.items.length === 0 &&
+               page.nextCursor === null && cursor !== "" && previous.length > 0) {
+          cursor = previous[previous.length - 1];
+          previous = previous.slice(0, -1);
+          page = await client.scheduleListPage({ cursor });
+        }
       } else {
         if (cursor) throw new Error("Schedule pagination is unavailable");
         page = { items: await client.scheduleList(), nextCursor: null, paginationSupported: false };
       }
       if (sequence !== refreshSequence) return;
+      if (!Array.isArray(page.items) || page.items.some(item => typeof item?.status !== "string")) {
+        throw new Error("Invalid schedule.list items");
+      }
       // 자동 입력 화면은 2초마다 이 페이지도 읽는다. 값과 순서가 같으면 목록 구독자를 깨우지 않는다.
       const current = get().items;
       const unchanged = current.length === page.items.length && page.items.every((item, i) => shallow(item, current[i]));
@@ -167,15 +178,18 @@ export function startScheduleSync(client: DaemonClient): () => void {
       // 멱등 키: 같은 예약의 같은 결과는 두 번 쌓이지 않는다.
       id: `schedule:${payload.schedule_id}:${payload.outcome}`,
       kind: "schedule",
-      title: command,
+      title: payload.outcome === "failed" ? title : command,
       detail: reason,
       at: new Date(payload.fired_at_ms).toISOString(),
       sessionId: payload.session_id,
       acknowledged: false,
     });
     if (added) {
-      flashToast(title);
-      maybeDesktopNotify(t("schedule.title"), title);
+      const message = payload.outcome === "failed" && payload.reason_code === "left-unsent"
+        ? `${title} — ${reason}`
+        : title;
+      flashToast(message);
+      maybeDesktopNotify(t("schedule.title"), message);
     }
   });
   return () => {

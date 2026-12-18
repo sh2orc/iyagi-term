@@ -55,6 +55,7 @@ use term_contracts::gateway::{
 use term_contracts::ids::{SessionId, WorkloadId};
 use term_secrets::KeyPoolStore;
 
+use crate::automation::writer::ProviderHttp;
 use crate::connections::{SecretRedactor, CLAUDE_ZAI_BASE_URL};
 use term_contracts::launch::ClaudeProvider;
 
@@ -846,7 +847,7 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
         let body = bytes::Bytes::from(body);
         let session_bound = gateway.session_key(&token);
         let mut failed: Option<String> = None;
-        let mut response: Option<(reqwest::Response, Option<String>)> = None;
+        let mut response = None;
         for attempt in 0..2 {
             let (key_id, key) = match gateway
                 .select_key(session_bound.as_deref(), failed.as_deref())
@@ -889,6 +890,7 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
                 }
                 call.outcome(term_core::reservation::CallOutcome::Failed);
             }
+            let timing = ProviderHttp::Gateway(std::time::Instant::now());
             match request.send().await {
                 Ok(upstream) => {
                     if let Some(call) = &_lease {
@@ -907,7 +909,7 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
                         failed = key_id;
                         continue;
                     }
-                    response = Some((upstream, key_id));
+                    response = Some((upstream, key_id, timing));
                     break;
                 }
                 Err(error) => {
@@ -928,7 +930,7 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
                 }
             }
         }
-        let Some((response, used_key)) = response else {
+        let Some((response, used_key, timing)) = response else {
             let _ = write_error(&mut writer, 502, "upstream request failed").await;
             return;
         };
@@ -999,6 +1001,7 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
                 }
             }
             if transport_ok {
+                timing.complete((200..300).contains(&status));
                 transport_ok =
                     writer.write_all(b"0\r\n\r\n").await.is_ok() && writer.flush().await.is_ok();
                 completed = transport_ok && status < 400;
@@ -1061,6 +1064,7 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
                 }
                 return;
             }
+            timing.complete((200..300).contains(&status));
             let mut usage = GatewayUsage::default();
             let mut model = None;
             if counts_usage {
@@ -2321,6 +2325,56 @@ mod tests {
     /// 업스트림 SSE가 중간에 끊기면 종결 청크 없이 닫는다(클라이언트가
     /// 잘린 응답을 완결로 믿지 않게) — 장부엔 실패로 남는다.
     #[test]
+    fn gateway_http_timing_only_records_complete_upstream_bodies() {
+        use std::io::Seek;
+
+        let (addr, upstream) = scripted_upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 7\r\n\r\nprivate",
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\nprivate",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\npartial",
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npartial",
+        ]);
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_level(false)
+            .with_writer(Mutex::new(log.try_clone().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (gateway, port, task, _dir) = pool_gateway(
+                format!("http://{addr}"),
+                &[("a", "pool-key-aaaa1111")],
+                GatewayPoolStrategy::RoundRobin,
+            )
+            .await;
+            let (workload, session) = ids();
+            let route = gateway.issue_route(&workload, &session).unwrap();
+            for _ in 0..4 {
+                roundtrip(port, &route.token, "/v1/messages").await;
+            }
+            task.abort();
+        });
+        upstream.join().unwrap();
+        log.rewind().unwrap();
+        let mut text = String::new();
+        log.read_to_string(&mut text).unwrap();
+        let mut events = text.lines().filter(|line| line.starts_with("ai.gateway."));
+        for name in ["ai.gateway.http", "ai.gateway.http_error"] {
+            let line = events.next().unwrap();
+            let ms = line.strip_prefix(&format!("{name} elapsed_ms=")).unwrap();
+            assert!(ms.parse::<u64>().is_ok());
+        }
+        assert!(events.next().is_none());
+    }
+
+    #[test]
     fn upstream_cut_mid_stream_is_not_terminated_cleanly() {
         let (addr, upstream) = scripted_upstream(vec![concat!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
@@ -2482,9 +2536,9 @@ mod tests {
                         // Answered up to a point, then held until the test says so.
                         Some(held) => {
                             sock.write_all(head.as_bytes()).unwrap();
-                            sock.write_all(STREAM[..split].as_bytes()).unwrap();
+                            sock.write_all(&STREAM.as_bytes()[..split]).unwrap();
                             let _ = held.recv_timeout(Duration::from_secs(30));
-                            let _ = sock.write_all(STREAM[split..].as_bytes());
+                            let _ = sock.write_all(&STREAM.as_bytes()[split..]);
                         }
                         None => {
                             sock.write_all(head.as_bytes()).unwrap();

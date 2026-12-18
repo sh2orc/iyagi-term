@@ -24,7 +24,7 @@ export function historyStatus(e: Entry): string {
 export function useAuditHistory(client: Client | null, open: boolean, recent: Entry[]) {
   const [archive, setArchive] = useState<Archive | null>(null);
   const [revision, refresh] = useState(0);
-  const cached = useRef<Archive | null>(null);
+  const cached = useRef<(Archive & { revision: number }) | null>(null);
   const head = recent[0]?.event_id;
   useEffect(() => {
     if (!open || !client?.automationHistoryPage) {
@@ -36,7 +36,9 @@ export function useAuditHistory(client: Client | null, open: boolean, recent: En
     const read = client.automationHistoryPage.bind(client);
     const previous = cached.current?.owner === client ? cached.current.entries : [];
     // Only retrieve pages up to the first shared event as the live list moves.
-    const positions = new Map(previous.map((entry, index) => [entry.event_id, index]));
+    // 직접 다시 조회하면 첫 기록이 같아도 보관 기간이 지난 항목이 빠질 수 있다.
+    const positions = new Map(cached.current?.revision === revision
+      ? previous.map((entry, index) => [entry.event_id, index] as const) : []);
     if (!previous.length) setArchive({ owner: client, entries: [], status: "loading" });
     void (async () => {
       let before: string | undefined;
@@ -55,7 +57,7 @@ export function useAuditHistory(client: Client | null, open: boolean, recent: En
           }
           before = page.next_before ?? undefined;
           if (match >= 0 || !before || entries.length >= HISTORY_LIMIT) {
-            cached.current = { owner: client, entries: entries.slice(0, HISTORY_LIMIT), status: page.pending_save ? "pending" : "ready" };
+            cached.current = { owner: client, revision, entries: entries.slice(0, HISTORY_LIMIT), status: page.pending_save ? "pending" : "ready" };
             setArchive(cached.current);
             return;
           }

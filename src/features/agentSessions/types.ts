@@ -76,7 +76,7 @@ export function decodeResumeInfo(value: unknown): AgentResumeInfo | null {
     agent: info.agent,
     agentSessionId: info.agentSessionId,
     cwd: info.cwd,
-    title: bounded(info.title) ? info.title : null,
+    title: bounded(info.title) && info.title.trim() ? info.title : null,
     program: bounded(info.program) ? info.program : null,
   };
 }

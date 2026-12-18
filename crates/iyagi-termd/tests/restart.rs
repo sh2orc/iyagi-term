@@ -83,6 +83,7 @@ fn ordinary_terminal_output_replays_after_restart_without_respawning() {
             for _ in 0..24 {
                 writer.append_output(&vec![b'x'; 2048]).unwrap();
             }
+            writer.append_resize(132, 43).unwrap();
             writer
                 .append_output(b"retained-terminal-marker\r\n")
                 .unwrap();
@@ -117,6 +118,8 @@ fn ordinary_terminal_output_replays_after_restart_without_respawning() {
             .unwrap();
         if rolling {
             assert!(next > 1);
+            assert_eq!(restored["cols"], 132);
+            assert_eq!(restored["rows"], 43);
         }
         let mut output = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -31,10 +31,17 @@ function fallbackProfiles(platform: Platform): ShellProfile[] {
 async function loadBuiltinProfiles(platform: Platform, source: SystemProbe | null): Promise<ShellProfile[]> {
   if (!source) return fallbackProfiles(platform);
   try {
-    return builtinProfiles(platform, await source.listShells());
+    const shells = await source.listShells();
+    return shells.length ? builtinProfiles(platform, shells) : fallbackProfiles(platform);
   } catch {
     return fallbackProfiles(platform);
   }
+}
+
+/** 명시적으로 다시 선택할 때만 실패한 탐지의 대기 시간을 건너뛴다. */
+export function clearFallbackShellProfiles(platform: Platform): void {
+  const cached = cache.get(platform);
+  if (Array.isArray(cached) && retryAfter.has(cached)) cache.delete(platform);
 }
 
 /** 시작 화면과 메뉴가 동시에 열려도 같은 플랫폼의 셸은 한 번만 탐지한다. */

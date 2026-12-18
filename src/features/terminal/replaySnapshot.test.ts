@@ -69,6 +69,19 @@ it("엔진이 연결을 끊으면 다음 호출이 다시 열어 스냅샷을 �
   expect(idb.connections).toHaveLength(2);
 });
 
+it("종료 알림 전에 닫힌 연결을 발견하면 다음 화면 복원은 새 연결로 읽는다", async () => {
+  const idb = fakeIndexedDb();
+  const store = createIndexedDbSnapshotStore(idb.factory);
+  await store.save(snapshot);
+  idb.connections[0].closed = true;
+  expect(await store.load("s1")).toBeNull();
+  expect(await store.load("s1")).toEqual(snapshot);
+  idb.connections[0].onclose?.();
+  await store.save({ ...snapshot, seq: 8 });
+  expect(await store.load("s1")).toEqual({ ...snapshot, seq: 8 });
+  expect(idb.connections).toHaveLength(2);
+});
+
 it("차단된 열기가 나중에 성공하면 새 연결을 건드리지 않고 늦게 열린 연결을 닫는다", async () => {
   const idb = fakeIndexedDb("blocked");
   const store = createIndexedDbSnapshotStore(idb.factory);

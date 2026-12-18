@@ -205,6 +205,35 @@ fn list_dedupes_by_agent_session_and_orders_by_last_seen() {
 }
 
 #[test]
+fn recent_limit_counts_distinct_conversations_even_when_observations_tie() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("m.db3");
+    let storage = open(&path).unwrap();
+    let a = workload(&storage, "history-a");
+    let b = workload(&storage, "history-b");
+    raw_conn(&path)
+        .execute(
+            "WITH RECURSIVE seq(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 5000
+             ), observations(suffix, workload) AS (VALUES ('a', ?1), ('b', ?2))
+             INSERT INTO agent_sessions
+                (id, workload_id, agent, agent_session_id, cwd, source, first_seen_at, last_seen_at)
+             SELECT n || suffix, workload, 'claude', n, '/repo', 'registry',
+                    datetime(n, 'unixepoch'), datetime(n, 'unixepoch')
+             FROM seq CROSS JOIN observations",
+            [a.as_str(), b.as_str()],
+        )
+        .unwrap();
+
+    let rows = storage.list_agent_sessions(100, None).unwrap();
+    assert_eq!(rows.len(), 100);
+    for (offset, row) in rows.iter().enumerate() {
+        assert_eq!(row.id, format!("{}b", 5000 - offset));
+    }
+    assert!(storage.list_agent_sessions(0, None).unwrap().is_empty());
+}
+
+#[test]
 fn end_forget_and_prune_have_the_documented_effects() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("m.db3");

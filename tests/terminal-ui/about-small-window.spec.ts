@@ -59,6 +59,56 @@ test("가장 작은 창: 열면 이름·버전과 확인 단추가 함께 보이
   await expect(page.locator(".about-dialog")).toHaveCount(0);
 });
 
+test("탭에 초점을 둔 채 정보를 열면 Tab으로 순환하고 Escape 후 탭으로 복귀한다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const tab = page.getByRole("tab", { selected: true });
+  await tab.focus();
+  // 네이티브 메뉴의 onAbout과 같은 경로로 연다.
+  await page.evaluate(async () => {
+    const path = "/src/store/workbenchStore.ts";
+    const { useWorkbenchStore } = await import(path);
+    useWorkbenchStore.getState().openModal({ kind: "about", version: "0.1.28" });
+  });
+  const dialog = page.locator(".about-dialog");
+  const confirm = dialog.locator(".about-footer button");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.locator(".about-version")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  // 터미널로 초점을 옮기는 예약 작업까지 끝난 뒤 확인한다.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(tab).toBeFocused({ timeout: 1000 });
+});
+
+test("버전 복사를 클릭해 실패하면 수동 복사 칸으로 이동하고 재시도 성공 후에도 초점이 남는다", async ({ page }) => {
+  await openAbout(page, 1280, 800);
+  await page.evaluate(() => {
+    let first = true;
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      async writeText() {
+        if (first) {
+          first = false;
+          throw new Error("denied");
+        }
+      },
+    } });
+  });
+  const copy = page.locator(".about-version");
+  await copy.click();
+  const manual = page.locator(".about-manual-copy input");
+  await expect(manual).toBeVisible();
+  await expect(manual).toBeFocused({ timeout: 1000 });
+  await copy.click();
+  await expect(manual).toHaveCount(0);
+  await expect(copy).toBeFocused({ timeout: 1000 });
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".about-dialog")).toHaveCount(0);
+});
+
 test("기본 창(1280×800): 넘칠 것이 없고 모두 보인다", async ({ page }) => {
   await openAbout(page, 1280, 800);
   expect(await view(page)).toMatchObject({ scrollTop: 0, scrollMax: 0, title: true, version: true, ok: true, focused: true });

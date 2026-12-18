@@ -66,7 +66,7 @@ it.each(["switch tab", "replace split", "replace nested split"])("discards a pen
 });
 
 
-it("ignores a second finger instead of taking over the divider drag", () => {
+it.each(["pointercancel", "Escape"])("ignores a second finger, rolls back on %s and stops resizing on capture loss", (cancel) => {
   const initial = useWorkbenchStore.getState();
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
@@ -125,10 +125,90 @@ it("ignores a second finger instead of taking over the divider drag", () => {
     act(() => divider.dispatchEvent(pointer("pointerup", 2, false, 200)));
     expect(release).not.toHaveBeenCalled();
 
-    act(() => divider.dispatchEvent(pointer("pointermove", 1, true, 250)));
+    // 마지막 이동과 버튼을 놓은 위치가 다르면 놓은 위치를 반영한다.
+    act(() => divider.dispatchEvent(pointer("pointermove", 1, true, 230)));
     act(() => divider.dispatchEvent(pointer("pointerup", 1, true, 250)));
+    flush();
     expect(ratio()).toBe(0.75);
     expect(release).toHaveBeenCalledWith(1);
+
+    // 폭이 좁아져 오른쪽 창이 최소 240px에 닿으면 실제 분할선은 360px에서 시작한다.
+    divider.parentElement!.getBoundingClientRect = () => ({ width: 604, height: 800 }) as DOMRect;
+    act(() => {
+      divider.dispatchEvent(pointer("pointerdown", 3, true, 360));
+      divider.dispatchEvent(pointer("pointermove", 3, true, 300));
+    });
+    flush();
+    expect(ratio()).toBe(0.5);
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => {
+      divider.dispatchEvent(pointer("pointermove", 3, true, 270));
+      if (cancel === "Escape") {
+        document.body.dispatchEvent(escape);
+        divider.dispatchEvent(pointer("pointerup", 3, true, 270));
+      } else {
+        divider.dispatchEvent(pointer("pointercancel", 3, true, 0));
+      }
+      divider.dispatchEvent(pointer("lostpointercapture", 3, true, 0));
+    });
+    expect(frames.size).toBe(0);
+    // 취소 시 화면에 보이던 60%가 아니라 창을 좁히기 전의 75%를 유지한다.
+    expect(ratio()).toBe(0.75);
+    if (cancel === "Escape") expect(escape.defaultPrevented).toBe(true);
+    expect(release).toHaveBeenCalledWith(3);
+    const idleEscape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(idleEscape);
+    expect(idleEscape.defaultPrevented).toBe(false);
+
+    act(() => {
+      divider.dispatchEvent(pointer("pointerdown", 1, true, 360));
+      divider.dispatchEvent(pointer("pointermove", 1, true, 300));
+      divider.hasPointerCapture = () => false;
+      divider.dispatchEvent(pointer("lostpointercapture", 1, true, 0));
+    });
+    flush();
+    expect(ratio()).toBe(0.5);
+    // 창 밖에서 버튼을 놓은 뒤 같은 마우스가 분할선을 지나도 크기는 유지된다.
+    act(() => divider.dispatchEvent(pointer("pointermove", 1, true, 250)));
+    flush();
+    expect(ratio()).toBe(0.5);
+    expect(release).toHaveBeenCalledTimes(2);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    useWorkbenchStore.setState({ tabs: initial.tabs, activeTabId: initial.activeTabId });
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the mouse release position when a primary pen touches the same divider", () => {
+  const initial = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "tab", root: {
+        kind: "split", id: "split", axis: "row", ratio: 0.5,
+        first: makeLeaf("a", "va"), second: makeLeaf("b", "vb"),
+      } }],
+      activeTabId: "tab",
+    });
+    act(() => root.render(<SplitContainer tabId="tab" />));
+    const divider = host.querySelector<HTMLElement>('[role="separator"]')!;
+    divider.parentElement!.getBoundingClientRect = () => ({ width: 1004, height: 800 }) as DOMRect;
+    divider.setPointerCapture = vi.fn();
+    const send = (type: string, pointerType: string, pointerId: number, clientX: number) => {
+      act(() => { divider.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, button: 0, isPrimary: true, pointerType, pointerId, clientX,
+      })); });
+    };
+    send("pointerdown", "mouse", 1, 500);
+    send("pointerdown", "pen", 2, 500);
+    send("pointerup", "mouse", 1, 600);
+    send("pointerup", "pen", 2, 400);
+    expect(useWorkbenchStore.getState().tabs[0]).toMatchObject({ root: { ratio: 0.6 } });
+    expect(divider.setPointerCapture).toHaveBeenCalledTimes(1);
   } finally {
     act(() => root.unmount());
     host.remove();

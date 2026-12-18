@@ -12,20 +12,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mission } from "../../generated/Mission";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
+import { modalControls } from "../../app/dialogFocus";
+import { useWorkbenchHistory } from "../../app/workbenchHistory";
+import { missionListReturn } from "./entryPoints";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { MissionPage } from "./MissionPage";
+import { MissionList } from "./MissionList";
 import { dismissArchiveUndoToast } from "./ArchiveUndoToast";
 import { applyConnection, resetMissionConnectionForTests, useMissionConnectionStore } from "./missionConnection";
-import { listAllMissions, startMissionSync, useMissionStore } from "./store";
+import { listAllMissions, startMissionSync, syncMissionFromHint, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import {
   click,
+  compatibleBinding,
   fakeDecision,
   fakeMission,
   fakeRun,
   fakeTask,
   flushAsync,
   installMockClient,
+  pressKey,
   renderUi,
   resetAllMissionState,
   seedStore,
@@ -125,7 +131,7 @@ beforeEach(() => {
   useMissionStore.setState({ syncMission: realSyncMission });
   resetMissionConnectionForTests();
   setViewportWidth(1280);
-  useWorkbenchStore.setState({ tabs: [], activeTabId: null, modal: null, toast: null });
+  useWorkbenchStore.setState({ page: "terminal", missionCreate: null, tabs: [], activeTabId: null, modal: null, toast: null });
 });
 
 afterEach(async () => {
@@ -135,8 +141,69 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("실행 중 단계만 바뀌어도 같은 상태 영역에서 알리고 조작 중인 버튼의 초점을 유지한다", () => {
+  const mission = fakeMission({ state: "running", phase: "implementing", revision: "5" });
+  seedStore({ missions: [mission] });
+  const handle = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const header = handle.container.querySelector(".mission-header-title")!;
+    const phase = [...header.querySelectorAll('[role="status"], [aria-live="polite"]')]
+      .find(node => node.textContent?.includes(t("missions.phase.implementing")));
+    expect(phase).toBeDefined();
+    const toggle = query(handle.container, "mission-quick-toggle") as HTMLButtonElement;
+    toggle.focus();
+    act(() => seedStore({ missions: [{ ...mission, phase: "integrating", revision: "6" }] }));
+    expect(phase?.isConnected).toBe(true);
+    expect(phase?.textContent).toContain(t("missions.phase.integrating"));
+    expect(phase?.querySelector('[data-testid="mission-elapsed"]')).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+  } finally {
+    handle.unmount();
+  }
+});
+
+it.each(["completed", "failed", "cancelled"] as const)("%s 전환 시 헤더에서 진행 단계 안내를 거두고 최종 상태만 알린다", state => {
+  const mission = fakeMission({ state: "running", phase: "implementing" });
+  seedStore({ missions: [mission] });
+  const handle = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const header = handle.container.querySelector(".mission-header-title")!;
+    const stateLabel = header.querySelector(".mission-state[role=status]")!;
+    expect(stateLabel.textContent).toBe(t("missions.missionState.running"));
+    expect(header.textContent).toContain(t("missions.phase.implementing"));
+
+    // 실패·취소 시 데몬은 마지막 실행 단계를 그대로 둔다.
+    const phase = state === "completed" ? "done" : mission.phase;
+    act(() => seedStore({ missions: [{ ...mission, state, phase, revision: "6" }] }));
+    expect(stateLabel.isConnected).toBe(true);
+    expect(stateLabel.textContent).toBe(t(`missions.missionState.${state}`));
+    expect([...header.querySelectorAll("[role=status]")].map(node => node.textContent).filter(Boolean))
+      .toEqual([stateLabel.textContent]);
+  } finally {
+    handle.unmount();
+  }
+});
+
+it("제목 없는 미션도 탐색 영역에 기본 이름이 있고 선택한 화면 하나만 눌림 상태로 알린다", () => {
+  const mission = fakeMission({ title: "", phase: "implementing" });
+  seedStore({ missions: [mission] });
+  const handle = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const nav = handle.container.querySelector("nav.mission-workspace-nav")!;
+    expect(nav.getAttribute("aria-label")).toBe(t("missions.tabTitle"));
+    const selected = () => [...nav.querySelectorAll('button[aria-pressed="true"]')].map(button => button.textContent);
+    expect(selected()).toEqual([t("missions.workspace.team")]);
+    click(query(nav, "toggle-lead")!);
+    expect(selected()).toEqual([t("missions.workspace.lead")]);
+  } finally { handle.unmount(); }
+});
+
+async function waitForResultReview() {
+  await act(async () => { await import("./ResultReview"); });
+}
+
 describe("결과 화면 자동 전환(05 §9)", () => {
-  it("인수 대기로 바뀌는 순간 한 번 결과로 전환하고, 그 뒤 사용자 선택을 존중한다", () => {
+  it("인수 대기로 바뀌는 순간 한 번 결과로 전환하고, 그 뒤 사용자 선택을 존중한다", async () => {
     const mission = fakeMission({ phase: "implementing" });
     seedStore({ missions: [mission] });
     const handle = renderUi(<MissionPage missionId={mission.id} />);
@@ -145,6 +212,7 @@ describe("결과 화면 자동 전환(05 §9)", () => {
 
     act(() => seedStore({ missions: [{ ...mission, phase: "awaiting_acceptance", revision: "6" }] }));
     expect(query(handle.container, "toggle-result")?.getAttribute("aria-pressed")).toBe("true");
+    await waitForResultReview();
     expect(query(handle.container, "result-review")).not.toBeNull();
     // 결과 토글에 확정 대기 점.
     expect(query(query(handle.container, "toggle-result")!, "result-pending-dot")?.textContent).toBe(
@@ -158,16 +226,29 @@ describe("결과 화면 자동 전환(05 §9)", () => {
     handle.unmount();
   });
 
-  it("좁은 화면에서도 결과 탭으로 전환한다", () => {
+  it("좁은 화면에서도 결과 탭으로 전환한다", async () => {
     setViewportWidth(700);
     const mission = fakeMission({ phase: "reviewing" });
     seedStore({ missions: [mission] });
     const handle = renderUi(<MissionPage missionId={mission.id} />);
     expect(query(handle.container, "toggle-detail")?.getAttribute("aria-pressed")).toBe("true");
+    const main = () => {
+      const landmarks = handle.container.querySelectorAll<HTMLElement>('main, [role="main"]');
+      expect(landmarks).toHaveLength(1);
+      return landmarks[0];
+    };
+    const team = main();
+    expect(team.getAttribute("aria-label")).toBe(t("missions.workspace.team"));
+    team.focus();
+    expect(document.activeElement).toBe(team);
     act(() => seedStore({ missions: [{ ...mission, phase: "awaiting_acceptance" }] }));
     expect(query(handle.container, "toggle-result")?.getAttribute("aria-pressed")).toBe("true");
+    await waitForResultReview();
     expect(query(handle.container, "result-review")).not.toBeNull();
+    expect(main()).toBe(query(handle.container, "right-bottom"));
     expect(query(query(handle.container, "toggle-result")!, "result-pending-dot")).not.toBeNull();
+    click(query(handle.container, "toggle-detail")!);
+    expect(main().getAttribute("aria-label")).toBe(t("missions.workspace.team"));
     handle.unmount();
   });
 });
@@ -183,10 +264,11 @@ describe("결과 화면 링크 연결", () => {
     return { mission, task, decision };
   }
 
-  it.each([1280, 700])("%ipx: 할 일·결정 링크는 상세와 결정 패널을 연다", (width) => {
+  it.each([1280, 700])("%ipx: 할 일·결정 링크는 상세와 결정 패널을 연다", async (width) => {
     setViewportWidth(width);
     const { mission, task, decision } = seedResult();
     const handle = renderUi(<MissionPage missionId={mission.id} />);
+    await waitForResultReview();
     click(query(handle.container, "result-open-decision")!);
     expect(query(handle.container, "decision-question")?.id).toBe(`decision-question-${decision.id}`);
     click(query(handle.container, "result-open-task")!);
@@ -195,10 +277,34 @@ describe("결과 화면 링크 연결", () => {
     handle.unmount();
   });
 
+  it("수정 요청 직후 미션 탭을 닫으면 입력창 초점 재시도 타이머를 남기지 않는다", async () => {
+    setViewportWidth(700);
+    const { mission } = seedResult();
+    openTab(mission);
+    vi.useFakeTimers();
+    try {
+      const handle = renderUi(<MissionPage missionId={mission.id} />);
+      await waitForResultReview();
+      click(query(handle.container, "result-request-changes")!);
+      act(() => useWorkbenchStore.getState().closeTab(TAB_ID));
+      handle.unmount();
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      try {
+        vi.advanceTimersByTime(1000);
+        expect(timers.mock.calls.filter(([, delay]) => delay === 50)).toHaveLength(0);
+      } finally {
+        timers.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("수정 요청은 좁은 화면에서 대화 영역으로 바꾸고 입력창에 초점을 준다", async () => {
     setViewportWidth(700);
     const { mission } = seedResult();
     const handle = renderUi(<MissionPage missionId={mission.id} />);
+    await waitForResultReview();
     expect(query(handle.container, "toggle-result")?.getAttribute("aria-pressed")).toBe("true");
     click(query(handle.container, "result-request-changes")!);
     await flushAsync(2);
@@ -212,6 +318,7 @@ describe("결과 화면 링크 연결", () => {
     const { mission } = seedResult();
     openTab(mission);
     const handle = renderUi(<MissionPage missionId={mission.id} />);
+    await waitForResultReview();
     click(query(handle.container, "result-archived")!);
     await flushAsync(1);
     expect(useWorkbenchStore.getState().tabs.some((tab) => tab.id === TAB_ID)).toBe(false);
@@ -393,6 +500,34 @@ describe("실행 제어 메뉴(05 §8)", () => {
     }
   });
 
+  it.each([["running", "pause"], ["paused", "resume"]] as const)(
+    "%s 상태에서 %s 실행 제어를 선택하면 메뉴 단추로 초점이 돌아온다",
+    async (state, action) => {
+      const client = installMockClient();
+      const mission = fakeMission({ state });
+      seedStore({ missions: [mission] });
+      const control = vi.spyOn(client, "missionControl")
+        .mockResolvedValue({ mission_id: mission.id, revision: "6", event_seq: "1", entity_ids: [] });
+      const handle = renderUi(<MissionPage missionId={mission.id} />);
+      try {
+        const trigger = query(handle.container, "mission-control")!;
+        trigger.focus();
+        press("ArrowDown");
+        const item = query(handle.container, "mission-" + action)!;
+        expect(document.activeElement).toBe(item);
+        click(item);
+        await flushAsync();
+        expect(control).toHaveBeenCalledWith(expect.objectContaining({ action }));
+        expect(trigger.getAttribute("aria-expanded")).toBe("false");
+        expect(document.activeElement === trigger).toBe(true);
+        press("ArrowDown");
+        expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      } finally {
+        handle.unmount();
+      }
+    },
+  );
+
   it("실행 제어 메뉴에 대기 안내만 있어도 Esc로 빠져나온다", () => {
     const mission = fakeMission({ state: "stopping" });
     seedStore({ missions: [mission] });
@@ -436,6 +571,53 @@ describe("실행 제어 메뉴(05 §8)", () => {
     handle.unmount();
   });
 
+  it.each(["닫기", "Escape", "다른 미션"])("팀 편집 중 %s 후 다시 열면 해당 미션의 미저장 배정만 복원한다", async exit => {
+    fakeSync();
+    const client = installMockClient();
+    const current = compatibleBinding();
+    const next = compatibleBinding();
+    client.bindingList = vi.fn(async () => ({ bindings: [current, next] }));
+    const update = vi.spyOn(client, "missionPolicyUpdate");
+    const mission = fakeMission({ state: "running", role_bindings: [
+      { role: "builder", primary_binding_id: current.id, fallback_binding_ids: [] },
+    ] });
+    const other = { ...mission, id: crypto.randomUUID() };
+    seedStore({ missions: [mission, other] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const open = async () => {
+      click(query(handle.container, "mission-control")!);
+      click(query(handle.container, "mission-team")!);
+      await flushAsync();
+      return query(handle.container, "team-pick-builder") as HTMLSelectElement;
+    };
+    const status = () => query(handle.container, "mission-team-editor")
+      ?.querySelector('.mission-limits-actions [role="status"]')?.textContent;
+    try {
+      const builder = await open();
+      setValue(builder, next.id);
+      expect(builder.value).toBe(next.id);
+      if (exit === "다른 미션") {
+        handle.rerender(<MissionPage missionId={other.id} />);
+        expect((await open()).value).toBe(current.id);
+        expect(status()).toBe("");
+        handle.rerender(<MissionPage missionId={mission.id} />);
+      } else if (exit === "Escape") {
+        act(() => { builder.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      } else {
+        click(query(handle.container, "team-close")!);
+      }
+      expect(query(handle.container, "mission-team-editor")).toBeNull();
+      const restored = await open();
+      expect(restored.value).toBe(next.id);
+      expect(status()).toBe(t("missions.team.unsaved"));
+      setValue(restored, current.id);
+      expect(status()).toBe("");
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("메뉴에서 이 작업의 팀 편집기를 연다", () => {
     const mission = fakeMission({ state: "running" });
     seedStore({ missions: [mission] });
@@ -461,6 +643,7 @@ describe("실행 제어 메뉴(05 §8)", () => {
 
   // 예전에는 확인창이 열려도 초점이 밖(중단은 사라진 메뉴 항목이라 문서 맨 앞)에 남았고, 취소하면 문서 맨 앞으로 빠졌다.
   it.each([
+    ["상단 중단", () => fakeMission({ state: "running" }), ["mission-quick-stop"], "mission-cancel-confirm", "mission-quick-stop"],
     ["중단", () => fakeMission({ state: "running" }), ["mission-control", "mission-cancel"], "mission-cancel-confirm", "mission-control"],
     ["보관", () => fakeMission({ state: "completed", phase: "done" }), ["mission-archive"], "mission-archive-confirm", "mission-archive"],
     ["초안 삭제", () => fakeMission({ state: "draft" }), ["mission-draft-delete"], "mission-draft-delete-confirm", "mission-draft-delete"],
@@ -487,6 +670,253 @@ describe("실행 제어 메뉴(05 §8)", () => {
     expect(query(handle.container, confirmId)).toBeNull();
     expect(document.activeElement).toBe(query(handle.container, opener));
     handle.unmount();
+  });
+
+  it("중단 응답의 변경 이벤트가 누락돼도 중단 중 상태를 읽고 종료 확인 뒤 중단됨으로 갱신한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "running", revision: "5" });
+    const snapshot = (state: typeof mission.state, revision: string) => ({
+      mission_id: mission.id, snapshot_id: revision, at_seq: revision, revision,
+      expires_at: mission.created_at, next_cursor: null,
+      entities: [{ kind: "mission" as const, value: { ...mission, state, revision } }],
+    });
+    const read = vi.spyOn(client, "missionSnapshot").mockResolvedValue(snapshot("running", "5"));
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(async () => {
+      read.mockResolvedValue(snapshot("stopping", "6"));
+      return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] };
+    });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const status = () => handle.container.querySelector(".mission-header .mission-state")?.textContent;
+    try {
+      await flushAsync(3);
+      click(query(handle.container, "mission-quick-stop"));
+      expect(control).not.toHaveBeenCalled();
+      click(query(handle.container, "mission-cancel-ok"));
+      await flushAsync(4);
+      expect(control).toHaveBeenCalledWith(expect.objectContaining({
+        mission_id: mission.id, expected_revision: "5", action: "cancel",
+      }));
+      expect(status()).toBe(t("missions.missionState.stopping"));
+      expect(query(handle.container, "mission-quick-stop")).toBeNull();
+      read.mockResolvedValue(snapshot("cancelled", "7"));
+      act(() => useMissionStore.getState().applyEventHint(mission.id, "7"));
+      await flushAsync(4);
+      expect(status()).toBe(t("missions.missionState.cancelled"));
+      expect(control).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it("일시정지 실패 시 상태를 유지하고 재시도 성공 시 변경 이벤트 없이도 상세와 목록을 갱신한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "running", revision: "5" });
+    const paused = { ...mission, state: "paused" as const, revision: "6" };
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    const snapshot = (value: typeof mission) => ({
+      mission_id: value.id, snapshot_id: value.revision, at_seq: value.revision, revision: value.revision,
+      expires_at: value.created_at, next_cursor: null, entities: [{ kind: "mission" as const, value }],
+    });
+    const read = vi.spyOn(client, "missionSnapshot").mockResolvedValue(snapshot(mission));
+    vi.spyOn(client, "missionControl").mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async () => {
+        read.mockResolvedValue(snapshot(paused));
+        return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] };
+      });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<><MissionPage missionId={mission.id} /><MissionList onClose={() => undefined} /></>);
+    const check = (label: string) => {
+      expect(query(handle.container, "mission-quick-toggle")?.textContent).toBe(label);
+      expect(query(handle.container, "mission-list-toggle")?.textContent).toBe(label);
+    };
+    try {
+      await flushAsync(3);
+      check(t("missions.control.pause"));
+      const status = handle.container.querySelector(".mission-header .mission-state[role='status']");
+      expect(status?.textContent).toBe(t("missions.missionState.running"));
+      click(query(handle.container, "mission-quick-toggle"));
+      await flushAsync(3);
+      expect(query(handle.container, "mission-control-error")).not.toBeNull();
+      check(t("missions.control.pause"));
+      expect(status?.textContent).toBe(t("missions.missionState.running"));
+      click(query(handle.container, "mission-quick-toggle"));
+      await flushAsync(3);
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      check(t("missions.control.resume"));
+      expect(status?.isConnected).toBe(true);
+      expect(status?.textContent).toBe(t("missions.missionState.paused"));
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["running", "paused"] as const)("상단에서 메뉴 없이 %s 작업을 제어한다", async state => {
+    const client = installMockClient();
+    const mission = fakeMission({ state });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const control = vi.spyOn(client, "missionControl").mockResolvedValue({
+      mission_id: mission.id, revision: "6", event_seq: "1", entity_ids: [],
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    click(query(handle.container, "mission-quick-toggle")!);
+    await flushAsync();
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control.mock.calls[0][0]).toMatchObject({
+      mission_id: mission.id, action: state === "running" ? "pause" : "resume",
+    });
+    expect(query(handle.container, "mission-control-menu")).toBeNull();
+    handle.unmount();
+  });
+
+  it.each([
+    ["running", "pause", "paused", "실패 전"],
+    ["running", "pause", "paused", "실패 후"],
+    ["paused", "resume", "running", "실패 전"],
+    ["paused", "resume", "running", "실패 후"],
+    ["running", "pause", "completed", "실패 전"],
+    ["paused", "resume", "completed", "실패 전"],
+  ] as const)("%s에서 %s 요청 뒤 %s 상태가 %s에 도착하면 재시도를 거둔다", async (state, action, next, order) => {
+    const client = installMockClient();
+    const mission = fakeMission({ state, revision: "5" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    let reject!: (error: Error) => void;
+    const control = vi.spyOn(client, "missionControl").mockImplementation(() =>
+      new Promise((_, fail) => { reject = fail; }),
+    );
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const sync = () => act(() => seedStore({ missions: [{
+        ...mission, state: next, phase: next === "completed" ? "done" : mission.phase, revision: "6",
+      }] }));
+      click(query(handle.container, "mission-quick-toggle")!);
+      await flushAsync();
+      if (order === "실패 전") {
+        const header = handle.container.querySelector(".mission-header")!;
+        const pending = t(action === "pause" ? "missions.control.pausePending" : "missions.control.resumePending");
+        expect(header.textContent).toContain(pending);
+        sync();
+        expect(header.querySelector(".mission-state[role=status]")?.textContent).toBe(t(`missions.missionState.${next}`));
+        expect(header.textContent).not.toContain(pending);
+      }
+      await act(async () => { reject(new RpcClientError("INTERNAL", "failed")); });
+      if (order === "실패 후") {
+        expect(query(handle.container, "mission-error-action")).not.toBeNull();
+        sync();
+      }
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0].action).toBe(action);
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it.each([
+    ["pause", "INTERNAL"],
+    ["cancel", "INTERNAL"],
+    ["pause", "AUTH_REQUIRED"],
+  ] as const)("%s 실패 후 연결이 복구되어야 다시 시도할 수 있다 (%s)", async (action, code) => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "running" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const control = vi.spyOn(client, "missionControl")
+      .mockRejectedValueOnce(new RpcClientError(code, "control failed"))
+      .mockResolvedValue({ mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const find = (id: string) => query(handle.container, id) as HTMLButtonElement;
+      click(find(action === "cancel" ? "mission-quick-stop" : "mission-quick-toggle"));
+      if (action === "cancel") click(find("mission-cancel-ok"));
+      await flushAsync();
+      const retry = find("mission-control-error").querySelector<HTMLButtonElement>('button[data-action="retry"]')!;
+      expect(retry.disabled).toBe(false);
+      act(() => applyConnection("disconnected", 1));
+      if (code === "AUTH_REQUIRED") {
+        expect(find("mission-error-action").dataset.action).toBe("login");
+        expect(find("mission-error-action").disabled).toBe(false);
+      }
+      act(() => retry.click());
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(find("mission-cancel-confirm")).toBeNull();
+      expect(retry.disabled).toBe(true);
+      act(() => applyConnection("connected", 2));
+      await flushAsync();
+      expect(retry.disabled).toBe(false);
+      click(retry);
+      if (action === "cancel") {
+        expect(control).toHaveBeenCalledTimes(1);
+        click(find("mission-cancel-ok"));
+      }
+      await flushAsync();
+      expect(control.mock.calls.map(([request]) => request.action)).toEqual([action, action]);
+      expect(find("mission-control-error")).toBeNull();
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
+  it("중단 응답보다 취소됨 상태가 먼저 도착하면 요청 중 안내를 거두고 늦은 실패에도 재시도를 표시하지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "running", revision: "5" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    let reject!: (error: Error) => void;
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(() =>
+      new Promise((_, fail) => { reject = fail; }),
+    );
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const header = handle.container.querySelector(".mission-header")!;
+      click(query(handle.container, "mission-quick-stop")!);
+      click(query(handle.container, "mission-cancel-ok")!);
+      await flushAsync();
+      expect(header.textContent).toContain(t("missions.control.cancelPending"));
+      act(() => seedStore({ missions: [{ ...mission, state: "cancelled", revision: "6" }] }));
+      expect(header.querySelector(".mission-state")?.textContent).toBe(t("missions.missionState.cancelled"));
+      expect(header.textContent).not.toContain(t("missions.control.cancelPending"));
+      await act(async () => { reject(new RpcClientError("INTERNAL", "reply lost")); });
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(query(handle.container, "mission-quick-stop")).toBeNull();
+      expect(control).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it.each(["stopping", "cancelled", "failed"] as const)("중단 요청 실패 뒤 %s 상태로 동기화되면 중단 재시도를 거둔다", async state => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "running", revision: "5" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const control = vi.spyOn(client, "missionControl").mockRejectedValue(new RpcClientError("INTERNAL", "cancel failed"));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-quick-stop")!);
+      click(query(handle.container, "mission-cancel-ok")!);
+      await flushAsync();
+      const retry = query(handle.container, "mission-error-action")!;
+      expect(retry.textContent).toBe(t("missions.error.action.retry"));
+      if (state === "failed") {
+        click(retry);
+        expect(query(handle.container, "mission-cancel-confirm")).not.toBeNull();
+      }
+      act(() => seedStore({ missions: [{ ...mission, state, revision: "6" }] }));
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(query(handle.container, "mission-cancel-confirm")).toBeNull();
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0].action).toBe("cancel");
+    } finally {
+      handle.unmount();
+    }
   });
 
   it("일시정지는 최신 revision으로 보내고 충돌이면 다시 동기화 뒤 한 번 더 보낸다", async () => {
@@ -516,6 +946,75 @@ describe("실행 제어 메뉴(05 §8)", () => {
 });
 
 describe("보관(05 §2)", () => {
+  it("보관 요청 실패 시 목록과 탭을 유지하고 보관 실패 사유를 알린 뒤 재시도 전에 다시 확인한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "completed", phase: "done" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    let fail!: () => void;
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new RpcClientError("INTERNAL", "server error"));
+    }));
+    const handle = renderUi(<><MissionPage missionId={mission.id} /><MissionList onClose={vi.fn()} /></>);
+    try {
+      await flushAsync();
+      const archive = query(handle.container, "mission-archive")!;
+      click(archive);
+      click(query(handle.container, "mission-archive-ok"));
+      expect(control.mock.calls[0][0].action).toBe("archive");
+      expect(archive.getAttribute("aria-busy")).toBe("true");
+      await act(async () => fail());
+      expect(archive.getAttribute("aria-busy")).toBe("false");
+      expect(archive.getAttribute("aria-disabled")).toBe("false");
+      expect(useWorkbenchStore.getState().activeTabId).toBe(TAB_ID);
+      expect(query(handle.container, "mission-list-row")?.dataset.missionId).toBe(mission.id);
+      expect(query(handle.container, "mission-list-unarchive")).toBeNull();
+      expect(query(document.body, "archive-undo-toast")).toBeNull();
+      const error = query(handle.container, "mission-control-error")!;
+      const alert = error.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain(t("missions.error.code.internal"));
+      expect(alert?.textContent).toContain("보관 요청이 실패했습니다");
+      click(query(error, "mission-error-action"));
+      expect(query(handle.container, "mission-archive-confirm")).not.toBeNull();
+      expect(control).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
+  it.each(["성공", "실패"])("보관 중 연결이 바뀌면 이전 요청의 %s 응답이 새 탭과 안내를 바꾸지 않는다", async (outcome) => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "completed", phase: "done" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(async () => {
+      await pending;
+      if (outcome === "실패") throw new RpcClientError("INTERNAL", "server error");
+      return { mission_id: mission.id, revision: "6", event_seq: "1", entity_ids: [] };
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    let replacement: typeof client | undefined;
+    try {
+      click(query(handle.container, "mission-archive")!);
+      click(query(handle.container, "mission-archive-ok")!);
+      expect(control).toHaveBeenCalledTimes(1);
+      act(() => { replacement = installMockClient({ resourceIntervalMs: 0 }); });
+      await act(async () => finish());
+      expect.soft(useWorkbenchStore.getState().activeTabId).toBe(TAB_ID);
+      expect(query(document.body, "archive-undo-toast")).toBeNull();
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(query(handle.container, "mission-archive-confirm")).toBeNull();
+    } finally {
+      handle.unmount();
+      replacement?.dispose();
+      client.dispose();
+    }
+  });
+
   it("확인 뒤 보관하고 탭을 닫으며, 되돌리기는 보관을 해제하고 탭을 다시 연다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ state: "completed", phase: "done" });
@@ -570,6 +1069,40 @@ describe("보관(05 §2)", () => {
     handle.unmount();
   });
 
+  it("보관 해제 대상이 없으면 탭을 다시 열지 않고 오류에서 목록으로 돌아간다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "completed", phase: "done" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    fakeSync();
+    const control = vi.spyOn(client, "missionControl")
+      .mockResolvedValueOnce({ mission_id: mission.id, revision: "6", event_seq: "1", entity_ids: [] })
+      .mockRejectedValueOnce(new RpcClientError("NOT_FOUND", "mission not found"));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-archive"));
+      click(query(handle.container, "mission-archive-ok"));
+      await flushAsync(4);
+      const toast = query(document.body, "archive-undo-toast")!;
+      click(query(toast, "archive-undo"));
+      await flushAsync(4);
+      expect(useWorkbenchStore.getState().tabs.some(tab => tab.kind === "mission" && tab.missionId === mission.id)).toBe(false);
+      expect(toast.querySelector('[role="status"]')?.textContent).toBe(t("missions.control.undoUnconfirmed"));
+      const alert = toast.querySelector('[role="alert"]')!;
+      expect(alert.textContent).toContain(t("missions.error.code.notFound"));
+      const list = alert.querySelector('[data-action="open_list"]');
+      expect(list?.textContent).toBe(t("missions.error.action.openList"));
+      click(list);
+      await flushAsync(4);
+      expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+      expect(toast.isConnected).toBe(false);
+      expect(control.mock.calls.map(([params]) => params.action)).toEqual(["archive", "unarchive"]);
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
   it("이미 보관된 작업이면 보관 버튼을 숨긴다", () => {
     const mission = fakeMission({ state: "failed", archived_at: "2026-09-13T02:00:00.000Z" });
     seedStore({ missions: [mission] });
@@ -580,6 +1113,149 @@ describe("보관(05 §2)", () => {
 });
 
 describe("기록 없음·연결 상태(05 §10)", () => {
+  it("목록 요약만 있으면 첫 상세 조회와 실패·재시도 중 빈 팀을 표시하지 않는다", async () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    let fail!: () => void;
+    const snapshot = vi.spyOn(client, "missionSnapshot")
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        fail = () => reject(new RpcClientError("BUSY", "daemon busy"));
+      }))
+      .mockResolvedValueOnce({
+        mission_id: mission.id, snapshot_id: "fresh", at_seq: "5", revision: mission.revision,
+        expires_at: mission.created_at, next_cursor: null,
+        entities: [{ kind: "mission", value: mission }, { kind: "task", value: task }],
+      });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const check = (message: string) => {
+        expect(handle.container.querySelector("h2")?.textContent).toBe(mission.title);
+        expect(handle.container.textContent).not.toContain(t("missions.team.empty"));
+        expect(handle.container.textContent).not.toContain(t("missions.detail.noSelection"));
+        const statuses = handle.container.querySelectorAll('[role="status"]');
+        expect(Array.from(statuses, node => node.textContent)).toContain(message);
+      };
+      check(t("missions.sync.loading"));
+      await act(async () => fail());
+      check(t("missions.sync.delayed"));
+      const retry = query(handle.container, "sync-retry")!;
+      retry.focus();
+      click(retry);
+      check(t("missions.sync.loading"));
+      const page = query(handle.container, "mission-page")!;
+      expect(document.activeElement === page).toBe(true);
+      expect(page.getAttribute("aria-label")).toBe(mission.title);
+      await flushAsync(3);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(document.activeElement === page).toBe(true);
+      expect(query(handle.container, "team-row")?.textContent).toContain(task.title);
+      expect(handle.container.textContent).not.toContain(t("missions.sync.loading"));
+
+      snapshot.mockRejectedValueOnce(new RpcClientError("BUSY", "refresh failed"));
+      await act(async () => useMissionStore.getState().syncMission(mission.id));
+      expect(query(handle.container, "sync-delayed")).not.toBeNull();
+      expect(query(handle.container, "team-row")?.textContent).toContain(task.title);
+
+      snapshot.mockImplementationOnce(() => new Promise((_, reject) => {
+        fail = () => reject(new RpcClientError("STORAGE_UNAVAILABLE", "retry failed"));
+      }));
+      const refresh = query(handle.container, "sync-retry")!;
+      refresh.focus();
+      click(refresh);
+      const progress = () => Array.from(handle.container.querySelectorAll('[role="status"]'))
+        .filter(node => node.textContent === t("missions.sync.loading"));
+      expect(progress()).toHaveLength(1);
+      expect(query(handle.container, "team-row")?.textContent).toContain(task.title);
+      expect(query(handle.container, "sync-retry")).toBeNull();
+      await act(async () => fail());
+      expect(progress()).toHaveLength(0);
+      const error = query(handle.container, "sync-error")!;
+      const retryAgain = query(error, "mission-error-action") as HTMLButtonElement;
+      expect(document.activeElement === retryAgain).toBe(true);
+      expect(retryAgain.disabled).toBe(false);
+      expect(retryAgain.dataset.action).toBe("retry");
+      snapshot.mockResolvedValueOnce(await snapshot.mock.results[1].value);
+      click(retryAgain);
+      expect(progress()).toHaveLength(1);
+      await flushAsync(3);
+      expect(snapshot).toHaveBeenCalledTimes(5);
+      expect(progress()).toHaveLength(0);
+      expect(query(handle.container, "sync-error")).toBeNull();
+      expect(query(handle.container, "team-row")?.textContent).toContain(task.title);
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it("첫 조회의 일시 오류와 재시도 진행을 같은 상태 영역에서 안내한다", async () => {
+    const mission = fakeMission();
+    openTab(mission);
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const snapshot = vi.spyOn(client, "missionSnapshot")
+      .mockRejectedValueOnce(new RpcClientError("BUSY", "daemon busy"))
+      .mockResolvedValueOnce({
+        mission_id: mission.id, snapshot_id: "fresh", at_seq: "5", revision: mission.revision,
+        expires_at: mission.created_at, next_cursor: null, entities: [{ kind: "mission", value: mission }],
+      });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const status = handle.container.querySelector('.mission-page-loading [role="status"]');
+      await flushAsync(2);
+      const notice = query(handle.container, "sync-delayed")!;
+      expect(notice.textContent).toContain(t("missions.sync.delayed"));
+      expect(status?.textContent).toBe(t("missions.sync.delayed"));
+      click(query(notice, "sync-retry")!);
+      expect(status?.isConnected).toBe(true);
+      expect(status?.textContent).toBe(t("missions.sync.loading"));
+      await flushAsync(2);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(query(handle.container, "mission-page")?.querySelector("h2")?.textContent).toBe(mission.title);
+      expect(query(handle.container, "sync-delayed")).toBeNull();
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it("첫 스냅샷에 미션이 없으면 로딩을 끝내고 재시도 후 할 일이 없는 미션을 표시한다", async () => {
+    const mission = fakeMission();
+    openTab(mission);
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const page = {
+      mission_id: mission.id, snapshot_id: "empty", at_seq: "5", revision: mission.revision,
+      expires_at: mission.created_at, next_cursor: null,
+    };
+    const snapshot = vi.spyOn(client, "missionSnapshot")
+      .mockResolvedValueOnce({ ...page, entities: [] })
+      .mockResolvedValueOnce({ ...page, snapshot_id: "fresh", entities: [{ kind: "mission", value: mission }] });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync(2);
+      expect(handle.container.textContent).not.toContain(t("missions.sync.loading"));
+      const retry = query(handle.container, "mission-error-action")!;
+      expect(retry?.textContent).toBe(t("missions.error.action.retry"));
+      click(retry);
+      await flushAsync(2);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(query(handle.container, "sync-error")).toBeNull();
+      expect(query(handle.container, "mission-page")?.querySelector("h2")?.textContent).toBe(mission.title);
+      expect(handle.container.textContent).toContain(t("missions.team.empty"));
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
   it("미션 상세 첫 조회에서 커서가 반복되면 같은 탭에서 처음부터 다시 불러올 수 있다", async () => {
     const mission = fakeMission();
     openTab(mission);
@@ -604,12 +1280,15 @@ describe("기록 없음·연결 상태(05 §10)", () => {
       const retry = query(error, "mission-error-action");
       expect(retry?.textContent).toBe(t("missions.error.action.retry"));
 
+      retry!.focus();
       click(retry!);
       expect(handle.container.textContent).toContain(t("missions.sync.loading"));
+      expect(document.activeElement?.classList.contains("mission-page-loading")).toBe(true);
       expect(query(handle.container, "sync-error")).toBeNull();
       await flushAsync(2);
       expect(snapshot).toHaveBeenCalledTimes(3);
       expect(snapshot).toHaveBeenLastCalledWith({ mission_id: mission.id, snapshot_id: null, cursor: null });
+      expect(document.activeElement === query(handle.container, "mission-page")).toBe(true);
       expect(query(handle.container, "mission-page")?.querySelector("h2")?.textContent).toBe(mission.title);
       expect(query(handle.container, "sync-error")).toBeNull();
     } finally {
@@ -625,7 +1304,10 @@ describe("기록 없음·연결 상태(05 §10)", () => {
     fakeSync((missionId) => setSyncError(missionId, "NOT_FOUND: mission not found"));
     const handle = renderUi(<MissionPage missionId={mission.id} />);
     await flushAsync(3);
-    expect(query(handle.container, "mission-not-found")?.textContent).toContain(t("missions.notFound.title"));
+    const alert = query(handle.container, "mission-not-found")?.querySelector('[role="alert"]');
+    expect(alert?.querySelector("h2")?.textContent).toBe(t("missions.notFound.title"));
+    expect(alert?.textContent).toContain(t("missions.notFound.body"));
+    expect(alert?.contains(query(handle.container, "not-found-close"))).toBe(false);
     expect(handle.container.textContent).not.toContain(t("missions.sync.retry"));
     click(query(handle.container, "not-found-close")!);
     expect(useWorkbenchStore.getState().tabs).toEqual([]);
@@ -646,6 +1328,191 @@ describe("기록 없음·연결 상태(05 §10)", () => {
     await flushAsync(3);
     expect(calls.length).toBe(before + 1);
     handle.unmount();
+  });
+
+  it.each(["BUSY", "INTERNAL"] as const)("보드 갱신 실패 시 이전 상태임을 알리고 재시도 완료까지 카드를 유지한다 (%s)", async code => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ revision: "5" });
+    const task = fakeTask(mission.id, "ready");
+    const base = { mission_id: mission.id, expires_at: mission.created_at, next_cursor: null };
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const read = vi.spyOn(client, "missionSnapshot")
+      .mockResolvedValueOnce({
+        ...base, snapshot_id: "initial", revision: "5", at_seq: "5",
+        entities: [{ kind: "mission", value: mission }, { kind: "task", value: task }],
+      })
+      .mockRejectedValueOnce(new RpcClientError(code, "fixture"))
+      .mockImplementationOnce(async () => {
+        await pending;
+        return {
+          ...base, snapshot_id: "fresh", revision: "6", at_seq: "6",
+          entities: [{ kind: "mission", value: { ...mission, revision: "6" } },
+            { kind: "task", value: { ...task, state: "succeeded" } }],
+        };
+      });
+    openTab(mission);
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync(4);
+      const { container } = handle;
+      click(query(container, "toggle-board"));
+      const lane = () => container.querySelector(`[data-board-task="${task.id}"]`)?.closest("[data-lane]")?.getAttribute("data-lane");
+      expect(lane()).toBe("waiting");
+      await act(async () => { await syncMissionFromHint(mission.id, "6"); });
+      expect(lane()).toBe("waiting");
+      const notice = query(container, code === "BUSY" ? "sync-delayed" : "sync-error")!;
+      const message = notice.querySelector(code === "BUSY" ? '[role="status"]' : '[role="alert"]')?.textContent;
+      expect(message).toContain(t("missions.board.refreshFailed"));
+      const retry = query(notice, code === "BUSY" ? "sync-retry" : "mission-error-action")!;
+      click(retry);
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(lane()).toBe("waiting");
+      expect(container.textContent).toContain(t("missions.sync.loading"));
+      await act(async () => finish());
+      await flushAsync(2);
+      expect(lane()).toBe("finished");
+      expect(container.querySelector(".mission-sync-delayed, .mission-sync-error")).toBeNull();
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      finish();
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["failed", "missing"] as const)("서버 재시작 후 보드의 이전 실행 카드를 최신 응답으로 교체한다 (%s)", async outcome => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    const snapshot = {
+      mission_id: mission.id, snapshot_id: "initial", at_seq: mission.revision, revision: mission.revision,
+      expires_at: mission.created_at, next_cursor: null,
+    };
+    const read = vi.spyOn(client, "missionSnapshot").mockResolvedValueOnce({
+      ...snapshot, entities: [{ kind: "mission", value: mission }, { kind: "task", value: task }, { kind: "run", value: run }],
+    });
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    read.mockImplementation(async () => {
+      await pending;
+      if (outcome === "missing") throw new RpcClientError("NOT_FOUND", "mission not found");
+      return {
+        ...snapshot, snapshot_id: "fresh", at_seq: "6", revision: "6",
+        entities: [
+          { kind: "mission", value: { ...mission, revision: "6" } },
+          { kind: "task", value: { ...task, state: "failed", active_run_id: null } },
+          { kind: "run", value: { ...run, state: "failed", failure_code: "PROVIDER_UNAVAILABLE" } },
+        ],
+      };
+    });
+    const control = vi.spyOn(client, "missionTaskControl");
+    openTab(mission);
+    const stop = startMissionSync(client);
+    applyConnection("connected", 1);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync(4);
+      click(query(handle.container, "toggle-board"));
+      const card = () => handle.container.querySelector(`[data-board-task="${task.id}"]`);
+      expect(card()?.closest("[data-lane]")?.getAttribute("data-lane")).toBe("running");
+      act(() => applyConnection("connected", 2));
+      await flushAsync(4);
+      expect(card()?.closest("[data-lane]")?.getAttribute("data-lane")).toBe("running");
+      const loading = () => [...handle.container.querySelectorAll('[role="status"]')]
+        .some(node => node.textContent === t("missions.sync.loading"));
+      expect(loading()).toBe(true);
+      await act(async () => finish());
+      await flushAsync(4);
+      expect(loading()).toBe(false);
+      expect(handle.container.querySelector('[data-lane="running"] [data-board-task]')).toBeNull();
+      if (outcome === "missing") {
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(card()).toBeNull();
+        expect(query(handle.container, "mission-control")).toBeNull();
+        expect(query(handle.container, "mission-not-found")?.textContent).toContain(t("missions.notFound.title"));
+        click(query(handle.container, "not-found-close"));
+        expect(useWorkbenchStore.getState().tabs).toEqual([]);
+      } else {
+        expect(card()?.textContent).toContain(t("missions.error.code.providerUnavailable"));
+        expect(card()?.textContent).toContain(t("missions.board.recoveryOptions"));
+      }
+      expect(control).not.toHaveBeenCalled();
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it("재접속 시 초기 조회를 기다리지 않고 최신 상세를 복원하며 이전 응답은 무시한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "running", revision: "5" });
+    openTab(mission);
+    const snapshot = (value: Mission) => ({
+      mission_id: value.id, snapshot_id: value.revision, at_seq: value.revision, revision: value.revision,
+      expires_at: value.created_at, next_cursor: null, entities: [{ kind: "mission" as const, value }],
+    });
+    let finish!: () => void;
+    const read = vi.spyOn(client, "missionSnapshot")
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(snapshot(mission)); }))
+      .mockResolvedValue(snapshot({ ...mission, state: "failed", revision: "6" }));
+    const stop = startMissionSync(client);
+    applyConnection("connected", 1);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      expect(read).toHaveBeenCalledTimes(1);
+      act(() => applyConnection("connected", 2));
+      await flushAsync();
+      expect(handle.container.querySelector(".mission-state.state-failed")).not.toBeNull();
+      await act(async () => finish());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(useMissionStore.getState().sync[mission.id]).toMatchObject({ revision: "6", loading: false, error: null });
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["closed", "connected", "disconnected"] as const)("재연결 동기화가 늦게 실패하면 연결된 열린 화면에서만 재시도한다 (%s)", async state => {
+    const mission = fakeMission({ state: "running" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const syncMission = vi.fn(async () => {});
+    useMissionStore.setState({ syncMission });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    act(() => applyConnection("disconnected", 1));
+    syncMission.mockClear().mockImplementationOnce(async () => {
+      await pending;
+      setSyncError(mission.id, "connection lost");
+    });
+    act(() => applyConnection("connected", 2));
+    expect(syncMission).toHaveBeenCalledTimes(1);
+    const closed = state === "closed";
+    if (state === "disconnected") act(() => applyConnection("disconnected", 2));
+    if (closed) {
+      act(() => useWorkbenchStore.getState().closeTab(TAB_ID));
+      handle.unmount();
+    }
+    await act(async () => finish());
+    try {
+      expect(syncMission).toHaveBeenCalledTimes(state === "connected" ? 2 : 1);
+      if (state === "disconnected") {
+        expect(query(handle.container, "connection-lost")).not.toBeNull();
+        act(() => applyConnection("connected", 3));
+        expect(syncMission).toHaveBeenCalledTimes(2);
+        expect(syncMission).toHaveBeenLastCalledWith(mission.id, "reconnect");
+        expect(query(handle.container, "connection-lost")).toBeNull();
+      }
+    } finally {
+      if (!closed) handle.unmount();
+    }
   });
 
   it("연결이 끊기면 흐리게 하고 변경 요청을 막으며, 재연결되면 다시 동기화한다", async () => {
@@ -884,7 +1751,400 @@ describe("종료 확인 대기와 멈춘 실행(계약 C)", () => {
   });
 });
 
+describe("초안 저장소 변경", () => {
+  it.each(["Tab", "Escape"])("IME 조합 중 %s 입력 시 저장소 경로와 초점을 유지하고 일반 Escape로 닫는다", async key => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const trigger = query(handle.container, "mission-control")!;
+      click(trigger);
+      click(query(handle.container, "mission-change-repo"));
+      const path = query(handle.container, "draft-repo-path") as HTMLInputElement;
+      const dialog = path.closest('[role="dialog"]')!;
+      expect(dialog.getAttribute("aria-label")).toBe(t("missions.draft.changeRepo"));
+      setValue(path, "/작업");
+      for (const options of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+        pressKey(path, key, options);
+        expect(dialog.isConnected).toBe(true);
+        expect(document.activeElement).toBe(path);
+        expect(path.value).toBe("/작업");
+      }
+      pressKey(path, "Escape");
+      expect(dialog.isConnected).toBe(false);
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
+  it("탭 이동과 뒤로 가기 후 경로만 복원하고 취소하면 폐기한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0, requirements: [] });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    openTab(mission);
+    const state = history.state;
+    const url = location.href;
+    history.replaceState(null, "");
+    useWorkbenchStore.setState(s => ({
+      tabs: [...s.tabs, { kind: "terminal", id: "other", title: "other", root: null }],
+    }));
+    function Tabs() {
+      useWorkbenchHistory();
+      const active = useWorkbenchStore(s => s.activeTabId);
+      return active === TAB_ID ? <MissionPage missionId={mission.id} /> : null;
+    }
+    const handle = renderUi(<Tabs />);
+    const open = () => {
+      click(query(handle.container, "mission-control"));
+      click(query(handle.container, "mission-change-repo"));
+      return query(handle.container, "draft-repo-path") as HTMLInputElement;
+    };
+    try {
+      setValue(open(), "/unsaved");
+      click(query(handle.container, "draft-repo-submit"));
+      await flushAsync();
+      expect(query(handle.container, "draft-repo-submit")?.textContent).toBe(t("missions.draft.saveRepo"));
+      act(() => useWorkbenchStore.getState().setActiveTab("other"));
+      expect(query(handle.container, "draft-repo-path")).toBeNull();
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+      await act(async () => history.back());
+      const restored = open();
+      expect(restored.value).toBe("/unsaved");
+      expect(query(handle.container, "draft-repo-submit")?.textContent).toBe(t("missions.create.inspect"));
+      act(() => { restored.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+      expect(open().value).toBe(mission.repository_path);
+    } finally {
+      handle.unmount();
+      history.replaceState(state, "", url);
+      client.dispose();
+    }
+  });
+
+  it("검사한 대상만 저장하고 실패하면 입력을 유지해 재검사한 뒤 헤더까지 갱신한다", async () => {
+    const client = installMockClient();
+    const template = fakeMission();
+    await client.missionCreate({
+      request_id: crypto.randomUUID(), title: template.title, repository_path: template.repository_path,
+      expected_base_oid: template.base_oid, goal_ref: template.goal_ref, requirements: [],
+      policy: template.policy, role_bindings: template.role_bindings,
+    });
+    const mission = client.missions[0];
+    seedStore({ missions: [mission] });
+    const stop = startMissionSync(client);
+    const update = vi.spyOn(client, "missionPolicyUpdate").mockRejectedValueOnce(
+      new RpcClientError("INVALID_STATE", "changed", false, { reason_code: "repository_target_changed" }));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const find = (id: string) => query(handle.container, id)!;
+    try {
+      await flushAsync(4);
+      click(find("mission-control"));
+      click(find("mission-change-repo"));
+      const path = find("draft-repo-path") as HTMLInputElement;
+      const submit = find("draft-repo-submit") as HTMLButtonElement;
+      const dialog = submit.closest('[role="dialog"]')!;
+      const status = () => dialog.querySelector('[role="status"]')?.textContent;
+      expect(path.value).toBe(mission.repository_path);
+      for (const empty of ["", "   "]) {
+        setValue(path, empty);
+        expect(submit.disabled).toBe(true);
+        const alert = dialog.querySelector('[role="alert"]');
+        expect(alert?.textContent).toBe(t("missions.create.repoRequired"));
+        expect(path.required).toBe(true);
+        expect(path.getAttribute("aria-invalid")).toBe("true");
+        expect(document.getElementById(path.getAttribute("aria-describedby")!)).toBe(alert);
+      }
+      vi.spyOn(client, "repositoryInspect").mockRejectedValueOnce(
+        new RpcClientError("INVALID_ARGUMENT", "not a repository", false, { reason_code: "not_a_repository" }),
+      );
+      setValue(path, "/not-a-repo");
+      act(() => submit.focus());
+      click(submit);
+      await flushAsync();
+      expect(document.activeElement?.getAttribute("data-testid")).toBe("draft-repo-path");
+      expect(path.value).toBe("/not-a-repo");
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      const pathError = document.getElementById(path.getAttribute("aria-describedby")!);
+      expect(pathError?.getAttribute("role")).toBe("alert");
+      expect(pathError?.textContent).toBe(t("missions.error.reason.notRepository"));
+      expect(update).not.toHaveBeenCalled();
+      setValue(path, "/work/first");
+      expect(path.hasAttribute("aria-invalid")).toBe(false);
+      expect(path.hasAttribute("aria-describedby")).toBe(false);
+      expect(dialog.querySelector('[role="alert"]')).toBeNull();
+      expect(submit.disabled).toBe(false);
+      click(submit);
+      expect.soft(status()).toBe(t("missions.draft.checkingRepo"));
+      await flushAsync();
+      expect(status()).toContain("/work/first");
+      expect(submit.textContent).toBe(t("missions.draft.saveRepo"));
+      setValue(path, "/work/second");
+      expect(submit.textContent).toBe(t("missions.create.inspect"));
+      click(submit);
+      await flushAsync();
+      expect(update).not.toHaveBeenCalled();
+      click(submit);
+      expect.soft(status()).toBe(t("missions.common.saving"));
+      await flushAsync();
+      expect(path.value).toBe("/work/second");
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(t("missions.draft.repoChanged"));
+      expect(document.getElementById(path.getAttribute("aria-describedby")!)).toBe(dialog.querySelector('[role="alert"]'));
+      expect(status()).toBeFalsy();
+      expect(useWorkbenchStore.getState().toast).toBeNull();
+      expect(client.missions[0].repository_path).toBe(mission.repository_path);
+      expect(submit.textContent).toBe(t("missions.create.inspect"));
+      click(submit);
+      await flushAsync();
+      click(submit);
+      await flushAsync(4);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(client.missions[0]).toMatchObject({ id: mission.id, repository_path: "/work/second",
+        repository_id: update.mock.calls[1][0].repository_change!.repository_id, base_oid: "b".repeat(40) });
+      expect(handle.container.querySelector(".mission-header-repo")?.getAttribute("title")).toBe("/work/second");
+      expect(query(handle.container, "draft-repo-path")).toBeNull();
+      expect(useWorkbenchStore.getState().toast).toBe(t("missions.draft.repoSaved"));
+      expect(ui(mission.id).repositoryDraft).toBeUndefined();
+    } finally { handle.unmount(); stop(); client.dispose(); }
+  });
+
+  it("기존 저장소의 검증 명령이 있으면 다른 저장소로 변경하지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const update = vi.spyOn(client, "missionPolicyUpdate");
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-control"));
+      click(query(handle.container, "mission-change-repo"));
+      setValue(query(handle.container, "draft-repo-path") as HTMLInputElement, "/another");
+      click(query(handle.container, "draft-repo-submit"));
+      await flushAsync();
+      expect(handle.container.querySelector('[role="dialog"] [role="alert"]')?.textContent).toBe(t("missions.draft.repoVerification"));
+      expect(update).not.toHaveBeenCalled();
+    } finally { handle.unmount(); client.dispose(); }
+  });
+
+  it("시작 충돌 재조회에서 저장소가 바뀌면 새 경로로 자동 시작하지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
+    seedStore({ missions: [mission] });
+    let changed = false;
+    fakeSync(() => {
+      if (changed) seedStore({ missions: [{ ...mission, revision: "6", repository_path: "/other" }] });
+    });
+    const control = vi.spyOn(client, "missionControl").mockImplementation(async () => {
+      changed = true;
+      throw new RpcClientError("REVISION_CONFLICT", "changed");
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-start"));
+      await flushAsync(4);
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(handle.container.textContent).toContain(t("missions.error.stale"));
+    } finally { handle.unmount(); client.dispose(); }
+  });
+});
+
 describe("초안 시작·삭제", () => {
+  it("팀 저장 중 편집기를 닫아도 초안 시작과 재시도를 막고 저장된 버전으로 시작한다", async () => {
+    const client = installMockClient();
+    const current = compatibleBinding();
+    const next = compatibleBinding();
+    client.bindingList = vi.fn(async () => ({ bindings: [current, next] }));
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
+    mission.policy.allowed_roles = ["lead", "builder"];
+    mission.policy.require_independent_review = false;
+    mission.policy.allowed_binding_ids = [current.id];
+    mission.role_bindings = [
+      { role: "lead", primary_binding_id: current.id, fallback_binding_ids: [] },
+      { role: "builder", primary_binding_id: current.id, fallback_binding_ids: [] },
+    ];
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const result = { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] };
+    const control = vi.spyOn(client, "missionControl")
+      .mockRejectedValueOnce(new RpcClientError("INTERNAL", "offline"))
+      .mockResolvedValue({ ...result, revision: "7", event_seq: "7" });
+    let finish!: () => void;
+    const save = vi.spyOn(client, "missionPolicyUpdate").mockImplementation(() =>
+      new Promise(resolve => { finish = () => resolve(result); }));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const button = (id: string) => query(handle.container, id) as HTMLButtonElement;
+    try {
+      click(button("mission-start"));
+      await flushAsync();
+      click(button("mission-control"));
+      click(button("mission-team"));
+      await flushAsync();
+      setValue(query(handle.container, "team-pick-builder") as HTMLSelectElement, next.id);
+      click(button("team-save"));
+      await flushAsync();
+      const [request] = save.mock.calls[0];
+      expect(request.role_bindings).toContainEqual(expect.objectContaining({ role: "builder", primary_binding_id: next.id }));
+      click(button("team-close"));
+      const retry = handle.container.querySelector<HTMLButtonElement>('[data-action="retry"]')!;
+      expect(handle.container.querySelector(".mission-header-title")?.textContent).toContain(t("missions.common.saving"));
+      expect(button("mission-start").disabled).toBe(true);
+      expect(retry.disabled).toBe(true);
+      click(button("mission-start"));
+      click(retry);
+      expect(control).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        seedStore({ missions: [{ ...mission, revision: "6", policy: request.policy, role_bindings: request.role_bindings }] });
+        finish();
+      });
+      expect(button("mission-start").disabled).toBe(false);
+      click(button("mission-start"));
+      await flushAsync();
+      expect(control).toHaveBeenCalledTimes(2);
+      expect(control.mock.calls[1][0]).toMatchObject({ mission_id: mission.id, expected_revision: "6", action: "start" });
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
+  it("시작 응답과 변경 알림이 유실되면 실행 상태를 다시 읽고 중복 시작을 안내하지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "draft", revision: "5" });
+    const snapshot = (state: typeof mission.state, revision: string) => ({
+      mission_id: mission.id, snapshot_id: revision, at_seq: revision, revision,
+      expires_at: mission.created_at, next_cursor: null,
+      entities: [{ kind: "mission" as const, value: { ...mission, state, revision } }],
+    });
+    const read = vi.spyOn(client, "missionSnapshot").mockResolvedValue(snapshot("draft", "5"));
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(async () => {
+      read.mockResolvedValue(snapshot("running", "6"));
+      throw new Error("response lost");
+    });
+    const stop = startMissionSync(client);
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync(3);
+      click(query(handle.container, "mission-start"));
+      await flushAsync(5);
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(control.mock.calls[0][0].action).toBe("start");
+      expect(useMissionStore.getState().missions[mission.id].state).toBe("running");
+      expect(query(handle.container, "mission-start")).toBeNull();
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(query(handle.container, "mission-quick-toggle")?.textContent).toBe(t("missions.control.pause"));
+    } finally {
+      handle.unmount();
+      stop();
+      client.dispose();
+    }
+  });
+
+  it("시작 실패 후 재시도하면 제어 메뉴에 초점을 유지하고 대기 중 중복 시작을 막는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "draft", revision: "5" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    let finish!: () => void;
+    const control = vi.spyOn(client, "missionControl")
+      .mockRejectedValueOnce(new RpcClientError("INTERNAL", "failed"))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [] });
+      }));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const start = query(handle.container, "mission-start") as HTMLButtonElement;
+      act(() => { start.click(); start.click(); });
+      await flushAsync();
+      expect(control).toHaveBeenCalledTimes(1);
+      const error = query(handle.container, "mission-control-error")!;
+      expect(error.querySelector('[role="alert"]')?.textContent).toContain(t("missions.create.startFailedLead"));
+      const retry = error.querySelector<HTMLButtonElement>('[data-action="retry"]')!;
+      retry.focus();
+      act(() => { retry.click(); retry.click(); });
+      expect(control.mock.calls.map(([request]) => request.action)).toEqual(["start", "start"]);
+      expect(start.disabled).toBe(true);
+      expect(start.textContent).toBe(t("missions.draft.starting"));
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(document.activeElement === query(handle.container, "mission-control")).toBe(true);
+      await act(async () => finish());
+      act(() => seedStore({ missions: [{ ...mission, state: "running", revision: "6" }] }));
+      expect(query(handle.container, "mission-start")).toBeNull();
+      expect(query(handle.container, "mission-quick-toggle")?.textContent).toBe(t("missions.control.pause"));
+    } finally {
+      handle.unmount();
+      client.dispose();
+    }
+  });
+
+  it.each([
+    ["start", "draft", "running"],
+    ["archive", "cancelled", "cancelled"],
+    ["draft-delete", "draft", "running"],
+    ["draft-delete", "draft", "cancelled"],
+  ] as const)("%s 요청 중 %s에서 %s 상태로 동기화되면 늦은 실패로 무효한 재시도를 표시하지 않는다", async (action, state, next) => {
+    const client = installMockClient();
+    const mission = fakeMission({ state, revision: "5" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    let reject!: (error: Error) => void;
+    const control = vi.spyOn(client, "missionControl").mockImplementation(() =>
+      new Promise((_, fail) => { reject = fail; }),
+    );
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, `mission-${action}`)!);
+      if (action !== "start") click(query(handle.container, `mission-${action}-ok`)!);
+      await flushAsync();
+      const header = handle.container.querySelector(".mission-header")!;
+      if (action === "start") expect(header.textContent).toContain(t("missions.draft.starting"));
+      act(() => seedStore({ missions: [{
+        ...mission, state: next, revision: "6", archived_at: next === "cancelled" ? mission.updated_at : null,
+      }] }));
+      if (action === "start") {
+        expect(header.querySelector(".mission-state")?.textContent).toBe(t("missions.missionState.running"));
+        expect(header.textContent).not.toContain(t("missions.draft.starting"));
+      }
+      await act(async () => { reject(new RpcClientError("INTERNAL", "late failure")); });
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+      expect(control).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it.each([700, 1280])("첫 계획 대기 중과 도착 후 통합 관제 버튼은 이름이 있고 탭으로 접근할 수 있다 (%dpx)", width => {
+    setViewportWidth(width);
+    const mission = fakeMission({ state: "running", phase: "planning" });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const buttons = modalControls(handle.container).filter(element =>
+        element instanceof HTMLButtonElement && element.textContent === t("missions.fleet.title"));
+      expect(buttons).toHaveLength(1);
+      const [button] = buttons;
+      expect(button.matches("[aria-label], [aria-labelledby]")).toBe(false);
+      button.focus();
+      expect(document.activeElement).toBe(button);
+      const plan = fakeTask(mission.id, "ready", { kind: "plan", role: "lead" });
+      act(() => seedStore({ missions: [{ ...mission, revision: "6" }], tasks: [plan] }));
+      expect(query(handle.container, "team-list")).not.toBeNull();
+      expect(modalControls(handle.container).includes(button)).toBe(true);
+      expect(document.activeElement).toBe(button);
+      const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      act(() => { button.dispatchEvent(enter); });
+      expect(enter.defaultPrevented).toBe(false);
+      // happy-dom은 Enter의 기본 버튼 클릭을 합성하지 않는다.
+      click(button);
+      expect(missionListReturn(useWorkbenchStore.getState())?.fleetPage).toBe(0);
+    } finally { handle.unmount(); }
+  });
+
   it("할 일이 없는 초안은 시작을 안내하고 첫 계획이 도착하면 목록에서 선택할 수 있다", async () => {
     const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
     seedStore({ missions: [mission] });
@@ -897,6 +2157,9 @@ describe("초안 시작·삭제", () => {
     try {
       const empty = () => handle.container.querySelector(".mission-detail-empty")?.textContent;
       const start = query(handle.container, "mission-start")!;
+      const header = () => handle.container.querySelector(".mission-header-title")!.textContent;
+      expect(header()).toContain(t("missions.missionState.draft"));
+      expect(header()).not.toContain(t("missions.phase.planning"));
       expect(query(handle.container, "team-list")).toBeNull();
       expect(empty()).not.toBe(t("missions.detail.noSelection"));
       expect(empty()).toContain(start.textContent);
@@ -906,6 +2169,9 @@ describe("초안 시작·삭제", () => {
       await flushAsync(2);
       expect(control).toHaveBeenCalledTimes(1);
       expect(control.mock.calls[0][0]).toMatchObject({ mission_id: mission.id, action: "start" });
+      act(() => seedStore({ missions: [{ ...mission, state: "running", revision: "6" }] }));
+      expect(header()).toContain(t("missions.phase.planning"));
+      expect(empty()).toBe(t("missions.detail.noTasks", { lead: t("missions.workspace.lead") }));
       const plan = fakeTask(mission.id, "ready", { kind: "plan", role: "lead", title: "계획 수립" });
       act(() => seedStore({ missions: [{ ...mission, state: "running", revision: "6" }], tasks: [plan] }));
       expect(empty()).toBe(t("missions.detail.noSelection"));
@@ -948,6 +2214,36 @@ describe("초안 시작·삭제", () => {
     handle.unmount();
   });
 
+  it("시작 시 CLI가 사라지면 초안에 설치·경로 안내를 표시하고 AI 작업 설정을 연다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    fakeSync();
+    vi.spyOn(client, "missionControl").mockRejectedValueOnce(
+      new RpcClientError("MODEL_UNAVAILABLE", "CLI missing", false, { reason_code: "cli_unavailable" }),
+    );
+    const ui = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync(3);
+      click(query(ui.container, "mission-start"));
+      await flushAsync(4);
+      const error = query(ui.container, "mission-control-error")!;
+      const message = query(error, "mission-error-message")!.textContent!;
+      expect(message).toBe(t("missions.error.reason.cliUnavailable"));
+      expect(message).toContain(t("missions.settings.advanced"));
+      expect(message).toContain(t("missions.settings.savedModels"));
+      expect(message).toContain(t("missions.settings.saveModel"));
+      expect(message.indexOf(t("missions.settings.probeNow"))).toBeGreaterThan(message.indexOf(t("missions.settings.saveModel")));
+      expect(query(ui.container, "mission-start")).not.toBeNull();
+      click(error.querySelector('[data-action="open_settings"]'));
+      expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "missions" });
+    } finally {
+      ui.unmount();
+      client.dispose();
+    }
+  });
+
   it("시작 전 작업이 아니면 시작·초안 삭제 버튼이 없다", () => {
     const mission = fakeMission({ state: "running" });
     seedStore({ missions: [mission] });
@@ -978,6 +2274,44 @@ describe("초안 시작·삭제", () => {
       expect(useWorkbenchStore.getState().activeTabId).toBe(TAB_ID);
     } finally {
       handle.unmount();
+    }
+  });
+
+  it.each([
+    ["cancel", "성공"],
+    ["archive", "성공"],
+    ["archive", "실패"],
+  ] as const)("초안 삭제의 %s 대기 중 연결을 바꾸면 이전 %s 응답으로 보관을 이어가거나 새 화면을 바꾸지 않는다", async (step, outcome) => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "draft", phase: "planning", revision: "3" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    fakeSync();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const control = vi.spyOn(client, "missionControl").mockImplementation(async ({ action }) => {
+      if (action === step) await pending;
+      if (action === step && outcome === "실패") throw new RpcClientError("INTERNAL", "archive failed");
+      return { mission_id: mission.id, revision: action === "cancel" ? "4" : "5", event_seq: "1", entity_ids: [] };
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    let replacement: typeof client | undefined;
+    try {
+      click(query(handle.container, "mission-draft-delete")!);
+      click(query(handle.container, "mission-draft-delete-ok")!);
+      await flushAsync();
+      const actions = step === "cancel" ? ["cancel"] : ["cancel", "archive"];
+      expect(control.mock.calls.map(([params]) => params.action)).toEqual(actions);
+      act(() => { replacement = installMockClient({ resourceIntervalMs: 0 }); });
+      await act(async () => finish());
+      expect(control.mock.calls.map(([params]) => params.action)).toEqual(actions);
+      expect(useWorkbenchStore.getState().activeTabId).toBe(TAB_ID);
+      expect(query(document.body, "archive-undo-toast")).toBeNull();
+      expect(query(handle.container, "mission-control-error")).toBeNull();
+    } finally {
+      handle.unmount();
+      replacement?.dispose();
+      client.dispose();
     }
   });
 
@@ -1015,7 +2349,108 @@ describe("초안 시작·삭제", () => {
     }
   });
 
-  it("초안 삭제는 확인 뒤 중단하고 보관해 탭을 닫고 되돌리기 토스트를 띄운다", async () => {
+  it.each([false, true])("초안 삭제 확인창의 이름과 설명을 제공하고 Escape 후 초점을 복원한다 (연결 끊김 %s)", disconnected => {
+    const control = vi.spyOn(installMockClient(), "missionControl");
+    const mission = fakeMission({ state: "draft", phase: "planning" });
+    seedStore({ missions: [mission] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const remove = query(handle.container, "mission-draft-delete")!;
+      remove.focus();
+      click(remove);
+      const panel = query(handle.container, "mission-draft-delete-confirm")!;
+      expect(panel.getAttribute("role")).toBe("alertdialog");
+      expect(document.getElementById(panel.getAttribute("aria-labelledby")!)?.textContent).toBe(t("missions.draft.deleteTitle"));
+      expect(document.getElementById(panel.getAttribute("aria-describedby")!)?.textContent).toBe(t("missions.draft.deleteBody"));
+      const cancel = panel.querySelector("button:not(.danger)")!;
+      expect(document.activeElement).toBe(cancel);
+      if (disconnected) act(() => applyConnection("disconnected", 1));
+      const press = (key: string) => {
+        const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        act(() => { document.activeElement!.dispatchEvent(event); });
+        expect(event.defaultPrevented).toBe(true);
+      };
+      press("Tab");
+      expect(document.activeElement).toBe(disconnected ? cancel : query(panel, "mission-draft-delete-ok"));
+      press("Escape");
+      expect(panel.isConnected).toBe(false);
+      expect(control).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(disconnected ? handle.container.querySelector(".mission-state") : remove);
+    } finally { handle.unmount(); }
+  });
+
+  it("초안 삭제는 전송 전에만 취소할 수 있고 연속 확인은 한 번만 전송하며 중단 실패 후에는 다시 확인한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning" });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    let fail!: () => void;
+    const control = vi.spyOn(client, "missionControl").mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new RpcClientError("INTERNAL", "stop failed"));
+    }));
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      const remove = query(handle.container, "mission-draft-delete")!;
+      const confirm = () => query(handle.container, "mission-draft-delete-confirm");
+      click(remove);
+      click(confirm()!.querySelector("button:not(.danger)")!);
+      expect(control).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(remove);
+      click(remove);
+      const ok = query(handle.container, "mission-draft-delete-ok") as HTMLButtonElement;
+      act(() => {
+        ok.click();
+        ok.click();
+      });
+      await flushAsync();
+      expect(control.mock.calls.map(([params]) => params.action)).toEqual(["cancel"]);
+      expect(confirm()).toBeNull();
+      expect(document.activeElement).toBe(handle.container.querySelector(".mission-state"));
+      const status = () => [...handle.container.querySelectorAll('[role="status"]')].map(node => node.textContent);
+      expect(status()).toContain(t("missions.draft.deleting"));
+      await act(async () => fail());
+      expect(status()).not.toContain(t("missions.draft.deleting"));
+      click(query(handle.container, "mission-error-action")!);
+      expect(confirm()).not.toBeNull();
+      expect(control).toHaveBeenCalledTimes(1);
+      control.mockRejectedValueOnce(new RpcClientError("INTERNAL", "stop failed"));
+      click(query(handle.container, "mission-draft-delete-ok")!);
+      await flushAsync();
+      expect(control.mock.calls.map(([params]) => params.action)).toEqual(["cancel", "cancel"]);
+      expect(status()).not.toContain(t("missions.draft.deleting"));
+    } finally {
+      handle.unmount();
+    }
+  });
+
+  it("초안 삭제 성공으로 탭이 닫히면 이웃 미션 탭에서 키보드 탐색을 이어간다", async () => {
+    const { Workbench } = await import("../../app/Workbench");
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "draft", phase: "planning", revision: "3" });
+    const next = fakeMission({ id: "next-mission", title: "다음 작업" });
+    seedStore({ missions: [mission, next] });
+    openTab(mission);
+    useWorkbenchStore.setState(s => ({
+      tabs: [...s.tabs, { kind: "mission", id: "next", missionId: next.id, title: next.title }],
+    }));
+    fakeSync();
+    vi.spyOn(client, "missionControl").mockImplementation(async ({ action }) => ({
+      mission_id: mission.id, revision: action === "cancel" ? "4" : "5", event_seq: "1", entity_ids: [],
+    }));
+    const handle = renderUi(<Workbench client={client} platform="darwin" home="/home/test" />);
+    try {
+      await act(async () => { await vi.dynamicImportSettled(); });
+      click(query(handle.container, "mission-draft-delete")!);
+      const confirm = query(handle.container, "mission-draft-delete-confirm")!;
+      expect(document.getElementById(confirm.getAttribute("aria-labelledby")!)?.textContent).toBe(t("missions.draft.deleteTitle"));
+      click(query(confirm, "mission-draft-delete-ok")!);
+      await flushAsync(8);
+      expect(useWorkbenchStore.getState().activeTabId).toBe("next");
+      expect(document.activeElement?.getAttribute("data-tab-id")).toBe("next");
+    } finally { handle.unmount(); }
+  });
+
+  it("초안 삭제는 확인 뒤 중단하고 보관하며 되돌리기로 보관만 해제됨을 알린다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ state: "draft", phase: "planning", revision: "3" });
     seedStore({ missions: [mission] });
@@ -1025,6 +2460,7 @@ describe("초안 시작·삭제", () => {
     const control = vi.spyOn(client, "missionControl").mockImplementation(async (params) => {
       daemon = params.action === "cancel"
         ? { ...daemon, state: "cancelled", revision: "4" }
+        : params.action === "unarchive" ? { ...daemon, archived_at: null, revision: "6" }
         : { ...daemon, archived_at: "2026-09-13T03:00:00.000Z", revision: "5" };
       return { mission_id: mission.id, revision: daemon.revision, event_seq: "1", entity_ids: [] };
     });
@@ -1034,6 +2470,7 @@ describe("초안 시작·삭제", () => {
     const confirm = query(handle.container, "mission-draft-delete-confirm")!;
     expect(confirm.getAttribute("role")).toBe("alertdialog");
     expect(confirm.textContent).toContain(t("missions.draft.deleteBody"));
+    expect(confirm.textContent).toContain("초안으로 복원되지 않습니다");
     expect(control).not.toHaveBeenCalled();
     click(query(confirm, "mission-draft-delete-ok")!);
     await flushAsync(8);
@@ -1041,7 +2478,11 @@ describe("초안 시작·삭제", () => {
     expect(control.mock.calls[0][0]).toMatchObject({ expected_revision: "3" });
     expect(control.mock.calls[1][0]).toMatchObject({ expected_revision: "4" });
     expect(useWorkbenchStore.getState().tabs.some((tab) => tab.id === TAB_ID)).toBe(false);
-    expect(query(document.body, "archive-undo-toast")).not.toBeNull();
+    const toast = query(document.body, "archive-undo-toast")!;
+    click(query(toast, "archive-undo")!);
+    await flushAsync(8);
+    expect(control.mock.calls.map(([params]) => params.action)).toEqual(["cancel", "archive", "unarchive"]);
+    expect(daemon).toMatchObject({ state: "cancelled", archived_at: null });
     handle.unmount();
   });
 });

@@ -24,6 +24,7 @@ function mount() {
   const onReview = vi.fn();
   const render = (rules: AutomationRuleSnapshot[], pending = "") => {
     act(() => root.render(<AutomationRunBar rules={rules} draftsOnly={r => r.rule_id === "protected"}
+      labelFor={id => id.replace("session-", "터미널 ")}
       disabled={id => pending === id} stopDisabled={id => pending === id} onReview={onReview} onStop={onStop} headingRef={{ current: heading }} />));
   };
   onTestFinished(() => {
@@ -53,6 +54,30 @@ it("현재 작성 중인 터미널만 세고 한 곳만 남으면 이전 개수�
   expect(status()).toBe("AI writing · 2 terminals");
   render([current]);
   expect(status()).toBe("AI writing");
+});
+
+it("같은 이름의 규칙은 작성 중인 터미널로 구분하고 순서가 바뀌어도 선택한 대상을 표시한다", () => {
+  const { host, render } = mount();
+  const a = rule("A");
+  const b = rule("B");
+  a.spec.name = b.spec.name = "코드 검토";
+  b.targets.unshift({ ...b.targets[0], session_id: "session-C", in_flight: false });
+  render([a, b]);
+  const select = host.querySelector("select")!;
+  expect(select.options[0].textContent).toContain("터미널 A");
+  expect(select.options[1].textContent).toContain("터미널 B");
+  expect(select.textContent).not.toContain("터미널 C");
+  act(() => { select.value = b.rule_id; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  render([b, a]);
+  expect(select.value).toBe(b.rule_id);
+  const title = () => host.querySelector(".automation-run-status span")!.textContent;
+  expect(title()).toContain("터미널 B");
+  expect(title()).toContain("코드 검토");
+  for (const button of host.querySelectorAll("button")) {
+    expect(button.getAttribute("aria-label")).toContain("터미널 B");
+  }
+  render([b]);
+  expect(title()).toBe("코드 검토");
 });
 
 it("선택한 규칙을 목록 순서와 무관하게 유지하고 표시된 버전으로만 검토 전환한다", () => {

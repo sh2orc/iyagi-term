@@ -105,6 +105,25 @@ test("분할한 탭의 창 하나를 최대화했다가 모든 창으로 돌아�
   await expect(page.locator(".pane-show-all")).toHaveCount(0);
 });
 
+test("최대화한 창에서 빈 탭을 열었다 돌아오면 분할 창이 모두 보인다", async ({ page }) => {
+  await prepare(page);
+  const darwin = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  const live = page.locator('.terminal-pane:has(.pane-body[data-phase="live"])');
+  await expect(live).toHaveCount(1);
+  await page.locator(".terminal-view").first().click();
+  await page.keyboard.press(darwin ? "Meta+d" : "Control+Shift+d");
+  await expect(live).toHaveCount(2);
+  const original = await live.evaluateAll(panes => panes.map(pane => pane.getAttribute("data-leaf-id")));
+  await page.keyboard.press(darwin ? "Meta+Shift+Enter" : "Control+Shift+Enter");
+  await expect(page.locator(".pane-show-all")).toBeVisible();
+
+  await page.keyboard.press(darwin ? "Meta+t" : "Control+Shift+t");
+  await expect(page.locator(".empty-project")).toBeVisible();
+  await page.locator('.tab-bar [role="tab"]').first().click();
+  await expect(live).toHaveCount(2);
+  expect(await live.evaluateAll(panes => panes.map(pane => pane.getAttribute("data-leaf-id")))).toEqual(original);
+});
+
 test("창이 하나뿐인 탭에서는 최대화 조합이 아무 일도 하지 않고 터미널에도 가지 않는다", async ({ page }) => {
   await prepare(page);
   const darwin: boolean = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");

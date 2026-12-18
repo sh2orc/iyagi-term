@@ -20,6 +20,7 @@ for (const gpu of [false, true]) {
         createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
         createResizeObserver: setup.browserResizeObserverFactory,
       });
+      await registry.prepareTerminal?.();
       let redrawComplete = false;
       const panes = await Promise.all(["left", "right"].map(async (id) => {
         let seq = 0;

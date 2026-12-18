@@ -5,13 +5,32 @@ AI missions are a preview available in every build. Operational and internal det
 
 ## Quick start
 
-1. **Prepare** — Install your coding CLI and sign in with the official CLI (`codex login` for Codex; run `claude` and use `/login` for Claude Code). In **Settings → AI missions → Quick setup**, confirm the model on an installed CLI's card and click **Create team with this model**. The combination currently verified for all four roles is Codex 0.154.0 on Apple Silicon macOS with ChatGPT subscription and `gpt-5.6-luna`.
-2. **Start** — Right-click a terminal pane in the repository folder and choose **New AI mission here…**, or click **New AI mission** in the top bar (`Cmd/Ctrl+Shift+M`). Write the goal and click **Create and start**. When you have uncommitted changes, **Start with the uncommitted changes included** is on by default, so the mission starts from the working tree you are looking at. The app never commits or stashes anything for you. Clear the box to start from the current commit (HEAD) instead, which then requires a clean worktree.
+1. **Prepare** — Install your coding CLI and sign in with the official CLI (`codex login` for Codex; run `claude` and use `/login` for Claude Code, or run `gemini` and sign in for Gemini CLI). In **Settings → AI missions → Quick setup**, click **Search again** if your CLI is missing. Check the model on the Codex, Claude Code or Gemini CLI card. If **Use experimentally** appears, read the warning and select it only if you agree. Click **Create team with this model**. The combination currently verified for all four roles is Codex 0.154.0 on Apple Silicon macOS with ChatGPT subscription and `gpt-5.6-luna`.
+2. **Start** — Right-click a terminal pane in the repository folder and choose **New AI mission here…**, or click **New AI mission** in the top bar (`Cmd/Ctrl+Shift+M`). Check the Git repository and team, enter a goal and choose **Start task** for automatic execution, or select **Review first** and choose **Request plan**. Pressing `Cmd/Ctrl+Enter` in the goal field submits the selected mode. When you have uncommitted changes, **Start with the uncommitted changes included** is on by default, so the mission starts from the working tree you are looking at. The app never commits or stashes anything for you. Clear the box to start from the current commit (HEAD) instead, which then requires a clean worktree.
 3. **Progress** — The Lead splits the goal into tasks and Builders work in their own copies (workspaces). You are asked only when needed, under **Decision needed**.
 4. **Check** — The combined result is checked with your repository's verification commands and an independent review (quick mode skips the review).
 5. **Accept** — Look over the changes in **Result**, click **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
 
-OpenCode needs a saved connection, so Quick setup cannot create it. Follow [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) and [Saved OpenCode connections](USER_GUIDE_DETAILS.md#saved-opencode-connections).
+For OpenCode, select **Manual entry (advanced)** on its **Quick setup** card to configure and save the connection. Follow [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) and [Saved OpenCode connections](USER_GUIDE_DETAILS.md#saved-opencode-connections).
+
+## Parallel work and orchestration
+
+1. Enter a goal in **New AI mission**. Before adding tasks, open **Plan parallel work** and choose a limit of two to four concurrent runs. Give each task a separate scope, such as the search API and the search interface.
+2. The last step depends on all the independent tasks. Edit the steps and prerequisites, check the team's role assignments and select **Request plan**. Check the Lead's proposed dependencies before approving the plan. Available resources, connection limits and pending decisions can reduce concurrency.
+3. Open **Orchestration** in the mission. Select a title to inspect activity or a prerequisite or downstream task to jump to its card. Send instructions from the task composer or open individual agents in separate tabs.
+4. On a running card, select **View logs and progress** to inspect output or **Manage run** to stop the run. On a failed card, select **View retry and recovery options** to see available actions. Use **Open decision** to respond to a pending question. Check the combined result for verification and acceptance.
+5. To monitor multiple missions, select **Mission overview** at the top of the board. Select a mission card and open **Orchestration** in its tab to manage its runs.
+
+## Draft a mission with AI
+
+1. Enter a goal, select **Expand with AI**, check the Auto Input model and endpoint, then choose **Draft with AI**. You can also enter tasks manually without a connection.
+2. Compare the proposal with **View current draft**. Enter more instructions and choose **Revise draft** to refine the latest proposal. Your original inputs stay intact until you choose **Apply**.
+3. Choose **Keep original** for sections you want to preserve. Deselect individual tasks or conditions to omit them. Excluding prerequisites drops dependent tasks. Selecting a dependent task restores its prerequisites. Check the final numbering and conditions under **Preview selected result**. Revisions use your selection.
+4. Use **Undo apply** before editing the goal, tasks or conditions to restore the original inputs and selections. Four or more tasks open in compact view. Select a task to edit it.
+5. Edit, reorder or add tasks and choose prerequisites. **Split** prepares a request to break down a task. Existing conditions with verification commands stay linked. New conditions use human review. **My templates** saves the goal, tasks and condition text on this device. Avoid saving sensitive information.
+6. The Lead uses the tasks and prerequisites as guidance for the execution plan. Choose **Review first** to approve the plan yourself. During execution select **+ Add task** in the conversation, complete the request and send it. Original acceptance conditions and permissions stay in force.
+
+Each draft or revision sends the goal, steps, conditions, instructions and any previous proposal to the Auto Input model. Optionally include up to 64 non-hidden top-level names from the selected commit. File contents are excluded. Calls share the hourly summary quota and can incur model fees. **Cancel request** or close the creation panel to stop the request and keep your edits. The provider may still charge for a submitted request. Apply any recommended settings manually.
 
 ## What a mission does and when to use one
 
@@ -34,6 +53,7 @@ A pane running an agent has **Hand this repository to an AI team…** in its ⋯
 
 Each mission opens in its own tab. The left side is the **Lead conversation** (your goal, the adopted plan, progress reports) with **Message the whole mission** below. The upper right is the **Tasks** list; the lower right shows either **Run detail** or **Result**. Narrow windows switch between **Conversation / Tasks / Result**.
 
+- **Quick controls** — The ☰ badge counts running and paused missions. Pause or resume a mission in the list or its header. Active runs finish when paused. To end the mission and stop its runs, choose **Stop** in the header and confirm.
 - **Header**: title, state and phase, active time (used / limit). **Mission controls ▾** has **Pause new runs**, **Resume**, **Stop mission**, **Limits for this mission…**, and **Change the team…**. While pausing or stopping, it shows how many runs are waiting for stop confirmation and **Open the first run**.
 - **Decision banner**: `Decision needed N: …` with **Open**. The decision panel shows a one-line situation, the material to decide on (proposed tasks, file changes, conflicting files, affected tasks), option buttons with what each one does, and **Details**. After you answer, it moves to the next open decision and briefly shows “Answer saved”. Decisions never force a tab switch.
 - **Awaiting acceptance**: when the phase changes to awaiting acceptance, the lower right switches to Result once (the Result tab on narrow windows). After that your choice is kept. The dot next to Result means acceptance is pending.
@@ -85,7 +105,7 @@ The copy folders (workspaces) made for tasks are not deleted automatically when 
 
 | What you see | What to do | Details |
 | --- | --- | --- |
-| **Create and start** disabled, “Verified automatic execution support is missing for …” | Create a team with Quick setup or run **Check installation** in settings | [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) |
+| **Start task** disabled, “Verified automatic execution support is missing for …” | Create a team with Quick setup or run **Check installation** in settings | [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) |
 | “Pending Git changes exist” / “The repository has uncommitted changes” | Tick the include box, or commit or stash, then start again | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |
 | “The repository has no commits” | Create the first commit and retry | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |
 | “The repository HEAD changed after the mission was created” | **Recreate from the current HEAD** | [Start a mission](USER_GUIDE_DETAILS.md#start-a-mission) |

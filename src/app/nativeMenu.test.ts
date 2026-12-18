@@ -17,6 +17,7 @@ import { usePreferences } from "../store/preferences";
 import { useWorkbenchStore, type PaneMeta } from "../store/workbenchStore";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import type { EchoKeyEvent } from "./menuKeyEcho";
+import * as menuModel from "./nativeMenuModel";
 import {
   ABOUT_MENU_ITEM_ID,
   createNativeMenu,
@@ -606,6 +607,61 @@ describe("native menu bar", () => {
     expect(menu.ids("iyagi-menu-shells")).toEqual(["iyagi-shell:zsh", "iyagi-shell:fish"]);
     expect(menu.find("iyagi-menu-shells")?.items.every((node) => !node.closed)).toBe(true);
     expect(oldZsh?.closed).toBe(true);
+  });
+
+  it("skips menu snapshots for remote resource samples but still reflects menu changes", async () => {
+    focusOnePane();
+    const menu = setup();
+    await menu.nativeMenu.flush();
+    const snapshot = vi.spyOn(menuModel, "nativeMenuSnapshot");
+    const { setRemoteHostSample } = useWorkbenchStore.getState();
+    const memory = { value: "1024", source: "host", quality: "measured", reason: null } as const;
+    try {
+      for (let i = 0; i < 100; i++) {
+        setRemoteHostSample("remote", {
+          monotonic_ms: i * 1000, logical_cpu_count: 8, cpu_pressure: "NORMAL", pressure: "NORMAL",
+          cpu_cores_used: { ...memory, value: i % 8 }, physical_total_bytes: memory,
+          physical_available_bytes: memory, swap_used_bytes: memory, disks: [], interfaces: [],
+        });
+        useWorkbenchStore.getState().applyUsage([], "remote");
+        await menu.nativeMenu.flush();
+      }
+      expect(snapshot).toHaveBeenCalledTimes(0);
+      expect(menu.find("iyagi-broadcast")?.checked).toBe(false);
+      useWorkbenchStore.setState({ broadcastInput: true });
+      await menu.nativeMenu.flush();
+      expect(menu.find("iyagi-broadcast")?.checked).toBe(true);
+    } finally {
+      snapshot.mockRestore();
+      menu.stop();
+      setRemoteHostSample("remote", null);
+    }
+  });
+
+  it("skips full menu snapshots on repeated input until selection or zoom changes", async () => {
+    focusOnePane();
+    const menu = setup();
+    await menu.nativeMenu.flush();
+    const snapshot = vi.spyOn(menuModel, "nativeMenuSnapshot");
+    try {
+      for (let i = 0; i < 100; i++) {
+        menu.settle();
+        await menu.nativeMenu.flush();
+      }
+      expect(snapshot).toHaveBeenCalledTimes(0);
+      menu.controller.paneHasSelection.mockReturnValue(true);
+      menu.settle();
+      await menu.nativeMenu.flush();
+      expect(menu.find("iyagi-copy-selection")?.enabled).toBe(true);
+      menu.controller.paneFontSize.mockReturnValue(MAX_FONT_SIZE);
+      menu.settle();
+      await menu.nativeMenu.flush();
+      expect(menu.find("iyagi-zoom-in")?.enabled).toBe(false);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+    } finally {
+      snapshot.mockRestore();
+      menu.stop();
+    }
   });
 
   it("re-reads terminal state that is not in the store once input settles", async () => {

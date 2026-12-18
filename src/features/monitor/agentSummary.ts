@@ -6,6 +6,7 @@
  */
 
 import type { PaneMeta } from "../../store/workbenchStore";
+import { activitySessionKey } from "../terminal/activity";
 import { agentDisplayId, agentDisplayName, resolveAgentActivity } from "../terminal/agentNames";
 
 /** 표시 순서. 모르는 에이전트는 이 뒤에 이름순으로 붙는다. */
@@ -26,7 +27,7 @@ export interface AgentSummary {
 }
 
 export function summarizeAgents(
-  panes: Iterable<Pick<PaneMeta, "phase" | "agent" | "sessionId" | "mcodeActivity">>,
+  panes: Iterable<Pick<PaneMeta, "phase" | "agent" | "sessionId" | "hostId" | "mcodeActivity">>,
   activeSessions: ReadonlySet<string>,
 ): AgentSummary {
   const kinds = new Map<string, AgentKindCount>();
@@ -43,7 +44,7 @@ export function summarizeAgents(
     total += 1;
     const activity = resolveAgentActivity(
       pane.agent,
-      typeof pane.sessionId === "string" && activeSessions.has(pane.sessionId),
+      typeof pane.sessionId === "string" && activeSessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
       pane.mcodeActivity ?? null,
     );
     if (activity === "working") working += 1;

@@ -11,6 +11,13 @@ describe("USD cap conversion",()=>{
   it("rejects malformed, non-positive, overly precise, or overflowing values",()=>{
     for(const input of ["NaN","Infinity","-1","0","1e3","0.0000001","9223372036854.775808"]){expect(()=>dollarsToMicros(input)).toThrow();}
   });
+  it("accepts sub-dollar caps without a leading zero and preserves microdollar precision",()=>{
+    expect(dollarsToMicros(".50")).toBe("500000");
+    expect(dollarsToMicros(" $ .000001 ")).toBe("1");
+    for(const input of [".","$.",".0","-.50",".0000001","..50"]){
+      expect(()=>dollarsToMicros(input)).toThrow("invalid_cost");
+    }
+  });
   it("accepts the dollar sign people type for a USD field",()=>{
     // 라벨이 USD라 $5로 쓰면 "양수 USD 금액이어야 한다"며 거절됐다.
     expect(dollarsToMicros("$5")).toBe("5000000");

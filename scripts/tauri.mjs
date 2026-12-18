@@ -35,6 +35,16 @@ const command = args[0];
 const env = { ...process.env };
 const injected = [];
 
+// 기본 데몬 준비 단계와 호출자가 뒤에 넘기는 --config 재정의를 유지한다.
+if (command === "build" || command === "dev") {
+  const key = command === "build" ? "beforeBuildCommand" : "beforeDevCommand";
+  const { build } = JSON.parse(readFileSync(join(repoRoot, "src-tauri", "tauri.conf.json"), "utf8"));
+  const hook = build[key];
+  if (typeof hook === "string" && hook.endsWith(`npm run ${command}:frontend`)) {
+    injected.push("--config", JSON.stringify({ build: { [key]: hook + " -- --config scripts/vite.webgl.config.mjs" } }));
+  }
+}
+
 const identity = command === "dev" || command === "build" ? localSigningIdentity() : null;
 const devApp = command === "dev" && process.platform === "darwin" ? devAppIdentity() : null;
 // dev 앱 이름은 이 스크립트가 `dev`에서만 runner에 넘긴다. dev로 띄운 IYAGI 터미널 안의

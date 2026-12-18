@@ -1,6 +1,60 @@
 import { expect, test } from "@playwright/test";
 import { prepare, seedAndOpen } from "../mission-ui/helpers";
 
+test("종료 확인 요청 중에는 대화상자에 초점을 두고 실패 후 취소하면 호출 위치로 돌아간다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live] .xterm-helper-textarea:focus")).toHaveCount(1);
+  const opener = page.getByRole("tab", { selected: true });
+  await opener.focus();
+  await page.evaluate(async () => {
+    const { SessionController } = await import("/src/features/terminal/sessionController.ts");
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    // 종료 요청만 보류하고, 실패 시처럼 대화상자를 열어 둔 채 완료한다.
+    SessionController.prototype.confirmQuit = () => new Promise<void>(resolve => {
+      window.addEventListener("finish-test-quit", () => resolve(), { once: true });
+    });
+    useWorkbenchStore.getState().openModal({ kind: "quit", sessions: 1 });
+  });
+  const dialog = page.getByRole("dialog");
+  const cancel = dialog.locator(".quit-cancel");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(cancel).toBeDisabled();
+  await expect(dialog).toBeFocused({ timeout: 1000 });
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-test-quit")));
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
+test("탭 탐색 중 종료 확인을 취소하면 같은 탭에서 키보드 탐색을 이어간다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live] .xterm-helper-textarea:focus")).toHaveCount(1);
+  const tab = page.getByRole("tab", { selected: true });
+  await tab.focus();
+  await page.evaluate(async () => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    useWorkbenchStore.getState().openModal({ kind: "quit", sessions: 1 });
+  });
+  const dialog = page.getByRole("dialog");
+  const cancel = dialog.locator(".quit-cancel");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.locator(".quit-choice").first()).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(tab).toBeFocused({ timeout: 1500 });
+  await page.keyboard.press("Tab");
+  await expect(tab.locator(".tab-close")).toBeFocused();
+});
+
 test("탭에서 연 명령 팔레트는 Tab을 가두고 Escape 후 호출한 탭에 초점을 유지한다", async ({ page }) => {
   await prepare(page);
   await expect(page.locator(".pane-body[data-phase=live]")).toBeVisible();
@@ -36,7 +90,7 @@ test("탭에서 연 명령 팔레트는 Tab을 가두고 Escape 후 호출한 �
 
 test("탭에서 단축키로 연 터미널 검색은 Tab을 순환하고 Escape 후 호출한 탭에 초점을 유지한다", async ({ page }) => {
   await prepare(page);
-  const terminal = page.locator(".pane-body[data-phase=live]").getByRole("textbox", { name: "Terminal input" });
+  const terminal = page.locator(".pane-body[data-phase=live]").getByRole("textbox", { name: "터미널 입력", exact: true });
   await expect(terminal).toBeFocused();
   const mac = await page.evaluate(async () => {
     const path = "/src/features/terminal/shortcuts.ts";
@@ -52,6 +106,19 @@ test("탭에서 단축키로 연 터미널 검색은 Tab을 순환하고 Escape 
   await expect(dialog.getByRole("checkbox", { name: "정규식" })).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(input).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("radio", { checked: true })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("checkbox").first()).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.getByRole("radio", { checked: true })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  const journal = dialog.getByRole("radio").last();
+  await expect(journal).toBeChecked();
+  await page.keyboard.press("Tab");
+  await expect(input).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(journal).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   // 닫은 직후뿐 아니라 터미널 초점 복원 콜백이 실행된 뒤에도 탭에 남아야 한다.
@@ -62,6 +129,35 @@ test("탭에서 단축키로 연 터미널 검색은 Tab을 순환하고 Escape 
   await expect(input).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(terminal).toBeFocused();
+});
+
+test("일괄 재개 확인 중 글자를 확대하면 스크롤이 생긴 목록에 Shift+Tab으로 진입한다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live]")).toBeVisible();
+  await page.evaluate(async () => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    const workloadIds = Array.from({ length: 10 }, (_, i) => "task-" + i);
+    useWorkbenchStore.getState().openModal({ kind: "resume-agents", workloadIds });
+  });
+  const dialog = page.getByRole("dialog");
+  const list = dialog.getByRole("list");
+  const cancel = dialog.getByRole("button", { name: "취소", exact: true });
+  await expect(cancel).toBeFocused();
+  await expect(list).toHaveJSProperty("tabIndex", -1);
+  const zoom = await page.addStyleTag({ content: ".resume-agents-list li { font-size: 24px; }" });
+  const last = list.getByRole("listitem").last();
+  await expect(last).not.toBeInViewport();
+  await expect(list).toHaveJSProperty("tabIndex", 0);
+  await page.keyboard.press("Shift+Tab");
+  await expect(list).toBeFocused({ timeout: 1500 });
+  await page.keyboard.press("End");
+  await expect(last).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
+  await expect(cancel).toBeFocused();
+  await zoom.evaluate(el => el.remove());
+  await expect(list).toHaveJSProperty("tabIndex", -1);
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.getByRole("button", { name: "재개", exact: true })).toBeFocused();
 });
 
 test("keyboard users can inspect the last item before confirming a long bulk resume list", async ({ page }) => {
@@ -230,7 +326,7 @@ test("좁은 창의 AI 작업 목록에서 Esc로 검색어만 지우고 선택�
   const dialog = page.getByRole("dialog", { name: "AI 작업 목록" });
   const search = dialog.getByRole("searchbox");
   const active = dialog.getByRole("button", { name: /^진행 중/ });
-  const result = dialog.getByRole("button", { name: /배포 준비/ });
+  const result = dialog.getByRole("button", { name: /^배포 준비/ });
   await expect(search).toBeFocused();
   const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
   for (let i = 0; i < 4; i++) await page.keyboard.press(tab);
@@ -242,7 +338,7 @@ test("좁은 창의 AI 작업 목록에서 Esc로 검색어만 지우고 선택�
   for (let i = 0; i < 4; i++) await page.keyboard.press(`Shift+${tab}`);
   await expect(search).toBeFocused();
   await page.keyboard.type("missing");
-  await expect(dialog.getByRole("status")).toHaveText("조건에 맞는 AI 작업이 없습니다.");
+  await expect(dialog.getByRole("status")).toHaveText("진행 중 · missing · 조건에 맞는 AI 작업이 없습니다.");
 
   await page.keyboard.down("Escape");
   await expect(search).toHaveValue("");
@@ -257,6 +353,31 @@ test("좁은 창의 AI 작업 목록에서 Esc로 검색어만 지우고 선택�
   await expect(search).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+});
+
+test("네이티브 메뉴에서 AI 작업 목록을 열고 Escape로 닫으면 원래 탭에서 탐색을 이어간다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator(".pane-body[data-phase=live] .xterm-helper-textarea:focus")).toHaveCount(1);
+  await page.getByTestId("new-tab-button").click();
+  await expect(page.locator(".empty-actions .primary")).toBeFocused();
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  await tabs.last().focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(tabs.first()).toBeFocused();
+  await page.evaluate(async () => {
+    const path = "/src/app/nativeMenuCommands.ts";
+    const { runNativeMenuCommand } = await import(path);
+    runNativeMenuCommand({ kind: "command", command: "mission-list" }, {});
+  });
+  const dialog = page.getByRole("dialog", { name: "AI 작업 목록" });
+  await expect(dialog.getByRole("searchbox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(tabs.first()).toBeFocused({ timeout: 1500 });
+  await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.last()).toBeFocused();
 });
 
 test("AI 작업 작성 중 목록을 키보드로 닫으면 목록을 연 단추로 초점이 돌아온다", async ({ page }) => {

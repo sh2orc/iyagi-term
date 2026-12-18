@@ -82,6 +82,8 @@ it("retains large snapshot and clear sequences through storage and reconnect", a
     expect(await store.load("session")).toEqual(snapshot);
     saveClearMark("session", "9007199254740993");
     expect(maxSequence("9007199254740992", loadClearMark("session")!)).toBe("9007199254740993");
+    // A lagging view clears an older record before this session reconnects.
+    saveClearMark("session", "9007199254740992");
     const pipeline = new SessionPipeline({
       client, terminal, sessionId: "session", viewId: "view", uuid: () => "id",
       clearAfterSeq: loadClearMark("session"), clearTerminal: clear,

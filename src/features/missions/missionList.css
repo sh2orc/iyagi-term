@@ -10,9 +10,23 @@
 
 .mission-list-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.mission-list-sort {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  max-width: 100%;
+}
+
+.mission-list-sort select {
+  min-width: 0;
+  min-height: 32px;
 }
 
 .mission-list-header h2 {
@@ -27,6 +41,8 @@
 }
 
 .mission-list-filter {
+  /* 키보드 이동으로 대화상자가 스크롤될 때 바깥쪽 초점 링까지 보인다. */
+  scroll-margin-block: 4px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -81,16 +97,17 @@
   list-style: none;
   margin: 0;
   padding: 0;
+}
+
+/* 행의 hidden 변경마다 뒤쪽 형제를 검사하지 않도록 묶음 간격도 부모가 맡는다. */
+.mission-list-section > [role="list"],
+.mission-list-rows:not([hidden]) {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.mission-list-rows:not([hidden]) ~ .mission-list-rows:not([hidden]) {
-  margin-top: 4px;
-}
-
-.mission-list-row {
+.mission-list-row:not([hidden]) {
   /* 화면 밖에서는 기본 두 줄 높이를 쓰고, 표시된 뒤에는 줄바꿈을 포함한 실측 높이를 기억한다. */
   content-visibility: auto;
   contain-intrinsic-block-size: auto 45px;
@@ -102,13 +119,23 @@
 }
 
 /* 꽉 찬 묶음만 한 번에 레이아웃한다. 25행 × (45px + 테두리 2px) + 간격 24개 × 4px. */
-.mission-list-rows:has(> li:nth-child(25):last-child) {
+/* 수천 행을 담는 div에서는 각 행의 스타일 계산마다 :has()로 형제를 훑지 않는다. */
+ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 1271px;
 }
 
-.mission-list-rows:has(> li:nth-child(25):last-child) > .mission-list-row {
+.mission-list-body[data-preview] .mission-list-row:nth-child(-n+25),
+ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission-list-row {
   content-visibility: visible;
+}
+
+/* 큰 화면에서는 첫 두 묶음이 바로 배치되므로 임시 높이로 먼저 레이아웃하는 단계를 건너뛴다. */
+@media (min-height: 900px) {
+  .mission-list-section:first-of-type > [role="list"] > ul.mission-list-rows:nth-of-type(-n+2):has(> li:nth-child(25):last-child) {
+    content-visibility: visible;
+    contain: layout style paint;
+  }
 }
 
 .mission-list-row.group-decision {
@@ -141,6 +168,11 @@
   background: var(--bg-elevated);
 }
 
+.mission-list-open:focus-visible {
+  /* 행의 content-visibility가 바깥쪽 초점 링을 자르므로 안쪽에 그린다. */
+  outline-offset: -2px;
+}
+
 .mission-list-title {
   max-width: 100%;
   overflow: hidden;
@@ -151,6 +183,7 @@
 
 .mission-list-meta {
   display: flex;
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 10px;
@@ -220,4 +253,115 @@
 
 .mission-list-none {
   margin: 8px 0;
+}
+
+.mission-list-toggle {
+  flex-shrink: 0;
+  font-size: 12px;
+  min-height: 30px;
+  max-width: 42%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px), (max-height: 480px) {
+  /* 키보드만으로도 마우스를 올리지 않고 제목 끝까지 구분한다. */
+  .mission-list-row .mission-list-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 480px) {
+  /* 상태와 갱신 시각이 두 줄로 나뉘어도 실측 뒤 초점 행이 화면 밖으로 밀리지 않게 한다. */
+  .mission-list-row:not([hidden]) { contain-intrinsic-block-size: auto 64px; }
+  .mission-list-sort select { min-height: 44px; }
+  .mission-list-dialog .mission-error-actions button { min-height: 24px; }
+  .mission-list-dialog .mission-error-detail summary { line-height: 24px; }
+}
+
+@media (max-width: 480px), (max-height: 480px) and (pointer: coarse) {
+  .mission-list-header button,
+  .mission-list-reset,
+  .mission-list-dialog > .modal-actions button,
+  .mission-list-filter { min-height: 24px; }
+  .mission-list-unarchive { min-height: 44px; }
+  /* 일시정지 후에도 같은 지점에서 재개하도록 두 상태에 같은 폭을 할당한다. */
+  .mission-list-toggle { width: 9.25em; min-height: 44px; }
+}
+
+.mission-batch {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.mission-batch ol { max-height: 24vh; overflow: auto; margin: 8px 0; padding-left: 26px; }
+.mission-batch ol:has(input) { list-style: none; padding-left: 0; }
+.mission-batch li { padding: 4px 0; }
+.mission-batch label { display: block; cursor: pointer; }
+.mission-batch select { margin-right: 8px; }
+.mission-batch [role="alert"] { color: var(--danger); }
+
+.mission-fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 8px;
+}
+
+.mission-fleet-grid .mission-list-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mission-fleet-grid .mission-list-open {
+  padding: 10px;
+  gap: 5px;
+  border: 1px solid color-mix(in srgb, var(--fg-muted) 75%, var(--border));
+  border-radius: 8px;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mission-fleet-state[data-attention] {
+  --status-color: var(--warn);
+  color: var(--status-color);
+  background: color-mix(in srgb, var(--status-color) 10%, transparent);
+  border-inline-start: 3px solid currentColor;
+  border-radius: 3px;
+  padding: 3px 6px;
+  font-weight: 600;
+}
+
+.mission-fleet-state[data-attention="failed"] {
+  --status-color: var(--danger);
+}
+
+.mission-fleet-lanes {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  width: 100%;
+  gap: 4px;
+}
+
+.mission-fleet-output {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: monospace;
+}
+
+.mission-fleet-link {
+  margin-top: auto;
+  color: var(--accent);
+}
+
+.mission-fleet-pages {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
 }

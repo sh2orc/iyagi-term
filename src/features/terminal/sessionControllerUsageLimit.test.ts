@@ -3,7 +3,7 @@
  * 개입 알림의 대상 터미널 판정 — Enter는 보내지 않고 그 pane으로 데려가 알린다.
  */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { SessionController } from "./sessionController";
@@ -106,6 +106,17 @@ describe("focusAgentToResume", () => {
     expect(useWorkbenchStore.getState().toast).toBe(t("notifications.quotaStale.pressEnter"));
   });
 
+  it.each(["exited", "failed"] as const)("%s 상태로 세션 ID만 남으면 초점을 유지하고 Enter를 안내하지 않는다", (phase) => {
+    const { controller, sent } = setup({
+      "leaf-1": pane("leaf-1", "view-1"),
+      "leaf-2": { ...pane("leaf-2", "view-2", claudeAgent("cs-2")), phase },
+    });
+    expect(controller.focusAgentToResume("pty-leaf-2")).toBe(false);
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-1");
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+    expect(sent["view-2"]).toEqual([]);
+  });
+
   it("pane이 없으면 false", () => {
     const { controller, sent } = setup({
       "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo"),
@@ -201,6 +212,19 @@ describe("저널 저장 실패 알림", () => {
     pty_session_id: "pty-leaf-1",
   };
 
+  it("같은 세션 ID가 로컬에도 있으면 이동 대상에 원격 호스트를 유지한다", () => {
+    const { controller } = setup({
+      "leaf-1": pane("leaf-1", "view-1"),
+      remote: { ...pane("remote", "view-2"), hostId: "remote", sessionId: failure.pty_session_id! },
+    });
+    controller.handleEvent({ kind: "intervention.reported", payload: failure }, "remote");
+    expect(useNotificationStore.getState().items[0]).toMatchObject({
+      id: failure.report_id,
+      sessionId: failure.pty_session_id,
+      hostId: "remote",
+    });
+  });
+
   it("이벤트로 오면 언어별 제목·설명(사유 포함)으로 알림 센터에 넣고 그 터미널로 연결한다", () => {
     const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
     controller.handleEvent({ kind: "intervention.reported", payload: failure });
@@ -211,6 +235,34 @@ describe("저널 저장 실패 알림", () => {
     expect(item.sessionId).toBe("pty-leaf-1");
     expect(item.notificationType).toBe("journal_flush_failed");
     expect(item.acknowledged).toBe(false);
+  });
+
+  it("저장된 알림 응답이 지연돼도 시작 복원을 마치고 늦게 온 알림을 반영한다", async () => {
+    vi.useFakeTimers();
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const { controller } = setup({}, client);
+    let finish!: (notices: InterventionNotice[]) => void;
+    const history = new Promise<InterventionNotice[]>(resolve => { finish = resolve; });
+    const list = vi.spyOn(client, "interventionList").mockReturnValue(history);
+    try {
+      const ready = vi.fn();
+      controller.start();
+      void controller.restoreWorkspace().then(ready);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(list).toHaveBeenCalledOnce();
+      expect(ready).toHaveBeenCalledOnce();
+      expect(useNotificationStore.getState().items).toHaveLength(0);
+
+      finish([failure]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useNotificationStore.getState().items).toMatchObject([
+        { id: failure.report_id, acknowledged: true },
+      ]);
+    } finally {
+      controller.dispose();
+      client.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("저장된 알림 100개가 늦게 도착해도 조회 중 받은 미읽음 알림을 맨 앞에 남긴다", async () => {

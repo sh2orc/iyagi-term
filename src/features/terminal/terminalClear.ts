@@ -16,12 +16,17 @@ interface BufferInternals {
   clearAllMarkers?(): void;
   clear?(): void;
   fillViewportRows?(): void;
+  lines?: { length: number; set(index: number, line: unknown): void };
+  getBlankLine?(): unknown;
+  y?: number;
   ybase?: number;
   savedY?: number;
 }
 
 interface ClearableTerminal {
   clear?(): void;
+  clearSelection?(): void;
+  refresh?(start: number, end: number): void;
   buffer?: { active?: { type?: string } };
   _core?: { _bufferService?: { buffers?: { normal?: BufferInternals } } };
 }
@@ -29,11 +34,23 @@ interface ClearableTerminal {
 export function clearTerminalHistory(terminal: unknown): void {
   const term = terminal as ClearableTerminal | null | undefined;
   if (!term) return;
+  const normal = term._core?._bufferService?.buffers?.normal;
   if (term.buffer?.active?.type !== "alternate") {
+    // 지운 행의 선택 범위가 남아 새 출력까지 선택되지 않게 한다.
+    term.clearSelection?.();
+    // xterm의 clear()는 커서가 첫 줄이고 스크롤백이 없으면 바로 반환한다.
+    // 커서만 위로 옮긴 프로그램이 남긴 아래 행은 프롬프트와 모드를 유지하며 직접 비운다.
+    if (normal?.ybase === 0 && normal.y === 0 && normal.lines?.set && normal.getBlankLine && normal.lines.length > 1) {
+      normal.clearAllMarkers?.();
+      for (let row = 1; row < normal.lines.length; row++) {
+        normal.lines.set(row, normal.getBlankLine());
+      }
+      term.refresh?.(1, normal.lines.length - 1);
+      return;
+    }
     term.clear?.();
     return;
   }
-  const normal = term._core?._bufferService?.buffers?.normal;
   if (!normal?.clear || !normal.fillViewportRows) return;
   // xterm의 저장된 커서 행은 스크롤백을 포함한 절대 위치다. clear()는
   // ybase만 0으로 돌리므로 저장된 행도 화면 기준으로 옮겨야 한다.

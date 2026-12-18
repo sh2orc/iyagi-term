@@ -20,10 +20,11 @@ use super::capability_evidence;
 use super::installation::{Installation, ProbeFailure};
 
 /// Wire order of `RuntimeDetectResult.runtimes`.
-pub const RUNTIMES: [RuntimeKind; 3] = [
+pub const RUNTIMES: [RuntimeKind; 4] = [
     RuntimeKind::Codex,
     RuntimeKind::Claude,
     RuntimeKind::Opencode,
+    RuntimeKind::Gemini,
 ];
 
 /// Roles the one-click team setup assigns, in display order.
@@ -212,6 +213,7 @@ fn program_name(runtime: RuntimeKind) -> Option<&'static str> {
     Some(match runtime {
         RuntimeKind::Codex => "codex",
         RuntimeKind::Claude => "claude",
+        RuntimeKind::Gemini => "gemini",
         RuntimeKind::Opencode => "opencode",
         RuntimeKind::Fake => return None,
     })
@@ -237,7 +239,13 @@ pub fn search_dirs(runtime: RuntimeKind, env: &DetectionEnv) -> Vec<PathBuf> {
         match runtime {
             RuntimeKind::Claude => dirs.push(under(home, &[".claude", "local"])),
             RuntimeKind::Opencode => dirs.push(under(home, &[".opencode", "bin"])),
-            RuntimeKind::Codex | RuntimeKind::Fake => {}
+            RuntimeKind::Codex | RuntimeKind::Gemini | RuntimeKind::Fake => {}
+        }
+        // Match the terminal CLI scan when a GUI launch omits Node tools from PATH.
+        #[cfg(unix)]
+        {
+            dirs.extend([home.join("Library/pnpm"), home.join(".local/share/pnpm")]);
+            dirs.extend(term_integrations::system::node_manager_bin_dirs(home));
         }
     }
     if let Some(appdata) = env.appdata.as_deref() {
@@ -249,8 +257,7 @@ pub fn search_dirs(runtime: RuntimeKind, env: &DetectionEnv) -> Vec<PathBuf> {
 }
 
 /// Regular file (symlinks followed) that the platform would execute.
-#[cfg(not(windows))]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -385,7 +392,7 @@ pub fn login_hint(runtime: RuntimeKind, env: &DetectionEnv) -> LoginHint {
             .claude_global_config()
             .map_or(LoginHint::Unknown, |path| claude_login(&path)),
         // OpenCode uses stored connection references; presence proves nothing.
-        RuntimeKind::Opencode | RuntimeKind::Fake => LoginHint::Unknown,
+        RuntimeKind::Gemini | RuntimeKind::Opencode | RuntimeKind::Fake => LoginHint::Unknown,
     }
 }
 
@@ -421,6 +428,13 @@ pub fn configured_model_id(runtime: RuntimeKind, env: &DetectionEnv) -> Option<S
     match runtime {
         RuntimeKind::Codex => codex_configured_model(&env.codex_dir()?),
         RuntimeKind::Claude => claude_configured_model(&env.claude_dir()?),
+        RuntimeKind::Gemini => {
+            let path = env.home_dir()?.join(".gemini/settings.json");
+            let bytes = read_regular_file(&path, SETTINGS_READ_LIMIT)?;
+            let settings: serde_json::Value = json_object(&bytes)?;
+            clean_model_id(settings.pointer("/model/name")?.as_str()?)
+                .filter(|id| !id.starts_with('-'))
+        }
         RuntimeKind::Opencode | RuntimeKind::Fake => None,
     }
 }
@@ -529,6 +543,50 @@ mod tests {
             find_program(RuntimeKind::Codex, &env).as_deref(),
             system.to_str()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redetection_finds_pnpm_installs_outside_the_gui_path() {
+        for prefix in ["Library/pnpm", ".local/share/pnpm"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = env(dir.path());
+            let program = dir.path().join("home").join(prefix).join("codex");
+            assert_eq!(find_program(RuntimeKind::Codex, &env), None);
+            executable(&program);
+            assert_eq!(
+                find_program(RuntimeKind::Codex, &env).as_deref(),
+                program.to_str()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mission_detection_finds_node_manager_clis_outside_the_gui_path() {
+        for (prefix, bin) in [
+            (".nvm/versions/node", "bin"),
+            (".local/share/fnm/node-versions", "installation/bin"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = env(dir.path());
+            let root = dir.path().join("home").join(prefix);
+            for runtime in RUNTIMES {
+                let name = program_name(runtime).unwrap();
+                let newest = root.join("v22.1.0").join(bin).join(name);
+                executable(&root.join("v9.0.0").join(bin).join(name));
+                executable(&newest);
+                assert_eq!(find_program(runtime, &env).as_deref(), newest.to_str());
+                let preferred = dir.path().join("preferred").join(name);
+                executable(&preferred);
+                let mut explicit = env.clone();
+                explicit.path = Some(preferred.parent().unwrap().as_os_str().to_owned());
+                assert_eq!(
+                    find_program(runtime, &explicit).as_deref(),
+                    preferred.to_str()
+                );
+            }
+        }
     }
 
     #[test]

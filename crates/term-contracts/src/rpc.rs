@@ -377,11 +377,14 @@ pub mod methods {
     pub const AUTOMATION_AI_GET: &str = "automation.ai.get";
     pub const AUTOMATION_AI_SET: &str = "automation.ai.set";
     pub const AUTOMATION_AI_CLEAR: &str = "automation.ai.clear";
+    pub const AUTOMATION_AI_OUTLINE: &str = "automation.ai.outline";
+    pub const AUTOMATION_AI_OUTLINE_CANCEL: &str = "automation.ai.outline_cancel";
     pub const AUTOMATION_AI_TEST: &str = "automation.ai.test";
     pub const AUTOMATION_AI_MODELS: &str = "automation.ai.models";
     pub const SUMMARY_LIST: &str = "summary.list";
     pub const SUMMARY_SET: &str = "summary.set";
     pub const SUMMARY_RUN_NOW: &str = "summary.run_now";
+    pub const SUMMARY_CANCEL: &str = "summary.cancel";
     /// Guarded draft submission: written only if no output came after the review.
     pub const SUMMARY_DRAFT_SEND: &str = "summary.draft_send";
     pub const SUMMARY_CONFIG_GET: &str = "summary.config_get";

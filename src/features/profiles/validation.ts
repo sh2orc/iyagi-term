@@ -240,7 +240,7 @@ export function validateEnvEntries(entries: readonly ProfileEnvEntry[]): EnvVali
     }
     const hasValue = entry.value !== null && entry.value !== "";
     const hasSecret = entry.secretRef !== null && entry.secretRef.trim() !== "";
-    if (!hasValue && !hasSecret) {
+    if ((!hasValue && !hasSecret) || (entry.value !== null && entry.secretRef !== null)) {
       issues.push({ index, key, field: entry.secretRef === null ? "value" : "secretRef", message: t("profile.error.envValueRequired") });
     }
     if (entry.value !== null && entry.value.includes("\0")) {

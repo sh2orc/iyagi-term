@@ -139,10 +139,13 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
                 .flatten()
                 .max()
                 .is_none_or(|at| at < t.attached_at);
-            let since = match unanswered {
-                Some(ended) => ended,
-                None if untouched && s.agent_idle => t.attached_at,
-                None => return Due::NotYet(None),
+            // 이미 대기 중이면 이전 차례의 종료 기록과 무관하게 감시 시작부터 기다린다.
+            let since = if untouched && s.agent_idle {
+                t.attached_at
+            } else if let Some(ended) = unanswered {
+                ended
+            } else {
+                return Due::NotYet(None);
             };
             let at = since.max(s.last_output.unwrap_or(0)) + OUTPUT_SETTLE_MS;
             if now >= at {
@@ -469,6 +472,24 @@ mod tests {
         t.fail_streak = 0;
         t.last_fired = Some(10_500);
         assert_eq!(throttle(&t, 11_000), None);
+    }
+
+    #[test]
+    fn resumed_idle_agent_waits_for_settle_even_with_an_old_turn_end() {
+        let trigger = AutomationTrigger::AgentDone;
+        let target = clock(50_000);
+        let session = SessionClock {
+            agent_idle: true,
+            turn_started: Some(1_000),
+            turn_ended: Some(10_000),
+            last_output: Some(10_200),
+            ..SessionClock::default()
+        };
+        assert_eq!(
+            due(&trigger, &target, &session, 50_000),
+            Due::NotYet(Some(51_500))
+        );
+        assert_eq!(due(&trigger, &target, &session, 51_500), Due::Now);
     }
 
     #[test]

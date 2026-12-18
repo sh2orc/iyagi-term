@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient, DaemonEvent, DaemonEventListener } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
+import { resourceHistory } from "../monitor/graphRing";
 import type { GuardPolicy } from "../../generated/GuardPolicy";
 import type { HostSample } from "../../generated/HostSample";
 import type { Snapshot } from "../../generated/Snapshot";
@@ -236,6 +237,43 @@ afterEach(() => {
 });
 
 describe("resource.snapshot 표본", () => {
+  it("늦은 첫 조회가 끝나도 그래프에 이미 표시한 실시간 표본을 중복 기록하지 않는다", async () => {
+    const h = harness();
+    active = h.controller;
+    for (const value of [1, 2]) {
+      h.emit(sample(baseSnapshot.revision, [], {
+        monotonic_ms: baseSnapshot.host.monotonic_ms + value * 1000,
+        cpu_cores_used: { value, source: "sysinfo", quality: "measured", reason: null },
+      }));
+    }
+    const cpu = resourceHistory.rings.cpuCores;
+    expect(cpu.toArray().slice(-2)).toEqual([1, 2]);
+    await h.controller.restoreWorkspace();
+    expect(cpu.toArray().slice(-2)).toEqual([1, 2]);
+  });
+
+  it("작업 500건의 사용량이 그대로면 후속 표본마다 전체 작업 목록을 다시 읽지 않는다", () => {
+    const workloads = Array.from({ length: 500 }, (_, i) => workload({ workload_id: `w${i}`, session_id: `s${i}` }));
+    const usage = workloads.map(w => brief(w.workload_id, 1, "1024"));
+    useWorkbenchStore.setState({ workloads, panes: { "leaf-1": pane() } });
+    const { applyUsage } = useWorkbenchStore.getState();
+    expect(applyUsage(usage)).toBe(true);
+    let reads = 0;
+    const measured = new Proxy(useWorkbenchStore.getState().workloads, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    useWorkbenchStore.setState({ workloads: measured });
+    expect(applyUsage(usage)).toBe(false);
+    reads = 0;
+    for (let i = 0; i < 10; i++) expect(applyUsage(usage)).toBe(false);
+    expect(reads).toBe(0);
+    expect(applyUsage([brief("w1", 2, "2048")])).toBe(true);
+    expect(useWorkbenchStore.getState().panes["leaf-1"].usage).toEqual({ cpuCores: 2, residentBytes: 2048 });
+  });
+
   it("한 표본으로 바뀐 여러 pane과 작업 인덱스를 구독자에게 한 번에 알린다", () => {
     const h = harness({ start: false });
     active = h.controller;

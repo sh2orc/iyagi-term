@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="72" viewBox="0 0 480 72">
+  <defs>
+    <linearGradient id="dusk" x2="0" y2="1">
+      <stop stop-color="#4158a0"/><stop offset=".65" stop-color="#a58bc4"/><stop offset="1" stop-color="#ffc592"/>
+    </linearGradient>
+    <pattern id="lights" width="16" height="13" patternUnits="userSpaceOnUse">
+      <path fill="#ffdda8" d="M2 1h3v4H2z"/><path fill="#91aae4" d="M9 7h3v4H9z"/>
+    </pattern>
+    <g id="plant">
+      <path fill="#1c7669" d="M0 60Q-20 56-18 39Q-3 37 0 60M0 60Q2 36 16 40Q15 55 0 60"/>
+      <path fill="#59bd96" d="M1 59Q-12 29 1 24Q13 34 1 59M1 60Q10 43 21 51Q15 61 1 60"/>
+      <path fill="#f2bc91" d="M-10 58H10L8 72H-8Z"/><path fill="#ba7b6e" d="M2 58H10L8 72H2Z"/>
+    </g>
+    <path id="city" d="M0 72V54H22V42H37V30H53V46H82V33H95V22H110V43H127V51H162V38H186V57H231V41H261V52H285V32H318V47H347V38H365V14H379V51H398V36H423V51H452V54H480V72Z"/>
+  </defs>
+  <path fill="url(#dusk)" d="M0 0H480V72H0Z"/>
+  <circle cx="206" cy="27" r="12" fill="#ffebc8"/>
+  <path stroke="#e8eaff" stroke-width="2" d="M18 17h2m37 4h2m82-8h1m22 11h2m91-7h2m69 6h1m109-7h2"/>
+  <path fill="#6268a1" d="M0 61V30H16V46H60V36H132V27H152V49H180V35H199V58H240V28H275V44H341V28H353V43H396V21H411V44H453V30H480V61Z"/>
+  <use href="#city" fill="#343f70"/><use href="#city" fill="url(#lights)" opacity=".8"/>
+  <path stroke="#202c48" stroke-width="6" d="M0 3H480M80 0V72M160 0V72M320 0V72M400 0V72M0 69H480"/>
+  <path stroke="#293553" stroke-width="14" d="M0 0V72M240 0V72M480 0V72"/>
+  <use href="#plant" x="240"/>
+</svg>

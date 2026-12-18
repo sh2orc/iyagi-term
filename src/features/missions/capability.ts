@@ -92,16 +92,24 @@ export interface MissionEntryState {
   reasonKey: string | null;
 }
 
+// 시작 시 여러 진입점이 같은 프로토콜을 읽는다. 마지막 결과 하나만 공유한다.
+let lastEntry: { protocol: number | null | undefined; production: boolean; state: MissionEntryState } | undefined;
+
 /** 진입점 하나가 보일 모습(숨김·활성·사유)을 한 번에. */
 export function missionEntryState(
   protocol: number | null | undefined,
   production: boolean = PRODUCTION_BUILD,
 ): MissionEntryState {
+  if (lastEntry && lastEntry.protocol === protocol && lastEntry.production === production) {
+    return lastEntry.state;
+  }
   const availability = missionEntryAvailability(protocol);
-  return {
+  const state = Object.freeze({
     availability,
     hidden: missionEntryHidden(availability, production),
     enabled: availability === "ready",
     reasonKey: missionUnavailableReasonKey(availability),
-  };
+  });
+  lastEntry = { protocol, production, state };
+  return state;
 }

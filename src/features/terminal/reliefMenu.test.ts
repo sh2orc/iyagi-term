@@ -84,6 +84,14 @@ describe("reliefMenuItems", () => {
     expect(labels(pane({ sessionId: null, phase: "exited" }))).toEqual([]);
   });
 
+  it("종료 후 세션 ID가 남아 있어도 양보와 보호를 표시하지 않는다", () => {
+    useWorkbenchStore.setState({ panes: { "leaf-1": pane() } });
+    useWorkbenchStore.getState().panePhase("leaf-1", "exited");
+    const exited = useWorkbenchStore.getState().panes["leaf-1"];
+    expect(exited.sessionId).toBe("s1");
+    expect(labels(exited)).toEqual([]);
+  });
+
   it.each(["unsupported", "permission_required"] as const)("양보가 %s여도 보호는 사용할 수 있고, 양보에만 사유를 표시한다", (support) => {
     const reason = "위임 cgroup이 없어 되돌릴 수 없습니다";
     const controller = fakeController();

@@ -35,6 +35,7 @@ async function openTwoTabs(page: Page) {
 test("검색 결과가 한 탭만 남으면 Tab으로 검색 지우기에서 탭 선택 단추와 터미널까지 이동한다", async ({ page }) => {
   await openTwoTabs(page);
   await expect(page.getByRole("button", { name: /^이 탭 모두 · 작업/ })).toHaveCount(2);
+  await page.getByRole("button", { name: "모두 해제", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "탭, 터미널 이름, AI 또는 경로 검색" });
   await search.pressSequentially("backend");
   await expect(page.locator(".automation-picker-group")).toHaveCount(1);

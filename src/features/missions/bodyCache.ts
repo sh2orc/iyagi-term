@@ -98,6 +98,18 @@ export function bodyCacheStats(): { entries: number; bytes: number } {
   return { entries: cache.size, bytes: totalBytes };
 }
 
+export function cachedArtifactText(client: ArtifactReader, artifactId: string, mode: "peek" | "touch"): string | undefined {
+  if (!clientIds.has(client)) return undefined;
+  const key = cacheKey(client, artifactId);
+  const hit = cache.get(key);
+  if (hit && mode === "touch") {
+    // 접근 순서 갱신(LRU).
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit?.text;
+}
+
 /**
  * artifact 본문 전문을 읽는다(페이지네이션 합침). 캐시 히트면 read를
  * 생략한다. 읽기 실패는 호출부가 영역 오류로 표시할 수 있게 그대로
@@ -108,14 +120,9 @@ export async function readArtifactText(
   artifactId: string,
   byteLength: number,
 ): Promise<string> {
+  const hit = cachedArtifactText(client, artifactId, "touch");
+  if (hit !== undefined) return hit;
   const key = cacheKey(client, artifactId);
-  const hit = cache.get(key);
-  if (hit) {
-    // 접근 순서 갱신(LRU).
-    cache.delete(key);
-    cache.set(key, hit);
-    return hit.text;
-  }
   // 결정 배너와 패널이 같은 본문을 열면 마지막 페이지까지 한 번만 읽는다.
   const reads = pending;
   const existing = reads.get(key);

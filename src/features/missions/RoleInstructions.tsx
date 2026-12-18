@@ -53,19 +53,30 @@ export function RoleInstructions({ mission, currentRole }: { mission: Mission; c
       </dl>
       <InstructionBody key={JSON.stringify([active.role, active.artifact.id, active.artifact.sha256,
         active.artifact.bytes, active.artifact.media_type])} artifact={active.artifact} label={active.source_path}
-        onRetry={() => roleSelect.current?.focus()} />
+        focusRole={() => roleSelect.current?.focus()} />
     </dialog>}
   </>;
 }
 
-function InstructionBody({ artifact, label, onRetry }: { artifact: ArtifactRef; label: string; onRetry: () => void }) {
+function InstructionBody({ artifact, label, focusRole }: { artifact: ArtifactRef; label: string; focusRole: () => void }) {
   const { t } = useI18n();
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
   const [result, setResult] = useState<{ client: typeof client; text: string | null }>();
+  const previousClient = useRef(client);
+  const retry = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (previousClient.current === client) return;
+    // 같은 클라이언트가 다시 연결돼도 이전 결과를 새 요청의 결과로 표시하지 않는다.
+    setResult(undefined);
+    // 연결 해제 시 재시도 버튼은 사라지지 않고 비활성화될 수도 있다.
+    if (document.activeElement === document.body || (retry.current?.disabled && document.activeElement === retry.current)) focusRole();
+    previousClient.current = client;
+  }, [client, focusRole]);
   const [attempt, setAttempt] = useState(0);
   const { id, bytes, sha256, media_type } = artifact;
+  const tooLarge = Number(bytes) > defaults.max_role_instruction_bytes;
   useEffect(() => {
-    if (!client || media_type !== "text/markdown") return;
+    if (tooLarge || !client || media_type !== "text/markdown") return;
     const controller = new AbortController();
     const received = (text: string | null) => {
       if (!controller.signal.aborted) setResult({ client, text });
@@ -73,13 +84,16 @@ function InstructionBody({ artifact, label, onRetry }: { artifact: ArtifactRef; 
     void readVerifiedText(client, { id, bytes, sha256, media_type },
       defaults.max_role_instruction_bytes, controller.signal).then(received, () => received(null));
     return () => controller.abort();
-  }, [client, id, bytes, sha256, media_type, attempt]);
+  }, [client, id, bytes, sha256, media_type, attempt, tooLarge]);
 
+  if (tooLarge) {
+    return <div role="alert" className="mission-area-error">{t("missions.error.reason.roleInstructionInvalid")}</div>;
+  }
   if (!client || media_type !== "text/markdown" || (result?.client === client && result.text === null)) {
     return <div role="alert" className="mission-area-error">
       {t("missions.instructions.failed")}{" "}
-      <button type="button" disabled={!client || media_type !== "text/markdown"}
-        onClick={() => { onRetry(); setResult(undefined); setAttempt(n => n + 1); }}>{t("missions.error.action.retry")}</button>
+      <button ref={retry} type="button" disabled={!client || media_type !== "text/markdown"}
+        onClick={() => { focusRole(); setResult(undefined); setAttempt(n => n + 1); }}>{t("missions.error.action.retry")}</button>
     </div>;
   }
   if (result?.client !== client) return <p role="status">{t("missions.instructions.loading")}</p>;

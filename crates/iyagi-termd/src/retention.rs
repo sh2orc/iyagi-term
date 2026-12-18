@@ -81,6 +81,7 @@ pub fn run(state: Arc<DaemonState>) {
     // 종료 신호 수신기는 루프 밖에서 한 번만 만든다(재시작마다 새로 만든다).
     let shutdown = state.shutdown.subscribe();
     let mut notices = FailureNotices::default();
+    crate::terminal_project::expire_deleted(&state);
     std::thread::sleep(INITIAL_DELAY);
     while !*shutdown.borrow() {
         sweep(&state);
@@ -94,6 +95,9 @@ pub fn run(state: Arc<DaemonState>) {
                 return;
             }
             std::thread::sleep(Duration::from_secs(1));
+            if second.is_multiple_of(60) {
+                crate::terminal_project::expire_deleted(&state);
+            }
             let every = if pressure_stuck {
                 PRESSURE_STUCK_RECHECK
             } else {
@@ -225,7 +229,8 @@ fn prune_orchestration(state: &Arc<DaemonState>) {
 fn journal_disk_for_path<'a>(disks: &'a [DiskSample], target: &Path) -> Option<&'a DiskSample> {
     disks
         .iter()
-        .filter(|disk| target.starts_with(Path::new(&disk.mount)))
+        // An empty path is a prefix of every path, but identifies no volume.
+        .filter(|disk| !disk.mount.is_empty() && target.starts_with(Path::new(&disk.mount)))
         .max_by_key(|disk| disk.mount.len())
 }
 
@@ -1386,6 +1391,9 @@ mod tests {
         assert!(!journal_disk_eligible(&inconsistent, path, Some(0)));
         let duplicate = vec![disk("/data", 4 << 30), disk("/data", 4 << 30)];
         assert!(!journal_disk_eligible(&duplicate, path, Some(0)));
+        let disks = [disk("", 10 << 30), disk("/", 10 << 30)];
+        assert!(!journal_disk_eligible(&disks[..1], path, Some(0)));
+        assert!(journal_disk_eligible(&disks, path, Some(0)));
         assert!(!journal_disk_eligible(
             &valid[1..],
             Path::new("/other"),

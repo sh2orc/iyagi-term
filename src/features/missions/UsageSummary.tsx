@@ -1,10 +1,11 @@
+import { useMemo } from "react";
 import type { Run } from "../../generated/Run";
-import { useI18n } from "../../i18n";
+import { useI18n } from "./resultI18n";
 import { microsToDollars, summarizeUsage } from "./costs";
 
 export function UsageSummary({runs}: {runs: readonly Run[]}): JSX.Element {
   const { t, language } = useI18n();
-  const total = summarizeUsage(runs);
+  const total = useMemo(() => summarizeUsage(runs), [runs]);
   // 시스템 지역이 아니라 앱 언어로 묶는다 — 독일 지역의 영어 화면이 1.234.567로 보이지 않게(다른 숫자·날짜와 같다).
   const count = (n: bigint) => n.toLocaleString(language);
   const tokens = (known: bigint, unknown: number) => unknown

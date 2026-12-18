@@ -8,10 +8,9 @@
 
 /* ---- 연결·동기화(§10) ------------------------------------------------------ */
 
-/* 끊김: 읽기는 되게 두고 흐리게만 한다. 알림 줄은 또렷하게 남긴다. */
+/* 연결이 끊겨도 실행 기록의 글자 대비를 유지하고 채도만 낮춘다. */
 .mission-page.offline .mission-body,
 .mission-page.offline > .mission-decision-banner {
-  opacity: 0.6;
   filter: grayscale(0.35);
 }
 
@@ -123,10 +122,31 @@
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
+.mission-control-error .mission-error-detail pre {
+  max-height: 20vh;
+  overflow: auto;
+}
+
 .mission-limits-popover {
   width: min(380px, 90vw);
   max-height: 70vh;
   overflow-y: auto;
+}
+
+/* 저장소 확인 결과의 긴 경로도 저장 버튼과 같은 폭 안에서 읽을 수 있게 한다. */
+.mission-limits-popover > [role="status"] code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px), (max-height: 480px) {
+  .mission-page:not(.mission-agent-view) .mission-header-title h2 {
+    max-width: 100%;
+    -webkit-line-clamp: unset;
+  }
+
+  .mission-limits-popover .mission-limits-editor :is(input, select, button) {
+    min-height: 24px;
+  }
 }
 
 /* ---- 결과 확정 대기 표시(§9) ----------------------------------------------- */
@@ -256,15 +276,20 @@
   container-name: mission-team;
 }
 
-/* 좁은 목록(≤320px): 제목 첫 줄, 모델·상태 둘째 줄. */
-@container mission-team (max-width: 320px) {
+/* 좁은 목록에서는 긴 모델명이 제목과 상태를 밀어내지 않도록 줄을 나눈다. */
+@container mission-team (max-width: 400px) {
   .mission-team-row {
     flex-wrap: wrap;
     row-gap: 1px;
   }
 
   .mission-team-row .mission-task-title {
-    flex: 1 1 calc(100% - 20px);
+    flex: 1 1 calc(100% - var(--task-status-width) - 6px);
+  }
+
+  .mode-narrow .mission-team-row .mission-task-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .mission-team-row .mission-task-meta {
@@ -330,6 +355,8 @@
 }
 .mission-instructions {
   box-sizing: border-box;
+  /* 역방향 Tab 이동 시 고정 헤더 아래에 역할 선택 칸을 표시한다. */
+  scroll-padding-block-start: 4rem;
   width: min(660px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);
   overflow: auto;
@@ -453,8 +480,47 @@
 /* 확대 시 여러 줄이 된 헤더가 목록과 상세 본문을 밀어내면 페이지를 스크롤한다. */
 .mission-workspace.mode-narrow { overflow-y: auto; }
 .mission-workspace.mode-narrow .mission-workspace-body { min-height: 16em; }
+/* 낮은 화면에서도 상세 헤더와 생략 안내 아래에 로그를 읽을 공간을 남긴다. */
+.mission-workspace.mode-narrow .mission-workspace-body:has(.mission-activity) { min-height: 32em; }
 .mission-workspace.mode-narrow .mission-workspace-team {
   flex: 1 1 0;
   border-right: 0;
 }
 .mission-workspace.mode-narrow .mission-workspace-content { width: 100%; }
+.mission-workspace.mode-narrow .mission-detail-header { max-height: 60%; }
+/* 본문 자체의 안쪽 여백만 남겨 확대 시 빈 활동 안내가 잘리지 않게 한다. */
+.mission-workspace.mode-narrow .mission-detail-body [data-testid="activity-empty"] { margin-block: 0; }
+@media (max-height: 400px) {
+  .mission-workspace.mode-narrow .mission-detail-header { gap: 2px; }
+  .mission-workspace.mode-narrow .mission-detail-meta { row-gap: 4px; }
+}
+.mission-workspace.mode-narrow .mission-detail-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-workspace.mode-narrow .mission-workspace-nav button,
+.mission-workspace.mode-narrow .mission-instruct-toggle,
+.mission-workspace.mode-narrow .mission-workspace-toolbar button {
+  min-height: 24px;
+}
+
+.mission-header-actions .mission-quick-toggle,
+.mission-header-actions .mission-quick-stop {
+  min-height: 30px;
+  font-size: 12px;
+}
+.mission-header-actions .mission-quick-stop { color: var(--danger); }
+.mission-quick-wait { font-size: 12px; max-width: 12em; }
+.mission-header { flex-wrap: wrap; gap: 6px 12px; }
+.mission-header-title { flex: 1 1 260px; }
+.mission-header-repo { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mission-header-actions {
+  margin-left: auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.mission-composer-recipient [data-testid="lead-add-task"] {
+  margin-inline-start: 8px;
+  font-size: 12px;
+}

@@ -248,6 +248,36 @@ struct Verified {
     stats: StudySample,
 }
 
+#[test]
+fn capture_input_errors_identify_the_sample_without_disclosing_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-sample");
+    let trust = trust::Trust::load(SecretKey::generate().public().as_bytes()).unwrap();
+    for (role, option) in [
+        (Role::Reference, "--reference"),
+        (Role::Holdout, "--holdout"),
+    ] {
+        let missing = verified_input(&path, &trust, role).err().unwrap();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.to_string().contains(option));
+        std::fs::write(&path, b"{broken").unwrap();
+        let damaged = verified_input(&path, &trust, role).err().unwrap();
+        assert_eq!(damaged.kind(), io::ErrorKind::InvalidData);
+        assert!(damaged.to_string().contains(option));
+        assert!(!damaged.to_string().contains("private-sample"));
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+fn verified_input(path: &Path, trust: &trust::Trust, role: Role) -> io::Result<Verified> {
+    let option = match role {
+        Role::Reference => "--reference",
+        Role::Holdout => "--holdout",
+    };
+    verified(path, trust, role)
+        .map_err(|error| io::Error::new(error.kind(), format!("{option}: {error}")))
+}
+
 fn verified(path: &Path, trust: &trust::Trust, role: Role) -> io::Result<Verified> {
     let bytes = read(path, LIMIT)?;
     let signed: Signed = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
@@ -413,13 +443,13 @@ fn validate_inner(
         source,
         sample: reference,
         stats: left,
-    } = verified(reference, &trust, Role::Reference)?;
+    } = verified_input(reference, &trust, Role::Reference)?;
     let Verified {
         manifest: b,
         source: other,
         sample: holdout,
         stats: right,
-    } = verified(holdout, &trust, Role::Holdout)?;
+    } = verified_input(holdout, &trust, Role::Holdout)?;
     let coverage = if let (Some(x), Some(y)) = (&a.origin, &b.origin) {
         let sessions: BTreeSet<_> = x.sessions.iter().collect();
         if y.sessions.iter().any(|id| sessions.contains(id)) || x.signed_at_ms > b.start_ms {

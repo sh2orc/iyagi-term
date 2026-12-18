@@ -63,6 +63,14 @@ impl PairingCode {
         self.expires_at_ms
     }
 
+    pub(crate) fn remaining_attempts(&self) -> u8 {
+        if self.spent {
+            0
+        } else {
+            PAIRING_CODE_MAX_FAILURES.saturating_sub(self.failures)
+        }
+    }
+
     pub fn redeem(&mut self, candidate: &str, now_ms: u64) -> Result<(), PairingCodeError> {
         if self.spent {
             return Err(PairingCodeError::Spent);
@@ -152,19 +160,21 @@ impl RemoteAuthLimiter {
         entry.blocked_until.is_some_and(|until| until > now)
     }
 
-    pub fn record_failure(&self, peer: &EndpointId, now: Instant) {
+    /// Return whether this device is blocked after counting this failure.
+    pub fn record_failure(&self, peer: &EndpointId, now: Instant) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         peers.sweep(now);
         let entry = peers.failures.entry(*peer).or_default();
         entry.prune(now);
         if entry.blocked_until.is_some_and(|until| until > now) {
-            return;
+            return true;
         }
         entry.attempts.push_back(now);
         if entry.attempts.len() > 5 {
             entry.attempts.clear();
             entry.blocked_until = Some(now + Duration::from_secs(60));
         }
+        entry.blocked_until.is_some()
     }
 
     #[cfg(test)]

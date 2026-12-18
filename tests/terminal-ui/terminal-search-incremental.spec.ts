@@ -14,6 +14,32 @@ function firstSession(page: Page): Promise<string | null> {
     Object.values(m.useWorkbenchStore.getState().panes).find((pane) => pane.sessionId)?.sessionId ?? null)`);
 }
 
+test("검색창에 다시 초점을 맞추면 일치 항목 없음 안내를 읽고 검색어를 지우면 안내도 사라진다", async ({ page }) => {
+  await prepare(page);
+  const darwin = await page.evaluate(async () =>
+    (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  const leafId = await page.locator(".terminal-pane.focused").getAttribute("data-leaf-id");
+  const terminal = page.locator(`.terminal-pane[data-leaf-id="${leafId}"] .pane-body[data-phase="live"]`)
+    .getByRole("textbox", { name: "터미널 입력", exact: true });
+  await expect(terminal).toBeFocused();
+  await page.keyboard.press(darwin ? "Meta+f" : "Control+Shift+f");
+  const dialog = page.getByRole("dialog", { name: "터미널 검색" });
+  const input = dialog.getByRole("textbox");
+  await expect(input).toBeFocused();
+  await page.keyboard.type("no-such-scrollback-result");
+  await expect(dialog.getByRole("status")).toHaveText("일치 항목이 없습니다.");
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("radio", { checked: true })).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(input).toBeFocused();
+  const hint = "현재 터미널의 이전 출력에서 찾습니다. 검색창에서 ↑는 이전 결과로, ↓는 다음 결과로 이동합니다.";
+  await expect(input).toHaveAccessibleDescription(hint + " 일치 항목이 없습니다.");
+  await input.fill("");
+  await expect(input).toHaveAccessibleDescription(hint);
+  await page.keyboard.press("Escape");
+  await expect(terminal).toBeFocused();
+});
+
 test("검색어를 입력하는 동안 Enter 없이 찾아 위치와 강조를 보여 주고, Enter는 다음 일치다", async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 700 });
   await prepare(page);
@@ -63,6 +89,15 @@ test("검색어를 입력하는 동안 Enter 없이 찾아 위치와 강조를 �
   await caseBox.uncheck();
   await expect(status).toHaveText(/^7개 중 \d번째$/);
   await expect(highlights).toHaveCount(8);
+
+  // 검색어를 지운 뒤 다시 열면 직전 일치가 선택 텍스트로 되살아나지 않는다.
+  await input.fill("");
+  await expect(highlights).toHaveCount(0);
+  await input.press("Escape");
+  await expect(input).toHaveCount(0);
+  await page.keyboard.press(darwin ? "Meta+f" : "Control+Shift+f");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("", { timeout: 1000 });
 });
 
 test("한글 조합 중에는 찾지 않고 조합이 끝난 글자로 한 번만 찾는다", async ({ page }) => {

@@ -9,9 +9,10 @@
  * 출력마다 상태를 보지만 바뀔 때만 React에 알린다 — 맨 아래에서 흐르는 출력은 렌더를 만들지 않는다.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useController } from "../../app/controllerContext";
 import { useI18n } from "../../i18n";
+import { forwardTerminalWheel } from "./tabSwipeDom";
 import "./newOutputButton.css";
 
 interface Disposable {
@@ -54,11 +55,15 @@ function scrollableTerminal(value: unknown): ScrollableTerminal | null {
     : null;
 }
 
+// 탭을 떠나도 같은 xterm이 유지된다. 화면을 다시 열 때까지 읽지 않은 출력 여부만 기억한다.
+const unreadTerminals = new WeakSet<ScrollableTerminal>();
+
 export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
   const { viewId } = props;
   const controller = useController();
   const { t } = useI18n();
   const [state, setState] = useState(() => ({ viewId, output: AT_BOTTOM }));
+  const buttonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setState((previous) => previous.viewId === viewId && previous.output === AT_BOTTOM
@@ -70,11 +75,16 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
       const next = nextNewOutputState(current, scrolledUp(terminal), wrote);
       if (next === current) return;
       current = next;
+      if (!next.fresh && buttonRef.current && document.activeElement === buttonRef.current) {
+        terminal.element?.querySelector<HTMLTextAreaElement>("textarea")?.focus({ preventScroll: true });
+      }
       setState({ viewId, output: next });
     };
     const subscriptions = [terminal.onScroll(() => update(false)), terminal.onWriteParsed(() => update(true))];
-    update(false);
+    update(unreadTerminals.has(terminal));
     return () => {
+      if (current.fresh) unreadTerminals.add(terminal);
+      else unreadTerminals.delete(terminal);
       for (const subscription of subscriptions) subscription.dispose();
     };
   }, [controller, viewId]);
@@ -91,6 +101,7 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
         {fresh ? t("terminal.newOutputBelow") : ""}
       </span>
       {fresh && <button
+      ref={buttonRef}
       type="button"
       className="new-output-below"
       title={t("terminal.newOutputBelow.title")}
@@ -100,7 +111,7 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
       // 버튼은 터미널 위에 떠 있다 — 그 자리에서 굴려도 터미널이 스크롤되게 휠을 넘겨준다.
       onWheel={(event) => {
         const screen = scrollableTerminal(controller.registry.get(viewId)?.terminal)?.element?.querySelector(".xterm-screen");
-        screen?.dispatchEvent(new WheelEvent("wheel", event.nativeEvent));
+        if (screen) forwardTerminalWheel(screen, event.nativeEvent);
       }}
     >
       {t("terminal.newOutputBelow")}

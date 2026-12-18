@@ -294,6 +294,42 @@ fn e05_retiring_a_succeeded_task_is_refused() {
 }
 
 #[test]
+fn cancelled_dependents_do_not_break_the_plan_after_retirement() {
+    let binding = Id::generate();
+    let mut m = mission(&binding);
+    m.requirements[0].human_check = true;
+    let limits = MissionLimits::load();
+    let build = |key: &str, deps: &[&str]| {
+        candidate(
+            key,
+            TaskKind::Implement,
+            Some(Role::Builder),
+            &binding,
+            deps,
+        )
+    };
+    let initial = [build("first", &[]), build("child", &["first"])];
+    let mut history = validate_proposal(&m, &[], &initial, &[], &refs(&initial), &limits)
+        .unwrap()
+        .tasks;
+    history[1].state = TaskState::Cancelled;
+    let retire = [history[0].id.clone()];
+    let applied = validate_proposal(&m, &history, &[], &retire, &HashMap::new(), &limits).unwrap();
+    assert_eq!(applied.retired_task_ids, retire);
+    m.plan_revision = applied.next_plan_revision;
+    history[0].state = TaskState::Superseded;
+
+    let next = [build("independent", &[])];
+    let check = |tasks: &[Task]| validate_proposal(&m, tasks, &next, &[], &refs(&next), &limits);
+    assert_eq!(check(&history).unwrap().tasks[0].id, next[0].id);
+    history[1].state = TaskState::Planned;
+    assert!(matches!(
+        check(&history),
+        Err(PlanError::Graph(PlanGraphError::MissingDependency(_, _)))
+    ));
+}
+
+#[test]
 fn cancelled_work_can_be_replaced_without_waiving_coverage_or_dependencies() {
     let binding = Id::generate();
     let m = mission(&binding);

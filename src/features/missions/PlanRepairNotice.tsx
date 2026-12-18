@@ -2,6 +2,7 @@ import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { StatusNotice } from "./StatusNotice";
+import "./planRepairNotice.css";
 
 export function PlanRepairNotice({ task, run }: { task: Task; run: Run | null }): JSX.Element | null {
   const { t } = useI18n();

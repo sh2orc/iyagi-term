@@ -181,7 +181,7 @@ pub fn parse(frame: &Frame) -> Option<DaemonEvent> {
 /// 로그로 남긴다(원문 payload는 손실되지 않게 Unknown으로 감싸는 호출자
 /// 보조도 둔다).
 fn from_payload<T: serde::de::DeserializeOwned>(payload: &Value, kind: &str) -> Option<T> {
-    match serde_json::from_value(payload.clone()) {
+    match T::deserialize(payload) {
         Ok(value) => Some(value),
         Err(err) => {
             tracing::warn!(kind, error = %err, "term-client: malformed event payload");
@@ -284,6 +284,29 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn populated_queue_preserves_entries_and_revision() {
+        use term_contracts::ids::{RequestId, WorkloadId};
+        let rows: Vec<_> = (0..128)
+            .map(|i| {
+                json!({
+                    "workload_id": WorkloadId::generate(),
+                    "request_id": RequestId::generate(),
+                    "priority": 1,
+                    "effective_priority": 1,
+                    "queued_at_ms": i,
+                })
+            })
+            .collect();
+        let payload = json!({"revision": 42, "queue": rows});
+        let expected: QueueChanged = serde_json::from_value(payload.clone()).unwrap();
+        let frame = event_frame(RpcEventKind::QueueChanged, payload);
+        let Some(DaemonEvent::QueueChanged(queue)) = parse_lossy(&frame) else {
+            panic!("expected queue snapshot");
+        };
+        assert_eq!(*queue, expected);
     }
 
     #[test]

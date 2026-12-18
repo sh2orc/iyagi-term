@@ -12,7 +12,9 @@ test("조사를 붙여 쓴 주소는 조사 앞까지만 링크가 된다", asyn
     const { createDefaultTerminalFactory } = await load("/src/features/terminal/xtermSetup.ts");
     const host = document.createElement("div");
     document.body.replaceChildren(host);
-    const term: Terminal = createDefaultTerminalFactory()();
+    const create = createDefaultTerminalFactory();
+    await create.prepare();
+    const term: Terminal = create();
     term.open(host);
     host.id = "link-test-terminal";
     host.dataset.opened = "[]";

@@ -123,11 +123,17 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
         onChange={event => onChange({ ...value, effort: event.target.value })} />
     </label>}
     {status === "loading" && <span role="status">{t("handoff.catalogLoading")}</span>}
+    {provider === "opencode" && status === "loaded" && models.length === 0 && (
+      <span role="status">{t("handoff.catalogEmpty")}</span>
+    )}
     {status === "failed" && <>
       <span role="status">{t("handoff.catalogFailed")}</span>
-      <button ref={retryButton} type="button" onClick={() => { refocus.current = true; setRetry(n => n + 1); }}>{t("handoff.catalog")}</button>
+      <button ref={retryButton} type="button" aria-label={`${t("handoff.catalog")} — ${routeNames[provider]}`}
+        onClick={() => { refocus.current = true; setRetry(n => n + 1); }}>{t("handoff.catalog")}</button>
     </>}
-    {(modelError || effortError) && <span id={id + "-error"} role="alert">{t("handoff.invalidModel")}</span>}
+    {(modelError || effortError) && <span id={id + "-error"} role="alert">
+      {t(provider === "opencode" && modelError && !effortError ? "handoff.invalidOpenCodeModel" : "handoff.invalidModel")}
+    </span>}
   </fieldset>;
 }
 

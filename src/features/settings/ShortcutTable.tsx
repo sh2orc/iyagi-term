@@ -17,10 +17,22 @@ function defaultKeys(hint: ShortcutHint, platform: Platform) {
   return <>{keycaps(hint.keys)}{alternate && <> / {keycaps(alternate)}</>}</>;
 }
 
-export function ShortcutTable({ platform }: { platform: Platform }) {
+// toastFocus와 같이 사용자가 같은 조합을 다른 동작에 지정하면 그 동작만 안내한다.
+export function toastFocusShortcut(overrides: ShortcutOverrides) {
+  return Object.values(overrides).some(key => key && key !== "pass" && key.code === "F8" &&
+    key.ctrl && key.shift && !key.meta) ? null : "Ctrl+Shift+F8";
+}
+
+export function ShortcutTable({ platform, visible, showHelp = true, showToast = true }: {
+  platform: Platform;
+  visible?: ReadonlySet<ShortcutAction>;
+  showHelp?: boolean;
+  showToast?: boolean;
+}) {
   const { t } = useI18n();
   const hints = shortcutHints(platform);
   const overrides = usePreferences(s => s.shortcutOverrides);
+  const toastKeys = showToast && toastFocusShortcut(overrides);
   return (
     <table className="shortcut-table" aria-label={t("menu.native.shortcuts")}>
       <thead>
@@ -30,11 +42,15 @@ export function ShortcutTable({ platform }: { platform: Platform }) {
         </tr>
       </thead>
       <tbody>
-        <tr>
+        {showHelp && <tr>
           <th scope="row">{t("menu.native.shortcuts")} <small className="muted">{t("settings.shortcuts.outsideInput")}</small></th>
           <td><kbd>?</kbd></td>
-        </tr>
-        {hints.map((hint) => (
+        </tr>}
+        {toastKeys && <tr>
+          <th scope="row">{t("settings.shortcuts.focusToast")}</th>
+          <td><kbd>{toastKeys}</kbd></td>
+        </tr>}
+        {hints.filter(hint => !visible || visible.has(hint.action)).map((hint) => (
           <tr key={hint.action}>
             <th scope="row">
               {t(hint.labelKey)}

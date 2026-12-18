@@ -328,6 +328,26 @@ fn reserved_shell_that_fails_after_spawn_keeps_its_reservation_until_its_session
 
 #[test]
 fn journal_disk_inventory_reserves_and_releases_capacity() {
+    // CPU headroom alone does not guarantee a fresh sample at admission.
+    // Retry only an explicit pre-launch refusal, keeping the same request ID.
+    let reserve = |client: &mut Client, params: &Value| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let result = client.request(
+                "workload.launch_reserved_shell_resources_v1",
+                params.clone(),
+            );
+            if !result.as_ref().is_err_and(|error| {
+                error["code"] == "BUSY"
+                    && error["retryable"] == true
+                    && error["details"]["reason_code"] == "WAIT_TELEMETRY"
+            }) || std::time::Instant::now() >= deadline
+            {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
     let daemon = DaemonProc::spawn_placement_fixture(
         "disk-reserved",
         Some(common::relaxed_admission(json!({}))),
@@ -345,12 +365,7 @@ fn journal_disk_inventory_reserves_and_releases_capacity() {
         .request("workload.launch_reserved_shell", request.clone())
         .expect_err("old route must not ignore disk requirements");
     assert_eq!(old["code"], "INVALID_ARGUMENT");
-    let first = client
-        .request(
-            "workload.launch_reserved_shell_resources_v1",
-            request.clone(),
-        )
-        .expect("disk reservation");
+    let first = reserve(&mut client, &request).expect("disk reservation");
     let replay = client
         .request(
             "workload.launch_reserved_shell_resources_v1",
@@ -373,13 +388,9 @@ fn journal_disk_inventory_reserves_and_releases_capacity() {
     );
     let mut second = launch_request("shell", &["echo"], "1048576");
     second["required_disk_bytes"] = json!((3u64 << 30).to_string());
-    let error = client
-        .request(
-            "workload.launch_reserved_shell_resources_v1",
-            second.clone(),
-        )
-        .expect_err("insufficient disk");
+    let error = reserve(&mut client, &second).expect_err("insufficient disk");
     assert_eq!(error["code"], "BUSY");
+    assert_ne!(error["details"]["reason_code"], "WAIT_TELEMETRY");
     let id = &first["workload_id"];
     client
         .request(
@@ -393,9 +404,7 @@ fn journal_disk_inventory_reserves_and_releases_capacity() {
         &["CANCELLED", "SUCCEEDED", "FAILED", "INTERRUPTED"],
         Duration::from_secs(10),
     );
-    let next = client
-        .request("workload.launch_reserved_shell_resources_v1", second)
-        .expect("released disk");
+    let next = reserve(&mut client, &second).expect("released disk");
     client
         .request(
             "workload.cancel",
@@ -1181,7 +1190,11 @@ fn fake_nvidia_smi(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 #[cfg(unix)]
 fn assert_gpu_probe_reaped(pid: libc::pid_t) {
     assert!(pid > 1);
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "probe {pid} still exists");
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "probe {pid} still exists"
+    );
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)

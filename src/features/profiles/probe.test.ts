@@ -98,6 +98,12 @@ describe("discoverClis / 후보 제안", () => {
     expect(state.status).toBe("failed");
     expect(state.error).toContain("probe");
   });
+
+  it.each(["", "  \n "])("탐지 오류 메시지가 %j이면 절대 경로 직접 입력을 안내한다", async (message) => {
+    const state = await discoverClis(fakeProbe({ listClis: () => Promise.reject(new Error(message)) }));
+    expect(state.status).toBe("failed");
+    expect(state.error).toContain("절대 경로를 직접 입력하세요");
+  });
 });
 
 describe("Windows shim → interpreter 형태 제안 (02 §3)", () => {

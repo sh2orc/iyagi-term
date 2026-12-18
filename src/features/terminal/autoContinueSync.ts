@@ -57,8 +57,7 @@ export function startAutoContinueSync(client: DaemonClient): () => void {
       const name = terminalName(payload.session_id, payload.workload_id);
       // 이름을 앞에 둔다 — 알림 센터는 제목을 두 줄로 접어 뒤에 붙이면 잘린다(작업 종료 알림과 같은 순서).
       const title = name ? `${name} · ${fired}` : fired;
-      flashToast(title);
-      useNotificationStore.getState().push({
+      const added = useNotificationStore.getState().push({
         // 멱등 키: 같은 회복 건이 두 번 쌓이지 않는다.
         id: `auto-continue:${payload.session_id}:${payload.at_ms}`,
         kind: "auto-continue",
@@ -68,6 +67,8 @@ export function startAutoContinueSync(client: DaemonClient): () => void {
         sessionId: payload.session_id,
         acknowledged: false,
       });
+      if (!added) return;
+      flashToast(title);
       maybeDesktopNotify(t("notifications.kind.autoContinue"), title);
       return;
     }

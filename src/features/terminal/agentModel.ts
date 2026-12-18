@@ -17,13 +17,13 @@ const CLAUDE_MODEL_ID = /^claude-([a-z]+)-(\d{1,2}(?:[.-]\d{1,2})*)(?:-\d{8})?(\
  * "gpt-5.6-sol" 등)은 원문 그대로.
  */
 export function compactModelLabel(model: string): string {
-  const trimmed = model.trim();
+  const trimmed = model.trim().replace(/\s*\(1M context\)$/i, "[1m]");
   const id = CLAUDE_MODEL_ID.exec(trimmed);
   if (id) {
     const family = id[1].charAt(0).toUpperCase() + id[1].slice(1).toLowerCase();
     return `${family} ${id[2].replace(/-/g, ".")}${id[3] ? " (1M)" : ""}`;
   }
-  return trimmed.replace(/\s*\(1M context\)$/i, " (1M)").replace(/\[1m\]$/i, " (1M)");
+  return trimmed.replace(/\[1m\]$/i, " (1M)");
 }
 
 /** "모델 · effort" — 둘 중 아는 것만. 둘 다 모르면 `null`. */

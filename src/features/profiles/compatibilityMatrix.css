@@ -12,6 +12,26 @@
   overflow-x: auto;
 }
 
+@media (max-width: 600px) {
+  /* 자동 너비에서만 설명을 넓히고 가로로 읽을 때 플랫폼을 함께 표시한다. */
+  .compat-table-scroll table:not(.compat-sized) td > .muted {
+    min-width: 12em;
+  }
+
+  .compat-table-scroll table:not(.compat-sized):has(td > .muted) th:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    min-width: 7em;
+    overflow-wrap: anywhere;
+    background: var(--bg-panel);
+  }
+
+  .compat-table-scroll table:not(.compat-sized):has(td > .muted) .compat-column-handle {
+    scroll-margin-left: 8em;
+  }
+}
+
 .compat-table-scroll .compat-sized {
   table-layout: fixed;
   overflow-wrap: anywhere;

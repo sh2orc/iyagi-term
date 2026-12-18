@@ -44,4 +44,8 @@ describe("safeAvailableBytes", () => {
     expect(safeAvailableBytes(host(null, "100"))).toBeNull();
     expect(safeAvailableBytes(host(String(8 * 1024 ** 3), String(1024 ** 3)))).toBe(0);
   });
+
+  it("가용 메모리가 총량보다 큰 표본은 작업에 쓸 수 있는 여유로 표시하지 않는다", () => {
+    expect(safeAvailableBytes(host(String(8 * 1024 ** 3), String(9 * 1024 ** 3)))).toBeNull();
+  });
 });

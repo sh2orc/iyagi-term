@@ -73,6 +73,11 @@ describe("정리 가능 판정", () => {
 });
 
 describe("이유 문구", () => {
+  it.each(["constructor", "toString", "__proto__"])("상속된 이름 %s도 알 수 없는 정리 사유로 표시한다", reason => {
+    expect(t(workspaceBlockedReasonKey(reason))).toBe(t("missions.workspaceCleanup.blocked.other"));
+    expect(t(workspaceKeptReasonKey(reason))).toBe(t("missions.workspaceCleanup.kept.other"));
+  });
+
   it("알려진 slug는 전용 문구, 모르는 slug는 원문 대신 일반 문구", () => {
     expect(workspaceBlockedReasonKey("mission_active")).toBe("missions.workspaceCleanup.blocked.missionActive");
     expect(workspaceBlockedReasonKey("run_unreconciled")).toBe("missions.workspaceCleanup.blocked.runUnreconciled");

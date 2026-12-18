@@ -135,11 +135,12 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
 }
 
 export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): ReplaySnapshotStore {
-  let opening: Promise<IDBDatabase> | undefined;
-  const open = (): Promise<IDBDatabase> => {
+  type BeginTransaction = (mode: "readonly" | "readwrite") => IDBTransaction;
+  let opening: Promise<BeginTransaction> | undefined;
+  const open = (): Promise<BeginTransaction> => {
     if (opening) return opening;
     let abandoned = false;
-    const attempt = new Promise<IDBDatabase>((resolve, reject) => {
+    const attempt = new Promise<BeginTransaction>((resolve, reject) => {
       const request = factory.open(REPLAY_SNAPSHOT_DB, 1);
       const timer = setTimeout(() => {
         abandoned = true;
@@ -159,7 +160,15 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
         // An old connection closing must not invalidate a newer one.
         db.onclose = clear;
         db.onversionchange = () => { db.close(); clear(); };
-        resolve(db);
+        resolve((mode) => {
+          try {
+            return db.transaction(TABLE, mode);
+          } catch (error) {
+            // 종료 이벤트보다 먼저 닫힌 연결을 발견해도 다음 복원에서 다시 연다.
+            if (error instanceof DOMException && error.name === "InvalidStateError") clear();
+            throw error;
+          }
+        });
       };
     });
     opening = attempt;
@@ -169,8 +178,8 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
   };
 
   const load = async (sessionId: string): Promise<ReplaySnapshot | null> => {
-    const db = await open();
-    const tx = db.transaction(TABLE, "readonly");
+    const begin = await open();
+    const tx = begin("readonly");
     const raw = await requestDone(tx.objectStore(TABLE).get(sessionId));
     return decodeReplaySnapshot(raw, sessionId);
   };
@@ -180,8 +189,8 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
     save: async (snapshot) => {
       const checked = decodeReplaySnapshot(snapshot, snapshot.sessionId);
       try {
-        const db = await open();
-        const tx = db.transaction(TABLE, "readwrite");
+        const begin = await open();
+        const tx = begin("readwrite");
         if (checked) tx.objectStore(TABLE).put(checked, snapshot.sessionId);
         else tx.objectStore(TABLE).delete(snapshot.sessionId);
         await transactionDone(tx);
@@ -191,8 +200,8 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
     },
     delete: async (sessionId) => {
       try {
-        const db = await open();
-        const tx = db.transaction(TABLE, "readwrite");
+        const begin = await open();
+        const tx = begin("readwrite");
         tx.objectStore(TABLE).delete(sessionId);
         await transactionDone(tx);
       } catch {
@@ -201,8 +210,8 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
     },
     retain: async (sessionIds) => {
       try {
-        const db = await open();
-        const tx = db.transaction(TABLE, "readwrite");
+        const begin = await open();
+        const tx = begin("readwrite");
         const done = transactionDone(tx);
         const store = tx.objectStore(TABLE);
         const keys = store.getAllKeys();

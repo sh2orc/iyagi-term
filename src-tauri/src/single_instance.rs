@@ -120,13 +120,20 @@ impl Channel {
         // 깊은 데이터 디렉터리는 소켓 경로 한도를 넘어 bind가 실패한다 — 사용자 전용 임시
         // 디렉터리(Linux $XDG_RUNTIME_DIR, macOS의 사용자별 $TMPDIR)에 데이터 디렉터리의
         // 해시 이름으로 둔다. 두 실행이 같은 사용자 환경에서 같은 이름을 얻는다.
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        Self::fallback(data_dir, runtime.as_deref().map(Path::new))
+    }
+
+    fn fallback(data_dir: &Path, runtime: Option<&Path>) -> Self {
         let key = data_dir.as_os_str().as_encoded_bytes();
-        Self {
-            path: base.join(format!("iyagi-app-{:016x}.sock", fnv1a(key))),
-        }
+        let name = format!("iyagi-app-{:016x}.sock", fnv1a(key));
+        // 두 실행의 작업 폴더가 달라도 같은 절대 경로를 쓰고, 파일명까지 포함해 검사한다.
+        let path = runtime
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(&name))
+            .filter(|path| path.as_os_str().len() < SUN_PATH_MAX)
+            .unwrap_or_else(|| std::env::temp_dir().join(name));
+        Self { path }
     }
 
     fn signal(&self, wait: Duration) -> bool {
@@ -249,6 +256,21 @@ mod tests {
         // 첫 앱이 끝나면(잠금이 풀리면) 다음 실행은 다시 첫 앱이 된다.
         drop(first);
         primary(dir.path());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn oversized_runtime_socket_path_uses_the_same_temp_channel_as_an_unset_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("a".repeat(SUN_PATH_MAX));
+        let runtime = std::path::PathBuf::from("/").join("b".repeat(SUN_PATH_MAX - 10));
+        let first = Channel::fallback(&deep, Some(&runtime));
+        let second = Channel::fallback(&deep, None);
+        assert_eq!(first.path, second.path);
+        let listener = std::os::unix::net::UnixListener::bind(&first.path).unwrap();
+        assert!(second.signal(Duration::ZERO));
+        drop(listener);
+        fs::remove_file(first.path).unwrap();
     }
 
     #[test]

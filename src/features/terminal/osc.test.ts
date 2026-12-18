@@ -27,6 +27,13 @@ describe("sanitizeOscTitle", () => {
 });
 
 describe("cwdFromOsc7", () => {
+  it.each(["file:", "file:repo", "file:../work"])("절대 경로가 없는 %s 보고로 현재 폴더를 덮어쓰지 않는다", (report) => {
+    expect(cwdFromOsc7(report)).toBeNull();
+  });
+  it("호스트를 생략한 절대 경로는 유지한다", () => {
+    expect(cwdFromOsc7("file:/home/user")).toBe("/home/user");
+    expect(cwdFromOsc7("file:C:/work")).toBe("C:/work");
+  });
   it("file:// URL에서 경로를 percent-decoding해 돌려준다", () => {
     expect(cwdFromOsc7("file://myhost/Users/me/프로젝트")).toBe("/Users/me/프로젝트");
     expect(cwdFromOsc7("file:///home/user/repo")).toBe("/home/user/repo");

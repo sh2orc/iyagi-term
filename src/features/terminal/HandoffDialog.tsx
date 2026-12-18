@@ -17,6 +17,9 @@ import { drivingRule } from "./handoffRule";
 import { useAutomationStore } from "../automation/automationStore";
 import { withHandoffModel, handoffCandidates, supportsHandoffReservation, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
 
+// 현재 상태는 화면에서 직접 안내하므로 작업이 끝난 뒤에도 남는 오류로 표시하지 않는다.
+const sourceNotReady = Symbol("sourceNotReady");
+
 export function HandoffDialog({ source, automationRuleId }: { source: HandoffSource; automationRuleId?: string }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
@@ -31,15 +34,18 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const [data, setData] = useState<{ context: HandoffContext; choices: HandoffCandidate[] } | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
+  const [loading, setLoading] = useState(true);
   const [resumeOnExit, setResumeOnExit] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [reservingTarget, setReservingTarget] = useState<string | null>(null);
   const lock = useRef(false);
   const attempts = useRef(new Map<string, { id: string; context: HandoffContext; target: HandoffCandidate }>());
   const reservationAttempt = useRef<{ key: string; id: string } | null>(null);
   const mounted = useRef(false);
   const launchButton = useRef<HTMLButtonElement | null>(null);
+  const launchError = useRef<HTMLParagraphElement>(null);
   const choiceId = useId();
   useEffect(() => {
     if (submitting || !error || !launchButton.current) return;
@@ -50,22 +56,34 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
     if (button.isConnected && !button.disabled &&
         (document.activeElement === document.body || document.activeElement === button)) {
       button.focus();
+      launchError.current?.scrollIntoView?.({ block: "center" });
+      button.scrollIntoView?.({ block: "nearest" });
     }
   }, [error, submitting]);
   useEffect(() => {
     mounted.current = true;
     let active = true;
+    setLoading(true);
     setError("");
     setData(null);
     Promise.all([controller.readHandoff(source), handoffCandidates(source, reload > 0)]).then(([context, choices]) => {
       if (active) setData({ context, choices });
-    }).catch(err => { if (active) setError(formatLaunchError(err)); });
+    }).catch(err => { if (active) setError(formatLaunchError(err)); })
+      .finally(() => { if (active) setLoading(false); });
     return () => { active = false; mounted.current = false; };
   }, [controller, source, reload]);
 
-  const cancel = () => syncHandoffs(() => controller.handoffRules({
-    action: "cancel", source_id: source.sessionId, request_id: armed.request_id,
-  }));
+  const cancel = (reason: "disarm" | "launch") => syncHandoffs(() => {
+    // 미리보기와 앞선 예약 조회가 끝난 뒤, 실제 취소 요청 직전에 다시 확인한다.
+    if (reason === "launch") {
+      if (!mounted.current || !sourceStillOpen(source)) throw sourceNotReady;
+      const current = useWorkbenchStore.getState().panes[source.leafId];
+      if (agentActivityFromStatus(current?.agent?.session_status) === "working") throw sourceNotReady;
+    }
+    return controller.handoffRules({
+      action: "cancel", source_id: source.sessionId, request_id: armed.request_id,
+    });
+  });
   const cancelReservation = async () => {
     if (lock.current || !armed) return;
     lock.current = true;
@@ -73,7 +91,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
     setCancelling(true);
     setError("");
     try {
-      await cancel();
+      await cancel("disarm");
     } catch (err) {
       if (mounted.current) setError(formatLaunchError(err));
       else controller.toast(formatLaunchError(err));
@@ -88,6 +106,8 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const reserve = async (choice: HandoffCandidate, name: string) => {
     if (lock.current) return;
     lock.current = true;
+    setError("");
+    setReservingTarget(name);
     setSubmitting(true);
     try {
       const key = JSON.stringify([choice.program, choice.provider, choice.selection, resumeOnExit]);
@@ -102,7 +122,13 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       if (mounted.current) setError(formatLaunchError(err));
       void syncHandoffs(() => controller.handoffRules({ action: "list" })).catch(() => {});
     }
-    finally { lock.current = false; if (mounted.current) setSubmitting(false); }
+    finally {
+      lock.current = false;
+      if (mounted.current) {
+        setReservingTarget(null);
+        setSubmitting(false);
+      }
+    }
   };
   const launch = async (choice: HandoffCandidate) => {
     if (lock.current || !data) return;
@@ -148,7 +174,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
         }
       }
       if (armed) {
-        await cancel();
+        await cancel("launch");
         if (!mounted.current) return;
       }
       attempts.current.set(key, attempt);
@@ -164,6 +190,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       rememberModel(choice.provider, choice.selection);
       if (mounted.current) close();
     } catch (err) {
+      if (err === sourceNotReady) return;
       if (mounted.current) setError(formatLaunchError(err));
       else controller.toast(formatLaunchError(err));
     } finally {
@@ -195,11 +222,11 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
           </button>
         </div>
       </>}
-      {!data && !error && <p role="status">{t("handoff.loading")}</p>}
+      {loading && <p role="status">{t("handoff.loading")}</p>}
       {data && <>
         <details>
-          <summary>{t("handoff.excerpt")}</summary>
-          <pre>{data.context.recent || t("handoff.emptyExcerpt")}</pre>
+          <summary id="handoff-excerpt">{t("handoff.excerpt")}</summary>
+          <pre tabIndex={0} role="region" aria-labelledby="handoff-excerpt">{data.context.recent || t("handoff.emptyExcerpt")}</pre>
         </details>
         {data.context.summary_available && <p role="status">{t(summarizing ? "handoff.summarizing" : "handoff.summaryHint")}</p>}
         {data.context.children?.length ? <p>{t("handoff.processes", { list: data.context.children.join(", ") })}</p> : null}
@@ -221,7 +248,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
           const choice = withHandoffModel(candidate, drafts[candidate.provider] ?? candidate.selection);
           const name = choice.kind === "claude" ? routeNames[choice.provider] : CLI_KIND_LABELS[choice.kind];
           const disabled = !validHandoffModel(choice.provider, choice.selection) || stale || submitting || choice.quota === "blocked" || choice.quota === "login";
-          // Every target repeats the same arm button; the group name says which target, the quota line why it is off.
+          // 버튼 목록에서는 그룹 이름이 빠지므로 예약 버튼 자체에도 전환 대상을 표시한다.
           const quotaId = `${choiceId}-${choice.kind}-quota`;
           return <div className="handoff-choice" key={choice.kind} role="group" aria-label={name}>
             <HandoffModelFields provider={choice.provider} value={choice.selection} disabled={submitting}
@@ -230,7 +257,8 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
             {choice.kind === "opencode" && choice.quota === "unknown" && <p>{t("handoff.opencodeQuota")}</p>}
             {choice.kind === "kimi" && <p>{t("handoff.kimiPrompt")}</p>}
             <div className="modal-actions">
-              {canArm && !armed && <button type="button" aria-describedby={quotaId} disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
+              {canArm && !armed && <button type="button" aria-label={`${t("handoff.arm")} — ${name}`} aria-describedby={quotaId}
+                disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
               {!automationRuleId && <button type="button" className="primary" aria-describedby={quotaId} disabled={disabled || working} onClick={event => { launchButton.current = event.currentTarget; void launch(choice); }}>
                 {t("handoff.launch", { name })}
               </button>}
@@ -241,10 +269,12 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       {automationRuleId && armed && <p role="status">{t("automation.handoff.reserved", { name: handoffTargetName(armed.provider) })}</p>}
       {armed && (!automationRuleId || armed.automation_rule_id === automationRuleId) && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancelReservation()}>{t("handoff.disarm")}</button>}
       {cancelling && <p role="status">{t("handoff.cancelling")}</p>}
+      {reservingTarget && <p role="status">{t("handoff.arming", { name: reservingTarget })}</p>}
       {stale && <p role="alert">{t("handoff.changed")}</p>}
-      {error && <p role="alert">{error}</p>}
+      {error && <p ref={launchError} role="alert">{error}</p>}
       <div className="modal-actions">
-        <button type="button" disabled={submitting || stale} onClick={() => setReload(n => n + 1)}>{t("handoff.refresh")}</button>
+        <button type="button" disabled={submitting || stale} aria-disabled={loading || undefined}
+          onClick={() => { if (!loading) setReload(n => n + 1); }}>{t("handoff.refresh")}</button>
         <button type="button" aria-keyshortcuts="Escape" onClick={close}>{t("handoff.close")}</button>
       </div>
     </div>

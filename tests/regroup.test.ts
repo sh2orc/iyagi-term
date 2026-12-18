@@ -79,6 +79,27 @@ describe("projectTitle / paneProjectKey", () => {
 });
 
 describe("planRegroup", () => {
+  it("POSIX 폴더 이름의 역슬래시를 보존하고 서로 다른 작업 디렉터리를 분리한다", () => {
+    const tabs: TabState[] = [
+      { kind: "terminal", id: "t1", title: "mixed", root: rowOf(["a", "b", "c", "d"]) },
+    ];
+    const panes = {
+      a: pane("a", { cwd: "/work/api" }),
+      b: pane("b", { cwd: "/work/api\\" }),
+      c: pane("c", { cwd: "/work/api\\/" }),
+      d: pane("d", { cwd: "/work/api\\docs" }),
+    };
+    const input = { tabs, panes, activeTabId: "t1", focusedLeafId: "b" };
+    const plan = planRegroup(input, opts);
+    expect(plan.groups.map(group => [group.title, group.leafIds])).toEqual([
+      ["api", ["a"]],
+      ["api\\", ["b", "c"]],
+      ["api\\docs", ["d"]],
+    ]);
+    const result = applyRegroupPlan(input, plan, makeId);
+    expect(result?.tabs.map(tab => tab.kind === "terminal" && listLeaves(tab.root).map(leaf => leaf.id))).toEqual([["a"], ["b", "c"], ["d"]]);
+  });
+
   it("같은 경로라도 호스트별로 나누고 각 호스트의 창만 함께 묶는다", () => {
     const tabs: TabState[] = [
       { kind: "terminal", id: "t1", title: "one", root: rowOf(["a", "b", "c"]) },

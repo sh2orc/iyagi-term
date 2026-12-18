@@ -8,7 +8,12 @@
  * 시험한다(AgentSessionsDialog의 agentSessionActions와 같은 갈래).
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { formatHostLabel } from "../features/hosts/HostSelect";
+import { abbreviateHome } from "../features/terminal/displayPath";
+import { listLeaves } from "../features/terminal/splitTree";
+import { safePath } from "../store/metadata";
 import { useI18n } from "../i18n";
 import { menuTypeAheadIndex } from "./ActionMenu";
 import { useController } from "./controllerContext";
@@ -20,11 +25,23 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
   const controller = useController();
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const tabs = useWorkbenchStore((s) => s.tabs);
+  const manager = controller.hostManager;
+  const hosts = useSyncExternalStore(
+    listener => manager?.subscribe(listener) ?? (() => undefined),
+    () => manager?.hosts(),
+    () => undefined,
+  );
+  const hostLabels = useMemo(() => new Map(hosts?.map(host =>
+    [host.host_id, formatHostLabel(host, hosts, [t("hosts.local")])] as const)), [hosts, t]);
   const newTabLabel = t("moveTarget.newTab");
-  const rows = useMemo(() => moveTargets({ tabs }, modal).map(row => ({
-    ...row,
-    label: row.kind === "new" ? newTabLabel : row.title,
-  })), [tabs, modal, newTabLabel]);
+  const rows = useMemo(() => {
+    const leaves = new Map(tabs.map(tab => [tab.id, tab.kind === "terminal" ? listLeaves(tab.root).map(leaf => leaf.id) : []]));
+    return moveTargets({ tabs }, modal).map(row => ({
+      ...row,
+      leafIds: row.tabId ? leaves.get(row.tabId) ?? [] : [],
+      label: row.kind === "new" ? newTabLabel : row.title,
+    }));
+  }, [tabs, modal, newTabLabel]);
   // 처음 선택은 고를 수 있는 첫 행 — Enter 한 번으로 끝나는 흔한 경우를 위해.
   // null은 '새 탭', undefined는 선택 없음이다.
   const [selectedTabId, setSelectedTabId] = useState(() => rows.find((row) => !row.disabled)?.tabId);
@@ -39,10 +56,13 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
     if (empty) cancelRef.current?.focus();
     else if (document.activeElement !== cancelRef.current) listRef.current?.focus();
   }, [empty]);
+  function revealOption(index: number) {
+    listRef.current?.children[index]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
   useEffect(() => {
     // Focus stays on the listbox, so the browser won't reveal its active option.
     if (keyboardSelection.current && selectedIndex >= 0) {
-      listRef.current?.children[selectedIndex]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      revealOption(selectedIndex);
     }
   }, [selectedIndex]);
 
@@ -77,6 +97,12 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
           aria-describedby="move-target-hint"
           tabIndex={0}
           aria-activedescendant={selectedIndex >= 0 ? `move-target-option-${selectedIndex}` : undefined}
+          onFocus={(event) => {
+            // 취소에서 돌아오면 선택 인덱스가 그대로여도 Enter로 확정할 행을 보여 준다.
+            if (event.target === event.currentTarget && event.relatedTarget === cancelRef.current && selectedIndex >= 0) {
+              revealOption(selectedIndex);
+            }
+          }}
           onKeyDown={(event) => {
             if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
@@ -87,9 +113,12 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
                     : rows.slice(0, selectedIndex < 0 ? rows.length : selectedIndex).reverse().find((row) => !row.disabled);
               if (next) {
                 keyboardSelection.current = true;
+                // 목록만 스크롤한 뒤 Home/End로 같은 행을 고르면 선택 변경 효과가 실행되지 않는다.
+                if (next.tabId === selectedTabId) revealOption(selectedIndex);
                 setSelectedTabId(next.tabId);
               }
             } else if (event.key === "Enter") {
+              if (event.ctrlKey || event.metaKey || event.altKey) return;
               event.preventDefault();
               if (!event.repeat) pick(selectedIndex);
             } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -105,6 +134,7 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
             <TargetOption
               key={row.tabId ?? "new-tab"}
               row={row}
+              hostLabels={hostLabels}
               index={index}
               selected={index === selectedIndex}
               hover={hover}
@@ -124,14 +154,27 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
   );
 }
 
-const TargetOption = memo(function TargetOption({ row, index, selected, hover, pick, t }: {
-  row: MoveTargetRow & { label: string };
+const TargetOption = memo(function TargetOption({ row, hostLabels, index, selected, hover, pick, t }: {
+  row: MoveTargetRow & { label: string; leafIds: string[] };
+  hostLabels: ReadonlyMap<string, string>;
   index: number;
   selected: boolean;
   hover: (tabId: string | null) => void;
   pick: (index: number) => void;
   t: ReturnType<typeof useI18n>["t"];
 }) {
+  const [locations, fullPaths] = useWorkbenchStore(useShallow(state => {
+    const paths = new Map<string, string>();
+    for (const id of row.leafIds) {
+      const pane = state.panes[id];
+      const cwd = safePath(pane?.cwd);
+      if (!pane || !cwd) continue;
+      const remote = pane.hostId && pane.hostId !== "local" ? pane.hostId : null;
+      const prefix = remote ? (hostLabels.get(remote) ?? remote) + ":" : "";
+      paths.set(prefix + cwd, prefix + abbreviateHome(cwd, remote ? pane.homeDir : state.homeDir));
+    }
+    return [[...paths.values()].join(" · "), [...paths.keys()].join("\n")];
+  }));
   return (
     <li
       role="option"
@@ -151,8 +194,9 @@ const TargetOption = memo(function TargetOption({ row, index, selected, hover, p
         disabled={row.disabled}
         onClick={() => pick(index)}
       >
-        <span className="move-target-title">
-          {row.label}
+        <span className="move-target-info">
+          <span className="move-target-title">{row.label}</span>
+          {locations && <span className="move-target-locations" title={fullPaths}>{locations}</span>}
         </span>
         {row.paneCount !== null ? (
           <span className="move-target-count">{t("moveTarget.paneCount", { n: row.paneCount })}</span>

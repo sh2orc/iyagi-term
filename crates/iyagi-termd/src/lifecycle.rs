@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use term_contracts::ids::WorkloadId;
 use term_contracts::state::WorkloadState;
 use term_platform::identity;
 
@@ -237,22 +236,28 @@ fn wait_while_any(
     timeout: Duration,
     pending: impl Fn(WorkloadState) -> bool,
 ) {
+    // A contended lock means the workload may still be pending. Retry within
+    // the shutdown budget instead of blocking the deadline check.
+    fn try_guard<T>(lock: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+        match lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        let active_ids: Vec<WorkloadId> = state
-            .workloads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .filter_map(|e| {
-                let guard = e.lock().unwrap_or_else(|p| p.into_inner());
-                pending(guard.state).then_some(guard.workload_id.clone())
-            })
-            .collect();
-        if active_ids.is_empty() {
+        let waiting = try_guard(&state.workloads).is_none_or(|workloads| {
+            workloads
+                .values()
+                .any(|entry| try_guard(entry).is_none_or(|guard| pending(guard.state)))
+        });
+        if !waiting {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(Duration::from_millis(50).min(remaining));
     }
 }
 
@@ -348,6 +353,33 @@ pub fn recheck_reconciliation(state: &DaemonState) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_wait_respects_deadline_while_workloads_are_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        std::thread::scope(|scope| {
+            let guard = state.workloads.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = Arc::clone(&state);
+            scope.spawn(move || {
+                let started = Instant::now();
+                wait_for_winding_down(&worker, Duration::from_millis(50));
+                tx.send(started.elapsed()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_millis(500));
+            drop(guard);
+            let elapsed =
+                result.expect("shutdown must not wait indefinitely for the workload lock");
+            assert!(elapsed >= Duration::from_millis(50));
+        });
+    }
 
     #[test]
     fn remote_enabled_blocks_idle_exit_without_changing_other_guards() {

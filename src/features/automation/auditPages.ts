@@ -94,10 +94,11 @@ export function useAuditPage(client: Reader | null, revision: string | undefined
     return () => { ignore = true; };
   }, [request, client, revision, filter, cursor]);
   // Keep expanded rows and keyboard focus during a background refresh.
-  // A new client, revision, filter or navigation must never display a previous result.
+  // An empty page has no focus to preserve. Wait for the new result before showing "no matches".
   const prior = result?.request;
   const page = revision && prior?.client === client && prior.filter === filter
-    && prior.cursor === cursor && prior.retry === retry ? result?.page : undefined;
+    && prior.cursor === cursor && prior.retry === retry
+    && (prior === request || result?.page?.history.length) ? result?.page : undefined;
   const catalog = historyFilterCatalog(client, revision, result);
   const status: HistoryPageStatus | undefined = !revision ? undefined : result?.request !== request ? "loading" : !page ? "failed"
     : page.pending_save ? "pending" : "ready";
@@ -176,13 +177,15 @@ export function serializeAudit(entries: Entry[], format: "csv" | "json"): string
   const safe = (value?: string | null) => value ? auditText(value) : null;
   const rows = entries.map(item => {
     const e = maskEntry(item);
+    const version = e.config_version;
     return {
       at_utc: new Date(e.at_ms).toISOString(), event_id: safe(e.event_id), proposal_id: safe(e.audit?.proposal_id),
       rule_id: safe(e.rule_id), name: safe(e.name), session_id: safe(e.session_id), status: safe(historyStatus(e)),
       change: safe(e.change), reason_code: safe(e.reason_code), detail: safe(e.detail), text: safe(e.text),
-      trigger: safe(e.audit?.trigger), submit: e.audit?.submit ?? null,
+      trigger: safe(e.audit?.trigger), submit: typeof e.audit?.submit === "boolean" ? e.audit.submit : null,
       feedback: safe(e.audit?.feedback), duplicate: e.audit?.duplicate ?? null,
-      config_version: e.config_version ?? null, risk: e.audit?.safety?.risk ?? null,
+      config_version: version != null && Number.isInteger(version) && version >= 0 && version <= 0xffff_ffff ? version : null,
+      risk: e.audit?.safety?.risk ?? null,
       action: e.audit?.safety?.action ?? null, policy_reason: e.audit?.safety?.reason ?? null,
       confidence: e.audit?.safety?.confidence ?? null, min_confidence: e.audit?.safety?.min_confidence ?? null,
       successes: e.audit?.safety?.successes ?? null,

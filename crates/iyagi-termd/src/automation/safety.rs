@@ -35,6 +35,7 @@ pub(super) fn risk(text: &str) -> Risk {
         return Risk::Low;
     }
     if versions::confirmation_required(AutomationThreshold::Risky, text, false)
+        || draft::needs_confirmation(text)
         || text.contains(['\r', '\n', ';', '|', '&', '<', '`', '$'])
         || text
             .to_ascii_lowercase()
@@ -248,9 +249,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn full_access_does_not_block_sensitive_text() {
-        let job = FireJob {
+    fn unprotected_job(text: &str) -> FireJob {
+        FireJob {
             config_version: None,
             correlation_id: uuid::Uuid::new_v4(),
             started: std::time::Instant::now(),
@@ -259,7 +259,7 @@ mod tests {
             decided_at: 0,
             session_id: SessionId::generate(),
             workload_id: WorkloadId::generate(),
-            text: "password=hidden".into(),
+            text: text.into(),
             submit: true,
             probe: None,
             writer: None,
@@ -270,7 +270,28 @@ mod tests {
             full_access: false,
             approve_only: false,
             audit: None,
-        };
+        }
+    }
+
+    #[test]
+    fn destructive_draft_commands_require_review_before_automatic_delivery() {
+        for text in [
+            "mkfs.ext4 fixture-sample",
+            "shred fixture-sample",
+            "dd if=backup of=disk",
+        ] {
+            let job = unprotected_job(text);
+            assert!(gate(&job, text), "{text}");
+            let decision = assess(&VecDeque::new(), &job, text, false).unwrap();
+            assert_eq!(decision.risk, Risk::High);
+            assert!(needs_confirmation(decision));
+        }
+        assert!(!gate(&unprotected_job("git status"), "git status"));
+    }
+
+    #[test]
+    fn full_access_does_not_block_sensitive_text() {
+        let job = unprotected_job("password=hidden");
         let events = VecDeque::new();
         // 일반 규칙은 민감한 본문을 그대로 막는다.
         let blocked = assess(&events, &job, "password=hidden", false).expect("decision");

@@ -63,6 +63,24 @@ afterEach(() => {
 
 const button = (selector: string): HTMLButtonElement => host!.querySelector<HTMLButtonElement>(selector)!;
 
+it("그래프 버튼의 접근성 설명에 최신 자원 수치와 도구 설명을 함께 제공한다", () => {
+  const trigger = button(".strip-metrics");
+  const description = () => document.getElementById(trigger.getAttribute("aria-describedby") ?? "")?.textContent;
+  const metric = <T,>(value: T) => ({ value, source: "host", quality: "measured" as const, reason: null });
+  for (const cores of [2, 4]) {
+    act(() => useWorkbenchStore.setState({ host: {
+      monotonic_ms: cores * 1000, logical_cpu_count: 8, cpu_cores_used: metric(cores),
+      physical_total_bytes: metric("4096"), physical_available_bytes: metric("1024"), swap_used_bytes: metric("0"),
+      pressure: "NORMAL", cpu_pressure: "NORMAL", disks: [], interfaces: [],
+    } }));
+    expect(description()).toContain(`CPU ${cores} / 8`);
+    for (const segment of trigger.querySelectorAll<HTMLElement>(".strip-segment")) {
+      expect(description()).toContain(segment.textContent);
+      expect(description()).toContain(segment.title);
+    }
+  }
+});
+
 /** 마우스로 누르기: 돌려주는 값은 단추가 "초점을 단추로 옮기는" 기본 동작을 막았는가이다. */
 function press(element: HTMLElement): boolean {
   const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });

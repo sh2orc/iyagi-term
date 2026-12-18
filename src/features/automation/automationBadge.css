@@ -72,6 +72,18 @@
   text-overflow: ellipsis;
 }
 
+/* 머리글이 390px 이하일 때는 비운다(paneAgentBadge.css의 두 줄 규칙과 같은 기준 — 에이전트 배지가 있는 머리글만
+   컨테이너라 두 규칙 다 거기에만 적용된다). 위 축소와 그 두 줄이 겹치면 칸이 13ch 아래로 눌려 "코어 · RAM 398"
+   처럼 세·네 줄로 꺾인 글자가 머리글에 걸렸다. 자리는 남겨 ⋯·×를 오른쪽 끝에 둔다 — 그 너비에서 어차피
+   "CPU…" 조각이 전부였다. */
+@container (max-width: 390px) {
+  .pane-header > .pane-automation ~ .pane-usage {
+    visibility: hidden;
+    flex: 1 1 0;
+    white-space: nowrap;
+  }
+}
+
 /* 승인 대기 중인 AI 입력을 이 터미널에서 바로 검토한다. */
 .pane-review-open {
   flex: 0 0 auto;

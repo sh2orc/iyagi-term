@@ -4,9 +4,13 @@ import { useRef, type CompositionEvent, type KeyboardEvent } from "react";
 // 자식의 단축키 처리보다 먼저 걸러낸다 입력기의 기본 동작은 유지한다.
 // 폼의 기본 제출은 필요한 화면에서만 막는다.
 export function useCompositionKeys(preventFormSubmit = false) {
+  return useCompositionGuard(preventFormSubmit).keys;
+}
+
+export function useCompositionGuard(preventFormSubmit = false) {
   const composing = useRef<EventTarget | null>(null);
   const clear = () => { composing.current = null; };
-  return {
+  const keys = {
     onCompositionStartCapture(event: CompositionEvent) { composing.current = event.target; },
     onCompositionEndCapture: clear,
     onBlurCapture: clear,
@@ -19,4 +23,8 @@ export function useCompositionKeys(preventFormSubmit = false) {
       }
     },
   };
+  // 버튼이나 requestSubmit()으로 제출하면 키 이벤트를 거치지 않는다.
+  const isComposingIn = (form: HTMLFormElement) =>
+    composing.current instanceof Node && form.contains(composing.current);
+  return { keys, isComposingIn };
 }

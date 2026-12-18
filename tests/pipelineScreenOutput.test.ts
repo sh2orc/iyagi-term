@@ -102,7 +102,10 @@ function makePipeline(options: { withScreen?: boolean } = {}) {
   return { term, client, pipeline, onLiveOutput, onScreenOutput };
 }
 
-beforeEach(() => vi.useFakeTimers());
+// 화면 안정화 기한은 performance.now() 기준이므로 타이머와 함께 진행한다.
+beforeEach(() => vi.useFakeTimers({
+  toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+}));
 afterEach(() => vi.useRealTimers());
 
 describe("SessionPipeline last-output signal", () => {

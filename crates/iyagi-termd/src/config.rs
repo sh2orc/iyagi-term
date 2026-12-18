@@ -51,6 +51,8 @@ pub struct DaemonConfig {
     pub max_pending_resizes: usize,
 }
 
+const MAX_GUARD_CPU_CORES: u32 = 1024;
+
 impl DaemonConfig {
     pub fn session_limit(&self) -> u32 {
         self.defaults.limits.sessions
@@ -172,7 +174,7 @@ impl DaemonConfig {
     /// 08 §5: 이 호스트의 가드 정책 초기값. 명세 기본값(6코어·4 GiB)은
     /// 호스트 크기와 무관한 절대값이라, 논리 코어가 6개 이하인 호스트에서는
     /// "6코어 초과" 독점이 불가능해 양보가 아예 걸리지 않았고 8 GiB 호스트의
-    /// 4 GiB는 RAM의 절반이었다. CPU 독점 한도는 논리 코어의 절반(최소 2),
+    /// 4 GiB는 RAM의 절반이었다. CPU 독점 한도는 논리 코어의 절반(2~1024),
     /// 메모리 한도는 RAM의 1/4을 2~8 GiB로 자른다. 총량을 모르면 메모리
     /// 한도는 명세 기본값을 둔다.
     pub fn guard_policy_for_host(
@@ -182,7 +184,7 @@ impl DaemonConfig {
     ) -> term_contracts::snapshot::GuardPolicy {
         const GIB: u64 = 1024 * 1024 * 1024;
         let mut policy = self.guard_policy();
-        policy.cpu_cores_limit = (logical_cpus / 2).max(2);
+        policy.cpu_cores_limit = (logical_cpus / 2).clamp(2, MAX_GUARD_CPU_CORES);
         if let Some(total) = total_bytes.filter(|total| *total > 0) {
             let limit = (total / 4).clamp(2 * GIB, 8 * GIB);
             if let Ok(limit) = term_contracts::ids::U64String::new(limit) {
@@ -198,8 +200,10 @@ impl DaemonConfig {
 pub fn validate_guard_policy(policy: &term_contracts::snapshot::GuardPolicy) -> Result<(), String> {
     const MIB: u64 = 1024 * 1024;
     const TIB: u64 = 1024 * 1024 * MIB;
-    if !(1..=1024).contains(&policy.cpu_cores_limit) {
-        return Err("cpu_cores_limit must be between 1 and 1024".to_string());
+    if !(1..=MAX_GUARD_CPU_CORES).contains(&policy.cpu_cores_limit) {
+        return Err(format!(
+            "cpu_cores_limit must be between 1 and {MAX_GUARD_CPU_CORES}"
+        ));
     }
     if !(256 * MIB..=TIB).contains(&policy.rss_limit_bytes.get()) {
         return Err("rss_limit_bytes must be between 256 MiB and 1 TiB".to_string());
@@ -513,6 +517,17 @@ mod tests {
         // 나머지 필드는 명세 그대로.
         assert_eq!(mac.sustain_ms, cfg.guard_policy().sustain_ms);
         assert_eq!(mac.auto_suspend, cfg.guard_policy().auto_suspend);
+    }
+
+    #[test]
+    fn guard_defaults_can_be_reapplied_on_large_hosts() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = DaemonConfig::load();
+        for cpus in [2048, 2050, 4096] {
+            let policy = cfg.guard_policy_for_host(cpus, None);
+            validate_guard_policy(&policy).unwrap();
+            assert_eq!(policy.cpu_cores_limit, 1024);
+        }
     }
 
     #[test]

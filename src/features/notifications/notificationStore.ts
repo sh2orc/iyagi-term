@@ -56,6 +56,8 @@ export interface NotificationItem {
   draftText?: string;
   /** 사용자가 확인했는지(패널 열람·항목 클릭). */
   acknowledged: boolean;
+  /** 이력에서 복원한 알림은 미읽음이어도 새 도착으로 공지하지 않는다. */
+  restored?: boolean;
   /**
    * 개입 요청이 그 터미널의 탭에 "확인 필요" 배지를 띄우는가 — 그 탭에 가면(항목을 눌러 가도) 꺼진다.
    * 벨을 열어 목록만 본 것(acknowledged)으로는 꺼지지 않는다.
@@ -69,19 +71,72 @@ export interface NotificationItem {
 }
 
 const MAX_ITEMS = 100;
+const UNREAD_KEY = "iyagi.notifications.unread.v1";
+
+// 데몬이 다시 제공하는 로컬 보고만 대상으로 한다. 기록이 없는 과거 항목은 종전처럼 읽음이다.
+function unreadReportIds(): Set<string> {
+  const raw = localStorage.getItem(UNREAD_KEY);
+  if (!raw) return new Set();
+  try {
+    const ids: unknown = JSON.parse(raw);
+    return new Set(Array.isArray(ids) ? ids.filter(id => typeof id === "string").slice(-MAX_ITEMS) : []);
+  } catch { return new Set(); }
+}
+
+export function restoredUnreadReports(): Set<string> {
+  let ids: Set<string>;
+  try { ids = unreadReportIds(); } catch { ids = new Set(); }
+  for (const [id, unread] of useNotificationStore.getState().pendingRead ?? []) {
+    if (unread) ids.add(id);
+    else ids.delete(id);
+  }
+  return ids;
+}
+
+function saveUnread(pending: Map<string, boolean> | null, items: NotificationItem[], unread: boolean) {
+  const changes = new Map(pending);
+  for (const item of items) {
+    if (item.kind === "intervention" && item.hostId === "local" && !item.acknowledged) {
+      changes.set(item.id, unread);
+    }
+  }
+  if (!changes.size) return null;
+  try {
+    const ids = unreadReportIds();
+    for (const [id, value] of changes) {
+      if (value) ids.add(id);
+      else ids.delete(id);
+    }
+    localStorage.setItem(UNREAD_KEY, JSON.stringify([...ids].slice(-MAX_ITEMS)));
+    return null;
+  } catch {
+    return new Map([...changes].slice(-MAX_ITEMS));
+  }
+}
+
+function needsResponse(item: NotificationItem): boolean {
+  if (item.kind !== "intervention" || item.sessionId === null) return false;
+  return item.awaitingAnswer === true || (item.awaitingVisit === true &&
+    (item.interventionKind === "permission" || item.interventionKind === "question" || item.interventionKind === "auth"));
+}
 
 interface NotificationState {
+  pendingRead: Map<string, boolean> | null;
+  retryReadSave(): void;
   items: NotificationItem[];
+  history: { owner: symbol; status: "loading" | "failed" } | null;
   /** 상단 바 벨의 패널이 열려 있는가 — 벨과 메뉴 막대의 "알림"(04-ui §3-2)이 같은 패널을 연다. */
   panelOpen: boolean;
   /** 같은 id면 무시(멱등). 최신이 앞. */
   push(item: NotificationItem): boolean;
+  finishHistory(owner: symbol, newestFirst: NotificationItem[]): void;
   acknowledge(id: string): void;
   acknowledgeAll(): void;
   /** 이 세션들의 탭에 왔다 — 그 개입 요청의 탭 배지를 끈다. */
   visitSessions(sessionIds: readonly (string | null | undefined)[]): void;
   /** 이 세션의 에이전트가 답을 받았다 — 탭에 오지 않고 답했어도(휴대폰 등) 그 기다림의 탭 배지를 끈다. */
   answered(sessionId: string): void;
+  remove(id: string): void;
   clear(): void;
   /**
    * 패널 열기/닫기. 열면 전부 읽음 처리하고 데스크톱 알림 권한을 묻는다 — 벨·메뉴 클릭은 명시적
@@ -91,7 +146,10 @@ interface NotificationState {
 }
 
 export const useNotificationStore = create<NotificationState>((set, get) => ({
+  pendingRead: null,
+  retryReadSave: () => set({ pendingRead: saveUnread(get().pendingRead, [], false) }),
   items: [],
+  history: null,
   panelOpen: false,
   setPanelOpen: (open) => {
     if (open === get().panelOpen) return;
@@ -101,24 +159,49 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
       requestDesktopPermission();
     }
   },
+  finishHistory: (owner, newestFirst) => {
+    const { history, items } = get();
+    if (history?.owner !== owner) return;
+    // 조회 중 도착한 실시간 항목을 앞에 두고 이력과 로딩 완료를 한 번에 알린다.
+    const ids = new Set(items.map(item => item.id));
+    const added: NotificationItem[] = [];
+    for (const item of newestFirst) {
+      if (items.length + added.length >= MAX_ITEMS) break;
+      if (ids.has(item.id)) continue;
+      ids.add(item.id);
+      added.push(item);
+    }
+    set({ history: null, items: added.length ? [...items, ...added] : items });
+  },
   push: (item) => {
     const { items } = get();
     if (items.some((existing) => existing.id === item.id)) return false;
-    // 시작 시 읽음으로 복원되는 개입 알림은 최신순으로 들어온다. 조회 중 받은 실시간 알림 뒤에만 채운다.
-    if (item.kind === "intervention" && item.acknowledged) {
+    // 복원되는 개입 알림은 최신순으로 들어온다. 조회 중 받은 실시간 알림 뒤에만 채운다.
+    if (item.kind === "intervention" && (item.restored || item.acknowledged)) {
       if (items.length >= MAX_ITEMS) return false;
       set({ items: [...items, item] });
       return true;
     }
-    set((s) => ({ items: [item, ...s.items].slice(0, MAX_ITEMS) }));
+    const next = [item, ...items];
+    if (next.length > MAX_ITEMS) {
+      // 가장 오래된 일반 알림부터 비운다. 기존 항목이 모두 요청이면 종전처럼 가장 오래된 것을 비운다.
+      let index = next.length - 1;
+      while (index > 0 && needsResponse(next[index])) index--;
+      next.splice(index || next.length - 1, 1);
+    }
+    set({ items: next, pendingRead: saveUnread(get().pendingRead, [item], true) });
     return true;
   },
   acknowledge: (id) =>
     set((s) => ({
+      pendingRead: saveUnread(s.pendingRead, s.items.filter(item => item.id === id), false),
       items: s.items.map((item) => (item.id === id ? { ...item, acknowledged: true } : item)),
     })),
   acknowledgeAll: () =>
-    set((s) => ({ items: s.items.map((item) => ({ ...item, acknowledged: true })) })),
+    set((s) => ({
+      pendingRead: saveUnread(s.pendingRead, s.items, false),
+      items: s.items.map((item) => ({ ...item, acknowledged: true })),
+    })),
   visitSessions: (sessionIds) => {
     const ids = new Set(sessionIds);
     const visited = (item: NotificationItem) => item.awaitingVisit === true && ids.has(item.sessionId);
@@ -132,7 +215,11 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
         item.sessionId === sessionId && item.awaitingAnswer ? { ...item, awaitingAnswer: false, awaitingVisit: false } : item),
     }));
   },
-  clear: () => set({ items: [] }),
+  remove: (id) => set(state => ({
+    pendingRead: saveUnread(state.pendingRead, state.items.filter(item => item.id === id), false),
+    items: state.items.filter(item => item.id !== id),
+  })),
+  clear: () => set({ items: [], pendingRead: saveUnread(get().pendingRead, get().items, false) }),
 }));
 
 /** 이 세션의 에이전트가 답을 기다린다고 이미 알렸고 아직 답을 받지 못했는가. */

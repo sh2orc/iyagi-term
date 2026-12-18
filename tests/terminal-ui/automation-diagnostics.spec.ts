@@ -2,6 +2,37 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare } from "../mission-ui/helpers";
 
+test("320×667에서 진단 재시도 후 초점과 실행 준비 안내가 화면에 남는다", async ({ page, browserName }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  await page.evaluate(() => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const read = client.automationDiagnostics.bind(client);
+    client.automationDiagnostics = async () => {
+      client.automationDiagnostics = read;
+      throw new Error("offline");
+    };
+  });
+  await page.locator(".automation-button").press("Enter");
+  const panel = page.locator(".automation-diagnostics");
+  await expect(panel).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 667 });
+  const summary = panel.locator("summary");
+  await summary.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await summary.press("Enter");
+  await expect(panel.getByRole("alert")).toBeInViewport();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  const refresh = panel.getByRole("button", { name: "진단 새로고침" });
+  await expect(refresh).toBeFocused();
+  await page.keyboard.press("Space");
+  const status = panel.getByRole("status");
+  await expect(status).toContainText("실행 준비 완료");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(refresh).toBeFocused();
+  await expect(refresh).toBeInViewport({ ratio: 1 });
+  await expect(status).toBeInViewport({ ratio: 1 });
+});
+
 test("키보드로 진단을 열어 저장 차단과 전송 지연 원인을 확인하고 복구 후 갱신한다", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 640, height: 490 });
   await prepare(page);

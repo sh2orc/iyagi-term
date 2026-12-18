@@ -11,8 +11,10 @@
  *   앱 조합을 셸에 돌려주고 싶은 사용자의 유일한 출구.
  */
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { flushSync } from "react-dom";
 import { useI18n } from "../../i18n";
+import { useCompositionKeys } from "../../app/useCompositionKeys";
 import {
   OVERRIDABLE_ACTIONS,
   isReservedForTerminal,
@@ -23,22 +25,41 @@ import {
   type ShortcutOverrides,
 } from "../terminal/shortcuts";
 import { isPersistableShortcutCode, usePreferences } from "../../store/preferences";
-import { ShortcutTable, shortcutBindingLabel } from "./ShortcutTable";
-import { shortcutHints } from "./shortcutHints";
+import { ShortcutTable, shortcutBindingLabel, toastFocusShortcut } from "./ShortcutTable";
+import { alternateShortcutKeys, shortcutHints } from "./shortcutHints";
 
-export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
+// macOS 표기(⇧⌘P)와 키 이름(Cmd+Shift+P)을 같은 순서로 비교한다.
+function searchText(text: string): string {
+  return text.normalize("NFC").toLowerCase().replace(/\s+/g, "");
+}
+
+function keyText(text: string): string {
+  return searchText(text)
+    .replace(/⌘|command/g, "cmd").replace(/⇧/g, "shift").replace(/⌃|control/g, "ctrl")
+    .replace(/arrowleft/g, "←").replace(/arrowright/g, "→")
+    .replace(/arrowup/g, "↑").replace(/arrowdown/g, "↓")
+    .replace(/pagedown/g, "pgdn").replace(/pageup/g, "pgup")
+    .replace(/\+(?=.)/g, "").replace(/shiftcmd/g, "cmdshift");
+}
+
+export const ShortcutsPanel = memo(function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   const { t } = useI18n();
   const hints = shortcutHints(props.platform);
   const overrides = usePreferences((s) => s.shortcutOverrides);
   const editorId = useId();
-  const focusAfterReset = useRef<HTMLElement | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const compositionKeys = useCompositionKeys();
+  const [query, setQuery] = useState("");
+  const [changedOnly, setChangedOnly] = useState(false);
+  const focusAfterEdit = useRef<HTMLElement | null>(null);
   const [capturing, setCapturing] = useState<ShortcutAction | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
   useEffect(() => {
-    // 복원된 조합이 설명에 반영된 뒤 같은 행으로 돌아간다.
-    focusAfterReset.current?.focus();
-    focusAfterReset.current = null;
+    // 변경한 조합이 검색 결과에서 빠지면 키보드 초점을 검색창으로 돌린다.
+    const target = focusAfterEdit.current;
+    focusAfterEdit.current = null;
+    if (target) (target.isConnected ? target : search.current)?.focus();
   }, [overrides]);
 
   function endCapture(): void {
@@ -47,13 +68,15 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   }
 
   function recordKey(event: KeyboardEvent<HTMLButtonElement>): void {
-    if (!capturing) return;
+    if (!capturing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
       endCapture();
       return;
     }
     event.preventDefault();
     event.stopPropagation();
+    // 변경 버튼을 연 Enter가 반복돼도 새 단축키로 기록하지 않는다.
+    if (event.repeat) return;
     if (event.key === "Escape") {
       endCapture();
       return;
@@ -76,6 +99,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
       setCaptureError(errorText(error));
       return;
     }
+    focusAfterEdit.current = event.currentTarget;
     usePreferences.getState().setShortcutOverride(capturing, binding);
     endCapture();
   }
@@ -86,38 +110,99 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   const labelFor = (action: ShortcutAction): string =>
     t(hints.find((hint) => hint.action === action)?.labelKey ?? "settings.shortcuts.default");
   const errorText = (error: OverrideError): string => t(error.key, { action: error.clash ? labelFor(error.clash) : "" });
+  const term = searchText(query);
+  const keyTerm = keyText(query);
+  const matches = (text: string) => searchText(text).includes(term);
+  const matchesKeys = (text: string) => keyText(text).includes(keyTerm);
+  const showHelp = !changedOnly && (matches(t("menu.native.shortcuts")) || matches("?"));
+  const toastKeys = toastFocusShortcut(overrides);
+  const showToast = !changedOnly && toastKeys !== null &&
+    (matches(t("settings.shortcuts.focusToast")) || matchesKeys(toastKeys));
+  const visible = new Set(hints.filter(hint => {
+    const action = hint.action;
+    if (changedOnly && overrides[action] === undefined) return false;
+    if (!term || matches(t(hint.labelKey)) || matchesKeys(hint.keys.join(""))) return true;
+    // 확대는 숫자 패드의 +와 Shift를 누른 =도 받는다. 다른 단축키의 + 구분자는 그대로 둔다.
+    if (action === "zoom-in" && /[+=]$/.test(keyTerm)) {
+      const modifier = hint.keys[0];
+      if (matchesKeys(modifier + "+") || matchesKeys(modifier + "Shift+") || matchesKeys(modifier + "Shift=")) return true;
+    }
+    // macOS의 Return 표기와 실제 키 코드 Enter를 모두 검색한다.
+    if (hint.keys.at(-1) === "Return" && matchesKeys(hint.keys.slice(0, -1).join("") + hint.event.code)) return true;
+    // macOS에서 한 행으로 표시하는 ⌘1–9도 개별 조합으로 찾을 수 있다.
+    if (action === "select-tab" && /^(?:cmd)?[1-9]$/.test(keyTerm)) return true;
+    const alternate = alternateShortcutKeys(action, props.platform);
+    if (alternate && matchesKeys(alternate.join(""))) return true;
+    const override = overrides[action];
+    if (override === undefined) return false;
+    const label = shortcutBindingLabel(action, props.platform, overrides, t("settings.shortcuts.passedThrough"));
+    return matchesKeys(label) || (props.platform === "darwin" && override !== "pass" &&
+      override.code === "Enter" && matchesKeys(label.replace(/Enter$/, "Return")));
+  }).map(hint => hint.action));
+  const count = visible.size + Number(showHelp) + Number(showToast);
+  const editable = OVERRIDABLE_ACTIONS.filter(action => visible.has(action));
+  const conflict = editable.find(action => persistedReason.has(action)) ?? persistedErrors[0]?.[0];
+  function showConflict(action: ShortcutAction) {
+    // 검색 결과에 충돌이 하나도 없을 때만 검색어를 지우고 새로 그린 행으로 이동한다.
+    if (!visible.has(action)) flushSync(() => setQuery(""));
+    const change = document.getElementById(`${editorId}-${action}-change`);
+    const advanced = change?.closest("details");
+    if (advanced) advanced.open = true;
+    change?.focus();
+  }
   return (
     <>
       <p className="muted">{t("settings.shortcuts.note")}</p>
-      <ShortcutTable platform={props.platform} />
+      {conflict && <>
+        <p className="setting-error" role="alert">
+          {t("settings.shortcuts.persistedError", { count: persistedErrors.length })}
+        </p>
+        <button type="button" onClick={() => showConflict(conflict)}>{t("settings.shortcuts.showConflict")}</button>
+      </>}
+      <div className="shortcut-filter">
+        <input ref={search} type="search" value={query} {...compositionKeys}
+          aria-label={t("settings.shortcuts.filter")} placeholder={t("settings.shortcuts.filter")}
+          onChange={event => setQuery(event.target.value)}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !query || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) setQuery("");
+          }} />
+        <label><input type="checkbox" checked={changedOnly} onChange={event => setChangedOnly(event.target.checked)} />
+          {t("settings.shortcuts.changedOnly")}</label>
+      </div>
+      <p role="status" className="muted">{count ? t("settings.shortcuts.count", { count }) : t("settings.shortcuts.noMatches")}</p>
+      {count > 0 && <ShortcutTable platform={props.platform} visible={visible} showHelp={showHelp} showToast={showToast} />}
 
-      <details className="shortcut-advanced">
+      <details className="shortcut-advanced" hidden={!editable.length}>
         <summary>{t("settings.shortcuts.advanced")}</summary>
         <p className="muted">{t("settings.shortcuts.advancedHint")}</p>
-        {persistedErrors.length > 0 ? (
-          <p className="setting-error" role="alert">
-            {t("settings.shortcuts.persistedError", { count: persistedErrors.length })}
-          </p>
-        ) : null}
         <ul className="shortcut-override-list">
-          {OVERRIDABLE_ACTIONS.map((action) => {
+          {editable.map((action) => {
             const rowId = `${editorId}-${action}`;
             const changeId = `${rowId}-change`;
             const bindingId = `${rowId}-binding`;
             const recording = capturing === action;
             const stored = recording ? undefined : persistedReason.get(action);
-            const storedErrorId = `${rowId}-stored-error`;
+            const errorId = recording ? `${rowId}-capture-error` : `${rowId}-stored-error`;
+            const hasError = recording ? !!captureError : !!stored;
             return (
               <li key={action}>
                 <span className="shortcut-override-action" id={rowId}>{labelFor(action)}</span>
                 <span className="shortcut-override-binding" id={bindingId}>
                   {overrides[action] === undefined ? `${t("settings.shortcuts.default")} · ` : ""}{shortcutBindingLabel(action, props.platform, overrides, t("settings.shortcuts.passedThrough"))}
+                  {overrides[action] !== undefined && <small>
+                    {t("settings.shortcuts.default")} · {shortcutBindingLabel(action, props.platform, {}, "")}
+                  </small>}
                 </span>
                 <button
                   id={changeId}
                   type="button"
+                  aria-live="polite"
+                  aria-atomic="true"
                   aria-labelledby={`${changeId} ${rowId}`}
-                  aria-describedby={stored ? `${bindingId} ${storedErrorId}` : bindingId}
+                  aria-describedby={hasError ? `${bindingId} ${errorId}` : bindingId}
                   onClick={(event) => {
                     event.currentTarget.focus();
                     setCapturing(action);
@@ -127,7 +212,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                   onBlur={recording ? endCapture : undefined}
                 >
                   {recording ? (
-                    <span className="shortcut-capturing" role="status">{t("settings.shortcuts.capturing")}</span>
+                    <span className="shortcut-capturing">{t("settings.shortcuts.capturing")}</span>
                   ) : t("settings.shortcuts.change")}
                 </button>
                 {!recording && (
@@ -137,7 +222,10 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                       id={`${rowId}-pass`}
                       aria-labelledby={`${rowId}-pass ${rowId}`}
                       aria-describedby={bindingId}
-                      onClick={() => usePreferences.getState().setShortcutOverride(action, "pass")}
+                      onClick={event => {
+                        focusAfterEdit.current = event.currentTarget.ownerDocument.getElementById(changeId);
+                        usePreferences.getState().setShortcutOverride(action, "pass");
+                      }}
                     >
                       {t("settings.shortcuts.pass")}
                     </button>
@@ -148,7 +236,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                       aria-describedby={bindingId}
                       disabled={overrides[action] === undefined}
                       onClick={(event) => {
-                        focusAfterReset.current = event.currentTarget.ownerDocument.getElementById(changeId);
+                        focusAfterEdit.current = event.currentTarget.ownerDocument.getElementById(changeId);
                         usePreferences.getState().setShortcutOverride(action, null);
                       }}
                     >
@@ -157,13 +245,13 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                   </>
                 )}
                 {stored ? (
-                  <p className="setting-error" id={storedErrorId}>
+                  <p className="setting-error" id={errorId}>
                     {errorText(reasonError(stored))}
                   </p>
                 ) : null}
                 {/* 목록 맨 아래에 두면 긴 목록에서 화면 밖이라, 눌러도 아무 일 없는 것처럼 보였다. */}
                 {recording && captureError ? (
-                  <p className="setting-error" role="alert">
+                  <p className="setting-error" id={errorId} role="alert">
                     {captureError}
                   </p>
                 ) : null}
@@ -174,7 +262,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
       </details>
     </>
   );
-}
+});
 
 /** 오류 사유의 i18n 키와, 충돌이면 이미 그 조합을 쓰는 동작. */
 type OverrideError = { key: string; clash?: ShortcutAction };

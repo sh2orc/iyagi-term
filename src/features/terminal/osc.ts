@@ -85,9 +85,10 @@ export function isSpinnerFrame(before: string, after: string): boolean {
 }
 
 export function cwdFromOsc7(data: string): string | null {
+  // URL은 file:repo도 /repo로 바꾸므로 정규화 전에 절대 경로인지 확인한다.
+  if (!/^file:(?:[a-z]:)?[\\/]/i.test(data)) return null;
   try {
     const url = new URL(data);
-    if (url.protocol !== "file:") return null;
     let path = decodeURIComponent(url.pathname);
     // file:///C:/… 의 pathname은 "/C:/…"로 온다 — 드라이브 문자 경로의
     // 앞 슬래시를 덜어 Windows 경로 형태를 맞춘다.

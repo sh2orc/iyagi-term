@@ -16,6 +16,9 @@ mod git_barrier;
 #[cfg(unix)]
 #[path = "support/integration_restart_e2e.rs"]
 mod integration_restart_e2e;
+#[cfg(unix)]
+#[path = "support/mission_cli_start.rs"]
+mod mission_cli_start;
 
 use common::{Client, DaemonProc};
 use serde_json::{json, Value};

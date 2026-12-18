@@ -86,11 +86,14 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::AUTOMATION_AI_GET
             | methods::AUTOMATION_AI_SET
             | methods::AUTOMATION_AI_CLEAR
+            | methods::AUTOMATION_AI_OUTLINE
+            | methods::AUTOMATION_AI_OUTLINE_CANCEL
             | methods::AUTOMATION_AI_TEST
             | methods::AUTOMATION_AI_MODELS
             | methods::SUMMARY_LIST
             | methods::SUMMARY_SET
             | methods::SUMMARY_RUN_NOW
+            | methods::SUMMARY_CANCEL
             | methods::SUMMARY_DRAFT_SEND
             | methods::SUMMARY_CONFIG_GET
             | methods::SUMMARY_CONFIG_SET
@@ -220,6 +223,7 @@ pub async fn bridge_open_data(
 /// (12 s budget) and a Codex model listing (8 s), one after another.
 fn rpc_timeout(method: &str) -> Duration {
     match method {
+        methods::AUTOMATION_AI_OUTLINE => Duration::from_secs(60),
         methods::AUTOMATION_AI_TEST | methods::AUTOMATION_AI_MODELS => Duration::from_secs(50),
         methods::AUTOMATION_AI_SET | methods::AUTOMATION_AI_CLEAR => Duration::from_secs(60),
         // `runtime.detect`: version probes, a 2 s self-check, then model
@@ -1102,6 +1106,8 @@ mod tests {
         assert!(is_allowed_method("automation.ai.get"));
         assert!(is_allowed_method("automation.ai.set"));
         assert!(is_allowed_method("automation.ai.clear"));
+        assert!(is_allowed_method("automation.ai.outline"));
+        assert!(is_allowed_method("automation.ai.outline_cancel"));
         assert!(is_allowed_method("automation.ai.test"));
         assert!(is_allowed_method("automation.ai.models"));
         // Reports come from the hook CLI's own connection, never the UI.

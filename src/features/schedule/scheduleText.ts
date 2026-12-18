@@ -64,7 +64,7 @@ export function formatDuration(ms: number, t: TFunc, precision: "seconds" | "mil
 /** 카운트다운 문구 — 1초 미만이면 "곧 실행". */
 export function countdownText(fireAtMs: number, nowMs: number, t: TFunc): string {
   const remaining = fireAtMs - nowMs;
-  if (remaining <= 0) return t("schedule.countdown.now");
+  if (remaining < 1_000) return t("schedule.countdown.now");
   return t("schedule.countdown", { time: formatDuration(remaining, t) });
 }
 

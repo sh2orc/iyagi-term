@@ -691,7 +691,9 @@ pub async fn route(
             return defer_blocking(
                 &request.id,
                 observed(Arc::clone(&state), &request.method, move |state| {
-                    encode(&crate::automation::ai_get(state)?).map(Some)
+                    let mut config = encode(&crate::automation::ai_get(state)?)?;
+                    config["supports_outline_generation"] = serde_json::Value::Bool(true);
+                    Ok(Some(config))
                 }),
             );
         }
@@ -711,12 +713,35 @@ pub async fn route(
                 observed(Arc::clone(&state), &request.method, move |state| {
                     let params: term_contracts::automation::AutomationAiClearParams =
                         serde_json::from_value(params).map_err(|_| {
-                            RpcError::new(ErrorCode::InvalidArgument, "invalid AI connection address")
+                            RpcError::new(
+                                ErrorCode::InvalidArgument,
+                                "invalid AI connection address",
+                            )
                         })?;
                     let result = crate::automation::ai_clear(state, params.base_url.as_deref())?;
                     encode(&result).map(Some)
                 }),
             );
+        }
+        methods::AUTOMATION_AI_OUTLINE => {
+            match state
+                .outlines
+                .begin_outline(conn, &request.id, &request.params)
+            {
+                Err(error) => Err(error),
+                Ok(ticket) => {
+                    let params = request.params.clone();
+                    return defer_blocking(
+                        &request.id,
+                        observed(Arc::clone(&state), &request.method, move |state| {
+                            crate::automation::outline::generate(state, params, ticket).map(Some)
+                        }),
+                    );
+                }
+            }
+        }
+        methods::AUTOMATION_AI_OUTLINE_CANCEL => {
+            state.outlines.cancel(conn, &request.params).map(Some)
         }
         methods::AUTOMATION_AI_TEST => {
             return defer_blocking(
@@ -762,11 +787,21 @@ pub async fn route(
             Err(error) => Err(error),
         },
         methods::SUMMARY_SET => summary_set(&state, &request.params).map(Some),
-        methods::SUMMARY_RUN_NOW => {
-            let state = Arc::clone(&state);
-            let params = request.params.clone();
-            run_blocking(move || summary_run_now(&state, &params).map(Some)).await
-        }
+        methods::SUMMARY_RUN_NOW => match state.summary.requests.begin(conn, &request.id) {
+            Err(error) => Err(error),
+            Ok(ticket) => {
+                let state = Arc::clone(&state);
+                let params = request.params.clone();
+                return defer_blocking(&request.id, move || {
+                    summary_run_now(&state, &params, ticket).map(Some)
+                });
+            }
+        },
+        methods::SUMMARY_CANCEL => state
+            .summary
+            .requests
+            .cancel(conn, &request.params)
+            .map(Some),
         methods::REMOTE_STATUS => remote_status(&state).map(Some),
         methods::REMOTE_ENABLE => remote_enable(&state, &request.params).map(Some),
         methods::REMOTE_DISABLE => remote_disable(&state).map(Some),
@@ -776,7 +811,8 @@ pub async fn route(
         methods::REMOTE_REVOKE => remote_revoke(&state, &request.params).map(Some),
         methods::HOST_INFO => {
             let state = Arc::clone(&state);
-            run_blocking(move || Ok(Some(host_info(&state)))).await
+            let target = request.params.get("mission_queue_v1").cloned();
+            run_blocking(move || Ok(Some(host_info_for(&state, target.as_ref())))).await
         }
         methods::HOST_LIST_CLIS => {
             run_blocking(|| encode(&term_integrations::system::scan_clis()).map(Some)).await
@@ -2719,7 +2755,12 @@ fn draft_send_finish(
     );
     clear_in_flight(&session, &view_id);
     let outcome = match reply {
-        Ok(InputReply::Written { bytes }) => Ok(bytes),
+        Ok(InputReply::Written { bytes }) => {
+            // A replay returns the original result without submitting the line again.
+            crate::model_watch::note_input(state.now_ms(), &workload_id);
+            crate::automation::note_client_input(state, &session, &data);
+            Ok(bytes)
+        }
         Ok(InputReply::Replayed { outcome }) => match outcome {
             term_pty::input::InputOutcome::Accepted(bytes) => Ok(bytes),
             term_pty::input::InputOutcome::Refused(refusal) => Err(ActorError::Refused(refusal)),
@@ -2736,8 +2777,6 @@ fn draft_send_finish(
         Ok(bytes) => bytes,
         Err(error) => return Err(draft_send_error(&session, &actor, error)),
     };
-    crate::model_watch::note_input(state.now_ms(), &workload_id);
-    crate::automation::note_client_input(state, &session, &data);
     serde_json::to_value(InputResult {
         input_id,
         accepted_bytes: bytes,
@@ -2761,6 +2800,11 @@ fn draft_send_error(
 ) -> RpcError {
     use term_pty::input::GuardRefusal;
     match error {
+        ActorError::Input(term_pty::input::InputQueueError::DraftHistoryFull) => RpcError::new(
+            ErrorCode::InvalidState,
+            "draft history full for this terminal; nothing was sent",
+        )
+        .with_details(json!({ "reason_code": "DRAFT_HISTORY_FULL" })),
         ActorError::Refused(GuardRefusal::OutputChanged) => RpcError::new(
             ErrorCode::InvalidState,
             "the terminal printed new output after the draft was reviewed; nothing was sent",
@@ -2880,10 +2924,12 @@ fn session_input_finish(
             }
         };
     clear_in_flight(&session, &view_id);
-    // Codex `/model`의 전역 설정 저장을 이 pane에 귀속할 근거(model_watch).
-    crate::model_watch::note_input(state.now_ms(), &workload_id);
-    // 자동 입력의 "사람이 직접 입력했다"·"치다 만 줄" 판정(터미널 응답 제외).
-    crate::automation::note_client_input(state, &session, &data);
+    // A replay may also be a draft id. It must not update the last input
+    // time or clear a partially typed line with a previously submitted Enter.
+    if !matches!(reply, InputReply::Replayed { .. }) {
+        crate::model_watch::note_input(state.now_ms(), &workload_id);
+        crate::automation::note_client_input(state, &session, &data);
+    }
 
     let accepted = match reply {
         InputReply::Queued { bytes } => bytes,
@@ -3285,6 +3331,23 @@ fn session_relief(
         .map_err(|e| RpcError::new(ErrorCode::DaemonUnavailable, e.to_string()))
 }
 
+fn host_info_for(
+    state: &Arc<DaemonState>,
+    target: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut info = host_info(state);
+    // Return only the requested task's rank, never the host's list of identifiers.
+    if let Some((position, total)) = target.and_then(|target| {
+        state.missions.as_ref()?.host_queue_position(
+            target.get("mission_id")?.as_str()?,
+            target.get("task_id")?.as_str()?,
+        )
+    }) {
+        info["mission_queue_v1"] = json!({ "position": position, "total": total });
+    }
+    info
+}
+
 fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
     let config = state.remote.config();
     let mut info = json!({
@@ -3520,7 +3583,9 @@ fn remote_pair_begin(
     let (code, expires_at_ms, address) = state
         .remote
         .begin_pairing(crate::remote::wall_now_ms())
-        .ok_or_else(|| RpcError::new(ErrorCode::DaemonUnavailable, "remote listener is not open"))?;
+        .ok_or_else(|| {
+        RpcError::new(ErrorCode::DaemonUnavailable, "remote listener is not open")
+    })?;
     let config = state.remote.config();
     let host_id = state.remote.host_id().to_string();
     let invite = format!("IYAGI1/{host_id}/{address}/{code}/{expires_at_ms}").to_ascii_uppercase();
@@ -3901,6 +3966,39 @@ fn daemon_shutdown(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn summary_cancel_stops_the_deferred_request_before_session_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), tokio::runtime::Handle::current())
+            .unwrap()
+            .state;
+        let conn = ConnectionId::generate();
+        let run = RpcRequest::new(
+            "run",
+            "summary.run_now",
+            serde_json::json!({
+                "session_id": term_contracts::ids::SessionId::generate()
+            }),
+        );
+        let cancel = RpcRequest::new(
+            "stop",
+            "summary.cancel",
+            serde_json::json!({"request_id": "run"}),
+        );
+        let Outcome::Deferred(reply) =
+            route(state.clone(), &conn, ConnRole::Control, None, &run, &mut 0).await
+        else {
+            panic!("summary blocked the cancellation channel");
+        };
+        let Outcome::Reply(ack) =
+            route(state, &conn, ConnRole::Control, None, &cancel, &mut 0).await
+        else {
+            panic!("missing cancellation acknowledgment");
+        };
+        assert!(ack.get("error").is_none());
+        assert_eq!(reply.await["error"]["message"], "summary_cancelled");
+    }
+
     /// 셸 pid가 재사용되면(같은 pid, 다른 시작 토큰) 그 프로세스의 hook 보고를
     /// 이 셸의 것으로 보지 않는다. 신원이 없는 셸은 pid만 본다.
     #[test]
@@ -4045,6 +4143,25 @@ mod tests {
         let expected =
             json!({"reason": "WAIT_MEMORY_HEADROOM", "active": 0, "need_bytes": "2147483648"});
         assert_eq!(host_info(&state)["mission_wait_v1"], expected);
+
+        use term_contracts::mission::types::Id;
+        let (mission, task) = (Id::generate(), Id::generate());
+        *missions.host_queue.lock().unwrap() = vec![
+            (Id::generate(), Id::generate()),
+            (mission.clone(), task.clone()),
+        ];
+        let query = json!({"mission_id": mission, "task_id": task});
+        let other = json!({"mission_id": Id::generate(), "task_id": task});
+        assert!(host_info_for(&state, None)
+            .get("mission_queue_v1")
+            .is_none());
+        assert!(host_info_for(&state, Some(&other))
+            .get("mission_queue_v1")
+            .is_none());
+        assert_eq!(
+            host_info_for(&state, Some(&query))["mission_queue_v1"],
+            json!({"position": 2, "total": 2})
+        );
     }
 
     #[test]
@@ -4656,11 +4773,13 @@ mod tests {
             methods::AUTOMATION_AI_GET,
             methods::AUTOMATION_AI_SET,
             methods::AUTOMATION_AI_CLEAR,
+            methods::AUTOMATION_AI_OUTLINE,
+            methods::AUTOMATION_AI_OUTLINE_CANCEL,
             methods::AUTOMATION_AI_TEST,
             methods::AUTOMATION_AI_MODELS,
             methods::DAEMON_SHUTDOWN,
         ];
-        assert_eq!(all.len(), 48, "every spec method is routed");
+        assert_eq!(all.len(), 50, "every spec method is routed");
     }
 }
 
@@ -4909,9 +5028,15 @@ fn summary_set(
 fn summary_run_now(
     state: &Arc<DaemonState>,
     params: &serde_json::Value,
+    ticket: crate::automation::outline::Ticket,
 ) -> Result<serde_json::Value, RpcError> {
     let params: term_contracts::summary::SummaryRunNowParams =
         serde_json::from_value(params.clone())
             .map_err(|error| RpcError::new(ErrorCode::InvalidArgument, error.to_string()))?;
-    encode(&state.summary.run_now(state, params.session_id)?)
+    encode(&state.summary.run(
+        state,
+        params.session_id,
+        true,
+        Some(&|| !ticket.is_cancelled()),
+    )?)
 }

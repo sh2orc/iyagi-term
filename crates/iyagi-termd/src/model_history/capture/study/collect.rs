@@ -49,6 +49,7 @@ pub(in crate::model_history) fn recording(root: &Path) -> io::Result<(Recording,
             return Err(invalid());
         }
         let key = match r.gateway_path {
+            Some(path) if !path.starts_with('/') => return Err(invalid()),
             Some(path) => gateway_key(&r.endpoint, &path, &r.model, false, 0),
             None => key(&r.endpoint, &r.model, 0),
         };
@@ -168,6 +169,26 @@ pub fn collect_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_requires_a_leading_slash_for_gateway_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("config")).unwrap();
+        let load = |path: &str| {
+            let config = serde_json::json!({
+                "collector_id": ([7u8; 16]),
+                "source": "operational",
+                "routes": [{"endpoint": "https://a.invalid", "model": "test", "gateway_path": path}]
+            });
+            std::fs::write(root.join("config/capture-source.json"), config.to_string()).unwrap();
+            recording(root)
+        };
+        assert!(load("/v1/messages").is_ok());
+        assert!(load("v1/messages").is_err());
+        assert!(load("").is_err());
+    }
+
     #[test]
     fn recording_binds_route_list_and_rejects_local_and_unregistered_sources() {
         let dir = tempfile::tempdir().unwrap();

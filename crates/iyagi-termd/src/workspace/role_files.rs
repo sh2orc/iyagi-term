@@ -172,7 +172,12 @@ pub fn read_role_files(
         let Ok(text) = String::from_utf8(bytes) else {
             return Err(invalid("is not valid UTF-8".into()));
         };
-        if text.trim().is_empty() {
+        if text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&text)
+            .trim()
+            .is_empty()
+        {
             continue;
         }
         files.push(RoleFile {
@@ -264,6 +269,19 @@ mod tests {
                 &["rev-parse", &format!("{base}:.iyagi/roles/reviewer.md")]
             )
         );
+    }
+
+    #[test]
+    fn skips_blank_bom_instructions_without_rewriting_nonempty_files() {
+        let repo = repository();
+        let instruction = "\u{feff}Review tests.\n";
+        write_role(repo.path(), "lead.md", "\u{feff} \t\r\n".as_bytes());
+        write_role(repo.path(), "reviewer.md", instruction.as_bytes());
+        let base = commit(repo.path());
+        let files = read_role_files(repo.path(), &base, &ROLE_ORDER, MAX).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].role, Role::Reviewer);
+        assert_eq!(files[0].text, instruction);
     }
 
     #[test]

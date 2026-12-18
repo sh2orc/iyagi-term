@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
@@ -56,6 +56,92 @@ it("MiniMax 인계 모델을 직접 입력하면 프리셋 밖의 유효한 ID�
   } finally {
     act(() => usePreferences.setState({ handoffModels }));
   }
+});
+
+it("인계 모델 목록 조회가 함께 실패해도 재시도 대상을 구분하고 직접 입력한 모델을 유지한다", async () => {
+  const runtimeDetect = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({
+    runtimes: [{ runtime: "opencode", models: [{ id: "other/model" }] }],
+  });
+  const handoffRoutes = vi.fn().mockRejectedValue(new Error("offline"));
+  setManagedRunDeps({ client: { runtimeDetect, handoffRoutes } as unknown as DaemonClient, probe: null });
+  function Fields() {
+    const [value, setValue] = useState({ model: "", effort: "" });
+    return <>
+      <HandoffModelFields provider="opencode" value={value} onChange={setValue} />
+      <HandoffModelFields provider="kimi" value={{ model: "", effort: "" }} onChange={vi.fn()} />
+    </>;
+  }
+  await act(async () => root.render(<Fields />));
+  const [openCode, kimi] = host.querySelectorAll("fieldset");
+  for (const field of [openCode, kimi]) {
+    expect(field.querySelector('[role="status"]')?.textContent).toBe(t("handoff.catalogFailed"));
+  }
+  const select = openCode.querySelector("select")!;
+  act(() => {
+    select.value = "<typed>";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const input = openCode.querySelector("input")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "custom/model");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const buttons = [...host.querySelectorAll("button")];
+  expect(buttons.map(button => button.getAttribute("aria-label") ?? button.textContent)).toEqual([
+    `${t("handoff.catalog")} — OpenCode`, `${t("handoff.catalog")} — Kimi Code`,
+  ]);
+  await act(async () => buttons[0].click());
+  expect(runtimeDetect).toHaveBeenCalledTimes(2);
+  expect(handoffRoutes).toHaveBeenCalledTimes(1);
+  expect(openCode.querySelector("button")).toBeNull();
+  expect(openCode.querySelector("input")?.value).toBe("custom/model");
+  expect(kimi.querySelector("button")).toBe(buttons[1]);
+});
+
+it("OpenCode 조회 실패 후 재시도로 선택 가능한 모델이 없으면 직접 입력 방법을 안내한다", async () => {
+  const runtimeDetect = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({
+    runtimes: [{ runtime: "opencode", installation: "verified", models: [], configured_model_id: null, proven_model_id: null }],
+  });
+  setManagedRunDeps({ client: { runtimeDetect } as unknown as DaemonClient, probe: null });
+  const status = () => host.querySelector('[role="status"]')?.textContent;
+  act(() => root.render(<HandoffModelFields provider="opencode" value={{ model: "", effort: "" }} onChange={vi.fn()} />));
+  expect(status()).toBe(t("handoff.catalogLoading"));
+  await act(async () => {});
+  expect(status()).toBe(t("handoff.catalogFailed"));
+  const retry = host.querySelector("button")!;
+  retry.focus();
+  await act(async () => retry.click());
+  expect(runtimeDetect).toHaveBeenCalledTimes(2);
+  expect(status()).toBe(t("handoff.catalogEmpty"));
+  expect(host.querySelector("button")).toBeNull();
+  const select = host.querySelector("select")!;
+  expect(document.activeElement).toBe(select);
+  expect(select.options).toHaveLength(2);
+  act(() => {
+    select.selectedIndex = 1;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(host.querySelector('input[id$="-model-text"]')).not.toBeNull();
+});
+
+it("OpenCode 모델명만 입력하면 제공자/모델 예시를 안내하고 수정하면 오류를 지운다", async () => {
+  function Form() {
+    const [value, setValue] = useState({ model: "example", effort: "" });
+    return <HandoffModelFields provider="opencode" value={value} onChange={setValue} />;
+  }
+  await act(async () => root.render(<Form />));
+  const input = host.querySelector<HTMLInputElement>('input[id$="-model-text"]')!;
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  const error = document.getElementById(input.getAttribute("aria-describedby")!)!;
+  expect(error.textContent).toContain("openai/example");
+  act(() => {
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "openai/example");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(input.hasAttribute("aria-invalid")).toBe(false);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(document.activeElement).toBe(input);
 });
 
 it("MiniMax 인계 모델의 길이와 허용 문자를 데몬과 동일하게 검증한다", () => {

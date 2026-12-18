@@ -540,11 +540,16 @@ fn claude_current(
     });
 
     let limits_path = crate::agent_usage::limits_cache_path(&ctx.data_dir, session_id);
+    let mut read_failed = false;
     refresh_cached(&mut watch.limits, &limits_path, |path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| crate::agent_usage::parse_limits_cache(&text))
+        let text = std::fs::read_to_string(path);
+        read_failed = text.is_err();
+        crate::agent_usage::parse_limits_cache(&text.ok()?)
     });
+    // 읽기 실패는 파일이 바뀌지 않아도 다음 틱에 다시 시도한다.
+    if read_failed {
+        watch.limits = None;
+    }
 
     let tick = watch.tick;
     let transcript = watch.transcript_locator.locate(tick, || {
@@ -1051,6 +1056,43 @@ mod tests {
                 Some(AgentModelSource::StatusLine)
             )
         );
+    }
+
+    #[test]
+    fn usage_limits_retry_after_read_error_without_stamp_change() {
+        let env = Env::new("claude-limits-retry");
+        let ctx = env.ctx();
+        let session = resolved(SESSION, "/work/proj");
+        let mut watch = ModelWatch::started_at(1_000);
+        let cache = crate::agent_usage::limits_cache_path(&ctx.data_dir, SESSION);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let limits = AgentUsageLimits {
+            provider_window: None,
+            five_hour: Some(term_contracts::snapshot::AgentUsageLimitWindow {
+                used_percent: 100,
+                resets_at_unix_ms: None,
+            }),
+            seven_day: None,
+            observed_at_unix_ms: 5_000,
+        };
+        let data = serde_json::to_vec(&limits).unwrap();
+        // Simulate a failed UTF-8 read followed by a successful read of the same size and mtime.
+        std::fs::write(&cache, vec![0xff; data.len()]).unwrap();
+        let modified = std::fs::metadata(&cache).unwrap().modified().unwrap();
+        let stamp = file_stamp(&cache).unwrap();
+        refresh(&ctx, "claude", None, Some(&session), &mut watch);
+        assert!(watch.usage_limits().is_none());
+
+        std::fs::write(&cache, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(file_stamp(&cache), Some(stamp));
+        refresh(&ctx, "claude", None, Some(&session), &mut watch);
+        assert_eq!(watch.usage_limits(), Some(limits));
     }
 
     #[test]

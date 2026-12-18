@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AutomationDiagnostics } from "../../generated/AutomationDiagnostics";
 import type { AutomationIncident } from "../../generated/AutomationIncident";
 import type { AutomationFault } from "../../generated/AutomationFault";
@@ -40,7 +40,7 @@ function Incident({ entry, trace }: Trace & { entry: AutomationIncident }) {
   );
 }
 
-function Report({ report, trace }: Trace & { report: AutomationDiagnostics }) {
+const Report = memo(function Report({ report, trace }: Trace & { report: AutomationDiagnostics }) {
   const { t } = useI18n();
   const { metrics, health } = report;
   const ms = (value: number | null) => Number.isFinite(value) ? value + " ms" : t("automation.quality.noData");
@@ -67,19 +67,24 @@ function Report({ report, trace }: Trace & { report: AutomationDiagnostics }) {
         <Incident key={entry.correlation_id + i} entry={entry} trace={trace} />)}
     </ol> : <p>{t("automation.ops.empty")}</p>}
   </>;
-}
+});
 
 export function DiagnosticsPanel({ client, trace }: Trace & { client: Client }) {
   const { t } = useI18n();
+  // 상위 폼의 입력마다 추적 함수가 바뀌어도 같은 보고서를 다시 그리지 않는다.
+  const traceRef = useRef(trace);
+  useLayoutEffect(() => { traceRef.current = trace; }, [trace]);
+  const openTrace = useCallback((id: string) => traceRef.current?.(id), []);
   const [open, setOpen] = useState(false);
   const [result, setResult] = useState<{ client: Client; report?: AutomationDiagnostics }>();
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const generation = useRef(0);
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (mode: "manual" | "background") => {
     if (!client.automationDiagnostics || pending.current) return;
     pending.current = true;
     const id = ++generation.current;
+    if (mode === "manual") setResult(undefined);
     setBusy(true);
     try {
       const report = await client.automationDiagnostics();
@@ -95,9 +100,9 @@ export function DiagnosticsPanel({ client, trace }: Trace & { client: Client }) 
   }, [client]);
   useEffect(() => {
     if (!open) return;
-    void refresh();
+    void refresh("background");
     const poll = window.setInterval(() => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden) void refresh("background");
     }, 10000);
     return () => {
       generation.current++;
@@ -116,11 +121,11 @@ export function DiagnosticsPanel({ client, trace }: Trace & { client: Client }) 
         setOpen(!open);
       }}>{t("automation.ops.title")}</summary>
       {open && <>
-        <button type="button" onClick={() => void refresh()} aria-disabled={busy}>
+        <button type="button" onClick={() => void refresh("manual")} aria-disabled={busy}>
           {t("automation.ops.refresh")}
         </button>
         {!active || (busy && !active.report) ? <p role="status">{t("automation.ops.loading")}</p>
-          : active.report ? <Report report={active.report} trace={trace} />
+          : active.report ? <Report report={active.report} trace={trace ? openTrace : undefined} />
           : <p role="alert">{t("automation.ops.error")}</p>}
       </>}
     </details>

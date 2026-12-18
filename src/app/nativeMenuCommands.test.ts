@@ -169,6 +169,22 @@ describe("runNativeMenuCommand", () => {
     expect(controller.focusPaneTerminal.mock.calls).toEqual([["a"], ["a"], ["a"]]);
   });
 
+  it("keeps the current page when the copy target is no longer in the active tab", () => {
+    const { controller, run } = setup();
+    useWorkbenchStore.setState({ page: "layout", activeTabId: "t2", focusedLeafId: "a" });
+    run("copy-selection");
+    expect(useWorkbenchStore.getState().page).toBe("layout");
+    expect(controller.copySelection).not.toHaveBeenCalled();
+    expect(controller.focusPaneTerminal).not.toHaveBeenCalled();
+
+    useWorkbenchStore.setState({ activeTabId: "t1", focusedLeafId: "a" });
+    controller.paneHasSelection.mockReturnValue(true);
+    run("copy-selection");
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+    expect(controller.copySelection).toHaveBeenCalledOnce();
+    expect(controller.focusPaneTerminal).toHaveBeenCalledWith("a");
+  });
+
   it("leaves hidden panes alone when the focus is stale in another tab", () => {
     const { controller, run } = setup();
     useWorkbenchStore.setState({ activeTabId: "t2", focusedLeafId: "a" });

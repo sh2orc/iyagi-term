@@ -1,25 +1,32 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { type Ref, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { DaemonClient } from "../daemon/client";
 import type { Binding } from "../../generated/Binding";
+import type { BindingProbeResult } from "../../generated/BindingProbeResult";
 import type { CompatibilityGrade } from "../../generated/CompatibilityGrade";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { Role } from "../../generated/Role";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
-import type { RuntimeKind } from "../../generated/RuntimeKind";
+import { runtimeNames } from "./labels";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { useI18n, type MessageParams } from "../../i18n";
+import { registerCatalog } from "../../i18n/core";
+import { missionSetupCatalog } from "../../i18n/missionSetupCatalog";
 import { ZAI_MAIN_MODELS } from "../../store/preferences";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { isTauri } from "../bridge/ipc";
 import { SUBSCRIPTION_REFRESH_EVENT, getMinimaxKeyStatus, getZaiKeyStatus } from "../subscriptions/client";
 import { bindingSupportsRole } from "./bindingSupport";
+import { missionError } from "./errors";
 import { CUSTOM_MODEL_OPTION, bindingForSave, missionPolicy, newBinding, REVIEWED_TEAM_ROLES } from "./configuration";
 import { errorText, newRequestId } from "./viewUtils";
 import "./missions.css";
 import "./createFlow.css";
 
+registerCatalog("missionSetup", missionSetupCatalog);
+
 const teamRoles: Role[]=[...REVIEWED_TEAM_ROLES];
 const roleNames: Partial<Record<Role, string>>={lead:"Lead",builder:"Builder",reviewer:"Reviewer",integrator:"Integrator"};
-export const runtimeNames: Record<RuntimeKind, string>={codex:"Codex",claude:"Claude Code",opencode:"OpenCode",fake:"Fake"};
+export { runtimeNames };
 
 /**
  * Claude Code's second provider route: the same executable pointed at Z.ai Coding Plan's
@@ -55,7 +62,7 @@ export interface SetupRoute {
  */
 export function setupRoutes(runtimes: DetectedRuntime[]): SetupRoute[] {
   return runtimes.flatMap(detected=>{
-    const fallback=detected.runtime==="claude" ? "anthropic" : detected.runtime==="codex" ? "openai" : "";
+    const fallback=detected.runtime==="claude" ? "anthropic" : detected.runtime==="codex" ? "openai" : detected.runtime==="gemini" ? "google" : "";
     const own: SetupRoute={key:detected.runtime,label:runtimeNames[detected.runtime],detected,
       provider:detected.suggested_provider_id || fallback,keyStore:null};
     if (detected.runtime!=="claude" || detected.installation!=="verified" || !detected.program) return [own];
@@ -69,7 +76,8 @@ export function setupRoutes(runtimes: DetectedRuntime[]): SetupRoute[] {
 
 type Tone="progress" | "success" | "blocked" | "error";
 /** Keys (not rendered text) survive a language switch while the message stays on screen. */
-type Message={key: string; params?: MessageParams} | {text: string};
+type Message={key: string; params?: MessageParams} | {text: string} | {probeError: unknown}
+  | {probeStatus: Exclude<BindingProbeResult["installation"], "verified">};
 interface ActionStatus { route: string; tone: Tone; message: Message }
 
 export interface QuickSetupProps {
@@ -78,6 +86,7 @@ export interface QuickSetupProps {
   compact?: boolean;
   /** Marks this block as a settings row so 설정 검색 can scroll to it. */
   settingId?: string;
+  headingRef?: Ref<HTMLHeadingElement>;
   onTeamCreated?: (template: TeamTemplate) => void;
   /**
    * The daemon stored this connection (right after saving, and again after the probe
@@ -90,6 +99,8 @@ export interface QuickSetupProps {
    * the installed CLIs. Not called when detection fails: this component owns that error.
    */
   onDetected?: (runtimes: DetectedRuntime[]) => void;
+  onOpenCodeSetup?: (program: string) => void;
+  onOpenSettings?: () => void;
 }
 
 function defaultModel(route: SetupRoute): string {
@@ -112,7 +123,7 @@ function defaultModel(route: SetupRoute): string {
  */
 export function modelChoices(detected: DetectedRuntime): string[] {
   const advertised=((detected as Partial<DetectedRuntime>).models ?? []).map(entry=>entry.id);
-  return [...new Set([detected.configured_model_id,detected.proven_model_id,...advertised].filter((id): id is string=>!!id))];
+  return [...new Set([detected.configured_model_id,detected.proven_model_id,...advertised,detected.runtime==="gemini" ? "auto" : null].filter((id): id is string=>!!id))];
 }
 
 /** Model ids Anthropic itself serves (`claude-*`, the CLI's aliases). Any other id a Claude Code
@@ -218,7 +229,7 @@ export function quickTeamShape(available: readonly Role[]): QuickTeamShape | nul
  * execution is verified — or, for an unverified CLI version, explicitly accepted as
  * experimental by the user. Nothing unverified is presented as ready.
  */
-export function QuickSetup({client, compact=false, settingId, onTeamCreated, onBindingSaved, onDetected}: QuickSetupProps): JSX.Element {
+export function QuickSetup({client, compact=false, settingId, headingRef, onTeamCreated, onBindingSaved, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
   const {t}=useI18n();
   const [runtimes,setRuntimes]=useState<DetectedRuntime[]>([]);
   const [loading,setLoading]=useState(true),[detectError,setDetectError]=useState<string|null>(null);
@@ -251,7 +262,10 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
       setRuntimes(result.runtimes);
       setModels(previous=>{
         const next: Partial<Record<string, string>>={};
-        for (const route of setupRoutes(result.runtimes)) next[route.key]=previous[route.key] ?? defaultModel(route);
+        for (const route of setupRoutes(result.runtimes)) {
+          // 탐지된 모델이 없으면 다음 탐지에서 기본값을 다시 찾되, 사용자가 직접 비운 값은 유지한다.
+          next[route.key]=previous[route.key] ?? (defaultModel(route) || undefined);
+        }
         return next;
       });
       reportDetected.current?.(result.runtimes);
@@ -266,10 +280,14 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
   // The key is registered in Settings → Integrations, outside this component and possibly after it
   // mounted, so the derived cards re-read the store on every detect as well as on mount. A failure
   // leaves the state unknown rather than claiming the key is gone.
+  const keyGeneration=useRef(0);
   const readKeys=useCallback(()=>{
     if (!isTauri()) return;
+    const current=++keyGeneration.current;
     for (const [store,read] of [["zai",getZaiKeyStatus],["minimax",getMinimaxKeyStatus]] as const) {
-      const set=(configured: boolean|null)=>{if (mounted.current) setKeys(previous=>({...previous,[store]:configured}));};
+      const set=(configured: boolean|null)=>{
+        if (mounted.current && current===keyGeneration.current) setKeys(previous=>({...previous,[store]:configured}));
+      };
       void read().then(status=>set(status.configured),()=>set(null));
     }
   },[]);
@@ -324,11 +342,17 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
         if (mounted.current) onBindingSaved?.(binding);
       }
       report("progress",{key:"missions.quickSetup.step.probe"});
-      const probe=await client.bindingProbe({binding_id:binding.id});
+      let probe: BindingProbeResult;
+      try {
+        probe=await client.bindingProbe({binding_id:binding.id});
+      } catch (probeError) {
+        report("error",{probeError});
+        return;
+      }
       // The probe stores its result (new revision) whether or not setup continues.
       if (mounted.current) onBindingSaved?.(probe.binding);
       if (probe.installation!=="verified") {
-        report("blocked",{key:`missions.settings.probeStatus.${probe.installation}`});
+        report("blocked",{probeStatus:probe.installation});
         return;
       }
       // `supported: true` counts whether it comes from evidence or from the experimental opt-in.
@@ -389,25 +413,40 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
     if ((document.activeElement===null || document.activeElement===document.body) && target.isConnected) target.focus();
   },[loading,busy]);
 
-  const render=(message: Message)=>"text" in message ? message.text : t(message.key,message.params);
+  const render=(message: Message)=>{
+    if ("probeError" in message || "probeStatus" in message) return t("missions.quickSetup.probeFailed",{
+      reason:"probeError" in message ? missionError(t,message.probeError).message : t(`missions.settings.probeStatus.${message.probeStatus}`),
+      action:t("missions.quickSetup.create"),
+    });
+    return "text" in message ? message.text : t(message.key,message.params);
+  };
   const routes=setupRoutes(runtimes);
-  const emptyHintId=useId();
+  const detectHintId=useId();
   const noneFound=!loading && detectError===null && runtimes.every(runtime=>runtime.installation==="not_found");
+  const showHint=noneFound || (!!onOpenSettings && !loading && detectError===null &&
+    runtimes.some(runtime=>runtime.installation==="not_found"));
   const redetect=t("missions.quickSetup.redetect");
   return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
     {compact?null:<>
-      <h3>{t("missions.quickSetup.title")}</h3>
+      <h3 ref={headingRef} tabIndex={-1}>{t("missions.quickSetup.title")}</h3>
       <p className="muted">{t("missions.quickSetup.intro")}</p>
     </>}
     <div className="mission-quick-setup-toolbar">
       {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
-      {noneFound?<span id={emptyHintId} role="status" className="muted">{t("missions.quickSetup.noneFound",{action:redetect})}</span>:null}
-      <button type="button" aria-describedby={noneFound?emptyHintId:undefined} disabled={loading || busy!==null}
+      {showHint && <span id={detectHintId} role="status" className="muted">
+        {noneFound && t("missions.quickSetup.noneFound",{action:redetect})}
+        {onOpenSettings && (noneFound ? " " : "") + t("missions.quickSetup.manualPath", { section: t("missions.settings.advanced") })}
+      </span>}
+      <button type="button" aria-describedby={showHint || detectError!==null ? detectHintId : undefined} disabled={loading || busy!==null}
         onClick={()=>{rememberFocus();readKeys();void detect();}}>{redetect}</button>
+      {showHint && onOpenSettings && <button type="button" disabled={busy!==null} aria-describedby={detectHintId} onClick={onOpenSettings}>
+        {t(compact ? "missions.create.openSettings" : "missions.settings.advanced")}
+      </button>}
     </div>
-    {detectError?<p role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError})}</p>:null}
+    {detectError!==null?<p id={detectHintId} role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError,action:redetect})}</p>:null}
     {routes.length>0?<div className="mission-quick-setup-cards">
       {routes.map(route=><RuntimeCard key={route.key} route={route} compact={compact} storedKey={route.keyStore ? keys[route.keyStore] : null}
+        onOpenCodeSetup={onOpenCodeSetup}
         // A new model drops this card's last outcome: it described the previous model's attempt.
         model={models[route.key] ?? ""} onModel={value=>{
           setModels(previous=>({...previous,[route.key]:value}));
@@ -430,17 +469,18 @@ const gradeBadge: Record<CompatibilityGrade, {key: string; tone: "is-verified" |
   not_installed:{key:"missions.quickSetup.grade.not_installed",tone:"is-blocked"},
 };
 
-function RuntimeCard({route, compact, storedKey, model, onModel, consented, onConsent, busy, running, onCreate, status}: {
+function RuntimeCard({route, compact, storedKey, model, onModel, consented, onConsent, busy, running, onCreate, onOpenCodeSetup, status}: {
+  onOpenCodeSetup?: QuickSetupProps["onOpenCodeSetup"];
   route: SetupRoute; compact: boolean; storedKey: boolean | null; model: string; onModel: (value: string) => void;
   consented: boolean; onConsent: (accepted: boolean) => void;
   busy: boolean; running: boolean; onCreate: () => void; status: {tone: Tone; text: string} | null;
 }): JSX.Element {
   const {t}=useI18n();
-  const reasonId=useId(),riskId=useId();
+  const reasonId=useId(),riskId=useId(),probeId=useId();
   const detected=route.detected;
   const name=route.label;
   const grade=routeGrade(route);
-  const missing=detected.installation==="not_found" || grade==="not_installed";
+  const missing=detected.installation==="not_found" || (detected.installation==="verified" && grade==="not_installed");
   const opencode=detected.runtime==="opencode";
   const verifiedRoles=teamRoles.filter(role=>detected.verified_roles.includes(role));
   const choices=routeModelChoices(route);
@@ -469,16 +509,21 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
   // A derived route ignores the CLI's Anthropic sign-in entirely — what decides whether it can run
   // is the stored key, so that is what the card reports in the same place.
   const login=route.keyStore ? t(`missions.quickSetup.${route.keyStore}Key.${storedKey===null ? "unknown" : storedKey ? "found" : "missing"}`)
+    : detected.runtime==="gemini" ? withCommand("missions.quickSetup.login.gemini","gemini")
     : detected.login==="found" ? t("missions.quickSetup.login.found")
-    : detected.login==="unknown" ? t("missions.quickSetup.login.unknown")
+    : detected.login==="unknown" ? <>
+        {t("missions.quickSetup.login.unknown")}
+        {installed && detected.runtime==="codex" && <> · {withCommand("missions.quickSetup.login.help.codex","codex login")}</>}
+        {installed && detected.runtime==="claude" && <> · {withCommand("missions.quickSetup.login.help.claude","claude")}</>}
+      </>
     : detected.runtime==="codex" ? withCommand("missions.quickSetup.login.not_found.codex","codex login")
     : detected.runtime==="claude" ? withCommand("missions.quickSetup.login.not_found.claude","claude")
     : t("missions.quickSetup.login.not_found.other");
   let badge: JSX.Element;
   if (missing) {
-    badge=<p className="mission-quick-setup-badge is-blocked" data-grade="not_installed">{t(gradeBadge.not_installed.key)}</p>;
+    badge=<p id={probeId} className="mission-quick-setup-badge is-blocked" data-grade="not_installed">{t(gradeBadge.not_installed.key,{action:t("missions.quickSetup.redetect")})}</p>;
   } else if (detected.installation!=="verified") {
-    badge=<p className="mission-quick-setup-badge is-blocked">{t(`missions.settings.probeStatus.${detected.installation}`)}</p>;
+    badge=<p id={probeId} className="mission-quick-setup-badge is-blocked">{t(`missions.settings.probeStatus.${detected.installation}`)}</p>;
   } else {
     const {key,tone}=gradeBadge[grade];
     const partial=grade==="verified" && verifiedRoles.length>0 && verifiedRoles.length<teamRoles.length;
@@ -501,7 +546,7 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
     {route.keyStore?<p className="muted mission-quick-setup-route">{t(`missions.quickSetup.${route.keyStore}Route`)}</p>:null}
     {missing?null:<p className="mission-quick-setup-login">{login}</p>}
     {badge}
-    {opencode ? <p className="muted">{t(compact ? "missions.quickSetup.opencodeManualSettings" : "missions.quickSetup.opencodeManual")}</p>
+    {opencode ? installed && <p className="muted">{t(compact ? "missions.quickSetup.opencodeManualSettings" : "missions.quickSetup.opencodeManual")}</p>
       : <label className="mission-quick-setup-model">{t("missions.quickSetup.model")}
         {choices.length>0 ? <select value={manualEntry ? CUSTOM_MODEL_OPTION : model} disabled={busy || missing} data-testid="quick-setup-model"
           onChange={e=>{const picked=e.target.value;if (picked===CUSTOM_MODEL_OPTION) {setManual(true);onModel("");} else {setManual(false);onModel(picked);}}}>
@@ -523,10 +568,18 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
       {experimentalShape.requireReview ? null
         : <p className="mission-quick-setup-experimental-note" data-testid="quick-setup-experimental-quick-only">{t("missions.quickSetup.experimental.quickOnly")}</p>}
     </div> : <p className="mission-quick-setup-reason" data-testid="quick-setup-experimental-unavailable">{t("missions.quickSetup.experimental.unavailable")}</p>) : null}
-    <button type="button" disabled={disabled} aria-busy={running} aria-describedby={needsModel || consentMissing || keyBlocked?reasonId:undefined} onClick={onCreate}>{t("missions.quickSetup.create")}</button>
+    {opencode && installed && detected.program && onOpenCodeSetup
+      ? <button type="button" disabled={busy} onClick={()=>onOpenCodeSetup(detected.program)}>
+          {t(compact ? "missions.create.openSettings" : "missions.settings.advanced")}
+        </button>
+      : <button type="button" disabled={disabled} aria-busy={running} aria-describedby={!installed?probeId:needsModel || consentMissing || keyBlocked?reasonId:undefined} onClick={onCreate}>{t("missions.quickSetup.create")}</button>}
     {keyBlocked?<p id={reasonId} className="mission-quick-setup-reason">{t(`missions.quickSetup.${route.keyStore}KeyRequired`)}</p>
       :needsModel?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.modelRequired")}</p>
       :consentMissing?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.experimental.consentRequired")}</p>:null}
+    {keyBlocked && installed ? <button type="button" className="link" disabled={busy} aria-describedby={reasonId}
+      onClick={()=>useWorkbenchStore.getState().openSettings("integrations")}>
+      {t("missions.create.openSettings")} → {t("settings.integrations")}
+    </button> : null}
     {status?<p role={status.tone==="blocked" || status.tone==="error" ? "alert" : "status"}
       className={`mission-quick-setup-status is-${status.tone}`}>{status.text}</p>:null}
   </div>;

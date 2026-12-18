@@ -12,6 +12,7 @@ interface ManagerInternals {
 }
 
 interface MockHostApi {
+  client(id: string): DaemonClient;
   add(id: string, name: string, address?: string): void;
   setConnected(id: string, connected: boolean): void;
   input(id: string): string;
@@ -27,6 +28,7 @@ export function installMockHostHarness(manager: HostClientManager): void {
   const connected = new Map<string, boolean>();
   const inputs = new Map<string, string>();
   window.__mockHosts = {
+    client: id => manager.get(id),
     add(id, name, address = "127.0.0.1:47391") {
       const client = new MockDaemonClient({ resourceIntervalMs: 0 });
       const sessionInput = client.sessionInput.bind(client);

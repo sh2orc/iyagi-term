@@ -268,3 +268,93 @@ test("창을 좁혀도 Tab으로 이동한 비활성 탭의 닫기 단추가 새
   await expect(close).toBeFocused();
   await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
 });
+
+test("좁은 막대에서 새 탭 단추로부터 Shift+Tab으로 돌아오면 가려진 닫기 단추가 드러난다", async ({ page }) => {
+  await openOverflowingTabs(page);
+  const tabs = page.getByRole("tab");
+  const close = tabs.last().locator(".tab-close");
+  const add = page.getByTestId("new-tab-button");
+  await add.focus();
+  // 사용자가 막대를 밀어 활성 탭의 닫기 단추가 고정된 + 바로 아래에 놓인 상태.
+  await add.evaluate(async button => {
+    const bar = button.closest(".tab-bar")!;
+    const close = bar.querySelector('[aria-selected="true"] .tab-close')!;
+    for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+    const center = (el: Element) => el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2;
+    bar.scrollTo({ left: bar.scrollLeft + center(close) - center(button), behavior: "instant" });
+  });
+  expect(await activeCloseIsReachable(page)).toBe(false);
+  await page.keyboard.press("Shift+Tab");
+  await expect(close).toBeFocused();
+  await expect.poll(() => activeCloseIsReachable(page), { timeout: 1500 }).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(tabs).toHaveCount(3);
+});
+
+for (const width of [320, 375]) {
+  test(`${width}px 미션 작성 화면에서 Home·End로 이동한 탭의 초점과 닫기 단추가 보인다`, async ({ page }) => {
+    await prepare(page);
+    const tabs = page.getByRole("tablist").getByRole("tab");
+    const bar = page.locator("nav.tab-bar");
+    const add = page.getByTestId("new-tab-button");
+    await expect(tabs.first().locator(".tab-usage")).toBeVisible();
+    for (let i = 0; i < 5; i++) await add.click();
+    await expect(tabs).toHaveCount(6);
+    await page.getByTestId("new-mission-button").click();
+    await expect(page.getByTestId("create-goal")).toBeFocused();
+    await page.setViewportSize({ width, height: 568 });
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await tabs.last().focus();
+    for (const [key, target] of [["Home", tabs.first()], ["End", tabs.last()]] as const) {
+      await page.keyboard.press(key);
+      await expect(target).toBeFocused();
+      await expect(target).toHaveCSS("outline-style", "solid");
+      await expect.poll(() => target.evaluate(tab => {
+        const strip = tab.closest(".tab-bar")!;
+        const rect = tab.getBoundingClientRect();
+        return Math.max(strip.getBoundingClientRect().left - rect.left,
+          rect.right - strip.querySelector(".tab-add")!.getBoundingClientRect().left);
+      }), { timeout: 1500 }).toBeLessThanOrEqual(1);
+      await expect(add).toBeInViewport({ ratio: 0.99 });
+    }
+    expect(await bar.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    await page.keyboard.press("ArrowLeft");
+    await expect(tabs.nth(4)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(tabs.nth(4)).toHaveAttribute("aria-selected", "true");
+    await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+  });
+}
+
+test("320px에서 비활성 탭 이름을 편집해도 입력 칸이 막대와 + 사이에 남는다", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await prepare(page);
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  const add = page.getByTestId("new-tab-button");
+  for (let i = 0; i < 5; i++) await add.click();
+  await page.getByTestId("new-mission-button").click();
+  await expect(page.getByTestId("create-goal")).toBeFocused();
+  await page.setViewportSize({ width: 320, height: 667 });
+  await tabs.last().focus();
+  await page.keyboard.press("Home");
+  await expect(tabs.first()).toBeFocused();
+  await page.keyboard.press("F2");
+  const editor = tabs.first().getByRole("textbox");
+  await expect(editor).toBeFocused();
+  const visible = () => editor.evaluate(input => {
+    const bar = input.closest(".tab-bar")!;
+    const rect = input.getBoundingClientRect();
+    return rect.left >= bar.getBoundingClientRect().left &&
+      rect.right <= bar.querySelector(".tab-add")!.getBoundingClientRect().left;
+  });
+  await expect.poll(visible, { timeout: 1500 }).toBe(true);
+  const title = "개발 서버 작업 로그 확인".repeat(8);
+  await page.keyboard.insertText(title);
+  await expect.poll(visible, { timeout: 1500 }).toBe(true);
+  await expect(add).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Enter");
+  await expect(tabs.first()).toBeFocused();
+  await expect(tabs.first().locator(".tab-title")).toHaveText(title);
+  await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});

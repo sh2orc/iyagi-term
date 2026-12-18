@@ -13,8 +13,7 @@ use std::{
     time::Instant,
 };
 use term_contracts::automation::{
-    AutomationCallBudget,
-    AutomationProviderEvent as Event, AutomationProviderMetrics as Metrics,
+    AutomationCallBudget, AutomationProviderEvent as Event, AutomationProviderMetrics as Metrics,
     AutomationProviderOutcome as Outcome, AutomationProviderReport as Report,
     AutomationProviderRequest as Request,
 };
@@ -42,7 +41,8 @@ pub(super) struct Stored {
 impl Stored {
     pub(super) fn budget(&self, id: &AutomationId) -> AutomationCallBudget {
         AutomationCallBudget {
-            remaining: RULE_CALL_LIMIT.saturating_sub(self.rule_calls.get(id).copied().unwrap_or(0)),
+            remaining: RULE_CALL_LIMIT
+                .saturating_sub(self.rule_calls.get(id).copied().unwrap_or(0)),
             limit: RULE_CALL_LIMIT,
         }
     }
@@ -472,7 +472,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
         let rule = AutomationId::generate();
-        let full = AutomationCallBudget { remaining: RULE_CALL_LIMIT, limit: RULE_CALL_LIMIT };
+        let full = AutomationCallBudget {
+            remaining: RULE_CALL_LIMIT,
+            limit: RULE_CALL_LIMIT,
+        };
         assert_eq!(store.lock().as_ref().unwrap().budget(&rule), full);
         store.set_remaining(&rule, 1);
         store.renew(store.lock().as_mut().unwrap(), &rule).unwrap();
@@ -482,7 +485,14 @@ mod tests {
             .unwrap();
         // Reservation counts before delivery, and remains scoped to this rule.
         assert_eq!(store.lock().as_ref().unwrap().budget(&rule).remaining, 0);
-        assert_eq!(store.lock().as_ref().unwrap().budget(&AutomationId::generate()), full);
+        assert_eq!(
+            store
+                .lock()
+                .as_ref()
+                .unwrap()
+                .budget(&AutomationId::generate()),
+            full
+        );
         let mut backup = endpoint();
         backup.model = "backup".into();
         let blocked = store

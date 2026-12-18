@@ -29,6 +29,14 @@ it("keeps a session resume pending until it finishes and allows retry after fail
       </ControllerContext.Provider>,
     ));
     const resume = host.querySelector<HTMLButtonElement>(".agent-session-actions button.primary")!;
+    const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+    act(() => {
+      search.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Session");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(resume);
     await act(async () => { resume.click(); resume.click(); });
     expect(resumeAgentSession).toHaveBeenCalledTimes(1);
     expect(resume.getAttribute("aria-disabled")).toBe("true");
@@ -36,9 +44,15 @@ it("keeps a session resume pending until it finishes and allows retry after fail
     await act(async () => reject(new Error("offline")));
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("terminal.resume.launchFailed"));
     expect(resume.hasAttribute("aria-disabled")).toBe(false);
+    expect(document.activeElement).toBe(resume);
+    expect(search.value).toBe("Session");
     expect(close).not.toHaveBeenCalled();
     await act(async () => resume.click());
     expect(resumeAgentSession).toHaveBeenCalledTimes(2);
+    expect(resume.getAttribute("aria-busy")).toBe("true");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(search.value).toBe("Session");
+    expect(close).not.toHaveBeenCalled();
     await act(async () => resolve());
     expect(close).toHaveBeenCalledTimes(1);
   } finally {

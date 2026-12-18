@@ -40,6 +40,40 @@ for (const language of ["ko", "en"] as const) {
     const body = page.locator(".automation-body");
     const review = bar.getByRole("button", { name: language === "ko" ? /^초안만 받기/ : /^Draft only/ });
     const stop = bar.locator(".automation-run-stop");
+    await expect(review).toBeVisible();
+    for (const theme of ["dark", "light"]) {
+      const ratios = await bar.evaluate((panel, theme) => {
+        const root = document.documentElement;
+        const previous = root.dataset.theme;
+        root.dataset.theme = theme;
+        const luminance = (color: string) => {
+          const [r, g, b] = color.match(/[\d.]+/g)!.map(channel => {
+            const v = Number(channel) / 255;
+            return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const background = luminance(getComputedStyle(panel).backgroundColor);
+        const controls = Array.from(panel.querySelectorAll("select, button"), el => {
+          const style = getComputedStyle(el);
+          const fill = luminance(style.backgroundColor);
+          const border = luminance(style.borderTopColor);
+          return {
+            text: contrast(luminance(style.color), fill),
+            edge: Math.min(contrast(border, background), contrast(border, fill)),
+          };
+        });
+        if (previous === undefined) delete root.dataset.theme;
+        else root.dataset.theme = previous;
+        return controls;
+      }, theme);
+      expect(ratios).toHaveLength(3);
+      for (const { text, edge } of ratios) {
+        expect(text, theme).toBeGreaterThanOrEqual(4.5);
+        expect(edge, theme).toBeGreaterThanOrEqual(3);
+      }
+    }
     await bar.getByRole("combobox").selectOption("second");
     const search = page.locator('.automation-side input[type="search"]').first();
     await search.fill("first");

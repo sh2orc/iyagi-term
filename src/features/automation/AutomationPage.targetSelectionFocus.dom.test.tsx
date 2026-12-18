@@ -86,11 +86,86 @@ afterEach(() => {
   root = null;
   container?.remove();
   container = null;
-  useWorkbenchStore.setState({ tabs: [], panes: {}, focusedLeafId: null, automationLeafId: null });
+  useWorkbenchStore.setState({ tabs: [], panes: {}, focusedLeafId: null, automationLeafId: null, homeDir: null });
   // 대상 검색어는 화면이 아니라 저장소에 남는다 — 다음 시험의 폼에 섞이지 않게 한다.
   useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null, draft: null, terminalQuery: "" });
   useScheduleStore.setState({ items: [], loaded: false, loadError: false });
   vi.unstubAllGlobals();
+});
+
+it("대상 검색의 아래 화살표는 조합 중이거나 결과가 없으면 검색 칸에 머물고 첫 결과로 이동해도 선택을 유지한다", async () => {
+  const el = await openForm();
+  const input = search(el)!;
+  input.focus();
+  const down = (options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true, ...options });
+    act(() => { input.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  await typeInto(input, "missing");
+  expect(down()).toBe(false);
+  expect(active()).toBe(input);
+  await typeInto(input, "zsh #2");
+  expect(checked(el)).toEqual([false]);
+  for (const options of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { altKey: true }]) {
+    expect(down(options)).toBe(false);
+    expect(active()).toBe(input);
+  }
+  expect(down()).toBe(true);
+  expect(active()).toBe(boxes(el)[0]);
+  expect(input.value).toBe("zsh #2");
+  await typeInto(input, "");
+  expect(checked(el)).toEqual([true, false]);
+});
+
+it("UNC 홈과 작업 경로의 구분자가 달라도 축약 경로 검색과 초기화가 선택을 유지한다", async () => {
+  const el = await openForm();
+  await act(async () => {
+    useWorkbenchStore.setState(({ panes }) => ({
+      homeDir: "//server/share/user/",
+      panes: {
+        a: { ...panes.a, cwd: "\\\\SERVER\\share\\user\\build" },
+        b: { ...panes.b, cwd: "\\\\SERVER\\share\\user2\\build" },
+      },
+    }));
+  });
+  const input = search(el)!;
+  await typeInto(input, "~\\missing");
+  expect(boxes(el)).toHaveLength(0);
+  await typeInto(input, " WORK  ~\\build ");
+  expect(checked(el)).toEqual([true]);
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  expect(input.value).toBe("");
+  expect(checked(el)).toEqual([true, false]);
+});
+
+it("터미널 시작·실패·재시도를 빈 목록과 구분해 알리고 연결되면 선택할 수 있다", async () => {
+  const el = await openForm();
+  const field = boxes(el)[0].closest("fieldset")!;
+  const setPhase = async (phase: PaneMeta["phase"]) => {
+    await act(async () => {
+      useWorkbenchStore.setState({
+        panes: { a: { ...pane("a"), phase, sessionId: phase === "live" ? "sess-a" : null } },
+      });
+    });
+  };
+  const status = () => field.querySelector(".automation-empty[role=status]")?.textContent;
+  await setPhase("starting");
+  expect(field.textContent).not.toContain(t("automation.form.target.none"));
+  expect(status()).toBe(t("terminal.overlay.starting"));
+  await setPhase("failed");
+  expect(status()).toBe(t("automation.form.target.failed"));
+  await setPhase("starting");
+  expect(status()).toBe(t("terminal.overlay.starting"));
+  await setPhase("live");
+  expect(field.querySelector(".automation-empty")).toBeNull();
+  expect(boxes(el)).toHaveLength(1);
+  await act(async () => { boxes(el)[0].click(); });
+  expect(checked(el)).toEqual([true]);
+  await setPhase("exited");
+  expect(status()).toBe(t("automation.form.target.none"));
 });
 
 describe("선택이 비는 길의 키보드 초점", () => {
@@ -109,6 +184,18 @@ describe("선택이 비는 길의 키보드 초점", () => {
     expect(toggle.disabled).toBe(true);
     expect(clear.disabled).toBe(true);
     expect(active()).toBe(boxes(el)[0]);
+  });
+
+  it("모두 해제 직후 다음 프레임 전에 검색 칸으로 옮긴 초점을 빼앗지 않는다", async () => {
+    const el = await openForm();
+    const clear = buttonNamed(el, "automation.plan.clearSelection");
+    clear.focus();
+    act(() => { clear.click(); });
+    expect(checked(el)).toEqual([false, false]);
+    // 초점 복구가 예약된 동안 사용자가 다음 컨트롤로 이동한다.
+    search(el)!.focus();
+    await afterFrame();
+    expect(active()).toBe(search(el));
   });
 
   it("선택만 보기에서 마지막 선택을 끄면 초점은 목록의 첫 터미널로 간다", async () => {
@@ -161,6 +248,31 @@ describe("선택이 비는 길의 키보드 초점", () => {
 });
 
 describe("대상 선택 컨트롤의 접근 가능한 이름", () => {
+  it("선택·해제 개수를 한 곳에서 안내하고 검색 중에는 검색 결과가 대신 알린다", async () => {
+    const el = await openForm();
+    const count = el.querySelector(".automation-selection > span")!;
+    const expectCount = (n: number) => {
+      expect(count.getAttribute("aria-live")).toBe("polite");
+      expect(count.getAttribute("aria-atomic")).toBe("true");
+      expect(count.textContent).toBe(t("automation.plan.selected", { n, total: 2 }));
+    };
+    expectCount(1);
+    await act(async () => { boxes(el)[1].click(); });
+    expectCount(2);
+    await typeInto(search(el), "zsh");
+    expect(count.getAttribute("aria-live")).toBe("off");
+    await act(async () => { boxes(el)[0].click(); });
+    expect(count.closest("fieldset")!.querySelector('[role="status"]')?.textContent)
+      .toContain(t("automation.form.target.searchCount", { matches: 2, selected: 1 }));
+    await act(async () => { buttonNamed(el, "automation.plan.selectedOnly").click(); });
+    expectCount(1);
+    await act(async () => { buttonNamed(el, "automation.plan.selectedOnly").click(); });
+    await typeInto(search(el), "");
+    await act(async () => { buttonNamed(el, "automation.plan.clearSelection").click(); });
+    await afterFrame();
+    expectCount(0);
+  });
+
   it("체크박스는 터미널마다 구분되는 이름을 갖고, 토글은 눌린 상태를 알린다", async () => {
     const el = await openForm();
     // 제목이 같은 터미널 둘 — 탭 이름(work)과 차례로 구분한다.

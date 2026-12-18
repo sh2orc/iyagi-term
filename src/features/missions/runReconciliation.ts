@@ -63,14 +63,15 @@ export function selectSlotHoldingRunCount(state: { runs: Record<string, Run> }, 
 }
 
 /**
- * 종료 확인을 기다리는 첫 실행: 직접 확인 가능한 불확실 실행 → 데몬이 감독하는 불확실 실행
+ * 종료 확인을 기다리는 첫 실행: 직접 확인 가능한 불확실 실행 → 데몬이 감독하거나 종료를 관측한 실행
  * → 멈추는 중 → 그 밖의 live 실행. 같은 묶음 안에서는 시작 순, 같으면 id 순.
  */
 export function selectFirstRunAwaitingExit(state: { runs: Record<string, Run>; execs?: Record<string, ExecRecord> }, missionId: string): string | null {
   const rank = (run: Run) => {
     if (!runAwaitsExitAttestation(run)) return run.state === "stopping" ? 2 : 3;
     const exec = run.exec_id ? state.execs?.[run.exec_id] : undefined;
-    return exec?.run_id === run.id && exec.mission_id === run.mission_id && execHasRecoverableGroup(exec) ? 1 : 0;
+    if (exec?.run_id !== run.id || exec.mission_id !== run.mission_id) return 0;
+    return exec.state === "exited" || execHasRecoverableGroup(exec) ? 1 : 0;
   };
   const startKey = (run: Run) => run.started_at ?? "￿";
   let first: Run | null = null;

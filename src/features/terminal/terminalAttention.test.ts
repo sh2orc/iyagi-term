@@ -1,3 +1,4 @@
+import { Terminal } from "@xterm/xterm";
 import { describe, expect, it } from "vitest";
 import { bindTerminalAttention, osc777Message, osc9Message } from "./terminalAttention";
 
@@ -32,6 +33,27 @@ describe("알림 시퀀스 문구", () => {
 });
 
 describe("bindTerminalAttention", () => {
+  it("보이지 않는 OSC 777은 소비하지 않고 다음 알림과 다른 OSC 처리를 유지한다", async () => {
+    const terminal = new Terminal();
+    try {
+      const messages: Array<string | null> = [];
+      const unhandled: string[] = [];
+      terminal.parser.registerOscHandler(777, data => { unhandled.push(data); return true; });
+      bindTerminalAttention(terminal, { isLive: () => true, onAttention: message => messages.push(message) });
+      const blank = "notify;\u200b; \u200d";
+      await new Promise<void>(resolve => terminal.write(
+        "\x1b]777;preexec;test\x07" +
+        "\x1b]777;" + blank + "\x07" +
+        "\x1b]777;notify;\u200b;빌드\u202e 성공\x07" +
+        "\x1b]777;notify;개발자 👩‍💻;\u007f완료\x1b\\" +
+        "\x1b]9;다음 알림\x07", resolve));
+      expect(messages).toEqual(["빌드 성공", "개발자 👩‍💻 — 완료", "다음 알림"]);
+      expect(unhandled).toEqual(["preexec;test", blank]);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
   function fakeTerminal() {
     const bells: Array<() => void> = [];
     const osc = new Map<number, Array<(data: string) => boolean>>();
@@ -83,6 +105,21 @@ describe("bindTerminalAttention", () => {
     expect(messages[0]).toContain(" — 빌드 실패");
     expect(terminal.osc(777, "notify;\u0007;\u0001")).toBe(false);
     expect(messages).toHaveLength(1);
+  });
+
+  it("OSC 777 제목과 본문이 합쳐져 상한을 넘을 때만 본문 생략을 표시한다", () => {
+    const terminal = fakeTerminal();
+    const messages: Array<string | null> = [];
+    bindTerminalAttention(terminal, { isLive: () => true, onAttention: message => messages.push(message) });
+    const body = "가".repeat(190) + "배포 성공";
+    terminal.osc(777, `notify;빌드;${body}`);
+    terminal.osc(777, `notify;빌드;${body} 아님`);
+    terminal.osc(777, `notify;빌드;${"가".repeat(193)}📦 실패`);
+    expect(messages).toEqual([
+      `빌드 — ${body}`,
+      `빌드 — ${"가".repeat(190)}배포 성…`,
+      `빌드 — ${"가".repeat(193)}…`,
+    ]);
   });
 
   it("벨이나 파서가 없는 터미널(테스트 대역)은 건너뛴다", () => {

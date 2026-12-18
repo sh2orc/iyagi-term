@@ -33,6 +33,12 @@ export function missionListGroup(mission: Pick<Mission, "state" | "phase" | "ope
   return "active";
 }
 
+/** 관제 필터와 카드가 같은 기준으로 조치 사유를 표시한다. */
+export function fleetAttention(mission: Mission, group = missionListGroup(mission)) {
+  if (group === "decision" || group === "acceptance") return group;
+  return group === "finished" && mission.state === "failed" ? "failed" : null;
+}
+
 /** 탭 배지(상태 우선): 결정 필요 N > 확정 대기 > 실패 > 실행 중 N > 완료. */
 export type MissionTabBadge =
   | { kind: "decision"; count: number }
@@ -122,9 +128,10 @@ export function decodeMissionTabBadge(encoded: string): MissionTabBadge | null {
 
 /** 저장소 경로의 마지막 조각(목록 행의 저장소 이름). 윈도 구분자도 받는다. */
 export function repositoryName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, "");
-  const parts = trimmed.split(/[\\/]/);
-  return parts[parts.length - 1] || trimmed || path;
+  // 데몬이 보낸 POSIX 절대 경로에서는 역슬래시도 폴더 이름의 일부다.
+  const normalized = path.startsWith("/") ? path : path.replace(/\\/g, "/");
+  const trimmed = normalized.replace(/\/+$/, "");
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1) || path;
 }
 
 /**

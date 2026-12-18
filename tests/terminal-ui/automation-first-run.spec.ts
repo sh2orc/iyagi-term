@@ -117,3 +117,67 @@ test("연결 확인 도중 터미널로 나갔다 돌아와도 실패한 설정�
   await expect(create).toBeDisabled();
   await expect(page.locator(".automation-ai [role=alert]")).toContainText("offline");
 });
+
+test("AI 연결 확인이 즉시 실패해도 더블클릭으로 재시도하지 않는다", async ({ page }) => {
+  await prepare(page);
+  const calls = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client;
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    let count = 0;
+    client.automationAiTest = async () => {
+      if (++count === 1) throw new Error("offline");
+      return { ok: true, message: "OK", elapsed_ms: 10 };
+    };
+    return () => count;
+  });
+  await page.locator(".automation-button").click();
+  await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).click();
+  const check = page.getByRole("button", { name: "연결 확인", exact: true });
+  await check.click();
+  await expect(page.locator(".automation-ai-note[role=alert]")).toContainText("offline");
+  // 오류 안내가 나타나 버튼 위치가 바뀌어도 같은 단추에 두 번째 클릭을 전달한다.
+  await check.dispatchEvent("click", { detail: 2 });
+  expect(await calls.evaluate(read => read())).toBe(1);
+  await expect(page.locator(".automation-ai-note[role=alert]")).toContainText("offline");
+  await check.click();
+  await expect(page.locator(".automation-ai-note[role=status]")).toContainText("연결됨");
+  expect(await calls.evaluate(read => read())).toBe(2);
+});
+
+test("저장된 AI 연결 확인 중 키보드 초점을 유지하고 실패 후 같은 버튼에서 재시도한다", async ({ page }) => {
+  await prepare(page);
+  const mock = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client;
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    let calls = 0;
+    let fail!: () => void;
+    client.automationAiTest = async () => {
+      if (++calls > 1) return { ok: true, message: "OK", elapsed_ms: 10 };
+      return new Promise<never>((_, reject) => { fail = () => reject(new Error("offline")); });
+    };
+    return { calls: () => calls, fail: () => fail() };
+  });
+  await page.locator(".automation-button").press("Enter");
+  await page.getByRole("button", { name: "AI 자동 입력 설정하기" }).press("Enter");
+  const check = page.getByRole("button", { name: "연결 확인", exact: true });
+  await check.press("Enter");
+  const pending = page.getByRole("button", { name: "불러 보는 중…", exact: true });
+  await expect(pending).toBeDisabled();
+  // Chromium은 비활성화 직후가 아니라 다음 화면 갱신에서 초점을 해제할 수 있다.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(pending).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.press("Space");
+  expect(await mock.evaluate(m => m.calls())).toBe(1);
+  await mock.evaluate(m => m.fail());
+  await expect(page.locator(".automation-ai-note[role=alert]")).toContainText("offline");
+  await expect(check).toBeFocused();
+  // 실패 응답 뒤까지 누르고 있던 Enter는 새 연결 확인 요청이 아니다.
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  expect(await mock.evaluate(m => m.calls())).toBe(1);
+  await expect(page.locator(".automation-ai-note[role=alert]")).toContainText("offline");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".automation-ai-note[role=status]")).toContainText("연결됨");
+  expect(await mock.evaluate(m => m.calls())).toBe(2);
+});

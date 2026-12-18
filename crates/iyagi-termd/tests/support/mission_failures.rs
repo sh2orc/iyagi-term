@@ -239,6 +239,15 @@ fn paused_recovery_stays_ready_until_resume_and_obsoletes_an_old_choice() {
 #[test]
 fn retry_rechecks_attempt_budget_and_replaces_decisions_when_policy_changes() {
     let (rig, mut actor) = failed_rig();
+    let artifacts = ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions"));
+    let question = |decision: &Decision| {
+        String::from_utf8(
+            artifacts
+                .read_mission_body(&rig.id, &decision.question_ref, 262_144)
+                .unwrap(),
+        )
+        .unwrap()
+    };
     let first = decision(&rig);
     let mut mission = rig.snapshot().mission;
     mission.policy.max_attempts_per_task = 1;
@@ -258,6 +267,9 @@ fn retry_rechecks_attempt_budget_and_replaces_decisions_when_policy_changes() {
         .options
         .iter()
         .any(|o| o.id == "retry_failed_task"));
+    let message = question(&exhausted);
+    assert!(!message.contains("before retrying"), "{message}");
+    assert!(message.contains("attempt limit has been reached"));
     let before = rig.snapshot();
     assert_eq!(
         rig.service
@@ -284,6 +296,7 @@ fn retry_rechecks_attempt_budget_and_replaces_decisions_when_policy_changes() {
     let expanded = decision(&rig);
     assert_ne!(expanded.id, exhausted.id);
     assert!(expanded.options.iter().any(|o| o.id == "retry_failed_task"));
+    assert!(question(&expanded).contains("before retrying"));
     actor.shutdown();
 }
 

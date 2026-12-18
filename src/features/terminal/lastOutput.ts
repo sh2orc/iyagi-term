@@ -7,7 +7,7 @@
  * 이내면 배지가 아예 뜨지 않으므로 "0초" 같은 자리 표현은 두지 않는다.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useReducer } from "react";
 import { createVisibleTicker } from "../visibleTicker";
 
 /**
@@ -68,7 +68,8 @@ export const subscribeNow = createVisibleTicker(NOW_TICK_MS);
  * 곧바로 맞춘다.
  */
 export function useNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => subscribeNow(() => setNow(Date.now())), []);
-  return now;
+  // 틱은 다시 그리기만 요청한다. 틱 사이에 새 데이터가 와도 현재 시각으로 계산한다.
+  const [, refresh] = useReducer((tick: number) => tick + 1, 0);
+  useEffect(() => subscribeNow(refresh), []);
+  return Date.now();
 }

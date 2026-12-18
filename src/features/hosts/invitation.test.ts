@@ -23,9 +23,11 @@ it.each(["", "127.0.0.1:0", "100.64.1.1:65536", "100.63.1.1:23", "100.128.1.1:23
 
 it("prefers a text invitation across clipboard items before trying to decode an image", async () => {
   const imageGetType = vi.fn();
-  const text = invitationText(offer, "127.0.0.1:12345");
+  const text = invitationText({ ...offer, expires_at_ms: Date.now() + 60_000 }, "127.0.0.1:12345");
+  const expired = invitationText({ ...offer, expires_at_ms: Date.now() - 1000 }, "127.0.0.1:54321");
   vi.stubGlobal("navigator", { clipboard: { read: async () => [
     { types: ["image/png"], getType: imageGetType },
+    { types: ["text/plain"], getType: async () => new Blob([expired], { type: "text/plain" }) },
     { types: ["text/plain"], getType: async () => new Blob([text], { type: "text/plain" }) },
   ] } });
   try {

@@ -11,7 +11,7 @@
 import type { Enforcement } from "../../generated/Enforcement";
 import { t } from "../../i18n";
 
-export type CliKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "custom";
+export type CliKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "gemini" | "custom";
 
 export interface CliDescriptorCapabilities {
   turn_events: boolean;
@@ -108,6 +108,7 @@ export const CLI_KIND_LABELS: Record<CliKind, string> = {
   opencode: "OpenCode",
   kimi: "Kimi CLI",
   mcode: "MiniMax Code",
+  gemini: "Gemini CLI",
   get custom(): string {
     return t("profile.kind.custom");
   },

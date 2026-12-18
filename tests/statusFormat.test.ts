@@ -6,6 +6,7 @@ import {
   formatCoreNumber,
   formatCores,
   formatGiB,
+  metricNumber,
   parseU64,
   pressureText,
 } from "../src/features/monitor/format";
@@ -53,6 +54,21 @@ describe("GiB formatting", () => {
 });
 
 describe("Metric display — unavailable is never a silent 0 (U15)", () => {
+  it("distinguishes malformed byte samples from measured zero in graphs and usage details", () => {
+    const sample = { value: "0", source: "sysinfo", quality: "measured", reason: null } as const;
+    const format = (value: string) => formatGiB(parseU64(value));
+    expect(displayMetric(sample, format).text).toBe("0 B");
+    expect(metricNumber(sample)).toBe(0);
+    for (const value of [" \t", "-1", "+1", "1.5", "1e3", "0x10", "9223372036854775808"]) {
+      const invalid = { ...sample, value };
+      const display = displayMetric(invalid, format);
+      expect(display.text, value).toBe(UNAVAILABLE);
+      expect(display.unavailableReason).toContain(sample.source);
+      expect(metricNumber(invalid)).toBeNull();
+    }
+    expect(parseU64("0009223372036854775807")).toBe(Number("9223372036854775807"));
+  });
+
   it("renders measured values with source/quality", () => {
     const display = displayMetric({ value: 2.4, source: "sysinfo", quality: "measured", reason: null }, (v) => `${v}코어`);
     expect(display.text).toBe("2.4코어");

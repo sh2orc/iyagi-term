@@ -124,6 +124,36 @@ fn b31_active_workload_keeps_the_daemon_alive() {
 }
 
 #[test]
+fn service_stays_idle_until_explicit_shutdown() {
+    let exec = iyagi_termd_lib::service::UNIT_CONTENT
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart="))
+        .expect("service command");
+    let mut command = std::process::Command::new(common::daemon_bin());
+    command.args(exec.split_whitespace().skip(1));
+    let mut daemon = DaemonProc::spawn_command(
+        tempfile::tempdir().expect("temp data dir").keep(),
+        "service-idle",
+        Some(common::relaxed_admission(
+            json!({"timing_ms": {"idle_daemon_exit": 500}}),
+        )),
+        &[],
+        command,
+        false,
+    );
+
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(daemon.child.try_wait().expect("try_wait").is_none());
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    // Shutdown can close IPC before the reply arrives. Check the process exit below.
+    let _ = client.request("daemon.shutdown", json!({"stop_workloads": false}));
+    drop(client);
+    let status = common::wait_exit(&mut daemon.child, Duration::from_secs(12))
+        .expect("service daemon must honor explicit shutdown");
+    assert!(status.success(), "clean exit expected, got {status}");
+}
+
+#[test]
 fn remote_enabled_keeps_the_daemon_alive_until_disabled() {
     let mut daemon = DaemonProc::spawn(
         "remote-idle-disabled",

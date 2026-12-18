@@ -1,8 +1,14 @@
 import type { AutomationRuleSnapshot } from "../daemon/client";
+import { loadedProjectId } from "../../store/workspaceStorage";
 import { auditText } from "./auditMask";
 import { defaultForm, TRIGGER_CHOICES, type AutomationFormState } from "./automationForm";
 
 const KEY = "iyagi.automation.review-reload.v1";
+// 전환 직전에는 저장소의 선택이 이미 바뀌었으므로 이 창이 읽었던 프로젝트에 저장한다.
+function reloadKey() {
+  const id = loadedProjectId();
+  return id === "default" ? KEY : `${KEY}.${id}`;
+}
 const MAX_LENGTH = 128 * 1024;
 const MAX_AGE = 5 * 60_000;
 const revision = (value: unknown): value is string => typeof value === "string" && /^\d{1,39}$/.test(value);
@@ -30,10 +36,10 @@ function safeForm(input: AutomationFormState | null) {
   for (const key of Object.keys(form) as (keyof AutomationFormState)[]) {
     const value = input[key];
     if (key === "editingRuleId" && value === null) continue;
-    if (key === "onceAtMs") {
+    if (key === "onceAtMs" || key === "endAtMs") {
       // 직접 입력한 시각에는 프리셋의 절대 시각이 없다.
-      if (value === undefined) delete form.onceAtMs;
-      else if (typeof value === "number" && new Date(value).getTime() === value) form.onceAtMs = value;
+      if (value === undefined) delete form[key];
+      else if (typeof value === "number" && new Date(value).getTime() === value) form[key] = value;
       else return null;
       continue;
     }
@@ -51,11 +57,12 @@ function safeForm(input: AutomationFormState | null) {
   return form;
 }
 
-// pagehide에서 동기적으로 마지막 입력을 잡는다. 승인 토큰·제안 원문·승인 요청은 복사하지 않는다.
+// 이탈 직전 동기적으로 저장한다. 승인 토큰·제안 원문·승인 요청은 복사하지 않는다.
 export function saveReviewReload(rules: AutomationRuleSnapshot[], draft: AutomationFormState | null, loading: Reload | undefined,
   approvals: readonly { ruleId: string; sessionId: string; reviewId: string }[]) {
   try {
-    sessionStorage.removeItem(KEY);
+    const key = reloadKey();
+    sessionStorage.removeItem(key);
     const pending: Pending[] = [];
     for (const rule of rules) {
       if (!revision(rule.execution_revision)) continue;
@@ -73,33 +80,49 @@ export function saveReviewReload(rules: AutomationRuleSnapshot[], draft: Automat
       }
     }
     // 첫 목록이 오기 전 다시 새로고침해도 기존 만료 시각과 실행 버전은 유지한다.
-    if (!pending.length && !loading) return;
     const edited = draft?.editingRuleId && rules.find(rule => rule.rule_id === draft.editingRuleId);
     const editRevision = edited && JSON.stringify(edited.spec) === JSON.stringify(draft?.editBase)
       ? edited.rule_revision : undefined;
     const entry: Reload = loading
       ? { ...loading, draft: draft ? safeForm(draft) : loading.draft }
       : { at: Date.now(), pending, draft: safeForm(draft), editRevision };
+    if (!entry.pending.length && !isRestorableAiDraft(entry.draft)) return true;
     let data = JSON.stringify(entry);
-    if (data.length > MAX_LENGTH) data = JSON.stringify({ ...entry, draft: null });
-    if (data.length <= MAX_LENGTH) sessionStorage.setItem(KEY, data);
-  } catch { /* 저장소를 쓸 수 없어도 승인 여부는 데몬이 결정한다. */ }
+    const fits = data.length <= MAX_LENGTH;
+    if (!fits) data = JSON.stringify({ ...entry, draft: null });
+    if (data.length <= MAX_LENGTH) sessionStorage.setItem(key, data);
+    return fits;
+  } catch { return false; }
 }
 
-export function takeReviewReload(): Reload | undefined {
+// AI 규칙의 목표나 이름은 검토 중인 다른 규칙이 없어도 복구한다.
+export function isRestorableAiDraft(draft: AutomationFormState | null) {
+  return draft?.textMode === "ai" && !!(draft.goal.trim() || draft.name.trim());
+}
+
+export function takeReviewReload(onReadError?: () => void): Reload | undefined {
+  const key = reloadKey();
+  let data: string | null;
   try {
-    const data = sessionStorage.getItem(KEY);
+    data = sessionStorage.getItem(key);
+  } catch {
+    onReadError?.();
+    return;
+  }
+  try {
     if (!data) return;
-    sessionStorage.removeItem(KEY);
+    sessionStorage.removeItem(key);
     if (data.length > MAX_LENGTH) return;
     const entry: Reload = JSON.parse(data);
     const age = Date.now() - entry.at;
     if (!Number.isFinite(age) || age < 0 || age > MAX_AGE || !Array.isArray(entry.pending) ||
-        !entry.pending.length || !entry.pending.every(item => typeof item.rule === "string" &&
+        !entry.pending.every(item => typeof item.rule === "string" &&
           typeof item.session === "string" && revision(item.version) &&
           (item.approving === undefined || item.approving === true) &&
           (item.request === undefined || typeof item.request === "string"))) return;
-    return { at: entry.at, pending: entry.pending, draft: safeForm(entry.draft), editRevision: entry.editRevision };
+    const draft = safeForm(entry.draft);
+    if (!entry.pending.length && !isRestorableAiDraft(draft)) return;
+    return { at: entry.at, pending: entry.pending, draft, editRevision: entry.editRevision };
   } catch { return; }
 }
 
@@ -119,7 +142,7 @@ export function needsApprovalConfirmation(entry: Reload, rules: AutomationRuleSn
 export function restoreReviewDraft(entry: Reload, rules: AutomationRuleSnapshot[]) {
   const byId = new Map(rules.map(rule => [rule.rule_id, rule]));
   const removed = new Set<string>();
-  let found = false;
+  let found = entry.pending.length === 0;
   for (const item of entry.pending) {
     const current = byId.get(item.rule);
     if (!current) continue;

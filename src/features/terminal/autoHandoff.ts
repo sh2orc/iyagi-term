@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { t } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { RpcClientError, type HandoffRule } from "../daemon/client";
 import { useNotificationStore } from "../notifications/notificationStore";
 import { handoffTargetName } from "./agentNames";
@@ -24,6 +24,10 @@ export function syncHandoffs(read: () => Promise<HandoffRule[]>): Promise<Handof
   });
   pending = result.then(() => {}, () => {});
   return result;
+}
+
+function readyForAck(pane: PaneMeta | undefined): boolean {
+  return pane?.phase === "live" || pane?.phase === "exited";
 }
 
 export function watchHandoffs(controller: SessionController): () => void {
@@ -57,7 +61,7 @@ export function watchHandoffs(controller: SessionController): () => void {
         const state = useWorkbenchStore.getState();
         if (row.status === "completed") {
           const pane = Object.values(state.panes).find(p => p.sessionId === row.session_id);
-          if (pane?.phase !== "live" && pane?.phase !== "exited") {
+          if (!readyForAck(pane)) {
             const firstAttempt = !progress.triedTab;
             progress.triedTab = true;
             if (pane?.phase === "replaying" || pane?.phase === "starting") continue;
@@ -98,11 +102,22 @@ export function watchHandoffs(controller: SessionController): () => void {
       // Keep RPCs serialized and recheck the snapshot after each acknowledgement.
       for (const row of acknowledgements) {
         if (!active) return;
-        const latest = useHandoffRules.getState().rules[row.source_id];
-        if (!latest || latest.request_id !== row.request_id || latest.status !== row.status) continue;
-        await syncHandoffs(() => controller.handoffRules({
-          action: "ack", source_id: row.source_id, request_id: row.request_id,
-        })).catch(() => {});
+        await syncHandoffs(async () => {
+          // An ack removes the recovery record. Recheck inside the RPC queue:
+          // the destination may have closed or started replaying while we waited.
+          const { rules } = useHandoffRules.getState();
+          const latest = rules[row.source_id];
+          if (!active || !latest || latest.request_id !== row.request_id || latest.status !== row.status) {
+            return Object.values(rules);
+          }
+          if (latest.status === "completed") {
+            const pane = Object.values(useWorkbenchStore.getState().panes).find(p => p.sessionId === latest.session_id);
+            if (latest.session_id !== row.session_id || !readyForAck(pane)) return Object.values(rules);
+          }
+          return controller.handoffRules({
+            action: "ack", source_id: row.source_id, request_id: row.request_id,
+          });
+        }).catch(() => {});
       }
     } catch (error) {
       // Retry transport failures. Older daemons can still do manual handoffs.

@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AutomationQuality } from "../../generated/AutomationQuality";
 import type { AutomationQualityPage } from "../../generated/AutomationQualityPage";
 import { useI18n } from "../../i18n";
 import { auditText, feedbackOptions } from "./auditMask";
+import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import type { DaemonClient } from "../daemon/client";
 
 const pageSize = 20;
 type Client = Pick<DaemonClient, "automationQuality">;
 
-function QualityRow({ row, rank, showHistory }: {
+const QualityRow = memo(function QualityRow({ row, rank, showHistory }: {
   row: AutomationQuality; rank: number; showHistory: (id: string) => void;
 }) {
   const { t } = useI18n();
@@ -48,13 +49,20 @@ function QualityRow({ row, rank, showHistory }: {
         onClick={() => showHistory(row.rule_id)}>{t("automation.quality.open")}</button>
     </li>
   );
-}
+});
 
-export function QualityPanel({ client, revision, showHistory }: {
+export function QualityPanel({ client, revision, showHistory, goToForm }: {
   client: Client; revision: string; showHistory: (id: string) => void;
+  goToForm: () => void;
 }) {
   const { t } = useI18n();
   const summary = useRef<HTMLElement>(null);
+  // 검색 입력마다 부모의 기록 열기 함수가 바뀌어도 순위 행은 유지하고 클릭 시 최신 함수를 쓴다.
+  const historyRef = useRef(showHistory);
+  useLayoutEffect(() => { historyRef.current = showHistory; }, [showHistory]);
+  const openHistory = useCallback((id: string) => historyRef.current(id), []);
+  const reload = useRef<HTMLButtonElement>(null);
+  const paginationFocus = useAutomationFocusRecovery(reload);
   const [open, setOpen] = useState(false);
   const [cursor, setCursor] = useState<{ client: Client; revision: string; pageRevision: string; offset: number }>();
   const offset = cursor?.offset ?? 0;
@@ -81,12 +89,17 @@ export function QualityPanel({ client, revision, showHistory }: {
     if (!page || target < 0 || target >= page.total) return;
     setCursor(target === 0 ? undefined : { client, revision, pageRevision: page.revision, offset: target });
   };
+  const changeOpen = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    if (!nextOpen) { setResult(undefined); setCursor(undefined); }
+  };
   return (
-    <details className="automation-quality" open={open} onToggle={e => {
-      setOpen(e.currentTarget.open);
-      if (!e.currentTarget.open) { setResult(undefined); setCursor(undefined); }
-    }}>
-      <summary ref={summary}>{t("automation.quality.title")}</summary>
+    <details className="automation-quality" open={open} onToggle={e => changeOpen(e.currentTarget.open)}>
+      <summary ref={summary} onClick={event => {
+        // 빠르게 닫고 다시 열면 브라우저가 toggle을 합치므로 닫을 때 바로 이전 조회를 무효화한다.
+        event.preventDefault();
+        changeOpen(!open);
+      }}>{t("automation.quality.title")}</summary>
       {open && <>
         <p>{t("automation.quality.scope")}</p>
         <details>
@@ -98,9 +111,12 @@ export function QualityPanel({ client, revision, showHistory }: {
         <div role="status" aria-atomic="true">{!active ? t("automation.history.archive.loading")
           : !page ? t("automation.quality.error") : !page.total ? t("automation.quality.empty")
           : t("automation.quality.range", { total: page.total, start: offset + 1, end: next })}</div>
+        {page?.total === 0 && (
+          <button type="button" onClick={goToForm}>{t("automation.list.goToForm")}</button>
+        )}
         {page?.pending_save && <p role="alert">{t("automation.history.archive.pending")}</p>}
         {active && (!page || page.pending_save) && (
-          <button type="button" onClick={() => {
+          <button ref={reload} type="button" onClick={() => {
             summary.current?.focus();
             setResult(undefined);
             setCursor(undefined);
@@ -109,12 +125,12 @@ export function QualityPanel({ client, revision, showHistory }: {
             {t("automation.quality.reload")}
           </button>
         )}
-        {(result?.page?.total ?? 0) > pageSize && <nav aria-label={t("automation.quality.pages")}>
+        {(result?.page?.total ?? 0) > pageSize && <nav {...paginationFocus} aria-label={t("automation.quality.pages")}>
           <button type="button" aria-disabled={!page || !offset} onClick={() => goTo(offset - pageSize)}>{t("automation.history.prev")}</button>
           <button type="button" aria-disabled={!page || next >= page.total} onClick={() => goTo(next)}>{t("automation.history.next")}</button>
         </nav>}
         {page && page.total > 0 && <ol role="list" aria-label={t("automation.quality.rank")} start={offset + 1}>
-          {page.rows.map((row, index) => <QualityRow key={row.rule_id} row={row} rank={offset + index + 1} showHistory={showHistory} />)}
+          {page.rows.map((row, index) => <QualityRow key={row.rule_id} row={row} rank={offset + index + 1} showHistory={openHistory} />)}
         </ol>}
       </>}
     </details>

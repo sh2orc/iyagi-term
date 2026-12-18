@@ -1,6 +1,6 @@
 import { useId, type RefObject } from "react";
 import type { AutomationRule } from "../../generated/AutomationRule";
-import type { AutomationTargetState } from "../../generated/AutomationTargetState";
+import type { CachedTarget } from "./automationStore";
 import { useI18n } from "../../i18n";
 import { fireOutcome } from "./fireRecovery";
 import { draftReviewSource } from "./AutomationDraftReview";
@@ -26,11 +26,12 @@ const labels = {
   },
 };
 
-function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQueued?: boolean }) {
+function recovery(rule: AutomationRule, target: CachedTarget) {
   if (target.phase === "done" || target.in_flight) return null;
   if (target.reason_code === "ai-cancelled" && rule.status === "paused") return "cancelled";
   if (target.reason_code === "cli-draft" && target.phase === "paused") return "draft";
   if (rule.status !== "active") return null;
+  if (target.retryUnconfirmed) return "unconfirmed";
   if (target.retryQueued) return "queued";
   if (scheduledQuotaRetryAt(target) !== null) return "waiting";
   switch (target.reason_code) {
@@ -73,12 +74,13 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
   const focusRecovery = useAutomationFocusRecovery(headingRef);
   const failures: JSX.Element[] = [];
   const paused: JSX.Element[] = [];
+  const visible = new Set(visibleRules);
   for (const rule of rules) {
-    if (!rule.spec.writer || rule.status === "ended") continue;
+    if (rule.status === "ended") continue;
     if (pending.has(rule.rule_id)) continue;
-    const hidden = !visibleRules.includes(rule);
+    const hidden = !visible.has(rule);
     // 응답을 잃은 새 요청보다 앞선 실패를 재시도 대상으로 제시하지 않는다.
-    const request = requests.get(rule.rule_id);
+    const request = rule.spec.writer && requests.get(rule.rule_id);
     const outcome = request && fireOutcome(rule.targets, request);
     if (outcome === "unconfirmed" || outcome === "pending") {
       const description = prefix + "-" + rule.rule_id;
@@ -96,8 +98,8 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
     }
     for (const target of rule.targets) {
       const recoveryKind = recovery(rule, target);
-      if (!recoveryKind) continue;
-      const contextFailure = rule.spec.trigger.kind === "manual_context"
+      if (!recoveryKind || (!rule.spec.writer && recoveryKind !== "deliveryFailed")) continue;
+      const contextFailure = recoveryKind !== "unconfirmed" && rule.spec.trigger.kind === "manual_context"
         ? contextFailureText(target.reason_code, t) : null;
       const kind = contextFailure ? "failed" : recoveryKind;
       const id = target.session_id;
@@ -106,7 +108,8 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
       const manual = kind === "draft" || kind === "cancelled";
       const status = kind === "draft"
         ? t(target.draft_stale ? "automation.target.promptChanged" : "automation.target.draftReady")
-        : kind === "cancelled" ? t("automation.target.cancelled") : copy[kind];
+        : kind === "cancelled" ? t("automation.target.cancelled")
+        : kind === "unconfirmed" ? t("automation.target.retryUnconfirmed") : copy[kind];
       const reason = kind === "waiting"
         ? target.reason_code === "ai-rate-limited" ? copy.limit
           : target.reason_code === "ai-error"
@@ -115,8 +118,11 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
         : kind === "failed" || kind === "deliveryFailed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
       const next = kind === "waiting" && (target.next_fire_at_ms == null
         ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);
+      // max_tokens 거절은 모델 변경이 필요해 대상 행에 수동 재시도 버튼이 없다.
+      const checkOnly = contextFailure || kind === "deliveryFailed" || kind === "unconfirmed"
+        || target.reason_code === "ai-max-tokens";
       const option = kind === "draft" ? copy.review : kind === "cancelled" || kind === "queued" ? null
-        : contextFailure || kind === "deliveryFailed" ? copy.check : copy.retry;
+        : checkOnly ? copy.check : copy.retry;
       const rows = manual ? paused : failures;
       rows.push(
         <div className="automation-recovery-row" key={description}>

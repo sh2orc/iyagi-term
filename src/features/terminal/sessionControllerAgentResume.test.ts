@@ -30,9 +30,17 @@ import { paneLimitText } from "../monitor/statusStrings";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 import type { AgentResumeInfo } from "../agentSessions/types";
+import { agentSessionActions } from "../agentSessions/actions";
 import { t } from "../../i18n";
 import { decodeWorkspace, encodeWorkspace } from "../../store/workspaceStorage";
 import type { HostClientManager } from "../bridge/hostClients";
+
+// 시작 대기열의 경과 시간도 타이머와 함께 진행한다.
+function useStartTimers() {
+  return vi.useFakeTimers({
+    toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"],
+  });
+}
 
 function fakeTerminal(): TerminalLike {
   return {
@@ -226,7 +234,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
   });
 
   it("이어서 열 pane이 여럿이면 앞 실행을 기다리지 않되 1.5초 간격으로 띄운다", async () => {
-    vi.useFakeTimers();
+    useStartTimers();
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
     client.seedAgentSessions([
       record(),
@@ -266,7 +274,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
   });
 
   it("자동 재개는 한 번에 3개까지만 띄우고, 실행이 돌아와도 에이전트가 기동을 알리기(또는 12초) 전에는 다음을 띄우지 않는다", async () => {
-    vi.useFakeTimers();
+    useStartTimers();
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
     client.seedAgentSessions([1, 2, 3, 4, 5].map((n) => record({
       id: `rec-${n}`, workload_id: `w-old${n}`, pty_session_id: `s-old${n}`,
@@ -310,7 +318,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
   });
 
   it("메모리 압력이 CRITICAL이면 자동 재개를 미루고 풀리면 띄운다", async () => {
-    vi.useFakeTimers();
+    useStartTimers();
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
     const launches = holdLaunches(client);
     // 복원이 적용하는 시스템 스냅샷의 host 압력을 CRITICAL로 만든다 — mock은
@@ -361,7 +369,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
     }
     const pending = (leafId: string) => useWorkbenchStore.getState().panes[leafId].pendingStart ?? null;
 
-    beforeEach(() => vi.useFakeTimers());
+    beforeEach(() => useStartTimers());
     afterEach(() => vi.useRealTimers());
 
     it("앱 복원은 이유를 보이며 기다리고, 빌드가 끝났다는 알림에 곧 시작한다", async () => {
@@ -637,6 +645,31 @@ describe("이어서 열기 시작 줄(수동 경로)", () => {
     }
   });
 
+  it("원격 창에 초점이 있어도 로컬 세션 기록은 로컬에서 원래 경로와 대화로 복원한다", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const localLaunches = holdLaunches(local);
+    const remoteLaunches = holdLaunches(remote);
+    const hosts = { get: () => remote } as unknown as HostClientManager;
+    seedWorkspace(savedPane({ hostId: "remote", phase: "live", cwd: "/remote" }));
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    try {
+      const selected = record();
+      const actions = agentSessionActions({ client: local, controller, close: vi.fn(), reload: vi.fn(), onError: vi.fn() });
+      void actions.resume(selected);
+      await vi.waitFor(() => expect(localLaunches.length + remoteLaunches.length).toBe(1));
+      expect(remoteLaunches).toHaveLength(0);
+      expect(localLaunches[0].cwd).toBe(selected.cwd);
+      expect(localLaunches[0].argv).toContain(selected.agent_session_id);
+      const { panes, focusedLeafId } = useWorkbenchStore.getState();
+      expect(panes[focusedLeafId!].hostId).toBe("local");
+    } finally {
+      controller.dispose();
+      local.dispose();
+      remote.dispose();
+    }
+  });
+
   it("keeps a new resume on the requested host when focus changes during discovery", async () => {
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
     const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
@@ -771,7 +804,7 @@ describe("이어서 열기 시작 줄(수동 경로)", () => {
   });
 
   it("세션 목록(새 pane): 줄에서 기다리게 되면 실행을 기다리지 않고 곧바로 돌아온다 — 새 pane은 시작 중 + 대기 표시", async () => {
-    vi.useFakeTimers();
+    useStartTimers();
     const probe = launchProbe();
     const controller = new SessionController({ client: probe.client, registry: registry(), platform: "darwin" });
     try {
@@ -792,7 +825,7 @@ describe("이어서 열기 시작 줄(수동 경로)", () => {
   });
 
   it("메모리 WARNING이면 하나씩 — 간격이 지나도 앞 실행의 기동 확인(상한 12초)을 기다린다", async () => {
-    vi.useFakeTimers();
+    useStartTimers();
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
     const launches = holdLaunches(client);
     seedWorkspace(
@@ -1709,7 +1742,7 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
         { ...workload(), workload_id: "w-plain", session_id: "s-w-plain", title: "Plain terminal" },
       ],
     });
-    vi.useFakeTimers();
+    useStartTimers();
     const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
     try {
       await controller.resumeAgentWorkloads(["w-a", "w-b", "w-plain"]);
@@ -1732,6 +1765,58 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
     } finally {
       controller.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it("일괄 재개 중 다른 요청을 받으면 대기 이유를 알리고 첫 요청이 끝난 뒤 재시도를 허용한다", async () => {
+    const probe = launchProbe();
+    let finish!: () => void;
+    const pending = new Promise<AgentSessionRecord[]>(resolve => { finish = () => resolve([]); });
+    const list = vi.fn().mockReturnValueOnce(pending).mockResolvedValue([record()]);
+    probe.client.agentSessionList = list;
+    useWorkbenchStore.setState({
+      workloadMemory: {},
+      workloads: [{ ...workload("FAILED", "s-first"), workload_id: "w-first", title: "First" }, workload()],
+    });
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    try {
+      const first = controller.resumeAgentWorkloads(["w-first"]);
+      await controller.resumeAgentWorkloads(["w-old"]);
+      expect(list).toHaveBeenCalledOnce();
+      expect(probe.launches).toHaveLength(0);
+      expect(useWorkbenchStore.getState().toast).toBe(t("queue.resumeAll.busy"));
+      finish();
+      await first;
+      expect(useWorkbenchStore.getState().toast).toBe(t("queue.resumeAll.partialWithNames", {
+        n: 0, failed: 1, names: "First", extra: "",
+      }));
+      await controller.resumeAgentWorkloads(["w-old"]);
+      expect(probe.launches).toHaveLength(1);
+      expect(useWorkbenchStore.getState().toast).toBe(t("queue.resumeAll.done", { n: 1 }));
+    } finally {
+      finish();
+      controller.dispose();
+    }
+  });
+
+  it("일괄 재개 확인 중 실행 상태로 바뀐 작업에 일반 터미널을 연결하지 않는다", async () => {
+    const probe = launchProbe();
+    useWorkbenchStore.setState({ workloadMemory: {}, workloads: [workload()] });
+    const selected = useWorkbenchStore.getState().workloads.map(w => w.workload_id);
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    const attach = vi.spyOn(controller, "attachSessionToNewPane").mockImplementation(() => {});
+    try {
+      useWorkbenchStore.setState({ workloads: [workload("RUNNING", "s-new")] });
+      await controller.resumeAgentWorkloads(selected);
+      expect(attach).not.toHaveBeenCalled();
+      expect(probe.launches).toHaveLength(0);
+      expect(useWorkbenchStore.getState().toast).toBe(t("queue.resumeAll.partialWithNames", {
+        n: 0, failed: 1, names: "zsh", extra: "",
+      }));
+      await controller.attachWorkloadTerminal("w-old");
+      expect(attach).toHaveBeenCalledWith("s-new", "w-old", "local");
+    } finally {
+      controller.dispose();
     }
   });
 

@@ -59,6 +59,12 @@ describe("readablePaletteFor", () => {
 });
 
 describe("terminalTheme", () => {
+  it.each(["dark", "light"] as const)("%s 배경에서 ANSI 90 상태 문구를 읽을 수 있다", (name) => {
+    const theme = terminalTheme(name);
+    const brightBlack = theme.brightBlack ?? "#555753"; // xterm 기본 ANSI 8
+    expect(contrast(brightBlack, theme.background)).toBeGreaterThanOrEqual(4.5);
+  });
+
   it("이름으로 두 팔레트를 고른다", () => {
     expect(terminalTheme("light")).toBe(LIGHT_THEME);
     expect(terminalTheme("dark")).toBe(DARK_THEME);

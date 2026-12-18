@@ -8,6 +8,7 @@
  */
 
 import { resolveTheme, systemPrefersLight } from "../../app/theme";
+import { t } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionCreate } from "../missions/entry";
@@ -72,6 +73,24 @@ export interface PaneMenuValues {
   backgroundColor: string | null;
 }
 
+let latestMenuRequest = 0;
+
+async function offerManualCopyOnFailure(
+  leafId: string, text: string, result: Promise<boolean>,
+  message: "terminal.contextMenu.manualCopy" | "terminal.contextMenu.openLinkFailed",
+): Promise<void> {
+  const request = ++latestMenuRequest;
+  if (await result) return;
+  const state = useWorkbenchStore.getState();
+  if (request !== latestMenuRequest || state.focusedLeafId !== leafId || state.page !== "terminal" ||
+      state.modal || state.missionCreate || state.renamingTabId !== null) return;
+  state.openModal({ kind: "notice", message: t(message), detail: text });
+}
+
+function copyMenuText(controller: PaneMenuController, leafId: string, text: string): Promise<void> {
+  return offerManualCopyOnFailure(leafId, text, controller.copyText(text), "terminal.contextMenu.manualCopy");
+}
+
 export function runPaneMenuAction(
   controller: PaneMenuController,
   leafId: string,
@@ -90,10 +109,12 @@ export function runPaneMenuAction(
       void controller.paneRelief(leafId, RELIEF_ACTIONS[action]);
       break;
     case "open-link":
-      if (values.link) void open(values.link);
+      if (values.link) {
+        void offerManualCopyOnFailure(leafId, values.link, open(values.link), "terminal.contextMenu.openLinkFailed");
+      }
       break;
     case "copy-link":
-      if (values.link) void controller.copyText(values.link);
+      if (values.link) void copyMenuText(controller, leafId, values.link);
       break;
     case "copy":
       void controller.copySelection();
@@ -131,7 +152,8 @@ export function runPaneMenuAction(
         input.remove();
         const state = useWorkbenchStore.getState();
         // 고르는 동안 다른 창·입력란으로 옮겼다면 그쪽 초점을 지킨다.
-        if (state.page === "terminal" && state.modal === null && state.focusedLeafId === leafId &&
+        if (state.page === "terminal" && state.modal === null && state.renamingTabId === null &&
+            state.focusedLeafId === leafId &&
             (!active || active === document.body || active === input)) {
           controller.focusPaneTerminal(leafId);
         }
@@ -176,10 +198,10 @@ export function runPaneMenuAction(
       useWorkbenchStore.getState().openModal({ kind: "move-pane", leafId });
       return;
     case "copy-cwd":
-      if (values.cwd) void controller.copyText(values.cwd);
+      if (values.cwd) void copyMenuText(controller, leafId, values.cwd);
       break;
     case "copy-resume":
-      if (values.resumeCommand) void controller.copyText(values.resumeCommand);
+      if (values.resumeCommand) void copyMenuText(controller, leafId, values.resumeCommand);
       break;
     case "handoff":
       if (!values.handoffSource) break;

@@ -73,6 +73,8 @@ export function parseCandidateManifest(text: string | null): CandidateManifest {
   return {
     baseOid: nonEmptyString(record.base_oid),
     commitOid: nonEmptyString(record.commit_oid),
+    // 유효한 경로는 보존하되 일부만 읽은 목록을 전체 변경으로 안내하지 않는다.
+    ...(entries.length !== record.entries.length ? { unreadable: true } : {}),
     entries,
   };
 }

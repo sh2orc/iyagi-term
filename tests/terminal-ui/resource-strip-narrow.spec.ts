@@ -86,8 +86,8 @@ test("640px 영어: CPU·RAM만 남고 평상시 압력 문구는 빠지며, 디
 // 앱에 든 나눔고딕코딩(글자가 제 글꼴 높이 밖까지 그려진다)과, 같은 글꼴의 줄 높이만 1.7em으로 키운 흉내
 // (Noto Sans CJK 1.45em보다 크다 — WebKit은 ascent-override를 무시해 나눔고딕코딩과 같아진다).
 const FONT_FACES = `
-@font-face { font-family: "StripNanum"; src: url("/fonts/NanumGothicCoding-Regular.ttf"); }
-@font-face { font-family: "StripTall"; src: url("/fonts/NanumGothicCoding-Regular.ttf"); ascent-override: 125%; descent-override: 45%; line-gap-override: 0%; }
+@font-face { font-family: "StripNanum"; src: url("/fonts/NanumGothicCoding-Regular.woff"); }
+@font-face { font-family: "StripTall"; src: url("/fonts/NanumGothicCoding-Regular.woff"); ascent-override: 125%; descent-override: 45%; line-gap-override: 0%; }
 `;
 
 type Fit = { box: number; contentOver: number; centerOffset: number; clip: { x: number; y: number; width: number; height: number } };

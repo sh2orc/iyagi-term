@@ -108,6 +108,14 @@ describe("SessionController summary draft insertion", () => {
     // A review that went stale before the send leaves the PTY untouched.
     await expect(controller.sendDraft(pane.leafId, "late", () => false, "1")).rejects.toThrow(t("summary.stale"));
     expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
+    const sameInput = controller.draftInputGuard(pane.viewId);
+    expect(sameInput()).toBe(true);
+    controller.pasteText("x", pane.leafId);
+    await flush();
+    expect(inputs).toHaveLength(1);
+    expect(sameInput()).toBe(false);
+    await expect(controller.sendDraft(pane.leafId, "late", sameInput, "1")).rejects.toThrow(t("summary.stale"));
+    expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
     controller.scheduleDispose();
   });
 });

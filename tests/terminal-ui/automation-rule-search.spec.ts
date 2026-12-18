@@ -45,12 +45,26 @@ test("검색 칸에서 Esc를 길게 눌러도 한 번만 지우고 초점을 �
   await expect(page.locator("#automation-title")).toBeFocused();
 });
 
+test("좁은 화면의 빈 목록에서 아래에 있는 규칙 작성 폼으로 이동한다", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 600 });
+  await prepare(page);
+  await page.getByRole("button", { name: "자동 입력", exact: true }).click();
+  const empty = page.locator(".automation-side .automation-empty").filter({ hasText: "아직 규칙이 없습니다" });
+  const heading = page.locator("#automation-form-title");
+  await expect(empty).toBeVisible();
+  expect((await heading.boundingBox())!.y).toBeGreaterThan((await empty.boundingBox())!.y);
+  await expect(empty).not.toContainText("왼쪽");
+  await page.getByRole("button", { name: "규칙 작성으로 이동" }).press("Enter");
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport();
+});
+
 test("검색 중 마지막 규칙이 삭제되어도 키보드로 검색을 지운 뒤 초점을 유지한다", async ({ page }) => {
   const { id, search, clear } = await openRuleSearch(page);
   await search.fill("missing");
   await clear.focus();
   await page.evaluate(id => window.__mockDaemon!.client.automationDelete({ rule_id: id }), id);
-  await expect(page.getByText("아직 규칙이 없습니다. 왼쪽에서 만들어 보세요.")).toBeVisible();
+  await expect(page.getByText("아직 규칙이 없습니다.", { exact: true })).toBeVisible();
   await expect(clear).toBeFocused();
   await page.keyboard.press("Space");
   await expect(search).toBeFocused();

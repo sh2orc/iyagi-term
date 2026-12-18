@@ -90,10 +90,17 @@ export function formatMemoryDiagnostics(d: MemoryDiagnostics): string {
       : `  JS heap: not available`,
     `  panes:`,
   ];
+  const prefixCounts = new Map<string, number>();
+  for (const { leafId } of d.panes) {
+    const prefix = leafId.slice(0, 8);
+    prefixCounts.set(prefix, (prefixCounts.get(prefix) ?? 0) + 1);
+  }
   for (const p of d.panes) {
     // User-supplied titles can contain line separators; keep one row per pane.
     const title = p.title.replace(/[\r\n\u2028\u2029]+/g, " ");
-    lines.push(`    ${p.leafId.slice(0, 8)} [${p.phase}] ${title}`);
+    const prefix = p.leafId.slice(0, 8);
+    const id = prefixCounts.get(prefix) === 1 ? prefix : p.leafId;
+    lines.push(`    ${id} [${p.phase}] ${title}`);
   }
   return lines.join("\n");
 }

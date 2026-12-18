@@ -1822,11 +1822,13 @@ pub fn acceptance_ready(inputs: &AcceptanceInputs<'_>) -> Result<(), Rejection> 
     // 4. Integrity policy over the passed verifications (W09): strict needs
     //    enforced; normal needs an explicit acknowledgment for observed;
     //    unknown never passes (W07).
-    let required_commands: HashSet<&str> = mission
+    // Report the first blocker in the same order as the acceptance checklist.
+    let mut checked = HashSet::new();
+    let required_commands = mission
         .requirements
         .iter()
         .flat_map(|requirement| requirement.verification_ids.iter().map(Id::as_str))
-        .collect();
+        .filter(|command| checked.insert(*command));
     for command in required_commands {
         let Some(verification) = passed_for_command.get(command) else {
             continue; // step 3 already rejected missing commands

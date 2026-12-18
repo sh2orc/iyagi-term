@@ -13,6 +13,7 @@ for (const gpu of [false, true]) {
         createTerminal: setup.createDefaultTerminalFactory({ platform: "darwin" }),
         createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
       });
+      await registry.prepareTerminal();
       const entry = registry.acquire("snapshot");
       const term = entry.terminal;
       entry.mount(document.getElementById("host"));

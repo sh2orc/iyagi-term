@@ -54,7 +54,7 @@ function renderPaneWith(overrides: Partial<PaneMeta>): string {
     broadcastInput: false,
   });
   return renderToStaticMarkup(
-    <ControllerContext.Provider value={{} as SessionController}>
+    <ControllerContext.Provider value={{ registry: {} } as SessionController}>
       <TerminalPane leafId={pane.leafId} />
     </ControllerContext.Provider>,
   );
@@ -342,7 +342,7 @@ describe("이어서 열 수 있는 종료 pane 오버레이(04-ui §5)", () => {
         focusedLeafId: pane.leafId,
       });
       return renderToStaticMarkup(
-        <ControllerContext.Provider value={{} as SessionController}>
+        <ControllerContext.Provider value={{ registry: {} } as SessionController}>
           <TerminalPane leafId={pane.leafId} />
         </ControllerContext.Provider>,
       );

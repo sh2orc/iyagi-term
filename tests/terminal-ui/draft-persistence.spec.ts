@@ -38,6 +38,33 @@ test("encrypted drafts survive a webview reload without plaintext in IndexedDB",
   expect(recovered).toEqual({ drafts: { "host:session": phrase }, origins: { "host:session": { sourceSeq: "12", updatedAtMs: 7 } }, lost: false, latestAt: 5 });
 });
 
+test("restoring drafts reports invalid source metadata once and preserves valid edits", async ({ page }) => {
+  await page.goto("/");
+  const { first, next } = await page.evaluate(async () => {
+    const modulePath = "/src/features/summary/draftPersistence.ts";
+    const { encryptedDraftPersistence } = await import(modulePath);
+    const storage = encryptedDraftPersistence();
+    const valid = { sourceSeq: "9223372036854775807", updatedAtMs: 8640000000000000 };
+    await storage.save("host:valid", { text: "reviewed", origin: valid }, 1);
+    await storage.save("host:manual", { text: "manual" }, 2);
+    const invalid = [
+      { ...valid, sourceSeq: "9223372036854775808" },
+      { ...valid, sourceSeq: "-1" },
+      { ...valid, updatedAtMs: -1 },
+      { ...valid, updatedAtMs: 0.5 },
+      { ...valid, updatedAtMs: 8640000000000001 },
+    ];
+    for (const [index, origin] of invalid.entries()) {
+      await storage.save("host:bad" + index, { text: "damaged", origin }, 3);
+    }
+    return { first: await storage.load(), next: await encryptedDraftPersistence().load() };
+  });
+  expect(first.lost).toBe(true);
+  expect(first.drafts).toEqual({ "host:valid": "reviewed", "host:manual": "manual" });
+  expect(first.origins).toEqual({ "host:valid": { sourceSeq: "9223372036854775807", updatedAtMs: 8640000000000000 } });
+  expect(next).toEqual({ ...first, lost: false, latestAt: 2 });
+});
+
 test("a whole-snapshot draft store from an earlier version is migrated, and a damaged record is dropped and reported", async ({ page }) => {
   await page.goto("/");
   const result = await page.evaluate(async () => {
@@ -55,11 +82,23 @@ test("a whole-snapshot draft store from an earlier version is migrated, and a da
     // The earlier layout: one AES-GCM snapshot of every draft under the stored key.
     const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const legacy = { drafts: { "host:old": "from 0.1.29", "host:kept": "older copy" }, origins: { "host:old": { sourceSeq: "3", updatedAtMs: 4 } } };
+    const legacy = {
+      drafts: {
+        "host:old": "from 0.1.29", "host:kept": "older copy",
+        "host:manual": "typed by hand", "host:broken": "AI suggestion",
+        "host:overflow": "invalid AI source",
+      },
+      origins: {
+        "host:old": { sourceSeq: "3", updatedAtMs: 4 },
+        "host:broken": { updatedAtMs: 4 },
+        "host:overflow": { sourceSeq: "9223372036854775808", updatedAtMs: 4 },
+      },
+    };
     const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(legacy)));
     await run((store) => store.put(key, "key"));
     await run((store) => store.put({ iv, data }, "snapshot"));
     await run((store) => store.put({ at: 2, iv: new Uint8Array(12), data: new ArrayBuffer(32) }, "draft:host:damaged"));
+    await run((store) => store.put("invalid record", "draft:host:malformed"));
     const modulePath = "/src/features/summary/draftPersistence.ts";
     const { encryptedDraftPersistence } = await import(modulePath);
     const storage = encryptedDraftPersistence();
@@ -71,12 +110,12 @@ test("a whole-snapshot draft store from an earlier version is migrated, and a da
     return { loaded, left: left.sort(), again };
   });
   expect(result.loaded).toEqual({
-    drafts: { "host:old": "from 0.1.29", "host:kept": "newer per-terminal copy" },
+    drafts: { "host:old": "from 0.1.29", "host:kept": "newer per-terminal copy", "host:manual": "typed by hand" },
     origins: { "host:old": { sourceSeq: "3", updatedAtMs: 4 } },
     lost: true,
     latestAt: 9,
   });
-  expect(result.left).toEqual(["draft:host:kept", "draft:host:old", "key"]);
+  expect(result.left).toEqual(["draft:host:kept", "draft:host:manual", "draft:host:old", "key"]);
   expect(result.again).toEqual({ ...result.loaded, lost: false });
 });
 
@@ -314,4 +353,54 @@ test("two windows with identical edit timestamps keep the later edit and deletio
     return (await (await import(path)).encryptedDraftPersistence().load()).drafts;
   });
   expect(restored).toEqual({ "host:edit": "final" });
+});
+
+test("모바일에서 초안 삭제를 저장하지 못했을 때 오류를 알리고 재시도 후 새 입력을 저장한다", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 667 });
+  await page.goto("/");
+  await page.locator(".mobile-host-card").first().locator("button.primary").press("Enter");
+  const editor = page.locator(".mobile-input textarea");
+  const status = page.locator(".mobile-input small[role=status]");
+  await expect(editor).toBeEnabled();
+  const disk = await page.evaluateHandle(async () => {
+    const path = "/src/features/summary/draftPersistence.ts";
+    const { encryptedDraftPersistence } = await import(path);
+    const storage = encryptedDraftPersistence();
+    const put = IDBObjectStore.prototype.put;
+    let failing = false;
+    let aborted = 0;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value, key) {
+      const request = put.call(this, value, key);
+      if (failing && this.name === "drafts" && value.deleted) {
+        this.transaction.abort();
+        aborted++;
+      }
+      return request;
+    };
+    return {
+      fail: (value: boolean) => { failing = value; },
+      aborted: () => aborted,
+      read: async () => Object.values((await storage.load()).drafts),
+    };
+  });
+  await editor.focus();
+  await page.keyboard.type("private draft");
+  await expect.poll(() => disk.evaluate(d => d.read())).toEqual(["private draft"]);
+  await disk.evaluate(d => d.fail(true));
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  await expect.poll(() => disk.evaluate(d => d.aborted())).toBeGreaterThan(0);
+  await expect(editor).toHaveValue("");
+  await expect(editor).toBeFocused();
+  expect(await disk.evaluate(d => d.read())).toEqual(["private draft"]);
+  await expect(status).toBeInViewport();
+  await expect(status).toContainText(/이전 초안|older draft/i);
+  await expect(editor).toHaveAccessibleDescription(/다시 시도|retr/i);
+  await disk.evaluate(d => d.fail(false));
+  await expect.poll(() => disk.evaluate(d => d.read())).toEqual([]);
+  await expect(status).toHaveCount(0);
+  await page.keyboard.type("new draft");
+  await expect.poll(() => disk.evaluate(d => d.read())).toEqual(["new draft"]);
+  await expect(editor).toHaveValue("new draft");
+  await expect(editor).toBeFocused();
 });

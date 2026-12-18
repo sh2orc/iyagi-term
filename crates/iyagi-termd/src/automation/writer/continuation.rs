@@ -1,7 +1,7 @@
 //! Per-target working memory. Keep offsets into the existing session ring,
 //! never another copy of the terminal log. Only completed writes advance it.
 use super::supervisor::{Observation, Report};
-use super::{mask_secrets, screen_digest, ComposeInput, MASKED, SCREEN_CHARS};
+use super::{mask_prompt, screen_digest, ComposeInput, MASKED, SCREEN_CHARS};
 use std::sync::Arc;
 use term_contracts::automation::AutomationWorkOutcome as Outcome;
 
@@ -31,7 +31,7 @@ pub(crate) fn remember_sent(
     cursor: Option<u64>,
     submitted: bool,
 ) {
-    let text = mask_secrets(text)
+    let text = mask_prompt(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -381,7 +381,7 @@ pub(super) fn correction(text: &str, sent: &[Sent], report: &Report) -> Option<&
 }
 
 fn mask(raw: &str, key: Option<&str>) -> String {
-    let clean = mask_secrets(raw);
+    let clean = mask_prompt(raw);
     match key.filter(|s| !s.is_empty()) {
         Some(value) => clean.replace(value, MASKED),
         None => clean,

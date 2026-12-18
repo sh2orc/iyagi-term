@@ -7,7 +7,7 @@
  * 세션 id는 다시 쓰이지 않으므로 가장 최근 것만 남긴다.
  */
 
-import { parseSequence, sequenceValue, type SequenceValue } from "./sequence";
+import { maxSequence, parseSequence, sequenceValue, type SequenceValue } from "./sequence";
 
 const STORAGE_KEY = "iyagi.terminal-clear-marks.v1";
 export const CLEAR_MARKS_RETAINED = 64;
@@ -53,11 +53,13 @@ export function loadClearMark(sessionId: string): SequenceValue | null {
   return sequenceValue(parseSequence(found[1])!);
 }
 
-/** 지운 지점을 기록한다(같은 세션은 덮어쓰고 가장 최근으로 옮긴다). */
+/** 뒤처진 창에서 지워도 같은 세션의 지점은 후퇴하지 않으며, 가장 최근으로 옮긴다. */
 export function saveClearMark(sessionId: string, seq: SequenceValue): void {
   const parsed = parseSequence(seq);
   if (parsed === null || parsed === 0n || sessionId.length === 0) return;
-  const marks = readMarks().filter(([id]) => id !== sessionId);
-  marks.push([sessionId, sequenceValue(parsed)]);
+  const stored = readMarks();
+  const previous = stored.find(([id]) => id === sessionId)?.[1] ?? 0;
+  const marks = stored.filter(([id]) => id !== sessionId);
+  marks.push([sessionId, maxSequence(previous, seq)]);
   writeMarks(marks.slice(-CLEAR_MARKS_RETAINED));
 }

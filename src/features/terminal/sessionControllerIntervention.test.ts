@@ -31,6 +31,16 @@ afterEach(() => {
 });
 
 describe("SessionController intervention output context", () => {
+  it("detects a styled input prompt across chunks without joining separate lines", () => {
+    const controller = setup();
+    controller.handleOutputText("a", "session-a", "Waiting for your \x1b[1;");
+    expect(useWorkbenchStore.getState().panes.a.interventionBadge).toBeUndefined();
+    controller.handleOutputText("a", "session-a", "32minput\x1b[0m");
+    controller.handleOutputText("b", "session-b", "Waiting for your \x1b[32m\r\ninput\x1b[0m");
+    expect(useWorkbenchStore.getState().panes.b.interventionBadge).toBeUndefined();
+    expect(useWorkbenchStore.getState().panes.a.interventionBadge).toBe(true);
+  });
+
   it("keeps split prompts independent for each session", () => {
     const controller = setup();
     controller.handleOutputText("a", "session-a", "waiting for your ");

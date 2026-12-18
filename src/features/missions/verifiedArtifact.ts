@@ -33,5 +33,6 @@ export async function readVerifiedText(
     offset = next;
   }
   if (await sha256HexAuto(bytes) !== ref.sha256) throw new Error("Artifact hash mismatch");
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  // 데몬의 String::from_utf8처럼 해시에 포함된 첫 U+FEFF도 본문으로 보존한다.
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
 }

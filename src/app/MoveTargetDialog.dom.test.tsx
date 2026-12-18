@@ -37,9 +37,9 @@ describe("이동·합치기 대상 선택", () => {
     vi.unstubAllGlobals();
   });
 
-  function render(modal: MoveTargetModal, tabs: TabState[]) {
+  function render(modal: MoveTargetModal, tabs: TabState[], hostManager?: SessionController["hostManager"]) {
     useWorkbenchStore.setState({ tabs });
-    const controller = { mergeTabs, movePaneToTab, detachPaneToNewTab } as unknown as SessionController;
+    const controller = { mergeTabs, movePaneToTab, detachPaneToNewTab, hostManager } as unknown as SessionController;
     act(() => root.render(
       <ControllerContext.Provider value={controller}>
         <MoveTargetDialog modal={modal} />
@@ -51,6 +51,39 @@ describe("이동·합치기 대상 선택", () => {
     const list = host.querySelector('[role="listbox"]')!;
     act(() => { list.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...options })); });
   }
+
+  it.each(["move-pane", "merge-tab"] as const)("같은 이름의 대상도 호스트와 작업 폴더로 구분한다 (%s)", kind => {
+    const { panes, homeDir } = useWorkbenchStore.getState();
+    const pane = (leafId: string, cwd: string, hostId = "local") => ({
+      leafId, viewId: "view-" + leafId, sessionId: null, workloadId: null, title: "shell", cwd, hostId,
+      homeDir: "/remote", phase: "live" as const, error: null, usage: null, flowBlocked: false,
+    });
+    const hosts = [{ host_id: "server", name: "build" }];
+    const manager = { hosts: () => hosts, subscribe: () => () => undefined } as unknown as SessionController["hostManager"];
+    useWorkbenchStore.setState({ homeDir: "/Users/me", panes: {
+      "a-0": pane("a-0", "/Users/me/api"), "a-1": pane("a-1", "/Users/me/api"),
+      "b-0": pane("b-0", "/remote/api", "server"), "b-1": pane("b-1", "/srv/web", "server"),
+    } });
+    try {
+      render(kind === "move-pane" ? { kind, leafId: "src-0" } : { kind, tabId: "src" },
+        [tab("src"), { ...tab("a", 2), title: "api" }, { ...tab("b", 2), title: "api" }], manager);
+      const options = host.querySelectorAll<HTMLButtonElement>('[role="option"] button');
+      expect(options[0].textContent).toContain("api #1");
+      expect(options[0].querySelector(".move-target-locations")?.textContent).toBe("~/api");
+      expect(options[0].querySelector(".move-target-locations")?.getAttribute("title")).toBe("/Users/me/api");
+      act(() => useWorkbenchStore.getState().paneCwd("a-1", "/Users/me/token=private"));
+      expect(options[0].outerHTML).not.toContain("token=private");
+      expect(options[1].textContent).toContain("build:~/api");
+      expect(options[1].textContent).toContain("build:/srv/web");
+      act(() => useWorkbenchStore.getState().paneCwd("b-1", "/srv/new"));
+      expect(options[1].textContent).toContain("build:/srv/new");
+      act(() => options[1].click());
+      if (kind === "move-pane") expect(movePaneToTab).toHaveBeenCalledWith("src-0", "b");
+      else expect(mergeTabs).toHaveBeenCalledWith("src", "b");
+    } finally {
+      act(() => useWorkbenchStore.setState({ panes, homeDir }));
+    }
+  });
 
   it("대상 200개에서 방향키로 이동하면 이전·현재 행만 다시 그린다", () => {
     // 대상 행을 그릴 때 한 번씩 계산하는 창 개수 문구로 렌더링 횟수를 센다.
@@ -102,6 +135,15 @@ describe("이동·합치기 대상 선택", () => {
     press("z");
     press("Enter");
     expect(movePaneToTab).toHaveBeenCalledWith("src-0", "Build");
+  });
+
+  it.each(["ctrlKey", "altKey", "metaKey"] as const)("%s와 함께 누른 Enter는 탭 합치기를 확정하지 않는다", (modifier) => {
+    render({ kind: "merge-tab", tabId: "src" }, [tab("src"), tab("first"), tab("chosen")]);
+    press("ArrowDown");
+    press("Enter", { [modifier]: true });
+    expect(mergeTabs).not.toHaveBeenCalled();
+    press("Enter");
+    expect(mergeTabs.mock.calls).toEqual([["src", "chosen"]]);
   });
 
   it("탭 순서가 바뀌어도 처음 고른 대상으로 합친다", () => {

@@ -318,6 +318,15 @@ export function nearestLeaf(node: SplitNode, edge: "start" | "end"): string {
   return edge === "start" ? nearestLeaf(node.first, "start") : nearestLeaf(node.second, "end");
 }
 
+/** CSS enforces subtree minimums without changing the saved ratio on resize. */
+export function dividerRange(available: number, firstMin: number, secondMin: number, ratio: number) {
+  if (available < firstMin + secondMin) return { lower: ratio, upper: ratio, current: ratio };
+  const lower = firstMin / available;
+  // 여유가 0이면 양쪽 경계가 정확히 같아야 방향키가 저장 비율을 덮어쓰지 않는다.
+  const upper = Math.max(lower, (available - secondMin) / available);
+  return { lower, upper, current: Math.min(Math.max(ratio, lower), upper) };
+}
+
 /**
  * Clamp a proposed ratio against recursive leaf minimums (04-ui.md §2,
  * divider drag). available = parentSize - divider;
@@ -333,18 +342,14 @@ export function clampRatio(splitNode: SplitNode, parent: Size, proposed: number)
   const secondMin =
     splitNode.axis === "row" ? minSize(splitNode.second).width : minSize(splitNode.second).height;
   const available = along - DIVIDER_PX;
-  if (!(available > 0)) return splitNode.ratio;
-  const lower = firstMin / available;
-  const upper = 1 - secondMin / available;
-  if (lower > upper) return splitNode.ratio;
-  const lo = Math.max(0, Math.min(lower, 1));
-  const hi = Math.min(1, Math.max(upper, 0));
-  return Math.min(Math.max(proposed, lo), hi);
+  if (available < firstMin + secondMin) return splitNode.ratio;
+  return dividerRange(available, firstMin, secondMin, proposed).current;
 }
 
 /** Keyboard adjustment: step is 0.02 (2%) or 0.10 with Shift. */
 export function adjustRatio(splitNode: SplitNode, parent: Size, delta: number): number {
-  const base = splitNode.kind === "split" ? splitNode.ratio : 0.5;
+  if (splitNode.kind !== "split") return 0.5;
+  const base = clampRatio(splitNode, parent, splitNode.ratio);
   return clampRatio(splitNode, parent, base + delta);
 }
 

@@ -105,3 +105,35 @@ it("다른 결과로 바뀐 뒤 오래된 복사가 끝나도 새 요청을 풀�
     else Reflect.deleteProperty(navigator, "clipboard");
   }
 });
+
+it("같은 결과에서는 직접 고른 명령을 유지하고 새 후보에서는 새 추천 명령을 복사한다", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  const mission = fakeMission({ state: "completed" });
+  const first = fakeCandidate(mission.id);
+  const second = fakeCandidate(mission.id, { commit_oid: "b".repeat(40) });
+  const controller = { newTab: vi.fn(() => "tab-new"), createFirstPane: vi.fn(), toast: vi.fn() };
+  const view = (candidate: typeof first, headOid: string | null) => (
+    <ControllerContext.Provider value={controller as unknown as SessionController}>
+      <ResultImport mission={mission} candidate={candidate} head={{ headOid, loading: false, error: false }} accepted />
+    </ControllerContext.Provider>
+  );
+  const ui = renderUi(view(first, null));
+  const choice = (kind: string) => ui.container.querySelector<HTMLInputElement>(`[data-testid="import-command-${kind}"] input`)!;
+  try {
+    click(choice("merge"));
+    ui.rerender(view({ ...first }, first.commit_oid));
+    expect(choice("merge").checked).toBe(true);
+    ui.rerender(view(second, second.commit_oid));
+    expect.soft(choice("diff").checked).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+    click(ui.container.querySelector('[data-testid="import-open-terminal"]')!);
+    await flushAsync();
+    expect(writeText.mock.calls).toEqual([[`git diff ${second.base_oid} ${second.commit_oid}`]]);
+  } finally {
+    ui.unmount();
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});

@@ -10,6 +10,7 @@ export const ko = {
   // queueWaitText — 04-ui.md §7
   "monitor.queue.concurrency": "대기: 관리 작업 {count}개가 실행 중입니다.",
   "monitor.queue.memoryHeadroom": "대기: 새 작업에 {need}가 필요하지만 안전 여유를 제외하면 {safe}입니다.",
+  "monitor.queue.memoryShortfall": "대기: 새 작업에 {need}가 필요하지만 안전 여유를 제외하면 {gap} 부족합니다.",
   "monitor.queue.telemetry": "대기: 자원 측정을 초기화하는 중입니다.",
   "monitor.queue.hostPressure": "대기: 호스트 메모리 압력이 높습니다. 회복되면 시작합니다.",
   "monitor.queue.cpuSlots": "대기: 사용 가능한 CPU 슬롯이 없습니다.",
@@ -131,13 +132,18 @@ export const ko = {
 
   // GraphDrawer
   "monitor.graph.aria": "자원 그래프 — 최근 5분",
-  "monitor.graph.header": "최근 5분 ({samples} 샘플)",
+  "monitor.graph.scrollArea": "자원 그래프 스크롤 영역",
+  "monitor.graph.header": "최근 5분 · 유효 표본 {samples}개",
   "monitor.graph.liveUpdates": "실시간 갱신",
   "monitor.graph.close": "그래프 닫기",
   "monitor.graph.currentHigh": "현재 {current} · 최고 {extreme}",
   "monitor.graph.currentLow": "현재 {current} · 최저 {extreme}",
+  "monitor.graph.rising": "직전 측정값보다 증가",
+  "monitor.graph.falling": "직전 측정값보다 감소",
+  "monitor.graph.steady": "직전 측정값과 동일",
   "monitor.graph.total": "전체 {total}",
   "monitor.graph.awaitingSamples": "샘플 대기 중",
+  "monitor.graph.pausedEmpty": "그래프가 일시 정지되었습니다. 데이터를 보려면 ‘실시간 갱신’을 켜세요.",
   "monitor.graph.cpu": "CPU (코어)",
   "monitor.graph.ram": "RAM 사용 (GiB)",
   "monitor.graph.diskFree": "Disk 여유 (GiB)",
@@ -155,6 +161,12 @@ export const ko = {
   "monitor.exit.oomKill": "메모리 상한을 초과해 OS가 강제 종료했습니다",
   "monitor.exit.unknown": "종료 사유를 확인할 수 없습니다",
   "monitor.exit.detail": "근거: {detail}",
+  // 디스크 여유 공간 급감 안내(diskDrainNotice) — 하한에 닿기 전에 토스트·알림 센터로 먼저 알린다.
+  "monitor.diskDrain.title": "디스크 여유 공간이 빠르게 줄고 있습니다",
+  "monitor.diskDrain.toast": "{title} — 여유 {free}, {when} {floor} 하한",
+  "monitor.diskDrain.detail": "최근 {minutes}분에 {dropped} 줄었습니다. 여유 {free} — 이 속도면 {when} {floor} 하한에 닿아 터미널 기록 저장이 실패하거나 새 터미널이 시작되지 않을 수 있습니다. 디스크 공간을 확보하세요.",
+  "monitor.diskDrain.inMinutes": "약 {n}분 뒤",
+  "monitor.diskDrain.soon": "곧",
 } satisfies Record<string, string>;
 
 export const en: Record<keyof typeof ko, string> = {
@@ -162,6 +174,7 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.queue.concurrency": "Queued: {count} managed workload(s) running.",
   "monitor.queue.memoryHeadroom":
     "Queued: the new workload needs {need}, but only {safe} is free excluding the safety margin.",
+  "monitor.queue.memoryShortfall": "Queued: the new workload needs {need}. Available memory is {gap} short after the safety margin.",
   "monitor.queue.telemetry": "Queued: initializing resource telemetry.",
   "monitor.queue.hostPressure": "Queued: host memory pressure is high. It will start once the host recovers.",
   "monitor.queue.cpuSlots": "Queued: no CPU slots are available.",
@@ -281,13 +294,18 @@ export const en: Record<keyof typeof ko, string> = {
 
   // GraphDrawer
   "monitor.graph.aria": "Resource graphs — last 5 minutes",
-  "monitor.graph.header": "Last 5 minutes ({samples} samples)",
+  "monitor.graph.scrollArea": "Scrollable resource graphs",
+  "monitor.graph.header": "Last 5 minutes · Valid samples ({samples})",
   "monitor.graph.liveUpdates": "Live updates",
   "monitor.graph.close": "Close graphs",
   "monitor.graph.currentHigh": "Current {current} · Peak {extreme}",
   "monitor.graph.currentLow": "Current {current} · Lowest {extreme}",
+  "monitor.graph.rising": "Up from the previous sample",
+  "monitor.graph.falling": "Down from the previous sample",
+  "monitor.graph.steady": "Unchanged from the previous sample",
   "monitor.graph.total": "Total {total}",
   "monitor.graph.awaitingSamples": "Waiting for samples",
+  "monitor.graph.pausedEmpty": "Graphs are paused. Turn on “Live updates” to see data.",
   "monitor.graph.cpu": "CPU (cores)",
   "monitor.graph.ram": "RAM used (GiB)",
   "monitor.graph.diskFree": "Disk free (GiB)",
@@ -305,6 +323,12 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.exit.oomKill": "The OS killed it for exceeding its memory limit",
   "monitor.exit.unknown": "Exit cause could not be determined",
   "monitor.exit.detail": "Evidence: {detail}",
+  // Disk free-space drain warning (diskDrainNotice): shown before the floor is reached.
+  "monitor.diskDrain.title": "Disk space is draining fast",
+  "monitor.diskDrain.toast": "{title} — {free} left, {floor} floor {when}",
+  "monitor.diskDrain.detail": "Free space fell by {dropped} in the last {minutes} min. {free} left — at this rate it reaches the {floor} floor {when}, and terminal history may stop saving or new terminals may not start. Free up disk space.",
+  "monitor.diskDrain.inMinutes": "in about {n} min",
+  "monitor.diskDrain.soon": "soon",
 };
 
 export const monitorSection: SectionMessages = { ko, en };

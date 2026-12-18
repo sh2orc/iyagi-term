@@ -47,6 +47,15 @@ describe("formatDuration/countdownText", () => {
     );
   });
 
+  it("예약까지 1초 미만이면 곧 실행으로 표시하고 정확히 1초부터는 초를 표시한다", () => {
+    const now = 1_000_000_000;
+    expect(countdownText(now + 1, now, t)).toBe(t("schedule.countdown.now"));
+    expect(countdownText(now + 999, now, t)).toBe(t("schedule.countdown.now"));
+    expect(countdownText(now + 1_000, now, t)).toBe(
+      t("schedule.countdown", { time: t("schedule.duration.s", { n: 1 }) }),
+    );
+  });
+
   it("카운트다운은 남은 시간을 붙이고 지나면 '곧 실행'이다", () => {
     const now = 1_000_000_000;
     expect(countdownText(now + 30_000, now, t)).toBe(

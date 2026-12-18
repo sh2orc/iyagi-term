@@ -153,6 +153,21 @@ function render(modal: MoveTargetModal, list: TabState[]): string {
 afterEach(() => useWorkbenchStore.setState({ tabs: [] }));
 
 describe("MoveTargetDialog markup", () => {
+  it.each([
+    { kind: "move-pane", leafId: "tab-1-leaf-1" },
+    { kind: "merge-tab", tabId: "tab-1" },
+  ] as const)("$kind 대상을 고르는 중 출발 창이나 탭이 사라지면 실행할 수 없는 목록을 없앤다", (modal) => {
+    expect(render(modal, tabs)).toContain('role="listbox"');
+    // 창만 닫힌 경우에는 같은 탭의 다른 창이 그대로 남아 있다.
+    const remaining = modal.kind === "move-pane"
+      ? [tab("tab-1", "배포 로그", 1), ...tabs.slice(1)]
+      : tabs.slice(1);
+    const html = render(modal, remaining);
+    expect(html).not.toContain('role="listbox"');
+    expect(html).toContain(t("moveTarget.empty"));
+    expect(html).toContain(t("moveTarget.cancel"));
+  });
+
   it("목록은 listbox이고, 첫 번째로 고를 수 있는 행이 미리 선택돼 있다", () => {
     const html = render({ kind: "move-pane", leafId: "tab-1-leaf-0" }, tabs);
     expect(html).toContain(t("moveTarget.paneTitle"));

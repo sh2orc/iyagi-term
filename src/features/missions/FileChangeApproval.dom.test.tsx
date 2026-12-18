@@ -51,6 +51,24 @@ it("수정 diff는 @@ 뒤의 +/- 줄만 칠하고, 추가·삭제 파일은 본�
   expect(tones(removed)).toEqual(["diff-del", "diff-del"]);
 });
 
+it("승인 요청이 새 객체여도 같은 파일 본문은 한 번만 분석하고 유형과 본문 변경은 반영한다", () => {
+  const diff = "unchanged line\n".repeat(5000);
+  const show = (type: "add" | "delete", text = diff) => render({
+    reason: null, grant_root: null, details_available: true,
+    changes: [{ path: "data.csv", diff: text, kind: { type } }],
+  })[0];
+  const split = vi.spyOn(String.prototype, "split");
+  try {
+    for (let i = 0; i < 5; i++) show("add");
+    const passes = split.mock.contexts.filter((value, i) => value === diff && Object.is(split.mock.calls[i][0], "\n"));
+    expect(passes.length).toBe(1);
+  } finally {
+    split.mockRestore();
+  }
+  expect(show("delete").firstElementChild?.className).toBe("diff-del");
+  expect(show("delete", "changed").textContent).toBe("changed");
+});
+
 it("긴 diff에서 색이 바뀌는 구간만 나누고 공백과 마지막 개행까지 보존한다", () => {
   const header = "--- a/data.csv\r\n+++ b/data.csv";
   const hunk = "@@ -1,2500 +1,2500 @@";
@@ -71,6 +89,15 @@ it("긴 diff에서 색이 바뀌는 구간만 나누고 공백과 마지막 개�
     ["diff-add", "\n" + after],
     ["", "\n\n"],
   ]);
+});
+
+it("키보드로 초점을 받은 변경 내역은 파일 변경 승인 영역으로 식별된다", () => {
+  render({ reason: null, grant_root: null, details_available: true, changes: [{ path: "new.md", diff: added, kind: { type: "add" } }] });
+  const box = host.querySelector<HTMLElement>('[data-testid="file-change-approval"]')!;
+  box.focus();
+  expect(document.activeElement).toBe(box);
+  expect(box.getAttribute("role")).toBe("region");
+  expect(box.getAttribute("aria-label")).toBe("파일 변경 상세 내용");
 });
 
 it("긴 diff 상자는 Tab을 받아 키보드로 끝까지 넘길 수 있다 — 안에 초점 받을 것이 없어 WebKit에서는 닿지 못했다", () => {

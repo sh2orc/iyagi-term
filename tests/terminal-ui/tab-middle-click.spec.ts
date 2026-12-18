@@ -1,6 +1,29 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
+test("가운데 탭을 닫고 만든 새 탭은 남은 탭과 이름과 닫기 버튼이 구분된다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  const add = page.getByTestId("new-tab-button");
+  const tabs = page.getByRole("tablist").getByRole("tab");
+  await add.click();
+  await add.click();
+  await expect(tabs).toHaveCount(3);
+  const kept = await tabs.last().locator(".tab-title").innerText();
+  await tabs.nth(1).click({ button: "middle" });
+  await expect(tabs).toHaveCount(2);
+  await add.click();
+  await expect(tabs).toHaveCount(3);
+  const added = await tabs.last().locator(".tab-title").innerText();
+  expect(added).not.toBe(kept);
+  const previous = page.getByRole("tab", { name: kept, exact: true });
+  await previous.click();
+  await expect(previous).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("button", { name: `탭 닫기 · ${added}`, exact: true }).click();
+  await expect(tabs).toHaveCount(2);
+  await expect(previous).toHaveAttribute("aria-selected", "true");
+});
+
 /**
  * 탭을 가운데 버튼으로 누르면 ×를 누른 것과 같다 — 브라우저·VS Code·iTerm2·Windows Terminal처럼. 빈 탭은 바로 닫히고,
  * 셸이 도는 탭은 ×와 같은 닫기 확인을 연다. 가운데 버튼은 탭을 고르지 않는다.

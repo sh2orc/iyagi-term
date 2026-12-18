@@ -849,21 +849,26 @@ fn reset_time(value: &Value, snake: bool) -> Option<u64> {
     } else {
         value.get("resetTime").or_else(|| value.get("reset_at"))
     }?;
-    match value {
-        Value::Number(_) => number(Some(value)).map(|epoch| {
-            if epoch > 10_000_000_000.0 {
-                (epoch / 1000.0) as u64
-            } else {
-                epoch as u64
-            }
-        }),
-        Value::String(text) => text.parse().ok().or_else(|| {
-            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+    let epoch = match value {
+        Value::Number(_) => number(Some(value))? as u64,
+        Value::String(text) => match text.parse::<u64>() {
+            Ok(epoch) => epoch,
+            Err(_) => {
+                return time::OffsetDateTime::parse(
+                    text,
+                    &time::format_description::well_known::Rfc3339,
+                )
                 .ok()
                 .and_then(|date| u64::try_from(date.unix_timestamp()).ok())
-        }),
-        _ => None,
-    }
+            }
+        },
+        _ => return None,
+    };
+    Some(if epoch > 10_000_000_000 {
+        epoch / 1000
+    } else {
+        epoch
+    })
 }
 
 fn count_window(
@@ -1065,6 +1070,27 @@ mod tests {
             .windows
             .iter()
             .all(|window| (0.0..=100.0).contains(&window.remaining_percent)));
+    }
+
+    #[test]
+    fn quota_reset_times_use_seconds_for_numeric_and_string_epochs() {
+        for epoch in [
+            json!(1_800_000_000),
+            json!("1800000000"),
+            json!(1_800_000_000_000_u64),
+            json!("1800000000000"),
+            json!("2027-01-15T08:00:00Z"),
+        ] {
+            let usage = parse_code_usage(&json!({
+                "usage": {"limit": 100, "used": 25, "resetTime": epoch},
+                "usages": {"limit_month_total": {"used_ratio": 0.25, "reset_time": epoch}}
+            }))
+            .unwrap();
+            assert_eq!(usage.windows.len(), 2);
+            for window in usage.windows {
+                assert_eq!(window.resets_at, Some(1_800_000_000), "{epoch}");
+            }
+        }
     }
 
     #[test]

@@ -173,6 +173,8 @@ export class TabSwipeRecognizer {
 
     // 관성 위상("none"이 아니면 관성 꼬리다 — "ended"까지 포함).
     const momentum = event.momentumPhase !== undefined && event.momentumPhase !== "none";
+    // 탭 막대 등에서 시작한 스크롤의 관성만 넘어오면 새 제스처로 세지 않는다.
+    if (momentum && this.lastEventAt === null && event.phase !== "began") return null;
 
     // 손가락이 다시 닿으면 새 제스처다. 위상을 아는 한 이동량 추정보다 우선한다.
     if (event.phase === "began") {
@@ -189,7 +191,8 @@ export class TabSwipeRecognizer {
     this.lastEventAt = event.timeStamp;
     // 관성은 끊겼다 이어지는 법이 없지만 손가락 ended → 관성 began 사이의 쉼이
     // 기준을 넘기도 한다. 관성 이벤트는 같은 제스처로 본다(시간 리셋 제외).
-    if (!momentum && gap >= this.options.gestureResetMs) {
+    // 늦게 도착한 손가락 종료도 같은 스와이프다. 뒤따르는 관성까지 잠금을 유지한다.
+    if (!momentum && event.phase !== "ended" && gap >= this.options.gestureResetMs) {
       // 입력이 충분히 끊겼으면 이동량 변화와 무관하게 새 제스처다.
       this.accumulated = 0;
       this.fired = false;

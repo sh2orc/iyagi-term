@@ -126,3 +126,48 @@ describe("MiniMax as a handoff target", () => {
     expect(await handoffCandidates(null)).toMatchObject([{ provider: "minimax", quota: "blocked" }]);
   });
 });
+
+describe("handoff candidate route requests", () => {
+  const routes = { opencode_openai: true, kimi_models: [], kimi_catalog: [] };
+  afterEach(() => { vi.restoreAllMocks(); setManagedRunDeps(null); });
+
+  it("shares a pending route lookup on re-entry and retries after failure", async () => {
+    let fail!: (error: Error) => void;
+    const pending = new Promise<typeof routes>((_, reject) => { fail = reject; });
+    const handoffRoutes = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(routes);
+    setManagedRunDeps({ probe: {}, client: { handoffRoutes } } as never);
+    vi.spyOn(autoDiscovery, "discoverAgentPrograms").mockResolvedValue(
+      new Map([["codex", { program: "/bin/codex", interpreter: null }]]),
+    );
+    vi.spyOn(subscriptions, "refreshSubscriptionUsage").mockResolvedValue([]);
+
+    const first = handoffCandidates(null);
+    const reopened = handoffCandidates(null);
+    fail(new Error("offline"));
+    const results = await Promise.all([first, reopened]);
+    expect(handoffRoutes).toHaveBeenCalledTimes(1);
+    expect(results).toMatchObject([[{ routes: undefined }], [{ routes: undefined }]]);
+    expect(await handoffCandidates(null)).toMatchObject([{ routes }]);
+    expect(handoffRoutes).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a forced refresh pending when the previous request settles", async () => {
+    let finish!: () => void;
+    const refresh = new Promise<void>(resolve => { finish = resolve; });
+    const handoffRoutes = vi.fn().mockResolvedValue(routes).mockResolvedValueOnce(routes)
+      .mockReturnValueOnce(refresh.then(() => routes));
+    setManagedRunDeps({ probe: {}, client: { handoffRoutes } } as never);
+    vi.spyOn(autoDiscovery, "discoverAgentPrograms").mockResolvedValue(new Map());
+    vi.spyOn(subscriptions, "refreshSubscriptionUsage").mockResolvedValue([]);
+
+    const first = handoffCandidates(null);
+    const manual = handoffCandidates(null, true);
+    await first;
+    const reopened = handoffCandidates(null);
+    finish();
+    await Promise.all([manual, reopened]);
+    expect(handoffRoutes).toHaveBeenCalledTimes(2);
+    await handoffCandidates(null);
+    expect(handoffRoutes).toHaveBeenCalledTimes(3);
+  });
+});

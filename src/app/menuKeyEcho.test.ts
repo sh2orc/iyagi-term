@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { KeyBinding } from "../features/terminal/shortcuts";
 import { acceleratorCharacter, createKeyEchoFilter, KEY_ECHO_WINDOW_MS, type EchoKeyEvent } from "./menuKeyEcho";
+import { menuAccelerator } from "./nativeMenuModel";
 
 const cmdD: KeyBinding = { code: "KeyD", ctrl: false, meta: true, shift: false };
 
@@ -24,6 +25,14 @@ function keydown(patch: Partial<EchoKeyEvent> = {}): EchoKeyEvent {
 }
 
 describe("menu key echo filter", () => {
+  it("does not swallow a menu click after a pane shortcut with no native accelerator", () => {
+    const filter = createKeyEchoFilter(() => 0);
+    const cmdLeft = { ...cmdD, code: "ArrowLeft" };
+    expect(menuAccelerator(cmdLeft, "darwin")).toBeNull();
+    filter.record(keydown({ code: "ArrowLeft", key: "ArrowLeft" }));
+    expect(filter.consumeEcho(cmdLeft)).toBe(false);
+  });
+
   it("treats a Cmd combo the page saw but did not consume as the menu's echo, once per keydown", () => {
     let now = 0;
     const filter = createKeyEchoFilter(() => now);

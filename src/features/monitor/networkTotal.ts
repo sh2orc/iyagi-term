@@ -34,12 +34,20 @@ const DUPLICATING_LINK =
 export function networkTotal(interfaces: readonly InterfaceSample[]): NetworkTotal | null {
   const nonLoopback = interfaces.filter((link) => !link.is_loopback);
   if (nonLoopback.length === 0) return null;
-  const physical = nonLoopback.filter((link) => !DUPLICATING_LINK.test(link.name));
+  // A VLAN such as eth0.100 repeats traffic counted by eth0. Keep it when
+  // the parent is absent, including in a namespace exposing only the VLAN.
+  const names = new Set(nonLoopback.map(link => link.name));
+  const distinct = nonLoopback.filter(({ name }) => {
+    const vlan = /^(.+)\.(\d{1,4})$/.exec(name);
+    return !vlan || Number(vlan[2]) > 4094 || !names.has(vlan[1]);
+  });
+  const physical = distinct.filter((link) => !DUPLICATING_LINK.test(link.name));
   // A host that lists nothing else still shows its traffic rather than none.
-  const links = physical.length > 0 ? physical : nonLoopback;
+  const links = physical.length > 0 ? physical : distinct;
   const traffic = (link: InterfaceSample) =>
     (metricNumber(link.rx_bytes_per_sec) ?? 0) + (metricNumber(link.tx_bytes_per_sec) ?? 0);
-  const busy = links.filter((link) => traffic(link) > 0).sort((a, b) => traffic(b) - traffic(a));
+  const busy = links.filter((link) => traffic(link) > 0).sort((a, b) =>
+    traffic(b) - traffic(a) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return {
     rx: sumRates(links.map((link) => link.rx_bytes_per_sec)),
     tx: sumRates(links.map((link) => link.tx_bytes_per_sec)),
@@ -53,7 +61,10 @@ function sumRates(rates: Metric<number>[]): Metric<number> {
   const values = rates.map((rate) => metricNumber(rate));
   const first = values.findIndex((value) => value !== null);
   // Nothing to add up (the first sample, for one): keep a rate's own reason.
-  if (first < 0) return { ...rates[0], value: null, quality: "unavailable" };
+  if (first < 0) {
+    const rate = rates.find(item => item.reason?.trim()) ?? rates[0];
+    return { ...rate, value: null, quality: "unavailable" };
+  }
   const sum = values.reduce<number>((total, value) => total + (value ?? 0), 0);
   const degraded = rates.filter((rate, i) => values[i] === null || rate.quality !== "measured").length;
   const { source } = rates[first];

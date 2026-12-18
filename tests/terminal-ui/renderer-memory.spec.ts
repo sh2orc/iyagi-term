@@ -111,3 +111,27 @@ test("색이 끝없이 바뀌어도 아틀라스는 창 넓이에 묶이고, 남
   // 놓은 렌더러의 캔버스는 옛 버퍼를 비우는 몇 프레임만 문서에 남는다.
   expect(await page.evaluate(() => (window as unknown as { release: () => Promise<number> }).release())).toBe(0);
 });
+
+test("반전된 링크 위에 마우스를 올리면 밑줄이 배경에 묻히지 않는다", async ({ page }) => {
+  await page.route("**/renderer-memory.html", (route) => route.fulfill({
+    contentType: "text/html",
+    body: '<!doctype html><link rel="stylesheet" href="/node_modules/@xterm/xterm/css/xterm.css"><style>body{margin:0}</style><div id="a"></div>',
+  }));
+  await page.goto("/renderer-memory.html");
+  await page.evaluate(async () => {
+    const load = (path: string) => import(/* @vite-ignore */ path);
+    const { Terminal } = await load("/node_modules/@xterm/xterm/lib/xterm.mjs");
+    const { WebglAddon } = await load("/src/vendor/xterm-addon-webgl/addon-webgl.js");
+    const terminal = new Terminal({ cols: 50, rows: 10, theme: { foreground: "#ffffff", background: "#000000" } });
+    terminal.open(document.getElementById("a")!);
+    terminal.loadAddon(new WebglAddon(true));
+    await new Promise<void>((resolve) => terminal.write("\x1b[7m\x1b]8;;https://example.com/\x1b\\LINK\x1b]8;;\x1b\\\x1b[0m", resolve));
+  });
+  await page.mouse.move(200, 100);
+  await page.mouse.move(15, 8);
+  const underline = page.locator(".xterm-link-layer");
+  await expect(underline).toBeVisible();
+  const pixel = await underline.evaluate((canvas: HTMLCanvasElement) =>
+    Array.from(canvas.getContext("2d")!.getImageData(2, canvas.height / 10 - 2, 1, 1).data));
+  expect(pixel).toEqual([0, 0, 0, 255]);
+});

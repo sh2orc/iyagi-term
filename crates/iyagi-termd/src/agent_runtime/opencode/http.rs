@@ -246,7 +246,8 @@ fn parse_sse(
                 let value = serde_json::from_slice(&data)
                     .map_err(|_| "OpenCode event is not valid JSON")?;
                 data.clear();
-                if !on_event(value) {
+                // The transport may have closed while waiting for the frame boundary.
+                if closed.load(Ordering::Acquire) || !on_event(value) {
                     return Ok(());
                 }
             }
@@ -275,6 +276,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(events, vec![serde_json::json!({"type":"server.connected"})]);
+    }
+
+    #[test]
+    fn sse_close_while_reading_the_frame_boundary_discards_the_event() {
+        struct ClosingBoundary<'a>(&'a AtomicBool);
+        impl Read for ClosingBoundary<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                (&b"\n"[..]).read(buf)
+            }
+        }
+
+        let closed = AtomicBool::new(false);
+        let data = &b"data: {\"type\":\"server.connected\"}\n"[..];
+        let input = data.chain(BufReader::new(ClosingBoundary(&closed)));
+        parse_sse(input, &closed, &mut |_| {
+            panic!("a late connection event must not trigger prompt submission")
+        })
+        .unwrap();
+        assert!(closed.load(Ordering::Acquire));
     }
 
     #[test]

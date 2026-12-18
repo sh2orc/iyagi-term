@@ -170,6 +170,19 @@
   gap: 6px;
 }
 
+@media (max-width: 600px) {
+  .mission-workspace-cleanup-button,
+  .mission-cleanup-confirm-actions button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .mission-cleanup-confirm-actions {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+}
+
 .mission-workspace-cleanup-done {
   margin: 0;
 }

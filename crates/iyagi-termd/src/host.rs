@@ -72,8 +72,10 @@ impl UploadStore {
 
         let upload_id = uuid::Uuid::new_v4().simple().to_string();
         let file_name = format!("{FILE_PREFIX}{upload_id}-{name}");
-        let final_path = self.root.join(&file_name);
-        let temp_path = self.root.join(format!("{file_name}.part"));
+        // The terminal consuming the uploaded path may have a different working directory.
+        let root = std::path::absolute(&self.root).map_err(io_error)?;
+        let final_path = root.join(&file_name);
+        let temp_path = root.join(format!("{file_name}.part"));
         let file = create_private_new(&temp_path).map_err(io_error)?;
         let mut uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
         // An unfinished upload keeps its file open, its `.part` and its last
@@ -276,6 +278,20 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
+
+    #[test]
+    fn attachment_from_relative_upload_dir_is_readable_from_another_directory() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let relative_root = PathBuf::from(root.path().file_name().unwrap());
+        let store = UploadStore::new(relative_root.join("uploads"));
+        let id = store.begin("screen.png", 3).unwrap();
+        store.chunk(&id, 0, &STANDARD.encode(b"png")).unwrap();
+        let path = store.end(&id).unwrap();
+
+        let terminal_dir = tempfile::tempdir().unwrap();
+        assert_eq!(fs::read(terminal_dir.path().join(&path)).unwrap(), b"png");
+        assert_eq!(store.end(&id).unwrap(), path);
+    }
 
     #[test]
     fn upload_round_trip_enforces_sequence_and_private_permissions() {

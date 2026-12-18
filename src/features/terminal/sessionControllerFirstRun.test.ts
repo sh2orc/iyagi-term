@@ -38,6 +38,32 @@ const stubClient = {
 } as unknown as DaemonClient;
 
 describe("newTerminal on empty workbench (첫 실행)", () => {
+  it("시작 폴더가 사라졌을 때 /Volumes/. 대신 사용자 홈에서 첫 터미널을 연다", async () => {
+    useWorkbenchStore.setState({ tabs: [], activeTabId: null, focusedLeafId: null, panes: {} });
+    const projectRoot = "/Volumes/./missing";
+    const home = "/Users/me";
+    const launches: string[] = [];
+    const controller = new SessionController({
+      client: {
+        workloadLaunch: async ({ cwd }: { cwd: string }) => {
+          launches.push(cwd);
+          if (cwd === projectRoot) throw new RpcClientError("CWD_UNAVAILABLE", "cwd missing", false, { reason_code: "cwd_missing" });
+          return { session_id: "s1", workload_id: "w1" };
+        },
+      } as unknown as DaemonClient,
+      registry: new TerminalRegistry({ createTerminal: () => fakeTerminal(), createDom: fakeDom }),
+      platform: "darwin",
+      config: { home, projectRoot },
+    });
+    try {
+      controller.newTerminal();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(launches).toEqual([projectRoot, home]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("uses the resolved home and login arguments for the default macOS shell", async () => {
     useWorkbenchStore.setState({ tabs: [], activeTabId: null, focusedLeafId: null, panes: {} });
     const launches: unknown[] = [];

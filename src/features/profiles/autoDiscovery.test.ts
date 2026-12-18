@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { SystemProbe } from "./probeTypes";
-import { autoConfigureDetectedProfiles, discoverResumeProgram } from "./autoDiscovery";
+import { autoConfigureDetectedProfiles, discoverAgentPrograms, discoverResumeProgram } from "./autoDiscovery";
 import { createProfilesStore, type ProfilesStorage } from "./profileStore";
+import { validateProfileForLaunch } from "./validation";
 
 class MemoryStorage implements ProfilesStorage {
   private values = new Map<string, string>();
@@ -29,6 +30,21 @@ function testStore() {
 }
 
 describe("built-in profile auto discovery", () => {
+  it("등록할 CLI가 있을 때만 기본 프로필 저장소를 불러온다", async () => {
+    const store = testStore();
+    const load = vi.fn(() => ({ useProfilesStore: store }));
+    vi.doMock("./profileStore", load);
+    try {
+      expect(await autoConfigureDetectedProfiles({ ...probe, listClis: async () => [] })).toBe(0);
+      expect(load).not.toHaveBeenCalled();
+      expect(await autoConfigureDetectedProfiles(probe)).toBe(2);
+      expect(load).toHaveBeenCalledOnce();
+      expect(store.getState().profileByLabel("codex")?.descriptor.program).toBe("/nvm/bin/codex");
+    } finally {
+      vi.doUnmock("./profileStore");
+    }
+  });
+
   it("fills untouched built-ins and leaves missing tools empty", async () => {
     const store = testStore();
     expect(await autoConfigureDetectedProfiles(probe, store)).toBe(2);
@@ -38,6 +54,28 @@ describe("built-in profile auto discovery", () => {
     });
     expect(store.getState().profileByLabel("claude")?.descriptor.program).toBe("/local/bin/claude");
     expect(store.getState().profileByLabel("opencode")?.descriptor.program).toBe("");
+  });
+
+  it("첫 관리 실행에서 다른 CLI의 버전 조회가 끝나기 전에 준비된 프로필을 쓸 수 있다", async () => {
+    const store = testStore();
+    const codex = () => store.getState().profileByLabel("codex")!;
+    expect(validateProfileForLaunch(codex(), "other").ok).toBe(false);
+    let finish!: (version: string) => void;
+    const slow = new Promise<string>(resolve => { finish = resolve; });
+    const scan = autoConfigureDetectedProfiles({
+      ...probe,
+      queryVersion: program => program.includes("claude") ? slow : probe.queryVersion(program),
+    }, store);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(validateProfileForLaunch(codex(), "other").ok).toBe(true);
+      expect(codex().descriptor.program).toBe("/nvm/bin/codex");
+      expect(store.getState().profileByLabel("claude")!.descriptor.program).toBe("");
+    } finally {
+      finish("2.1.266");
+    }
+    expect(await scan).toBe(2);
+    expect(store.getState().profileByLabel("claude")!.descriptor.program).toBe("/local/bin/claude");
   });
 
   it("fills the kimi built-in from a discovered kimi CLI", async () => {
@@ -70,6 +108,18 @@ describe("built-in profile auto discovery", () => {
       program: "/home/dev/.minimax-code/bin/mcode",
       detected_version: "0.8.8",
     });
+  });
+
+  it("fills a launchable Gemini CLI profile from detection", async () => {
+    const store = testStore();
+    const program = "/opt/AI Tools/bin/gemini";
+    expect(await autoConfigureDetectedProfiles({
+      async listClis() { return [{ program, kind: "gemini", resolvedTarget: null, installForm: "native" }]; },
+      async queryVersion() { return "0.30.0"; },
+    }, store)).toBe(1);
+    const profile = store.getState().profileByLabel("gemini")!;
+    expect(profile.descriptor).toMatchObject({ kind: "gemini", program, detected_version: "0.30.0" });
+    expect(validateProfileForLaunch(profile, "other").ok).toBe(true);
   });
 
   it("never overwrites a user-selected program", async () => {
@@ -161,6 +211,26 @@ describe("Windows npm shim 처리(W3 #4)", () => {
     const profile = store.getState().profileByLabel("claude");
     expect(profile?.descriptor.program).toBe(target);
     expect(profile?.interpreter).toBeNull();
+  });
+
+  it("첫 화면에서 Node 조회 실패를 빈 목록과 구분하고 재시도하면 실행 후보를 표시한다", async () => {
+    const winProbe = { ...probe, listClis: async () => [claudeShim] };
+    const failure = new Error("probe unavailable");
+    await expect(discoverAgentPrograms({ ...winProbe, locateProgram: async () => { throw failure; } }))
+      .rejects.toBe(failure);
+    const missing = await discoverAgentPrograms({ ...winProbe, locateProgram: async () => null });
+    expect(missing.size).toBe(0);
+    const programs = await discoverAgentPrograms({ ...winProbe, locateProgram: async () => "C:/node.exe" });
+    expect(programs.get("claude")?.interpreter?.executable).toBe("C:/node.exe");
+  });
+
+  it("Node 조회에 실패해도 첫 화면에 바로 실행할 수 있는 CLI는 남긴다", async () => {
+    const programs = await discoverAgentPrograms({
+      ...probe,
+      listClis: async () => [claudeShim, codexExe],
+      locateProgram: async () => { throw new Error("probe unavailable"); },
+    });
+    expect([...programs.keys()]).toEqual(["codex"]);
   });
 
   it("shim뿐이고 node 경로를 모르면 건너뛴다 — 띄울 수 없는 프로필을 만들지 않는다", async () => {

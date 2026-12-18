@@ -6,7 +6,7 @@ import { resetMissionClientForTests, setMissionClient } from "./clientAccess";
 import { useArtifactText, type ArtifactTextState } from "./viewUtils";
 import { readArtifactText } from "./bodyCache";
 
-vi.mock("./bodyCache", () => ({ readArtifactText: vi.fn() }));
+vi.mock("./bodyCache", () => ({ cachedArtifactText: () => undefined, readArtifactText: vi.fn() }));
 
 const artifact = { id: "same-id", sha256: "hash", bytes: "4", media_type: "text/plain" };
 const firstClient = {} as DaemonClient;

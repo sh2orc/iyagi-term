@@ -31,7 +31,7 @@ fn upload_goal(rig: &Rig) -> Value {
 }
 
 /// A draft in the rig's repository with the rig's binding for `roles`.
-fn draft(
+pub(super) fn draft(
     rig: &Rig,
     base: &str,
     review: bool,
@@ -73,7 +73,7 @@ fn draft_including(
         .map(|handled| serde_json::from_value(handled.result["mission_id"].clone()).unwrap())
 }
 
-fn start(rig: &Rig, id: &Id) -> Result<Value, MissionRpcError> {
+pub(super) fn start(rig: &Rig, id: &Id) -> Result<Value, MissionRpcError> {
     rig.service
         .handle(
             &rig.conn,
@@ -106,6 +106,26 @@ fn accepted_rig() -> Rig {
 }
 
 // ---- B: quick missions -----------------------------------------------------
+
+#[test]
+fn draft_creation_rejects_duplicate_role_bindings_like_team_edits() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let mission = rig.snapshot().mission;
+    let mut bindings = mission.role_bindings.clone();
+    bindings.push(bindings[0].clone());
+    let params = json!({
+        "request_id": Id::generate(), "title": "Duplicate role", "repository_path": rig.repo.path(),
+        "expected_base_oid": rig.base, "goal_ref": upload_goal(&rig),
+        "requirements": mission.requirements, "policy": mission.policy, "role_bindings": bindings,
+    });
+    let error = rig
+        .service
+        .handle(&rig.conn, "mission.create", &params)
+        .err()
+        .expect("duplicate assignment must be rejected before creating a draft");
+    assert_eq!(error.code, MissionErrorCode::InvalidState);
+    assert_eq!(error.message, "role bindings must be unique");
+}
 
 #[test]
 fn start_requires_lead_and_builder_and_a_reviewer_only_with_independent_review() {
@@ -1098,4 +1118,178 @@ fn a_run_that_fails_while_preparing_releases_its_workspace() {
             "a failed run still holds {workspace:?}"
         );
     }
+}
+
+fn repository_change_params(mission: &Mission, inspected: &Value) -> Value {
+    json!({
+        "request_id": Id::generate(), "mission_id": mission.id,
+        "expected_revision": mission.revision, "policy": mission.policy,
+        "role_bindings": mission.role_bindings,
+        "repository_change": {
+            "canonical_path": inspected["canonical_path"],
+            "repository_id": inspected["repository_id"],
+            "head_oid": inspected["head_oid"],
+        }
+    })
+}
+
+#[test]
+fn draft_repository_change_checks_target_and_commits_once() {
+    let rig = Rig::new(false, &["status"]);
+    let id = draft(&rig, &rig.base, false, &["lead", "builder"], None).unwrap();
+    let read = || workflow::load_entities(&rig.storage, &id).unwrap().mission;
+    let target = tempfile::tempdir().unwrap();
+    git(target.path(), &["init", "-q"]);
+    std::fs::write(target.path().join("new.txt"), "new").unwrap();
+    git(target.path(), &["add", "."]);
+    git(target.path(), &["commit", "-qm", "target"]);
+    let inspect = || {
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "repository.inspect",
+            json!({"path":target.path()}),
+        )
+    };
+    let info = inspect();
+    let update = |params: &Value| {
+        rig.service
+            .handle(&rig.conn, "mission.policy.update", params)
+    };
+    let original = read();
+    let mut params = repository_change_params(&original, &info);
+    assert_eq!(
+        reason(&update(&params).err().unwrap()),
+        Some("repository_verification_bound")
+    );
+    assert_eq!(read(), original);
+    // Remove the optional command through an ordinary, independent policy edit.
+    params.as_object_mut().unwrap().remove("repository_change");
+    params["request_id"] = json!(Id::generate());
+    params["policy"]["allowed_verification_ids"] = json!([]);
+    update(&params).unwrap();
+    let before = read();
+    for path in ["", "relative", rig.dir.path().to_str().unwrap()] {
+        let mut invalid = repository_change_params(&before, &info);
+        invalid["repository_change"]["canonical_path"] = json!(path);
+        assert!(update(&invalid).is_err());
+    }
+    let mut wrong_id = repository_change_params(&before, &info);
+    wrong_id["repository_change"]["repository_id"] = json!(original.repository_id);
+    assert_eq!(
+        reason(&update(&wrong_id).err().unwrap()),
+        Some("repository_target_changed")
+    );
+    std::fs::write(target.path().join("new.txt"), "changed").unwrap();
+    let dirty = repository_change_params(&before, &info);
+    assert_eq!(
+        update(&dirty).err().unwrap().code,
+        MissionErrorCode::DirtyWorktree
+    );
+    git(target.path(), &["commit", "-qam", "changed"]);
+    let stale = repository_change_params(&before, &info);
+    assert_eq!(
+        reason(&update(&stale).err().unwrap()),
+        Some("repository_target_changed")
+    );
+    assert_eq!(read(), before);
+
+    let fresh = inspect();
+    let change = repository_change_params(&before, &fresh);
+    let saved = update(&change).unwrap().result;
+    assert_eq!(update(&change).unwrap().result, saved);
+    let after = read();
+    assert_eq!(after.repository_path, fresh["canonical_path"]);
+    assert_eq!(json!(after.repository_id), fresh["repository_id"]);
+    assert_eq!(after.base_oid, fresh["head_oid"]);
+    assert_eq!(after.goal_ref, before.goal_ref);
+    assert_eq!(after.revision.get(), before.revision.get() + 1);
+    assert_eq!(
+        update(&stale).err().unwrap().code,
+        MissionErrorCode::RevisionConflict
+    );
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.control",
+        json!({
+            "request_id": Id::generate(), "mission_id": id,
+            "expected_revision": after.revision, "action": "start"
+        }),
+    );
+    let started = read();
+    assert_eq!(started.state, MissionState::Running);
+    let change = repository_change_params(&started, &info);
+    assert_eq!(
+        reason(&update(&change).err().unwrap()),
+        Some("repository_change_blocked")
+    );
+    assert_eq!(read(), started);
+}
+
+#[test]
+fn draft_repository_change_preserves_recorded_snapshot() {
+    let rig = Rig::new(false, &["status"]);
+    std::fs::write(rig.repo.path().join("base.txt"), "uncommitted").unwrap();
+    let id = draft_including(&rig, &rig.base, false, &["lead", "builder"], None, true).unwrap();
+    let before = workflow::load_entities(&rig.storage, &id).unwrap().mission;
+    assert!(before.base_snapshot.is_some());
+    let info = rpc(
+        &rig.service,
+        &rig.conn,
+        "repository.inspect",
+        json!({"path":rig.repo.path()}),
+    );
+    let params = repository_change_params(&before, &info);
+    let error = rig
+        .service
+        .handle(&rig.conn, "mission.policy.update", &params)
+        .err()
+        .unwrap();
+    assert_eq!(reason(&error), Some("repository_change_blocked"));
+    assert_eq!(
+        workflow::load_entities(&rig.storage, &id).unwrap().mission,
+        before
+    );
+}
+
+#[test]
+fn draft_repository_change_keeps_commands_in_a_linked_worktree() {
+    let rig = Rig::new(false, &["status"]);
+    let id = draft(&rig, &rig.base, false, &["lead", "builder"], None).unwrap();
+    let before = workflow::load_entities(&rig.storage, &id).unwrap().mission;
+    assert!(!before.policy.allowed_verification_ids.is_empty());
+    let linked = rig.dir.path().join("other checkout");
+    git(
+        rig.repo.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let info = rpc(
+        &rig.service,
+        &rig.conn,
+        "repository.inspect",
+        json!({"path": linked}),
+    );
+    let change = repository_change_params(&before, &info);
+    let mut combined = change.clone();
+    combined["policy"]["max_parallel_runs"] = json!(1);
+    let error = rig
+        .service
+        .handle(&rig.conn, "mission.policy.update", &combined)
+        .err()
+        .unwrap();
+    assert_eq!(reason(&error), Some("repository_change_blocked"));
+    rpc(&rig.service, &rig.conn, "mission.policy.update", change);
+    let after = workflow::load_entities(&rig.storage, &id).unwrap().mission;
+    assert_eq!(after.repository_path, info["canonical_path"]);
+    assert_ne!(before.repository_path, after.repository_path);
+    assert_eq!(before.repository_id, after.repository_id);
+    assert_eq!(before.policy, after.policy);
+    assert_eq!(before.requirements, after.requirements);
 }

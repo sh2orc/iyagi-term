@@ -61,15 +61,25 @@ export function startDockBadgeSync(setBadge: BadgeSetter, isAway: () => boolean 
   const arrivedWhileAway = new Set<string>();
   let known = new Set(useNotificationStore.getState().items.map((item) => item.id));
   let shown = 0;
+  let retryPending = false;
+  let stopped = false;
   let badgeWrite: Promise<void> = Promise.resolve();
   const show = (count: number): void => {
-    if (count === shown) return;
+    const retry = retryPending && count === shown;
+    if (count === shown && !retry) return;
+    retryPending = false;
     shown = count;
     // 비동기 OS 호출이 역순으로 끝나 이전 숫자가 지우기를 덮지 않게 한다.
     // 권한이 없거나 창이 사라져도 다음 갱신은 계속 시도한다.
-    badgeWrite = badgeWrite
+    const write: Promise<void> = badgeWrite
       .then(() => setBadge(count > 0 ? count : undefined))
-      .catch(() => {});
+      .catch(() => {
+        // 마지막 요청만 한 번 재시도한다. 대기 중 새 요청이 오면 최신 개수를 다시 계산한다.
+        if (stopped || retry || badgeWrite !== write) return;
+        retryPending = true;
+        schedule(false);
+      });
+    badgeWrite = write;
   };
   const render = (): void => {
     const openSessions = new Set<string>();
@@ -113,6 +123,7 @@ export function startDockBadgeSync(setBadge: BadgeSetter, isAway: () => boolean 
   document.addEventListener("visibilitychange", back);
   render();
   return () => {
+    stopped = true;
     clearTimeout(timer);
     stopItems();
     stopPanes();

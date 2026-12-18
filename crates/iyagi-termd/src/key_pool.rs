@@ -198,7 +198,8 @@ impl KeyPool {
         if let Some(state) = self.states.get_mut(id) {
             state.extend_cooldown(now_ms, cooldown);
             state.failures += 1;
-            state.consecutive_failures += 1;
+            // 429·402는 공급자가 응답했으므로 연속 전송 오류가 끊긴다.
+            state.consecutive_failures = 0;
         }
     }
 
@@ -414,6 +415,23 @@ mod tests {
             ("a2".to_string(), "label-a".to_string()),
         ]);
         assert_eq!(engine.view(0)[1].state, PoolKeyViewState::Unused);
+    }
+
+    #[test]
+    fn rate_limit_breaks_the_transport_failure_streak() {
+        let mut engine = pool(&["a"], GatewayPoolStrategy::RoundRobin);
+        engine.record_transport_failure("a", 0);
+        engine.record_rate_limited("a", Some(1_000), 10);
+        assert_eq!(engine.bind_new(1_009), None);
+        assert_eq!(engine.bind_new(1_010).as_deref(), Some("a"));
+
+        engine.record_transport_failure("a", 1_011);
+        assert_eq!(engine.bind_new(1_012).as_deref(), Some("a"));
+        engine.record_transport_failure("a", 1_013);
+        assert_eq!(engine.bind_new(1_014).as_deref(), Some("a"));
+        engine.record_transport_failure("a", 1_015);
+        assert_eq!(engine.bind_new(1_016), None);
+        assert_eq!(engine.view(1_016)[0].failures, 5);
     }
 
     #[test]

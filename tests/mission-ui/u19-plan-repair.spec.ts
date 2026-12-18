@@ -2,6 +2,8 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
+test.use({ hasTouch: true });
+
 for (const layout of ["700", "zoom200"] as const) {
   test(`계획 수리 대기와 모델 변경을 ${layout} 화면에서 확인한다`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: layout === "700" ? 700 : 1440, height: 900 });
@@ -26,6 +28,12 @@ for (const layout of ["700", "zoom200"] as const) {
     await expect(notice).toContainText("일시정지 중에는 기다리며");
     await notice.scrollIntoViewIfNeeded();
     await expect(notice).toBeInViewport({ ratio: 0.99 });
+    const summary = notice.locator("summary");
+    expect(await summary.evaluate(el => el.offsetHeight)).toBeGreaterThanOrEqual(44);
+    await summary.tap();
+    await expect(notice.locator("p")).toBeVisible();
+    await summary.tap();
+    await expect(notice.locator("p")).toBeHidden();
     await expect(page.getByTestId("task-retry")).toHaveCount(0);
     const reassign = page.getByTestId("task-reassign");
     await expect(reassign).toBeEnabled();

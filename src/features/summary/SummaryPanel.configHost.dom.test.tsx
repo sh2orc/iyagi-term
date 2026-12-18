@@ -55,6 +55,43 @@ async function setup(getA: () => Promise<SummaryConfig>, getB: () => Promise<Sum
   };
 }
 
+it("자동 요약 설정의 첫 오류로 초점을 옮기고 범위를 안내한 뒤 수정한 값만 저장한다", async () => {
+  const save = vi.fn(async (value: SummaryConfig) => value);
+  const ui = await setup(async () => configA, async () => configB, save);
+  try {
+    const [interval, calls] = ui.container.querySelectorAll<HTMLInputElement>('.summary-config input[type="number"]');
+    const button = ui.container.querySelector<HTMLButtonElement>(".summary-config button")!;
+    const edit = (field: HTMLInputElement, value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const check = async (field: HTMLInputElement, label: string, max: number) => {
+      button.focus();
+      await act(async () => button.click());
+      expect(save).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(field);
+      expect(field.labels?.[0].textContent).toBe(label);
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      const error = document.getElementById(field.getAttribute("aria-describedby")!);
+      expect(error?.getAttribute("role")).toBe("alert");
+      expect(error?.textContent).toContain(String(max));
+    };
+    edit(interval, "0");
+    edit(calls, "121");
+    await check(interval, t("summary.interval"), 1440);
+    edit(interval, "1440");
+    expect(interval.hasAttribute("aria-describedby")).toBe(false);
+    await check(calls, t("summary.maxCalls"), 120);
+    edit(calls, "1.5");
+    await check(calls, t("summary.maxCalls"), 120);
+    edit(calls, "120");
+    expect(ui.container.querySelector(".summary-config [role=alert]")).toBeNull();
+    await act(async () => button.click());
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith({ ...configA, interval_min: 1440, max_calls_per_hour: 120 });
+  } finally { await ui.close(); }
+});
+
 it("hides loaded settings from the previous host until the newly selected host responds", async () => {
   const pendingB = deferred<SummaryConfig>();
   const ui = await setup(async () => configA, () => pendingB.promise);
@@ -113,15 +150,19 @@ it("keeps host-specific edits and ignores an earlier save after switching away a
   } finally { await ui.close(); }
 });
 
-it("reports a failed settings load and retries without exposing default values", async () => {
-  const getA = vi.fn().mockRejectedValueOnce(new Error("config unavailable")).mockResolvedValueOnce(configA);
+it.each(["config unavailable", "", "   "])("reports a failed settings load (%j) and retries without exposing default values", async message => {
+  const getA = vi.fn().mockRejectedValueOnce(new Error(message)).mockResolvedValueOnce(configA);
   const ui = await setup(getA, async () => configB);
   try {
     expect(ui.interval()).toBeNull();
-    expect(ui.container.textContent).toContain("config unavailable");
+    const alerts = () => ui.container.querySelectorAll(".summary-config [role=alert]");
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0].textContent).toBe(message.trim() || t("summary.loadConfigFailed"));
     const retry = [...ui.container.querySelectorAll("button")].find((item) => item.textContent === t("summary.retryConfig"))!;
     await act(async () => retry.click());
     expect(getA).toHaveBeenCalledTimes(2);
     expect(ui.interval()?.value).toBe("11");
+    expect(alerts()).toHaveLength(0);
+    expect(ui.container.textContent).not.toContain(t("summary.retryConfig"));
   } finally { await ui.close(); }
 });

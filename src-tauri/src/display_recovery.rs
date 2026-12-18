@@ -101,6 +101,10 @@ pub fn recover(app: &AppHandle, label: &str) {
 }
 
 fn frame_needs_repair(frame: CGRect, parent_bounds: CGRect) -> bool {
+    // 화면 복귀 중 부모 영역이 비어 있으면 기존 프레임을 유지하고 다음 복구 때 맞춘다.
+    if parent_bounds.size.width <= 0.0 || parent_bounds.size.height <= 0.0 {
+        return false;
+    }
     frame.origin.x != parent_bounds.origin.x
         || frame.origin.y != parent_bounds.origin.y
         || frame.size.width != parent_bounds.size.width
@@ -132,6 +136,15 @@ mod tests {
         let bounds = rect(0.0, 0.0, 1280.0, 800.0);
         assert!(frame_needs_repair(rect(0.0, 0.0, 960.0, 800.0), bounds));
         assert!(frame_needs_repair(rect(0.0, 20.0, 1280.0, 800.0), bounds));
+    }
+
+    #[test]
+    fn empty_parent_bounds_do_not_collapse_the_webview() {
+        let frame = rect(0.0, 0.0, 1280.0, 800.0);
+        for (width, height) in [(0.0, 800.0), (1280.0, 0.0), (0.0, 0.0)] {
+            assert!(!frame_needs_repair(frame, rect(0.0, 0.0, width, height)));
+        }
+        assert!(frame_needs_repair(frame, rect(0.0, 0.0, 960.0, 720.0)));
     }
 
     #[test]

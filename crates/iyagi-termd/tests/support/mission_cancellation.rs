@@ -4,6 +4,104 @@ use iyagi_termd_lib::agent_runtime::AdapterEvent;
 use term_contracts::mission::MissionErrorCode;
 
 #[test]
+fn concurrent_mission_cancel_replays_once_and_late_result_cannot_revive_run() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let _ = prepared_exec(&rig);
+    let before = rig.snapshot();
+    let request = json!({"request_id":Id::generate(),"mission_id":rig.id,
+        "expected_revision":before.mission.revision,"action":"cancel"});
+    let gate = std::sync::Barrier::new(3);
+    let replies = std::thread::scope(|scope| {
+        let send = || {
+            gate.wait();
+            rig.service
+                .handle(&rig.conn, "mission.control", &request)
+                .unwrap()
+        };
+        let first = scope.spawn(send);
+        let second = scope.spawn(send);
+        [send(), first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(replies.iter().filter(|r| r.notify.is_some()).count(), 1);
+    assert!(replies.iter().all(|r| r.result == replies[0].result));
+    let stopping = rig.snapshot();
+    assert_eq!(stopping.mission.state, MissionState::Stopping);
+    assert_eq!(
+        stopping.mission.revision.get(),
+        before.mission.revision.get() + 1
+    );
+    assert_eq!(
+        rig.storage
+            .mission_outbox()
+            .unwrap()
+            .iter()
+            .filter(|i| i.operation == term_storage::mission::types::OutboxOperation::Cancel)
+            .count(),
+        1
+    );
+    let mut duplicate = request.clone();
+    duplicate["expected_revision"] = json!(stopping.mission.revision);
+    assert!(
+        matches!(rig.service.handle(&rig.conn, "mission.control", &duplicate),
+        Err(e) if e.code == MissionErrorCode::RequestConflict)
+    );
+    duplicate["request_id"] = json!(Id::generate());
+    assert!(
+        matches!(rig.service.handle(&rig.conn, "mission.control", &duplicate),
+        Err(e) if e.code == MissionErrorCode::InvalidState)
+    );
+    let run = &stopping.runs[0];
+    rig.service
+        .apply_adapter_event(
+            &rig.id,
+            &AdapterEvent::Result {
+                run_id: run.id.clone(),
+                fencing_token: run.fencing_token.get(),
+                result: ProviderResult::Blocked {
+                    code: "late".into(),
+                    report_text: "late".into(),
+                },
+            },
+            None,
+        )
+        .unwrap();
+    let mut actor = rig.actor(Arc::new(|_| panic!("cancelled run relaunched")));
+    rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Cancelled);
+    let ended = rig.snapshot();
+    assert_eq!(ended.runs[0].state, RunState::Cancelled);
+    assert_eq!(ended.tasks[0].state, TaskState::Cancelled);
+    assert!(rig.storage.mission_outbox().unwrap().is_empty());
+    assert_eq!(
+        rpc(&rig.service, &rig.conn, "mission.control", request),
+        replies[0].result
+    );
+    assert_eq!(rig.snapshot().mission.revision, ended.mission.revision);
+}
+
+#[test]
+fn completed_mission_rejects_stale_and_fresh_cancel_without_side_effects() {
+    let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+    let mut actor = rig.actor(factory(Arc::new(Mutex::new(vec![]))));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let stale = rig.snapshot().mission.revision;
+    accept(&rig);
+    let completed = rig.snapshot().mission;
+    for (revision, code) in [
+        (stale, MissionErrorCode::RevisionConflict),
+        (completed.revision.clone(), MissionErrorCode::InvalidState),
+    ] {
+        let request = json!({"request_id":Id::generate(),"mission_id":rig.id,
+            "expected_revision":revision,"action":"cancel"});
+        assert!(
+            matches!(rig.service.handle(&rig.conn, "mission.control", &request),
+            Err(e) if e.code == code)
+        );
+    }
+    assert_eq!(rig.snapshot().mission, completed);
+    assert!(rig.storage.mission_outbox().unwrap().is_empty());
+}
+
+#[test]
 fn dispatched_cancellation_requires_persisted_exec_exit_before_retry() {
     let rig = Rig::new(true, &["status", "--porcelain"]);
     let (mut exec, body) = prepared_exec(&rig);

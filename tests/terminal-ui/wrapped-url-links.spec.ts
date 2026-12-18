@@ -14,7 +14,9 @@ async function printed(page: Page, text: string) {
     const { createDefaultTerminalFactory } = await load("/src/features/terminal/xtermSetup.ts");
     const host = document.createElement("div");
     document.body.replaceChildren(host);
-    const term: Terminal = createDefaultTerminalFactory()();
+    const create = createDefaultTerminalFactory();
+    await create.prepare();
+    const term: Terminal = create();
     term.open(host);
     term.resize(40, 10);
     host.id = "link-test-terminal";

@@ -77,10 +77,12 @@ async fn mistyped_pairing_codes_keep_every_attempt_the_code_allows() {
     let blocked = remote::authorize_or_pair(&guesser, &host_id, &valid, "guesser")
         .await
         .expect_err("blocked device");
-    assert!(
-        matches!(&blocked, BridgeError::Frame(_) | BridgeError::Io(_)),
-        "{blocked:?}"
-    );
+    let BridgeError::Rpc(rpc) = blocked else {
+        panic!("expected a blocked hello response: {blocked:?}");
+    };
+    assert_eq!(rpc.code, term_contracts::ErrorCode::InvalidArgument);
+    assert_eq!(rpc.message, "pairing failed");
+    assert_eq!(rpc.details, Some(json!({ "temporarily_blocked": true })));
     let other = IrohTransport::new(iroh::SecretKey::generate(), host_key, listen)
         .await
         .unwrap();
@@ -107,8 +109,14 @@ async fn refused(transport: &IrohTransport, host_id: &str, attempt: usize) {
     let error = remote::authorize_or_pair(transport, host_id, "WRONGCOD", "macbook")
         .await
         .expect_err("a wrong code pairs nothing");
-    assert!(
-        matches!(&error, BridgeError::Rpc(rpc) if rpc.message == "pairing failed"),
-        "attempt {attempt}: {error:?}"
+    let BridgeError::Rpc(rpc) = error else {
+        panic!("attempt {attempt}: {error:?}");
+    };
+    assert_eq!(rpc.message, "pairing failed");
+    let details = rpc.details.expect("pairing retry guidance");
+    assert_eq!(
+        details["remaining_attempts"],
+        json!(5usize.saturating_sub(attempt))
     );
+    assert_eq!(details["temporarily_blocked"], json!(attempt == 6));
 }

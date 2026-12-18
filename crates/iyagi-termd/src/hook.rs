@@ -48,7 +48,7 @@ const STDIN_LIMIT: usize = 64 * 1024;
 /// 멈춤으로는 짧다.
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 응답 하나를 찾기까지의 전체 상한. 컨트롤 연결에는 브로드캐스트 이벤트가
+/// hook은 hello와 실제 요청에 이 기한을 공유한다. 컨트롤 연결에는 브로드캐스트 이벤트가
 /// 섞여 들어오므로 프레임을 여러 번 읽는데, 프레임마다
 /// [`RPC_READ_TIMEOUT`]이 붙으면 최악이 64배가 된다.
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
@@ -107,7 +107,7 @@ fn report_from_stdin(data_dir: &std::path::Path, agent: &str) -> Result<(), Stri
             serde_json::to_value(&*report).map_err(|e| format!("encode: {e}"))?,
         ),
     };
-    let reply = send_rpc(data_dir, method, params)?;
+    let reply = send_rpc_inner(data_dir, method, params, Some(RPC_DEADLINE))?;
     if let Some(error) = reply.get("error") {
         return Err(format!("daemon rejected: {error}"));
     }
@@ -270,6 +270,16 @@ pub fn send_rpc(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // 원격 관리 CLI는 기존처럼 각 응답에 별도 기한을 준다.
+    send_rpc_inner(data_dir, method, params, None)
+}
+
+fn send_rpc_inner(
+    data_dir: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+    shared_budget: Option<Duration>,
+) -> Result<serde_json::Value, String> {
     let paths = Paths::init(data_dir).map_err(|e| format!("data dir: {e}"))?;
     // Dial what the daemon published in `runtime/endpoint`. Recomputing the
     // name here would name a pipe nobody serves once the Windows pipe name
@@ -280,11 +290,6 @@ pub fn send_rpc(
     let token = paths.read_token();
     let mut stream = SyncStream::connect(&endpoint)
         .map_err(|e| format!("daemon connect ({endpoint}): {e} — 데몬이 실행 중인지 확인하세요"))?;
-    // 걸지 못해도 보고는 시도한다(그 환경에서는 예전처럼 블로킹이다).
-    // 쓰기 타임아웃은 `SyncStream`이 제공하지 않는다 — 64 KiB 이하 한 프레임은
-    // 소켓 버퍼에 바로 들어간다.
-    let _ = stream.set_read_timeout(Some(RPC_READ_TIMEOUT));
-
     let hello_id = format!("hook-{}", std::process::id());
     let hello = serde_json::json!({
         "v": rpc::PROTOCOL_VERSION,
@@ -297,7 +302,9 @@ pub fn send_rpc(
         },
     });
     write_frame(&mut stream, &hello)?;
-    read_reply(&mut stream, &hello_id)?;
+    let shared_deadline = shared_budget.map(|budget| Instant::now() + budget);
+    let deadline = || shared_deadline.unwrap_or_else(|| Instant::now() + RPC_DEADLINE);
+    read_reply(&mut stream, &hello_id, deadline())?;
 
     let request_id = format!("hook-r-{}", std::process::id());
     let request = serde_json::json!({
@@ -307,25 +314,52 @@ pub fn send_rpc(
         "params": params,
     });
     write_frame(&mut stream, &request)?;
-    read_reply(&mut stream, &request_id)
+    read_reply(&mut stream, &request_id, deadline())
+}
+
+// decode_frame은 헤더와 본문을 따로 읽는다. 부분 읽기마다 남은 시간만 쓴다.
+struct ReplyReader<'a> {
+    stream: &'a mut SyncStream,
+    deadline: Instant,
+}
+
+impl Read for ReplyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let timeout = remaining.min(RPC_READ_TIMEOUT);
+        if let Err(err) = self.stream.set_read_timeout(Some(timeout)) {
+            // macOS may reject SO_RCVTIMEO after peer close even when the
+            // complete reply is queued. Never fall back to an unbounded read.
+            #[cfg(target_os = "macos")]
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                return self.stream.read_buffered(buf);
+            }
+            return Err(err);
+        }
+        self.stream.read(buf)
+    }
 }
 
 /// 이벤트 프레임이 섞여 들어와도 요청 id가 일치하는 응답을 찾아 반환한다.
 /// 프레임 수(64)와 시간([`RPC_DEADLINE`]) 둘 다로 막는다 — 이벤트가 쏟아지는
 /// 데몬에 hook(그리고 CLI)이 붙들리면 안 된다.
-fn read_reply(stream: &mut SyncStream, id: &str) -> Result<serde_json::Value, String> {
-    let deadline = Instant::now() + RPC_DEADLINE;
+fn read_reply(
+    stream: &mut SyncStream,
+    id: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value, String> {
+    let mut reader = ReplyReader { stream, deadline };
     for _ in 0..64 {
-        let frame = rpc::decode_frame(stream).map_err(|e| format!("frame decode: {e}"))?;
+        let frame = rpc::decode_frame(&mut reader);
+        if Instant::now() >= deadline {
+            return Err("no reply matching request id before RPC deadline".to_string());
+        }
+        let frame = frame.map_err(|e| format!("frame decode: {e}"))?;
         if frame.get("id").and_then(|v| v.as_str()) == Some(id) {
             return Ok(frame);
-        }
-        // 이벤트(또는 남의 응답) — 건너뛴다.
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "no reply matching request id within {:?}",
-                RPC_DEADLINE
-            ));
         }
     }
     Err("no reply matching request id within 64 frames".to_string())
@@ -965,6 +999,61 @@ mod tests {
         assert!(RPC_DEADLINE <= Duration::from_secs(10));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hook_replies_share_one_deadline_even_with_partial_frames() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("rpc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        Paths::init(dir.path())
+            .unwrap()
+            .write_endpoint(socket.to_str().unwrap())
+            .unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = rpc::decode_frame(&mut stream).unwrap();
+            let event = rpc::encode_frame(&serde_json::json!({"event": "update"})).unwrap();
+            stream.write_all(&event).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let reply = rpc::encode_frame(&serde_json::json!({"id": hello["id"]})).unwrap();
+            stream.write_all(&reply).unwrap();
+            let request = rpc::decode_frame(&mut stream).unwrap();
+            let reply = rpc::encode_frame(&serde_json::json!({"id": request["id"]})).unwrap();
+            stream.write_all(&reply[..4]).unwrap();
+            // 각 응답은 500ms 안에 오지만 둘을 합치면 600ms다.
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = stream.write_all(&reply[4..]);
+        });
+        let result = send_rpc_inner(
+            dir.path(),
+            "test.method",
+            serde_json::json!({}),
+            Some(Duration::from_millis(500)),
+        );
+        served.join().unwrap();
+        assert!(result.unwrap_err().contains("deadline"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_reply_drains_a_complete_frame_after_peer_close() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reply.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut client = SyncStream::connect(socket.to_str().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let reply = serde_json::json!({"id": "final", "ok": true});
+        peer.write_all(&rpc::encode_frame(&reply).unwrap()).unwrap();
+        drop(peer);
+
+        let result = read_reply(&mut client, "final", Instant::now() + RPC_DEADLINE);
+        assert_eq!(result.unwrap(), reply);
+    }
+
     /// `send_rpc` must dial the endpoint the daemon published, not a name it
     /// recomputes from the data dir: the Windows pipe name carries a per-start
     /// random suffix, so a recomputed name names a pipe nobody serves
@@ -990,8 +1079,7 @@ mod tests {
             for _ in 0..2 {
                 let frame = rpc::decode_frame(&mut stream).expect("decode");
                 let id = frame.get("id").and_then(|v| v.as_str()).expect("id");
-                let reply =
-                    serde_json::json!({ "v": rpc::PROTOCOL_VERSION, "id": id, "ok": true });
+                let reply = serde_json::json!({ "v": rpc::PROTOCOL_VERSION, "id": id, "ok": true });
                 let bytes = rpc::encode_frame(&reply).expect("encode");
                 stream.write_all(&bytes).expect("write");
                 stream.flush().expect("flush");

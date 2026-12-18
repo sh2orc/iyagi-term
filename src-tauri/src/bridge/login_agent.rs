@@ -88,7 +88,15 @@ fn read_job(path: &Path) -> io::Result<Option<Job>> {
         return Ok(None);
     };
     if meta.len() <= 32 * 1024 {
-        if let Ok(job) = plist::from_file::<_, Job>(path) {
+        let result = plist::from_file::<_, Job>(path);
+        if result.as_ref().is_err_and(|error| {
+            error
+                .as_io()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        }) {
+            return Err(denied(path));
+        }
+        if let Ok(job) = result {
             let data = &job.program_arguments[2];
             if job.label == LABEL
                 && data.is_absolute()
@@ -288,6 +296,27 @@ mod tests {
         assert_eq!(set(Some(false)), Registration::Disabled);
         assert!(!path.exists());
         assert_eq!(fs::read(binary).unwrap(), b"fixture daemon");
+    }
+
+    #[test]
+    fn unreadable_job_reports_permissions_and_can_be_rechecked() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let data = root.join("data");
+        let source = root.join("bundled-daemon");
+        fs::write(&source, b"fixture daemon").unwrap();
+        let check = |enabled| registration(root, &data, enabled, Some(&source));
+        assert_eq!(check(Some(true)).unwrap(), Registration::Registered);
+        let path = agent_directory(root, false)
+            .unwrap()
+            .join(format!("{LABEL}.plist"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+        let failure = check(None);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let error = failure.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(&format!("{LABEL}.plist")));
+        assert_eq!(check(None).unwrap(), Registration::Registered);
     }
 
     #[test]

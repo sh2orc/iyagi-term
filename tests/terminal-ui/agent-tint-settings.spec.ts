@@ -27,7 +27,7 @@ test("에이전트별 색은 저장 실패 후 다시 저장해도 직접 고른
     };
   });
   await color.fill("#189a6c");
-  await expect(alert).toContainText("저장하지 못했습니다");
+  await expect(alert).toContainText("설정 저장 공간이 부족합니다");
   await header.getByRole("button", { name: "터미널로 이동" }).click();
   await open();
   await expect(color).toHaveValue("#189a6c");

@@ -56,6 +56,31 @@ describe("automatic shell placement", () => {
     expect(selectHostForShell([{ ...held, reservationPlacement: { reservation_bytes: "0", cpu_slots: 4 } }], 10_500)).toBeNull();
   });
 
+  it.each(["explicit", "omitted"])("checks concurrency in a newer snapshot with the managed reservation flag %s", flag => {
+    const host = candidate("preferred", 12, 1);
+    host.reservationPlacement = { reservation_bytes: String(GiB), cpu_slots: 1, active: 1, concurrency: 2 };
+    const workload: Partial<typeof host.snapshot.workloads[number]> = {
+      mode: "shell", state: "RUNNING", reserved: true, reservation_bytes: String(GiB), cpu_slots: 1,
+    };
+    host.snapshot.workloads = [
+      { ...workload, workload_id: "one" },
+      { ...workload, workload_id: "two", mode: "managed", state: "STARTING" },
+    ] as typeof host.snapshot.workloads;
+    if (flag === "omitted") delete host.snapshot.workloads[1].reserved;
+    const other = candidate("other", 12, 2);
+    expect.soft(assessHostsForShell([host], 10_500)).toEqual({ hostId: null, reasons: ["concurrency"] });
+    expect(selectHostForShell([host, other], 10_500)).toBe("other");
+
+    // The remaining reservation can appear in both replies. Count it only once.
+    host.snapshot.workloads[1].state = "SUCCEEDED";
+    expect(selectHostForShell([host, other], 10_500)).toBe("preferred");
+    // A legacy shell, unlike managed work, need not hold a reservation.
+    host.snapshot.workloads[1].mode = "shell";
+    host.snapshot.workloads[1].state = "RUNNING";
+    delete host.snapshot.workloads[1].reserved;
+    expect(selectHostForShell([host, other], 10_500)).toBe("preferred");
+  });
+
   it("skips a host whose daemon ledger is at its concurrency limit", () => {
     const full = candidate("full", 12, 1);
     full.reservationPlacement = { reservation_bytes: String(2 * GiB), cpu_slots: 1, active: 2, concurrency: 2 };
@@ -69,6 +94,16 @@ describe("automatic shell placement", () => {
     for (const bad of [{ active: -1, concurrency: 2 }, { active: 0, concurrency: 0 }, { active: 1 }, { concurrency: 2 }, { active: 0.5, concurrency: 2 }]) {
       expect(assessHostsForShell([{ ...open, reservationPlacement: { reservation_bytes: "0", cpu_slots: 0, ...bad } }], 10_500).reasons).toEqual(["unavailable"]);
     }
+  });
+
+  it("rejects concurrency beyond the daemon's u32 range and selects a valid fallback", () => {
+    const preferred = candidate("preferred", 12, 1);
+    const fallback = candidate("fallback", 12, 2);
+    preferred.reservationPlacement = { reservation_bytes: "0", cpu_slots: 0, active: 0, concurrency: 0xffff_ffff };
+    expect(selectHostForShell([preferred, fallback], 10_500)).toBe("preferred");
+    preferred.reservationPlacement.concurrency = 0x1_0000_0000;
+    expect.soft(assessHostsForShell([preferred], 10_500)).toEqual({ hostId: null, reasons: ["unavailable"] });
+    expect(selectHostForShell([preferred, fallback], 10_500)).toBe("fallback");
   });
 
   it("does not guess ledger reservations when an older daemon omits them", () => {
@@ -130,7 +165,7 @@ describe("automatic shell placement", () => {
     expect(selectHostForShell([stale, offline, pressure, unknown, full], 11_000)).toBeNull();
   });
 
-  it("rejects string CPU values when placing a combined resource request", () => {
+  it("rejects malformed CPU metrics when placing a combined resource request", () => {
     const malformed = candidate("malformed", 12, 0);
     const healthy = candidate("healthy", 12, 2);
     for (const host of [malformed, healthy]) {
@@ -144,6 +179,11 @@ describe("automatic shell placement", () => {
       expect(selectHostForShell([malformed, healthy], 10_500, requirements)).toBe("healthy");
     }
     malformed.sample.cpu_cores_used = metric(0);
+    expect(selectHostForShell([malformed, healthy], 10_500, requirements)).toBe("malformed");
+    malformed.sample.logical_cpu_count = 2 ** 32;
+    expect.soft(selectHostForShell([malformed, healthy], 10_500, requirements)).toBe("healthy");
+    expect(assessHostsForShell([malformed], 10_500, requirements).reasons).toEqual(["cpuUnknown"]);
+    malformed.sample.logical_cpu_count = 2 ** 32 - 1;
     expect(selectHostForShell([malformed, healthy], 10_500, requirements)).toBe("malformed");
   });
 
@@ -199,6 +239,15 @@ describe("automatic shell placement", () => {
     const reconciling = candidate("reconciling", 12, 1);
     reconciling.snapshot.reconciliation_required = true;
     expect(selectHostForShell([reserved, slots, unknown, reconciling], 10_500)).toBeNull();
+    for (const owner of [{ mode: "managed" }, { mode: "shell", reserved: true }] as const) {
+      unknown.snapshot.workloads = [{
+        ...unknown.snapshot.workloads[0], ...owner, state: "RUNNING", reservation_bytes: "0",
+      }];
+      expect.soft(assessHostsForShell([unknown], 10_500).reasons).toEqual(["unavailable"]);
+      expect.soft(selectHostForShell([unknown, free], 10_500)).toBe("free");
+      unknown.snapshot.workloads[0].reservation_bytes = "1";
+      expect(selectHostForShell([unknown, free], 10_500)).toBe("unknown-reservation");
+    }
   });
 
   it("accounts conservatively for active shells whose reservation status is not exposed", () => {
@@ -210,6 +259,56 @@ describe("automatic shell placement", () => {
     expect(selectHostForShell([busy], 10_500)).toBeNull();
     busy.snapshot.workloads[0] = { ...busy.snapshot.workloads[0], state: "SUCCEEDED" };
     expect(selectHostForShell([busy], 10_500)).toBe("busy");
+  });
+
+  it("rejects unknown workload states even for unreserved shells during combined placement", () => {
+    const preferred = candidate("preferred", 12, 0);
+    const fallback = candidate("fallback", 12, 2);
+    for (const host of [preferred, fallback]) {
+      host.gpuPlacement = { total: 1, available: 1 };
+      host.journalDiskPlacement = { mount: "/", available_bytes: String(2 * GiB) };
+    }
+    const requirements = { cpuSlots: 2, memoryBytes: 4 * GiB, requireGpu: true, diskBytes: GiB };
+    const shell = { mode: "shell", reserved: false, reservation_bytes: String(7 * GiB), cpu_slots: 4 };
+    for (const state of [undefined, "UNKNOWN"]) {
+      preferred.snapshot.workloads = [{ ...shell, state } as never];
+      expect(assessHostsForShell([preferred], 10_500, requirements).reasons).toEqual(["unavailable"]);
+      expect(selectHostForShell([preferred, fallback], 10_500, requirements)).toBe("fallback");
+    }
+    preferred.snapshot.workloads = [{ ...shell, state: "RUNNING" } as never];
+    expect(selectHostForShell([preferred, fallback], 10_500, requirements)).toBe("preferred");
+  });
+
+  it("skips a host reporting live managed work without a reservation during combined placement", () => {
+    const preferred = candidate("preferred", 12, 0);
+    const fallback = candidate("fallback", 12, 2);
+    for (const host of [preferred, fallback]) {
+      host.gpuPlacement = { total: 1, available: 1 };
+      host.journalDiskPlacement = { mount: "/", available_bytes: String(2 * GiB) };
+    }
+    const requirements = { cpuSlots: 2, memoryBytes: 4 * GiB, requireGpu: true, diskBytes: GiB };
+    const work = { mode: "managed", reserved: false, reservation_bytes: String(GiB), cpu_slots: 1 };
+    for (const state of ["STARTING", "RUNNING", "STOPPING", "DRAINING"]) {
+      preferred.snapshot.workloads = [{ ...work, state } as never];
+      expect(assessHostsForShell([preferred], 10_500, requirements).reasons).toEqual(["unavailable"]);
+      expect(selectHostForShell([preferred, fallback], 10_500, requirements)).toBe("fallback");
+    }
+    preferred.snapshot.workloads[0].state = "SUCCEEDED";
+    expect(selectHostForShell([preferred, fallback], 10_500, requirements)).toBe("preferred");
+  });
+
+  it("selects a healthy fallback when a present reserved flag is not boolean", () => {
+    const preferred = candidate("preferred", 12, 0);
+    const fallback = candidate("fallback", 12, 2);
+    const shell = { mode: "shell", state: "RUNNING", reservation_bytes: String(GiB), cpu_slots: 1 };
+    preferred.snapshot.workloads = [shell as never];
+    expect(selectHostForShell([preferred, fallback], 10_500)).toBe("preferred");
+
+    for (const reserved of ["false", "true", 0, 1, null, undefined]) {
+      preferred.snapshot.workloads = [{ ...shell, reserved } as never];
+      expect(assessHostsForShell([preferred], 10_500)).toEqual({ hostId: null, reasons: ["unavailable"] });
+      expect(selectHostForShell([preferred, fallback], 10_500)).toBe("fallback");
+    }
   });
 
   it("uses explicit reservation ownership to avoid charging ordinary shells", () => {
@@ -338,6 +437,12 @@ describe("automatic shell placement", () => {
     for (const cpu_slot_capacity of [0, -1, 1.5, "2", null]) {
       expect(assessHostsForShell([{ ...limited, reservationPlacement: { reservation_bytes: "0", cpu_slots: 0, cpu_slot_capacity } as never }], 10_500).reasons).toEqual(["unavailable"]);
     }
+    const fallback = candidate("fallback", 12, 2);
+    limited.reservationPlacement.cpu_slot_capacity = 5;
+    expect.soft(assessHostsForShell([limited], 10_500, { cpuSlots: 5 }).reasons).toEqual(["unavailable"]);
+    expect(selectHostForShell([limited, fallback], 10_500, { cpuSlots: 4 })).toBe("fallback");
+    limited.reservationPlacement.cpu_slot_capacity = 4;
+    expect(selectHostForShell([limited, fallback], 10_500, { cpuSlots: 4 })).toBe("limited");
   });
 
   it("selects hosts with enough observed and unreserved CPU slots", () => {
@@ -381,6 +486,27 @@ describe("automatic shell placement", () => {
     expect(selectHostForShell([{ ...customBudget, reservationPlacement: { reservation_bytes: "0", cpu_slots: 0 } }], 10_500, { memoryBytes: 5 * GiB })).toBe("budget");
   });
 
+  it("skips inconsistent memory limits without excluding healthy or legacy hosts", () => {
+    const legacy = candidate("legacy", 12, 2);
+    const healthy = candidate("healthy", 12, 1);
+    const limits = { host_reserve_bytes: String(GiB), managed_budget_bytes: String(16 * GiB) };
+    healthy.reservationPlacement = { reservation_bytes: "0", cpu_slots: 0, ...limits };
+    for (const partial of [
+      { host_reserve_bytes: limits.host_reserve_bytes },
+      { managed_budget_bytes: limits.managed_budget_bytes },
+      { ...limits, host_reserve_bytes: 0 },
+      { ...limits, managed_budget_bytes: 8 * GiB },
+      { ...limits, host_reserve_bytes: ["0"] },
+      { ...limits, managed_budget_bytes: String(16 * GiB + 1) },
+    ]) {
+      const invalid = candidate("invalid", 12, 0);
+      invalid.reservationPlacement = { reservation_bytes: "0", cpu_slots: 0, ...partial } as never;
+      expect(assessHostsForShell([invalid], 10_500)).toEqual({ hostId: null, reasons: ["unavailable"] });
+      expect(selectHostForShell([invalid, healthy, legacy], 10_500)).toBe("healthy");
+      expect(selectHostForShell([invalid, legacy], 10_500)).toBe("legacy");
+    }
+  });
+
   it("rejects malformed daemon-reported admission limits", () => {
     for (const [field, values] of [
       ["host_reserve_bytes", ["-1", "1.5", "unknown", String(Number.MAX_SAFE_INTEGER + 1)]],
@@ -388,10 +514,29 @@ describe("automatic shell placement", () => {
     ] as const) {
       for (const value of values) {
         const host = candidate("invalid", 12, 1);
-        host.reservationPlacement = { reservation_bytes: "0", cpu_slots: 0, [field]: value };
+        host.reservationPlacement = {
+          reservation_bytes: "0", cpu_slots: 0,
+          host_reserve_bytes: String(GiB), managed_budget_bytes: String(8 * GiB), [field]: value,
+        };
         expect(assessHostsForShell([host], 10_500)).toEqual({ hostId: null, reasons: ["unavailable"] });
       }
     }
+  });
+
+  it("skips impossible journal reservations above volume capacity minus the daemon floor", () => {
+    const preferred = candidate("preferred", 12, 0);
+    const fallback = candidate("fallback", 12, 2);
+    const requirements = { cpuSlots: 2, memoryBytes: 4 * GiB, requireGpu: true, diskBytes: GiB };
+    for (const host of [preferred, fallback]) {
+      host.gpuPlacement = { total: 1, available: 1 };
+      host.journalDiskPlacement = { mount: "/", available_bytes: String(GiB) };
+    }
+    preferred.sample.disks[0].free_bytes = metric(String(100 * GiB));
+    preferred.journalDiskPlacement = { mount: "/", available_bytes: String(98 * GiB + 1) };
+    expect.soft(assessHostsForShell([preferred], 10_500, requirements).reasons).toEqual(["diskUnknown"]);
+    expect(selectHostForShell([preferred, fallback], 10_500, requirements)).toBe("fallback");
+    preferred.journalDiskPlacement.available_bytes = String(98 * GiB);
+    expect(selectHostForShell([preferred, fallback], 10_500, requirements)).toBe("preferred");
   });
 
   it("selects only a host with sufficient reserved journal-volume capacity", () => {
@@ -399,6 +544,16 @@ describe("automatic shell placement", () => {
     const free = { ...candidate("free", 12, 2), journalDiskPlacement: { mount: "/", available_bytes: String(GiB) } };
     expect(selectHostForShell([full, free], 10_500, { diskBytes: GiB })).toBe("free");
     expect(selectHostForShell([full], 10_500, { diskBytes: GiB })).toBeNull();
+    // Matching IPC fields alone cannot identify a journal volume.
+    for (const invalid of [true, 1, "   ", "/data\0other"]) {
+      const preferred = candidate("preferred", 12, 0);
+      const mount = invalid as unknown as string;
+      preferred.journalMount = mount;
+      preferred.sample.disks[0].mount = mount;
+      preferred.journalDiskPlacement = { mount, available_bytes: String(GiB) };
+      expect.soft(assessHostsForShell([preferred], 10_500).reasons).toEqual(["diskUnknown"]);
+      expect.soft(selectHostForShell([preferred, free], 10_500, { diskBytes: GiB })).toBe("free");
+    }
     for (const journalDiskPlacement of [null, { mount: "/other", available_bytes: String(GiB) }, { mount: "/", available_bytes: "unknown" }]) {
       expect(selectHostForShell([{ ...free, journalDiskPlacement }], 10_500, { diskBytes: GiB })).toBeNull();
     }

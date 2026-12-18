@@ -7,7 +7,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ScheduleDialog } from "./ScheduleDialog";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import type { PaneMeta } from "../../store/workbenchStore";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 
@@ -133,6 +133,26 @@ describe("ScheduleDialog 렌더", () => {
       t("schedule.duration.s", { n: 30 }),
     ].join(" ");
     expect(html).toContain(t("schedule.countdown", { time: ninetySeconds }));
+  });
+
+  it.each(["ko", "en"] as const)("빈 목록에서 첫 예약까지 필요한 행동을 안내한다 (%s)", language => {
+    const previous = useI18nStore.getState().language;
+    try {
+      useI18nStore.setState({ language });
+      mockedSchedule.setState({ loaded: true, paginationSupported: true });
+      mockedWorkbench.setState({ panes: {} });
+      const empty = render();
+      expect(empty).toContain(language === "ko" ? "먼저 터미널을 여세요" : "Open a terminal first");
+      expect(empty).not.toContain("schedule.");
+
+      mockedWorkbench.setState({ panes: { "leaf-1": pane() } });
+      const ready = render();
+      expect(ready).toContain(language === "ko" ? ">예약하기</button>" : ">Schedule command</button>");
+      expect(ready).toContain(t("schedule.list.empty"));
+      expect(ready).not.toContain("schedule.");
+    } finally {
+      useI18nStore.setState({ language: previous });
+    }
   });
 
   it("열린 터미널이 없으면 대상 없음 안내와 함께 만들기가 막힌다", () => {

@@ -19,6 +19,34 @@ function fakeIpc(handlers: Record<string, (args: Record<string, unknown>) => unk
   return { ipc, calls };
 }
 
+describe("systemProbe.listClis", () => {
+  it("shares an overlapping startup scan but scans again after completion", async () => {
+    const candidate = { kind: "codex", program: "/bin/codex", resolvedTarget: null, installForm: "native" };
+    const { ipc, calls } = fakeIpc({ system_list_clis: () => [candidate] });
+    const probe = tauriSystemProbe(ipc);
+    const profiles = probe.listClis();
+    const quickstart = probe.listClis();
+    const [first, second] = await Promise.all([profiles, quickstart]);
+    expect([first, second]).toEqual([[candidate], [candidate]]);
+    expect(first[0]).not.toBe(second[0]);
+    expect(calls).toHaveLength(1);
+    await probe.listClis();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("allows a fresh scan after a shared failure", async () => {
+    let attempts = 0;
+    const { ipc } = fakeIpc({
+      system_list_clis: () => ++attempts === 1 ? Promise.reject(new Error("scan failed")) : [],
+    });
+    const probe = tauriSystemProbe(ipc);
+    const results = await Promise.allSettled([probe.listClis(), probe.listClis()]);
+    expect(results.map(result => result.status)).toEqual(["rejected", "rejected"]);
+    await expect(probe.listClis()).resolves.toEqual([]);
+    expect(attempts).toBe(2);
+  });
+});
+
 describe("systemProbe.locateProgram", () => {
   it("invokes system_locate_program with the bare name and returns the path", async () => {
     const { ipc, calls } = fakeIpc({

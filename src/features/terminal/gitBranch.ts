@@ -35,20 +35,22 @@ const POLL_MS = 4_000;
 // 새로 합류한 pane에 결과를 재사용하는 상한(term-integrations의 GIT_CACHE_TTL).
 const CACHE_MS = 3_000;
 type BranchListener = (branch: GitBranchInfo | null) => void;
+type BranchReader = () => Promise<GitBranchInfo | null>;
 const watches = new Map<string, BranchWatch>();
+const remoteWatches = new WeakMap<object, Map<string, BranchWatch>>();
 
 class BranchWatch {
-  private readonly listeners = new Set<BranchListener>();
+  private readonly listeners = new Map<BranchListener, BranchReader>();
   private cached: { branch: GitBranchInfo | null; expiresAt: number } | null = null;
   private pending = false;
   private invalidated = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly cwd: string) {}
+  constructor(private readonly registry: Map<string, BranchWatch>, private readonly key: string) {}
 
-  subscribe(listener: BranchListener): () => void {
+  subscribe(listener: BranchListener, read: BranchReader): () => void {
     if (this.listeners.size === 0) document.addEventListener("visibilitychange", this.refresh);
-    this.listeners.add(listener);
+    this.listeners.set(listener, read);
     if (!document.hidden) {
       if (this.cached && performance.now() < this.cached.expiresAt) listener(this.cached.branch);
       else void this.refresh();
@@ -63,7 +65,7 @@ class BranchWatch {
 
   private dispose(): void {
     document.removeEventListener("visibilitychange", this.refresh);
-    watches.delete(this.cwd);
+    this.registry.delete(this.key);
   }
 
   private refresh = async (): Promise<void> => {
@@ -73,13 +75,16 @@ class BranchWatch {
       return;
     }
     if (this.pending) return;
+    // 첫 창이 닫혀도 현재 구독 중인 창을 통해 원격 호스트를 조회한다.
+    const read = this.listeners.values().next().value;
+    if (!read) return;
     this.invalidated = false;
     this.pending = true;
     this.cached = null;
     const expiresAt = performance.now() + CACHE_MS;
     let branch: GitBranchInfo | null = null;
     try {
-      branch = await readGitBranch(this.cwd, tauriIpcAdapter);
+      branch = await read();
       this.cached = { branch, expiresAt };
     } catch {
       // 저장소 밖(null)은 캐시하지만 IPC 실패는 다음 구독이나 폴링에서 다시 묻는다.
@@ -96,20 +101,28 @@ class BranchWatch {
       return;
     }
     this.timer = setTimeout(this.refresh, POLL_MS);
-    for (const listener of this.listeners) listener(branch);
+    for (const listener of this.listeners.keys()) listener(branch);
   };
 }
 
 /** 같은 cwd를 보는 pane들이 진행 중인 조회와 다음 폴링을 공유한다. */
-export function watchGitBranch(cwd: string, listener: BranchListener): () => void {
-  if (!isTauri()) {
+export function watchGitBranch(cwd: string, listener: BranchListener, remote?: {
+  controller: object; hostId: string; read: BranchReader;
+}): () => void {
+  if (!remote && !isTauri()) {
     listener(null);
     return () => {};
   }
-  let watch = watches.get(cwd);
-  if (!watch) {
-    watch = new BranchWatch(cwd);
-    watches.set(cwd, watch);
+  let registry = watches;
+  if (remote) {
+    registry = remoteWatches.get(remote.controller) ?? new Map<string, BranchWatch>();
+    remoteWatches.set(remote.controller, registry);
   }
-  return watch.subscribe(listener);
+  const key = remote ? JSON.stringify([remote.hostId, cwd]) : cwd;
+  let watch = registry.get(key);
+  if (!watch) {
+    watch = new BranchWatch(registry, key);
+    registry.set(key, watch);
+  }
+  return watch.subscribe(listener, remote?.read ?? (() => readGitBranch(cwd, tauriIpcAdapter)));
 }

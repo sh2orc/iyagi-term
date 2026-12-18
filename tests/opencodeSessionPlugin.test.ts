@@ -90,6 +90,29 @@ describe("OpenCode terminal session reporters", () => {
     expect(reports.map(r => r.session_id)).toEqual(["ses_first", "ses_selected"]);
   });
 
+  it("reports a reselected conversation after another session starts while on home", async () => {
+    vi.useFakeTimers();
+    const route = { current: { name: "session", params: { sessionID: "ses_first" } } };
+    let dispose: (() => void) | undefined;
+    await tuiPlugin.tui({
+      route, lifecycle: { onDispose: (fn: () => void) => { dispose = fn; } },
+      state: { path: { directory: "/repo" }, session: { get: (id: string) => ({ id }) } },
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    route.current.name = "home";
+    await vi.advanceTimersByTimeAsync(250);
+    const hooks = await serverPlugin({ directory: "/repo" });
+    await hooks.event({ event: { type: "session.created", properties: { info: { id: "ses_new" } } } });
+    route.current.name = "session";
+    await vi.advanceTimersByTimeAsync(500);
+    dispose?.();
+    expect(reports.map(r => [r.hook_event_name, r.session_id])).toEqual([
+      ["SessionStart", "ses_first"],
+      ["SessionStart", "ses_new"],
+      ["SessionStart", "ses_first"],
+    ]);
+  });
+
   it("does not report outside a iyagi terminal or accept an ID that could become a CLI flag", async () => {
     await reporter()("SessionStart", "--auto", "/repo");
     vi.stubEnv("IYAGI_SESSION_ID", "");

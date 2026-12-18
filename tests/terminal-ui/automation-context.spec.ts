@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -73,6 +73,97 @@ for (const exit of ["패널 닫기", "자동화 화면 이탈"] as const) {
     await expect(panel.getByRole("button", { name: "승인하고 AI에 한 번 전송" })).toBeEnabled();
   });
 }
+
+test("프로젝트 창을 닫아도 직접 선택한 활성 파일의 미저장 본문만 미리본다", async ({ page }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
+  await page.evaluate(async () => {
+    const client = window.__mockDaemon!.client;
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    await client.automationCreate({ spec: {
+      name: "파일 검토", target: { kind: "all" }, trigger: { kind: "manual_context" },
+      text: "", writer: { goal: "검토" }, protected: true, submit: true, pause_on_user_input: true,
+    } });
+    const path = "/src/store/projectFiles.ts";
+    const { saveFile } = await import(path);
+    await saveFile("default", "A.txt", "saved A");
+    await saveFile("default", "B.txt", "saved B");
+  });
+  for (const file of ["A", "B"]) {
+    await page.evaluate(async () => {
+      const path = "/src/store/workbenchStore.ts";
+      (await import(path)).useWorkbenchStore.getState().openModal({ kind: "projects" });
+    });
+    const files = page.locator(".projects details");
+    await files.locator("summary").press("Enter");
+    if (file === "B") await files.getByRole("button", { name: "편집 버리고 목록으로" }).click();
+    await files.getByRole("button", { name: file + ".txt" }).click();
+    await files.locator("textarea").fill("latest " + file);
+    await page.keyboard.press("Escape");
+    await expect(files).toHaveCount(0);
+    await page.locator(".automation-button").click();
+    const panel = page.locator(".context-review");
+    await panel.locator("summary").first().press("Enter");
+    const include = panel.getByRole("checkbox", { name: new RegExp("편집기 파일.*" + file) });
+    await expect(include).not.toBeChecked();
+    const preview = panel.getByRole("button", { name: "전송 내용 미리보기" });
+    await preview.click();
+    await expect(panel.locator("pre")).not.toContainText(/latest|saved|\.txt/);
+    await include.check();
+    await preview.click();
+    await expect(panel.locator("pre")).toContainText("editor: " + file + ".txt");
+    await expect(panel.locator("pre")).toContainText("latest " + file);
+    await expect(panel.locator("pre")).not.toContainText(file === "B" ? /saved|latest A|A\.txt/ : /saved/);
+    await page.locator(".automation-return").click();
+  }
+});
+
+test("목표 입력란에서 줄을 바꾸고 키보드로 규칙 생성부터 컨텍스트 승인까지 진행한다", async ({ page, browserName }) => {
+  await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
+  await page.evaluate(() => window.__mockDaemon!.client.automationAiSet({
+    base_url: "http://localhost:11434/v1", model: "local",
+  }));
+  const press = (key: string) => page.keyboard.press(key);
+  const tabTo = async (target: Locator) => {
+    await expect(target).toBeVisible();
+    for (let i = 0; i < 30 && !await target.evaluate(el => el === document.activeElement); i++) {
+      await press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+    }
+    await expect(target).toBeFocused();
+  };
+  await page.locator(".automation-button").press("Enter");
+  await page.getByRole("radio", { name: "전송 전 검토" }).press("Space");
+  const goal = page.locator("#automation-goal");
+  await tabTo(goal);
+  await expect(goal).toHaveAccessibleDescription(/Enter.*Shift\+Enter.*줄바꿈.*Tab.*만들기/);
+  await expect(page.locator("#automation-submit-enter")).toHaveAccessibleName(/터미널.*Enter/);
+  await page.keyboard.insertText("첫 줄");
+  await press("Enter");
+  await page.keyboard.insertText("둘째 줄");
+  await press("Shift+Enter");
+  await page.keyboard.insertText("셋째 줄");
+  await expect(goal).toHaveValue("첫 줄\n둘째 줄\n셋째 줄");
+  const panel = page.locator(".context-review");
+  await expect(panel).toHaveCount(0);
+  await tabTo(page.locator('.automation-form button[type="submit"]'));
+  await press("Enter");
+  await tabTo(panel.locator(":scope > summary"));
+  await press("Enter");
+  const output = panel.getByLabel("최근 세션 출력 포함");
+  await tabTo(output);
+  await press("Space");
+  await expect(output).toBeChecked();
+  await tabTo(panel.getByRole("button", { name: "전송 내용 미리보기" }));
+  await press("Enter");
+  await expect(panel.getByRole("heading")).toBeFocused();
+  await expect(panel.locator("pre")).toContainText("첫 줄\n둘째 줄\n셋째 줄");
+  await tabTo(panel.getByLabel("제공자와 전송 내용을 확인했습니다"));
+  await press("Space");
+  await tabTo(panel.getByRole("button", { name: "승인하고 AI에 한 번 전송" }));
+  await press("Enter");
+  await expect(page.locator(".automation-review-text")).toBeVisible();
+});
 
 test("검토 조건으로 규칙을 만들고 자료 변경·취소 후 다시 승인한다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 670 });
@@ -227,7 +318,24 @@ test("미리보기 오류를 읽은 뒤 키보드로 재시도하고 성공 결�
   await page.keyboard.press(browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab");
   await expect(retry).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(panel.getByRole("heading", { name: "최종 프롬프트" })).toBeFocused();
+  const region = panel.getByRole("region", { name: "최종 프롬프트" });
+  await expect(region.getByRole("heading", { level: 4, name: "최종 프롬프트" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  const prompt = region.locator("pre");
+  await expect(prompt).toBeFocused();
+  await expect(prompt).toHaveRole("group", { timeout: 1500 });
+  await expect(prompt).toHaveAccessibleName("최종 프롬프트");
+  await expect(prompt).toHaveAccessibleDescription("2분 안에 승인하세요. 선택을 바꾸면 다시 확인해야 합니다.");
+  await expect(prompt).toMatchAriaSnapshot(`
+    - group "최종 프롬프트":
+      - text: /system.*user 검토/
+  `);
+  const confirm = panel.getByRole("checkbox", { name: "제공자와 전송 내용을 확인했습니다" });
+  await confirm.focus();
+  await expect(confirm).toHaveAccessibleDescription(
+    "http://localhost:11434/v1 · local 2분 안에 승인하세요. 선택을 바꾸면 다시 확인해야 합니다.",
+    { timeout: 1500 },
+  );
 });
 
 test("대량 출력 미리보기는 최근 UTF-8만 읽고 새 출력이 오면 이전 동의를 만료시킨다", async ({ page }) => {
@@ -492,6 +600,14 @@ test("실제 데몬에서 AI 생성 실패 429를 안내하고 새 미리보기 
     releaseFailure();
     await expect(status).toContainText("요청 횟수를 제한했습니다", { timeout: 10_000 });
     await expect(status).toContainText("자동으로 재전송하지 않습니다");
+    // 기록 동기화까지 확인한 뒤 패널과 전역 토스트가 같은 실패를 두 번 알리지 않는지 본다.
+    await expect.poll(() => page.evaluate(async () => {
+      const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+      return useNotificationStore.getState().items.some(item =>
+        item.kind === "automation" && item.detail?.includes("요청 횟수를 제한했습니다"));
+    })).toBe(true);
+    await expect(status).toHaveAttribute("aria-live", "polite");
+    expect(await page.getByRole("status").filter({ hasText: "요청 횟수를 제한했습니다" }).count()).toBe(1);
     await expect(cancel).toHaveCount(0);
     await expect(status).toBeFocused();
     await expect(status).toHaveAttribute("aria-atomic", "true");

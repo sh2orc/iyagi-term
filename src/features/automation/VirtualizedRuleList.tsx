@@ -48,6 +48,12 @@ export function VirtualizedRuleList({ id, rules, renderRule, focusRule, revealRu
     let end = start + 1;
     const visibleBottom = visibleTop + viewportHeight + OVERSCAN;
     while (end < rules.length && offsets[end] < visibleBottom) end += 1;
+    // 초점이 있는 행이 사라져도 현재 스크롤 위치에서 목록 탐색을 이어갈 수 있게 한다.
+    const focused = document.activeElement?.closest(".automation-rule[aria-posinset]");
+    if (focused && focused.parentElement === list) {
+      const index = Number(focused.getAttribute("aria-posinset")) - 1;
+      if (index < start || index >= end) list.focus({ preventScroll: true });
+    }
     setRange(previous => previous.start === start && previous.end === end ? previous : { start, end });
   }, [offsets, rules.length, virtualize]);
 

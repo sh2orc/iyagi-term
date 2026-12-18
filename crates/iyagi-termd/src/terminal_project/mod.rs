@@ -1,6 +1,7 @@
 //! Bounded, revision-checked project checkpoints. Incomplete uploads never reach disk.
 //! Deleting a checkpoint does not detach a view, stop a process or touch a journal.
 mod layout;
+mod recovery;
 use crate::{automation::sensitive_metadata, state::DaemonState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -63,7 +64,20 @@ fn open(state: &DaemonState) -> Result<Connection, RpcError> {
     db.execute_batch("PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,tabs INTEGER NOT NULL,updated INTEGER NOT NULL,layout BLOB NOT NULL,digest BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS session_refs(project TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(key,project));").map_err(storage)?;
+    recovery::initialize(&db)?;
     Ok(db)
+}
+
+pub(crate) fn expire_deleted(state: &DaemonState) {
+    if state
+        .paths
+        .db()
+        .with_file_name("terminal-projects.db")
+        .exists()
+        && open(state).is_err()
+    {
+        eprintln!("project recovery cleanup deferred");
+    }
 }
 
 fn change(
@@ -91,46 +105,7 @@ fn change(
     tx.execute("DELETE FROM session_refs WHERE project=?", [&id])
         .map_err(storage)?;
     let reply = if let (Some((name, _)), Some(parsed)) = (save, parsed) {
-        let layout::Layout {
-            tabs,
-            raw,
-            sessions: refs,
-        } = parsed;
-        if current.is_none()
-            && tx
-                .query_row("SELECT count(*) FROM projects", [], |r| {
-                    r.get::<_, usize>(0)
-                })
-                .map_err(storage)?
-                >= PROJECTS
-        {
-            return Err(conflict());
-        }
-        let revision = Uuid::new_v4().to_string();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        tx.execute(
-            "INSERT OR REPLACE INTO projects VALUES(?,?,?,?,?,?,?)",
-            params![
-                id,
-                name,
-                revision,
-                tabs,
-                now,
-                raw,
-                &Sha256::digest(&raw)[..]
-            ],
-        )
-        .map_err(storage)?;
-        let mut insert = tx
-            .prepare("INSERT INTO session_refs VALUES(?,?)")
-            .map_err(storage)?;
-        for key in refs {
-            insert.execute(params![id, key]).map_err(storage)?;
-        }
-        Reply::Saved { revision }
+        save_layout(&tx, &id, &name, parsed, current.is_none())?
     } else {
         tx.execute("DELETE FROM projects WHERE id=?", [id])
             .map_err(storage)?;
@@ -138,6 +113,56 @@ fn change(
     };
     tx.commit().map_err(storage)?;
     Ok(reply)
+}
+
+fn save_layout(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    name: &str,
+    parsed: layout::Layout,
+    creating: bool,
+) -> Result<Reply, RpcError> {
+    let layout::Layout {
+        tabs,
+        raw,
+        sessions: refs,
+    } = parsed;
+    if creating
+        && tx
+            .query_row("SELECT count(*) FROM projects", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .map_err(storage)?
+            >= PROJECTS
+    {
+        return Err(conflict());
+    }
+    let revision = Uuid::new_v4().to_string();
+    let now = recovery::now_ms();
+    tx.execute(
+        if creating {
+            "INSERT INTO projects VALUES(?,?,?,?,?,?,?)"
+        } else {
+            "INSERT OR REPLACE INTO projects VALUES(?,?,?,?,?,?,?)"
+        },
+        params![
+            id,
+            name,
+            revision,
+            tabs,
+            now,
+            raw,
+            &Sha256::digest(&raw)[..]
+        ],
+    )
+    .map_err(storage)?;
+    let mut insert = tx
+        .prepare("INSERT INTO session_refs VALUES(?,?)")
+        .map_err(storage)?;
+    for key in refs {
+        insert.execute(params![id, key]).map_err(storage)?;
+    }
+    Ok(Reply::Saved { revision })
 }
 
 pub(crate) fn request(state: &DaemonState, req: Request) -> Result<Reply, RpcError> {
@@ -176,7 +201,8 @@ pub(crate) fn request(state: &DaemonState, req: Request) -> Result<Reply, RpcErr
             uploads.retain(|_, v| v.created.elapsed() < Duration::from_secs(60));
             let key = (id, name, revision);
             if offset == 0 {
-                if uploads.len() >= 4 || uploads.contains_key(&upload) {
+                // A complete single chunk is removed before unlocking and needs no pending slot.
+                if (!complete && uploads.len() >= 4) || uploads.contains_key(&upload) {
                     return Err(conflict());
                 }
                 uploads.insert(
@@ -201,8 +227,10 @@ pub(crate) fn request(state: &DaemonState, req: Request) -> Result<Reply, RpcErr
             change(&mut open(state)?, key.0, key.2, Some((key.1, done.bytes)))
         }
         Request::List {} => {
-            let db = open(state)?;
-            let mut stmt = db
+            // Read both lists at one revision even if another window restores a project.
+            let mut db = open(state)?;
+            let tx = db.transaction().map_err(storage)?;
+            let mut stmt = tx
                 .prepare(
                     "SELECT id,name,revision,tabs,length(layout),updated FROM projects
                  ORDER BY updated DESC,id LIMIT 16",
@@ -231,7 +259,10 @@ pub(crate) fn request(state: &DaemonState, req: Request) -> Result<Reply, RpcErr
                 }
                 projects.push(p);
             }
-            Ok(Reply::List { projects })
+            drop(stmt);
+            let deleted = Some(recovery::list(&tx)?);
+            tx.commit().map_err(storage)?;
+            Ok(Reply::List { projects, deleted })
         }
         Request::Read {
             id,
@@ -255,6 +286,12 @@ pub(crate) fn request(state: &DaemonState, req: Request) -> Result<Reply, RpcErr
             Ok(Reply::Chunk {
                 data_b64: STANDARD.encode(&raw[start..(start + CHUNK).min(raw.len())]),
             })
+        }
+        Request::Trash { id, revision } if valid_id(&id) && id != "default" => {
+            recovery::trash(&mut open(state)?, &id, &revision)
+        }
+        Request::Restore { id, revision } if valid_id(&id) && id != "default" => {
+            recovery::restore(&mut open(state)?, &id, &revision)
         }
         Request::Delete { id, revision } if valid_id(&id) && id != "default" => {
             change(&mut open(state)?, id, Some(revision), None)

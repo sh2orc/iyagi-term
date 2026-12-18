@@ -83,7 +83,9 @@ export async function discoverClis(probe: SystemProbe | null): Promise<Discovery
     return {
       status: "failed",
       candidates: [],
-      error: error instanceof Error ? error.message : t("profile.discovery.failed"),
+      error: error instanceof Error
+        ? error.message.trim() || t("profile.form.noProbe")
+        : t("profile.discovery.failed"),
     };
   }
 }

@@ -20,6 +20,13 @@ it("only exposes typed decision codes, valid dates and numeric cohort counts", (
     max_errors: 2, max_rejections: 2, elapsed_seconds: 31, reason: "samples", phase: "observing", at_ms: 1000,
   };
   expect(safeDecision(d)).toBe(true);
+  expect(safeDecision({ ...d, observe_seconds: 1, max_errors: 1, max_rejections: 1 })).toBe(true);
+  expect(safeDecision({ ...d, observe_seconds: 86400, max_errors: 20, max_rejections: 20 })).toBe(true);
+  for (const patch of [
+    { observe_seconds: 0 }, { observe_seconds: 86401 },
+    { max_errors: 0 }, { max_errors: 21 },
+    { max_rejections: 0 }, { max_rejections: 21 },
+  ]) expect.soft(safeDecision({ ...d, ...patch }), JSON.stringify(patch)).toBe(false);
   for (const patch of [
     { reason: "token=private" }, { phase: "unknown" }, { control: null },
     { candidate: { ...row, errors: "private" } }, { at_ms: Number.MAX_SAFE_INTEGER },

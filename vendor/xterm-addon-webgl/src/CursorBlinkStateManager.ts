@@ -56,7 +56,7 @@ export class CursorBlinkStateManager {
       return;
     }
     // Save a timestamp so that the restart can be done on the next interval
-    this._animationTimeRestarted = Date.now();
+    this._animationTimeRestarted = this._coreBrowserService.window.performance.now();
     // Force a cursor render to ensure it's visible and in the correct position
     this.isCursorVisible = true;
     if (!this._animationFrame) {
@@ -81,8 +81,8 @@ export class CursorBlinkStateManager {
     this._blinkStartTimeout = this._coreBrowserService.window.setTimeout(() => {
       // Check if another animation restart was requested while this was being
       // started
-      if (this._animationTimeRestarted) {
-        const time = BLINK_INTERVAL - (Date.now() - this._animationTimeRestarted);
+      if (this._animationTimeRestarted !== undefined) {
+        const time = BLINK_INTERVAL - (this._coreBrowserService.window.performance.now() - this._animationTimeRestarted);
         this._animationTimeRestarted = undefined;
         if (time > 0) {
           this._restartInterval(time);
@@ -100,10 +100,10 @@ export class CursorBlinkStateManager {
       // Setup the blink interval
       this._blinkInterval = this._coreBrowserService.window.setInterval(() => {
         // Adjust the animation time if it was restarted
-        if (this._animationTimeRestarted) {
+        if (this._animationTimeRestarted !== undefined) {
           // calc time diff
           // Make restart interval do a setTimeout initially?
-          const time = BLINK_INTERVAL - (Date.now() - this._animationTimeRestarted);
+          const time = BLINK_INTERVAL - (this._coreBrowserService.window.performance.now() - this._animationTimeRestarted);
           this._animationTimeRestarted = undefined;
           this._restartInterval(time);
           return;

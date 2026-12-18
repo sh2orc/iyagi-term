@@ -197,7 +197,7 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
       ) : null}
       {error ? (
         <MissionErrorNotice
-          error={withSupportedActions(error, ["resync", "retry"])}
+          error={withSupportedActions(error, checked ? ["resync", "retry"] : ["resync"])}
           onRetry={() => void submit()}
           onAction={(action) => {
             if (action === "resync") void useMissionStore.getState().syncMission(props.mission.id);

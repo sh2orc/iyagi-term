@@ -316,10 +316,11 @@ pub fn list_missions(
     };
     let mut statement = conn.prepare(&sql)?;
     let rows = statement
-        .query_map(params![cursor_updated_at, cursor_id, limit], read_row)?
+        .query_map(params![cursor_updated_at, cursor_id, limit + 1], read_row)?
         .collect::<Result<Vec<_>, _>>()?;
+    let has_more = rows.len() > limit as usize;
     let mut missions = Vec::new();
-    for (doc, updated_at, id) in rows {
+    for (doc, updated_at, id) in rows.into_iter().take(limit as usize) {
         let mission: Mission =
             serde_json::from_str(&doc).map_err(|e| corrupt("mission document", e))?;
         if mission.updated_at != updated_at || mission.id.as_str() != id {
@@ -329,7 +330,7 @@ pub fn list_missions(
         }
         missions.push(mission);
     }
-    let next = if missions.len() as i64 == limit {
+    let next = if has_more {
         missions.last().map(|m| MissionListCursor {
             updated_at: m.updated_at.clone(),
             id: m.id.clone(),

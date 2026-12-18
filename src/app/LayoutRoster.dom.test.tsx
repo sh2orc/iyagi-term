@@ -3,7 +3,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LayoutRoster } from "../features/terminal/layoutRoster";
 import { t } from "../i18n";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import { useWorkbenchHistory } from "./workbenchHistory";
 import { LayoutBlockView, LayoutRosterView } from "./LayoutEditorPage";
+import * as paths from "./layoutPath";
 import { panePhaseText, workloadStateText } from "../features/monitor/statusStrings";
 
 const roster: LayoutRoster = {
@@ -40,6 +43,120 @@ describe("배치 편집 터미널 목록 검색", () => {
     });
   }
 
+  it("같은 이름의 미배치 터미널 열기 버튼은 경로와 번호로 구별하고 검색해도 이름을 유지한다", () => {
+    const unplaced = ["/work/api", "/work/web", "/work/api", "/work/docs"].map((cwd, i) => ({
+      ...roster.unplaced[0], sessionId: "s" + i, workloadId: "w" + i, title: i === 3 ? "Docs" : "Shell", cwd,
+    }));
+    const open = vi.fn();
+    act(() => root.render(<LayoutRosterView roster={{ unplaced, placed: [] }} onOpenUnplaced={open} />));
+    const buttons = () => [...host.querySelectorAll<HTMLButtonElement>(".layout-roster-open")];
+    const labels = () => buttons().map(button => button.getAttribute("aria-label"));
+    const shell = t("layoutEditor.roster.openTerminalInNewTab", { title: "Shell" });
+    expect(labels()).toEqual([
+      shell + " · /work/api #1", shell + " · /work/web", shell + " · /work/api #2",
+      t("layoutEditor.roster.openTerminalInNewTab", { title: "Docs" }),
+    ]);
+    filter("web");
+    expect(labels()).toEqual([shell + " · /work/web"]);
+    act(() => buttons()[0].click());
+    expect(open).toHaveBeenCalledWith(unplaced[1]);
+    filter("");
+  });
+
+  it("같은 작업 폴더를 공유하는 워크로드의 축약 경로는 검색마다 폴더별로 한 번만 계산한다", () => {
+    const unplaced = Array.from({ length: 2000 }, (_, i) => ({
+      ...roster.unplaced[0], sessionId: "s" + i, workloadId: "w" + i, cwd: `/work/packages/project-${i % 100}/web`,
+    }));
+    act(() => root.render(<LayoutRosterView roster={{ unplaced, placed: [] }} />));
+    const tail = vi.spyOn(paths, "tailPath");
+    try {
+      for (const id of [1, 10]) {
+        tail.mockClear();
+        filter(`project-${id}/`);
+        const visible = host.querySelectorAll("[data-layout-roster-session]:not([hidden])");
+        expect(visible).toHaveLength(20);
+        expect(visible[0].getAttribute("data-layout-roster-session")).toBe("s" + id);
+        expect(tail.mock.calls.length).toBeLessThanOrEqual(100);
+      }
+    } finally { tail.mockRestore(); }
+  });
+
+  it("연속 검색에서 남아 있는 미배치 행은 경로를 다시 렌더링하지 않는다", () => {
+    const unplaced = Array.from({ length: 250 }, (_, i) => ({
+      ...roster.unplaced[0], sessionId: "s" + i, workloadId: "w" + i, title: "item " + i,
+    }));
+    const tail = vi.spyOn(paths, "tailPath");
+    try {
+      act(() => root.render(<LayoutRosterView roster={{ unplaced, placed: [] }} />));
+      expect(tail).toHaveBeenCalledTimes(250);
+      tail.mockClear();
+      for (const query of ["i", "it", "ite", "item", "item 249"]) filter(query);
+      expect(host.querySelectorAll("[data-layout-roster-session]")).toHaveLength(1);
+      expect(host.querySelector("[data-layout-roster-session]")?.textContent).toContain("item 249");
+      expect(tail.mock.calls.length).toBe(0);
+      filter("");
+      expect(tail).toHaveBeenCalledTimes(249);
+    } finally { tail.mockRestore(); }
+  });
+
+  it("미배치 터미널 2,000건에서 검색어를 지워도 기존 행을 다시 만들지 않는다", () => {
+    const unplaced = Array.from({ length: 2000 }, (_, i) => ({
+      ...roster.unplaced[0], sessionId: "s" + i, workloadId: "w" + i, title: "item " + i,
+    }));
+    const tail = vi.spyOn(paths, "tailPath");
+    try {
+      act(() => root.render(<LayoutRosterView roster={{ unplaced, placed: [] }} onOpenUnplaced={vi.fn()} />));
+      const visible = () => host.querySelectorAll("[data-layout-roster-session]:not([hidden])");
+      const first = visible()[0];
+      filter("item 1999");
+      expect(visible()).toHaveLength(1);
+      expect(visible()[0].textContent).toContain("item 1999");
+      tail.mockClear();
+      filter("");
+      expect(tail.mock.calls.length).toBe(0);
+      const restored = visible();
+      expect(restored).toHaveLength(2000);
+      expect(restored[0]).toBe(first);
+    } finally { tail.mockRestore(); }
+  });
+
+  it("뒤로·앞으로 이동하면 방문별 목록 필터와 결과를 복원한다", async () => {
+    const original = useWorkbenchStore.getState();
+    const state = history.state;
+    function Routes() {
+      useWorkbenchHistory();
+      return useWorkbenchStore(s => s.page) === "layout" ? <LayoutRosterView roster={roster} /> : null;
+    }
+    const page = (name: "terminal" | "layout") => act(async () => useWorkbenchStore.getState().setPage(name));
+    const input = () => host.querySelector<HTMLInputElement>(".layout-roster-filter");
+    try {
+      history.replaceState(null, "");
+      useWorkbenchStore.setState({ page: "terminal" });
+      await act(async () => root.render(<Routes />));
+      await page("layout");
+      filter("payments");
+      await page("terminal");
+      await page("layout");
+      expect(input()?.value).toBe("");
+      filter("release");
+      await act(async () => history.back());
+      expect(input()).toBeNull();
+      await act(async () => history.back());
+      expect(input()?.value).toBe("payments");
+      expect(host.querySelectorAll("li")).toHaveLength(1);
+      expect(host.querySelector("[data-layout-roster-session]")).not.toBeNull();
+      await act(async () => history.forward());
+      await act(async () => history.forward());
+      expect(input()?.value).toBe("release");
+      expect(host.querySelectorAll("li")).toHaveLength(1);
+      expect(host.querySelector("[data-layout-roster-leaf]")).not.toBeNull();
+    } finally {
+      act(() => root.render(null));
+      history.replaceState(state, "");
+      useWorkbenchStore.setState(original, true);
+    }
+  });
+
   it("축약 전 경로와 그룹명을 검색하고 원래 세션이나 블록을 끌 수 있다", () => {
     filter(" PAYMENTS ");
     const session = host.querySelector('[data-layout-roster-session="s1"]')!;
@@ -75,6 +192,58 @@ describe("배치 편집 터미널 목록 검색", () => {
     expect(host.querySelectorAll("li")).toHaveLength(2);
   });
 
+  it("POSIX 폴더 이름의 역슬래시와 하위 경로를 구별하고 검색을 지우면 원래 순서를 복원한다", () => {
+    const paths = ["/home/work/app\\api", "/home/work/app/api"];
+    const unplaced = paths.map((cwd, i) => ({
+      ...roster.unplaced[0], sessionId: "s" + i, workloadId: "w" + i, cwd,
+    }));
+    act(() => root.render(<LayoutRosterView roster={{ placed: [], unplaced }} />));
+    const results = () => [...host.querySelectorAll("li")].map(row => row.title);
+    filter("/work/app/api");
+    expect(results()).toEqual([paths[1]]);
+    filter("…/work/app\\api");
+    expect(results()).toEqual([paths[0]]);
+    filter("/work/app\\api/src");
+    expect(results()).toEqual([]);
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("layoutEditor.roster.noMatches"));
+    filter("");
+    expect(results()).toEqual(paths);
+    expect(host.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it("폴더 경로 끝에 구분자가 있어도 해당 폴더와 하위 폴더를 찾고 이름이 비슷한 폴더는 제외한다", () => {
+    const paths = {
+      placed: [{ ...roster.placed[0], cwd: "C:\\work\\api" }],
+      unplaced: [
+        { ...roster.unplaced[0], cwd: "C:\\work\\api\\src" },
+        { ...roster.unplaced[0], sessionId: "s2", cwd: "C:\\work\\api-old" },
+      ],
+    };
+    act(() => root.render(<LayoutRosterView roster={paths} />));
+    for (const term of ["C:\\work\\api\\", "work/api/"]) {
+      filter(term);
+      expect(host.querySelector('[data-layout-roster-leaf="p1"]'), term).not.toBeNull();
+      expect(host.querySelector('[data-layout-roster-session="s1"]'), term).not.toBeNull();
+      expect(host.querySelector('[data-layout-roster-session="s2"]'), term).toBeNull();
+    }
+  });
+
+  it("축약된 상위 폴더까지 경로 구분자를 섞어 검색해도 같은 터미널을 찾는다", () => {
+    const paths = {
+      placed: [{ ...roster.placed[0], cwd: "C:\\work\\Billing\\Frontend" }],
+      unplaced: [{ ...roster.unplaced[0], cwd: "\\\\server\\work\\Billing\\Backend" }],
+    };
+    act(() => root.render(<LayoutRosterView roster={paths} />));
+    for (const query of ["C:/work/billing/Frontend", "work\\billing/front", "…\\billing\\frontend"]) {
+      filter(query);
+      expect(host.querySelectorAll("li"), query).toHaveLength(1);
+      expect(host.querySelector("li")?.getAttribute("title")).toBe(paths.placed[0].cwd);
+    }
+    filter("//server/work/billing/back");
+    expect(host.querySelectorAll("li")).toHaveLength(1);
+    expect(host.querySelector("li")?.getAttribute("title")).toBe(paths.unplaced[0].cwd);
+  });
+
   it("macOS의 NFD 한글 경로·제목도 입력기 검색어(NFC)로 찾는다", () => {
     const korean: LayoutRoster = {
       unplaced: [{ sessionId: "s2", workloadId: "w2", title: "빌드".normalize("NFD"), cwd: "/work/프로젝트".normalize("NFD"), state: "RUNNING", agent: null }],
@@ -108,14 +277,21 @@ describe("배치 편집 터미널 목록 검색", () => {
     expect(host.querySelector('[data-layout-roster-session="s1"]')).not.toBeNull();
   });
 
-  it("이름의 일부로 찾고, 결과가 없어도 같은 입력칸에서 전체 목록을 복원한다", () => {
+  it("검색 결과 수와 빈 상태를 갱신하고 Escape로 전체 목록을 복원한다", () => {
+    const input = host.querySelector<HTMLInputElement>(".layout-roster-filter")!;
+    const count = () => host.querySelector(".layout-roster h2 .layout-roster-count")?.textContent;
+    expect(count()).toBe("2");
     filter("uil");
+    expect(count()).toBe("1");
     expect(host.querySelectorAll("li")).toHaveLength(1);
     expect(host.querySelector("li")?.textContent).toContain("Build");
     filter("missing");
+    expect(count()).toBe("0");
     expect(host.querySelectorAll("section:not([hidden])")).toHaveLength(0);
     expect(host.querySelector('[role="status"]')?.textContent).toBe(t("layoutEditor.roster.noMatches"));
-    filter("");
+    act(() => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(input.value).toBe("");
+    expect(count()).toBe("2");
     expect(host.querySelectorAll("section:not([hidden])")).toHaveLength(2);
     expect(host.querySelectorAll("li")).toHaveLength(2);
     expect(host.querySelector('[role="status"]')).toBeNull();

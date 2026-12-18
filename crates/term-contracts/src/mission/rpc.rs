@@ -233,12 +233,24 @@ pub struct MissionTaskControlParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(deny_unknown_fields)]
+pub struct DraftRepositoryChange {
+    pub canonical_path: String,
+    pub repository_id: Id,
+    pub head_oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
 pub struct MissionPolicyUpdateParams {
     pub request_id: Id,
     pub mission_id: Id,
     pub expected_revision: U64String,
     pub policy: Policy,
     pub role_bindings: Vec<RoleBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repository_change: Option<DraftRepositoryChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

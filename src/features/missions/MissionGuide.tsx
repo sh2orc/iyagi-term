@@ -26,7 +26,17 @@ export const MISSION_GUIDE_TROUBLE = [
  */
 export const MissionGuide = memo(function MissionGuide({ settingId }: { settingId?: string }): JSX.Element {
   const { t } = useI18n();
-  return <details className="mission-guide" data-testid="mission-guide" data-setting-id={settingId}>
+  return <details className="mission-guide" data-testid="mission-guide" data-setting-id={settingId}
+    onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat ||
+        event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      const opened = (event.target as HTMLElement).closest<HTMLDetailsElement>("details[open]");
+      if (!opened || !event.currentTarget.contains(opened)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      opened.open = false;
+      opened.querySelector("summary")?.focus();
+    }}>
     <summary>{t("missions.guide.title")}</summary>
     <ol data-testid="mission-guide-steps">{MISSION_GUIDE_STEPS.map(step=><li key={step}>{t(`missions.guide.${step}`)}</li>)}</ol>
     <details className="mission-guide-trouble" data-testid="mission-guide-trouble">

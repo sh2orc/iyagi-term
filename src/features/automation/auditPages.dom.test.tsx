@@ -21,6 +21,39 @@ function page(revision: string, ids: string[], nextBefore: string | null = null)
   };
 }
 
+it("검색 결과가 비어 있다가 기록이 갱신되면 응답 전까지 이전 빈 결과를 숨긴다", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const filter = { search: "deploy" };
+  let resolve!: (value: AutomationHistorySlice) => void;
+  const pending = new Promise<AutomationHistorySlice>(done => { resolve = done; });
+  const client = { automationHistoryQuery: vi.fn()
+    .mockResolvedValueOnce(page("v1", []))
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(page("v2", ["deploy", "other"])) };
+  const root = createRoot(document.createElement("div"));
+  let current!: ReturnType<typeof useAuditPage>;
+  function Harness({ revision, reset = false }: { revision: string; reset?: boolean }) {
+    current = useAuditPage(client, revision, reset ? FILTERS : filter);
+    return null;
+  }
+  onTestFinished(() => {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  await act(async () => { root.render(<Harness revision="v1" />); });
+  expect(current.page?.matched).toBe(0);
+  await act(async () => { root.render(<Harness revision="v2" />); });
+  expect(current.status).toBe("loading");
+  expect(current.page).toBeUndefined();
+  expect(client.automationHistoryQuery).toHaveBeenLastCalledWith(expect.objectContaining(filter));
+  await act(async () => { resolve(page("v2", ["deploy"])); });
+  expect(current.page?.matched).toBe(1);
+  await act(async () => { root.render(<Harness revision="v2" reset />); });
+  expect(client.automationHistoryQuery.mock.lastCall?.[0].search).toBeUndefined();
+  expect(current.page?.matched).toBe(2);
+});
+
 it("2페이지에서 revision이 바뀌면 이전 before를 버리고 첫 페이지를 읽는다", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const calls: Partial<AutomationHistoryQuery>[] = [];

@@ -7,7 +7,11 @@ export default {
     let current;
     const observe = () => {
       const route = api.route.current;
-      if (route.name !== "session") return;
+      if (route.name !== "session") {
+        // The server can report a different conversation while the TUI is away.
+        current = undefined;
+        return;
+      }
       const id = route.params.sessionID;
       const info = api.state.session.get(id);
       if (!info || info.parentID || current === id) return;

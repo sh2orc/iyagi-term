@@ -113,6 +113,9 @@ impl PressureConfig {
     /// Recovery gate: `available/T >= recovery_available_percent` AND
     /// `available >= S` (spec `03-resources.md` §3).
     pub fn recovery_satisfied(&self, total_bytes: u64, available_bytes: u64) -> bool {
+        if total_bytes == 0 {
+            return false;
+        }
         available_bytes as u128 * 100
             >= total_bytes as u128 * self.recovery_available_percent as u128
             && available_bytes >= self.host_reserve_bytes(total_bytes)
@@ -619,6 +622,19 @@ mod tests {
         }
         clock.advance(1_000);
         assert_eq!(t.update(small, Some(2 * GIB)), PressureLevel::Normal);
+    }
+
+    #[test]
+    fn zero_total_cannot_start_normal_recovery() {
+        let (mut t, clock) = tracker();
+        t.force_critical();
+        let window = t.config().recovery_sustain_ms;
+        assert_eq!(t.update(0, Some(4 * GIB)), PressureLevel::Critical);
+        clock.advance(window);
+        assert_eq!(t.update(0, Some(4 * GIB)), PressureLevel::Critical);
+        assert_eq!(t.update(T16, Some(4 * GIB)), PressureLevel::Critical);
+        clock.advance(window);
+        assert_eq!(t.update(T16, Some(4 * GIB)), PressureLevel::Normal);
     }
 
     #[test]

@@ -3,7 +3,8 @@
    위에 얇게 그려져 초점 전후 대비가 3:1에 못 미쳤다(WebKit 밝은 테마 2.0:1·어두운 테마 2.65:1, Chrome 어두운 테마 2.9:1).
    설정·종료·정보 대화상자처럼 강조색 2px를 단추에서 띄워 그린다 — 링 양옆이 화면(또는 카드) 배경이라 3:1을 넘는다.
    체크 상자는 앱 공통 규칙(workbench.css)을 따른다. */
-.empty-project button:focus-visible {
+.empty-project button:focus-visible,
+.empty-quickstart h3:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
@@ -14,4 +15,13 @@
 div.empty-project {
   height: auto;
   min-height: 100%;
+}
+
+/* 검색 성공 시 화면에 보이는 카드 이름을 같은 라이브 영역에서도 알린다. */
+.empty-cli-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }

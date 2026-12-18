@@ -46,13 +46,23 @@ export function imageExtension(mime: string): string | null {
 
 /** 이 형식 목록에서 쓸 만한 그림 하나(없으면 null). */
 export function pickImageType(types: readonly string[]): string | null {
-  const available = new Set(types.map((type) => type.split(";", 1)[0]?.trim().toLowerCase() ?? ""));
-  return PREFERRED_TYPES.find((type) => available.has(type)) ?? null;
+  // 우선순위만 기본 MIME으로 비교하고 getType에는 클립보드가 제공한 이름을 넘긴다.
+  const available = types.map((type) => type.split(";", 1)[0]?.trim().toLowerCase() ?? "");
+  for (const preferred of PREFERRED_TYPES) {
+    const index = available.indexOf(preferred);
+    if (index !== -1) return types[index]!;
+  }
+  return null;
 }
 
 /** 붙여넣기 이벤트가 실어 온 글(공백뿐이어도 글은 글이다 — 그림보다 우선). */
-export function pastedText(data: DataTransfer | null | undefined): string {
-  return data?.getData("text/plain") ?? "";
+export function pastedText(data: DataTransfer | null | undefined): string | DataTransferItem {
+  if (!data) return "";
+  const plain = data.getData("text/plain");
+  if (plain) return plain;
+  // getData는 매개변수가 붙은 형식을 text/plain으로 정규화해 원본 항목을 놓칠 수 있다.
+  return Array.from(data.items ?? []).find(item =>
+    item.kind === "string" && /^text\/plain\s*;/i.test(item.type)) ?? "";
 }
 
 /**

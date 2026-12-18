@@ -5,6 +5,8 @@ import { ControllerContext } from "../../app/controllerContext";
 import { t } from "../../i18n";
 import type { SessionController } from "./sessionController";
 import { AT_BOTTOM, NewOutputButton, nextNewOutputState } from "./NewOutputButton";
+import { DEFAULT_TAB_SWIPE, tabSwipeStep } from "./tabSwipe";
+import { attachTabSwipe } from "./tabSwipeDom";
 
 describe("nextNewOutputState", () => {
   it("올라가 있는 동안 쓰인 출력만 새 출력이고, 맨 아래로 오면 지운다 — 바뀌지 않으면 같은 객체", () => {
@@ -86,6 +88,22 @@ describe("NewOutputButton", () => {
     expect(button()).toBeNull();
   });
 
+  it.each([true, false])("스크롤로 새 출력 버튼이 사라질 때 버튼에 있던 초점만 터미널로 돌린다 (버튼 초점=%s)", focused => {
+    active.viewportY = 10;
+    fire(write);
+    const other = document.body.appendChild(document.createElement("input"));
+    try {
+      (focused ? button()! : other).focus();
+      active.viewportY = active.baseY;
+      fire(scroll);
+      expect(button()).toBeNull();
+      expect(document.activeElement).toBe(focused ? element.querySelector("textarea") : other);
+      expect(scrollToBottom).not.toHaveBeenCalled();
+    } finally {
+      other.remove();
+    }
+  });
+
   it("새 출력이 오면 상시 live region으로 알리고 맨 아래로 돌아오면 지운다", () => {
     const live = host.querySelector<HTMLElement>('[role="status"]')!;
     expect(live).not.toBeNull();
@@ -109,6 +127,27 @@ describe("NewOutputButton", () => {
     expect(scrollToBottom).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(element.querySelector("textarea"));
     expect(button()).toBeNull();
+  });
+
+  it("새 출력 버튼에서 터미널로 전달한 휠 이동량은 탭 전환에 한 번만 반영한다", () => {
+    active.viewportY = 10;
+    fire(write);
+    const cycle = vi.fn(() => true);
+    const detach = attachTabSwipe(document.body, { prefs: () => DEFAULT_TAB_SWIPE, cycle });
+    const wheel = (deltaX: number) => {
+      button()!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX }));
+    };
+    try {
+      wheel(3);
+      expect(wheels).toBe(1);
+      wheel(tabSwipeStep(DEFAULT_TAB_SWIPE.sensitivity) - 4);
+      expect(cycle).not.toHaveBeenCalled();
+      wheel(1);
+      expect(cycle).toHaveBeenCalledTimes(1);
+      expect(cycle).toHaveBeenCalledWith("next");
+    } finally {
+      detach();
+    }
   });
 
   it("전체 화면 앱의 대체 버퍼에서는 뜨지 않고, 내리면 구독을 푼다", () => {

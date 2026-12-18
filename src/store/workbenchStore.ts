@@ -36,7 +36,6 @@ import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import type { WorkloadUsage } from "../generated/WorkloadUsage";
 import type { WorkloadUsageBrief } from "../generated/WorkloadUsageBrief";
 import {
-  balanceAllAxisGroups,
   balanceAxisGroup,
   axisGroupMembers,
   closeLeaf,
@@ -92,6 +91,8 @@ export interface PaneMeta {
   ownerLabel?: string | null;
   /** This view observes the session without owning input. */
   readOnly?: boolean;
+  /** The remote host has not finished reconnecting and restoring its sessions. */
+  reconnecting?: boolean;
   homeDir?: string | null;
   sessionId: string | null;
   workloadId: string | null;
@@ -116,6 +117,7 @@ export interface PaneMeta {
   project?: string | null;
   phase: PanePhase;
   checkingSession?: boolean;
+  recoveringTransport?: boolean;
   error: string | null;
   /** 최근 usage 요약(header 표시용, 초 단위 갱신). */
   usage: { cpuCores: number | null; residentBytes: number | null } | null;
@@ -223,13 +225,15 @@ export type ModalState =
   | { kind: "memory-diagnostics"; report: string }
   | { kind: "palette" }
   | { kind: "shortcut-help" }
-  | { kind: "projects" }
+  | { kind: "projects"; editorInsert?: { projectId: string; text: string } }
   | { kind: "search" }
   | { kind: "handoff"; automationRuleId?: string; source: import("../features/terminal/handoff").HandoffSource }
   | { kind: "managed-run" }
   | { kind: "shell-select" }
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */
   | { kind: "agent-sessions" }
+  | { kind: "terminal-overview" }
+  | { kind: "ai-office"; missionId?: string }
   /**
    * 끝난 에이전트 대화 여러 개를 한 번에 되살리기 전 확인(대기열 "모두 재개").
    * 한 번에 프로세스 여러 개를 띄우므로 개수를 보이고 확인을 받는다.
@@ -246,7 +250,7 @@ export type ModalState =
    * repositoryPath는 패널을 연 자리의
    * 저장소 경로(초점 pane의 git 최상위 → cwd) — 있으면 입력을 채우고 곧바로 확인한다.
    */
-  | { kind: "mission-create"; repositoryPath?: string | null; goal?: string | null; followUpOf?: string | null; sameGoalOf?: string | null }
+  | { kind: "mission-create"; templateId?: string; repositoryPath?: string | null; goal?: string | null; followUpOf?: string | null; sameGoalOf?: string | null }
   /** AI 작업 목록(결정 필요·확정 대기·진행 중·끝남·보관됨) — 닫았던 작업 탭을 다시 연다. */
   | { kind: "mission-list" }
   | { kind: "notice"; message: string; detail?: string };
@@ -255,19 +259,29 @@ export type ModalState =
  * 워크벤치 위에 뜨는 전체 화면: 설정, 배치 편집(04-ui §2-6), 자동 입력 규칙. 뜨는 동안 터미널
  * 화면은 숨기만 한다.
  */
-export type WorkbenchPage = "terminal" | "settings" | "layout" | "automation";
+const workbenchPages = ["terminal", "settings", "layout", "automation"] as const;
+export type WorkbenchPage = typeof workbenchPages[number];
+
+export function isWorkbenchPage(page: unknown): page is WorkbenchPage {
+  return workbenchPages.some(value => value === page);
+}
 
 // 확인창이 뜨기 전에도 같은 자리(leaf)에 새 세션이 연결될 수 있어 요청 시점에 기록한다.
-export function closeTargetKey(leafIds: string[], panes: Record<string, PaneMeta>): string {
-  return JSON.stringify(leafIds.map(id => {
+export function closeTargetKey(leafIds: string[], { panes, tabs }: Pick<WorkbenchState, "panes" | "tabs">, tabId?: string): string {
+  // 탭 닫기 확인 중 창을 다른 탭으로 옮겨도 세션과 view는 그대로다. 탭 안의 재배치는 허용한다.
+  const tab = tabId ? tabs.find(t => t.id === tabId) : undefined;
+  const members = tab?.kind === "terminal" ? listLeaves(tab.root).map(leaf => leaf.id).sort() : null;
+  const targets = leafIds.map(id => {
     const pane = panes[id];
     return pane && [id, pane.hostId ?? "local", pane.viewId, pane.sessionId, pane.workloadId];
-  }));
+  });
+  return JSON.stringify([members, targets]);
 }
 
 export interface WorkbenchState {
   tabs: TabState[];
   activeTabId: string | null;
+  overviewTargetTabId?: string | null;
   focusedLeafId: string | null;
   panes: Record<string, PaneMeta>;
   workloads: WorkloadSummary[];
@@ -331,12 +345,17 @@ export interface WorkbenchState {
   pendingQuickstarts: readonly CliKind[];
   graphDrawerOpen: boolean;
   modal: ModalState | null;
+  /** 터미널 관제를 다시 열 때 사용할 검색 조건. 디스크에는 저장하지 않는다. */
+  terminalOverviewFilters: { query: string; filter: PanePhase | "" };
   /** Non-modal task composer alongside the terminal group. */
   missionCreate: Extract<ModalState, { kind: "mission-create" }> | null;
   closeMissionCreate(): void;
   page: WorkbenchPage;
   /** 직접 선택한 설정 그룹(관리 실행 진입점 → "run"). 검색 중 자동 미리보기는 제외하며 페이지를 떠나면 null. */
   settingsGroup: SettingsGroupId | null;
+  profileDirty: boolean;
+  /** 같은 그룹을 다시 요청해도 검색 미리보기와 구별한다. 방문 기록에는 저장하지 않는다. */
+  settingsRequestId: number;
   /**
    * 자동 입력 화면을 연 자리의 pane(패널 메뉴·헤더 배지) — 새 규칙의 대상으로 미리 고른다.
    * 화면을 열 때마다 새로 정한다(없으면 초점 pane).
@@ -442,7 +461,7 @@ export interface WorkbenchState {
   applyRegroup(plan: RegroupPlan, makeId: () => string): boolean;
   paneSessionAssigned(leafId: string, sessionId: string, workloadId: string): void;
   patchLeaf(leafId: string, patch: { session_id?: string | null; view_id?: string }): void;
-  panePhase(leafId: string, phase: PanePhase, error?: string | null, checkingSession?: boolean): void;
+  panePhase(leafId: string, phase: PanePhase, error?: string | null, progress?: "checkingSession" | "recoveringTransport"): void;
   paneUsage(leafId: string, usage: PaneMeta["usage"]): void;
   /** 감지된 에이전트 갱신(자동 감지 베이스 — WorkloadSummary.agent 반영). */
   paneAgent(leafId: string, agent: AgentStatus | null): void;
@@ -551,10 +570,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   pendingQuickstarts: [],
   graphDrawerOpen: false,
   modal: null,
+  terminalOverviewFilters: { query: "", filter: "" },
   missionCreate: null,
   closeMissionCreate: () => set({ missionCreate: null }),
   page: "terminal",
   settingsGroup: null,
+  profileDirty: false,
+  settingsRequestId: 0,
   automationLeafId: null,
   toast: null,
   toastCount: 0,
@@ -764,18 +786,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (tab.kind !== "terminal" || !tab.root) continue;
       const result = closeLeaf(tab.root, leafId);
       if (result.root === tab.root && result.focusLeafId === null) continue; // not in this tab
-      // Rebalance only groups affected by the removed pane. Other groups may
-      // contain sizes the user adjusted and must not change on close.
-      let balancedRoot = result.root;
-      let ancestor: SplitNode = tab.root;
-      while (balancedRoot && ancestor.kind === "split") {
-        const current = findSplit(result.root, ancestor.id);
-        if (current?.kind === "split" &&
-            axisGroupMembers(ancestor, ancestor.axis).length !== axisGroupMembers(current, current.axis).length) {
-          balancedRoot = balanceAxisGroup(balancedRoot, ancestor.id);
-        }
-        ancestor = findLeaf(ancestor.first, leafId) ? ancestor.first : ancestor.second;
-      }
+      const balancedRoot = balanceAfterRemoval(tab.root, result.root, leafId);
       const panes = { ...s.panes };
       delete panes[leafId];
       set({
@@ -847,7 +858,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (!next) return false;
       targetRoot = balanceAxisGroup(next, splitId);
     }
-    const sourceRoot = detached.root ? balanceAllAxisGroups(detached.root) : null;
+    const sourceRoot = balanceAfterRemoval(source.root, detached.root, leafId);
     const tabs = s.tabs
       .map((t) =>
         t.kind !== "terminal"
@@ -877,7 +888,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (leafCount(source.root) <= 1) return false;
     const detached = detachLeaf(source.root, leafId);
     if (!detached.leaf || !detached.root) return false;
-    const remaining = balanceAllAxisGroups(detached.root);
+    const remaining = balanceAfterRemoval(source.root, detached.root, leafId);
     const sourceIndex = s.tabs.findIndex((t) => t.id === source.id);
     const tabs: TabState[] = s.tabs.map((t) =>
       t.id === source.id && t.kind === "terminal" ? { ...t, root: remaining } : t,
@@ -946,7 +957,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!detached.leaf) return false;
     const targetRoot = insertBeside(target.root, targetLeafId, detached.leaf, edge, splitId);
     if (!targetRoot) return false;
-    const sourceRoot = detached.root ? balanceAllAxisGroups(detached.root) : null;
+    const sourceRoot = balanceAfterRemoval(source.root, detached.root, leafId);
     set({
       tabs: withRoots(
         s.tabs,
@@ -1105,14 +1116,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       tabs: s.tabs.map((t) => (t.kind === "terminal" && t.root ? { ...t, root: patchLeafIn(t.root, leafId, patch) } : t)),
     })),
 
-  panePhase: (leafId, phase, error = null, checkingSession = false) =>
+  panePhase: (leafId, phase, error = null, progress) =>
     set((s) => {
       const pane = s.panes[leafId];
       if (!pane) return s;
       // 새 시도(starting)는 이전 종료 사유를 남기지 않는다.
       const exit = phase === "starting" ? null : pane.exit;
-      if (pane.phase === phase && pane.error === error && exit === pane.exit && !!pane.checkingSession === checkingSession) return s;
-      return { panes: { ...s.panes, [leafId]: { ...pane, phase, error, exit, checkingSession } } };
+      const checkingSession = progress === "checkingSession";
+      const recoveringTransport = progress === "recoveringTransport";
+      if (pane.phase === phase && pane.error === error && exit === pane.exit &&
+          !!pane.checkingSession === checkingSession && !!pane.recoveringTransport === recoveringTransport) return s;
+      return { panes: { ...s.panes, [leafId]: { ...pane, phase, error, exit, checkingSession, recoveringTransport } } };
     }),
 
   paneUsage: (leafId, usage) =>
@@ -1397,15 +1411,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   openModal: (modal) =>
     modal.kind === "close-panes"
-      ? set(s => ({ modal: { ...modal, targetKey: closeTargetKey(modal.leafIds, s.panes) } }))
+      ? set(s => ({ modal: { ...modal, targetKey: closeTargetKey(modal.leafIds, s, modal.tabId) } }))
       : modal.kind === "mission-create"
         ? set({ missionCreate: modal, modal: null, page: "terminal", settingsGroup: null, renamingTabId: null })
         : modal.kind === "managed-run" ? set({ page: "settings", modal: null, settingsGroup: "run" }) : set({ modal }),
   closeModal: () => set({ modal: null }),
   // 화면이 바뀌면 숨는 쪽의 탭 이름 편집 칸은 입력 초점을 받을 수 없다 — 편집 상태를 남기지 않는다
   // (남으면 window 단축키가 전부 막힌다).
-  setPage: (page) => set({ page, modal: null, settingsGroup: null, renamingTabId: null }),
-  openSettings: (group) => set({ page: "settings", modal: null, settingsGroup: group, renamingTabId: null }),
+  setPage: (page) => set(s => ({
+    page, modal: null, settingsGroup: null, renamingTabId: null,
+    overviewTargetTabId: page === "terminal" && s.modal?.kind === "terminal-overview" ? s.activeTabId : null,
+  })),
+  openSettings: (group) => set(s => ({
+    page: "settings", modal: null, settingsGroup: group, renamingTabId: null,
+    settingsRequestId: s.settingsRequestId + 1,
+  })),
   openAutomation: (leafId) =>
     set((s) => ({
       page: "automation",
@@ -1435,6 +1455,7 @@ export function toastDurationMs(message: string): number {
 }
 
 interface ToastTimer {
+  pausedForReading: boolean;
   remainingMs: number;
   startedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
@@ -1446,13 +1467,25 @@ let toastRevision = 0;
 
 function cancelToastTimer(owner: ToastTimer): void {
   if (owner !== activeToast) return;
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", syncToastTimer);
+    window.removeEventListener("blur", syncToastTimer);
+    window.removeEventListener("focus", syncToastTimer);
+  }
   if (owner.timer !== null) clearTimeout(owner.timer);
   activeToast = null;
 }
 
 export function setToastPaused(paused: boolean): void {
+  if (!activeToast) return;
+  activeToast.pausedForReading = paused;
+  syncToastTimer();
+}
+
+function syncToastTimer(): void {
   const owner = activeToast;
   if (!owner) return;
+  const paused = owner.pausedForReading || (typeof document !== "undefined" && (document.hidden || !document.hasFocus()));
   if (paused && owner.timer !== null) {
     clearTimeout(owner.timer);
     owner.timer = null;
@@ -1466,15 +1499,23 @@ export function setToastPaused(paused: boolean): void {
 }
 
 /** 제어기를 닫을 때도 자신이 띄운 안내의 타이머만 취소한다. */
-export function showOwnedToast(message: string, durationMs = toastDurationMs(message)): () => void {
+export function showOwnedToast(message: string, durationMs = toastDurationMs(message)): (action?: "dismiss") => void {
   const revision = toastRevision + 1;
   useWorkbenchStore.getState().setToast(message);
   // setToast가 동기 구독자를 호출하는 동안 더 새 안내가 떴다면 그 타이머를 덮지 않는다.
   if (toastRevision !== revision) return () => {};
-  const owner: ToastTimer = { remainingMs: durationMs, startedAt: 0, timer: null };
+  const owner: ToastTimer = { pausedForReading: false, remainingMs: durationMs, startedAt: 0, timer: null };
   activeToast = owner;
-  setToastPaused(false);
-  return () => cancelToastTimer(owner);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", syncToastTimer);
+    window.addEventListener("blur", syncToastTimer);
+    window.addEventListener("focus", syncToastTimer);
+  }
+  syncToastTimer();
+  return action => {
+    if (action === "dismiss" && activeToast === owner) useWorkbenchStore.getState().setToast(null);
+    else cancelToastTimer(owner);
+  };
 }
 
 export function flashToast(message: string, durationMs?: number): void {
@@ -1558,6 +1599,23 @@ function withRoots(tabs: TabState[], roots: ReadonlyMap<string, SplitNode | null
     .filter((tab) => !(tab.kind === "terminal" && roots.has(tab.id) && tab.root === null));
 }
 
+// 닫기와 탭 간 이동 모두 창 수가 바뀐 축 그룹만 균등하게 맞춘다.
+// 다른 그룹은 사용자가 조정한 비율을 유지한다.
+function balanceAfterRemoval(original: SplitNode | null, remaining: SplitNode | null, leafId: string): SplitNode | null {
+  if (!remaining) return null;
+  let balanced = remaining;
+  let ancestor = original;
+  while (ancestor?.kind === "split") {
+    const current = findSplit(remaining, ancestor.id);
+    if (current?.kind === "split" &&
+        axisGroupMembers(ancestor, ancestor.axis).length !== axisGroupMembers(current, current.axis).length) {
+      balanced = balanceAxisGroup(balanced, ancestor.id);
+    }
+    ancestor = findLeaf(ancestor.first, leafId) ? ancestor.first : ancestor.second;
+  }
+  return balanced;
+}
+
 function focusWithinTab(tabs: TabState[], activeTabId: string | null, focusedLeafId: string | null): string | null {
   const tab = tabs.find((t) => t.id === activeTabId);
   if (!tab || tab.kind !== "terminal" || !tab.root) return null;
@@ -1596,11 +1654,7 @@ export function paneReliefFrom(state: ReliefState | null | undefined): PaneRelie
 type WorkloadsByHost = Map<string, Map<string, WorkloadSummary | undefined>>;
 const paneWorkloadIndexes = new WeakMap<readonly WorkloadSummary[], WorkloadsByHost>();
 
-export function paneWorkload(
-  workloads: readonly WorkloadSummary[],
-  pane: Pick<PaneMeta, "hostId" | "workloadId">,
-): WorkloadSummary | undefined {
-  if (!pane.workloadId) return undefined;
+function workloadsByHost(workloads: readonly WorkloadSummary[]): WorkloadsByHost {
   let byHost = paneWorkloadIndexes.get(workloads);
   if (!byHost) {
     byHost = new Map();
@@ -1613,7 +1667,15 @@ export function paneWorkload(
     }
     paneWorkloadIndexes.set(workloads, byHost);
   }
-  return byHost.get(workloadHostId(pane))?.get(pane.workloadId);
+  return byHost;
+}
+
+export function paneWorkload(
+  workloads: readonly WorkloadSummary[],
+  pane: Pick<PaneMeta, "hostId" | "workloadId">,
+): WorkloadSummary | undefined {
+  if (!pane.workloadId) return undefined;
+  return workloadsByHost(workloads).get(workloadHostId(pane))?.get(pane.workloadId);
 }
 
 /** 같은 표본의 작업 요약과 pane 배지를 한 번에 알린다. 바뀐 pane만 복사한다. */
@@ -1652,11 +1714,8 @@ function syncPaneResources(
 function workloadUsagePatch(s: WorkbenchState, usage: readonly WorkloadUsageBrief[], hostId = "local") {
   if (usage.length === 0) return null;
   const patched = new Map<string, WorkloadSummary>();
-  const byId = new Map<string, WorkloadSummary | null>();
-  for (const workload of s.workloads) {
-    if (workloadHostId(workload) !== hostId) continue;
-    byId.set(workload.workload_id, byId.has(workload.workload_id) ? null : workload);
-  }
+  const byId = workloadsByHost(s.workloads).get(hostId);
+  if (!byId) return null;
   for (const brief of usage) {
     const current = byId.get(brief.workload_id);
     if (!current || isFinishedWorkload(current.state)) continue;

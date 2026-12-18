@@ -73,7 +73,7 @@ export function importCommands(
 
 /** 현재 저장소 HEAD와 후보의 관계. HEAD를 모르면 unknown. */
 export function headRelation(headOid: string | null, candidate: { base_oid: string; commit_oid: string }): HeadRelation {
-  if (!headOid) return "unknown";
+  if (!isOid(headOid)) return "unknown";
   if (headOid === candidate.commit_oid) return "at_commit";
   if (headOid === candidate.base_oid) return "at_base";
   return "moved";

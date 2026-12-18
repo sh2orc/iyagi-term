@@ -8,6 +8,7 @@
 //! [`ReservationLedger::release`] explicitly (exit, cancel, interrupt).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod canary;
@@ -168,7 +169,8 @@ fn disk_available(state: &LedgerState, disk: &DiskObservation) -> u64 {
         .slots
         .values()
         .filter_map(|slot| slot.disk.as_ref())
-        .filter(|reservation| reservation.mount == disk.mount)
+        // Match the daemon's path semantics even if a later sample adds a trailing slash.
+        .filter(|reservation| Path::new(&reservation.mount) == Path::new(&disk.mount))
         .fold(0u64, |sum, reservation| {
             sum.saturating_add(reservation.bytes)
         });
@@ -1452,19 +1454,32 @@ mod tests {
             .unwrap();
         assert_eq!(first.disk.bytes, 2 * GIB);
         assert_eq!(ledger.disk_availability(&disk), Some(GIB));
+        let observed = |mount: &str| DiskObservation {
+            mount: mount.into(),
+            ..disk.clone()
+        };
+        let same_volume = observed("/journal/");
+        for sample in [&disk, &same_volume] {
+            assert_eq!(
+                ledger.try_admit_and_reserve_disk(
+                    &host,
+                    id(2),
+                    request(),
+                    2 * GIB,
+                    || Some(sample.clone()),
+                    None::<fn() -> Option<Vec<String>>>
+                ),
+                Err(DiskPlacementError::InsufficientDisk)
+            );
+            assert_eq!(ledger.disk_availability(sample), Some(GIB));
+        }
         assert_eq!(
-            ledger.try_admit_and_reserve_disk(
-                &host,
-                id(2),
-                request(),
-                2 * GIB,
-                || Some(disk.clone()),
-                None::<fn() -> Option<Vec<String>>>
-            ),
-            Err(DiskPlacementError::InsufficientDisk)
+            ledger.disk_availability(&observed("/journal2")),
+            Some(3 * GIB)
         );
         assert_eq!(ledger.active_count(), 1);
         assert!(ledger.release(&id(1)));
+        assert_eq!(ledger.disk_availability(&same_volume), Some(3 * GIB));
         assert!(ledger
             .try_admit_and_reserve_disk(
                 &host,

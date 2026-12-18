@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { AttachParams } from "../../generated/AttachParams";
 import type { DaemonClient, DaemonEvent, DaemonEventListener } from "../daemon/client";
+import { lastTransportStatus, publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -515,6 +516,107 @@ describe("SessionController transport recovery", () => {
     }
   });
 
+  it("상태 조회가 연속 실패해도 연결 실패와 구분해 알리고 다음 정상 조회에서 안내를 걷는다", async () => {
+    const { controller, reconnectTransport, transportStatus } = await shellRestartHarness({ sessions: ["s-1"], restarted: false });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      for (let i = 0; i < 6; i++) {
+        transportStatus.mockRejectedValueOnce(new Error("status timeout"));
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      expect(pane()).toMatchObject({ phase: "failed", error: `${t("terminal.session.statusCheckFailed")}: status timeout` });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(pane()).toMatchObject({ phase: "live", error: null, sessionId: "s-1" });
+      expect(reconnectTransport).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("상태 조회만 연속 실패한 뒤 수동 재시도하면 기존 창을 유지하고 즉시 다시 조회한다", async () => {
+    const { controller, client, transportStatus, reconnectTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: false });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      const viewId = pane().viewId;
+      const attach = vi.spyOn(client, "sessionAttach");
+      for (let i = 0; i < 6; i++) {
+        transportStatus.mockRejectedValueOnce(new Error("status timeout"));
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      expect(pane().phase).toBe("failed");
+      transportStatus.mockClear();
+      controller.retryPane("leaf-s-1");
+      await flush(32);
+      expect(pane()).toMatchObject({ phase: "live", error: null, sessionId: "s-1", viewId });
+      expect(transportStatus).toHaveBeenCalledOnce();
+      expect(reconnectTransport).not.toHaveBeenCalled();
+      expect(attach).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("종료된 제어기의 늦은 재접속 응답이 현재 연결 상태를 덮지 않는다", async () => {
+    const { controller, transportStatus } = await shellRestartHarness({ sessions: ["s-1"], restarted: false });
+    const status = { controlAlive: true, dataAlive: true, generation: 1, daemonOutdated: false };
+    let finish!: () => void;
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      transportStatus
+        .mockResolvedValueOnce({ ...status, controlAlive: false, dataAlive: false, generation: 0 })
+        .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(status); }));
+      await vi.advanceTimersByTimeAsync(2000);
+      controller.dispose();
+      const current = { connected: false, generation: 2 };
+      publishTransportStatus(current);
+      finish();
+      await flush(4);
+      expect(lastTransportStatus()).toEqual(current);
+    } finally {
+      controller.dispose();
+      resetTransportFeedForTests();
+    }
+  });
+
+  it.each([
+    ["controlAlive", false], ["dataAlive", false],
+    ["controlAlive", "false"], ["dataAlive", 1],
+  ] as const)("재접속 직후 %s가 %j이면 초안을 차단하고 같은 세션을 한 번만 복구한다", async (channel, value) => {
+    const { controller, client, transportStatus, reconnectTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: false });
+    try {
+      const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(pane().phase).toBe("live");
+      const attach = vi.spyOn(client, "sessionAttach");
+      const status = { controlAlive: true, dataAlive: true, generation: 1, daemonOutdated: false };
+      transportStatus
+        .mockResolvedValueOnce({ ...status, generation: 0, [channel]: value })
+        .mockResolvedValueOnce({ ...status, [channel]: value });
+      await vi.advanceTimersByTimeAsync(2000);
+      client.summaryDraftSend = vi.fn<NonNullable<DaemonClient["summaryDraftSend"]>>(async ({ input_id }) => ({
+        input_id, accepted_bytes: 4, queued: false,
+      }));
+      await expect(controller.sendDraft("leaf-s-1", "pwd", () => true, "1")).rejects.toThrow(t("summary.sendNotReady"));
+      expect(client.summaryDraftSend).not.toHaveBeenCalled();
+      expect(reconnectTransport).toHaveBeenCalledTimes(1);
+      expect(pane().phase).toBe("replaying");
+      expect(attach).not.toHaveBeenCalled();
+      expect(lastTransportStatus()?.connected).toBe(false);
+
+      // 두 채널이 같은 세대에서 정상화되어도 보류한 복구를 마쳐야 한다.
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(attach).toHaveBeenCalledTimes(1);
+      expect(reconnectTransport).toHaveBeenCalledTimes(1);
+      expect(pane()).toMatchObject({ phase: "live", sessionId: "s-1", viewId: "view-s-1", error: null });
+      await controller.sendDraft("leaf-s-1", "pwd", () => true, "1");
+      expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("재접속 뒤 스냅샷이 시간 초과해도 창은 실패로 굳지 않고 다음 점검에서 다시 복구한다", async () => {
     const { controller, dropTransport } = await shellRestartHarness({
       sessions: ["s-1", "s-2"], restarted: false, snapshotTimeouts: 1,
@@ -529,6 +631,28 @@ describe("SessionController transport recovery", () => {
       await flush(32);
       expect(useWorkbenchStore.getState().panes["leaf-s-1"].phase).toBe("live");
       expect(useWorkbenchStore.getState().panes["leaf-s-2"].phase).toBe("live");
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("복구 중 attach의 출력 채널이 준비되지 않으면 같은 창에 자동으로 다시 붙는다", async () => {
+    const { controller, client, dropTransport } = await shellRestartHarness({
+      sessions: ["s-1"], restarted: false,
+    });
+    try {
+      const attach = vi.spyOn(client, "sessionAttach").mockRejectedValueOnce({
+        code: "INVALID_STATE", message: "data connection is not open", retryable: false,
+      });
+      await dropTransport();
+      const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+      expect(pane().phase).toBe("replaying");
+      expect(attach).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      await flush(32);
+      expect(attach).toHaveBeenCalledTimes(2);
+      expect(attach.mock.calls[1][0]).toMatchObject({ session_id: "s-1", view_id: "view-s-1" });
+      expect(pane().phase).toBe("live");
     } finally {
       controller.dispose();
     }
@@ -549,6 +673,83 @@ describe("SessionController transport recovery", () => {
         expect(phases()).not.toContain("failed");
       }
       expect(phases()).toEqual(["live", "live"]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("상태 조회 실패 뒤 실제 단절이 확인되면 같은 창에 재연결 진행을 표시하고 복구한다", async () => {
+    const options = { sessions: ["s-1"], restarted: false, reconnectFails: new Error("offline") as Error | undefined };
+    const { controller, transportStatus, dropTransport, reconnectTransport } = await shellRestartHarness(options);
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      const viewId = pane().viewId;
+      transportStatus.mockRejectedValueOnce(new Error("status timeout"));
+      await dropTransport();
+      expect(reconnectTransport).toHaveBeenCalledOnce();
+      expect(pane()).toMatchObject({ phase: "replaying", recoveringTransport: true, error: null, viewId });
+
+      options.reconnectFails = undefined;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(reconnectTransport).toHaveBeenCalledTimes(2);
+      expect(pane()).toMatchObject({ phase: "live", recoveringTransport: false, error: null, viewId, sessionId: "s-1" });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("상태 조회가 연속 실패한 뒤 실제 재접속이 시작되면 응답을 기다리는 동안 이전 오류를 걷는다", async () => {
+    const { controller, transportStatus, reconnectTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: false });
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    let finish!: () => void;
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      for (let i = 0; i < 6; i++) {
+        transportStatus.mockRejectedValueOnce(new Error("status timeout"));
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      expect(pane()).toMatchObject({ phase: "failed", error: `${t("terminal.session.statusCheckFailed")}: status timeout` });
+
+      transportStatus.mockResolvedValueOnce({ controlAlive: true, dataAlive: false, generation: 0, daemonOutdated: false });
+      reconnectTransport.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(reconnectTransport).toHaveBeenCalledOnce();
+      expect(pane()).toMatchObject({ phase: "replaying", recoveringTransport: true, error: null });
+
+      finish();
+      await flush(32);
+      expect(pane()).toMatchObject({ phase: "live", recoveringTransport: false, error: null });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("로컬 재접속 연속 실패 후 수동 재시도는 대기 없이 같은 창의 연결을 복구한다", async () => {
+    const options = { sessions: ["s-1"], restarted: false, reconnectFails: new Error("offline") as Error | undefined };
+    const { controller, dropTransport, reconnectTransport, client } = await shellRestartHarness(options);
+    const pane = () => useWorkbenchStore.getState().panes["leaf-s-1"];
+    try {
+      const viewId = pane().viewId;
+      await dropTransport();
+      for (let i = 0; i < 40 && pane().phase !== "failed"; i++) {
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      expect(reconnectTransport).toHaveBeenCalledTimes(6);
+      expect(pane()).toMatchObject({ phase: "failed", error: `${t("terminal.session.attachFailed")}: offline` });
+      const snapshot = vi.spyOn(client, "systemSnapshot");
+      controller.retryPane("leaf-s-1");
+      await flush(32);
+      expect(reconnectTransport).toHaveBeenCalledTimes(7);
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(pane().phase).toBe("failed");
+
+      options.reconnectFails = undefined;
+      controller.retryPane("leaf-s-1");
+      await flush(32);
+      expect(reconnectTransport).toHaveBeenCalledTimes(8);
+      expect(snapshot).toHaveBeenCalledOnce();
+      expect(pane()).toMatchObject({ phase: "live", error: null, viewId, sessionId: "s-1" });
     } finally {
       controller.dispose();
     }

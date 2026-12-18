@@ -426,6 +426,12 @@ impl LivePeer {
     }
 }
 
+impl Drop for LivePeer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl ProtocolPeer for LivePeer {
     fn send(&self, message: &Value) -> Result<(), PeerError> {
         if self.closed.load(Ordering::Acquire) {
@@ -596,6 +602,31 @@ fn spool_stderr<R: Read>(mut stderr: R, tail: &Mutex<BoundedSpool>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_last_live_peer_reaps_child_without_explicit_close() {
+        let peer = LivePeer::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec sleep 30".into()],
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        let pid = peer.group_id as libc::pid_t;
+        drop(peer);
+
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        let error = std::io::Error::last_os_error();
+        if result == 0 {
+            // Clean up the test child even if the regression returns.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+        }
+        assert_eq!(result, -1, "the peer left a live or unreaped child");
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
 
     #[cfg(unix)]
     #[test]

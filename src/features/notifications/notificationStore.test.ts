@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   interventionKindKey,
+  isAwaitingAnswer,
   maybeDesktopNotify,
   oldestAwaitingSession,
   selectUnreadCount,
@@ -42,6 +43,41 @@ describe("notificationStore — 유계·멱등·읽음", () => {
     const items = useNotificationStore.getState().items;
     expect(items).toHaveLength(100);
     expect(items[0].id).toBe("r-119");
+  });
+
+  it.each(["permission", "question"])("목록이 차도 아직 방문하지 않은 %s 요청으로 이동할 수 있다", (interventionKind) => {
+    const store = useNotificationStore.getState();
+    store.push(item("request", { sessionId: "s", interventionKind, awaitingVisit: true }));
+    store.acknowledgeAll();
+    for (let i = 0; i < 100; i++) store.push(item(String(i), { kind: "schedule" }));
+    const { items } = useNotificationStore.getState();
+    expect(items).toHaveLength(100);
+    expect(items[0].id).toBe("99");
+    expect(items[98].id).toBe("1");
+    expect(oldestAwaitingSession(items, () => true)).toBe("s");
+    store.visitSessions(["s"]);
+    store.push(item("next"));
+    expect(useNotificationStore.getState().items.some(entry => entry.id === "request")).toBe(false);
+  });
+
+  it("터미널을 방문한 뒤에도 답변 대기 상태는 실제 답변이 올 때까지 유지한다", () => {
+    const store = useNotificationStore.getState();
+    store.push(item("auth", { sessionId: "s", interventionKind: "auth", awaitingVisit: true, awaitingAnswer: true }));
+    store.visitSessions(["s"]);
+    for (let i = 0; i < 100; i++) store.push(item(String(i)));
+    expect(isAwaitingAnswer("s")).toBe(true);
+    store.answered("s");
+    store.push(item("next"));
+    expect(useNotificationStore.getState().items.some(entry => entry.id === "auth")).toBe(false);
+  });
+
+  it("모두 답변 대기 중이면 가장 오래된 요청을 비우고 최신 100개만 남긴다", () => {
+    const store = useNotificationStore.getState();
+    for (let i = 0; i <= 100; i++) store.push(item(String(i), { sessionId: String(i), awaitingAnswer: true }));
+    const { items } = useNotificationStore.getState();
+    expect(items).toHaveLength(100);
+    expect(items[0].id).toBe("100");
+    expect(items[99].id).toBe("1");
   });
 
   it("읽음 처리와 미읽음 카운트", () => {

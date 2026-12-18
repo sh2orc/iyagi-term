@@ -24,6 +24,28 @@ function statusLine(...segments: string[]): string {
 }
 
 describe("parseMcodeStatusLine — 상태줄 형태", () => {
+  it("대량 색상 로그 뒤의 상태줄을 읽을 때 앞선 로그까지 ANSI 변환하지 않는다", () => {
+    const log = "\x1b[32mPASS\x1b[0m src/components/Widget.test.tsx (8 tests) 12ms\r\n".repeat(1024);
+    const line = statusLine(muted("main"), modelSegment("M4", "Effort max"));
+    const replace = vi.spyOn(String.prototype, "replace");
+    try {
+      const status = parseMcodeStatusLine(log + line);
+      const longest = Math.max(...replace.mock.contexts.map(value => String(value).length));
+      expect(status).toEqual({ model: "M4", effort: "max" });
+      expect(longest).toBeLessThanOrEqual(line.length + 1);
+    } finally {
+      replace.mockRestore();
+    }
+  });
+
+  it("앞선 줄의 색상과 여러 줄에 걸친 OSC 안의 가짜 상태줄을 구별한다", () => {
+    const log = accent("PASS").repeat(1024) + "\r\n";
+    expect(parseMcodeStatusLine(log + "│ ✦ example │")).toBeNull();
+    const line = statusLine(muted("main"), modelSegment("M4", "Effort max"));
+    expect(parseMcodeStatusLine(log + line + "\r\n\x1b]0;title\n│ ✦ fake │\x07"))
+      .toEqual({ model: "M4", effort: "max" });
+  });
+
   it("전체 형태에서 모델과 effort를 읽는다", () => {
     const raw = statusLine(muted("main"), muted("Auto"), modelSegment("M4", "Effort max"), muted("Context 60% left"));
     expect(parseMcodeStatusLine(raw)).toEqual({ model: "M4", effort: "max" });

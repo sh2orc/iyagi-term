@@ -47,6 +47,18 @@ describe("최근 자원 그래프", () => {
     Object.values(resourceHistory.rings).forEach((ring) => ring.clear());
   });
 
+  it("디스크 여유가 하한으로 회복돼도 최저값은 하한 미만으로 구분한다", () => {
+    useWorkbenchStore.getState().setGraphDrawer(true);
+    const host = sample(50);
+    host.disks[0].capacity_bytes = metric(String(100 * 1024 ** 3));
+    for (const free of [2 * 1024 ** 3 - 1, 2 * 1024 ** 3]) {
+      host.disks[0].free_bytes = metric(String(free));
+      resourceHistory.push(host);
+    }
+    expect(renderToStaticMarkup(<GraphDrawer />)).toContain(
+      t("monitor.graph.currentLow", { current: "2 GiB", extreme: "&lt;2 GiB" }));
+  });
+
   it("실측값만으로 최고·최저를 표시하고 중간에 빠진 측정 구간은 선으로 잇지 않는다", () => {
     useWorkbenchStore.getState().setGraphDrawer(true);
     resourceHistory.push(sample(80));
@@ -62,6 +74,59 @@ describe("최근 자원 그래프", () => {
     const cpuPath = html.match(/<path d="([^"]+)"/)?.[1];
     expect(cpuPath?.match(/M/g)).toHaveLength(2);
     expect(cpuPath).not.toContain("L");
+  });
+
+  it("표본이 오지 않은 시간은 모든 자원 그래프에서 빈 구간으로 남긴다", () => {
+    const graph = new GraphCollector();
+    graph.push(sample(80));
+    graph.push({ ...sample(50), monotonic_ms: 2040 });
+    graph.push({ ...sample(20), monotonic_ms: 5010 });
+    expect(graph.rings.cpuCores.toArray()).toEqual([8, 5, null, null, 2]);
+    for (const ring of Object.values(graph.rings)) {
+      expect(ring.toArray().slice(2, 4)).toEqual([null, null]);
+      expect(ring.last).not.toBeNull();
+    }
+  });
+
+  it("5분 넘게 표본이 없으면 예전 최고값과 최저값을 새 측정에 포함하지 않는다", () => {
+    useWorkbenchStore.getState().setGraphDrawer(true);
+    resourceHistory.push(sample(80));
+    resourceHistory.push({ ...sample(20), monotonic_ms: 302000 });
+    const html = renderToStaticMarkup(<GraphDrawer />);
+    expect(html).toContain(t("monitor.graph.currentHigh", { current: formatCores(2), extreme: formatCores(2) }));
+    expect(html).toContain(t("monitor.graph.currentLow", { current: "800 B", extreme: "800 B" }));
+  });
+
+  it("측정 간격이 1.1초여도 최근 5분 안의 최고·최저값만 표시한다", () => {
+    useWorkbenchStore.getState().setGraphDrawer(true);
+    resourceHistory.push(sample(80));
+    resourceHistory.push({ ...sample(60), monotonic_ms: 2100 });
+    for (let i = 2; i <= 273; i++) {
+      resourceHistory.push({ ...sample(20), monotonic_ms: 1000 + i * 1100 });
+    }
+    // 첫 표본은 300.3초 전, 둘째 표본은 299.2초 전이다.
+    const html = renderToStaticMarkup(<GraphDrawer />);
+    expect(html).toContain(t("monitor.graph.currentHigh", { current: formatCores(2), extreme: formatCores(6) }));
+    expect(html).toContain(t("monitor.graph.currentLow", { current: "800 B", extreme: "400 B" }));
+  });
+
+  it("마지막 한 칸까지는 이전 측정값을 유지하고 보관 범위를 벗어날 때만 제거한다", () => {
+    const graph = new GraphCollector(4);
+    graph.push(sample(80));
+    graph.push({ ...sample(0), monotonic_ms: 4000 });
+    expect(graph.rings.cpuCores.toArray()).toEqual([8, null, null, 0]);
+    graph.push({ ...sample(20), monotonic_ms: 5000 });
+    expect(graph.rings.cpuCores.toArray()).toEqual([null, null, 0, 2]);
+    graph.push({ ...sample(30), monotonic_ms: 9000 });
+    expect(graph.rings.cpuCores.toArray()).toEqual([3]);
+  });
+
+  it("측정 시계가 처음부터 다시 시작하면 이전 시계의 표본을 섞지 않는다", () => {
+    const graph = new GraphCollector();
+    graph.push({ ...sample(80), monotonic_ms: 60000 });
+    graph.push(sample(20));
+    expect(graph.rings.cpuCores.toArray()).toEqual([2]);
+    for (const ring of Object.values(graph.rings)) expect(ring.length).toBe(1);
   });
 
   it("인터페이스·디스크가 바뀌면 이전 장치의 극값을 새 장치에 포함하지 않는다", () => {
@@ -212,6 +277,13 @@ describe("resource strip disk space low", () => {
     expect(chunk).toContain(t("monitor.strip.diskLowDetail", { floor: "2 GiB", free: "1.5 GiB" }));
     // 사용률도 함께 적힌다(기존 tooltip 뒤에 이어 붙는다).
     expect(chunk).toContain(t("monitor.strip.diskUtilization", { percent: 99.7 }));
+  });
+
+  it("부족 경고가 켜진 값을 반올림해 하한과 같은 2 GiB로 표시하지 않는다", () => {
+    const chunk = diskHtml(withDisk(2 * GiB - 32 * 1024 ** 2));
+    expect(chunk).toContain(t("monitor.strip.disk", { rw: "—", free: "&lt;2 GiB" }));
+    expect(chunk).toContain(t("monitor.strip.diskLowDetail", { floor: "2 GiB", free: "&lt;2 GiB" }));
+    expect(diskHtml(withDisk(2 * GiB))).toContain(t("monitor.strip.disk", { rw: "—", free: "2 GiB" }));
   });
 
   it("2 GiB 이상이면 붙이지 않는다 — 사용률이 80%를 넘더라도 강조는 기존 것뿐이다", () => {

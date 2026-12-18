@@ -3,7 +3,7 @@
  * 프로필 클릭 = 그 셸로 새 터미널, "기본으로 설정" = 저장된 기본 프로필.
  */
 
-import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useI18n } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { useSurfaceFocus } from "../../app/focusTerminal";
@@ -14,7 +14,7 @@ import { builtinProfiles, hostPlatform, profileDisplayLabel, resolveProfile, typ
 import { AUTO_CUSTOM_HOST_ID, automaticArchitecture, automaticCpuSlots, automaticGpu, automaticMemoryBytes, automaticJournalBytes, HostSelect, isAutoHostId } from "../hosts/HostSelect";
 import { placementHostInfo, placementShells, placementSnapshot, placementTransportStatus, type HostClientManager } from "../bridge/hostClients";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { architectureKey, assessHostsForShell, placementRequirementsSupported, type PlacementArchitecture, type PlacementCandidate, type PlacementReason, type PlacementRequirements } from "./hostPlacement";
+import { architectureKey, assessHostsForShell, placementRequirementsSupported, placementTransportReady, type PlacementArchitecture, type PlacementCandidate, type PlacementReason, type PlacementRequirements } from "./hostPlacement";
 import type { Snapshot } from "../../generated/Snapshot";
 
 export interface ShellPickerProps {
@@ -73,7 +73,18 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   });
   const focusedHost = useWorkbenchStore((state) =>
     state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId ?? "local" : "local");
-  const [builtin, setBuiltin] = useState<{ hostId: string; profiles: ShellProfile[] } | null>(null);
+  // 같은 ID를 다시 등록해도 셸 목록은 이전 연결에서 가져오지 않는다.
+  const remote = hostId !== "local" && !isAutoHostId(hostId);
+  const currentRegistration = () => remote && props.hosts?.hosts().some(host => host.host_id === hostId)
+    ? props.hosts.registrationToken?.(hostId) ?? props.hosts.get(hostId) : null;
+  const registration = useSyncExternalStore(
+    listener => remote && props.hosts ? props.hosts.subscribe(listener) : () => {},
+    currentRegistration,
+    () => null,
+  );
+  const remoteClient = registration && props.hosts ? props.hosts.get(hostId) : null;
+  const [builtin, setBuiltin] = useState<{ hostId: string; registration: typeof registration; profiles: ShellProfile[]; failed?: boolean } | null>(null);
+  const [shellRetry, setShellRetry] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -91,6 +102,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const configuredMemoryBytes = requirementsSupported ? props.placementRequirements?.memoryBytes : undefined;
   const configuredDiskBytes = requirementsSupported ? props.placementRequirements?.diskBytes : undefined;
   const placingRef = useRef(false);
+  const lastLaunch = useRef<{ viewId: string; profileId: string; hostId: string } | null>(null);
   const mounted = useRef(true);
   const updateCustom = (change: Partial<CustomResources>) => {
     placementGeneration.current += 1;
@@ -122,7 +134,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const defaultId = useShellProfileStore((s) => s.defaultProfileId);
   const custom = useShellProfileStore((s) => s.custom);
   const setDefault = useShellProfileStore((s) => s.setDefault);
-  const detected = builtin?.hostId === hostId ? builtin.profiles : null;
+  const detected = builtin?.hostId === hostId && builtin.registration === registration ? builtin.profiles : null;
   const profiles = [...(detected ?? []), ...(hostId === "local" ? custom : [])];
   const selected = detected === null
     ? hostId === "local" ? custom.find(profile => profile.id === defaultId) : null
@@ -139,24 +151,29 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   }, [focusedHost]);
 
   useEffect(() => {
+    if (remote && !remoteClient) {
+      setOpen(false);
+      setBuiltin(null);
+      return;
+    }
     let alive = true;
     const load = async () => {
       if (isAutoHostId(hostId)) return [];
       if (hostId === "local") return detectShellProfiles(props.platform);
-      const client = props.hosts?.get(hostId);
+      const client = remoteClient;
       if (!client?.hostInfo || !client.hostListShells) throw new Error("Host shell discovery unavailable");
       const [info, shells] = await Promise.all([placementHostInfo(client), placementShells(client)]);
       return builtinProfiles(hostPlatform(info.os), shells);
     };
     void load().then((profiles) => {
-      if (alive) setBuiltin({ hostId, profiles });
+      if (alive) setBuiltin({ hostId, registration, profiles });
     }).catch(() => {
-      if (alive) setBuiltin({ hostId, profiles: [] });
+      if (alive) setBuiltin({ hostId, registration, profiles: [], failed: true });
     });
     return () => {
       alive = false;
     };
-  }, [props.platform, props.hosts, hostId]);
+  }, [props.platform, remote, remoteClient, registration, hostId, shellRetry]);
 
   useEffect(() => {
     if (!open) return;
@@ -182,9 +199,33 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
     };
   }, [open]);
 
+  const openingEdge = useRef<"first" | "last" | null>(null);
+  // useSurfaceFocus가 열기 단추를 복귀 대상으로 기억한 뒤 목록으로 이동한다.
+  useEffect(() => {
+    if (!openingEdge.current) return;
+    if (!open || document.activeElement !== toggle.current) {
+      openingEdge.current = null;
+      return;
+    }
+    const items = menu.current?.querySelectorAll<HTMLButtonElement>(".shell-picker-start");
+    if (!items?.length && detected === null) return;
+    const edge = openingEdge.current;
+    openingEdge.current = null;
+    if (items?.length) items[edge === "first" ? 0 : items.length - 1].focus();
+  }, [open, detected, custom]);
+
   const navigateShells = (event: React.KeyboardEvent<HTMLElement>) => {
-    if (!menu.current || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
         event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (!open || (detected === null && !profiles.length)) {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      event.preventDefault();
+      event.stopPropagation();
+      openingEdge.current = event.key === "ArrowDown" ? "first" : "last";
+      setOpen(true);
+      return;
+    }
+    if (!menu.current) return;
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     // 방향키는 셸 사이를 이동하고 각 행의 기본값 설정 단추는 Tab으로 접근한다.
     const items = Array.from(menu.current.querySelectorAll<HTMLButtonElement>(".shell-picker-start"));
@@ -199,8 +240,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
     items[next].focus();
   };
 
-  const startWith = (profile: ShellProfile) => {
-    setOpen(false);
+  const launchProfile = (profile: ShellProfile) => {
     if (!requirementsSupported) {
       setPlacementNotice(t("hosts.autoUnavailable"));
       return;
@@ -224,6 +264,24 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
     props.onNewTerminal(shell, hostId);
   };
 
+  const startWith = (profile: ShellProfile) => {
+    setOpen(false);
+    // 재등록 직후 다시 렌더링되기 전에는 이전 셸 버튼도 클릭할 수 있다.
+    if (remote && (!registration || registration !== currentRegistration())) return;
+    // 새 창은 동기적으로 생기지만 세션 배정은 늦을 수 있다. 같은 요청의 반복만 막는다.
+    const before = useWorkbenchStore.getState();
+    const pane = before.focusedLeafId ? before.panes[before.focusedLeafId] : null;
+    const last = lastLaunch.current;
+    if (last && last.hostId === hostId && last.profileId === profile.id &&
+        pane?.viewId === last.viewId && pane.phase === "starting") return;
+    launchProfile(profile);
+    const after = useWorkbenchStore.getState();
+    const created = after.focusedLeafId ? after.panes[after.focusedLeafId] : null;
+    if (created && created.viewId !== pane?.viewId) {
+      lastLaunch.current = { viewId: created.viewId, profileId: profile.id, hostId };
+    }
+  };
+
   // 오류 설명이 DOM에 연결된 뒤 첫 오류 입력으로 초점을 옮긴다.
   usePrePaintEffect(() => {
     if (!invalidResource) return;
@@ -245,7 +303,14 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
     placingRef.current = true;
     const generation = placementGeneration.current;
     const configuredSupported = requirementsSupported;
-    const configured = configuredSupported ? { ...props.placementRequirements } : {};
+    // Use the validated values from this render, including non-enumerable fields.
+    const configured = {
+      architecture: configuredArchitecture,
+      cpuSlots: configuredCpuSlots,
+      requireGpu: configuredGpu,
+      memoryBytes: configuredMemoryBytes,
+      diskBytes: configuredDiskBytes,
+    };
     const selectedArchitecture = automaticArchitecture(hostId);
     const selectedCpuSlots = custom?.cpuSlots ?? automaticCpuSlots(hostId);
     const selectedGpu = custom?.requireGpu ?? automaticGpu(hostId);
@@ -259,17 +324,21 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
     setPlacementNotice(null);
     let failureMessage = t("hosts.reasonUnavailable");
     const excluded = new Set<string>();
+    // 재등록 뒤에도 클라이언트와 연결 세대가 같을 수 있다. 이번 배치에서는 처음 본 등록만 사용한다.
+    const registrations = new Map(manager.hosts().map(host => [host.host_id, manager.registrationToken?.(host.host_id)]));
+    const sameRegistration = (id: string) => id === "local" || registrations.get(id) === manager.registrationToken?.(id);
     const choose = async (): Promise<{ hostId: string; generation: number | null } | null> => {
       if (!configuredSupported) return null;
       const statuses = await manager.statuses();
       if (!active()) return null;
-      const connected = statuses.filter((status) => !excluded.has(status.hostId) && status.controlAlive && status.dataAlive && !status.daemonOutdated);
+      const connected = statuses.filter((status) => !excluded.has(status.hostId) && sameRegistration(status.hostId) &&
+        placementTransportReady(status));
       const snapshots = new Map<string, Snapshot>();
       const journalMounts = new Map<string, string | null>();
       const architectures = new Map<string, string | null>();
       const gpus = new Map<string, { total: number; available: number }>();
       const diskReservations = new Map<string, { mount: string; available_bytes: string }>();
-      const reservations = new Map<string, { reservation_bytes: string; cpu_slots: number }>();
+      const reservations = new Map<string, NonNullable<PlacementCandidate["reservationPlacement"]>>();
       let next = 0;
       const worker = async () => {
         while (active() && next < connected.length) {
@@ -294,6 +363,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       if (!active()) return null;
       const state = useWorkbenchStore.getState();
       const candidates: PlacementCandidate[] = statuses.flatMap((status) => {
+        if (!sameRegistration(status.hostId)) return [];
         const local = status.hostId === "local";
         const sample = local ? state.host : state.remoteHostSamples[status.hostId];
         const receivedAt = local ? state.localHostSampleReceivedAt : state.remoteHostSampleReceivedAt[status.hostId];
@@ -340,7 +410,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
                 return builtinProfiles(hostPlatform(info.os), shells);
               })();
           if (!active()) return;
-          if (manager.get(chosen) !== selectedClient) throw new Error("host client changed during discovery");
+          if (!sameRegistration(chosen) || manager.get(chosen) !== selectedClient) throw new Error("host client changed during discovery");
           profile = resolveProfile(profiles, chosen === "local" ? useShellProfileStore.getState().defaultProfileId : null);
         } catch {
           if (!active()) return;
@@ -357,7 +427,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
           if (selectedClient.transportStatus) {
             const transport = await placementTransportStatus(selectedClient);
             if (!active()) return;
-            if (selectedGeneration === null || transport.generation !== selectedGeneration || !transport.controlAlive || !transport.dataAlive || transport.daemonOutdated || manager.get(chosen) !== selectedClient) throw new Error("host transport changed before launch");
+            if (selectedGeneration === null || transport.generation !== selectedGeneration || !placementTransportReady(transport) || !sameRegistration(chosen) || manager.get(chosen) !== selectedClient) throw new Error("host transport changed before launch");
           }
         } catch {
           if (!active()) return;
@@ -367,8 +437,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         break;
       }
       if (!chosen || !profile || !selectedClient || !active()) return;
-      if (!active()) return;
-      if (manager.get(chosen) !== selectedClient) throw new Error("host client changed before launch");
+      if (!sameRegistration(chosen) || manager.get(chosen) !== selectedClient) throw new Error("host client changed before launch");
       const shell = { program: profile.program, argv: profile.argv, label: profileDisplayLabel(profile, t) };
       const architecture = architectureKey(requirements.architecture);
       let started: boolean | void;
@@ -421,7 +490,15 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         disabled={placing || (!isAutoHostId(hostId) && !selected)}
         aria-label={name}
         title={name}
-        onClick={() => isAutoHostId(hostId) ? void startAutomatically() : selected && startWith(selected)}
+        onKeyDown={event => {
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+        }}
+        onClick={event => {
+          if (event.detail > 1) return;
+          if (isAutoHostId(hostId)) return void startAutomatically();
+          if (!selected) return;
+          startWith(selected);
+        }}
       >
         {/* 좁은 창에서는 "새 터미널 · "을 감추고 "+ zsh"만 보인다(workbench.css .toolbar-label-full). */}
         {selected ? (
@@ -439,11 +516,14 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         type="button"
         tabIndex={0}
         className="primary shell-picker-toggle"
-        disabled={placing || isAutoHostId(hostId)}
+        disabled={placing || isAutoHostId(hostId) || (remote && !remoteClient)}
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label={t("terminal.choose")}
-        onKeyDown={navigateShells}
+        onKeyDown={event => {
+          if (event.key === "Enter" && event.repeat) event.preventDefault();
+          else navigateShells(event);
+        }}
         onClick={() => setOpen((v) => !v)}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 단추·벨과 같은 규칙) — 메뉴를
         // 열고 닫은 뒤에도 터미널이 입력을 그대로 받는다. 키보드로 여는 길은 그대로다.
@@ -457,7 +537,20 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         // Enter에 다른 셸이 뜨지 않게.
         <div ref={menu} className="shell-picker-menu" role="menu" aria-label={t("terminal.menu")} tabIndex={-1}
           onKeyDown={navigateShells}>
-          {profiles.length === 0 ? (
+          {detected === null && profiles.length === 0 ? (
+            <p role="status" className="shell-picker-empty">
+              {t(remote ? "terminal.shellListLoading" : "terminal.localShellListLoading")}
+            </p>
+          ) : remote && builtin?.failed ? (
+            <>
+              <p role="alert" className="shell-picker-empty">{t("terminal.shellListFailed")}</p>
+              <button type="button" role="menuitem" className="shell-picker-start" onClick={() => {
+                menu.current?.focus();
+                setBuiltin(null);
+                setShellRetry(n => n + 1);
+              }}>{t("terminal.retryShellList")}</button>
+            </>
+          ) : profiles.length === 0 ? (
             <p className="shell-picker-empty">{t("terminal.noneDetected")}</p>
           ) : (
             profiles.map((profile) => (

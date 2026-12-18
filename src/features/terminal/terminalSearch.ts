@@ -12,7 +12,7 @@ import type { ISearchOptions, ISearchResultChangeEvent, SearchAddon } from "@xte
 
 export interface SearchOutcome {
   found: boolean;
-  /** 지금 고른 일치가 몇 번째인가(1부터). 모르거나 강조 상한(1000개)을 넘으면 null. */
+  /** 지금 고른 일치가 몇 번째인가(1부터). 모르거나 강조 상한에 도달하면 null. */
   index: number | null;
   /** 일치 항목 수. 모르면 null. */
   count: number | null;
@@ -71,7 +71,10 @@ export function searchWithCount(
   try {
     const options = { decorations, caseSensitive: flags.caseSensitive, regex: flags.regex };
     const found = direction === "next" ? addon.findNext(query, options) : addon.findPrevious(query, options);
-    if (!found || !latest || latest.resultCount <= 0) return { found, index: null, count: null };
+    // SearchAddon은 기본 강조 상한에서 집계를 멈춰 정확히 1000개인지 그 이상인지 구분할 수 없다.
+    if (!found || !latest || latest.resultCount <= 0 || latest.resultCount >= 1000) {
+      return { found, index: null, count: null };
+    }
     return { found, index: latest.resultIndex >= 0 ? latest.resultIndex + 1 : null, count: latest.resultCount };
   } finally {
     subscription.dispose();
@@ -100,7 +103,7 @@ function covers(record: MissRecord, query: string, flags: SearchFlags): boolean 
  *
  * 못 찾은 검색어에 글자를 더 붙여도 없다: 앞선 검색어가 버퍼에 없으면 그것을 품은 검색어도 없다. 그래서 그
  * 훑기를 건너뛴다 — addon은 검색어가 바뀔 때마다 기록 전체를 두 번 훑는다(모든 일치, 다음 일치).
- * 터미널에 출력이 오면 더는 성립하지 않으므로 쓰기·크기 변경을 듣고 기록을 지운다. */
+ * 터미널에 출력이 오면 더는 성립하지 않으므로 쓰기·크기 변경을 듣고 기록과 감시를 지운다. */
 export function createTerminalSearch(getAddon: (terminal: unknown) => SearchPort | null, light: () => boolean) {
   let highlighted: SearchPort | null = null;
   const clear = (): void => {
@@ -111,15 +114,21 @@ export function createTerminalSearch(getAddon: (terminal: unknown) => SearchPort
   /** 감시는 못 찾은 터미널 하나에만 붙는다. 같은 터미널인지는 addon의 약한 참조로 가린다. */
   let watched: WeakRef<SearchPort> | null = null;
   let unwatch: (() => void) | null = null;
+  const forgetMiss = (): void => {
+    missed = null;
+    watched = null;
+    unwatch?.();
+    unwatch = null;
+  };
   const watch = (terminal: unknown, addon: SearchPort): void => {
     if (watched?.deref() === addon) return;
     unwatch?.();
+    unwatch = null;
     const source = terminal as {
       onWriteParsed?: (listener: () => void) => { dispose(): void };
       onResize?: (listener: () => void) => { dispose(): void };
     } | null;
-    const forget = (): void => { missed = null; };
-    const disposables = [source?.onWriteParsed?.(forget), source?.onResize?.(forget)]
+    const disposables = [source?.onWriteParsed?.(forgetMiss), source?.onResize?.(forgetMiss)]
       .filter((disposable): disposable is { dispose(): void } => Boolean(disposable));
     watched = new WeakRef(addon);
     unwatch = disposables.length ? () => disposables.forEach((disposable) => disposable.dispose()) : null;
@@ -149,10 +158,12 @@ export function createTerminalSearch(getAddon: (terminal: unknown) => SearchPort
       }
       const outcome = searchWithCount(addon, query, direction, searchDecorations(light()), flags);
       // 빈 검색어는 기록하지 않는다 — 모든 검색어의 접두사라서 다 없게 된다.
-      missed = !flags.regex && query && !outcome.found
-        ? { addon: new WeakRef(addon), term: flags.caseSensitive ? query : query.toLowerCase(), insensitive: !flags.caseSensitive }
-        : null;
-      if (missed) watch(terminal, addon);
+      if (!flags.regex && query && !outcome.found) {
+        missed = { addon: new WeakRef(addon), term: flags.caseSensitive ? query : query.toLowerCase(), insensitive: !flags.caseSensitive };
+        watch(terminal, addon);
+      } else {
+        forgetMiss();
+      }
       return outcome;
     },
     clear,

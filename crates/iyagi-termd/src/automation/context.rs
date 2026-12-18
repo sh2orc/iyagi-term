@@ -359,7 +359,7 @@ fn open(root: &std::path::Path, path: &str) -> Result<std::fs::File, RpcError> {
         || info.dwFileAttributes & 0x400 != 0
         || len == 0
         || len >= path_buf.len()
-        || std::path::PathBuf::from(std::ffi::OsString::from_wide(&path_buf[..len])) != full
+        || std::ffi::OsString::from_wide(&path_buf[..len]) != full
     {
         return Err(denied());
     }

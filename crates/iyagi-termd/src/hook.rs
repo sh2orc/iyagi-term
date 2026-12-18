@@ -330,10 +330,12 @@ impl Read for ReplyReader<'_> {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         let timeout = remaining.min(RPC_READ_TIMEOUT);
+        #[cfg(not(target_os = "macos"))]
+        self.stream.set_read_timeout(Some(timeout))?;
+        #[cfg(target_os = "macos")]
         if let Err(err) = self.stream.set_read_timeout(Some(timeout)) {
             // macOS may reject SO_RCVTIMEO after peer close even when the
             // complete reply is queued. Never fall back to an unbounded read.
-            #[cfg(target_os = "macos")]
             if err.raw_os_error() == Some(libc::EINVAL) {
                 return self.stream.read_buffered(buf);
             }

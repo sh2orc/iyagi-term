@@ -6,7 +6,9 @@
 //! same `<data_dir>/secrets/` directory; the on-disk format
 //! (`FORMAT`/per-slot context/`LIMIT`) is frozen so ciphertext written by an
 //! older app build still decrypts here.
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

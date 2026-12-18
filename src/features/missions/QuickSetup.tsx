@@ -1,4 +1,4 @@
-import { type Ref, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type Ref, useImperativeHandle, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { DaemonClient } from "../daemon/client";
 import type { Binding } from "../../generated/Binding";
 import type { BindingProbeResult } from "../../generated/BindingProbeResult";
@@ -6,7 +6,7 @@ import type { CompatibilityGrade } from "../../generated/CompatibilityGrade";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { Role } from "../../generated/Role";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
-import { runtimeNames } from "./labels";
+import { roleLabel, runtimeNames } from "./labels";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { useI18n, type MessageParams } from "../../i18n";
 import { registerCatalog } from "../../i18n/core";
@@ -80,7 +80,20 @@ type Message={key: string; params?: MessageParams} | {text: string} | {probeErro
   | {probeStatus: Exclude<BindingProbeResult["installation"], "verified">};
 interface ActionStatus { route: string; tone: Tone; message: Message }
 
+export type PrepareRoles = () => Promise<TeamTemplate["role_bindings"] | null>;
+interface MissionTeamProps {
+  template?: TeamTemplate | null;
+  requireReview: boolean;
+  disabled: boolean;
+  prepare: Ref<PrepareRoles | null>;
+  onReady: (ready: boolean) => void;
+  onHint?: (message: string | null) => void;
+  onSave?: (name: string) => Promise<void>;
+  saving?: boolean;
+}
+
 export interface QuickSetupProps {
+  missionTeam?: MissionTeamProps;
   client: DaemonClient;
   /** Embedded use (e.g. the new-mission dialog): cards only, no heading or intro. */
   compact?: boolean;
@@ -223,13 +236,58 @@ export function quickTeamShape(available: readonly Role[]): QuickTeamShape | nul
   return null;
 }
 
+// Reuse the same saved connection, consent and capability checks for both setup paths.
+async function probeRoute(client: DaemonClient, route: SetupRoute, model: string, experimentalVersion: string | null,
+  report: (tone: Tone, message: Message) => void, onBindingSaved?: (binding: Binding) => void) {
+  const {program,runtime}=route.detected,provider=route.provider;
+  const {bindings}=await client.bindingList();
+  const existing=bindings.find(b=>b.runtime===runtime && b.program===program && b.provider_id===provider && b.model_id===model
+    && b.auth_route==="subscription" && b.credential_ref===null && b.endpoint_ref===null && b.enabled);
+  // Consent is per connection, once (11 §3.4): a stored consent stands whatever version it
+  // names, so an updated CLI reuses the connection instead of asking again.
+  const consented=!!existing?.experimental_version;
+  let binding: Binding;
+  if (existing && (experimentalVersion===null || consented)) {
+    report("progress",{key:"missions.quickSetup.step.reuseBinding"});
+    binding=existing;
+  } else if (existing) {
+    // Same connection, first consent: record it.
+    report("progress",{key:"missions.quickSetup.step.saveBinding"});
+    binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:existing.revision,
+      binding:bindingForSave({...existing,experimental_version:experimentalVersion})})).binding;
+    onBindingSaved?.(binding);
+  } else {
+    report("progress",{key:"missions.quickSetup.step.saveBinding"});
+    binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:"0",binding:{
+      ...newBinding(runtime),label:`${route.label} · ${model}`,program,provider_id:provider,model_id:model,
+      auth_route:"subscription",credential_ref:null,endpoint_ref:null,enabled:true,experimental_version:experimentalVersion,
+    }})).binding;
+    onBindingSaved?.(binding);
+  }
+  report("progress",{key:"missions.quickSetup.step.probe"});
+  let probe: BindingProbeResult;
+  try {
+    probe=await client.bindingProbe({binding_id:binding.id});
+  } catch (probeError) {
+    report("error",{probeError});
+    return null;
+  }
+  // The probe stores its result (new revision) whether or not setup continues.
+  onBindingSaved?.(probe.binding);
+  if (probe.installation!=="verified") {
+    report("blocked",{probeStatus:probe.installation});
+    return null;
+  }
+  return probe;
+}
+
 /**
  * One-click team setup: detect installed CLIs, save (or reuse) one subscription
  * connection, probe it, and create (or reuse) a team only for roles whose automated
  * execution is verified — or, for an unverified CLI version, explicitly accepted as
  * experimental by the user. Nothing unverified is presented as ready.
  */
-export function QuickSetup({client, compact=false, settingId, headingRef, onTeamCreated, onBindingSaved, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
+export function QuickSetup({client, missionTeam, compact=false, settingId, headingRef, onTeamCreated, onBindingSaved, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
   const {t}=useI18n();
   const [runtimes,setRuntimes]=useState<DetectedRuntime[]>([]);
   const [loading,setLoading]=useState(true),[detectError,setDetectError]=useState<string|null>(null);
@@ -316,45 +374,10 @@ export function QuickSetup({client, compact=false, settingId, headingRef, onTeam
     const report=(tone: Tone, message: Message)=>{if (mounted.current) setStatus({route:route.key,tone,message});};
     inFlight.current=true;setBusy(route.key);
     try {
-      const program=detected.program,provider=route.provider;
-      const {bindings}=await client.bindingList();
-      const existing=bindings.find(b=>b.runtime===runtime && b.program===program && b.provider_id===provider && b.model_id===model
-        && b.auth_route==="subscription" && b.credential_ref===null && b.endpoint_ref===null && b.enabled);
-      // Consent is per connection, once (11 §3.4): a stored consent stands whatever version it
-      // names, so an updated CLI reuses the connection instead of asking again.
-      const consented=!!existing?.experimental_version;
-      let binding: Binding;
-      if (existing && (experimentalVersion===null || consented)) {
-        report("progress",{key:"missions.quickSetup.step.reuseBinding"});
-        binding=existing;
-      } else if (existing) {
-        // Same connection, first consent: record it.
-        report("progress",{key:"missions.quickSetup.step.saveBinding"});
-        binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:existing.revision,
-          binding:bindingForSave({...existing,experimental_version:experimentalVersion})})).binding;
+      const probe=await probeRoute(client,route,model,experimentalVersion,report,binding=>{
         if (mounted.current) onBindingSaved?.(binding);
-      } else {
-        report("progress",{key:"missions.quickSetup.step.saveBinding"});
-        binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:"0",binding:{
-          ...newBinding(runtime),label:`${route.label} · ${model}`,program,provider_id:provider,model_id:model,
-          auth_route:"subscription",credential_ref:null,endpoint_ref:null,enabled:true,experimental_version:experimentalVersion,
-        }})).binding;
-        if (mounted.current) onBindingSaved?.(binding);
-      }
-      report("progress",{key:"missions.quickSetup.step.probe"});
-      let probe: BindingProbeResult;
-      try {
-        probe=await client.bindingProbe({binding_id:binding.id});
-      } catch (probeError) {
-        report("error",{probeError});
-        return;
-      }
-      // The probe stores its result (new revision) whether or not setup continues.
-      if (mounted.current) onBindingSaved?.(probe.binding);
-      if (probe.installation!=="verified") {
-        report("blocked",{probeStatus:probe.installation});
-        return;
-      }
+      });
+      if (!probe) return;
       // `supported: true` counts whether it comes from evidence or from the experimental opt-in.
       const supported=teamRoles.filter(role=>bindingSupportsRole(probe.binding,role));
       let shape: QuickTeamShape | null;
@@ -426,25 +449,7 @@ export function QuickSetup({client, compact=false, settingId, headingRef, onTeam
   const showHint=noneFound || (!!onOpenSettings && !loading && detectError===null &&
     runtimes.some(runtime=>runtime.installation==="not_found"));
   const redetect=t("missions.quickSetup.redetect");
-  return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
-    {compact?null:<>
-      <h3 ref={headingRef} tabIndex={-1}>{t("missions.quickSetup.title")}</h3>
-      <p className="muted">{t("missions.quickSetup.intro")}</p>
-    </>}
-    <div className="mission-quick-setup-toolbar">
-      {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
-      {showHint && <span id={detectHintId} role="status" className="muted">
-        {noneFound && t("missions.quickSetup.noneFound",{action:redetect})}
-        {onOpenSettings && (noneFound ? " " : "") + t("missions.quickSetup.manualPath", { section: t("missions.settings.advanced") })}
-      </span>}
-      <button type="button" aria-describedby={showHint || detectError!==null ? detectHintId : undefined} disabled={loading || busy!==null}
-        onClick={()=>{rememberFocus();readKeys();void detect();}}>{redetect}</button>
-      {showHint && onOpenSettings && <button type="button" disabled={busy!==null} aria-describedby={detectHintId} onClick={onOpenSettings}>
-        {t(compact ? "missions.create.openSettings" : "missions.settings.advanced")}
-      </button>}
-    </div>
-    {detectError!==null?<p id={detectHintId} role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError,action:redetect})}</p>:null}
-    {routes.length>0?<div className="mission-quick-setup-cards">
+  const cards=routes.length>0?<div className="mission-quick-setup-cards">
       {routes.map(route=><RuntimeCard key={route.key} route={route} compact={compact} storedKey={route.keyStore ? keys[route.keyStore] : null}
         onOpenCodeSetup={onOpenCodeSetup}
         // A new model drops this card's last outcome: it described the previous model's attempt.
@@ -454,10 +459,293 @@ export function QuickSetup({client, compact=false, settingId, headingRef, onTeam
         }}
         consented={!!route.detected.version && consents[route.key]===route.detected.version}
         onConsent={accepted=>setConsents(previous=>({...previous,[route.key]:accepted && route.detected.version ? route.detected.version : undefined}))}
-        busy={busy!==null || loading} running={busy===route.key} onCreate={()=>{rememberFocus();void createTeam(route);}}
+        busy={busy!==null || loading || !!missionTeam?.disabled} running={busy===route.key} onCreate={()=>{rememberFocus();void createTeam(route);}}
         status={status?.route===route.key ? {tone:status.tone,text:render(status.message)} : null}/>)}
-    </div>:null}
+    </div>:null;
+  return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
+    {compact?null:<>
+      <h3 ref={headingRef} tabIndex={-1}>{t("missions.quickSetup.title")}</h3>
+      <p className="muted">{t("missions.quickSetup.intro")}</p>
+    </>}
+    {missionTeam && <MissionTeamPicker {...missionTeam} client={client} routes={routes} keys={keys}
+      checking={loading || busy!==null} runtimes={runtimes} />}
+    <div className="mission-quick-setup-toolbar">
+      {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
+      {showHint && <span id={detectHintId} role="status" className="muted">
+        {noneFound && t("missions.quickSetup.noneFound",{action:redetect})}
+        {onOpenSettings && (noneFound ? " " : "") + t("missions.quickSetup.manualPath", { section: t("missions.settings.advanced") })}
+      </span>}
+      <button type="button" aria-describedby={showHint || detectError!==null ? detectHintId : undefined} disabled={loading || busy!==null || missionTeam?.disabled}
+        onClick={()=>{rememberFocus();readKeys();void detect();}}>{redetect}</button>
+      {showHint && onOpenSettings && <button type="button" disabled={busy!==null} aria-describedby={detectHintId} onClick={onOpenSettings}>
+        {t(compact ? "missions.create.openSettings" : "missions.settings.advanced")}
+      </button>}
+    </div>
+    {detectError!==null?<p id={detectHintId} role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError,action:redetect})}</p>:null}
+    {missionTeam && cards ? <details className="mission-team-single">
+      <summary>{t("missions.teamPicker.single")}</summary>
+      {cards}
+    </details> : cards}
   </section>;
+}
+
+type TeamOption = {
+  id: string;
+  runtime: Binding["runtime"];
+  label: string;
+  roles: Role[];
+  automatic: boolean;
+  source: { saved: Binding } | { route: SetupRoute; model: string; consent: string | null };
+};
+
+function MissionTeamPicker({ client, routes, keys, runtimes, template, requireReview, disabled, checking, prepare, onReady, onHint, onSave, saving }:
+  MissionTeamProps & { client: DaemonClient; routes: SetupRoute[]; keys: Record<KeyStore, boolean | null>;
+    runtimes: DetectedRuntime[]; checking: boolean }) {
+  const { t } = useI18n();
+  const [saved, setSaved] = useState<Binding[]>([]);
+  const [catalogError, setCatalogError] = useState(false);
+  const [teamName, setTeamName] = useState("");
+  const saveButton = useRef<HTMLButtonElement>(null);
+  const [picks, setPicks] = useState<Partial<Record<Role, string>>>({});
+  const [previous, setPrevious] = useState<typeof picks | null>(null);
+  const [consent, setConsent] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let alive = true;
+    if (!checking) void client.bindingList().then(result => {
+      if (alive) { setSaved(result.bindings); setCatalogError(false); }
+    }, () => {
+      if (alive) { setSaved([]); setCatalogError(true); }
+    });
+    return () => { alive = false; };
+  }, [client, runtimes, checking]);
+
+  const choices: TeamOption[] = [];
+  for (const route of routes) {
+    const cli = route.detected;
+    const grade = routeGrade(route);
+    if (cli.installation !== "verified" || !cli.program || cli.runtime === "opencode" || grade === "not_installed"
+      || (route.keyStore && keys[route.keyStore] === false)) continue;
+    const experimental = isUnverifiedGrade(grade);
+    if (experimental && !cli.version) continue;
+    // Locally verified CLIs can have no shipped roles. The probe below checks actual role support.
+    const roles = experimental ? experimentalRoles(cli) : grade === "verified_locally" ? teamRoles : cli.verified_roles;
+    for (const model of routeModelChoices(route)) {
+      choices.push({
+        id: JSON.stringify([route.key, cli.program, route.provider, model]), runtime: cli.runtime, roles,
+        label: `${route.label} · ${model}`, automatic: roles.length > 0 && !route.keyStore && cli.login !== "not_found",
+        source: { route, model, consent: experimental ? cli.version : null },
+      });
+    }
+  }
+  for (const binding of saved) {
+    const roles = teamRoles.filter(role => bindingSupportsRole(binding, role));
+    if (roles.length) choices.push({
+      id: binding.id, runtime: binding.runtime, roles, automatic: false,
+      label: [...new Set([runtimeNames[binding.runtime], binding.label, binding.model_id])].join(" · "),
+      source: { saved: binding },
+    });
+  }
+  const roles = teamRoles.filter(role => requireReview || role !== "reviewer");
+  const available = (role: Role) => choices.filter(option => option.roles.includes(role));
+  const assignments = roles.map(role => ({ role, choice: available(role).find(option => option.id === picks[role]) }));
+  const selected = [...new Set(assignments.flatMap(({ choice }) => choice ? [choice] : []))];
+  const risks = selected.filter(({ source }) => "consent" in source && source.consent);
+  const signature = JSON.stringify(risks.map(({ id, source }) => [id, "consent" in source && source.consent]));
+  const complete = assignments.every(({ role, choice }) => choice || (role === "integrator" && !picks[role]));
+  const ready = complete && !checking && (!risks.length || consent === signature);
+  useEffect(() => {
+    onReady(ready);
+    return () => onReady(false);
+  }, [ready, onReady]);
+  const hint = checking ? t("missions.create.submitReason.checking")
+    : !choices.some(option => option.roles.length) ? t("missions.teamPicker.unavailable")
+    : complete && !ready ? t("missions.teamPicker.consent")
+    : selected.length && !complete ? t("missions.teamPicker.missing", {
+      roles: assignments.filter(({ choice, role }) => !choice && (role !== "integrator" || picks[role]))
+        .map(({ role }) => roleLabel(t, role)).join(", "),
+    }) : null;
+  useEffect(() => {
+    onHint?.(hint);
+    return () => onHint?.(null);
+  }, [hint, onHint]);
+  // Copy, fill, reset and undo can remove the focused button. Keep keyboard users in the editor.
+  const editor = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
+  useEffect(() => {
+    const restore = restoreFocus.current;
+    restoreFocus.current = false;
+    if (!restore || document.activeElement !== document.body || !editor.current) return;
+    const selects = [...editor.current.querySelectorAll("select")];
+    const next = selects.find(select => !select.value && select.required)
+      ?? editor.current.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? selects[0];
+    next?.focus();
+  }, [picks]);
+  const update = (next: typeof picks, undo = false) => {
+    restoreFocus.current = !!editor.current?.contains(document.activeElement);
+    setPrevious(undo ? null : picks);
+    setPicks(next);
+    setConsent("");
+    setError("");
+  };
+  const templatePicks: typeof picks = {};
+  for (const entry of template?.role_bindings ?? []) {
+    if (roles.includes(entry.role) && available(entry.role).some(option => option.id === entry.primary_binding_id)) {
+      templatePicks[entry.role] = entry.primary_binding_id;
+    }
+  }
+  // Assign the most constrained roles first. Many models from one CLI still count as one choice.
+  const defaults = new Map(roles.map(role => {
+    const byCli = new Map<Binding["runtime"], TeamOption>();
+    for (const option of available(role)) {
+      if (option.automatic && !byCli.has(option.runtime)) byCli.set(option.runtime, option);
+    }
+    return [role, [...byCli.values()]] as const;
+  }));
+  const unassigned = [...defaults].filter(([role, options]) => !picks[role] && options.length);
+  const canFill = unassigned.length > 0;
+  const hasPicks = roles.some(role => picks[role]);
+  const distribution = new Map<Binding["runtime"], number>();
+  for (const { choice } of assignments) {
+    if (choice) distribution.set(choice.runtime, (distribution.get(choice.runtime) ?? 0) + 1);
+  }
+  const distribute = () => {
+    const next = { ...picks };
+    const load = new Map(distribution);
+    for (const [role, candidates] of unassigned.sort((a, b) => a[1].length - b[1].length)) {
+      const pick = candidates.reduce((best, option) =>
+        (load.get(option.runtime) ?? 0) < (load.get(best.runtime) ?? 0) ? option : best);
+      next[role] = pick.id;
+      load.set(pick.runtime, (load.get(pick.runtime) ?? 0) + 1);
+    }
+    update(next);
+  };
+
+  // Only the mission owns this mapping. A shared model is checked once, then checked for every assigned role.
+  useImperativeHandle(prepare, () => !ready ? null : async () => {
+    setError("");
+    const resolved = new Map<TeamOption, Binding>();
+    const latest = selected.some(({ source }) => "saved" in source) ? (await client.bindingList()).bindings : [];
+    const result: TeamTemplate["role_bindings"] = [];
+    for (const { role, choice } of assignments) {
+      if (!choice) continue;
+      let binding = resolved.get(choice);
+      let failure = "";
+      if (!binding) {
+        const source = choice.source;
+        if ("saved" in source) {
+          binding = latest.find(item => item.id === source.saved.id && item.revision === source.saved.revision);
+        } else {
+          const probe = await probeRoute(client, source.route, source.model, source.consent, (_tone, message) => {
+            if ("probeError" in message) failure = missionError(t, message.probeError).message;
+            if ("probeStatus" in message) failure = t(`missions.settings.probeStatus.${message.probeStatus}`);
+          });
+          binding = probe?.binding;
+        }
+      }
+      if (!binding || !bindingSupportsRole(binding, role)) {
+        setError([t("missions.teamPicker.failed", { role: roleLabel(t, role), model: choice.label }), failure].filter(Boolean).join(" "));
+        return null;
+      }
+      resolved.set(choice, binding);
+      result.push({ role, primary_binding_id: binding.id, fallback_binding_ids: [] });
+    }
+    return result;
+  });
+
+  const locked = disabled || checking;
+  const save = async () => {
+    if (!onSave || locked || !ready || !teamName.trim()) return;
+    setError("");
+    try {
+      await onSave(teamName.trim());
+    } catch (cause) {
+      setError(t("missions.teamPicker.saveFailed", { reason: missionError(t, cause).message }));
+    }
+  };
+  useEffect(() => {
+    if (error && !locked && document.activeElement === document.body) saveButton.current?.focus();
+  }, [error, locked]);
+  return <div ref={editor} className="mission-role-picker" data-testid="mission-role-picker">
+    <div className="mission-role-picker-head">
+      <strong>{t("missions.teamPicker.title")}</strong>
+      {(canFill || !hasPicks) && <button type="button" data-testid="assign-clis" disabled={locked || !canFill}
+        onClick={distribute}>{t(hasPicks ? "missions.teamPicker.fill" : "missions.teamPicker.auto")}</button>}
+      {!canFill && complete && <span>✓ {t("missions.teamPicker.assigned")}</span>}
+    </div>
+    {template && !hasPicks && Object.keys(templatePicks).length > 0 &&
+      <button type="button" className="mission-role-copy" disabled={locked} onClick={() => update(templatePicks)}>
+        {t("missions.teamPicker.copy", { team: template.label })}
+      </button>}
+    {(hasPicks || previous) && <div className="mission-role-mix">
+      {[...distribution].map(([runtime, count]) =>
+        <span key={runtime} data-cli={runtime}>{runtimeNames[runtime]} <b>× {count}</b></span>)}
+      {hasPicks && <button type="button" className="link" disabled={locked} onClick={() => update({})}>
+        {t("missions.teamPicker.clear")}
+      </button>}
+      {previous && <button type="button" className="link" disabled={locked} onClick={() => update(previous, true)}>
+        {t("missions.teamPicker.undo")}
+      </button>}
+    </div>}
+    {roles.map(role => {
+      const options = available(role);
+      const current = options.find(option => option.id === picks[role]);
+      const shortcuts = defaults.get(role) ?? [];
+      return <div className="mission-role-line" key={role} data-cli={current?.runtime}>
+        <span>{roleLabel(t, role)}</span>
+        {shortcuts.length > 1 && <div className="mission-role-shortcuts" role="group" aria-label={roleLabel(t, role)}>
+          {shortcuts.map(option => {
+            const { runtime } = option;
+            const active = current?.runtime === runtime;
+            return <button type="button" key={runtime} disabled={locked} data-cli={runtime}
+              aria-pressed={active} title={active && current ? current.label : option.label}
+              onClick={() => { if (!active) update({ ...picks, [role]: option.id }); }}>
+              {runtimeNames[runtime]}
+            </button>;
+          })}
+        </div>}
+        <select required={role !== "integrator"} aria-label={roleLabel(t, role)} data-testid={`assign-${role}`} disabled={locked}
+          value={picks[role] ?? ""} onChange={event => update({ ...picks, [role]: event.target.value })}>
+          {!current && picks[role] && <option value={picks[role]} disabled>{t("missions.office.modelUnknown")}</option>}
+          <option value="">{t(role === "integrator" ? "missions.create.optional" : "missions.settings.selectModel")}</option>
+          {options.filter(option => "route" in option.source).map(option =>
+            <option key={option.id} value={option.id}>{option.label}</option>)}
+          {options.some(option => "saved" in option.source) && <optgroup label={t("missions.settings.savedConnections")}>
+            {options.filter(option => "saved" in option.source).map(option =>
+              <option key={option.id} value={option.id}>{option.label}</option>)}
+          </optgroup>}
+        </select>
+      </div>;
+    })}
+    {!hint && <p className="muted" role="status">{selected.length
+      ? t("missions.teamPicker.summary")
+      : t("missions.teamPicker.hint")}</p>}
+    {risks.length > 0 && <div className="mission-quick-setup-experimental">
+      <label><input type="checkbox" checked={consent === signature} disabled={locked}
+        onChange={event => setConsent(event.target.checked ? signature : "")} />
+        {t("missions.quickSetup.experimental.use")}</label>
+      <p>{t("missions.settings.teamExperimentalRisk", { models: risks.map(option => option.label).join(", ") })}</p>
+    </div>}
+    {hint && !checking && <p role="status">{hint}</p>}
+    {onSave && <details className="mission-role-save">
+      <summary>{t("missions.teamPicker.saveAs")}</summary>
+      <p className="muted">{t("missions.teamPicker.saveHint")}</p>
+      <div>
+        <input type="text" data-testid="role-team-name" value={teamName} disabled={locked}
+          aria-label={t("missions.settings.teamName")} placeholder={t("missions.settings.teamName")}
+          onChange={event => { setTeamName(event.target.value); setError(""); }}
+          onKeyDown={event => {
+            if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            event.preventDefault();
+            void save();
+          }} />
+        <button type="button" ref={saveButton} data-testid="role-team-save" disabled={locked || !ready || !teamName.trim()}
+          onClick={() => void save()}>{t(saving ? "missions.teamPicker.saving" : "missions.settings.saveTeam")}</button>
+      </div>
+    </details>}
+    {catalogError && <p role="alert">{t("missions.office.catalogError")}</p>}
+    {error && <p role="alert" className="mission-area-error">{error}</p>}
+  </div>;
 }
 
 const gradeBadge: Record<CompatibilityGrade, {key: string; tone: "is-verified" | "is-partial" | "is-blocked"}>={

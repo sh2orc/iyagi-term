@@ -5,6 +5,20 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.43 — 2026-12-18
+
+- Assign different AI CLIs to planning, implementation, review and conflict resolution in **New AI mission**. Start directly or save your choices as a reusable team.
+- Choose **Distribute CLIs** to set up roles automatically. **Fill empty roles** keeps your manual selections. You can undo the last change.
+- Missions now open in **Team monitor**. Select a role to see its model, tasks and dependencies. **Check first** brings pending decisions and requests for input together.
+- The **Start task** button now shows why it is disabled and links screen readers to the affected roles.
+
+On Linux, some mission controls or keyboard focus indicators can still fall outside small windows.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  32,071,354 bytes
+- SHA-256  `b449854cbe6a8f0e7081af700065cb731407740f1a31f815a57321f10a9a6fd6`
+
 ## 0.1.42 — 2026-12-18
 
 - Improved terminal and automation workflows, including feedback after reopening the automation screen.

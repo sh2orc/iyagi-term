@@ -15,6 +15,7 @@ import { BoardTaskActions } from "./RunDetail";
 import { CliProcesses, ProcessStatus } from "./CliProcesses";
 import { LIVE_RUN_STATES, selectLiveRunCount, selectPrimaryRun, selectTaskList } from "./selectors";
 import { useMissionStore, type MissionStoreState } from "./store";
+import { MissionCrew, type CrewTask } from "./MissionCrew";
 import { laneFor, lanes, type Lane } from "./orchestrationLanes";
 import { openMissionFleet } from "./entryPoints";
 import { openNewMissionFrom } from "./followUp";
@@ -98,31 +99,43 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ope
     }
     return { byId, children };
   }, [tasks]);
-  const graph = useMemo(() => {
-    const matches = (text: string) => text.normalize("NFC").toLowerCase().includes(needle);
-    const missionMatches = !needle || matches(mission.title) || matches(mission.repository_path);
+  // Search narrows the card lanes. Crew status and outstanding requests cover the whole mission.
+  const overview = useMemo(() => {
     const pending = new Map<string, string>();
-    for (const decision of decisions) {
-      for (const key of decision.affected_task_ids) if (!pending.has(key)) pending.set(key, decision.id);
+    // A blocking request takes priority when multiple decisions concern the same task.
+    for (const blocking of [true, false]) {
+      for (const decision of decisions) {
+        if (decision.blocking !== blocking) continue;
+        for (const key of decision.affected_task_ids) if (!pending.has(key)) pending.set(key, decision.id);
+      }
     }
-    const groups: Record<Lane, Task[]> = { attention: [], running: [], waiting: [], finished: [] };
+    const work: CrewTask[] = [];
     const counts = { waiting: 0, done: 0, failed: 0, blocked: 0 };
     for (const [index, task] of tasks.entries()) {
       const lane = statuses[index] === "missions.runState.stopping" && !pending.has(task.id)
         ? "running" : laneFor(task, pending.has(task.id));
+      work.push({ task, lane, status: statuses[index], decision: pending.get(task.id) });
       if (lane === "waiting") counts.waiting++;
       if (task.state === "succeeded") counts.done++;
       if (task.state === "failed") counts.failed++;
       if (task.state === "blocked") counts.blocked++;
+    }
+    return { pending, counts, work };
+  }, [tasks, decisions, statuses]);
+  const graph = useMemo(() => {
+    const matches = (text: string) => text.normalize("NFC").toLowerCase().includes(needle);
+    const missionMatches = !needle || matches(mission.title) || matches(mission.repository_path);
+    const groups: Record<Lane, Task[]> = { attention: [], running: [], waiting: [], finished: [] };
+    for (const { task, lane, status } of overview.work) {
       const visible = filter === "missions.board.hideCompleted"
         ? task.state !== "succeeded"
-        : filter === "all" || statuses[index] === filter;
+        : filter === "all" || status === filter;
       if (visible && (missionMatches || matches(task.title))) {
         groups[lane].push(task);
       }
     }
-    return { ...dependencies, pending, groups, counts };
-  }, [dependencies, tasks, decisions, filter, statuses, needle, mission.title, mission.repository_path]);
+    return { ...dependencies, ...overview, groups };
+  }, [dependencies, overview, filter, needle, mission.title, mission.repository_path]);
   const visibleLanes = lanes.filter(lane => (filter === "all" && !needle) || graph.groups[lane].length > 0);
   // 마지막 카드의 상태가 바뀌어도 선택한 필터와 빈 결과 안내를 유지한다.
   const options = [...new Set<BoardFilter>(["all", "missions.board.hideCompleted", ...statuses, filter])];
@@ -135,7 +148,15 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ope
     else if (managedId) heading.current?.focus();
   }, [managedId, currentId]);
 
+  const manage = (taskId: string, trigger: HTMLButtonElement) => {
+    processTrigger.current = trigger;
+    if (managedId === taskId) heading.current?.focus();
+    else setManagedId(taskId);
+  };
+
   return <section className="orchestration-board" aria-label={t("missions.workspace.board")}>
+    <MissionCrew mission={mission} work={graph.work} decisions={decisions} disconnected={disconnected}
+      manage={active ? manage : undefined} done={graph.counts.done} focusTask={focusTask} openDecision={openDecision} open={open} successors={graph.children} />
     <div className="orchestration-summary" role="status" aria-atomic="true">
       <button type="button" onClick={openMissionFleet}>{t("missions.fleet.title")}</button>
       <button type="button" onClick={() => useWorkbenchStore.getState().openModal({ kind: "ai-office", missionId: mission.id })}>
@@ -164,11 +185,7 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ope
     </div>
     <SequentialQueue missionId={mission.id} />
     <CliProcesses missionId={mission.id} tasks={graph.byId} active={active} disconnected={disconnected}
-      open={open} manage={(taskId, trigger) => {
-        processTrigger.current = trigger;
-        if (managedId === taskId) heading.current?.focus();
-        else setManagedId(taskId);
-      }} />
+      open={open} manage={manage} />
     {managed && <section className="orchestration-card" aria-labelledby={id + "-task"}>
       <div className="orchestration-summary">
         <h3 ref={heading} id={id + "-task"} tabIndex={-1}>{t("missions.board.manage")} · {managed.title}</h3>

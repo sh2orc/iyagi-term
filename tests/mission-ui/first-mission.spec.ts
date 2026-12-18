@@ -84,7 +84,7 @@ test("팀이 없는 첫 실행에서 작성 화면의 빠른 설정으로 팀을
   const goal = form.getByTestId("create-goal");
   const submit = form.getByTestId("create-submit");
   await goal.fill("첫 작업으로 검색 결과를 정렬해 주세요.");
-  await expect(form.getByTestId("create-submit-reason")).toHaveText("먼저 팀을 만드세요.");
+  await expect(form.getByTestId("create-submit-reason")).toHaveText("CLI 자동 배치 또는 역할별 선택을 완료하세요.");
   await expect(submit).toBeDisabled();
   const location = form.getByTestId("create-location");
   if (!await location.evaluate(el => (el as HTMLDetailsElement).open)) await location.locator("summary").press("Enter");
@@ -93,6 +93,7 @@ test("팀이 없는 첫 실행에서 작성 화면의 빠른 설정으로 팀을
   await expect(form.getByTestId("create-repo-status")).toContainText("/repo");
 
   const quick = form.getByTestId("create-quick-setup");
+  await quick.locator(".mission-team-single > summary").press("Enter");
   const create = quick.locator("[data-runtime=codex]").getByRole("button", { name: "이 모델로 팀 만들기" });
   await expect(create).toBeEnabled();
   await create.press("Enter");
@@ -130,10 +131,14 @@ test("뒤로 가기와 새로고침 후 입력을 복원하고 생성한 작업�
     await expect(field("quick-setup")).toBeVisible();
   }
   await field("plan-auto").check();
-  await field("quick-setup").locator("[data-runtime=codex]").getByRole("button", { name: "이 모델로 팀 만들기" }).press("Enter");
+  await page.getByTestId("assign-clis").press("Enter");
+  await expect(page.getByTestId("assign-lead").locator("option:checked")).toContainText("Codex");
+  await expect(page.getByTestId("assign-builder").locator("option:checked")).toContainText("Claude Code");
   await expect(field("submit")).toBeEnabled();
   await field("submit").press("Enter");
   await expect(page.getByTestId("mission-page")).toBeVisible();
+  await expect(page.locator(".mission-crew")).toBeVisible();
+  await expect(page.getByTestId("toggle-board")).toHaveAttribute("aria-pressed", "true");
   await page.reload();
   await page.getByTestId("new-mission-button").press("Enter");
   await expect(field("goal")).toHaveValue("");

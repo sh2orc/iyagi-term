@@ -19,7 +19,7 @@ import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
-import { QuickSetup } from "./QuickSetup";
+import { QuickSetup, type PrepareRoles } from "./QuickSetup";
 import { click, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue, type RenderHandle } from "./testSupport";
 
 beforeEach(() => {
@@ -1104,4 +1104,157 @@ it("MiniMax 카드는 지원하는 데몬에서만 나오고, 제 키가 있을 
     expect(stub.bindingSave.mock.calls[0][0].binding).toMatchObject({ runtime: "claude", program, provider_id: "minimax-m-plan", model_id: "MiniMax-M4[1m]",
       auth_route: "subscription", credential_ref: null, endpoint_ref: null, experimental_version: "2.1.277" });
   } finally { removeBridge(); handle.unmount(); }
+});
+
+it("자동 배치에서 로컬 검증 CLI를 포함하고 팀 저장 없이 역할별 연결을 한 번씩 확인한다", async () => {
+  const { client, stub } = stubClient({ runtimes: [
+    detected({ runtime: "codex", configured_model_id: "gpt-5.5", verified_roles: allRoles }),
+    detected({ runtime: "claude", configured_model_id: "sonnet", grade: "verified_locally" }),
+  ] });
+  const prepare: { current: PrepareRoles | null } = { current: null };
+  const onReady = vi.fn();
+  const handle = renderUi(<QuickSetup client={client} compact
+    missionTeam={{ requireReview: true, disabled: false, prepare, onReady }} />);
+  try {
+    await flushAsync();
+    expect(prepare.current).toBeNull();
+    click(handle.container.querySelector("[data-testid=assign-clis]"));
+    expect(onReady).toHaveBeenLastCalledWith(true);
+    expect(stub.bindingSave).not.toHaveBeenCalled();
+    let assignments: TeamTemplate["role_bindings"] | null | undefined;
+    await act(async () => { assignments = await prepare.current?.(); });
+    expect(stub.bindingProbe).toHaveBeenCalledTimes(2);
+    expect(stub.templateSave).not.toHaveBeenCalled();
+    const ids = stub.bindingSave.mock.calls.map(([params]) => params.binding.id);
+    expect(stub.bindingSave.mock.calls.map(([params]) => params.binding.runtime)).toEqual(["codex", "claude"]);
+    expect(assignments).toEqual(allRoles.map((role, index) => ({
+      role, primary_binding_id: ids[index % 2], fallback_binding_ids: [],
+    })));
+    setValue(handle.container.querySelector<HTMLSelectElement>("[data-testid=assign-builder]")!, "");
+    expect(prepare.current).toBeNull();
+  } finally { handle.unmount(); }
+});
+
+it("실험적 CLI는 동의 전 실행을 막고, 리뷰 생략 시 리뷰어를 배정하지 않는다", async () => {
+  const { client, stub } = stubClient({ runtimes: [
+    detected({ runtime: "codex", configured_model_id: "gpt-5.5", grade: "unverified", experimental_roles: allRoles }),
+  ] });
+  const prepare: { current: PrepareRoles | null } = { current: null };
+  const handle = renderUi(<QuickSetup client={client} compact
+    missionTeam={{ requireReview: false, disabled: false, prepare, onReady: vi.fn() }} />);
+  try {
+    await flushAsync();
+    click(handle.container.querySelector("[data-testid=assign-clis]"));
+    expect(prepare.current).toBeNull();
+    expect(handle.container.querySelector("[data-testid=assign-reviewer]")).toBeNull();
+    click(handle.container.querySelector(".mission-role-picker input[type=checkbox]"));
+    await act(async () => {
+      expect((await prepare.current?.())?.map(entry => entry.role)).toEqual(["lead", "builder", "integrator"]);
+    });
+    expect(stub.bindingSave.mock.calls[0][0].binding.experimental_version).toBe("0.154.0");
+  } finally { handle.unmount(); }
+});
+
+it("직접 고른 CLI는 유지하고 남은 역할만 배치한 뒤 이전 구성으로 돌아갈 수 있다", async () => {
+  const { client, stub } = stubClient({ runtimes: [
+    detected({ runtime: "codex", configured_model_id: "gpt-5.5", verified_roles: allRoles }),
+    detected({ runtime: "claude", configured_model_id: "sonnet", grade: "verified_locally" }),
+  ] });
+  const prepare: { current: PrepareRoles | null } = { current: null };
+  const handle = renderUi(<QuickSetup client={client} compact
+    missionTeam={{ requireReview: true, disabled: false, prepare, onReady: vi.fn() }} />);
+  try {
+    await flushAsync();
+    const select = (role: string) => handle.container.querySelector<HTMLSelectElement>(`[data-testid="assign-${role}"]`)!;
+    const lead = select("lead");
+    click(lead.parentElement!.querySelector('button[data-cli="claude"]'));
+    const picked = lead.value;
+    expect(lead.selectedOptions[0].textContent).toContain("Claude Code");
+    click(button(handle.container, "missions.teamPicker.fill"));
+    expect(lead.value).toBe(picked);
+    expect(select("builder").selectedOptions[0].textContent).toContain("Codex");
+    expect(prepare.current).not.toBeNull();
+    click(button(handle.container, "missions.teamPicker.undo"));
+    expect(select("builder").value).toBe("");
+    expect(lead.value).toBe(picked);
+    expect(prepare.current).toBeNull();
+    expect(stub.bindingSave).not.toHaveBeenCalled();
+    expect(stub.bindingProbe).not.toHaveBeenCalled();
+  } finally { handle.unmount(); }
+});
+
+it("저장된 팀에서 지원하는 역할만 복사하고 원본 팀을 변경하지 않는다", async () => {
+  const saved = withVerifiedCapabilities({ ...newBinding("opencode"), enabled: true, model_id: "custom" });
+  const template: TeamTemplate = {
+    id: "original", revision: "2", label: "기본 팀", repository_id: null, policy: missionPolicy([saved.id]),
+    role_bindings: allRoles.map(role => ({
+      role, primary_binding_id: role === "builder" ? "missing" : saved.id, fallback_binding_ids: [],
+    })),
+  };
+  const { client, stub } = stubClient({ bindings: [saved], runtimes: [
+    detected({ runtime: "codex", configured_model_id: "gpt-5.5", verified_roles: allRoles }),
+  ] });
+  const prepare: { current: PrepareRoles | null } = { current: null };
+  const handle = renderUi(<QuickSetup client={client} compact
+    missionTeam={{ template, requireReview: true, disabled: false, prepare, onReady: vi.fn() }} />);
+  try {
+    await flushAsync(8);
+    click(handle.container.querySelector(".mission-role-copy"));
+    expect(prepare.current).toBeNull();
+    click(button(handle.container, "missions.teamPicker.fill"));
+    await act(async () => {
+      const result = await prepare.current?.();
+      expect(result?.find(item => item.role === "lead")?.primary_binding_id).toBe(saved.id);
+      expect(result?.find(item => item.role === "builder")?.primary_binding_id).toBe(stub.bindingSave.mock.calls[0][0].binding.id);
+    });
+    expect(stub.templateSave).not.toHaveBeenCalled();
+    expect(template.role_bindings[1].primary_binding_id).toBe("missing");
+  } finally { handle.unmount(); }
+});
+
+it("새 작업의 혼합 팀 저장을 재시도해도 팀 하나만 선택하고 작업은 시작하지 않는다", async () => {
+  const { MissionCreate } = await import("./MissionCreate");
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ page: "terminal" });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const create = vi.spyOn(client, "missionCreate");
+  const persist = client.templateSave.bind(client);
+  const save = vi.spyOn(client, "templateSave").mockImplementationOnce(async params => {
+    await persist(params);
+    throw new Error("lost reply");
+  });
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await flushAsync();
+    const goal = ui.container.querySelector<HTMLTextAreaElement>("[data-testid=create-goal]")!;
+    setValue(goal, "검색 오류 수정");
+    click(ui.container.querySelector("[data-testid=assign-clis]"));
+    click(ui.container.querySelector(".mission-role-save summary"));
+    const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=role-team-save]")!;
+    expect(button.disabled).toBe(true);
+    setValue(ui.container.querySelector<HTMLInputElement>("[data-testid=role-team-name]")!, "  검색 팀  ");
+    click(button);
+    expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=create-submit]")!.disabled).toBe(true);
+    await flushAsync();
+    expect(ui.container.querySelector(".mission-role-picker [role=alert]")).not.toBeNull();
+    expect(button.disabled).toBe(false);
+    click(button);
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0]).toEqual(save.mock.calls[0][0]);
+    const { templates } = await client.templateList({ repository_id: null });
+    expect(templates).toHaveLength(1);
+    const [team] = templates;
+    expect(team.label).toBe("검색 팀");
+    expect(team.policy.allowed_binding_ids).toHaveLength(2);
+    expect(team.policy.allowed_roles).toEqual(allRoles);
+    expect(team.role_bindings.map(item => item.role)).toEqual(allRoles);
+    expect(ui.container.querySelector<HTMLSelectElement>("[data-testid=create-team]")?.value).toBe(team.id);
+    expect(goal.value).toBe("검색 오류 수정");
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    client.dispose();
+    useWorkbenchStore.setState(previous);
+  }
 });

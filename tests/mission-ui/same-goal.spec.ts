@@ -31,6 +31,7 @@ test("같은 저장소와 목표를 가진 미션도 원본별로 새 작업을 
 
   await openFrom("failed");
   await expect(goal).toHaveValue("공통 목표");
+  await page.getByTestId("create-quick-setup").locator(".mission-team-single > summary").click();
   await page.getByTestId("create-quick-setup").locator("[data-runtime=codex]")
     .getByRole("button", { name: "이 모델로 팀 만들기" }).click();
   await expect(page.getByTestId("create-submit")).toBeEnabled();

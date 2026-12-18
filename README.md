@@ -28,8 +28,8 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.42](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.42)** (2026-12-18) —
-automation feedback, keyboard navigation and small-screen layouts have been improved. macOS only; Windows stays on [v0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+**Latest: [0.1.43](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.43)** (2026-12-18) —
+assign different CLIs to each role in a new AI mission and track progress and blockers in Team monitor. This release is for macOS. Windows stays on [v0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,17 +43,17 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.42_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.42/IYAGI.Term_0.1.42_aarch64.dmg) | 30 MB | `10d8416d0e3f3dd37adda76ce97edb1ed32aec55131acdeb70b5cabc27afdc14` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.43_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.43/IYAGI.Term_0.1.43_aarch64.dmg) | 32.1 MB | `b449854cbe6a8f0e7081af700065cb731407740f1a31f815a57321f10a9a6fd6` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-Windows installers remain on 0.1.41; the 0.1.42 installer is available for macOS.
+Windows installers remain on 0.1.41; the 0.1.43 installer is available for macOS.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.42_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.43_aarch64.dmg
 ```
 
 ```powershell
@@ -591,8 +591,9 @@ level, where the work actually runs:
   panel and result acceptance. Underneath is a daemon engine with plan validation, DAG
   scheduling, isolated Git worktrees, budget gates and recovery, plus Codex, Claude Code and
   OpenCode adapters
-- Quick setup detects installed runtimes and models and builds a four-role team in one click
-- Off in release builds. A full real-model mission has passed end to end on macOS with a Codex
+- In **New AI mission**, choose **Distribute CLIs** or pick a model for each role. You can start without saving a team first.
+- In **Team monitor**, select a role to see its tasks and their dependencies. Open **Check first** for decisions and requests for input.
+- AI missions are enabled by default in release builds. A full real-model mission has passed end to end on macOS with a Codex
   subscription ([evidence](docs/orchestration/CODEX_MACOS_MISSION_01540.md),
   [how it works](docs/orchestration/USER_GUIDE.md))
 
@@ -744,7 +745,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.42** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.43** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

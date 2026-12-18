@@ -60,6 +60,7 @@ export interface MissionUiState {
   search: string;
   boardFilter: BoardFilter;
   boardQuery: string;
+  boardCompact: boolean;
   /** Lead pane 비율(0.45..0.7, 기본 0.6 — 05 §1/§7). */
   leadWidthRatio: number;
   /** 오른쪽 목록:상세 높이 비율(기본 0.4 — 05 §7). */
@@ -134,6 +135,7 @@ export function defaultMissionUi(): MissionUiState {
     search: "",
     boardFilter: "all",
     boardQuery: "",
+    boardCompact: false,
     leadWidthRatio: LEAD_RATIO_DEFAULT,
     teamListHeightRatio: 0.4,
     narrowView: "lead",
@@ -161,6 +163,7 @@ function initialMissionUi(missionId: string): MissionUiState {
     const raw = localStorage.getItem(boardKey(missionId));
     if (raw) {
       const saved = JSON.parse(raw);
+      ui.boardCompact = saved?.boardCompact === true;
       if (typeof saved?.boardQuery === "string") ui.boardQuery = saved.boardQuery;
       ui.boardFilter = boardFilters.find(filter => filter === saved?.boardFilter) ?? "all";
     }
@@ -168,11 +171,11 @@ function initialMissionUi(missionId: string): MissionUiState {
   return ui;
 }
 
-function saveBoardView(missionId: string, { boardQuery, boardFilter }: MissionUiState) {
+function saveBoardView(missionId: string, { boardQuery, boardFilter, boardCompact }: MissionUiState) {
   try {
     const key = boardKey(missionId);
-    if (!boardQuery && boardFilter === "all") localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify({ boardQuery, boardFilter }));
+    if (!boardQuery && boardFilter === "all" && !boardCompact) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify({ boardQuery, boardFilter, boardCompact: boardCompact || undefined }));
   } catch { /* 저장할 수 없어도 현재 화면의 검색과 필터는 유지한다. */ }
 }
 
@@ -195,7 +198,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
     set((s) => {
       const current = s.getUi(missionId);
       const next = { ...current, ...patch };
-      if (next.boardQuery !== current.boardQuery || next.boardFilter !== current.boardFilter) {
+      if (next.boardQuery !== current.boardQuery || next.boardFilter !== current.boardFilter || next.boardCompact !== current.boardCompact) {
         saveBoardView(missionId, next);
       }
       return { perMission: { ...s.perMission, [missionId]: next } };

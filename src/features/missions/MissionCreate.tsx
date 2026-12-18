@@ -48,11 +48,12 @@ import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { OutlineEditor } from "./OutlineEditor";
 import { goalWithSteps, isEmptyStep, outlineRequirements, type OutlineProposal, type OutlineStep } from "./outline";
 import { MissionGuide } from "./MissionGuide";
-import { QuickSetup } from "./QuickSetup";
+import { QuickSetup, type PrepareRoles } from "./QuickSetup";
 import {
   dollarsToMicros,
   MAX_ATTEMPTS_PER_TASK,
   missionRoleBindings,
+  missionPolicy,
   policyWithReviewMode,
   checkTeamRoles,
   teamRequiresReview,
@@ -308,7 +309,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const [unknownCost, setUnknownCost] = useState<"block" | "allow_with_notice" | null>(restoredDraft?.unknownCost ?? null);
   const [allowNetwork, setAllowNetwork] = useState(restoredDraft?.allowNetwork ?? false);
   const [autoPlan, setAutoPlan] = useState(restoredDraft?.autoPlan ?? true);
-  const [submitting, setSubmitting] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [savingTeam, setSavingTeam] = useState(false);
+  const submitting = creating || savingTeam;
   const createInFlight = useRef(false);
   // 같은 초안에 재진입하면 사이드바의 닫기 콜백만 바뀐다. 다른 초안은 별도 인스턴스다.
   const closeAfterSubmit = useRef(props.onClose);
@@ -543,7 +546,10 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     if (!selectedTemplate) return;
     let alive = true;
     const client = getMissionClient();
-    if (!client) return;
+    if (!client) {
+      setBindingError(inputError(t("missions.sync.noClient")));
+      return;
+    }
     void client
       .bindingList()
       .then((result) => {
@@ -654,6 +660,10 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const bindingRetry = useRef<HTMLButtonElement>(null);
   const quickSetup = useRef<HTMLDivElement>(null);
   const [preparedTeamId, setPreparedTeamId] = useState<string | null>(null);
+  const [editingRoles, setEditingRoles] = useState(false);
+  const [rolesReady, setRolesReady] = useState(false);
+  const prepareRoles = useRef<PrepareRoles | null>(null);
+  const [roleHint, setRoleHint] = useState<string | null>(null);
   const focusFirstTeam = useRef(false);
   useEffect(() => {
     if (!focusFirstTeam.current) return;
@@ -663,7 +673,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   }, [templates]);
 
   const onTeamCreated = (template: TeamTemplate) => {
-    focusFirstTeam.current = templates?.length === 0;
+    focusFirstTeam.current = true;
+    setEditingRoles(false);
+    setConfiguredBindings(null);
     setTemplates((list) => {
       const current = list ?? [];
       return current.some((candidate) => candidate.id === template.id)
@@ -677,13 +689,51 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     setBindingRefresh((count) => count + 1);
   };
 
+  // A lost template.save reply must not turn a retry into a second team.
+  const pendingTeam = useRef<{ key: string; id: string; requestId: string } | null>(null);
+  const saveRoleTeam = async (label: string) => {
+    const prepare = prepareRoles.current;
+    const client = getMissionClient();
+    if (!client) throw new CreateInputError(t("missions.sync.noClient"));
+    if (!prepare || !label.trim() || createInFlight.current || createdRef.current) return;
+    createInFlight.current = true;
+    setSavingTeam(true);
+    try {
+      const assigned = await prepare();
+      if (!assigned || client !== getMissionClient()) return;
+      // Only the assignments and review mode belong to this reusable team.
+      // A retry's repository, verification commands and cost settings stay with the mission.
+      const policy = policyWithReviewMode({
+        ...missionPolicy([...new Set(assigned.map(entry => entry.primary_binding_id))]),
+        allowed_roles: assigned.map(entry => entry.role),
+      }, requireReview);
+      const draft = { label: label.trim(), repository_id: null, role_bindings: assigned, policy };
+      const key = JSON.stringify(draft);
+      if (pendingTeam.current?.key !== key) {
+        pendingTeam.current = { key, id: newRequestId(), requestId: newRequestId() };
+      }
+      const { id, requestId } = pendingTeam.current;
+      const { template } = await client.templateSave({
+        request_id: requestId, expected_revision: "0", template: { ...draft, id, revision: "0" },
+      });
+      pendingTeam.current = null;
+      if (client === getMissionClient()) onTeamCreated(template);
+    } finally {
+      createInFlight.current = false;
+      setSavingTeam(false);
+    }
+  };
+
   /** 시작까지 마친 작업의 탭을 열고 대화상자를 닫는다. */
   const finishStarted = (mission: { id: string; title: string }) => {
     rememberCreated(null);
     useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
     const openMissionTab = useWorkbenchStore.getState().openMissionTab;
     const tabId = openMissionTab(mission.id, mission.title);
-    if (tabId !== null) void syncMission(mission.id);
+    if (tabId !== null) {
+      useMissionUiStore.getState().chooseRightPane(mission.id, "board");
+      void syncMission(mission.id);
+    }
     // 탭이 열리지 않아도 시작 응답으로 목록을 갱신한다. 변경 이벤트는 누락될 수 있다.
     else void useMissionStore.getState().refreshSummaries();
     // 탭 상한으로 못 열었으면 상한 안내를 "만들었습니다"로 덮지 않는다 — 생성됨과 목록에서 여는 길을 한 토스트로.
@@ -728,9 +778,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     if (submitActions.current?.contains(document.activeElement) || document.activeElement === goalInput.current) {
       submitActions.current?.focus();
     }
-    setSubmitting(true);
+    setCreating(true);
     try {
-      if (!selectedTemplate || !bindingReady || missingRoles.length) throw new CreateInputError(t("missions.create.teamRequired"));
+      const prepare = directTeam ? prepareRoles.current : null;
+      if (showQuickSetup ? !prepare : !selectedTemplate || !bindingReady || missingRoles.length) {
+        throw new CreateInputError(t("missions.create.teamRequired"));
+      }
       if (followUp.kind === "loading") throw new CreateInputError(t("missions.create.submitReason.followUpChecking"));
       // 제출이 저장소를 직접 다시 확인한다 — 앞서 떠 있던 확인(입력을 벗어날 때 등)의 진행·오류 표시는 버린다.
       checkSeq.current += 1;
@@ -747,7 +800,6 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       // 확인란을 껐으면 예전처럼 막는다. 켜져 있으면(기본값) 비공개 base 스냅샷으로 포함해 시작한다.
       if (dirtyBase && !includeUncommitted) throw new CreateInputError(t("missions.create.repoDirty"));
       const canVerify = inspected.info.verification_supported !== false;
-      const templatePolicy = selectedTemplate.policy;
       // 재시도에서는 조건 문구만 지워도 선택된 검증 명령을 해제한 것으로 간주하지 않는다.
       const unavailable = (id: string) => !canVerify || !inspected.commands.some(command => command.id === id);
       if (requirements.some(item => (retrySource || item.text.trim()) &&
@@ -760,6 +812,22 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         }
         return;
       }
+      const assigned = prepare ? await prepare() : null;
+      if (prepare && !assigned) {
+        quickSetup.current?.focus();
+        return;
+      }
+      const team = assigned ? {
+        id: null,
+        role_bindings: assigned,
+        policy: {
+          ...(selectedTemplate?.policy ?? missionPolicy()),
+          allowed_binding_ids: [...new Set(assigned.map(entry => entry.primary_binding_id))],
+          allowed_roles: assigned.map(entry => entry.role),
+        },
+      } : selectedTemplate;
+      if (!team) throw new CreateInputError(t("missions.create.teamRequired"));
+      const templatePolicy = team.policy;
       const writtenRequirements = requirements
         .filter((requirement) => requirement.text.trim().length > 0)
         .map((requirement) => ({
@@ -782,7 +850,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             ];
       const requiredChecks = new Set(requirementList.flatMap(item => item.verification_ids));
       const allowedChecks = new Set(templatePolicy.allowed_verification_ids);
-      if (retrySource && selectedTemplate.id === `retry-${retrySource.id}`) {
+      if (retrySource && team.id === `retry-${retrySource.id}`) {
         // 기존 완료 조건에서 해제한 명령만 제거하고, 정책에서 별도로 허용한 명령은 유지한다.
         for (const item of retrySource.requirements) {
           for (const id of item.verification_ids) {
@@ -820,7 +888,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           },
           requireReview,
         ),
-        role_bindings: missionRoleBindings(selectedTemplate.role_bindings, requireReview),
+        role_bindings: missionRoleBindings(team.role_bindings, requireReview),
         // 후속 작업일 때만 싣는다 — 구 데몬의 MissionCreateParams는 deny_unknown_fields라
         // `follow_up_of: null`만 보내도 모든 생성을 거절한다.
         ...(followUpBase ? { follow_up_of: followUpBase.missionId } : {}),
@@ -869,7 +937,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       rememberCreated(mission);
       const tabId = useWorkbenchStore.getState().openMissionTab(mission.id, mission.title);
       if (tabId !== null) {
-        useMissionUiStore.getState().patchUi(mission.id, { startRequested: true });
+        useMissionUiStore.getState().patchUi(mission.id, { startRequested: true, rightPane: "board" });
         void syncMission(mission.id);
         rememberCreated(null);
         useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
@@ -903,7 +971,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       setValidationError(error.reasonCode === "not_a_repository" ? { ...error, field: "repository" } : error);
     } finally {
       createInFlight.current = false;
-      setSubmitting(false);
+      setCreating(false);
     }
   };
 
@@ -918,7 +986,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       return;
     }
     createInFlight.current = true;
-    setSubmitting(true);
+    setCreating(true);
     setRestarting(true);
     setStartError(null);
     try {
@@ -933,7 +1001,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       handleStartFailure(mission, cause);
     } finally {
       createInFlight.current = false;
-      setSubmitting(false);
+      setCreating(false);
       setRestarting(false);
     }
   };
@@ -952,7 +1020,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       return;
     }
     createInFlight.current = true;
-    setSubmitting(true);
+    setCreating(true);
     try {
       await client.missionControl({
         request_id: newRequestId(),
@@ -967,7 +1035,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     setStartError(null);
     // submit이 입력 검증에서 멈춰도 버튼이 잠긴 채 남지 않게 — 곧바로 submit이 다시 잠근다.
     createInFlight.current = false;
-    setSubmitting(false);
+    setCreating(false);
     await submit();
   };
 
@@ -999,7 +1067,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const quickSetupClient = getMissionClient();
   // 팀이 하나도 없거나 고른 팀의 역할 연결이 모자라면 이 자리에서 바로 팀을 만들게 한다.
   const showQuickSetup =
-    quickSetupClient !== null && templateError === null && templates !== null && (templates.length === 0 || missingRoles.length > 0);
+    quickSetupClient !== null && templateError === null && templates !== null && (editingRoles || templates.length === 0 || missingRoles.length > 0);
+  const directTeam = showQuickSetup && rolesReady;
   const costSummary = cost === undefined
     ? t("missions.create.costCapInvalidSummary")
     : cost === null
@@ -1013,16 +1082,30 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   });
   const startPending = createdMission !== null;
   const recreateNeeded = startError !== null && startError.reasonCode !== null && RECREATE_REASONS.has(startError.reasonCode);
-  // 제출이 막힌 이유 — 역할 부족 안내·연결 조회 오류가 이미 보이면 겹쳐 말하지 않는다.
+  // 스크롤한 상태에서도 제출을 막는 이유를 버튼 옆에서 확인할 수 있다.
   let submitReason: string | null = null;
   let needsTeamSelection = false;
   if (startPending) {
     if (!submitting && !recreateNeeded) submitReason = t("missions.create.submitReason.created");
-  } else if (!submitting && !bindingError && missingRoles.length === 0) {
-    if (!selectedTemplate) {
+  } else if (!submitting) {
+    if (directTeam) {
+      if (followUp.kind === "loading") submitReason = t("missions.create.submitReason.followUpChecking");
+    } else if (showQuickSetup && roleHint) {
+      submitReason = roleHint;
+    } else if (editingRoles) {
+      submitReason = t("missions.create.submitReason.noTeam");
+    } else if (bindingError) {
+      submitReason = t("missions.create.bindingLoadError", { error: bindingError.message });
+    } else if (missingRoles.length) {
+      submitReason = t("missions.create.teamRequired");
+    } else if (templateError) {
+      submitReason = t("missions.create.teamLoadError");
+    } else if (!selectedTemplate) {
       if (templates !== null) {
         needsTeamSelection = templates.length > 0;
         submitReason = t(needsTeamSelection ? "missions.create.submitReason.team" : "missions.create.submitReason.noTeam");
+      } else {
+        submitReason = t("missions.create.teamLoading");
       }
     } else if (!bindingReady) {
       submitReason = t("missions.create.submitReason.checking");
@@ -1050,12 +1133,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   if (!startPending && outlineProblem) submitReason = t(outlineProblem);
   const teamError = needsTeamSelection && !outlineProblem;
   const bindingLoadMessage = bindingError ? t("missions.create.bindingLoadError", { error: bindingError.message }) : "";
-  const bindingErrorIds = missingRoles.length
+  const bindingErrorIds = !directTeam && missingRoles.length
     ? missingRoles.map(role => `${bindingWarningId}-${role}`).join(" ") : undefined;
   const teamErrorIds = teamError ? submitReasonId : bindingErrorIds;
   const primaryDisabled = submitting || (!startPending && !!outlineProblem)
-    || (startPending ? recreateNeeded : !bindingReady || missingRoles.length > 0 || followUp.kind === "loading");
-  const progressLabel = submitting ? t(restarting ? "missions.create.starting" : "missions.create.creating") : null;
+    || (startPending ? recreateNeeded : followUp.kind === "loading"
+      || (showQuickSetup ? !directTeam : !bindingReady || missingRoles.length > 0));
+  const progressLabel = savingTeam ? t("missions.teamPicker.saving") : creating ? t(restarting ? "missions.create.starting" : "missions.create.creating") : null;
   const submitLabelKey = autoPlan ? "missions.create.startTask" : "missions.create.requestPlan";
   const submissionError = validationError && !validationError.field ? validationError : null;
   const followUpRejected = submissionError?.reasonCode === "follow_up_not_accepted"
@@ -1113,6 +1197,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             else focusEmptyStep.current?.();
           } else if (!submitting && !startPending && !outlineProblem) {
             if (goalProblem || !repositoryPath.trim()) void submit();
+            else if (editingRoles) quickSetup.current?.focus();
             else if (bindingError) bindingRetry.current?.focus();
             else if (missingRoles.length) firstMissingBinding.current?.focus();
             else if (templates?.length === 0) quickSetup.current?.focus();
@@ -1381,13 +1466,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         ) : (
           <select
             ref={teamSelect}
-            required
+            required={!showQuickSetup}
             aria-label={t("missions.create.team")}
-            aria-description={teamErrorIds ? undefined : t("missions.create.teamRequiredHint")}
+            aria-description={teamErrorIds || showQuickSetup ? undefined : t("missions.create.teamRequiredHint")}
             aria-invalid={teamErrorIds ? true : undefined}
             aria-describedby={teamErrorIds}
             value={templateId ?? ""}
-            disabled={submitting}
+            disabled={submitting || editingRoles}
             data-testid="create-team"
             onChange={(e) => {
               setPreparedTeamId(null);
@@ -1408,14 +1493,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         {!!connectedAlternatives?.size && (
           <p className="muted" role="status">{t("missions.create.teamAlternative", { label: t("missions.create.teamConnected") })}</p>
         )}
-        {selectedTemplate && bindingReady && !missingRoles.length && (
+        {!editingRoles && selectedTemplate && bindingReady && !missingRoles.length && (
           <p className="muted" role="status">
             {selectedTemplate.id === preparedTeamId
               ? t("missions.quickSetup.done", { label: selectedTemplate.label })
               : t("missions.start.team", { team: selectedTemplate.label })}
           </p>
         )}
-        {missingRoles.map((role, index) => (
+        {!directTeam && missingRoles.map((role, index) => (
           <p key={role} className="mission-binding-missing">
             <span id={`${bindingWarningId}-${role}`}>{t("missions.create.bindingMissing", { role: roleLabel(t, role) })}</span>
             <button
@@ -1430,9 +1515,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             </button>
           </p>
         ))}
-        <details className="mission-create-team-help">
-          <summary>{t("missions.create.teamOptions")}</summary>
-          {selectedTemplate && configuredBindings ? (
+        {!editingRoles && !directTeam && selectedTemplate && configuredBindings ? (
             <dl className="mission-team-preview" data-testid="create-team-preview">
               {missionRoleBindings(selectedTemplate.role_bindings, requireReview).map(entry => {
                 const binding = configuredBindings.find(item => item.id === entry.primary_binding_id);
@@ -1447,6 +1530,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
               })}
             </dl>
           ) : null}
+        {quickSetupClient && !!templates?.length && (editingRoles || (!missingRoles.length && !bindingError)) && !startPending && (
+          <button type="button" className="mission-team-switch" data-testid="toggle-team-picker"
+            disabled={submitting} aria-expanded={editingRoles} onClick={() => setEditingRoles(current => !current)}>
+            {t(editingRoles ? "missions.teamPicker.cancel" : "missions.teamPicker.custom")}
+          </button>
+        )}
+        <details className="mission-create-team-help">
+          <summary>{t("missions.create.teamOptions")}</summary>
           <button type="button" className="link" onClick={openSettings}>{t("missions.settings.manage")}</button>
 
         {teamWithoutIntegrator ? (
@@ -1455,7 +1546,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           </p>
         ) : null}
         </details>
-        {roleCheck.experimental && missingRoles.length === 0 ? (
+        {!showQuickSetup && roleCheck.experimental && missingRoles.length === 0 ? (
           <p className="mission-create-experimental" data-testid="create-experimental">
             {t("missions.create.experimentalIncluded")}
           </p>
@@ -1485,6 +1576,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             className="mission-create-quick-setup" data-testid="create-quick-setup">
             {templates?.length === 0 && <p className="muted">{t("missions.start.setup")}</p>}
             <QuickSetup client={quickSetupClient} compact onTeamCreated={onTeamCreated} onOpenCodeSetup={openSettings}
+              missionTeam={{ template: selectedTemplate, requireReview, disabled: submitting || startPending,
+                prepare: prepareRoles, onReady: setRolesReady, onHint: setRoleHint, onSave: saveRoleTeam, saving: savingTeam }}
               onOpenSettings={openSettings} />
           </div>
         ) : null}
@@ -1732,7 +1825,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           )}
           <label>
             <span>{t("missions.cost.unknownPolicy")}</span>
-            <select value={unknownCost ?? selectedTemplate?.policy.unknown_cost ?? "block"} disabled={submitting} onChange={e=>setUnknownCost(e.target.value as "block" | "allow_with_notice")}>
+            <select value={unknownCost ?? selectedTemplate?.policy.unknown_cost ?? (showQuickSetup ? "allow_with_notice" : "block")} disabled={submitting} onChange={e=>setUnknownCost(e.target.value as "block" | "allow_with_notice")}>
               <option value="block">{t("missions.cost.blockUnknown")}</option>
               <option value="allow_with_notice">{t("missions.cost.allowUnknown")}</option>
             </select>
@@ -1789,7 +1882,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           type="button"
           className="primary"
           disabled={primaryDisabled}
-          aria-describedby={submitReason ? submitReasonId : startPending ? undefined : bindingErrorIds}
+          aria-describedby={[submitReason && submitReasonId, !startPending && bindingErrorIds].filter(Boolean).join(" ") || undefined}
           onClick={event => {
             // 빠른 실패로 버튼이 다시 활성화돼도 같은 더블클릭으로 재시도하지 않는다.
             if (event.detail > 1) return;

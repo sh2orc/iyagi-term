@@ -137,6 +137,9 @@ it.each(["settings", "empty", "settings-retry", "settings-active"] as const)("%s
     });
     const dispatch = () => client.seedMissionEntities(mission.id, [{ kind: "task", value: task }, { kind: "run", value: run }]);
     const management = t("missions.start.manage");
+    expect(find(".orchestration-board")).not.toBeNull();
+    click(find('[data-testid="toggle-detail"]'));
+    await settle();
     expect(find(".mission-workspace-content").textContent).toContain(management);
     if (location === "settings") {
       const fleet = button(".mission-workspace-content", "missions.fleet.title");

@@ -13,7 +13,7 @@ import * as labels from "./labels";
 import { BATCH_KEY, newBatch, parseBatch } from "./missionBatchJournal";
 import { restoreMissionBatch, useMissionBatch } from "./missionBatchStore";
 import { startMissionSync, syncMissionFromHint, upsertMissionSummaries, useMissionStore } from "./store";
-import { click, fakeCandidate, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
+import { click, fakeCandidate, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -615,6 +615,13 @@ it("새로고침 후 같은 미션의 보드 검색어와 상태 필터만 복�
     expect(search().value).toBe("");
     expect(filter().value).toBe("all");
     expect(ui.container.querySelectorAll("[data-board-task]")).toHaveLength(3);
+    click(ui.container.querySelector(".crew-density"));
+    reload();
+    expect(ui.container.querySelector(".crew-density")?.getAttribute("aria-pressed")).toBe("true");
+    expect(ui.container.querySelector(".mission-crew-grid")?.hasAttribute("data-compact")).toBe(true);
+    expect(useMissionUiStore.getState().getUi(other.id).boardCompact).toBe(false);
+    click(ui.container.querySelector(".crew-density"));
+    expect(localStorage.getItem(key)).toBeNull();
   } finally {
     ui.unmount();
     localStorage.removeItem(key);
@@ -1551,5 +1558,109 @@ it("300개 카드 중 한 작업의 상태 변경 시 다른 카드의 실행 �
     act(() => seedStore({ tasks: [{ ...target, state: "running" }] }));
     expect(ui.container.querySelector('[data-lane="running"] [data-board-task]')?.getAttribute("data-board-task")).toBe(target.id);
     expect(reads).toBe(0);
+  } finally { ui.unmount(); }
+});
+
+it("팀 현황은 실제 실행 모델과 성공 수를 표시하고 필터 밖의 확인 필요 작업으로 이동한다", () => {
+  const mission = fakeMission();
+  const running = fakeTask(mission.id, "running", { role: "builder", title: "구현" });
+  const blocked = fakeTask(mission.id, "blocked", { role: "reviewer", title: "검토 대기" });
+  const done = fakeTask(mission.id, "succeeded", { role: "reviewer", title: "첫 검토" });
+  const run = fakeRun(mission.id, running, "running", {
+    binding_snapshot: newBinding("claude"), observed_model: "observed-model", requested_model: "requested-model",
+  });
+  const blocking = fakeDecision(mission.id, { blocking: true, affected_task_ids: [blocked.id] });
+  const openDecision = vi.fn();
+  seedStore({ missions: [mission], tasks: [running, done, blocked], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} disconnected={false}
+    decisions={[fakeDecision(mission.id, { blocking: false }), blocking]} openDecision={openDecision}
+    open={vi.fn()} openLead={vi.fn()} openTab={vi.fn()} />);
+  try {
+    const crew = ui.container.querySelector(".mission-crew")!;
+    expect(crew.querySelector("progress")?.value).toBe(1);
+    expect(crew.querySelector("progress")?.max).toBe(3);
+    expect(crew.querySelector('[data-role="builder"]')?.textContent).toContain("Claude Code · observed-model");
+    expect(crew.querySelector('[data-role="reviewer"]')?.textContent).toContain(blocked.title);
+    click(crew.querySelector(".mission-crew-decision"));
+    expect(openDecision).toHaveBeenCalledWith(blocking.id);
+    setValue(ui.container.querySelector<HTMLInputElement>('input[type="search"]')!, "구현");
+    const title = () => ui.container.querySelector(`[data-board-task="${blocked.id}"] .orchestration-title`);
+    expect(title()).toBeNull();
+    click(crew.querySelector('[data-role="reviewer"]'));
+    expect(title()).toBe(document.activeElement);
+  } finally { ui.unmount(); }
+});
+
+it("같은 역할의 병렬 작업과 의존 관계를 탐색하고 검색을 보존한 채 원래 역할로 돌아온다", () => {
+  const mission = fakeMission();
+  const lead = fakeTask(mission.id, "succeeded", { role: "lead", title: "설계" });
+  const first = fakeTask(mission.id, "running", { title: "API", depends_on: [lead.id] });
+  const other = fakeTask(mission.id, "running", { title: "UI", depends_on: [lead.id] });
+  const review = fakeTask(mission.id, "planned", { role: "reviewer", title: "통합 리뷰", depends_on: [first.id, other.id] });
+  const live = fakeRun(mission.id, first, "running", { observed_model: "builder-one" });
+  const waiting = fakeRun(mission.id, other, "awaiting_input", { observed_model: "builder-two" });
+  seedStore({ missions: [mission], tasks: [lead, first, other, review], runs: [live, waiting] });
+  const open = vi.fn();
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+    open={open} openDecision={vi.fn()} openLead={vi.fn()} openTab={vi.fn()} />);
+  try {
+    const crew = ui.container.querySelector(".mission-crew")!;
+    const search = ui.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    setValue(search, "통합 리뷰");
+    const explore = () => crew.querySelector('[data-flow-role="builder"]');
+    expect(crew.querySelector('[data-role="builder"]')?.textContent).toContain("builder-two");
+    expect(explore()?.textContent).toContain(t("missions.board.attention") + " 1");
+    expect(explore()?.textContent).toContain(t("missions.board.running") + " 1");
+    click(explore());
+    expect(crew.querySelector(".crew-flow-heading h3")).toBe(document.activeElement);
+    expect(crew.querySelectorAll(".crew-parallel button")).toHaveLength(2);
+    click(crew.querySelector(`.crew-parallel [data-flow-task="${first.id}"]`));
+    expect(crew.querySelector(".crew-path .crew-station")?.textContent).toContain("builder-one");
+    click(crew.querySelector(".crew-flow-actions button"));
+    expect(open).toHaveBeenCalledWith(first.id, false);
+    click(crew.querySelector(`.crew-relations [data-flow-task="${review.id}"]`));
+    expect(crew.querySelector(".crew-path .crew-station")?.textContent).toContain(review.title);
+    expect(crew.querySelectorAll(".crew-relations button")).toHaveLength(2);
+    pressKey(crew.querySelector(".crew-flow-heading h3")!, "Escape");
+    expect(crew.querySelector(".crew-flow")).toBeNull();
+    expect(document.activeElement).toBe(explore());
+    expect(search.value).toBe("통합 리뷰");
+  } finally { ui.unmount(); }
+});
+
+it("우선 확인에서 결정과 응답 요청을 먼저 열고 후속 작업이 많은 문제부터 복구한다", () => {
+  const mission = fakeMission();
+  const failed = fakeTask(mission.id, "failed", { title: "문서 빌드" });
+  const blocked = fakeTask(mission.id, "blocked", { title: "API 연결" });
+  const waiting = fakeTask(mission.id, "running", { title: "입력 대기" });
+  const run = fakeRun(mission.id, waiting, "awaiting_input");
+  const decision = fakeDecision(mission.id, { blocking: true, affected_task_ids: [] });
+  const next = fakeTask(mission.id, "planned", { depends_on: [blocked.id] });
+  const finished = fakeTask(mission.id, "succeeded", { depends_on: [blocked.id] });
+  const openDecision = vi.fn(), open = vi.fn();
+  seedStore({ missions: [mission], tasks: [failed, blocked, waiting, next, finished], runs: [run] });
+  const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[decision]} disconnected={false}
+    open={open} openDecision={openDecision} openTab={vi.fn()} openLead={vi.fn()} />);
+  try {
+    const strip = ui.container.querySelector(".crew-attention")!;
+    const advance = () => click(strip.querySelector(".crew-attention-nav button:last-child"));
+    const action = () => strip.querySelector<HTMLButtonElement>(":scope > button")!;
+    expect(strip.textContent).toContain(t("missions.office.whole"));
+    click(action());
+    expect(openDecision).toHaveBeenCalledWith(decision.id);
+    advance();
+    expect(strip.textContent).toContain(waiting.title);
+    click(action());
+    expect(open).toHaveBeenCalledWith(waiting.id, true);
+    advance();
+    expect(strip.textContent).toContain(blocked.title);
+    expect(strip.textContent).toContain(t("missions.office.impact", { count: 1 }));
+    click(action());
+    expect(ui.container.querySelector(".orchestration-summary h3")?.textContent).toContain(blocked.title);
+    click(ui.container.querySelector(".orchestration-card .orchestration-summary button"));
+    expect(document.activeElement).toBe(action());
+    act(() => seedStore({ tasks: [{ ...blocked, state: "succeeded" }] }));
+    expect(strip.textContent).toContain(t("missions.office.whole"));
+    expect(ui.container.querySelector('[data-flow-role="builder"]')).not.toBeNull();
   } finally { ui.unmount(); }
 });

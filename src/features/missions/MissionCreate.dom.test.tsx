@@ -197,8 +197,12 @@ it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생�
   // 역할 연결이 모자라면 안내 아래에 빠른 설정을 붙인다(대화상자용 compact).
   expect(ui.container.querySelector("[data-testid=create-quick-setup] [data-testid=quick-setup-stub]")).not.toBeNull();
   expect(quickSetupStub.compact[quickSetupStub.compact.length - 1]).toBe(true);
-  // 역할 부족 안내가 이미 이유를 말한다 — 버튼 옆 사유는 겹쳐 보이지 않는다.
-  expect(ui.container.querySelector("[data-testid=create-submit-reason]")).toBeNull();
+  // 고정 줄에 요약을 표시하고, 버튼에서 역할별 안내도 읽을 수 있다.
+  const reason = query<HTMLElement>(ui, "create-submit-reason");
+  expect(reason.textContent).toBe(t("missions.create.teamRequired"));
+  const descriptions = query<HTMLButtonElement>(ui, "create-submit").getAttribute("aria-describedby")?.split(" ");
+  expect(descriptions).toContain(reason.id);
+  for (const button of settings) expect(descriptions).toContain(button.getAttribute("aria-describedby"));
   click(ui.container.querySelector("[data-testid=create-submit]")!); await flushAsync();
   expect(create).not.toHaveBeenCalled(); expect(upload).not.toHaveBeenCalled();
   ui.unmount();
@@ -4208,9 +4212,11 @@ describe("MissionCreate 팀", () => {
       t("missions.create.bindingLoadError", { error: t("missions.error.generic") }),
     );
     expect(error.querySelector("pre")?.textContent).toContain("daemon unavailable");
-    // 영구 비활성이 아니라 이유가 보이고 다시 시도할 수 있다 — 버튼 옆 사유는 겹쳐 보이지 않는다.
+    // 스크롤 위치에 관계없이 제출 버튼 옆에서도 연결 실패를 확인할 수 있다.
     expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
-    expect(query<HTMLElement>(ui, "create-submit-reason")).toBeNull();
+    expect(query<HTMLElement>(ui, "create-submit-reason").textContent).toBe(
+      t("missions.create.bindingLoadError", { error: t("missions.error.generic") }),
+    );
     expect(ui.container.querySelectorAll(".mission-binding-missing")).toHaveLength(0);
 
     const team = query<HTMLSelectElement>(ui, "create-team");

@@ -297,6 +297,122 @@ p.mission-experimental-badge {
   width: 100%;
   min-width: 0;
 }
+
+/* Keep the composer visually distinct from the terminal while using the active theme. */
+.mission-create-sidebar {
+  flex-basis: clamp(320px, 32vw, 420px);
+  background: var(--bg-panel);
+  box-shadow: 8px 0 24px color-mix(in srgb, #000 10%, transparent);
+}
+.mission-create-sidebar .mission-create {
+  gap: 16px;
+  padding: 20px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--bg-panel)), var(--bg-panel) 180px);
+}
+.mission-create-sidebar .mission-create-heading {
+  align-items: center;
+  gap: 12px;
+}
+.mission-create-sidebar .mission-create-heading h2 {
+  color: var(--fg);
+  font-size: 17px;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+}
+.mission-create-sidebar .mission-create-heading .icon-button {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-raised);
+}
+.mission-create-sidebar .mission-create-subtitle {
+  margin-top: -10px;
+  color: var(--fg-muted);
+  line-height: 1.55;
+}
+.mission-create-sidebar .mission-create-field {
+  gap: 7px;
+}
+.mission-create-sidebar .mission-create-field > span,
+.mission-create-sidebar .mission-create-field legend,
+.mission-create-sidebar .mission-plan-choice legend {
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 650;
+}
+.mission-create-sidebar :is(textarea, select, input[type="text"], input[type="number"]):enabled {
+  box-sizing: border-box;
+  border-color: color-mix(in srgb, var(--fg-muted) 45%, var(--border));
+  border-radius: 9px;
+  background: var(--bg-raised);
+}
+.mission-create-sidebar :is(textarea, select, input[type="text"], input[type="number"]):focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.mission-create-sidebar textarea[data-testid="create-goal"] {
+  min-height: 144px;
+  padding: 12px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.mission-create-sidebar .mission-create-team > select {
+  min-height: 38px;
+  padding-inline: 10px;
+}
+.mission-create-sidebar .mission-plan-choice {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-raised) 72%, var(--bg-panel));
+}
+.mission-create-sidebar .mission-plan-choice legend {
+  padding-inline: 4px;
+}
+.mission-create-sidebar .mission-plan-choice label {
+  min-height: 38px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.mission-create-sidebar .mission-plan-choice label:has(:checked) {
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg-raised));
+}
+.mission-create-sidebar .mission-create-section {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-raised) 65%, var(--bg-panel));
+}
+.mission-create-sidebar .mission-create-section > summary {
+  color: var(--fg);
+  line-height: 1.5;
+}
+.mission-create-sidebar .mission-create-section[open] > summary {
+  margin-bottom: 12px;
+}
+.mission-create-sidebar .mission-create-actions {
+  bottom: -20px;
+  margin: auto -20px -20px;
+  padding: 14px 20px 18px;
+  background: var(--bg-panel);
+  box-shadow: 0 -8px 20px color-mix(in srgb, #000 8%, transparent);
+}
+.mission-create-sidebar .mission-create-actions > button {
+  min-height: 40px;
+  border-radius: 9px;
+  font-weight: 600;
+}
+.mission-create-sidebar .mission-create-submit-reason {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-panel));
+  color: var(--fg);
+  line-height: 1.5;
+}
+
 .mission-plan-choice {
   flex: none;
   min-width: 0;
@@ -391,7 +507,8 @@ p.mission-experimental-badge {
       position: sticky;
       padding-block: 6px;
     }
-    .mission-create-sidebar textarea {
+    .mission-create-sidebar textarea,
+    .mission-create-sidebar textarea[data-testid="create-goal"] {
       min-height: 0;
       max-height: calc(100cqh - 80px);
     }
@@ -409,3 +526,119 @@ p.mission-experimental-badge {
   }
   .workbench-main:has(> .mission-create-sidebar) > .split-scroll { flex-basis: 100%; height: clamp(0px, 100% - 310px, 45%); }
 }
+
+/* Keep the role and the chosen CLI together even in a narrow creation sidebar. */
+.mission-create-team .mission-team-preview,
+.mission-role-picker {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  font-size: 12px;
+}
+.mission-create-team .mission-team-preview > div {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  padding: 4px;
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: 8px;
+}
+.mission-role-picker {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 8%, transparent), transparent 60%), var(--bg-panel);
+}
+.mission-role-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mission-role-picker-head strong { font-size: 14px; }
+.mission-role-picker-head button, .mission-create-team .mission-team-switch {
+  padding: 6px 10px;
+  border-radius: 7px;
+  min-height: 34px;
+  color: var(--fg);
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
+}
+.mission-quick-setup .mission-role-line {
+  display: grid;
+  align-items: stretch;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 4px;
+  font-weight: 600;
+  padding-inline-start: 9px;
+  border-inline-start: 3px solid var(--border);
+}
+.mission-role-picker [data-cli="codex"] { --cli-color: #5999ed; }
+.mission-role-picker [data-cli="claude"] { --cli-color: #e4865e; }
+.mission-role-picker [data-cli="gemini"] { --cli-color: #9f88ed; }
+.mission-role-picker [data-cli="opencode"] { --cli-color: #45baa0; }
+.mission-role-picker .mission-role-line { border-color: var(--cli-color, var(--border)); }
+.mission-role-copy { overflow-wrap: anywhere; white-space: normal; min-height: 30px; }
+.mission-role-mix, .mission-role-shortcuts { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.mission-role-mix { font-size: 12px; }
+.mission-role-mix button:first-of-type { margin-inline-start: auto; }
+.mission-role-picker-head > span { color: var(--ok); font-weight: 600; }
+@media (any-pointer: coarse) {
+  .mission-role-shortcuts button, .mission-role-mix button { min-height: 40px; }
+}
+.mission-role-mix span { display: inline-flex; gap: 4px; align-items: center; }
+.mission-role-mix span::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  background: var(--cli-color, var(--fg-muted));
+  border-radius: 50%;
+}
+.mission-role-shortcuts button {
+  flex: 1 0 auto;
+  font-size: 12px;
+  min-height: 28px;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg-muted);
+  background: transparent;
+}
+.mission-role-shortcuts button:is(:hover, [aria-pressed="true"]) {
+  background: color-mix(in srgb, var(--cli-color) 16%, var(--bg-panel));
+  border-color: var(--cli-color);
+  color: var(--fg);
+}
+.mission-role-shortcuts button[aria-pressed="true"] { font-weight: 700; }
+.mission-role-shortcuts button[aria-pressed="true"]::before { content: "✓ "; }
+.mission-role-picker :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mission-role-line select {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+.mission-role-picker p { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.mission-team-single > summary {
+  padding-block: 8px;
+  cursor: pointer;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.mission-create-quick-setup > p { font-size: 12px; margin: 0 0 8px; line-height: 1.5; }
+.mission-create-quick-setup .mission-quick-setup-toolbar { font-size: 12px; }
+
+.mission-role-save { border-top: 1px solid var(--border); min-width: 0; }
+.mission-role-save summary {
+  cursor: pointer;
+  padding: 8px 0 2px;
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.mission-role-save > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.mission-role-save input { flex: 1 1 120px; min-width: 0; }
+.mission-role-save button, .mission-role-save input { min-height: 34px; box-sizing: border-box; }
+.mission-role-save > p.muted { margin-block: 6px; }

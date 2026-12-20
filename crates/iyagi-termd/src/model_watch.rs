@@ -4,6 +4,9 @@
 //! * Claude Code: 상태줄 캐시(`iyagi-termd claude-usage`가 세션 id별로 기록)와
 //!   transcript 꼬리를 **수정 시각·크기가 바뀔 때만** 다시 읽는다. 둘 다
 //!   `/model`·`/effort` 직후 수십 ms 안에 갱신되므로 반영 지연은 틱 하나다.
+//!   로그(Claude transcript·Codex rollout)는 자랐으면 지난번에 읽은 끝 뒤의
+//!   완전한 줄만 다시 읽는다(`agent_model::TailFollower`) — 꼬리 256 KiB를
+//!   틱마다 통째로 다시 읽으면 응답 하나가 3 ms다.
 //! * Codex: 세션 기록(rollout)은 다음 턴에야 남는다. `/model` 선택은
 //!   `config.toml`에 즉시 저장되므로, 그 파일 내용이 바뀌면 **마지막으로
 //!   입력받은 Codex pane**(Codex pane이 하나뿐이면 그 pane)에 귀속한다. 다음 턴의
@@ -280,12 +283,74 @@ fn refresh_cached<T>(slot: &mut Option<Cached<T>>, path: &Path, load: impl FnOnc
     }
 }
 
+/// 덧붙는 로그에서 뽑아 둔 값과 그 판독기(`agent_model::TailFollower`).
+#[derive(Debug)]
+struct TailState<T> {
+    reader: agent_model::TailFollower,
+    value: T,
+}
+
+/// [`refresh_cached`]의 로그 꼬리 판. 스탬프가 바뀌면 창 전체가 아니라 지난번
+/// 뒤에 붙은 완전한 줄만 읽는다 — 스트리밍 중에는 매 틱 몇 줄이다. 바뀐 것이
+/// 있을 때만 (값, 읽은 조각)을 돌려준다. 파일이 없으면 캐시를 버린다.
+fn read_tail_state<'a, T>(
+    slot: &'a mut Option<Cached<TailState<T>>>,
+    path: &Path,
+    new: impl FnOnce() -> T,
+) -> Option<(&'a mut T, agent_model::TailChunk)> {
+    let Some(stamp) = file_stamp(path) else {
+        *slot = None;
+        return None;
+    };
+    if slot.as_ref().is_some_and(|cached| cached.stamp == stamp) {
+        return None;
+    }
+    let read = slot
+        .get_or_insert_with(|| Cached {
+            stamp,
+            value: TailState {
+                reader: agent_model::TailFollower::default(),
+                value: new(),
+            },
+        })
+        .value
+        .reader
+        .read(path, agent_model::TAIL_READ_MAX);
+    let Some(chunk) = read else {
+        *slot = None;
+        return None;
+    };
+    let state = slot.as_mut().expect("inserted above");
+    state.stamp = stamp;
+    Some((&mut state.value.value, chunk))
+}
+
+/// transcript 꼬리에서 읽은 모델 사건들 — (줄 시작 오프셋, 사건).
+type TranscriptEvents = Vec<(u64, ClaudeModelEvent)>;
+
 /// Codex rollout 꼬리에서 읽은 것 — 세션 설정(모델·effort)과 차례 상태.
 #[derive(Debug, Clone, Default)]
 struct CodexRollout {
     limits: Option<AgentUsageLimits>,
     model: Option<(u64, ModelObservation)>,
     turn: Option<CodexTurn>,
+}
+
+impl CodexRollout {
+    /// 읽은 줄들의 값을 합친다. 셋 다 "마지막 기록이 이긴다" — 새 기록이 있을
+    /// 때만 바뀐다. 창 밖으로 밀려난 기록은 그대로 둔다: 매 차례 새 기록이
+    /// 남으니 아는 값을 지우는 쪽이 잘못이다.
+    fn absorb(&mut self, text: &str) {
+        if let Some(limits) = crate::agent_usage::codex_rollout_limits(text) {
+            self.limits = Some(limits);
+        }
+        if let Some(model) = agent_model::codex_rollout_model(text) {
+            self.model = Some(model);
+        }
+        if let Some(turn) = agent_model::codex_rollout_turn(text) {
+            self.turn = Some(turn);
+        }
+    }
 }
 
 /// 로그 파일 위치 — 못 찾으면 [`SEARCH_RETRY_TICKS`]마다 다시 찾는다.
@@ -325,9 +390,9 @@ pub struct ModelWatch {
     /// 듣는다.
     limits: Option<Cached<Option<AgentUsageLimits>>>,
     transcript_locator: LogLocator,
-    transcript: Option<Cached<Vec<ClaudeModelEvent>>>,
+    transcript: Option<Cached<TailState<TranscriptEvents>>>,
     rollout_locator: LogLocator,
-    rollout: Option<Cached<CodexRollout>>,
+    rollout: Option<Cached<TailState<CodexRollout>>>,
     /// Codex 차례의 마지막으로 안 상태(rollout 꼬리에 차례 기록이 있을 때만 바뀐다 —
     /// 긴 차례로 기록이 꼬리 밖으로 밀려나도 알던 상태를 둔다).
     codex_turn: Option<CodexTurn>,
@@ -411,7 +476,7 @@ impl ModelWatch {
         self.limits
             .as_ref()
             .and_then(|cached| cached.value)
-            .or_else(|| self.rollout.as_ref()?.value.limits)
+            .or_else(|| self.rollout.as_ref()?.value.value.limits)
     }
 
     /// [`codex_config_target`]이 이 pane을 골랐을 때 — 바뀐 설정을 즉시 반영한다.
@@ -560,11 +625,27 @@ fn claude_current(
         )
     });
     if let Some(path) = transcript {
-        refresh_cached(&mut watch.transcript, &path, |path| {
-            agent_model::read_tail(path, agent_model::TAIL_READ_MAX)
-                .map(|tail| agent_model::claude_transcript_events(&tail))
-                .unwrap_or_default()
-        });
+        if let Some((events, chunk)) = read_tail_state(&mut watch.transcript, &path, Vec::new) {
+            // 창 전체를 다시 읽었거나 지난번에 미완성이던 줄이 다시 읽혔으면
+            // 그 사건들은 지운다.
+            let keep = if chunk.full {
+                0
+            } else {
+                events.partition_point(|(start, _)| *start < chunk.start)
+            };
+            events.truncate(keep);
+            events.extend(
+                agent_model::claude_transcript_events_at(&chunk.text)
+                    .into_iter()
+                    .map(|(at, event)| (chunk.start + at, event)),
+            );
+            // 창(`TAIL_READ_MAX`)밖으로 밀려난 줄의 사건은 버린다 — 매번 창을
+            // 다시 읽은 것과 같은 결과다.
+            let max = agent_model::TAIL_READ_MAX;
+            let aged_out =
+                events.partition_point(|(start, _)| chunk.len > max && *start <= chunk.len - max);
+            events.drain(..aged_out);
+        }
     }
 
     // 기준: 상태줄 스냅숏과 잠정값 중 더 새로운 것. 그 뒤의 transcript 사건을 적용한다.
@@ -583,14 +664,14 @@ fn claude_current(
         ),
         (None, None) => (None, None),
     };
-    let events: &[ClaudeModelEvent] = watch
+    let events = watch
         .transcript
         .as_ref()
-        .map(|cached| cached.value.as_slice())
+        .map(|cached| cached.value.value.as_slice())
         .unwrap_or(&[]);
     let base_at = base.as_ref().map_or(0, |(at, _)| *at);
-    let newer_event = events.iter().any(|event| event.at_ms > base_at);
-    let folded = agent_model::fold_claude(base, events)?;
+    let newer_event = events.iter().any(|(_, event)| event.at_ms > base_at);
+    let folded = agent_model::fold_claude(base, events.iter().map(|(_, event)| event))?;
     let source = if newer_event {
         AgentModelSource::Transcript
     } else {
@@ -792,24 +873,26 @@ fn codex_current(
             find_codex_rollout(ctx.codex_home.as_deref()?, session_id, pid)
         });
         if let Some(path) = rollout {
-            refresh_cached(&mut watch.rollout, &path, |path| {
-                let tail = agent_model::read_tail(path, agent_model::TAIL_READ_MAX);
-                CodexRollout {
-                    limits: tail
-                        .as_deref()
-                        .and_then(crate::agent_usage::codex_rollout_limits),
-                    model: tail.as_deref().and_then(agent_model::codex_rollout_model),
-                    turn: tail.as_deref().and_then(agent_model::codex_rollout_turn),
+            if let Some((rollout, chunk)) =
+                read_tail_state(&mut watch.rollout, &path, CodexRollout::default)
+            {
+                if chunk.full {
+                    *rollout = CodexRollout::default();
                 }
-            });
+                rollout.absorb(&chunk.text);
+            }
         }
-        if let Some(turn) = watch.rollout.as_ref().and_then(|cached| cached.value.turn) {
+        if let Some(turn) = watch
+            .rollout
+            .as_ref()
+            .and_then(|cached| cached.value.value.turn)
+        {
             watch.codex_turn = Some(turn);
         }
         if let Some((at, observation)) = watch
             .rollout
             .as_ref()
-            .and_then(|cached| cached.value.model.clone())
+            .and_then(|cached| cached.value.value.model.clone())
         {
             candidates.push((at, 2, observation, AgentModelSource::Rollout));
         }
@@ -1144,6 +1227,88 @@ mod tests {
         let next = resolved("8ac36a9f-d471-59af-b3e6-1351aa4adb8b", cwd);
         refresh(&ctx, "claude", None, Some(&next), &mut watch);
         assert!(watch.usage_limits().is_none());
+    }
+
+    /// transcript가 자라면 붙은 줄만 읽는다(`agent_model::TailFollower`). 읽는
+    /// 양은 직접 못 재니 결과로 잰다: 미완성 줄과 같은 자리의 다시 쓰기, 그리고
+    /// 창(256 KiB)에서 밀려난 줄의 사건이 매번 창을 다시 읽은 것과 같게 버려지는가.
+    #[test]
+    fn claude_transcript_follows_appended_lines_a_rewrite_and_the_window() {
+        let env = Env::new("claude-append");
+        let ctx = env.ctx();
+        let cwd = "/work/proj";
+        let session = resolved(SESSION, cwd);
+        let process = brief(7, &["claude", "--model", "sonnet"]);
+        let path = env
+            .root
+            .join(format!("claude/projects/-work-proj/{SESSION}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let assistant = |model: &str, second: u8| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-09-13T00:00:{second:02}.000Z","message":{{"model":"{model}"}},"effort":"high"}}"#
+            )
+        };
+        // 줄 하나가 142바이트다 — 1100줄이 약 156 KB.
+        let filler = |lines: usize| {
+            format!(
+                "{}\n",
+                r#"{"type":"user","message":{"content":"0123456789012345678901234567890123456789012345678901234567890123456789012345678901"}}"#.repeat(lines)
+            )
+        };
+        let append = |text: &str| {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let mut watch = ModelWatch::started_at(1_000);
+        let tick =
+            |watch: &mut ModelWatch| refresh(&ctx, "claude", Some(&process), Some(&session), watch);
+
+        std::fs::write(&path, assistant("claude-opus-5", 1)).unwrap();
+        for _ in 0..SEARCH_RETRY_TICKS {
+            tick(&mut watch);
+        }
+        assert_eq!(
+            observed(&watch),
+            (
+                Some("claude-opus-5"),
+                Some("high"),
+                Some(AgentModelSource::Transcript)
+            )
+        );
+
+        // 미완성 줄은 아직 사건이 아니다 — 완성되면 그때 읽는다.
+        append(&format!("\n{}", assistant("claude-haiku-4-5", 2)));
+        tick(&mut watch);
+        assert_eq!(observed(&watch).0, Some("claude-opus-5"));
+        append("\n");
+        tick(&mut watch);
+        assert_eq!(observed(&watch).0, Some("claude-haiku-4-5"));
+
+        // 같은 자리에 다른 내용이(더 길게) 다시 쓰였다 — 붙은 것만 읽으면 놓친다.
+        std::fs::write(
+            &path,
+            format!("{}\n{}", assistant("claude-sonnet-4-5", 3), filler(100)),
+        )
+        .unwrap();
+        tick(&mut watch);
+        assert_eq!(observed(&watch).0, Some("claude-sonnet-4-5"));
+
+        // 창(256 KiB)안에서는 사건이 살아 있고, 창 밖으로 밀려나면 매번 창을 다시
+        // 읽은 것처럼 지워진다 — 실행 인수의 잠정값으로 돌아간다.
+        append(&filler(1100));
+        tick(&mut watch);
+        assert_eq!(observed(&watch).0, Some("claude-sonnet-4-5"));
+        append(&filler(1100));
+        tick(&mut watch);
+        assert_eq!(
+            observed(&watch),
+            (Some("sonnet"), None, Some(AgentModelSource::Defaults))
+        );
     }
 
     #[test]

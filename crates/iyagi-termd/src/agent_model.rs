@@ -19,6 +19,7 @@
 //! (`modelSettings.<모델>.effortLevel`)로도 저장되므로 세션의 현재 값으로 쓰지 않는다.
 
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -180,20 +181,97 @@ pub fn iso8601_utc_ms(text: &str) -> Option<u64> {
 
 /// 파일 끝 `max` 바이트를 읽는다. 중간에서 시작했으면 잘린 첫 줄은 버린다.
 pub fn read_tail(path: &Path, max: u64) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(max);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
-    file.take(max).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    if start == 0 {
-        return Some(text.into_owned());
+    Some(TailFollower::default().read(path, max)?.text)
+}
+
+/// [`read_tail`]과 같은 창(끝 `max` 바이트, 잘린 첫 줄 제외)을 두고, 파일이
+/// 자랄 때는 지난번에 읽은 끝 뒤의 **완전한 줄만** 다시 읽는 판독기. 1초 틱마다
+/// 로그 꼬리 256 KiB를 통째로 다시 읽지 않게 한다(`model_watch`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TailFollower {
+    /// 마지막으로 읽은 완전한 줄의 끝(다음 읽기 시작점)과 그 앞 64바이트의
+    /// 지문. 지문이 다르면 그 자리까지의 내용이 바뀐 것이다 — 처음부터 다시.
+    end: Option<(u64, u64)>,
+}
+
+/// [`TailFollower::read`] 한 번의 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailChunk {
+    /// [`read_tail`]이 돌려줄 텍스트(`full`) 또는 지난번 뒤에 붙은 완전한 줄들.
+    pub text: String,
+    /// `text` 첫 바이트의 파일 오프셋.
+    pub start: u64,
+    /// 읽은 시점의 파일 길이.
+    pub len: u64,
+    /// 창 전체를 다시 읽었는가 — 처음, 파일이 줄었거나 다시 쓰였을 때.
+    pub full: bool,
+}
+
+impl TailFollower {
+    pub fn read(&mut self, path: &Path, max: u64) -> Option<TailChunk> {
+        let mut file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if let Some((end, anchor)) = self.end {
+            if end < len && len - end <= max && anchor_at(&mut file, end) == Some(anchor) {
+                let appended = read_range(&mut file, end, len - end)?;
+                // 마지막 완전한 줄까지만 — 뒤의 미완성 줄은 다음에 읽는다.
+                let Some(cut) = appended.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
+                    return Some(TailChunk {
+                        text: String::new(),
+                        start: end,
+                        len,
+                        full: false,
+                    });
+                };
+                self.end = Some((end + cut as u64, anchor_at(&mut file, end + cut as u64)?));
+                return Some(TailChunk {
+                    text: String::from_utf8_lossy(&appended[..cut]).into_owned(),
+                    start: end,
+                    len,
+                    full: false,
+                });
+            }
+        }
+        let start = len.saturating_sub(max);
+        let window = read_range(&mut file, start, len - start)?;
+        // 가운데서 시작했으면 잘린 첫 줄은 버린다(`read_tail`과 같다).
+        let skip = if start == 0 {
+            0
+        } else {
+            window
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(window.len(), |i| i + 1)
+        };
+        let complete = window
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1) as u64;
+        self.end = Some((start + complete, anchor_at(&mut file, start + complete)?));
+        Some(TailChunk {
+            text: String::from_utf8_lossy(&window[skip..]).into_owned(),
+            start: start + skip as u64,
+            len,
+            full: true,
+        })
     }
-    Some(match text.find('\n') {
-        Some(i) => text[i + 1..].to_string(),
-        None => String::new(),
-    })
+}
+
+fn read_range(file: &mut File, from: u64, len: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(len).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// `end` 바로 앞의 64바이트 지문 — 파일이 그대로 이어지는지 확인하는 닻.
+fn anchor_at(file: &mut File, end: u64) -> Option<u64> {
+    const ANCHOR: u64 = 64;
+    let bytes = read_range(file, end.saturating_sub(ANCHOR), end.min(ANCHOR))?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hash);
+    hash.write_u64(end);
+    Some(hash.finish())
 }
 
 // ---------------------------------------------------------------------------
@@ -336,8 +414,24 @@ fn content_text(content: Option<&Value>) -> Option<String> {
 
 /// transcript 꼬리 → 시간순 모델 사건. 사이드체인(서브에이전트)·합성 응답은 뺀다.
 pub fn claude_transcript_events(tail: &str) -> Vec<ClaudeModelEvent> {
+    claude_transcript_events_at(tail)
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
+}
+
+/// [`claude_transcript_events`]와 같은 사건을 (줄 시작 오프셋, 사건)으로 — 꼬리
+/// 창에서 밀려난 줄의 사건을 버리는 데 쓴다.
+pub(crate) fn claude_transcript_events_at(tail: &str) -> Vec<(u64, ClaudeModelEvent)> {
     let mut events = Vec::new();
-    for line in tail.lines() {
+    let mut start = 0u64;
+    for raw in tail.split_inclusive('\n') {
+        let line = match raw.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => raw,
+        };
+        let at = start;
+        start += raw.len() as u64;
         let local = line.contains("local-command-stdout");
         if !local && !line.contains("\"assistant\"") {
             continue;
@@ -367,7 +461,7 @@ pub fn claude_transcript_events(tail: &str) -> Vec<ClaudeModelEvent> {
                 let body = &text[start + "<local-command-stdout>".len()..];
                 let body = body.split("</local-command-stdout>").next().unwrap_or(body);
                 for kind in parse_local_command_stdout(body) {
-                    events.push(ClaudeModelEvent { at_ms, kind });
+                    events.push((at, ClaudeModelEvent { at_ms, kind }));
                 }
             }
             Some("assistant") => {
@@ -380,10 +474,13 @@ pub fn claude_transcript_events(tail: &str) -> Vec<ClaudeModelEvent> {
                     Some(_) => Some(None),
                 };
                 if model.is_some() || effort.is_some() {
-                    events.push(ClaudeModelEvent {
-                        at_ms,
-                        kind: ClaudeModelEventKind::Assistant { model, effort },
-                    });
+                    events.push((
+                        at,
+                        ClaudeModelEvent {
+                            at_ms,
+                            kind: ClaudeModelEventKind::Assistant { model, effort },
+                        },
+                    ));
                 }
             }
             _ => {}
@@ -438,12 +535,12 @@ fn label_matches_model_id(label: &str, id: &str) -> bool {
 
 /// 상태줄 스냅숏(있으면)을 바탕으로 그 뒤의 transcript 사건을 적용한다.
 /// 상태줄보다 오래된 사건은 무시한다 — 둘 다 같은 기계 시계다.
-pub fn fold_claude(
+pub fn fold_claude<'a>(
     base: Option<(u64, ModelObservation)>,
-    events: &[ClaudeModelEvent],
+    events: impl IntoIterator<Item = &'a ClaudeModelEvent>,
 ) -> Option<ModelObservation> {
     let (since, mut observation) = base.unwrap_or_default();
-    for event in events.iter().filter(|e| e.at_ms > since) {
+    for event in events.into_iter().filter(|e| e.at_ms > since) {
         match &event.kind {
             ClaudeModelEventKind::Model(label) => observation.model = Some(label.clone()),
             ClaudeModelEventKind::Effort(level) => observation.effort = Some(level.clone()),
@@ -1553,6 +1650,95 @@ model = "not-a-codex-model"
         );
         assert_eq!(read_tail(&path, 10).as_deref(), Some("third\n"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agent-model-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 창은 8바이트. (텍스트, 텍스트 시작 오프셋, 창 전체를 다시 읽었는가)
+    fn follow(follower: &mut TailFollower, path: &Path, text: &str) -> (String, u64, bool) {
+        std::fs::write(path, text).unwrap();
+        let chunk = follower.read(path, 8).unwrap();
+        (chunk.text, chunk.start, chunk.full)
+    }
+
+    #[test]
+    fn tail_follower_rereads_only_the_lines_appended_since_its_last_read() {
+        let dir = scratch_dir("follower");
+        let path = dir.join("t.jsonl");
+        let mut follower = TailFollower::default();
+
+        // 창 안의 파일은 처음부터 읽고, 자라면 붙은 완전한 줄만 읽는다.
+        assert_eq!(
+            follow(&mut follower, &path, "a\nb"),
+            ("a\nb".into(), 0, true)
+        );
+        assert_eq!(
+            follow(&mut follower, &path, "a\nbc"),
+            (String::new(), 2, false),
+            "미완성 줄은 다음으로 미룬다"
+        );
+        assert_eq!(
+            follow(&mut follower, &path, "a\nbc\n"),
+            ("bc\n".into(), 2, false)
+        );
+
+        // 한 번에 창을 넘게 붙었다 — `read_tail`과 같은 창, 잘린 첫 줄은 버린다.
+        assert_eq!(
+            follow(&mut follower, &path, "1\n2\n3\n4\n5\n6\n7\n8\n"),
+            ("6\n7\n8\n".into(), 10, true)
+        );
+        assert_eq!(
+            follow(&mut follower, &path, "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+            ("9\n".into(), 16, false)
+        );
+
+        // 같은 길이로 다시 쓰였다, 줄었다, 줄어든 뒤 그 자리까지 다른 내용으로
+        // 다시 자랐다 — 이어 읽으면 놓치므로 창 전체를 다시 읽는다.
+        assert_eq!(
+            follow(&mut follower, &path, "1\n2\n3\n4\n5\n6\n7\nX\n"),
+            ("6\n7\nX\n".into(), 10, true)
+        );
+        assert_eq!(
+            follow(&mut follower, &path, "1\n2\n"),
+            ("1\n2\n".into(), 0, true)
+        );
+        assert_eq!(
+            follow(&mut follower, &path, "1\n9\n3\n4\n5\n6\n"),
+            ("4\n5\n6\n".into(), 6, true)
+        );
+        assert_eq!(read_tail(&path, 8).as_deref(), Some("4\n5\n6\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transcript_event_offsets_point_at_the_start_of_their_lines() {
+        let tail = transcript_fixture();
+        let line_starts: Vec<u64> = tail
+            .split_inclusive('\n')
+            .scan(0u64, |at, raw| {
+                let start = *at;
+                *at += raw.len() as u64;
+                Some(start)
+            })
+            .collect();
+        let events = claude_transcript_events_at(&tail);
+        assert_eq!(
+            events.iter().map(|(start, _)| *start).collect::<Vec<_>>(),
+            [line_starts[0], line_starts[2], line_starts[3]]
+        );
+        let only = |events: &[(u64, ClaudeModelEvent)]| {
+            events
+                .iter()
+                .map(|(_, event)| event.clone())
+                .collect::<Vec<_>>()
+        };
+        let crlf = claude_transcript_events_at(&tail.replace('\n', "\r\n"));
+        assert_eq!(only(&crlf), only(&events), "CRLF 줄 끝도 같은 줄이다");
     }
 
     #[test]

@@ -4,17 +4,50 @@
 import { describe, expect, it } from "vitest";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
-import { automationFailureCause, automationFailureCauseText, automationLoopStatus } from "./automationLoopStatus";
+import { automationFailureCause, automationFailureCauseText, automationFailureText, automationLoopStatus } from "./automationLoopStatus";
 
 const NOW = 1_000_000;
 
-/** 데몬(writer.rs)이 AI 실패에 남기는 문구 전부 — 상단 바·pane 배지가 원문 대신 보여 주는 근거. */
+/**
+ * 규칙 실패로 대상의 detail에 오는 데몬 문장 — 상단 바·pane 배지가 원문 대신 보여 주는 근거.
+ * 어느 경로로 오는지는 automationLoopStatus.ts 머리 주석에 적혀 있다.
+ */
 const SENTENCES = [
+  // chat()가 보낸 뒤의 실패를 바꿔 놓는 일곱 문장과 그 밖의 고정 문장.
   "AI request timed out", "check the provider credentials", "provider rate limit reached",
   "provider temporarily unavailable", "provider rejected the request", "provider rejected max_tokens",
   "no usable provider response", "provider circuit open", "provider request interrupted or audit unavailable",
   "provider echoed a credential", "model call deadline elapsed", "the API answered with something other than JSON",
   "invalid nested plan",
+  // chat() 밖에서 난 실패 — 대상의 detail로 그대로 온다.
+  "the AI asked to wait for the user — asking again later",
+  "local scheduler cannot admit this model call",
+  "invalid next instruction", "invalid completion", "nested plan",
+  "dispatch proof unavailable",
+] as const;
+
+/** 끝이 모델이 쓴 이유에 따라 달라지는 문장. */
+const WAITING = "the AI asked to wait for the user (Which database should I migrate?) — asking again later";
+
+/**
+ * 규칙 실패로는 오지 않는 문장 — 규칙 실패의 번역 표에는 넣지 않는다. 보낸 뒤의 실패(응답 검사 포함)는
+ * writer.rs `chat()`가 일곱 문장으로 바꾸고, 취소는 `Failure::interrupted()`가 되고, 로컬 한도로 미룬
+ * 호출은 detail 없이 미룸으로 남는다. HTTP·전송 오류와 답 검사 문장은 연결 확인·모델 목록에만 온다
+ * (providerFailureText.test.ts).
+ */
+const NOT_EXPOSED = [
+  "the AI's answer was cut off (finish_reason: length), so it was not sent",
+  "the AI declined the request",
+  "the AI returned an incomplete or invalid work plan",
+  "the AI provider's content filter stopped the answer",
+  "the AI requested a tool call instead of returning a final answer",
+  "request cancelled",
+  "the automation target changed",
+  "local dispatch limits deferred this provider",
+  "cannot serialize model request",
+  "the AI returned an empty reply",
+  "HTTP 503 Service Unavailable",
+  "could not connect to api.example.com: Connection refused (os error 61)",
 ] as const;
 const EMPTY = { failures: 0, retryAtMs: null, cause: "unknown", budgetRemaining: null, budgetLimit: null };
 
@@ -59,7 +92,18 @@ describe("automationFailureCause", () => {
     expect(automationFailureCause("invalid nested plan")).toBe("invalid-plan");
   });
 
-  it("모르는 문구와 빈 값은 unknown이다", () => {
+  it("chat() 밖에서 난 실패 문장도 원인으로 읽는다 — 스케줄러 거절·감독자가 걸린 답·승인 증명·기다리자는 답", () => {
+    expect(automationFailureCause("local scheduler cannot admit this model call")).toBe("local-resources");
+    expect(automationFailureCause("invalid next instruction")).toBe("invalid-instruction");
+    expect(automationFailureCause("invalid completion")).toBe("invalid-plan");
+    expect(automationFailureCause("nested plan")).toBe("invalid-plan");
+    expect(automationFailureCause("dispatch proof unavailable")).toBe("interrupted");
+    expect(automationFailureCause("the AI asked to wait for the user — asking again later")).toBe("hold");
+    expect(automationFailureCause(WAITING)).toBe("hold");
+  });
+
+  it("규칙 실패로 오지 않는 문장과 빈 값은 unknown이다", () => {
+    for (const sentence of NOT_EXPOSED) expect(automationFailureCause(sentence), sentence).toBe("unknown");
     expect(automationFailureCause("local resources busy")).toBe("unknown");
     expect(automationFailureCause(null)).toBe("unknown");
     expect(automationFailureCause(undefined)).toBe("unknown");
@@ -71,7 +115,7 @@ describe("automationFailureCauseText", () => {
   const HANGUL = /[가-힣]/;
 
   it("아는 원인마다 우리말·영어 문구가 있다 — 이름 없는 원인이 남지 않게", () => {
-    const causes = new Set(SENTENCES.map((sentence) => automationFailureCause(sentence)));
+    const causes = new Set([...SENTENCES, WAITING].map((sentence) => automationFailureCause(sentence)));
     expect(causes.size).toBeGreaterThan(1);
     for (const cause of causes) {
       expect(cause, String(cause)).not.toBe("unknown");
@@ -93,6 +137,40 @@ describe("automationFailureCauseText", () => {
     expect(automationFailureCauseText(automationFailureCause("provider circuit open"), "ko"))
       .toBe(automationFailureCauseText("circuit-open", "ko"));
     expect(automationFailureCauseText("circuit-open", "ko")).toContain("잠시");
+  });
+});
+
+describe("automationFailureText", () => {
+  it("아는 문장은 원인 문구로, 모르는 문장은 null — 호출자가 데몬의 원문을 보인다", () => {
+    expect(automationFailureText("provider circuit open", "ko")).toBe("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+    expect(automationFailureText("invalid next instruction", "ko")).toBe("AI가 보낸 다음 지시 형식이 올바르지 않아 보내지 않았습니다");
+    expect(automationFailureText("local scheduler cannot admit this model call", "en"))
+      .toBe("This computer's resource limits do not allow this AI call");
+    expect(automationFailureText("local resources busy", "ko")).toBeNull();
+    expect(automationFailureText(NOT_EXPOSED[0], "ko")).toBeNull();
+    expect(automationFailureText(null, "ko")).toBeNull();
+    expect(automationFailureText("", "en")).toBeNull();
+  });
+
+  it("AI가 기다리자고 한 이유는 사용자가 할 일이라 문장에 함께 싣는다", () => {
+    expect(automationFailureText(WAITING, "ko"))
+      .toBe("AI가 사용자 응답을 기다리자고 답했습니다 (Which database should I migrate?) — 잠시 뒤 다시 묻습니다");
+    expect(automationFailureText(WAITING, "en"))
+      .toBe("The AI asked to wait for the user (Which database should I migrate?) — it will be asked again later");
+    expect(automationFailureText("the AI asked to wait for the user — asking again later", "ko"))
+      .toBe("AI가 사용자 응답을 기다리자고 답했습니다 — 잠시 뒤 다시 묻습니다");
+    // 이유에 `$`가 들어가도 치환 문자로 읽지 않는다.
+    expect(automationFailureText("the AI asked to wait for the user (cost $& limit) — asking again later", "ko"))
+      .toBe("AI가 사용자 응답을 기다리자고 답했습니다 (cost $& limit) — 잠시 뒤 다시 묻습니다");
+  });
+
+  it("상단바·배지가 쓰는 원인 문장에는 치환 자리가 남지 않는다", () => {
+    for (const sentence of [...SENTENCES, WAITING]) {
+      const cause = automationFailureCause(sentence);
+      expect(automationFailureCauseText(cause, "ko"), sentence).not.toMatch(/[{}]/);
+      expect(automationFailureCauseText(cause, "en"), sentence).not.toMatch(/[{}]/);
+      expect(automationFailureText(sentence, "ko"), sentence).not.toMatch(/[{}]/);
+    }
   });
 });
 

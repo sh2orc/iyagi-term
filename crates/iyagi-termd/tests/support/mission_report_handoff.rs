@@ -3,7 +3,7 @@
 //! must carry the text itself.
 use super::*;
 
-fn completed_handoff(with_explicit_input: bool) -> (Value, Id) {
+fn completed_handoff(with_explicit_input: bool, with_note: bool) -> (Value, Id) {
     let rig = Rig::new(true, &["status", "--porcelain"]);
     let artifacts = ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions"));
     let input = workflow::store_artifact(
@@ -57,10 +57,18 @@ fn completed_handoff(with_explicit_input: bool) -> (Value, Id) {
                     rationale_text: "The writer needs the specialist's advice first.".into(),
                 }
             }
-            "consult" => ProviderResult::Report {
-                report_text: "Use tabs, never spaces.".into(),
-                knowledge: vec![],
-            },
+            "consult" => {
+                let mut report_text = String::from("Use tabs, never spaces.");
+                if with_note {
+                    let peer = ctx["tasks"].as_array().unwrap().iter()
+                        .find(|t| t["title"] == "api").unwrap();
+                    let id = peer["id"].as_str().unwrap();
+                    report_text.push_str(&format!(
+                        "\nTEAM_NOTE {id} Field delimiter is a tab.\r\nKeep 헤더.\nTEAM_NOTE syntax example."
+                    ));
+                }
+                ProviderResult::Report { report_text, knowledge: vec![] }
+            }
             "implement" => {
                 *seen.lock().unwrap() = Some(ctx);
                 ProviderResult::Patch {
@@ -81,7 +89,7 @@ fn completed_handoff(with_explicit_input: bool) -> (Value, Id) {
 
 #[test]
 fn a_dependent_task_receives_the_text_of_the_consult_report_it_waited_for() {
-    let (context, _) = completed_handoff(false);
+    let (context, _) = completed_handoff(false, false);
     let inputs = &context["dependency_results"];
     assert_eq!(inputs[0]["report_text"], "Use tabs, never spaces.");
     assert_eq!(inputs[0]["report_truncated"], false);
@@ -89,7 +97,7 @@ fn a_dependent_task_receives_the_text_of_the_consult_report_it_waited_for() {
 
 #[test]
 fn a_dependent_task_receives_an_explicit_input_artifacts_text() {
-    let (context, input_id) = completed_handoff(true);
+    let (context, input_id) = completed_handoff(true, false);
     let inputs = &context["input_artifacts"];
     assert_eq!(inputs[0]["artifact"]["id"], json!(input_id));
     assert_eq!(inputs[0]["text"], "Use the shared CSV RFC 4180 contract.");
@@ -98,6 +106,20 @@ fn a_dependent_task_receives_an_explicit_input_artifacts_text() {
         context["dependency_results"][0]["report_text"],
         "Use tabs, never spaces."
     );
+}
+
+#[test]
+fn a_worker_receives_the_addressed_note_in_its_initial_context() {
+    let (context, _) = completed_handoff(false, true);
+    assert_eq!(
+        context["dependency_results"][0]["report_text"],
+        "Use tabs, never spaces.\nKeep 헤더.\nTEAM_NOTE syntax example."
+    );
+    let notes: Vec<_> = context["messages"].as_array().unwrap().iter()
+        .filter(|message| message["role"] == "agent").collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["delivery"], "queued");
+    assert!(notes[0]["body"].as_str().unwrap().ends_with("Field delimiter is a tab."));
 }
 
 #[test]

@@ -54,7 +54,7 @@ import {
 } from "../subscriptions/client";
 
 
-export function IntegrationPanel(): JSX.Element {
+export function IntegrationPanel({ active = true }: { active?: boolean }): JSX.Element {
   const { t } = useI18n();
   return (
     <>
@@ -77,7 +77,7 @@ export function IntegrationPanel(): JSX.Element {
         }}>
         {(key) => <MinimaxRoute {...key} />}
       </ApiKeyPanel>
-      <GatewayCards />
+      <GatewayCards active={active} />
       <HooksPanel
         cli="claude"
         settingId="claudeHooks"
@@ -919,9 +919,9 @@ function HooksPanel({
 }
 
 // 상태를 공유하는 두 카드만 주기적으로 다시 그린다.
-function GatewayCards(): JSX.Element {
+function GatewayCards({ active }: { active: boolean }): JSX.Element {
   const controller = useContext(ControllerContext);
-  const gateway = useGatewayStatus(controller);
+  const gateway = useGatewayStatus(controller, active);
   return (
     <>
       <GatewayPanel controller={controller} gateway={gateway} />
@@ -955,11 +955,12 @@ interface GatewayFeed {
  *   상태가 방금 바꾼 정책을 덮어쓰지 못하게.
  * - 조회가 아직 돌고 있으면 주기 틱은 건너뛴다(느린 데몬에 요청이 쌓이지 않게).
  * - 창이 숨어 있으면 주기 틱을 건너뛰고, 다시 보이는 순간 한 번 읽는다.
+ * - 패널이 가려져 있으면(다른 설정 그룹으로 옮김) 폴하지 않고, 다시 보이면 곧바로 한 번 읽는다.
  * - 언마운트 뒤 도착한 응답은 버린다.
  * - 모르는 메서드 거절([`isUnknownMethod`])만 "지원 안 함"이다. 나머지 실패는 일시적이라 보고
  *   마지막 상태를 유지한 채 오류 문구만 낸다.
  */
-function useGatewayStatus(controller: SessionController | null): GatewayFeed {
+function useGatewayStatus(controller: SessionController | null, active: boolean): GatewayFeed {
   const available = isTauri() && controller !== null;
   const [status, setStatus] = useState<GatewayStatus | null>(null);
   const [unsupported, setUnsupported] = useState(false);
@@ -998,7 +999,7 @@ function useGatewayStatus(controller: SessionController | null): GatewayFeed {
   }, [available, controller]);
 
   useEffect(() => {
-    if (!available) return;
+    if (!available || !active) return;
     // 창이 숨어 있는 동안(트레이·최소화·다른 앱)은 폴하지 않는다 — 보는 사람이
     // 없는 카드를 위해 2초마다 데몬을 깨울 이유가 없다. 다시 보이면 곧바로 한 번
     // 읽는다(이미 도는 조회가 있으면 그 응답을 기다린다).
@@ -1013,7 +1014,7 @@ function useGatewayStatus(controller: SessionController | null): GatewayFeed {
       window.clearInterval(timer);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", poll);
     };
-  }, [available, refresh]);
+  }, [available, active, refresh]);
 
   const setPolicy = useCallback(async (params: GatewayPolicyParams): Promise<GatewayPolicy> => {
     if (!controller) throw new Error("gateway controller unavailable");

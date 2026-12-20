@@ -1172,7 +1172,10 @@ impl MissionService {
         } else {
             None
         };
-        if params.option_id.as_deref() == Some(ADJUST_LIMITS)
+        // Product option IDs come from the agent. They are answer data, even
+        // when they coincide with a daemon-owned control on another decision.
+        if decision.kind == DecisionKind::Budget
+            && params.option_id.as_deref() == Some(ADJUST_LIMITS)
             && decision.options.iter().any(|o| o.id == ADJUST_LIMITS)
         {
             return Err(answer_error(
@@ -1288,7 +1291,10 @@ impl MissionService {
                 message_id = Some(message.id.clone());
             }
         }
-        if params.option_id.as_deref() == Some("stop_mission")
+        if (matches!(
+            decision.kind,
+            DecisionKind::Budget | DecisionKind::Recovery | DecisionKind::Conflict
+        ) && params.option_id.as_deref() == Some("stop_mission"))
             || (super::pipeline::is_review_repair_decision(&decision)
                 && params.option_id.as_deref() == Some(super::pipeline::STOP_REVIEW_REPAIR))
             || (reconciled
@@ -1542,6 +1548,19 @@ impl MissionService {
                     }
                 }
                 DecisionKind::Product | DecisionKind::Plan => {
+                    // A product question ended the previous run. Bind its answer to the
+                    // resumed task's next run so it stops being new input after receipt.
+                    if decision.kind == DecisionKind::Product
+                        && decision.affected_task_ids.len() == 1
+                    {
+                        for entity in &transition.upserts {
+                            if let Entity::Message(message) = entity {
+                                transition
+                                    .outbox
+                                    .push(super::messaging::route_intent(message, None));
+                            }
+                        }
+                    }
                     if decision.kind == DecisionKind::Plan
                         && snapshot.tasks.len() >= self.limits.max_tasks_per_mission
                     {

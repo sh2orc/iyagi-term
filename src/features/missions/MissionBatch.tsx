@@ -95,7 +95,7 @@ export function MissionBatch({ drafts, filteredMissions, incompleteResultsId, li
   const missions = useMissionStore(s => s.missions);
   const [expanded, setExpanded] = useState(false);
   const [selectedOnly, setSelectedOnly] = useState(false);
-  const [mode, setMode] = useState<BatchMode>("sequential");
+  const [mode, setMode] = useState<BatchMode>("parallel");
   const [selected, setSelected] = useState<string[]>([]);
   const [selectionReduced, setSelectionReduced] = useState(false);
   const [selectionChanged, setSelectionChanged] = useState(false);
@@ -622,8 +622,8 @@ export function MissionBatch({ drafts, filteredMissions, incompleteResultsId, li
         </li>;
       })}</ol>
       <select aria-label={t("missions.batch.mode")} value={mode} onChange={e => setMode(e.target.value as BatchMode)}>
-        <option value="sequential">{t("missions.batch.sequential")}</option>
         <option value="parallel">{t("missions.batch.parallel")}</option>
+        <option value="sequential">{t("missions.batch.sequential")}</option>
       </select>
       {selectionChanged && <p id={changedId} role="status">{t("missions.batch.selectionChanged")}</p>}
       {selectionReduced && <p id={noticeId} role="status">{t("missions.batch.selectionReduced", { count: chosen.length })}</p>}

@@ -13,15 +13,16 @@ import { matchesQueuedDraft, useMissionBatch } from "./missionBatchStore";
 import { RunningActivity } from "./TeamList";
 import { BoardTaskActions } from "./RunDetail";
 import { CliProcesses, ProcessStatus } from "./CliProcesses";
-import { LIVE_RUN_STATES, selectLiveRunCount, selectPrimaryRun, selectTaskList } from "./selectors";
+import { LIVE_RUN_STATES, selectLiveRunCount, selectPrimaryRun, selectTaskList, taskDecisions } from "./selectors";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { MissionCrew, useCrewWork, type CrewTask } from "./MissionCrew";
 import { MissionFlow } from "./MissionFlow";
+import { TeamConversation, type AddressTeamTask } from "./TeamConversation";
 import type { FlowResultTarget } from "./flowEvidence";
-import { laneFor, lanes, type Lane } from "./orchestrationLanes";
-import { fleetReturnsToSpaces, openMissionFleet } from "./entryPoints";
+import { laneFor, lanes, waitsForDependency, type Lane } from "./orchestrationLanes";
+import { fleetReturnsToSpaces, openBoardOffice, openMissionFleet } from "./entryPoints";
 import { openNewMissionFrom } from "./followUp";
-import { useMissionUiStore, type BoardFilter, type BoardJumpSource } from "./uiStore";
+import { useMissionUiStore, type BoardFilter, type BoardJumpSource, type MissionUiState } from "./uiStore";
 import { RunResult, taskActionLabel } from "./RunResult";
 import "./orchestrationBoard.css";
 
@@ -30,7 +31,7 @@ type Props = {
   decisions: readonly Decision[];
   disconnected: boolean;
   open: (id: string, instruct: boolean, crewRole?: string) => void;
-  returnTo?: { taskId: string; crewRole?: string };
+  returnTo?: MissionUiState["boardOrigin"];
   openDecision: (id: string) => void;
   openLead: () => void;
   openResult?: (target: FlowResultTarget) => void;
@@ -41,6 +42,7 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   const { t } = useI18n();
   const id = useId();
   const board = useRef<HTMLElement>(null);
+  const addressTask = useRef<AddressTeamTask | null>(null);
   const links = useRef(new Map<string, HTMLButtonElement>());
   const restoreTitle = useRef<string | null>(null);
   const registerTitle = useCallback((taskId: string, element: HTMLButtonElement | null) => {
@@ -50,16 +52,11 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
       links.current.delete(taskId);
     }
   }, []);
-  useLayoutEffect(() => {
-    // 열 이동으로 제목이 교체된 경우에만 새 제목으로 초점을 잇는다.
-    const taskId = restoreTitle.current;
-    restoreTitle.current = null;
-    if (taskId && document.activeElement === document.body) links.current.get(taskId)?.focus();
-  });
   const savedFilter = useMissionUiStore(s => s.getUi(mission.id).boardFilter);
   const backToSpaces = useWorkbenchStore(fleetReturnsToSpaces);
   const savedQuery = useMissionUiStore(s => s.getUi(mission.id).boardQuery);
   const jump = useMissionUiStore(s => s.perMission[mission.id]?.boardJump);
+  const officeReturn = useMissionUiStore(s => s.perMission[mission.id]?.officeReturn);
   const filter = jump?.showAll ? "all" : savedFilter;
   const query = jump?.showAll ? "" : savedQuery;
   const pausedFilters = jump?.showAll && [
@@ -77,8 +74,22 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
       const flow = board.current?.querySelector(".mission-flow");
       const buttons = flow?.querySelectorAll<HTMLButtonElement>("[data-flow-locate]");
       const link = buttons && [...buttons].find(button => button.dataset.flowLocate === source.anchor);
-      (link ?? flow?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
+      // Keep the original row even after a second hop, or when a completed prerequisite disappears.
+      const parents = source.parentId
+        ? link?.closest(".mission-flow-task")?.querySelectorAll<HTMLButtonElement>("[data-flow-parent]") : undefined;
+      const parent = parents && [...parents].find(button => button.dataset.flowParent === source.parentId);
+      const overflow = parent?.closest("details");
+      if (overflow) overflow.open = true;
+      (parent ?? link ?? flow?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
         ?? flow?.querySelector<HTMLButtonElement>('[aria-current="step"]') ?? search.current)?.focus();
+    } else if (source?.kind === "chat") {
+      const chat = board.current?.querySelector(".team-talk");
+      const link = [...chat?.querySelectorAll<HTMLButtonElement>("[data-chat-locate]") ?? []]
+        .find(button => button.dataset.chatLocate === source.anchor);
+      const overflow = link?.closest("details");
+      if (overflow) overflow.open = true;
+      const recipient = source.anchor.startsWith("parent:") ? chat?.querySelector("select") : undefined;
+      (link ?? recipient ?? chat?.querySelector<HTMLButtonElement>("header button") ?? search.current)?.focus();
     } else {
       const title = source && links.current.get(source.taskId);
       (title ?? search.current)?.focus();
@@ -87,9 +98,10 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   const needle = query.trim().normalize("NFC").toLowerCase();
   const focusTask = (taskId: string, origin?: BoardJumpSource) => {
     const showAll = !!jump?.showAll || (!links.current.has(taskId) && (filter !== "all" || !!needle));
-    if (showAll || origin?.kind === "flow" || jump) {
+    const fromSection = origin?.kind === "flow" || origin?.kind === "chat";
+    if (showAll || fromSection || jump) {
       // 여러 선행·후속 카드를 거쳐도 처음 출발한 위치로 돌아간다.
-      const source = jump && origin?.kind !== "flow" ? jump.source : origin;
+      const source = jump && !fromSection ? jump.source : origin;
       flushSync(() => patchUi(mission.id, { boardJump: { taskId, showAll, source } }));
     }
     links.current.get(taskId)?.focus();
@@ -107,7 +119,7 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
       if (cached?.runs === s.runs) return cached.labels;
       const labels = tasks.map(task => {
         const state = task.state === "running" || task.state === "cancelled" ? selectPrimaryRun(s, task)?.state : null;
-        return taskStatusDisplay(task.state, state && LIVE_RUN_STATES.includes(state) ? state : null).labelKey;
+        return taskStatusDisplay(task, state && LIVE_RUN_STATES.includes(state) ? state : null).labelKey;
       });
       cached = { runs: s.runs, labels };
       return labels;
@@ -134,28 +146,26 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   }, [tasks]);
   // Search narrows the card lanes. Crew status and outstanding requests cover the whole mission.
   const overview = useMemo(() => {
-    const pending = new Map<string, string>();
-    // A blocking request takes priority when multiple decisions concern the same task.
-    for (const blocking of [true, false]) {
-      for (const decision of decisions) {
-        if (decision.blocking !== blocking) continue;
-        for (const key of decision.affected_task_ids) if (!pending.has(key)) pending.set(key, decision.id);
-      }
-    }
+    const pending = taskDecisions(dependencies.byId, decisions);
     const work: CrewTask[] = [];
     const counts = { waiting: 0, done: 0, failed: 0, blocked: 0 };
     for (const [index, task] of tasks.entries()) {
-      const lane = statuses[index] === "missions.runState.stopping" && !pending.has(task.id)
-        ? "running" : laneFor(task, pending.has(task.id));
-      work.push({ task, lane, status: statuses[index], decision: pending.get(task.id) });
+      const decision = pending.get(task.id);
+      const status = decision?.kind === "approval" && statuses[index] === "missions.taskStatus.running"
+        ? "missions.taskStatus.awaitingInput" : statuses[index];
+      const lane = status === "missions.taskStatus.awaitingInput" ? "attention"
+        : status === "missions.runState.stopping" && !decision
+          ? "running" : laneFor(task, pending.has(task.id));
+      work.push({ task, lane, status, decision });
       if (lane === "waiting") counts.waiting++;
       if (task.state === "succeeded") counts.done++;
       if (task.state === "failed") counts.failed++;
-      if (task.state === "blocked") counts.blocked++;
+      if (task.state === "blocked" && !waitsForDependency(task)) counts.blocked++;
     }
     return { pending, counts, work };
-  }, [tasks, decisions, statuses]);
+  }, [tasks, decisions, statuses, dependencies]);
   const crewWork = useCrewWork(mission.state, overview.work);
+  const workById = useMemo(() => new Map(crewWork.map(item => [item.task.id, item])), [crewWork]);
   const graph = useMemo(() => {
     const matches = (text: string) => text.normalize("NFC").toLowerCase().includes(needle);
     const missionMatches = !needle || matches(mission.title) || matches(mission.repository_path);
@@ -171,24 +181,38 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
     return { ...dependencies, ...overview, groups };
   }, [dependencies, overview, filter, needle, mission.title, mission.repository_path]);
   // 상세를 보는 사이 상태가 바뀌어 카드가 필터 밖으로 이동할 수 있다.
-  const pendingReturn = useRef(returnTo?.crewRole ? undefined : returnTo?.taskId);
+  const pendingReturn = useRef<string | undefined>(undefined);
+  // The office can close over an already mounted board. Honor that selection
+  // once, even if revealing its card requires temporarily lifting a filter.
+  useLayoutEffect(() => {
+    if (!returnTo || returnTo.crewRole) return;
+    const chatting = returnTo.chatRunId && addressTask.current?.(returnTo.taskId, returnTo.chatRunId);
+    pendingReturn.current = chatting ? undefined : returnTo.taskId;
+  }, [returnTo]);
   useLayoutEffect(() => {
     const taskId = pendingReturn.current;
-    if (taskId && graph.byId.has(taskId) && !links.current.has(taskId) && !jump?.showAll) {
-      patchUi(mission.id, { boardJump: { ...jump, taskId, showAll: true } });
+    // A live status change may hide the visited card and its return action.
+    const target = taskId ?? jump?.taskId;
+    if (target && graph.byId.has(target) && !links.current.has(target) && !jump?.showAll) {
+      patchUi(mission.id, { boardJump: { ...jump, taskId: target, showAll: true } });
       return;
     }
     if (taskId) {
       pendingReturn.current = undefined;
       (links.current.get(taskId) ?? search.current)?.focus();
+    } else if (restoreTitle.current && document.activeElement === document.body) {
+      links.current.get(restoreTitle.current)?.focus();
     }
+    restoreTitle.current = null;
     if (jump && !graph.byId.has(jump.taskId)) patchUi(mission.id, { boardJump: undefined });
-  }, [graph, mission.id, patchUi, jump]);
+  });
   const visibleLanes = lanes.filter(lane => (filter === "all" && !needle) || graph.groups[lane].length > 0);
   // 마지막 카드의 상태가 바뀌어도 선택한 필터와 빈 결과 안내를 유지한다.
   const options = [...new Set<BoardFilter>(["all", "missions.board.hideCompleted", ...statuses, filter])];
   // 상태 변경으로 카드가 다른 열로 이동해도 조작 중인 대상과 요청 상태를 유지한다.
   const managed = active && managedId ? graph.byId.get(managedId) : undefined;
+  const officeTask = officeReturn?.taskId ? dependencies.byId.get(officeReturn.taskId) : undefined;
+  const resumeChat = officeReturn?.chat && officeTask?.active_run_id === officeReturn.chat.runId;
   const managedRunState = useMissionStore(s => managed && selectPrimaryRun(s, managed)?.state);
   const currentId = managed?.id;
   useLayoutEffect(() => {
@@ -203,9 +227,13 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   };
 
   return <section ref={board} className="orchestration-board" aria-label={t("missions.workspace.board")}>
-    <MissionFlow key={mission.id} mission={mission} work={crewWork} byId={dependencies.byId}
-      decisions={decisions} disconnected={disconnected} focusTask={(taskId, anchor) => focusTask(taskId, { kind: "flow", anchor })}
-      openResult={openResult} openDecision={openDecision} />
+    <MissionFlow key={mission.id} mission={mission} work={crewWork} workById={workById} byId={dependencies.byId}
+      decisions={decisions} disconnected={disconnected}
+      focusTask={(taskId, anchor, parentId) => focusTask(taskId, { kind: "flow", anchor, parentId })}
+      openResult={openResult} openDecision={openDecision} openChat={id => addressTask.current?.(id)} />
+    <TeamConversation key={"team-" + mission.id} addressRef={addressTask} mission={mission} tasks={tasks} disconnected={disconnected}
+      workById={workById} decisions={decisions} openDecision={openDecision} incomingNote={returnTo?.chatNote}
+      focusTask={(taskId, anchor) => focusTask(taskId, { kind: "chat", anchor: anchor ?? "parent" })} />
     <MissionCrew mission={mission} work={crewWork} decisions={decisions} disconnected={disconnected}
       returnTo={returnTo?.crewRole ? { taskId: returnTo.taskId, role: returnTo.crewRole } : undefined}
       manage={active ? manage : undefined} done={graph.counts.done} focusTask={focusTask} openDecision={openDecision} open={open} successors={graph.children} />
@@ -213,9 +241,11 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
       <button type="button" onClick={openMissionFleet}>
         {backToSpaces ? <>← {t("missions.fleet.backToSpaces")}</> : t("missions.fleet.title")}
       </button>
-      <button type="button" onClick={() => useWorkbenchStore.getState().openModal({ kind: "ai-office", missionId: mission.id })}>
-        {t("missions.office.title")}
-      </button>
+      {!officeReturn?.source && <button type="button" data-testid="board-open-office"
+        title={officeTask?.title}
+        onClick={() => openBoardOffice(mission.id)}>
+        {t(resumeChat ? "missions.office.continueInOffice" : officeTask ? "missions.office.showSeat" : "missions.office.title")}
+      </button>}
       {mission.state === "failed" && (
         <button type="button" disabled={disconnected} onClick={() => void openNewMissionFrom(mission, "same-goal")}>
           {t("missions.outcome.sameGoal")}
@@ -260,7 +290,7 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
           else focusTask(managed.id);
         }}>{t("missions.common.close")}</button>
       </div>
-      <Execution task={managed} disconnected={disconnected} />
+      <Execution task={managed} disconnected={disconnected} approvalPending={graph.pending.get(managed.id)?.kind === "approval"} />
       <fieldset className="mission-action-guard" disabled={disconnected}>
         <BoardTaskActions key={managed.id} task={managed} mission={mission} onOpenLead={openLead}
           onFocusTask={() => heading.current?.focus()} />
@@ -293,9 +323,11 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
               }
             }
             return <article key={task.id} className="orchestration-card" data-board-task={task.id} aria-label={task.title}>
-              <Execution task={task} open={open} registerTitle={registerTitle} disconnected={disconnected} waiting={lane === "waiting"} />
+              <Execution task={task} open={open} registerTitle={registerTitle} disconnected={disconnected}
+                waiting={lane === "waiting"} approvalPending={decision?.kind === "approval"} />
               {jump?.taskId === task.id && <button type="button" className="orchestration-restore" onClick={returnFromJump}>
-                ← {t(jump.source?.kind === "flow" ? "missions.flow.title" : "missions.board.restoreFilters")}
+                ← {t(jump.source?.kind === "flow" ? "missions.flow.title"
+                  : jump.source?.kind === "chat" ? "missions.talk.team" : "missions.board.restoreFilters")}
               </button>}
               {task.depends_on.length > 0 && <div className="orchestration-deps">
                 <span>{t("missions.board.requires")}</span>
@@ -329,7 +361,8 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
                     }}
                     {...taskActionLabel(task, t(task.state === "failed" ? "missions.board.recoveryOptions" : "missions.board.manage"))} />}
                 {decision && <button type="button" className="primary" disabled={disconnected}
-                  onClick={() => openDecision(decision)} {...taskActionLabel(task, t("missions.board.decide"))} />}
+                  onClick={() => openDecision(decision.id)} {...taskActionLabel(task,
+                    t(decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide"))} />}
                 {!decision && task.state === "blocked" && <button type="button"
                   onClick={() => open(task.id, false)} {...taskActionLabel(task, t("missions.board.blockedDetails"))} />}
                 {messageTargetAcceptsInput(mission, task) && <button type="button" disabled={disconnected}
@@ -425,11 +458,12 @@ const SequentialQueue = memo(function SequentialQueue({ missionId, search }: {
 const DependencyLabel = memo(function DependencyLabel({ task }: { task: Task }) {
   const { t } = useI18n();
   const state = useMissionStore(s => selectPrimaryRun(s, task)?.state);
-  const status = taskStatusDisplay(task.state, state && LIVE_RUN_STATES.includes(state) ? state : null);
+  const status = taskStatusDisplay(task, state && LIVE_RUN_STATES.includes(state) ? state : null);
   return <>{status.glyph} {task.title} · {t(status.labelKey)}</>;
 });
 
-const Execution = memo(function Execution({ task, registerTitle, open, disconnected, waiting }: {
+const Execution = memo(function Execution({ task, registerTitle, open, disconnected, waiting, approvalPending }: {
+  approvalPending?: boolean;
   task: Task;
   waiting?: boolean;
   disconnected: boolean;
@@ -450,7 +484,7 @@ const Execution = memo(function Execution({ task, registerTitle, open, disconnec
   const cancelled = task.state === "cancelled" && run?.state === "cancelled";
   const supersededWithHistory = task.state === "superseded" && !!run;
   const failureCode = failed ? run.failure_code : null;
-  const status = taskStatusDisplay(task.state, live ? run.state : null);
+  const status = taskStatusDisplay(task, live ? run.state : null, approvalPending);
   const recovery = task.state === "blocked" && task.blocked_code === "outcome_unknown" &&
     (run?.state === "unknown" || run?.state === "interrupted") ? run : null;
   return <>
@@ -464,10 +498,10 @@ const Execution = memo(function Execution({ task, registerTitle, open, disconnec
       binding && runtimeNames[binding.runtime], binding?.provider_id, model,
       t("missions.team.attempt", { n: run.attempt })].filter(Boolean).join(" · ")}</small>}
     {run && binding && binding.runtime !== "fake" && run.exec_id && <ProcessStatus run={run} disconnected={disconnected} />}
-    {task.state === "running" && run && (run.state === "prepared" || run.state === "starting" || run.state === "running") &&
+    {task.state === "running" && run && (run.state === "prepared" || run.state === "starting" || (run.state === "running" && !approvalPending)) &&
       <RunningActivity run={run} />}
     {failureCode && <small>{missionError(t, { code: failureCode, message: "" }).message}</small>}
-    {task.state !== "cancelled" && !recovery?.reconciliation_ref && task.blocked_code && task.blocked_code !== failureCode &&
+    {!waitsForDependency(task) && task.state !== "cancelled" && !recovery?.reconciliation_ref && task.blocked_code && task.blocked_code !== failureCode &&
       <small>{blockedReasonLabel(t, task.blocked_code)}</small>}
     {failed && !failureCode && !task.blocked_code && <small>{t("missions.outcome.failedNoCode")}</small>}
     {(live || failed || succeeded || cancelled || supersededWithHistory) && onOpenActivity && <button type="button" onClick={onOpenActivity}

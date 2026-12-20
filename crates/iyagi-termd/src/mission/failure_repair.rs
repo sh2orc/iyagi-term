@@ -160,7 +160,7 @@ impl MissionService {
             return Err(error);
         }
         repair.contract.objective_ref = workflow::store_artifact(&self.artifacts, &snapshot.mission.id, "text/plain",
-            b"Required tasks failed. Diagnose the retained failures and propose a complete repair plan. Retire each listed failed task and its obsolete dependents, and provide required replacement tasks linked with replacement_of. Preserve the original requirements and completed evidence. Assess the failure and external effects before proposing further work; do not blindly repeat failed actions. Stay within the mission's allowed roles, models, verification commands and workspace policy.")?;
+            b"Required tasks failed. Diagnose the retained failures and propose a complete repair plan. Retire each listed failed task and its obsolete dependents, and provide required replacement tasks linked with replacement_of. Preserve the original requirements and completed evidence. Assess the failure and external effects before proposing further work; do not blindly repeat failed actions. A prior provider diagnostic is evidence about that attempt only. Do not turn it into a requirement to restore the old provider, binding or login in replacement titles or objectives. Stay within the mission's allowed roles, models, verification commands and workspace policy.")?;
         repair.repair_cycle = cycle + 1;
         repair.failure_repair_run_ids = sources.iter().map(|(_, r)| r.id.clone()).collect();
         let mut mission = snapshot.mission.clone();

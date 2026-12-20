@@ -38,6 +38,7 @@ import { type DaemonClient, RpcClientError } from "../daemon/client";
 import { startAutomationSync, useAutomationStore } from "./automationStore";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { specFromForm } from "./automationForm";
+import { automationFailureText } from "./automationLoopStatus";
 import * as auditMask from "./auditMask";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import * as scheduleText from "../schedule/scheduleText";
@@ -10395,7 +10396,11 @@ describe("AutomationPage", () => {
     const el = await render(client);
     await click(buttonByText(el, t("automation.form.aiIntro.action")));
     await click(buttonByText(el, t("automation.ai.test")));
-    const expected = message.trim() ? t("automation.ai.test.failed", { message }) : t("automation.ai.test.noDetails");
+    // 진단 화면은 원인을 우리말로 읽고 데몬 원문을 괄호에 남긴다.
+    const expected = message.trim()
+      ? t("automation.ai.test.failed", { message: message.startsWith("HTTP 503")
+        ? `AI 공급자가 일시적으로 응답하지 않습니다 (${message})` : message })
+      : t("automation.ai.test.noDetails");
     expect(el.querySelector(".automation-ai-note[role=alert]")?.textContent).toBe(expected);
     expect(buttonByText(el, t("automation.ai.test"))?.disabled).toBe(false);
 
@@ -11811,7 +11816,8 @@ describe("AutomationPage", () => {
     // 로컬 서버는 키 없이 부르므로 고르자마자 불러 본다.
     await click(buttonByText(el, "Ollama"));
     expect(client.automationAiModels).toHaveBeenCalledWith({ base_url: "http://localhost:11434/v1", api_key: null });
-    expect(el.textContent).toContain(t("automation.ai.models.failed", { message: "HTTP 404 Not Found" }));
+    expect(el.textContent).toContain(t("automation.ai.models.failed", {
+      message: "요청한 API 주소나 모델을 찾지 못했습니다 (HTTP 404 Not Found)" }));
     expect(el.querySelector("input#automation-ai-model")).toBeTruthy();
 
     // 다시 불러오기 버튼은 같은 값이어도 부른다.
@@ -11991,14 +11997,17 @@ describe("AutomationPage", () => {
     expect(goal()?.value).toBe("저장하지 않은 목표");
     const retry = buttonByText(row(), t("automation.target.retry"))!;
     expect(retry.disabled).toBe(false);
-    expect(linkedDescriptions(retry).join(" ")).toContain(detail);
+    // 데몬의 영어 원문 대신 규칙 행은 우리말 원인을 읽는다(beforeEach가 언어를 ko로 둔다).
+    const shown = automationFailureText(detail, "ko") ?? detail;
+    expect(linkedDescriptions(retry).join(" ")).toContain(shown);
+    expect(linkedDescriptions(retry).join(" ")).not.toContain(detail);
     client.automationUpdate.mockResolvedValueOnce(failed);
     await click(retry);
     expect(client.automationUpdate.mock.calls).toEqual([
       [{ rule_id: "r-1", session_id: "sess-a", action: "retry_target" }],
     ]);
     expect(row().textContent).toContain(t("automation.target.retryQueued"));
-    expect(row().textContent).not.toContain(detail);
+    expect(row().textContent).not.toContain(shown);
     expect(goal()?.value).toBe("저장하지 않은 목표");
     await refresh(writing);
     expect(row().textContent).toContain(t("automation.reason.ai-writing"));

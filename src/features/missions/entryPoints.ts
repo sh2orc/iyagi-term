@@ -11,6 +11,7 @@ import { flashToast, useWorkbenchStore, type ModalState, type TabState, type Wor
 import type { MissionListFilter, MissionSort } from "./MissionList";
 import type { BatchPickerReturn, BatchPosition } from "./MissionBatch";
 import type { DashboardPosition } from "./MissionDashboard";
+import type { FleetChatPosition, NoteVisit } from "./fleetInbox";
 import type { MissionMapView } from "./MissionMap";
 import { missionEntryState, PRODUCTION_BUILD, type MissionEntryState } from "./capability";
 import { focusedRepositoryHint, openMissionCreate } from "./entry";
@@ -59,9 +60,66 @@ export function openFleetOffice(missionId: string, scope: Pick<ListReturn,
   store.openModal(modal);
 }
 
+// Returning through the board must keep the original room, search and pinned log.
+export function openBoardOffice(missionId: string) {
+  const store = useWorkbenchStore.getState();
+  const modal = { kind: "ai-office", missionId, fromBoard: true } as const;
+  const tab = store.tabs.find(item => item.id === store.activeTabId);
+  const origin = tab?.kind === "mission" && tab.missionId === missionId ? listReturns.get(tab) : undefined;
+  if (origin?.inspectedId === missionId && origin.fleetPage !== undefined) listReturns.set(modal, origin);
+  store.openModal(modal);
+}
+
 // 상단에서 직접 연 오피스는 뒤에 있는 탭의 목록 기록을 물려받지 않는다.
 export function fleetOfficeReturn(store: WorkbenchState) {
   return store.modal?.kind === "ai-office" ? listReturns.get(store.modal) : undefined;
+}
+
+// 고정한 로그와 공간·카드 탐색 위치는 대화 상대와 독립적으로 유지한다.
+function withChat(origin: ListReturn | undefined, missionId: string, chat?: FleetChatPosition, visit?: NoteVisit) {
+  if (origin?.inspectedId !== missionId) return;
+  const position = origin.dashboardPosition;
+  const previous = position?.inspector?.missionId === missionId ? position.inspector : undefined;
+  if (!chat && !previous?.chat && !visit) return;
+  const notes = visit ?? previous?.notes;
+  const source = previous?.followChat && chat ? chat.runId : previous?.source;
+  // 빈 문자열도 명시적인 최신 로그 추적 설정이다. 대화를 닫아도 보존한다.
+  const inspector = chat || notes || source !== undefined ? { ...previous, missionId, source, chat, notes } : undefined;
+  return { ...origin, dashboardPosition: { ...position, inspector } };
+}
+
+export function rememberOfficeChat(missionId: string, chat?: FleetChatPosition, visit?: NoteVisit) {
+  const store = useWorkbenchStore.getState();
+  const { modal } = store;
+  if (modal?.kind !== "ai-office" || modal.missionId !== missionId) return;
+  const origin = listReturns.get(modal);
+  const next = withChat(origin, missionId, chat, visit);
+  if (!next) return;
+  listReturns.set(modal, next);
+  // Closing the office with Escape skips the explicit trip back through Team monitor.
+  if (modal.fromBoard) {
+    const tab = store.tabs.find(item => item.id === store.activeTabId);
+    if (tab?.kind === "mission" && tab.missionId === missionId && listReturns.get(tab) === origin) {
+      rememberMissionList(tab.id, next);
+    }
+  }
+}
+
+export function rememberBoardChat(missionId: string, chat?: FleetChatPosition) {
+  const store = useWorkbenchStore.getState();
+  const tab = store.tabs.find(item => item.id === store.activeTabId);
+  if (tab?.kind !== "mission" || tab.missionId !== missionId) return;
+  const origin = listReturns.get(tab);
+  if (origin?.fleetPage === undefined || origin.inspectedId !== missionId) return;
+  const previous = origin.dashboardPosition?.inspector?.chat;
+  // Opening the same recipient in Team chat must not reset a note being read in the fleet.
+  if (previous && chat && previous.runId === chat.runId && previous.taskId === chat.taskId) {
+    if (!chat.noteCursor && !chat.returnNote) return;
+    if (chat.returnNote && previous.noteCursor && !chat.noteCursor) chat = { ...chat, noteCursor: previous.noteCursor };
+    if (previous.returnChat && !chat.returnChat) chat = { ...chat, returnChat: previous.returnChat };
+  }
+  const next = withChat(origin, missionId, chat);
+  if (next) rememberMissionList(tab.id, next);
 }
 
 function showFleet(filter?: "failed"): void {

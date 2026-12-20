@@ -15,18 +15,157 @@ For OpenCode, select **Manual entry (advanced)** on its **Quick setup** card to 
 
 ## Parallel work and orchestration
 
+In **Mission overview**, select a team and choose **Open decision** to review a pending request. Requests blocking new runs come first, oldest first within each priority. Review and submit your answer separately.
+
+In **AI Office**, select a terminal workstation. If you have input access to its agent, choose **Chat** to see recent output and send a single line followed by Enter. Drafts stay with each agent when you switch seats. If a new agent takes over a seat, you can still read the previous draft separately. Closing the office clears drafts.
+
+From **3D rooms**, enter a team's office, select a workstation and choose **Show this task in Team monitor** to focus its card. If a search or filter hides the card, the board temporarily shows all tasks. You can restore the previous search and filters after reviewing the task.
+
+In **Mission overview**, select a robot to open its terminal or **Chat** to message that agent in place. Use the selector to switch agents or choose **Message multiple agents**. Each direct conversation and the group editor keep separate drafts. Use the send button, Ctrl+Enter, or ⌘+Enter on Mac.
+
+In both the list and group chat, use **Find agent** to combine a card number (`#3` or `#03`), agent name, title, host or folder path using spaces. Use the card number shown in the list.
+
+Group chat includes agents hidden by the list search or filters. Use ↑ and ↓ to browse group chat results and Enter to focus a card. Press Esc on the card to return to search with your terms and filter intact. Press Esc again in the search field to close the search. Your selected recipients and draft stay unchanged.
+
+While Mission overview stays open, switching to a direct chat and back preserves your group search terms and filter. The search follows the same agent if it still matches, or moves to the next result. Select recipients again before sending a group message. Closing the group search with Esc clears the search terms and filter.
+
+When the current agent resumes work and leaves **Needs input**, the search moves to the next waiting card, wrapping to the first at the end. Focus stays on the bubble you were reading. Press Esc to return to search, then Enter to visit the next card.
+
+In group chat, **Needs input** counts matching agents that report waiting for input. A pause in output alone does not count. Select the button, browse with ↑ and ↓, then press Enter to focus a bubble. Switching between **Needs input** and **New output** keeps your search terms. Marking output as read leaves the **Needs input** label in place while the agent waits.
+
+Look for **New output** in the conversation selector to find agents with unread terminal output. In group chat, the **New output** button counts matching cards with unread output. Select it to narrow the search, then press Enter to focus a bubble. This keeps paused screens paused and leaves unread markers intact. Select the button again to clear the filter and keep your search terms.
+
+When searching with **New output** or **Needs input** active, **Clear search** shows how many additional cards match the filter outside your search. If there are no results, press ↓ or Enter to focus the button and ↑ to return to the search field. Select the button to clear only the search terms and highlight the first newly included result. Press Enter to focus its bubble. Recipients and unread markers stay unchanged.
+
+After reviewing the latest output, select **Mark as read** on the card to clear the marker across views of that terminal session. For a paused card, select **Latest screen** first. If output changes during the click, the marker stays in place. Review the new output and try again.
+
+With **New output** active in group chat, marking a matching card as read moves focus to the next unread bubble. At the end of the list, focus wraps to the first remaining match. Once you’ve reviewed all matches, focus returns to the search field with your query and filter intact.
+
+In the agent list, press ↓ or Enter in the search field to focus the first card. If the filter hides every match, the same keys focus **Clear activity filter only**. Activate it to see the matches and keep your search terms. Press ↑ from a search action to return to the field. Esc clears the search and keeps the activity filter.
+
+Open **Mission overview → Live chat** to see the last six nonempty screen lines from each terminal agent.
+
+Select text in a bubble and choose **Quote output** to insert just the selected portion of that card’s output as a single line. Without a selection, the quote uses the card name and up to the last 600 characters visible when you press the button. Line breaks become spaces and repeated spaces within a line stay intact. For rapidly changing output, choose **Freeze** before selecting text.
+
+The excerpt goes at the cursor in your draft. If you selected text in the draft, the excerpt goes after it and the selected text stays intact. Review excerpts for sensitive details before sharing them across hosts. If the editor and draft differ when you send, the editor contents become the updated draft and nothing is sent. Review the message and send again.
+
+The 4 KiB UTF-8 message limit includes Enter. The editor shows the remaining bytes after a quote or when 512 bytes or fewer remain. If a quote puts you over the limit, **Undo last quote** restores the previous draft and text selection.
+
+**Select excess text** highlights the message from the first character that exceeds the limit, leaving out trailing spaces that won't be sent. **Select hidden character** selects the first control character or the entire paste marker. Review and edit the selection yourself. Neither action changes or sends the draft.
+
+While Mission overview stays open, the group chat and each direct chat remember the cursor position and text selection in their own draft. New terminal output leaves your edits intact. Switching chats saves the latest editor contents in the chat you leave. When you return, you can quote output at that position immediately. Each chat also remembers its last quote for undo. Editing the draft or starting a send clears that conversation’s undo history.
+
+Select **Freeze** to hold a card’s output even when it fits without scrolling. The agent keeps running. **Screen changed** indicates new output. Select **Latest screen** or focus the bubble and press End to resume. If you paused by scrolling up, scrolling back to the bottom also resumes updates. Resume any paused recipients before sending your message.
+
+In group chat, the summary below the cards shows how many screens are paused and how many of those have changed. It includes cards paused by scrolling up. Select a shortcut to return to your reading position while keeping the screen paused and your recipient selection intact.
+
+With two or more screens paused, use **Previous change** and **Next change** to cycle through just the cards whose output has changed. Focus a bubble or a paused screen shortcut and press Alt+↑ or Alt+↓ to navigate from that card. A vertical line on the left of a shortcut marks the current paused screen. Navigation wraps at either end and keeps the screens paused. Press End in a bubble to see its latest output.
+
+Select recipients and send one line to all selected terminals at once, including Enter. A confirmed direct send keeps the same agent selected while the session stays connected. Group sends require a fresh selection each time. Closing the overview clears drafts and receipts.
+
+When you switch chats or return to the list, each chat shortcut shows how many sends are still in progress and how many need a delivery check. Select the shortcut to see results even if a filter hides the agent card. Results that need a check appear first. Opening the shortcut never resends the message.
+
+If the same agent can receive input again while you’re reviewing its read-only draft in the list, keyboard focus moves to its delivery shortcut or **Chat** button. When a filter hides the card, you can resume from the draft shortcut. If you’re typing in search, focus stays there.
+
+If you see **Check terminal**, inspect that terminal to see whether the message arrived. With the same draft and no recipients selected, **Go to card** focuses a writable card that needs a check, prioritizing terminals with no confirmed write of that message. If only read-only cards remain for those recipients, it focuses the first available output bubble. If the original screens are unavailable, **Check delivery** takes you to the first unconfirmed result. These actions leave recipients unselected and send nothing.
+
+If a retry goes unconfirmed after a successful write, the result shows **Check terminal** alongside the earlier confirmation. The repeat warning also covers another view of the same agent in the same terminal session. Choose **Deselect confirmed terminals**, then send only to terminals where the message did not arrive. Receipts for unselected terminals stay visible even if you undo an edit or add trailing spaces before retrying.
+
+The workflow at the top of **Team monitor** tracks progress from planning through acceptance. With the stages collapsed, use the button beside a warning to open a blocking review finding, failed check, or remaining acceptance condition. Expand the stage to see all items.
+
+Each stage shows separate counts for **Running** and **Awaiting input**. If the Lead revises a plan while a Builder keeps working, both stages show activity. Expand a stage to see tasks awaiting input first. Choose **Answer decision** or **Review approval request** beside the task. **Chat** selects the task as the recipient and opens its saved draft. You decide when to send it.
+
+Choose **Check review records** if the review covers a different candidate or its record could not be read. If required work remains after review, expand **Acceptance** and select a task to find its card.
+
+In the fleet view, select a mission and choose **Chat** beside a working agent to send instructions to its task. Switching the log source keeps the same recipient. Returning from a decision or AI Office restores your pinned log and chat separately. If the run changed, open the current agent’s chat and review the task draft before sending.
+
+Log previews use the last eight nonempty lines available for the current run. If they contain two or more issues, the preview shows the count beside the most recent one. Failed commands, declined reviews and provider retries each count, including repeated failures. When normal output resumes, the recent issue appears below it.
+
+**AI Office** opens at your chat recipient’s seat with the task draft. If no chat is open, it follows your pinned log. Select a working agent and choose **Chat** below the map to write to it. **Go to chat** returns to the open conversation.
+
+When you enter a room from the fleet view, you can continue reading the same note in either view. Choose **Reply** in the office and return to the fleet view to continue chatting with the sender. **Back to received note** takes you to the original note and draft. Closing the chat in the office also closes it in the fleet view. Your pinned log stays in place. If the note is no longer available, choose **Jump to latest** to open the newest note for that run.
+
+With an agent chat open, choose **Team monitor** in the fleet view or **Continue chat in Team monitor** in AI Office. The same conversation and draft open in Team chat. If you select another running agent there, the fleet view opens that conversation when you return. Your pinned log stays in place. If the run changes, select the current agent before sending.
+
+In Team monitor, choose **Continue chat in AI Office** to reopen the same seat and conversation. If you opened a question or approval request from the office, choose **Return to seat in AI Office** at the top of the mission to return to your original seat. If the run changed, only the seat opens. Open the new chat and check your draft before sending.
+
+Choose **Answer decision** or **Review approval request** beside an agent to open its request. Blocking requests come first. Expand **More decision requests** in the chat to open any remaining request. Turn logs on to preview short questions and approval requests. The request list at the top of the fleet view shows who asked, which CLI they used and when.
+
+Each seat shows instruction delivery beneath the name. Use **Seats to check** above the map to cycle through seats with delivery issues. The map counts seats. Each seat counts instructions that need review. Moving between seats never resends a message.
+
+Each agent shows the delivery status of your latest instruction and a count of any earlier instructions still queued. Earlier failed or unconfirmed instructions stay under **Check delivery** even after a later message arrives. Turn on logs and open the entry to read the original. Check whether the agent already received it before resending to avoid duplicate work. Press Esc to return to your regular draft.
+
+In the fleet inspector, select **Team notes** on another agent’s card to preview notes for its current run. Your chat recipient, draft and pinned log stay in place. If live output is off, enable **Show received notes in this chat**. Press **Esc** to return to the card or choose **Reply** to open the sender’s composer.
+
+When new notes arrive, **Read next** shows the next recipient. Select it to open one note at a time, oldest first. Notes for your current chat recipient stay in that chat. If live output is off, the count stays the same until you reveal the note in the preview. Press **Esc** to return to **Read next** while more notes are waiting.
+
+When you open **AI Office** from the fleet inspector and return to the same mission, each agent keeps its reading position and new note count. You can switch seats or close chat and reopen that run’s notes where you left off. A retry starts a separate inbox. If live output is off, reveal the notes again after switching views.
+
+The count initially includes arrivals since you opened the inspector. Once you view a note, the count tracks arrivals since the newest note you’ve seen. In both the fleet and AI Office, use **Older** and **Newer** to browse one note at a time. Incoming notes leave your place intact. Choose **New AI notes** above the note to jump to the latest one.
+
+In AI Office, **Read next** previews other agents’ new notes in arrival order while keeping your selected seat and draft in place. If a note fails to load, it stays in the count. Choose **Refresh** in the preview to try again. For a delivered note, a purple arrow points from sender to recipient while both runs are active. Press **Esc** to close the preview or choose **Reply** to open the sender’s composer.
+
+To move between seats with notes, choose **View notes** above the map. The button counts seats. Each ✉ shows the note count for that seat. **+2** means two new notes have arrived.
+
+If the sender is still on the same run, choose **Reply** to open that agent’s chat. Use Send or the send shortcut when ready.
+
+For example, while writing to the API agent, you can preview a note the UI agent received and reply to the reviewer who sent it. Choose **Resume draft · API** to continue writing your original message. If there’s no draft, the button reads **Back to previous chat**. Choose **Back to received note · UI** to revisit the note first. You can still return to your API draft from there while the original run is active.
+
+In **Team monitor → Team chat**, select a working robot to message its task or contact Lead about the whole mission. Bubbles show run logs. Delivery confirms receipt. Check the result to see what changed.
+
+When you enter Team monitor from the fleet or AI Office, you can resume the note you were reading. If live output is off, enable **Show received notes in this chat**. While replying, the inbox heading shows who received the original note and the composer shows who will receive your reply. Browsing other notes keeps the reply addressed to the same agent. **Back to received note** restores the original note and that recipient’s draft. Choose **Show all messages** to see the team history.
+
+Team chat puts robots with blocking requests first, then sorts requests of equal priority from oldest to newest. Expand **More decision requests** under a robot to open another request without switching chat recipients. If the model changed after an agent asked a question, **Requested via** identifies the original CLI and **After reply** shows the next model.
+
+Select **Review approval request** to inspect the request and allow or deny it. **Send more instructions to this task** keeps the approval pending. You can also open the request from the team task list's **Needs input** filter or the seat details in the 3D office.
+
+The collapsed chat counts **New AI notes** as they arrive. Expand it to see 12 messages at a time, newest first. Select **AI notes only** to see messages from agents and **Older** to read earlier notes. Scrolling down holds your place as new messages arrive. Choose **New messages** to return to the latest entries.
+
+Select **Received notes** under a robot to see AI notes for its current run, including queued notes. Reading notes keeps your draft and recipient in place. Choose **Reply** to write to the sender. A count under each robot shows new notes that arrive for other agents. Choose **Show all messages** to return to the team history. If an agent is reassigned, select **Received notes** again for the new run.
+
+When chat is collapsed, choose **New AI notes** beside an agent’s name to open a note. With live output off, collapsed chat loads no note bodies. While reading an inbox, choose **New notes for others** to open the oldest new note available on an active run. After checking several agents, choose **Resume reading** to return to the original note or page. This shortcut stays available within the same chat while the original run and note remain available.
+
+Select a sender or recipient's task name to locate its card. Choose **← Team chat** on the card to return. Inspecting a task keeps your draft addressed to the same recipient.
+
+Each active robot and the **To** field show the latest instruction’s delivery status and the number of earlier instructions still queued. Choose **Check delivery** under a robot to open the latest failed or unconfirmed instruction for that run. Your draft and selected recipient stay in place.
+
+Use **Check delivery** at the top of the team chat to review all eligible instructions, including those marked **Previous run**. Check the task history first because an unconfirmed instruction may already have taken effect. If the run or assignment changed, choose **Select current agent** or **Select next run** in the editor. Review the text and choose **Send as a new message** to send it.
+
+**Reply** selects the run that wrote the note. If that run ends while you type, the draft stays in place and sending pauses. To address the agent taking over the task, choose **Select current agent**, review the draft and send it.
+
+Select a waiting task in **To** to see decisions blocking new runs and **Unfinished prerequisites**. In team chat or the list of tasks holding up review, choose **Answer decision** or **Review approval request** beside a prerequisite to open the request. **Chat** switches the recipient to the agent assigned to that task. Drafts stay separate for each task until you send them.
+
+Run slots include verification runs and runs that are starting or stopping.
+
+Workers can address notes to other tasks in the same mission. Codex can send notes during a run. Other workers can send them with a successful report. If the recipient cannot receive live input, the note waits for its next run. A note never launches a new run. Verification and independent review tasks do not receive peer notes.
+
+New batches default to parallel starts. Choose sequential execution before starting if order matters. Saved batches keep their original mode.
+
 1. Enter a goal in **New AI mission**. Before adding tasks, open **Plan parallel work** and choose a limit of two to four concurrent runs. Give each task a separate scope, such as the search API and the search interface.
 2. The last step depends on all the independent tasks. Edit the steps and prerequisites, check the team's role assignments and select **Request plan**. Check the Lead's proposed dependencies before approving the plan. Available resources, connection limits and pending decisions can reduce concurrency.
 3. In **Team monitor**, the **Mission workflow** shows the current stage from planning through implementation, integration, verification, review and acceptance. Select a stage for its task history. **View verification logs** and **View findings** open the corresponding section for the current candidate. Failed checks or serious review findings can send the mission back to planning for repairs.
    - Turn on **Follow current stage** to see the latest stage as the mission advances or returns to planning for repairs. This is on by default from 3D rooms and AI Office. Selecting a stage manually stops automatic changes.
+   - **Running in parallel** counts simultaneous tasks across the team, including a plan repair running alongside implementation. Runs starting up or waiting for input can also occupy slots.
+   - In a stage or the list of tasks holding up review, select an **Unfinished prerequisite** to open its card. The first two are visible, with requests and issues first. Expand **Other prerequisites** for the rest. If a prerequisite finishes while you’re viewing its card, **← Mission workflow** takes you back to the dependent task.
+   - When independent review is required, **Review** shows how many tasks remain in the current stage. Expand it to see tasks awaiting input first, even if card filters hide them. Choose **Answer decision** or **Review approval request** to open a request, or **Chat** to draft a message to the agent. During verification, check the remaining required count and choose **Show verification stage** to inspect the records.
    - Expand **Review** to see findings that block acceptance first. Select **View evidence** to jump to a specific finding, or **View failed check** under **Verification** to inspect a failed run. **Back to Team monitor** returns to that item or to the expanded stage if the item is gone.
    - For missions requiring independent review, the review record must identify the current candidate. Select **View review report** to read the reviewer’s comments even when there are no findings. Choose **Retry** if the record cannot be read. If only the report text fails to load, the review stays complete.
    - Team monitor stays open when a result reaches acceptance. Expand **Acceptance** to see remaining conditions and select **View details and actions** to jump to the corresponding checklist item. Confirmations apply only to that candidate. Accept the result from the result screen.
    - Select a task in a stage’s history to locate its card. Choose **← Mission workflow** on the card to return to that entry. Following a prerequisite or downstream task outside your filters temporarily shows all cards. Choose **Restore search and filter** to bring back the previous view or **Keep showing all** to clear the filters.
    - Open activity from a card title or a role’s task flow. **Back to Team monitor** returns to that card or task flow. On narrow screens, Esc also takes you back. If the result becomes ready for acceptance while you read, the result tab shows an indicator. Send instructions from the task composer or open individual agents in separate tabs.
 4. On a running card, select **View logs and progress** to inspect output or **Manage run** to stop the run. On a failed card, select **View retry and recovery options** to see available actions. Use **Open decision** to respond to a pending question. Check the combined result for verification and acceptance.
-5. Open **Mission overview** to compare progress across missions. Select **Needs attention** to see pending decisions, results awaiting confirmation and failed missions. Select a mission to see **Mission details**, then open **Team monitor** to manage runs.
-6. In **Mission map → 3D rooms**, each room shows the stage of one mission. Select a room for details or choose **Enter AI Office** to see progress and output at each workstation. Opening **Team monitor** from either view expands the current stage. Choose **Back to 3D rooms** to return to the same room.
+5. Open **Mission overview**. When the app detects AI in open terminals, each pane running an agent gets its own robot. Select **Needs input** to find requests or **New output** to see unread activity. Select a robot to jump to its exact pane. For agents that do not report their status, recent output is used to estimate activity.
+   - Select **Team missions** to compare progress across missions. Select **Needs attention** to see pending decisions, results awaiting confirmation and failed missions. Select a mission to see **Mission details**, then open **Team monitor** to manage runs. Use **Terminal agents** to return to your open terminals.
+   - Open **Filters and tools** for sorting, detailed status filters and page controls. Expand **Other views** to group missions by group, status or repository.
+   - For a sign-in failure, check the CLI and model under **Failed run**. If another connection is allowed, choose **Retry with a different model**. Selecting a connection immediately retries just that task. A Builder using the Lead’s Codex connection still works as a Builder.
+   - When an agent reports a blocker, check which CLI and model reported it. Enter any additional instructions, then choose **Change model**. The list excludes the connection that reported the blocker. If another window changes the assignment before the retry, your instructions stay in the draft. Check the latest assignment and choose again.
+   - When an automatic repair replaces a failed task with the same kind and role, it keeps the task’s last assignment. For example, if you switched from Claude to Codex, the replacement keeps Codex even if the plan names the previous Claude connection. Plans that name a connection outside the allowed list are rejected. For a plan awaiting your approval, check **Connection change if applied** before applying or revising it. Team defaults apply to new tasks.
+   - If an attempt **Ended with a question**, choose **Review and answer question**. If the agent asks to restore a previous connection, check the role and model under **After your reply**. Choose **Draft a reply to continue with this assignment** when available or write your own answer. Review the text before selecting **Send answer**.
+   - To resume with another model, select **Change next run’s model** before answering. Choosing an allowed model saves the assignment for this task immediately. Compare **Requested via** and **After reply** on the question card in the fleet inspector. If you see a sign-in failure from an earlier run, check which CLI encountered it.
+   - If a generated reply asks the previous agent to continue, choose **Rewrite draft for the new agent** or edit it yourself. For a draft you wrote, you can also choose **Keep existing text**. If the assignment changed after a failed attempt to send an option, select an option again or write your own reply. Tool approvals remain tied to the requesting run.
+6. In **Mission map → 3D rooms**, select a room and choose **Enter AI Office**. The workflow at the top highlights the current stage and shows how many tasks are running in parallel or awaiting a reply.
+   - Select **Verify** or **Review** to open that stage in Team monitor. Failed checks and open findings belong to the current candidate. The stage you select stays open as work progresses. Choose **Follow current stage** to resume automatic updates.
+   - If you selected a seat or opened a chat before inspecting a stage, choose **Return to seat in AI Office**. You can resume your draft while the same run is active. Choose **Back to 3D rooms** to return to the room list.
 7. In **Groups → New group**, give the group a name and select missions to monitor together. You can also create a mission inside an empty group. Use **Edit** to move missions or delete a group. Groups are saved locally per project. Ungrouped missions appear under their repository. Editing a group leaves running missions and team settings unchanged. In **Status** and **Repository** views, use the arrow keys and Enter to open a mission. Logs and bulk controls below the map cover only the current page.
 
 New missions default to **FULL ACCESS** in both the mission view and fleet dashboard. The team applies plans and edits code in the assigned worktree. When a conflict has a confirmed exit and an assigned Integrator, the Integrator attempts to resolve it. You review the verified result and decide on final acceptance. Role, path, network and cost policies still apply. To delegate an existing mission, use **Mission controls → Limits for this mission…**.
@@ -34,6 +173,20 @@ New missions default to **FULL ACCESS** in both the mission view and fleet dashb
 With **FULL ACCESS**, Codex reviews command rules automatically. The app declines any additional command or file approval prompts that reach it. OpenCode grants one-time approvals only for tools allowed in the session. Turn off **FULL ACCESS** to review requests yourself. Changes apply to future runs and leave open decisions intact.
 
 Select a task in the team dashboard to view its activity. Codex review decisions appear separately from command exit codes, durations and file changes. Commands show the executable and common actions. Older entries without command details are grouped by count.
+
+Select **Commands** to see command records in the current log window, including file reads, directory listings and searches. Blocked requests appear as declined. Approval alone does not count as a command. Even with **2 lines of context** on, F8 and Shift+F8 move only between command issues. If new output arrives while you are inspecting an issue, press End in the log to see the latest results with the same filter.
+
+Use **Search visible log** to find a file name, command or exit code in the current log window. Search ignores case and works with the selected filter. Counts and F8 navigation include only matching entries, even when nearby lines are visible. Press Enter to focus the results. Esc clears the search and keeps the filter.
+
+Select **Freeze log** during a run to search and filter the current log window while the agent keeps working and new output continues to arrive. Scrolling to the bottom keeps the log frozen. Select **Unfreeze and jump to latest** or press End in the log to see the latest output with the same search and filter.
+
+If the connection drops, the loaded log and current search results stay on screen. When the connection returns, the log resumes automatically from the last position read for that run. A frozen view stays in place until you unfreeze it.
+
+If the server is busy or storage is temporarily unavailable, the log keeps the current output and retries the read after one second, then after two seconds if needed. If both attempts fail, check the reported cause and retry count. **Refresh log** reads the log again without rerunning the AI task or its commands.
+
+If the log for a run is missing, check the current run in the task details. If a section of the log is unavailable, refreshing requests it again from the last position read. If that position is invalid, refreshing reloads the available entries from the beginning.
+
+**View new issues** counts issues that arrived after the frozen view and are still in the latest log window. If a search is active, only matches count. Select the button to unfreeze the log and highlight the first new issue in the **Issues** filter. F8 and Shift+F8 then move among all matching issues, including earlier ones.
 
 In **Autonomous** mode, agents choose implementation details within the original requirements. If an implementation, test authoring or documentation agent reports a technical dead end with a possible alternative, the Lead uses its report to propose a replacement plan. The team can do this once per blocked run within the existing repair and cost limits. Permissions, product decisions, uncertain outcomes and final acceptance still need your input.
 

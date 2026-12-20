@@ -1,41 +1,55 @@
 import { useId, useLayoutEffect, useMemo, useRef } from "react";
 import type { Decision } from "../../generated/Decision";
+import type { Finding } from "../../generated/Finding";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "./resultI18n";
-import { isInternalIntegration } from "./executionKind";
-import { activePhaseLabelKey, missionStateLabelKey, roleLabel, severityLabel } from "./labels";
+import { flowStages as stages, taskStage, taskRunsInPhase, type FlowStage as Stage } from "./executionKind";
+import { activePhaseLabelKey, blockedReasonLabel, missionStateLabelKey, roleLabel, severityLabel } from "./labels";
+import { waitsForDependency } from "./orchestrationLanes";
 import type { CrewTask } from "./MissionCrew";
 import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { flowAcceptance, flowChecks, flowReview, type FlowResultTarget } from "./flowEvidence";
 import { blocksAcceptance } from "./acceptanceChecklist";
-import { selectMissionRuns } from "./selectors";
+import { decisionOrder, isCurrentRequest, matchesTaskInput, selectMissionRuns } from "./selectors";
 import { isFinishedMissionState } from "./missionStatus";
+import { prerequisiteOrder, TaskContact, TaskPrerequisites, unfinishedParents } from "./TaskPrerequisites";
 import { ReviewReport, useReviewEvidence } from "./ReviewEvidence";
 
-const stages = ["planning", "implementing", "integrating", "validating", "reviewing", "awaiting_acceptance"] as const;
-type Stage = typeof stages[number];
-
-// Match engine::phase_allows. A task waiting for a change review is still implementation work.
-function taskStage(task: Task): Stage {
-  switch (task.kind) {
-    case "plan": return "planning";
-    case "verify": return "validating";
-    case "review": return "reviewing";
-    case "integrate": return isInternalIntegration(task) ? "integrating" : "implementing";
-    default: return "implementing";
-  }
+function findingLocation(finding: Finding) {
+  return finding.path ? finding.path + (finding.line !== null ? ":" + finding.line : "") : finding.requirement_id;
 }
 
-export function MissionFlow({ mission, work, byId, decisions, disconnected, focusTask, openResult, openDecision }: {
+function needsAttention({ task, lane, status }: CrewTask) {
+  return task.required && lane === "attention" && (task.state === "failed" || task.state === "blocked"
+    || task.state === "awaiting_review" || status === "missions.taskStatus.awaitingInput"
+    || status === "missions.office.runUnconfirmed" || status === "missions.runState.unknown"
+    || status === "missions.runState.interrupted");
+}
+
+function activityOrder({ status }: CrewTask) {
+  if (status === "missions.taskStatus.awaitingInput") return 0;
+  if (status === "missions.taskStatus.running") return 1;
+  return 2;
+}
+
+function waitingOn({ task, lane }: CrewTask, byId: ReadonlyMap<string, Task>) {
+  if (lane !== "waiting") return false;
+  return waitsForDependency(task) || ((task.state === "planned" || task.state === "ready") &&
+    task.depends_on.some(id => byId.get(id)?.state !== "succeeded"));
+}
+
+export function MissionFlow({ mission, work, workById, byId, decisions, disconnected, focusTask, openResult, openDecision, openChat }: {
   mission: Mission;
   work: readonly CrewTask[];
+  workById: ReadonlyMap<string, CrewTask>;
   byId: ReadonlyMap<string, Task>;
   decisions: readonly Decision[];
   disconnected: boolean;
-  focusTask: (id: string, anchor: string) => void;
+  focusTask: (id: string, anchor: string, parentId?: string) => void;
   openDecision: (id: string) => void;
+  openChat: (taskId: string) => void;
   openResult?: (target: FlowResultTarget) => void;
 }) {
   const { t } = useI18n();
@@ -46,6 +60,19 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
   const expanded = following ? current : selection;
   const selectStage = (boardStage: typeof selection) => useMissionUiStore.getState().patchUi(mission.id, { boardStage });
   const stageList = useRef<HTMLOListElement>(null);
+  const focusStage = useMissionUiStore(s => s.perMission[mission.id]?.focusBoardStage);
+  useLayoutEffect(() => {
+    if (!focusStage) return;
+    useMissionUiStore.getState().patchUi(mission.id, { focusBoardStage: undefined });
+    if (focusStage !== expanded) return;
+    const button = stageList.current?.querySelector<HTMLButtonElement>('[aria-expanded="true"]');
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView?.({ block: "start", inline: "nearest" });
+  }, [mission.id, focusStage, expanded]);
+  const goToStage = (stage: Stage) => {
+    selectStage(stage);
+    stageList.current?.querySelector<HTMLButtonElement>(`[data-phase="${stage}"] button`)?.focus();
+  };
   const detailFocus = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     // A live update can replace the focused record. Leave focus elsewhere on the board untouched.
@@ -74,23 +101,34 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
   const verifications = useMemo(() => verificationStore ? Object.values(verificationStore).filter(v => v.candidate_id === candidateId) : [],
     [verificationStore, candidateId]);
   const acks = useMissionUiStore(s => s.perMission[mission.id]?.resultAcks);
-  const { groups, done, total, repair } = useMemo(() => {
+  const { groups, done, total, repair, live, executing } = useMemo(() => {
     const groups: Record<Stage, CrewTask[]> = {
       planning: [], implementing: [], integrating: [], validating: [], reviewing: [], awaiting_acceptance: [],
     };
-    let done = 0, total = 0, repair = 0;
+    const live = new Map<Stage, { running: number; waiting: number }>();
+    let done = 0, total = 0, repair = 0, executing = 0;
     for (const item of work) {
       const { task } = item;
       const stage = taskStage(task);
       groups[stage].push(item);
       if (task.state === "superseded") continue;
+      // A Lead can repair the plan alongside independent workers. An approval
+      // waiting on the user occupies a slot but isn't executing.
+      if (item.status === "missions.taskStatus.running" || item.status === "missions.taskStatus.awaitingInput") {
+        const stats = live.get(stage) ?? { running: 0, waiting: 0 };
+        if (item.status === "missions.taskStatus.running") {
+          stats.running++;
+          executing++;
+        } else stats.waiting++;
+        live.set(stage, stats);
+      }
       if (stage === "planning") repair = Math.max(repair, task.repair_cycle);
       if (stage === "implementing") {
         total++;
         if (task.state === "succeeded") done++;
       }
     }
-    return { groups, done, total, repair };
+    return { groups, done, total, repair, live, executing };
   }, [work]);
 
   const checks = useMemo(() => flowChecks(mission, byId, verifications), [mission, verifications, byId]);
@@ -98,24 +136,74 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
   const acceptance = useMemo(() => mission.phase === "awaiting_acceptance" && runs ? flowAcceptance({
     mission, candidate, tasks, runs, verifications, findings, decisions, reviewEvidence,
   }, acks) : null, [runs, mission, candidate, tasks, verifications, findings, decisions, acks, reviewEvidence]);
-  const stalled = useMemo(() => groups[current].find(({ task, lane, status }) =>
-    lane === "attention" && task.required && (task.state === "failed" || task.state === "blocked"
-      || status === "missions.taskStatus.awaitingInput" || status === "missions.office.runUnconfirmed"
-      || status === "missions.runState.unknown" || status === "missions.runState.interrupted")), [groups, current]);
+  const running = mission.state === "running";
+  const active = running && !disconnected;
+  // The engine also checks required work outside the review stage before acceptance.
+  const reviewed = active && current === "reviewing" && !!candidateId && (!needsReview || !!reviewEvidence);
+  const remaining = useMemo(() => reviewed ? work.filter(({ task }) =>
+    task.required && task.state !== "succeeded" && task.state !== "superseded") : [], [reviewed, work]);
+  const stageWork = useMemo(() => {
+    if (!expanded) return [];
+    const items = expanded === "awaiting_acceptance" ? remaining : groups[expanded];
+    return active && items.length > 1
+      ? [...items].sort((a, b) => activityOrder(a) - activityOrder(b)) : items;
+  }, [active, expanded, groups, remaining]);
+  // Cancelling a required task prevents the engine from advancing, even in another phase.
+  const cancelled = useMemo(() => work.find(({ task }) => task.required && task.state === "cancelled"), [work]);
+  const stalled = useMemo(() => {
+    // A question from the active repair plan takes priority over the failure it owns.
+    const needsInput = (item: CrewTask) => item.status === "missions.taskStatus.awaitingInput" && needsAttention(item);
+    const lead = current === "implementing" ? groups.planning.find(needsInput) : undefined;
+    return lead ?? groups[current].find(needsInput) ?? remaining.find(needsInput)
+      ?? groups[current].find(needsAttention) ?? remaining.find(needsAttention)
+      ?? cancelled;
+  }, [groups, current, remaining, cancelled]);
   const checkProgress = t("missions.flow.checks", { done: checks.done, total: checks.total });
+  const dependent = useMemo(() => groups[current].filter(item => waitingOn(item, byId)).length, [groups, current, byId]);
+  const progress = active && [
+    executing > 1 && t("missions.flow.parallel", { count: executing }),
+    executing === 1 && stalled && t("missions.flow.stillRunning"),
+    dependent > 0 && t("missions.flow.dependencies", { count: dependent }),
+  ].filter(Boolean).join(" · ");
 
   const name = (stage: Stage) => t(`missions.flow.${stage}`);
   const pending = (stage: Stage) => {
     if (stage === current) return t(missionStateLabelKey(mission.state));
     return t("missions.flow.waiting");
   };
-  const reviewing = current === "reviewing" && mission.state === "running" && !disconnected
-    && groups.reviewing.some(({ status }) => status === "missions.taskStatus.running");
+  const reviewing = current === "reviewing" && active && !!live.get("reviewing")?.running;
+  const beforeReview = active && needsReview && index < stages.indexOf("reviewing");
+  // A repair plan can run alongside workers. Include both, even when the card lanes
+  // are filtered. The review stage keeps its own history separate from these tasks.
+  const prerequisites = useMemo(() => {
+    if (!beforeReview) return [];
+    const failedChecks = new Set(checks.records.map(record => record.task_id));
+    const items = work.filter(({ task, status }) => {
+      if (task.kind === "review" || task.state === "superseded" || task.state === "succeeded") return false;
+      if (task.state === "cancelled") return task.required || status === "missions.runState.stopping";
+      if (!taskRunsInPhase(task, mission)) return false;
+      if (task.state !== "failed") return true;
+      return task.kind === "verify" ? failedChecks.has(task.id) : task.required;
+    });
+    return expanded === "reviewing" ? items.sort((a, b) => prerequisiteOrder(a) - prerequisiteOrder(b)) : items;
+  }, [beforeReview, work, mission, checks.records, expanded]);
+  const reviewWait = !beforeReview ? null
+    : current === "validating" && checks.failed ? t("missions.flow.failedChecks", { count: checks.failed })
+    : current === "validating" && checks.done < checks.total
+      ? t("missions.flow.beforeReview", { count: checks.total - checks.done })
+    : current === "validating" && prerequisites.some(({ task }) => task.kind === "verify" && task.state !== "cancelled")
+      ? t("missions.flow.waitChecks")
+    : prerequisites.length ? t("missions.flow.beforeReviewTasks", { count: prerequisites.length })
+    : current === "planning" ? t("missions.flow.waitPlan")
+    : current === "implementing" || current === "integrating" ? t("missions.flow.waitIntegration") : null;
   const accepted = mission.state === "completed" && mission.accepted_at !== null;
   const readingReview = evidence.status === "loading";
-  const reviewUnconfirmed = current === "awaiting_acceptance" && needsReview && !reviewEvidence && !readingReview && !accepted;
+  const reviewUnconfirmed = needsReview && !reviewEvidence && !readingReview && !accepted &&
+    (current === "awaiting_acceptance" || (current === "reviewing" && active && !reviewing &&
+      (evidence.status === "other" || evidence.status === "failed")));
   const pendingCount = acceptance?.pending.length ?? 0;
-  const captions: Record<Stage, string> = {
+  const requiredLeft = remaining.length ? t("missions.flow.requiredLeft", { count: remaining.length }) : null;
+  const captions: Record<Stage, string | null> = {
     planning: repair ? t("missions.flow.repair", { count: repair })
       : mission.plan_revision ? t("missions.flow.plan", { revision: mission.plan_revision }) : pending("planning"),
     implementing: total ? t("missions.flow.tasks", { done, total }) : pending("implementing"),
@@ -124,19 +212,27 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
     validating: !checks.total ? t("missions.flow.noChecks")
       : checks.failed ? t("missions.flow.failedChecks", { count: checks.failed }) : checkProgress,
     reviewing: review.open ? t("missions.flow.open", { count: review.open })
-      : reviewing ? t("missions.phase.reviewing")
+      : active && live.has("reviewing") ? null
+      : current === "reviewing" && active && stalled?.task.kind === "review" ? t(stalled.status)
       : !needsReview ? t("missions.flow.optional")
+      : reviewWait ? reviewWait
       : readingReview ? t("missions.flow.reviewEvidence.loading")
       : reviewEvidence ? t("missions.flow.reviewed")
       : accepted || reviewUnconfirmed ? t("missions.flow.reviewUnconfirmed") : t("missions.flow.required"),
     awaiting_acceptance: accepted ? t("missions.flow.accepted")
+      : requiredLeft ? t("missions.flow.pendingTasks", { count: remaining.length })
       : acceptance ? t("missions.flow.conditions", { done: acceptance.done, total: acceptance.total })
       : t("missions.flow.manual"),
   };
-  const decision = !mission.archived_at && !isFinishedMissionState(mission.state) && decisions.find(d => d.blocking);
-  const running = mission.state === "running";
-  const attention = running && !disconnected && stalled;
-  const taskAction = !decision && !review.blocking && !checks.failed && attention;
+  const attention = active && stalled;
+  const allowRequests = !mission.archived_at && !isFinishedMissionState(mission.state);
+  const decision = useMemo(() => allowRequests && decisions
+    .filter(d => d.state === "open" && d.mission_id === mission.id && d.blocking &&
+      isCurrentRequest(d, id => byId.get(id)))
+    .sort(decisionOrder)[0], [allowRequests, decisions, mission.id, byId]);
+  const taskAction = !decision && !review.blocking && !checks.failed && (attention || remaining[0]);
+  const question = allowRequests && taskAction && taskAction.status === "missions.taskStatus.awaitingInput" &&
+    taskAction.decision && matchesTaskInput(taskAction.task, taskAction.decision) ? taskAction.decision : null;
   const warning = !!decision || !!attention || review.blocking > 0 || checks.failed > 0 || pendingCount > 0
     || reviewUnconfirmed || mission.state === "failed";
   const phaseLabel = !warning && !disconnected ? activePhaseLabelKey(mission) : null;
@@ -147,32 +243,89 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
     : review.blocking ? t("missions.flow.blockers", { count: review.blocking })
     : checks.failed ? t("missions.flow.failedChecks", { count: checks.failed })
     : attention ? t("missions.flow.attention", { status: t(attention.status) })
-    : readingReview && current === "awaiting_acceptance" ? t("missions.flow.reviewEvidence.loading")
+    : requiredLeft ? requiredLeft
+    : readingReview && (current === "awaiting_acceptance" || current === "reviewing") ? t("missions.flow.reviewEvidence.loading")
     : reviewUnconfirmed ? t("missions.flow.reviewUnconfirmed")
+    : current === "reviewing" && needsReview && !reviewEvidence && !reviewing ? t("missions.flow.required")
     : pendingCount ? t("missions.flow.remaining", { count: pendingCount })
     : current === "awaiting_acceptance" && !acceptance ? t("missions.flow.noEvidence")
     : next ? t("missions.flow.next", { stage: name(next) }) : t("missions.flow.confirm");
   const problemStage = review.blocking ? "reviewing" : checks.failed ? "validating" : null;
+  const showReviewNotice = !expanded && current === "reviewing" && reviewUnconfirmed &&
+    !decision && !taskAction && !problemStage;
   const destination = current === "awaiting_acceptance" ? current
     : expanded === "reviewing" || expanded === "validating" ? expanded : problemStage ?? current;
-  const target = destination === "validating" ? "verification"
-    : destination === "reviewing" ? "findings" : "summary";
+  const hasReviewResults = !!reviewEvidence || review.total > 0;
+  const target = destination === "reviewing" && hasReviewResults ? "findings"
+    : destination === "validating" || (destination === "reviewing" && current === "validating") ? "verification" : "summary";
+  // While collapsed, follow the same priority as the warning. An explicitly
+  // opened stage keeps its section link and its own individual evidence links.
+  const blocker = review.records.find(blocksAcceptance);
+  const failure = checks.records[0];
+  const condition = reviewUnconfirmed ? acceptance?.pending.find(item => item.category === "review")
+    : acceptance?.pending.find(item => item.category !== "review" || !readingReview);
+  const shortcut = !expanded && running && !disconnected && !decision && candidateId && (
+    blocker ? {
+      section: "findings" as const, anchor: "finding:" + blocker.id,
+      action: t("missions.flow.viewEvidence"), detail: findingLocation(blocker) ?? severityLabel(t, blocker.severity),
+    } : failure ? {
+      section: "verification" as const, anchor: "verification:" + failure.id,
+      action: t("missions.flow.viewCheck"), detail: byId.get(failure.task_id)?.title,
+    } : condition ? {
+      section: "checklist" as const, anchor: "checklist:" + condition.category,
+      action: t("missions.flow.viewCondition"), detail: t(`missions.result.check.${condition.category}`),
+    } : null
+  );
+  const statusText = ({ task, status }: CrewTask) =>
+    task.state === "blocked" ? blockedReasonLabel(t, task.blocked_code) : t(status);
+  const contact = { mission, decisions, disconnected, openDecision, openChat };
+  const taskRows = (items: readonly CrewTask[], groupLabel: string) => (
+    <div className="mission-flow-tasks" role="group" aria-label={groupLabel}>
+      {items.map(item => {
+        const { task, status } = item;
+        const failedDependency = task.state === "blocked" && task.blocked_code === "dependency_failed";
+        return <div className="mission-flow-task" key={task.id}
+          data-running={(active && status === "missions.taskStatus.running") || undefined}>
+          <button type="button" data-flow-locate={task.id}
+            title={t("missions.crew.locate")} onClick={() => focusTask(task.id, task.id)}>
+            <span>{task.ordinal + 1} · {task.title}</span>
+            {task.repair_cycle > 0 && <small>{t("missions.flow.repair", { count: task.repair_cycle })}</small>}
+            {task.role && <small>{roleLabel(t, task.role)}</small>}
+            <b>{statusText(item)}</b>
+          </button>
+          <TaskContact {...contact} item={item} />
+          {(failedDependency || waitingOn(item, byId)) &&
+            <TaskPrerequisites {...contact} source="flow" task={task} parents={unfinishedParents(task, workById)}
+              locate={(id, anchor) => focusTask(id, anchor, id)} />}
+        </div>;
+      })}
+    </div>
+  );
   return <section className="mission-flow" aria-label={t("missions.flow.title")}>
     <div className="mission-flow-header">
       <strong>{t("missions.flow.title")}</strong>
       <span role="status" aria-atomic="true" data-warning={warning || undefined}>
-        {phaseLabel ? t(phaseLabel) : name(current)} · {message}
+        {phaseLabel ? t(phaseLabel) : name(current)} · {progress && <>{progress} · </>}{message}
       </span>
-      {decision && !disconnected && <button type="button" onClick={() => openDecision(decision.id)}>
-        {t("missions.board.decide")} →
+      {decision && !disconnected && <button key={decision.id} type="button" onClick={() => openDecision(decision.id)}>
+        {t(decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide")} →
       </button>}
-      {taskAction && <button type="button" data-flow-locate={`attention:${taskAction.task.id}`}
+      {taskAction && (question ? <button key={question.id} type="button" onClick={() => openDecision(question.id)}>
+        {t(question.kind === "approval" ? "missions.talk.reviewApproval" : "missions.talk.answer")} →
+      </button> : <button type="button" data-flow-locate={`attention:${taskAction.task.id}`} title={taskAction.task.title}
         onClick={() => focusTask(taskAction.task.id, `attention:${taskAction.task.id}`)}>
         {t("missions.crew.locate")} →
-      </button>}
-      {candidateId && openResult && (expanded || disconnected || (!decision && !taskAction)) && <button type="button" onClick={() => openResult(target)}>
+      </button>)}
+      {showReviewNotice ? <button type="button" onClick={() => goToStage("reviewing")}>
+        {t("missions.flow.locateReview")} →
+      </button> : candidateId && openResult && (expanded || disconnected || (!decision && !taskAction)) && (shortcut ?
+        <button key={candidateId + ":" + shortcut.anchor} type="button" data-flow-link={shortcut.anchor}
+          className="mission-flow-shortcut" title={shortcut.detail}
+          onClick={() => openResult({ section: shortcut.section, candidateId, anchor: shortcut.anchor })}>
+          {shortcut.detail && <bdi>{shortcut.detail}</bdi>} <span>{shortcut.action} →</span>
+        </button> : <button type="button" onClick={() => openResult(target)}>
         {t(`missions.flow.open.${target}`)} →
-      </button>}
+      </button>)}
       {running && !disconnected && <button type="button" className="mission-flow-follow" aria-pressed={following}
         aria-label={t("missions.flow.follow")} title={t(following ? "missions.flow.pinHint" : "missions.flow.followHint")}
         onClick={() => selectStage(following ? current : "current")}>
@@ -180,32 +333,50 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
       </button>}
     </div>
     <ol ref={stageList} className="mission-flow-stages">
-      {stages.map((stage, i) => <li key={stage} data-phase={stage}
-        data-position={i < index ? "past" : i === index ? "current" : "future"}
-        data-warning={(stage === current && !!attention) || (stage === "awaiting_acceptance" && pendingCount > 0)
-          || (stage === "reviewing" && (review.blocking > 0 || reviewUnconfirmed))
-          || (stage === "validating" && checks.failed > 0) || undefined}>
-        <button type="button" aria-current={stage === current ? "step" : undefined}
-          aria-expanded={expanded === stage} aria-controls={expanded === stage ? detailsId : undefined}
-          onClick={() => selectStage(expanded === stage ? undefined : stage)}>
-          <span className="mission-flow-number">{i + 1}</span>
-          <strong>{name(stage)}</strong>
-          <small>{captions[stage]}</small>
-        </button>
-      </li>)}
+      {stages.map((stage, i) => {
+        const stats = active ? live.get(stage) : undefined;
+        return <li key={stage} data-phase={stage} data-live={!!stats?.running || undefined}
+          data-position={i < index ? "past" : i === index ? "current" : "future"}
+          data-warning={!!stats?.waiting || (!!attention && taskStage(attention.task) === stage)
+            || (stage === "awaiting_acceptance" && pendingCount > 0)
+            || (stage === "reviewing" && (review.blocking > 0 || reviewUnconfirmed))
+            || (stage === "validating" && checks.failed > 0) || undefined}>
+          <button type="button" aria-current={stage === current ? "step" : undefined}
+            aria-expanded={expanded === stage} aria-controls={expanded === stage ? detailsId : undefined}
+            onClick={() => selectStage(expanded === stage ? undefined : stage)}>
+            <span className="mission-flow-number">{i + 1}</span>
+            <strong>{name(stage)}</strong>
+            {captions[stage] && <small>{captions[stage]}</small>}
+            {stats && <span className="mission-flow-live">
+              {stats.running > 0 && <b>{t("missions.flow.runningTasks", { count: stats.running })}</b>}
+              {stats.waiting > 0 && <b data-waiting>{t("missions.flow.waitingTasks", { count: stats.waiting })}</b>}
+            </span>}
+          </button>
+        </li>;
+      })}
     </ol>
     {expanded && <div key={expanded} className="mission-flow-detail" id={detailsId}
       onFocusCapture={event => { detailFocus.current = event.target; }}
       onBlurCapture={event => { if (event.relatedTarget) detailFocus.current = null; }}>
       <strong>{name(expanded)}</strong>{" "}
       {expanded === "reviewing" && !needsReview ? t("missions.flow.hint.skipReview") : t(`missions.flow.hint.${expanded}`)}
+      {expanded === "reviewing" && reviewWait && <div className="mission-flow-prerequisites">
+        <p>
+          <strong>{reviewWait}</strong>
+          {current !== "validating" && checks.total > 0 && <> · {t("missions.flow.plannedChecks", { count: checks.total })}</>}
+          {" "}<button type="button" className="link" onClick={() => goToStage(current)}>
+            {current === "validating" ? t("missions.flow.locateChecks") : t("missions.flow.showStage", { stage: name(current) })} →
+          </button>
+        </p>
+        {prerequisites.length > 0 && taskRows(prerequisites, t("missions.flow.prerequisites"))}
+      </div>}
       {expanded === "planning" && current === "planning" && repair > 0 && problemStage &&
         <p className="mission-flow-repair">
           {t("missions.flow.repairFrom", { count: repair, stage: name(problemStage) })}{" "}
           {review.blocking ? t("missions.flow.blockers", { count: review.blocking })
             : t("missions.flow.failedChecks", { count: checks.failed })}
         </p>}
-      {current === "awaiting_acceptance" && (expanded === "reviewing" || expanded === "validating") && candidateId && openResult &&
+      {current === "awaiting_acceptance" && ((expanded === "reviewing" && hasReviewResults) || expanded === "validating") && candidateId && openResult &&
         <button type="button" className="link" onClick={() => openResult(expanded === "reviewing" ? "findings" : "verification")}>
           {t(expanded === "reviewing" ? "missions.flow.open.findings" : "missions.flow.open.verification")} →
         </button>}
@@ -227,12 +398,11 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
       </>}
       {expanded === "reviewing" && candidateId && <>
         <ReviewReport key={candidateId} review={evidence} />
-        <p>{t("missions.flow.findings", { total: review.total, open: review.open, blocking: review.blocking })}</p>
+        {hasReviewResults && <p>{t("missions.flow.findings", { total: review.total, open: review.open, blocking: review.blocking })}</p>}
         {openResult && review.open > 0 && <div className="mission-flow-evidence">
           {review.records.map((finding, i) => {
             const anchor = "finding:" + finding.id;
-            const location = finding.path ? finding.path + (finding.line !== null ? ":" + finding.line : "")
-              : finding.requirement_id ?? t("missions.office.whole");
+            const location = findingLocation(finding) ?? t("missions.office.whole");
             return <button type="button" key={anchor} data-flow-link={anchor} data-blocking={blocksAcceptance(finding) || undefined}
               onClick={() => openResult({ section: "findings", candidateId, anchor })}>
               <b>{i + 1} · {severityLabel(t, finding.severity)}</b>
@@ -256,17 +426,9 @@ export function MissionFlow({ mission, work, byId, decisions, disconnected, focu
           })}
         </div>}
       </>}
-      {groups[expanded].length > 0 && <>
-        <p>{t("missions.flow.history")}</p>
-        <div className="mission-flow-tasks" role="group" aria-label={t("missions.crew.locate")}>
-          {groups[expanded].map(({ task, status }) => <button key={task.id} type="button" data-flow-locate={task.id}
-            title={t("missions.crew.locate")} onClick={() => focusTask(task.id, task.id)}>
-            <span>{task.ordinal + 1} · {task.title}</span>
-            {task.repair_cycle > 0 && <small>{t("missions.flow.repair", { count: task.repair_cycle })}</small>}
-            {task.role && <small>{roleLabel(t, task.role)}</small>}
-            <b>{t(status)}</b>
-          </button>)}
-        </div>
+      {stageWork.length > 0 && <>
+        <p>{expanded === "awaiting_acceptance" ? requiredLeft : t("missions.flow.history")}</p>
+        {taskRows(stageWork, t("missions.crew.locate"))}
       </>}
     </div>}
   </section>;

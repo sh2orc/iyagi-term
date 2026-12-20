@@ -3,9 +3,10 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { applyConnection, resetMissionConnectionForTests } from "./missionConnection";
 import { getMessageJournal } from "./messageJournal";
 import { MessageRecovery } from "./MessageRecovery";
+import { newBinding } from "./configuration";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
-import { click, fakeDecision, fakeMessage, fakeMission, fakeRef, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
+import { click, fakeDecision, fakeMessage, fakeMission, fakeRef, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
 
 vi.mock("./artifactUpload", async original => ({ ...await original<typeof import("./artifactUpload")>(), uploadTextArtifact: vi.fn() }));
 beforeEach(() => { resetAllMissionState(); vi.mocked(uploadTextArtifact).mockReset(); });
@@ -196,6 +197,109 @@ it("확인된 revision 거절은 최신 revision으로만 새 요청을 만든�
   ui.unmount();
 });
 
+it.each([true, false])("이전 지시를 새 실행에 보내려면 담당자를 다시 선택한다 (편집 중 교체: %s)", async duringEdit => {
+  const { props, send } = setup();
+  const task = fakeTask(props.mission.id, "running");
+  const run = fakeRun(props.mission.id, task, "running", { binding_snapshot: newBinding("claude") });
+  const next = { ...task, attempt_count: task.attempt_count + 1 };
+  const retry = fakeRun(props.mission.id, next, "running", { binding_snapshot: newBinding("codex"), observed_model: "new-model" });
+  const message = { ...props.message, target_task_id: task.id, run_id: run.id };
+  seedStore({ tasks: [duringEdit ? task : next], messages: [message], runs: [run, retry] });
+  const ui = renderUi(<MessageRecovery {...props} message={message} />);
+  try {
+    const field = await open(ui);
+    setValue(field, "Review this change");
+    const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=message-replacement-send]")!;
+    if (duringEdit) {
+      expect(button.disabled).toBe(false);
+      act(() => seedStore({ tasks: [next] }));
+    }
+    expect(button.disabled).toBe(true);
+    expect(ui.container.textContent).toContain("Claude Code");
+    expect(ui.container.querySelector("label")?.textContent).toContain("Codex");
+    expect(ui.container.querySelector("label")?.textContent).not.toContain("Claude Code");
+    expect(ui.container.querySelector("label")?.textContent).toContain("new-model");
+    click(ui.container.querySelector("[data-testid=message-replacement-recipient]"));
+    expect(button.disabled).toBe(false);
+    expect(field.value).toBe("Review this change");
+    expect(send).not.toHaveBeenCalled();
+    submit(ui);
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toMatchObject({ target_task_id: task.id, supersedes_message_id: message.id });
+  } finally { ui.unmount(); }
+});
+
+it("실행 전에는 지시를 검토할 때만 다음 담당자를 조회하고 이전 CLI와 구별한다", async () => {
+  const { client, props, send } = setup();
+  const next = { ...newBinding("codex"), model_id: "next-codex" };
+  client.bindingList = vi.fn(async () => ({ bindings: [next] }));
+  const task = fakeTask(props.mission.id, "ready", { binding_id: next.id });
+  const prior = fakeRun(props.mission.id, { ...task }, "failed", { binding_snapshot: newBinding("claude") });
+  const message = { ...props.message, target_task_id: task.id, run_id: prior.id };
+  seedStore({ tasks: [task], runs: [prior], messages: [message] });
+  const ui = renderUi(<MessageRecovery {...props} message={message} />);
+  try {
+    await flushAsync();
+    expect(client.bindingList).not.toHaveBeenCalled();
+    await open(ui);
+    await flushAsync();
+    expect(client.bindingList).toHaveBeenCalledTimes(1);
+    expect(ui.container.querySelector("label")?.textContent).toMatch(/Codex.*next-codex/);
+    expect(ui.container.querySelector("label")?.textContent).not.toContain("Claude Code");
+    expect(ui.container.querySelector("[data-testid=message-replacement-recipient]")?.textContent)
+      .toBe(t("missions.messageRecovery.selectNext"));
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it.each([true, false])("실행이 바뀌면 미전송 요청은 중지하고 응답을 잃은 요청은 그대로 확인한다 (미전송: %s)", async unsent => {
+  const { props, send } = setup();
+  const task = fakeTask(props.mission.id, "running");
+  const run = fakeRun(props.mission.id, task, "running");
+  const message = { ...props.message, target_task_id: task.id, run_id: run.id };
+  seedStore({ tasks: [task], runs: [run], messages: [message] });
+  if (unsent) vi.spyOn(getMessageJournal(), "save").mockRejectedValueOnce(new Error("storage unavailable"));
+  else send.mockRejectedValueOnce(new Error("lost reply"));
+  const ui = renderUi(<MessageRecovery {...props} message={message} />);
+  try {
+    const field = await open(ui);
+    setValue(field, "Keep this draft");
+    submit(ui);
+    await flushAsync();
+    expect(field.disabled).toBe(true);
+    act(() => seedStore({ tasks: [{ ...task, active_run_id: "next-run" }] }));
+    submit(ui);
+    await flushAsync();
+    if (unsent) {
+      expect(send).not.toHaveBeenCalled();
+      expect(field.value).toBe("Keep this draft");
+      expect(field.disabled).toBe(false);
+      expect(ui.container.querySelector("[data-testid=message-replacement-recipient]")).not.toBeNull();
+    } else {
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
+    }
+  } finally { ui.unmount(); }
+});
+
+it("본문 업로드 중 편집기를 닫고 모델이 바뀌면 새 담당자에게 전송하지 않는다", async () => {
+  const { props, reference, send } = setup();
+  const task = fakeTask(props.mission.id, "planned", { binding_id: "claude" });
+  const message = { ...props.message, target_task_id: task.id };
+  seedStore({ tasks: [task], messages: [message] });
+  let finish!: (ref: typeof reference) => void;
+  vi.mocked(uploadTextArtifact).mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  const ui = renderUi(<MessageRecovery {...props} message={message} />);
+  await open(ui);
+  submit(ui);
+  ui.unmount();
+  seedStore({ tasks: [{ ...task, binding_id: "codex" }] });
+  finish(reference);
+  await flushAsync();
+  expect(send).not.toHaveBeenCalled();
+});
+
 it("업로드 도중 다른 클라이언트가 대체하면 두 번째 메시지를 보내지 않는다", async () => {
   const { props, reference, send } = setup();
   let finish!: (ref: typeof reference) => void;
@@ -209,6 +313,20 @@ it("업로드 도중 다른 클라이언트가 대체하면 두 번째 메시지
   expect(ui.container.querySelector('[data-testid="message-replacement-link"]')).not.toBeNull();
   expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain(t("missions.messageRecovery.changed"));
   ui.unmount();
+});
+
+it("재전송 편집기를 닫은 뒤 업로드가 끝나도 다른 창의 후속 메시지와 중복 전송하지 않는다", async () => {
+  const { props, reference, send } = setup();
+  let finish!: (ref: typeof reference) => void;
+  vi.mocked(uploadTextArtifact).mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  const ui = renderUi(<MessageRecovery {...props} />);
+  await open(ui);
+  submit(ui);
+  ui.unmount();
+  seedStore({ messages: [fakeMessage(props.mission.id, "user", { supersedes_message_id: props.message.id })] });
+  finish(reference);
+  await flushAsync();
+  expect(send).not.toHaveBeenCalled();
 });
 
 it("종료 상태·확인된 전달·다른 미션·승인 답변에는 재전송을 제공하지 않는다", () => {
@@ -233,8 +351,9 @@ it("종료 상태·확인된 전달·다른 미션·승인 답변에는 재전�
 it("작업 수신자와 UTF-8 상한을 유지하고 빈 메시지를 차단한다", async () => {
   const { props, send } = setup();
   const task = fakeTask(props.mission.id, "running");
-  seedStore({ tasks: [task] });
-  const ui = renderUi(<MessageRecovery {...props} message={{ ...props.message, target_task_id: task.id }} />);
+  const message = { ...props.message, target_task_id: task.id };
+  seedStore({ tasks: [task], messages: [message] });
+  const ui = renderUi(<MessageRecovery {...props} message={message} />);
   const field = await open(ui);
   expect(ui.container.querySelector("label")?.textContent).toContain(task.title);
   setValue(field, " ");

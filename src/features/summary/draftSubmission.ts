@@ -1,5 +1,5 @@
 import { t } from "../../i18n";
-import { sanitizePasteText } from "../security/paste";
+import { firstPasteControl } from "../security/paste";
 import type { SequenceValue } from "../terminal/sequence";
 
 /** What a reviewed draft is sent through: `SessionPipeline.sendReviewedDraft`. */
@@ -10,15 +10,43 @@ export interface ReviewedDraftTarget {
 // Reopening a terminal creates a new pipeline while the old RPC can still be pending.
 // Keep one in-flight send per host and session across those views.
 const pendingSessions = new Set<string>();
+const listeners = new Set<() => void>();
+
+export function subscribeDraftSends(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function isDraftSendPending(sessionKey: string): boolean {
+  return pendingSessions.has(sessionKey);
+}
 
 // Check at the click and again at dispatch. A refresh can outlast a lost reply.
 export function assertDraftSendAvailable(sessionKey: string): void {
-  if (pendingSessions.has(sessionKey)) throw new Error(t("summary.sendPending"));
+  if (isDraftSendPending(sessionKey)) throw new Error(t("summary.sendPending"));
 }
 
 /** One line ending in Enter: a reviewed draft never runs part-way or as several commands. */
 export function reviewedDraftSubmission(text: string): string {
   return `${text.replace(/[\r\n\t\u2028\u2029]+/g, " ").trimEnd()}\r`;
+}
+
+export const REVIEWED_DRAFT_MAX_BYTES = 4096;
+
+// Use the exact wire payload for both the editor and the final dispatch check.
+export function inspectReviewedDraft(text: string) {
+  // Check before trimEnd can hide a trailing control character.
+  const paste = firstPasteControl(text);
+  const other = /[\u0080-\u009f\p{Bidi_Control}]/u.exec(text);
+  const control = !paste || (other && other.index < paste.index) ? other : paste;
+  if (control) {
+    return { error: "summary.draftControlChars", start: control.index, end: control.index + control[0].length } as const;
+  }
+  const data = reviewedDraftSubmission(text);
+  if (data === "\r") return { error: "summary.draftEmpty" } as const;
+  const remainingBytes = REVIEWED_DRAFT_MAX_BYTES - new TextEncoder().encode(data).length;
+  if (remainingBytes < 0) return { error: "summary.draftTooLong", excess: -remainingBytes } as const;
+  return { error: null, data, remainingBytes } as const;
 }
 
 /**
@@ -34,23 +62,19 @@ export async function submitReviewedDraft(
   beforeSend: () => boolean,
   sessionKey: string,
 ): Promise<void> {
-  // Check the original edit before trimEnd can hide a trailing control character.
-  // Ordinary paste preserves C1 and bidi controls. The latter can reorder the text shown for review.
-  if (sanitizePasteText(text) !== text || /[\u0080-\u009f\p{Bidi_Control}]/u.test(text)) {
-    throw new Error(t("summary.draftControlChars"));
-  }
-  const data = reviewedDraftSubmission(text);
-  if (data === "\r") throw new Error(t("summary.draftEmpty"));
-  if (new TextEncoder().encode(data).length > 4096) throw new Error(t("summary.draftTooLong"));
+  const draft = inspectReviewedDraft(text);
+  if (draft.error) throw new Error(t(draft.error));
   assertDraftSendAvailable(sessionKey);
   pendingSessions.add(sessionKey);
   let sent: boolean;
   try {
-    sent = await target.sendReviewedDraft(data, reviewedSeq, beforeSend);
+    listeners.forEach(listener => listener());
+    sent = await target.sendReviewedDraft(draft.data, reviewedSeq, beforeSend);
   } catch (error) {
     throw new Error(draftSendFailure(error));
   } finally {
     pendingSessions.delete(sessionKey);
+    listeners.forEach(listener => listener());
   }
   if (!sent) throw new Error(t(beforeSend() ? "summary.sendNotReady" : "summary.stale"));
 }

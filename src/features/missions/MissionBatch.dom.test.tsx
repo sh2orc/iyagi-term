@@ -48,6 +48,8 @@ async function setup(withThirdDraft = false) {
   await flushAsync();
   const panel = () => ui.container.querySelector<HTMLElement>(".mission-batch")!;
   click(panel().querySelector("button"));
+  // Queue scenarios intentionally use the opt-in sequential mode.
+  setValue(panel().querySelector("select")!, "sequential");
   const boxes = panel().querySelectorAll<HTMLInputElement>("input");
   expect(boxes).toHaveLength(withThirdDraft ? 3 : 2);
   click(boxes[1]);
@@ -93,7 +95,7 @@ it("제목과 저장소가 같은 초안을 기본 CLI로 구분하고 선택한
       expect(label?.textContent?.trim()).toBe(`${draft.title} · ${draft.repository_path} · ${t("missions.list.primaryCli", { names })}`);
       click(label!.querySelector("input"));
     }
-    setValue(panel.querySelector("select")!, "parallel");
+    expect(panel.querySelector("select")!.value).toBe("parallel");
     click(panel.querySelector("button.primary"));
     expect(control.mock.calls.map(([p]) => [p.action, p.mission_id])).toEqual([["start", "beta"], ["start", "alpha"]]);
     await flushAsync();

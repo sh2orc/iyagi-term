@@ -10,12 +10,15 @@ import type { Role } from "../../generated/Role";
 import type { Mission } from "../../generated/Mission";
 import type { UnknownCostPolicy } from "../../generated/UnknownCostPolicy";
 import type { MissionUiError } from "./errors";
+import type { FleetChatPosition, NoteOrigin } from "./fleetInbox";
 import type { TaskStatusDisplay } from "./labels";
 import type { Phase } from "../../generated/Phase";
 
 export type TeamFilter = "all" | "running" | "awaiting" | "waiting" | "done";
 export type BoardFilter = "all" | "missions.board.hideCompleted" | TaskStatusDisplay["labelKey"];
-export type BoardJumpSource = { kind: "card"; taskId: string } | { kind: "flow"; anchor: string };
+export type BoardJumpSource = { kind: "card"; taskId: string }
+  | { kind: "flow"; anchor: string; parentId?: string }
+  | { kind: "chat"; anchor: string };
 export type DetailTab = "activity" | "exec" | "changes" | "verification";
 /** <760px 단일 영역 탐색(05 §7): 현재 보여 주는 영역. */
 export type NarrowView = "lead" | "team" | "result";
@@ -61,8 +64,18 @@ export interface MissionUiState {
   search: string;
   boardFilter: BoardFilter;
   boardQuery: string;
-  /** 팀 관제에서 실행 상세로 진입한 경우에만 복귀 위치를 기억한다. */
-  boardOrigin?: { taskId: string; crewRole?: string };
+  /** 팀 관제에서 다른 화면을 다녀와도 같은 입력 대상을 유지한다. */
+  teamChat?: {
+    expanded: boolean; target: string; lastPeer: string | null; replyRunId?: string;
+    returnNote?: NoteOrigin;
+    /** 다른 담당자의 받은 메모를 보느라 가려진 새 메모 ID. */
+    pendingPeers?: readonly string[];
+  };
+  /** 복귀 시 한 번 찾아갈 카드나 대화. 대화는 열었던 실행에서만 이어 간다. */
+  boardOrigin?: { taskId: string; crewRole?: string; chatRunId?: string; chatNote?: NoteOrigin };
+  /** One-shot board focus can be consumed while the office still needs its original seat. */
+  officeReturn?: { taskId: string; chat?: FleetChatPosition; source?: "decision" | "stage" }
+    | { source: "stage"; taskId?: never; chat?: never };
   /** 필터 밖의 작업을 잠시 열어도 저장된 검색 조건은 유지한다. */
   boardJump?: {
     taskId: string;
@@ -72,6 +85,8 @@ export interface MissionUiState {
   boardCompact: boolean;
   /** current는 현재 단계를 따라가고, 단계 이름은 사용자가 펼쳐 둔 기록을 유지한다. */
   boardStage?: "current" | Exclude<Phase, "done">;
+  /** 오피스에서 명시적으로 연 단계로 한 번만 이동한다. */
+  focusBoardStage?: Exclude<Phase, "done">;
   /** Lead pane 비율(0.45..0.7, 기본 0.6 — 05 §1/§7). */
   leadWidthRatio: number;
   /** 오른쪽 목록:상세 높이 비율(기본 0.4 — 05 §7). */
@@ -160,7 +175,7 @@ export function defaultMissionUi(): MissionUiState {
 }
 
 const boardFilters: readonly BoardFilter[] = [
-  "all", "missions.board.hideCompleted", "missions.runState.stopping",
+  "all", "missions.board.hideCompleted", "missions.runState.stopping", "missions.blocked.awaitingDependency",
   "missions.taskStatus.planned", "missions.taskStatus.ready", "missions.taskStatus.starting",
   "missions.taskStatus.running", "missions.taskStatus.awaitingInput", "missions.taskStatus.awaitingReview",
   "missions.taskStatus.blocked", "missions.taskStatus.succeeded", "missions.taskStatus.failed",
@@ -305,10 +320,21 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
 }));
 
 // 확정 대기 중인 작업도 외부에서 팀 관제를 명시적으로 열면 결과 탭으로 전환하지 않는다.
-export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false } = {}) {
+export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false, stage, focusTaskId, chat, officeReturn }: {
+  expandCurrentStage?: boolean; stage?: Exclude<Phase, "done">; focusTaskId?: string; chat?: FleetChatPosition;
+  officeReturn?: MissionUiState["officeReturn"];
+} = {}) {
+  // 답장을 작성하는 좌석과 원문을 받은 좌석은 다를 수 있다. 본문과 열람 설정은 넘기지 않는다.
+  const chatNote = chat?.returnNote ?? (chat?.noteCursor && {
+    taskId: chat.taskId, runId: chat.runId, cursor: chat.noteCursor,
+  });
   useMissionUiStore.getState().patchUi(mission.id, {
-    rightPane: "board", sheetOpen: false, boardOrigin: undefined, boardJump: undefined, observedPhase: mission.phase,
-    ...(expandCurrentStage ? { boardStage: "current" as const } : {}),
+    rightPane: "board", sheetOpen: false,
+    officeReturn: officeReturn ?? (chat ? { taskId: chat.taskId, chat } : focusTaskId ? { taskId: focusTaskId } : undefined),
+    boardOrigin: chat ? { taskId: chat.taskId, chatRunId: chat.runId, ...(chatNote && { chatNote }) }
+      : focusTaskId ? { taskId: focusTaskId } : undefined,
+    boardJump: undefined, observedPhase: mission.phase, focusBoardStage: stage,
+    ...(stage ? { boardStage: stage, decisionPanelId: null } : expandCurrentStage ? { boardStage: "current" as const } : {}),
   });
 }
 

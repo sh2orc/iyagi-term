@@ -20,12 +20,15 @@ import {
   selectOpenDecisionTaskKey,
   selectUserFacingTaskCount,
   taskKeySet,
+  taskDecisions,
+  taskInputs,
   selectFirstMission,
   selectLiveRunCount,
   selectMissionRuns,
   selectMissionTitle,
   selectOpenDecisionCount,
   selectPrimaryRun,
+  selectPriorAuthFailure,
   selectSucceededTaskCount,
   selectTaskList,
   selectTaskRuns,
@@ -76,6 +79,20 @@ beforeEach(() => {
 });
 
 describe("mission selectors — 05 §5 label 규칙", () => {
+  it("작업 카드와 대화는 페이지 순서와 관계없이 같은 차단 요청을 먼저 연다", () => {
+    const worker = { ...task("worker", "m-1", 1, "running"), active_run_id: "current" };
+    const tasks = new Map([[worker.id, worker]]);
+    const requests = [3, 2, 1, 0].map(n => ({
+      ...decision("request-" + n, "m-1", "open"), kind: "approval" as const, affected_task_ids: [worker.id],
+      requesting_run_id: n === 0 ? "old" : "current", blocking: n >= 2 || n === 0,
+      created_at: `2026-09-13T01:00:0${n}Z`,
+    }));
+    for (const items of [requests, [...requests].reverse()]) {
+      expect(taskDecisions(tasks, items).get(worker.id)?.id).toBe("request-2");
+      expect(taskInputs(worker, items).map(d => d.id)).toEqual(["request-2", "request-3", "request-1"]);
+    }
+  });
+
   it("실행 이력 1000건은 결정만 갱신될 때 다시 필터링하거나 정렬하지 않는다", () => {
     let filters = 0;
     let sortReads = 0;
@@ -120,6 +137,27 @@ describe("mission selectors — 05 §5 label 규칙", () => {
       expect(selectPrimaryRun(state, item)).toBe(records[index]);
     }
     expect(scans).toBe(1);
+  });
+
+  it("인증 이력은 같은 역할과 종류의 대체 작업만 따라가고 순환이나 다른 팀에서 멈춘다", () => {
+    const current: Task = { ...task("t-1", "m", 2, "awaiting_input"), kind: "implement", role: "builder",
+      replacement_of: "middle" };
+    const middle: Task = { ...current, id: "middle", state: "superseded", replacement_of: "old" };
+    const old: Task = { ...middle, id: "old", replacement_of: null };
+    const asking = { ...run("asking", "m", "succeeded"), attempt: 2 };
+    const failed: Run = { ...run("failed", "m", "failed"), task_id: old.id, attempt: 1, failure_code: "AUTH_REQUIRED" };
+    const find = (previous: Task, runs: Record<string, Run> = { failed }) => selectPriorAuthFailure({
+      ...useMissionStore.getState(), tasks: { "t-1": current, middle: previous, old }, runs,
+    }, current, asking);
+    expect(find(middle)).toBe(failed);
+    expect(find({ ...middle, mission_id: "another" })).toBeNull();
+    expect(find({ ...middle, role: "reviewer" })).toBeNull();
+    expect(find({ ...middle, kind: "document" })).toBeNull();
+    expect(find({ ...middle, state: "running" })).toBeNull();
+    expect(find({ ...middle, replacement_of: "middle" })).toBeNull();
+    const nearer = { ...failed, id: "nearer", task_id: middle.id };
+    expect(find(middle, { failed, nearer })).toBe(nearer);
+    expect(find(middle, { failed: { ...failed, task_id: current.id, attempt: 3 } })).toBeNull();
   });
 
   it("활성 실행을 우선하고 없으면 시도 번호·ID 순서의 마지막 기록을 쓴다", () => {

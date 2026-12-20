@@ -1,9 +1,11 @@
-import { type KeyboardEvent, type Ref, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type KeyboardEvent, type Ref, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
-import { missionTitleIds, phaseLabelKey, primaryCliNames, repeatedMissionTitles } from "./labels";
-import { FleetMissionStatus, InspectorExecutionCounts } from "./MissionFleet";
-import type { SpacesDraft, SpacesPosition, SpacesReader } from "./FleetSpaces";
+import { missionTitleIds, phaseLabelKey, primaryCliNames, repeatedMissionTitles, roleLabel } from "./labels";
+import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
+import { fleetCrew, fleetShell } from "./fleetShell";
+import { FleetMissionStatus, InspectorExecutionCounts, type FleetInspectorPosition, type FleetInspectorReader } from "./MissionFleet";
+import FleetSpaces, { type SpacesDraft, type SpacesPosition, type SpacesReader } from "./FleetSpaces";
 import { MissionMap, missionMapLayout, type MissionMapView } from "./MissionMap";
 import { useMapSelection } from "./useMapSelection";
 import { GroupSelection, type GroupBoardDraft, type GroupSelectionDraft } from "./MissionGroups";
@@ -16,14 +18,6 @@ import { FleetProgressContext, useFleetProgressSource, useFleetWindow } from "./
 import { FleetMeter, navigateProgress, progressKeys, ProgressNotice, subscribeFleetMinute, useFleetStatus } from "./FleetProgress";
 import { formatElapsedTime } from "./viewUtils";
 import "./missionDashboard.css";
-
-function SpacesUnavailable() {
-  const { t } = useI18n();
-  return <p role="alert">{t("missions.fleet.spaceError")}</p>;
-}
-const FleetSpaces = lazy<typeof import("./FleetSpaces").default>(
-  () => import("./FleetSpaces").catch(() => ({ default: SpacesUnavailable })),
-);
 
 type Bindings = ReadonlyMap<string, string> | null;
 interface Props {
@@ -44,8 +38,10 @@ interface Props {
   filtered: boolean;
   onCreate?: (group?: string, repository?: string) => void;
   onOpen: (mission: Mission) => void;
+  onDecision?: (mission: Mission, decisionId: string) => void;
   onOffice: (mission: Mission) => void;
   selected: Mission | null;
+  pendingInspectionId?: string | null;
   onSelect: (id: string | null) => void;
   refreshKey: string;
   pins: ReadonlySet<string>;
@@ -117,12 +113,14 @@ export function retainCardSelection(draft: CardDraft, missions: readonly Mission
 export type DashboardPosition = {
   cards?: CardPosition;
   spaces?: SpacesPosition;
+  inspector?: FleetInspectorPosition;
 };
 
 export type DashboardDraft = {
   cards: CardDraft | null;
   groups: GroupBoardDraft | null;
   spaces?: SpacesDraft;
+  inspector?: FleetInspectorPosition;
 };
 
 export type DashboardReader = {
@@ -271,6 +269,7 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
   const pinDescriptionId = groupEditorId + "-pin-targets";
   const titleIds = useMemo(() => missionTitleIds(visible, fallbackTitle), [visible, fallbackTitle]);
   // 방향키 이동과 선택 변경은 버튼 상태만 바꾼다. 작업 정보와 진행률은 표시 데이터가 바뀔 때 갱신한다.
+  const crewPrefix = useId() + "-crew-";
   const cards = useMemo(() => visible.map(m => {
     const { attention, state, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
     const title = m.title || fallbackTitle;
@@ -280,7 +279,16 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
     const pinned = pins.has(m.id);
     const phase = !isFinishedMissionState(m.state) && m.state !== "draft" && attention !== "acceptance"
       ? t(phaseLabelKey(m.phase)) : "";
-    const hint = [pinned && t("missions.fleet.pinned"), title, group, path, state, phase,
+    const roles = m.role_bindings.length ? t("missions.fleet.roleAssignments", {
+      roles: m.role_bindings.map(binding => roleLabel(t, binding.role)).join(" / "),
+    }) : "";
+    const crew = roles && <span className="fleet-card-crew" aria-hidden="true" title={roles}>
+      {fleetCrew(m.role_bindings).map(binding =>
+        <span key={binding.role} style={fleetShell(binding.primary_binding_id)}>
+          <DeskFigure prefix={crewPrefix} role={binding.role} compact />
+        </span>)}
+    </span>;
+    const hint = [pinned && t("missions.fleet.pinned"), title, group, path, state, phase, roles,
       cli, activity?.label, fraction, note, m.id].filter(Boolean).join(" · ");
     const content = <>
       <strong dir="auto">{pinned && "★ "}{title}</strong>
@@ -294,8 +302,8 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
         {cli && <span>{cli}</span>}
       </span>
     </>;
-    return { m, attention, state, phase, check, hint, content };
-  }), [visible, fallbackTitle, titleIds, groupNames, pins, status, t]);
+    return { m, attention, state, phase, check, hint, content, crew };
+  }), [visible, fallbackTitle, titleIds, groupNames, pins, status, t, crewPrefix]);
   const current = visible.some(m => m.id === cursor) ? cursor : visible[0]?.id;
   useLayoutEffect(() => {
     if (!groupResult) return;
@@ -481,8 +489,9 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
       </>}
     </div>}
     <ProgressNotice failed={failed} retrying={retrying} recovered={recovered} retry={retry} cursor={cursor} />
+    {cards.some(card => card.crew) && <DeskSymbols prefix={crewPrefix} />}
     <div className="fleet-cards" ref={grid} onKeyDown={onCardKeyDown}>
-      {cards.map(({ m, attention, state, phase, check, hint, content }, index) => {
+      {cards.map(({ m, attention, state, phase, check, hint, content, crew }, index) => {
         const checked = activeSelection?.ids.has(m.id);
         return <button type="button" className="fleet-card" key={m.id} data-card-id={m.id}
           ref={selectionRef(m.id, index)} data-card-index={index}
@@ -496,7 +505,7 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
           onFocus={e => { focused.current = e.currentTarget; setCursor(m.id); }}
           onBlur={e => { if (e.relatedTarget) focused.current = null; }}
           onClick={() => activeSelection ? toggle(m.id) : onInspect(m)}>
-          <span className="fleet-card-top"><b>{state}</b><span>{phase}</span>
+          <span className="fleet-card-top">{crew}<b>{state}</b><span>{phase}</span>
             {activeSelection && <span className="fleet-card-check" aria-hidden="true">{checked ? "☑" : "☐"}</span>}
           </span>
           {content}
@@ -535,9 +544,9 @@ export function FleetOutputToggle() {
 }
 
 export const MissionDashboard = memo(function MissionDashboard({
-  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onOffice, onCreate, filtered, refreshKey, groups, groupNames,
+  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onOffice, onCreate, filtered, refreshKey, groups, groupNames,
   pins, onPinsChange, targetsCurrent, disabled, getControlTargets, onControl, onControlChanged, view, onViewChange, detailId, inspectorOnly, saveViewDraft, cancelCardStep,
-  onSelectionModeChange, initialDraft, readDashboard,
+  onSelectionModeChange, initialDraft, readDashboard, pendingInspectionId,
 }: Props) {
   const { t } = useI18n();
   const showOutput = useMissionUiStore(state => state.showFleetOutput);
@@ -568,6 +577,12 @@ export const MissionDashboard = memo(function MissionDashboard({
   const readGroups = useRef<() => GroupBoardDraft | null>(null);
   const readSpaces = useRef<SpacesReader>(null);
   const [spacesDraft, setSpacesDraft] = useState(initialDraft?.spaces);
+  const readInspector = useRef<FleetInspectorReader>(null);
+  const [resume, setResume] = useState(initialDraft?.inspector);
+  useLayoutEffect(() => {
+    // 첫 상세가 열린 뒤나 사용자가 복귀를 취소한 뒤에는 수동 탐색에 적용하지 않는다.
+    if (resume && (selectedId || resume.missionId !== pendingInspectionId)) setResume(undefined);
+  }, [resume, selectedId, pendingInspectionId]);
   useImperativeHandle(readDashboard, () => ({
     checkList(items: readonly Mission[]) {
       progressSource.checkList(items);
@@ -586,9 +601,11 @@ export const MissionDashboard = memo(function MissionDashboard({
       const cards = current && (current.limit !== batchSize || current.cursor)
         ? { limit: current.limit, cursor: current.cursor } : undefined;
       const spaces = readSpaces.current ?? spacesDraft;
-      if (!cards && !spaces) return;
+      const inspector = readInspector.current?.();
+      if (!cards && !spaces && !inspector) return;
       return {
         cards,
+        inspector,
         spaces: spaces && { limit: spaces.limit, cursor: spaces.cursor, side: spaces.side },
       };
     },
@@ -597,6 +614,7 @@ export const MissionDashboard = memo(function MissionDashboard({
         cards: readCards.current ? readCards.current.draft() : pendingCardDraft.current ?? cardDraft,
         groups: readGroups.current?.() ?? null,
         spaces: readSpaces.current?.draft() ?? spacesDraft,
+        inspector: readInspector.current?.(),
       };
     },
   }), [cardDraft, spacesDraft, progressSource]);
@@ -733,6 +751,11 @@ export const MissionDashboard = memo(function MissionDashboard({
       <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
       <div className="mission-fleet-toolbar"><FleetOutputToggle /></div>
       <InspectorExecutionCounts key={selected.id} mission={selected} refreshKey={refreshKey}
+        initialPosition={resume} readPosition={readInspector}
+        onDecision={onDecision && (id => {
+          if (targetsCurrent([selected])) onDecision(selected, id);
+          else setDestinationChanged(true);
+        })}
         primaryClis={primaryCliNames(selected, cliByBinding)} showOutput={showOutput} />
     </aside>
   );
@@ -742,11 +765,9 @@ export const MissionDashboard = memo(function MissionDashboard({
     initialBoardDraft={initialDraft?.groups} readBoardDraft={readGroups}
     inspectorOnly={inspectorOnly} saveViewDraft={saveViewDraft} onLeaveCards={() => setCardDraft(readCards.current?.draft() ?? null)}
     onLeaveSpaces={() => { if (readSpaces.current) setSpacesDraft(readSpaces.current.draft()); }}
-    spaces={<Suspense fallback={<div role="status" className="fleet-spaces-loading">{t("missions.fleet.loading")}</div>}>
-      <FleetSpaces missions={prioritized} pins={pins} cliByBinding={cliByBinding} groupNames={groupNames} selected={selectedId}
-        refreshKey={refreshKey} onOpen={inspect} onOffice={onOffice} detailId={detailId}
-        roomOrder={roomOrder} draft={spacesDraft} readDraft={readSpaces} />
-    </Suspense>}
+    spaces={<FleetSpaces missions={prioritized} pins={pins} cliByBinding={cliByBinding} groupNames={groupNames} selected={selectedId}
+      refreshKey={refreshKey} onOpen={inspect} onOffice={onOffice} detailId={detailId}
+      roomOrder={roomOrder} draft={spacesDraft} readDraft={readSpaces} />}
     cards={<MissionCards missions={prioritized} cliByBinding={cliByBinding} selected={selectedId} groupNames={groupNames}
       draft={cardDraft} readDraft={readCards} cancelCardStep={cancelCardStep} onSelectionModeChange={onSelectionModeChange}
       pins={pins} onPinsChange={onPinsChange} targetsCurrent={targetsCurrent} refreshKey={refreshKey} disabled={disabled}

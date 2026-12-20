@@ -1485,3 +1485,44 @@ async fn unconfirmed_approval_write_is_unknown_and_is_never_sent_twice() {
         CancelReceipt::Confirmed { .. }
     ));
 }
+
+#[tokio::test]
+async fn only_current_completed_commentary_addresses_teammates_once() {
+    use codex::TranscriptLine;
+    use serde_json::json;
+    let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| {
+        let mut lines = codex::load_transcript(&fixture("handshake_success.jsonl"))?;
+        let at = lines.iter().position(|line| matches!(line, TranscriptLine::S { msg }
+            if msg["method"] == "item/agentMessage/delta")).unwrap();
+        let note = |id: &str, phase: &str, turn: &str| TranscriptLine::S {
+            msg: json!({"method":"item/completed", "params":{
+                "threadId":TID, "turnId":turn,
+                "item":{"type":"agentMessage", "id":id, "phase":phase,
+                    "text":"TEAM_NOTE 8a93cb2d-9499-4fff-ae7d-cc769b06aed8 Schema ready"}
+            }}),
+        };
+        lines.splice(at..at, [
+            note("other", "commentary", "another-turn"),
+            note("answer", "final_answer", UID),
+            note("comment", "commentary", UID),
+            note("comment", "commentary", UID),
+        ]);
+        Ok(RecordedPeer::new(lines))
+    }));
+    let mut stream = adapter.subscribe();
+    let start = run_start(binding(true));
+    let id = start.run_id.clone();
+    adapter.start(start).unwrap();
+    let mut count = 0;
+    loop {
+        let event = next_event(&mut stream).await;
+        if event.is_terminal() { break; }
+        if let AdapterEvent::TeamNote { run_id, line, .. } = event {
+            assert_eq!(run_id, id);
+            assert!(line.ends_with("Schema ready"));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+    adapter.close(&id);
+}

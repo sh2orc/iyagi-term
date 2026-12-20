@@ -4,6 +4,7 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
 import { isEmptyTaskExtension, messageExcessBytes, messageTargetAcceptsInput, restoreMessageDraft, setMessageDraft, submitMessage, taskExtensionPrefix, useMessageDraft } from "./messageSubmission";
+import "./missionMessages.css";
 
 type Props = {
   mission: Mission;
@@ -18,6 +19,9 @@ type Props = {
   onOpenResult?: () => void;
   /** 연결 끊김 — 전송·확인 버튼을 막는다(입력한 내용은 유지). */
   disconnected?: boolean;
+  /** 실행을 지정해 연 대화는 업로드와 저장 뒤에도 같은 실행이어야 한다. */
+  eligible?: () => boolean;
+  sendBlocked?: boolean;
 };
 
 /** 잠긴 입력의 이유 문구 — 작업 상태별로 다음에 할 일을 알려 준다. */
@@ -72,8 +76,9 @@ export function MessageComposer(props: Props): JSX.Element {
   const sendDescription = draft.ready && draft.error ? sendErrorId : undefined;
   const offlineNoteId = useId();
   const excessBytes = useMemo(() => messageExcessBytes(draft.text), [draft.text]);
-  const disabled = offline || !draft.ready || draft.busy || (!unresolved && (!allowed || !draft.text.trim() || emptyExtension || excessBytes > 0));
-  const send = () => submitMessage(mission, task ?? null);
+  const disabled = offline || !draft.ready || draft.busy || (props.sendBlocked && (!unresolved || unsent)) ||
+    (!unresolved && (!allowed || !draft.text.trim() || emptyExtension || excessBytes > 0));
+  const send = () => submitMessage(mission, task ?? null, undefined, props.eligible);
 
   // 작업 전체 입력창이 끝난 작업에서 권하는 다음 행동.
   const ended = !task && ["completed", "failed", "cancelled"].includes(mission.state);

@@ -233,7 +233,7 @@ export type ModalState =
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */
   | { kind: "agent-sessions" }
   | { kind: "terminal-overview" }
-  | { kind: "ai-office"; missionId?: string }
+  | { kind: "ai-office"; missionId?: string; fromBoard?: boolean }
   /**
    * 끝난 에이전트 대화 여러 개를 한 번에 되살리기 전 확인(대기열 "모두 재개").
    * 한 번에 프로세스 여러 개를 띄우므로 개수를 보이고 확인을 받는다.
@@ -1427,7 +1427,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   // (남으면 window 단축키가 전부 막힌다).
   setPage: (page) => set(s => ({
     page, modal: null, settingsGroup: null, renamingTabId: null,
-    overviewTargetTabId: page === "terminal" && s.modal?.kind === "terminal-overview" ? s.activeTabId : null,
+    overviewTargetTabId: page === "terminal" && (s.modal?.kind === "terminal-overview" ||
+      (s.modal?.kind === "mission-list" && s.tabs.some(tab => tab.id === s.activeTabId && tab.kind === "terminal")))
+      ? s.activeTabId : null,
   })),
   openSettings: (group) => set(s => ({
     page: "settings", modal: null, settingsGroup: group, renamingTabId: null,

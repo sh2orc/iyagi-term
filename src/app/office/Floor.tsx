@@ -1,5 +1,6 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type TouchEvent } from "react";
 import { useI18n } from "../../i18n";
+import type { VisibleNoteSender } from "../../features/missions/FleetAgentChat";
 import { Desk, type Seat, terminalWorkstation, workstation } from "./Desk";
 
 const MIN_ZOOM = 80;
@@ -18,8 +19,15 @@ function touchPair({ touches, currentTarget }: TouchEvent<HTMLDivElement>) {
   };
 }
 
-export function Floor({ seats, current, select, mission = false, following }: {
+export function Floor({ seats, current, select, mission = false, following, conversation, openNotes, noteSender,
+  nextNote, notePreview, previewRecipient }: {
   seats: Seat[]; current: string; select: (id: string) => void; mission?: boolean; following?: boolean;
+  openNotes?: (taskId: string, runId: string) => void;
+  noteSender?: VisibleNoteSender | null;
+  nextNote?: { id: string; name: string; count: number; open: () => void };
+  notePreview?: ReactNode;
+  previewRecipient?: string;
+  conversation?: { runId: string; open: () => void; active: boolean };
 }) {
   const { t } = useI18n();
   const viewport = useRef<HTMLDivElement>(null);
@@ -84,9 +92,10 @@ export function Floor({ seats, current, select, mission = false, following }: {
   const rows = Math.ceil(seats.length / columns);
   // Fit two complete rows below the skyline at default zoom. The skyline,
   // border and gutters use 97px. Shorter viewports can scroll past the fold.
-  const naturalHeight = Math.round(size * .57) + 68;
+  const receiptHeight = seats.some(s => s.instruction) ? 18 : 0;
+  const naturalHeight = Math.round(size * .57) + 68 + receiptHeight;
   // Scale the fitted row limit in both directions to avoid a jump above 100%.
-  const rowLimit = Math.max(150, Math.floor((bounds.height - 97) / 2));
+  const rowLimit = Math.max(150 + receiptHeight, Math.floor((bounds.height - 97) / 2));
   const height = rows >= 2 && bounds.height > 0
     ? Math.min(naturalHeight, Math.round(rowLimit * zoom / 100))
     : naturalHeight;
@@ -170,7 +179,7 @@ export function Floor({ seats, current, select, mission = false, following }: {
   }
   const needle = query.trim().normalize().toLowerCase();
   const results = needle ? seats.flatMap((s, i) =>
-    [s.title, s.subtitle, s.status, s.context, s.reason].some(field =>
+    [s.title, s.subtitle, s.status, s.context, s.reason, s.instruction?.label, s.instruction?.detail, s.notes?.label].some(field =>
       field?.normalize().toLowerCase().includes(needle)) ? [i] : []) : [];
   function find(backward: boolean) {
     if (!results.length) return;
@@ -209,9 +218,12 @@ export function Floor({ seats, current, select, mission = false, following }: {
       </button>)}
     </div>;
   }
-  function wire(from: number, to: number) {
+  const destination = previewRecipient ? seats.findIndex(s => s.id === previewRecipient) : index;
+  const sender = noteSender && destination >= 0 && noteSender.taskId !== seats[destination].id
+    ? seats.findIndex(s => s.id === noteSender.taskId) : -1;
+  function wire(from: number, to: number, note = false) {
     const x = (i: number) => (i % columns + .5) * size;
-    const y = (i: number) => Math.floor(i / columns) * height + height * .38;
+    const y = (i: number) => Math.floor(i / columns) * height + height * (note ? .31 : .38);
     const dx = Math.sign(x(to) - x(from)) || (to % columns === 0 ? -1 : 1);
     const edge = size * .29;
     const start = x(from) + dx * edge;
@@ -219,12 +231,15 @@ export function Floor({ seats, current, select, mission = false, following }: {
     // Route longer connections through the aisles, clear of intervening labels.
     let path = `M${start},${y(from)} H${end}`;
     if (y(from) !== y(to) || Math.abs(to - from) > 1) {
-      const aisle = x(from) + dx * (size / 2 - 7);
+      const aisleOffset = size / 2 - (note ? 2 : 7);
+      const aisle = x(from) + dx * aisleOffset;
       const side = x(from) === x(to) ? dx : -dx;
-      const dest = x(to) + side * (size / 2 - 7);
-      const cross = Math.floor(from / columns) * height + (to > from ? height : 0);
+      const dest = x(to) + side * aisleOffset;
+      const cross = Math.floor(from / columns) * height + (to > from ? height : 0) + (note ? 5 : 0);
       path = `M${start},${y(from)} H${aisle} V${cross} H${dest} V${y(to)} H${x(to) + side * edge}`;
     }
+    if (note) return <path key="note" d={path} data-note-from={seats[from].id} data-note-to={seats[to].id}
+      markerEnd="url(#office-note-arrow)" />;
     const unresolved = seats[to].waitingFor?.includes(seats[from].id);
     return <path key={from + "-" + to} d={path} data-waiting={unresolved || undefined} markerEnd="url(#office-arrow)" />;
   }
@@ -233,6 +248,15 @@ export function Floor({ seats, current, select, mission = false, following }: {
   const position = running.indexOf(index);
   const preview = position >= 0 ? position : 0;
   const live = running.length ? seats[running[preview]] : null;
+  const reviews = seats.flatMap((s, i) => s.instruction?.kind === "review" ? [i] : []);
+  const nextReview = reviews.find(i => i > index) ?? reviews[0];
+  // Start with the selected inbox or a new arrival. Once open, cycle through
+  // every inbox even if the user has kept message bodies hidden.
+  const inboxes = seats.flatMap((s, i) => s.notes ? [i] : []);
+  const nextInbox = conversation?.active && seat.notes
+    ? inboxes.find(i => i > index) ?? inboxes[0]
+    : seat.notes ? index : inboxes.find(i => seats[i].notes?.pending) ?? inboxes[0];
+  const recipient = nextInbox === undefined ? undefined : seats[nextInbox];
   // A pause or completion may remove the focused shortcut during an update.
   useLayoutEffect(() => {
     const previous = focusedRunControl.current;
@@ -241,7 +265,7 @@ export function Floor({ seats, current, select, mission = false, following }: {
       viewport.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
     }
     if (previous !== document.activeElement) focusedRunControl.current = null;
-  }, [running.length]);
+  }, [running.length, conversation?.runId, reviews.length, inboxes.length, sender, nextNote?.id]);
   const groups = mission ? ["attention", "running", "waiting", "finished"] : ["attention", "live", "waiting", "offline"];
   return <section className="office-map" aria-label={t("missions.office.title")}>
     {mission ? workstation : terminalWorkstation}
@@ -253,10 +277,28 @@ export function Floor({ seats, current, select, mission = false, following }: {
       {groups.map(group => {
         const matches = seats.flatMap((s, i) => s.tone === group ? [i] : []);
         const label = t(group === "live" || group === "offline" ? "missions.office." + group : "missions.board." + group);
-        return <button key={group} type="button" data-tone={group} disabled={!matches.length}
+        return <button key={group} type="button" data-tone={group} aria-disabled={!matches.length}
           title={t("missions.office.next", { status: label })}
           onClick={() => { if (matches.length) jump(matches.find(i => i > index) ?? matches[0]); }}>{label} <b>{matches.length}</b></button>;
       })}
+      {nextReview !== undefined && <button className="office-delivery-seats" type="button"
+        title={t("missions.office.nextDelivery", { name: seats[nextReview].title })}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={() => jump(nextReview)}>
+        {t("missions.office.deliverySeats", { count: reviews.length })} →
+      </button>}
+      {openNotes && recipient?.notes && <button className="office-note-seats" type="button"
+        title={t("missions.office.nextInbox", { name: recipient.title }) + " · " + recipient.notes.label}
+        aria-description={t("missions.office.nextInbox", { name: recipient.title })}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={() => {
+          if (recipient.notes) openNotes(recipient.id, recipient.notes.runId);
+          setFocus(n => n + 1);
+        }}>
+        {t("missions.office.noteSeats", { count: inboxes.length })} →
+      </button>}
     </div>
     {live && <div className="office-running"
       onFocusCapture={event => { focusedRunControl.current = event.target; }}
@@ -302,6 +344,15 @@ export function Floor({ seats, current, select, mission = false, following }: {
         {t("missions.office.list")}
       </button>
     </div>
+    {nextNote && <button type="button" key={nextNote.id} className="office-next-note"
+      title={t("missions.talk.openArrival", { name: nextNote.name })}
+      onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+      onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+      onClick={nextNote.open}>
+      <span role="status">{t(conversation?.active ? "missions.talk.otherNotes" : "missions.talk.newPeers", { count: nextNote.count })}</span>
+      <bdi>{t("missions.fleet.nextNote", { name: nextNote.name })}</bdi>
+    </button>}
+    {notePreview}
     <div ref={viewport} className="office-viewport" data-compact={compact || undefined}
       onScroll={rememberPan}
       onTouchStart={startPinch} onTouchMove={movePinch} onTouchEnd={endPinch} onTouchCancel={endPinch}>
@@ -313,12 +364,18 @@ export function Floor({ seats, current, select, mission = false, following }: {
           onBlurCapture={event => { if (event.relatedTarget) focusedDesk.current = null; }}
           style={compact ? undefined : { width: columns * size, gridTemplateColumns: `repeat(${columns}, 1fr)`, gridAutoRows: height }}>
           {!compact && <svg className="office-wires" width={columns * size} height={rows * height} aria-hidden="true">
-            <defs><marker id="office-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
-              <path d="M0 0L10 5L0 10Z" fill="#9bf4ff" />
-            </marker></defs>
+            <defs>
+              <marker id="office-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path d="M0 0L10 5L0 10Z" fill="#9bf4ff" />
+              </marker>
+              <marker id="office-note-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path d="M0 0L10 5L0 10Z" fill="#e2acff" />
+              </marker>
+            </defs>
             {waiting.map(i => wire(i, index))}
             {incoming.map(i => wire(i, index))}
             {outgoing.map(i => wire(index, i))}
+            {sender >= 0 && wire(sender, destination, true)}
           </svg>}
           {deskButtons}
         </div>
@@ -337,6 +394,20 @@ export function Floor({ seats, current, select, mission = false, following }: {
       {mission && <button type="button" aria-pressed={following} onClick={() => select(following ? current : "")}>
         {t("missions.office.follow")}
       </button>}
+      {conversation && <button type="button" key={conversation.runId} className="office-seat-chat"
+        aria-label={t(conversation.active ? "missions.office.goToChat" : "missions.talk.direct") + " · " + seat.title}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={event => {
+          if (!conversation.active) return conversation.open();
+          const panel = event.currentTarget.closest(".office-room")?.querySelector<HTMLElement>(".fleet-agent-chat");
+          const target = panel?.querySelector<HTMLElement>("textarea:not(:disabled)") ??
+            panel?.querySelector<HTMLElement>("button.fleet-delivery-action") ?? panel;
+          target?.focus({ preventScroll: true });
+          target?.scrollIntoView?.({ block: "center" });
+        }}>
+        {t(conversation.active ? "missions.office.goToChat" : "missions.talk.direct")}
+      </button>}
       <button type="button" className="office-jump-detail" onClick={() => {
         const title = viewport.current?.closest(".office-room")
           ?.querySelector<HTMLElement>(".mission-detail-title, .office-terminal h3");
@@ -345,7 +416,15 @@ export function Floor({ seats, current, select, mission = false, following }: {
       }}>{t("missions.office.showDetail")} ↓</button>
       <button type="button" onClick={() => { setFocus(n => n + 1); viewport.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus(); }}>◎ {t("missions.office.locate")}</button>
     </div>
-    {(waiting.length > 0 || incoming.length > 0 || outgoing.length > 0) && <div className="office-flow">
+    {(sender >= 0 || waiting.length > 0 || incoming.length > 0 || outgoing.length > 0) && <div className="office-flow">
+      {sender >= 0 && noteSender && <div className="office-links office-note-sender">
+        <strong>{t("missions.office.noteSender")}</strong>
+        <button type="button" key={seats[sender].id} onClick={noteSender.reply}
+          onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+          onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}>
+          {t("missions.talk.replyTo", { name: seats[sender].title })} →
+        </button>
+      </div>}
       {links(waiting, "missions.office.waitingFor")}
       {links(incoming, "missions.board.requires")}
       {links(outgoing, "missions.board.next")}

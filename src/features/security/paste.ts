@@ -24,6 +24,13 @@ const PASTE_BOUNDARY = /\x1b\[20[01]~/g;
 // eslint-disable-next-line no-control-regex -- Match PTY paste boundaries and unsafe control bytes.
 const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
+// Match a whole paste marker before its leading ESC. No shared lastIndex across drafts.
+const FIRST_PASTE_CONTROL = new RegExp(PASTE_BOUNDARY.source + "|" + CONTROL_CHARS.source);
+
+export function firstPasteControl(text: string) {
+  return FIRST_PASTE_CONTROL.exec(text);
+}
+
 /**
  * 붙여넣기 페이로드 정화: bracketed-paste 종료 마커(`ESC [201~`)가 본문에
  * 섞이면 괄호가 조기에 닫혀 뒤따르는 텍스트가 입력으로 실행된다 — 마커와

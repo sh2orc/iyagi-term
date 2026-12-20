@@ -1,0 +1,4 @@
+.fleet-peer-nav { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.fleet-note-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.fleet-peer-nav small { font-variant-numeric: tabular-nums; }
+.fleet-peer-nav .link { margin-inline-start: auto; color: var(--accent); }

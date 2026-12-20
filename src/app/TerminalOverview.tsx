@@ -34,7 +34,9 @@ function sameOverviewPanes(before: OverviewSource["panes"], after: OverviewSourc
     const old = before[id], pane = after[id];
     return old === pane || (old && old.sessionId === pane.sessionId && old.workloadId === pane.workloadId &&
       old.hostId === pane.hostId && old.title === pane.title && old.cwd === pane.cwd &&
-      old.phase === pane.phase && old.agent === pane.agent);
+      old.phase === pane.phase && old.agent === pane.agent && old.viewId === pane.viewId &&
+      old.readOnly === pane.readOnly && old.ownerViewId === pane.ownerViewId && old.reconnecting === pane.reconnecting &&
+      old.mcodeStatus === pane.mcodeStatus && old.mcodeActivity === pane.mcodeActivity);
   });
 }
 
@@ -151,6 +153,7 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
   if (office) return <Suspense fallback={<h2 id="ai-office-title">{t("missions.office.title")}</h2>}>
     <AiOffice initialMission={office.missionId} terminals={rows.map(({ item, group, cli, phase, hostId, sessionId, program }) => ({
       id: "leafId" in item ? "pane-" + item.leafId : "session-" + item.sessionId,
+      pane: "leafId" in item ? panes[item.leafId] : undefined,
       title: item.title, cli, group, hostId, phase, program, sessionId, cwd: item.cwd,
       activity: <LastOutput sessionId={sessionId} hostId={hostId} />,
       error: "sessionId" in item && failed?.sessionId === item.sessionId,

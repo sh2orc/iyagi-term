@@ -26,7 +26,7 @@ it("요청이 가는 동안 취소는 눌리지 않는다", async () => {
   const ui = renderUi(<ModelReassignPicker mission={mission} task={task} action="reassign" onClose={onClose} />);
   await flushAsync();
   const button = (label: string) => [...ui.container.querySelectorAll<HTMLButtonElement>("[data-testid=reassign-picker] button")]
-    .find((candidate) => candidate.textContent?.startsWith(label))!;
+    .find((candidate) => candidate.textContent?.includes(label))!;
 
   click(button("Verified"));
   await flushAsync();

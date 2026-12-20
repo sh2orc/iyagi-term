@@ -59,14 +59,14 @@ async function flush(): Promise<void> {
   });
 }
 
-async function render(controller: Partial<SessionController>): Promise<HTMLElement> {
+async function render(controller: Partial<SessionController>, props: { active?: boolean } = {}): Promise<HTMLElement> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
     root?.render(
       <ControllerContext.Provider value={controller as SessionController}>
-        <IntegrationPanel />
+        <IntegrationPanel {...props} />
       </ControllerContext.Provider>,
     );
   });
@@ -449,6 +449,32 @@ describe("게이트웨이 상태 폴 — 숨은 창", () => {
 
     await setHidden(false);
     expect(gatewayStatusFn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("게이트웨이 상태 폴 — 가려진 패널", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("패널이 가려져 있으면 2초 폴을 건너뛰고, 다시 보이면 곧바로 한 번 읽는다", async () => {
+    const controller = { gatewayStatus: vi.fn(async () => gatewayStatus()) };
+    await render(controller, { active: false });
+    await act(async () => { vi.advanceTimersByTime(20_000); });
+    await flush();
+    expect(controller.gatewayStatus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root?.render(
+        <ControllerContext.Provider value={controller as unknown as SessionController}>
+          <IntegrationPanel active />
+        </ControllerContext.Provider>,
+      );
+    });
+    await flush();
+    expect(controller.gatewayStatus).toHaveBeenCalledTimes(1);
+    await act(async () => { vi.advanceTimersByTime(2000); });
+    await flush();
+    expect(controller.gatewayStatus).toHaveBeenCalledTimes(2);
   });
 });
 

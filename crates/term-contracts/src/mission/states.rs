@@ -86,6 +86,8 @@ const TASK_EDGES: &[(TaskState, &[TaskState])] = &[
         TaskState::AwaitingInput,
         &[
             TaskState::Running,
+            // Answering a question whose run already ended starts a new attempt.
+            TaskState::Ready,
             TaskState::Blocked,
             TaskState::Failed,
             TaskState::Cancelled,

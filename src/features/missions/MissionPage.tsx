@@ -2,6 +2,7 @@
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { cyclePanelTab, modalControls } from "../../app/dialogFocus";
+import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
@@ -9,7 +10,7 @@ import type { MissionControlAction } from "../../generated/MissionControlAction"
 import type { Task } from "../../generated/Task";
 import { useI18n, type MessageParams } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { openMissionFleet } from "./entryPoints";
+import { openBoardOffice, openMissionFleet } from "./entryPoints";
 import { syncMissionFromHint, useMissionStore } from "./store";
 import {
   selectAutoSelectTaskId,
@@ -118,6 +119,8 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const dirty = syncStatus?.dirty ?? false;
   const loading = syncStatus?.loading ?? false;
   const syncError = syncStatus?.error ?? null;
+  // A list summary has no task or run to resume until the initial snapshot arrives.
+  const summaryOnly = syncStatus?.hasSnapshot === false && (loading || syncError !== null);
   // 실패한 뒤 dirty가 그대로면 곧바로 다시 뽑지 않는다 — loading이 풀릴 때마다 즉시 재시도하면
   // 데몬이 거절하는 동안 요청이 끝없이 이어진다. 1s → 2s → 4s … 최대 30s로 늘리고, 성공하면 처음으로.
   const syncFailures = useRef(0);
@@ -181,6 +184,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
 
   // 반응형 폭 측정(05 §7). 로딩 화면 → 본 화면으로 요소가 바뀌어도 다시 관찰한다.
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const officeBack = useRef<HTMLButtonElement>(null);
   const composerFocusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(composerFocusTimer.current), [missionId]);
   const retrySync = () => {
@@ -281,8 +285,8 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const fromBoard = rightPane === "detail" && boardOrigin?.taskId === selectedTaskId && effectiveUi.sheetOpen;
   useEffect(() => {
     // 관제에 복귀할 때 처음 마운트되는 카드 또는 역할 흐름에서 한 번만 사용한다.
-    if (boardOrigin && !fromBoard) patchUi(missionId, { boardOrigin: undefined });
-  }, [boardOrigin, fromBoard, missionId, patchUi]);
+    if (boardOrigin && !fromBoard && mission && !summaryOnly) patchUi(missionId, { boardOrigin: undefined });
+  }, [boardOrigin, fromBoard, mission, summaryOnly, missionId, patchUi]);
   const backToBoard = () => patchUi(missionId, { rightPane: "board", sheetOpen: false });
   useEffect(() => {
     if (autoTaskId !== null && selectedTaskId === null) autoSelectTask(missionId, autoTaskId);
@@ -322,14 +326,36 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const setDecisionPanelId = useCallback((id: string | null) => {
     patchUi(missionId, { decisionPanelId: id });
   }, [missionId, patchUi]);
-  const panelDecision = useMissionStore((s) =>
+  const openTaskDecision = useCallback((id: string) => {
+    flushSync(() => setDecisionPanelId(id));
+    containerRef.current?.querySelector<HTMLElement>(".mission-decision-situation")?.focus();
+  }, [setDecisionPanelId]);
+  const selectedDecision = useMissionStore((s) =>
     decisionPanelId !== null ? s.decisions[decisionPanelId] ?? null : null,
   );
-  const nextOpenDecisionId = openDecisions[0]?.id ?? null;
+  // A reassignment can arrive before the old approval is marked obsolete.
+  const stalePanel = selectedDecision?.state === "open" && !openDecisions.includes(selectedDecision);
+  const panelDecision = stalePanel ? null : selectedDecision;
+  useEffect(() => {
+    if (rightPane === "board" && boardOrigin && effectiveUi.officeReturn?.source === "decision" && panelDecision?.state === "open" && !summaryOnly) {
+      containerRef.current?.querySelector<HTMLElement>(".mission-decision-situation")?.focus();
+    }
+  }, [rightPane, boardOrigin, effectiveUi.officeReturn, panelDecision, summaryOnly]);
+  // 차단 요청이 없으면 방금 응답한 실행의 남은 승인부터 이어서 검토한다.
+  const answeredRun = panelDecision?.state === "answered" && panelDecision.kind === "approval"
+    ? panelDecision.requesting_run_id : null;
+  const nextOpenDecision = openDecisions.find(decision => decision.blocking)
+    ?? (answeredRun ? openDecisions.find(d => d.kind === "approval" && d.requesting_run_id === answeredRun) : undefined)
+    ?? openDecisions[0] ?? null;
+  const nextOpenDecisionId = nextOpenDecision?.id ?? null;
   const panelState = panelDecision?.state ?? null;
   const [savedNotice, setSavedNotice] = useState(0);
   const [savedVisible, setSavedVisible] = useState(false);
   useEffect(() => {
+    if (stalePanel) {
+      setDecisionPanelId(null);
+      return;
+    }
     if (decisionPanelId === null || panelState === null || panelState === "open") return;
     if (panelState === "answered") {
       // 답한 결정에 머물지 않는다: 다음 열린 결정으로, 없으면 패널을 닫는다.
@@ -338,14 +364,14 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     } else if (nextOpenDecisionId === null) {
       setDecisionPanelId(null);
     }
-  }, [decisionPanelId, panelState, nextOpenDecisionId, setDecisionPanelId]);
+  }, [decisionPanelId, panelState, nextOpenDecisionId, setDecisionPanelId, stalePanel]);
   useEffect(() => {
     if (savedNotice === 0) return;
     setSavedVisible(true);
     const timer = setTimeout(() => setSavedVisible(false), DECISION_SAVED_NOTICE_MS);
     return () => clearTimeout(timer);
   }, [savedNotice]);
-  const bannerDecision = panelDecision?.state === "open" ? panelDecision : openDecisions[0] ?? null;
+  const bannerDecision = panelDecision?.state === "open" ? panelDecision : nextOpenDecision;
 
   const onErrorAction = (action: MissionErrorAction) => {
     switch (action) {
@@ -443,8 +469,6 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     result: t("missions.result.title"),
   };
   const resultPending = mission.phase === "awaiting_acceptance";
-  // 목록 요약에는 할 일과 실행이 없다. 첫 스냅샷을 받기 전에는 0건으로 단정하지 않는다.
-  const summaryOnly = syncStatus?.hasSnapshot === false && (loading || syncError !== null);
   const showNavigation = rightPane !== "board" && (mode !== "narrow" || (rightPane === "detail" && !effectiveUi.sheetOpen));
   const showContent = mode !== "narrow" || !showNavigation;
   const fleetGuide = !selectedTaskLive && mission.state === "running" && (
@@ -466,6 +490,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
         mission={mission}
         task={task}
         revealComposer={composerJump?.taskId === task.id}
+        onOpenQuestion={openTaskDecision}
         detailTab={effectiveUi.detailTab}
         onDetailTabChange={(tab) => patchUi(missionId, { detailTab: tab })}
         onOpenLead={() => {
@@ -544,13 +569,18 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           onJumpToCurrent={() => setDecisionPanelId(nextOpenDecisionId)}
           onAnsweredFocus={() => {
             if (!nextOpenDecisionId) {
-              containerRef.current?.querySelector<HTMLButtonElement>('.mission-workspace-nav > button[aria-pressed="true"]')?.focus();
+              (officeBack.current ?? containerRef.current?.querySelector<HTMLButtonElement>(
+                '.mission-workspace-nav > button[aria-pressed="true"]'))?.focus();
             }
           }}
           onOpenTask={onOpenTask}
         />
       ) : null}
       {!summaryOnly && <nav className="mission-workspace-nav" aria-label={mission.title.trim() || t("missions.tabTitle")}>
+        {effectiveUi.officeReturn?.source && <button type="button" ref={officeBack} data-testid="board-open-office"
+          onClick={() => openBoardOffice(missionId)}>
+          ← {t(effectiveUi.officeReturn.taskId ? "missions.office.backToSeat" : "missions.office.title")}
+        </button>}
         <button type="button" aria-pressed={rightPane === "detail"} data-testid="toggle-detail"
           onClick={() => { chooseRightPane(missionId, "detail"); if (mode === "narrow") closeSheetInUi(missionId); }}>
           {t("missions.workspace.team")}
@@ -593,6 +623,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
               filter={effectiveUi.filter}
               search={effectiveUi.search}
               onSelectTask={selectTeamTask}
+              onOpenDecision={disconnected ? undefined : openTaskDecision}
               focusOnlyOnMove={mode === "narrow"}
               onFilterChange={(filter) => patchUi(missionId, { filter })}
               onSearchChange={(search) => patchUi(missionId, { search })}
@@ -615,7 +646,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
               <OrchestrationBoard key={missionId} mission={mission} decisions={openDecisions} disconnected={disconnected}
                 open={openBoardTask}
                 returnTo={boardOrigin}
-                openDecision={setDecisionPanelId}
+                openDecision={openTaskDecision}
                 openResult={target => {
                   setResultTarget(target);
                   chooseRightPane(missionId, "result");

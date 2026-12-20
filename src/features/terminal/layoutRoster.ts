@@ -55,6 +55,27 @@ export function layoutRoster(
     if (pane.workloadId) attachedWorkloads.add(pane.workloadId);
   }
 
+  const placed = placedTerminals(state);
+  const unplaced: RosterUnplaced[] = [];
+  for (const workload of state.workloads) {
+    const sessionId = workload.session_id ?? null;
+    if (!sessionId || !ATTACHABLE_STATES.has(workload.state)) continue;
+    if (attachedSessions.has(sessionId) || attachedWorkloads.has(workload.workload_id)) continue;
+    const agent = workload.agent?.agent ?? workloadListAgent(workload, state.workloadMemory);
+    unplaced.push({
+      sessionId,
+      workloadId: workload.workload_id,
+      // 위에서 연결된 창을 이미 제외했으므로 저장된 제목이나 실행 제목을 바로 쓴다.
+      title: workloadDisplayTitle(workload, state.workloadMemory),
+      cwd: workload.cwd,
+      state: workload.state,
+      agent: workload.agent ?? (agent ? { agent } : null),
+    });
+  }
+  return { placed, unplaced };
+}
+
+export function placedTerminals(state: Pick<WorkbenchState, "tabs" | "panes">): RosterPlaced[] {
   // 빈 그룹도 번호에 포함한다. 기본 이름은 전체 탭 순서, 중복 번호는 터미널 그룹 순서를 따른다.
   const counts = new Map<string, number>();
   const groups = state.tabs.flatMap((tab, index) => {
@@ -89,21 +110,5 @@ export function layoutRoster(
     }
   }
 
-  const unplaced: RosterUnplaced[] = [];
-  for (const workload of state.workloads) {
-    const sessionId = workload.session_id ?? null;
-    if (!sessionId || !ATTACHABLE_STATES.has(workload.state)) continue;
-    if (attachedSessions.has(sessionId) || attachedWorkloads.has(workload.workload_id)) continue;
-    const agent = workload.agent?.agent ?? workloadListAgent(workload, state.workloadMemory);
-    unplaced.push({
-      sessionId,
-      workloadId: workload.workload_id,
-      // 위에서 연결된 창을 이미 제외했으므로 저장된 제목이나 실행 제목을 바로 쓴다.
-      title: workloadDisplayTitle(workload, state.workloadMemory),
-      cwd: workload.cwd,
-      state: workload.state,
-      agent: workload.agent ?? (agent ? { agent } : null),
-    });
-  }
-  return { placed, unplaced };
+  return placed;
 }

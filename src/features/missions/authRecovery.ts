@@ -1,6 +1,11 @@
 import type { Binding } from "../../generated/Binding";
 import type { Language } from "../../i18n";
 
+// Only for explaining a question. Failure status comes from a recorded run.
+export function mentionsSignIn(text: string) {
+  return /인증|로그인|auth(?:entication)?\b|auth_required|sign[ -]?in|log[ -]?in/i.test(text);
+}
+
 const hints = {
   ko: {
     codex: "터미널에서 `codex login status`로 ChatGPT 구독 로그인을 확인하세요. 이미 로그인했다면 앱과 터미널의 CODEX_HOME(기본 ~/.codex)이 같은지 확인하세요.",

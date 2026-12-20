@@ -565,6 +565,12 @@ export class SessionPipeline {
     return this.throughSeq > 0n ? sequenceValue(this.throughSeq) : null;
   }
 
+  /** A previously rendered live screen is temporarily between record boundaries. */
+  get liveScreenUpdating(): boolean {
+    return !this.disposed && !this.exited && !this.attaching && !this.restoring &&
+      this.mode === "live" && this.throughSeq > 0n && this.snapshotSeq === null;
+  }
+
   /**
    * 이 view가 숨겨졌는지(다른 탭) 알린다(paint throttle, 04-ui §4). 숨은 동안
    * live 출력 coalesce 창을 HIDDEN_OUTPUT_COALESCE_MS로 넓혀 write/paint를

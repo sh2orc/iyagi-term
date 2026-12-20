@@ -35,6 +35,7 @@ import {
   selectTaskList,
 } from "./selectors";
 import { MessageComposer } from "./MessageComposer";
+import { useTeamNote } from "./teamNote";
 import { MessageRecovery } from "./MessageRecovery";
 import { decisionOptionLabel, deliveryLabelKey } from "./labels";
 import { missionError } from "./errors";
@@ -429,7 +430,7 @@ function PlanCard(props: { tasks: Array<{ id: string; title: string }> }): JSX.E
 export interface ParsedDecisionAnswer {
   decisionId: string;
   optionId: string | null;
-  /** 데몬이 기록한 선택지 label(영어) — 모르는 선택지 id의 폴백으로만 쓴다. */
+  /** 원래 결정이 없어도 일반 질문의 선택지 문구를 복원한다. */
   optionLabel: string | null;
   /** 결정 종류(recovery, conflict …). 기존 부분집합 형식에는 없다. */
   decisionKind: string | null;
@@ -493,8 +494,8 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
   const [bodyAttempt, setBodyAttempt] = useState(0);
   const body = useArtifactText(message.body_ref, bodyAttempt);
   const retryBody = body.error ? () => setBodyAttempt(attempt => attempt + 1) : undefined;
-  const roleKey =
-    message.role === "user" ? "missions.lead.role.user" : message.role === "agent" ? "missions.lead.role.agent" : "missions.lead.role.system";
+  const note = useTeamNote(message, body.text);
+  const author = note.sender ? `${note.from} → ${note.to}` : note.from;
   // 실행 정보가 바뀌어도 링크의 활성 여부가 같으면 과거 메시지를 다시 그리지 않는다.
   const runId = message.run_id;
   const hasRun = useMissionStore((s) => !!runId && !!s.runs[runId]);
@@ -509,13 +510,13 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
   return (
     <article className={`mission-msg mission-msg-${message.role}`} id={`mission-message-${message.id}`} tabIndex={-1}>
       <header className="mission-msg-header">
-        <span className="mission-msg-role">{t(roleKey)}</span>
+        <span className="mission-msg-role">{author}</span>
         <span className="mission-msg-time muted">{formatClock(message.created_at)}</span>
         {!isDecisionAnswer && !body.error && body.text ? (
-          <MessageCopy key={message.body_ref.id} text={body.text} author={t(roleKey)} />
+          <MessageCopy key={message.body_ref.id} text={note.text ?? body.text} author={author} />
         ) : null}
         {/* 결정 답변은 승인 응답만 전달 상태가 갱신되고 나머지는 queued로 남는다 — 실패만 보인다. */}
-        {message.role === "user" || (isDecisionAnswer && message.delivery === "rejected") ? (
+        {message.role === "user" || note.sender || (isDecisionAnswer && message.delivery === "rejected") ? (
           <span className={`mission-msg-delivery delivery-${message.delivery}`}>
             {t(deliveryLabelKey(message.delivery))}
           </span>
@@ -539,6 +540,7 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
       {isDecisionAnswer ? (
         <DecisionAnswer
           decision={decision}
+          decisionKind={decision?.kind ?? parsedAnswer?.decisionKind}
           optionId={parsedAnswer ? parsedAnswer.optionId : decision?.selected_option_id ?? null}
           optionLabel={parsedAnswer?.optionLabel ?? null}
           note={
@@ -552,7 +554,7 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
           retryBody={retryBody}
         />
       ) : (
-        <MessageBody text={body.text} retryBody={retryBody} />
+        <MessageBody text={note.text} retryBody={retryBody} />
       )}
       {props.recoveryMission ? (
         <MessageRecovery mission={props.recoveryMission} message={message} text={body.text} bodyError={body.error} original={props.original} replacement={props.replacement} />
@@ -589,6 +591,7 @@ function MessageCopy({ text, author }: { text: string; author: string }): JSX.El
 /** `결정: {선택지 라벨}` 카드(+자유 입력 요약). */
 function DecisionAnswer(props: {
   decision: Decision | null;
+  decisionKind?: string | null;
   optionId: string | null;
   /** 답변 문서에 기록된 선택지 label(결정이 store에 없을 때의 폴백). */
   optionLabel: string | null;
@@ -597,12 +600,12 @@ function DecisionAnswer(props: {
   retryBody?: () => void;
 }): JSX.Element {
   const { t } = useI18n();
-  // 라벨: 선택지 id 번역 → 결정의 선택지 label → 답변 문서의 option_label → id.
+  // 일반 질문은 에이전트가 작성한 선택지 이름을 그대로 보존한다.
   const option = props.optionId === null
     ? null
     : props.decision?.options.find((candidate) => candidate.id === props.optionId)
       ?? { id: props.optionId, label: props.optionLabel ?? props.optionId };
-  const label = option ? decisionOptionLabel(t, option) : t("missions.lead.decisionCustom");
+  const label = option ? decisionOptionLabel(t, option, props.decisionKind) : t("missions.lead.decisionCustom");
   const note = props.note?.trim() ? summarize(props.note) : null;
   return (
     <div className="mission-decision-answer" data-testid="decision-answer-card">

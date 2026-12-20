@@ -1,0 +1,36 @@
+.fleet-delivery-action { color: var(--warn); overflow-wrap: anywhere; white-space: normal; }
+.fleet-agent-chat .fleet-delivery-action { justify-self: start; }
+.fleet-agent-chat .team-delivery-review { margin: 0; min-width: 0; }
+.fleet-agent-chat .team-delivery-review select { max-width: 100%; }
+.fleet-agent-chat, .fleet-note-preview {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
+  min-width: 0;
+  overflow-wrap: anywhere;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 7px;
+  scroll-margin-block: 10px;
+}
+.fleet-agent-chat-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fleet-note-preview { border-inline-start: 3px solid var(--accent); }
+.fleet-note-preview .fleet-agent-chat-tools strong { flex: 1 1 12em; }
+.fleet-note-retry { justify-self: start; white-space: normal; text-align: start; }
+.fleet-agent-chat-tools small { flex: 1 1 12em; }
+.fleet-agent-chat-tools .link { margin-inline-start: auto; }
+.fleet-agent-chat .mission-composer-recipient { color: var(--fg); font-size: inherit; }
+.fleet-chat-returns { display: flex; flex-wrap: wrap; gap: 6px; }
+.fleet-chat-returns:empty { display: none; }
+.fleet-chat-return, .fleet-note-return { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.fleet-peer-note {
+  padding: 7px 10px;
+  background: var(--bg-elevated);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 5px;
+}
+.fleet-peer-note p { margin: 4px 0; max-height: 5.5em; overflow: auto; white-space: pre-wrap; }
+.fleet-peer-note small { color: var(--fg-muted); }
+.fleet-peer-note button { margin-inline-start: 8px; }
+.fleet-agent-chat :is([data-delivery=unknown], [data-delivery=rejected]) { color: var(--warn); }

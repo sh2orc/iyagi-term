@@ -13,20 +13,56 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import type { Binding } from "../../generated/Binding";
+import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { bindingSupportsTask } from "./bindingSupport";
 import { getMissionClient } from "./clientAccess";
 import { MissionErrorNotice, missionError, type MissionUiError } from "./errors";
-import { useMissionConnectionStore } from "./missionConnection";
+import { isDeterministicIntegration } from "./executionKind";
+import { missionReadGuard } from "./missionConnection";
 import { mutateWithResync } from "./mutation";
-import { selectTaskActionGuard, taskActionGuardHolds, type TaskActionGuard } from "./selectors";
-import { syncMissionFromHint, useMissionStore } from "./store";
-import { runtimeNames } from "./labels";
+import { requiredRepairOwner } from "./RequiredRepairNotice";
+import { selectPrimaryRun, selectTaskActionGuard, taskActionGuardHolds, type TaskActionGuard } from "./selectors";
+import { syncMissionFromHint, useMissionStore, type MissionStoreState } from "./store";
+import { roleLabel, runtimeNames } from "./labels";
 import { newRequestId } from "./viewUtils";
 
 export type ReassignAction = "retry" | "reassign";
+
+// A provider block takes two mutations. Both must refer to the same blocked attempt.
+export function canChangeBlockedModel(state: MissionStoreState, mission: Mission, task: Task, decision: Decision, bindingId: string) {
+  const current = state.decisions[decision.id];
+  const target = state.tasks[task.id];
+  if (!current || current.kind !== "recovery" || current.state !== "open" || current.mission_id !== mission.id ||
+    current.requesting_run_id !== decision.requesting_run_id || current.affected_task_ids.length !== 1 ||
+    current.affected_task_ids[0] !== task.id || !current.options.some(o => o.id === "change_model") ||
+    mission.archived_at || !["running", "paused", "pausing"].includes(mission.state) ||
+    !mission.policy.allowed_binding_ids.includes(bindingId) || !target || target.mission_id !== mission.id ||
+    target.state !== "blocked" || !target.blocked_code?.startsWith("provider_blocked:") || target.active_run_id ||
+    target.attempt_count !== task.attempt_count) return false;
+  const run = selectPrimaryRun(state, target);
+  return !!run && run.id === current.requesting_run_id && run.mission_id === mission.id && run.task_id === task.id &&
+    run.state === "succeeded" && run.attempt === target.attempt_count && run.binding_snapshot?.id !== bindingId;
+}
+
+// 실패 결정에서 바로 재시도하면 해당 결정도 종료된다. 재동기화 후 같은 실패인지 다시 확인한다.
+export function canRetryFailureWithModel(state: MissionStoreState, mission: Mission, task: Task, decision: Decision) {
+  const current = state.decisions[decision.id];
+  if (!current || current.state !== "open" || current.kind !== "recovery" || current.mission_id !== mission.id ||
+      current.requesting_run_id !== decision.requesting_run_id || current.plan_revision !== mission.plan_revision ||
+      current.candidate_id !== mission.candidate_id || current.affected_task_ids.length !== 1 ||
+      current.affected_task_ids[0] !== task.id || !current.options.some(o => o.id === "retry_failed_task") ||
+      !current.options.some(o => o.id === "stop_failed_mission") || mission.archived_at ||
+      !["running", "paused", "pausing"].includes(mission.state) || task.mission_id !== mission.id ||
+      task.state !== "failed" || task.active_run_id || task.kind === "verify" || isDeterministicIntegration(task)) return false;
+  const run = selectPrimaryRun(state, task);
+  return !!run && run.id === current.requesting_run_id && run.mission_id === mission.id && run.task_id === task.id &&
+    run.state === "failed" && run.attempt === task.attempt_count &&
+    mission.policy.allowed_binding_ids.some(id => id !== task.binding_id && id !== run.binding_snapshot?.id) &&
+    !requiredRepairOwner(state, task);
+}
 
 type CatalogState =
   | { status: "loading" }
@@ -35,13 +71,17 @@ type CatalogState =
 
 export interface ModelReassignPickerProps {
   office?: boolean;
+  /** Change only the next assignment while a completed run waits for an answer. */
+  questionId?: string;
+  failureDecision?: Decision;
+  blockedDecision?: Decision;
   id?: string;
   mission: Mission;
   task: Task;
   action: ReassignAction;
   taskControl?: { busy: boolean; begin: () => boolean; end: () => void };
   onClose: () => void;
-  onDone?: () => void;
+  onDone?: (bindingId: string) => void;
 }
 
 export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Element {
@@ -49,22 +89,24 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const [catalog, setCatalog] = useState<CatalogState>({ status: "loading" });
   const [loadAttempt, setLoadAttempt] = useState(0);
   const pickerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (props.questionId || props.failureDecision || props.blockedDecision) pickerRef.current?.focus();
+  }, [props.questionId, props.failureDecision?.id, props.blockedDecision?.id]);
   // 연 단추를 기억해 두고 취소하면 돌려준다 — 선택기가 사라지며 초점이 문서 맨 앞으로 빠졌다.
   // 열 때 초점을 옮기지는 않는다: RunDetail은 할 일이 바뀔 때 선택기를 한 번 그렸다 닫으므로 방금 누른 행의 초점을 빼앗는다.
   const [opener] = useState(() => document.activeElement);
+  const scoped = !!(props.office || props.questionId || props.failureDecision || props.blockedDecision);
+  const previousRunId = (props.failureDecision ?? props.blockedDecision)?.requesting_run_id;
+  const previousBinding = useMissionStore(s => previousRunId ? s.runs[previousRunId]?.binding_snapshot?.id : undefined);
   const titleId = useId();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [opened] = useState(() => ({
-    client: getMissionClient(), reconnects: useMissionConnectionStore.getState().reconnects,
+    sessionCurrent: missionReadGuard(getMissionClient()),
     mission: props.mission.id, task: props.task.id, action: props.action,
   }));
-  const officeCurrent = () => {
-    const connection = useMissionConnectionStore.getState();
-    return opened.client === getMissionClient() && opened.reconnects === connection.reconnects &&
-      connection.status !== "disconnected" && opened.mission === props.mission.id &&
-      opened.task === props.task.id && opened.action === props.action;
-  };
+  const sessionCurrent = () => opened.sessionCurrent() && opened.mission === props.mission.id &&
+    opened.task === props.task.id && opened.action === props.action;
   const [selected, setSelected] = useState<Binding | null>(null);
   const [error, setError] = useState<MissionUiError | null>(null);
   useEffect(() => {
@@ -75,6 +117,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   }, [error]);
   const bindings = catalog.status === "ready" ? catalog.bindings.filter((binding) =>
     binding.enabled && props.mission.policy.allowed_binding_ids.includes(binding.id)
+      && (!(props.questionId || props.failureDecision) || binding.id !== props.task.binding_id)
+      && binding.id !== previousBinding
   ) : [];
   const selectionAvailable = selected !== null && bindings.includes(selected);
   useEffect(() => {
@@ -126,9 +170,27 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     try {
       const result = await mutateWithResync(props.mission.id, (latest) => {
         // 할 일이 사라졌거나 연 순간과 상태·배정·실행·시도 수가 달라졌으면 요청하지 않는다.
-        if (props.office && (!officeCurrent() || !pickerRef.current ||
+        if (scoped && (!sessionCurrent() || !pickerRef.current ||
           useMissionStore.getState().tasks[guard.taskId]?.mission_id !== latest.id ||
           !bindings.includes(binding) || !bindingSupportsTask(binding, props.task.kind))) return null;
+        if (props.failureDecision) {
+          const state = useMissionStore.getState();
+          const task = state.tasks[guard.taskId];
+          if (props.action !== "retry" || !task || !canRetryFailureWithModel(state, latest, task, props.failureDecision)) return null;
+        }
+        if (props.blockedDecision && (props.action !== "reassign" ||
+          !canChangeBlockedModel(useMissionStore.getState(), latest, props.task, props.blockedDecision, binding.id))) return null;
+        if (props.questionId) {
+          const state = useMissionStore.getState();
+          const question = state.decisions[props.questionId];
+          const run = question?.requesting_run_id ? state.runs[question.requesting_run_id] : null;
+          if (props.action !== "reassign" || guard.state !== "awaiting_input" || guard.activeRunId || guard.holdingRunId ||
+            latest.archived_at || !["running", "paused", "pausing"].includes(latest.state) ||
+            question?.mission_id !== latest.id || question.state !== "open" || question.kind !== "product" ||
+            question.affected_task_ids.length !== 1 || question.affected_task_ids[0] !== guard.taskId ||
+            run?.task_id !== guard.taskId || run.mission_id !== latest.id || run.state !== "succeeded" ||
+            run.attempt !== guard.attemptCount) return null;
+        }
         if (!latest.policy.allowed_binding_ids.includes(binding.id)) return null;
         if (!taskActionGuardHolds(useMissionStore.getState(), guard)) return null;
         return client.missionTaskControl({
@@ -140,12 +202,10 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           binding_id: binding.id,
         });
       });
-      if (props.office) {
-        if (!officeCurrent()) return;
-        await syncMissionFromHint(props.mission.id, result.event_seq);
-        if (!officeCurrent() || !pickerRef.current) return;
-      }
-      props.onDone?.();
+      if (client !== getMissionClient() || (scoped && !sessionCurrent())) return;
+      await syncMissionFromHint(props.mission.id, result.event_seq);
+      if (client !== getMissionClient() || (scoped && (!sessionCurrent() || !pickerRef.current))) return;
+      props.onDone?.(binding.id);
       // 할 일을 바꾸면 이전 선택기는 사라지지만 RunDetail의 열림 상태는 공유된다.
       // 늦게 끝난 배정이 새로 연 선택기를 닫지 않도록 요청한 선택기가 남아 있을 때만 닫는다.
       if (pickerRef.current) props.onClose();
@@ -173,7 +233,10 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         event.stopPropagation();
         if (!event.repeat) cancel();
       }}>
-      <p id={titleId}>{t("missions.detail.reassignPick")}</p>
+      <p id={titleId}>{t(props.questionId ? "missions.decision.reassignHint"
+        : props.blockedDecision ? "missions.decision.blocked.pickModel"
+        : props.failureDecision ? "missions.decision.failure.retryHint" : "missions.detail.reassignPick")}</p>
+      {props.task.role && <p className="muted">{t("missions.detail.reassignScope", { role: roleLabel(t, props.task.role) })}</p>}
       {props.office && bindings.length > 0 && <div className="office-drag"
         draggable={!busy} onDragStart={event => {
           event.dataTransfer.setData("application/x-iyagi-task", props.task.id);
@@ -191,7 +254,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           }}
         />
       ) : bindings.length === 0 ? (
-        <p className="muted" role="status">{t("missions.detail.reassignEmpty")}</p>
+        <p className="muted" role="status">{t(props.blockedDecision ? "missions.decision.blocked.noAlternative" : "missions.detail.reassignEmpty")}</p>
       ) : (
         bindings.map((binding) => {
           const supported = bindingSupportsTask(binding, props.task.kind);
@@ -212,7 +275,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
               }}
               disabled={busy || props.taskControl?.busy || !supported}
               title={supported
-                ? t(props.action === "retry" ? "missions.detail.reassignRetryTitle" : "missions.detail.reassignOnlyTitle", { model: binding.model_id })
+                ? props.questionId ? t("missions.decision.reassignHint")
+                  : props.blockedDecision ? t("missions.decision.blocked.pickModel")
+                  : t(props.action === "retry" ? "missions.detail.reassignRetryTitle" : "missions.detail.reassignOnlyTitle", { model: binding.model_id })
                 : t("missions.compatibility.unsupported")}
               onClick={event => {
                 if (props.office) {
@@ -227,7 +292,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
               {props.office && <svg width="44" height="36" viewBox="80 0 56 46" aria-hidden="true">
                 <use href="#office-bot" width="160" height="100" />
               </svg>}
-              {props.office && `${runtimeNames[binding.runtime]} · `}{binding.label} · {binding.model_id}
+              {runtimeNames[binding.runtime]} · {binding.label} · {binding.model_id}
               {!supported ? <> — {t("missions.compatibility.unsupported")}</> : null}
             </button>
           );

@@ -3,8 +3,13 @@ import type { Task } from "../../generated/Task";
 export const lanes = ["attention", "running", "waiting", "finished"] as const;
 export type Lane = typeof lanes[number];
 
+export function waitsForDependency(task: Task): boolean {
+  return task.state === "blocked" && !task.active_run_id && task.blocked_code === "awaiting_dependency";
+}
+
 export function laneFor(task: Task, decision: boolean): Lane {
   if (decision) return "attention";
+  if (waitsForDependency(task)) return "waiting";
   switch (task.state) {
     case "blocked":
       // The scheduler resumes these tasks without a decision.

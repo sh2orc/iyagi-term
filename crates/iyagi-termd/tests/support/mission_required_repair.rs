@@ -137,6 +137,126 @@ fn failed_source(rig: &Rig) -> Run {
 }
 
 #[test]
+fn automatic_repair_keeps_the_task_assignment_even_if_the_plan_names_another_allowed_binding() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    policy(&rig, 1, 3);
+    let mut actor = rig.actor(repairing(false, Arc::new(Mutex::new(vec![]))));
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|t| !t.failure_repair_run_ids.is_empty())
+    });
+    let mut snapshot = rig.snapshot();
+    let source = failed_source(&rig);
+    let failed = snapshot
+        .tasks
+        .iter()
+        .find(|t| t.id == source.task_id)
+        .unwrap();
+    let assigned = failed.binding_id.clone().unwrap();
+    let ProviderResult::Plan {
+        mut tasks,
+        retire_task_ids,
+        based_on_plan_revision,
+        rationale_text,
+    } = replacement(&json!({
+        "plan_revision": snapshot.mission.plan_revision,
+        "failure_repair": {"failed_tasks": [{"task": failed}]},
+    }))
+    else {
+        unreachable!()
+    };
+    // Keep the actual failed execution intact and give Builder a different team default.
+    let mut default = fake_binding();
+    default.model_id = "other-builder".into();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":"0","binding":default}),
+    );
+    snapshot
+        .mission
+        .policy
+        .allowed_binding_ids
+        .push(default.id.clone());
+    let builder = snapshot
+        .mission
+        .role_bindings
+        .iter_mut()
+        .find(|b| b.role == Role::Builder)
+        .unwrap();
+    builder.primary_binding_id = default.id.clone();
+    let resolve = |snapshot: &workflow::MissionEntities, specs: &[ProviderTaskSpec]| {
+        rig.service.resolve_provider_plan(
+            snapshot,
+            based_on_plan_revision,
+            specs,
+            &retire_task_ids,
+            &rationale_text,
+        )
+    };
+    snapshot.mission.policy.allow_automatic_plan_apply = true;
+    tasks[0].binding_id = None;
+    let inherited = resolve(&snapshot, &tasks).unwrap();
+    assert_eq!(inherited.tasks[0].binding_id.as_ref(), Some(&assigned));
+    tasks[0].binding_id = Some(default.id.clone());
+    let automatic = resolve(&snapshot, &tasks).unwrap();
+    assert_eq!(automatic.tasks[0].binding_id.as_ref(), Some(&assigned));
+    // The former provider can remain allowed for other tasks after the team default changes.
+    let mut former = fake_binding();
+    former.model_id = "former-builder".into();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":"0","binding":former}),
+    );
+    snapshot
+        .mission
+        .policy
+        .allowed_binding_ids
+        .push(former.id.clone());
+    tasks[0].binding_id = Some(former.id.clone());
+    let repaired = resolve(&snapshot, &tasks).unwrap();
+    assert_eq!(repaired.tasks[0].binding_id.as_ref(), Some(&assigned));
+    snapshot.mission.policy.allow_automatic_plan_apply = false;
+    let reviewed = resolve(&snapshot, &tasks).unwrap();
+    assert_eq!(reviewed.tasks[0].binding_id.as_ref(), Some(&former.id));
+    tasks[0].binding_id = Some(default.id.clone());
+    let explicit = resolve(&snapshot, &tasks).unwrap();
+    assert_eq!(explicit.tasks[0].binding_id.as_ref(), Some(&default.id));
+    snapshot.mission.policy.allow_automatic_plan_apply = true;
+    snapshot
+        .mission
+        .policy
+        .allowed_binding_ids
+        .retain(|id| id != &default.id);
+    assert_eq!(
+        resolve(&snapshot, &tasks).unwrap_err().code,
+        MissionErrorCode::PolicyDenied
+    );
+    snapshot
+        .mission
+        .policy
+        .allowed_binding_ids
+        .push(default.id.clone());
+    snapshot
+        .mission
+        .policy
+        .allowed_binding_ids
+        .retain(|id| id != &assigned);
+    assert_eq!(
+        resolve(&snapshot, &tasks).unwrap_err().code,
+        MissionErrorCode::PolicyDenied
+    );
+    tasks[0].binding_id = None;
+    assert_eq!(
+        resolve(&snapshot, &tasks).unwrap_err().code,
+        MissionErrorCode::PolicyDenied
+    );
+    actor.shutdown();
+}
+
+#[test]
 fn first_technical_failure_gets_one_lead_plan_with_diagnostic_and_a_verified_replacement() {
     let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
     policy(&rig, 12, 3);

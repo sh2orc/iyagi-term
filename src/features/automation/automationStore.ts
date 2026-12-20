@@ -19,7 +19,7 @@ import type { AutomationProviderReport } from "../../generated/AutomationProvide
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { isAwaitingAnswer, maybeDesktopNotify, useNotificationStore, type NotificationItem } from "../notifications/notificationStore";
 import { resolveLanguage, t, useI18nStore } from "../../i18n";
-import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
+import { automationFailureText } from "./automationLoopStatus";
 import { automationReasonText, contextFailureText, holdNeedsAttention, isLiveRule } from "./automationSpec";
 import { liveTerminals, terminalLabels, type AutomationFormState } from "./automationForm";
 
@@ -968,7 +968,7 @@ function noticeReason(payload: AutomationChangedPayload): string {
   const language = resolveLanguage(useI18nStore.getState().language);
   const detail = payload.detail == null
     ? (payload.reason_code === "cli-draft" ? draftText(payload) : null)
-    : automationFailureCauseText(automationFailureCause(payload.detail), language) ?? payload.detail;
+    : automationFailureText(payload.detail, language) ?? payload.detail;
   return [reason, detail].filter(Boolean).join(": ");
 }
 

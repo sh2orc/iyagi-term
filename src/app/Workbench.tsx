@@ -1677,7 +1677,7 @@ function NewMissionButton({ expanded }: { expanded: boolean }): JSX.Element | nu
         className="mission-fleet-button"
         disabled={!entry.enabled}
         aria-label={fleetTitle}
-        title={entry.enabled ? `${fleetTitle}\n${t("missions.fleet.purpose")}` : title}
+        title={entry.enabled ? `${fleetTitle}\n${t("missions.agents.toolbar")}` : title}
         data-testid="mission-fleet-button"
         onClick={openMissionFleet}
       >

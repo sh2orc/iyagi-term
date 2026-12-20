@@ -33,6 +33,8 @@ import { type HistoryPageStatus, useAuditPage, useProposal } from "./auditPages"
 import { policySummary, safetyExplanation } from "./executionSafety";
 import { auditText, feedbackOptions, isRedactedGoal } from "./auditMask";
 import { historyStatus, HISTORY_LIMIT, statuses, useAuditHistory } from "./auditHistory";
+import { automationFailureText } from "./automationLoopStatus";
+import { providerFailureText } from "./providerFailureText";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { followVisibleArea } from "../mobile/mobileInput";
 import { RpcClientError, type AutomationRuleSnapshot, type DaemonClient } from "../daemon/client";
@@ -378,10 +380,16 @@ function keyStoreErrorText(error: unknown, action: "save" | "clear", t: TFunc): 
   return message.trim() ? t("automation.error.request", { message }) : t("automation.ai.changeUnconfirmed");
 }
 
-/** 연결 확인·모델 목록의 실패 문구 — 키체인이 저장된 키 읽기를 거절했다면 원인과 할 일, 아니면 데몬 문구 그대로. */
-function resultFailureText(message: string | null | undefined, t: TFunc): string {
+/**
+ * 연결 확인·모델 목록의 실패 문구 — 키체인이 저장된 키 읽기를 거절했다면 원인과 할 일, 아는 문장은
+ * 사용자 언어의 원인, 아니면 데몬 문구 그대로.
+ */
+function resultFailureText(message: string | null | undefined, t: TFunc, language: "ko" | "en"): string {
   const failure = credentialStoreFailureInMessage(message);
-  return failure ? credentialFailureText("read", failure, t) : message ?? "";
+  if (failure) return credentialFailureText("read", failure, t);
+  const known = providerFailureText(message, language);
+  // 진단 화면이다: 번역이 원인의 뜻만 말했으면 데몬 원문을 괄호에 남긴다.
+  return known ? (known.original ? `${known.text} (${known.original})` : known.text) : message ?? "";
 }
 
 type OnceOutcome =
@@ -4348,7 +4356,7 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
   autoEdit?: boolean;
   onAutoEdit?: () => void;
 }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { client, state, busy, checks, check, onDirtyChange } = props;
   const setBusy = (action: AiConnectionAction) => checks.setState({ action });
   const config = state.status === "ready" ? state.config : null;
@@ -4414,7 +4422,7 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
     text: check.ok
       ? t("automation.ai.test.ok", { reply: check.message ?? "", seconds: (check.elapsed_ms / 1_000).toFixed(1) })
       : check.message?.trim()
-        ? t("automation.ai.test.failed", { message: resultFailureText(check.message, t) })
+        ? t("automation.ai.test.failed", { message: resultFailureText(check.message, t, language) })
         : t("automation.ai.test.noDetails"),
   });
   const params: AutomationAiSetParams = {
@@ -4552,7 +4560,7 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
         });
       } else {
         const message = result?.ok === false && typeof result.message === "string"
-          ? resultFailureText(result.message, t) : t("automation.ai.models.empty");
+          ? resultFailureText(result.message, t, language) : t("automation.ai.models.empty");
         setModels({ status: "fail", message, list: previous });
       }
     } catch (err) {
@@ -6448,6 +6456,8 @@ const TargetRow = memo(function TargetRow(props: {
   const attention = (state.phase === "held" && holdNeedsAttention(state.reason_code))
     || RETRY_FAILURE_REASONS.has(state.reason_code ?? "");
   const aiFailure = !suspended && props.aiWriter && AI_FAILURE_REASONS.has(state.reason_code ?? "") && !state.in_flight;
+  // 데몬이 남긴 AI 실패 문장은 사용자 언어로 보이고 원문은 도움말에 남는다. 끝난 대상의 AI 설명은 그대로 둔다.
+  const failureText = state.detail && phase !== "done" ? automationFailureText(state.detail, language) : null;
   const aiDraftReady = props.aiWriter && state.phase === "paused" && state.reason_code === "cli-draft";
   const reviewTextId = useId();
   const phaseRef = useRef<HTMLSpanElement>(null);
@@ -6947,13 +6957,13 @@ const TargetRow = memo(function TargetRow(props: {
         <details className="automation-failure-detail">
           <summary>
             {t("automation.target.failureDetail")}
-            <span id={`${phaseId}-detail`} aria-hidden="true" className="automation-target-detail" title={state.detail}>{state.detail}</span>
+            <span id={`${phaseId}-detail`} aria-hidden="true" className="automation-target-detail" title={state.detail}>{failureText ?? state.detail}</span>
           </summary>
-          <p>{state.detail}</p>
+          <p>{failureText ?? state.detail}</p>
         </details>
       ) : state.detail ? (
         <span id={`${phaseId}-detail`} className="automation-target-detail" title={state.detail}>
-          {state.detail}
+          {failureText ?? state.detail}
         </span>
       ) : null}
       <span className="automation-target-fires">

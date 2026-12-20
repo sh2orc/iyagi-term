@@ -1162,6 +1162,15 @@ xterm 버퍼)
   두 번을 쓰지만 타이머로 기다리는 곳은 없다 — 낭비 없음으로 확인만 했다.
 - **`three`**(`FleetSpaces.tsx` 한 곳, 점 8개 투영): 설치 36.8 MB, 지연
   청크 수백 kB. 직교 투영 10줄로 대체 가능하지만 미션 세션 편집 중이다.
+  → **12-20 저녁에 적용했다.** `roomLayout.ts`의 직교 투영이 좌석 수(0~4)와
+  방향(좌·우) 열 가지 배치를 미리 계산해 두고, 3D 공간의 지연 import와
+  '불러오는 중' 대체 화면을 걷어냈다. three 0.180과 좌표 120개가 8.6e-14
+  안에서 같다. 12-19 빌드에서 three가 들어 있던 `Desk-*.js`는 57.7 kB
+  (gzip 17.1 kB)였다. 같은 저녁에 팀 관제판(`MissionCrew.tsx`)의 `Desk` 지연
+  import도 걷어냈다. 19:03에 `MissionList.dom.test.tsx`의 빈
+  `Vector3.prototype.project` 스파이 다섯 줄을 지우고
+  `npm uninstall three @types/three`로 `three`·`@types/three`와 둘만 쓰는
+  7개 패키지(디스크 45 MB)를 뺐다.
 - **의존성 추가 후보**: `clap`의 기본 feature(`color`·`suggestions`)가 8개
   크레이트를 끌어들이고, `rand` 0.8·`sha2` 0.10은 iroh가 이미 가져오는
   새 버전과 나란히 컴파일된다. 사용자에게 보이는 부분이라 바꾸지 않았다.

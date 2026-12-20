@@ -466,53 +466,6 @@
   font-size: 12px;
 }
 
-/* composer(§4) — pane 하단 고정 */
-.mission-composer {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--border);
-  background: var(--bg-panel);
-  padding: 6px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.mission-composer-recipient {
-  font-size: 11px;
-  color: var(--fg-muted);
-}
-
-.mission-composer-row {
-  display: flex;
-  gap: 6px;
-  align-items: flex-end;
-}
-
-.mission-composer-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  resize: vertical;
-  min-height: 38px;
-  max-height: 160px;
-  background: var(--bg-elevated);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 5px 8px;
-  font: inherit;
-}
-
-.mission-composer-send {
-  flex: 0 0 auto;
-  max-width: 50%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.mission-composer-done {
-  align-items: center;
-}
-
 /* ---- 팀 목록(§5) ----------------------------------------------------------- */
 
 .mission-team {
@@ -718,6 +671,7 @@
   flex-wrap: wrap;
 }
 
+.mission-team-request,
 .mission-team-history-toggle {
   border: none;
   background: transparent;
@@ -1374,12 +1328,6 @@
 .mission-finding-form { display: grid; gap: 0.4rem; }
 .mission-finding-form textarea { width: 100%; min-width: 0; box-sizing: border-box; resize: vertical; }
 .mission-finding-form button { justify-self: start; white-space: normal; }
-
-.mission-message-recovery:empty { display: none; }
-.mission-message-recovery { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.mission-message-recovery-form { display: grid; gap: 8px; min-width: 0; width: 100%; }
-.mission-message-recovery-form textarea { box-sizing: border-box; width: 100%; min-width: 0; resize: vertical; font: inherit; }
-.mission-message-recovery-form p { margin: 0; overflow-wrap: anywhere; }
 
 /* quick setup */
 .mission-quick-setup { display: grid; gap: 12px; min-width: 0; }

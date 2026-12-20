@@ -136,19 +136,28 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
   if (props.inspectorOnly) return <>{props.inspector}</>;
   // 검색·필터로 결과가 비어도 보기 전환과 카드 선택 해제, 초점 복귀를 유지한다.
   if (!props.missions.length && !props.onCreate && !props.filtered) return null;
+  const otherViews = (["groups", "status", "repository"] as const).map(key => key === "groups" && !props.onCreate ? null :
+    <button key={key} type="button" aria-pressed={mode === key} onClick={() => setView(key)}>
+      {t(`missions.map.${key}`)}
+    </button>);
   return <section ref={map} className="mission-map" aria-label={t("missions.map.title")}>
     <header>
       <strong>{t("missions.map.title")} <b>{props.missions.length}</b></strong>
-      {props.cards && props.missions.length > 0 && <span className="muted">
+      {props.cards && props.missions.length > 0 && <span className={mode === "spaces" ? "muted" : "mission-sr-only"}>
         {t(mode === "spaces" ? "missions.fleet.spaceHint" : !props.inspector ? "missions.fleet.inspectHint"
           : props.missions.length > 1 ? "missions.fleet.switchHint" : "missions.fleet.closeHint")}
       </span>}
       <div>
-        {(["cards", "spaces", "groups", "status", "repository"] as const).map(key => (key === "groups" && !props.onCreate) ||
-          (key === "cards" && !props.cards) || (key === "spaces" && !props.spaces) ? null :
-          <button key={key} type="button" aria-pressed={mode === key} onClick={() => setView(key)}>
-            {t(`missions.map.${key}`)}
-          </button>)}
+        {props.cards && <button type="button" aria-pressed={mode === "cards"} onClick={() => setView("cards")}>
+          {t("missions.map.cards")}
+        </button>}
+        {props.spaces && <button type="button" aria-pressed={mode === "spaces"} onClick={() => setView("spaces")}>
+          {t("missions.map.spaces")}
+        </button>}
+        {props.cards ? <details className="fleet-other-views">
+          <summary>{mode === "cards" || mode === "spaces" ? t("missions.map.other") : t(`missions.map.${mode}`)}</summary>
+          <div>{otherViews}</div>
+        </details> : otherViews}
       </div>
     </header>
     <div className="mission-map-layout" data-inspecting={!!props.inspector || undefined}>

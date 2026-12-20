@@ -13,7 +13,7 @@ import { normalizeHostId } from "../bridge/hostKeys";
 import type { DaemonClient } from "../daemon/client";
 import { auditText } from "./auditMask";
 import { reportError } from "./fieldReport";
-import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
+import { automationFailureText } from "./automationLoopStatus";
 import {
   automationDraftNeedsReview, automationReasonText, contextFailureText, paneAutomationSummary, paneReviewTarget,
   specFullAccess, textPreview,
@@ -672,7 +672,7 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
   // 아는 원인은 우리말 문구로, 모르는 문구는 데몬의 원문 그대로.
   const failureHint = failureDetail === null ? ""
     : [connectionReason ? t(`automation.reason.${connectionReason}`) : automationReasonText(failureReason, t) ?? failureReason,
-      automationFailureCauseText(automationFailureCause(failureDetail), language) ?? failureDetail].filter(Boolean).join(" · ");
+      automationFailureText(failureDetail, language) ?? failureDetail].filter(Boolean).join(" · ");
   const hint = [reviewHint, failureHint].filter(Boolean).join(" · ")
     || (connectionReason ? t(`automation.reason.${connectionReason}`)
       : heldReason ? t("automation.badge.held", { reason: automationReasonText(heldReason, t) ?? heldReason })

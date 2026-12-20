@@ -585,6 +585,6 @@ it("opens AI Office from overview and jumps to the selected remote pane", async 
   expect(desks[2].querySelector(".office-output")).not.toBeNull();
   act(() => desks[2].click());
   expect(host.querySelector(".office-terminal")?.textContent).toContain("remote");
-  act(() => host.querySelector<HTMLButtonElement>(".office-terminal button")!.click());
+  act(() => host.querySelector<HTMLButtonElement>(".office-terminal button:not(.office-chat-toggle)")!.click());
   expect(store.getState()).toMatchObject({ activeTabId: "second", focusedLeafId: "c", modal: null });
 });

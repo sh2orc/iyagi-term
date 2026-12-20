@@ -1,0 +1,75 @@
+/* 통합 관제와 팀 작업은 서로 다른 화면에서 독립적으로 로드된다. */
+.mission-composer {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mission-composer-recipient {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.mission-composer-row {
+  display: flex;
+  gap: 6px;
+  align-items: flex-end;
+}
+
+.mission-composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  resize: vertical;
+  min-height: 38px;
+  max-height: 160px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font: inherit;
+}
+
+.mission-composer-send {
+  flex: 0 0 auto;
+  max-width: 50%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mission-composer-done {
+  align-items: center;
+}
+
+.mission-message-recovery:empty { display: none; }
+.mission-message-recovery { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.mission-message-recovery-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; width: 100%; }
+.mission-message-recovery button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.mission-message-recovery-form textarea { box-sizing: border-box; width: 100%; min-width: 0; resize: vertical; font: inherit; }
+.mission-message-recovery-form p { margin: 0; overflow-wrap: anywhere; }
+.mission-message-recovery-form label { overflow-wrap: anywhere; }
+
+.team-delivery-review {
+  margin-top: 8px;
+  border-inline-start: 3px solid var(--warn);
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--warn) 6%, var(--bg-panel));
+}
+.team-delivery-review .team-original {
+  max-height: 8em;
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: 6px 0;
+}
+.team-delivery-review [data-chat-locate] {
+  display: block;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}

@@ -508,8 +508,19 @@ fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
     let seen = observed.clone();
     let normal = factory(Arc::new(Mutex::new(Vec::new())));
     let factory: AdapterFactory = Arc::new(move |run| {
+        let ctx = context(run);
+        assert_eq!(
+            ctx["execution_assignment"],
+            json!({"role":ctx["role"], "binding_id":run.binding.id,
+                "runtime":run.binding.runtime, "model_id":run.binding.model_id})
+        );
+        if ctx["task_kind"] == "plan" {
+            assert!(ctx["role_bindings"].is_array());
+        } else {
+            assert!(ctx["role_bindings"].is_null());
+        }
         seen.lock().unwrap().push((
-            context(run)["task_kind"].as_str().unwrap().to_owned(),
+            ctx["task_kind"].as_str().unwrap().to_owned(),
             run.binding.runtime,
         ));
         normal(run)

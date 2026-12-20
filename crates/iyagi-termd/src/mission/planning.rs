@@ -71,13 +71,39 @@ impl MissionService {
                     "task objective is empty or exceeds the context limit",
                 ));
             }
-            if spec.kind != TaskKind::Verify && spec.binding_id.is_none() {
-                spec.binding_id = snapshot
+            if spec.kind != TaskKind::Verify {
+                let role_default = snapshot
                     .mission
                     .role_bindings
                     .iter()
                     .find(|binding| Some(binding.role) == spec.role)
-                    .map(|binding| binding.primary_binding_id.clone());
+                    .map(|binding| &binding.primary_binding_id);
+                let predecessor = spec.replacement_of.as_ref().and_then(|id| {
+                    snapshot.tasks.iter().find(|old| {
+                        &old.id == id
+                            && old.mission_id == snapshot.mission.id
+                            && old.state == TaskState::Failed
+                            && old.kind == spec.kind
+                            && old.role == spec.role
+                            && retire.contains(id)
+                    })
+                });
+                // Repair plans can echo a previous connection even after both the
+                // task and the team default changed. Only a reviewed plan may
+                // explicitly change the assignment of a like-for-like replacement.
+                let assigned = predecessor.and_then(|old| old.binding_id.as_ref());
+                let policy = &snapshot.mission.policy;
+                // Leave forbidden proposals intact for the policy validator.
+                // The inherited connection must pass validation as well.
+                let inherit = policy.allow_automatic_plan_apply
+                    && assigned.is_some()
+                    && spec
+                        .binding_id
+                        .as_ref()
+                        .is_some_and(|id| policy.allowed_binding_ids.contains(id));
+                if spec.binding_id.is_none() || inherit {
+                    spec.binding_id = assigned.or(role_default).cloned();
+                }
             }
             let id = Id::generate();
             refs.insert(

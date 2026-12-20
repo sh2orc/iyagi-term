@@ -1,18 +1,39 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
+import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { useMissionStore } from "./store";
 import { useMissionConnectionStore } from "./missionConnection";
 import { selectDecisionByAnswerMessage } from "./selectors";
-import { messageExcessBytes, messageTargetAcceptsInput, restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
+import { canReplaceInstruction, instructionRecipient, messageExcessBytes, previousInstructionRun,
+  restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
+import { runtimeNames } from "./labels";
+import { officeAssignment } from "./officeAssignment";
+import { usePendingBinding } from "./usePendingBinding";
+import "./missionMessages.css";
 
-type Props = { mission: Mission; message: Message; text: string | null; bodyError: boolean; original?: Message; replacement?: Message };
+type Props = { mission: Mission; message: Message; text: string | null; bodyError: boolean;
+  original?: Message; replacement?: Message; recipientLabel?: string;
+  sendGuard?: () => boolean; sendBlocked?: boolean };
 
 function jump(id: string): void {
   const element = document.getElementById(`mission-message-${id}`);
   element?.scrollIntoView?.({ block: "center" });
   element?.focus({ preventScroll: true });
+}
+
+// Only a visible editor needs run details or a lookup of the next assignment.
+function RecoveryRecipient({ task, offline }: { task: Task; offline: boolean }) {
+  const { t } = useI18n();
+  const active = useMissionStore(s => task.active_run_id ? s.runs[task.active_run_id] : null);
+  const assigned = usePendingBinding(!offline && !task.active_run_id ? task.binding_id : null);
+  const { run, binding, model, labelKey } = officeAssignment(task, active ?? null, assigned);
+  return <>
+    {run && " · " + t("missions.team.attempt", { n: run.attempt })}
+    {binding && " · " + runtimeNames[binding.runtime]}
+    {model && " · " + t(labelKey) + " " + model}
+  </>;
 }
 
 export function MessageRecovery(props: Props): JSX.Element | null {
@@ -22,11 +43,15 @@ export function MessageRecovery(props: Props): JSX.Element | null {
     selectDecisionByAnswerMessage(s, mission.id, message.id) !== null);
   const target = useMissionStore(s => message.target_task_id ? s.tasks[message.target_task_id] : undefined);
   const { original, replacement } = props;
-  const eligible = message.mission_id === mission.id && message.role === "user"
-    && ["unknown", "rejected"].includes(message.delivery) && !decisionAnswer && !replacement
-    // submitMessage와 같은 판정 — 다르면 보내기가 아무 표시 없이 멈춘다(자동 통합 단계).
-    && (!message.target_task_id || !!target) && messageTargetAcceptsInput(mission, target ?? null);
+  const eligible = canReplaceInstruction(mission, message, target ?? null, { decisionAnswer, replaced: !!replacement });
   const [open, setOpen] = useState(false);
+  const [reviewedRecipient, setReviewedRecipient] = useState<string>();
+  const recipient = instructionRecipient(target);
+  const previous = previousInstructionRun(message, target);
+  const prior = useMissionStore(s => {
+    const run = open && previous && message.run_id ? s.runs[message.run_id] : null;
+    return run && run.mission_id === mission.id && run.task_id === message.target_task_id ? run : null;
+  });
   // 여는 단추·닫기는 누르면 사라진다 — 열면 본문 칸(autoFocus)으로, 닫으면 여는 단추로 초점을 옮긴다.
   const openButton = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
@@ -39,11 +64,12 @@ export function MessageRecovery(props: Props): JSX.Element | null {
     message.role === "user" && ["unknown", "rejected"].includes(message.delivery));
   const { text: draft, busy, saved, error } = state;
   const current = useRef({ missionId: mission.id, sourceId: message.id, eligible });
-  current.current = { missionId: mission.id, sourceId: message.id, eligible };
+  current.current = { missionId: mission.id, sourceId: message.id, eligible: eligible && !props.sendBlocked };
   const setDraft = (text: string) => setMessageDraft(mission.id, message.target_task_id, text, message.id);
   const sizeErrorId = useId();
   const excessBytes = useMemo(() => messageExcessBytes(draft), [draft]);
   const unresolved = !!state.attempt?.params;
+  const needsRecipient = !unresolved && !!target && recipient !== reviewedRecipient;
   const connection = useMissionConnectionStore(s => open || unresolved ? s.status : "unknown");
   const offline = connection === "disconnected";
   const action = t(state.attempt?.unsent ? "missions.composer.retrySend"
@@ -65,25 +91,44 @@ export function MessageRecovery(props: Props): JSX.Element | null {
     else if (error) (unresolved ? button : body.current)?.focus();
   }, [busy, error, unresolved, saved]);
   const send = () => submitMessage(mission, target ?? null, message, () =>
-    current.current.eligible && current.current.missionId === mission.id && current.current.sourceId === message.id);
+    current.current.eligible && current.current.missionId === mission.id && current.current.sourceId === message.id &&
+    (!props.sendGuard || props.sendGuard()));
 
   return <div className="mission-message-recovery" data-testid="message-recovery">
     {original ? <button type="button" onClick={() => jump(original.id)} data-testid="message-original-link">{t("missions.messageRecovery.original")}</button> : null}
     {replacement ? <button type="button" onClick={() => jump(replacement.id)} data-testid="message-replacement-link">{t("missions.messageRecovery.replacement")}</button> : null}
     {eligible && !saved && !open && !unresolved ? <button ref={openButton} type="button" disabled={!state.ready || busy || props.bodyError || props.text === null}
-      onClick={() => { setDraft(draft || props.text || ""); setOpen(true); }} data-testid="message-replace-open">
+      onClick={() => {
+        setDraft(draft || props.text || "");
+        setReviewedRecipient(previous ? undefined : recipient);
+        setOpen(true);
+      }} data-testid="message-replace-open">
       {t("missions.messageRecovery.open")}
     </button> : null}
     {(open && eligible && !saved) || unresolved ? <div className="mission-message-recovery-form">
       <p className="muted">{t(message.delivery === "unknown" ? "missions.messageRecovery.unknown" : "missions.messageRecovery.rejected")}</p>
-      <label htmlFor={`replacement-${message.id}`}>{t("missions.messageRecovery.body")}{target ? ` · ${target.title}` : ` · ${t("missions.lead.composerLabel")}`}</label>
+      {!unresolved && prior && <p className="muted">{t("missions.talk.previousRun")} · {t("missions.team.attempt", { n: prior.attempt })}
+        {prior.binding_snapshot && " · " + runtimeNames[prior.binding_snapshot.runtime]}
+        {prior.observed_model && " · " + t("missions.office.observedModel") + " " + prior.observed_model}
+      </p>}
+      <label htmlFor={`replacement-${message.id}`}>{t("missions.messageRecovery.body")} · {props.recipientLabel ?? target?.title ?? t("missions.lead.composerLabel")}
+        {!unresolved && target && <RecoveryRecipient task={target} offline={offline || !!props.sendBlocked} />}
+      </label>
       <textarea ref={body} id={`replacement-${message.id}`} rows={3} value={draft} autoFocus disabled={!state.ready || busy || unresolved}
         aria-invalid={excessBytes > 0 || undefined} aria-describedby={excessBytes > 0 ? sizeErrorId : undefined}
         onChange={event => setDraft(event.target.value)} data-testid="message-replacement-body" />
       {excessBytes > 0 ? <p id={sizeErrorId} role="alert">
         {t("missions.messageRecovery.tooLarge", { excess: excessBytes.toLocaleString(language) })}
       </p> : null}
-      <button type="button" disabled={offline || !state.ready || busy || (!unresolved && (!draft.trim() || excessBytes > 0))}
+      {needsRecipient && <>
+        <p role="status">{t(target?.active_run_id ? "missions.messageRecovery.newAgent" : "missions.messageRecovery.nextRun")}</p>
+        <button type="button" disabled={busy || offline || props.sendBlocked} data-testid="message-replacement-recipient"
+          onClick={() => { setReviewedRecipient(recipient); body.current?.focus(); }}>
+          {t(target?.active_run_id ? "missions.talk.readdress" : "missions.messageRecovery.selectNext")}
+        </button>
+      </>}
+      <button type="button" disabled={needsRecipient || offline || !state.ready || busy || (props.sendBlocked && (!unresolved || state.attempt?.unsent)) ||
+          (!unresolved && (!draft.trim() || excessBytes > 0))}
         onClick={event => {
           submitter.current = document.activeElement === event.currentTarget ? event.currentTarget : null;
           // 복원한 요청이 거절돼도 같은 입력란에서 편집을 계속한다.

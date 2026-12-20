@@ -23,19 +23,22 @@ import type { Role } from "../../generated/Role";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
-import { authRecoveryHint } from "./authRecovery";
+import { authRecoveryHint, mentionsSignIn } from "./authRecovery";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { uploadTextArtifact } from "./artifactUpload";
 import { getMissionClient } from "./clientAccess";
 import { PolicyLimitsEditor } from "./CostPolicyEditor";
 import { isCostDecision } from "./costs";
-import { MissionErrorNotice, missionError, withSupportedActions, type MissionUiError } from "./errors";
+import { MissionErrorNotice, missionError, StaleActionError, withSupportedActions, type MissionUiError } from "./errors";
 import { FileChangeApproval, fileChangeRequest, approvalText } from "./FileChangeApproval";
-import { blockedReasonLabel, decisionOptionEffect, decisionOptionLabel, roleLabel } from "./labels";
-import { ModelReassignPicker } from "./ModelReassignPicker";
+import { blockedReasonLabel, decisionOptionEffect, decisionOptionLabel, roleLabel, runtimeNames } from "./labels";
+import { canChangeBlockedModel, canRetryFailureWithModel, ModelReassignPicker } from "./ModelReassignPicker";
+import { missionReadGuard } from "./missionConnection";
 import { mutateWithResync } from "./mutation";
 import { RecoveryCoverageNotice } from "./RecoveryNotice";
+import { isReturnedQuestion, selectPriorAuthFailure } from "./selectors";
 import { useMissionStore } from "./store";
+import { usePendingBinding, usePendingBindings } from "./usePendingBinding";
 import { isInternalIntegration, newRequestId, useArtifactText } from "./viewUtils";
 import "./decisions.css";
 
@@ -84,7 +87,7 @@ export function decisionLimitCode(decision: Decision, affected: readonly Task[],
 }
 
 /** 모델 변경으로 풀 수 있는 실패 code. */
-const MODEL_FAILURES = ["MODEL_UNAVAILABLE", "CAPABILITY_UNSUPPORTED", "PROVIDER_RATE_LIMITED"];
+const MODEL_FAILURES = ["AUTH_REQUIRED", "MODEL_UNAVAILABLE", "CAPABILITY_UNSUPPORTED", "PROVIDER_RATE_LIMITED"];
 
 function conflictPaths(text: string | null | undefined): string[] {
   if (!text) return [];
@@ -100,6 +103,8 @@ export interface ProposalTaskView {
   role: Role | null;
   required: boolean;
   dependsOn: string[];
+  bindingId: string | null;
+  replacementOf: string | null;
 }
 
 export interface ProposalView {
@@ -123,13 +128,15 @@ export function parsePlanProposal(text: string | null | undefined): ProposalView
   const tasks: ProposalTaskView[] = [];
   for (const raw of record.tasks) {
     if (!raw || typeof raw !== "object") return null;
-    const task = raw as { id?: unknown; title?: unknown; role?: unknown; required?: unknown; depends_on?: unknown };
+    const task = raw as Record<string, unknown>;
     if (typeof task.id !== "string" || typeof task.title !== "string") return null;
     tasks.push({
       id: task.id,
       title: task.title,
       role: typeof task.role === "string" ? (task.role as Role) : null,
       required: task.required !== false,
+      bindingId: typeof task.binding_id === "string" ? task.binding_id : null,
+      replacementOf: typeof task.replacement_of === "string" ? task.replacement_of : null,
       dependsOn: Array.isArray(task.depends_on) ? task.depends_on.filter((id): id is string => typeof id === "string") : [],
     });
   }
@@ -191,9 +198,11 @@ type TextMode = "answer" | "revise" | "instruction" | null;
 // 패널을 닫았다 다시 열어도 결정별 초안과 진행 중인 전송 결과를 함께 유지한다.
 type AnswerState = {
   text: string;
+  draftBinding?: string | null;
+  assignmentDraft?: boolean;
   busy: boolean;
   error: MissionUiError | null;
-  lastAnswer: { optionId: string | null; withText: boolean } | null;
+  lastAnswer: { optionId: string | null; withText: boolean; bindingId?: string | null } | null;
 };
 const emptyAnswer: AnswerState = { text: "", busy: false, error: null, lastAnswer: null };
 const useAnswers = create<Map<string, AnswerState>>(() => new Map());
@@ -217,9 +226,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const approval = decision.kind === "approval" ? approvalText(question.text)?.trim() : null;
   const fileChange = fileChangeRequest(approval);
   const approvalUnavailable = decision.kind === "approval" && (!approval || fileChange?.details_available === false);
-  const { text, busy, error, lastAnswer } = useAnswers((state) => state.get(decision.id) ?? emptyAnswer);
+  const { text, draftBinding, assignmentDraft, busy, error, lastAnswer } = useAnswers((state) => state.get(decision.id) ?? emptyAnswer);
   /** option = change_model 선택지(재배정 후 답변), remedy = 실패 결정의 모델 변경(재배정+재시도). */
-  const [pickerMode, setPickerMode] = useState<"option" | "remedy" | null>(null);
+  const [pickerMode, setPickerMode] = useState<"option" | "remedy" | "question" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const composingRef = useRef(false);
@@ -247,23 +256,33 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const integrationRecovery = reconciled && task != null && isInternalIntegration(task);
   const limitCode = decisionLimitCode(decision, affected, question.text);
   const proposal = useMemo(() => plan ? parsePlanProposal(question.text) : null, [plan, question.text]);
-  const planTitles = useMemo(() => {
-    if (!proposal || (!proposal.retire.length && !proposal.tasks.some(task => task.dependsOn.length))) return null;
+  const planInfo = useMemo(() => {
+    if (!proposal || (!proposal.retire.length && !proposal.tasks.some(task => task.dependsOn.length || task.replacementOf))) return null;
     const titles = new Map<string, string>();
+    const previous = new Map<string, string>();
+    const changes = new Map<string, { from: string; to: string }>();
     // 선행·제외 작업은 제안에 나온 첫 제목을 우선하고 나머지만 현재 작업에서 찾는다.
     for (const { id, title } of proposal.tasks) {
       if (!titles.has(id)) titles.set(id, title);
     }
-    for (const { id, title } of storeTasks) {
+    for (const { id, title, binding_id } of storeTasks) {
       if (!titles.has(id)) titles.set(id, title);
+      if (binding_id) previous.set(id, binding_id);
     }
-    return titles;
+    for (const item of proposal.tasks) {
+      const from = item.replacementOf && previous.get(item.replacementOf);
+      if (from && item.bindingId && from !== item.bindingId) changes.set(item.id, { from, to: item.bindingId });
+    }
+    return { titles, changes, bindingIds: [...changes.values()].flatMap(({ from, to }) => [from, to]) };
   }, [proposal, storeTasks]);
+  const planBindings = usePendingBindings(planInfo?.bindingIds ?? []);
   const rationale = useArtifactText(proposal?.rationaleRef ?? null);
   const failureResult = useArtifactText(failure && run ? run.result_ref : null);
   const failureLine = failure ? firstLine(failureResult.text) : null;
-  const hasOption = (id: string) => decision.options.some((option) => option.id === id);
-  const hasAdjustOption = hasOption("adjust_limits");
+  // Agent-supplied choices belong to the question, even if their IDs match daemon actions.
+  const product = decision.kind === "product";
+  const hasOption = (id: string) => !product && decision.options.some((option) => option.id === id);
+  const hasAdjustOption = decision.kind === "budget" && hasOption("adjust_limits");
   const limitDecision = cost || reviewRepair || (hasAdjustOption && limitCode === null);
   const blockedInfo = decision.kind === "recovery" ? parseProviderBlocked(question.text) : null;
   const providerBlocked = decision.kind === "recovery"
@@ -272,18 +291,57 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const unsent = decision.kind === "recovery" && hasOption("resume_unsent");
   const mayHaveSent = decision.kind === "recovery" && !unsent && !providerBlocked && hasOption("stop_mission") && !failure && !reconciled;
   const noOptions = decision.options.length === 0;
+  // An agent's suggested options need not cover the user's intended answer.
+  const returnedQuestion = !!task && !!run && isReturnedQuestion(decision, task, run);
+  const askingBinding = returnedQuestion ? run.binding_snapshot : null;
+  const changed = returnedQuestion && !!task.binding_id && task.binding_id !== askingBinding?.id;
+  const blockedBinding = providerBlocked && task && run?.task_id === task.id && run.mission_id === decision.mission_id
+    ? run.binding_snapshot : null;
+  const reassignedBlock = !closed && blockedBinding && task?.binding_id && task.binding_id !== blockedBinding.id;
+  const pending = usePendingBinding(changed || reassignedBlock ? task?.binding_id ?? null : null);
+  const nextBinding = changed ? pending : askingBinding?.id === task?.binding_id ? askingBinding : null;
+  const canAssignAnswer = returnedQuestion && !closed && !props.mission.archived_at
+    && ["running", "paused", "pausing"].includes(props.mission.state)
+    && task.kind !== "verify" && !task.integration
+    && props.mission.policy.allowed_binding_ids.some(id => id !== task.binding_id);
+  const canRetryFailure = useMissionStore(s => failure && !closed && !!task &&
+    canRetryFailureWithModel(s, props.mission, task, decision));
+  const choosingFailureModel = pickerMode === "remedy" && canRetryFailure;
+  const choosingQuestionModel = pickerMode === "question" && canAssignAnswer;
+  const choosingBlockedModel = pickerMode === "option" && !closed && !!task && providerBlocked && hasOption("change_model");
+  const choosingModel = choosingQuestionModel || choosingFailureModel || choosingBlockedModel;
+  const defaultBinding = props.mission.role_bindings.find(entry => entry.role === task?.role)?.primary_binding_id;
+  const assignedRuntime = nextBinding ? runtimeNames[nextBinding.runtime] : null;
+  const override = !!nextBinding && !!defaultBinding && nextBinding.id !== defaultBinding;
+  const mentionsConnection = (value: string) => mentionsSignIn(value) || /바인딩|재배정|binding|provider|reassign/i.test(value);
+  const connectionQuestion = returnedQuestion && !!question.text &&
+    (question.text.includes("연결") || mentionsConnection(question.text) ||
+      decision.options.some(option => mentionsConnection(option.label)));
+  const earlierAuthRuntime = useMissionStore(s => {
+    if (!connectionQuestion || !nextBinding || !task || !run) return null;
+    const prior = selectPriorAuthFailure(s, task, run)?.binding_snapshot;
+    return prior && prior.runtime !== nextBinding.runtime ? runtimeNames[prior.runtime] : null;
+  });
+  // Only offer the optional routing reply for connection questions. Never infer a
+  // real login failure or change a binding from the agent's wording.
+  const aboutConnection = connectionQuestion && !!assignedRuntime && (changed || override || !!earlierAuthRuntime);
   const textMode: TextMode = closed ? null
-    : noOptions ? "answer"
+    : product || noOptions ? "answer"
     : hasOption("retry_with_instruction") || hasOption("change_model") || hasOption("replan") ? "instruction"
     : hasOption("revise") ? "revise"
     : null;
   const trimmed = text.trim();
   const tooLarge = new TextEncoder().encode(trimmed).byteLength > DECISION_ANSWER_MAX_BYTES;
-  const freeAnswerDisabled = busy || closed || productQuestionUnavailable || !trimmed || tooLarge;
-  const retryDisabled = (noOptions && freeAnswerDisabled) || (lastAnswer?.withText && tooLarge);
+  const draftChanged = product && !!trimmed && draftBinding !== undefined && draftBinding !== task?.binding_id;
+  const refreshDraft = draftChanged && !!assignmentDraft;
+  const answerChanged = lastAnswer?.bindingId !== undefined && lastAnswer.bindingId !== task?.binding_id;
+  const freeAnswerDisabled = busy || closed || productQuestionUnavailable || !trimmed || tooLarge || choosingModel || draftChanged;
+  const retryDisabled = choosingModel || (lastAnswer?.optionId === null && freeAnswerDisabled) || (lastAnswer?.withText && tooLarge)
+    || answerChanged
+    || (product && !!lastAnswer?.optionId && !!trimmed);
   const failureCode = failure ? run?.failure_code ?? null : null;
   const canChangeModel = !closed && task !== null && task.kind !== "verify"
-    && (hasOption("change_model") || (failureCode !== null && MODEL_FAILURES.includes(failureCode)));
+    && (hasOption("change_model") || (canRetryFailure && failureCode !== null && MODEL_FAILURES.includes(failureCode)));
   const pickerAction = task?.state === "failed" || task?.state === "cancelled" ? "retry" : "reassign";
 
   useEffect(() => {
@@ -294,7 +352,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   }, [limitsOpen]);
 
   // ---------------------------------------------------------------- 상황 1문장
-  const attemptParams = task ? { task: task.title, attempt: task.attempt_count } : null;
+  const attemptParams = task ? { task: task.title, attempt: failure && run ? run.attempt : task.attempt_count } : null;
   let situation: string;
   if (fileChange) situation = t("missions.decision.fileChange");
   else if (integrationConflict) situation = t("missions.decision.situation.conflict");
@@ -354,12 +412,26 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   }
 
   // ---------------------------------------------------------------- 전송
-  const answer = async (optionId: string | null, withText: boolean) => {
+  const answer = async (optionId: string | null, withText: boolean, bindingId?: string | null) => {
+    const changeModel = providerBlocked && optionId === "change_model";
+    if (choosingModel && !(choosingBlockedModel && changeModel && bindingId)) return;
+    if ((product || (providerBlocked && optionId === "retry_with_instruction")) && bindingId === undefined) bindingId = task?.binding_id;
+    if (product && optionId !== null && trimmed) return;
     if ((optionId === null && freeAnswerDisabled) || (withText && tooLarge)) return;
     if (productQuestionUnavailable || (optionId === "accept" && approvalUnavailable)) return;
     if (useAnswers.getState().get(decision.id)?.busy) return;
-    const attempt = { optionId, withText };
+    const attempt = { optionId, withText, bindingId };
     const client = getMissionClient();
+    const sessionCurrent = missionReadGuard(client);
+    // Reassignment and answer are distinct RPCs. Check the selected connection
+    // before uploading instructions, after upload and again on a revision conflict.
+    const canResume = () => {
+      if (!changeModel && bindingId === undefined) return true;
+      const state = useMissionStore.getState();
+      const mission = state.missions[props.mission.id];
+      if (!task || !mission || !sessionCurrent() || state.tasks[task.id]?.binding_id !== bindingId) return false;
+      return !changeModel || (!!bindingId && canChangeBlockedModel(state, mission, task, decision, bindingId));
+    };
     if (!client) {
       updateAnswer(decision.id, { error: missionError(t, new Error(t("missions.sync.noClient"))), lastAnswer: attempt });
       return;
@@ -367,11 +439,15 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     answerFocus.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
     updateAnswer(decision.id, { busy: true, error: null, lastAnswer: null });
     try {
+      if (!canResume()) throw new StaleActionError();
       // 본문은 한 번만 올린다 — CAS 재시도는 같은 불변 artifact를 다시 가리킨다.
       const answerRef = withText && trimmed ? await uploadTextArtifact(client, trimmed, { missionId: props.mission.id }) : null;
       await mutateWithResync(props.mission.id, (latest) => {
-        const current = useMissionStore.getState().decisions[decision.id];
-        if (current && current.state !== "open") return null;
+        const store = useMissionStore.getState();
+        const current = store.decisions[decision.id];
+        if (!canResume() || (current && current.state !== "open")) return null;
+        if (product && task && (!current || store.tasks[task.id]?.binding_id !== task.binding_id
+          || current.requesting_run_id !== decision.requesting_run_id)) return null;
         return client.missionDecisionAnswer({
           request_id: newRequestId(),
           mission_id: latest.id,
@@ -410,12 +486,16 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   }, [busy, error, decision.state, props.onAnsweredFocus]);
 
   const chooseOption = (option: DecisionOption) => {
+    if (product) {
+      void answer(option.id, false);
+      return;
+    }
     if (option.id === "change_model" && task) {
       // 계약: 먼저 task.control reassign으로 다른 연결을 지정한 뒤 답한다(그대로면 model_not_changed).
       setPickerMode("option");
       return;
     }
-    if (option.id === "adjust_limits") {
+    if (option.id === "adjust_limits" && hasAdjustOption) {
       // UI 동선 전용 — 답하면 policy_update_required. policy.update로 한도를 올리면 결정이 obsolete된다.
       setLimitsOpen(true);
       return;
@@ -425,15 +505,16 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   };
 
   const optionDisabled = (option: DecisionOption) =>
-    busy || closed || productQuestionUnavailable
+    busy || closed || productQuestionUnavailable || choosingModel
+    || (product && !!trimmed)
     || (option.id === "accept" && approvalUnavailable)
     || (["revise", "retry_with_instruction", "replan", "change_model"].includes(option.id) && tooLarge)
-    || (option.id === "change_model" && !task);
+    || (!product && option.id === "change_model" && !task);
 
   const optionLabel = (option: DecisionOption) =>
     integrationConflict && option.id === "stop_mission" ? t("missions.integration.stop")
       : integrationRecovery && option.id === "retry_reconciled_task" ? t("missions.integration.rebuild")
-      : decisionOptionLabel(t, option);
+      : decisionOptionLabel(t, option, decision.kind);
 
   const submitText = () => {
     if (busy || tooLarge) return;
@@ -443,7 +524,12 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   };
 
   const openSettings = () => useWorkbenchStore.getState().openSettings("missions");
-  const titleOf = (id: string) => planTitles?.get(id) ?? null;
+  const titleOf = (id: string) => planInfo?.titles.get(id) ?? null;
+  const connectionName = (id: string) => {
+    const binding = planBindings?.get(id);
+    return binding ? [...new Set([runtimeNames[binding.runtime], binding.label, binding.model_id].filter(Boolean))].join(" · ")
+      : t("missions.office.modelUnknown");
+  };
   const resetAt = run?.rate_limit ? new Date(Number(run.rate_limit.resets_at_unix_ms)) : null;
   const resetText = resetAt && Number.isFinite(resetAt.getTime()) ? resetAt.toLocaleString(language) : t("missions.quota.unknownReset");
 
@@ -457,10 +543,14 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     >
       <header className="mission-decision-header">
         <h3>{t("missions.decision.title")}</h3>
+        {!closed && changed && askingBinding && <span className="muted" data-testid="decision-question-model">
+          {t("missions.decision.questionModel", { runtime: runtimeNames[askingBinding.runtime],
+            model: run?.observed_model?.trim() || run?.requested_model?.trim() || askingBinding.model_id })}
+        </span>}
         {decision.blocking ? <span className="mission-decision-blocking">{t("missions.decision.blocking")}</span> : null}
         {decision.state === "answered" ? <span className="mission-decision-answered">{t("missions.decision.answered")}</span> : null}
       </header>
-      <p id={`decision-question-${decision.id}`} className="mission-decision-situation" data-testid="decision-question">
+      <p id={`decision-question-${decision.id}`} tabIndex={-1} className="mission-decision-situation" data-testid="decision-question">
         {situation}
       </p>
       {productQuestionUnavailable && question.error && !closed ? (
@@ -472,6 +562,17 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         </div>
       ) : null}
 
+      {blockedBinding && <p className="muted" data-testid="decision-blocked-model">
+        {t("missions.decision.blocked.model", { runtime: runtimeNames[blockedBinding.runtime],
+          model: run?.observed_model?.trim() || run?.requested_model?.trim() || blockedBinding.model_id })}
+        {reassignedBlock && task && <> → {t("missions.decision.nextAssignment", { role: roleLabel(t, task.role),
+          model: pending ? runtimeNames[pending.runtime] + " · " + pending.model_id : t("missions.office.modelUnknown") })}</>}
+      </p>}
+      {failure && run?.binding_snapshot && run.task_id === task?.id && run.mission_id === decision.mission_id &&
+        <p className="muted" data-testid="decision-failed-model">
+          {t("missions.decision.failure.model", { runtime: runtimeNames[run.binding_snapshot.runtime],
+            model: run.observed_model?.trim() || run.binding_snapshot.model_id })}
+        </p>}
       {failure && failureLine ? (
         <p className="mission-decision-failure-line" data-testid="decision-failure-message">
           {t("missions.decision.failure.message", { line: failureLine })}
@@ -493,15 +594,22 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             </>
           ) : null}
           {canChangeModel && !hasOption("change_model") ? (
-            <button type="button" disabled={busy} onClick={() => setPickerMode("remedy")} data-testid="decision-change-model">
-              {t("missions.cost.changeModel")}
+            <button type="button" disabled={busy} aria-expanded={choosingFailureModel} onClick={() => {
+              if (choosingFailureModel) {
+                panelRef.current?.querySelector<HTMLElement>(".mission-reassign-picker")?.focus();
+                return;
+              }
+              setLoginOpen(false);
+              setPickerMode("remedy");
+            }} data-testid="decision-change-model">
+              {t("missions.detail.actionReassign")}
             </button>
           ) : null}
         </div>
       ) : null}
-      {loginOpen ? (
+      {loginOpen && !closed && failureCode === "AUTH_REQUIRED" ? (
         <p className="muted" data-testid="decision-login-text">
-          {run?.binding_snapshot ? authRecoveryHint(run.binding_snapshot, language) : t("missions.error.loginHelp")}
+          {authRecoveryHint(run?.binding_snapshot ?? null, language)}
         </p>
       ) : null}
 
@@ -535,6 +643,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             <ol className="mission-decision-plan">
               {proposal.tasks.map((item) => {
                 const deps = item.dependsOn.map(titleOf).filter((title): title is string => title !== null);
+                const change = planInfo?.changes.get(item.id);
                 return (
                   <li key={item.id} data-testid="decision-plan-task">
                     <span>{item.title}</span>{" "}
@@ -543,6 +652,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
                       {item.required ? null : ` · ${t("missions.decision.plan.optional")}`}
                       {deps.length > 0 ? ` · ${t("missions.decision.plan.dependsOn", { titles: deps.join(", ") })}` : null}
                     </span>
+                    {change && <div className="mission-plan-model-change">
+                      {t("missions.decision.plan.changeModel")} · <bdi>{connectionName(change.from)}</bdi> → <bdi>{connectionName(change.to)}</bdi>
+                    </div>}
                   </li>
                 );
               })}
@@ -585,17 +697,41 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
 
       {textMode ? (
         <div className="mission-decision-text">
-          <label htmlFor={`decision-text-${decision.id}`}>{t(textMode === "answer" ? "missions.decision.text.answer" : textMode === "instruction" ? "missions.decision.text.instruction" : "missions.decision.text.revise")}</label>
+          {task && (canAssignAnswer || changed || override || aboutConnection || refreshDraft) && <div className="mission-decision-assignment">
+            {aboutConnection && earlierAuthRuntime &&
+              <span>{t("missions.decision.previousAuth", { runtime: earlierAuthRuntime })}</span>}
+            {assignedRuntime && aboutConnection && !changed && override && !earlierAuthRuntime &&
+              <span>{t("missions.decision.currentAssignment", { role: roleLabel(t, task.role), runtime: assignedRuntime })}</span>}
+            <span>{t("missions.decision.nextAssignment", { role: roleLabel(t, task.role),
+              model: nextBinding ? runtimeNames[nextBinding.runtime] + " · " + nextBinding.model_id : t("missions.office.modelUnknown") })}</span>
+            {(aboutConnection || refreshDraft) && assignedRuntime && <button type="button" data-testid="decision-assignment-draft"
+              disabled={busy || (!!text && !refreshDraft) || choosingModel} onClick={() => {
+                updateAnswer(decision.id, { draftBinding: task.binding_id, assignmentDraft: true, text: t("missions.decision.assignmentDraft", {
+                  role: roleLabel(t, task.role), runtime: assignedRuntime,
+                }) });
+                panelRef.current?.querySelector("textarea")?.focus();
+              }}>{t(refreshDraft ? "missions.decision.refreshAssignment" : "missions.decision.useAssignment")}</button>}
+            {canAssignAnswer && <button type="button" disabled={busy || choosingModel} data-testid="decision-next-model"
+              onClick={() => setPickerMode("question")}>{t("missions.decision.nextModel")}</button>}
+          </div>}
+          {draftChanged && <div className="mission-decision-assignment">
+            <span role="status">{t(refreshDraft ? "missions.decision.staleAssignment" : "missions.decision.checkDraft")}</span>
+            {!refreshDraft && <button type="button" disabled={busy || choosingModel} data-testid="decision-keep-draft"
+              onClick={() => updateAnswer(decision.id, { draftBinding: task?.binding_id })}>
+              {t("missions.decision.keepDraft")}
+            </button>}
+          </div>}
+          <label htmlFor={`decision-text-${decision.id}`}>{t(product && !noOptions ? "missions.decision.otherAnswer" : textMode === "answer" ? "missions.decision.text.answer" : textMode === "instruction" ? "missions.decision.text.instruction" : "missions.decision.text.revise")}</label>
           <textarea
             id={`decision-text-${decision.id}`}
             aria-describedby={tooLarge || (textMode === "answer" && !trimmed) ? `decision-hint-${decision.id}` : undefined}
             value={text}
             rows={3}
             // 보내는 동안은 읽기 전용만 — disabled면 브라우저가 초점을 빼서 Ctrl+Enter로 보낸 뒤 이어 쓰거나 다시 보낼 수 없었다.
-            readOnly={busy}
+            readOnly={busy || choosingBlockedModel}
             placeholder={t("missions.decision.text.placeholder")}
             data-testid="decision-text"
-            onChange={(event) => updateAnswer(decision.id, { text: event.target.value })}
+            onChange={(event) => updateAnswer(decision.id, { text: event.target.value, assignmentDraft: false, draftBinding: product ? task?.binding_id : undefined })}
             onCompositionStart={() => { composingRef.current = true; }}
             onCompositionEnd={() => { composingRef.current = false; }}
             onBlur={() => { composingRef.current = false; }}
@@ -619,13 +755,21 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         </div>
       ) : null}
 
-      {pickerMode !== null && task ? (
+      {pickerMode !== null && task && (pickerMode !== "option" || choosingBlockedModel) && (pickerMode !== "question" || choosingQuestionModel) &&
+        (pickerMode !== "remedy" || !failure || choosingFailureModel) ? (
         <ModelReassignPicker
+          key={decision.id}
+          questionId={choosingQuestionModel ? decision.id : undefined}
+          failureDecision={choosingFailureModel ? decision : undefined}
+          blockedDecision={choosingBlockedModel ? decision : undefined}
           mission={props.mission}
           task={task}
           action={pickerMode === "option" ? "reassign" : pickerAction}
-          onClose={() => setPickerMode(null)}
-          onDone={pickerMode === "option" ? () => void answer("change_model", true) : undefined}
+          onClose={() => {
+            setPickerMode(null);
+            if (choosingQuestionModel) panelRef.current?.querySelector("textarea")?.focus();
+          }}
+          onDone={choosingBlockedModel ? id => void answer("change_model", true, id) : undefined}
         />
       ) : null}
       {limitsOpen && !closed ? (
@@ -650,7 +794,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
                 <div className="mission-decision-option" key={option.id}>
                   <button
                     type="button"
-                    ref={option.id === "adjust_limits" ? limitsTrigger : undefined}
+                    ref={hasAdjustOption && option.id === "adjust_limits" ? limitsTrigger : undefined}
                     disabled={optionDisabled(option)}
                     aria-describedby={effectId}
                     data-testid="decision-option"
@@ -659,7 +803,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
                   >
                     {optionLabel(option)}
                   </button>
-                  <p className="mission-decision-effect" id={effectId}>{decisionOptionEffect(t, option)}</p>
+                  <p className="mission-decision-effect" id={effectId}>{decisionOptionEffect(t, option, decision.kind)}</p>
                 </div>
               );
             })}
@@ -692,13 +836,15 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             ) : null}
           </p>
         ) : null}
+        {error && !closed && product && answerChanged && lastAnswer?.optionId &&
+          <p role="status">{t("missions.decision.chooseAgain")}</p>}
         {error && !closed ? (
           <MissionErrorNotice
             error={error.action === "retry" && retryDisabled
               ? { ...error, action: null }
-              : withSupportedActions(error, task ? ["resync", "open_settings", "retry", "change_model"] : ["resync", "open_settings", "retry"])}
+              : withSupportedActions(error, task && !product && (!failure || canRetryFailure) ? ["resync", "open_settings", "retry", "change_model"] : ["resync", "open_settings", "retry"])}
             onRetry={retryDisabled ? undefined : () => {
-              if (lastAnswer) void answer(lastAnswer.optionId, lastAnswer.withText);
+              if (lastAnswer) void answer(lastAnswer.optionId, lastAnswer.withText, lastAnswer.bindingId);
             }}
             onAction={(action) => {
               if (action === "resync") void useMissionStore.getState().syncMission(props.mission.id);

@@ -3,6 +3,17 @@
  * missions.css의 기존 규칙은 건드리지 않고 이 파일에서만 확장한다.
  */
 
+.mission-decision-assignment {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--bg-panel);
+}
+.mission-decision-assignment button { white-space: normal; }
+
 /* ---- 오류 안내(MissionErrorNotice) ------------------------------------------ */
 
 .mission-error-notice {
@@ -199,6 +210,11 @@
 
 .mission-decision-plan li {
   margin: 2px 0;
+}
+
+.mission-plan-model-change {
+  color: var(--warn);
+  overflow-wrap: anywhere;
 }
 
 .mission-decision-plan .mission-plan-meta {
@@ -404,6 +420,11 @@
   border-bottom: 1px solid var(--border);
 }
 
+.mission-workspace-content .mission-activity-filters {
+  max-height: 40%;
+  overflow-y: auto;
+}
+
 .mission-activity-filters button {
   flex: 0 0 auto;
   white-space: nowrap;
@@ -425,6 +446,34 @@
   outline-offset: 1px;
 }
 
+.mission-activity-search {
+  display: flex;
+  align-items: center;
+  flex: 1 1 12rem;
+  min-width: 0;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-panel);
+}
+.mission-activity-search:focus-within { border-color: var(--accent); }
+.mission-activity-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+}
+.mission-activity-search input::-webkit-search-cancel-button { display: none; }
+.mission-activity-search [aria-live] {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.mission-activity-search button { font-size: 16px; line-height: 1; }
 .mission-activity-filters [data-activity-context] { margin-inline-start: auto; }
 .mission-activity-filters [aria-disabled="true"] { color: var(--fg-muted); cursor: default; }
 .mission-activity-issues {
@@ -472,7 +521,8 @@
 
 @media (pointer: coarse) {
   .mission-activity-actions button { min-height: 44px; }
-  .mission-activity-issues button { min-width: 44px; min-height: 44px; }
+  .mission-activity-filters button { min-width: 44px; min-height: 44px; }
+  .mission-activity-search input { min-height: 44px; font-size: 16px; }
 }
 
 .mission-detail-section-title {

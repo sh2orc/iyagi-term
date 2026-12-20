@@ -446,6 +446,32 @@ function extraOf(container: HTMLElement, title: string): HTMLElement {
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 describe("TeamList 응답 필요 필터(열린 결정 기준)", () => {
+  it("실행이 승인을 기다리면 실행 중 목록에서 빼고 응답 필요에서 현재 요청을 연다", () => {
+    const task = fakeTask(MISSION_ID, "running");
+    const peer = fakeTask(MISSION_ID, "running");
+    const run = fakeRun(MISSION_ID, task, "awaiting_input");
+    const approval = fakeDecision(MISSION_ID, { kind: "approval", requesting_run_id: run.id, affected_task_ids: [task.id] });
+    const stale = { ...approval, id: "earlier", requesting_run_id: "prior-run" };
+    seedStore({ missions: [fakeMission({ id: MISSION_ID })], tasks: [task, peer],
+      runs: [run, fakeRun(MISSION_ID, peer, "running")], decisions: [stale, approval] });
+    const active = renderTeam({ filter: "running" });
+    try {
+      expect(active.container.querySelectorAll(".mission-task-title")).toHaveLength(1);
+      expect(active.container.querySelector(".mission-task-title")?.textContent).toBe(peer.title);
+    } finally { active.unmount(); }
+    const onOpenDecision = vi.fn();
+    const handle = renderTeam({ filter: "awaiting", onOpenDecision });
+    try {
+      expect(handle.container.querySelector(".mission-task-state-label")?.textContent).toBe(t("missions.taskStatus.awaitingInput"));
+      const extra = extraOf(handle.container, task.title);
+      expect(extra.querySelector("[data-testid=running-activity]")).toBeNull();
+      click(extra.querySelector("button"));
+      expect(onOpenDecision).toHaveBeenCalledWith(approval.id);
+      act(() => seedStore({ decisions: [{ ...approval, state: "answered" }] }));
+      expect(handle.container.querySelector(".mission-task-title")).toBeNull();
+    } finally { handle.unmount(); }
+  });
+
   it("열린 결정이 영향을 주는 할 일만 남긴다", () => {
     const mission = fakeMission({ id: MISSION_ID });
     const waitingInput = fakeTask(MISSION_ID, "awaiting_input", { title: "입력 대기" });
@@ -531,7 +557,7 @@ describe("TeamList 보조 정보(05 §5)", () => {
         tasks: { ...state.tasks, [upstream.id]: { ...upstream, title: "최신 제목" } },
       })));
       expect(link()).toBe("최신 제목");
-      expect(display.mock.calls.filter(([state]) => state === "succeeded")).toHaveLength(0);
+      expect(display.mock.calls.filter(([task]) => typeof task !== "string" && task.state === "succeeded")).toHaveLength(0);
     } finally {
       display.mockRestore();
       handle.unmount();
@@ -563,7 +589,7 @@ describe("TeamList 보조 정보(05 §5)", () => {
       expect(handle.container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(200);
       await act(async () => useMissionStore.getState().syncMission(MISSION_ID));
       expect(handle.container.querySelector('[aria-current="true"]')?.textContent).toContain("updated-model");
-      expect(display.mock.calls.filter(([state]) => state === "succeeded")).toHaveLength(0);
+      expect(display.mock.calls.filter(([task]) => typeof task !== "string" && task.state === "succeeded")).toHaveLength(0);
       // 변경된 작업의 검색 문자열과 행 제목에서만 역할명이 필요하다.
       expect(role.mock.calls.length).toBeLessThanOrEqual(2);
     } finally {
@@ -590,7 +616,7 @@ describe("TeamList 보조 정보(05 §5)", () => {
       expect(handle.container.querySelectorAll('[data-testid="team-row"]')).toHaveLength(completed.length + 1);
       const activity = () => handle.container.querySelector('[data-testid="running-activity"]');
       expect(activity()?.getAttribute("data-stale")).toBe("false");
-      const completedRenders = () => display.mock.calls.filter(([state]) => state === "succeeded").length;
+      const completedRenders = () => display.mock.calls.filter(([task]) => typeof task !== "string" && task.state === "succeeded").length;
       expect(completedRenders()).toBeGreaterThanOrEqual(completed.length);
       display.mockClear();
       act(() => { vi.advanceTimersByTime(30_000); });

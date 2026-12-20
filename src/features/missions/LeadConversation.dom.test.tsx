@@ -345,7 +345,7 @@ describe("LeadConversation 결정 답변 메시지", () => {
     const client = installMockClient();
     const mission = fakeMission();
     const decision = fakeDecision(mission.id, {
-      state: "answered",
+      kind: "recovery", state: "answered",
       options: [{ id: "keep", label: "기존 API 유지" }, { id: "stop_mission", label: "Stop mission" }],
       selected_option_id: "keep",
     });
@@ -504,7 +504,7 @@ describe("LeadConversation 결정 답변 문서(01 §8 decision_answer)", () => 
     expect(parseDecisionAnswer(null)).toBeNull();
   });
 
-  it("새 문서는 선택지 id 번역 라벨과 answer_text 요약을 보이고, 결정이 없고 모르는 id면 option_label을 쓴다", async () => {
+  it("복구 명령은 번역하고 일반 질문은 명령과 ID가 같아도 원래 선택지 이름을 보인다", async () => {
     const client = installMockClient();
     const mission = fakeMission();
     const known = await uploadMockText(client, JSON.stringify({
@@ -515,7 +515,7 @@ describe("LeadConversation 결정 답변 문서(01 §8 decision_answer)", () => 
     }));
     const unknown = await uploadMockText(client, JSON.stringify({
       kind: "decision_answer", version: 1, decision_id: "decision-gone-2", decision_kind: "product",
-      option_id: "provider-choice-7", option_label: "Keep the legacy endpoint", answer_ref: null, answer_text: null,
+      option_id: "stop_mission", option_label: "Keep the legacy endpoint", answer_ref: null, answer_text: null,
     }));
     const first = fakeMessage(mission.id, "system", { body_ref: known, created_at: "2026-09-13T01:00:00.000Z" });
     const second = fakeMessage(mission.id, "system", { body_ref: unknown, created_at: "2026-09-13T01:01:00.000Z" });

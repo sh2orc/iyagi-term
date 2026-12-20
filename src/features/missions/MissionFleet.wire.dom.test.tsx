@@ -47,7 +47,12 @@ it("데몬 목록의 실행 중 미션과 스냅샷의 대기 작업을 관제 �
   try {
     await flushAsync(30);
     expect(ui.container.querySelector(".mission-fleet-grid")).toBeNull();
+    expect([...ui.container.querySelectorAll<HTMLElement>(".fleet-metrics [data-metric]:not([hidden])")]
+      .map(item => item.dataset.metric)).toEqual(["all", "attention", "running"]);
+    expect(ui.container.querySelector<HTMLElement>("[data-testid=fleet-manage]")?.hidden).toBe(true);
+    expect(ui.container.querySelector<HTMLDetailsElement>(".fleet-other-views")?.open).toBe(false);
     click(ui.container.querySelector("[data-testid=fleet-more-filters]"));
+    expect(ui.container.querySelector<HTMLElement>("[data-testid=fleet-manage]")?.hidden).toBe(false);
     click(ui.container.querySelector("[data-testid=fleet-manage]"));
     await flushAsync(30);
     const card = ui.container.querySelector(`.mission-fleet-grid [data-mission-id="${mission.id}"]`);

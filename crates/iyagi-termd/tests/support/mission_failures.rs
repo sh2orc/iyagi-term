@@ -411,6 +411,27 @@ fn dependency_failures_are_visible_while_independent_work_continues() {
     assert_eq!(snapshot.runs.len(), 2);
     assert_eq!(snapshot.mission.phase, Phase::Implementing);
     assert!(!decision(&rig).blocking);
+    // A retry clears both direct and transitive failures without launching
+    // either dependent while the parent is still waiting on the user.
+    let mut asking = snapshot.tasks.iter().find(|t| t.state == TaskState::Failed).unwrap().clone();
+    asking.state = TaskState::AwaitingInput;
+    workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "fixture.tasks",
+        "waiting-on-answer",
+        MissionEventType::Changed,
+        vec![Entity::Task(Box::new(asking))],
+    )
+    .unwrap();
+    actor.tick().unwrap();
+    let waiting = rig.snapshot();
+    assert_eq!(waiting.runs.len(), 2);
+    assert_eq!(
+        waiting.tasks.iter().filter(|t| !t.depends_on.is_empty()
+            && t.state == TaskState::Planned && t.blocked_code.is_none()).count(),
+        2
+    );
     actor.shutdown();
 }
 

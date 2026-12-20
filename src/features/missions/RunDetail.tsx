@@ -13,18 +13,19 @@
  * - mutation은 mutateWithResync, 오류는 MissionErrorNotice. 낭독 영역 없음.
  */
 
-import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { cyclePanelTab } from "../../app/dialogFocus";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Binding } from "../../generated/Binding";
 import type { Mission } from "../../generated/Mission";
+import type { MissionActivityResult } from "../../generated/MissionActivityResult";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import type { Verification } from "../../generated/Verification";
 import { useI18n } from "./resultI18n";
-import { activityFilters, activityWindow, activityWithContext, type ActivityFilter } from "./activityDisplay";
+import { activityFilters, activityTailStart, activityWindow, activityWithContext, type ActivityFilter } from "./activityDisplay";
 import { RunResult } from "./RunResult";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { CLI_KIND_LABELS } from "../profiles/types";
@@ -32,7 +33,7 @@ import { bindingSupportsTask, capabilityBlocked, isExperimentalBinding } from ".
 import { discardArtifactText, readArtifactText } from "./bodyCache";
 import { CapabilityNotice } from "./CapabilityNotice";
 import { StatusNotice } from "./StatusNotice";
-import { getMissionClient, subscribeMissionClient } from "./clientAccess";
+import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { RpcClientError } from "../daemon/client";
 import { MissionErrorNotice, missionError, withSupportedActions, type MissionUiError } from "./errors";
 import { taskRunsInPhase } from "./executionKind";
@@ -48,12 +49,14 @@ import {
 import { manifestChangeLabelKey, parseCandidateManifest, type ManifestEntry } from "./manifest";
 import { ManifestFileList } from "./ManifestFileList";
 import { MessageComposer } from "./MessageComposer";
-import { useMissionConnectionStore } from "./missionConnection";
+import { missionReadGuard, syncRetryDelayMs, useMissionConnectionStore } from "./missionConnection";
 import { useHostWait } from "./hostWait";
 import { isFinishedMissionState } from "./missionStatus";
 import { ModelReassignPicker, type ReassignAction } from "./ModelReassignPicker";
 import { mutateWithResync } from "./mutation";
-import { officeAssignment, officeExecution, type OfficeBinding } from "./officeAssignment";
+import { officeAssignment, officeExecution, pendingBindingId, type OfficeBinding } from "./officeAssignment";
+import { usePendingBinding } from "./usePendingBinding";
+import { waitsForDependency } from "./orchestrationLanes";
 import { PlanRepairNotice } from "./PlanRepairNotice";
 import { RateLimitNotice, RetryNotice } from "./RateLimitNotice";
 import { RecoveryNotice } from "./RecoveryNotice";
@@ -63,6 +66,8 @@ import { runUserAttested } from "./runReconciliation";
 import {
   runHoldsTask,
   selectCandidateVerifications,
+  taskInputs,
+  selectOpenDecisions,
   selectPrimaryRun,
   selectTaskActionGuard,
   selectTaskRuns,
@@ -71,7 +76,7 @@ import {
 } from "./selectors";
 import { syncMissionFromHint, useMissionStore } from "./store";
 import type { DetailTab } from "./uiStore";
-import { formatElapsedTime, isDeterministicIntegration, newRequestId, useArtifactText } from "./viewUtils";
+import { foldMissionSearch, formatElapsedTime, isDeterministicIntegration, newRequestId, useArtifactText } from "./viewUtils";
 import "./decisions.css";
 
 const TERMINAL_TASK_STATES = new Set(["succeeded", "failed", "cancelled", "superseded"]);
@@ -79,9 +84,11 @@ const TERMINAL_TASK_STATES = new Set(["succeeded", "failed", "cancelled", "super
 export interface RunDetailProps {
   office?: boolean;
   officeAssignment?: OfficeBinding;
+  officeConversation?: ReactNode;
   mission: Mission;
   task: Task;
   revealComposer?: boolean;
+  onOpenQuestion?: (id: string) => void;
   detailTab: DetailTab;
   onDetailTabChange: (tab: DetailTab) => void;
   /** 비활성 사유의 "Lead 대화에서 대체 계획 요청" 링크 대상(없으면 링크 없이 문구만). */
@@ -102,7 +109,7 @@ function WaitingDetails({ mission, task }: { mission: Mission; task: Task }) {
     parents.every(parent => parent?.mission_id === mission.id && parent.state === "succeeded");
   const ready = canQueue && task.state === "ready" && !mission.open_decision_count && !task.blocked_code;
   const { reason: hostWait, queue: rank } = useHostWait(canQueue, mission.id, task.id);
-  if (!rank && task.state !== "ready" && task.state !== "planned") return null;
+  if (!rank && task.state !== "ready" && task.state !== "planned" && !waitsForDependency(task)) return null;
   return <div className="muted" data-testid="detail-waiting">
     {t("missions.board.planOrder", { position: task.ordinal + 1 })}
     {rank && <div role="status" data-testid="detail-queue-position">
@@ -112,7 +119,7 @@ function WaitingDetails({ mission, task }: { mission: Mission; task: Task }) {
       if (!parent || parent.mission_id !== mission.id) return <div key={task.depends_on[i]}>{t("missions.board.missing")}</div>;
       if (parent.state === "succeeded") return null;
       return <div key={parent.id}>
-        {t("missions.board.requires")} · {parent.title} · {t(taskStatusDisplay(parent.state, null).labelKey)}
+        {t("missions.board.requires")} · {parent.title} · {t(taskStatusDisplay(parent, null).labelKey)}
       </div>;
     })}
     {mission.state === "paused" && <div>{t("missions.team.pausedReady")}</div>}
@@ -126,8 +133,21 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
   const task = props.task;
   const mission = props.mission;
   const latestRun = useMissionStore((s) => selectPrimaryRun(s, task));
-  const assignment = props.office ? officeAssignment(task, latestRun, props.officeAssignment) : null;
+  const pendingId = props.office ? null : pendingBindingId(task, latestRun);
+  const pending = usePendingBinding(pendingId);
+  const assignment = props.office || pendingId ? officeAssignment(task, latestRun, props.officeAssignment ?? pending) : null;
   const primaryRun = assignment ? assignment.run : latestRun;
+  // The question belongs to the last attempt even if the next one has a different model.
+  const returnedQuestion = task.state === "awaiting_input" && latestRun?.state === "succeeded"
+    && latestRun.attempt === task.attempt_count;
+  const questionRun = returnedQuestion ? latestRun : primaryRun;
+  const question = useMissionStore(s => {
+    if (!questionRun || questionRun.mission_id !== task.mission_id || questionRun.task_id !== task.id) return;
+    const live = questionRun.id === task.active_run_id && (questionRun.state === "awaiting_input" || questionRun.state === "running");
+    if (!returnedQuestion && !live) return;
+    const inputs = taskInputs(task, selectOpenDecisions(s, task.mission_id), questionRun.id);
+    return live ? inputs[0] : inputs.find(input => input.kind === "product");
+  });
   // 준비된 실행도 복구 후 자원 배정을 다시 기다릴 수 있다. 순위는 데몬 응답만 사용한다.
   const mayWait = task.state === "planned" || task.state === "ready" || primaryRun?.state === "prepared" ||
     (task.state === "blocked" && (!task.blocked_code || ["awaiting_dependency", "dependency_failed", "resume_pending"].includes(task.blocked_code)));
@@ -141,13 +161,19 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
     ? primaryRun.state
     : null;
   const displayedBinding = assignment ? assignment.binding : primaryRun?.binding_snapshot;
+  const history = question && returnedQuestion && !primaryRun ? questionRun : null;
+  const activityRun = history ?? primaryRun;
   const execution = props.office ? officeExecution(mission.state, task, primaryRun) : null;
-  const display = execution ?? taskStatusDisplay(task.state, liveRunState);
-  const stateClass = execution?.lane === "attention" ? "blocked" : execution?.lane === "waiting" ? "ready" : task.state;
+  const display = question
+    ? taskStatusDisplay(task, liveRunState, true) : execution ?? taskStatusDisplay(task, liveRunState);
+  const dependencyWait = waitsForDependency(task);
+  const stateClass = display.labelKey === "missions.taskStatus.awaitingInput" ? "awaiting_input"
+    : execution?.lane === "attention" ? "blocked" : execution?.lane === "waiting" || dependencyWait ? "ready" : task.state;
   const model = assignment ? assignment.model
     : primaryRun?.observed_model ?? primaryRun?.requested_model ?? primaryRun?.binding_snapshot?.model_id ?? null;
   const titleRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const activityPanel = useRef<HTMLDivElement>(null);
   const [instructExpanded, setInstructOpen] = useState(false);
   const instructOpen = instructExpanded || !!props.revealComposer;
   useEffect(() => {
@@ -244,11 +270,14 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
           </div>}
           <div>
             <dt>{t("missions.detail.attempt", { n: task.attempt_count })}</dt>
-            <dd data-testid="detail-run-state">{primaryRun ? runStateLabel(t, primaryRun.state) : "—"}</dd>
+            <dd data-testid="detail-run-state">{question && returnedQuestion ? t("missions.detail.questionReturned")
+              : question?.kind === "approval" ? t("missions.banner.kind.approval")
+              : question && primaryRun?.state === "running" ? t("missions.runState.awaitingInput")
+              : primaryRun ? runStateLabel(t, primaryRun.state) : "—"}</dd>
           </div>
           <div>
             <dt>{t("missions.detail.elapsed")}</dt>
-            <dd data-testid="detail-elapsed">{primaryRun ? formatElapsedTime(primaryRun.active_time_ms) : "—"}</dd>
+            <dd data-testid="detail-elapsed">{activityRun ? formatElapsedTime(activityRun.active_time_ms) : "—"}</dd>
             <span
               className="mission-info-icon"
               role="img"
@@ -261,10 +290,13 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
             </span>
           </div>
         </dl>
+        {question && props.onOpenQuestion && <button key={question.id} type="button" className="primary" data-testid="detail-answer-question"
+          onClick={() => props.onOpenQuestion?.(question.id)}>
+          {t(question.kind === "approval" ? "missions.talk.reviewApproval" : "missions.detail.answerQuestion")}</button>}
         {mayWait && (mission.state === "running" || mission.state === "paused") &&
           <WaitingDetails key={`waiting-${task.id}`} task={task} mission={mission} />}
         {task.integration ? <IntegratorAssignment task={task} /> : null}
-        <BlockedReason task={task} run={primaryRun} />
+        {!dependencyWait && <BlockedReason task={task} run={primaryRun} />}
         {failedRun && failureCode && !hasFailureNotice ? (
           <StatusNotice
             key={failedRun.id}
@@ -296,7 +328,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
           <p className="muted" data-testid="integration-instructions">
             {t("missions.detail.integrationInstructions")}
           </p>
-        ) : (
+        ) : props.officeConversation ?? (
           <>
             <button
               type="button"
@@ -341,16 +373,27 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
         {tabs.filter((tab) => tab !== activeTab && tab !== "activity").map((tab) => (
           <div key={tab} role="tabpanel" id={`${idPrefix}mission-detail-panel-${tab}`} aria-labelledby={`${idPrefix}mission-detail-tab-${tab}`} hidden />
         ))}
-        <div role="tabpanel" id={`${idPrefix}mission-detail-panel-activity`} aria-labelledby={`${idPrefix}mission-detail-tab-activity`} hidden={activeTab !== "activity"}>
+        <div role="tabpanel" ref={activityPanel} tabIndex={-1} id={`${idPrefix}mission-detail-panel-activity`}
+          aria-labelledby={`${idPrefix}mission-detail-tab-activity`} hidden={activeTab !== "activity"}>
           {primaryRun?.result_ref && (task.state === "succeeded" || task.state === "failed") && primaryRun.state === task.state && (
             <RunResult key={`result-${primaryRun.id}`} task={task} artifact={primaryRun.result_ref} />
           )}
+          {history && <p className="muted" data-testid="question-history">
+            {t("missions.decision.questionHistory", { model: history.binding_snapshot
+              ? runtimeNames[history.binding_snapshot.runtime] + " · " + (history.observed_model || history.requested_model || history.binding_snapshot.model_id)
+              : t("missions.office.modelUnknown") })}
+          </p>}
           <ActivityTab
-            key={primaryRun?.id}
+            key={activityRun?.id}
             active={activeTab === "activity"}
             missionId={mission.id}
-            runId={primaryRun?.id ?? null}
-            onRetry={() => tabRefs.current.activity?.focus({ preventScroll: true })}
+            runId={activityRun?.id ?? null}
+            focusActivity={() => {
+              const tab = tabRefs.current.activity;
+              // 팀 관제에서는 연결이 끊기면 상위 fieldset이 탭까지 비활성화한다.
+              const target = tab && !tab.closest("fieldset:disabled") ? tab : activityPanel.current;
+              target?.focus({ preventScroll: true });
+            }}
           />
         </div>
         {activeTab === "exec" ? (
@@ -462,49 +505,171 @@ function BlockedReason({ task, run }: { task: Task; run: Run | null }): JSX.Elem
 
 // ---------------------------------------------------------------- 활동 탭
 
-const emptyOutput = { text: "", truncated: false };
-const initialActivity = { latest: emptyOutput, visible: emptyOutput, following: true, issue: null as { index: number } | null };
+// 표시 문자열에서 잘린 길이만 센다. 서버의 UTF-8 바이트 오프셋과는 별개다.
+const emptyOutput = { text: "", truncated: false, partialFirstLine: false, gapStarts: new Set<number>(), start: 0 };
+const initialActivity = {
+  latest: emptyOutput, visible: emptyOutput,
+  mode: "following" as "following" | "reading" | "pinned",
+  issue: null as { markerEnd: number } | null,
+};
 
-function ActivityTab(props: { active: boolean; missionId: string; runId: string | null; onRetry: () => void }): JSX.Element | null {
+type ActivityRows = ReturnType<typeof activityWindow>["rows"];
+
+type ActivityReadCycle = {
+  page: Promise<MissionActivityResult> | null;
+  retries: number;
+  retryAt: number;
+  ended?: boolean;
+  failure?: ActivityReadFailure;
+};
+
+type ActivityReadFailure = {
+  stage: "page" | "body" | "offset";
+  code: RpcClientError["code"] | null;
+  retries: number;
+};
+
+function activityReadMessage(t: ReturnType<typeof useI18n>["t"], failure: ActivityReadFailure) {
+  const { stage, code, retries } = failure;
+  let message: string;
+  if (stage === "offset") {
+    message = t("missions.detail.activityOffsetError");
+  } else if (code === "NOT_FOUND" || code === "CONTENT_EXPIRED") {
+    message = t(stage === "body" ? "missions.detail.activityBodyMissing" : "missions.detail.activityMissing");
+  } else {
+    // 서버 원문이나 명령 인수는 보관하지 않는다. 내부 조회 인수를 사용자 입력 오류로 안내하지 않는다.
+    message = t(stage === "body" ? "missions.detail.activityBodyError" : "missions.detail.activityError");
+    if (code && code !== "INVALID_ARGUMENT") message += " " + missionError(t, { code }).message;
+  }
+  return retries ? message + " " + t("missions.detail.activityRetriesFailed", { count: retries }) : message;
+}
+
+// 앞뒤 기록으로만 표시된 문제는 현재 필터의 탐색 대상에 포함하지 않는다.
+function activityIssues(rows: ActivityRows, filter: ActivityFilter) {
+  return filter === "all" || filter === "problems" ? rows.problems : rows[filter].filter(line => line.problem);
+}
+
+// 번역된 라벨이 검색에 포함되면 언어 변경만으로도 순번이 달라진다.
+// 선택 중에는 표시 창이 고정되므로 원문 표식의 위치로 같은 발생 건을 찾는다.
+function issueIndex(issues: ActivityRows["problems"], selected: typeof initialActivity.issue) {
+  return selected ? issues.findIndex(line => line.markerEnd === selected.markerEnd) : -1;
+}
+
+function useActivityMatches(lines: ActivityRows["all"], needle: string) {
+  // 검색 중에는 출력이나 번역 라벨이 바뀔 때만 각 줄을 정규화한다.
+  const searching = !!needle;
+  const text = useMemo(() => searching
+    ? lines.map(line => line.omitted ? "" : foldMissionSearch((line.label ?? "") + line.text))
+    : null, [lines, searching]);
+  // 생략 안내와 문구가 같은 실제 출력도 원래 행과 위치를 유지한다.
+  return useMemo(() => text ? lines.filter((_, index) => text[index].includes(needle)) : lines,
+    [lines, text, needle]);
+}
+
+function filterActivityRows(rows: ActivityRows, all: ActivityRows["all"]) {
+  if (all === rows.all) return rows;
+  const matches = new Set(all);
+  const result = { ...rows, all };
+  for (const key of activityFilters) {
+    if (key !== "all") result[key] = rows[key].filter(line => matches.has(line));
+  }
+  return result;
+}
+
+function activityContextAnchor(log: HTMLPreElement, selectedIndex: number, expanded: boolean) {
+  const { top, bottom } = log.getBoundingClientRect();
+  const matches = log.querySelectorAll<HTMLElement>("[data-activity-match]");
+  if (!matches.length || bottom <= top) return null;
+  const preferred = selectedIndex < 0 ? 0 : selectedIndex;
+  const rect = matches[preferred]?.getBoundingClientRect();
+  if (rect && rect.bottom > top && rect.top < bottom) {
+    return { index: preferred, top: rect.top - top };
+  }
+
+  // 줄바꿈으로 행 높이가 달라도 아래쪽 경계는 순서대로 늘어난다.
+  // 화면 위로 완전히 사라진 마지막 행과 그 다음 행의 경계를 함께 찾는다.
+  let first = 0, end = matches.length;
+  let previousBottom = -Infinity, nextTop = Infinity;
+  while (first < end) {
+    const mid = Math.floor((first + end) / 2);
+    const row = matches[mid].getBoundingClientRect();
+    if (row.bottom <= top) {
+      previousBottom = row.bottom;
+      first = mid + 1;
+    } else {
+      nextTop = row.top;
+      end = mid;
+    }
+  }
+  if (nextTop < bottom) return { index: first, top: nextTop - top };
+  if (!expanded) return null;
+  // 긴 설명만 보이면 접은 뒤 가장 가까운 결과를 문제 이동과 같은 높이에 둔다.
+  const index = top - previousBottom <= nextTop - bottom ? first - 1 : first;
+  return { index, top: log.clientHeight / 3 };
+}
+
+function ActivityTab(props: { active: boolean; missionId: string; runId: string | null; focusActivity: () => void }): JSX.Element | null {
   const { t } = useI18n();
   const [activity, setActivity] = useState(initialActivity);
-  const { visible, following } = activity;
+  const { visible, mode } = activity;
+  const following = mode === "following";
+  const pinned = mode === "pinned";
   const logId = useId();
   const [selected, setSelected] = useState<ActivityFilter | null>(null);
   const filter = selected ?? "all";
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const needle = foldMissionSearch(query.trim());
+  const searching = !!needle;
   const [showContext, setShowContext] = useState(false);
-  const expanded = filter !== "all" && showContext;
-  const view = expanded ? filter + ":context" : filter;
-  const { rows, hasEvents } = useMemo(() => activityWindow(visible.text, t), [visible.text, t]);
-  // 앞뒤 기록으로만 표시된 문제는 현재 필터의 탐색 대상에 포함하지 않는다.
-  const issues = useMemo(() => filter === "all" || filter === "problems"
-    ? rows.problems : rows[filter].filter(line => line.problem), [rows, filter]);
-  const currentIssue = activity.issue && issues[activity.issue.index];
+  const narrowed = filter !== "all" || searching;
+  const expanded = narrowed && showContext;
+  const view = (searching ? "search:" : "") + filter + (expanded ? ":context" : "");
+  const { rows: source, hasEvents } = useMemo(() => activityWindow(visible.text, t, {
+    splitPlain: searching, partialFirstLine: visible.partialFirstLine, gapStarts: visible.gapStarts,
+  }), [visible, t, searching]);
+  const matchingLines = useActivityMatches(source.all, needle);
+  const rows = useMemo(() => filterActivityRows(source, matchingLines), [source, matchingLines]);
+  const issues = useMemo(() => activityIssues(rows, filter), [rows, filter]);
+  const currentIndex = issueIndex(issues, activity.issue);
+  const currentIssue = issues[currentIndex];
   // 읽던 화면이 유지되는 동안에만 최신 표시 범위의 문제를 따로 집계한다.
   const held = visible !== activity.latest;
-  const latestProblems = useMemo(() => held ? activityWindow(activity.latest.text, t).rows.problems.length : 0,
-    [held, activity.latest, t]);
+  const latestIssues = useMemo(() => held ? activityWindow(activity.latest.text, t, {
+    partialFirstLine: activity.latest.partialFirstLine, gapStarts: activity.latest.gapStarts,
+  }).rows.problems : [], [held, activity.latest, t]);
+  const matchingIssues = useActivityMatches(latestIssues, needle);
+  // 같은 실패가 반복되거나 기록 앞부분이 잘려도 고정 화면에서 이미 읽을 수 있던 표식은 제외한다.
+  const visibleEnd = visible.start + visible.text.length;
+  const firstNewIssue = pinned ? matchingIssues.findIndex(line =>
+    line.markerEnd !== undefined && activity.latest.start + line.markerEnd > visibleEnd) : -1;
+  const latestProblems = pinned
+    ? (firstNewIssue < 0 ? 0 : matchingIssues.length - firstNewIssue)
+    : matchingIssues.length;
   const display = useMemo(() => {
     const matches = rows[filter];
-    if (!matches.length) return t("missions.activity.empty", { filter: t("missions.activity.filter." + filter) });
-    const lines = expanded ? activityWithContext(rows.all, matches, t) : matches;
-    if (!hasEvents) return lines.map(line => line.text).join("\n");
+    if (!matches.length) return t(searching ? "missions.activity.noMatches" : "missions.activity.empty",
+      { filter: t("missions.activity.filter." + filter) });
+    const lines = expanded ? activityWithContext(source.all, matches, t) : matches;
+    if (!hasEvents && !searching && !lines.some(line => line.context)) return lines.map(line => line.text).join("\n");
     return lines.map((line, index) => {
       const { text, label, problem, context } = line;
       const newline = index ? "\n" : "";
-      if (!label && !context) return newline + text;
+      if (!label && !context && !searching) return newline + text;
       return <Fragment key={index}>{newline}
-        <span className={context ? "mission-activity-context" : undefined} data-current-issue={line === currentIssue || undefined}>
-          {label && <strong data-activity-match={(filter !== "all" && !context) || undefined}
-            className={problem ? "is-problem" : undefined}>{label}</strong>}{text}
+        <span className={context ? "mission-activity-context" : undefined} data-current-issue={line === currentIssue || undefined}
+          data-activity-match={(narrowed && !context) || undefined}>
+          {label && <strong className={problem ? "is-problem" : undefined}>{label}</strong>}{text}
         </span>
       </Fragment>;
     });
-  }, [rows, hasEvents, filter, expanded, currentIssue, t]);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState<"missions.detail.activityError" | "missions.detail.activityOffsetError" | null>(null);
+  }, [rows, source, hasEvents, filter, searching, narrowed, expanded, currentIssue, t]);
+  const [readStatus, setReadStatus] = useState<"loading" | "ready" | "retrying" | "finalLoading" | "finalRetrying" | ActivityReadFailure>("loading");
   const [refreshKey, setRefreshKey] = useState(0);
   const nextOffset = useRef<string | null>("0");
+  const readCycle = useRef<ActivityReadCycle | null>(null);
+  const clientVersion = useSyncExternalStore(subscribeMissionClient, getMissionClientVersion, getMissionClientVersion);
+  const disconnected = useMissionConnectionStore((s) => s.status === "disconnected");
   const reconnects = useMissionConnectionStore((s) => s.reconnects);
   const [complete, setComplete] = useState(false);
   const logRef = useRef<HTMLPreElement | null>(null);
@@ -512,19 +677,33 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
   const focusedAction = useRef<HTMLElement | null>(null);
   const readingTop = useRef<Record<string, number>>({});
   const contextAnchor = useRef<{ index: number; top: number } | null>(null);
+  const positionIssue = useRef(false);
+
+  // 탭 전환은 미처리 페이지와 재시도 시각, 수동 새로고침을 기다리는 오류를 유지한다.
+  useEffect(() => () => {
+    readCycle.current = null;
+  }, [props.missionId, props.runId, refreshKey, clientVersion, disconnected, reconnects]);
 
   useEffect(() => {
     // A reconnect resumes the same run from its committed offset, even after a failed read.
-    if (!props.active || complete) return;
-    setLoaded(false);
-    setError(null);
+    if (!props.active || complete || disconnected) return;
+    if (readCycle.current?.failure) {
+      setReadStatus(readCycle.current.failure);
+      return;
+    }
+    // 이전 탭의 지연 응답이 현재 조회 상태를 덮어쓰지 않도록 미처리 페이지의 Promise만 공유한다.
+    const cycle: ActivityReadCycle = readCycle.current ? { ...readCycle.current } : { page: null, retries: 0, retryAt: 0 };
+    readCycle.current = cycle;
+    const retryStatus = () => cycle.ended ? "finalRetrying" as const : "retrying" as const;
+    setReadStatus(cycle.retries ? retryStatus() : cycle.ended ? "finalLoading" : "loading");
     const runId = props.runId;
     if (runId === null) return;
     const client = getMissionClient();
     if (!client) {
-      setError("missions.detail.activityError");
+      setReadStatus({ stage: "page", code: "DAEMON_UNAVAILABLE", retries: 0 });
       return;
     }
+    const canRead = missionReadGuard(client);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let reading = false;
     let stopped = false;
@@ -535,7 +714,13 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
     };
     const poll = async (): Promise<void> => {
       clearTimeout(timer);
-      if (stopped || document.hidden || reading) return;
+      if (stopped || document.hidden || reading || !canRead()) return;
+      // 창을 다시 표시해도 대기 중인 재시도를 앞당기지 않는다.
+      const remaining = cycle.retryAt - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(poll, remaining);
+        return;
+      }
       reading = true;
       let requestingPage = false;
       try {
@@ -544,13 +729,22 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
           const restart = nextOffset.current === null;
           const offset = nextOffset.current ?? "0";
           requestingPage = true;
-          const page = await client.missionActivity({ mission_id: props.missionId, run_id: runId, after_offset: offset, max_bytes: 65536 });
+          cycle.page ??= client.missionActivity({ mission_id: props.missionId, run_id: runId, after_offset: offset, max_bytes: 65536 });
+          const page = await cycle.page;
           requestingPage = false;
-          if (stopped) return;
+          // 탭을 떠난 뒤 도착한 출력과 종료 응답은 복귀 시 같은 페이지에서 이어 읽는다.
+          // 새 출력이 없던 응답만 버려 복귀할 때 최신 위치를 바로 확인한다.
+          if (stopped && !page.body_ref && !page.complete && page.next_offset === offset) cycle.page = null;
+          if (stopped || !canRead()) return;
           let text = "";
           if (page.body_ref) {
+            // 실행은 끝났어도 마지막 본문을 읽기 전에는 로그 수신 완료로 표시하지 않는다.
+            if (page.complete) {
+              cycle.ended = true;
+              setReadStatus("finalLoading");
+            }
             text = await readArtifactText(client, page.body_ref.id, Number(page.body_ref.bytes));
-            if (stopped) return;
+            if (stopped || !canRead()) return;
           }
           let gap = false;
           try {
@@ -562,13 +756,12 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
           }
           if (text || gap) setActivity((current) => {
             const previous = current.latest;
-            const separator = gap && previous.text
-              ? `${previous.text.endsWith("\n") ? "" : "\n"}${t("missions.result.logOmitted")}\n`
-              : "";
+            // 생략 안내는 빈 줄 한 칸만 확보하고 gapStarts 위치를 기준으로 표시할 때 번역한다.
+            const separator = gap && previous.text ? (previous.text.endsWith("\n") ? "\n" : "\n\n") : "";
             const output = previous.text + separator + text;
             // 긴 줄은 앞에서 한 번만 훑고, 200줄을 넘을 때만 뒤에서 표시할 경계를 찾는다.
             const end = output.length - (output.endsWith("\n") ? 1 : 0);
-            let cut = Math.max(0, output.length - 262144);
+            let cut = activityTailStart(output, 262144);
             let cursor = cut;
             let breaks = 0;
             while (breaks < 200) {
@@ -582,13 +775,29 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
               for (let line = 0; line < 200; line++) boundary = output.lastIndexOf("\n", boundary - 1);
               cut = boundary + 1;
             }
-            const latest = { text: output.slice(cut), truncated: previous.truncated || gap || cut > 0 };
-            // 문제를 탐색하거나 앞줄이 잘리면 읽던 화면을 보관하고 새 기록은 별도로 받는다.
-            const hold = !current.following && (current.issue !== null || cut > 0 || current.visible !== previous);
+            // 생략 안내 뒤의 개행은 실제 줄 경계가 아니다. 고정 화면의 위치는 바꾸지 않는다.
+            let gapStarts = previous.gapStarts;
+            if (gap || (cut && gapStarts.size)) {
+              gapStarts = new Set<number>();
+              for (const start of previous.gapStarts) if (start >= cut) gapStarts.add(start - cut);
+              const pageStart = previous.text.length + separator.length;
+              if (gap && pageStart >= cut) gapStarts.add(pageStart - cut);
+            }
+            const latest = {
+              text: output.slice(cut), truncated: previous.truncated || gap || cut > 0, start: previous.start + cut,
+              partialFirstLine: cut > 0 ? output[cut - 1] !== "\n" : previous.partialFirstLine, gapStarts,
+            };
+            // 직접 고정한 화면은 검색·필터를 바꾸거나 문제 선택이 풀려도 같은 기록을 유지한다.
+            const hold = current.mode === "pinned" || (current.mode === "reading" &&
+              (current.issue !== null || cut > 0 || current.visible !== previous));
             return { ...current, latest, visible: hold ? current.visible : latest };
           });
           const advanced = page.next_offset !== offset;
           nextOffset.current = page.next_offset;
+          // 본문까지 읽은 페이지에 대해서만 연속 실패 횟수를 초기화한다.
+          cycle.page = null;
+          cycle.retries = 0;
+          cycle.retryAt = 0;
           if (page.complete) {
             setComplete(true);
             stopPolling();
@@ -596,17 +805,39 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
           }
           if (!advanced || !page.body_ref) break;
         }
-        setError(null);
-        setLoaded(true);
+        setReadStatus("ready");
         if (!stopped && !document.hidden) timer = setTimeout(poll, 1000);
       } catch (cause) {
-        if (!stopped) {
-          stopPolling();
+        // 실패한 요청은 보관하지 않는다. 다음 조회는 본문까지 반영한 마지막 위치부터 시작한다.
+        cycle.page = null;
+        // 다른 탭에서 도착한 실패도 보존하되, 새 화면이 인계한 요청은 한 번만 처리한다.
+        if (readCycle.current === cycle && canRead()) {
+          if (cause instanceof RpcClientError && cause.retryable && cycle.retries < 2 &&
+            (cause.code === "BUSY" || cause.code === "DAEMON_UNAVAILABLE" || cause.code === "STORAGE_UNAVAILABLE")) {
+            const delay = syncRetryDelayMs(cycle.retries++);
+            cycle.retryAt = Date.now() + delay;
+            if (!stopped) {
+              setReadStatus(retryStatus());
+              if (!document.hidden) timer = setTimeout(poll, delay);
+            }
+            return;
+          }
           // 활동 조회에서 거부된 위치만 초기화한다. 본문 읽기 실패는 같은 위치에서 재시도한다.
           const invalidOffset = requestingPage && nextOffset.current !== null && nextOffset.current !== "0"
             && cause instanceof RpcClientError && cause.code === "INVALID_ARGUMENT";
           if (invalidOffset) nextOffset.current = null;
-          setError(invalidOffset ? "missions.detail.activityOffsetError" : "missions.detail.activityError");
+          const failure: ActivityReadFailure = {
+            stage: invalidOffset ? "offset" : requestingPage ? "page" : "body",
+            code: cause instanceof RpcClientError ? cause.code : null,
+            retries: cycle.retries,
+          };
+          // 페이지 조회가 오류 코드 없이 실패하면 탭 복귀 시 같은 위치를 다시 확인한다.
+          // 본문 오류와 서버 오류, 자동 재시도 실패는 수동 갱신 또는 재연결까지 유지한다.
+          if (failure.stage !== "page" || failure.code !== null || failure.retries > 0) cycle.failure = failure;
+          if (!stopped) {
+            stopPolling();
+            setReadStatus(failure);
+          }
         }
       } finally {
         reading = false;
@@ -615,25 +846,26 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
     document.addEventListener("visibilitychange", poll);
     void poll();
     return stopPolling;
-  }, [props.active, props.missionId, props.runId, refreshKey, reconnects, complete]);
+  }, [props.active, props.missionId, props.runId, refreshKey, clientVersion, disconnected, reconnects, complete]);
 
-  // 앞뒤 기록을 펼치거나 접어도 읽던 첫 일치 항목을 같은 높이에 둔다.
+  // 앞뒤 기록을 바꿀 때 화면에 보이는 선택 항목을, 없으면 첫 일치 항목을 같은 높이에 둔다.
   const toggleContext = () => {
     if (!rows[filter].length) return;
     const log = logRef.current;
     if (log && !following) {
-      const { top, bottom } = log.getBoundingClientRect();
-      const matches = log.querySelectorAll<HTMLElement>("[data-activity-match]");
-      for (let index = 0; index < matches.length; index++) {
-        const rect = matches[index].getBoundingClientRect();
-        if (rect.top >= bottom) break;
-        if (rect.bottom <= top) continue;
-        contextAnchor.current = { index, top: rect.top - top };
-        break;
-      }
+      const selectedIndex = currentIssue ? rows[filter].indexOf(currentIssue) : -1;
+      contextAnchor.current = activityContextAnchor(log, selectedIndex, expanded);
     }
     setShowContext(value => !value);
   };
+
+  // 필터·검색·번역 변경으로 사라진 선택은 복원하지 않는다.
+  useLayoutEffect(() => {
+    positionIssue.current = !!currentIssue;
+    if (activity.issue && !currentIssue) {
+      setActivity(current => current.issue === activity.issue ? { ...current, issue: null } : current);
+    }
+  }, [activity.issue, currentIssue, filter, needle]);
 
   // 다른 상세 탭에서 돌아올 때도 읽던 위치 또는 최신 출력을 복원한다.
   useLayoutEffect(() => {
@@ -641,7 +873,9 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
     const anchor = contextAnchor.current;
     contextAnchor.current = null;
     if (!props.active || !log) return;
-    if (activity.issue) {
+    // 탐색할 때만 문제로 이동한다. 탭 복귀 시에는 이후 사용자가 스크롤한 위치를 우선한다.
+    if (positionIssue.current) {
+      positionIssue.current = false;
       const label = log.querySelector<HTMLElement>("[data-current-issue] strong");
       if (label) {
         log.scrollTop += label.getBoundingClientRect().top - log.getBoundingClientRect().top - log.clientHeight / 3;
@@ -658,31 +892,49 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
       }
     }
     log.scrollTop = following ? log.scrollHeight : (readingTop.current[view] ?? 0);
-  }, [props.active, visible, following, view, activity.issue]);
+    // 창 크기가 바뀌면 브라우저가 복원 위치를 실제 스크롤 범위로 제한할 수 있다.
+    if (!following) readingTop.current[view] = log.scrollTop;
+  }, [props.active, visible, following, view, needle, activity.issue, currentIssue]);
 
   // 표시 범위나 자동 추적 상태가 바뀌어 사라진 버튼의 초점만 복원한다.
   useLayoutEffect(() => {
     if (!focusedAction.current || focusedAction.current.isConnected) return;
     focusedAction.current = null;
-    if (document.activeElement === document.body) {
-      (latestButton.current ?? logRef.current)?.focus({ preventScroll: true });
+    if (props.active && document.activeElement === document.body) {
+      const latest = latestButton.current;
+      const target = latest && !latest.matches(":disabled") ? latest : logRef.current;
+      if (target) target.focus({ preventScroll: true });
+      else props.focusActivity();
     }
-  }, [props.active, following, latestProblems, filter, issues.length, hasEvents]);
+  }, [props.active, props.focusActivity, mode, complete, disconnected, readStatus, latestProblems, filter, issues.length, hasEvents]);
+
+  const pinOutput = () => {
+    const log = logRef.current;
+    if (!log) return;
+    readingTop.current[view] = log.scrollTop;
+    setActivity(current => ({ ...current, mode: "pinned" }));
+    log.focus({ preventScroll: true });
+  };
 
   const setFollowing = (follow: boolean) => {
     if (follow) readingTop.current = {};
     setActivity(current => ({
-      ...current, following: follow, visible: follow ? current.latest : current.visible, issue: null,
+      ...current, mode: follow ? "following" : "reading", visible: follow ? current.latest : current.visible, issue: null,
     }));
   };
 
   const onScroll = () => {
     const log = logRef.current;
     if (!log) return;
-    // 필터 전환이나 문제 탐색으로 프로그램이 스크롤한 경우 자동 추적을 다시 켜지 않는다.
-    if (!following && (log.scrollHeight <= log.clientHeight || log.scrollTop === readingTop.current[view])) return;
-    readingTop.current[view] = log.scrollTop;
-    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
+    const previous = readingTop.current[view] ?? 0;
+    const top = log.scrollTop;
+    const bottom = log.scrollHeight - log.clientHeight;
+    if (bottom <= 0) return;
+    readingTop.current[view] = top;
+    // 문제 이동·위치 복원이나 위로 읽는 동작으로 추적을 재개하지 않는다.
+    if (pinned || (!following && top <= previous)) return;
+    // scrollTop의 소수점 반올림 오차만 허용한다.
+    const atBottom = bottom - top <= 1;
     if (atBottom !== following) setFollowing(atBottom);
   };
 
@@ -692,12 +944,43 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
     logRef.current?.focus({ preventScroll: true });
   };
 
+  const openLatestProblems = () => {
+    if (!pinned) return jumpToLatest("problems");
+    const markerEnd = matchingIssues[firstNewIssue]?.markerEnd;
+    if (markerEnd === undefined) return;
+    readingTop.current = {};
+    setSelected("problems");
+    // 버튼에 표시한 범위에서 첫 새 문제를 선택한다. 그사이 받은 출력은 계속 보류한다.
+    setActivity(current => ({
+      ...current, visible: activity.latest, mode: "reading", issue: { markerEnd },
+    }));
+    logRef.current?.focus({ preventScroll: true });
+  };
+
+  const changeQuery = (value: string) => {
+    const term = foldMissionSearch(value.trim());
+    if (needle !== term) {
+      for (const key of Object.keys(readingTop.current)) {
+        if (key.startsWith("search:")) delete readingTop.current[key];
+      }
+    }
+    setQuery(value);
+  };
+
+  const clearQuery = () => {
+    changeQuery("");
+    searchRef.current?.focus();
+  };
+
   const moveIssue = (step: -1 | 1) => {
     if (!issues.length) return;
     setActivity(current => {
-      const from = current.issue?.index ?? (step === 1 ? -1 : 0);
+      const selectedIndex = issueIndex(issues, current.issue);
+      const from = selectedIndex < 0 && step === -1 ? 0 : selectedIndex;
       const index = (from + step + issues.length) % issues.length;
-      return { ...current, following: false, issue: { index } };
+      const markerEnd = issues[index].markerEnd;
+      if (markerEnd === undefined) return current;
+      return { ...current, mode: current.mode === "pinned" ? "pinned" : "reading", issue: { markerEnd } };
     });
   };
 
@@ -705,18 +988,31 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
   if (props.runId === null) {
     return <p className="muted" data-testid="activity-empty">{t("missions.detail.activityNoRun")}</p>;
   }
-  const requestNotice = error ? (
+  const requestNotice = disconnected && !complete ? (
+    <p className="muted" role="status" data-testid="activity-offline">{t("missions.detail.activityOffline")}</p>
+  ) : readStatus === "retrying" || readStatus === "finalRetrying" ? (
+    <p className="muted" role="status" data-testid="activity-retrying">
+      {t(readStatus === "finalRetrying" ? "missions.fleet.activityFinalRetry" : "missions.fleet.activityRetry")}
+    </p>
+  ) : typeof readStatus === "object" ? (
     <div>
-      <p className="mission-area-error" role="alert">{t(error)}</p>
-      <button type="button" onClick={() => {
-        props.onRetry();
-        setRefreshKey((k) => k + 1);
-      }}>
+      <p className="mission-area-error" role="alert" id={logId + "-read-error"}>
+        {activityReadMessage(t, readStatus)}
+      </p>
+      <button type="button" aria-describedby={logId + "-read-error"}
+        onFocus={event => { focusedAction.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedAction.current = null; }}
+        onClick={() => {
+          props.focusActivity();
+          setRefreshKey((k) => k + 1);
+        }}>
         {t("missions.detail.activityRefresh")}
       </button>
     </div>
-  ) : !loaded ? (
-    <p className="muted" role="status" data-testid="activity-loading">{t("missions.detail.activityLoading")}</p>
+  ) : readStatus === "loading" || readStatus === "finalLoading" ? (
+    <p className="muted" role="status" data-testid="activity-loading">
+      {t(readStatus === "finalLoading" ? "missions.fleet.activityFinalLoading" : "missions.detail.activityLoading")}
+    </p>
   ) : null;
   const truncatedNotice = visible.truncated ? (
     <p className="muted" role="note" data-testid="activity-truncated">{t("missions.detail.activityTruncated")}</p>
@@ -730,75 +1026,109 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
       </p>
     </>
   );
-  const problemAction = latestProblems > 0 ? t("missions.detail.activityLatestProblems", { count: latestProblems }) : null;
+  const problemLabel = pinned
+    ? (searching ? "missions.detail.activityNewMatchingProblems" : "missions.detail.activityNewProblems")
+    : (searching ? "missions.detail.activityMatchingProblems" : "missions.detail.activityLatestProblems");
+  const problemAction = latestProblems > 0 ? t(problemLabel, { count: latestProblems }) : null;
+  const status = held
+    ? t(complete ? "missions.detail.activityHeldFinished" : "missions.detail.activityHeld")
+    : t(complete ? "missions.detail.activityFinished" : pinned ? "missions.detail.activityPinned" : "missions.detail.activityUpdating");
   return (
     <div className="mission-activity" onKeyDown={event => {
-      if (!issues.length || event.key !== "F8" || event.defaultPrevented || event.ctrlKey || event.altKey ||
+      if (event.defaultPrevented || event.ctrlKey || event.altKey ||
         event.metaKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      if (event.key === "Escape" && (query || event.repeat)) {
+        event.preventDefault();
+        if (!event.repeat) clearQuery();
+        return;
+      }
+      if (event.key === "Enter" && event.target === searchRef.current) {
+        event.preventDefault();
+        if (rows[filter].length && !event.repeat) logRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      if (event.key === "End" && !event.shiftKey && !following && event.target === logRef.current) {
+        event.preventDefault();
+        if (!event.repeat) jumpToLatest(filter);
+        return;
+      }
+      if (!issues.length || event.key !== "F8") return;
       event.preventDefault();
       if (!event.repeat) moveIssue(event.shiftKey ? -1 : 1);
     }}>
       {truncatedNotice}
-      {(hasEvents || selected !== null) && (
-        <div className="mission-activity-filters" role="group" aria-label={t("missions.activity.filters")}
-          onFocus={event => { focusedAction.current = event.target; }}
-          onBlur={event => { if (event.relatedTarget) focusedAction.current = null; }}>
-          {activityFilters.map(key => (
-            <button key={key} type="button" data-activity-filter={key} aria-pressed={filter === key}
-              aria-controls={logId} onClick={() => {
-                if (key !== filter && activity.issue) setActivity(current => ({ ...current, issue: null }));
-                setSelected(key);
-              }}>
-              {t("missions.activity.filter." + key)}
-              {key !== "all" && <span className={key === "problems" && rows[key].length ? "is-problem" : undefined}> {rows[key].length}</span>}
-            </button>
-          ))}
-          {issues.length > 0 && <span className="mission-activity-issues">
-            <button type="button" aria-controls={logId} aria-keyshortcuts="Shift+F8"
-              aria-label={t("missions.activity.previousIssue")} title={t("missions.activity.previousIssue") + " (Shift+F8)"}
-              onClick={() => moveIssue(-1)}>↑</button>
-            <span role="status" aria-atomic="true">
-              {activity.issue && currentIssue ? <>
-                {activity.issue.index + 1}/{issues.length}
-                <span className="mission-sr-only"> {currentIssue.label}{currentIssue.text}</span>
-              </> : t("missions.activity.filter.problems")}
-            </span>
-            <button type="button" aria-controls={logId} aria-keyshortcuts="F8"
-              aria-label={t("missions.activity.nextIssue")} title={t("missions.activity.nextIssue") + " (F8)"}
-              onClick={() => moveIssue(1)}>↓</button>
-          </span>}
-          {filter !== "all" && <button type="button" data-activity-context aria-pressed={showContext}
-            aria-disabled={!rows[filter].length} aria-controls={logId} onClick={toggleContext}>
-            {t("missions.activity.context")}
-          </button>}
+      <div className="mission-activity-filters" role="group" aria-label={t("missions.activity.filters")}
+        onFocus={event => { focusedAction.current = event.target; }}
+        onBlur={event => { if (event.relatedTarget) focusedAction.current = null; }}>
+        <div className="mission-activity-search">
+          <input ref={searchRef} type="search" value={query} autoComplete="off" spellCheck={false}
+            aria-label={t("missions.activity.find")} placeholder={t("missions.activity.find")}
+            aria-controls={logId} onChange={event => changeQuery(event.currentTarget.value)} />
+          <span aria-live="polite" aria-atomic="true">
+            {searching && t("missions.activity.matches", { count: rows[filter].length })}
+          </span>
+          {query && <button type="button" aria-label={t("missions.groups.clearSearch")} aria-controls={logId}
+            onClick={clearQuery}>×</button>}
         </div>
-      )}
+        {(hasEvents || selected !== null) && activityFilters.map(key => (
+          <button key={key} type="button" data-activity-filter={key} aria-pressed={filter === key}
+            aria-controls={logId} onClick={() => setSelected(key)}>
+            {t("missions.activity.filter." + key)}
+            {key !== "all" && <span className={key === "problems" && rows[key].length ? "is-problem" : undefined}> {rows[key].length}</span>}
+          </button>
+        ))}
+        {issues.length > 0 && <span className="mission-activity-issues">
+          <button type="button" aria-controls={logId} aria-keyshortcuts="Shift+F8"
+            aria-label={t("missions.activity.previousIssue")} title={t("missions.activity.previousIssue") + " (Shift+F8)"}
+            onClick={() => moveIssue(-1)}>↑</button>
+          <span role="status" aria-atomic="true">
+            {currentIssue ? <>
+              {currentIndex + 1}/{issues.length}
+              <span className="mission-sr-only"> {currentIssue.label}{currentIssue.text}</span>
+            </> : t("missions.activity.filter.problems")}
+          </span>
+          <button type="button" aria-controls={logId} aria-keyshortcuts="F8"
+            aria-label={t("missions.activity.nextIssue")} title={t("missions.activity.nextIssue") + " (F8)"}
+            onClick={() => moveIssue(1)}>↓</button>
+        </span>}
+        {!complete && !pinned && <button type="button" data-testid="activity-pin" aria-controls={logId}
+          title={t("missions.detail.activityPinHint")} onClick={pinOutput}>
+          {t("missions.detail.activityPin")}
+        </button>}
+        {narrowed && <button type="button" data-activity-context aria-pressed={showContext}
+          aria-disabled={!rows[filter].length} aria-controls={logId} onClick={toggleContext}>
+          {t("missions.activity.context")}
+        </button>}
+      </div>
       <pre id={logId} ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}
         role="log" aria-label={filter === "all" ? t("missions.detail.tab.activity")
           : t("missions.detail.tab.activity") + " · " + t("missions.activity.filter." + filter)}
-        aria-live={following ? "polite" : "off"} aria-atomic="false">
+        aria-live={following && !searching ? "polite" : "off"} aria-atomic="false">
         {display}
       </pre>
       {!following && (
         <div className="mission-activity-actions"
           onFocus={event => { focusedAction.current = event.target; }}
           onBlur={event => { if (event.relatedTarget) focusedAction.current = null; }}>
-          <button type="button" ref={latestButton} aria-controls={logId}
+          <button type="button" ref={latestButton} aria-controls={logId} aria-keyshortcuts="End"
+            title={t(pinned ? "missions.detail.activityUnpin" : "missions.detail.activityLatest") + " (End)"}
             onClick={() => jumpToLatest(filter)} data-testid="activity-latest">
-            {filter === "problems" && problemAction ? problemAction
+            {pinned ? t("missions.detail.activityUnpin")
+              : filter === "problems" && problemAction ? problemAction
               : t(held ? "missions.detail.activityNewOutput" : "missions.detail.activityLatest")}
           </button>
-          {problemAction && filter !== "problems" && (
+          {problemAction && (pinned || filter !== "problems") && (
             <button type="button" className="is-problem" aria-controls={logId}
-              onClick={() => jumpToLatest("problems")} data-testid="activity-latest-problems">
+              onClick={openLatestProblems} data-testid="activity-latest-problems">
               {problemAction}
             </button>
           )}
         </div>
       )}
       {requestNotice ?? (
-        <span className="muted" role="status" data-testid="activity-status">
-          {t(complete ? "missions.detail.activityFinished" : "missions.detail.activityUpdating")}
+        <span className="muted" role="status" aria-atomic="true" data-testid="activity-status">
+          {status}
+          {pinned && problemAction && <span className="mission-sr-only"> {problemAction}</span>}
         </span>
       )}
     </div>
@@ -1001,8 +1331,9 @@ function useTaskControls(mission: Mission, task: Task, primaryRun: Run | null): 
     ?? (integrationConflict ? { key: "missions.detail.disabled.integrationConflict" } : null)
     ?? (task.state === "cancelled" && !cancelledInPhase ? laterPhase : null);
 
-  const reassignVisible = !isDeterministicIntegration(task) || canAssignIntegrator;
-  const quiet = task.state === "succeeded" || task.state === "superseded";
+  const waitingForReply = task.state === "awaiting_input" && (!task.active_run_id || primaryRun?.state === "succeeded");
+  const reassignVisible = !waitingForReply && (!isDeterministicIntegration(task) || canAssignIntegrator);
+  const quiet = task.state === "succeeded" || task.state === "superseded" || waitingForReply;
   const reassignReason: DisabledReason | null = task.kind === "verify" ? { key: "missions.detail.disabled.verify" }
     : liveReason ?? missionReason
     ?? (!canReassignWithoutRetry && task.state !== "failed" && !cancelledInPhase

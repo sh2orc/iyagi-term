@@ -1450,6 +1450,32 @@ describe("SessionPipeline 키보드 입력과 재생 중 typeahead", () => {
 });
 
 describe("SessionPipeline live 파싱 표시", () => {
+  it("마지막 화면이 있는 live 세션만 쓰기 도중 일시적인 갱신 상태를 보고한다", async () => {
+    let finish!: () => void;
+    const terminal = fakeTerminal();
+    terminal.write = (_data, callback) => { finish = () => callback?.(); };
+    const pipeline = new SessionPipeline({
+      client: fakeClient("e1", 1, 1), sessionId: "s1", viewId: "v1", terminal, uuid: () => "u",
+    });
+    try {
+      await pipeline.attach();
+      pipeline.handleOutput(outputEvent("e1", 1, "replay"));
+      expect(pipeline.liveScreenUpdating).toBe(false);
+      finish();
+      expect(pipeline.snapshotSeq).toBe(1);
+      pipeline.handleOutput(outputEvent("e1", 2, "live"));
+      expect(pipeline.snapshotSeq).toBeNull();
+      expect(pipeline.liveScreenUpdating).toBe(true);
+      finish();
+      expect(pipeline.snapshotSeq).toBe(2);
+      expect(pipeline.liveScreenUpdating).toBe(false);
+      pipeline.handleOutput(outputEvent("e1", 3, "last"));
+      pipeline.markExited();
+      expect(pipeline.liveScreenUpdating).toBe(false);
+      finish();
+    } finally { pipeline.dispose(); }
+  });
+
   it("재생 기록을 쓰는 동안은 live가 아니고, live 기록을 쓰는 동안만 live다 — 쓰기가 끝나면 다시 아니다", async () => {
     const seen: Array<[string, boolean]> = [];
     let pipeline: SessionPipeline | null = null;

@@ -1,31 +1,41 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ControllerContext } from "../controllerContext";
+import { canWrite, ChatStatus, createFleetTalkSession, fleetRecipientKey, FleetTalk, PreviousChats, type DirectRecipient, type FleetTalkSession } from "../../features/missions/FleetTalk";
+import { agentActivityFromStatus, paneAgentLabel } from "../../features/terminal/agentNames";
 import { getMissionClient, subscribeMissionClient } from "../../features/missions/clientAccess";
-import { fleetReturnsToSpaces, openMissionFleet, useMissionEntryState } from "../../features/missions/entryPoints";
+import { taskStage } from "../../features/missions/executionKind";
+import { fleetOfficeReturn, fleetReturnsToSpaces, openMissionFleet, rememberOfficeChat, useMissionEntryState } from "../../features/missions/entryPoints";
+import { fleetChatPosition, newerNote, pendingNotes, rememberNote, selectFleetInboxes, type NoteCursor, type NoteVisit, type NoteStamp } from "../../features/missions/fleetInbox";
+import { FleetChatReturn, FleetNotePreview, type FleetRecipient, type VisibleNoteSender } from "../../features/missions/FleetAgentChat";
 import { blockedReasonLabel, roleLabel, runtimeNames, taskStatusDisplay } from "../../features/missions/labels";
 import { useMissionConnection } from "../../features/missions/missionConnection";
+import { liveRecipient, messageTargetAcceptsInput } from "../../features/missions/messageSubmission";
 import { isFinishedMissionState } from "../../features/missions/missionStatus";
 import { officeAssignment, officeExecution, type OfficeBinding } from "../../features/missions/officeAssignment";
 import { laneFor } from "../../features/missions/orchestrationLanes";
 import { RunDetail } from "../../features/missions/RunDetail";
-import { selectAutoSelectTaskId, selectOpenDecisions, selectPrimaryRun, selectTaskList } from "../../features/missions/selectors";
+import { LIVE_RUN_STATES, matchesTaskInput, selectAutoSelectTaskId, selectOpenDecisions, selectPrimaryRun, selectTaskList, taskDecisions } from "../../features/missions/selectors";
 import { syncMissionFromHint, useMissionStore } from "../../features/missions/store";
-import type { DetailTab } from "../../features/missions/uiStore";
+import { useMissionUiStore, type DetailTab } from "../../features/missions/uiStore";
 import { panePhaseText, type PanePhase } from "../../features/monitor/statusStrings";
 import { useShallow } from "zustand/react/shallow";
 import { numberDuplicateLabels } from "../../features/terminal/numberDuplicateLabels";
 import { sessionLastOutputAt } from "../../features/terminal/activity";
 import { createVisibleTicker } from "../../features/visibleTicker";
 import { Floor } from "./Floor";
-import { MissionBrief } from "./MissionBrief";
+import { MissionBrief, useOfficeNavigation, type StageActivity } from "./MissionBrief";
+import { initialOfficeSelection, OfficeConversation, seatInstruction, type OfficeSelection } from "./OfficeConversation";
 import { useI18n } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { Seat } from "./Desk";
 import "../../features/missions/missions.css";
 import "../../features/missions/missionPage.css";
+import "../../features/missions/fleetAgents.css";
 import "./office.css";
 
 interface Terminal {
   id: string;
+  pane?: PaneMeta;
   title: string;
   cli: string;
   group: string;
@@ -42,11 +52,13 @@ interface Terminal {
 
 export default function AiOffice({ initialMission, terminals }: { initialMission?: string; terminals: Terminal[] }) {
   const { t } = useI18n();
+  const [chat] = useState(createFleetTalkSession);
   const entry = useMissionEntryState();
   const backToSpaces = useWorkbenchStore(fleetReturnsToSpaces);
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient);
   const { status, reconnects } = useMissionConnection();
   const [missionId, setMissionId] = useState(initialMission ?? "");
+  const [selection, setSelection] = useState(() => initialOfficeSelection(initialMission));
   const missions = useMissionStore(s => s.missions);
   const [refresh, setRefresh] = useState(0);
   const [list, setList] = useState<"loading" | "ready" | "error">("loading");
@@ -93,7 +105,10 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
         {t(status === "connected" ? "missions.office.connected" : "missions.office.unconfirmed")}
       </span>}
       <select autoFocus aria-label={t("missions.office.select")} value={missionId}
-        onChange={e => setMissionId(e.target.value)}>
+        onChange={e => {
+          setSelection(initialOfficeSelection(e.target.value));
+          setMissionId(e.target.value);
+        }}>
         <option value="">{t("missions.office.terminals")} ({terminals.length})</option>
         {missionId && !missions[missionId] && <option value={missionId}>{missionId}</option>}
         {options.map(({ id, label }) => <option key={id} value={id}>
@@ -112,8 +127,21 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
       : !client ? <p role="status">{t("missions.sync.noClient")}</p>
       : list === "error" ? <p role="alert">{t("missions.fleet.staleList")}</p>
       : !missionId && !options.length && <p role="status">{t(list === "loading" ? "missions.fleet.loading" : "missions.office.noMissions")}</p>}
-    {!missionId ? <TerminalRoom terminals={terminals} /> : available && (
-      synced ? <MissionRoom key={missionId} missionId={missionId} refresh={refresh} /> : <p role="status">{t("missions.fleet.loading")}</p>
+    {!missionId ? <TerminalRoom terminals={terminals} chat={chat} /> : available && (
+      synced ? <MissionRoom key={missionId} missionId={missionId} refresh={refresh}
+        selection={selection} select={(next, visit) => {
+          setSelection(next);
+          const position = next?.kind === "chat" ? fleetChatPosition(next.taskId, next) : undefined;
+          rememberOfficeChat(missionId, position, visit);
+          const modal = useWorkbenchStore.getState().modal;
+          if (modal?.kind === "ai-office" && modal.fromBoard && modal.missionId === missionId) {
+            const ui = useMissionUiStore.getState();
+            const source = ui.getUi(missionId).officeReturn?.source;
+            ui.patchUi(missionId, {
+              officeReturn: next && next.kind !== "source" ? { taskId: next.taskId, chat: position, source } : undefined,
+            });
+          }
+        }} /> : <p role="status">{t("missions.fleet.loading")}</p>
     )}
   </div>;
 }
@@ -128,10 +156,61 @@ function BackToSeat() {
       ?.querySelector<HTMLElement>('.office-desk[aria-pressed="true"]');
     seat?.focus({ preventScroll: true });
     seat?.scrollIntoView?.({ block: "center", inline: "center" });
-  }}>↑ {t("missions.office.backToSeat")}</button>;
+  }}>↑ {t("missions.office.locateSelectedSeat")}</button>;
 }
 
-function TerminalRoom({ terminals }: { terminals: Terminal[] }) {
+function terminalActivity(row: Terminal) {
+  const pane = row.pane;
+  if (row.phase !== "live" || pane?.reconnecting || !pane?.agent) return null;
+  return agentActivityFromStatus(pane.agent.session_status) ?? pane.mcodeActivity ?? null;
+}
+
+function TerminalInspector({ current, title, chat, children }: {
+  current: Terminal; title: string; chat: FleetTalkSession; children: ReactNode;
+}) {
+  const { t } = useI18n();
+  const controller = useContext(ControllerContext);
+  const [direct, setDirect] = useState<DirectRecipient>();
+  const pane = current.pane;
+  const key = pane && fleetRecipientKey(pane);
+  const channel = key ? chat.peek(key) : undefined;
+  const label = [title, current.hostId, current.group, pane?.agent ? paneAgentLabel(pane) : current.cli].filter(Boolean).join(" · ");
+  const open = () => {
+    if (pane) {
+      const live = useWorkbenchStore.getState().panes[pane.leafId];
+      if (!live || fleetRecipientKey(live) !== key) return;
+    }
+    current.open();
+  };
+  const conversation = direct && channel && pane && direct.key === key;
+  return <section className="office-terminal">
+    <h3 tabIndex={-1}>{title}</h3>
+    {pane && controller && key && (canWrite(pane) || conversation) &&
+      <button type="button" className="office-chat-toggle" aria-expanded={!!conversation}
+        onClick={() => {
+          if (conversation) { setDirect(undefined); return; }
+          if (!canWrite(pane)) return;
+          chat.forAgent(key, label);
+          setDirect({ key, guard: controller.draftInputGuard(pane.viewId) });
+        }}>
+        {t(conversation ? "missions.office.showDetail" : "missions.talk.direct")}
+        {!conversation && channel && <ChatStatus channel={channel} inline />}
+      </button>}
+    {conversation && channel && pane ? <FleetTalk prefix="office-" session={channel} direct={direct}
+      members={[{ pane, label, open, activity: terminalActivity(current) }]} /> : <>
+      <p>{current.group}{current.hostId && ` · ${current.hostId}`}</p>
+      <p>{pane?.agent ? paneAgentLabel(pane) : current.cli} · {panePhaseText(current.phase)}</p>
+      {current.program && <p>{t("terminalOverview.program")} · {current.program}</p>}
+      <p>{current.cwd}</p>
+      <p>{current.activity}</p>
+      {current.error && <p role="alert">{t("terminalOverview.failed")}</p>}
+      <button type="button" onClick={open}>{current.action}</button>
+      {children}
+    </>}
+  </section>;
+}
+
+function TerminalRoom({ terminals, chat }: { terminals: Terminal[]; chat: FleetTalkSession }) {
   const { t } = useI18n();
   const [id, setId] = useState("");
   // Only live sessions can change their output indicator between terminal updates.
@@ -144,32 +223,31 @@ function TerminalRoom({ terminals }: { terminals: Terminal[] }) {
   });
   const labels = numberDuplicateLabels(new Map(terminals.map(row => [row.id, row.title])));
   const current = terminals.find(row => row.id === id) ?? terminals[0];
-  if (!current) return <p role="status">{t("terminalOverview.empty")}</p>;
+  const previous = <PreviousChats session={chat} panes={terminals.map(row => row.pane)} />;
+  if (!current) return <><p role="status">{t("terminalOverview.empty")}</p>{previous}</>;
   return <div className="office-room">
-    <Floor current={current.id} select={setId} seats={terminals.map((row, i) => ({
-      id: row.id, title: labels.get(row.id)!, subtitle: row.cli, output: recent[i] === "1",
-      context: [row.group, row.hostId, row.cwd, row.program].filter(Boolean).join(" · "),
-      status: recent[i] === "1" ? t("missions.office.output") : panePhaseText(row.phase),
-      tone: row.phase === "failed" ? "attention" : row.phase === "live" ? "live"
-        : row.phase === "starting" || row.phase === "replaying" ? "waiting" : "offline",
-    }))} />
-    <section className="office-terminal">
-      <h3 tabIndex={-1}>{labels.get(current.id)}</h3>
-      <p>{current.group}{current.hostId && ` · ${current.hostId}`}</p>
-      <p>{current.cli} · {panePhaseText(current.phase)}</p>
-      {current.program && <p>{t("terminalOverview.program")} · {current.program}</p>}
-      <p>{current.cwd}</p>
-      <p>{current.activity}</p>
-      {current.error && <p role="alert">{t("terminalOverview.failed")}</p>}
-      <button type="button" onClick={current.open}>{current.action}</button>
-    </section>
+    <Floor current={current.id} select={setId} seats={terminals.map((row, i): Seat => {
+      const activity = terminalActivity(row);
+      return {
+        id: row.id, title: labels.get(row.id)!, subtitle: row.pane?.agent ? paneAgentLabel(row.pane) ?? row.cli : row.cli,
+        output: recent[i] === "1", typing: activity === "working",
+        context: [row.group, row.hostId, row.cwd, row.program].filter(Boolean).join(" · "),
+        status: activity ? t(`missions.agents.${activity}`)
+          : recent[i] === "1" ? t("missions.office.output") : panePhaseText(row.phase),
+        tone: row.phase === "failed" || activity === "waiting" ? "attention" : row.phase === "live" ? "live"
+          : row.phase === "starting" || row.phase === "replaying" ? "waiting" : "offline",
+      };
+    })} />
+    <TerminalInspector key={current.pane ? fleetRecipientKey(current.pane) : current.id}
+      current={current} title={labels.get(current.id)!} chat={chat}>{previous}</TerminalInspector>
     <BackToSeat />
   </div>;
 }
 
-function MissionRoom({ missionId, refresh }: { missionId: string; refresh: number }) {
+function MissionRoom({ missionId, refresh, selection, select: changeSelection }: {
+  missionId: string; refresh: number; selection: OfficeSelection; select: (next: OfficeSelection, visit?: NoteVisit) => void;
+}) {
   const { t } = useI18n();
-  const [selected, setSelected] = useState("");
   const [tab, setTab] = useState<DetailTab>("activity");
   const mission = useMissionStore(s => s.missions[missionId]);
   const sync = useMissionStore(s => s.sync[missionId]);
@@ -198,8 +276,65 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
     return () => { active = false; unsubscribe(); };
   }, [missionId, watch, sync?.atSeq]);
   const tasks = useMissionStore(s => selectTaskList(s, missionId));
+  const byId = useMemo(() => new Map(tasks.map(item => [item.id, item])), [tasks]);
   const active = useMissionStore(s => selectAutoSelectTaskId(s, missionId));
   const decisions = useMissionStore(useShallow(s => selectOpenDecisions(s, missionId)));
+  const inboxes = useMissionStore(s => selectFleetInboxes(s, missionId));
+  // 같은 관제에서 연 방만 이어간다. 다른 작업이나 같은 할 일의 새 실행은 별도 메모함이다.
+  const [visit] = useState(() => {
+    const origin = fleetOfficeReturn(useWorkbenchStore.getState());
+    const inspector = origin?.dashboardPosition?.inspector;
+    if (origin?.inspectedId === missionId && inspector?.missionId === missionId) return inspector.notes;
+  });
+  const [bookmarks, setBookmarks] = useState<NoteVisit["bookmarks"]>(() => {
+    const saved = visit?.bookmarks ?? new Map();
+    if (selection?.kind !== "chat" || !selection.noteCursor) return saved;
+    return rememberNote(saved, selection.runId, selection.noteCursor, useMissionStore.getState().messages[selection.noteCursor.latest]);
+  });
+  const [initialNotes, setInitialNotes] = useState(visit?.initial);
+  useEffect(() => {
+    if (initialNotes || !sync?.hasSnapshot || sync.error) return;
+    const latest = new Map<string, NoteStamp>();
+    for (const item of tasks) {
+      const first = inboxes.get(item.id)?.peers[0];
+      if (item.active_run_id && first) latest.set(item.active_run_id, { id: first.id, created_at: first.created_at });
+    }
+    setInitialNotes(latest);
+  }, [initialNotes, sync?.hasSnapshot, sync?.error, tasks, inboxes]);
+  // 미리보기에서 이동한 메모 위치만 관제에 반영한다. 기존 대화와 로그 선택은 그대로 둔다.
+  useEffect(() => {
+    if (!initialNotes) return;
+    const origin = fleetOfficeReturn(useWorkbenchStore.getState());
+    if (origin?.inspectedId !== missionId) return;
+    const inspector = origin.dashboardPosition?.inspector;
+    if (inspector?.missionId === missionId && inspector.notes?.bookmarks === bookmarks) return;
+    rememberOfficeChat(missionId, inspector?.missionId === missionId ? inspector.chat : undefined,
+      { initial: initialNotes, bookmarks });
+  }, [missionId, initialNotes, bookmarks]);
+  const noteJump = useRef(0);
+  const [noteSender, setNoteSender] = useState<VisibleNoteSender | null>(null);
+  const room = useRef<HTMLDivElement>(null);
+  const showOutput = useMissionUiStore(s => s.showFleetOutput);
+  const [preview, setPreview] = useState<(FleetRecipient & { arrival: NoteCursor }) | null>(null);
+  const [previewSender, setPreviewSender] = useState<VisibleNoteSender | null>(null);
+  const select = (next: OfficeSelection) => {
+    if (next?.kind !== "chat" || selection?.kind !== "chat" || next.runId !== selection.runId) setPreview(null);
+    let updated = bookmarks;
+    if (next?.kind === "chat") {
+      const cursor = next.noteCursor;
+      if (cursor) {
+        const returning = selection?.kind === "chat" && selection.returnNote?.runId === next.runId;
+        const runId = next.runId;
+        const message = useMissionStore.getState().messages[cursor.latest];
+        updated = rememberNote(bookmarks, runId, cursor, message, returning);
+        // 메모 미리보기와 대화가 한 번에 갱신되면 양쪽의 읽던 위치를 합친다.
+        setBookmarks(previous => previous === bookmarks ? updated : rememberNote(previous, runId, cursor, message, returning));
+      }
+      const saved = updated.get(next.runId);
+      if (saved) next = { ...next, noteCursor: saved.cursor };
+    }
+    changeSelection(next, initialNotes && { initial: initialNotes, bookmarks: updated });
+  };
   const runs = useMissionStore(useShallow(s => tasks.map(item => selectPrimaryRun(s, item))));
   // The assignment can change while the number of pending tasks stays the same.
   const catalogKey = JSON.stringify([...new Set(tasks.flatMap((item, i) =>
@@ -224,24 +359,57 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
     });
     return () => { current = false; };
   }, [catalogKey, refresh, retryCatalog]);
-  const pinned = tasks.find(item => item.id === selected);
-  useEffect(() => {
-    if (selected && !pinned) setSelected("");
-  }, [selected, pinned]);
+  // 로그 출처는 실행 ID로만 찾는다. 대화는 같은 할 일이어도 재시도한 실행으로 넘기지 않는다.
+  const pinned = selection?.kind === "source" ? tasks.find((item, i) => {
+    const run = runs[i];
+    return item.active_run_id === selection.runId && run?.id === selection.runId && run.task_id === item.id &&
+      run.mission_id === missionId && LIVE_RUN_STATES.includes(run.state);
+  }) : tasks.find(item => item.id === selection?.taskId);
+  const selectedRun = pinned && runs[tasks.indexOf(pinned)];
+  const activeChat = mission && selection?.kind === "chat" && pinned && selectedRun?.id === selection.runId &&
+    liveRecipient(mission, pinned, selectedRun) ? selection : undefined;
+  const savedCursor = activeChat && !activeChat.noteCursor && bookmarks.get(activeChat.runId)?.cursor;
+  const chat = activeChat && savedCursor ? { ...activeChat, noteCursor: savedCursor } : activeChat;
+  const navigation = useOfficeNavigation(mission, pinned?.id, chat);
   if (sync?.error || (sync?.dirty && !sync.loading)) return <p role="alert">{t("missions.fleet.error")}</p>;
   if (!mission || !sync?.hasSnapshot) return <p role="status">{t("missions.fleet.loading")}</p>;
 
-  const pending = new Set(decisions.flatMap(d => d.affected_task_ids));
+  const pending = taskDecisions(byId, decisions);
   const blocking = new Set(decisions.filter(d => d.blocking).flatMap(d => d.affected_task_ids));
   const labels = numberDuplicateLabels(new Map(tasks.map(item => [item.id, item.title])));
-  const brief = <MissionBrief mission={mission} decisions={decisions} labels={labels} />;
-  if (!tasks.length) return <>{brief}<p role="status">{t("missions.team.empty")}</p></>;
+  const awaitingAnswer = selection?.kind === "chat" && pinned?.state === "awaiting_input" && !pinned.active_run_id &&
+    selectedRun?.id === selection.runId && selectedRun.state === "succeeded" && selectedRun.attempt === pinned.attempt_count &&
+    decisions.some(d => d.requesting_run_id === selectedRun.id && matchesTaskInput(pinned, d));
+  const activity: StageActivity = new Map();
   const completed = new Set(tasks.filter(item => item.state === "succeeded").map(item => item.id));
   const seats = tasks.map((item, i): Seat => {
     const { run, binding, model, labelKey } = officeAssignment(item, runs[i], item.binding_id ? models?.get(item.binding_id) : undefined);
     const execution = officeExecution(mission.state, item, run);
-    const running = execution?.lane === "running" && !blocking.has(item.id);
-    const request = pending.has(item.id);
+    const request = pending.get(item.id);
+    const approval = request?.kind === "approval";
+    const needsInput = request && matchesTaskInput(item, request);
+    const inbox = inboxes.get(item.id);
+    const canChat = run && liveRecipient(mission, item, run);
+    const showInstruction = inbox && (item.active_run_id
+      ? canChat
+      : inbox.queued > 0 && messageTargetAcceptsInput(mission, item));
+    let notes: Seat["notes"];
+    if (canChat && inbox?.peers.length) {
+      const count = inbox.peers.length;
+      const pending = initialNotes ? pendingNotes(inbox.peers, bookmarks.get(run.id), initialNotes.get(run.id)) : 0;
+      const label = t("missions.talk.received", { count }) +
+        (pending ? " · " + t("missions.talk.newPeers", { count: pending }) : "");
+      notes = { runId: run.id, count, pending, label };
+    }
+    const running = execution?.lane === "running" && !blocking.has(item.id) && !needsInput;
+    const waiting = needsInput || item.state === "awaiting_input" || execution?.labelKey === "missions.taskStatus.awaitingInput";
+    if ((running || waiting) && item.state !== "superseded") {
+      const stage = taskStage(item);
+      const counts = activity.get(stage) ?? { running: 0, waiting: 0 };
+      if (waiting) counts.waiting++;
+      else counts.running++;
+      activity.set(stage, counts);
+    }
     const tone = running ? "running" : request ? "attention" : execution?.lane ?? laneFor(item, false);
     const role = roleLabel(t, item.role);
     const cli = binding ? runtimeNames[binding.runtime] : "";
@@ -255,12 +423,28 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
       id: item.id, title: labels.get(item.id)!, parents: item.depends_on, waitingFor,
       subtitle: modelText ? modelText + " · " + role : role, context, role: item.role ?? undefined,
       identity: binding?.id ?? item.binding_id ?? item.id,
-      status: request && !running ? t("missions.decision.title") : status,
-      reason: request ? (running ? t("missions.office.nonBlocking") : status) : undefined,
+      instruction: showInstruction ? seatInstruction(t, inbox) : undefined, notes,
+      status: approval ? t("missions.banner.kind.approval") : request && !running ? t("missions.decision.title") : status,
+      reason: needsInput ? t("missions.taskStatus.awaitingInput") : request ? (running ? t("missions.office.nonBlocking") : status) : undefined,
       tone, done: item.state === "succeeded",
       typing: running,
     };
   });
+  const addressPeer = (sender: FleetRecipient) => {
+    setPreview(null);
+    setTab("activity");
+    select({ kind: "chat", ...fleetChatPosition(sender.task.id, sender) });
+  };
+  const brief = <>
+    <MissionBrief mission={mission} decisions={decisions} labels={labels} navigation={navigation} byId={byId} activity={activity} />
+    {selection?.kind === "chat" && !chat && <p role="status">
+      {t(awaitingAnswer ? "missions.fleet.returnedQuestion" : "missions.fleet.previousChatEnded")}
+    </p>}
+    {selection?.kind === "chat" && !chat && selection.returnChat &&
+      <FleetChatReturn missionId={missionId} origin={selection.returnChat} onReply={addressPeer} />}
+    {selection?.kind === "source" && !pinned && <p role="status">{t("missions.office.sourceEnded")}</p>}
+  </>;
+  if (!tasks.length) return <>{brief}<p role="status">{t("missions.team.empty")}</p></>;
   // Count immediate dependants once. Long chains may have multiple blockers, so
   // the direct count should not be presented as an estimate of total impact.
   const dependants = new Map<string, number>();
@@ -273,11 +457,72 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
   const running = seats.filter(s => s.tone === "running");
   const followId = running.find(s => s.id === active)?.id ?? running[0]?.id ?? attention[0]?.id ?? active;
   const task = pinned ?? tasks.find(item => item.id === followId) ?? tasks[0];
+  const run = runs[tasks.indexOf(task)];
+  const pin = () => select({ kind: "seat", taskId: task.id });
   const selectTask = (id: string) => {
-    setSelected(id);
+    if (id === task.id && chat) return;
+    select(id ? { kind: "seat", taskId: id } : null);
     // 같은 좌석을 다시 고르면 보고 있던 상세 탭을 유지한다.
     if (id !== task.id) setTab("activity");
   };
+  const noteRecipient = (taskId: string, runId: string, noteId?: string) => {
+    const state = useMissionStore.getState();
+    const live = state.missions[missionId], recipient = state.tasks[taskId], source = state.runs[runId];
+    if (!live || !recipient || !source || !liveRecipient(live, recipient, source)) return;
+    const peers = selectFleetInboxes(state, missionId).get(taskId)?.peers;
+    if (peers?.length && (!noteId || peers.some(note => note.id === noteId))) return recipient;
+  };
+  const openNotes = (taskId: string, runId: string) => {
+    if (!noteRecipient(taskId, runId)) return;
+    setPreview(null);
+    if (taskId !== task.id) setTab("activity");
+    select({ kind: "chat", taskId, runId, focusNotes: ++noteJump.current,
+      returnNote: chat?.runId === runId ? chat.returnNote : undefined,
+      returnChat: chat?.runId === runId ? chat.returnChat : undefined });
+  };
+  // 현재 대화는 자체 메모 탐색을 사용한다. 지도에서는 나머지 좌석의 새 메모만 도착 순으로 연다.
+  let count = 0;
+  let first: { taskId: string; runId: string; name: string; note: NoteStamp } | undefined;
+  for (const seat of seats) {
+    const notes = seat.notes;
+    if (!notes?.pending || notes.runId === chat?.runId) continue;
+    const note = inboxes.get(seat.id)?.peers[notes.pending - 1];
+    if (!note) continue;
+    count += notes.pending;
+    if (!first || newerNote(first.note, note)) first = { taskId: seat.id, runId: notes.runId, name: seat.title, note };
+  }
+  const next = first;
+  const nextNote = next && {
+    id: next.note.id, name: next.name, count,
+    open: () => {
+      const recipient = noteRecipient(next.taskId, next.runId, next.note.id);
+      if (!recipient) return;
+      setPreview({ task: recipient, runId: next.runId, label: next.name.slice(recipient.title.length).trim(),
+        arrival: { id: next.note.id, latest: next.note.id } });
+    },
+  };
+  const notePreview = preview && <FleetNotePreview key={preview.runId} mission={mission} showOutput={showOutput}
+    target={{ ...preview, noteCursor: bookmarks.get(preview.runId)?.cursor }} currentChat={chat}
+    lastSeen={bookmarks.get(preview.runId)?.lastSeen} arrival={preview.arrival} onNoteSender={setPreviewSender}
+    onCursor={cursor => {
+      const message = useMissionStore.getState().messages[cursor.latest];
+      setBookmarks(previous => rememberNote(previous, preview.runId, cursor, message));
+    }}
+    onReply={addressPeer}
+    close={() => {
+      const floor = room.current;
+      (floor?.querySelector<HTMLButtonElement>(".office-next-note") ??
+        floor?.querySelector<HTMLButtonElement>('.office-desk[aria-pressed="true"]'))?.focus();
+      setPreview(null);
+    }} />;
+  const conversation = run && liveRecipient(mission, task, run) ? <OfficeConversation key={run.id}
+    lastSeen={bookmarks.get(run.id)?.lastSeen}
+    inbox={inboxes.get(task.id)} onDecision={navigation.openMission} onNoteSender={setNoteSender}
+    mission={mission} task={task} run={run} chat={chat} label={labels.get(task.id)?.slice(task.title.length).trim()}
+    select={next => {
+      if (next?.kind === "chat" && next.taskId !== task.id) setTab("activity");
+      select(next);
+    }} /> : undefined;
   return <>{brief}
     {catalogFailure === catalogKey && <div className="office-catalog-error" role="alert">
       {t("missions.office.catalogError")}
@@ -287,8 +532,13 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
         setRetryCatalog(n => n + 1);
       }}>{t("missions.common.retry")}</button>
     </div>}
-    <div className="office-room mode-narrow">
-      <Floor mission seats={seats} current={task.id} following={!pinned} select={selectTask} />
+    <div ref={room} className="office-room mode-narrow">
+      <Floor mission seats={seats} current={task.id} following={!pinned} select={selectTask} openNotes={openNotes}
+        nextNote={nextNote} notePreview={notePreview} previewRecipient={preview?.task.id}
+        noteSender={preview ? previewSender : chat ? noteSender : null}
+        conversation={conversation && run ? {
+          runId: run.id, active: !!chat, open: () => select({ kind: "chat", taskId: task.id, runId: run.id }),
+        } : undefined} />
       {attention.length > 0 && <section className="office-attention" aria-label={t("missions.board.attention")}>
         <h3>{t("missions.board.attention")} · {attention.length}</h3>
         <div>
@@ -300,10 +550,12 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
           </button>)}
         </div>
       </section>}
-      <div className="office-inspector" onFocusCapture={() => { if (!pinned) setSelected(task.id); }}
-        onPointerDownCapture={() => { if (!pinned) setSelected(task.id); }}>
+      <div className="office-inspector" onFocusCapture={() => { if (!pinned) pin(); }}
+        onPointerDownCapture={() => { if (!pinned) pin(); }}>
         <RunDetail key={task.id} office officeAssignment={task.binding_id ? models?.get(task.binding_id) : undefined}
-          mission={mission} task={task} detailTab={tab} onDetailTabChange={setTab} />
+          officeConversation={conversation}
+          mission={mission} task={task} detailTab={tab} onDetailTabChange={setTab}
+          onOpenQuestion={chat ? undefined : navigation.openMission} />
       </div>
       <BackToSeat />
     </div>

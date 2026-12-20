@@ -14,6 +14,8 @@ import type { RuntimeKind } from "../../generated/RuntimeKind";
 import type { Run } from "../../generated/Run";
 import type { RunState } from "../../generated/RunState";
 import type { TaskState } from "../../generated/TaskState";
+import type { Task } from "../../generated/Task";
+import { waitsForDependency } from "./orchestrationLanes";
 import type { VerificationStatus } from "../../generated/VerificationStatus";
 import type { InputIntegrity } from "../../generated/InputIntegrity";
 import type { DecisionOption } from "../../generated/DecisionOption";
@@ -79,18 +81,25 @@ export function runCliNames(runs: readonly Run[], liveCount: number): string {
 export interface TaskStatusDisplay {
   /** 할 일 또는 실행 상태의 i18n 키. */
   labelKey: `missions.taskStatus.${Exclude<TaskState, "awaiting_input" | "awaiting_review"> | "awaitingInput" | "awaitingReview" | "starting"}`
-    | "missions.runState.stopping";
+    | "missions.runState.stopping" | "missions.blocked.awaitingDependency";
   /** 색 외 수단용 글리프(아이콘 역할). */
   glyph: string;
 }
 
 /** Task 상태 → 표시(05 §5 표). running은 Run 상태와 조합해 별도 키를 쓴다. */
-export function taskStatusDisplay(state: TaskState, liveRunState: RunState | null): TaskStatusDisplay {
+export function taskStatusDisplay(task: TaskState | Task, liveRunState: RunState | null, approvalPending = false): TaskStatusDisplay {
+  if (typeof task !== "string" && waitsForDependency(task)) {
+    return { labelKey: "missions.blocked.awaitingDependency", glyph: "◷" };
+  }
+  const state = typeof task === "string" ? task : task.state;
   // 중단 요청이 수락되면 실행이 종료되기 전에 할 일부터 cancelled가 된다.
   if ((state === "running" || state === "cancelled") && liveRunState === "stopping") {
     return { labelKey: RUN_STATE_KEYS.stopping, glyph: "◼" };
   }
   if (state === "running" && liveRunState !== null) {
+    if (liveRunState === "awaiting_input" || (liveRunState === "running" && approvalPending)) {
+      return { labelKey: "missions.taskStatus.awaitingInput", glyph: "?" };
+    }
     if (liveRunState === "prepared" || liveRunState === "starting") {
       return { labelKey: "missions.taskStatus.starting", glyph: "◔" };
     }
@@ -249,6 +258,16 @@ const ROLE_KEYS: Record<Role, string> = {
   documenter: "missions.role.documenter",
 };
 
+export function instructionDeliveryKey(mission: Mission, run: Run | null | undefined, questionKind?: string, waiting = false) {
+  if (questionKind) return questionKind === "approval" ? "missions.talk.separateApproval" : "missions.talk.separateAnswer";
+  if (mission.state !== "running") return "missions.team.pausedReady";
+  const steer = run?.binding_snapshot?.capabilities?.steer?.supported;
+  if (steer && run?.dispatch_state === "acknowledged" && (run.state === "running" || run.state === "awaiting_input")) {
+    return "missions.talk.now";
+  }
+  return waiting || steer === false ? "missions.talk.next" : "missions.talk.delivery";
+}
+
 /** 역할 → 사람 문구. null(자동 단계)은 "자동". */
 export function roleLabel(t: LabelTranslate, role: Role | string | null | undefined): string {
   if (role === null || role === undefined) return t("missions.role.automatic");
@@ -290,6 +309,7 @@ export function severityLabel(t: LabelTranslate, severity: FindingSeverity | str
 
 const BLOCKED_KEYS: Record<string, string> = {
   dependency_failed: "missions.blocked.dependencyFailed",
+  awaiting_dependency: "missions.blocked.awaitingDependency",
   outcome_unknown: "missions.blocked.outcomeUnknown",
   outcome_unknown_ended: "missions.blocked.outcomeUnknownEnded",
   recovery_held: "missions.blocked.recoveryHeld",
@@ -359,14 +379,14 @@ const DECISION_OPTION_KEYS: Record<string, string> = {
 };
 
 /** 선택지 id를 알면 사람 문구, 모르면 데몬/모델이 준 label. */
-export function decisionOptionLabel(t: LabelTranslate, option: DecisionOption): string {
-  const key = DECISION_OPTION_KEYS[option.id];
-  return key ? t(key) : option.label;
+export function decisionOptionLabel(t: LabelTranslate, option: DecisionOption, kind?: string | null): string {
+  if (kind === "product" || !Object.hasOwn(DECISION_OPTION_KEYS, option.id)) return option.label;
+  return t(DECISION_OPTION_KEYS[option.id]);
 }
 
 /** 선택지를 누르면 생기는 일(1줄). 모르는 선택지는 일반 문구. */
-export function decisionOptionEffect(t: LabelTranslate, option: DecisionOption): string {
-  return DECISION_OPTION_KEYS[option.id]
+export function decisionOptionEffect(t: LabelTranslate, option: DecisionOption, kind?: string | null): string {
+  return kind !== "product" && Object.hasOwn(DECISION_OPTION_KEYS, option.id)
     ? t(`missions.decision.effect.${option.id}`)
     : t("missions.decision.effect.default");
 }

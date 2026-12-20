@@ -138,6 +138,28 @@ export function selectTaskRuns(state: MissionStoreState, taskId: string): Run[] 
   return historiesByTask(state.runs).get(taskId)?.slice() ?? [];
 }
 
+// Follow only the explicit, like-for-like repair chain. Parallel tasks can share the same
+// role and binding, but their login failures do not explain this worker's question.
+export function selectPriorAuthFailure(state: Pick<MissionStoreState, "runs" | "tasks">, task: Task, asking: Run): Run | null {
+  if (asking.task_id !== task.id || asking.mission_id !== task.mission_id) return null;
+  const histories = historiesByTask(state.runs);
+  const seen = new Set<string>();
+  let source: Task | undefined = task;
+  while (source && !seen.has(source.id)) {
+    seen.add(source.id);
+    const runs = histories.get(source.id) ?? [];
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const run = runs[i];
+      if (run.mission_id !== task.mission_id || (source.id === task.id && run.attempt >= asking.attempt)) continue;
+      if (run.state === "failed" && run.failure_code === "AUTH_REQUIRED") return run;
+    }
+    source = source.replacement_of ? state.tasks[source.replacement_of] : undefined;
+    if (source && (source.mission_id !== task.mission_id || source.state !== "superseded" ||
+      source.kind !== task.kind || source.role !== task.role)) break;
+  }
+  return null;
+}
+
 /** task의 대표 실행: active_run_id 우선, 없으면 최근 attempt. */
 export function selectPrimaryRun(state: Pick<MissionStoreState, "runs">, task: Task): Run | null {
   if (task.active_run_id) {
@@ -148,18 +170,97 @@ export function selectPrimaryRun(state: Pick<MissionStoreState, "runs">, task: T
   return history ? history[history.length - 1] : null;
 }
 
-/** open Decision 목록(생성 순) — 배너·패널이 현재 질문을 고를 때 쓴다. */
-export function selectOpenDecisions(state: MissionStoreState, missionId: string): Decision[] {
-  return Object.values(state.decisions)
-    .filter((decision) => decision.mission_id === missionId && decision.state === "open")
-    .sort((a, b) => (a.created_at !== b.created_at ? (a.created_at < b.created_at ? -1 : 1) : a.id < b.id ? -1 : 1));
+// Only a question returned by the last completed attempt can resume on a new binding.
+export function isReturnedQuestion(decision: Decision, task: Task, run: Run): boolean {
+  return decision.kind === "product" && decision.requesting_run_id === run.id &&
+    decision.affected_task_ids.length === 1 && decision.affected_task_ids[0] === task.id &&
+    task.state === "awaiting_input" && !task.active_run_id && run.state === "succeeded" &&
+    run.task_id === task.id && run.mission_id === task.mission_id && task.mission_id === decision.mission_id &&
+    run.attempt === task.attempt_count;
+}
+
+/** 승인은 요청한 실행에만 유효하다. 질문을 반환하고 종료한 실행은 active_run_id가 비워진다. */
+export function matchesTaskInput(task: Task, decision: Decision): boolean {
+  if (decision.state !== "open" || decision.mission_id !== task.mission_id ||
+    !decision.affected_task_ids.includes(task.id) ||
+    (task.state !== "awaiting_input" && task.state !== "running")) return false;
+  const sameRun = !!task.active_run_id && task.active_run_id === decision.requesting_run_id;
+  if (decision.kind === "approval") return sameRun;
+  return decision.kind === "product" && (sameRun ||
+    (task.state === "awaiting_input" && (!task.active_run_id || !decision.requesting_run_id)));
+}
+
+/** 실행별 승인은 재배정 후 다른 실행의 조작으로 연결하지 않는다. */
+export function isCurrentRequest(decision: Decision, lookup: (id: string) => Task | undefined): boolean {
+  if (decision.kind !== "approval" || !decision.affected_task_ids.length) return true;
+  return decision.affected_task_ids.some(id => {
+    const task = lookup(id);
+    return task && matchesTaskInput(task, decision);
+  });
+}
+
+function taskDecisionPriority(task: Task, item: Decision) {
+  return item.blocking ? 0 : matchesTaskInput(task, item) ? 1 : 2;
+}
+
+/** 작업마다 차단 결정, 현재 실행의 입력 요청, 일반 결정 순으로 하나만 표시한다. */
+export function taskDecisions(tasks: ReadonlyMap<string, Task>, decisions: readonly Decision[]) {
+  const pending = new Map<string, Decision>();
+  for (const decision of decisions) {
+    if (decision.state !== "open") continue;
+    for (const id of decision.affected_task_ids) {
+      const task = tasks.get(id);
+      if (!task || task.mission_id !== decision.mission_id) continue;
+      if (decision.kind === "approval" && !matchesTaskInput(task, decision)) continue;
+      const current = pending.get(id);
+      // Snapshot pages need not arrive in creation order. Break ties the same way as taskInputs.
+      if (!current || (taskDecisionPriority(task, decision) - taskDecisionPriority(task, current)
+        || decisionOrder(decision, current)) < 0) pending.set(id, decision);
+    }
+  }
+  return pending;
+}
+
+export function decisionOrder(a: Decision, b: Decision): number {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+}
+
+export function requestOrder(a: Decision, b: Decision): number {
+  return Number(b.blocking) - Number(a.blocking) || decisionOrder(a, b);
+}
+
+// 어느 화면에서 열어도 같은 실행의 차단 요청부터, 같은 우선순위 안에서는 오래된 순으로 안내한다.
+export function taskInputs(task: Task, decisions: readonly Decision[], runId?: string): Decision[] {
+  return decisions.filter(d => (runId === undefined || d.requesting_run_id === runId) &&
+    matchesTaskInput(task, d)).sort(requestOrder);
+}
+
+// 배너와 작업 목록, 상세 패널이 같은 결정을 읽을 때 실행 로그마다 정렬하지 않는다.
+const openBySnapshot = new WeakMap<MissionStoreState["decisions"], Map<string, readonly Decision[]>>();
+
+/** 열린 결정 중 현재 배정에서 처리할 수 있는 요청을 생성 순으로 반환한다. */
+export function selectOpenDecisions(state: MissionStoreState, missionId: string): readonly Decision[] {
+  let byMission = openBySnapshot.get(state.decisions);
+  if (!byMission) {
+    byMission = new Map();
+    openBySnapshot.set(state.decisions, byMission);
+  }
+  let requests = byMission.get(missionId);
+  if (!requests) {
+    requests = Object.values(state.decisions)
+      .filter(d => d.mission_id === missionId && d.state === "open").sort(decisionOrder);
+    byMission.set(missionId, requests);
+  }
+  // 배정만 변경될 수도 있으므로 실행과 연결된 승인은 현재 작업을 기준으로 다시 확인한다.
+  return requests.filter(d => isCurrentRequest(d, id => state.tasks[id]));
 }
 
 /** mission 전체 Decision 목록(생성 순) — obsolete 안내의 링크 대상 포함. */
 export function selectMissionDecisions(state: MissionStoreState, missionId: string): Decision[] {
   return Object.values(state.decisions)
     .filter((decision) => decision.mission_id === missionId)
-    .sort((a, b) => (a.created_at !== b.created_at ? (a.created_at < b.created_at ? -1 : 1) : a.id < b.id ? -1 : 1));
+    .sort(decisionOrder);
 }
 
 /** candidate에 묶인 검증 목록(시작 순). */
@@ -214,8 +315,7 @@ export function selectMissionRuns(state: MissionStoreState, missionId: string): 
  */
 export function selectOpenDecisionTaskKey(state: MissionStoreState, missionId: string): string {
   const ids = new Set<string>();
-  for (const decision of Object.values(state.decisions)) {
-    if (decision.mission_id !== missionId || decision.state !== "open") continue;
+  for (const decision of selectOpenDecisions(state, missionId)) {
     for (const taskId of decision.affected_task_ids) ids.add(taskId);
   }
   return [...ids].sort().join("\n");
@@ -309,7 +409,7 @@ const answersBySnapshot = new WeakMap<MissionStoreState["decisions"], Map<string
 
 /** 이 메시지를 답변 기록으로 남긴 결정(시스템 메시지 → 결정 카드). */
 export function selectDecisionByAnswerMessage(
-  state: MissionStoreState,
+  state: Pick<MissionStoreState, "decisions">,
   missionId: string,
   messageId: string,
 ): Decision | null {

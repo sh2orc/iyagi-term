@@ -119,6 +119,12 @@ pub enum AdapterEvent {
         fencing_token: u64,
         chunk: String,
     },
+    /// One explicit, completed provider commentary message. Never inferred from logs.
+    TeamNote {
+        run_id: Id,
+        fencing_token: u64,
+        line: String,
+    },
     ModelObserved {
         run_id: Id,
         fencing_token: u64,
@@ -183,6 +189,7 @@ impl AdapterEvent {
             AdapterEvent::Started { run_id, .. }
             | AdapterEvent::ModelObserved { run_id, .. }
             | AdapterEvent::Activity { run_id, .. }
+            | AdapterEvent::TeamNote { run_id, .. }
             | AdapterEvent::ApprovalRequested { run_id, .. }
             | AdapterEvent::Usage { run_id, .. }
             | AdapterEvent::RateLimited { run_id, .. }
@@ -199,6 +206,7 @@ impl AdapterEvent {
             AdapterEvent::Started { fencing_token, .. }
             | AdapterEvent::ModelObserved { fencing_token, .. }
             | AdapterEvent::Activity { fencing_token, .. }
+            | AdapterEvent::TeamNote { fencing_token, .. }
             | AdapterEvent::ApprovalRequested { fencing_token, .. }
             | AdapterEvent::Usage { fencing_token, .. }
             | AdapterEvent::RateLimited { fencing_token, .. }

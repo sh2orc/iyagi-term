@@ -145,6 +145,45 @@
 }
 .office-name > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .office-name span { font-size: 12px; color: #bdd0e9; }
+.office-seat-title { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.office-seat-title bdi { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.office-name .office-note-count {
+  flex: none;
+  padding: 1px 5px;
+  background: #244360;
+  border-radius: 6px;
+  color: #b8eaff;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.office-name .office-note-count[data-fresh] { background: #8cf4da; color: #0d3542; }
+.office-map .office-summary .office-note-seats { border-color: #54b3b4; color: #8cf4da; }
+.office-map button.office-next-note:not(.office-desk) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 3px 10px;
+  margin: 0 10px 8px;
+  text-align: start;
+  white-space: normal;
+  border-color: #54b3b4;
+}
+.office-next-note span { color: #8cf4da; }
+.office-next-note bdi { flex: 1 1 11em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.office-map .fleet-note-preview {
+  color: var(--fg);
+  margin: 0 10px 8px;
+  border-inline-start-color: #c798f2;
+  font-size: 13px;
+}
+.office-name .office-instruction[data-instruction="delivered"] { color: #81f4dc; }
+.office-name .office-instruction[data-instruction="queued"] { color: #b0d7ff; }
+.office-name .office-instruction[data-instruction="review"],
+.office-map .office-summary .office-delivery-seats { color: #ffd485; font-weight: 600; }
+.office-map .office-summary .office-delivery-seats { border-color: #bc9151; }
+.office-instruction-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.office-instruction-actions .office-review { color: var(--warn); border-color: var(--warn); }
 .office-state {
   position: absolute;
   top: 4px;
@@ -158,6 +197,7 @@
 }
 .office-desk[data-tone="attention"] .office-state { color: #331726; background: #ffaaa1; }
 .office-camera { padding-block: 7px; }
+.office-map .office-camera .office-seat-chat { border-color: #90eaff; color: #90eaff; font-weight: 600; }
 @media (any-pointer: coarse) {
   .office-camera button { min-width: 44px; min-height: 44px; }
 }
@@ -175,9 +215,14 @@
   border-radius: 10px;
 }
 .office-terminal { padding: 16px; background: var(--bg); }
-.office-terminal button, .ai-office .mission-reassign-picker .primary { background: var(--accent); color: var(--bg); font-weight: bold; }
+.office-terminal > button:not(.office-chat-toggle), .office-terminal .primary, .ai-office .mission-reassign-picker .primary { background: var(--accent); color: var(--bg); font-weight: bold; }
+.office-terminal h3 { margin-block: 0 8px; }
+.office-terminal .office-chat-toggle { color: var(--accent); margin-block-end: 8px; }
+.office-terminal .fleet-talk-grid { max-height: none; overflow: visible; }
+.office-terminal .fleet-talk-send textarea { flex-basis: 165px; }
 .office-room .mission-detail-body { flex-shrink: 0; }
 .office-room .mission-detail-header { padding: 12px; gap: 8px; }
+.office-inspector .fleet-agent-chat { border: 1px solid var(--accent); }
 .office-drag { cursor: grab; padding: 8px; border: 1px dashed var(--accent); }
 .ai-office .mission-reassign-picker button[aria-pressed] { display: flex; align-items: center; text-align: left; }
 .ai-office .mission-reassign-picker svg { flex: none; pointer-events: none; }
@@ -234,6 +279,34 @@
 .office-brief p { margin: 4px 0; }
 .office-brief > details { min-width: 0; overflow-wrap: anywhere; }
 .office-brief summary b { color: var(--warn); }
+.office-stages {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  flex: 1 0 100%;
+  min-width: 0;
+  gap: 4px;
+}
+.office-stages button {
+  text-align: start;
+  min-width: 0;
+  height: auto;
+  padding: 5px 8px;
+  font-size: 13px;
+  line-height: 1.35;
+  background: var(--bg);
+}
+.office-stages button > span { color: var(--fg-muted); margin-inline-end: 3px; }
+.office-stages button[aria-current=step] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
+  font-weight: 600;
+}
+.office-stages small { display: block; font-size: 12px; font-weight: 400; color: var(--fg-muted); }
+.office-stages [data-live] small { color: var(--accent); }
+.office-stages [data-warning] small { color: var(--warn); }
+@media (max-width: 840px) {
+  .office-stages { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 .office-requests { flex: 1 0 100%; min-width: 0; }
 .office-requests summary { font-weight: bold; padding: 7px 0; }
 .office-requests button[data-blocking] {
@@ -261,6 +334,9 @@
 .office-requests button + button { margin-top: 5px; }
 .office-requests button span:last-child { margin-left: auto; color: var(--accent); }
 .office-wires > path[data-waiting] { stroke: #ffd485; stroke-dasharray: 3 5; animation: none; }
+.office-wires > path[data-note-from] { stroke: #e2acff; stroke-width: 3; stroke-dasharray: 9 3; }
+.office-map .office-note-sender strong, .office-map .office-note-sender button { color: #e2acff; }
+.office-map .office-note-sender button { white-space: normal; overflow-wrap: anywhere; height: auto; }
 .office-state { max-width: calc(100% - 12px); box-sizing: border-box; overflow-wrap: anywhere; }
 
 /* The floor has its own night palette in both application themes. */
@@ -339,6 +415,7 @@
 .office-viewport[data-compact] .office-desk svg { height: 40px; }
 .office-viewport[data-compact] .office-name { background: transparent; padding: 0; }
 .office-viewport[data-compact] .office-name > * { white-space: normal; overflow-wrap: anywhere; }
+.office-viewport[data-compact] .office-seat-title { flex-wrap: wrap; }
 .office-viewport[data-compact] .office-state { position: static; max-width: 100%; justify-self: end; }
 .office-inspector { display: flex; min-width: 0; min-height: 0; }
 .office-inspector .mission-detail-title { overflow-wrap: anywhere; white-space: normal; }

@@ -2,17 +2,29 @@ import type { Binding } from "../../generated/Binding";
 import type { MissionState } from "../../generated/MissionState";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
+import { runHoldsTask } from "./selectors";
 
 export type OfficeBinding = Pick<Binding, "id" | "model_id" | "runtime">;
+
+export function pendingBindingId(task: Task, latest: Run | null) {
+  return !task.active_run_id && !task.integration && task.binding_id && !runHoldsTask(latest)
+    && (task.state === "ready" || task.state === "planned" || task.state === "blocked"
+      || (task.state === "awaiting_input" && latest?.state === "succeeded"))
+    && latest?.binding_snapshot?.id !== task.binding_id ? task.binding_id : null;
+}
 
 // selectPrimaryRun also supplies history for the log. It may predate a retry or a reassignment.
 export function officeAssignment(task: Task, primary: Run | null, assigned?: OfficeBinding) {
   const pending = task.state === "planned" || task.state === "ready" ||
     (task.state === "blocked" && !task.active_run_id && !!task.binding_id &&
       primary?.binding_snapshot?.id !== task.binding_id);
+  // A returned question ends its run and clears active_run_id. Keep the author
+  // visible only for that attempt and assignment, never a prior failed CLI.
+  const returned = task.state === "awaiting_input" && primary?.state === "succeeded" &&
+    (!task.binding_id || primary.binding_snapshot?.id === task.binding_id);
   const current = primary && primary.mission_id === task.mission_id && primary.task_id === task.id &&
     !pending && (task.active_run_id ? primary.id === task.active_run_id :
-      task.state !== "running" && task.state !== "awaiting_input" && primary.attempt === task.attempt_count);
+      task.state !== "running" && (task.state !== "awaiting_input" || returned) && primary.attempt === task.attempt_count);
   const run = current ? primary : null;
   // A live catalog entry is not evidence about the CLI of a past run.
   const binding = run ? run.binding_snapshot : assigned?.id === task.binding_id ? assigned : undefined;

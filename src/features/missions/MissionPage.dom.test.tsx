@@ -428,6 +428,65 @@ describe("결정 배너(05 §8)", () => {
     }
   });
 
+  it("승인을 검토하던 중 실행이 교체되면 이전 실행의 패널을 닫는다", () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "awaiting_input");
+    const run = fakeRun(mission.id, task, "awaiting_input");
+    const approval = fakeDecision(mission.id, { kind: "approval", requesting_run_id: run.id, affected_task_ids: [task.id] });
+    seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [approval] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "decision-banner-open"));
+      expect(ui(mission.id).decisionPanelId).toBe(approval.id);
+      const reassigned = { ...task };
+      const current = fakeRun(mission.id, reassigned, "awaiting_input");
+      act(() => seedStore({ tasks: [reassigned], runs: [current] }));
+      expect(ui(mission.id).decisionPanelId).toBeNull();
+      expect(query(handle.container, "decision-panel")).toBeNull();
+      expect(query(handle.container, "decision-banner-open")).toBeNull();
+    } finally { handle.unmount(); }
+  });
+
+  it("같은 실행의 승인을 이어서 검토하고 새 차단 요청이 생기면 먼저 표시한다", () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "awaiting_input");
+    const run = fakeRun(mission.id, task, "awaiting_input");
+    const first = fakeDecision(mission.id, { kind: "approval", requesting_run_id: run.id, affected_task_ids: [task.id] });
+    const other = fakeDecision(mission.id, { created_at: "2026-09-13T01:01:00.000Z" });
+    const second = { ...first, id: "second", created_at: "2026-09-13T01:02:00.000Z" };
+    const third = { ...first, id: "third", created_at: "2026-09-13T01:03:00.000Z" };
+    seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [first, other, second, third] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "decision-banner-open"));
+      expect(ui(mission.id).decisionPanelId).toBe(first.id);
+      act(() => seedStore({ decisions: [{ ...first, state: "answered" }] }));
+      expect(ui(mission.id).decisionPanelId).toBe(second.id);
+      const blocker = fakeDecision(mission.id, { kind: "budget", blocking: true });
+      act(() => seedStore({ decisions: [{ ...second, state: "answered" }, blocker] }));
+      expect(ui(mission.id).decisionPanelId).toBe(blocker.id);
+    } finally { handle.unmount(); }
+  });
+
+  it("차단 요청을 먼저 안내하고 직접 연 질문에 답한 뒤에도 가장 오래된 차단 요청으로 이어진다", () => {
+    const { mission, first, second } = seedDecisions();
+    const blocker = { ...second, blocking: true };
+    const later = fakeDecision(mission.id, { blocking: true, created_at: "2026-09-13T01:10:00.000Z" });
+    seedStore({ decisions: [later, blocker] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "decision-banner-open")!);
+      expect(ui(mission.id).decisionPanelId).toBe(blocker.id);
+      act(() => useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: first.id }));
+      expect(query(handle.container, "decision-question")?.id).toBe(`decision-question-${first.id}`);
+      const older = fakeDecision(mission.id, { created_at: "2026-09-13T01:02:00.000Z" });
+      act(() => seedStore({ decisions: [older, { ...first, state: "answered" }] }));
+      expect(ui(mission.id).decisionPanelId).toBe(blocker.id);
+      act(() => seedStore({ decisions: [{ ...blocker, state: "answered" }] }));
+      expect(ui(mission.id).decisionPanelId).toBe(later.id);
+    } finally { handle.unmount(); }
+  });
+
   it("답하면 다음 열린 결정으로 넘어가고, 마지막 답 뒤에는 배너를 닫고 저장만 알린다", () => {
     const { mission, first, second } = seedDecisions();
     const handle = renderUi(<MissionPage missionId={mission.id} />);

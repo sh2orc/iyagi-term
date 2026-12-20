@@ -156,6 +156,8 @@ export interface Seat {
   role?: Role;
   context?: string;
   reason?: string;
+  instruction?: { kind: "review" | "queued" | "delivered"; label: string; detail: string };
+  notes?: { runId: string; count: number; pending: number; label: string };
   output?: boolean;
 }
 
@@ -167,7 +169,8 @@ export function Desk({ seat, selected, onSelect, compact }: {
   for (const c of seat.identity || id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
   return <button type="button" className="office-desk" data-tone={tone} data-typing={seat.typing || undefined}
     tabIndex={selected ? 0 : -1}
-    title={[title, subtitle, seat.context, status, seat.reason].filter(Boolean).join(" · ")} aria-pressed={selected} onClick={onSelect}
+    title={[title, subtitle, seat.context, status, seat.reason, seat.instruction?.detail, seat.notes?.label].filter(Boolean).join(" · ")}
+    aria-pressed={selected} aria-description={seat.instruction?.detail} onClick={onSelect}
     draggable={selected && !!seat.parents} onDragStart={event => {
       if (!selected || !seat.parents) return;
       event.dataTransfer.setData("application/x-iyagi-task", id);
@@ -175,8 +178,14 @@ export function Desk({ seat, selected, onSelect, compact }: {
     }}>
     <DeskFigure prefix="office-" role={seat.role} compact={compact} output={seat.output} bot={hash % 6} />
     <span className="office-name">
-      <strong>{title}</strong>
+      <strong className="office-seat-title"><bdi>{title}</bdi>
+        {seat.notes && <span className="office-note-count" data-fresh={!!seat.notes.pending || undefined}
+          role="img" aria-label={seat.notes.label}>✉ {seat.notes.pending ? "+" + seat.notes.pending : seat.notes.count}</span>}
+      </strong>
       <span>{[subtitle, compact && seat.context].filter(Boolean).join(" · ")}</span>
+      {seat.instruction && <span className="office-instruction" data-instruction={seat.instruction.kind}>
+        {seat.instruction.label}
+      </span>}
       {compact && seat.reason && <span>{seat.reason}</span>}
     </span>
     <span className="office-state">{tone === "attention" ? "! " : seat.done ? "✓ " : "● "}{status}</span>

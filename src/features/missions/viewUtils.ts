@@ -16,6 +16,13 @@ export { newRequestId } from "./requestId";
 export const foldMissionSearch = (text: string): string =>
   text.normalize("NFC").toLowerCase().replace(/ς/g, "σ").replace(/[ \t\r\n]+/g, " ");
 
+// 카드 번호는 전체 터미널 배치 기준이다. 제목이나 중복 탭 이름의 "#2"와 구분한다.
+export function fleetSearchFilter(needle: string) {
+  const words = needle.split(" ").map(word => /^#\d+$/.test(word) ? Number(word.slice(1)) : word);
+  return ({ slot, searchText }: { slot?: string; searchText: string }) => words.every(word =>
+    typeof word === "number" ? word === Number(slot) : searchText.includes(word));
+}
+
 export interface ArtifactTextState {
   /** null = 아직 로드 중이거나 실패. 빈 문자열 = 실제 빈 본문. */
   text: string | null;

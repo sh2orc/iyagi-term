@@ -1,5 +1,6 @@
-import { createRef, memo, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Ref } from "react";
-import { OrthographicCamera, Vector3 } from "three";
+import { createRef, memo, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { fleetCrew, fleetShell } from "./fleetShell";
+import { roomLayout } from "./roomLayout";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
@@ -11,57 +12,17 @@ import { useMapSelection } from "./useMapSelection";
 
 // Instanced desk symbols on a projected floor. Only the layout changes with the camera.
 // A shared SVG definition keeps the room count independent of the WebGL context limit.
-function projectRoom(count: number, side: number) {
-  const camera = new OrthographicCamera(-8, 8, 4.6, -4.6, .1, 80);
-  camera.position.set(side * 5, 12, 17);
-  camera.lookAt(0, 1.6, 0);
-  camera.updateMatrixWorld();
-  const project = (x: number, z: number) => {
-    const p = new Vector3(x, 0, z).project(camera);
-    return { x: 160 * (1 + p.x), y: 92 * (1 - p.y) };
-  };
-  const corners = [project(-6, -4.8), project(6, -4.8), project(6, 4.8), project(-6, 4.8)];
-  const seats = Array.from({ length: count }, (_, i) => {
-    const x = count === 1 || (count === 3 && i === 0) ? 0 : (i + (count === 3 ? 1 : 0)) % 2 ? 3.1 : -3.1;
-    const z = count < 3 ? 0 : i < count - 2 ? -2.55 : 2.55;
-    return { ...project(x, z), i };
-  });
-  return {
-    floor: corners.map(p => p.x + "," + p.y).join(" "),
-    seats, drawOrder: [...seats].sort((a, b) => a.y - b.y),
-  };
-}
-
-// 좌석 수(0~4)와 방향(좌·우)만 같으면 모든 방의 좌표와 그리기 순서가 같다.
-const layouts = new Map<string, ReturnType<typeof projectRoom>>();
-function roomLayout(count: number, side: number) {
-  const key = `${count}:${side}`;
-  let layout = layouts.get(key);
-  if (!layout) {
-    layout = projectRoom(count, side);
-    layouts.set(key, layout);
-  }
-  return layout;
-}
-
 const RoomSymbols = memo(DeskSymbols);
-const palette = ["#7dd3fc", "#a7f3d0", "#c4b5fd", "#ffc590", "#ffa5ca"];
 
 const Room = memo(function Room({ bindings, prefix, side }: {
   bindings: Mission["role_bindings"]; prefix: string; side: number;
 }) {
   // 회전할 때는 좌표와 그리기 순서만 바뀐다. 좌석별 색상과 그림은 그대로 사용한다.
-  const desks = useMemo(() => [...bindings]
-    .sort((a, b) => Number(b.role === "lead") - Number(a.role === "lead"))
-    .slice(0, 4).map(binding => {
-      let hash = 0;
-      for (const char of binding.primary_binding_id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-      return {
-        role: binding.role,
-        style: { "--shell": palette[hash % palette.length] } as CSSProperties,
-        figure: <DeskFigure prefix={prefix} role={binding.role} />,
-      };
-    }), [bindings, prefix]);
+  const desks = useMemo(() => fleetCrew(bindings).map(binding => ({
+    role: binding.role,
+    style: fleetShell(binding.primary_binding_id),
+    figure: <DeskFigure prefix={prefix} role={binding.role} />,
+  })), [bindings, prefix]);
   const count = desks.length;
   const { floor, seats, drawOrder } = roomLayout(count, side);
   const size = count < 2 ? 174 : 122;

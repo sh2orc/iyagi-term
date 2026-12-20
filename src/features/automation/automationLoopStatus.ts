@@ -8,7 +8,17 @@
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import { scheduledQuotaRetryAt, targetFailure } from "./automationSpec";
 
-/** 데몬(writer.rs)이 AI 실패에 남기는 한 줄. 모르는 문구는 원문 그대로 보여 줄 수 있게 unknown. */
+/**
+ * 규칙 실패(대상의 detail)로 오는 원인. 모르는 문구는 원문 그대로 보여 줄 수 있게 unknown.
+ *
+ * 어느 문장이 규칙 실패로 오는지는 데몬이 정한다(crates/iyagi-termd/src/automation/writer.rs).
+ * - `chat()`는 보낸 뒤의 실패(응답 검사 `read_reply` 포함)를 일곱 개의 고정 문장으로 바꾼다.
+ * - `chat()` 밖에서 난 실패만 문장 그대로 detail이 된다: 호출 전 스케줄러 거절, 감독자가 모델 답을
+ *   걸렀을 때, 사용자를 기다리자는 답, 전송 승인 증명.
+ * - 취소("request cancelled"·"the automation target changed")는 `Failure::interrupted()`가 되고, 로컬
+ *   한도로 미룬 호출은 detail 없는 미룸, 빈 답은 detail 없는 `ai-empty-reply`로 남는다.
+ * 연결 확인·모델 목록의 문장은 `providerFailureText.ts`가 따로 읽는다.
+ */
 export type AutomationFailureCause =
   | "timeout"
   | "credentials"
@@ -23,9 +33,13 @@ export type AutomationFailureCause =
   | "deadline"
   | "not-json"
   | "invalid-plan"
+  | "invalid-instruction"
+  | "hold"
+  | "local-resources"
   | "unknown";
 
 const CAUSES: Readonly<Record<string, AutomationFailureCause>> = {
+  // chat()가 남기는 고정 문장.
   "AI request timed out": "timeout",
   "check the provider credentials": "credentials",
   "provider rate limit reached": "rate-limit",
@@ -39,11 +53,31 @@ const CAUSES: Readonly<Record<string, AutomationFailureCause>> = {
   "model call deadline elapsed": "deadline",
   "the API answered with something other than JSON": "not-json",
   "invalid nested plan": "invalid-plan",
+  // chat() 밖에서 난 실패 — 대상의 detail로 그대로 온다.
+  "the AI asked to wait for the user — asking again later": "hold",
+  "local scheduler cannot admit this model call": "local-resources",
+  "invalid next instruction": "invalid-instruction",
+  "invalid completion": "invalid-plan",
+  "nested plan": "invalid-plan",
+  "dispatch proof unavailable": "interrupted",
 };
+
+/** 끝이 모델이 쓴 이유에 따라 달라지는 문장 — 잡은 조각을 {이름} 자리에 넣는다. */
+const PATTERNS: ReadonlyArray<{ pattern: RegExp; cause: AutomationFailureCause; text: { ko: string; en: string } }> = [
+  {
+    pattern: /^the AI asked to wait for the user \((?<reason>.+)\) — asking again later$/, cause: "hold",
+    text: {
+      ko: "AI가 사용자 응답을 기다리자고 답했습니다 ({reason}) — 잠시 뒤 다시 묻습니다",
+      en: "The AI asked to wait for the user ({reason}) — it will be asked again later",
+    },
+  },
+];
 
 /** 실패 설명 한 줄 → 원인. */
 export function automationFailureCause(detail: string | null | undefined): AutomationFailureCause {
-  return (detail == null ? undefined : CAUSES[detail.trim()]) ?? "unknown";
+  if (detail == null) return "unknown";
+  const sentence = detail.trim();
+  return CAUSES[sentence] ?? PATTERNS.find(({ pattern }) => pattern.test(sentence))?.cause ?? "unknown";
 }
 
 /** 원인별 문구 — 상단 바 단추와 pane 배지가 같은 말을 쓴다. */
@@ -61,11 +95,36 @@ const CAUSE_TEXT: Record<Exclude<AutomationFailureCause, "unknown">, { ko: strin
   deadline: { ko: "AI 응답이 마감 시간을 넘겨 중단했습니다", en: "The AI answer missed its deadline and was stopped" },
   "not-json": { ko: "AI 공급자가 JSON이 아닌 응답을 보냈습니다", en: "The AI provider answered with something other than JSON" },
   "invalid-plan": { ko: "AI가 보낸 계획 형식이 올바르지 않습니다", en: "The AI sent a plan in an unexpected shape" },
+  "invalid-instruction": {
+    ko: "AI가 보낸 다음 지시 형식이 올바르지 않아 보내지 않았습니다",
+    en: "The AI's next instruction was not in a usable form, so it was not sent",
+  },
+  hold: { ko: "AI가 사용자 응답을 기다리자고 답했습니다 — 잠시 뒤 다시 묻습니다", en: "The AI asked to wait for the user — it will be asked again later" },
+  "local-resources": { ko: "이 컴퓨터의 자원 한도로 AI 호출을 할 수 없습니다", en: "This computer's resource limits do not allow this AI call" },
 };
 
 /** 실패 원인 문구. unknown이면 null — 호출자가 데몬의 원문을 보인다. */
 export function automationFailureCauseText(cause: AutomationFailureCause, language: "ko" | "en"): string | null {
   return cause === "unknown" ? null : CAUSE_TEXT[cause][language];
+}
+
+/**
+ * 실패 설명 한 줄 → 사용자 언어 문장. 모델이 쓴 이유가 들어간 문장은 그 이유도 싣는다 —
+ * AI가 기다리자고 한 이유는 사용자가 할 일이다. unknown이면 null — 호출자가 데몬의 원문을 보인다.
+ */
+export function automationFailureText(detail: string | null | undefined, language: "ko" | "en"): string | null {
+  const cause = automationFailureCause(detail);
+  const text = automationFailureCauseText(cause, language);
+  if (!text || !detail) return text;
+  const sentence = detail.trim();
+  for (const { pattern, cause: wanted, text: template } of PATTERNS) {
+    if (wanted !== cause) continue;
+    const match = pattern.exec(sentence);
+    if (!match) continue;
+    // 이유에 `$`가 들어 있어도 치환 문자로 읽지 않게 함수로 넘긴다.
+    return template[language].replace(/\{(\w+)\}/g, (_placeholder, name: string) => match.groups?.[name] ?? "");
+  }
+  return text;
 }
 
 export interface AutomationLoopStatus {

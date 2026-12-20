@@ -18,6 +18,7 @@ import { capabilityBlocked, isExperimentalBinding, resourcePolicyBlocked } from 
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
+import type { Decision } from "../../generated/Decision";
 import type { Task } from "../../generated/Task";
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
@@ -26,15 +27,16 @@ import { useMissionStore, type MissionStoreState } from "./store";
 import { useHostWaitText } from "./hostWait";
 import {
   selectLiveRunCount,
-  selectOpenDecisionCount,
-  selectOpenDecisionTaskKey,
+  selectOpenDecisions,
   selectPrimaryRun,
   selectSucceededTaskCount,
   selectTaskList,
   selectTaskRuns,
-  taskKeySet,
+  taskDecisions,
 } from "./selectors";
-import { blockedReasonLabel, roleLabel, runStateLabel, taskMatchesFilter, taskStatusDisplay } from "./labels";
+import { blockedReasonLabel, roleLabel, runStateLabel, runtimeNames, taskMatchesFilter, taskStatusDisplay } from "./labels";
+import { pendingBindingId } from "./officeAssignment";
+import { waitsForDependency } from "./orchestrationLanes";
 import type { TeamFilter } from "./uiStore";
 import "./integration.css";
 
@@ -51,6 +53,7 @@ export interface TeamListProps {
   filter: TeamFilter;
   search: string;
   onSelectTask: (taskId: string) => void;
+  onOpenDecision?: (id: string) => void;
   /** 상세가 목록을 대체하는 화면에서는 Enter·Space로만 선택을 확정한다. */
   focusOnlyOnMove?: boolean;
   onFilterChange: (filter: TeamFilter) => void;
@@ -69,8 +72,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const tasks = useMissionStore(useShallow((s) => selectTaskList(s, props.missionId)));
   const liveRuns = useMissionStore((s) => selectLiveRunCount(s, props.missionId));
   const doneTasks = useMissionStore((s) => selectSucceededTaskCount(s, props.missionId));
-  const openDecisions = useMissionStore((s) => selectOpenDecisionCount(s, props.missionId));
-  const awaitingKey = useMissionStore((s) => selectOpenDecisionTaskKey(s, props.missionId));
+  const openDecisions = useMissionStore(useShallow(s => selectOpenDecisions(s, props.missionId)));
   const missionState = useMissionStore((s) => s.missions[props.missionId]?.state ?? null);
   const [visible, setVisible] = useState(TEAM_LIST_PAGE);
   const listRef = useRef<HTMLUListElement | null>(null);
@@ -78,8 +80,20 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const statusId = useId();
 
   const modelByTask = useMissionModelIndex(props.missionId);
-  const awaitingIds = useMemo(() => taskKeySet(awaitingKey), [awaitingKey]);
   const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
+  const pending = useMemo(() => taskDecisions(taskById, openDecisions), [taskById, openDecisions]);
+  const waitingRuns = useMissionStore(useShallow(s => {
+    const waiting = new Set<string>();
+    if (props.filter === "running") {
+      for (const task of tasks) {
+        if (task.state !== "running" || !task.active_run_id) continue;
+        const run = s.runs[task.active_run_id];
+        if (run && run.task_id === task.id && run.mission_id === props.missionId &&
+          (run.state === "awaiting_input" || (run.state === "running" && pending.get(task.id)?.kind === "approval"))) waiting.add(task.id);
+      }
+    }
+    return waiting;
+  }));
   const missionPaused = missionState === "paused" || missionState === "pausing";
   // 배정은 실행 중인 작업에서만 일어난다 — 그때만 호스트가 붙잡아 둔 사유를 묻는다.
   const hostWait = useHostWaitText(missionState === "running" && tasks.some((task) => task.state === "ready"));
@@ -99,13 +113,14 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const filtered = useMemo(() => {
     const words = needle.split(/\s+/);
     return tasks.filter((task) => {
-      const matches = props.filter === "awaiting" ? awaitingIds.has(task.id) : taskMatchesFilter(task.state, props.filter);
+      const matches = props.filter === "awaiting" ? pending.has(task.id)
+        : taskMatchesFilter(task.state, props.filter) && !waitingRuns.has(task.id);
       if (!matches) return false;
       if (needle.length === 0) return true;
       const fields = searchText(task, modelByTask[task.id] ?? "");
       return words.every(word => fields.includes(word));
     });
-  }, [tasks, props.filter, needle, searchText, modelByTask, awaitingIds]);
+  }, [tasks, props.filter, needle, searchText, modelByTask, pending, waitingRuns]);
 
   // 선택한 할 일(자동 선택·결정·대화 링크)이 펼친 행 밖이면 그 행까지 펼친다 — "더 보기" 뒤에 숨어 선택 표시가 안 보였다.
   const selectedIndex = props.selectedTaskId === null ? -1 : filtered.findIndex((task) => task.id === props.selectedTaskId);
@@ -153,7 +168,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
           <span className="mission-team-counters" data-testid="team-counters">
             <span className="counter-live">{t("missions.team.liveCount", { count: liveRuns })}</span>
             <span className="counter-done">{t("missions.team.doneCount", { count: doneTasks })}</span>
-            <span className="counter-decisions">{t("missions.team.decisionCount", { count: openDecisions })}</span>
+            <span className="counter-decisions">{t("missions.team.decisionCount", { count: openDecisions.length })}</span>
           </span>
         </div>
         <div className="mission-team-filters" role="group" aria-label={t("missions.list.filterAria")}>
@@ -231,6 +246,8 @@ export function TeamList(props: TeamListProps): JSX.Element {
               hostWait={hostWait}
               taskById={task.state === "blocked" && task.blocked_code === "dependency_failed" ? taskById : NO_DEPENDENCIES}
               onSelect={props.onSelectTask}
+              decision={pending.get(task.id)}
+              onOpenDecision={props.onOpenDecision}
             />
           ))}
         </ul>
@@ -258,6 +275,8 @@ const LIVE_STATES: readonly Run["state"][] = ["prepared", "starting", "running",
 
 const TeamRow = memo(function TeamRow(props: {
   task: Task;
+  decision?: Decision;
+  onOpenDecision?: (id: string) => void;
   missionId: string;
   selected: boolean;
   model: string | null;
@@ -273,7 +292,11 @@ const TeamRow = memo(function TeamRow(props: {
   const runs = useMissionStore(useShallow((s) => selectTaskRuns(s, task.id)));
   const liveRunState: Run["state"] | null =
     primaryRun && LIVE_STATES.includes(primaryRun.state) ? primaryRun.state : null;
-  const display = taskStatusDisplay(task.state, liveRunState);
+  const display = taskStatusDisplay(task, liveRunState, props.decision?.kind === "approval");
+  const dependencyWait = waitsForDependency(task);
+  const stateClass = display.labelKey === "missions.taskStatus.awaitingInput" ? "awaiting_input" : dependencyWait ? "planned" : task.state;
+  const decision = props.decision;
+  const action = decision && t(decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide");
   const [historyOpen, setHistoryOpen] = useState(false);
   const showHistory = task.attempt_count > 1 || runs.length > 1;
   // 어느 시도든 이 할 일에 필요한 기능을 사용자 동의로 연 연결로 실행했으면 표시한다(11 §8).
@@ -283,14 +306,14 @@ const TeamRow = memo(function TeamRow(props: {
     <li className="mission-team-row-wrap">
       <button
         type="button"
-        className={`mission-team-row${props.selected ? " selected" : ""} task-state-${task.state}`}
+        className={`mission-team-row${props.selected ? " selected" : ""} task-state-${stateClass}`}
         data-task-id={task.id}
         aria-current={props.selected ? "true" : undefined}
         title={`${task.title} · ${roleLabel(t, task.role)}`}
         onClick={() => props.onSelect(task.id)}
         data-testid="team-row"
       >
-        <span className={`mission-task-status status-${task.state}`} aria-hidden="true">
+        <span className={`mission-task-status status-${stateClass}`} aria-hidden="true">
           {display.glyph}
         </span>
         <span className="mission-task-title">{task.title}</span>
@@ -306,17 +329,19 @@ const TeamRow = memo(function TeamRow(props: {
             <span className="mission-task-attempt">{t("missions.team.attempt", { n: task.attempt_count })}</span>
           ) : null}
         </span>
-        <span className={`mission-task-state-label state-${task.state}`}>
+        <span className={`mission-task-state-label state-${stateClass}`}>
           {t(display.labelKey)}
         </span>
       </button>
       {/* 보조 정보(05 §5 상태표의 추가 정보 열) */}
       <div className="mission-task-extra" data-testid="team-row-extra">
-        {task.state === "blocked" ? (
+        {decision && props.onOpenDecision && <button key={decision.id} type="button" className="mission-team-request"
+          aria-label={action + " · " + task.title} onClick={() => props.onOpenDecision?.(decision.id)}>{action} ↗</button>}
+        {task.state === "blocked" && !dependencyWait ? (
           <BlockedReason task={task} taskById={props.taskById} onSelect={props.onSelect} />
         ) : null}
         {task.failure_repair_run_ids?.length ? <span className="muted">{t("missions.requiredRepair.short", { cycle: task.repair_cycle })}</span> : null}
-        {task.state === "planned" && task.depends_on.length > 0 ? (
+        {(task.state === "planned" || dependencyWait) && task.depends_on.length > 0 ? (
           <span className="muted">{t("missions.team.dependsOn", { count: task.depends_on.length })}</span>
         ) : null}
         {task.state === "ready" ? (
@@ -324,7 +349,7 @@ const TeamRow = memo(function TeamRow(props: {
             {props.missionPaused ? t("missions.team.pausedReady") : props.hostWait ?? t("missions.team.readyReason")}
           </span>
         ) : null}
-        {task.state === "running" && primaryRun && liveRunState ? (
+        {task.state === "running" && primaryRun && liveRunState && stateClass !== "awaiting_input" ? (
           <RunningActivity run={primaryRun} />
         ) : null}
         {showHistory ? (
@@ -343,15 +368,17 @@ const TeamRow = memo(function TeamRow(props: {
       {historyOpen && showHistory ? (
         <ul className="mission-attempt-list" data-testid="attempt-list">
           {runs.length === 0 && <li><span role="status">{t("missions.team.emptyAttempts")}</span></li>}
-          {runs.map((run) => (
-            <li key={run.id} className={`run-state-${run.state}`}>
+          {runs.map((run) => {
+            const asked = task.state === "awaiting_input" && run.state === "succeeded" && primaryRun?.id === run.id;
+            return <li key={run.id} className={`run-state-${asked ? "awaiting_input" : run.state}`}>
               <span aria-hidden="true">
-                {run.state === "succeeded" ? "✓" : run.state === "failed" ? "✗" : run.state === "running" ? "▶" : "·"}
+                {asked ? "?" : run.state === "succeeded" ? "✓" : run.state === "failed" ? "✗" : run.state === "running" ? "▶" : "·"}
               </span>{" "}
               {t("missions.team.attempt", { n: run.attempt })}
-              <span className="muted"> · {runStateLabel(t, run.state)}</span>
-            </li>
-          ))}
+              {run.binding_snapshot && <> · {runtimeNames[run.binding_snapshot.runtime]}</>}
+              <span className="muted"> · {asked ? t("missions.detail.questionReturned") : runStateLabel(t, run.state)}</span>
+            </li>;
+          })}
         </ul>
       ) : null}
     </li>
@@ -451,6 +478,7 @@ function useMissionModelIndex(missionId: string): Record<string, string> {
       for (const task of selectTaskList(s, missionId)) {
         const run = selectPrimaryRun(s, task);
         if (!run) continue;
+        if (pendingBindingId(task, run)) continue;
         const model = run.observed_model ?? run.requested_model ?? run.binding_snapshot?.model_id ?? null;
         if (model) index[task.id] = model;
       }

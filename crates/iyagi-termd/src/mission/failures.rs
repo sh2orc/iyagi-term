@@ -393,6 +393,18 @@ impl MissionService {
                     next.blocked_code = Some("dependency_failed".into());
                     next.updated_at = term_storage::time::now_iso8601();
                     entities.push(Entity::Task(Box::new(next)));
+                } else if task.state == TaskState::Blocked
+                    && task.blocked_code.as_deref() == Some("dependency_failed")
+                    && task.active_run_id.is_none()
+                    && !failed.contains(&task.id)
+                {
+                    // A retry may be running or waiting for an answer. Clear only the
+                    // derived failure. The scheduler still requires every dependency.
+                    let mut next = task.clone();
+                    next.state = TaskState::Planned;
+                    next.blocked_code = None;
+                    next.updated_at = term_storage::time::now_iso8601();
+                    entities.push(Entity::Task(Box::new(next)));
                 }
             }
         }

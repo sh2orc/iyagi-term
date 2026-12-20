@@ -11,7 +11,7 @@
     "planned": ["ready", "running", "blocked", "cancelled", "superseded"],
     "ready": ["running", "blocked", "cancelled", "superseded"],
     "running": ["ready", "awaiting_input", "awaiting_review", "succeeded", "failed", "blocked", "cancelled"],
-    "awaiting_input": ["running", "blocked", "failed", "cancelled"],
+    "awaiting_input": ["running", "ready", "blocked", "failed", "cancelled"],
     "awaiting_review": ["succeeded", "failed", "cancelled"],
     "blocked": ["planned", "ready", "running", "failed", "cancelled", "superseded"],
     "failed": ["ready", "blocked", "cancelled", "superseded"],

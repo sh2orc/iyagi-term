@@ -10,6 +10,121 @@ import { click, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, instal
 
 beforeEach(resetAllMissionState);
 
+it.each([false, true])("질문을 반환한 Codex 실행은 구현 성공으로 표시하지 않고 그 질문을 연다 (오피스 %s)", office => {
+  installMockClient();
+  const mission = fakeMission();
+  const binding = compatibleBinding();
+  const task = fakeTask(mission.id, "awaiting_input", { binding_id: binding.id, attempt_count: 3 });
+  const run = fakeRun(mission.id, task, "succeeded", { binding_snapshot: binding });
+  task.active_run_id = null;
+  const decision = fakeDecision(mission.id, { requesting_run_id: run.id, affected_task_ids: [task.id] });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision] });
+  const open = vi.fn();
+  const ui = renderUi(<RunDetail mission={mission} task={task} office={office} detailTab="activity"
+    onDetailTabChange={vi.fn()} onOpenQuestion={open} />);
+  try {
+    expect(ui.container.querySelector("[data-testid=detail-run-state]")?.textContent).toBe(t("missions.detail.questionReturned"));
+    expect(ui.container.querySelector("[data-testid=task-reassign]")).toBeNull();
+    click(ui.container.querySelector("[data-testid=detail-answer-question]"));
+    expect(open).toHaveBeenCalledWith(decision.id);
+  } finally { ui.unmount(); }
+});
+
+it.each([false, true])("같은 실행의 남은 승인만 순서대로 열고 이전 실행의 요청은 제외한다 (오피스 %s)", office => {
+  installMockClient();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const first = fakeDecision(mission.id, { kind: "approval", affected_task_ids: [task.id], requesting_run_id: run.id });
+  const second = { ...first, id: "second", created_at: "2026-10-01T00:00:00.000Z" };
+  const stale = { ...first, id: "earlier", requesting_run_id: "previous-run" };
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [stale, second, first] });
+  const open = vi.fn();
+  const ui = renderUi(<RunDetail mission={mission} task={task} office={office} detailTab="activity"
+    onDetailTabChange={vi.fn()} onOpenQuestion={open} />);
+  const button = () => ui.container.querySelector("[data-testid=detail-answer-question]");
+  try {
+    expect(button()?.textContent).toBe(t("missions.talk.reviewApproval"));
+    click(button());
+    act(() => seedStore({ decisions: [{ ...first, state: "answered" }] }));
+    click(button());
+    expect(open.mock.calls).toEqual([[first.id], [second.id]]);
+    act(() => seedStore({ decisions: [{ ...second, state: "answered" }] }));
+    expect(button()).toBeNull();
+    expect(ui.container.querySelector("[data-testid=detail-run-state]")?.textContent).toBe(t("missions.runState.running"));
+  } finally { ui.unmount(); }
+});
+
+it.each([false, true])("실행 중에도 차단 질문을 먼저 열고 응답 후 남은 승인을 연결한다 (오피스 %s)", async office => {
+  installMockClient();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const owner = { affected_task_ids: [task.id], requesting_run_id: run.id };
+  const approval = fakeDecision(mission.id, { ...owner, kind: "approval" });
+  const question = fakeDecision(mission.id, {
+    ...owner, kind: "product", blocking: true, created_at: "2026-10-01T00:00:00.000Z",
+  });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [approval, question] });
+  const open = vi.fn();
+  const ui = renderUi(<RunDetail mission={mission} task={task} office={office} detailTab="activity"
+    onDetailTabChange={vi.fn()} onOpenQuestion={open} />);
+  const button = () => ui.container.querySelector("[data-testid=detail-answer-question]");
+  try {
+    expect(ui.container.querySelector("[data-testid=detail-run-state]")?.textContent).toBe(t("missions.runState.awaitingInput"));
+    click(button());
+    act(() => seedStore({ decisions: [{ ...question, state: "answered" }] }));
+    expect(button()?.textContent).toBe(t("missions.talk.reviewApproval"));
+    click(button());
+    expect(open.mock.calls).toEqual([[question.id], [approval.id]]);
+  } finally { ui.unmount(); }
+});
+
+it.each([false, true])("답변 전 재배정하면 이전 질문 기록과 다음 모델을 구분한다 (오피스 %s)", async office => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const binding = { ...compatibleBinding(), model_id: "assigned-codex" };
+  const task = fakeTask(mission.id, "awaiting_input", { binding_id: binding.id });
+  const run = fakeRun(mission.id, task, "succeeded", {
+    binding_snapshot: newBinding("claude"), requested_model: "previous-claude",
+  });
+  task.active_run_id = null;
+  const question = fakeDecision(mission.id, { requesting_run_id: run.id, affected_task_ids: [task.id] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [question] });
+  const open = vi.fn();
+  const ui = renderUi(<RunDetail mission={mission} task={task} office={office}
+    officeAssignment={office ? binding : undefined} detailTab="activity" onDetailTabChange={vi.fn()} onOpenQuestion={open} />);
+  try {
+    await flushAsync();
+    expect(ui.container.querySelector("[data-testid=detail-model]")?.textContent).toBe(binding.model_id);
+    expect(ui.container.querySelector("[data-testid=question-history]")?.textContent).toContain("previous-claude");
+    click(ui.container.querySelector("[data-testid=detail-answer-question]"));
+    expect(open).toHaveBeenCalledWith(question.id);
+  } finally { ui.unmount(); }
+});
+
+it("모델 변경 후 다음 실행을 기다릴 때 이전 Claude 실패를 현재 배정으로 표시하지 않는다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const binding = { ...compatibleBinding(), model_id: "new-codex" };
+  const task = fakeTask(mission.id, "ready", { binding_id: binding.id, attempt_count: 1 });
+  const run = fakeRun(mission.id, task, "failed", {
+    binding_snapshot: newBinding("claude"), requested_model: "old-claude", failure_code: "AUTH_REQUIRED",
+  });
+  task.active_run_id = null;
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={vi.fn()} />);
+  try {
+    const model = () => ui.container.querySelector("[data-testid=detail-model]")?.textContent;
+    expect(model()).not.toBe("old-claude");
+    await flushAsync();
+    expect(model()).toBe(binding.model_id);
+    expect(ui.container.querySelector("[data-testid=auth-recovery]")).toBeNull();
+  } finally { ui.unmount(); }
+});
+
 // 시도 횟수 상한은 없어졌다. 현재 횟수만 보이고 "n/상한" 표기는 남지 않아야 한다.
 const attemptText = (language: "ko" | "en", n: number) => new RegExp(`${language === "ko" ? "시도" : "attempt"} ${n}(?![\\d/])`);
 
@@ -340,6 +455,7 @@ it("모델 변경 후 재시도는 허용된 모델만 표시하고 한 요청�
   task.active_run_id = null;
   seedStore({ missions: [mission], tasks: [task], runs: [run] });
   client.bindingList = vi.fn(async () => ({ bindings: [binding, outside, disabled] }));
+  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: true });
   const control = vi.spyOn(client, "missionTaskControl").mockResolvedValue({ mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [task.id] });
   const handle = renderUi(<RunDetail mission={mission} task={task} detailTab="exec" onDetailTabChange={() => undefined} />);
   click(handle.container.querySelector("[data-testid='task-reassign']")!);
@@ -353,9 +469,7 @@ it("모델 변경 후 재시도는 허용된 모델만 표시하고 한 요청�
   expect(control).toHaveBeenCalledTimes(1);
   expect(control.mock.calls[0][0]).toMatchObject({ mission_id: mission.id, task_id: task.id,
     action: "retry", binding_id: binding.id, expected_revision: mission.revision });
-  // mock에는 실행 활동이 없어 활동 탭의 읽기 오류(role=alert)는 따로 뜬다 — 재시도 오류만 없어야 한다.
-  expect([...handle.container.querySelectorAll("[role='alert']")]
-    .filter((node) => node.textContent !== t("missions.detail.activityError"))).toEqual([]);
+  expect(handle.container.querySelector("[role='alert']")).toBeNull();
   handle.unmount();
 });
 

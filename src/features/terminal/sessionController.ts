@@ -24,6 +24,7 @@ import { CLAUDE_ROUTE_PROVIDERS, handoffModelArgv, handoffPrompt, kimiPromptRead
 import type { HandoffContext, HandoffRuleAction } from "../daemon/client";
 import { agentActivityFromStatus } from "./agentNames";
 import { screenSignature } from "./screenOutput";
+import { screenTextBoundary } from "./screenExcerpt";
 import { defaultShellArgv, hostPlatform } from "./shellProfiles";
 import { useDraftStore } from "../summary/draftStore";
 import { useSummaryStore } from "../summary/summaryStore";
@@ -7004,11 +7005,30 @@ export class SessionController {
     return pipeline?.currentMode === "live" && !pipeline.sessionEnded ? pipeline.snapshotSeq : null;
   }
 
-  /** An intervening keystroke or paste need not produce any terminal output. */
-  draftInputGuard(viewId: string): () => boolean {
+  agentScreenUpdating(viewId: string): boolean {
+    return this.pipelines.get(viewId)?.liveScreenUpdating ?? false;
+  }
+
+  /** Local display only. Read a bounded tail of the active screen, never the scrollback. */
+  agentScreen(viewId: string) {
+    const seq = this.draftOutputSeq(viewId);
+    if (seq == null) return null;
+    const terminal = this.deps.registry.get(viewId)?.terminal;
+    const screen = terminal?.buffer?.active;
+    if (!terminal?.rows || !screen) return null;
+    const lines: string[] = [];
+    for (let y = screen.baseY + terminal.rows - 1; y >= screen.baseY && lines.length < 6; y--) {
+      const line = screen.getLine(y)?.translateToString?.(true).trim();
+      if (line) lines.unshift(line.slice(0, screenTextBoundary(line, 480)));
+    }
+    return { seq, text: lines.join("\n") };
+  }
+
+  /** A keystroke or paste need not produce output. A confirmed reviewed write advances the revision once. */
+  draftInputGuard(viewId: string, expectedWrites: 0 | 1 = 0): () => boolean {
     const pipeline = this.pipelines.get(viewId);
     if (!pipeline) return () => false;
-    const revision = pipeline.userInputRevision;
+    const revision = pipeline.userInputRevision + expectedWrites;
     return () => this.pipelines.get(viewId) === pipeline && pipeline.userInputRevision === revision;
   }
 

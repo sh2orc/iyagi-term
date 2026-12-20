@@ -5,7 +5,7 @@ import { useI18n } from "../../i18n";
 import { fireOutcome } from "./fireRecovery";
 import { draftReviewSource } from "./AutomationDraftReview";
 import { contextFailureText, scheduledQuotaRetryAt } from "./automationSpec";
-import { automationFailureCause, automationFailureCauseText } from "./automationLoopStatus";
+import { automationFailureText } from "./automationLoopStatus";
 import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRecovery.css";
 
@@ -113,7 +113,7 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
       const reason = kind === "waiting"
         ? target.reason_code === "ai-rate-limited" ? copy.limit
           : target.reason_code === "ai-error"
-            ? automationFailureCauseText(automationFailureCause(target.detail), language) ?? copy.error
+            ? automationFailureText(target.detail, language) ?? copy.error
             : t(`automation.reason.${target.reason_code}`)
         : kind === "failed" || kind === "deliveryFailed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
       const next = kind === "waiting" && (target.next_fire_at_ms == null

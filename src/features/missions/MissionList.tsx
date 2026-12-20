@@ -21,6 +21,9 @@ import type { Mission } from "../../generated/Mission";
 import { t as translateCurrent, useI18n } from "../../i18n";
 import { MAX_MISSION_TABS, useWorkbenchStore } from "../../store/workbenchStore";
 import { loadedProjectId } from "../../store/workspaceStorage";
+import { placedTerminals } from "../terminal/layoutRoster";
+import { createAgentFilters, FleetAgents } from "./FleetAgents";
+import { createFleetTalkSession } from "./FleetTalk";
 import { RpcClientError } from "../daemon/client";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { missionReadGuard, syncRetryDelayMs, useMissionConnection, useMissionConnectionStore } from "./missionConnection";
@@ -325,8 +328,18 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   const [projectId] = useState(loadedProjectId);
   const [filters] = useState(() => initial ?? readReloadFilters(projectId));
   const [fleetPage, setFleetPage] = useState(initial?.fleetPage);
+  const [talkSession] = useState(createFleetTalkSession);
   const showFleetOutput = useMissionUiStore(state => state.showFleetOutput);
   const fleet = fleetPage !== undefined;
+  const hasTerminals = useWorkbenchStore(s => fleet && s.tabs.some(tab => tab.kind === "terminal" && !!tab.root));
+  const [agentFilters] = useState(createAgentFilters);
+  // Decide only on entry. Starting or stopping a CLI must not change the screen mid-action.
+  const [agentsOpen, setAgentsOpen] = useState(() => {
+    if (initial?.fleetPage !== 0 || initial.fleetView || initial.inspectedId || initial.focusMissionId ||
+      initial.batchOriginId || initial.query || initial.filter !== "all") return false;
+    const store = useWorkbenchStore.getState();
+    return placedTerminals(store).some(item => item.agent && item.phase === "live" && !store.panes[item.leafId].reconnecting);
+  });
   const [refresh, setRefresh] = useState(0);
   const [filter, setFilter] = useState<MissionListFilter>(filters?.filter ?? "all");
   const [sort, setSort] = useState<MissionSort>(filters?.sort ?? "updated");
@@ -408,11 +421,11 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     const position = initial?.dashboardPosition;
     if (!position) return;
     const cards = position.cards ? { ...position.cards, selection: null } : null;
-    return { dashboard: { cards, spaces: position.spaces, groups: null } };
+    return { dashboard: { cards, spaces: position.spaces, inspector: position.inspector, groups: null } };
   });
   useLayoutEffect(() => {
-    if (fleet && fleetDraft) setFleetDraft(undefined);
-  }, [fleet, fleetDraft]);
+    if (fleet && !agentsOpen && fleetDraft) setFleetDraft(undefined);
+  }, [fleet, agentsOpen, fleetDraft]);
   const cancelCardStep = useRef<() => boolean>(null);
   const [selectingCards, setSelectingCards] = useState(false);
   const [moreFilters, setMoreFilters] = useState(initial?.fleetView?.moreFilters ?? false);
@@ -977,7 +990,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     target?.focus();
   }, [grouped, fleet, fleetRefreshKey, activeReady, loading.active, loadErrors.active, rowStates]);
 
-  const openMission = useCallback((mission: Mission, fromBatch = false): void => {
+  const openMission = useCallback((mission: Mission, fromBatch = false, decisionId?: string): void => {
     const { fleetPage, fleetView, inspectedId } = fleetScope.current;
     const source = useWorkbenchStore.getState().activeTabId;
     const scrollTop = searchRef.current?.closest('[role="dialog"]')?.scrollTop;
@@ -992,7 +1005,15 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
       setTabLimit(true);
       return;
     }
-    if (fleetPage !== undefined) showMissionBoard(mission, { expandCurrentStage: fleetView.view === "spaces" });
+    if (fleetPage !== undefined) {
+      const inspector = dashboardPosition?.inspector;
+      showMissionBoard(mission, {
+        expandCurrentStage: fleetView.view === "spaces",
+        chat: !fromBatch && !decisionId && inspectedId === mission.id && inspector?.missionId === mission.id
+          ? inspector.chat : undefined,
+      });
+    }
+    if (decisionId) useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: decisionId });
     const workbench = useWorkbenchStore.getState();
     if (workbench.missionCreate) workbench.closeMissionCreate();
     rememberMissionList(tabId, {
@@ -1005,6 +1026,10 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     });
     onClose();
   }, [onClose, t]);
+
+  const openDashboardDecision = useCallback((mission: Mission, decisionId: string) => {
+    openMission(mission, false, decisionId);
+  }, [openMission]);
 
   const archivedRows = useCallback(() => Array.from(searchRef.current?.closest(".mission-list-dialog")
     ?.querySelectorAll<HTMLElement>(".group-archived .mission-list-rows:not([hidden]) .mission-list-row:not([hidden])") ?? []), []);
@@ -1375,7 +1400,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   const previewSize = stage === "middle" ? 1500 : stage === "scroll" ? SCROLL_BATCH_SIZE
     : Math.min(ROW_BLOCK_SIZE, Math.max(1, Math.ceil(window.innerHeight * 0.7 / 45)));
   const firstBatch = staging && count !== null && count > previewSize;
-  const pendingReturn = useRef(initial);
+  const pendingReturn = useRef(agentsOpen ? undefined : initial);
   const returnCards = fleet && showManagement && !inspected && !initial?.inspectedId ? fleetMissions : null;
   // 조회 중 직접 탐색한 뒤 검색창에 돌아와도 이전 페이지와 상세가 초점을 가져가지 않게 한다.
   const cancelPendingReturn = () => {
@@ -1797,6 +1822,40 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     : showKeyboardHint ? "mission-list-keyboard-hint" : undefined;
   // 연속 키 입력에서만 재사용하고 검색·필터 등으로 다시 렌더링하면 새로 조회한다.
   let navigationButtons: HTMLButtonElement[] | undefined;
+  const sortControl = <label className="mission-list-sort" hidden={compactFleet && !moreFilters && sort === "updated"}>
+    {t("missions.list.sort.label")}
+    <select value={sort} onChange={event => { setSort(event.currentTarget.value as MissionSort); if (fleet) setFleetPage(0); }}>
+      {SORT_OPTIONS.map(option => <option key={option} value={option}>{t(`missions.list.sort.${option}`)}</option>)}
+    </select>
+  </label>;
+
+  const saveFleetPosition = () => {
+    const dashboard = readDashboard.current?.draft();
+    const picker = readBatchPicker.current?.();
+    setBatchPosition(readBatchPosition.current?.());
+    if (dashboard?.cards || dashboard?.groups || dashboard?.spaces || dashboard?.inspector || picker) setFleetDraft({ dashboard, picker });
+  };
+  if (agentsOpen) {
+    const attention = lists.active?.filter(m => fleetAttention(listedMissions.get(m.id) ?? m)).length;
+    return <div className="mission-list-dialog" data-fleet data-testid="mission-list">
+      <header className="mission-list-header">
+        <div className="mission-list-heading">
+          <h2 id="mission-list-title">{t("missions.fleet.title")}</h2>
+          <span className="fleet-purpose">{t("missions.agents.hint")}</span>
+        </div>
+        <button type="button" className="fleet-switch" data-testid="fleet-show-missions"
+          onClick={() => setAgentsOpen(false)}>
+          {t("missions.agents.missions")}
+          {!!attention && <b>{t("missions.fleet.attention")} {attention}</b>} →
+        </button>
+        {newMissionButton()}
+      </header>
+      <FleetAgents criteria={agentFilters} talkSession={talkSession} />
+      <div className="modal-actions">
+        <button type="button" onClick={onClose}>{t("missions.common.close")}</button>
+      </div>
+    </div>;
+  }
 
   return (
     <div
@@ -1936,16 +1995,16 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
             </span>
           ) : null}
         </div>
+        {hasTerminals && <button type="button" className="fleet-switch" data-testid="fleet-show-agents"
+          onClick={() => {
+            saveFleetPosition();
+            setAgentsOpen(true);
+          }}>← {t("missions.agents.title")}</button>}
         {fleet && !showEmptyList && newMissionButton()}
         <button type="button" data-testid="toggle-fleet" onClick={() => {
           // 검색창에 초점을 돌리기 전에 새 필터의 결과 안내를 반영한다.
           flushSync(() => {
-            if (fleet) {
-              const dashboard = readDashboard.current?.draft();
-              const picker = readBatchPicker.current?.();
-              setBatchPosition(readBatchPosition.current?.());
-              if (dashboard?.cards || dashboard?.groups || dashboard?.spaces || picker) setFleetDraft({ dashboard, picker });
-            }
+            if (fleet) saveFleetPosition();
             setFleetPage(fleet ? undefined : 0);
             if (filter === "archived" || filter === "attention" || filter === "unresolved" || isFleetState(filter)) setFilter("all");
             setTabLimit(false);
@@ -1956,14 +2015,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
           if (refreshDisabled || listInFlight.current.active) return;
           await load("active", true);
         }}>{t("missions.result.refresh")}</button> : showEmptyList ? null : newMissionButton()}
-        <label className="mission-list-sort">
-          {t("missions.list.sort.label")}
-          <select value={sort} onChange={event => { setSort(event.currentTarget.value as MissionSort); if (fleet) setFleetPage(0); }}>
-            {SORT_OPTIONS.map(option => (
-              <option key={option} value={option}>{t(`missions.list.sort.${option}`)}</option>
-            ))}
-          </select>
-        </label>
+        {!compactFleet && sortControl}
       </header>
       {offlineId && (
         <div id={offlineId} role="alert" className="mission-list-decisions">{t("missions.fleet.disconnected")}</div>
@@ -1997,7 +2049,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
           }}>{t("missions.fleet.retryCli")}</button>
       </div>}
       {showKeyboardHint && (
-        <small className="muted" id="mission-list-keyboard-hint">
+        <small className={compactFleet && !moreFilters ? "mission-sr-only" : "muted"} id="mission-list-keyboard-hint">
           {showEmptyList ? t("missions.list.emptyKeyboardHint")
             : inspected ? `${t("missions.fleet.enterDetailHint")} ${t(fleetMissions.length > 1 ? "missions.fleet.switchHint" : "missions.fleet.closeHint")}`
             : enterCards ? t("missions.fleet.cardKeyboardHint")
@@ -2005,7 +2057,8 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
             : t("missions.list.keyboardHint")}
         </small>
       )}
-      <div className={fleet ? "mission-list-filters fleet-metrics" : "mission-list-filters"} role="group" aria-label={t("missions.list.filterAria")}>
+      <div className={fleet ? "mission-list-filters fleet-metrics" : "mission-list-filters"} role="group"
+        data-simple={compactFleet && !moreFilters || undefined} aria-label={t("missions.list.filterAria")}>
         {(fleet ? FLEET_FILTERS : MISSION_LIST_FILTERS).map((candidate, index) => {
           if (compactFleet && !moreFilters && index >= 5 && candidate !== filter) return null;
           const count = pinScope && pinCountUnknown ? null : countFor(candidate);
@@ -2014,6 +2067,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
           return (
             <button
               key={candidate}
+              hidden={compactFleet && !moreFilters && index >= 3 && candidate !== filter}
               type="button"
               className={`mission-list-filter${filter === candidate ? " selected" : ""}${attention ? " attention" : ""}`}
               aria-label={label}
@@ -2032,8 +2086,13 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
             </button>
           );
         })}
+        {compactFleet && <button type="button" className="fleet-tools-toggle" data-testid="fleet-more-filters"
+          aria-expanded={moreFilters} onClick={() => setMoreFilters(value => !value)}>
+          {t(moreFilters ? "missions.fleet.lessFilters" : "missions.fleet.moreFilters")} {moreFilters ? "▴" : "▾"}
+        </button>}
       </div>
       {fleet && (compactFleet || showPinFilter || pinWarningId || temporary || savingPins) && <div className="fleet-options"
+        hidden={!moreFilters && !manage && sort === "updated" && filter !== "unresolved" && !showPinFilter && !pinWarningId && !temporary && !savingPins}
         onKeyDown={event => {
           // 고정 해제 후 필터로 초점이 옮겨져도 같은 Enter 입력으로 필터까지 바꾸지 않는다.
           if (event.key === "Enter" && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
@@ -2072,19 +2131,17 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
             retryPins();
           }}>{t(temporary ? "missions.fleet.retryPins" : "missions.fleet.reloadPins")}</button>}
         {compactFleet && <>
-          <button type="button" aria-pressed={filter === "unresolved"} onClick={() => {
+          {sortControl}
+          <button type="button" hidden={!moreFilters && filter !== "unresolved"} aria-pressed={filter === "unresolved"} onClick={() => {
             setFleetPage(0);
             setFilter(filter === "unresolved" ? "all" : "unresolved");
           }}>{t("missions.fleet.unresolved")}</button>
-          <button type="button" data-testid="fleet-more-filters" aria-expanded={moreFilters} onClick={() => setMoreFilters(value => !value)}>
-            {t(moreFilters ? "missions.fleet.lessFilters" : "missions.fleet.moreFilters")}
-          </button>
-          {!inspected && <button type="button" data-testid="fleet-manage" aria-pressed={manage}
+          {!inspected && <button type="button" hidden={!moreFilters && !manage} data-testid="fleet-manage" aria-pressed={manage}
             onClick={() => {
               if (!manage) saveViewDraft.current?.();
               setManage(value => !value);
             }}>{t("missions.fleet.manage")}</button>}
-          {lists.active && <FleetToday missions={allFleetMissions()} />}
+          {moreFilters && lists.active && <FleetToday missions={allFleetMissions()} />}
         </>}
       </div>}
       {tabLimit ? (
@@ -2167,8 +2224,9 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
         {fleet && (
           <MissionDashboard missions={fleetMissions} listedMissions={listedMissions} cliByBinding={cliByBinding}
             groups={groups} groupNames={groupNames} onOpen={openMission}
+            onDecision={openDashboardDecision}
             view={view} onViewChange={setView} detailId={detailId} inspectorOnly={compactFleet && manage}
-            initialDraft={fleetDraft?.dashboard} readDashboard={readDashboard}
+            initialDraft={fleetDraft?.dashboard} readDashboard={readDashboard} pendingInspectionId={inspectedId}
             saveViewDraft={saveViewDraft} cancelCardStep={cancelCardStep}
             onSelectionModeChange={compactFleet ? undefined : setSelectingCards}
             pins={pins} onPinsChange={changePins} targetsCurrent={targetsCurrent}

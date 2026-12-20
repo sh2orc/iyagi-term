@@ -496,7 +496,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
             </>
           ))}
           {panel("shortcuts", <ShortcutsPanel platform={platform} />)}
-          {panel("integrations", IntegrationPanel ? <IntegrationPanel /> : integrationFailed ? (
+          {panel("integrations", IntegrationPanel ? <IntegrationPanel active={group === "integrations"} /> : integrationFailed ? (
             <div role="alert">
               {t("app.pageLoadFailed")}
               <button type="button" onClick={() => setIntegrationFailed(false)}>{t("app.startup.retry")}</button>

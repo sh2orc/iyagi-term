@@ -1,15 +1,18 @@
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Mission } from "../../generated/Mission";
 import type { Message } from "../../generated/Message";
 import type { MissionMessageParams } from "../../generated/MissionMessageParams";
+import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { t } from "../../i18n";
 import { utf8ByteLength } from "../schedule/scheduleText";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { getMissionClient } from "./clientAccess";
 import { useMissionStore } from "./store";
+import { selectDecisionByAnswerMessage, selectMissionMessages } from "./selectors";
 import { errorText, newRequestId, isDeterministicIntegration } from "./viewUtils";
 import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody, type PendingRecipients } from "./messageJournal";
 import { sha256HexAuto } from "../daemon/sha256";
@@ -24,7 +27,7 @@ function messageErrorText(cause: unknown): string {
     ? missionError(t, cause).message : errorText(cause);
 }
 
-type Attempt = { text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams; unsent?: boolean };
+type Attempt = { text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams; unsent?: boolean; recipient?: string };
 type Draft = { text: string; edit?: Promise<number | undefined>; busy: boolean; ready: boolean; error: string | null; attempt?: Attempt; operation?: string; deferredText?: string; saved?: boolean };
 const EMPTY: Draft = { text: "", busy: false, ready: false, error: null };
 const UNUSED: Draft = { ...EMPTY, ready: true };
@@ -95,6 +98,31 @@ export function useMessageDraft(missionId: string, taskId: string | null, source
   const draft = useDraftStore(s => enabled ? s.entries[key] ?? EMPTY : UNUSED);
   useEffect(() => { if (enabled) void restoreMessageDraft(missionId, taskId, sourceId); }, [missionId, taskId, sourceId, enabled]);
   return draft;
+}
+
+function hasEditableDraft(draft: Draft | undefined) {
+  return !!draft && !draft.busy && !draft.attempt?.params && !!draft.text.trim();
+}
+
+// 구독만으로 각 에이전트의 암호화된 저장소를 열지 않는다.
+export function useHasTaskDraft(missionId: string, taskId: string) {
+  const key = messageScope(missionId, taskId);
+  return useDraftStore(s => hasEditableDraft(s.entries[key]));
+}
+
+// 팀 대화는 이미 열린 초안의 유무만 구독한다. 수신자마다 저장소를 읽거나 전송 확인 건을 초안으로 표시하지 않는다.
+export function useMessageDraftRecipients(missionId: string, tasks: readonly Task[]) {
+  const scopes = useMemo(() => {
+    const ids = [null, ...tasks.filter(task => task.mission_id === missionId).map(task => task.id)];
+    return ids.map(id => ({ id, key: messageScope(missionId, id) }));
+  }, [missionId, tasks]);
+  return useDraftStore(useShallow(state => {
+    const recipients = new Set<string | null>();
+    for (const { id, key } of scopes) {
+      if (hasEditableDraft(state.entries[key])) recipients.add(id);
+    }
+    return recipients;
+  }));
 }
 
 async function adoptPending(key: string, params: MissionMessageParams, deferredText = "", edit = useDraftStore.getState().entries[key]?.edit): Promise<void> {
@@ -172,6 +200,28 @@ export function messageTargetAcceptsInput(mission: Mission, task: Task | null): 
       && !["succeeded", "failed", "cancelled", "superseded"].includes(task.state)));
 }
 
+export function liveRecipient(mission: Mission, task: Task, run: Pick<Run, "id" | "task_id" | "mission_id" | "state">) {
+  return run.mission_id === mission.id && run.task_id === task.id && task.active_run_id === run.id &&
+    (run.state === "running" || run.state === "awaiting_input") &&
+    (task.state === "running" || task.state === "awaiting_input") && messageTargetAcceptsInput(mission, task);
+}
+
+export function canReplaceInstruction(mission: Mission, message: Message, task: Task | null,
+  { decisionAnswer, replaced }: { decisionAnswer?: boolean; replaced?: boolean } = {}): boolean {
+  return message.mission_id === mission.id && message.role === "user" &&
+    (message.delivery === "unknown" || message.delivery === "rejected") && !decisionAnswer && !replaced &&
+    message.target_task_id === (task?.id ?? null) && messageTargetAcceptsInput(mission, task);
+}
+
+export function instructionRecipient(task: Task | null | undefined) {
+  return task ? JSON.stringify([task.id, task.active_run_id, task.attempt_count, task.binding_id]) : undefined;
+}
+
+export function previousInstructionRun(message: Message, task?: Task) {
+  return message.role === "user" && !!message.target_task_id && !!message.run_id &&
+    message.run_id !== task?.active_run_id;
+}
+
 export const taskExtensionPrefix = {
   ko: "완료한 작업은 유지하고 남은 계획에 다음 작업을 추가해 주세요.",
   en: "Keep completed work and add the following task to the remaining plan.",
@@ -201,12 +251,26 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
   const key = messageScope(mission.id, taskId, source?.id ?? null);
   const draft = useDraftStore.getState().entries[key] ?? EMPTY;
   if (!draft.ready || draft.busy) return;
+  // A journal write can fail before the first send. Keep the original assignment
+  // for that retry, even if the editor closed and reopened in the meantime.
+  const recipient = draft.attempt?.unsent ? draft.attempt.recipient : instructionRecipient(task);
   const latestTarget = () => {
     const store = useMissionStore.getState();
     const latestMission = store.missions[mission.id] ?? mission;
     const latestTask = taskId ? store.tasks[taskId] : null;
-    return { mission: latestMission, allowed: (!taskId || !!latestTask)
-      && messageTargetAcceptsInput(latestMission, latestTask ?? null) && (!eligible || eligible()) };
+    // The review can be closed or switched to another message during the upload.
+    // Recheck the original in the shared store even if its editor has unmounted.
+    const original = source && store.messages[source.id];
+    const allowed = source
+      ? !!original && original.target_task_id === taskId && original.run_id === source.run_id &&
+        instructionRecipient(latestTask) === recipient &&
+        original.body_ref.id === source.body_ref.id &&
+        canReplaceInstruction(latestMission, original, latestTask ?? null, {
+          decisionAnswer: !!selectDecisionByAnswerMessage(store, mission.id, source.id),
+          replaced: selectMissionMessages(store, mission.id).some(message => message.supersedes_message_id === source.id),
+        })
+      : (!taskId || !!latestTask) && messageTargetAcceptsInput(latestMission, latestTask ?? null);
+    return { mission: latestMission, allowed: allowed && (!eligible || eligible()) };
   };
   if (!draft.attempt?.params && (!latestTarget().allowed || !draft.text.trim()
     || (!source && !task && isEmptyTaskExtension(draft.text))
@@ -233,7 +297,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       update({ attempt });
       const latest = latestTarget();
       if (!latest.allowed) throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
-      attempt = { ...attempt, unsent: true, params: { request_id: newRequestId(), mission_id: mission.id,
+      attempt = { ...attempt, unsent: true, recipient, params: { request_id: newRequestId(), mission_id: mission.id,
         expected_revision: latest.mission.revision, target_task_id: taskId, body_ref: reference,
         ...(source ? { supersedes_message_id: source.id } : {}) } };
       update({ attempt });

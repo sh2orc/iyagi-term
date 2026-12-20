@@ -711,6 +711,7 @@ fn max_optional(old: Option<u64>, fresh: Option<u64>) -> Option<u64> {
 fn event_bytes(event: &AdapterEvent) -> usize {
     match event {
         AdapterEvent::Activity { chunk, .. } => chunk.len(),
+        AdapterEvent::TeamNote { line, .. } => line.len(),
         AdapterEvent::ModelObserved { model, .. } => model.len(),
         _ => 0,
     }
@@ -963,6 +964,7 @@ impl AgentAdapter for CodexAdapter {
             shared,
             bus: Arc::clone(&self.bus),
             streamed_items: HashSet::new(),
+            team_items: HashSet::new(),
             activity_at_line_start: true,
             file_changes: approvals::FileChanges::default(),
             task_kind: run.task_kind,
@@ -1275,6 +1277,7 @@ struct Engine {
     /// agentMessage items already streamed as deltas (item/completed must
     /// not duplicate them).
     streamed_items: HashSet<String>,
+    team_items: HashSet<String>,
     /// Whether the activity tail currently ends on a line boundary. Chunks are
     /// concatenated verbatim downstream (`BoundedFanout::stage_activity`
     /// merges them with `push_str`), so a whole-line chunk has to delimit
@@ -2075,6 +2078,27 @@ impl Engine {
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("?");
                 let item_id = item.get("id").and_then(Value::as_str).unwrap_or("?");
                 if item_type == "agentMessage" {
+                    // Only a standalone, completed commentary item from this turn can
+                    // address a teammate. Deltas, tool output and final JSON cannot.
+                    if self.team_items.len() < 3 && item_id != "?" && !item_id.is_empty()
+                        && item_id.len() <= 256 && item["phase"].as_str() == Some("commentary")
+                        && current_thread_and_turn(&self.shared).is_some_and(|(thread, turn)| {
+                            params["threadId"].as_str() == Some(thread.as_str())
+                                && params["turnId"].as_str() == Some(turn.as_str())
+                        })
+                    {
+                        if let Some(line) = item["text"].as_str().map(str::trim).filter(|line| {
+                            line.starts_with("TEAM_NOTE ") && line.len() <= 1120 && !line.contains(['\n', '\r'])
+                        }) {
+                            if self.team_items.insert(item_id.to_owned()) {
+                                self.emit(AdapterEvent::TeamNote {
+                                    run_id: self.run_id.clone(),
+                                    fencing_token: self.token,
+                                    line: line.to_owned(),
+                                });
+                            }
+                        }
+                    }
                     if let Some(text) = item["text"]
                         .as_str()
                         .filter(|_| !self.streamed_items.contains(item_id))

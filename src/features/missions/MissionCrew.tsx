@@ -1,27 +1,24 @@
-import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
+import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { blockedReasonLabel, roleLabel, runtimeNames, type TaskStatusDisplay } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
 import { officeAssignment, officeExecution, type OfficeBinding } from "./officeAssignment";
 import { lanes, type Lane } from "./orchestrationLanes";
-import { selectPrimaryRun } from "./selectors";
+import { matchesTaskInput, selectPrimaryRun } from "./selectors";
 import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
-
-// Keep the live controls usable while the Three.js projections load.
-const Symbols = lazy(() => import("../../app/office/Desk").then(module => ({ default: module.DeskSymbols })));
-const Figure = lazy(() => import("../../app/office/Desk").then(module => ({ default: module.DeskFigure })));
 
 export type CrewTask = {
   task: Task;
   lane: Lane;
   status: TaskStatusDisplay["labelKey"] | NonNullable<ReturnType<typeof officeExecution>>["labelKey"];
-  decision?: string;
+  decision?: Decision;
 };
 type Station = {
   role: Task["role"];
@@ -52,6 +49,9 @@ export function useCrewWork(state: Mission["state"], work: CrewTask[]) {
       const { task } = source;
       if (task.state !== "running") return source;
       const execution = officeExecution(state, task, officeAssignment(task, runs[runIndex++]).run);
+      if (source.decision?.kind === "approval" && execution?.lane === "running") {
+        return { ...source, status: "missions.taskStatus.awaitingInput", lane: "attention" };
+      }
       return execution ? { ...source, status: execution.labelKey,
         lane: source.decision ? "attention" : execution.lane } : source;
     });
@@ -138,7 +138,7 @@ export function MissionCrew({ mission, work, decisions, done, focusTask, openDec
     })}
   </div>;
   return <section className="mission-crew" aria-label={t("missions.crew.title")}>
-    {stations.length > 0 && <Suspense fallback={null}><Symbols prefix={prefix} /></Suspense>}
+    {stations.length > 0 && <DeskSymbols prefix={prefix} />}
     <div className="mission-crew-header">
       <strong>{t("missions.crew.title")}</strong>
       {disconnected && <span>{t("missions.office.unconfirmed")}</span>}
@@ -169,7 +169,8 @@ export function MissionCrew({ mission, work, decisions, done, focusTask, openDec
       </div>
       <div className="crew-flow-actions">
         {currentDecision && <button type="button" className="primary" disabled={disconnected}
-          onClick={() => openDecision(currentDecision)}>{t("missions.board.decide")}</button>}
+          onClick={() => openDecision(currentDecision.id)}>
+          {t(currentDecision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide")}</button>}
         <button type="button" onClick={() => open(selected.task.id, false, origin.current ?? undefined)}>{t("missions.office.showDetail")}</button>
         {messageTargetAcceptsInput(mission, selected.task) && <button type="button" disabled={disconnected}
           onClick={() => open(selected.task.id, true, origin.current ?? undefined)}>{t("missions.detail.instruct")}</button>}
@@ -210,7 +211,7 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
   const [picked, setPicked] = useState<string | null>(null);
   const queue = useMemo(() => {
     const entries: Attention[] = [];
-    const blocking = new Set<string>();
+    const covered = new Set<string>();
     const impact = (tasks: Task[]) => {
       const waiting = new Set<string>();
       for (const task of tasks) {
@@ -223,20 +224,24 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
     };
     // Each request gets one entry, including decisions that apply to the entire mission.
     for (const decision of decisions) {
+      if (decision.state !== "open" || decision.mission_id !== mission.id) continue;
       const affected = decision.affected_task_ids.flatMap(id => byId.get(id)?.task ?? []);
-      if (decision.blocking) for (const task of affected) blocking.add(task.id);
-      entries.push({ key: "decision-" + decision.id, decision, task: affected[0],
-        priority: decision.blocking ? 0 : 3, impact: decision.blocking ? impact(affected) : 0,
-        status: decision.blocking ? "missions.decision.title" : "missions.office.nonBlocking" });
+      const asking = affected.filter(task => matchesTaskInput(task, decision));
+      if (decision.kind === "approval" && !asking.length) continue;
+      for (const task of decision.blocking ? affected : asking) covered.add(task.id);
+      entries.push({ key: "decision-" + decision.id, decision, task: asking[0] ?? affected[0],
+        priority: decision.blocking ? 0 : asking.length ? 1 : 3, impact: impact(decision.blocking ? affected : asking),
+        status: asking.length ? "missions.taskStatus.awaitingInput"
+          : decision.blocking ? "missions.decision.title" : "missions.office.nonBlocking" });
     }
     for (const { task, lane, status, decision } of byId.values()) {
-      if (lane !== "attention" || blocking.has(task.id)) continue;
+      if (lane !== "attention" || covered.has(task.id)) continue;
       const input = status === "missions.taskStatus.awaitingInput";
       if (decision && !input && task.state !== "failed" && task.state !== "blocked") continue;
       entries.push({ key: "task-" + task.id, task, priority: input ? 1 : 2, impact: impact([task]), status });
     }
     return entries.sort((a, b) => a.priority - b.priority || b.impact - a.impact);
-  }, [byId, decisions, successors]);
+  }, [byId, decisions, successors, mission.id]);
   const index = Math.max(0, queue.findIndex(entry => entry.key === picked));
   const current = queue[index];
   if (!current) return null;
@@ -260,7 +265,8 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
         {current.impact > 0 && " · " + t("missions.office.impact", { count: current.impact })}</span>
     </div>
     {decision ? <button key={current.key} type="button" className="mission-crew-decision" disabled={disconnected}
-      onClick={() => openDecision(decision.id)}>{t("missions.board.decide")}</button>
+      onClick={() => openDecision(decision.id)}>{t(decision.kind === "approval" ? "missions.talk.reviewApproval"
+        : status === "missions.taskStatus.awaitingInput" ? "missions.talk.answer" : "missions.board.decide")}</button>
       : task && <button key={current.key} type="button" disabled={disconnected && !!(recover || instruct)}
         onClick={event => recover ? recover(task.id, event.currentTarget) : open(task.id, instruct)}>
         {t(recover ? "missions.board.recoveryOptions" : instruct ? "missions.detail.instruct" : "missions.office.showDetail")}
@@ -297,7 +303,7 @@ function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, c
   const cli = [binding && runtimeNames[binding.runtime], model].filter(Boolean).join(" · ");
   const source = t(teamDefault ? "missions.crew.default" : assignment?.labelKey ?? "missions.office.assignedModel");
   const content = <>
-    <Suspense fallback={<span />}><Figure prefix={prefix} role={seat.role ?? undefined} compact={compact} /></Suspense>
+    <DeskFigure prefix={prefix} role={seat.role ?? undefined} compact={compact} />
     <strong>{roleLabel(t, seat.role)}</strong>
     <span className="crew-model" title={cli ? source + " · " + cli : undefined}>
       {cli && <small>{source}</small>}

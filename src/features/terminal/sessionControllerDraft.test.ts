@@ -98,7 +98,10 @@ describe("SessionController summary draft insertion", () => {
     // This view owns input: one guarded draft RPC, never session.input. The
     // reviewed seq is capped at what this view has shown (nothing yet).
     useWorkbenchStore.setState((state) => ({ panes: { ...state.panes, [pane.leafId]: { ...pane, ownerViewId: pane.viewId } } }));
+    const oneReviewedWrite = controller.draftInputGuard(pane.viewId, 1);
+    expect(oneReviewedWrite()).toBe(false);
     await controller.sendDraft(pane.leafId, "echo safe\r\nnext\tvalue\n", () => true, "1");
+    expect(oneReviewedWrite()).toBe(true);
     expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
     const sent = vi.mocked(client.summaryDraftSend!).mock.calls[0][0];
     expect(sent).toMatchObject({ session_id: "session", epoch: "epoch", expected_output_seq: "0" });
@@ -114,6 +117,7 @@ describe("SessionController summary draft insertion", () => {
     await flush();
     expect(inputs).toHaveLength(1);
     expect(sameInput()).toBe(false);
+    expect(oneReviewedWrite()).toBe(false);
     await expect(controller.sendDraft(pane.leafId, "late", sameInput, "1")).rejects.toThrow(t("summary.stale"));
     expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
     controller.scheduleDispose();

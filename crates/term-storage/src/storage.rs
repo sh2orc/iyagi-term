@@ -870,6 +870,12 @@ impl Storage {
         self.read_mission(|conn| crate::mission::queries::materialize(conn, mission_id))
     }
 
+    /// Only the stored revision of one mission, for a CAS that changes nothing
+    /// but elapsed time and need not load the entities first.
+    pub fn mission_revision(&self, mission_id: &MissionId) -> MissionStoreResult<Option<u64>> {
+        self.read_mission(|conn| crate::mission::queries::mission_revision(conn, mission_id))
+    }
+
     /// Committed events strictly after `after_seq`, plus the high watermark.
     pub fn mission_events(
         &self,

@@ -232,6 +232,45 @@ impl MissionService {
         self.commit_actor_effects(mission, method, upserts, vec![], updates)
     }
 
+    /// A commit that carries nothing but what the timing lock adds (elapsed
+    /// time). It reads only the stored revision: the storage boundary loads the
+    /// entities itself, and the time checkpoint runs once a second for every
+    /// mission with an active run.
+    pub(super) fn commit_timing(
+        &self,
+        mission_id: &Id,
+        method: &str,
+    ) -> Result<(), MissionRpcError> {
+        let revision = self
+            .storage
+            .mission_revision(mission_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| error(MissionErrorCode::NotFound, "mission"))?;
+        self.apply_timed_transition(ApplyMissionTransition {
+            request_id: Id::generate(),
+            method: method.into(),
+            fingerprint: Self::fingerprint(
+                method,
+                &json!({"mission_id": mission_id, "revision": revision}),
+            ),
+            mission_id: mission_id.clone(),
+            mode: ApplyMode::Mutate {
+                expected_revision: revision,
+            },
+            transaction_id: Id::generate(),
+            event_type: MissionEventType::Changed,
+            upserts: vec![],
+            deletes: vec![],
+            changes_ref: None,
+            outbox: vec![],
+            outbox_updates: vec![],
+            adopt_staged_artifacts: vec![],
+            created_at: now(),
+        })
+        .map_err(Self::store_error)?;
+        Ok(())
+    }
+
     pub(super) fn commit_actor_effects(
         &self,
         mut mission: Mission,

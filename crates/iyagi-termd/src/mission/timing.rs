@@ -540,8 +540,7 @@ impl MissionService {
                     })
                 };
                 if due {
-                    let current = workflow::load_entities(&self.storage, &mission.id)?.mission;
-                    match self.commit_actor(current, TIME_CHECKPOINT_METHOD, vec![], vec![]) {
+                    match self.commit_timing(&mission.id, TIME_CHECKPOINT_METHOD) {
                         Err(e)
                             if e.code
                                 == term_contracts::mission::MissionErrorCode::RevisionConflict => {}

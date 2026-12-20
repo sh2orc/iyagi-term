@@ -56,12 +56,12 @@ fn wall_ms() -> u64 {
 /// 파일 변경 감지용 (수정 시각 ns, 크기). ns 정밀도라야 같은 밀리초 안에 같은
 /// 길이로 다시 저장된 변경을 놓치지 않는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     modified_ns: u128,
     len: u64,
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;

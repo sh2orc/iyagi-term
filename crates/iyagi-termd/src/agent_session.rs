@@ -26,11 +26,15 @@
 //! 제목·상태 라벨뿐이다. 대화 내용·프롬프트 원문·argv·env는 읽지도
 //! 옮기지도 않는다.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use term_contracts::agent_session::{limits, valid_session_id, AgentSessionSource};
 use term_platform::proc_scan::ProcessBrief;
+
+use crate::model_watch::{file_stamp, FileStamp};
 
 /// 잠금 파일 후보를 프로세스 시작 시각과 맞춰 볼 때의 허용 오차.
 /// 프로세스가 뜨고 잠금을 잡기까지의 지연 + mtime 해상도를 덮는다.
@@ -42,6 +46,13 @@ const REGISTRY_READ_MAX: u64 = 64 * 1024;
 /// `session_index.jsonl` 읽기 상한(4 MiB). 넘으면 제목을 포기한다 —
 /// 제목은 있으면 좋은 것이지 식별의 근거가 아니다.
 const SESSION_INDEX_READ_MAX: u64 = 4 * 1024 * 1024;
+
+/// `<codex_home>/session_index.jsonl`을 마지막으로 읽은 스탬프와 그때 파싱한
+/// 제목들. 감시 루프가 Codex 프로세스마다 3초마다 제목을 다시 묻지만 파일은
+/// 대화가 새로 생기거나 이름이 바뀔 때만 덧붙여진다 — 스탬프가 같으면 다시 읽지
+/// 않는다(`model_watch`의 다른 파일들과 같은 방식).
+type SessionIndexCache = (PathBuf, FileStamp, HashMap<String, String>);
+static SESSION_INDEX: Mutex<Option<SessionIndexCache>> = Mutex::new(None);
 
 /// 알아낸 에이전트 세션 한 건.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,36 +516,54 @@ fn rollout_session_id(file_name: &str) -> Option<String> {
 
 /// `session_index.jsonl`에서 이 id의 `thread_name`. 없으면 `None`.
 fn codex_title(codex_home: &Path, session_id: &str) -> Option<String> {
-    let text = read_bounded(
-        &codex_home.join("session_index.jsonl"),
-        SESSION_INDEX_READ_MAX,
-    )?;
-    parse_session_index_title(&text, session_id)
+    let path = codex_home.join("session_index.jsonl");
+    let stamp = file_stamp(&path)?;
+    session_index_titles(
+        &mut SESSION_INDEX.lock().unwrap_or_else(|p| p.into_inner()),
+        &path,
+        stamp,
+    )
+    .get(session_id)
+    .cloned()
+}
+
+/// `path`의 제목들 — `cache`가 다른 파일이나 다른 스탬프를 담고 있을 때만 읽는다.
+fn session_index_titles<'a>(
+    cache: &'a mut Option<SessionIndexCache>,
+    path: &Path,
+    stamp: FileStamp,
+) -> &'a HashMap<String, String> {
+    let entry = cache.get_or_insert_with(|| (PathBuf::new(), stamp, HashMap::new()));
+    if entry.0 != path || entry.1 != stamp {
+        let titles =
+            parse_session_index(&read_bounded(path, SESSION_INDEX_READ_MAX).unwrap_or_default());
+        *entry = (path.to_path_buf(), stamp, titles);
+    }
+    &entry.2
 }
 
 /// 한 줄에 JSON 객체 하나. 같은 id가 여러 줄이면 마지막(가장 최근) 줄이
 /// 이긴다 — 파일은 덧붙여 쓰이기 때문이다.
-fn parse_session_index_title(contents: &str, session_id: &str) -> Option<String> {
-    let mut found = None;
-    for line in contents.lines() {
-        let line = line.trim();
+fn parse_session_index(contents: &str) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    for line in contents.lines().map(str::trim) {
         if line.is_empty() {
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if value.get("id").and_then(|v| v.as_str()) != Some(session_id) {
+        let Some(id) = value.get("id").and_then(|v| v.as_str()) else {
             continue;
-        }
+        };
         if let Some(name) = bounded_text(
             value.get("thread_name").and_then(|v| v.as_str()),
             limits::TITLE_MAX,
         ) {
-            found = Some(name);
+            titles.insert(id.to_string(), name);
         }
     }
-    found
+    titles
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,10 +1089,60 @@ mod tests {
         let text =
             format!("garbage\n\n{{\"id\":\"{CODEX_ID}\",\"thread_name\":\"ok\"}}\n{{broken\n");
         assert_eq!(
-            parse_session_index_title(&text, CODEX_ID).as_deref(),
+            parse_session_index(&text).get(CODEX_ID).map(String::as_str),
             Some("ok")
         );
-        assert_eq!(parse_session_index_title("", CODEX_ID), None);
+        assert!(parse_session_index("").is_empty());
+    }
+
+    #[test]
+    fn codex_titles_are_reread_only_when_the_index_file_changed() {
+        use std::io::Write as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session_index.jsonl");
+        let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let rewrite = |name: &str| {
+            let line = format!("{{\"id\":\"{CODEX_ID}\",\"thread_name\":\"{name}\"}}\n");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(line.as_bytes()).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        fn title<'a>(
+            cache: &'a mut Option<SessionIndexCache>,
+            path: &Path,
+            stamp: FileStamp,
+        ) -> Option<&'a str> {
+            session_index_titles(cache, path, stamp)
+                .get(CODEX_ID)
+                .map(String::as_str)
+        }
+
+        let mut cache = None;
+        rewrite("one");
+        let stamp = file_stamp(&path).unwrap();
+        assert_eq!(title(&mut cache, &path, stamp), Some("one"));
+
+        // Same length and mtime: the file on disk now says "two" but is not read again.
+        rewrite("two");
+        assert_eq!(file_stamp(&path).unwrap(), stamp);
+        assert_eq!(title(&mut cache, &path, stamp), Some("one"));
+
+        // A longer file has a new stamp and is parsed again.
+        fs::write(
+            &path,
+            format!("{{\"id\":\"{CODEX_ID}\",\"thread_name\":\"three\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            title(&mut cache, &path, file_stamp(&path).unwrap()),
+            Some("three")
+        );
     }
 
     // -- 공용 ----------------------------------------------------------------

@@ -5,6 +5,24 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.47 — 2026-12-21
+
+- **Work with the AIs as one team** (early): see each agent's recent output as speech bubbles, send one instruction to several agents, and follow their messages and delivery state in Team monitor. Codex can message teammates while running; other runtimes receive messages on their next run. New task batches run in parallel by default. Communication between real CLIs has not been verified yet.
+- **Changing a task's model** now holds: the run is told which role and connection it has, and an earlier provider's sign-in error is no longer passed on as a requirement. Changing the model keeps the task's role and leaves team defaults alone.
+- **Live conversation** in Mission overview and **Talk** in AI Office: read each terminal AI's recent output, quote it into a draft, pin the screen, and send one line to one AI or several, with unread and waiting filters.
+- A failed Auto Input shows the cause in your language and keeps the model's reason for holding or declining.
+- The 3D space and team views no longer use Three.js, long run logs search and scroll faster, and office seats stay reachable by keyboard.
+- A run that stops to ask a question is shown as **Ended with a question** with a button to answer it. You can write your own answer, or draft a reply that keeps the current assignment.
+- Fixed a dependency failure mark that stayed on a task after its predecessor was retried.
+- **Mission overview** is simpler: All, Needs attention and Running are up front; other views, filters and run tools are folded away.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  30,982,705 bytes
+- SHA-256  `cf2df8bdedaf496a35864d5534d7150b2026eaa6c7d541901705611fa4cb3f24`
+
 ## 0.1.46 — 2026-12-20
 
 - **Team monitor** shows the whole flow from plan to acceptance. Open each stage's records, follow the current stage, and jump from a verification or review finding to the run behind it and back.

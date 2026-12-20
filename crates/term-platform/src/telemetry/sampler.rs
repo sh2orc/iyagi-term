@@ -28,11 +28,7 @@ use term_contracts::metrics::{
 use super::cadence::CadenceGate;
 use super::pressure::classify_pressure;
 use super::rates::{counter_delta_rate, Delta};
-use super::ring::SampleRing;
-use super::{
-    DISK_CAPACITY_INTERVAL_MS, GRAPH_SAMPLE_CAPACITY, HOST_TELEMETRY_INTERVAL_MS,
-    TELEMETRY_STALE_MS,
-};
+use super::{DISK_CAPACITY_INTERVAL_MS, HOST_TELEMETRY_INTERVAL_MS, TELEMETRY_STALE_MS};
 
 /// Collector identity stamped on every metric produced here.
 const SRC: &str = "sysinfo";
@@ -547,7 +543,6 @@ pub struct TelemetrySampler {
     disk_gate: CadenceGate,
     disk_sample_ms: Option<u64>,
     last_host: Option<HostSample>,
-    host_ring: SampleRing<HostSample>,
     host_prev_ms: Option<u64>,
     iface_prev: HashMap<String, (u64, u64)>,
     workloads: HashMap<WorkloadId, WorkloadState>,
@@ -569,7 +564,6 @@ impl TelemetrySampler {
             disk_gate: CadenceGate::new(DISK_CAPACITY_INTERVAL_MS),
             disk_sample_ms: None,
             last_host: None,
-            host_ring: SampleRing::new(GRAPH_SAMPLE_CAPACITY),
             host_prev_ms: None,
             iface_prev: HashMap::new(),
             workloads: HashMap::new(),
@@ -594,7 +588,6 @@ impl TelemetrySampler {
         }
         let sample = self.build_host_sample(now_ms);
         self.last_host = Some(sample.clone());
-        self.host_ring.push(sample.clone());
         sample
     }
 
@@ -700,11 +693,6 @@ impl TelemetrySampler {
             disks,
             interfaces,
         }
-    }
-
-    /// Ring of the most recent host samples (oldest → newest), for UI graphs.
-    pub fn host_history(&self) -> &SampleRing<HostSample> {
-        &self.host_ring
     }
 
     /// Registers (or re-registers) a workload whose process set is resolved
@@ -1357,19 +1345,12 @@ mod tests {
     }
 
     #[test]
-    fn host_history_ring_keeps_committed_samples_only() {
+    fn host_sample_pressure_follows_the_byte_floor() {
         let (mut sampler, core, _clock) = sampler_with_host_core();
-        sampler.poll_host(0);
-        sampler.poll_host(500); // cached: not pushed again
 
         // 바이트 floor 한 칸 아래(1 GiB - 1) → critical.
         core.lock().unwrap().mem.available_bytes = (1 << 30) - 1;
-        sampler.poll_host(1_000);
-        let history = sampler.host_history();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history.iter().next().unwrap().monotonic_ms, 0);
-        assert_eq!(history.newest().unwrap().monotonic_ms, 1_000);
-        assert_eq!(history.newest().unwrap().pressure, PressureLevel::Critical);
+        assert_eq!(sampler.poll_host(1_000).pressure, PressureLevel::Critical);
     }
 
     // ------------------------------------------------------- aggregate tests

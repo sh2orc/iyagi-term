@@ -1432,6 +1432,8 @@ struct SseUsageScan {
     revision: term_core::reservation::ModelRevision,
     cost_micros: Option<u64>,
     line: Vec<u8>,
+    /// The buffer of the line being parsed, kept so the next line reuses it.
+    spare: Vec<u8>,
     input_tokens: u64,
     cache_read_tokens: u64,
     cache_write_tokens: u64,
@@ -1446,8 +1448,12 @@ impl SseUsageScan {
                 if self.line.last() == Some(&b'\r') {
                     self.line.pop();
                 }
-                let line = std::mem::take(&mut self.line);
+                // Swap with the spare buffer: taking an empty one made every line
+                // regrow its allocation from zero.
+                let mut line = std::mem::replace(&mut self.line, std::mem::take(&mut self.spare));
                 self.parse_line(&line);
+                line.clear();
+                self.spare = line;
             } else if self.line.len() < MAX_SSE_LINE {
                 self.line.push(byte);
             }

@@ -219,11 +219,11 @@ fn write_limits_cache(data_dir: &Path, payload: &Value) -> std::io::Result<()> {
     }
     prune_session_cache(dir);
     let tmp = dir.join(format!("{session_id}.tmp"));
+    // `write_cache`와 같은 이유로 fsync하지 않는다(임시 파일 + rename).
     {
         let mut file = std::fs::File::create(&tmp)?;
         serde_json::to_writer(&mut file, &limits)?;
         file.write_all(b"\n")?;
-        file.sync_all()?;
     }
     #[cfg(unix)]
     {

@@ -26,8 +26,13 @@ pub fn assess_reconciliation(
     let mut interrupted = Vec::new();
     // 스토리지가 이력의 진실 원본이다: 세션 id와 기록된 사실(mode·policy·
     // priority·exit)은 거기서 가져온다. 무작위 session_id를 만들면 스냅샷·
-    // `session.search`·멱등 재전송이 같은 워크로드에 다른 id를 답한다.
-    let stored_sessions = state.storage.sessions().unwrap_or_default();
+    // `session.search`·멱등 재전송이 같은 워크로드에 다른 id를 답한다. 정리할
+    // 것이 없는 깨끗한 시작에는 이 표(지금까지의 세션 전체)를 읽지 않는다.
+    let stored_sessions = if report.is_empty() {
+        Vec::new()
+    } else {
+        state.storage.sessions().unwrap_or_default()
+    };
     let mut registry = state.workloads.lock().unwrap_or_else(|p| p.into_inner());
     for reconciled in &report {
         let record = state

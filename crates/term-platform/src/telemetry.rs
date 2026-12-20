@@ -16,7 +16,6 @@ pub mod cadence;
 pub mod kernel_pressure;
 pub mod pressure;
 pub mod rates;
-pub mod ring;
 pub mod sampler;
 
 pub use cadence::CadenceGate;
@@ -32,7 +31,6 @@ pub fn physical_memory_total_bytes() -> Option<u64> {
 }
 pub use pressure::classify_pressure;
 pub use rates::{counter_delta_rate, Delta};
-pub use ring::SampleRing;
 pub use sampler::{
     default_aggregate, is_loopback_interface, Clock, CpuReading, DiskReading, InterfaceReading,
     MemoryReading, NetworkAggregate, PlatformSource, ProcessReading, SysinfoSource, SystemClock,

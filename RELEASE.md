@@ -5,6 +5,22 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.46 — 2026-12-20
+
+- **Team monitor** shows the whole flow from plan to acceptance. Open each stage's records, follow the current stage, and jump from a verification or review finding to the run behind it and back.
+- Mission dashboard output shows the latest line, marks problems and keeps the most recent issue visible.
+- Run records show Codex's automatic review results and each command's exit code, duration and changed files. With FULL ACCESS, further approval requests that reach the app after that review are declined.
+- Auto Input types a long generated plan as it is instead of asking the model to shorten it or failing.
+- Clicking a toast copies its text.
+- Lower CPU use in the daemon: PTY output that arrives in small pieces is merged into fewer records, and agent logs and journals are no longer re-read from the start.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  30,907,455 bytes
+- SHA-256  `de58f36485b46dedab14b34919525960d14ad01f407ade7188569689863a5bf3`
+
 ## 0.1.45 — 2026-12-20
 
 - **New AI missions start with FULL ACCESS.** Agents apply plans and change code in their workspaces without asking. You still accept the final result, and network, cost, role and path limits still apply. Existing missions are unchanged. Choose **Review the plan first** to approve the plan yourself.

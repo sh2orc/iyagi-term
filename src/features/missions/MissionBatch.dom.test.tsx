@@ -465,7 +465,7 @@ it.each(["뒤로 가기", "관제 버튼", "AI 오피스", "복귀 중 목록 �
     if (route === "복귀 중 목록 전환") click(panel().querySelector("[data-batch-selected-only]"));
     if (route === "AI 오피스") {
       click(ui.container.querySelector('[data-card-id="b"]'));
-      click(ui.container.querySelector(".fleet-inspector-actions button:last-child"));
+      click(ui.container.querySelector(".fleet-inspector-actions button:nth-of-type(2)"));
       expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: b.id });
     } else click(ui.container.querySelector('.mission-fleet-grid [data-mission-id="b"]'));
     const detail = useWorkbenchStore.getState();
@@ -1159,7 +1159,7 @@ it("AI 오피스에서 복귀하면 열어 둔 상세와 별개로 묶음에서 
     expect(document.activeElement).toBe(panel().querySelector('[data-batch-mission="a"]'));
     panel().querySelector("ol")!.scrollTop = 96;
     click(ui.container.querySelector('[data-card-id="b"]'));
-    click(ui.container.querySelector(".fleet-inspector-actions button:last-child"));
+    click(ui.container.querySelector(".fleet-inspector-actions button:nth-of-type(2)"));
     expect(useWorkbenchStore.getState().modal).toEqual({ kind: "ai-office", missionId: b.id });
     ui.rerender(<section />);
     openMissionFleet();

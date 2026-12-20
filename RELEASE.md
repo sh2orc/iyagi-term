@@ -5,6 +5,22 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.45 — 2026-12-20
+
+- **New AI missions start with FULL ACCESS.** Agents apply plans and change code in their workspaces without asking. You still accept the final result, and network, cost, role and path limits still apply. Existing missions are unchanged. Choose **Review the plan first** to approve the plan yourself.
+- Missions are no longer stopped by active time, start or attempt counts. Provider usage limits, parallel runs and cost caps still apply.
+- **Mission overview** adds a dashboard with per-mission cards, search and filters, pinning, batch actions, a 3D spaces view, live output and progress.
+- Fixed screens that showed raw translation keys instead of text (mission list, managed-run profile editor, quick setup, mobile home).
+- Lower CPU and disk use in the daemon: less copying on the terminal output path and fewer periodic scans.
+- FULL ACCESS Auto Input only answers an approval menu that is currently on screen, not one that already scrolled by.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  30,884,669 bytes
+- SHA-256  `87293dd370ef4f76db4d011621c90541b77a66557a34bf5e1c2de85d7e4d984c`
+
 ## 0.1.44 — 2026-12-18
 
 - **Mission overview** now groups missions across repositories. Each ring shows running missions and those needing attention. Select a mission to open **Team monitor**.

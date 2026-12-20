@@ -725,6 +725,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   }, [controller]);
 
   const tabs = useWorkbenchStore((s) => s.tabs);
+  // 순서·구성만 담은 목록. 분할 막대를 드래그하면 매 프레임 `tabs`가 새 배열이라,
+  // 탭 바 효과들이 프레임마다 ResizeObserver를 뜯고 다시 만들었다.
+  const tabIds = useWorkbenchStore(useShallow((s) => s.tabs.map((tab) => tab.id)));
 
   // 합치기·다시 묶기는 terminal 탭끼리의 일이다(05 §2) — mission 탭은 세지 않는다.
 
@@ -983,14 +986,14 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       // 이 탭으로 가던 부드러운 스크롤이 남아 다음 탭을 밀어내지 않게 멈춘다.
       bar.scrollTo({ left: bar.scrollLeft });
     };
-  }, [activeTabId, tabs, pageOpen]);
+  }, [activeTabId, tabIds, pageOpen]);
 
   // 활성 탭이 바뀌면 들어오는 탭에 슬라이드+페이드를 건다. 방향은 인덱스
   // 변화로, on/off·모션 최소화는 설정·CSS가 정한다. 리마운트 없이 같은
   // 요소에서 애니메이션을 재시작한다(none → 리플로 → 원복).
   useEffect(() => {
     const el = splitScrollRef.current;
-    const ids = tabs.map((tab) => tab.id);
+    const ids = tabIds;
     const dir = tabSwitchDirectionForOrder(prevTabOrderRef.current, activeTabId, ids);
     prevTabOrderRef.current = activeTabId && ids.includes(activeTabId) ? { activeId: activeTabId, ids } : null;
     if (!el || pageOpen || dir === null) return;
@@ -999,7 +1002,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     el.dataset.tabDir = dir;
     void el.offsetWidth; // 리플로로 애니메이션 재시작을 강제한다
     el.style.animation = "";
-  }, [activeTabId, tabs, pageOpen]);
+  }, [activeTabId, tabIds, pageOpen]);
 
   // 선택·이름 편집만 바뀌면 다른 탭의 콜백은 그대로 유지한다.
   const tabProps = useMemo(() => tabs.map((tab, index): Omit<TabItemProps, "active" | "renaming"> => ({

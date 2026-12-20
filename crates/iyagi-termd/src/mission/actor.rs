@@ -1401,6 +1401,7 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
         let mut recovery_failed = false;
         let mut recovered_count = None;
         let mut backoff = IdleBackoff::default();
+        let mut notified_epoch = 0;
         while !*shutdown.borrow() {
             match supervisor.refresh_recovery() {
                 Ok(count) => {
@@ -1421,22 +1422,28 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
             actor.set_dispatch_permitted(permitted);
             let gate = (permitted, recovery_failed, recovered_count);
             let now_ms = crate::agent_runtime::rate_limits::unix_millis();
-            actor.turn(&mut backoff, gate, now_ms);
+            let ran = actor.turn(&mut backoff, gate, now_ms);
             // The idle watcher (lifecycle.rs) counts terminal workloads only. Live mission work
             // must hold the daemon too: an idle exit would close these Runs as failed.
             if !actor.is_idle() {
                 state.touch_activity();
             }
-            // Notifications carry only a revision hint, never result bodies.
-            let mut cursor=None;
-            loop {
-                let Ok((missions,next))=service.storage.mission_list(cursor,50,false) else {break;};
-                for mission in missions {
-                    if seen.insert(mission.id.clone(),mission.revision.get()) != Some(mission.revision.get()) {
-                        state.broadcast_control(term_contracts::rpc::RpcEventKind::MissionChanged,serde_json::json!({"mission_id":mission.id,"latest_seq":mission.revision}));
+            // Notifications carry only a revision hint, never result bodies. Only a pass or
+            // a wake from another thread can move a revision, and an idle actor skips passes:
+            // listing every mission on each 250 ms loop was a constant cost of an idle daemon.
+            let epoch = service.idle.epoch();
+            if ran || epoch != notified_epoch {
+                notified_epoch = epoch;
+                let mut cursor=None;
+                loop {
+                    let Ok((missions,next))=service.storage.mission_list(cursor,50,false) else {break;};
+                    for mission in missions {
+                        if seen.insert(mission.id.clone(),mission.revision.get()) != Some(mission.revision.get()) {
+                            state.broadcast_control(term_contracts::rpc::RpcEventKind::MissionChanged,serde_json::json!({"mission_id":mission.id,"latest_seq":mission.revision}));
+                        }
                     }
+                    if next.is_none(){break;}cursor=next;
                 }
-                if next.is_none(){break;}cursor=next;
             }
             std::thread::sleep(state.config.scheduler_interval);
         }

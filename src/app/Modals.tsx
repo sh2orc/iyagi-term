@@ -599,8 +599,9 @@ function Palette({ platform }: { platform: Platform }): JSX.Element {
     if (!(event.target instanceof HTMLInputElement) && !onResult) return;
     // 결과 버튼의 Enter·Space 실행은 브라우저에 맡긴다.
     if (onResult && (event.key === "Enter" || event.altKey || event.ctrlKey || event.metaKey)) return;
-    // Shift+방향키는 검색어의 선택 범위를 늘리거나 줄인다.
-    if (event.shiftKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) return;
+    // 보조 키를 조합한 방향키는 검색어 편집과 선택에 맡긴다.
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") &&
+        (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)) return;
     switch (event.key) {
       case "ArrowDown":
         moveSelection(1);
@@ -771,7 +772,8 @@ function SearchDialog(): JSX.Element {
     journalRequest.current = null;
     setScope(next);
     setFeedback(null);
-    controller.clearSearchHighlights();
+    // 저널에서 검색어를 지운 뒤 다시 열 때 이전 터미널 일치가 검색어로 되살아나지 않게 한다.
+    controller.clearSearchHighlights(next === "journal");
     typed.current = "";
     if (next === "scrollback") searchAsTyped(query, flags);
   };

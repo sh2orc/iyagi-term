@@ -20,15 +20,15 @@ export type DetailTab = "activity" | "exec" | "changes" | "verification";
 export type NarrowView = "lead" | "team" | "result";
 export type RightPane = "lead" | "detail" | "result" | "board";
 
-export type TeamEdits = Partial<Record<Role, { previous: string | null; value: string | null }>>;
+export type TeamEdits = Partial<Record<Role, {
+  previous: string | null; value: string | null;
+  fallback?: { previous: string[]; value: string[] };
+}>>;
 
 export interface MissionUiState {
   limitsDraft?: {
-    active?: string;
-    unit?: "minutes" | "hours";
-    starts?: string;
+    fullAccess?: boolean;
     repair?: string;
-    attempts?: string;
     parallel?: string;
     cost?: string;
     unknown?: UnknownCostPolicy;
@@ -103,6 +103,7 @@ export const DETAIL_RATIO_MIN = 200;
 
 export interface MissionUiStoreState {
   perMission: Record<string, MissionUiState>;
+  showFleetOutput: boolean;
 
   getUi(missionId: string): MissionUiState;
   patchUi(missionId: string, patch: Partial<MissionUiState>): void;
@@ -190,6 +191,7 @@ export function defaultRightPane(phase: Phase, missionState: string): RightPane 
 }
 
 export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
+  showFleetOutput: true,
   perMission: {},
 
   getUi: (missionId) => get().perMission[missionId] ?? initialMissionUi(missionId),
@@ -287,5 +289,5 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
 
 /** 시험 전용 초기화. */
 export function resetMissionUiStoreForTests(): void {
-  useMissionUiStore.setState({ perMission: {} });
+  useMissionUiStore.setState({ perMission: {}, showFleetOutput: true });
 }

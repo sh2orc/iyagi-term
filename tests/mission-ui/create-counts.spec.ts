@@ -20,15 +20,15 @@ test.describe("좁은 화면의 미션 생성", () => {
   }
 });
 
-test("실행 설정의 병렬 수와 시도 횟수를 지운 뒤 키보드로 다시 입력한다", async ({ page }) => {
+test("실행 설정의 병렬 수와 로컬 명령 제한을 지운 뒤 키보드로 다시 입력한다", async ({ page }) => {
   await prepare(page);
   await page.getByTestId("new-mission-button").press("Enter");
   const settings = page.getByTestId("create-run-settings");
   const summary = settings.locator("summary");
   await summary.press("Enter");
   const parallel = settings.getByTestId("create-parallel");
-  const attempts = settings.getByRole("spinbutton", { name: "할 일당 최대 시도" });
-  for (const field of [parallel, attempts]) {
+  const minutes = settings.getByTestId("create-time-limit");
+  for (const field of [parallel, minutes]) {
     await field.selectText();
     await field.press("Backspace");
     await expect(field).toHaveValue("");
@@ -37,11 +37,15 @@ test("실행 설정의 병렬 수와 시도 횟수를 지운 뒤 키보드로 �
     await field.press("Tab");
     await expect(field).toHaveValue("3");
   }
-  await expect(summary).toContainText("병렬 3 · 시도 3");
-  for (const field of [parallel, attempts]) {
-    await field.selectText();
-    await field.press("Backspace");
-    await field.press("Tab");
-    await expect(field).toHaveValue("1");
-  }
+  await expect(summary).toContainText("병렬 3 · 로컬 명령 3분");
+  // 병렬 수는 비우고 나가면 허용 최소값으로 되돌린다.
+  await parallel.selectText();
+  await parallel.press("Backspace");
+  await parallel.press("Tab");
+  await expect(parallel).toHaveValue("1");
+  // 로컬 명령 제한은 비우고 나가면 마지막으로 확정한 값으로 되돌린다.
+  await minutes.selectText();
+  await minutes.press("Backspace");
+  await minutes.press("Tab");
+  await expect(minutes).toHaveValue("3");
 });

@@ -912,6 +912,10 @@ struct TargetRt {
     pending: Option<PendingReview>,
     /// Enter 없이 입력 줄에 남은 AI 부분 입력과 안전한 한 단계 되돌리기 정보.
     partial: Option<PartialInput>,
+    /// 되돌린 부분 입력의 검토 ID. `partial`을 접어도 스냅샷은 이 ID를 계속 노출한다 —
+    /// 응답을 유실한 되돌리기 요청이 갱신된 상태에서 자기 것임을 확인할 수 있어야 한다.
+    /// `review`가 `Undone`일 때만 노출하므로 다른 검토 상태로 넘어가면 저절로 사라진다.
+    undone_review_id: Option<String>,
     safety: Option<AutomationSafetyDecision>,
     review: Option<AutomationReviewStatus>,
 }
@@ -1017,6 +1021,7 @@ impl TargetRt {
             detail: None,
             pending: None,
             partial: None,
+            undone_review_id: None,
             safety: None,
             review: None,
         }
@@ -1069,6 +1074,7 @@ impl TargetRt {
             detail: None,
             pending: None,
             partial: None,
+            undone_review_id: None,
             safety: None,
             review: None,
         }
@@ -1093,6 +1099,7 @@ impl TargetRt {
         self.held_notified = None;
         self.pending = None;
         self.partial = None;
+        self.undone_review_id = None;
         self.review = None;
     }
 
@@ -1102,6 +1109,30 @@ impl TargetRt {
         self.next_fire_mono = None;
         self.phase = AutomationTargetPhase::Paused;
         self.reason = Some("left-unsent");
+    }
+
+    /// 되돌리기가 끝났다 — 복구 상태를 접는다.
+    ///
+    /// `partial`을 남기면 `partial.is_some()`만 보는 쪽(수동 문맥·버전 공개·자동 롤아웃·
+    /// 롤아웃 취소·예산 일시정지)이 되돌린 대상을 영영 "부분 입력 있음"으로 보고, 스냅샷은
+    /// 되돌린 글과 검토 ID를 계속 노출한다. `review`가 `Undone`이면 `step_target`의 정리
+    /// 분기(`review == Partial`)도 걸리지 않으므로 여기서 지운다.
+    fn mark_undone(&mut self, now: u64, trigger: &AutomationTrigger, review_id: &str) {
+        self.partial = None;
+        self.undone_review_id = Some(review_id.to_string());
+        self.phase = AutomationTargetPhase::Watching;
+        self.reason = Some("undone");
+        self.review = Some(AutomationReviewStatus::Undone);
+        self.last_failure = None;
+        self.fire_now = false;
+        self.next_fire_mono = None;
+        self.clock.fail_streak = 0;
+        self.clock.last_failed = None;
+        self.clock.retry_not_before = None;
+        self.clock.reviewed_at = Some(now);
+        if let AutomationTrigger::Every { interval_ms } = trigger {
+            self.clock.next_every_at = now.saturating_add(*interval_ms);
+        }
     }
 
     /// 한도 실패는 조건을 소비하지 않는다. 수동 실행에서 시작했어도 다음 정기 시각까지
@@ -1304,6 +1335,11 @@ impl TargetRt {
                 .as_ref()
                 .map(|p| p.id.clone())
                 .or_else(|| self.partial.as_ref().map(|p| p.id.clone()))
+                .or_else(|| {
+                    (self.review == Some(AutomationReviewStatus::Undone))
+                        .then(|| self.undone_review_id.clone())
+                        .flatten()
+                })
                 .or_else(|| self.interruption.clone()),
             safety: self
                 .pending
@@ -5956,6 +5992,18 @@ fn undo_safety_block(partial: &PartialInput, watch: &SessionWatch) -> Option<&'s
     None
 }
 
+/// 엔진 잠금 안에서 한 번 본 것과 쓰기 직전에 다시 보는 것은 같은 조건이다. 감시가
+/// 사라진 세션(엔진을 놓은 뒤 치워졌다)도 여기서 걸린다 — 그 줄이 누구 것인지 모른다.
+fn undo_recheck_block(
+    partial: &PartialInput,
+    watch: Option<&SessionWatch>,
+) -> Option<&'static str> {
+    match watch {
+        Some(watch) => undo_safety_block(partial, watch),
+        None => Some("the terminal is no longer watched"),
+    }
+}
+
 fn undo_partial(
     state: &Arc<DaemonState>,
     params: AutomationUpdateParams,
@@ -6017,7 +6065,7 @@ fn undo_partial(
         }
         let watches = watches();
         let watch = watches.as_ref().and_then(|map| map.get(session_id));
-        if watch.is_none_or(|watch| undo_safety_block(partial, watch).is_some()) {
+        if undo_recheck_block(partial, watch).is_some() {
             return Err(rejected(
                 ErrorCode::InvalidState,
                 "the input changed after the partial AI write; undo is no longer safe",
@@ -6033,8 +6081,20 @@ fn undo_partial(
             "automation_undo_unsafe",
         )
     })?;
-    inject::undo_unsent(state, &actor, session_id)
-        .map_err(|error| rejected(ErrorCode::Busy, error.reason(), "automation_undo_failed"))?;
+    // 엔진을 놓은 뒤에야 actor를 찾는다 — 그 사이에도 사람이 치고 다른 쓰기가 들어온다.
+    // 쓰기 직전에 같은 조건으로 다시 살피고, 큐에 넣을 때도 입력 순서를 확인한다.
+    let recheck = || {
+        let guard = watches();
+        undo_recheck_block(&partial, guard.as_ref().and_then(|map| map.get(session_id)))
+    };
+    inject::undo_unsent(state, &actor, session_id, recheck).map_err(|error| match error {
+        TypeError::Guarded(_) => rejected(
+            ErrorCode::InvalidState,
+            "the input changed after the partial AI write; undo is no longer safe",
+            "automation_undo_unsafe",
+        ),
+        other => rejected(ErrorCode::Busy, other.reason(), "automation_undo_failed"),
+    })?;
 
     let now = state.now_ms();
     let wall = wall_now_ms();
@@ -6073,19 +6133,7 @@ fn undo_partial(
                 )
             })?;
         engine.unsent_lines.remove(session_id);
-        target.phase = AutomationTargetPhase::Watching;
-        target.reason = Some("undone");
-        target.review = Some(AutomationReviewStatus::Undone);
-        target.last_failure = None;
-        target.fire_now = false;
-        target.next_fire_mono = None;
-        target.clock.fail_streak = 0;
-        target.clock.last_failed = None;
-        target.clock.retry_not_before = None;
-        target.clock.reviewed_at = Some(now);
-        if let AutomationTrigger::Every { interval_ms } = rt.rule.spec.trigger {
-            target.clock.next_every_at = now.saturating_add(interval_ms);
-        }
+        target.mark_undone(now, &rt.rule.spec.trigger, review_id);
         out.event(
             &rt.rule,
             AutomationChange::Updated,
@@ -12273,6 +12321,78 @@ mod tests {
         watch.turn_started_ms = None;
         watch.line_dirty = false;
         assert!(undo_safety_block(&partial, &watch).is_some());
+    }
+
+    #[test]
+    fn undo_recheck_holds_the_same_line_when_the_watch_is_gone() {
+        let workload_id = WorkloadId::generate();
+        let partial = PartialInput {
+            audit: None,
+            id: "review-1".into(),
+            text: "partial".into(),
+            workload_id: workload_id.clone(),
+            since: 100,
+            at: 200,
+        };
+        let mut watch = SessionWatch::new(workload_id);
+        watch.line_dirty = true;
+        watch.last_user_input_ms = Some(99);
+        watch.last_injected_ms = Some(150);
+        assert_eq!(undo_recheck_block(&partial, Some(&watch)), None);
+
+        // 엔진을 놓은 뒤 감시가 치워졌다 — 그 줄이 누구 것인지 모른다.
+        assert_eq!(
+            undo_recheck_block(&partial, None),
+            Some("the terminal is no longer watched")
+        );
+        // 그새 사람이 쳤다 — 엔진 안에서 본 것과 같은 조건으로 걸린다.
+        watch.last_user_input_ms = Some(100);
+        assert_eq!(
+            undo_recheck_block(&partial, Some(&watch)),
+            Some("the person changed the input after the partial AI write")
+        );
+    }
+
+    #[test]
+    fn an_undone_target_stops_looking_like_partial_input() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        let mut out = Outbox::default();
+        apply_outcome(
+            &rt.rule,
+            &mut rt.targets[0],
+            &job,
+            FireOutcome {
+                result: Err("left-unsent"),
+                written: Some("partially entered".into()),
+                ..FireOutcome::of(Ok(()))
+            },
+            60_001,
+            &mut out,
+        );
+        let before = rt.targets[0].state(60_001, 0);
+        assert_eq!(before.review_status, Some(AutomationReviewStatus::Partial));
+        assert_eq!(before.pending_text.as_deref(), Some("partially entered"));
+        let partial_id = before.review_id.clone().expect("the partial review id");
+
+        rt.targets[0].mark_undone(60_002, &rt.rule.spec.trigger, &partial_id);
+
+        // 복구 상태가 접혔다 — `partial.is_some()`만 보는 쪽이 되돌린 대상을 막지 않는다.
+        assert!(rt.targets[0].partial.is_none());
+        assert_eq!(rt.targets[0].review, Some(AutomationReviewStatus::Undone));
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert_eq!(rt.targets[0].reason, Some("undone"));
+        // 되돌린 글은 내보내지 않지만 검토 ID는 남긴다 — 응답을 유실한 요청이 대조한다.
+        let after = rt.targets[0].state(60_002, 0);
+        assert_eq!(after.review_status, Some(AutomationReviewStatus::Undone));
+        assert_eq!(after.pending_text, None);
+        assert_eq!(after.review_id.as_deref(), Some(partial_id.as_str()));
+        // 다른 검토 상태로 넘어가면 저절로 사라진다.
+        rt.targets[0].review = Some(AutomationReviewStatus::Pending);
+        assert_eq!(rt.targets[0].state(60_003, 0).review_id, None);
     }
 
     #[test]

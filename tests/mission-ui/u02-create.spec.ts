@@ -364,8 +364,14 @@ test("초안 저장소 변경 저장이 실패하면 경로를 유지하고 Ente
   const alert = panel.getByRole("alert");
   const repo = "/work/" + "project".repeat(12);
   await path.fill(repo);
-  await submit.press("Enter");
+  await submit.focus();
+  await page.keyboard.down("Enter");
   await expect(submit).toHaveText("저장소 변경 저장");
+  await expect(submit).toBeFocused();
+  // 확인을 시작한 Enter를 계속 누르고 있어도 저장은 별도 입력을 기다려야 한다.
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  expect(await request.evaluate(r => r.paths)).toEqual([]);
   for (const [width, height] of [[375, 667], [667, 320]]) {
     await page.setViewportSize({ width, height });
     expect.soft(await panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);

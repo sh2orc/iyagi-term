@@ -828,7 +828,7 @@ describe("DecisionPanel 실패·한도 결정", () => {
     }
   });
 
-  it("활성 시간 한도 결정은 한도 편집기를 열어 바꾼 한도만 최신 정책 위에 저장한다", async () => {
+  it("이전 활성 시간 한도 결정에 무관한 정책 변경을 제안하지 않는다", async () => {
     const client = installMockClient();
     const question = await uploadMockText(client, "The mission execution budget (active_time_limit) is exhausted.");
     const mission = fakeMission({ active_time_ms: "3600000" });
@@ -845,25 +845,15 @@ describe("DecisionPanel 실패·한도 결정", () => {
       expect(handle.container.querySelector("[data-testid=decision-question]")?.textContent).toBe(t("missions.decision.situation.activeTimeLimit"));
       expect(handle.container.querySelector("[data-testid=decision-original]")?.textContent).toContain("(active_time_limit)");
       expect(handle.container.querySelector("[data-testid=policy-limits-editor]")).toBeNull();
-      click(handle.container.querySelector("[data-testid=decision-adjust-limits]")!);
-      const editor = handle.container.querySelector("[data-testid=policy-limits-editor]")!;
-      expect(editor.textContent).toContain(t("missions.limits.usage", { used: "1:00:00", limit: "1:00:00" }));
-      setValue(editor.querySelector<HTMLSelectElement>("[data-testid=limits-active-unit]")!, "hours");
-      setValue(editor.querySelector<HTMLInputElement>("[data-testid=limits-active]")!, "5");
-      act(() => useMissionStore.setState((s) => ({ missions: { ...s.missions,
-        [mission.id]: { ...mission, revision: "7", policy: { ...mission.policy, max_parallel_runs: 3 } } } })));
-      click(editor.querySelector("[data-testid=limits-save]")!);
-      await flushAsync();
-      expect(update).toHaveBeenCalledTimes(1);
-      expect(update.mock.calls[0][0]).toMatchObject({ expected_revision: "7",
-        policy: { active_time_limit_ms: "18000000", max_parallel_runs: 3 } });
+      expect(handle.container.querySelector("[data-testid=decision-adjust-limits]")).toBeNull();
+      expect(update).not.toHaveBeenCalled();
       expect(answer).not.toHaveBeenCalled();
     } finally {
       handle.unmount();
     }
   });
 
-  it("adjust_limits 선택지는 답하지 않고 편집기만 연다(한도 저장이 결정을 푼다)", async () => {
+  it("이전 자동 시작 제한은 한도 변경 없이 복구하며 중단 선택지는 유지한다", async () => {
     const client = installMockClient();
     const mission = fakeMission();
     const task = fakeTask(mission.id, "blocked", { blocked_code: "automatic_start_limit" });
@@ -875,16 +865,9 @@ describe("DecisionPanel 실패·한도 결정", () => {
     const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
     try {
       expect(handle.container.querySelector("[data-testid=decision-adjust-limits]")).toBeNull();
-      click(handle.container.querySelector("[data-option-id=adjust_limits]")!);
-      await flushAsync();
-      expect(answer).not.toHaveBeenCalled();
-      const editor = handle.container.querySelector("[data-testid=policy-limits-editor]")!;
-      setValue(editor.querySelector<HTMLInputElement>("[data-testid=limits-starts]")!, "9999");
-      click(editor.querySelector("[data-testid=limits-save]")!);
-      await flushAsync();
-      expect(update.mock.calls[0][0].policy.max_automatic_starts).toBe(512);
-      expect(handle.container.querySelector("[data-testid=limits-clamped]")).not.toBeNull();
-      // 계약: adjust_limits 답변은 policy_update_required로 거절된다 — 보내지 않는다.
+      expect(handle.container.querySelector("[data-option-id=adjust_limits]")).toBeNull();
+      expect(handle.container.querySelector("[data-option-id=stop_mission]")).not.toBeNull();
+      expect(update).not.toHaveBeenCalled();
       expect(answer).not.toHaveBeenCalled();
     } finally {
       handle.unmount();

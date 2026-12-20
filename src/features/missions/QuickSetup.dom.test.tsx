@@ -17,6 +17,7 @@ import type { TeamTemplate } from "../../generated/TeamTemplate";
 import type { TemplateSaveParams } from "../../generated/TemplateSaveParams";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import * as links from "../security/linkOpener";
 import { RpcClientError } from "../daemon/client";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
 import { QuickSetup, type PrepareRoles } from "./QuickSetup";
@@ -409,6 +410,47 @@ it.each(["ko", "en"] as const)("%s CLI 설치 확인 시간 초과 후 저장된
   } finally { handle.unmount(); }
 });
 
+it.each(["ko", "en"] as const)("%s 공식 설치 안내는 누락된 CLI만 열고 다시 찾기 결과를 반영한다", async language => {
+  useI18nStore.setState({ language });
+  const { client, stub } = stubClient({ runtimes: [] });
+  const open = vi.spyOn(links, "openExternal").mockResolvedValue(false);
+  const handle = renderUi(<QuickSetup client={client} />);
+  const guide = (name: string) => [...handle.container.querySelectorAll("button")]
+    .find(item => item.getAttribute("aria-label") === t("missions.quickSetup.installGuide", { name }));
+  try {
+    await flushAsync();
+    expect(open).not.toHaveBeenCalled();
+    for (const [name, url] of [
+      ["Codex", "https://developers.openai.com/codex/cli/"],
+      ["Claude Code", "https://code.claude.com/docs/en/quickstart"],
+      ["Gemini CLI", "https://geminicli.com/docs/get-started/installation/"],
+      ["OpenCode", "https://opencode.ai/docs/"],
+    ]) {
+      click(guide(name)!);
+      await flushAsync();
+      expect(open).toHaveBeenLastCalledWith(url);
+      expect(handle.container.querySelector("[role=alert] code")?.textContent).toBe(url);
+    }
+    expect(stub.runtimeDetect).toHaveBeenCalledTimes(1);
+    expect(stub.bindingSave).not.toHaveBeenCalled();
+    stub.runtimeDetect.mockResolvedValueOnce({ runtimes: [
+      detected({ runtime: "codex" }), detected({ runtime: "claude", installation: "not_found" }),
+    ] });
+    click(button(handle.container, "missions.quickSetup.redetect"));
+    await flushAsync();
+    expect(guide("Codex")).toBeUndefined();
+    expect(guide("Claude Code")).toBeDefined();
+    expect(handle.container.querySelector("[role=alert] code")).toBeNull();
+    open.mockResolvedValue(true);
+    click(guide("Claude Code")!);
+    await flushAsync();
+    expect(handle.container.querySelector("[role=alert] code")).toBeNull();
+  } finally {
+    open.mockRestore();
+    handle.unmount();
+  }
+});
+
 it.each(["ko", "en"] as const)("%s CLI 탐지 실패별로 실행 경로와 재검사 방법을 안내한다", async language => {
   useI18nStore.setState({ language });
   const { client } = stubClient({ runtimes: [
@@ -661,7 +703,8 @@ it.each(["ko", "en"] as const)("%s shows a detection failure and recovers throug
   useI18nStore.setState({ language });
   const { stub, client } = stubClient({ runtimes: [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })] });
   stub.runtimeDetect.mockRejectedValueOnce(new Error("daemon unavailable"));
-  const handle = renderUi(<QuickSetup client={client} />);
+  const manual = vi.fn();
+  const handle = renderUi(<QuickSetup client={client} onOpenSettings={manual} />);
   try {
     expect(handle.container.textContent).toContain(t("missions.quickSetup.detecting"));
     expect(button(handle.container, "missions.quickSetup.redetect").disabled).toBe(true);
@@ -675,6 +718,9 @@ it.each(["ko", "en"] as const)("%s shows a detection failure and recovers throug
     const retry = button(handle.container, "missions.quickSetup.redetect");
     expect(retry.disabled).toBe(false);
     expect(document.getElementById(retry.getAttribute("aria-describedby") ?? "")).toBe(alert);
+    expect(handle.container.textContent).not.toContain(t("missions.quickSetup.installGuides"));
+    click(button(handle.container, "missions.settings.advanced"));
+    expect(manual).toHaveBeenCalledTimes(1);
     click(retry);
     await flushAsync();
     expect(stub.runtimeDetect).toHaveBeenCalledTimes(2);

@@ -905,13 +905,19 @@ describe("실행 제어 메뉴(05 §8)", () => {
       await flushAsync();
       const retry = query(handle.container, "mission-error-action")!;
       expect(retry.textContent).toBe(t("missions.error.action.retry"));
-      if (state === "failed") {
+      if (state === "failed" || state === "stopping") {
         click(retry);
-        expect(query(handle.container, "mission-cancel-confirm")).not.toBeNull();
+        expect(query(handle.container, "mission-cancel-confirm")?.contains(document.activeElement)).toBe(true);
+        if (state === "stopping") query(handle.container, "mission-control")!.focus();
       }
       act(() => seedStore({ missions: [{ ...mission, state, revision: "6" }] }));
       expect(query(handle.container, "mission-control-error")).toBeNull();
       expect(query(handle.container, "mission-cancel-confirm")).toBeNull();
+      if (state === "failed") {
+        expect(document.activeElement === handle.container.querySelector(".mission-header .mission-state")).toBe(true);
+      } else if (state === "stopping") {
+        expect(document.activeElement === query(handle.container, "mission-control")).toBe(true);
+      }
       expect(control).toHaveBeenCalledTimes(1);
       expect(control.mock.calls[0][0].action).toBe("cancel");
     } finally {
@@ -1772,8 +1778,18 @@ describe("초안 저장소 변경", () => {
         expect(document.activeElement).toBe(path);
         expect(path.value).toBe("/작업");
       }
+      if (key === "Escape") {
+        // 조합을 취소한 키를 아직 떼지 않은 상태에서 반복 이벤트가 도착한다.
+        act(() => { path.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Escape", repeat: true, bubbles: true, cancelable: true,
+        })); });
+        expect(dialog.isConnected).toBe(true);
+        expect(document.activeElement).toBe(path);
+        expect(ui(mission.id).repositoryDraft?.path).toBe("/작업");
+      }
       pressKey(path, "Escape");
       expect(dialog.isConnected).toBe(false);
+      expect(ui(mission.id).repositoryDraft).toBeUndefined();
       await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
       expect(document.activeElement).toBe(trigger);
     } finally {

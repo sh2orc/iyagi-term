@@ -752,6 +752,30 @@ describe("받아들이지 않을 때", () => {
 });
 
 describe("변경·검증 내용", () => {
+  it("완료된 미션의 결과 정보가 늦게 도착해도 변경 없음으로 표시하지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ state: "completed", phase: "done", accepted_at: "2026-09-13T03:00:00.000Z" });
+    const manifest = await uploadMockText(client, JSON.stringify({ entries: [{ path: "README.md", change: "modified" }] }));
+    const candidate = fakeCandidate(mission.id, { manifest_ref: manifest });
+    mission.candidate_id = candidate.id;
+    seedStore({ missions: [mission] });
+    const ui = render(mission);
+    try {
+      const details = q(ui.container, "result-details")!;
+      expect(details.textContent).not.toContain(t("missions.detail.noChanges"));
+      expect(q(details, "result-diff-summary")?.textContent).toBe(t("missions.result.candidateLoading"));
+      act(() => seedStore({ candidates: [candidate] }));
+      await flushAsync();
+      expect(q(details, "result-diff-summary")?.textContent).toBe(t("missions.result.changesSummary", {
+        count: 1, commit: candidate.commit_oid.slice(0, 10),
+      }));
+      expect(q(details, "result-file")?.textContent).toContain("README.md");
+    } finally {
+      ui.unmount();
+      client.dispose();
+    }
+  });
+
   it("펼치지 않은 파일까지 선택한 유형의 경로만 복사하고 거절되면 직접 선택할 수 있다", async () => {
     const client = installMockClient();
     const { mission, candidate } = stage();
@@ -994,7 +1018,7 @@ describe("변경·검증 내용", () => {
     ui.unmount();
   });
 
-  it("작업 정보가 없을 때 검증 이름 조회 실패를 이름 없음과 구분하고 해당 이름만 다시 읽는다", async () => {
+  it.each(["offline", "invalid JSON"])("작업 정보가 없을 때 검증 이름 조회 실패를 이름 없음과 구분하고 해당 이름만 다시 읽는다 (%s)", async failure => {
     const client = installMockClient();
     const { mission, verification } = stage();
     const snapshot = await uploadMockText(client, JSON.stringify({ title: "통합 시험" }));
@@ -1002,7 +1026,11 @@ describe("변경·검증 내용", () => {
     const read = client.artifactRead.bind(client);
     let reads = 0;
     vi.spyOn(client, "artifactRead").mockImplementation(async params => {
-      if (params.artifact_id === snapshot.id && ++reads === 1) throw new Error("offline");
+      if (params.artifact_id === snapshot.id && ++reads === 1) {
+        if (failure === "offline") throw new Error("offline");
+        const page = await read(params);
+        return { ...page, data_b64: btoa(atob(page.data_b64).replace("{", "!")) };
+      }
       return read(params);
     });
     const ui = render(mission);

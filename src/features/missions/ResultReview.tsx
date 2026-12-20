@@ -114,11 +114,12 @@ export function verifyCommandTitle(title: string): string {
   return title.startsWith("verify: ") ? title.slice("verify: ".length) : title;
 }
 
-function commandTitleFromSnapshot(text: string | null): string | null {
-  if (!text) return null;
+function parseCommandSnapshot(text: string): { title: string | null } | null {
   try {
-    const parsed = JSON.parse(text) as { title?: unknown };
-    return typeof parsed.title === "string" && parsed.title.length > 0 ? parsed.title : null;
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const title = "title" in parsed ? parsed.title : null;
+    return { title: typeof title === "string" && title.length > 0 ? title : null };
   } catch {
     return null;
   }
@@ -285,7 +286,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     }
   }, [busy]);
   const detailsRef = useRef<HTMLDivElement | null>(null);
-  const importRef = useRef<HTMLElement | null>(null);
+  const importHeading = useRef<HTMLHeadingElement>(null);
 
   const acceptBlocked = accepted || candidateChanged || candidate === null || !checklist.ready;
   useEffect(() => {
@@ -646,17 +647,17 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     });
   };
   const showImport = () => {
-    importRef.current?.scrollIntoView?.({ block: "start" });
+    importHeading.current?.focus({ preventScroll: true });
+    importHeading.current?.scrollIntoView?.({ block: "start" });
   };
   const canDiscard = !accepted && mission.archived_at === null;
 
   const importSection = candidate ? (
     <section
       className={`mission-result-section result-review-import-section${accepted ? " emphasized" : ""}`}
-      ref={importRef}
       data-anchor="import"
     >
-      <h4>{t("missions.result.importTitle")}</h4>
+      <h4 ref={importHeading} tabIndex={-1}>{t("missions.result.importTitle")}</h4>
       <ResultImport mission={mission} candidate={candidate} head={head} accepted={accepted} />
     </section>
   ) : null;
@@ -1113,7 +1114,7 @@ const CandidateChanges = memo(function CandidateChanges(props: { candidate: Cand
       <h4 ref={heading} tabIndex={-1}>{t("missions.result.changes")}</h4>
       {props.candidate ? (
         <CandidateFileList key={attempt} candidate={props.candidate} onRetry={retry} />
-      ) : <p className="muted">{t("missions.detail.noChanges")}</p>}
+      ) : <p className="muted" role="status" data-testid="result-diff-summary">{t("missions.result.candidateLoading")}</p>}
     </section>
   );
 });
@@ -1220,11 +1221,13 @@ function VerificationItem(props: { verification: Verification; task: Task | null
   const { verification, task } = props;
   const [attempt, setAttempt] = useState(0);
   const snapshot = useArtifactText(task ? null : verification.command_snapshot_ref, attempt);
+  const command = !task && snapshot.text !== null ? parseCommandSnapshot(snapshot.text) : null;
+  const nameError = !task && (snapshot.error || (snapshot.text !== null && !command));
   const name = task
     ? verifyCommandTitle(task.title)
-    : snapshot.error ? <span role="alert">{t("missions.result.verificationNameError")}</span>
+    : nameError ? <span role="alert">{t("missions.result.verificationNameError")}</span>
     : snapshot.text === null ? <span role="status">{t("missions.result.verificationNameLoading")}</span>
-    : commandTitleFromSnapshot(snapshot.text) ?? t("missions.result.verificationUnnamed");
+    : command?.title ?? t("missions.result.verificationUnnamed");
   return (
     <li
       className={`verification-${verification.status}`}
@@ -1238,8 +1241,9 @@ function VerificationItem(props: { verification: Verification; task: Task | null
       {verification.status === "passed" ? (
         <span className="muted"> · {t(inputIntegrityNoteKey(verification.input_integrity))}</span>
       ) : null}
-      {!task && snapshot.error ? <button type="button" onClick={event => {
+      {nameError ? <button type="button" onClick={event => {
         event.currentTarget.closest("li")?.focus({ preventScroll: true });
+        if (snapshot.text !== null) discardArtifactText(getMissionClient(), verification.command_snapshot_ref.id, snapshot.text);
         setAttempt(value => value + 1);
       }}>{t("missions.common.retry")}</button> : null}
       <VerificationLog logRef={verification.log_ref} />

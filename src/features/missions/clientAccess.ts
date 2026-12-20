@@ -11,18 +11,25 @@
 import type { DaemonClient } from "../daemon/client";
 
 let actionClient: DaemonClient | null = null;
+let clientVersion = 0;
 const listeners = new Set<() => void>();
 
 /** Workbench 마운트에서 호출(동기화 구독과 같은 시점). 해제는 null 전달. */
 export function setMissionClient(client: DaemonClient | null): void {
   if (actionClient === client) return;
   actionClient = client;
+  clientVersion++;
   for (const listener of listeners) listener();
 }
 
 /** mutation용 client — 없으면 null(호출부는 오류를 영역에 표시한다). */
 export function getMissionClient(): DaemonClient | null {
   return actionClient;
+}
+
+/** 같은 객체를 해제 후 다시 등록한 경우도 이전 연결과 구분한다. */
+export function getMissionClientVersion(): number {
+  return clientVersion;
 }
 
 /** 화면이 현재 client의 교체를 관찰할 수 있게 한다. */

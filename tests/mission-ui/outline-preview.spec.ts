@@ -505,10 +505,14 @@ test("템플릿 저장 실패 후 입력과 초점을 유지해 Enter로 다시 
   await expect(save).toBeEnabled();
   await expect(save).toBeFocused({ timeout: 1500 });
   await page.keyboard.press("Enter");
-  await expect(panel.getByRole("button", { name: "배포", exact: true })).toBeVisible();
+  const saved = panel.getByRole("button", { name: "배포", exact: true });
+  await expect(saved).toBeVisible();
+  await expect(saved).toBeFocused({ timeout: 1500 });
   await expect(panel.getByRole("alert")).toHaveCount(0);
   await expect(name).toHaveValue("");
   await expect(goal).toHaveValue("배포 검증");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("outline-preview")).toHaveAccessibleName("변경안 · 배포");
 });
 
 test("템플릿 복원 실패 후 입력과 초점을 유지해 Enter로 다시 복원한다", async ({ page }) => {

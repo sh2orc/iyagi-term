@@ -341,6 +341,48 @@ pub fn list_missions(
     Ok((missions, next))
 }
 
+/// Read all visible cards in one statement. No runs, logs or artifacts are materialized.
+pub fn mission_progress(
+    conn: &Connection,
+    ids: &[Id],
+) -> MissionStoreResult<Vec<term_contracts::mission::rpc::MissionProgress>> {
+    let ids = serde_json::to_string(ids).map_err(|e| corrupt("progress ids", e))?;
+    let mut query = conn.prepare_cached(
+        "SELECT m.id, CAST(m.revision AS TEXT), COUNT(t.id),
+                COUNT(*) FILTER (WHERE t.state = 'succeeded'),
+                COUNT(*) FILTER (WHERE t.state = 'running'),
+                (SELECT substr(json_extract(a.document_json, '$.title'), 1, 160)
+                 FROM orch_tasks a WHERE a.mission_id = m.id AND a.state = 'running'
+                 ORDER BY a.ordinal LIMIT 1),
+                COUNT(*) FILTER (WHERE t.state = 'blocked'
+                  AND json_extract(t.document_json, '$.active_run_id') IS NULL
+                  AND json_extract(t.document_json, '$.blocked_code') IN
+                      ('provider_rate_limited', 'transient_retry', 'plan_format_repair')),
+                GROUP_CONCAT(DISTINCT json_extract(t.document_json, '$.binding_id'))
+                    FILTER (WHERE t.state = 'running')
+         FROM orch_missions m LEFT JOIN orch_tasks t
+           ON t.mission_id = m.id AND t.state NOT IN ('cancelled', 'superseded')
+         WHERE m.id IN (SELECT value FROM json_each(?1)) AND m.archived_at IS NULL
+         GROUP BY m.id",
+    )?;
+    let rows = query.query_map([ids], |row| {
+        Ok(term_contracts::mission::rpc::MissionProgress {
+            mission_id: row.get(0)?,
+            revision: row.get(1)?,
+            total: row.get(2)?,
+            done: row.get(3)?,
+            running: row.get(4)?,
+            current_task: row.get(5)?,
+            automatic_wait: row.get(6)?,
+            running_binding_ids: row
+                .get::<_, Option<String>>(7)?
+                .map(|ids| ids.split(',').map(String::from).collect())
+                .unwrap_or_default(),
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Outbox scan for recovery: every non-terminal row, oldest first.
 pub fn pending_outbox(conn: &Connection) -> MissionStoreResult<Vec<StoredOutbox>> {
     let rows = query_values(

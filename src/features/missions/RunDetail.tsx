@@ -242,7 +242,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
             <dd data-testid="detail-requested-model">{assignment.differentRequest}</dd>
           </div>}
           <div>
-            <dt>{t("missions.detail.attemptOf", { n: task.attempt_count, limit: mission.policy.max_attempts_per_task })}</dt>
+            <dt>{t("missions.detail.attempt", { n: task.attempt_count })}</dt>
             <dd data-testid="detail-run-state">{primaryRun ? runStateLabel(t, primaryRun.state) : "—"}</dd>
           </div>
           <div>
@@ -461,18 +461,19 @@ function BlockedReason({ task, run }: { task: Task; run: Run | null }): JSX.Elem
 
 // ---------------------------------------------------------------- 활동 탭
 
+const emptyOutput = { text: "", truncated: false };
+const initialActivity = { latest: emptyOutput, visible: emptyOutput, following: true };
+
 function ActivityTab(props: { active: boolean; missionId: string; runId: string | null; onRetry: () => void }): JSX.Element | null {
   const { t } = useI18n();
-  const [activity, setActivity] = useState({ text: "", truncated: false });
-  const activityText = activity.text;
+  const [activity, setActivity] = useState(initialActivity);
+  const { visible, following } = activity;
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<"missions.detail.activityError" | "missions.detail.activityOffsetError" | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const nextOffset = useRef<string | null>("0");
   const reconnects = useMissionConnectionStore((s) => s.reconnects);
   const [complete, setComplete] = useState(false);
-  const [following, setFollowing] = useState(true);
-  const followingRef = useRef(true);
   const logRef = useRef<HTMLPreElement | null>(null);
   const readingTop = useRef(0);
 
@@ -519,8 +520,12 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
           try {
             gap = BigInt(page.next_offset) > BigInt(offset) + BigInt(page.body_ref?.bytes ?? "0");
           } catch { /* Invalid offsets remain the daemon's error to report. */ }
-          if (restart) setActivity({ text: "", truncated: false });
-          if (text || gap) setActivity((previous) => {
+          if (restart) {
+            readingTop.current = 0;
+            setActivity(initialActivity);
+          }
+          if (text || gap) setActivity((current) => {
+            const previous = current.latest;
             const separator = gap && previous.text
               ? `${previous.text.endsWith("\n") ? "" : "\n"}${t("missions.result.logOmitted")}\n`
               : "";
@@ -541,7 +546,10 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
               for (let line = 0; line < 200; line++) boundary = output.lastIndexOf("\n", boundary - 1);
               cut = boundary + 1;
             }
-            return { text: output.slice(cut), truncated: previous.truncated || gap || cut > 0 };
+            const latest = { text: output.slice(cut), truncated: previous.truncated || gap || cut > 0 };
+            // 앞줄이 잘리면 같은 scrollTop에서도 읽던 내용이 밀린다. 그때만 한 화면을 따로 보관한다.
+            const hold = !current.following && (cut > 0 || current.visible !== previous);
+            return { ...current, latest, visible: hold ? current.visible : latest };
           });
           const advanced = page.next_offset !== offset;
           nextOffset.current = page.next_offset;
@@ -573,36 +581,29 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
     return stopPolling;
   }, [props.active, props.missionId, props.runId, refreshKey, reconnects, complete]);
 
-  // 다른 상세 탭을 열면 로그 요소가 사라지므로 돌아올 때만 읽던 위치를 복원한다.
-  useLayoutEffect(() => {
-    if (props.active && logRef.current && !followingRef.current) logRef.current.scrollTop = readingTop.current;
-  }, [props.active]);
-
-  // 새 출력은 사용자가 맨 아래를 보고 있을 때만 따라간다.
+  // 다른 상세 탭에서 돌아올 때도 읽던 위치 또는 최신 출력을 복원한다.
   useLayoutEffect(() => {
     const log = logRef.current;
-    if (props.active && log && followingRef.current) log.scrollTop = log.scrollHeight;
-  }, [props.active, activityText]);
+    if (props.active && log) log.scrollTop = following ? log.scrollHeight : readingTop.current;
+  }, [props.active, visible, following]);
+
+  const setFollowing = (follow: boolean) => {
+    setActivity(current => ({
+      ...current, following: follow, visible: follow ? current.latest : current.visible,
+    }));
+  };
 
   const onScroll = () => {
     const log = logRef.current;
     if (!log) return;
     readingTop.current = log.scrollTop;
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
-    if (atBottom !== followingRef.current) {
-      followingRef.current = atBottom;
-      setFollowing(atBottom);
-    }
+    if (atBottom !== following) setFollowing(atBottom);
   };
 
   const jumpToLatest = () => {
-    followingRef.current = true;
     setFollowing(true);
-    const log = logRef.current;
-    if (log) {
-      log.scrollTop = log.scrollHeight;
-      log.focus({ preventScroll: true });
-    }
+    logRef.current?.focus({ preventScroll: true });
   };
 
   if (!props.active) return null;
@@ -622,11 +623,11 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
   ) : !loaded ? (
     <p className="muted" role="status" data-testid="activity-loading">{t("missions.detail.activityLoading")}</p>
   ) : null;
-  const truncatedNotice = activity.truncated ? (
+  const truncatedNotice = visible.truncated ? (
     <p className="muted" role="note" data-testid="activity-truncated">{t("missions.detail.activityTruncated")}</p>
   ) : null;
-  if (!activityText && requestNotice) return <>{truncatedNotice}{requestNotice}</>;
-  if (!activityText) return (
+  if (!visible.text && requestNotice) return <>{truncatedNotice}{requestNotice}</>;
+  if (!visible.text) return (
     <>
       {truncatedNotice}
       <p className="muted" role="status" data-testid="activity-empty">
@@ -640,11 +641,11 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
       <pre ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}
         role="log" aria-label={t("missions.detail.tab.activity")}
         aria-live={following ? "polite" : "off"} aria-atomic="false">
-        {activityText}
+        {visible.text}
       </pre>
       {!following ? (
         <button type="button" className="mission-activity-latest" onClick={jumpToLatest} data-testid="activity-latest">
-          {t("missions.detail.activityLatest")}
+          {t(visible === activity.latest ? "missions.detail.activityLatest" : "missions.detail.activityNewOutput")}
         </button>
       ) : null}
       {requestNotice ?? (

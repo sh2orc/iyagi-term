@@ -90,14 +90,22 @@ test("검색어를 입력하는 동안 Enter 없이 찾아 위치와 강조를 �
   await expect(status).toHaveText(/^7개 중 \d번째$/);
   await expect(highlights).toHaveCount(8);
 
-  // 검색어를 지운 뒤 다시 열면 직전 일치가 선택 텍스트로 되살아나지 않는다.
-  await input.fill("");
-  await expect(highlights).toHaveCount(0);
-  await input.press("Escape");
-  await expect(input).toHaveCount(0);
-  await page.keyboard.press(darwin ? "Meta+f" : "Control+Shift+f");
-  await expect(input).toBeFocused();
-  await expect(input).toHaveValue("", { timeout: 1000 });
+  // 어느 범위에서 지워도 다시 열면 직전 일치가 선택 텍스트로 되살아나지 않는다.
+  for (const scope of ["scrollback", "journal"]) {
+    if (scope === "journal") {
+      await input.fill("alpha");
+      await expect(status).toHaveText(/^7개 중 \d번째$/);
+      await page.getByRole("radio", { name: "모든 기록(저널)" }).check();
+      await expect(input).toHaveValue("alpha");
+    }
+    await input.fill("");
+    await expect(highlights).toHaveCount(0);
+    await input.press("Escape");
+    await expect(input).toHaveCount(0);
+    await page.keyboard.press(darwin ? "Meta+f" : "Control+Shift+f");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue("", { timeout: 1000 });
+  }
 });
 
 test("한글 조합 중에는 찾지 않고 조합이 끝난 글자로 한 번만 찾는다", async ({ page }) => {

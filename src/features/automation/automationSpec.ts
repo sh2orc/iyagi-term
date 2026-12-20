@@ -198,20 +198,28 @@ export function aiBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "").replace(/\/+chat\/completions$/, "");
 }
 
-/** 모델 조회와 저장 모두 데몬이 거부하는 쿼리·프래그먼트(빈 구분자 포함)를 막는다. */
+/** 조회와 저장 모두 데몬이 실제로 사용하는 기본 주소를 검사한다. */
 export function validAiBaseUrl(raw: string): boolean {
   const url = raw.trim();
-  return utf8ByteLength(url) <= AUTOMATION_LIMITS.AI_URL_MAX_BYTES
-    && /^https?:\/\/.+/i.test(url) && !CONTROL.test(url) && !WHITESPACE.test(url) && !/[?#]/.test(url);
+  if (utf8ByteLength(url) > AUTOMATION_LIMITS.AI_URL_MAX_BYTES || !/^https?:\/\/[^/\\]/i.test(url)
+    || CONTROL.test(url) || WHITESPACE.test(url) || /[?#]/.test(url)) return false;
+  try {
+    const parsed = new URL(aiBaseUrl(url));
+    return !!parsed.hostname && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+export function validAiModelId(model: unknown): model is string {
+  return typeof model === "string" && model !== "" && model === model.trim()
+    && utf8ByteLength(model) <= AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES && !CONTROL.test(model);
 }
 
 /** AI 연결 값의 첫 문제(i18n 키) — 데몬 `AutomationAiSetParams::validate`와 같은 순서다. */
 export function aiConnectionError(params: AutomationAiSetParams): string | null {
   if (!validAiBaseUrl(params.base_url)) return "automation.ai.error.url";
-  const model = params.model.trim();
-  if (model === "" || utf8ByteLength(model) > AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES || CONTROL.test(model)) {
-    return "automation.ai.error.model";
-  }
+  if (!validAiModelId(params.model.trim())) return "automation.ai.error.model";
   if (params.label && (utf8ByteLength(params.label.trim()) > AUTOMATION_LIMITS.AI_LABEL_MAX_BYTES || CONTROL.test(params.label))) {
     return "automation.ai.error.label";
   }
@@ -264,20 +272,42 @@ export function triggerSummary(trigger: AutomationTrigger, t: TFunc): string {
   }
 }
 
+const PREVIEW_LIMIT = 40;
+const previewSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+/** 미리보기와 전체 보기에서 같은 글자 경계를 사용한다. 구형 WebView는 코드 포인트 단위로 센다. */
+function previewEnd(line: string): number {
+  if (line.length <= PREVIEW_LIMIT) return line.length;
+  let count = 0;
+  let end = 0;
+  for (const part of previewSegmenter?.segment(line) ?? line) {
+    if (count === PREVIEW_LIMIT) break;
+    end += typeof part === "string" ? part.length : part.segment.length;
+    count++;
+  }
+  return end;
+}
+
+function previewLine(line: string): string {
+  const end = previewEnd(line);
+  return end < line.length ? line.slice(0, end) + "…" : line;
+}
+
 /** 보낼 텍스트 한 줄 미리보기(첫 줄, 40자). 비어 있으면 "(Enter만)". */
 export function textPreview(text: string, t: TFunc): string {
   const firstLine = text.split(/\r\n|\r|\n/).find((line) => line.trim() !== "") ?? "";
   if (firstLine === "") return t("automation.list.enterOnly");
-  const chars = [...firstLine.trim()];
-  const clipped = chars.length > 40 ? `${chars.slice(0, 40).join("")}…` : chars.join("");
+  const clipped = previewLine(firstLine.trim());
   return /[\r\n]/.test(text) ? `${clipped} ⏎…` : clipped;
 }
 
 /** 보낼 것 미리보기 — 텍스트 하나, 차례대로면 첫 단계와 남은 단계 수, AI가 쓰면 그 목표. */
 export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
   if (spec.writer != null) {
-    const goal = [...(spec.writer.goal.split(/\r\n|\r|\n/).find(hasGoalText) ?? "").trim()];
-    return t("automation.list.aiGoal", { goal: goal.length > 40 ? `${goal.slice(0, 40).join("")}…` : goal.join("") });
+    const goal = spec.writer.goal.split(/\r\n|\r|\n/).find(hasGoalText)?.trim() ?? "";
+    return t("automation.list.aiGoal", { goal: previewLine(goal) });
   }
   const steps = spec.steps ?? null;
   if (steps === null || steps.length === 0) return textPreview(spec.text, t);
@@ -294,9 +324,9 @@ export function outgoingFullText(spec: AutomationSpec): string | null {
   if (spec.writer != null) {
     const goal = spec.writer.goal.trim();
     const lines = goal.split(/\r\n|\r|\n/);
-    const first = lines.findIndex((line) => line.trim() !== "");
-    const hidden =
-      [...(lines[first] ?? "").trim()].length > 40 || lines.some((line, index) => index !== first && line.trim() !== "");
+    const first = lines.findIndex(hasGoalText);
+    const line = lines[first]?.trim() ?? "";
+    const hidden = previewEnd(line) < line.length || lines.some((other, index) => index !== first && hasGoalText(other));
     return hidden ? goal : null;
   }
   const steps = spec.steps ?? null;
@@ -305,9 +335,9 @@ export function outgoingFullText(spec: AutomationSpec): string | null {
   // 빈 단계 목록은 텍스트 규칙과 같다(미리보기·폼도 그렇게 읽는다) — `steps[0]`을 그대로
   // 읽으면 undefined.split으로 화면이 죽는다.
   const text = steps != null && steps.length > 0 ? steps[0] : spec.text;
-  const firstLine = text.split(/\r\n|\r|\n/).find((line) => line.trim() !== "") ?? "";
+  const firstLine = text.trim();
   // 미리보기(textPreview)와 같은 판정: 첫 줄이 40자를 넘거나 줄이 더 있다(⏎…).
-  return [...firstLine.trim()].length > 40 || /[\r\n]/.test(text) ? text : null;
+  return /[\r\n]/.test(text) || previewEnd(firstLine) < firstLine.length ? text : null;
 }
 
 /** 규칙 이름 — 사용자가 붙인 이름, 없으면 "조건 → 텍스트". */

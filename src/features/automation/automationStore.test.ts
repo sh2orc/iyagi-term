@@ -162,6 +162,37 @@ describe("useAutomationStore.refresh", () => {
     expect(automationList).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["같은 검토 ID", "다른 검토 ID", "검토 ID 없음"] as const)(
+    "되돌리기 응답이 유실됐을 때 조회가 %s의 undone을 보여 주면 복구 확인이 갈린다", async kind => {
+      const partial: AutomationRule = {
+        rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+        spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+          text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+        targets: [{ session_id: "a", phase: "paused", fires: 0, reason_code: "left-unsent",
+          review_status: "partial", review_id: "undone-me", pending_text: "partially entered" }],
+      };
+      // 데몬은 되돌린 뒤 partial을 접고 검토 ID만 남긴다.
+      const undone: AutomationRule = {
+        ...partial,
+        targets: [{ session_id: "a", phase: "watching", fires: 0, reason_code: "undone",
+          review_status: "undone",
+          ...(kind === "같은 검토 ID" ? { review_id: "undone-me" }
+            : kind === "다른 검토 ID" ? { review_id: "other" } : {}) }],
+      };
+      const { client, automationList } = harness(async () => ({ rules: [partial], history: [] }));
+      const { refresh } = useAutomationStore.getState();
+      await refresh(client);
+      client.automationUpdate = vi.fn(async () => { throw Error("lost"); });
+      automationList.mockResolvedValueOnce({ rules: [undone], history: [] });
+      const request = { rule_id: "r", session_id: "a", review_id: "undone-me", action: "undo" } as const;
+      // 같은 검토 ID만 자기 되돌리기로 확인한다. 나머지는 다른 검토본이므로 확인하지 않는다.
+      expect(await submitReview(client, request)).toBe(kind === "같은 검토 ID" ? "confirmed" : "superseded");
+      expect(useAutomationStore.getState().reviewRequests).toEqual([]);
+      // 확인을 마치기 전에는 다시 보내지 않는다.
+      expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(["success", "failure"])("이전 재생성의 늦은 %s는 최신 요청의 잠금·접수 상태를 바꾸지 않는다", async outcome => {
     const draft = (id: string, stale = true): AutomationRule => ({
       rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
@@ -329,6 +360,31 @@ describe("useAutomationStore.refresh", () => {
     expect(beginFieldMutation(next, "r", "a", "same")).toBeUndefined();
     retry(false);
     expect(useAutomationStore.getState().fieldMutations).toHaveLength(0);
+  });
+
+  it("같은 클라이언트가 재연결 후 동일한 규칙을 다시 읽으면 이전 연결의 늦은 멈춤 응답을 무시한다", async () => {
+    const rule: AutomationRule = {
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1, targets: [],
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: false, pause_on_user_input: true },
+    };
+    const { client, automationList } = harness(async () => ({ rules: [{ ...rule }], history: [] }));
+    let finish!: (rule: AutomationRule) => void;
+    client.automationUpdate = () => new Promise(resolve => { finish = resolve; });
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(client);
+    try {
+      await settle();
+      const pending = changeRuleStatus(client, "r", "pause");
+      publishTransportStatus({ connected: false, generation: 1 });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(automationList).toHaveBeenCalledTimes(2);
+      expect(useAutomationStore.getState().reviewSyncRequired).toBe(false);
+      finish({ ...rule, status: "paused", updated_at_ms: 2 });
+      await pending;
+      expect(useAutomationStore.getState().rules).toEqual([rule]);
+    } finally { stop(); }
   });
 
   it("재개 전 조회가 늦게 도착해도 확인된 규칙은 유지하고 다른 규칙과 기록은 갱신한다", async () => {

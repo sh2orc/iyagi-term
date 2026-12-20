@@ -745,6 +745,7 @@ function MissionHeader(props: {
   const controlButton = useRef<HTMLButtonElement>(null);
   const stateLabel = useRef<HTMLSpanElement>(null);
   const cancelOpener = useRef("mission-control");
+  const cancelPanel = useRef<HTMLDivElement>(null);
   const controlPending = useRef(false);
   const canCancel = controlAllowed(mission, "cancel");
   // 초안 중단까지 성공했다면 보관 단계만 다시 확인한다.
@@ -752,7 +753,10 @@ function MissionHeader(props: {
     : mission.state === "cancelled" && mission.archived_at === null ? "archive" : null;
   useEffect(() => {
     // 제어 요청 실패와 상태 동기화가 어느 순서로 도착해도 무효한 재시도를 남기지 않는다.
-    if (!canCancel && confirm === "cancel") setConfirm(null);
+    if (!canCancel && confirm === "cancel") {
+      if (cancelPanel.current?.contains(document.activeElement)) stateLabel.current?.focus();
+      setConfirm(null);
+    }
     const action = lastAction.current;
     if (!error || !action) return;
     if (action === "delete-draft" ? !deleteRetry : !controlAllowed(mission, action)) setError(null);
@@ -990,12 +994,13 @@ function MissionHeader(props: {
     <header className="mission-header">
       <div className="mission-header-title">
         <h2>{mission.title}</h2>
+        {mission.policy.full_access && <span className="mission-full-access" title={t("missions.create.fullAccessHint")}>{t("missions.create.fullAccess")}</span>}
         <span className="muted mission-header-repo" title={mission.repository_path}>{repositoryName(mission.repository_path)}</span>
         {clis && <span>{liveRuns ? `CLI · ${clis}` : t("missions.list.cliHistory", { names: clis })}</span>}
         <span ref={stateLabel} tabIndex={-1} className={`mission-state state-${mission.state}`} role="status">{t(missionStateLabelKey(mission.state))}</span>
         {!draft && !terminal && <span className="muted" role="status">· {t(phaseLabelKey(mission.phase))}</span>}
         <span className="muted mission-elapsed" data-testid="mission-elapsed" title={t("missions.time.definition")}>
-          {t("missions.time.budget", { elapsed: formatElapsedTime(mission.active_time_ms), limit: formatElapsedTime(mission.policy.active_time_limit_ms) })}
+          {t("missions.time.budget", { elapsed: formatElapsedTime(mission.active_time_ms) })}
         </span>
         <span role="status">
           {pendingAction === "start" && draft && t("missions.draft.starting")}
@@ -1147,7 +1152,7 @@ function MissionHeader(props: {
         ) : null}
         {confirm === "cancel" ? (
           // 보관·초안 삭제 확인창처럼 제목을 이름으로 — 없으면 낭독기가 이름 없는 "경고 대화상자"만 읽었다.
-          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`cancel-title-${mission.id}`}
+          <div ref={cancelPanel} className="mission-inline-confirm" role="alertdialog" aria-labelledby={`cancel-title-${mission.id}`}
             aria-describedby={`cancel-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-cancel-confirm">
             <h4 id={`cancel-title-${mission.id}`}>{t("missions.control.cancelTitle")}</h4>
             <p id={`cancel-body-${mission.id}`} style={{ overflowWrap: "anywhere" }}>

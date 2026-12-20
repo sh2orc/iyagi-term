@@ -8,6 +8,8 @@ import { automationPageCatalog } from "./src/i18n/automationPageCatalog";
 
 // 빌드에서는 원본 섹션과 병합 코드를 싣지 않고 키·언어별 문자열 배열만 내보낸다.
 const catalogId = normalizePath(path.resolve(__dirname, "src/i18n/catalog.ts"));
+const workbenchCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/workbenchCatalog.ts"));
+const projectDialogCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/projectDialogCatalog.ts"));
 const settingsPageCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/settingsPageCatalog.ts"));
 const missionSetupCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/missionSetupCatalog.ts"));
 const missionResultCatalogId = normalizePath(path.resolve(__dirname, "src/i18n/missionResultCatalog.ts"));
@@ -19,7 +21,7 @@ function packedMessages(): Plugin {
     apply: "build",
     load(id) {
       if (id === catalogId) {
-        const keys = ["automation.ops.loading", "automation.provider.hint"];
+        const keys = ["automation.ops.loading", "automation.provider.hint", "automation.provider.resumeHint"];
         const values = (lang: "ko" | "en") => keys.map(key => {
           const value = automationCatalog[lang][automationCatalog.keys.indexOf(key)];
           if (!value) throw new Error(`Missing mobile message: ${lang} ${key}`);
@@ -29,6 +31,8 @@ function packedMessages(): Plugin {
         return `export const catalog = ${JSON.stringify(packCatalog("startup"))};
           export const startupAutomationCatalog = ${JSON.stringify(mobile)};`;
       }
+      if (id === workbenchCatalogId) return `export const workbenchCatalog = ${JSON.stringify(packCatalog("workbench"))};`;
+      if (id === projectDialogCatalogId) return `export const projectDialogCatalog = ${JSON.stringify(packCatalog("projectDialog"))};`;
       if (id === settingsPageCatalogId) return `export const settingsPageCatalog = ${JSON.stringify(packCatalog("settingsPage"))};`;
       if (id === missionSetupCatalogId) return `export const missionSetupCatalog = ${JSON.stringify(packCatalog("missionSetup"))};`;
       if (id === missionResultCatalogId) return `export const missionResultCatalog = ${JSON.stringify(packCatalog("missionPage"))};`;
@@ -84,7 +88,7 @@ export default defineConfig({
         manualChunks(id) {
           // 화면을 고쳐도 대용량 라이브러리와 사전의 콘텐츠 해시를 유지한다.
           if (id === catalogId) return "messages";
-          if (id === automationCatalogId) return "messages-automation";
+          if (id === automationCatalogId || id === workbenchCatalogId) return "messages-workbench";
           // 두 첫 화면에서 쓰는 작은 모듈을 묶어 모바일 홈 CSS가 연결을 기다리지 않게 한다.
           if (/\/src\/features\/(hosts\/hostErrors|monitor\/statusStrings|missions\/clientAccess|visibleTicker)\.ts$/.test(id)) {
             return "sharedStatus";

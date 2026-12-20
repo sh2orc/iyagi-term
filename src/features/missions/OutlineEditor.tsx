@@ -15,10 +15,11 @@ const outlineJsonLimit = 49152;
 const activationGuardMs = 250;
 const lineSeparator = /[\u2028\u2029]/;
 const invalidProposalLine = (text: string) => !outlineContent.test(text) || lineSeparator.test(text);
+const validGoalContent = (text: string) => outlineContent.test(text)
+  && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text);
 
 function validAiDraft(value: unknown): value is MissionOutline {
-  return validOutline(value, "ai") && outlineContent.test(value.goal)
-    && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(value.goal)
+  return validOutline(value, "ai") && validGoalContent(value.goal)
     && !value.steps.some(step => invalidProposalLine(step.text))
     && !value.requirements.some(invalidProposalLine);
 }
@@ -183,6 +184,8 @@ export function OutlineEditor(props: Props) {
   const [deleted, setDeleted] = useState<{ item: Template; index: number }>();
   const [restored, setRestored] = useState(false);
   const [writing, setWriting] = useState(false);
+  const saveButton = useRef<HTMLButtonElement>(null);
+  const focusSavedTemplate = useRef<Template | null>(null);
   const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
   const [templates, setTemplates] = useState<Template[]>([]);
   const seq = useRef(0);
@@ -324,7 +327,7 @@ export function OutlineEditor(props: Props) {
   const describeChanges = (message: string, fields: ChangedField[]) =>
     fields.length ? `${message} ${fields.map(field => c[field]).join(" · ")}` : c.unchanged;
   const invalidEdit = proposal?.selection?.editedGoal !== undefined && !proposal.selection.keepGoal
-    && (!validOutlineGoal(candidate.goal) || !outlineContent.test(candidate.goal) || candidate.goal.includes("\0"));
+    && (!validOutlineGoal(candidate.goal) || !validGoalContent(candidate.goal));
   // Match mission.create without modifying the editable rows used by undo.
   const revision = useMemo(() => ({
     goal: candidate.goal,
@@ -547,8 +550,8 @@ export function OutlineEditor(props: Props) {
           <p className="muted">{language === "ko" ? "실행 설정 제안 (직접 설정)" : "Suggested settings (manual)"} · {candidate.advice}</p>}
         {retained.length > 0 && <p>{c.linked} {retained.join(" · ")}</p>}
         {stale && <p role="alert">{c.stale}</p>}
-        {invalidEdit && <p role="alert">{language === "ko" ? "목표를 16,384바이트 이내로 입력하세요. 공백이나 보이지 않는 문자만 입력하거나 NUL 문자를 포함할 수 없습니다."
-          : "Enter a goal with visible text, up to 16,384 bytes, without NUL characters."}</p>}
+        {invalidEdit && <p role="alert">{language === "ko" ? "보이는 문자를 포함해 목표를 16,384바이트 이내로 입력하세요. 탭과 줄바꿈 외의 제어 문자는 제거하세요."
+          : "Enter a goal with visible text, up to 16,384 bytes. Remove control characters other than tabs and line breaks."}</p>}
         {total > 32 && <p role="alert">{c.tooMany}</p>}
         {proposal.selection && <small className="muted">
           {language === "ko" ? "다시 작성할 때도 선택한 내용을 기준으로 합니다." : "Revisions also use your selection."}
@@ -681,14 +684,22 @@ export function OutlineEditor(props: Props) {
         <div className="outline-actions">
           <input type="text" disabled={disabled || writing} value={name} maxLength={60} aria-label={c.name} placeholder={c.name}
             onChange={e => setName(e.target.value)} />
-          <button type="button" disabled={locked || !name.trim() || !current.goal.trim()} aria-disabled={writing || undefined} onClick={() => changeTemplates(list => {
+          <button ref={saveButton} type="button" disabled={locked || !name.trim() || !current.goal.trim()} aria-disabled={writing || undefined} onClick={() => changeTemplates(list => {
             if (list.some(item => item.name === name.trim())) { setError(c.storage); return; }
             if (!validOutline(current)) { setError(c.input); return; }
-            if (save([...list, { name: name.trim(), outline: current }])) setName("");
+            const item = { name: name.trim(), outline: current };
+            if (!save([...list, item])) return;
+            // 이름을 비우면 저장 버튼이 비활성화된다. 저장 중 다른 곳으로 이동한 초점은 유지한다.
+            if (document.activeElement === saveButton.current) focusSavedTemplate.current = item;
+            setName("");
           })}>{c.save}</button>
         </div>
         {templates.map(item => <div key={item.name} className="outline-actions">
-          <button type="button" disabled={locked || writing} onClick={() => setProposal({
+          <button type="button" disabled={locked || writing} ref={button => {
+            if (!button || writing || focusSavedTemplate.current !== item) return;
+            focusSavedTemplate.current = null;
+            if (document.activeElement === document.body || document.activeElement === saveButton.current) button.focus();
+          }} onClick={() => setProposal({
             before: current, proposed: item.outline, source: item.name, path: props.path,
           })}>{item.name}</button>
           <button type="button" disabled={locked || writing} onClick={() => {

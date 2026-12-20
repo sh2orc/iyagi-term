@@ -76,11 +76,11 @@ describe("명령 팔레트 키보드", () => {
     }
   });
 
-  it("IME 조합 중이거나 보조 키를 누른 Home·End는 검색 입력에 맡긴다", () => {
+  it("IME 조합 중이거나 보조 키를 누른 방향키와 Home·End는 검색 입력에 맡긴다", () => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     press(input, "ArrowDown");
     const selected = input.getAttribute("aria-activedescendant");
-    for (const key of ["Home", "End"]) {
+    for (const key of ["Home", "End", "ArrowUp", "ArrowDown"]) {
       for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
         expect(press(input, key, init).defaultPrevented).toBe(false);
         expect(input.getAttribute("aria-activedescendant")).toBe(selected);

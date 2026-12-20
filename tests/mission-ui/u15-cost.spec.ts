@@ -2,37 +2,29 @@ import { expect, test, type Page } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
-test("활성 시간 값과 단위를 구분하고 빈 값 저장 시 오류가 연결된 입력으로 돌아간다", async ({ page }) => {
+test("수정 사이클을 비우고 저장하면 오류가 연결된 입력으로 돌아간다", async ({ page }) => {
   await prepare(page);
   await seedAndOpen(page, { agents: 1 });
   await page.getByTestId("mission-control").press("Enter");
   await page.getByTestId("mission-limits").press("Enter");
   const editor = page.getByTestId("policy-limits-editor");
-  const active = editor.getByTestId("limits-active");
-  const unit = editor.getByTestId("limits-active-unit");
-  await active.press("ControlOrMeta+a");
+  const repair = editor.getByTestId("limits-repair");
+  await repair.press("ControlOrMeta+a");
   await page.keyboard.press("Backspace");
-  await page.keyboard.press("Tab");
-  await expect(unit).toBeFocused();
+  await expect(repair).toHaveValue("");
   const save = editor.getByTestId("limits-save");
   for (let i = 0; i < 10 && !await save.evaluate(el => el === document.activeElement); i++) {
     await page.keyboard.press("Tab");
   }
   await expect(save).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(active).toBeFocused();
-  await expect(active).toHaveAttribute("aria-invalid", "true");
-  await expect(active).toHaveAccessibleDescription("선택한 단위로 시간을 입력하세요. 소수도 사용할 수 있습니다.");
-  await expect(active).toHaveAccessibleName("활성 시간 한도");
-  await expect(unit).toHaveAccessibleName("활성 시간 한도 단위");
+  await expect(repair).toBeFocused();
+  await expect(repair).toHaveAttribute("aria-invalid", "true");
+  await expect(repair).toHaveAccessibleDescription("한도는 정수로 입력하세요.");
+  await expect(repair).toHaveAccessibleName("수정 사이클");
   await page.keyboard.type("2");
-  await expect(active).not.toHaveAttribute("aria-invalid", "true");
-  await page.keyboard.press("Tab");
-  await expect(unit).toBeFocused();
-  await unit.selectOption("minutes");
-  await expect(unit).toHaveValue("minutes");
-  await expect(active).toHaveValue("120");
-  await expect(active).toHaveAccessibleName("활성 시간 한도");
+  await expect(repair).not.toHaveAttribute("aria-invalid", "true");
+  await expect(repair).toHaveValue("2");
 });
 
 test("한도 편집에서 첫 오류부터 수정하고 형식이 여전히 틀리면 오류 설명을 유지한다", async ({ page }) => {
@@ -41,12 +33,12 @@ test("한도 편집에서 첫 오류부터 수정하고 형식이 여전히 틀�
   await page.getByTestId("mission-control").press("Enter");
   await page.getByTestId("mission-limits").press("Enter");
   const field = (name: string) => page.getByTestId("limits-" + name);
-  await field("active").clear();
-  await field("starts").fill("1.25");
+  await field("repair").clear();
+  await field("parallel").fill("1.25");
   await field("cost").fill("1.12345678");
   for (const [name, message, value] of [
-    ["active", /선택한 단위로 시간을 입력하세요/, "2"],
-    ["starts", /한도는 정수로 입력하세요/, "3"],
+    ["repair", /한도는 정수로 입력하세요/, "2"],
+    ["parallel", /한도는 정수로 입력하세요/, "3"],
     ["cost", /소수점 이하 6자리/, "2.75"],
   ] as const) {
     await field("save").press("Enter");
@@ -54,10 +46,10 @@ test("한도 편집에서 첫 오류부터 수정하고 형식이 여전히 틀�
     await expect(input).toBeFocused();
     await expect(input).toHaveAttribute("aria-invalid", "true");
     await expect(input).toHaveAccessibleDescription(message);
-    if (name !== "active") {
+    if (name !== "repair") {
       await page.keyboard.press("End");
       await page.keyboard.press("Backspace");
-      await expect(input).toHaveValue(name === "starts" ? "1.2" : "1.1234567");
+      await expect(input).toHaveValue(name === "parallel" ? "1.2" : "1.1234567");
       await expect(input).toHaveAttribute("aria-invalid", "true", { timeout: 1000 });
       await expect(input).toHaveAccessibleDescription(message);
     }
@@ -133,9 +125,10 @@ test("320px 비용 대기 결정에서 키보드로 한도를 다시 저장하�
   const trigger = page.getByTestId("decision-adjust-limits");
   await trigger.press("Enter");
   const editor = page.getByTestId("policy-limits-editor");
-  await expect(editor.getByTestId("limits-active")).toBeFocused();
+  // 편집기를 열면 첫 컨트롤인 FULL ACCESS에 초점이 간다. 비용 상한까지는 세 번 옮긴다.
+  await expect(editor.getByTestId("limits-full-access")).toBeFocused();
   const cost = editor.getByTestId("limits-cost");
-  for (let i = 0; i < 6; i++) await page.keyboard.press("Tab");
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Tab");
   await expect(cost).toBeFocused();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type("4.000001");
@@ -290,7 +283,7 @@ test.describe("기존 미션 편집", () => {
       await page.getByTestId("mission-control").tap();
       await page.getByTestId("mission-limits").tap();
       const editor = page.getByTestId("mission-limits-editor");
-      await expect(editor.getByTestId("limits-active")).toBeFocused();
+      await expect(editor.getByTestId("limits-full-access")).toBeFocused();
       expect(await editor.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
       const cost = editor.getByTestId("limits-cost");
       await cost.tap();

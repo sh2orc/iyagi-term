@@ -260,14 +260,19 @@ export function FieldReview(props: Props) {
   function change(i: number, choice: Choice, input = false) {
     if (running.current?.action === "preview" && recoverChangedFields()) return;
     let before = choices[i]!;
-    // 선택 변경으로 다시 그리기 전에 다른 줄에서 input 이벤트 없이 고친 표시값도 보존한다.
-    const fields = !input && edited ? readFields() : undefined;
-    if (fields) {
-      if (before.kind === "edit" && fields.next[i]?.kind === "edit") before = maskSplitSecrets(lines, fields.next)[i]!;
-      const edits = fields.steps.filter(step => step.kind === "line" && step.index !== i);
-      if (edits.length) setHistory(prev => [...prev, ...edits].slice(-undoLimit));
-    }
     if (input && before.kind === "edit" && choice.kind === "edit" && before.text === choice.text) return;
+    // 검증 결과를 지우면 다른 줄도 다시 그려진다. input 이벤트 없이 고친 표시값을 먼저 보존한다.
+    const fields = edited > (input ? 1 : 0) ? readFields(input ? i : undefined) : undefined;
+    let priorHistory = history;
+    if (fields) {
+      if (!input && before.kind === "edit" && fields.next[i]?.kind === "edit") before = maskSplitSecrets(lines, fields.next)[i]!;
+      const edits = fields.steps.filter(step => step.kind === "line" && step.index !== i);
+      if (edits.length) {
+        typing.current = null;
+        priorHistory = [...history, ...edits].slice(-undoLimit);
+        setHistory(priorHistory);
+      }
+    }
     const next = maskSplitSecrets(lines, (fields?.next ?? choices).map((old, index) => index === i ? choice : old));
     // 입력이 원점으로 돌아오면 32단계 한도 때문에 밀려난 첫 항목까지 복원한다.
     const group = input && typing.current?.index === i ? typing.current : null;
@@ -280,7 +285,7 @@ export function FieldReview(props: Props) {
       setHistory(group.history);
     } else {
       if (!group) remember({ kind: "line", index: i, before });
-      if (input) typing.current = group ?? { index: i, history };
+      if (input) typing.current = group ?? { index: i, history: priorHistory };
     }
     setChoices(next);
   }
@@ -407,17 +412,19 @@ export function FieldReview(props: Props) {
 
   // setRangeText 등은 input 이벤트 없이도 표시값을 바꾼다. 요청을 시작한 렌더의
   // choices와 submit을 기준으로 비교하고 달라진 값은 새 편집으로만 받아들인다.
-  function readFields() {
+  function readFields(typingIndex?: number) {
     const next = choices.slice();
     const rows: number[] = [];
     const steps: UndoStep[] = [];
     const enter = document.getElementById(id + "-submit") as HTMLInputElement | null;
     let incomplete = !enter;
     for (const [i, before] of choices.entries()) {
+      // 타이핑 중인 줄은 이벤트 값으로 처리하고 다른 수정 칸만 읽는다.
+      if (typingIndex !== undefined && (i === typingIndex || before.kind !== "edit")) continue;
       const prefix = id + "-" + (i + 1);
-      const select = document.getElementById(prefix + "-choice") as HTMLSelectElement | null;
       const input = before.kind === "edit" ? document.getElementById(prefix + "-edit") as HTMLTextAreaElement | null : null;
-      const kind = select?.value;
+      const kind = typingIndex !== undefined ? before.kind
+        : (document.getElementById(prefix + "-choice") as HTMLSelectElement | null)?.value;
       if ((before.kind === "edit" && !input) || (kind !== "accept" && kind !== "reject" && kind !== "edit")) {
         incomplete = true;
         continue;

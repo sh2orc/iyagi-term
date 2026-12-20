@@ -119,6 +119,7 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::DAEMON_SHUTDOWN
             | mission_methods::MISSION_CREATE
             | mission_methods::MISSION_LIST
+            | mission_methods::MISSION_PROGRESS
             | mission_methods::MISSION_SNAPSHOT
             | mission_methods::MISSION_EVENTS
             | mission_methods::MISSION_CONTROL
@@ -1118,6 +1119,7 @@ mod tests {
         for method in [
             mission_methods::MISSION_CREATE,
             mission_methods::MISSION_LIST,
+            mission_methods::MISSION_PROGRESS,
             mission_methods::MISSION_SNAPSHOT,
             mission_methods::MISSION_EVENTS,
             mission_methods::MISSION_CONTROL,

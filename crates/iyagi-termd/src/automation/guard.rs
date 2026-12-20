@@ -94,13 +94,33 @@ pub(crate) fn screen_block(screen: &str) -> Option<&'static str> {
     None
 }
 
+/// 답을 정할 때 보는 화면 — 지금 떠 있는 메뉴만(뒤에서부터 비어 있지 않은 줄).
+///
+/// `screen_block`은 거짓 양성이 "보내지 않음"으로 끝나므로 화면 전체를 넓게 훑는다. 답을
+/// 보내는 쪽은 반대다 — 지나간 대화·코드·로그에 나온 단어로 Enter를 치면 안 된다.
+const ANSWER_TAIL_LINES: usize = 12;
+
+fn answer_region(screen: &str) -> &str {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0;
+    for line in screen.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    let from = starts.len().saturating_sub(ANSWER_TAIL_LINES);
+    &screen[starts.get(from).copied().unwrap_or(0)..]
+}
+
 /// FULL ACCESS가 승인 메뉴에 보낼 답. 빈 문자열이면 Enter만 친다(커서가 이미 "예"를
-/// 가리키는 메뉴). 화면이 승인 메뉴가 아니면 `None`.
+/// 가리키는 메뉴). 지금 떠 있는 메뉴가 아니면 `None`.
 pub(crate) fn approval_answer(screen: &str) -> Option<&'static str> {
-    if screen_block(screen) != Some("approval-pending") {
+    let region = answer_region(screen);
+    if screen_block(region) != Some("approval-pending") {
         return None;
     }
-    let lower = normalize(screen);
+    let lower = normalize(region);
     // 전통적인 y/n 물음 — 기본값(대문자)과 무관하게 "y"로 답한다.
     if [
         "(y/n",
@@ -366,6 +386,30 @@ mod tests {
             None
         );
         assert_eq!(approval_answer("Password:"), None);
+    }
+
+    #[test]
+    fn full_access_does_not_answer_a_menu_that_scrolled_above_the_prompt() {
+        // 지나간 출력에 남은 승인 메뉴 문구 — 지금 떠 있지 않으면 답하지 않는다.
+        let mut screen = String::from("△ Permission required\nAllow once  Allow always  Reject\n");
+        for step in 0..20 {
+            screen.push_str(&format!("● step {}: wrote src/file{}.rs\n", step, step));
+        }
+        screen.push_str("> ");
+        // 보내지 않는 판정은 여전히 화면 전체를 본다(사람이 풀도록 넓게).
+        assert_eq!(screen_block(&screen), Some("approval-pending"));
+        assert_eq!(approval_answer(&screen), None);
+        // 같은 메뉴가 지금 떠 있으면 그대로 답한다.
+        assert_eq!(
+            approval_answer("△ Permission required\nAllow once  Allow always  Reject"),
+            Some("")
+        );
+        let mut live = String::new();
+        for step in 0..20 {
+            live.push_str(&format!("● step {}: wrote src/file{}.rs\n", step, step));
+        }
+        live.push_str("△ Permission required\nAllow once  Allow always  Reject");
+        assert_eq!(approval_answer(&live), Some(""));
     }
 
     #[test]

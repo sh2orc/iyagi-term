@@ -1,4 +1,4 @@
-//! Give exhausted required tasks one durable Lead owner per failed Run.
+//! Give confirmed technical failures one durable Lead owner per failed Run.
 //! Repair cycles add validated replacements; they never reset task attempts.
 use serde_json::{json, Value};
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
@@ -85,11 +85,18 @@ impl MissionService {
                     && !t.is_internal_integration()
                     && t.kind != TaskKind::Plan
                     && t.state == TaskState::Failed
-                    && term_core::mission::retry::attempts_spent(t, &snapshot.runs)
-                        >= snapshot.mission.policy.max_attempts_per_task
             })
             .filter_map(|t| failures::ended_failure(snapshot, t).map(|r| (t, r)))
-            .filter(|(_, r)| r.failure_code != Some(MissionErrorCode::OutcomeUnknown))
+            // A replacement plan can address bad output or excessive context.
+            // A failed provider that accepted the request can also need a
+            // different approach. Never re-submit the original request here.
+            .filter(|(_, r)| {
+                matches!(
+                    r.failure_code,
+                    Some(MissionErrorCode::ResultInvalid | MissionErrorCode::ContextTooLarge)
+                ) || (r.failure_code == Some(MissionErrorCode::ProviderUnavailable)
+                    && r.dispatch_state == RunDispatchState::Acknowledged)
+            })
             .filter(|(t, r)| {
                 !(t.kind == TaskKind::Verify
                     && snapshot.verifications.iter().any(|v| v.run_id == r.id))
@@ -115,14 +122,8 @@ impl MissionService {
         if cycle >= snapshot.mission.policy.max_repair_cycles
             || snapshot.tasks.len() >= self.limits.max_tasks_per_mission
         {
-            self.stop_exhausted_failure(
-                snapshot,
-                sources[0]
-                    .1
-                    .failure_code
-                    .unwrap_or(MissionErrorCode::ResultInvalid),
-            )?;
-            return Ok(true);
+            // Stop generating plans, but keep explicit recovery available.
+            return Ok(false);
         }
         if snapshot
             .decisions
@@ -159,7 +160,7 @@ impl MissionService {
             return Err(error);
         }
         repair.contract.objective_ref = workflow::store_artifact(&self.artifacts, &snapshot.mission.id, "text/plain",
-            b"Required tasks exhausted their attempt budget. Diagnose the retained failures and propose a complete repair plan. Retire each listed failed task and its obsolete dependents, and provide required replacement tasks linked with replacement_of. Preserve the original requirements and completed evidence. Assess the failure and external effects before proposing further work; do not blindly repeat failed actions. Stay within the mission's allowed roles, models, verification commands and workspace policy.")?;
+            b"Required tasks failed. Diagnose the retained failures and propose a complete repair plan. Retire each listed failed task and its obsolete dependents, and provide required replacement tasks linked with replacement_of. Preserve the original requirements and completed evidence. Assess the failure and external effects before proposing further work; do not blindly repeat failed actions. Stay within the mission's allowed roles, models, verification commands and workspace policy.")?;
         repair.repair_cycle = cycle + 1;
         repair.failure_repair_run_ids = sources.iter().map(|(_, r)| r.id.clone()).collect();
         let mut mission = snapshot.mission.clone();

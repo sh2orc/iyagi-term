@@ -43,7 +43,7 @@
 .mobile-terminal-header strong, .mobile-terminal-header small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mobile-terminal-header small { color: var(--fg-muted); font-size: 10px; }
 /* 키보드와 초안 안내가 떠도 xterm이 두 행 이상으로 크기를 맞추도록 한다. 부족한 공간은 상위 터미널에서 스크롤한다. */
-.mobile-terminal-view { flex: 1; min-height: 52px; overflow: hidden; padding: 4px; }
+.mobile-terminal-view { flex: 1; min-height: 52px; overflow: hidden; padding: 4px max(4px, env(safe-area-inset-right)) 4px max(4px, env(safe-area-inset-left)); }
 .mobile-terminal-view .xterm { height: 100%; }
 .mobile-owner { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; }
 .mobile-owner span { flex: 1; overflow-wrap: anywhere; }
@@ -54,7 +54,14 @@
 .mobile-aux button { flex: none; min-width: 44px; min-height: 44px; padding: 5px 9px; }
 .mobile-aux button[aria-pressed="true"] { color: var(--bg); background: var(--accent); }
 /* 키보드 위 공간이 부족해도 입력과 전송은 하단에 두고 보조 키까지 스크롤할 수 있게 한다. */
-.mobile-input { position: sticky; bottom: 0; background: var(--bg); display: flex; flex-wrap: wrap; flex: none; gap: 8px; padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); border-top: 1px solid var(--border); }
+.mobile-input {
+  position: sticky; bottom: 0; background: var(--bg); display: flex; flex-wrap: wrap; flex: none;
+  /* 입력 행과 안내 한 줄, 테두리를 제외한 높이를 위아래 여백과 행 간격에 나눈다. */
+  --input-spacing: clamp(0px, (var(--visible-height, 100dvh) - 44px - 1lh - 1px) / 3, 8px);
+  gap: var(--input-spacing) 8px;
+  padding: var(--input-spacing) max(8px, env(safe-area-inset-right)) max(var(--input-spacing), env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  border-top: 1px solid var(--border);
+}
 .mobile-input > [role="status"] { flex-basis: 100%; overflow-wrap: anywhere; }
 /* 키보드 위에 헤더와 입력 행을 남기고 긴 보관 안내만 스크롤한다. */
 .mobile-input > small[role="status"] { max-height: max(1lh, calc(var(--visible-height, 100dvh) - 120px)); overflow-y: auto; }

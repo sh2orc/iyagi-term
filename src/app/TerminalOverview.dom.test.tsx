@@ -106,6 +106,53 @@ it("opens from the palette, combines CLI/path search with live status and jumps 
   expect(attachSessionAt).not.toHaveBeenCalled();
 });
 
+it("검색 결과가 없을 때 첫 Escape는 검색어만 지우고 다음 Escape는 관제를 닫는다", () => {
+  store.setState({ terminalOverviewFilters: { query: "", filter: "failed" } });
+  render();
+  const input = host.querySelector("input")!;
+  const escape = (options: KeyboardEventInit = {}) => act(() => {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...options }));
+  });
+  search("missing");
+  expect(cards()).toHaveLength(0);
+  escape({ isComposing: true });
+  expect(input.value).toBe("missing");
+  escape();
+  expect(store.getState().modal?.kind).toBe("terminal-overview");
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe("");
+  expect(host.querySelector("select")!.value).toBe("failed");
+  expect(cards()).toHaveLength(1);
+  expect(cards()[0].textContent).toContain("Build");
+  escape({ repeat: true });
+  expect(store.getState().modal?.kind).toBe("terminal-overview");
+  escape();
+  expect(store.getState().modal).toBeNull();
+});
+
+it("검색 결과에서 End와 Home으로 끝과 처음에 초점을 옮기고 마지막 분할 창만 연다", () => {
+  render();
+  search("/repo");
+  const [first, last] = cards().map(card => card.querySelector("button")!);
+  const press = (key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  first.focus();
+  expect(press("End", { ctrlKey: true })).toBe(false);
+  expect(press("End", { isComposing: true })).toBe(false);
+  expect(document.activeElement).toBe(first);
+  expect(press("End")).toBe(true);
+  expect(document.activeElement).toBe(last);
+  expect(press("Home")).toBe(true);
+  expect(document.activeElement).toBe(first);
+  press("End");
+  expect(store.getState().focusedLeafId).toBe("a");
+  act(() => (document.activeElement as HTMLButtonElement).click());
+  expect(store.getState()).toMatchObject({ activeTabId: "second", focusedLeafId: "c", modal: null });
+});
+
 it("검색 결과로 이동한 뒤 관제를 다시 열면 검색어와 상태를 유지하고 초기화하면 다음 진입에도 전체를 보인다", () => {
   render();
   search("/repo");
@@ -354,6 +401,21 @@ it("does not reformat unchanged output times when narrowing a search", () => {
     format.mockRestore();
     for (const id of sessions) clearTerminalActivity(activitySessionKey("local", id));
   }
+});
+
+it("원격 터미널 카드에 표시된 그룹명을 그대로 검색하면 해당 호스트의 카드만 남는다", () => {
+  render();
+  const label = cards()[2].querySelector("header span")!.textContent!;
+  expect(label).toBe("remote · Backend");
+  search(label);
+  expect(cards()).toHaveLength(1);
+  expect(cards()[0].querySelector("h3")?.textContent).toBe("Review");
+  search("backend");
+  expect(cards()).toHaveLength(2);
+  search("REMOTE");
+  expect(cards()).toHaveLength(1);
+  search("Backend · Review");
+  expect(cards()).toHaveLength(0);
 });
 
 it("같은 탭에서 이름과 경로가 같은 세션의 이동 버튼을 호스트로 구별한다", () => {

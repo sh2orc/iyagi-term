@@ -215,28 +215,43 @@ function looksLikeTimeout(message: string): boolean {
  * 번역된 문장이고, 원문은 detail에만 담긴다.
  */
 export function missionError(t: MissionTranslate, cause: unknown): MissionUiError {
-  if (cause instanceof StaleActionError) {
+  return prepareMissionError(cause)(t);
+}
+
+/** 화면에 남는 오류는 언어가 바뀌어도 수신 시점의 한도 해제 시각을 유지한다. */
+export function prepareMissionError(cause: unknown): (t: MissionTranslate) => MissionUiError {
+  const facts = cause instanceof StaleActionError ? null : readFacts(cause);
+  const retryAt = facts?.retryAfterMs == null ? null : Date.now() + Math.max(0, facts.retryAfterMs);
+  return t => formatMissionError(t, facts, retryAt);
+}
+
+function formatMissionError(t: MissionTranslate, facts: ErrorFacts | null, retryAt: number | null): MissionUiError {
+  if (!facts) {
     return { code: null, reasonCode: null, message: t("missions.error.stale"), detail: null, action: "resync" };
   }
-  const facts = readFacts(cause);
   const detailParts: string[] = [];
   const raw = facts.code ? `${facts.code}: ${facts.message}` : facts.message;
   if (raw.trim()) detailParts.push(raw);
   if (facts.reasonCode) detailParts.push(`reason_code: ${facts.reasonCode}`);
   const detail = detailParts.length > 0 ? detailParts.join("\n") : null;
 
+  // Older daemons only sent the policy message. Other POLICY_DENIED errors need their own guidance.
+  if (facts.code === "POLICY_DENIED" && (facts.reasonCode === "attempt_limit" ||
+      (!facts.reasonCode && /^attempt budget exhausted(?:; adjust the policy before retrying)?$/.test(facts.message)))) {
+    return { code: facts.code, reasonCode: "attempt_limit", message: t("missions.attempts.denied"), detail, action: "resync" };
+  }
   const byReason = reasonMapping(facts.reasonCode);
   if (byReason) {
     return { code: facts.code, reasonCode: facts.reasonCode, message: t(byReason.key), detail, action: byReason.action };
   }
 
   if (facts.code === "PROVIDER_RATE_LIMITED") {
-    const now = Date.now();
     // 대기 안내(RateLimitNotice)·알림과 같은 표기: 오늘이면 시각만, 다른 날은 짧은 날짜까지 — 며칠 뒤 풀리는 한도가 "14:02"로만
     // 보여 오늘로 읽혔고, 같은 화면의 안내("오전 8:17")와 오류("08:17", 다른 날은 "12/12/2026, 8:17:43 AM")가 달랐다.
-    const time = endTimeText(now + Math.max(0, facts.retryAfterMs ?? 0), now, resolveLanguage(useI18nStore.getState().language));
-    const message = facts.retryAfterMs !== null
-      ? t("missions.error.code.providerRateLimitedUntil", { time })
+    const message = retryAt !== null
+      ? t("missions.error.code.providerRateLimitedUntil", {
+        time: endTimeText(retryAt, Date.now(), resolveLanguage(useI18nStore.getState().language)),
+      })
       : t("missions.error.code.providerRateLimited");
     return { code: facts.code, reasonCode: facts.reasonCode, message, detail, action: "change_model" };
   }

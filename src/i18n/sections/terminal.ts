@@ -291,6 +291,7 @@ export const ko = {
   "terminal.resume.cwdUnavailable": "대화를 시작한 경로({cwd})를 열 수 없어 이어서 열지 못했습니다. ‘새 셸’을 누르면 가까운 상위 경로에서 셸을 엽니다",
   "terminal.resume.claudeTranscriptMissing": "이 ID에 해당하는 Claude 대화 파일이 없어 이어서 열 수 없습니다. 대화가 저장되기 전 종료됐거나 저장 파일이 이동·삭제됐을 수 있습니다.",
   "terminal.resume.alreadyRunning": "이 대화는 이미 다른 터미널에서 실행 중입니다",
+  "terminal.resume.slotChanged": "창 상태가 바뀌어 이어서 열지 못했습니다 — ‘이어서 열기’를 다시 눌러 주세요.",
   // 에이전트 시작 줄(P2-5): 한꺼번에 띄우지 않고 차례로 — 기다리는 pane의 표시.
   "terminal.resume.waitingMemory": "메모리 여유를 기다리는 중…",
   "terminal.resume.waitingTurn": "시작 차례를 기다리는 중…",
@@ -594,6 +595,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.resume.cwdUnavailable": "Cannot open the conversation's directory ({cwd}), so it could not be resumed. Choose “New shell” to open a shell in the nearest parent directory",
   "terminal.resume.claudeTranscriptMissing": "Claude has no saved conversation file for this ID. It may have exited before saving a conversation, or the file may have been moved or deleted.",
   "terminal.resume.alreadyRunning": "This conversation is already running in another terminal",
+  "terminal.resume.slotChanged": "The pane changed before the session could be resumed — select “Resume” again.",
   "terminal.resume.waitingMemory": "Waiting for free memory…",
   "terminal.resume.waitingTurn": "Waiting for its turn to start…",
   "terminal.resume.waitingHeavy": "Waiting for a build or test to finish…",

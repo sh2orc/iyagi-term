@@ -8,4 +8,4 @@ export type Policy = { max_parallel_runs: number, max_attempts_per_task: number,
 /**
  * `null` = no dollar cap configured (never zero).
  */
-max_cost_usd_micros: U64String | null, unknown_cost: UnknownCostPolicy, allow_network: boolean, allow_automatic_plan_apply: boolean, allow_recovery_of_unsent: boolean, allowed_binding_ids: Array<Id>, allowed_roles: Array<Role>, allowed_verification_ids: Array<Id>, require_independent_review: boolean, require_enforced_verification: boolean, };
+max_cost_usd_micros: U64String | null, unknown_cost: UnknownCostPolicy, allow_network: boolean, full_access?: boolean, allow_automatic_plan_apply: boolean, allow_recovery_of_unsent: boolean, allowed_binding_ids: Array<Id>, allowed_roles: Array<Role>, allowed_verification_ids: Array<Id>, require_independent_review: boolean, require_enforced_verification: boolean, };

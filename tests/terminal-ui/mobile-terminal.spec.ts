@@ -226,6 +226,25 @@ test.describe("320px 터미널 터치 탐색", () => {
     await expect(page.locator(".mobile-home-header")).toBeVisible();
   });
 
+  test("가로 화면에서 노치 방향이 바뀌어도 터미널 출력의 첫 열과 마지막 열이 보인다", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "안전 영역 재현에 Chromium CDP 사용");
+    await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 568, height: 320 });
+    const cdp = await page.context().newCDPSession(page);
+    const screen = page.locator(".mobile-terminal-view .xterm-screen").first();
+    await expect(screen).toBeVisible();
+    for (const insets of [{ left: 44, right: 24 }, { left: 24, right: 44 }, { left: 0, right: 0 }]) {
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+      await expect(async () => {
+        const rect = (await screen.boundingBox())!;
+        expect(rect.x).toBeGreaterThanOrEqual(insets.left);
+        expect(rect.x + rect.width).toBeLessThanOrEqual(568 - insets.right);
+        // 회전 후 xterm이 줄어든 너비에 머물지 않고 가용 공간을 채워야 한다.
+        expect(rect.width).toBeGreaterThan(568 - insets.left - insets.right - 40);
+      }).toPass({ timeout: 3000 });
+    }
+  });
+
   test("가로 화면에서 고정 입력창과 전송 버튼이 좌우 안전 영역 안에 남는다", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "안전 영역 재현에 Chromium CDP 사용");
     const editor = await openPhoneTerminal(page);
@@ -236,6 +255,28 @@ test.describe("320px 터미널 터치 탐색", () => {
     const send = page.locator(".mobile-input button.primary");
     expect.soft(await editor.evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(insets.left);
     expect(await send.evaluate(el => window.innerWidth - el.getBoundingClientRect().right)).toBeGreaterThanOrEqual(insets.right);
+  });
+
+  test("가로 화면에서 키보드 위에 64px만 남아도 초안 입력창과 전송 버튼이 모두 보인다", async ({ page }) => {
+    const keyboard = await installPhoneViewport(page);
+    const editor = await openPhoneTerminal(page);
+    await page.setViewportSize({ width: 568, height: 320 });
+    await editor.focus();
+    await keyboard(64, 0);
+    await editor.fill("echo short");
+    await expect(page.locator(".mobile-input small[role=status]")).toBeVisible();
+    const send = page.locator(".mobile-input button.primary");
+    for (const top of [0, 120]) {
+      await keyboard(64, top);
+      await expect(editor).toBeFocused();
+      for (const control of [editor, send]) {
+        const box = (await control.boundingBox())!;
+        expect(box.y).toBeGreaterThanOrEqual(top);
+        expect(box.y + box.height).toBeLessThanOrEqual(top + 64);
+      }
+    }
+    await send.tap();
+    await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("echo short\r");
   });
 
   test("가로 화면에서 보조 키를 양 끝까지 스크롤하면 Ctrl과 / 키가 노치에 가리지 않는다", async ({ page, browserName }) => {
@@ -269,6 +310,27 @@ test.describe("320px 터미널 터치 탐색", () => {
     await expect(page.locator(".mobile-input")).toHaveCount(0);
     const ctrl = page.getByRole("button", { name: "Ctrl", exact: true });
     expect(await ctrl.evaluate(key => window.innerHeight - key.getBoundingClientRect().bottom)).toBeGreaterThanOrEqual(bottom);
+  });
+
+  test("초점 이탈 시 가상 키보드가 닫히는 환경에서도 전송을 한 번 탭하면 명령이 실행된다", async ({ page }) => {
+    const keyboard = await installPhoneViewport(page);
+    const editor = await openPhoneTerminal(page);
+    await editor.fill("echo once");
+    await keyboard(240, 0);
+    await expect(editor).toBeFocused();
+    await editor.evaluate(field => {
+      field.addEventListener("blur", () => {
+        Object.assign(window.visualViewport!, { height: 844, offsetTop: 0 }).dispatchEvent(new Event("resize"));
+      }, { once: true });
+    });
+    const send = page.locator(".mobile-input button.primary");
+    const box = (await send.boundingBox())!;
+    expect(box.y + box.height).toBeLessThanOrEqual(240);
+    await send.tap();
+    await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a")), { timeout: 1500 }).toBe("echo once\r");
+    await expect(editor).toHaveValue("");
+    await expect(editor).toBeFocused();
+    await expect(page.locator(".mobile-terminal")).toHaveCSS("height", "240px");
   });
 
   test("가상 키보드가 열린 채 직접 입력을 누르면 추가 탭 없이 입력하고 기존 초안으로 돌아간다", async ({ page }) => {
@@ -423,6 +485,28 @@ test("phone: saved commands remain reachable when the keyboard leaves little ver
   }
   await command.click();
   await expect(dialog.getByLabel("템플릿 이름")).toHaveValue("작업 확인");
+});
+
+test("키보드로 명령 편집 창이 줄어들어도 작성 중인 명령 입력란이 가려지지 않는다", async ({ page }) => {
+  const keyboard = await installPhoneViewport(page);
+  await openPhoneTerminal(page);
+  await page.locator(".mobile-terminal-header [aria-haspopup=dialog]").click();
+  const dialog = page.locator("dialog.mobile-library");
+  await dialog.getByRole("button", { name: "+ 새 명령" }).click();
+  const pattern = dialog.getByLabel("명령 또는 실행 흐름");
+  await pattern.fill("git status");
+  await pattern.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(4, 4));
+  await expect(pattern).toBeInViewport({ ratio: 0.99 });
+  for (const [height, top] of [[300, 0], [220, 624]]) {
+    await keyboard(height, top);
+    await expect(pattern).toBeFocused();
+    await expect(pattern).toBeInViewport({ ratio: 0.99, timeout: 1500 });
+    const box = (await pattern.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(top);
+    expect(box.y + box.height).toBeLessThanOrEqual(top + height);
+  }
+  await page.keyboard.type("branch && git ");
+  await expect(pattern).toHaveValue("git branch && git status");
 });
 
 test("phone: command editor stays inside the visible area while the keyboard moves", async ({ page }) => {

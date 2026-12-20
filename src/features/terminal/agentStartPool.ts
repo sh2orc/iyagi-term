@@ -50,6 +50,9 @@ export function startConcurrency(pressure: StartPressure | null): number {
     : START_CONCURRENCY;
 }
 
+/** 시작하지 않고 버려지는 이유. */
+export type StartDropReason = "cancelled" | "invalid";
+
 export interface AgentStartJob {
   /** 대기 표시·지금 시작·취소의 열쇠(pane leaf id). */
   readonly id: string;
@@ -64,8 +67,12 @@ export interface AgentStartJob {
    * 없으면(사용자가 누른 시작) 늦추지 않는다.
    */
   heldByHeavyTask?(): boolean;
-  /** 시작하지 않고 버려질 때(취소·폐기) 한 번 불린다. */
-  dropped?(): void;
+  /**
+   * 시작하지 않고 버려질 때 한 번 불린다. `cancelled`는 사용자가 다른 일을 골라 직접 뺀
+   * 것(새 셸·닫기·폐기)이고, `invalid`는 기다리는 사이 자리가 무효가 된 것이다 — 후자만
+   * 사용자에게 "다시 눌러 주세요"라고 알릴 가치가 있다.
+   */
+  dropped?(reason: StartDropReason): void;
 }
 
 export interface AgentStartPoolOptions {
@@ -132,6 +139,15 @@ export class AgentStartPool {
     return this.queue.some((entry) => entry.job.id === id);
   }
 
+  /**
+   * 이 id가 줄에 있거나 시작 슬롯을 쥐고 있는가. 열쇠(대화별 자리)를 풀어도 되는지
+   * 판단할 때 쓴다 — 기다리는 것도, 시작해 슬롯을 쥔 것도 아니면 그 열쇠는 낡은 것이다.
+   */
+  holds(id: string): boolean {
+    return this.queue.some((entry) => entry.job.id === id) ||
+      Array.from(this.slots).some((slot) => slot.job.id === id);
+  }
+
   /** "지금 시작": 줄 맨 앞으로 옮기고 압력·간격·상한을 건너뛴다. 줄에 없으면 false. */
   startNow(id: string): boolean {
     const index = this.queue.findIndex((entry) => entry.job.id === id);
@@ -148,7 +164,7 @@ export class AgentStartPool {
     const index = this.queue.findIndex((entry) => entry.job.id === id);
     if (index < 0) return;
     const [entry] = this.queue.splice(index, 1);
-    this.drop(entry);
+    this.drop(entry, "cancelled");
     this.schedule();
   }
 
@@ -168,7 +184,7 @@ export class AgentStartPool {
     for (let index = this.queue.length - 1; index >= 0; index -= 1) {
       if (!this.safeCancelled(this.queue[index].job)) continue;
       const [entry] = this.queue.splice(index, 1);
-      this.drop(entry);
+      this.drop(entry, "invalid");
     }
     let blocked: PaneStartWait | null = null;
     while (this.queue.length > 0) {
@@ -177,7 +193,7 @@ export class AgentStartPool {
       if (index < 0) break;
       const head = this.queue[index];
       if (!head.bypass) {
-        const pressure = this.options.pressure();
+        const pressure = this.safePressure();
         if (pressure?.memory === "CRITICAL") {
           head.memorySince = Math.min(head.memorySince ?? now, now);
           if (now - head.memorySince < START_MEMORY_WAIT_CAP_MS) {
@@ -209,7 +225,7 @@ export class AgentStartPool {
     const pending = this.queue.splice(0);
     for (const entry of pending) {
       try {
-        entry.job.dropped?.();
+        entry.job.dropped?.("cancelled");
       } catch {
         // 정리 실패가 폐기를 막지 않는다.
       }
@@ -230,7 +246,7 @@ export class AgentStartPool {
     this.lastStartAt = now;
     if (entry.wait !== null) {
       entry.wait = null;
-      this.options.onWait(entry.job.id, null);
+      this.safeWait(entry.job.id, null);
     }
     let promise: Promise<void>;
     try {
@@ -248,11 +264,11 @@ export class AgentStartPool {
       });
   }
 
-  private drop(entry: QueuedStart): void {
-    if (entry.wait !== null) this.options.onWait(entry.job.id, null);
+  private drop(entry: QueuedStart, reason: StartDropReason): void {
+    if (entry.wait !== null) this.safeWait(entry.job.id, null);
     entry.wait = null;
     try {
-      entry.job.dropped?.();
+      entry.job.dropped?.(reason);
     } catch {
       // 정리 실패가 줄을 막지 않는다.
     }
@@ -261,7 +277,28 @@ export class AgentStartPool {
   private markWait(entry: QueuedStart, wait: PaneStartWait): void {
     if (entry.wait === wait) return;
     entry.wait = wait;
-    this.options.onWait(entry.job.id, wait);
+    this.safeWait(entry.job.id, wait);
+  }
+
+  /**
+   * 압력 읽기·대기 표시는 부르는 쪽의 부수 효과다. 여기서 예외가 나면 enqueue가
+   * 통째로 깨져 호출자가 쥔 열쇠가 남는다(다음 '이어서 열기'가 영영 무음) —
+   * 줄을 멈추지 않고 표본 전(null)·표시 생략으로 넘긴다.
+   */
+  private safePressure(): StartPressure | null {
+    try {
+      return this.options.pressure();
+    } catch {
+      return null;
+    }
+  }
+
+  private safeWait(id: string, wait: PaneStartWait | null): void {
+    try {
+      this.options.onWait(id, wait);
+    } catch {
+      // 대기 표시 실패가 줄을 막지 않는다.
+    }
   }
 
   private heldByHeavyTask(entry: QueuedStart, now: number): boolean {

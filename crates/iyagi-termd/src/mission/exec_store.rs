@@ -752,8 +752,8 @@ impl ExecPersistence for MissionExecStore {
             .iter()
             .find(|run| run.id == record.run_id && run.exec_id.as_ref() == Some(&record.id))
             .ok_or_else(|| std::io::Error::other("missing recovered run clock"))?;
-        let prior = super::engine::spent_ms(&snapshot.runs, &run.task_id)
-            .saturating_sub(run.active_time_ms.get());
+        // Recovery supervises an orphaned process after daemon restart.
+        // Never charge time from other runs to its cleanup deadline.
         let current = recovered_ms(
             record,
             run,
@@ -767,11 +767,11 @@ impl ExecPersistence for MissionExecStore {
                     DeterministicLaunch::Verification(launch) => launch.timeout_ms,
                     DeterministicLaunch::Integration(launch) => launch.timeout_ms,
                 };
-            limit = limit.min(prior.saturating_add(frozen));
+            limit = limit.min(frozen);
         }
         Ok(Some(crate::exec::persistence::RecoveryClock {
             limit_ms: limit,
-            spent_ms: prior.saturating_add(current),
+            spent_ms: current,
         }))
     }
     fn recovery_records(&self, previous: &[Id]) -> std::io::Result<Vec<ExecRecord>> {

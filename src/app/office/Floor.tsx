@@ -1,21 +1,66 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
 import { useI18n } from "../../i18n";
-import { Desk, type Seat } from "./Desk";
+import { Desk, type Seat, terminalWorkstation, workstation } from "./Desk";
+
+const MIN_ZOOM = 80;
+const MAX_ZOOM = 160;
+const ZOOM_STEP = 20;
+
+function touchPair({ touches, currentTarget }: TouchEvent<HTMLDivElement>) {
+  if (touches.length !== 2) return;
+  const a = touches[0], b = touches[1];
+  if (!(a.target instanceof Node && b.target instanceof Node) ||
+      !currentTarget.contains(a.target) || !currentTarget.contains(b.target)) return;
+  return {
+    x: (a.clientX + b.clientX) / 2,
+    y: (a.clientY + b.clientY) / 2,
+    distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+  };
+}
 
 export function Floor({ seats, current, select, mission = false, following }: {
   seats: Seat[]; current: string; select: (id: string) => void; mission?: boolean; following?: boolean;
 }) {
   const { t } = useI18n();
   const viewport = useRef<HTMLDivElement>(null);
+  const desks = useRef<HTMLDivElement>(null);
   const helpId = useId();
   const [compact, setCompact] = useState(false);
   const [query, setQuery] = useState("");
   const focusLinkedDesk = useRef(false);
+  const focusedDesk = useRef<HTMLElement | null>(null);
   const focusedRunControl = useRef<HTMLElement | null>(null);
   const [bounds, setBounds] = useState({ width: 600, height: 0 });
   const { width } = bounds;
   const [zoom, setZoom] = useState(100);
   const [focus, setFocus] = useState(0);
+  const pinch = useRef<{ distance: number; zoom: number; u: number; v: number } | null>(null);
+  const anchor = useRef<{ x: number; y: number; u: number; v: number } | null>(null);
+  function endPinch() {
+    pinch.current = null;
+  }
+  function startPinch(event: TouchEvent<HTMLDivElement>) {
+    endPinch();
+    const pair = touchPair(event);
+    if (!pair?.distance || compact) return;
+    const rect = desks.current!.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    pinch.current = {
+      distance: pair.distance, zoom,
+      u: (pair.x - rect.left) / rect.width, v: (pair.y - rect.top) / rect.height,
+    };
+  }
+  function movePinch(event: TouchEvent<HTMLDivElement>) {
+    const start = pinch.current;
+    if (!start || compact) return;
+    const pair = touchPair(event);
+    if (!pair) return endPinch();
+    const steps = Math.round(start.zoom * pair.distance / start.distance / ZOOM_STEP);
+    const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, steps * ZOOM_STEP));
+    if (next === zoom) return;
+    anchor.current = { x: pair.x, y: pair.y, u: start.u, v: start.v };
+    setZoom(next);
+  }
   useLayoutEffect(() => {
     const node = viewport.current!;
     if (typeof ResizeObserver === "undefined") return;
@@ -27,6 +72,11 @@ export function Floor({ seats, current, select, mission = false, following }: {
     return () => observer.disconnect();
   }, []);
   const index = seats.findIndex(s => s.id === current);
+  // Search and camera updates don't change the seat buttons or their SVGs.
+  const deskButtons = useMemo(() => seats.map((seat, i) =>
+    <Desk key={seat.id} seat={seat} selected={i === index} compact={compact}
+      onSelect={() => select(seat.id)} />
+  ), [seats, index, compact, select]);
   const capacity = Math.max(1, Math.min(5, Math.floor((width - 16) / (width < 390 ? 158 : 182))));
   // Balance short rows so six seats form two rows of three instead of four plus two.
   const columns = compact ? 1 : Math.ceil(seats.length / Math.ceil(seats.length / capacity));
@@ -35,13 +85,66 @@ export function Floor({ seats, current, select, mission = false, following }: {
   // Fit two complete rows below the skyline at default zoom. The skyline,
   // border and gutters use 97px. Shorter viewports can scroll past the fold.
   const naturalHeight = Math.round(size * .57) + 68;
-  const height = zoom === 100 && rows >= 2 && bounds.height > 0
-    ? Math.min(naturalHeight, Math.max(150, Math.floor((bounds.height - 97) / 2)))
+  // Scale the fitted row limit in both directions to avoid a jump above 100%.
+  const rowLimit = Math.max(150, Math.floor((bounds.height - 97) / 2));
+  const height = rows >= 2 && bounds.height > 0
+    ? Math.min(naturalHeight, Math.round(rowLimit * zoom / 100))
     : naturalHeight;
+  // Keep a seat-relative point, since rotating the device can change the number of columns.
+  const panned = useRef<{ seat: number; u: number; v: number } | null>(null);
+  // Keep the dragged position for zoom buttons, but recenter on reset, locate or selection.
+  useLayoutEffect(() => { panned.current = null; }, [compact, current, index, focus]);
+
+  function rememberPan() {
+    const node = viewport.current!;
+    if (compact || !bounds.height) return;
+    // A scroll may arrive in the same frame as rotation, before ResizeObserver runs.
+    if (panned.current && (Math.abs(node.clientWidth - width) > 1 || Math.abs(node.clientHeight - bounds.height) > 1)) return;
+    const frame = node.getBoundingClientRect();
+    const grid = desks.current!.getBoundingClientRect();
+    const x = frame.left + node.clientWidth / 2 - grid.left;
+    const y = frame.top + bounds.height / 2 - grid.top;
+    const selectedX = (index % columns + .5) * size;
+    const selectedY = (Math.floor(index / columns) + .5) * height;
+    if (Math.abs(x - selectedX) <= width / 2 && Math.abs(y - selectedY) <= bounds.height / 2) {
+      panned.current = null;
+      return;
+    }
+    const column = Math.min(columns - 1, Math.max(0, Math.floor(x / size)));
+    const seat = Math.min(seats.length - 1, Math.max(0, Math.floor(y / height)) * columns + column);
+    panned.current = {
+      seat,
+      u: seat % columns === column ? x / size - column : .5,
+      v: y / height - Math.floor(seat / columns),
+    };
+  }
+
   useLayoutEffect(() => {
     const node = viewport.current!;
+    // Pinch around the touched grid point, even after panning away from the selected seat.
+    const point = anchor.current;
+    anchor.current = null;
+    const pan = panned.current;
+    if (point && !compact) {
+      panned.current = null;
+      const grid = desks.current!.getBoundingClientRect();
+      node.scrollLeft += grid.left + point.u * grid.width - point.x;
+      node.scrollTop += grid.top + point.v * grid.height - point.y;
+      return;
+    }
+    if (pan && !compact) {
+      const grid = desks.current!.getBoundingClientRect();
+      const frame = node.getBoundingClientRect();
+      node.scrollLeft += grid.left + (pan.seat % columns + pan.u) * size - frame.left - width / 2;
+      node.scrollTop += grid.top + (Math.floor(pan.seat / columns) + pan.v) * height - frame.top - bounds.height / 2;
+      return;
+    }
     const target = node.querySelector<HTMLElement>('[aria-pressed="true"]');
-    if (focusLinkedDesk.current || node.contains(document.activeElement)) {
+    // A removed desk is already outside the viewport when layout effects run.
+    const removed = focusedDesk.current && !focusedDesk.current.isConnected;
+    if (removed) focusedDesk.current = null;
+    if (focusLinkedDesk.current || node.contains(document.activeElement) ||
+        (removed && document.activeElement === document.body)) {
       focusLinkedDesk.current = false;
       target?.focus({ preventScroll: true });
     }
@@ -80,14 +183,18 @@ export function Floor({ seats, current, select, mission = false, following }: {
     if (!(target instanceof HTMLButtonElement)) return;
     const i = Array.from(event.currentTarget.querySelectorAll("button")).indexOf(target);
     if (i < 0) return;
-    const next = event.key === "ArrowDown" ? i + columns : event.key === "ArrowUp" ? i - columns
+    const next = event.key === "ArrowDown" ? Math.min(i + columns, seats.length - 1)
+      : event.key === "ArrowUp" ? i - columns
       : event.key === "ArrowRight" ? i + 1 : event.key === "ArrowLeft" ? i - 1
       : event.key === "Home" ? 0 : event.key === "End" ? seats.length - 1 : null;
     if (next === null) return;
     event.preventDefault();
+    if (event.key === "ArrowDown" && Math.floor(i / columns) === rows - 1) return;
     if (next < 0 || next >= seats.length) return;
     focusLinkedDesk.current = true;
-    jump(next);
+    // Home/End can recenter the current seat without pinning a followed task.
+    if (next === index) setFocus(n => n + 1);
+    else jump(next);
   }
   function links(items: number[], key: string) {
     if (!items.length) return null;
@@ -137,6 +244,7 @@ export function Floor({ seats, current, select, mission = false, following }: {
   }, [running.length]);
   const groups = mission ? ["attention", "running", "waiting", "finished"] : ["attention", "live", "waiting", "offline"];
   return <section className="office-map" aria-label={t("missions.office.title")}>
+    {mission ? workstation : terminalWorkstation}
     <div className="office-summary">
       {mission && <div className="office-progress">
         <strong>{t("missions.office.progress", { done, total: seats.length })}</strong>
@@ -194,11 +302,15 @@ export function Floor({ seats, current, select, mission = false, following }: {
         {t("missions.office.list")}
       </button>
     </div>
-    <div ref={viewport} className="office-viewport" data-compact={compact || undefined}>
+    <div ref={viewport} className="office-viewport" data-compact={compact || undefined}
+      onScroll={rememberPan}
+      onTouchStart={startPinch} onTouchMove={movePinch} onTouchEnd={endPinch} onTouchCancel={endPinch}>
       <div className="office-world" style={compact ? undefined : { minWidth: columns * size + 16 }}>
         {!compact && <div className="office-windows" aria-hidden="true" />}
-        <div className="office-desks" role="toolbar" aria-label={t("missions.office.seats")}
+        <div ref={desks} className="office-desks" role="toolbar" aria-label={t("missions.office.seats")}
           aria-describedby={helpId} onKeyDown={navigate}
+          onFocusCapture={event => { focusedDesk.current = event.target; }}
+          onBlurCapture={event => { if (event.relatedTarget) focusedDesk.current = null; }}
           style={compact ? undefined : { width: columns * size, gridTemplateColumns: `repeat(${columns}, 1fr)`, gridAutoRows: height }}>
           {!compact && <svg className="office-wires" width={columns * size} height={rows * height} aria-hidden="true">
             <defs><marker id="office-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
@@ -208,17 +320,19 @@ export function Floor({ seats, current, select, mission = false, following }: {
             {incoming.map(i => wire(i, index))}
             {outgoing.map(i => wire(index, i))}
           </svg>}
-          {seats.map((s, i) => <Desk key={s.id} seat={s} selected={i === index} compact={compact}
-            onSelect={() => select(s.id)} />)}
+          {deskButtons}
         </div>
       </div>
     </div>
     <span className="office-key-help" id={helpId}>{t("missions.office.keys")}</span>
     <div className="office-camera">
       {!compact && <>
-      <button type="button" aria-label={t("missions.office.out")} disabled={zoom <= 80} onClick={() => setZoom(zoom - 20)}>−</button>
-      <button type="button" title={t("missions.office.reset")} onClick={() => { setZoom(100); setFocus(n => n + 1); }}>{zoom}%</button>
-      <button type="button" aria-label={t("missions.office.in")} disabled={zoom >= 160} onClick={() => setZoom(zoom + 20)}>+</button>
+      <button type="button" aria-label={t("missions.office.out")} aria-disabled={zoom <= MIN_ZOOM}
+        onClick={() => setZoom(value => Math.max(MIN_ZOOM, value - ZOOM_STEP))}>−</button>
+      <button type="button" title={t("missions.office.reset")} aria-label={t("missions.office.resetAt", { zoom })}
+        onClick={() => { setZoom(100); setFocus(n => n + 1); }}>{zoom}%</button>
+      <button type="button" aria-label={t("missions.office.in")} aria-disabled={zoom >= MAX_ZOOM}
+        onClick={() => setZoom(value => Math.min(MAX_ZOOM, value + ZOOM_STEP))}>+</button>
       </>}
       {mission && <button type="button" aria-pressed={following} onClick={() => select(following ? current : "")}>
         {t("missions.office.follow")}

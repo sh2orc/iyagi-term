@@ -16,6 +16,7 @@ pub mod methods {
     pub const REPOSITORY_INSPECT: &str = "repository.inspect";
     pub const MISSION_CREATE: &str = "mission.create";
     pub const MISSION_LIST: &str = "mission.list";
+    pub const MISSION_PROGRESS: &str = "mission.progress";
     pub const MISSION_SNAPSHOT: &str = "mission.snapshot";
     pub const MISSION_EVENTS: &str = "mission.events";
     pub const MISSION_CONTROL: &str = "mission.control";
@@ -114,6 +115,25 @@ pub struct MissionListParams {
 pub struct MissionListResult {
     pub items: Vec<Mission>,
     pub next_cursor: Option<String>,
+}
+
+/// Read-only, bounded projection for the visible dashboard cards.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionProgressParams {
+    pub mission_ids: Vec<Id>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MissionProgress {
+    pub mission_id: String,
+    pub revision: String,
+    pub total: u32,
+    pub done: u32,
+    pub running: u32,
+    pub current_task: Option<String>,
+    pub automatic_wait: u32,
+    pub running_binding_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

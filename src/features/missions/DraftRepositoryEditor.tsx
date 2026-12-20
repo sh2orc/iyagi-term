@@ -104,7 +104,7 @@ export function DraftRepositoryEditor({ mission, disconnected, close }: {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        if (!busy) cancel();
+        if (!busy && !event.repeat) cancel();
       }
     }}>
     <label className="mission-create-field">
@@ -120,6 +120,10 @@ export function DraftRepositoryEditor({ mission, disconnected, close }: {
     {message && <p id={errorId} role="alert">{message}</p>}
     <button ref={submitButton} type="button" className="primary" data-testid="draft-repo-submit"
       disabled={busy || disconnected || !client || missingPath || path === mission.repository_path}
+      onKeyDown={event => {
+        // 검사 후 같은 버튼이 저장으로 바뀌므로, 누르고 있던 Enter로 저장하지 않는다.
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+      }}
       onClick={() => void submit()}>
       {t(target ? "missions.draft.saveRepo" : "missions.create.inspect")}
     </button>

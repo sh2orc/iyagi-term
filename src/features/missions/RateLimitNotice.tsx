@@ -11,6 +11,15 @@ function dispatchAfter(task: Task, language: string, unknown: string): string {
   return date && Number.isFinite(date.getTime()) ? endTimeText(date.getTime(), Date.now(), language) : unknown;
 }
 
+export function AutomaticWaitSummary({ task }: { task: Task }) {
+  const { t, language } = useI18n();
+  const after = dispatchAfter(task, language, t("missions.quota.unknownReset"));
+  const notice = task.blocked_code === "plan_format_repair" ? t("missions.planRepair.short")
+    : task.blocked_code === "provider_rate_limited" ? t("missions.notice.rateLimit", { reset: after })
+    : t("missions.notice.retry", { after });
+  return <span className="mission-fleet-wait"><bdi>{task.title}</bdi> · {notice}</span>;
+}
+
 export function RateLimitNotice({ task, onChangeModel }: { task: Task; onChangeModel?: () => void }): JSX.Element | null {
   const { t, language } = useI18n();
   const reasonId = useId();

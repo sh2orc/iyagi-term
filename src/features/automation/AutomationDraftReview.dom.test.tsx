@@ -1810,6 +1810,30 @@ it("입력 대기열에 들어가지 못한 초안이 낡으면 편집을 보존
   expect(update.mock.calls.map(([params]) => params.action)).toEqual(["apply_draft", "regenerate"]);
 });
 
+it.each(["입력줄에 적용", "같은 초안 적용 재시도"])("빠른 거절 뒤 '%s' 더블클릭으로 초안을 다시 제출하지 않는다", async label => {
+  const { button, update } = setup();
+  const notQueued = { code: "BUSY", details: { reason_code: "automation_draft_not_queued" } };
+  if (label === "같은 초안 적용 재시도") {
+    update.mockRejectedValueOnce(notQueued);
+    await act(async () => { button("입력줄에 적용").click(); });
+    update.mockClear();
+    update.mockRejectedValueOnce(notQueued);
+  } else {
+    update.mockRejectedValueOnce({ code: "REVISION_CONFLICT", details: { reason_code: "user-typing" } });
+  }
+  const click = (detail: number) => act(async () => {
+    button(label).dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+  });
+  await click(1);
+  expect(button(label).disabled).toBe(false);
+  await click(2);
+  expect(update).toHaveBeenCalledTimes(1);
+  await click(1);
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1][0]).toEqual(update.mock.calls[0][0]);
+  expect(update.mock.calls[1][0]).toMatchObject({ action: "apply_draft", session_id: "s", draft_text: "original" });
+});
+
 it("적용 거절 뒤 초안이 낡거나 교체되면 재시도 안내를 현재 가능한 행동으로 바꾼다", async () => {
   const { host, button, update, render, rule, target } = setup();
   update.mockRejectedValueOnce({ code: "REVISION_CONFLICT", details: { reason_code: "user-typing" } });

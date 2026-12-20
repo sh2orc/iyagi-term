@@ -237,20 +237,13 @@ fn paused_recovery_stays_ready_until_resume_and_obsoletes_an_old_choice() {
 }
 
 #[test]
-fn retry_rechecks_attempt_budget_and_replaces_decisions_when_policy_changes() {
+fn ended_failure_can_retry_after_all_legacy_limits_without_policy_changes() {
     let (rig, mut actor) = failed_rig();
-    let artifacts = ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions"));
-    let question = |decision: &Decision| {
-        String::from_utf8(
-            artifacts
-                .read_mission_body(&rig.id, &decision.question_ref, 262_144)
-                .unwrap(),
-        )
-        .unwrap()
-    };
     let first = decision(&rig);
     let mut mission = rig.snapshot().mission;
     mission.policy.max_attempts_per_task = 1;
+    mission.policy.max_automatic_starts = mission.automatic_start_count;
+    mission.active_time_ms = mission.policy.active_time_limit_ms.clone();
     workflow::commit_upserts(
         &rig.service,
         mission,
@@ -261,42 +254,20 @@ fn retry_rechecks_attempt_budget_and_replaces_decisions_when_policy_changes() {
     )
     .unwrap();
     actor.tick().unwrap();
-    let exhausted = decision(&rig);
-    assert_ne!(first.id, exhausted.id);
-    assert!(!exhausted
-        .options
-        .iter()
-        .any(|o| o.id == "retry_failed_task"));
-    let message = question(&exhausted);
-    assert!(!message.contains("before retrying"), "{message}");
-    assert!(message.contains("attempt limit has been reached"));
+    let current = decision(&rig);
+    assert_eq!(current.id, first.id);
+    assert!(current.options.iter().any(|o| o.id == "retry_failed_task"));
     let before = rig.snapshot();
-    assert_eq!(
-        rig.service
-            .handle(
-                &rig.conn,
-                "mission.task.control",
-                &retry(&rig, &before.tasks[0], None)
-            )
-            .err()
-            .unwrap()
-            .code,
-        MissionErrorCode::PolicyDenied
-    );
-    assert_eq!(rig.snapshot().mission.revision, before.mission.revision);
-    let mut policy = before.mission.policy.clone();
-    policy.max_attempts_per_task = 2;
     rpc(
         &rig.service,
         &rig.conn,
-        "mission.policy.update",
-        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,"policy":policy,"role_bindings":before.mission.role_bindings}),
+        "mission.task.control",
+        retry(&rig, &before.tasks[0], None),
     );
-    actor.tick().unwrap();
-    let expanded = decision(&rig);
-    assert_ne!(expanded.id, exhausted.id);
-    assert!(expanded.options.iter().any(|o| o.id == "retry_failed_task"));
-    assert!(question(&expanded).contains("before retrying"));
+    let after = rig.snapshot();
+    assert_eq!(after.tasks[0].state, TaskState::Ready);
+    assert_eq!(after.runs, before.runs);
+    assert_eq!(after.mission.policy, before.mission.policy);
     actor.shutdown();
 }
 
@@ -584,7 +555,7 @@ fn recovery_cannot_retry_an_unknown_execution_or_a_stale_failed_run() {
 }
 
 #[test]
-fn retry_rechecks_disabled_bindings_and_mission_budget_without_mutation() {
+fn retry_rechecks_disabled_bindings_even_at_the_legacy_start_limit() {
     let (rig, mut actor) = failed_rig();
     let before = rig.snapshot();
     let mut binding: Binding =
@@ -632,7 +603,7 @@ fn retry_rechecks_disabled_bindings_and_mission_budget_without_mutation() {
             .err()
             .unwrap()
             .code,
-        MissionErrorCode::BudgetExceeded
+        MissionErrorCode::ModelUnavailable
     );
     assert_eq!(rig.snapshot().mission.revision, snapshot.mission.revision);
     assert_eq!(rig.snapshot().tasks[0].state, TaskState::Failed);

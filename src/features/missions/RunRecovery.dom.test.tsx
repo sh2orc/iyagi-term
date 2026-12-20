@@ -10,6 +10,9 @@ import { click, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, instal
 
 beforeEach(resetAllMissionState);
 
+// 시도 횟수 상한은 없어졌다. 현재 횟수만 보이고 "n/상한" 표기는 남지 않아야 한다.
+const attemptText = (language: "ko" | "en", n: number) => new RegExp(`${language === "ko" ? "시도" : "attempt"} ${n}(?![\\d/])`);
+
 it("실패한 작업의 재시도 요청 중 중복을 막고 미션이 실패하면 오류의 재시도도 거둔다", async () => {
   const client = installMockClient();
   const mission = fakeMission({ state: "running", phase: "implementing" });
@@ -255,7 +258,7 @@ it.each(["ko", "en"] as const)("%s 종료 증거와 명시적 새 시도 선택�
   const handle = renderUi(<><RecoveryNotice run={run} /><DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} /></>);
   expect(handle.container.querySelector("[data-testid='recovery-notice-line']")?.textContent).toBe(t("missions.recovery.summary"));
   expect(handle.container.querySelector("[data-testid='recovery-notice']")?.textContent).toContain(t("missions.recovery.ended"));
-  expect(handle.container.querySelector("[data-testid='decision-question']")?.textContent).toContain(`${task.attempt_count}/${mission.policy.max_attempts_per_task}`);
+  expect(handle.container.querySelector("[data-testid='decision-question']")?.textContent).toMatch(attemptText(language, task.attempt_count));
   const buttons = handle.container.querySelectorAll("[data-testid='decision-option']");
   expect(buttons[0].textContent).toBe(t("missions.recovery.retry"));
   expect(buttons[1].textContent).toBe(t("missions.recovery.stop"));
@@ -395,7 +398,7 @@ it.each(["ko", "en"] as const)("%s 실패 결정에 원인·시도 한도·복�
   const question = handle.container.querySelector("[data-testid='decision-question']")!.textContent;
   expect(question).toContain("Prepare deployment");
   expect(question).toContain(t("missions.blocked.authRequired"));
-  expect(question).toContain(`${task.attempt_count}/${mission.policy.max_attempts_per_task}`);
+  expect(question).toMatch(attemptText(language, task.attempt_count));
   // 원문 code와 긴 복구 안내는 자세히 안에만 둔다.
   expect(question).not.toContain("AUTH_REQUIRED");
   expect(handle.container.querySelector("[data-testid='decision-details']")?.textContent).toContain("AUTH_REQUIRED");

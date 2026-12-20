@@ -553,7 +553,7 @@ fn required_worker_failure_gets_a_lead_replacement_over_real_daemon() {
 }
 
 #[test]
-fn exhausted_required_repair_cleans_all_provider_execs_before_failure_over_real_daemon() {
+fn exhausted_required_repair_cleans_all_provider_execs_and_offers_recovery_over_real_daemon() {
     run_protocol_pipeline(PipelineScenario::RequiredExhausted);
 }
 
@@ -1646,9 +1646,10 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
                     .unwrap();
                 let entities: Vec<Entity> =
                     serde_json::from_value(page["entities"].clone()).unwrap();
-                entities
-                    .iter()
-                    .any(|e| matches!(e, Entity::Mission(m) if m.state == MissionState::Failed))
+
+                (entities.iter().any(|e| matches!(e, Entity::Decision(d)
+                    if d.state == DecisionState::Open && d.options.iter().any(|o| o.id == "retry_failed_task")))
+                    && !entities.iter().any(|e| matches!(e, Entity::Run(r) if r.holds_execution_slot())))
                     .then_some(entities)
             },
             Duration::from_secs(25),
@@ -1671,9 +1672,9 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
         assert!(!final_entities
             .iter()
             .any(|e| matches!(e,Entity::Run(r) if r.holds_execution_slot())));
-        assert!(!final_entities
+        assert!(final_entities
             .iter()
-            .any(|e| matches!(e,Entity::Decision(d) if d.state == DecisionState::Open)));
+            .any(|e| matches!(e, Entity::Mission(m) if m.state == MissionState::Running)));
         let runs: Vec<_> = final_entities
             .iter()
             .filter_map(|e| {

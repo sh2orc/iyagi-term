@@ -7,12 +7,14 @@ import { allowedAddress, parseInvitation, readInvitationClipboard, readInvitatio
 
 type AddHost = Parameters<HostClientManager["add"]>[0];
 
+function preventRepeatedEnter(event: KeyboardEvent<HTMLButtonElement>) {
+  if (event.key === "Enter" && event.repeat) event.preventDefault();
+}
+
 // 거절 응답이 빨리 와도 같은 조작으로 짝짓기 시도 횟수를 더 쓰지 않는다.
 function pairingButton(connect: () => void, edited?: { current: boolean }) {
   return {
-    onKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-      if (event.key === "Enter" && event.repeat) event.preventDefault();
-    },
+    onKeyDown: preventRepeatedEnter,
     onClick(event: MouseEvent<HTMLButtonElement>) {
       if (event.defaultPrevented || (event.detail > 1 && !edited?.current)) return;
       if (edited) edited.current = false;
@@ -181,10 +183,12 @@ export function JoinHostCard({ busy, add, localId, retryKey, manualError }: Join
             if (pasted && pasted.expires_at_ms > Date.now()) receive(text);
             else void read(images, pasted ? text : undefined);
           }} />
+        {/* 붙여넣기 후 같은 자리에 지우기가 나타나도 누르고 있던 Enter로 실행하지 않는다. */}
         {raw ? (
-          <button type="button" disabled={disabled} onClick={() => { receive(""); input.current?.focus(); }}>{t("hosts.clear")}</button>
+          <button type="button" disabled={disabled} onKeyDown={preventRepeatedEnter}
+            onClick={() => { receive(""); input.current?.focus(); }}>{t("hosts.clear")}</button>
         ) : (
-          <button type="button" disabled={busy} aria-disabled={reading || undefined}
+          <button type="button" disabled={busy} aria-disabled={reading || undefined} onKeyDown={preventRepeatedEnter}
             onClick={() => { if (!disabled) void read("clipboard"); }}>{t("hosts.paste")}</button>
         )}
       </div>

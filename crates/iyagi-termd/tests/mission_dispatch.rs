@@ -305,16 +305,17 @@ fn scans_beyond_the_first_fifty_missions() {
 }
 
 #[test]
-fn automatic_start_budget_applies_between_dispatches_in_one_tick() {
+fn automatic_start_budget_no_longer_blocks_dispatches_in_one_tick() {
     let rig = Rig::new();
     let id = rig.seed(MissionState::Running, 2, 1);
-    assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
     let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
-    assert_eq!(snapshot.mission.automatic_start_count, 1);
+    // The count still records every automatic start; it just no longer gates one.
+    assert_eq!(snapshot.mission.automatic_start_count, 2);
     assert!(snapshot
         .tasks
         .iter()
-        .any(|task| task.blocked_code.as_deref() == Some("automatic_start_limit")));
+        .all(|task| task.blocked_code.as_deref() != Some("automatic_start_limit")));
     assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
 }
 

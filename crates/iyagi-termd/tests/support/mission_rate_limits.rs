@@ -278,3 +278,65 @@ fn expiry_while_paused_does_not_launch_and_stopping_rejects_model_reassignment()
         before.tasks
     );
 }
+
+#[test]
+fn fleet_progress_and_explicit_same_route_fallback_do_not_restart_live_work() {
+    let mut rig = Rig::new();
+    rig.service = clock_service(&rig, Arc::new(AtomicU64::new(1000)));
+    let (source, run) = limited_run(&rig, 10_000);
+    let waiting = rig.seed(MissionState::Running, 1, 64);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
+    let conn = ConnectionId::generate();
+    let query = json!({"mission_ids": [source, waiting]});
+    let progress = rig
+        .service
+        .handle(&conn, "mission.progress", &query)
+        .unwrap()
+        .result;
+    let rows = progress["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let held = rows.iter().find(|r| r["mission_id"] == waiting.as_str()).unwrap();
+    assert_eq!(held["automatic_wait"], 1);
+    assert_eq!(held["total"], 1);
+    assert_eq!(held["done"], 0);
+    assert!(rig.service.handle(&conn, "mission.progress", &json!({
+        "mission_ids": vec![waiting.clone(); 51]
+    })).is_err());
+
+    let mut mission = workflow::load_entities(&rig.storage, &waiting).unwrap().mission;
+    let mut backups = Vec::new();
+    for route in [AuthRoute::ApiKey, AuthRoute::Local] {
+        let mut binding = rig.binding.clone();
+        binding.id = Id::generate();
+        binding.auth_route = route;
+        rig.storage.save_mission_binding(
+            Id::generate(),
+            "binding.save",
+            &"a".repeat(64),
+            0,
+            serde_json::to_value(&binding).unwrap(),
+            "2026-09-15T00:00:00Z".into(),
+        ).unwrap();
+        mission.policy.allowed_binding_ids.push(binding.id.clone());
+        backups.push(binding.id);
+    }
+    mission.role_bindings = vec![RoleBinding {
+        role: Role::Builder,
+        primary_binding_id: rig.binding.id.clone(),
+        fallback_binding_ids: backups.clone(),
+    }];
+    workflow::commit_upserts(
+        &rig.service,
+        mission,
+        "fixture.configure",
+        "configure",
+        MissionEventType::Changed,
+        vec![],
+    ).unwrap();
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+    let after = workflow::load_entities(&rig.storage, &waiting).unwrap();
+    assert_eq!(after.runs.len(), 1);
+    assert_eq!(after.runs[0].binding_snapshot.as_ref().unwrap().id, backups[1]);
+    assert_eq!(after.tasks[0].attempt_count, 1);
+    assert_eq!(workflow::load_entities(&rig.storage, &source).unwrap().runs[0], run);
+}

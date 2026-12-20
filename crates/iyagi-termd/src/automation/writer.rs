@@ -1396,6 +1396,15 @@ fn compose(
     .map(|decision| decision.next)
 }
 
+/// Append a revision request to the user turn without discarding what that turn
+/// already asked for. A scheduled continuous retry attaches REPLAN to the same
+/// turn, and rebuilding it from the bare prompt would replace that request with
+/// feedback about the rejected answer alone.
+fn ask_revision(messages: &mut [Value], prompt: &str, feedback: &str) {
+    let asked = messages[1]["content"].as_str().unwrap_or(prompt).to_owned();
+    messages[1]["content"] = json!(format!("{asked}\n\nRevision request: {feedback}"));
+}
+
 fn compose_using(
     endpoint: &Endpoint,
     input: &ComposeInput<'_>,
@@ -1452,9 +1461,39 @@ fn compose_using(
         let mut report = observation.report(input);
         let structured = matches!(&reply, Reply::Plan(_));
         let reply = match reply {
-            Reply::Plan(plan) => plan
-                .decode(key, &observation, &mut report, input)
-                .map_err(Failure::transient)?,
+            Reply::Plan(plan) => {
+                // An overlong field is a formatting slip the provider can fix
+                // once it is told which field and how long it was, so the one
+                // revision budget goes there instead of failing the request.
+                // A credential echo stays terminal and is never revised.
+                let overlong = if plan.echoes_key(key) {
+                    Vec::new()
+                } else {
+                    plan.overlong_fields()
+                };
+                if !overlong.is_empty() {
+                    if attempt != 0 {
+                        return Err(Failure::transient(format!(
+                            "work plan fields must be under {} characters: {}",
+                            supervisor::FIELD_MAX_CHARS,
+                            supervisor::Plan::overlong_list(&overlong)
+                        )));
+                    }
+                    if !keep_going() {
+                        return Err(Failure::interrupted());
+                    }
+                    // Don't replay the untrusted rejected answer: only the
+                    // field names and lengths go back on the masked prompt.
+                    ask_revision(
+                        &mut messages,
+                        &prompt,
+                        &supervisor::Plan::overlong_feedback(&overlong),
+                    );
+                    continue;
+                }
+                plan.decode(key, &observation, &mut report, input)
+                    .map_err(Failure::transient)?
+            }
             other => other,
         };
         if let Some(first) = milestone.take() {
@@ -1529,7 +1568,7 @@ fn compose_using(
                 // Don't replay an untrusted rejected answer or any credentials it contained.
                 report.approved_paths.clear();
                 milestone = report.commit_message.is_some().then_some(report);
-                messages[1]["content"] = json!(format!("{prompt}\n\nRevision request: {feedback}"));
+                ask_revision(&mut messages, &prompt, feedback);
             }
             Reply::Done(_) if input.continuous => {
                 if !keep_going() {
@@ -5405,6 +5444,138 @@ Tests:  12 passed
             assert!(accepts(field, 139), "{field} at 139 characters");
             assert!(!accepts(field, 140), "{field} at 140 characters");
         }
+    }
+
+    #[test]
+    fn an_overlong_plan_is_revised_once_with_the_offending_fields() {
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = input("CSV tests passed", &[]);
+        let long = "가".repeat(200);
+        let calls = std::cell::Cell::new(0);
+        let first = std::cell::RefCell::new(String::new());
+        let asked = std::cell::RefCell::new(String::new());
+        let decision = compose_using(&endpoint, &request, &|| true, |messages| {
+            calls.set(calls.get() + 1);
+            let content = messages[1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if calls.get() == 1 {
+                *first.borrow_mut() = content;
+                let mut plan = generated_work_plan();
+                plan["completed"] = json!(long);
+                plan["next"] = json!(long);
+                return parse_reply(&plan.to_string());
+            }
+            *asked.borrow_mut() = content;
+            parse_reply(&generated_work_plan().to_string())
+        })
+        .expect("the corrected plan is accepted");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(decision.next, Next::Instruction("Fix CSV quoting".into()));
+        assert!(!first.into_inner().contains("Revision request:"));
+        let asked = asked.into_inner();
+        assert!(asked.contains("Revision request:"), "{asked}");
+        assert!(asked.contains("completed (200)"), "{asked}");
+        assert!(asked.contains("next (200)"), "{asked}");
+        // The rejected answer is untrusted: it is named, never quoted back.
+        assert!(!asked.contains(&long), "{asked}");
+    }
+
+    #[test]
+    fn an_overlong_plan_that_echoes_the_credential_is_never_revised() {
+        let endpoint = endpoint_at("http://localhost/v1", Some("private-value"));
+        let request = input("CSV tests passed", &[]);
+        let calls = std::cell::Cell::new(0);
+        let failure = compose_using(&endpoint, &request, &|| true, |_| {
+            calls.set(calls.get() + 1);
+            let mut plan = generated_work_plan();
+            plan["task"] = json!(format!("{} private-value", "가".repeat(200)));
+            parse_reply(&plan.to_string())
+        })
+        .err()
+        .expect("a credential echo is terminal");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(failure.message, "provider echoed a credential");
+    }
+
+    #[test]
+    fn an_overlong_plan_revision_keeps_the_attached_replan_request() {
+        // FULL ACCESS continuous mode retries a NO_STEP answer with REPLAN already
+        // attached to the user turn. A length revision must not replace that request
+        // with "keep the same decision", which is the opposite of what REPLAN asks.
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = ComposeInput {
+            continuous: true,
+            full_access: true,
+            retry_no_step: true,
+            ..input("CSV tests passed", &[])
+        };
+        let long = "가".repeat(200);
+        let calls = std::cell::Cell::new(0);
+        let asked = std::cell::RefCell::new(String::new());
+        let decision = compose_using(&endpoint, &request, &|| true, |messages| {
+            calls.set(calls.get() + 1);
+            let content = messages[1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if calls.get() == 1 {
+                let mut plan = generated_work_plan();
+                plan["next"] = json!(long);
+                return parse_reply(&plan.to_string());
+            }
+            *asked.borrow_mut() = content;
+            parse_reply(&generated_work_plan().to_string())
+        })
+        .expect("the corrected plan is accepted");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(decision.next, Next::Instruction("Fix CSV quoting".into()));
+        let asked = asked.into_inner();
+        assert!(asked.contains("Revision request:"), "{asked}");
+        assert!(asked.contains("next (200)"), "{asked}");
+        assert!(
+            asked.contains(REPLAN),
+            "the replan request must survive the length revision: {asked}"
+        );
+    }
+
+    #[test]
+    fn a_repeat_correction_revision_keeps_the_attached_replan_request() {
+        // The same scheduled continuous retry carries REPLAN on the user turn, and a
+        // repeated action takes the other revision path. Both must keep that request.
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = ComposeInput {
+            continuous: true,
+            full_access: true,
+            retry_no_step: true,
+            ..input("CSV tests passed", &[])
+        };
+        let calls = std::cell::Cell::new(0);
+        let asked = std::cell::RefCell::new(String::new());
+        let decision = compose_using(&endpoint, &request, &|| true, |messages| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                return Ok(Reply::Instruction("continue".into()));
+            }
+            *asked.borrow_mut() = messages[1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            Ok(Reply::Instruction("Inspect the empty file branch".into()))
+        })
+        .expect("the corrected instruction is accepted");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            decision.next,
+            Next::Instruction("Inspect the empty file branch".into())
+        );
+        let asked = asked.into_inner();
+        assert!(asked.contains("Revision request:"), "{asked}");
+        assert!(
+            asked.contains(REPLAN),
+            "the replan request must survive the repeat correction: {asked}"
+        );
     }
 
     #[test]

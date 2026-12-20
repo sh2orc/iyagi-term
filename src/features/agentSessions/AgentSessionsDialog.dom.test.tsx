@@ -185,6 +185,7 @@ it.each([
   null,
   { ...record(2, other), id: " " },
   { ...record(2, other), agent_session_id: undefined },
+  { ...record(2, other), active: "false" },
   { ...record(2, other), cwd: null },
   { ...record(2, other), agent: null },
   { ...record(2, other), title: 42 },
@@ -206,6 +207,25 @@ it.each([
   expect(host.querySelector('[role="alert"]')).toBeNull();
   expect(titles()).toEqual(["Session 4"]);
   expect(search().value).toBe("sess-");
+});
+
+it("실행 여부가 누락된 응답으로 실행 중인 세션의 이동 버튼을 이어서 열기로 바꾸지 않는다", async () => {
+  const live = { ...record(1, folder), active: true, pty_session_id: "s" };
+  vi.spyOn(client, "agentSessionList")
+    .mockResolvedValueOnce([live])
+    .mockResolvedValueOnce([{ ...live, active: undefined } as unknown as AgentSessionRecord])
+    .mockResolvedValueOnce([{ ...live, active: false }]);
+  await open();
+  filterSessions("sess-1");
+  const refresh = button("agentSessions.refresh")!;
+  await act(async () => refresh.click());
+  expect(button("agentSessions.resume")).toBeUndefined();
+  expect(button("agentSessions.goto")?.disabled).toBe(false);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("agentSessions.refreshFailed"));
+  expect(search().value).toBe("sess-1");
+  await act(async () => refresh.click());
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(button("agentSessions.resume")?.disabled).toBe(false);
 });
 
 it("조회 실패 후 목록이 아닌 응답이 오면 오류를 유지하고 빈 배열로 복구된 뒤에만 빈 상태를 표시한다", async () => {
@@ -734,6 +754,29 @@ it("다른 기록의 제거가 뒤늦게 완료돼도 재개 실패 안내와 �
   await act(async () => button("agentSessions.resume")!.click());
   expect(resumeAgentSession).toHaveBeenCalledTimes(2);
   expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+it("기록 제거 실패 후 수동 갱신으로 행이 사라지면 다른 제거 버튼 대신 검색창으로 돌아간다", async () => {
+  vi.stubGlobal("confirm", () => true);
+  client.seedAgentSessions([record(1, folder), record(2, folder), record(3, folder)]);
+  const forget = vi.spyOn(client, "agentSessionForget").mockRejectedValueOnce(new Error("offline"));
+  await open();
+  const buttons = host.querySelectorAll<HTMLButtonElement>(".agent-session-forget");
+  buttons[0].focus();
+  await act(async () => buttons[0].click());
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("agentSessions.forgetFailed"));
+  expect(document.activeElement).toBe(buttons[0]);
+
+  let finish!: (rows: AgentSessionRecord[]) => void;
+  vi.spyOn(client, "agentSessionList").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const refresh = button("agentSessions.refresh")!;
+  refresh.focus();
+  await act(async () => refresh.click());
+  buttons[2].focus();
+  await act(async () => finish([record(3, folder), record(2, folder)]));
+  expect(titles()).toEqual(["Session 3", "Session 2"]);
+  expect(document.activeElement).toBe(search());
+  expect(forget).toHaveBeenCalledTimes(1);
 });
 
 it("기록을 제거하는 동안 범위를 바꾸면 제거 완료 후에도 선택한 범위를 새로 읽는다", async () => {

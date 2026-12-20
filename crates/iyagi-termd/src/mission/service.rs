@@ -315,9 +315,12 @@ impl MissionService {
         let result = self.handle_request(conn, method, params);
         // After the change is durable, so an idle actor never runs its pass before it lands.
         // Every method wakes it, including binding/config saves that commit no transition, except
-        // the two reads the UI refetches on each change hint: they run on read-only connections
+        // the reads the UI refetches on each change hint: they run on read-only connections
         // and only fill this connection's snapshot cache, so they can give the actor no work.
-        if !matches!(method, methods::MISSION_LIST | methods::MISSION_SNAPSHOT) {
+        if !matches!(
+            method,
+            methods::MISSION_LIST | methods::MISSION_PROGRESS | methods::MISSION_SNAPSHOT
+        ) {
             self.idle.wake();
         }
         result
@@ -416,6 +419,7 @@ impl MissionService {
         match method {
             methods::MISSION_CREATE => self.mission_create(conn, params),
             methods::MISSION_LIST => self.mission_list(params),
+            methods::MISSION_PROGRESS => self.mission_progress(params),
             methods::MISSION_SNAPSHOT => self.mission_snapshot(conn, params),
             methods::MISSION_EVENTS => self.mission_events(params),
             methods::MISSION_CONTROL => self.mission_control(params),
@@ -1043,6 +1047,23 @@ impl MissionService {
         Ok(serde_json::to_value(&result).unwrap_or(Value::Null).into())
     }
 
+    fn mission_progress(&self, params: &Value) -> Result<Handled, MissionRpcError> {
+        let params: term_contracts::mission::rpc::MissionProgressParams = Self::parse(params)?;
+        if params.mission_ids.is_empty() || params.mission_ids.len() > 50 {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                "expected 1 to 50 mission ids",
+            ));
+        }
+        let cards = self
+            .storage
+            .read_mission(|conn| {
+                term_storage::mission::queries::mission_progress(conn, &params.mission_ids)
+            })
+            .map_err(Self::store_error)?;
+        Ok(json!({ "items": cards }).into())
+    }
+
     fn mission_snapshot(
         &self,
         conn: &ConnectionId,
@@ -1132,7 +1153,6 @@ impl MissionService {
                     MissionRpcError::new(MissionErrorCode::InvalidState, error.to_string()),
                     "illegal_transition",
                 ),
-                _ => MissionRpcError::new(MissionErrorCode::InvalidState, error.to_string()),
             })?;
         let now = self.now();
         let mut upserts = Vec::new();
@@ -2395,6 +2415,7 @@ pub fn is_mission_method(method: &str) -> bool {
         methods::MISSION_CREATE
             | methods::REPOSITORY_INSPECT
             | methods::MISSION_LIST
+            | methods::MISSION_PROGRESS
             | methods::MISSION_SNAPSHOT
             | methods::MISSION_EVENTS
             | methods::MISSION_CONTROL

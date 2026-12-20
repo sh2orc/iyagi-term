@@ -467,19 +467,17 @@ describe("TeamList 응답 필요 필터(열린 결정 기준)", () => {
 });
 
 describe("TeamList 보조 정보(05 §5)", () => {
-  it("남은 재시도는 작업 정책의 할 일당 시도 한도로 센다", () => {
+  it("실패한 작업에 로컬 재시도 잔여 횟수를 표시하지 않는다", () => {
     const mission = fakeMission({ id: MISSION_ID });
     mission.policy = { ...mission.policy, max_attempts_per_task: 5 };
     const failed = fakeTask(MISSION_ID, "failed", { title: "배포", attempt_count: 2 });
     seedStore({ missions: [mission], tasks: [failed] });
     const handle = renderTeam();
-    expect(handle.container.querySelector("[data-testid='retry-left']")?.textContent).toBe(
-      t("missions.team.retryLeft", { count: 3 }),
-    );
+    expect(handle.container.querySelector("[data-testid='retry-left']")).toBeNull();
     handle.unmount();
   });
 
-  it("호스트가 시작시키지 않은 결정적 실행은 남은 재시도를 줄이지 않는다", () => {
+  it("시작되지 않은 로컬 실행에도 재시도 잔여 횟수를 표시하지 않는다", () => {
     const mission = fakeMission({ id: MISSION_ID });
     mission.policy = { ...mission.policy, max_attempts_per_task: 3 };
     const failed = fakeTask(MISSION_ID, "failed", { title: "통합", attempt_count: 3 });
@@ -490,9 +488,7 @@ describe("TeamList 보조 정보(05 §5)", () => {
     failed.active_run_id = null;
     seedStore({ missions: [mission], tasks: [failed], runs: [unstarted] });
     const handle = renderTeam();
-    expect(handle.container.querySelector("[data-testid='retry-left']")?.textContent).toBe(
-      t("missions.team.retryLeft", { count: 1 }),
-    );
+    expect(handle.container.querySelector("[data-testid='retry-left']")).toBeNull();
     handle.unmount();
   });
 

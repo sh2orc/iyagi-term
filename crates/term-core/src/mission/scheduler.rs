@@ -42,7 +42,6 @@ pub enum SkipReason {
     MissionStopping,
     AwaitingDependency { task_id: Id },
     MissingBinding,
-    AttemptLimit,
 }
 
 /// The scheduler's verdict for one candidate task.
@@ -69,7 +68,6 @@ pub struct MissionSlice<'a> {
     pub state: MissionState,
     pub policy: &'a Policy,
     pub ready_tasks: Vec<&'a Task>,
-    /// Every Run of the mission, for [`super::retry::attempts_spent`].
     pub runs: &'a [Run],
     pub live_runs: Vec<(Id, Option<Id>)>, // (run_id, binding_id)
     pub open_blocking_decisions: Vec<Id>,
@@ -202,9 +200,6 @@ fn evaluate(
         return Some(SkipReason::OpenBlockingDecision {
             decision_id: decision_id.clone(),
         });
-    }
-    if super::retry::attempts_spent(task, slice.runs) >= slice.policy.max_attempts_per_task {
-        return Some(SkipReason::AttemptLimit);
     }
     if task.binding_id.is_none()
         && task.kind != term_contracts::mission::types::TaskKind::Verify

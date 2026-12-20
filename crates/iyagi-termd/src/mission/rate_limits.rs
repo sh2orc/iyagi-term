@@ -9,6 +9,47 @@ use term_core::mission::rate_limits::reset_deadline;
 
 pub(super) const RATE_LIMITED: &str = "provider_rate_limited";
 
+// Only move unstarted work from the assigned primary. A later manual
+// reassignment, a live run or a decision must never be overwritten here.
+fn rate_limit_fallback<'a>(
+    mission: &Mission,
+    task: &Task,
+    bindings: &'a HashMap<Id, Binding>,
+    runs: &[Run],
+    now: u64,
+) -> Option<&'a Binding> {
+    if mission.state != MissionState::Running
+        || mission.open_decision_count != 0
+        || task.attempt_count != 0
+        || task.active_run_id.is_some()
+        || task.kind == TaskKind::Verify
+    {
+        return None;
+    }
+    let role = task.role?;
+    let primary = bindings.get(task.execution_binding_id()?)?;
+    if !primary.enabled
+        || !mission.policy.allowed_roles.contains(&role)
+        || !matches!(primary.auth_route, AuthRoute::Subscription | AuthRoute::Local)
+    {
+        return None;
+    }
+    let team = mission
+        .role_bindings
+        .iter()
+        .find(|entry| entry.role == role && entry.primary_binding_id == primary.id)?;
+    team.fallback_binding_ids
+        .iter()
+        .filter_map(|id| bindings.get(id))
+        .find(|candidate| {
+            candidate.enabled
+                && candidate.auth_route == primary.auth_route
+                && mission.policy.allowed_binding_ids.contains(&candidate.id)
+                && reset_deadline(candidate, runs, now).is_none()
+                && MissionService::missing_launch_support(candidate, task.kind).is_none()
+        })
+}
+
 impl MissionService {
     pub(super) fn rate_limit_deadline(
         &self,
@@ -53,12 +94,9 @@ impl MissionService {
             .storage
             .mission_bindings()
             .map_err(Self::store_error)?
-            .into_iter()
-            .map(serde_json::from_value::<Binding>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| {
-                MissionRpcError::new(MissionErrorCode::Internal, "stored binding is invalid")
-            })?
+            .iter()
+            .map(|value| self.observed_binding(value))
+            .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .map(|b| (b.id.clone(), b))
             .collect();
@@ -96,10 +134,20 @@ impl MissionService {
                     let mut next = task.clone();
                     match until {
                         Some(until) => {
-                            next.state = TaskState::Blocked;
-                            next.blocked_code = Some(RATE_LIMITED.into());
-                            next.dispatch_after_unix_ms =
-                                Some(U64String::new(until).expect("validated reset"));
+                            if let Some(candidate) =
+                                rate_limit_fallback(&snapshot.mission, task, &bindings, &runs, now)
+                            {
+                                // The scheduler still enforces cost, independence and dispatch limits.
+                                next.binding_id = Some(candidate.id.clone());
+                                next.state = TaskState::Ready;
+                                next.blocked_code = None;
+                                next.dispatch_after_unix_ms = None;
+                            } else {
+                                next.state = TaskState::Blocked;
+                                next.blocked_code = Some(RATE_LIMITED.into());
+                                next.dispatch_after_unix_ms =
+                                    Some(U64String::new(until).expect("validated reset"));
+                            }
                         }
                         None if held => {
                             next.state = TaskState::Ready;

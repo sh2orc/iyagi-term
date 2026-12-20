@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
@@ -7,9 +7,9 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionError } from "./errors";
-import { blockedReasonLabel, roleLabel, runStateLabel, runtimeNames, taskStatusDisplay, type TaskStatusDisplay } from "./labels";
+import { blockedReasonLabel, missionStateLabelKey, roleLabel, runStateLabel, runtimeNames, taskStatusDisplay, type TaskStatusDisplay } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
-import { useMissionBatch } from "./missionBatchStore";
+import { matchesQueuedDraft, useMissionBatch } from "./missionBatchStore";
 import { RunningActivity } from "./TeamList";
 import { BoardTaskActions } from "./RunDetail";
 import { CliProcesses, ProcessStatus } from "./CliProcesses";
@@ -183,7 +183,7 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ope
       <span>{t("missions.create.parallel")} · {mission.policy.max_parallel_runs}</span>
       <span>{t("missions.team.decisionCount", { count: decisions.length })}</span>
     </div>
-    <SequentialQueue missionId={mission.id} />
+    <SequentialQueue key={mission.id} missionId={mission.id} search={search} />
     <CliProcesses missionId={mission.id} tasks={graph.byId} active={active} disconnected={disconnected}
       open={open} manage={manage} />
     {managed && <section className="orchestration-card" aria-labelledby={id + "-task"}>
@@ -278,27 +278,84 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ope
   </section>;
 }
 
-function SequentialQueue({ missionId }: { missionId: string }) {
+const SequentialQueue = memo(function SequentialQueue({ missionId, search }: {
+  missionId: string;
+  search: RefObject<HTMLInputElement | null>;
+}) {
   const { t } = useI18n();
   const batch = useMissionBatch(s => s.batch);
-  if (batch?.mode !== "sequential" || !batch.entries.some(entry => entry.mission.id === missionId)) return null;
-  const waiting = batch.entries.flatMap(({ mission, status }, index) =>
-    status === "waiting" ? [{ mission, position: index + 1 }] : []);
-  if (!waiting.length) return null;
+  const recovery = useMissionBatch(s => s.recovery);
+  const [removalError, setRemovalError] = useState<{ recovery: NonNullable<typeof recovery>; title: string } | null>(null);
+  const notice = useId();
+  const review = useRef<HTMLButtonElement>(null);
+  const summary = useRef<HTMLElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  const waiting = useMemo(() => {
+    if (batch?.mode !== "sequential" || !batch.entries.some(entry => entry.mission.id === missionId)) return;
+    return batch.entries.flatMap(({ mission, status, missing }, index) =>
+      status === "waiting" ? [{ mission, missing, position: index + 1 }] : []);
+  }, [batch, missionId]);
+  const latest = useMissionStore(useShallow(s => waiting?.map(({ mission }) => s.missions[mission.id])));
+  const failure = batch?.failure?.mission;
+  const failedTitle = useMissionStore(s => failure && (s.missions[failure.id] ?? failure).title);
+  useLayoutEffect(() => {
+    // 제외 또는 자동 시작으로 행이 사라져도 다음 제외 버튼에 초점을 두지 않는다.
+    if (!focused.current || focused.current.isConnected) return;
+    focused.current = null;
+    if (document.activeElement !== document.body) return;
+    (review.current ?? summary.current ?? search.current)?.focus();
+  });
+  if (removalError && removalError.recovery === recovery) {
+    return <div className="orchestration-queue">
+      <p role="alert" id={notice}>{t("missions.board.removeUnconfirmed", { title: removalError.title })}</p>
+      <button type="button" ref={review} aria-describedby={notice} onClick={openMissionFleet}>
+        {t("missions.fleet.title")}
+      </button>
+    </div>;
+  }
+  if (!batch || !waiting?.length || !latest) return null;
   const title = t("missions.board.queue", { count: waiting.length });
-  return <section className="orchestration-queue" aria-label={title}>
-    <strong role="status">{title}</strong>
-    {batch.failure && <p>{t("missions.batch.failed", { title: batch.failure.mission.title || t("missions.tabTitle") })}</p>}
-    <ol>{waiting.map(({ mission, position }) =>
-      <li key={mission.id} value={position} aria-current={mission.id === missionId || undefined}>
-        {mission.title || t("missions.tabTitle")} · {mission.repository_path}
-        {" "}<button type="button" onClick={() => batch.removeWaiting(mission.id)}
-          aria-label={t("missions.board.removeQueuedMission", { title: mission.title || t("missions.tabTitle"), position })}>
+  const titleCounts = new Map<string, number>();
+  const rows = waiting.map(({ mission, missing, position }, index) => {
+    const current = latest[index] ?? mission;
+    const name = current.title || t("missions.tabTitle");
+    titleCounts.set(name, (titleCounts.get(name) ?? 0) + 1);
+    return { current, name, position, changed: !matchesQueuedDraft(mission, latest[index], missing) };
+  });
+  return <section className="orchestration-queue" aria-label={title}
+    onFocus={event => { focused.current = event.target; }}
+    onBlur={event => { if (event.relatedTarget) focused.current = null; }}>
+    <strong ref={summary} role="status" tabIndex={-1}>{title}</strong>
+    {failure && <>
+      <p id={notice} role="alert">
+        {t(rows[0].changed ? "missions.batch.failedBlocked" : "missions.batch.failed", { title: failedTitle || t("missions.tabTitle") })}
+      </p>
+      <button type="button" aria-describedby={notice} onClick={openMissionFleet}>{t("missions.fleet.title")}</button>
+    </>}
+    <ol>{rows.map(({ current, name, position, changed }) => {
+      const duplicate = titleCounts.get(name) !== 1;
+      const label = duplicate ? [name, current.repository_path, current.id].join(" · ") : name;
+      const warningId = changed ? `${notice}-queued-${position}` : undefined;
+      return <li key={current.id} value={position} aria-current={current.id === missionId || undefined}>
+        {label}{!duplicate && <> · {current.repository_path}</>}
+        {" "}<button type="button" aria-describedby={warningId} onClick={event => {
+          focused.current = event.currentTarget;
+          batch.removeWaiting(current.id);
+          const pending = useMissionBatch.getState().recovery;
+          if (pending) setRemovalError({ recovery: pending, title: label });
+        }}
+          aria-label={t("missions.board.removeQueuedMission", { title: label, position })}>
           {t("missions.board.removeQueued")}
         </button>
-      </li>)}</ol>
+        {changed && <div id={warningId} role="alert">
+          {current.archived_at ? <>{t("missions.list.group.archived")} · </> :
+            current.state !== "draft" && <>{t(missionStateLabelKey(current.state))} · </>}
+          {t("missions.batch.queueChanged", { title: label })}
+        </div>}
+      </li>;
+    })}</ol>
   </section>;
-}
+});
 
 const DependencyLabel = memo(function DependencyLabel({ task }: { task: Task }) {
   const { t } = useI18n();

@@ -1680,6 +1680,12 @@ function NewMissionButton({ expanded }: { expanded: boolean }): JSX.Element | nu
       >
         <span className="toolbar-label-full">{t("missions.fleet.title")}</span>
         <span className="toolbar-label-short" aria-hidden="true">▦</span>
+        {entry.enabled && attention > 0 && running + paused > 0 && (
+          <span className="mission-toolbar-running" aria-hidden="true">
+            {running > 0 && <span>▶ {running}</span>}
+            {paused > 0 && <span>Ⅱ {paused}</span>}
+          </span>
+        )}
         {entry.enabled && badgeCount > 0 && (
           <span className="mission-toolbar-count" data-attention={attention > 0 || undefined} aria-hidden="true">
             {attention > 0 && "!"}{badgeCount > 99 ? "99+" : badgeCount}

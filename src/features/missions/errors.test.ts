@@ -227,3 +227,15 @@ describe("오류 보조", () => {
     expect(isRevisionConflict(new Error("REVISION_CONFLICT"))).toBe(false);
   });
 });
+
+it("시도 한도 거절과 다른 정책 거절을 구별하고 이전 데몬의 메시지도 처리한다", () => {
+  const reason = new RpcClientError("POLICY_DENIED", "denied", false, { reason_code: "attempt_limit" });
+  const legacy = new RpcClientError("POLICY_DENIED", "attempt budget exhausted; adjust the policy before retrying");
+  for (const cause of [reason, legacy]) {
+    expect(missionError(t, cause)).toMatchObject({
+      message: t("missions.attempts.denied"), action: "resync", reasonCode: "attempt_limit",
+    });
+  }
+  expect(missionError(t, new RpcClientError("POLICY_DENIED", "other policy")).message)
+    .toBe(t("missions.error.code.policyDenied"));
+});

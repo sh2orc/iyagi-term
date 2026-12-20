@@ -118,6 +118,48 @@ fn resolving_factory(mode: &'static str) -> AdapterFactory {
 }
 
 #[test]
+fn full_access_delegates_conflicts_and_still_waits_for_final_acceptance() {
+    use iyagi_termd_lib::agent_runtime::WorkspaceAccess;
+
+    let rig = Rig::new(
+        true,
+        &["ls-files", "--error-unmatch", "shared.txt", "tail.txt"],
+    );
+    let mission = rig.snapshot().mission;
+    let mut policy = mission.policy.clone();
+    policy.full_access = Some(true);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": mission.revision, "policy": policy,
+            "role_bindings": mission.role_bindings}),
+    );
+    let (runtime, supervisor, _) = actor(&rig, 12 << 30);
+    let factory = resolving_factory("resolve");
+    let mut actor = rig
+        .actor(Arc::new(move |run| {
+            let expected = match run.task_kind {
+                Some(TaskKind::Implement | TaskKind::Integrate) => WorkspaceAccess::FullAccess,
+                _ => WorkspaceAccess::ReadOnly,
+            };
+            assert_eq!(run.workspace_access, expected);
+            factory(run)
+        }))
+        .with_deterministic_exec(supervisor, runtime.handle().clone());
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let after = rig.snapshot();
+    assert!(after.decisions.iter().any(|d| {
+        d.kind == DecisionKind::Conflict
+            && d.state == DecisionState::Obsolete
+            && d.selected_option_id.is_none()
+    }));
+    assert_eq!(git(rig.repo.path(), &["status", "--porcelain"]), "");
+    actor.shutdown();
+}
+
+#[test]
 fn conflict_resolution_reuses_task_and_workspace_then_verifies_and_accepts() {
     let rig = Rig::new(
         true,
@@ -936,13 +978,8 @@ fn a_continuation_refused_for_its_time_limit_retries_without_the_integrator() {
     });
 }
 
-/// A launch that never starts is free three times for a task; after that each one
-/// spends an attempt, so a host that never has room cannot be retried for ever. Every
-/// reader of the limit counts the same way: the retry on offer, the explicit retry,
-/// dispatch, a policy update over a live Run, and the release of a task held at the
-/// limit. Raising the limit stays the way on.
 #[test]
-fn a_continuation_that_never_launches_runs_out_of_free_retries() {
+fn repeated_unstarted_continuations_can_retry_without_raising_local_limits() {
     let rig = Rig::new(
         true,
         &["ls-files", "--error-unmatch", "shared.txt", "tail.txt"],
@@ -1002,37 +1039,17 @@ fn a_continuation_that_never_launches_runs_out_of_free_retries() {
         });
         rig.snapshot().decisions.iter().any(offers_retry)
     };
-    assert!(cancel_unstarted(&mut actor, 3), "the first is free");
+    assert!(cancel_unstarted(&mut actor, 3));
     task_control(&rig, &task_id, "retry");
     // Two attempts ran: a policy update over the live fourth Run reduces nothing.
     rig.tick_until(&mut actor, |s| waits(s, 4));
     set_policy(|p| p.max_automatic_starts += 1);
-    assert!(cancel_unstarted(&mut actor, 4), "the second is free");
+    assert!(cancel_unstarted(&mut actor, 4));
     task_control(&rig, &task_id, "retry");
-    assert!(cancel_unstarted(&mut actor, 5), "the third is free");
+    assert!(cancel_unstarted(&mut actor, 5));
     task_control(&rig, &task_id, "retry");
-    // Held at a lowered limit, then released by one its two spent attempts fit under.
     set_policy(|p| p.max_attempts_per_task = 2);
-    let held = Some("attempt_limit");
-    rig.tick_until(&mut actor, |s| {
-        let held = |t: &Task| t.id == task_id && t.blocked_code.as_deref() == held;
-        s.tasks.iter().any(held)
-    });
-    set_policy(|p| p.max_attempts_per_task = 3);
-    // The fourth that never starts spends the third attempt.
-    assert!(!cancel_unstarted(&mut actor, 6), "no retry is left");
-    let retry = json!({"request_id": Id::generate(), "mission_id": rig.id,
-        "expected_revision": rig.snapshot().mission.revision, "task_id": task_id,
-        "action": "retry", "binding_id": null});
-    let denied = rig
-        .service
-        .handle(&rig.conn, "mission.task.control", &retry);
-    assert_eq!(
-        denied.err().map(|e| e.code),
-        Some(term_contracts::mission::MissionErrorCode::PolicyDenied)
-    );
-    set_policy(|p| p.max_attempts_per_task = 4);
-    rig.tick_until(&mut actor, |s| s.decisions.iter().any(offers_retry));
+    assert!(cancel_unstarted(&mut actor, 6));
     task_control(&rig, &task_id, "retry");
     supervisor.update_host(host(12 << 30));
     rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
@@ -1096,7 +1113,10 @@ fn a_blocked_integrator_keeps_its_retry_after_an_unstarted_integration() {
     answer(&asked, "retry_with_instruction");
     rig.tick_until(&mut actor, |s| blocked(s, 4).is_some());
     let asked = blocked(&rig.snapshot(), 4).unwrap();
-    assert!(!retry(&asked), "the blocked Integrator spent the third");
+    assert!(
+        retry(&asked),
+        "the historical count does not disable model recovery"
+    );
     actor.shutdown();
 }
 

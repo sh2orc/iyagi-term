@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { getMissionClient, subscribeMissionClient } from "../../features/missions/clientAccess";
-import { useMissionEntryState } from "../../features/missions/entryPoints";
+import { openMissionFleet, useMissionEntryState } from "../../features/missions/entryPoints";
 import { blockedReasonLabel, roleLabel, runtimeNames, taskStatusDisplay } from "../../features/missions/labels";
 import { useMissionConnection } from "../../features/missions/missionConnection";
 import { isFinishedMissionState } from "../../features/missions/missionStatus";
@@ -19,7 +19,7 @@ import { Floor } from "./Floor";
 import { MissionBrief } from "./MissionBrief";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { type Seat, workstation } from "./Desk";
+import type { Seat } from "./Desk";
 import "../../features/missions/missions.css";
 import "../../features/missions/missionPage.css";
 import "./office.css";
@@ -86,7 +86,6 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
   const synced = ready?.id === missionId && ready.client === client && ready.reconnects === reconnects;
 
   return <div className="ai-office">
-    {workstation}
     <header className="office-tools">
       <h2 id="ai-office-title">{t("missions.office.title")}</h2>
       {available && <span className="office-connection" data-connected={status === "connected" || undefined}>
@@ -101,6 +100,7 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
         </option>)}
       </select>
       {available && <button type="button" onClick={() => setRefresh(n => n + 1)}>{t("missions.result.refresh")}</button>}
+      {entry.enabled && <button type="button" onClick={openMissionFleet}>{t("missions.fleet.title")}</button>}
       <button type="button" onClick={() => openModal({ kind: "terminal-overview" })}>{t("terminalOverview.title")}</button>
       <button type="button" onClick={closeModal}>{t("agentSessions.close")}</button>
     </header>
@@ -108,7 +108,7 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
       : entry.reasonKey ? (!entry.hidden || !!missionId) && <p role="status">{t(entry.reasonKey)}</p>
       : !client ? <p role="status">{t("missions.sync.noClient")}</p>
       : list === "error" ? <p role="alert">{t("missions.fleet.staleList")}</p>
-      : !missionId && !options.length && <p role="status">{t(list === "loading" ? "missions.fleet.loading" : "missions.list.empty")}</p>}
+      : !missionId && !options.length && <p role="status">{t(list === "loading" ? "missions.fleet.loading" : "missions.office.noMissions")}</p>}
     {!missionId ? <TerminalRoom terminals={terminals} /> : available && (
       synced ? <MissionRoom key={missionId} missionId={missionId} refresh={refresh} /> : <p role="status">{t("missions.fleet.loading")}</p>
     )}
@@ -116,6 +116,7 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
 }
 
 const subscribeOfficeTick = createVisibleTicker(3000);
+const skipOfficeTick = () => () => {};
 
 function BackToSeat() {
   const { t } = useI18n();
@@ -130,7 +131,10 @@ function BackToSeat() {
 function TerminalRoom({ terminals }: { terminals: Terminal[] }) {
   const { t } = useI18n();
   const [id, setId] = useState("");
-  const recent = useSyncExternalStore(subscribeOfficeTick, () => {
+  // Only live sessions can change their output indicator between terminal updates.
+  const watchOutput = terminals.some(row => row.phase === "live" && row.sessionId);
+  const recent = useSyncExternalStore(watchOutput ? subscribeOfficeTick : skipOfficeTick, () => {
+    if (!watchOutput) return "";
     const cutoff = Date.now() - 30000;
     return terminals.map(row => row.phase === "live" && row.sessionId &&
       (sessionLastOutputAt(row.sessionId, row.hostId) ?? 0) >= cutoff ? "1" : "0").join("");
@@ -268,7 +272,8 @@ function MissionRoom({ missionId, refresh }: { missionId: string; refresh: numbe
   const task = pinned ?? tasks.find(item => item.id === followId) ?? tasks[0];
   const selectTask = (id: string) => {
     setSelected(id);
-    setTab("activity");
+    // 같은 좌석을 다시 고르면 보고 있던 상세 탭을 유지한다.
+    if (id !== task.id) setTab("activity");
   };
   return <>{brief}
     {catalogFailure === catalogKey && <div className="office-catalog-error" role="alert">

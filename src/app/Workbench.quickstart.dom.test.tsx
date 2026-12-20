@@ -85,16 +85,16 @@ it.each(["settings", "empty", "settings-retry", "settings-active"] as const)("%s
     await settle();
     expect((find('[data-testid="create-team"]') as HTMLSelectElement).value).toBe(team.id);
     if (scenario === "empty") {
-      const auto = find('[data-testid="create-plan-auto"]') as HTMLInputElement;
+      const full = find('[data-testid="create-plan-full"]') as HTMLInputElement;
       const review = find('[data-testid="create-plan-confirm"]');
       const submit = find('[data-testid="create-submit"]');
-      expect(auto.checked).toBe(true);
+      expect(full.checked).toBe(true);
       expect(guide).toContain(submit.textContent);
       expect(guide).toContain(review.closest("label")!.textContent);
       click(review);
       expect(submit.textContent).toBe(t("missions.create.requestPlan"));
       expect(guide).toContain(submit.textContent);
-      click(auto);
+      click(full);
     }
     setValue(find('[data-testid="create-repo"]') as HTMLInputElement, "/fixture");
     setValue(find('[data-testid="create-goal"]') as HTMLTextAreaElement, "Check the build");
@@ -148,7 +148,8 @@ it.each(["settings", "empty", "settings-retry", "settings-active"] as const)("%s
       const board = find('[data-testid="toggle-board"]');
       const overview = button(".mission-workspace-content", "missions.fleet.title");
       expect(management).toContain(board.textContent);
-      expect(management.indexOf(overview.textContent!)).toBeGreaterThan(management.indexOf(board.textContent!));
+      // 안내 순서: 통합 관제에서 작업을 고른 뒤 팀 관제를 연다.
+      expect(management.indexOf(board.textContent!)).toBeGreaterThan(management.indexOf(overview.textContent!));
       click(board);
       await settle();
       expect(find(".orchestration-board")).not.toBeNull();

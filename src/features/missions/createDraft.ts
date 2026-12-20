@@ -15,6 +15,7 @@ export interface CreatedMissionDraft {
   id: string;
   revision: string;
   title: string;
+  groupNoticeKey?: "missions.groups.attachFailed" | "missions.groups.keptAssignment";
   recreateReason?: string;
 }
 
@@ -46,6 +47,7 @@ export interface MissionCreateDraft {
   unknownCost: "block" | "allow_with_notice" | null;
   allowNetwork: boolean;
   autoPlan: boolean;
+  fullAccess?: boolean;
   createdMission: CreatedMissionDraft | null;
   /** 같은 연결에서 응답 유실 후 재시도할 때만 사용한다. reloadDraft에는 포함하지 않는다. */
   pendingCreate?: { client: DaemonClient; key: string; params: MissionCreateParams } | null;
@@ -138,7 +140,7 @@ function reloadDraft(draft: MissionCreateDraft): MissionCreateDraft {
     maxAttempts: Number.isInteger(draft.maxAttempts) ? draft.maxAttempts : 2,
     timeLimitMs: Number.isSafeInteger(draft.timeLimitMs) ? draft.timeLimitMs : 3600000,
     timeLimitText: safeInput(draft.timeLimitText), costCap: safeInput(draft.costCap),
-    unknownCost: null, allowNetwork: false, autoPlan: draft.autoPlan === true, createdMission: null,
+    unknownCost: null, allowNetwork: false, fullAccess: false, autoPlan: draft.autoPlan === true, createdMission: null,
   };
 }
 
@@ -148,7 +150,10 @@ function basicDraftKey(path: string) {
 
 /** 저장에서 제외하는 입력은 브라우저를 떠나기 전에 취소할 기회를 준다. */
 export function hasUnsavedMissionInput(initialPath: string): boolean {
-  return hasUnsavedDraftInput(basicDraftKey(initialPath));
+  const key = basicDraftKey(initialPath);
+  const draft = useMissionCreateDraftStore.getState().drafts[key];
+  // 앱 내부 이동에서는 유지되지만 새로고침하면 같은 생성 요청이나 다시 만들기를 이어갈 수 없다.
+  return !!draft?.pendingCreate || !!draft?.createdMission?.recreateReason || hasUnsavedDraftInput(key);
 }
 
 export function hasUnsavedDraftInput(draftKey: string): boolean {

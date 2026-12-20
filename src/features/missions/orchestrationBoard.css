@@ -35,6 +35,8 @@
 .orchestration-queue ol { max-height: 24vh; overflow: auto; margin: 6px 0; padding-inline-start: 3em; }
 .orchestration-queue li { list-style: decimal; padding-block: 3px; }
 .orchestration-queue [aria-current="true"] { font-weight: 600; color: var(--accent); }
+.orchestration-queue [role="alert"] { color: var(--danger); font-weight: 500; }
+.orchestration-queue :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .orchestration-lanes {
   display: grid;
   gap: 12px;

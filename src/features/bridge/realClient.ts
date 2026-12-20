@@ -124,6 +124,7 @@ import type { MissionEventsResult } from "../../generated/MissionEventsResult";
 import type { MissionFindingResolveParams } from "../../generated/MissionFindingResolveParams";
 import type { MissionListParams } from "../../generated/MissionListParams";
 import type { MissionListResult } from "../../generated/MissionListResult";
+import type { MissionProgress } from "../daemon/client";
 import type { MissionMessageParams } from "../../generated/MissionMessageParams";
 import type { MissionPlanApplyParams } from "../../generated/MissionPlanApplyParams";
 import type { MissionPolicyUpdateParams } from "../../generated/MissionPolicyUpdateParams";
@@ -1034,6 +1035,10 @@ export class RealDaemonClient implements DaemonClient {
 
   async missionList(params: MissionListParams): Promise<MissionListResult> {
     return this.rpc<MissionListResult>("mission.list", params);
+  }
+
+  async missionProgress(params: { mission_ids: string[] }): Promise<{ items: MissionProgress[] }> {
+    return this.rpc<{ items: MissionProgress[] }>("mission.progress", params);
   }
 
   async missionSnapshot(params: MissionSnapshotParams): Promise<SnapshotPage> {

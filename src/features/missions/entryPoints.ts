@@ -9,6 +9,9 @@
 import { t } from "../../i18n";
 import { flashToast, useWorkbenchStore, type ModalState, type TabState, type WorkbenchState } from "../../store/workbenchStore";
 import type { MissionListFilter, MissionSort } from "./MissionList";
+import type { BatchPickerReturn, BatchPosition } from "./MissionBatch";
+import type { DashboardPosition } from "./MissionDashboard";
+import type { MissionMapView } from "./MissionMap";
 import { missionEntryState, PRODUCTION_BUILD, type MissionEntryState } from "./capability";
 import { focusedRepositoryHint, openMissionCreate } from "./entry";
 
@@ -28,7 +31,12 @@ export function openMissionList(): void {
 // 검색어는 방문 기록에 쓰지 않고 상세 탭과 복귀한 대화상자의 수명 동안만 보관한다.
 type ListReturn = {
   query: string; filter: MissionListFilter; source: string | null;
-  fleetPage?: number; sort?: MissionSort; scrollTop?: number;
+  fleetPage?: number; sort?: MissionSort; scrollTop?: number; focusMissionId?: string; inspectedId?: string;
+  batchOriginId?: string;
+  batchPosition?: BatchPosition;
+  batchPicker?: BatchPickerReturn;
+  dashboardPosition?: DashboardPosition;
+  fleetView?: { view: MissionMapView; manage: boolean; moreFilters: boolean; pinnedOnly: boolean };
 };
 const listReturns = new WeakMap<TabState | ModalState, ListReturn>();
 // 목록 버튼은 마지막 조건을 쓰지만, 같은 탭을 여러 번 방문한 뒤 뒤로 갈 때는 각 출발점의 조건이 필요하다.
@@ -42,24 +50,31 @@ export function openFailedMissionFleet(): void {
   showFleet("failed");
 }
 
+// 오피스를 거쳐 돌아와도 관제의 검색 조건과 선택을 유지한다. 창을 닫으면 함께 사라진다.
+export function openFleetOffice(missionId: string, scope: Pick<ListReturn,
+  "query" | "filter" | "sort" | "fleetPage" | "fleetView" | "dashboardPosition" | "batchPicker" | "batchPosition">) {
+  const store = useWorkbenchStore.getState();
+  const modal = { kind: "ai-office", missionId } as const;
+  listReturns.set(modal, { ...scope, source: store.activeTabId, inspectedId: missionId });
+  store.openModal(modal);
+}
+
 function showFleet(filter?: "failed"): void {
   const store = useWorkbenchStore.getState();
   const modal = { kind: "mission-list" } as const;
-  const saved = filter ? undefined : tabListReturn(store);
+  const saved = filter ? undefined : missionListReturn(store);
   listReturns.set(modal, saved?.fleetPage !== undefined ? saved
     : { query: "", filter: filter ?? "all", source: store.activeTabId, fleetPage: 0 });
   store.openModal(modal);
 }
 
-export function rememberMissionList(tabId: string, source: string | null, query: string, filter: MissionListFilter,
-  fleetPage?: number, sort?: MissionSort, scrollTop?: number): void {
+export function rememberMissionList(tabId: string, saved: ListReturn): void {
   const tab = useWorkbenchStore.getState().tabs.find(tab => tab.id === tabId);
   if (!tab) return;
   // 검색하지 않은 전체 목록도 뒤로 가기에서 다시 열어야 한다.
-  const saved = { query, filter, source, fleetPage, sort, scrollTop };
   listReturns.set(tab, saved);
   const position = window.history.state?.iyagiPosition;
-  if (typeof position === "number" && source !== tabId) {
+  if (typeof position === "number" && saved.source !== tabId) {
     const visits = listVisits.get(tab) ?? new Map<number, ListReturn>();
     visits.set(position, saved);
     listVisits.set(tab, visits);
@@ -82,7 +97,7 @@ export function restoreMissionList(previous: WorkbenchState, position: number): 
   const store = useWorkbenchStore.getState();
   if (saved && saved.source === store.activeTabId && !store.modal) {
     const modal = { kind: "mission-list" } as const;
-    listReturns.set(modal, saved);
+    listReturns.set(modal, { ...saved, focusMissionId: tab?.kind === "mission" ? tab.missionId : undefined });
     store.openModal(modal);
   }
 }

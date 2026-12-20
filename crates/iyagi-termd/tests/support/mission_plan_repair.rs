@@ -130,10 +130,11 @@ fn two_corrections_receive_the_exact_error_and_answer_then_complete_without_part
 }
 
 #[test]
-fn two_automatic_corrections_are_the_limit_even_when_more_task_attempts_are_allowed() {
+fn two_automatic_corrections_are_independent_of_legacy_limits() {
     let rig = Rig::new(true, &["status", "--porcelain"]);
     let mut mission = rig.snapshot().mission;
-    mission.policy.max_attempts_per_task = 10;
+    mission.policy.max_attempts_per_task = 1;
+    mission.policy.max_automatic_starts = 1;
     save(&rig, mission, vec![]);
     let contexts = Arc::new(Mutex::new(vec![]));
     let mut actor = rig.actor(repair_factory(usize::MAX, contexts.clone()));
@@ -214,15 +215,8 @@ fn repair_commit_outage_never_launches_an_uncommitted_attempt() {
 }
 
 #[test]
-fn cancellation_and_changed_limits_or_revision_prevent_automatic_repair() {
-    for reason in [
-        "cancel",
-        "attempts",
-        "starts",
-        "revision",
-        "binding",
-        "missing_exec",
-    ] {
+fn cancellation_changed_revision_or_missing_prerequisites_prevent_automatic_repair() {
+    for reason in ["cancel", "revision", "binding", "missing_exec"] {
         let rig = Rig::new(true, &["status", "--porcelain"]);
         let contexts = Arc::new(Mutex::new(vec![]));
         let mut actor = rig.actor(repair_factory(1, contexts.clone()));
@@ -232,8 +226,6 @@ fn cancellation_and_changed_limits_or_revision_prevent_automatic_repair() {
         let mut entities = vec![];
         match reason {
             "cancel" => control(&rig, "cancel"),
-            "attempts" => mission.policy.max_attempts_per_task = 1,
-            "starts" => mission.policy.max_automatic_starts = 1,
             "revision" => mission.plan_revision += 1,
             "binding" => mission.policy.allowed_binding_ids.clear(),
             "missing_exec" => {

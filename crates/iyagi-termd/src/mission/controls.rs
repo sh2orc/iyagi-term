@@ -207,8 +207,6 @@ impl MissionService {
                 || (new.max_cost_usd_micros.is_some()
                     && (old.max_cost_usd_micros.is_none()
                         || new.max_cost_usd_micros < old.max_cost_usd_micros))
-                || new.active_time_limit_ms.get() <= mission.active_time_ms.get()
-                || new.max_automatic_starts < mission.automatic_start_count
                 || live.iter().any(|r| {
                     r.binding_snapshot
                         .as_ref()
@@ -221,8 +219,6 @@ impl MissionService {
                                 t.role
                                     .is_some_and(|role| !new.allowed_roles.contains(&role))
                                     || t.repair_cycle > new.max_repair_cycles
-                                    || term_core::mission::retry::attempts_spent(t, &snapshot.runs)
-                                        > new.max_attempts_per_task
                                     || t.contract
                                         .verification_ids
                                         .iter()
@@ -257,12 +253,6 @@ impl MissionService {
                 upserts.push(Entity::Task(Box::new(retired)));
             }
         }
-        let expanded = new.max_automatic_starts > old.max_automatic_starts
-            || new.active_time_limit_ms > old.active_time_limit_ms
-            || new.max_repair_cycles > old.max_repair_cycles
-            || new.max_attempts_per_task > old.max_attempts_per_task;
-        let starts_left = mission.automatic_start_count < new.max_automatic_starts
-            && mission.active_time_ms < new.active_time_limit_ms;
         let repairs_left = snapshot
             .tasks
             .iter()
@@ -270,27 +260,11 @@ impl MissionService {
             .max()
             .unwrap_or(0)
             < new.max_repair_cycles;
-        if expanded {
-            // Each decision closes once its own limit is lifted: raising the
-            // start limit must not wait on an unrelated repair cycle count.
-            let lifted = |d: &Decision| {
-                if super::pipeline::is_review_repair_decision(d) {
-                    repairs_left
-                } else if d
-                    .options
-                    .iter()
-                    .any(|o| o.id == super::engine::ADJUST_LIMITS)
-                {
-                    starts_left
-                } else {
-                    starts_left && repairs_left
-                }
-            };
+        if new.max_repair_cycles > old.max_repair_cycles && repairs_left {
             for mut decision in snapshot.decisions.into_iter().filter(|d| {
                 d.kind == DecisionKind::Budget
                     && d.state == DecisionState::Open
-                    && !super::costs::is_cost_decision(d)
-                    && lifted(d)
+                    && super::pipeline::is_review_repair_decision(d)
             }) {
                 decision.state = DecisionState::Obsolete;
                 mission.open_decision_count = mission.open_decision_count.saturating_sub(1);
@@ -304,17 +278,6 @@ impl MissionService {
         });
         for mut task in held {
             let released = match task.blocked_code.as_deref() {
-                Some("attempt_limit") => {
-                    term_core::mission::retry::attempts_spent(&task, &snapshot.runs)
-                        < new.max_attempts_per_task
-                }
-                Some("automatic_start_limit") => {
-                    mission.automatic_start_count < new.max_automatic_starts
-                }
-                Some("run_time_limit") => {
-                    super::engine::spent_ms(&snapshot.runs, &task.id) < new.run_time_limit_ms.get()
-                }
-                Some("active_time_limit") => mission.active_time_ms < new.active_time_limit_ms,
                 Some("binding_missing") => task.binding_id.as_ref().is_some_and(|id| {
                     new.allowed_binding_ids.contains(id)
                         && bindings.iter().any(|b| &b.id == id && b.enabled)

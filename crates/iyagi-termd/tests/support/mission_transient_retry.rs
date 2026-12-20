@@ -205,7 +205,7 @@ fn failed_retry_commit_preserves_the_deadline_and_never_starts_early() {
 }
 
 #[test]
-fn retry_policy_rechecks_attempt_and_automatic_start_budgets() {
+fn proved_unsent_retry_ignores_legacy_attempt_and_start_counters() {
     for task_limit in [true, false] {
         let (rig, time, calls, factory) = setup();
         let mut actor = rig.actor(factory);
@@ -227,12 +227,9 @@ fn retry_policy_rechecks_attempt_and_automatic_start_budgets() {
         )
         .unwrap();
         time.store(deadline, Ordering::SeqCst);
-        rig.tick_until(&mut actor, |s| {
-            s.tasks[0].state == TaskState::Failed
-                && s.decisions.iter().any(|d| d.state == DecisionState::Open)
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(rig.snapshot().runs.len(), 1);
+        waiting(&rig, &mut actor, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(rig.snapshot().runs.len(), 2);
         actor.shutdown();
     }
 }
@@ -277,6 +274,14 @@ fn retry_evidence_rejects_unknown_acknowledged_invalid_and_nontransient_failures
             Some(term_contracts::ids::U64String::new(original + 50_000).unwrap());
     }
     assert_eq!(deadline(&changed), Some(original + 50_000));
+    let mut undated = run.clone();
+    undated.failure_code = Some(MissionErrorCode::ProviderRateLimited);
+    assert_eq!(deadline(&undated), None);
+    changed.attempt = 12;
+    changed.failure_code = Some(MissionErrorCode::ProviderRateLimited);
+    assert_eq!(deadline(&changed), Some(original + 50_000));
+    changed.dispatch_state = RunDispatchState::Acknowledged;
+    assert_eq!(deadline(&changed), None);
     let legacy = serde_json::to_value(&run).unwrap();
     let mut legacy = legacy.as_object().unwrap().clone();
     legacy.remove("retry_evidence");

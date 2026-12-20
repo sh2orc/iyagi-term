@@ -20,8 +20,8 @@
  * 탭 상한일 때는 아래의 대화상자 내 start/재시도 흐름을 유지한다.
  * create 성공/start 실패는 오류와 함께 주 버튼을 `다시 시작`(같은 mission, 새 request_id)으로
  * 바꿔 새 작업이 또 생기지 않게 한다. 시작 실패가 base_changed(또는 repository_changed)면
- * `현재 HEAD로 다시 만들기`: 입력은 그대로 두고 기존 draft를 가능하면 취소한 뒤 저장소를
- * 다시 확인해 새로 만든다. 제출 중 버튼 disabled.
+ * `현재 HEAD로 다시 만들기`는 새 초안의 생성 응답을 받은 뒤 기존 초안을
+ * 가능하면 취소하고 새 작업을 시작한다. 제출 중 버튼 disabled.
  *
  * 후속 작업(계약 E, followUpOf): 이전 작업이 확정 완료면 그 확정 결과 commit을 base로
  * 보이고(`expected_base_oid`) `follow_up_of`를 보낸다 — 저장소 HEAD·커밋하지 않은 변경
@@ -53,7 +53,6 @@ import { MissionGuide } from "./MissionGuide";
 import { QuickSetup, type PrepareRoles } from "./QuickSetup";
 import {
   dollarsToMicros,
-  MAX_ATTEMPTS_PER_TASK,
   missionRoleBindings,
   missionPolicy,
   policyWithReviewMode,
@@ -73,7 +72,7 @@ import { useI18n } from "../../i18n";
 import { MAX_MISSION_TABS, useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionTabAndSync, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, getMissionClientVersion } from "./clientAccess";
 import { microsToDollars } from "./costs";
 import { isTauri } from "../bridge/ipc";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
@@ -117,10 +116,6 @@ function clampMinutes(text: string): number | null {
   const minutes = Number(trimmed);
   if (!Number.isFinite(minutes) || minutes < 1) return null;
   return Math.min(MAX_TIME_LIMIT_MINUTES, minutes);
-}
-
-function clampAttempts(value: number): number {
-  return Math.min(MAX_ATTEMPTS_PER_TASK, Math.max(1, Math.trunc(value) || 1));
 }
 
 /** 비운 상한은 null, 금액 형식이 잘못된 경우는 undefined. */
@@ -182,6 +177,7 @@ function retryDraft(mission: Mission, goal: string): MissionCreateDraft {
     unknownCost: policy.unknown_cost,
     allowNetwork: policy.allow_network,
     autoPlan: policy.allow_automatic_plan_apply,
+    fullAccess: policy.full_access === true,
     createdMission: null,
   };
 }
@@ -192,6 +188,8 @@ export interface MissionCreateProps {
   initialRepositoryPath?: string | null;
   /** 목표 입력의 초기값(후속 작업 초안·같은 목표로 새 작업). */
   initialGoal?: string | null;
+  /** 같은 초안으로 다시 들어온 요청을 구분한다. */
+  openRequest?: object;
   initialGroupId?: string;
   initialTemplateId?: string;
   /** 이 작업의 확정 결과 위에서 시작하는 후속 작업(계약 E). */
@@ -218,9 +216,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     ?? (retrySource ? retryDraft(retrySource, props.initialGoal ?? "") : null));
   const groupStore = useMissionGroups();
   const [groupId, setGroupId] = useState(props.initialGroupId ?? restoredDraft?.groupId ?? "");
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // 같은 그룹에서 다시 열어도 그 사이에 바꾼 선택보다 이번 요청을 우선한다.
+    // 그룹 미지정은 기존 선택 유지, 빈 문자열은 저장소별 자동 분류다.
     if (props.initialGroupId !== undefined) setGroupId(props.initialGroupId);
-  }, [props.initialGroupId]);
+  }, [props.openRequest, props.initialGroupId]);
   const activeGroup = groupStore.groups.some(group => group.id === groupId) ? groupId : "";
   const [repositoryPath, setRepositoryPath] = useState(restoredDraft?.repositoryPath ?? initialRepositoryPath);
   const [repository, setRepository] = useState<RepositoryInspectResult | null>(null);
@@ -274,6 +274,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   /** 리뷰 포함(true)/생략(false). null이면 고른 팀을 따른다. */
   const [reviewChoice, setReviewChoice] = useState<boolean | null>(restoredDraft?.reviewChoice ?? null);
   const submitReasonId = useId();
+  const groupWarningId = useId();
   const focusEmptyStep = useRef<() => void>(null);
   const focusInstruction = useRef<() => void>(null);
   const bindingWarningId = useId();
@@ -301,23 +302,31 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   });
   const requirementErrorIds = useMemo(() => {
     const encoder = new TextEncoder();
-    return requirements.map(item => encoder.encode(item.text.trim()).length > MAX_REQUIREMENT_BYTES
-      ? `${requirementErrorId}-${item.key}` : undefined);
+    return requirements.map(item => {
+      const text = item.text.trim();
+      const invalid = (!text && !!item.verificationId) || encoder.encode(text).length > MAX_REQUIREMENT_BYTES;
+      return invalid ? `${requirementErrorId}-${item.key}` : undefined;
+    });
   }, [requirements, requirementErrorId]);
   const [maxParallel, setMaxParallel] = useState(restoredDraft?.maxParallel ?? 4);
-  const [maxAttempts, setMaxAttempts] = useState(() => clampAttempts(restoredDraft?.maxAttempts ?? 2));
+  // Keep the legacy field for compatible saved drafts and daemon RPCs.
+  const maxAttempts = restoredDraft?.maxAttempts ?? 2;
   // 지우고 다시 입력하는 동안에만 최소값 1을 입력칸에 채우지 않는다.
-  const [emptyCount, setEmptyCount] = useState<"parallel" | "attempts" | null>(null);
+  const [emptyCount, setEmptyCount] = useState<"parallel" | null>(null);
   const [timeLimitMs, setTimeLimitMs] = useState(restoredDraft?.timeLimitMs ?? DEFAULT_TIME_LIMIT_MS);
-  /** 분 입력의 편집 중 문자열 — 지우고 다시 쓰는 동안 값을 강제로 되돌리지 않는다. */
-  const [timeLimitText, setTimeLimitText] = useState(restoredDraft?.timeLimitText ?? String(DEFAULT_TIME_LIMIT_MS / MINUTE_MS));
+  // 편집 중 새로고침해도 요약과 제출에 쓰는 마지막 유효한 값으로 복원한다.
+  const [timeLimitText, setTimeLimitText] = useState(() => String(timeLimitMs / MINUTE_MS));
   const [costCap, setCostCap] = useState(restoredDraft?.costCap ?? "");
   const cost = parseCostCap(costCap);
   const costInput = useRef<HTMLInputElement>(null);
   const costErrorId = useId();
   const [unknownCost, setUnknownCost] = useState<"block" | "allow_with_notice" | null>(restoredDraft?.unknownCost ?? null);
   const [allowNetwork, setAllowNetwork] = useState(restoredDraft?.allowNetwork ?? false);
-  const [autoPlan, setAutoPlan] = useState(restoredDraft?.autoPlan ?? true);
+  // Never infer delegation for a saved draft or a retry of an older mission.
+  const [mode, setMode] = useState<"full" | "auto" | "confirm">(() =>
+    !restoredDraft ? "full" : !restoredDraft.autoPlan ? "confirm" : restoredDraft.fullAccess ? "full" : "auto");
+  const autoPlan = mode !== "confirm";
+  const fullAccess = mode === "full";
   const [creating, setCreating] = useState(false);
   const [savingTeam, setSavingTeam] = useState(false);
   const submitting = creating || savingTeam;
@@ -340,6 +349,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     return reason ? missionError(t, { details: { reason_code: reason } }) : null;
   });
   const submitError = useRef<HTMLDivElement>(null);
+  const startNotice = useRef<HTMLDivElement>(null);
   const submitActions = useRef<HTMLDivElement>(null);
   const focusInvalidVerification = useRef(false);
   useEffect(() => {
@@ -350,16 +360,19 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     }
   }, [submitting, commands]);
   useEffect(() => {
+    // 설정에서 돌아와 초점이 비면 터미널로 이동하기 전에 작성 화면의 안내에서 이어간다.
+    const { modal, renamingTabId } = useWorkbenchStore.getState();
+    if (workbenchPage !== "terminal" || modal || renamingTabId !== null) return;
     // 요청 중 사용자가 다른 곳으로 이동했다면 초점을 빼앗지 않는다.
     if (baseChanged && !submitting &&
         (document.activeElement === submitActions.current || document.activeElement === document.body)) {
       inspectButton.current?.focus();
     }
-    if ((startError || (validationError && !validationError.field)) &&
+    if (!submitting && !validationError?.field && (startError || validationError) &&
         (document.activeElement === submitActions.current || document.activeElement === document.body)) {
-      submitError.current?.focus();
+      (validationError ? submitError : startNotice).current?.focus();
     }
-  }, [validationError, startError, baseChanged, submitting]);
+  }, [validationError, startError, baseChanged, submitting, workbenchPage]);
   useEffect(() => {
     if (validationError?.field !== "goal") return;
     if (goalError) goalInput.current?.focus();
@@ -382,7 +395,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const createdRef = useRef<CreatedMissionDraft | null>(restoredDraft?.createdMission ?? null);
   const syncMission = useMissionStore((s) => s.syncMission);
 
-  const saveDraft = (created: CreatedMissionDraft | null = createdMission) => {
+  const saveDraft = (created: CreatedMissionDraft | null = createdMission, pending = pendingCreate) => {
     const draft: MissionCreateDraft = {
       repositoryPath,
       locationOpen,
@@ -404,9 +417,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       unknownCost,
       allowNetwork,
       autoPlan,
-      groupId: activeGroup || undefined,
+      fullAccess,
+      // 그룹 목록을 잠시 읽지 못해도 사용자가 고른 그룹은 초안에 남긴다.
+      groupId: groupId || undefined,
       createdMission: created,
-      pendingCreate: created ? null : pendingCreate,
+      // 다시 만들기의 응답을 기다릴 때는 원본 초안과 재전송할 요청이 함께 필요하다.
+      pendingCreate: pending,
     };
     useMissionCreateDraftStore.getState().save(draftKey, draftOwner, draft);
   };
@@ -433,7 +449,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     unknownCost,
     allowNetwork,
     autoPlan,
-    activeGroup,
+    fullAccess,
+    groupId,
     createdMission,
     pendingCreate,
   ]);
@@ -441,7 +458,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const rememberCreated = (value: CreatedMissionDraft | null) => {
     createdRef.current = value;
     setCreatedMission(value);
-    saveDraft(value);
+    saveDraft(value, null);
   };
 
   const handleStartFailure = (mission: CreatedMissionDraft, cause: unknown) => {
@@ -735,12 +752,19 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     }
   };
 
+  const showCreatedNotice = (mission: CreatedMissionDraft, notice: string) => {
+    useWorkbenchStore.getState().setToast(
+      mission.groupNoticeKey ? notice + " · " + t(mission.groupNoticeKey) : notice,
+    );
+  };
+
   /** 시작까지 마친 작업의 탭을 열고 대화상자를 닫는다. */
-  const finishStarted = (mission: { id: string; title: string }, groupFailed = false) => {
+  const finishStarted = (mission: CreatedMissionDraft) => {
     rememberCreated(null);
     useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
     const openMissionTab = useWorkbenchStore.getState().openMissionTab;
-    const tabId = openMissionTab(mission.id, mission.title);
+    // 자기 제출은 작성 패널을 여기서 닫지 않는다 — 패널이 성공을 확인하고 스스로 닫는다.
+    const tabId = openMissionTab(mission.id, mission.title, { fromCreate: true });
     if (tabId !== null) {
       useMissionUiStore.getState().chooseRightPane(mission.id, "board");
       void syncMission(mission.id);
@@ -750,15 +774,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     // 탭 상한으로 못 열었으면 상한 안내를 "만들었습니다"로 덮지 않는다 — 생성됨과 목록에서 여는 길을 한 토스트로.
     const notice = tabId !== null ? t("missions.create.created")
       : t("missions.create.createdTabLimit", { count: MAX_MISSION_TABS });
-    useWorkbenchStore.getState().setToast(groupFailed ? notice + " · " + t("missions.groups.attachFailed") : notice);
+    showCreatedNotice(mission, notice);
     closeAfterSubmit.current();
   };
 
-  const submit = async () => {
-    // 버튼이 비활성화되기 전 연속 클릭과 이미 생성된 작업의 중복 제출을 막는다.
-    if (createInFlight.current || createdRef.current) return;
+  const submit = async (replacing: CreatedMissionDraft | null = null) => {
+    // 다시 만들기는 사용자가 보고 있던 초안이 여전히 같은 경우에만 허용한다.
+    if (createInFlight.current || createdRef.current !== replacing) return;
     setValidationError(null);
-    setStartError(null);
     if (goalProblem) {
       setValidationError({ field: "goal" });
       return;
@@ -779,31 +802,33 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       }
       return;
     }
+    if (cost === undefined) {
+      setValidationError({ ...inputError(t("missions.create.costInvalid")), field: "costCap" });
+      return;
+    }
     const client = getMissionClient();
-    if (!client) {
-      setValidationError(inputError(t("missions.sync.noClient")));
+    const clientVersion = getMissionClientVersion();
+    const prepare = directTeam ? prepareRoles.current : null;
+    const teamMissing = showQuickSetup ? !prepare : !selectedTemplate || !bindingReady || missingRoles.length > 0;
+    if (!client || teamMissing || followUp.kind === "loading") {
+      const message = !client ? t("missions.sync.noClient")
+        : teamMissing ? t("missions.create.teamRequired") : t("missions.create.submitReason.followUpChecking");
+      if (replacing) setStartError(current => current && { ...current, message });
+      else setValidationError(inputError(message));
       return;
     }
     createInFlight.current = true;
     // 제출 버튼이 비활성화되기 전에 같은 줄에 초점을 유지한다.
-    if (submitActions.current?.contains(document.activeElement) || document.activeElement === goalInput.current) {
+    if (submitActions.current?.contains(document.activeElement) || document.activeElement === goalInput.current ||
+        startNotice.current?.contains(document.activeElement)) {
       submitActions.current?.focus();
     }
     setCreating(true);
     try {
-      const prepare = directTeam ? prepareRoles.current : null;
-      if (showQuickSetup ? !prepare : !selectedTemplate || !bindingReady || missingRoles.length) {
-        throw new CreateInputError(t("missions.create.teamRequired"));
-      }
-      if (followUp.kind === "loading") throw new CreateInputError(t("missions.create.submitReason.followUpChecking"));
       // 제출이 저장소를 직접 다시 확인한다 — 앞서 떠 있던 확인(입력을 벗어날 때 등)의 진행·오류 표시는 버린다.
       checkSeq.current += 1;
       setCheckingRepository(false);
       setRepositoryError(null);
-      if (cost === undefined) {
-        setValidationError({ ...inputError(t("missions.create.costInvalid")), field: "costCap" });
-        return;
-      }
       const inspected = await inspectRepository();
       const followUpBase = followUp.kind === "base" && sameRepository(followUp, inspected.info) ? followUp : null;
       // 후속 작업은 이전 결과 commit에서 시작한다 — 저장소 checkout의 변경 여부는 데몬이 판단한다.
@@ -811,10 +836,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       // 확인란을 껐으면 예전처럼 막는다. 켜져 있으면(기본값) 비공개 base 스냅샷으로 포함해 시작한다.
       if (dirtyBase && !includeUncommitted) throw new CreateInputError(t("missions.create.repoDirty"));
       const canVerify = inspected.info.verification_supported !== false;
-      // 재시도에서는 조건 문구만 지워도 선택된 검증 명령을 해제한 것으로 간주하지 않는다.
       const unavailable = (id: string) => !canVerify || !inspected.commands.some(command => command.id === id);
-      if (requirements.some(item => (retrySource || item.text.trim()) &&
-          item.verificationId && item.verificationId.split(",").some(unavailable))) {
+      if (requirements.some(item => item.verificationId && item.verificationId.split(",").some(unavailable))) {
         const section = requirementsSection.current;
         if (section) {
           focusInvalidVerification.current = true;
@@ -889,6 +912,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             max_cost_usd_micros: cost,
             unknown_cost: unknownCost ?? templatePolicy?.unknown_cost ?? "block",
             allow_network: allowNetwork,
+            full_access: fullAccess,
             allow_automatic_plan_apply: autoPlan,
             allow_recovery_of_unsent: templatePolicy?.allow_recovery_of_unsent ?? false,
             allowed_binding_ids: templatePolicy?.allowed_binding_ids ?? [],
@@ -921,6 +945,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         goal_ref: await uploadTextArtifact(client, executionGoal),
         requirements: requirementList.map(item => ({ ...item, id: newRequestId() })),
       };
+      const connectionError = () => inputError(t(getMissionClient() ? "missions.error.stale" : "missions.sync.noClient"));
+      if (replacing && getMissionClientVersion() !== clientVersion) {
+        setValidationError(connectionError());
+        return;
+      }
       setPendingCreate({ client, key, params });
       const created = await client.missionCreate(params).catch(cause => {
         const error = missionError(t, cause);
@@ -942,19 +971,48 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         return null;
       });
       if (created === null) return;
+      // 이전 연결의 응답으로 원본을 취소하거나 새 작업을 시작하지 않는다.
+      if (replacing && getMissionClientVersion() !== clientVersion) {
+        setValidationError(connectionError());
+        return;
+      }
       setPendingCreate(null);
       // create 성공 → start. start 실패는 재시도 가능 상태로 남긴다(05 §3).
-      const mission = { id: created.mission_id, revision: created.revision, title };
+      const mission: CreatedMissionDraft = { id: created.mission_id, revision: created.revision, title };
+      // 시작 재시도에서는 이후의 그룹 편집을 덮어쓰지 않고 생성 시점의 결과만 알린다.
+      if (activeGroup) {
+        const result = groupStore.attach(activeGroup, mission.id);
+        if (result === "assignedElsewhere") mission.groupNoticeKey = "missions.groups.keptAssignment";
+        else if (result === "failed") mission.groupNoticeKey = "missions.groups.attachFailed";
+      }
       rememberCreated(mission);
-      const groupFailed = !!activeGroup && !groupStore.attach(activeGroup, mission.id);
-      const tabId = useWorkbenchStore.getState().openMissionTab(mission.id, mission.title);
+      if (replacing) {
+        // 생성 실패와 응답 유실 시에는 원본을 유지한다. 여기부터는 새 초안으로 시작을 재시도한다.
+        setStartError(null);
+        try {
+          await client.missionControl({
+            request_id: newRequestId(),
+            mission_id: replacing.id,
+            expected_revision: replacing.revision,
+            action: "cancel",
+          });
+        } catch {
+          // 취소하지 못한 원본은 목록에 남긴다.
+        }
+        if (getMissionClientVersion() !== clientVersion) {
+          setStartError(connectionError());
+          return;
+        }
+      }
+      // 자기 제출은 작성 패널을 여기서 닫지 않는다 — 패널이 성공을 확인하고 스스로 닫는다.
+      const tabId = useWorkbenchStore.getState().openMissionTab(mission.id, mission.title, { fromCreate: true });
       if (tabId !== null) {
         useMissionUiStore.getState().patchUi(mission.id, { startRequested: true, rightPane: "board" });
         void syncMission(mission.id);
         rememberCreated(null);
         useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
         const notice = `${t("missions.create.created")} · ${mission.title}`;
-        useWorkbenchStore.getState().setToast(groupFailed ? notice + " · " + t("missions.groups.attachFailed") : notice);
+        showCreatedNotice(mission, notice);
         closeAfterSubmit.current();
         return;
       }
@@ -970,11 +1028,11 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         handleStartFailure(mission, cause);
         return;
       }
-      finishStarted(mission, groupFailed);
+      finishStarted(mission);
     } catch (cause) {
       const error = describeError(t, cause);
       if (error.reasonCode === "base_changed") {
-        // mission.create가 거절된 단계라 취소하거나 다시 만들 초안이 없다.
+        // 생성 단계에서 거절됐으므로 다시 만들던 원본도 그대로 유지한다.
         setRepository(null);
         setLocationOpen(true);
         setRepositoryError({ ...error, message: t("missions.create.baseChanged", { action: t("missions.create.inspect") }) });
@@ -1019,61 +1077,32 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     }
   };
 
-  /**
-   * 기준 커밋(또는 저장소 등록)이 바뀌어 시작할 수 없는 작업 — 입력은 그대로 두고, 기존 draft는
-   * 가능하면 취소한 뒤 저장소를 다시 확인해 새로 만든다. 취소가 실패해도 draft는 목록에 남을 뿐이다.
-   */
-  const recreateFromHead = async () => {
-    const previous = createdRef.current;
-    if (!previous || createInFlight.current) return;
-    const client = getMissionClient();
-    if (!client) {
-      // 재연결 뒤 같은 초안을 취소할 수 있도록 재생성 사유와 작업 ID를 유지한다.
-      setStartError(current => current && { ...current, message: t("missions.sync.noClient") });
-      return;
-    }
-    createInFlight.current = true;
-    setCreating(true);
-    try {
-      await client.missionControl({
-        request_id: newRequestId(),
-        mission_id: previous.id,
-        expected_revision: previous.revision,
-        action: "cancel",
-      });
-    } catch {
-      // 취소하지 못한 draft는 시작되지 않은 채 목록에 남는다.
-    }
-    rememberCreated(null);
-    setStartError(null);
-    // submit이 입력 검증에서 멈춰도 버튼이 잠긴 채 남지 않게 — 곧바로 submit이 다시 잠근다.
-    createInFlight.current = false;
-    setCreating(false);
-    await submit();
+  // 버튼이 비활성화되기 전에도 진행 중인 요청의 초안을 닫거나 설정으로 넘기지 않는다.
+  const closeIfIdle = () => {
+    if (!createInFlight.current) props.onClose();
   };
-
-  const confirmNavigation = () =>
-    isTauri() || !hasUnsavedDraftInput(draftKey) || window.confirm(t("missions.create.leaveWarning"));
+  const confirmNavigation = () => !createInFlight.current &&
+    (isTauri() || !hasUnsavedDraftInput(draftKey) || window.confirm(t("missions.create.leaveWarning")));
 
   const openSettings = () => {
     if (!confirmNavigation()) return;
     const draft = createdRef.current;
     const workbench = useWorkbenchStore.getState();
-    if (draft) {
+    // 다시 만들 때 수정한 입력과 미확인 생성 요청은 원본 탭에 없으므로 작성 화면에 유지한다.
+    if (draft && !draft.recreateReason) {
       useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
       props.onClose();
-      // 설정으로 이동하면 시작 재시도 화면이 사라지므로 만든 작업을 탭에 열어 둔다.
+      // 같은 작업을 다시 시작할 수 있는 경우에는 탭에서 이어간다.
       const tabId = workbench.openMissionTab(draft.id, draft.title);
       if (tabId !== null) void syncMission(draft.id);
       workbench.openSettings("missions");
-      useWorkbenchStore
-        .getState()
-        .setToast(tabId !== null ? t("missions.create.draftKeptTab") : t("missions.create.draftKeptList", { count: MAX_MISSION_TABS }));
+      showCreatedNotice(draft, tabId !== null ? t("missions.create.draftKeptTab")
+        : t("missions.create.draftKeptList", { count: MAX_MISSION_TABS }));
       return;
     }
     workbench.openSettings("missions");
   };
-  const onErrorAction = (action: MissionErrorAction) => {
+  const onErrorAction = submitting ? undefined : (action: MissionErrorAction) => {
     if (action === "open_settings" || action === "change_model") openSettings();
   };
 
@@ -1089,17 +1118,17 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       : t("missions.create.costCapSummary", { cap: costCap.trim().replace(/^\$\s*/, "") });
   const runSettingsSummary = t("missions.create.runSettingsSummary", {
     parallel: maxParallel,
-    attempts: maxAttempts,
     minutes: Number((timeLimitMs / MINUTE_MS).toFixed(3)),
     cost: costSummary,
   });
   const startPending = createdMission !== null;
+  const groupFallbackId = !startPending && !submitting && groupId && !activeGroup ? groupWarningId : undefined;
   const recreateNeeded = startError !== null && startError.reasonCode !== null && RECREATE_REASONS.has(startError.reasonCode);
   // 스크롤한 상태에서도 제출을 막는 이유를 버튼 옆에서 확인할 수 있다.
   let submitReason: string | null = null;
   let needsTeamSelection = false;
-  if (startPending) {
-    if (!submitting && !recreateNeeded) submitReason = t("missions.create.submitReason.created");
+  if (startPending && !recreateNeeded) {
+    if (!submitting) submitReason = t("missions.create.submitReason.created");
   } else if (!submitting) {
     if (directTeam) {
       if (followUp.kind === "loading") submitReason = t("missions.create.submitReason.followUpChecking");
@@ -1219,12 +1248,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         }
         if (event.key !== "Escape") return;
         event.preventDefault();
-        if (!submitting) props.onClose();
+        closeIfIdle();
       }}
     >
       <header className="mission-create-heading">
         <h2>{t("missions.create.title")}</h2>
-        <button ref={closeButton} type="button" className="icon-button" disabled={submitting} onClick={props.onClose} aria-label={t("missions.common.close")}>×</button>
+        <button ref={closeButton} type="button" className="icon-button" disabled={submitting} onClick={closeIfIdle} aria-label={t("missions.common.close")}>×</button>
       </header>
       <p className="muted mission-create-subtitle" data-testid="create-subtitle">{t("missions.create.subtitle")}</p>
 
@@ -1314,14 +1343,14 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         configureParallel={count => {
           setMaxParallel(count);
           setEmptyCount(current => current === "parallel" ? null : current);
-          setAutoPlan(false);
+          setMode("confirm");
           setUndo(null);
           setValidationError(null);
         }}
         setup={() => { if (confirmNavigation()) useWorkbenchStore.getState().openAutomation(); }}
       />}
 
-      {!startPending && <MissionGroupPicker store={groupStore} value={activeGroup}
+      {!startPending && <MissionGroupPicker store={groupStore} value={groupId} fallbackId={groupFallbackId}
         change={setGroupId} disabled={submitting} onOpen={mission => {
           if (openMissionTabAndSync(mission.id, mission.title) === null) return;
           useMissionUiStore.getState().patchUi(mission.id, {
@@ -1333,21 +1362,21 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       <fieldset className="mission-plan-choice" disabled={submitting || startPending} aria-describedby={planHintId}>
         <legend>{t("missions.create.planMode")}</legend>
         <div>
-          {[true, false].map(automatic => (
-            <label key={String(automatic)}>
+          {(["full", "auto", "confirm"] as const).map(option => (
+            <label key={option}>
               <input
                 type="radio"
                 name={planGroupName}
-                checked={autoPlan === automatic}
-                onChange={() => setAutoPlan(automatic)}
-                data-testid={automatic ? "create-plan-auto" : "create-plan-confirm"}
+                checked={mode === option}
+                onChange={() => setMode(option)}
+                data-testid={`create-plan-${option}`}
               />
-              {t(automatic ? "missions.create.autoPlan" : "missions.create.confirmPlan")}
+              {t(option === "full" ? "missions.create.fullAccess" : option === "auto" ? "missions.create.autoPlan" : "missions.create.confirmPlan")}
             </label>
           ))}
         </div>
         <p className="muted" id={planHintId}>
-          {t(autoPlan ? "missions.create.autoPlanHint" : "missions.create.confirmPlanHint")}
+          {t(fullAccess ? "missions.create.fullAccessHint" : autoPlan ? "missions.create.autoPlanHint" : "missions.create.confirmPlanHint")}
         </p>
       </fieldset>
 
@@ -1465,6 +1494,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           <MissionErrorNotice
             error={withSupportedActions(repositoryError, ["retry", ...DIALOG_ACTIONS])}
             onRetry={() => void checkRepository()}
+            retryDisabled={submitting}
             onAction={onErrorAction}
           />
         </div>
@@ -1531,6 +1561,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
               className="link"
               aria-label={`${t("missions.create.openSettings")} · ${roleLabel(t, role)}`}
               aria-describedby={`${bindingWarningId}-${role}`}
+              disabled={submitting}
               onClick={openSettings}
             >
               {t("missions.create.openSettings")}
@@ -1560,7 +1591,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         )}
         <details className="mission-create-team-help">
           <summary>{t("missions.create.teamOptions")}</summary>
-          <button type="button" className="link" onClick={openSettings}>{t("missions.settings.manage")}</button>
+          <button type="button" className="link" disabled={submitting} onClick={openSettings}>{t("missions.settings.manage")}</button>
 
         {teamWithoutIntegrator ? (
           <p className="muted mission-create-no-integrator" data-testid="create-no-integrator">
@@ -1598,10 +1629,10 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             className="mission-create-quick-setup" data-testid="create-quick-setup">
             {templates?.length === 0 && <p className="muted">{t("missions.start.setup")}</p>}
             <QuickSetup client={quickSetupClient} compact onTeamCreated={onTeamCreated} onOpenCodeSetup={openSettings}
-              missionTeam={{ template: selectedTemplate, requireReview, disabled: submitting || startPending,
+              missionTeam={{ template: selectedTemplate, requireReview, disabled: submitting || (startPending && !recreateNeeded),
                 autoAssign: autoPlan && templates?.length === 0 && !retrySource,
-                prepare: prepareRoles, onReady: setRolesReady, onHint: setRoleHint, onSave: saveRoleTeam, saving: savingTeam }}
-              onOpenSettings={openSettings} />
+                prepare: prepareRoles, onReady: setRolesReady, onHint: setRoleHint, onSave: startPending ? undefined : saveRoleTeam, saving: savingTeam }}
+              onOpenSettings={submitting ? undefined : openSettings} />
           </div>
         ) : null}
       </div>
@@ -1617,7 +1648,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         <div className="mission-create-field">
           {requirementErrorIds.map((id, index) => id && (
             <p key={id} id={id} className="mission-create-warning" role="alert">
-              {t("missions.create.requirementTooLong", { index: index + 1, limit: MAX_REQUIREMENT_BYTES.toLocaleString() })}
+              {requirements[index].text.trim()
+                ? t("missions.create.requirementTooLong", { index: index + 1, limit: MAX_REQUIREMENT_BYTES.toLocaleString() })
+                : t("missions.create.requirementForVerification", { index: index + 1 })}
             </p>
           ))}
           {unavailableVerifications.size > 0 ? (
@@ -1785,21 +1818,6 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             />
           </label>
           <label>
-            <span>{t("missions.create.attempts")}</span>
-            <input
-              type="number"
-              min={1}
-              max={MAX_ATTEMPTS_PER_TASK}
-              value={emptyCount === "attempts" ? "" : maxAttempts}
-              disabled={submitting}
-              onChange={(e) => {
-                setEmptyCount(e.target.value === "" ? "attempts" : null);
-                setMaxAttempts(clampAttempts(Number(e.target.value)));
-              }}
-              onBlur={() => setEmptyCount(null)}
-            />
-          </label>
-          <label>
             <span>{t("missions.create.timeLimitMinutes")}</span>
             <input
               type="number"
@@ -1877,15 +1895,25 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           <MissionErrorNotice error={withSupportedActions(notice, DIALOG_ACTIONS)} onAction={onErrorAction} />
         </div>
       ) : null}
+      {createdMission?.groupNoticeKey && (
+        <p id={groupWarningId} className="mission-create-notice" data-testid="create-group-warning" role="status">
+          {t(createdMission.groupNoticeKey)}
+        </p>
+      )}
       {startError ? (
-        <div className="mission-create-notice mission-create-start-error" data-testid="start-error" ref={submitError} tabIndex={-1}>
+        <div className="mission-create-notice mission-create-start-error" data-testid="start-error" ref={startNotice} tabIndex={-1}>
           <MissionErrorNotice
             heading={t("missions.create.startFailedLead")}
             error={withSupportedActions(startError, DIALOG_ACTIONS)}
             onAction={onErrorAction}
           />
           {recreateNeeded ? (
-            <button type="button" disabled={submitting} onClick={() => void recreateFromHead()} data-testid="create-recreate-head">
+            <button type="button" disabled={submitting} data-testid="create-recreate-head"
+              onClick={event => {
+                if (event.detail > 1) return;
+                void submit(createdMission);
+              }}
+            >
               {t(startError.reasonCode === "repository_changed" ? "missions.create.recreateRepository" : "missions.create.recreateHead")}
             </button>
           ) : null}
@@ -1905,7 +1933,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           type="button"
           className="primary"
           disabled={primaryDisabled}
-          aria-describedby={[submitReason && submitReasonId, !startPending && bindingErrorIds].filter(Boolean).join(" ") || undefined}
+          aria-describedby={[submitReason && submitReasonId, groupFallbackId, createdMission?.groupNoticeKey && groupWarningId,
+            !startPending && bindingErrorIds].filter(Boolean).join(" ") || undefined}
           onClick={event => {
             // 빠른 실패로 버튼이 다시 활성화돼도 같은 더블클릭으로 재시도하지 않는다.
             if (event.detail > 1) return;
@@ -1916,7 +1945,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
           {progressLabel ?? t(startPending ? "missions.create.retryStart" : submitLabelKey)}
           {!progressLabel && !startPending && submissionError?.action === "retry" && ` · ${t("missions.error.action.retry")}`}
         </button>
-        <button ref={cancelButton} type="button" disabled={submitting} onClick={props.onClose}>
+        <button ref={cancelButton} type="button" disabled={submitting} onClick={closeIfIdle}>
           {t("missions.common.cancel")}
         </button>
       </div>

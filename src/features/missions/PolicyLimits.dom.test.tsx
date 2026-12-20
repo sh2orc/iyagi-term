@@ -1,5 +1,5 @@
 /**
- * PolicyLimitsEditor: 현재 사용량/한도 표시, policy_ceiling clamp, 분/시간 입력,
+ * PolicyLimitsEditor: 현재 사용량/한도 표시, policy_ceiling clamp, 작업 권한,
  * 건드린 필드만 최신 정책 위에 저장, REVISION_CONFLICT 재동기화.
  */
 
@@ -42,11 +42,11 @@ it("다른 미션으로 이동하고 뒤로 가면 편집한 한도만 복원하
     act(() => useWorkbenchStore.getState().setActiveTab(second.id));
     expect(field("parallel").value).toBe(String(second.policy.max_parallel_runs));
     expect.soft(warns()).toBe(true);
-    act(() => seedStore({ missions: [{ ...first, policy: { ...first.policy, max_automatic_starts: 17 } }] }));
+    act(() => seedStore({ missions: [{ ...first, policy: { ...first.policy, max_repair_cycles: 7 } }] }));
     await act(async () => history.back());
     expect(useWorkbenchStore.getState().activeTabId).toBe(first.id);
     expect(field("parallel").value).toBe("6");
-    expect(field("starts").value).toBe("17");
+    expect(field("repair").value).toBe("7");
     expect(update).not.toHaveBeenCalled();
     click(field("save"));
     await flushAsync();
@@ -62,6 +62,28 @@ it("다른 미션으로 이동하고 뒤로 가면 편집한 한도만 복원하
 
 const result = (missionId: string) => ({ mission_id: missionId, revision: "6", event_seq: "6", entity_ids: [] });
 
+it("이전 작업의 권한은 직접 FULL ACCESS를 켜고 저장해야 변경된다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission({ revision: "5" });
+  mission.policy.allow_automatic_plan_apply = false;
+  seedStore({ missions: [mission] });
+  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
+  const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
+  try {
+    const option = ui.container.querySelector<HTMLInputElement>("[data-testid=limits-full-access]")!;
+    expect(option.checked).toBe(false);
+    click(option);
+    expect(update).not.toHaveBeenCalled();
+    click(ui.container.querySelector("[data-testid=limits-save]")!);
+    await flushAsync();
+    expect(update.mock.calls[0][0].policy).toEqual({
+      ...mission.policy, full_access: true, allow_automatic_plan_apply: true,
+    });
+  } finally {
+    ui.unmount();
+  }
+});
+
 it("현재 사용량과 한도, 최대값을 보여 주고 실행 중/일시정지가 아니면 저장할 수 없다", () => {
   installMockClient();
   const mission = fakeMission({ active_time_ms: "5400000", automatic_start_count: 3 });
@@ -72,10 +94,9 @@ it("현재 사용량과 한도, 최대값을 보여 주고 실행 중/일시정�
   seedStore({ missions: [mission], tasks: [task], runs: [run] });
   let ui = renderUi(<PolicyLimitsEditor mission={mission} />);
   const text = (field: string) => ui.container.querySelector(`[data-testid=limits-row-${field}]`)?.textContent ?? "";
-  expect(text("active")).toContain(t("missions.limits.usage", { used: "1:30:00", limit: "2:00:00" }));
-  expect(text("active")).toContain(t("missions.limits.max", { max: "24:00:00" }));
-  expect(text("starts")).toContain(t("missions.limits.usage", { used: 3, limit: 10 }));
-  expect(text("attempts")).toContain(t("missions.limits.usage", { used: 2, limit: mission.policy.max_attempts_per_task }));
+  for (const id of ["active", "starts", "attempts"]) {
+    expect(ui.container.querySelector(`[data-testid=limits-row-${id}]`)).toBeNull();
+  }
   expect(text("repair")).toContain(t("missions.limits.usage", { used: 1, limit: mission.policy.max_repair_cycles }));
   expect(text("parallel")).toContain(t("missions.limits.usageParallel", { used: 1, limit: mission.policy.max_parallel_runs }));
   expect(text("parallel")).toContain(t("missions.limits.max", { max: 8 }));
@@ -90,19 +111,15 @@ it("현재 사용량과 한도, 최대값을 보여 주고 실행 중/일시정�
   ui.unmount();
 });
 
-it("입력을 policy_ceiling으로 맞추고 분 단위 시간을 ms로 바꿔 건드린 필드만 저장한다", async () => {
+it("입력을 policy_ceiling으로 맞추고 건드린 필드만 저장한다", async () => {
   const client = installMockClient();
   const mission = fakeMission();
-  mission.policy.active_time_limit_ms = "5400000"; // 90분 → 분 단위로 시작
+  mission.policy.active_time_limit_ms = "5400000";
   seedStore({ missions: [mission] });
   const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
   const ui = renderUi(<PolicyLimitsEditor mission={mission} onClose={() => undefined} />);
   const field = <T extends HTMLElement>(id: string) => ui.container.querySelector<T>(`[data-testid=limits-${id}]`)!;
-  expect(field<HTMLSelectElement>("active-unit").value).toBe("minutes");
-  expect(field<HTMLInputElement>("active").value).toBe("90");
-  setValue(field<HTMLInputElement>("active"), "120");
   setValue(field<HTMLInputElement>("parallel"), "99");
-  setValue(field<HTMLInputElement>("attempts"), "0");
   setValue(field<HTMLInputElement>("cost"), "2.5");
   // 저장 전 다른 곳에서 수정 사이클과 revision이 바뀌었다.
   act(() => useMissionStore.setState((s) => ({ missions: { ...s.missions,
@@ -113,16 +130,15 @@ it("입력을 policy_ceiling으로 맞추고 분 단위 시간을 ms로 바꿔 �
   const params = update.mock.calls[0][0];
   expect(params.expected_revision).toBe("9");
   expect(params.policy).toMatchObject({
-    active_time_limit_ms: "7200000",
+    active_time_limit_ms: mission.policy.active_time_limit_ms,
     max_parallel_runs: 8,
-    max_attempts_per_task: 1,
+    max_attempts_per_task: mission.policy.max_attempts_per_task,
     max_cost_usd_micros: "2500000",
     max_repair_cycles: 5,
     max_automatic_starts: mission.policy.max_automatic_starts,
     unknown_cost: mission.policy.unknown_cost,
   });
   expect(field<HTMLInputElement>("parallel").value).toBe("8");
-  expect(field<HTMLInputElement>("attempts").value).toBe("1");
   expect(field<HTMLInputElement>("repair").value).toBe("5");
   expect(field("row-repair").textContent).toContain(t("missions.limits.usage", { used: 0, limit: 5 }));
   expect(ui.container.querySelector("[data-testid=limits-clamped]")?.textContent).toBe(t("missions.limits.clamped"));
@@ -130,7 +146,7 @@ it("입력을 policy_ceiling으로 맞추고 분 단위 시간을 ms로 바꿔 �
   ui.unmount();
 });
 
-it("다른 곳에서 한도가 바뀌면 편집 중인 값과 선택한 시간 단위를 유지하고 나머지 입력을 갱신한다", async () => {
+it("다른 곳에서 한도가 바뀌면 편집 중인 값을 유지하고 나머지 입력을 갱신한다", async () => {
   const client = installMockClient();
   const mission = fakeMission();
   mission.policy.active_time_limit_ms = "7200000";
@@ -139,12 +155,9 @@ it("다른 곳에서 한도가 바뀌면 편집 중인 값과 선택한 시간 �
   const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
   const field = (id: string) => ui.container.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-testid=limits-${id}]`)!;
   try {
-    setValue(field("active-unit"), "minutes");
     setValue(field("parallel"), "3");
     const policy = { ...mission.policy, active_time_limit_ms: "5400000", max_parallel_runs: 6, max_cost_usd_micros: "2500000" };
     act(() => useMissionStore.setState({ missions: { [mission.id]: { ...mission, revision: "9", policy } } }));
-    expect(field("active-unit").value).toBe("minutes");
-    expect(field("active").value).toBe("90");
     expect(field("cost").value).toBe("2.500000");
     expect(field("parallel").value).toBe("3");
     click(ui.container.querySelector("[data-testid=limits-save]")!);
@@ -202,80 +215,6 @@ it("범위를 벗어난 값을 맞춘 안내는 낭독되고, 값을 다시 고�
   ui.unmount();
 });
 
-it("앞자리 0을 생략한 .5시간도 30분으로 변환해 저장한다", async () => {
-  const client = installMockClient();
-  const mission = fakeMission();
-  mission.policy.active_time_limit_ms = "7200000";
-  seedStore({ missions: [mission] });
-  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
-  const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
-  try {
-    const active = ui.container.querySelector<HTMLInputElement>("[data-testid=limits-active]")!;
-    const unit = ui.container.querySelector<HTMLSelectElement>("[data-testid=limits-active-unit]")!;
-    expect(unit.value).toBe("hours");
-    setValue(active, ".5");
-    setValue(unit, "minutes");
-    expect(active.value).toBe("30");
-    click(ui.container.querySelector("[data-testid=limits-save]")!);
-    await flushAsync();
-    expect(update.mock.calls[0][0].policy.active_time_limit_ms).toBe("1800000");
-  } finally {
-    ui.unmount();
-  }
-});
-
-it("시간 단위를 바꾸면 같은 시간을 유지하고 24시간 상한으로 맞춘다", async () => {
-  const client = installMockClient();
-  const mission = fakeMission();
-  mission.policy.active_time_limit_ms = "7200000";
-  seedStore({ missions: [mission] });
-  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
-  const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
-  const active = ui.container.querySelector<HTMLInputElement>("[data-testid=limits-active]")!;
-  const unit = ui.container.querySelector<HTMLSelectElement>("[data-testid=limits-active-unit]")!;
-  expect(unit.value).toBe("hours");
-  expect(active.value).toBe("2");
-  setValue(unit, "minutes");
-  expect(active.value).toBe("120");
-  setValue(unit, "hours");
-  setValue(active, "30");
-  click(ui.container.querySelector("[data-testid=limits-save]")!);
-  await flushAsync();
-  expect(update.mock.calls[0][0].policy.active_time_limit_ms).toBe("86400000");
-  expect(active.value).toBe("24");
-  ui.unmount();
-});
-
-it.each([
-  ["1", "60000"],
-  ["61", "3660000"],
-  ["61.00005", "3660003"],
-])("%s분을 시간 단위로 저장하고 다시 분으로 바꿔도 같은 한도를 유지한다", async (minutes, expectedMs) => {
-  const client = installMockClient();
-  const mission = fakeMission();
-  mission.policy.active_time_limit_ms = "7200000";
-  seedStore({ missions: [mission] });
-  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
-  const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
-  const active = ui.container.querySelector<HTMLInputElement>("[data-testid=limits-active]")!;
-  const unit = ui.container.querySelector<HTMLSelectElement>("[data-testid=limits-active-unit]")!;
-  const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=limits-save]")!;
-  try {
-    setValue(unit, "minutes");
-    expect(save.disabled).toBe(true);
-    setValue(active, minutes);
-    setValue(unit, "hours");
-    click(save);
-    await flushAsync();
-    expect(update.mock.calls[0][0].policy.active_time_limit_ms).toBe(expectedMs);
-    setValue(unit, "minutes");
-    expect(active.value).toBe(minutes);
-    expect(save.disabled).toBe(true);
-  } finally {
-    ui.unmount();
-  }
-});
-
 it("저장할 때 첫 오류 입력에 초점을 두고 오류 설명을 연결한 뒤 수정한 값만 저장한다", async () => {
   const client = installMockClient();
   const mission = fakeMission();
@@ -294,21 +233,21 @@ it("저장할 때 첫 오류 입력에 초점을 두고 오류 설명을 연결�
     expect(field.closest(".mission-limits-row")?.contains(description)).toBe(true);
     expect(update).not.toHaveBeenCalled();
   };
-  setValue(input("active"), "");
-  setValue(input("starts"), "1.5");
+  setValue(input("repair"), "");
+  setValue(input("parallel"), "1.5");
   setValue(input("cost"), "-1");
-  checkError(input("active"), t("missions.limits.invalidTime"));
-  setValue(input("active"), "1.5");
-  expect(input("active").hasAttribute("aria-invalid")).toBe(false);
-  checkError(input("starts"), t("missions.limits.invalidNumber"));
-  setValue(input("starts"), "3");
+  checkError(input("repair"), t("missions.limits.invalidNumber"));
+  setValue(input("repair"), "4");
+  expect(input("repair").hasAttribute("aria-invalid")).toBe(false);
+  checkError(input("parallel"), t("missions.limits.invalidNumber"));
+  setValue(input("parallel"), "3");
   checkError(input("cost"), t("missions.create.costInvalid"));
   setValue(input("cost"), "2.75");
   click(save);
   await flushAsync();
   expect(update).toHaveBeenCalledTimes(1);
   expect(update.mock.calls[0][0].policy).toMatchObject({
-    active_time_limit_ms: "5400000", max_automatic_starts: 3, max_cost_usd_micros: "2750000",
+    max_repair_cycles: 4, max_parallel_runs: 3, max_cost_usd_micros: "2750000",
   });
   expect(ui.container.querySelector("[aria-invalid=true], [role=alert]")).toBeNull();
   ui.unmount();

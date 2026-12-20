@@ -26,7 +26,7 @@ pub(super) const MAX_EMBEDDED_BYTES: usize = 65_536;
 /// Recovery decisions for a successfully ended Run with only these option ids.
 /// Failure, reconciliation, and unsent-run decisions reference Failed, Unknown,
 /// or live Runs, so the classification holds even when only `stop_mission`
-/// remains (attempts exhausted on a Plan task).
+/// remains on a legacy decision.
 pub(super) fn is_provider_block_decision(snapshot: &MissionEntities, decision: &Decision) -> bool {
     decision.kind == DecisionKind::Recovery
         && decision.options.iter().any(|o| o.id == STOP_MISSION)
@@ -109,7 +109,7 @@ pub(super) fn blocking_run<'a>(snapshot: &'a MissionEntities, task: &Task) -> Op
 }
 
 /// A Lead plan that is actually progressing toward a plan. A Blocked plan
-/// task (a provider block, an attempt/time/budget limit, a capability or an
+/// task (a provider block, a cost limit, a capability or an
 /// uncertain run) waits for its own resolution and is not planning.
 fn lead_plan_in_progress(snapshot: &MissionEntities) -> bool {
     snapshot.tasks.iter().any(|t| {
@@ -174,19 +174,15 @@ pub(super) enum ProviderBlockAnswer {
 
 impl MissionService {
     fn provider_block_options(snapshot: &MissionEntities, task: &Task) -> Vec<DecisionOption> {
-        let mut options = Vec::new();
-        let spent = term_core::mission::retry::attempts_spent(task, &snapshot.runs);
-        if spent < snapshot.mission.policy.max_attempts_per_task {
+        let mut options = vec![DecisionOption {
+            id: RETRY_WITH_INSTRUCTION.into(),
+            label: "Retry with an instruction".into(),
+        }];
+        if task.execution_binding_id().is_some() && task.kind != TaskKind::Verify {
             options.push(DecisionOption {
-                id: RETRY_WITH_INSTRUCTION.into(),
-                label: "Retry with an instruction".into(),
+                id: CHANGE_MODEL.into(),
+                label: "Retry with a different model".into(),
             });
-            if task.execution_binding_id().is_some() && task.kind != TaskKind::Verify {
-                options.push(DecisionOption {
-                    id: CHANGE_MODEL.into(),
-                    label: "Retry with a different model".into(),
-                });
-            }
         }
         if task.kind != TaskKind::Plan
             && snapshot
@@ -246,8 +242,6 @@ impl MissionService {
         if mission.state != MissionState::Running
             || mission.phase != Phase::Implementing
             || !mission.policy.allow_automatic_plan_apply
-            || mission.automatic_start_count >= mission.policy.max_automatic_starts
-            || self.effective_active_time(mission) >= mission.policy.active_time_limit_ms
             || snapshot
                 .decisions
                 .iter()
@@ -377,7 +371,6 @@ impl MissionService {
                     "code": code,
                     "report_ref": report_ref,
                     "attempt_count": task.attempt_count,
-                    "max_attempts_per_task": mission.policy.max_attempts_per_task,
                     "message": format!("Task '{}' stopped because its agent reported that it is blocked ({code}). Read the agent's report, then retry with an instruction, retry with a different model, ask the Lead for an alternative plan, or stop the mission. Independent tasks continue.", task.title),
                 });
                 let question = workflow::store_artifact(

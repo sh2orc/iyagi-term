@@ -126,38 +126,6 @@ struct HostGate {
     held: Option<HostWait>,
 }
 
-/// Runs store per-attempt wall time with approval waits removed. Never
-/// write the carried balance back into a new Run or it will be counted twice.
-pub(super) fn spent_ms(runs: &[Run], task: &Id) -> u64 {
-    runs.iter()
-        .filter(|run| &run.task_id == task)
-        .fold(0_u64, |sum, run| {
-            sum.saturating_add(run.active_time_ms.get())
-        })
-}
-
-pub(super) fn remaining_ms(snapshot: &super::workflow::MissionEntities, task: &Id) -> u64 {
-    snapshot
-        .mission
-        .policy
-        .run_time_limit_ms
-        .get()
-        .saturating_sub(spent_ms(&snapshot.runs, task))
-}
-
-pub(super) fn require_remaining(
-    snapshot: &super::workflow::MissionEntities,
-    run: &Run,
-) -> Result<(), MissionRpcError> {
-    if remaining_ms(snapshot, &run.task_id) == 0 {
-        return Err(MissionRpcError::new(
-            MissionErrorCode::BudgetExceeded,
-            "task execution deadline exhausted",
-        ));
-    }
-    Ok(())
-}
-
 impl HostGate {
     // An impossible request still reaches the existing
     // visible failure path at spawn, where no lease can be granted either.
@@ -166,8 +134,7 @@ impl HostGate {
         mission: &Id,
         task: &Id,
         request: AdmissionRequest,
-        max_duration_ms: u64,
-        consumed_ms: u64,
+        max_duration_ms: Option<u64>,
     ) -> Result<Option<ResourceLease>, ()> {
         let resources = self.supervisor.ledger().resources();
         let (reason, need_bytes) = match self.disk_short {
@@ -179,14 +146,11 @@ impl HostGate {
                     .remove(&key)
                     .unwrap_or_else(|| resources.waiter());
                 waiter.set_options(term_core::reservation::ReservationOptions {
-                    max_duration: Some(std::time::Duration::from_millis(max_duration_ms)),
+                    max_duration: max_duration_ms.map(std::time::Duration::from_millis),
                     ..Default::default()
                 });
                 match waiter.acquire(request, || self.supervisor.current_host()) {
-                    Ok(lease) => {
-                        lease.restore_elapsed(std::time::Duration::from_millis(consumed_ms));
-                        return Ok(Some(lease));
-                    }
+                    Ok(lease) => return Ok(Some(lease)),
                     Err(QueueReason::ResourceUnschedulable) => return Ok(None),
                     Err(reason) => {
                         self.waiting.insert(key, waiter);
@@ -560,26 +524,22 @@ impl MissionService {
                         .iter()
                         .filter(move |run| unspawned(snapshot, run))
                         .map(move |run| {
-                            (
-                                run,
-                                snapshot.mission.policy.run_time_limit_ms.get(),
-                                spent_ms(&snapshot.runs, &run.task_id),
-                            )
+                            let limit = run
+                                .binding_snapshot
+                                .is_none()
+                                .then_some(snapshot.mission.policy.run_time_limit_ms.get());
+                            (run, limit)
                         })
                 })
                 .collect();
-            let ids: HashSet<_> = eligible
-                .iter()
-                .filter(|(_, limit, spent)| spent < limit)
-                .map(|(run, _, _)| &run.id)
-                .collect();
+            let ids: HashSet<_> = eligible.iter().map(|(run, _)| &run.id).collect();
             let ledger = host.supervisor.ledger();
             ledger.retain_pending(|id| ids.contains(id));
             // A resumed or restored outbox entry must acquire before its
             // worker is started. Starting workers already own their handoff.
             host.deferred_runs.clear();
-            for (run, limit, spent) in eligible {
-                if spent >= limit || run.state != RunState::Prepared || ledger.pending(&run.id) {
+            for (run, limit) in eligible {
+                if run.state != RunState::Prepared || ledger.pending(&run.id) {
                     continue;
                 }
                 match gate.acquire(
@@ -587,7 +547,6 @@ impl MissionService {
                     &run.task_id,
                     admission_request(run.binding_snapshot.as_ref()),
                     limit,
-                    spent,
                 ) {
                     Ok(Some(lease)) => ledger.commit_run(run.id.clone(), lease),
                     Ok(None) => {}
@@ -604,9 +563,6 @@ impl MissionService {
                     None => self.commit_dispatch(choice, gate.as_mut()),
                     Some(SkipReason::MissingBinding) => self
                         .block_task(&choice.mission_id, &choice.task_id, "binding_missing")
-                        .map(|_| DispatchOutcome::Deferred),
-                    Some(SkipReason::AttemptLimit) => self
-                        .block_task(&choice.mission_id, &choice.task_id, "attempt_limit")
                         .map(|_| DispatchOutcome::Deferred),
                     // No persisted no-op events on capacity waits.
                     Some(_) => Ok(DispatchOutcome::Deferred),
@@ -721,22 +677,6 @@ impl MissionService {
         {
             return Ok(DispatchOutcome::RefreshMission);
         }
-        let spent = spent_ms(&snapshot.runs, &task.id);
-        if spent >= mission.policy.run_time_limit_ms.get() {
-            self.block_task(&mission.id, &task.id, "run_time_limit")?;
-            return Ok(DispatchOutcome::Deferred);
-        }
-        let blocked = if mission.automatic_start_count >= mission.policy.max_automatic_starts {
-            Some("automatic_start_limit")
-        } else if self.effective_active_time(mission) >= mission.policy.active_time_limit_ms {
-            Some("active_time_limit")
-        } else {
-            None
-        };
-        if let Some(code) = blocked {
-            self.block_task(&mission.id, &task.id, code)?;
-            return Ok(DispatchOutcome::RefreshMission);
-        }
         let binding = if let Some(binding_id) = &choice.binding_id {
             let binding = self
                 .storage
@@ -803,8 +743,9 @@ impl MissionService {
                     &mission.id,
                     &task.id,
                     demand,
-                    mission.policy.run_time_limit_ms.get(),
-                    spent,
+                    binding
+                        .is_none()
+                        .then_some(mission.policy.run_time_limit_ms.get()),
                 ) {
                     Ok(lease) => lease.map(|lease| (gate, lease)),
                     Err(()) => return Ok(DispatchOutcome::ResourceWait),
@@ -827,7 +768,7 @@ impl MissionService {
         let mut next_mission = mission.clone();
         next_mission.revision =
             U64String::new(mission.revision.get() + 1).expect("fits SQLite bound");
-        next_mission.automatic_start_count += 1;
+        next_mission.automatic_start_count = mission.automatic_start_count.saturating_add(1);
         next_mission.updated_at = now.clone();
         let run = Run {
             id: run_id.clone(),
@@ -919,40 +860,8 @@ impl MissionService {
         task.state = TaskState::Blocked;
         task.blocked_code = Some(code.into());
         task.updated_at = self.now_iso();
-        let mut mission = snapshot.mission;
-        let mut upserts = vec![Entity::Task(Box::new(task))];
-        if matches!(code, "automatic_start_limit" | "active_time_limit")
-            && !snapshot.decisions.iter().any(|d| {
-                d.kind == DecisionKind::Budget && d.state == DecisionState::Open && d.blocking
-            })
-        {
-            let question = super::workflow::store_artifact(
-                &self.artifacts, mission_id, "text/plain",
-                format!("The mission execution budget ({code}) is exhausted. New runs are paused. Inspect retained progress, then increase the policy limit or stop the mission. Existing runs retain their own timeout.").as_bytes(),
-            )?;
-            let (_, decision) = new_decision(
-                &mission,
-                DecisionKind::Budget,
-                question,
-                vec![
-                    DecisionOption {
-                        id: "stop_mission".into(),
-                        label: "Stop mission".into(),
-                    },
-                    // UI route only: raising the limit is mission.policy.update,
-                    // which obsoletes this decision and releases the task.
-                    DecisionOption {
-                        id: ADJUST_LIMITS.into(),
-                        label: "Adjust mission limits, then continue".into(),
-                    },
-                ],
-                vec![task_id.clone()],
-                true,
-                None,
-            );
-            mission.open_decision_count += 1;
-            upserts.push(Entity::Decision(Box::new(decision)));
-        }
+        let mission = snapshot.mission;
+        let upserts = vec![Entity::Task(Box::new(task))];
         super::workflow::commit_upserts(
             self,
             mission,

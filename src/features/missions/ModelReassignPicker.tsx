@@ -76,6 +76,11 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const bindings = catalog.status === "ready" ? catalog.bindings.filter((binding) =>
     binding.enabled && props.mission.policy.allowed_binding_ids.includes(binding.id)
   ) : [];
+  const selectionAvailable = selected !== null && bindings.includes(selected);
+  useEffect(() => {
+    // 허용 목록에서 빠진 모델은 다시 허용되더라도 이전 선택을 복원하지 않는다.
+    if (selected && !selectionAvailable) setSelected(null);
+  }, [selected, selectionAvailable]);
   const loadError = catalog.status === "failed"
     ? missionError(t, catalog.cause ?? new Error(t("missions.sync.noClient")))
     : null;
@@ -228,7 +233,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           );
         })
       )}
-      {props.office && selected && bindings.includes(selected) && <button type="button" className="primary"
+      {props.office && selectionAvailable && <button type="button" className="primary"
         disabled={busy || props.taskControl?.busy} onClick={event => {
           if (document.activeElement === event.currentTarget) pickerRef.current?.focus({ preventScroll: true });
           void pick(selected);

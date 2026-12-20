@@ -1,4 +1,4 @@
-//! Explicit conflict resolution retains the integration Task and workspace.
+//! Conflict resolution retains the integration Task and workspace.
 use super::{execution::PreparedRun, workflow, MissionService};
 use serde_json::json;
 use std::path::Path;
@@ -68,6 +68,69 @@ impl MissionService {
         next.contract.objective_ref = plan_ref.clone();
         next.workspace_id = None;
         self.prepare_task_retry(snapshot, &next, None)
+    }
+
+    /// Only the assigned Integrator may attempt an in-scope resolution.
+    /// Keep the conflict open if it cannot be handed off. Never exclude a
+    /// candidate, choose a side, or record a decision as answered by the user.
+    pub(super) fn delegate_conflict(
+        &self,
+        snapshot: &workflow::MissionEntities,
+    ) -> Result<bool, MissionRpcError> {
+        let mission = &snapshot.mission;
+        if mission.policy.full_access != Some(true)
+            || !mission.policy.allow_automatic_plan_apply
+            || mission.state != MissionState::Running
+            || mission.phase != Phase::Integrating
+        {
+            return Ok(false);
+        }
+        let mut open = snapshot
+            .decisions
+            .iter()
+            .filter(|d| d.blocking && d.state == DecisionState::Open);
+        let Some(decision) = open.next() else {
+            return Ok(false);
+        };
+        if open.next().is_some()
+            || decision.kind != DecisionKind::Conflict
+            || decision.plan_revision != mission.plan_revision
+            || decision.candidate_id != mission.candidate_id
+            || !decision
+                .options
+                .iter()
+                .any(|o| o.id == "resolve_and_reintegrate")
+            || !snapshot.tasks.iter().any(|task| {
+                task.is_internal_integration()
+                    && super::failures::ended_failure(snapshot, task).is_some_and(|run| {
+                        Some(&run.id) == decision.requesting_run_id.as_ref()
+                            && run.binding_snapshot.is_none()
+                    })
+            })
+        {
+            return Ok(false);
+        }
+        let resolution =
+            self.prepare_integration_answer(snapshot, decision, Some("resolve_and_reintegrate"));
+        let task = match resolution {
+            Ok(Some(task)) => task,
+            Err(error) if error.code == MissionErrorCode::StorageUnavailable => return Err(error),
+            _ => return Ok(false),
+        };
+        let mut resolved = decision.clone();
+        resolved.state = DecisionState::Obsolete;
+        let mut next = mission.clone();
+        next.open_decision_count = next.open_decision_count.saturating_sub(1);
+        self.commit_actor(
+            next,
+            "engine.delegate_conflict",
+            vec![
+                Entity::Task(Box::new(task)),
+                Entity::Decision(Box::new(resolved)),
+            ],
+            vec![],
+        )?;
+        Ok(true)
     }
 
     pub(super) fn prepare_integration_answer(

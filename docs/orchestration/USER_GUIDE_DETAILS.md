@@ -113,11 +113,11 @@ Expand **Done when (optional)** to write requirements, choose saved verification
 
 **Review** is always visible. **Include review (recommended)** adds the Reviewer's independent review; **Skip review (faster)** accepts with verification commands and your own confirmation without a Reviewer role. A team without a Reviewer defaults to skipping review.
 
-**Run settings** are collapsed by default and show a summary (parallelism, attempts, time limit in minutes, cost cap). Expand them to change parallelism, attempts per task, the run time limit in minutes (1–120), the cost cap, and **When cost cannot be established**. Cost input is in USD with up to six decimal places. Leaving the cap blank still applies the unknown-cost policy.
+**Run settings** are collapsed by default and show a summary (parallelism, local command timeout, cost cap). Expand them to change parallelism, the timeout per local verification or integration command (1–120 minutes), the cost cap, and **When cost cannot be established**. Cost input is in USD with up to six decimal places. Leaving the cap blank still applies the unknown-cost policy.
 
 Select **Review first** below the goal and choose **Request plan** to approve the Lead’s plan or ask for changes in Decision needed.
 
-Click **Start task**. If creation succeeds but starting fails, the primary button becomes **Start again**, which uses the same mission instead of creating another. If starting is rejected because the repository's base commit or registration changed, **Recreate from the current HEAD** (or **Recreate for the current repository**) appears: your inputs stay, the earlier draft is cancelled when possible, and the repository is inspected again before a new mission is created. If you go to settings while a draft has not started, the draft is kept open in a tab (or left in the mission list at the tab limit) and its location is announced. Continue with **Start** or **Delete draft** (cancel and archive, undoable right after) in the draft tab header.
+Click **Start task**. If creation succeeds but starting fails, the primary button becomes **Start again**, which uses the same mission instead of creating another. If starting is rejected because the repository's base commit or registration changed, **Recreate from the current HEAD** (or **Recreate for the current repository**) appears. The app keeps your inputs, checks the repository again, and creates a new draft. Only after creation is confirmed does it try to cancel the earlier draft. If cancellation fails, the earlier draft stays in the mission list. While **Recreate** is available, you can visit settings and return to the form with your edits and any pending request intact. Reloading the browser clears the retry information. When you can use **Start again**, opening settings leaves the draft in a tab or, at the tab limit, in the mission list. A notification tells you where to find it. Continue with **Start** or **Delete draft** (cancel and archive, undoable right after) in the draft tab header.
 
 Follow-up missions are opened from **Start a follow-up mission from this result** on a completed mission. If the previous mission was accepted and the repository is the same, the new mission sends the accepted result commit as its base (`expected_base_oid`) and records `follow_up_of`; the repository HEAD and uncommitted-change warnings are not shown. Otherwise it announces that it starts from the current HEAD. If the previous result commit changed, creation is rejected with `follow_up_base_mismatch`; reopen the dialog.
 
@@ -131,7 +131,7 @@ Answer requests in **Decision needed**. Applying a plan and creating its tasks a
 
 ### Retry a failed task
 
-When a plan or task run fails, open **Decision needed** to inspect its error and attempt limit. Fix authentication, model settings, or input errors, then choose **Retry after fixing the cause**. To use another model, choose **Retry with a different model** in the failed task's details. Only enabled models allowed by the mission policy are available; the model selection and retry are saved together. A retry creates a new run for the same task and preserves previous failures and attempt counts. At the limit, adjust the limits or choose **Stop mission (record as failed)**. The final failure state waits for other owned executions to finish cleanup. Dependent tasks wait while unrelated tasks continue. A retry never resends messages whose delivery is unconfirmed.
+When a plan or task run fails, open **Decision needed** to inspect the failure. Fix authentication, model settings, or input errors, then choose **Retry after fixing the cause**. To use another model, choose **Retry with a different model** in the failed task's details. Only enabled models allowed by the mission policy are available; the model selection and retry are saved together. A retry creates a new run for the same task and preserves previous failures and attempt counts. To stop recovery, choose **Stop mission (record as failed)**. The final failure state waits for other owned executions to finish cleanup. Dependent tasks wait while unrelated tasks continue. A retry never resends messages whose delivery is unconfirmed.
 
 When an agent reports that it cannot proceed (`provider_blocked`), the decision panel shows the agent report and reported code. Choose **Retry with instructions**, **Change model**, **Request a replacement plan**, or **Stop mission**.
 
@@ -187,15 +187,15 @@ Delivered messages remain conversation history. Messages cannot change completio
 
 **Pause new runs** stops new launches and lets active runs finish. **Resume** continues scheduling. **Stop mission** completes after execution cleanup is confirmed. Closing a tab is separate from stopping its mission.
 
-The header's **Active time** counts elapsed time while the mission is running or waiting to pause. Parallel run times are not added together; paused time and daemon downtime are excluded. Task details show **Recorded run time** for that individual execution. These are saved values, updated about once a second. A crash or storage failure can lose the unsaved interval, and unknown execution time is not estimated. Reaching the active-time limit blocks new runs and asks you to adjust limits in **Decision needed**.
+The header’s **Active time** counts intervals with at least one active run. Overlapping runs count once. Idle waits, approval waits and daemon downtime do not advance the clock. Task details show time for the individual run. The daemon saves these values about once a second. Previous totals remain visible. Elapsed time, starts and attempts do not prevent AI execution.
 
-**Limits for this mission…** in the mission controls edits the active time, automatic starts, repair cycles, attempts per task, parallel runs, cost cap, and unknown-cost policy next to current usage. Out-of-range values are adjusted to the allowed range. Limits can change only while the mission is running or paused, and new limits apply from the next scheduling check.
+**Limits for this mission…** in the mission controls edits repair cycles, parallel runs, cost cap, and unknown-cost policy next to current usage. Out-of-range values are adjusted to the allowed range. Limits can change only while the mission is running or paused, and new limits apply from the next scheduling check.
 
 **Change the team…** in the same menu swaps the model behind each role. Lead and Builder — and Reviewer while independent review is on — cannot be left empty; optional roles such as Integrator can be set to **Nobody**. A connection that cannot run that role is shown with its reason and cannot be picked. The team can change while the mission is a draft, running, or paused; work already sent finishes on its original model and the next assignment uses the new team.
 
 ## Waiting for an automatic retry
 
-A temporary startup or connection failure before the request reached the model can enter **Waiting to retry automatically** after local cleanup is confirmed. Open the task details for the scheduled time. The first retry waits about 2–2.4 seconds, and the second about 10–12 seconds; a later provider retry/reset time takes precedence. Attempt, total-start, time, model, and cost limits are checked before starting. At most two automatic retries are scheduled.
+When a transient connection failure is confirmed before submission, the daemon schedules up to two short retries after cleanup. A provider usage rejection with a valid retry time can schedule a later retry even after these two attempts. Open task details for the scheduled time. The daemon checks the model and cost policy again. It never automatically resends a request the provider may have accepted.
 
 Each retry creates a new Run and workspace while preserving the previous failure, model snapshot, and workspace. Changing the model affects the next attempt and keeps the waiting time. Paused missions wait for resume; cancelling the task cancels its retry. Restarting the daemon or retrying a database save does not move the deadline.
 
@@ -203,7 +203,7 @@ This currently covers Codex transport failures before its request, Claude initia
 
 ## Waiting for a plan format correction
 
-Invalid JSON or plan structure in a completed Lead answer can enter **Waiting for plan format correction**. After execution cleanup is confirmed, Lead receives the validator error and rejected answer in a new run. At most two automatic corrections are allowed within task-attempt, total-start, time, model and cost limits. The next run is asked for a complete corrected plan using the diagnostic.
+Invalid JSON or plan structure in a completed Lead answer can enter **Waiting for plan format correction**. After execution cleanup is confirmed, Lead receives the validator error and rejected answer in a new run. At most two automatic corrections are allowed subject to model and cost policies. The next run is asked for a complete corrected plan using the diagnostic.
 
 No part of a rejected plan is applied. The original requirements, task contract, failed evidence and previous workspace remain intact; each new run uses a separate workspace. Paused missions wait for resume. **Change model** affects the next run, and cancelling the task cancels correction. If an intervening attempt provably never submitted the request, the next attempt keeps the same correction context.
 
@@ -211,11 +211,11 @@ Disallowed paths, roles, models or verification commands, authentication failure
 
 ## Follow a required-task replacement plan
 
-When a required task reaches its attempt limit, Lead receives its failure evidence and original requirements to propose a **Required-task repair plan**. Open **Tasks → task details** to see the failed task and the Lead handling the repair. The plan must include required replacements; it waits for approval if automatic plan adoption is disabled. Unrelated tasks continue.
+When a required task returns invalid output, exceeds the context window or suffers a confirmed provider failure after starting, Lead receives its failure evidence and original requirements to propose a **Required-task repair plan**. Open **Tasks → task details** to see the failed task and the Lead handling the repair. The plan must include required replacements; it waits for approval if automatic plan adoption is disabled. Unrelated tasks continue.
 
 Previous runs, workspaces, and attempt counts stay intact. Replacements use new runs and workspaces. The original task cannot start a separate retry while Lead owns its recovery. **Change model** on a pending Lead changes its next assignment without consuming another attempt. Cancelling the repair plan prevents automatic recreation for the same failed run.
 
-The repair-cycle limit in **Limits for this mission…** is shared by required-task, verification, and review repairs. If required work or mandatory verification exhausts that limit, the mission cleans up remaining executions before becoming failed. A limit of zero disables automatic repair. Missing termination evidence keeps the mission waiting for confirmed cleanup.
+Repair cycles cover replacement plans, verification and review. At the repair limit the daemon stops generating replacements and offers manual recovery for a failed task. A failed mandatory verification can still end the mission after cleanup. Setting the limit to zero disables automatic repairs.
 
 Major or blocking review findings retain a user decision path. Inspect them in **Result** and dismiss them with a recorded reason when justified, increase the repair limit, or stop the mission. Resolving all major and blocking findings on the current result clears its review-limit decision and resumes acceptance checks. Finding dismissal cannot override failed mandatory verification.
 
@@ -233,13 +233,13 @@ Usage in **Result** separates provider-reported amounts, reservations and estima
 
 A structured provider rejection with a valid reset time holds new tasks using that model connection (**Waiting for the provider rate limit**). Open the waiting task's details to see the reset in local time. After the deadline, scheduling checks the model, dependencies, cost, time, and other limits again. Waiting does not create runs or consume attempts. Observed limits survive daemon restarts and mission archiving.
 
-Tasks on other connections can proceed. **Change model** selects another allowed connection and checks its limits. Editing only the label or estimated cost keeps the original hold. Paused missions do not launch after a reset; running missions continue to accumulate active time while waiting, so pause for long waits when needed.
+Tasks on other connections can proceed. **Change model** selects another allowed connection and checks its limits. Editing only the label or estimated cost keeps the original hold. Paused missions wait for resume. A provider hold by itself does not increase active time.
 
 The hold controls new reservations. It does not fail a running provider or replay a failed run. Failed runs need a recovery decision unless they satisfy the verified pre-submission retry conditions above. Supported signals are Claude's explicit `rejected`/`resetsAt`, Codex's explicit reached state and corresponding reset window, and OpenCode HTTP 429 with `Retry-After`. Percentages alone and missing, expired, or invalid timestamps cannot establish a reset. Sparse normal updates do not shorten an already recorded deadline. Rechecking externally changed accounts and mapping one account across several connections remain separate work.
 
 ## Automatic integration
 
-Once the task results are captured, an automatic integration step appears in the task list. It owns a Run, workspace, and durable Exec with an admission estimate of 512 MiB and one CPU slot. It waits for capacity without creating another attempt, and counts toward automatic-start and per-run time budgets.
+Once the task results are captured, an automatic integration step appears in the task list. It owns a Run, workspace, and durable Exec with an admission estimate of 512 MiB and one CPU slot. It waits for capacity without creating another attempt, and has its own local command timeout.
 
 Its input consists of recorded results. Send change requests to the Lead. An automatic Run displays no model and has no instruction composer. **Conflict integrator** in the task detail identifies the model assigned to a future resolution Run. After cancelling the initial automatic step and confirming cleanup, **Retry** creates a new Run and workspace while preserving the old attempt. Stopping the entire mission does not start another attempt.
 
@@ -249,7 +249,7 @@ For a conflict, open the decision banner to inspect the affected files. You can 
 
 A new Run on the same Task exclusively reuses the retained integration workspace. The failed Run remains unchanged. After the model reports completion, another automatic Run captures the actual files and applies the remaining original results in order. A new result receives fresh verification and review before acceptance. Another conflict in a later result opens another decision on the same Task/workspace.
 
-Remaining conflict markers or changes outside the original writer scopes fail without publishing a result. Explicit **Retry** returns to the Integrator in a new Run to inspect and fix the files. Both automatic and model Runs consume attempt, time, and automatic-start budgets; model Runs also use the assigned connection's concurrency and cost policy. Exhausted limits require a limit adjustment.
+Remaining conflict markers or changes outside the original writer scopes fail without publishing a result. Explicit **Retry** returns to the Integrator in a new Run to inspect and fix the files. Model runs respect the connection’s concurrency and cost policy.
 
 The current resolution path handles regular files and explicit deletions without following symlinks. If the daemon restarts during resolution or continuation, previous files remain quarantined. After local exit is confirmed, choose **Rebuild integration and preserve quarantined output** to reconstruct the original results in a fresh workspace. Previous files are not automatically adopted; another conflict needs a new decision. Special files, LFS, and submodules remain additional work.
 

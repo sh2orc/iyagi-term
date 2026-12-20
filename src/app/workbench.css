@@ -2057,6 +2057,14 @@ input[type="checkbox"]:focus-visible {
   max-height: calc(100dvh - 96px);
 }
 
+/* "이어서 열기" 알림은 그 버튼을 다시 누르라고 알리는데, 알림이 하단 오른쪽에 떠 있으면
+   끝난 pane의 재개 줄(하단 띠, pane 높이의 최대 40%)을 덮어 누를 자리를 알림이 가로챈다.
+   재개 줄·시작 대기 줄이 있는 동안에는 알림을 그 띠 위로 올린다(띠 위쪽은 터미널 화면이라
+   눌러야 할 버튼이 없다). 자동 입력 화면과 같은 이유의 회피 규칙이다. */
+.workbench:has(.pane-overlay-resume, .pane-overlay-waiting) ~ .toast {
+  bottom: calc(40px + 40dvh);
+}
+
 .toast-dismiss {
   display: block;
   width: 100%;

@@ -55,6 +55,9 @@ function primaryFor(bindings: RoleBinding[], role: Role): string | null {
 }
 
 const EMPTY_EDITS: TeamEdits = {};
+const backups = (mission: Pick<Mission, "role_bindings">, role: Role) =>
+  mission.role_bindings.find(row => row.role === role)?.fallback_binding_ids ?? [];
+const sameOrder = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => b[i] === id);
 
 function withoutRoles(edits: TeamEdits, roles: Role[]): TeamEdits {
   if (!roles.length) return edits;
@@ -153,15 +156,20 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   // 저장 결과가 스토어에 반영된 역할은 이후의 원격 변경도 그대로 따라간다.
   useEffect(() => {
     setEdits((current) => {
-      const applied = ROLE_ORDER.filter((role) => current[role]?.value === primaryFor(mission.role_bindings, role));
+      const applied = ROLE_ORDER.filter(role => {
+        const edit = current[role];
+        return edit && edit.value === primaryFor(mission.role_bindings, role) &&
+          (!edit.fallback || sameOrder(edit.fallback.value, backups(mission, role)));
+      });
       return withoutRoles(current, applied);
     });
   }, [mission.role_bindings, setEdits]);
 
   const pickFor = (role: Role) => edits[role] ? edits[role].value : primaryFor(mission.role_bindings, role);
-  const dirty = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role));
+  const dirty = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role) || !!edits[role]?.fallback);
   const showSaved = saved && confirmed?.id === mission.id && ROLE_ORDER.every(
-    role => primaryFor(confirmed.role_bindings, role) === primaryFor(mission.role_bindings, role),
+    role => primaryFor(confirmed.role_bindings, role) === primaryFor(mission.role_bindings, role)
+      && sameOrder(backups(confirmed, role), backups(mission, role)),
   );
   const missingRequired = roles.filter((role) => requiredTeamRole(mission, role) && !pickFor(role));
   // 저장 시 선택 역할까지 모든 배정을 보내므로 기존 연결도 사용 가능해야 한다.
@@ -204,6 +212,8 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           const edit = edits[role];
           if (!edit) return false;
           const primary = primaryFor(latest.role_bindings, role);
+          if (edit.fallback && !sameOrder(backups(latest, role), edit.fallback.previous)
+            && !sameOrder(backups(latest, role), edit.fallback.value)) return true;
           if (edit.value !== null && !latest.policy.allowed_roles.includes(role)) return true;
           return primary !== edit.previous && primary !== edit.value;
         });
@@ -212,7 +222,8 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           throw new StaleActionError();
         }
         // 다른 편집자가 방금 등록한 fallback도 현재 연결 목록으로 확인한다.
-        const hasFallbacks = latest.role_bindings.some((binding) => binding.fallback_binding_ids.length > 0);
+        const hasFallbacks = latest.role_bindings.some((binding) => binding.fallback_binding_ids.length > 0)
+          || ROLE_ORDER.some(role => edits[role]?.fallback?.value.length);
         const catalog = hasFallbacks ? (await client.bindingList()).bindings : [];
         const enabled = new Set(catalog.filter((binding) => binding.enabled).map((binding) => binding.id));
         const chosen: RoleBinding[] = [];
@@ -220,10 +231,16 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
           const previous = latest.role_bindings.find((binding) => binding.role === role);
           const primary = edits[role] ? edits[role].value : previous?.primary_binding_id;
           if (!primary) continue;
+          const requested = edits[role]?.fallback?.value;
+          const route = catalog.find(b => b.id === primary)?.auth_route;
+          if (requested?.some(id => !catalog.some(b => b.id === id && b.enabled &&
+            b.auth_route === route && (route === "local" || route === "subscription") && bindingSupportsRole(b, role)))) {
+            throw new StaleActionError();
+          }
           chosen.push({
             role,
             primary_binding_id: primary,
-            fallback_binding_ids: (previous?.fallback_binding_ids ?? []).filter((id) => id !== primary && enabled.has(id)),
+            fallback_binding_ids: (requested ?? previous?.fallback_binding_ids ?? []).filter((id) => id !== primary && enabled.has(id)),
           });
         }
         // 허용 목록은 더하기만 한다: 실행 중인 Run이 쓰는 연결을 빼면 데몬이 거절한다.
@@ -257,6 +274,10 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     const picked = pickFor(role);
     const missing = missingBindings.includes(role);
     const unassigned = missingRequired.includes(role);
+    const route = bindings?.find(b => b.id === picked)?.auth_route;
+    const alternatives = bindings?.filter(b => b.id !== picked && b.auth_route === route &&
+      (route === "subscription" || route === "local") && bindingSupportsRole(b, role)) ?? [];
+    const ordered = edits[role]?.fallback?.value ?? backups(mission, role);
     return (
       // 팀 목록의 할 일 행(단추)과 class를 나누어 쓴다 — 같은 이름이면 손가락 커서·강조 테두리가 붙고 격자가 덮였다.
       <div className="mission-team-editor-row" key={role} data-testid={`team-row-${role}`}>
@@ -273,8 +294,16 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
               const previous = primaryFor(mission.role_bindings, role);
               useMissionUiStore.getState().patchUi(mission.id, { teamSave: { status: "editing", confirmed } });
               setEdits((current) => {
-                if (value === previous) return withoutRoles(current, [role]);
-                return { ...current, [role]: { previous, value } };
+                const edited = current[role]?.fallback;
+                const route = bindings?.find(b => b.id === value)?.auth_route;
+                const fallback = edited && value ? {
+                  previous: edited.previous,
+                  value: edited.value.filter(id => id !== value && bindings?.some(b => b.id === id && b.auth_route === route)),
+                } : undefined;
+                if (value === previous && (!fallback || sameOrder(fallback.previous, fallback.value))) {
+                  return withoutRoles(current, [role]);
+                }
+                return { ...current, [role]: { previous, value, fallback } };
               });
             }}
           >
@@ -306,6 +335,30 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
         ) : (
           <span className="muted">{t("missions.team.optional")}</span>
         )}
+        {picked && alternatives.length > 0 && <details className="mission-fallbacks">
+          <summary>{t("missions.team.fallback", { count: alternatives.filter(b => ordered.includes(b.id)).length })}</summary>
+          <small>{t("missions.team.fallbackHint")}</small>
+          {alternatives.map(b => {
+            const index = ordered.indexOf(b.id);
+            return <label key={b.id}>
+              <input type="checkbox" checked={index >= 0} disabled={disabled} data-fallback-id={b.id}
+                onChange={() => {
+                  const value = (index >= 0 ? ordered.filter(id => id !== b.id) : [...ordered, b.id])
+                    .filter(id => alternatives.some(candidate => candidate.id === id));
+                  const previous = primaryFor(mission.role_bindings, role);
+                  const original = edits[role]?.fallback?.previous ?? backups(mission, role);
+                  useMissionUiStore.getState().patchUi(mission.id, { teamSave: { status: "editing", confirmed } });
+                  setEdits(current => {
+                    if (picked === previous && sameOrder(original, value)) return withoutRoles(current, [role]);
+                    return { ...current, [role]: { previous: current[role] ? current[role].previous : previous, value: picked,
+                      fallback: { previous: original, value } } };
+                  });
+                }} />
+              {index >= 0 && <b>{index + 1}</b>}
+              {[runtimeNames[b.runtime], b.label, b.model_id].filter(Boolean).join(" · ")}
+            </label>;
+          })}
+        </details>}
       </div>
     );
   };

@@ -41,6 +41,15 @@ use tokio::sync::mpsc;
 pub enum WorkspaceAccess {
     ReadOnly,
     Write,
+    /// Delegate routine edits and commands inside the assigned worktree.
+    /// Network access and role/path restrictions remain independent.
+    FullAccess,
+}
+
+impl WorkspaceAccess {
+    pub fn writable(self) -> bool {
+        matches!(self, Self::Write | Self::FullAccess)
+    }
 }
 
 /// Structured-output APIs require an object root, so the provider receives a

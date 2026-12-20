@@ -137,9 +137,9 @@ fn failed_source(rig: &Rig) -> Run {
 }
 
 #[test]
-fn exhausted_worker_gets_one_lead_plan_with_diagnostic_and_a_verified_replacement() {
+fn first_technical_failure_gets_one_lead_plan_with_diagnostic_and_a_verified_replacement() {
     let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
-    policy(&rig, 1, 3);
+    policy(&rig, 12, 3);
     let seen = Arc::new(Mutex::new(vec![]));
     let mut actor = rig.actor(repairing(false, seen.clone()));
     rig.tick_until(&mut actor, |s| {
@@ -204,13 +204,19 @@ fn exhausted_worker_gets_one_lead_plan_with_diagnostic_and_a_verified_replacemen
     actor.shutdown();
 }
 
+fn recovery_ready(s: &workflow::MissionEntities) -> bool {
+    s.decisions.iter().any(|d| {
+        d.state == DecisionState::Open && d.options.iter().any(|o| o.id == "retry_failed_task")
+    })
+}
+
 #[test]
-fn exhausted_repair_cycles_end_the_mission_and_preserve_all_failed_runs() {
+fn exhausted_repair_cycles_leave_recovery_and_preserve_all_failed_runs() {
     let rig = Rig::new(true, &["status", "--porcelain"]);
     policy(&rig, 1, 1);
     let seen = Arc::new(Mutex::new(vec![]));
     let mut actor = rig.actor(repairing(true, seen.clone()));
-    rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Stopping);
+    rig.tick_until(&mut actor, recovery_ready);
     let stopping = rig.snapshot();
     assert_eq!(
         stopping
@@ -227,13 +233,12 @@ fn exhausted_repair_cycles_end_the_mission_and_preserve_all_failed_runs() {
         .cloned()
         .collect();
     assert_eq!(failures.len(), 2);
-    rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Failed);
+    rig.tick_until(&mut actor, |s| {
+        !s.runs.iter().any(|r| r.holds_execution_slot())
+    });
     let after = rig.snapshot();
-    assert_eq!(
-        after.mission.failure_code,
-        Some(MissionErrorCode::ProviderUnavailable)
-    );
-    assert_eq!(after.mission.open_decision_count, 0);
+    assert_eq!(after.mission.state, MissionState::Running);
+    assert!(recovery_ready(&after));
     assert!(!after.runs.iter().any(|r| r.holds_execution_slot()));
     for failed in failures {
         assert_eq!(after.runs.iter().find(|r| r.id == failed.id), Some(&failed));
@@ -318,7 +323,7 @@ fn repair_creation_is_atomic_and_survives_a_store_outage_and_service_restart() {
 #[test]
 fn cancelling_a_pending_repair_does_not_recreate_it() {
     let rig = Rig::new(true, &["status", "--porcelain"]);
-    policy(&rig, 3, 3);
+    policy(&rig, 3, 0);
     let seen = Arc::new(Mutex::new(vec![]));
     let mut actor = rig.actor(repairing(false, seen.clone()));
     rig.tick_until(&mut actor, |s| {
@@ -441,6 +446,24 @@ fn final_failure_waits_for_adapter_cleanup_and_missing_exec_evidence() {
         repairing(true, Arc::new(Mutex::new(vec![]))),
         release.clone(),
     ));
+    rig.tick_until(&mut actor, recovery_ready);
+    let snapshot = rig.snapshot();
+    let decision = snapshot
+        .decisions
+        .iter()
+        .find(|d| {
+            d.state == DecisionState::Open
+                && d.options.iter().any(|o| o.id == "stop_failed_mission")
+        })
+        .unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+        "expected_revision": snapshot.mission.revision, "decision_id": decision.id,
+        "option_id": "stop_failed_mission", "answer_ref": null}),
+    );
     rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Stopping);
     for _ in 0..5 {
         actor.tick().unwrap();
@@ -482,10 +505,11 @@ fn final_failure_waits_for_adapter_cleanup_and_missing_exec_evidence() {
 }
 
 #[test]
-fn optional_unexhausted_unconfirmed_and_paused_failures_do_not_start_a_repair() {
+fn optional_auth_unconfirmed_and_paused_failures_do_not_start_a_repair() {
     for change in [
         "optional",
-        "unexhausted",
+        "authentication",
+        "quota",
         "missing_exec",
         "unknown_code",
         "unknown_state",
@@ -493,6 +517,7 @@ fn optional_unexhausted_unconfirmed_and_paused_failures_do_not_start_a_repair() 
         "disabled_lead",
     ] {
         let rig = Rig::new(true, &["status", "--porcelain"]);
+        policy(&rig, 3, 0);
         let mut actor = rig.actor(repairing(false, Arc::new(Mutex::new(vec![]))));
         rig.tick_until(&mut actor, |s| {
             s.runs.iter().any(|r| r.state == RunState::Failed)
@@ -507,10 +532,11 @@ fn optional_unexhausted_unconfirmed_and_paused_failures_do_not_start_a_repair() 
             .find(|t| t.id == run.task_id)
             .unwrap()
             .clone();
-        mission.policy.max_attempts_per_task = 1;
+        mission.policy.max_repair_cycles = 3;
         match change {
             "optional" => task.required = false,
-            "unexhausted" => mission.policy.max_attempts_per_task = 3,
+            "authentication" => run.failure_code = Some(MissionErrorCode::AuthRequired),
+            "quota" => run.failure_code = Some(MissionErrorCode::ProviderRateLimited),
             "missing_exec" => run.exec_id = Some(Id::generate()),
             "unknown_code" => run.failure_code = Some(MissionErrorCode::OutcomeUnknown),
             "unknown_state" => run.state = RunState::Unknown,
@@ -547,7 +573,7 @@ fn optional_unexhausted_unconfirmed_and_paused_failures_do_not_start_a_repair() 
 #[test]
 fn original_failure_cannot_race_its_lead_repair_with_a_separate_retry() {
     let rig = Rig::new(true, &["status", "--porcelain"]);
-    policy(&rig, 3, 3);
+    policy(&rig, 3, 0);
     let mut actor = rig.actor(repairing(false, Arc::new(Mutex::new(vec![]))));
     rig.tick_until(&mut actor, |s| {
         s.runs.iter().any(|r| r.state == RunState::Failed)
@@ -558,7 +584,6 @@ fn original_failure_cannot_race_its_lead_repair_with_a_separate_retry() {
         s.tasks.iter().any(|t| !t.failure_repair_run_ids.is_empty())
     });
     let source = failed_source(&rig);
-    // Restore attempts so the rejection tests ownership, not just the cap.
     policy(&rig, 3, 3);
     let before = rig.snapshot();
     let error = rig.service.handle(&rig.conn, "mission.task.control", &json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,"task_id":source.task_id,"action":"retry","binding_id":null})).err().unwrap();

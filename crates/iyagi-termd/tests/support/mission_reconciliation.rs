@@ -208,7 +208,7 @@ fn explicit_recovery_creates_one_new_attempt_and_preserves_unknown_run_and_workt
 }
 
 #[test]
-fn recovery_rejects_exhausted_budget_stale_task_and_mismatched_proof() {
+fn recovery_ignores_old_attempt_count_but_rejects_stale_task_and_mismatched_proof() {
     let (rig, exec) = uncertain_exec();
     finish(&rig, exec);
     rig.service.dispatch_tick().unwrap();
@@ -224,33 +224,13 @@ fn recovery_rejects_exhausted_budget_stale_task_and_mismatched_proof() {
         vec![],
     )
     .unwrap();
-    assert_eq!(
-        rig.service
-            .handle(
-                &rig.conn,
-                "mission.decision.answer",
-                &answer(&rig, &choice, "retry_reconciled_task")
-            )
-            .err()
-            .unwrap()
-            .code,
-        MissionErrorCode::PolicyDenied
-    );
     rig.service.dispatch_tick().unwrap();
     let bounded = decision(&rig);
-    assert!(!bounded
+    assert_eq!(bounded.id, choice.id);
+    assert!(bounded
         .options
         .iter()
         .any(|o| o.id == "retry_reconciled_task"));
-    assert_eq!(
-        rig.snapshot()
-            .decisions
-            .iter()
-            .find(|d| d.id == choice.id)
-            .unwrap()
-            .state,
-        DecisionState::Obsolete
-    );
     let mut snapshot = rig.snapshot();
     let mut run = snapshot.runs.remove(0);
     run.reconciliation_ref = Some(run.context_ref.clone());

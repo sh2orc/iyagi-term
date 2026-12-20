@@ -131,8 +131,8 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
   const phaseLabels = phases.map(p => showCounts ? `${panePhaseText(p)} (${phaseCounts.get(p) ?? 0})` : panePhaseText(p));
   // 검색 중에만 목록별로 한 번 정규화한다. 필드 경계를 넘는 일치는 허용하지 않는다.
   const searching = !office && !!needle;
-  const searchFields = useMemo(() => searching ? rows.map(({ item, group, cli, program, hostId }) =>
-    [group, item.title, item.cwd, cli, program, hostId].map(value => value?.normalize().toLowerCase())
+  const searchFields = useMemo(() => searching ? rows.map(({ item, groupLabel, cli, program, hostId }) =>
+    [groupLabel, item.title, item.cwd, cli, program, hostId].map(value => value?.normalize().toLowerCase())
   ) : null, [rows, searching]);
   const visible = rows.filter(({ phase }, index) =>
     (!filter || phase === filter) && (!searchFields || searchFields[index].some(value => value?.includes(needle))));
@@ -177,6 +177,12 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
       <div className="terminal-overview-tools">
         <input ref={search} autoFocus className="palette-input" type="search" aria-label={t("terminalOverview.search")}
           placeholder={t("terminalOverview.search")} value={query}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !query || event.defaultPrevented || event.repeat ||
+                event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            event.preventDefault();
+            useWorkbenchStore.setState({ terminalOverviewFilters: { query: "", filter } });
+          }}
           onChange={event => useWorkbenchStore.setState({ terminalOverviewFilters: { query: event.target.value, filter } })} />
         <select ref={phaseSelect} aria-label={t("terminalOverview.phase")} value={filter}
           onChange={event => useWorkbenchStore.setState({
@@ -208,7 +214,16 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
             }}>{t("app.empty.newTerminal")}</button>
           </div>
         ) : !visible.length && <p role="status">{t("terminalOverview.noMatch")}</p>}
-      <div className="terminal-overview-grid">
+      <div className="terminal-overview-grid" onKeyDown={event => {
+        if ((event.key !== "Home" && event.key !== "End") || event.defaultPrevented ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        const edge = event.key === "Home" ? "first" : "last";
+        const button = event.currentTarget.querySelector<HTMLButtonElement>(`article:${edge}-child > button`);
+        if (!button) return;
+        event.preventDefault();
+        button.focus();
+      }}>
         {visible.map(({ id, item, groupLabel, phase, cli, program, sessionId, hostId }) => (
           <OverviewCard key={id} actionLabel={actionLabels.get(id)!}
             {...("leafId" in item ? { leafId: item.leafId, tabId: item.tabId }

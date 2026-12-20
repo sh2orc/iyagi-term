@@ -24,8 +24,7 @@ impl MissionActor {
                     .as_ref()
                     .and_then(|run_id| self.live.get_mut(run_id))
                 {
-                    if let Some(since) = live.waiting.take() {
-                        live.waited += since.elapsed();
+                    if std::mem::take(&mut live.waiting) {
                         if let (Some(host), Some(run)) =
                             (&self.host_admission, &worker.intent.run_id)
                         {

@@ -18,7 +18,7 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import { RpcClientError } from "../daemon/client";
 import { lastTransportStatus, subscribeTransportStatus, type TransportObservation } from "../daemon/transportFeed";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, getMissionClientVersion } from "./clientAccess";
 
 export type MissionConnectionStatus = "unknown" | "connected" | "disconnected";
 
@@ -38,6 +38,17 @@ export const useMissionConnectionStore = create<MissionConnectionState>(() => ({
   generation: null,
   reconnects: 0,
 }));
+
+// 같은 클라이언트가 재연결돼도 이전 연결의 타이머와 지연 응답을 이어받지 않는다.
+export function missionReadGuard(client: ReturnType<typeof getMissionClient>) {
+  const version = getMissionClientVersion();
+  const { reconnects } = useMissionConnectionStore.getState();
+  return () => {
+    const state = useMissionConnectionStore.getState();
+    return client !== null && state.status !== "disconnected" && state.reconnects === reconnects &&
+      getMissionClientVersion() === version && getMissionClient() === client;
+  };
+}
 
 let users = 0;
 let unsubscribe: (() => void) | null = null;
@@ -88,28 +99,30 @@ export function applyConnection(status: MissionConnectionStatus, generation: num
   useMissionConnectionStore.setState({ status, generation: nextGeneration, reconnects });
 }
 
-/**
- * mission 화면이 떠 있는 동안 연결 상태를 구독한다(여러 화면이 같은 구독을 공유).
- * 세션 제어기의 전송 점검 결과를 받아 반영할 뿐 따로 폴링하지 않는다.
- */
-export function useMissionConnection(): { status: MissionConnectionStatus; reconnects: number } {
-  useEffect(() => {
-    users += 1;
-    if (users === 1) {
-      const last = lastTransportStatus();
-      // 이미 반영한 관찰을 재생하면 그 뒤 직접 확인한 연결 상태를 덮어쓴다.
-      if (!last) void checkMissionConnection();
-      else if (last !== lastAppliedFeed) applyFeed(last);
-      unsubscribe = subscribeTransportStatus(applyFeed);
+// 관제 창을 열기 전 시작하는 묶음 복구도 화면과 같은 전송 상태 구독을 공유한다.
+export function observeMissionConnection(): () => void {
+  users += 1;
+  if (users === 1) {
+    const last = lastTransportStatus();
+    // 이미 반영한 관찰을 재생하면 그 뒤 직접 확인한 연결 상태를 덮어쓴다.
+    if (!last) void checkMissionConnection();
+    else if (last !== lastAppliedFeed) applyFeed(last);
+    unsubscribe = subscribeTransportStatus(applyFeed);
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    users -= 1;
+    if (users === 0 && unsubscribe !== null) {
+      unsubscribe();
+      unsubscribe = null;
     }
-    return () => {
-      users -= 1;
-      if (users === 0 && unsubscribe !== null) {
-        unsubscribe();
-        unsubscribe = null;
-      }
-    };
-  }, []);
+  };
+}
+
+export function useMissionConnection(): { status: MissionConnectionStatus; reconnects: number } {
+  useEffect(observeMissionConnection, []);
   const status = useMissionConnectionStore((s) => s.status);
   const reconnects = useMissionConnectionStore((s) => s.reconnects);
   return { status, reconnects };

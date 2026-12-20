@@ -414,6 +414,20 @@ p.mission-experimental-badge {
   line-height: 1.5;
 }
 
+.mission-full-access {
+  display: inline-block;
+  border: 1px solid color-mix(in srgb, var(--accent) 46%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--fg);
+  border-radius: 4px;
+  padding: 2px 5px;
+  margin-inline-end: 5px;
+  font-size: 10px;
+  line-height: 1.25;
+  font-weight: 650;
+  letter-spacing: .035em;
+  white-space: nowrap;
+}
 .mission-plan-choice {
   flex: none;
   min-width: 0;

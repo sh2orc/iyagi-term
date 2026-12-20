@@ -42,7 +42,7 @@ pub(super) fn launch_plan(run: &RunStart) -> io::Result<LaunchPlan> {
         })?;
     let approval = match run.workspace_access {
         WorkspaceAccess::ReadOnly => "plan",
-        WorkspaceAccess::Write => "auto_edit",
+        WorkspaceAccess::Write | WorkspaceAccess::FullAccess => "auto_edit",
     };
     // Use only the CLI's local sign-in. Never copy provider keys into the binding or argv.
     let mut env = BTreeMap::new();

@@ -20,6 +20,8 @@ const sharedKeys = new Set([
   "automation.list.targetsCount", "automation.list.pauseForReview", "automation.list.pauseUnconfirmed",
   "automation.list.pauseAllFailed", "automation.list.pausedAll", "automation.review.sessionEnded",
   "automation.review.stale", "automation.review.unavailable",
+  // 설정의 모델 연결이 버전 화면 없이 쓰는 문구.
+  "automation.ver.stage.editing", "automation.ver.reset",
 ]);
 
 function isPageMessage(key: string) {

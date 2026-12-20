@@ -273,6 +273,9 @@ pub fn validate_requirements(
 /// from defaults, duplicate allowlist entries are rejected outright, and
 /// cost caps are null or strictly positive.
 pub fn validate_policy(policy: &Policy, ceiling: &PolicyCeiling) -> ValidationResult<()> {
+    if policy.full_access == Some(true) && !policy.allow_automatic_plan_apply {
+        return Err(invalid("full_access requires automatic plan adoption"));
+    }
     if policy.max_parallel_runs < 1 || policy.max_parallel_runs > ceiling.max_parallel_runs {
         return Err(invalid(format!(
             "max_parallel_runs must be 1..={}",
@@ -545,6 +548,7 @@ mod tests {
             max_cost_usd_micros: None,
             unknown_cost: crate::mission::types::UnknownCostPolicy::AllowWithNotice,
             allow_network: false,
+            full_access: None,
             allow_automatic_plan_apply: true,
             allow_recovery_of_unsent: true,
             allowed_binding_ids: Vec::new(),

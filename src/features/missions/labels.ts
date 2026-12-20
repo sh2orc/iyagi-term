@@ -27,6 +27,40 @@ export const runtimeNames: Record<RuntimeKind, string> = {
   codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", fake: "Fake",
 };
 
+export function repeatedMissionTitles(missions: readonly Pick<Mission, "title">[], fallback: string) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const mission of missions) {
+    const title = mission.title || fallback;
+    if (seen.has(title)) repeated.add(title);
+    seen.add(title);
+  }
+  return repeated;
+}
+
+/** 같은 영역에 표시되는 동명 작업만 구분한다. 끝 여섯 자리도 겹치면 해당 작업들은 전체 ID를 쓴다. */
+export function missionTitleIds(missions: readonly Pick<Mission, "id" | "title">[], fallback: string) {
+  const labels = new Map<string, string>();
+  if (missions.length < 2) return labels;
+  const repeated = repeatedMissionTitles(missions, fallback);
+  if (!repeated.size) return labels;
+  const owners = new Map<string, string>();
+  for (const { title, id } of missions) {
+    if (!repeated.has(title || fallback)) continue;
+    const suffix = id.slice(-6);
+    const key = `${title || fallback} · ${suffix}`;
+    const first = owners.get(key);
+    if (first === undefined) {
+      owners.set(key, id);
+      labels.set(id, suffix);
+    } else {
+      labels.set(first, first);
+      labels.set(id, id);
+    }
+  }
+  return labels;
+}
+
 export function primaryCliNames(mission: Pick<Mission, "role_bindings">, cliByBinding: ReadonlyMap<string, string> | null): string {
   if (!cliByBinding) return "";
   return [...new Set(mission.role_bindings

@@ -134,6 +134,18 @@ export function repositoryName(path: string): string {
   return trimmed.slice(trimmed.lastIndexOf("/") + 1) || path;
 }
 
+/** 같은 경로의 여러 작업은 짧은 이름을 유지하고 서로 다른 경로의 이름만 구분한다. */
+export function ambiguousRepositoryNames(items: readonly { path: string; repository: string }[]) {
+  const paths = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const { path, repository } of items) {
+    const previous = paths.get(repository);
+    if (previous === undefined) paths.set(repository, path);
+    else if (previous !== path) ambiguous.add(repository);
+  }
+  return ambiguous;
+}
+
 /**
  * 두 요약 중 더 새로운 쪽(revision 비교). 목록 요약이 늦게 도착해 이미 적용된
  * snapshot의 mission을 되돌리지 않게 한다. revision이 같으면 들어온 쪽을 쓴다.

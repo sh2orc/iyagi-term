@@ -24,9 +24,11 @@ export function MissionErrorNotice(props: {
   error: MissionUiError;
   heading?: string;
   headingId?: string;
+  messageId?: string;
   actionContext?: string;
   onAction?: (action: MissionErrorAction) => void;
   onRetry?: () => void;
+  showLoginRetry?: boolean;
   retryDisabled?: boolean;
 }): JSX.Element {
   const { t } = useI18n();
@@ -56,7 +58,7 @@ export function MissionErrorNotice(props: {
   return (
     <div className="mission-error-notice" role="alert" data-testid="mission-error">
       {props.heading && <strong id={props.headingId}>{props.heading}</strong>}
-      <p className="mission-error-message" data-testid="mission-error-message">{error.message}</p>
+      <p id={props.messageId} className="mission-error-message" data-testid="mission-error-message">{error.message}</p>
       {action !== null && handled ? (
         <div className="mission-error-actions">
           <button
@@ -70,8 +72,7 @@ export function MissionErrorNotice(props: {
           >
             {t(ACTION_LABEL[action])}
           </button>
-          {/* 로그인 안내와 재시도를 모두 위임한 화면에서만 제공한다. 목록은 자체 재조회 버튼을 둔다. */}
-          {action === "login" && props.onAction && props.onRetry ? (
+          {action === "login" && (props.showLoginRetry ?? !!props.onAction) && props.onRetry ? (
             <button type="button" data-action="retry" disabled={props.retryDisabled} aria-label={actionLabel("retry")} onClick={() => props.onRetry?.()}>
               {t(ACTION_LABEL.retry)}
             </button>

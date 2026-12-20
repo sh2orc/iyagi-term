@@ -22,6 +22,7 @@ export function VirtualizedRuleList({ id, rules, renderRule, focusRule, revealRu
 }): JSX.Element {
   const listRef = useRef<HTMLUListElement>(null);
   const viewportRef = useRef<HTMLElement | null>(null);
+  const resumeAfterScroll = useRef(false);
   const heights = useRef(new Map<string, number>());
   const [measureVersion, setMeasureVersion] = useState(0);
   const [range, setRange] = useState<Range>({ start: 0, end: Math.min(INITIAL_COUNT, rules.length) });
@@ -52,7 +53,10 @@ export function VirtualizedRuleList({ id, rules, renderRule, focusRule, revealRu
     const focused = document.activeElement?.closest(".automation-rule[aria-posinset]");
     if (focused && focused.parentElement === list) {
       const index = Number(focused.getAttribute("aria-posinset")) - 1;
-      if (index < start || index >= end) list.focus({ preventScroll: true });
+      if (index < start || index >= end) {
+        list.focus({ preventScroll: true });
+        resumeAfterScroll.current = true;
+      }
     }
     setRange(previous => previous.start === start && previous.end === end ? previous : { start, end });
   }, [offsets, rules.length, virtualize]);
@@ -157,13 +161,27 @@ export function VirtualizedRuleList({ id, rules, renderRule, focusRule, revealRu
     if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key) || event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target as HTMLElement;
     if (target !== event.currentTarget && !target.matches("[data-rule-status]")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (target === event.currentTarget && resumeAfterScroll.current && viewportRef.current &&
+        (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      const frame = viewportRef.current.getBoundingClientRect();
+      const statuses = Array.from(target.querySelectorAll<HTMLElement>("[data-rule-status]"));
+      if (event.key === "ArrowUp") statuses.reverse();
+      const visible = statuses.find(status => {
+        const rect = status.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= frame.top && rect.bottom <= frame.bottom;
+      });
+      if (visible?.dataset.ruleStatus) {
+        focusRule(visible.dataset.ruleStatus);
+        return;
+      }
+    }
     const current = rules.findIndex(rule => rule.rule_id === (document.activeElement as HTMLElement)?.dataset.ruleStatus);
     const next = event.key === "Home" ? 0
       : event.key === "End" ? rules.length - 1
         : event.key === "ArrowDown" ? Math.min(current + 1, rules.length - 1)
           : current < 0 ? rules.length - 1 : Math.max(0, current - 1);
-    event.preventDefault();
-    event.stopPropagation();
     setPendingFocus(next);
     reveal(next);
   };
@@ -174,6 +192,7 @@ export function VirtualizedRuleList({ id, rules, renderRule, focusRule, revealRu
     <>
       <span id={hintId} hidden>{hint}</span>
       <ul id={id} ref={listRef} className="automation-rules" tabIndex={0} aria-label={label}
+        onBlur={() => { resumeAfterScroll.current = false; }}
         aria-describedby={hintId} aria-keyshortcuts="ArrowUp ArrowDown Home End" onKeyDown={onKeyDown}>
         {topHeight > 0 && <li className="automation-virtual-spacer" aria-hidden="true" style={{ height: topHeight }} />}
         {rules.slice(start, end).map((rule, offset) => {

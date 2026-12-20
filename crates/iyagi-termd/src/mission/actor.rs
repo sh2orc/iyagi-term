@@ -39,14 +39,9 @@ struct LiveRun {
     stream: EventStream,
     pending: Option<AdapterEvent>,
     closed: bool,
-    started: Instant,
-    /// Time spent waiting for the user's approval answer is not run time
-    /// (timing.rs `run_active`): it never counts toward `timeout`.
-    waiting: Option<Instant>,
-    waited: Duration,
+    waiting: bool,
     interrupted: Option<Instant>,
     token: u64,
-    timeout: Duration,
     starting: Option<std::thread::JoinHandle<Result<(), StartFailure>>>,
     activity: RunActivity,
 }
@@ -592,7 +587,7 @@ impl MissionActor {
                     ) {
                         Ok(outcome) => {
                             if matches!(event, AdapterEvent::ApprovalRequested { .. }) {
-                                live.waiting.get_or_insert_with(Instant::now);
+                                live.waiting = true;
                                 if let Some(host) = &self.host_admission {
                                     host.supervisor.pause_run_clock(&id, true);
                                 }
@@ -656,18 +651,9 @@ impl MissionActor {
                         }
                     }
                 }
-                let waited =
-                    live.waited + live.waiting.map_or(Duration::ZERO, |since| since.elapsed());
-                if !remove
-                    && live.started.elapsed().saturating_sub(waited) >= live.timeout
-                    && live.interrupted.is_none()
-                {
-                    let _ = live.adapter.interrupt(&id);
-                    live.interrupted = Some(Instant::now());
-                }
                 // A terminal event held this pass for its final display flush
                 // is real provider evidence; never replace it with the
-                // synthetic time-limit failure.
+                // cancellation fallback.
                 if !remove
                     && !deferred_terminal
                     && live
@@ -679,8 +665,8 @@ impl MissionActor {
                     live.pending = Some(AdapterEvent::Failed {
                         run_id: id.clone(),
                         fencing_token: live.token,
-                        code: MissionErrorCode::BudgetExceeded,
-                        message: "run exceeded its time limit or was cancelled".into(),
+                        code: MissionErrorCode::InvalidState,
+                        message: "run was cancelled".into(),
                     });
                 }
                 // A run that went quiet flushes its last partial window on a
@@ -932,16 +918,6 @@ impl MissionActor {
                 }
             };
             let id = prepared.start.run_id.clone();
-            let snapshot = workflow::load_entities(&self.service.storage, &prepared.mission_id)?;
-            let run = snapshot
-                .runs
-                .iter()
-                .find(|run| run.id == id)
-                .ok_or_else(|| {
-                    MissionRpcError::new(MissionErrorCode::NotFound, "prepared Run disappeared")
-                })?;
-            let timeout =
-                Duration::from_millis(super::engine::remaining_ms(&snapshot, &run.task_id));
             let adapter = match (self.factory)(&prepared.start) {
                 Ok(adapter) => adapter,
                 Err(error) => {
@@ -997,12 +973,9 @@ impl MissionActor {
                     stream,
                     pending,
                     closed,
-                    started: Instant::now(),
-                    waiting: None,
-                    waited: Duration::ZERO,
+                    waiting: false,
                     interrupted: None,
                     token,
-                    timeout,
                     starting,
                     activity: RunActivity::default(),
                 },

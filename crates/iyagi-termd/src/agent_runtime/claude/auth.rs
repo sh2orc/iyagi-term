@@ -259,7 +259,7 @@ pub(crate) fn configure(
     env.insert("ANTHROPIC_BASE_URL".into(), base_url);
     let permission = match run.workspace_access {
         WorkspaceAccess::ReadOnly => "plan",
-        WorkspaceAccess::Write => "acceptEdits",
+        WorkspaceAccess::Write | WorkspaceAccess::FullAccess => "acceptEdits",
     };
     plan.argv.extend(
         [
@@ -274,7 +274,9 @@ pub(crate) fn configure(
             "--permission-mode",
             permission,
             "--tools",
-            if run.workspace_access == WorkspaceAccess::Write {
+            if run.workspace_access == WorkspaceAccess::FullAccess && run.allow_network {
+                "Read,Glob,Grep,Edit,Write,WebFetch,WebSearch"
+            } else if run.workspace_access.writable() {
                 "Read,Glob,Grep,Edit,Write"
             } else {
                 "Read,Glob,Grep"

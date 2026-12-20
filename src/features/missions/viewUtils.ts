@@ -10,6 +10,12 @@ import { cachedArtifactText, readArtifactText } from "./bodyCache";
 export { isInternalIntegration, isDeterministicIntegration } from "./executionKind";
 export { newRequestId } from "./requestId";
 
+// macOS가 만든 한글 폴더 이름은 자모가 풀린 NFD로 오기도 한다 — 입력기 검색어(NFC)와 같은 글자인데 찾지 못했다.
+// 부분 검색어 끝의 Σ는 ς로, 제목 중간의 Σ는 σ로 소문자화되므로 같은 문자로 비교한다.
+// 제목과 저장소 이름에서 화면에 한 칸으로 표시되는 공백은 검색어에서도 한 칸으로 비교한다.
+export const foldMissionSearch = (text: string): string =>
+  text.normalize("NFC").toLowerCase().replace(/ς/g, "σ").replace(/[ \t\r\n]+/g, " ");
+
 export interface ArtifactTextState {
   /** null = 아직 로드 중이거나 실패. 빈 문자열 = 실제 빈 본문. */
   text: string | null;

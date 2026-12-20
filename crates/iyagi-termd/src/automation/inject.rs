@@ -262,13 +262,23 @@ fn pane_agent(state: &DaemonState, session_id: &SessionId) -> Option<String> {
 
 /// Enter 없이 남은 한 줄 AI 입력을 Ctrl-U 한 번으로 지운다. 안전 검사와 검토 ID 확인은
 /// 호출자가 엔진 잠금 안에서 마친 뒤에만 부른다.
+///
+/// 그 검사는 엔진을 놓은 뒤에야 actor를 찾는다 — 그 사이에도 사람이 치고 다른 쓰기가
+/// 들어온다. 그래서 순서를 한 번 더 지킨다: 입력 순서(revision)를 먼저 잡고, 쓰기 직전에
+/// `block`으로 다시 살피고, 큐에 넣을 때는 그 revision이 그대로일 때만 넣는다. 둘 중
+/// 하나라도 어긋나면 Ctrl-U는 닿지 않는다.
 pub fn undo_unsent(
     state: &DaemonState,
     actor: &SessionActorHandle,
     session_id: &SessionId,
+    block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     let now = state.now_ms();
-    write(actor, b"\x15", None)?;
+    let revision = actor.input_revision();
+    if let Some(reason) = block() {
+        return Err(TypeError::Guarded(reason));
+    }
+    write_at_revision(actor, b"\x15", revision)?;
     if let Some(watch) = super::watches()
         .as_mut()
         .and_then(|map| map.get_mut(session_id))
@@ -319,17 +329,39 @@ fn write(
         }
         _ => classify(&error),
     })?;
-    // Queued의 bytes는 요청 크기다. PTY에 전부 기록된 경우에만 다음 단계로 넘어간다.
+    confirm(reply, data.len())
+}
+
+/// 큐에 넣은 것이 PTY에 전부 기록됐는가. Queued의 bytes는 요청 크기라 확인이 아니다.
+fn confirm(reply: InputReply, len: usize) -> Result<(), TypeError> {
     match reply {
         InputReply::Written { bytes }
         | InputReply::Replayed {
             outcome: InputOutcome::Accepted(bytes),
-        } if bytes as usize == data.len() => Ok(()),
+        } if bytes as usize == len => Ok(()),
         InputReply::Replayed {
             outcome: InputOutcome::Refused(reason),
         } => Err(classify(&ActorError::Refused(reason))),
         _ => Err(TypeError::Unconfirmed),
     }
+}
+
+/// 입력 순서가 `revision`일 때만 큐에 넣는다. 큐의 비교와 등록은 한 잠금 안이라, 그새
+/// 입력이 하나라도 들어왔으면 아무것도 닿지 않는다(`classify`가 가드로 돌려준다).
+fn write_at_revision(
+    actor: &SessionActorHandle,
+    data: &[u8],
+    revision: u64,
+) -> Result<(), TypeError> {
+    let input_id = format!(
+        "inject-{}-{}",
+        std::process::id(),
+        INPUT_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let reply = actor
+        .write_input_at_revision_await(&input_id, data, revision, WRITE_TIMEOUT)
+        .map_err(|error| classify(&error))?;
+    confirm(reply, data.len())
 }
 
 /// 쓰기 오류의 갈래. 다시 해 볼 수 있는 것은 "아무것도 writer에 닿지 않은" 실패뿐이다 —

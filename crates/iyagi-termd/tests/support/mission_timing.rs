@@ -52,14 +52,13 @@ fn checkpoint_pause_resume_and_request_replay_account_only_active_intervals() {
     );
     advance(&clock, Duration::from_micros(500));
     rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1000);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
     assert_eq!(
         rig.snapshot().runs[0].active_time_ms.get(),
         0,
         "reservation is not a started Run"
     );
-    // A checkpoint is housekeeping; only a revision older than the last
-    // meaningful change (the dispatch) is stale.
+    // Reservations without a started Run do not advance the clock.
     assert_eq!(
         rig.snapshot().mission.semantic_revision,
         Some(before.mission.revision.clone())
@@ -77,14 +76,14 @@ fn checkpoint_pause_resume_and_request_replay_account_only_active_intervals() {
     let pause = control(&rig, "pause");
     let response = rpc(&rig.service, &rig.conn, "mission.control", pause.clone());
     assert_eq!(rig.snapshot().mission.state, MissionState::Paused);
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1500);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
     advance(&clock, Duration::from_secs(3600));
     assert_eq!(
         rpc(&rig.service, &rig.conn, "mission.control", pause),
         response
     );
     rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1500);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
     rpc(
         &rig.service,
         &rig.conn,
@@ -98,7 +97,7 @@ fn checkpoint_pause_resume_and_request_replay_account_only_active_intervals() {
         "mission.control",
         control(&rig, "pause"),
     );
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1750);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
 }
 
 #[test]
@@ -159,7 +158,10 @@ fn parallel_runs_and_pausing_do_not_multiply_mission_time() {
 #[test]
 fn failed_time_checkpoint_retries_elapsed_once_and_preserves_concurrent_projection() {
     let (rig, clock) = rig();
-    rig.service.dispatch_tick().unwrap();
+    let mut actor = rig.actor(hold());
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| r.state == RunState::Running)
+    });
     let before = rig.snapshot();
     let connection = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
     connection.execute_batch("CREATE TRIGGER fail_clock BEFORE UPDATE ON orch_missions BEGIN SELECT RAISE(FAIL, 'fixture timing outage'); END").unwrap();
@@ -187,6 +189,7 @@ fn failed_time_checkpoint_retries_elapsed_once_and_preserves_concurrent_projecti
     assert_eq!(after.mission.title, "Concurrent title retained");
     rig.service.dispatch_tick().unwrap();
     assert_eq!(rig.snapshot().mission, after.mission);
+    actor.shutdown();
 }
 
 #[test]
@@ -222,7 +225,7 @@ fn restart_keeps_persisted_time_without_charging_downtime_or_unknown_runs() {
     advance(&restart_clock, Duration::from_millis(1250));
     restarted.dispatch_tick().unwrap();
     let after = rig.snapshot();
-    assert_eq!(after.mission.active_time_ms.get(), 3500);
+    assert_eq!(after.mission.active_time_ms, before.mission.active_time_ms);
     assert_eq!(after.runs[0].state, RunState::Unknown);
     assert_eq!(after.runs[0].active_time_ms.get(), 2250);
     actor.shutdown(); // obsolete fence cannot overwrite the recovered clock or Run
@@ -230,71 +233,72 @@ fn restart_keeps_persisted_time_without_charging_downtime_or_unknown_runs() {
 }
 
 #[test]
-fn subsecond_limit_blocks_dispatch_once_and_policy_expansion_releases_it() {
-    let (rig, clock) = rig();
-    let snapshot = rig.snapshot();
-    let mut policy = snapshot.mission.policy.clone();
-    policy.active_time_limit_ms = U64String::new(100).unwrap();
-    // Repair cycles sit at their limit; raising only the time limit must
-    // still close the time-limit decision.
-    policy.max_repair_cycles = 0;
-    rpc(
-        &rig.service,
-        &rig.conn,
-        "mission.policy.update",
-        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":snapshot.mission.revision,"policy":policy,"role_bindings":snapshot.mission.role_bindings}),
-    );
-    advance(&clock, Duration::from_millis(101));
-    assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
-    let blocked = rig.snapshot();
-    assert_eq!(blocked.mission.active_time_ms.get(), 101);
-    assert_eq!(
-        blocked.tasks[0].blocked_code.as_deref(),
-        Some("active_time_limit")
-    );
-    assert_eq!(blocked.mission.open_decision_count, 1);
-    assert_eq!(blocked.decisions[0].kind, DecisionKind::Budget);
-    assert_eq!(
-        blocked.decisions[0]
-            .options
-            .iter()
-            .map(|o| o.id.as_str())
-            .collect::<Vec<_>>(),
-        ["stop_mission", "adjust_limits"]
-    );
-    // `adjust_limits` only routes the UI to policy.update; answering is refused.
-    let refused = rig
-        .service
-        .handle(
-            &rig.conn,
-            "mission.decision.answer",
-            &json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":blocked.mission.revision,"decision_id":blocked.decisions[0].id,"option_id":"adjust_limits","answer_ref":null}),
+fn legacy_time_and_start_holds_are_released_without_resetting_history() {
+    for code in [
+        "active_time_limit",
+        "automatic_start_limit",
+        "attempt_limit",
+        "run_time_limit",
+    ] {
+        let (rig, clock) = rig();
+        let snapshot = rig.snapshot();
+        let mut mission = snapshot.mission;
+        mission.active_time_ms = mission.policy.active_time_limit_ms.clone();
+        mission.automatic_start_count = mission.policy.max_automatic_starts;
+        let previous = mission.active_time_ms.clone();
+        let mut task = snapshot.tasks[0].clone();
+        task.state = TaskState::Blocked;
+        task.blocked_code = Some(code.into());
+        let mut changes = Vec::new();
+        if matches!(code, "active_time_limit" | "automatic_start_limit") {
+            let (_, decision) = iyagi_termd_lib::mission::engine::new_decision(
+                &mission,
+                DecisionKind::Budget,
+                mission.goal_ref.clone(),
+                ["stop_mission", "adjust_limits"]
+                    .map(|id| DecisionOption {
+                        id: id.into(),
+                        label: id.into(),
+                    })
+                    .to_vec(),
+                vec![task.id.clone()],
+                true,
+                None,
+            );
+            changes.push(Entity::Decision(Box::new(decision)));
+            mission.open_decision_count += 1;
+        }
+        changes.push(Entity::Task(Box::new(task)));
+        workflow::commit_upserts(
+            &rig.service,
+            mission,
+            "fixture.legacy_hold",
+            code,
+            MissionEventType::Changed,
+            changes,
         )
-        .err()
         .unwrap();
-    assert_eq!(refused.code, MissionErrorCode::InvalidArgument);
-    assert_eq!(
-        refused.details.reason_code.as_deref(),
-        Some("policy_update_required")
-    );
-    assert!(blocked.runs.is_empty());
-    rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.revision, blocked.mission.revision);
-    policy.active_time_limit_ms = U64String::new(1000).unwrap();
-    rpc(
-        &rig.service,
-        &rig.conn,
-        "mission.policy.update",
-        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":blocked.mission.revision,"policy":policy,"role_bindings":blocked.mission.role_bindings}),
-    );
-    assert_eq!(rig.snapshot().decisions[0].state, DecisionState::Obsolete);
-    assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+        advance(&clock, Duration::from_secs(3600));
+        let mut actor = rig.actor(hold());
+        rig.tick_until(&mut actor, |s| {
+            s.runs.iter().any(|r| r.state == RunState::Running)
+        });
+        let after = rig.snapshot();
+        assert_eq!(after.runs.len(), 1);
+        assert_eq!(after.mission.active_time_ms, previous);
+        assert_eq!(after.mission.open_decision_count, 0);
+        assert!(after.tasks[0].blocked_code.is_none());
+        actor.shutdown();
+    }
 }
 
 #[test]
 fn housekeeping_commits_do_not_reject_user_controls_but_meaningful_commits_do() {
     let (rig, clock) = rig();
-    rig.service.dispatch_tick().unwrap();
+    let mut actor = rig.actor(hold());
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| r.state == RunState::Running)
+    });
     let before = rig.snapshot();
     assert_eq!(
         before.mission.semantic_revision,
@@ -319,7 +323,7 @@ fn housekeeping_commits_do_not_reject_user_controls_but_meaningful_commits_do() 
     let pause = json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,"action":"pause"});
     let applied = rpc(&rig.service, &rig.conn, "mission.control", pause.clone());
     let paused = rig.snapshot();
-    assert_eq!(paused.mission.state, MissionState::Paused);
+    assert_eq!(paused.mission.state, MissionState::Pausing);
     assert_eq!(
         paused.mission.revision.get(),
         checkpointed.mission.revision.get() + 1
@@ -362,6 +366,7 @@ fn housekeeping_commits_do_not_reject_user_controls_but_meaningful_commits_do() 
         MissionErrorCode::RevisionConflict
     );
     assert_eq!(rig.snapshot().mission, paused.mission);
+    actor.shutdown();
 }
 
 #[test]
@@ -379,14 +384,14 @@ fn awaiting_acceptance_does_not_consume_active_time() {
         vec![],
     )
     .unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 400);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
     advance(&clock, Duration::from_secs(3600));
     rig.service.dispatch_tick().unwrap();
     let waited = rig.snapshot();
     assert_eq!(waited.mission.state, MissionState::Running);
     assert_eq!(
         waited.mission.active_time_ms.get(),
-        400,
+        0,
         "waiting for acceptance is not execution time"
     );
     assert!(
@@ -394,7 +399,7 @@ fn awaiting_acceptance_does_not_consume_active_time() {
         "no dispatch while awaiting acceptance"
     );
 
-    // Leaving the phase resumes accounting from that commit.
+    // Leaving the phase alone does not start a run.
     let mut resumed = waited.mission;
     resumed.phase = Phase::Implementing;
     workflow::commit_upserts(
@@ -406,55 +411,22 @@ fn awaiting_acceptance_does_not_consume_active_time() {
         vec![],
     )
     .unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 400);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
     advance(&clock, Duration::from_millis(1250));
     rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1650);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 0);
 }
 
 #[test]
-fn quiet_missions_decay_checkpoint_cadence_and_meaningful_commits_reset_it() {
+fn idle_missions_never_checkpoint_a_wait_as_active_time() {
     let (rig, clock) = rig();
-    rig.service.dispatch_tick().unwrap(); // dispatch = last meaningful commit (t=0)
-    advance(&clock, Duration::from_millis(1000));
     rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1000);
-
-    // Past MEANINGFUL_WINDOW with no run clocks: one commit per idle interval.
-    advance(&clock, Duration::from_secs(60));
+    let before = rig.snapshot();
+    advance(&clock, Duration::from_secs(86400));
     rig.service.dispatch_tick().unwrap();
-    let decayed = rig.snapshot();
-    assert_eq!(decayed.mission.active_time_ms.get(), 61_000);
-    advance(&clock, Duration::from_secs(30));
-    rig.service.dispatch_tick().unwrap();
-    assert_eq!(
-        rig.snapshot().mission,
-        decayed.mission,
-        "half an idle interval must not rewrite the mission"
-    );
-    advance(&clock, Duration::from_secs(31));
-    rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 122_000);
-
-    // A meaningful commit restarts the fast cadence even while quiet.
-    let mut current = rig.snapshot().mission;
-    current.title = "Meaningful again".into();
-    workflow::commit_upserts(
-        &rig.service,
-        current,
-        "fixture.title",
-        "title",
-        MissionEventType::Changed,
-        vec![],
-    )
-    .unwrap();
-    advance(&clock, Duration::from_millis(1000));
-    rig.service.dispatch_tick().unwrap();
-    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 123_000);
+    assert_eq!(rig.snapshot().mission, before.mission);
 }
 
-/// `states.json` holds at the one commit point every mission write passes
-/// (02 §3): a test seed may write any state, an engine commit may not.
 #[test]
 fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
     let (rig, _) = rig();
@@ -529,5 +501,6 @@ fn approval_resume_restarts_the_checkpoint_from_the_consumed_balance() {
     advance(&clock, Duration::from_millis(1500));
     rig.service.dispatch_tick().unwrap();
     assert_eq!(rig.snapshot().runs[0].active_time_ms.get(), 1900);
+    assert_eq!(rig.snapshot().mission.active_time_ms.get(), 1900);
     actor.shutdown();
 }

@@ -35,8 +35,8 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.ai-office button:disabled { opacity: .55; cursor: not-allowed; }
-.ai-office button:is(:enabled:hover, [aria-pressed="true"]) { border-color: var(--accent); }
+.ai-office button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: not-allowed; }
+.ai-office button:is(:enabled:hover:not([aria-disabled="true"]), [aria-pressed="true"]) { border-color: var(--accent); }
 .ai-office button[aria-pressed="true"]:not(.office-desk) { background: color-mix(in srgb, var(--accent) 14%, var(--bg-panel)); }
 .ai-office :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .ai-office [role="alert"] { color: var(--danger); }
@@ -83,6 +83,7 @@
   overscroll-behavior: contain;
   scrollbar-color: #536783 #17243c;
 }
+.office-viewport:not([data-compact]) { touch-action: pan-x pan-y; }
 .office-world {
   min-height: 100%;
   box-sizing: border-box;
@@ -157,6 +158,9 @@
 }
 .office-desk[data-tone="attention"] .office-state { color: #331726; background: #ffaaa1; }
 .office-camera { padding-block: 7px; }
+@media (any-pointer: coarse) {
+  .office-camera button { min-width: 44px; min-height: 44px; }
+}
 .office-back, .office-jump-detail { display: none; }
 .office-camera button[aria-pressed="true"] { color: #81f4dc; border-color: #569d97; }
 .office-camera button:last-child { margin-left: auto; }
@@ -187,7 +191,9 @@
 @keyframes office-path { to { stroke-dashoffset: -36; } }
 @media (max-width: 840px), (max-height: 550px) {
   .office-room { grid-template-columns: 100%; grid-template-rows: auto; height: auto; }
-  .office-map { height: clamp(386px, 58dvh, 540px); overflow: auto; }
+  .office-map { min-height: clamp(386px, 58dvh, 540px); }
+  /* Let wrapped controls grow the map while keeping long seat grids scrollable. */
+  .office-viewport { flex-basis: 140px; }
   .office-room .mission-detail { max-height: 65dvh; }
   .modal[data-kind="ai-office"] { padding: 8px; }
   .office-tools, .office-summary { gap: 4px; }
@@ -258,7 +264,7 @@
 
 /* The floor has its own night palette in both application themes. */
 .office-map :focus-visible { outline-color: #b5f5ff; }
-.office-map button:not(.office-desk):disabled { opacity: 1; color: #b2bfd7; border-style: dashed; }
+.office-map button:not(.office-desk):is(:disabled, [aria-disabled="true"]) { opacity: 1; color: #b2bfd7; border-style: dashed; }
 .ai-office .office-map button[aria-pressed="true"]:not(.office-desk) {
   border-color: #6bd9c7;
   background: #153f47;

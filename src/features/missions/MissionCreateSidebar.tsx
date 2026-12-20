@@ -47,6 +47,44 @@ export function MissionCreateSidebar(): JSX.Element | null {
       viewport?.removeEventListener("scroll", revealField);
     };
   }, [open]);
+  // Tab 이동은 스크롤 여백(scroll-padding)을 적용하지 않는다 — 고정된 하단 버튼에 가리거나
+  // 스크롤 영역 밖으로 잘린 초점 요소를 직접 드러낸다(MissionCreate의 onFocus가 놓치는 조건).
+  useEffect(() => {
+    const panel = sidebar.current;
+    if (!open || !panel) return;
+    // 포인터·터치로 누른 뒤의 초점 이동에 스크롤하면 click이 다른 요소에 떨어진다.
+    let keyboard = false;
+    const trackKeyboard = () => { keyboard = true; };
+    const trackPointer = () => { keyboard = false; };
+    const revealFocused = (event: FocusEvent) => {
+      if (!keyboard) return;
+      const field = event.target;
+      if (!(field instanceof HTMLElement) || !panel.contains(field)) return;
+      const scroller = field.closest<HTMLElement>(".mission-create");
+      if (!scroller || !panel.contains(scroller)) return;
+      // 체크박스는 연결된 설명(label)까지 보여야 실제로 읽을 수 있다.
+      const control = field.matches('input[type="checkbox"]') ? field.closest("label") ?? field : field;
+      const view = scroller.getBoundingClientRect();
+      const actions = panel.querySelector<HTMLElement>(".mission-create-actions");
+      const limit = actions && getComputedStyle(actions).position === "sticky"
+        ? Math.min(actions.getBoundingClientRect().top, view.bottom) : view.bottom;
+      const rect = control.getBoundingClientRect();
+      if (rect.bottom > limit) scroller.scrollTop += rect.bottom - limit;
+      else if (rect.top < view.top) scroller.scrollTop -= view.top - rect.top;
+    };
+    window.addEventListener("keydown", trackKeyboard, true);
+    window.addEventListener("pointerdown", trackPointer, true);
+    window.addEventListener("mousedown", trackPointer, true);
+    window.addEventListener("touchstart", trackPointer, true);
+    panel.addEventListener("focusin", revealFocused);
+    return () => {
+      window.removeEventListener("keydown", trackKeyboard, true);
+      window.removeEventListener("pointerdown", trackPointer, true);
+      window.removeEventListener("mousedown", trackPointer, true);
+      window.removeEventListener("touchstart", trackPointer, true);
+      panel.removeEventListener("focusin", revealFocused);
+    };
+  }, [open]);
   // 같은 초안으로 다시 진입하면 폼이 유지되어 autoFocus가 다시 실행되지 않는다.
   useLayoutEffect(() => {
     const panel = sidebar.current;
@@ -65,6 +103,7 @@ export function MissionCreateSidebar(): JSX.Element | null {
     <section ref={sidebar} className="mission-create-sidebar" aria-label={t("missions.create.title")} data-testid="mission-create-sidebar">
       <MissionCreate
         key={JSON.stringify([request.repositoryPath, request.goal, request.followUpOf, request.sameGoalOf])}
+        openRequest={request}
         initialRepositoryPath={request.repositoryPath ?? null}
         initialGoal={request.goal ?? null}
         initialGroupId={request.groupId}

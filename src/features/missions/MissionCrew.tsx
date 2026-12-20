@@ -127,7 +127,7 @@ export function MissionCrew({ mission, work, decisions, done, focusTask, openDec
     })}
   </div>;
   return <section className="mission-crew" aria-label={t("missions.crew.title")}>
-    <Suspense fallback={null}><Symbols prefix={prefix} /></Suspense>
+    {stations.length > 0 && <Suspense fallback={null}><Symbols prefix={prefix} /></Suspense>}
     <div className="mission-crew-header">
       <strong>{t("missions.crew.title")} · {t(phaseLabelKey(mission.phase))}</strong>
       {disconnected && <span>{t("missions.office.unconfirmed")}</span>}

@@ -151,7 +151,6 @@ export interface ProviderBlockedView {
   code: string | null;
   reportRef: ArtifactRef | null;
   attempt: number | null;
-  limit: number | null;
   message: string | null;
 }
 
@@ -175,7 +174,6 @@ export function parseProviderBlocked(text: string | null | undefined): ProviderB
     code: str(record.code),
     reportRef: ref && typeof ref === "object" && typeof ref.id === "string" && typeof ref.bytes === "string" ? (ref as ArtifactRef) : null,
     attempt: num(record.attempt_count),
-    limit: num(record.max_attempts_per_task),
     message: str(record.message),
   };
 }
@@ -266,7 +264,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const failureLine = failure ? firstLine(failureResult.text) : null;
   const hasOption = (id: string) => decision.options.some((option) => option.id === id);
   const hasAdjustOption = hasOption("adjust_limits");
-  const limitDecision = limitCode !== null || cost || reviewRepair || hasAdjustOption;
+  const limitDecision = cost || reviewRepair || (hasAdjustOption && limitCode === null);
   const blockedInfo = decision.kind === "recovery" ? parseProviderBlocked(question.text) : null;
   const providerBlocked = decision.kind === "recovery"
     && (blockedInfo !== null || hasOption("retry_with_instruction") || hasOption("change_model") || hasOption("replan"));
@@ -296,7 +294,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   }, [limitsOpen]);
 
   // ---------------------------------------------------------------- 상황 1문장
-  const attemptParams = task ? { task: task.title, attempt: task.attempt_count, limit: props.mission.policy.max_attempts_per_task } : null;
+  const attemptParams = task ? { task: task.title, attempt: task.attempt_count } : null;
   let situation: string;
   if (fileChange) situation = t("missions.decision.fileChange");
   else if (integrationConflict) situation = t("missions.decision.situation.conflict");
@@ -315,7 +313,6 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     situation = t("missions.decision.situation.providerBlocked", {
       task: blockedInfo?.taskTitle ?? task?.title ?? "",
       attempt: blockedInfo?.attempt ?? task?.attempt_count ?? 0,
-      limit: blockedInfo?.limit ?? props.mission.policy.max_attempts_per_task,
     });
   } else if (plan && proposal) situation = t("missions.decision.situation.plan", { count: proposal.tasks.length });
   else if (plan && question.text !== null) situation = t("missions.decision.situation.planUnparsed");
@@ -346,7 +343,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     if (blockedInfo.code) details.push(<p key="blocked-code">{t("missions.decision.blocked.code", { code: blockedInfo.code })}</p>);
     if (blockedInfo.message) details.push(<pre key="blocked-message">{blockedInfo.message}</pre>);
   }
-  if (cost || limitCode !== null) details.push(<p key="admission">{t("missions.cost.admissionNote")}</p>);
+  if (cost) details.push(<p key="admission">{t("missions.cost.admissionNote")}</p>);
   if (plan && proposal?.rationaleRef && rationale.text) {
     details.push(<div key="rationale"><strong>{t("missions.decision.plan.rationale")}</strong><pre>{rationale.text}</pre></div>);
   }
@@ -647,6 +644,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         {decision.options.length > 0 || (limitDecision && !hasAdjustOption && !closed) ? (
           <div className="mission-decision-options">
             {decision.options.map((option) => {
+              if (limitCode !== null && option.id === "adjust_limits") return null;
               const effectId = `decision-effect-${decision.id}-${option.id}`;
               return (
                 <div className="mission-decision-option" key={option.id}>

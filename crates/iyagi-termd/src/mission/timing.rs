@@ -19,13 +19,6 @@ const CHECKPOINT: Duration = Duration::from_secs(1);
 /// Inline change-list budget: the storage event cap (16 KiB) minus room for
 /// the event's other fields.
 const CHANGES_INLINE_BYTES: usize = 15 * 1024;
-/// A quiet mission — no run clock and no meaningful commit for this window —
-/// persists its wall clock at [`IDLE_CHECKPOINT`] instead of [`CHECKPOINT`].
-/// The in-memory anchor keeps `effective_active_time` exact for admission, so
-/// only crash persistence granularity relaxes (bounded by the idle interval).
-const MEANINGFUL_WINDOW: Duration = Duration::from_secs(60);
-const IDLE_CHECKPOINT: Duration = Duration::from_secs(60);
-
 /// Engine commits that only move elapsed time or activity timestamps. They
 /// still advance `revision`/event seq, but never `semantic_revision`.
 pub(super) const TIME_CHECKPOINT_METHOD: &str = "engine.time_checkpoint";
@@ -164,38 +157,12 @@ struct MissionClock {
     mission: Option<Counter>,
     runs: HashMap<Id, (U64String, Counter)>,
     persisted_at: Instant,
-    /// Last non-housekeeping commit. A quiet mission (no run clocks, nothing
-    /// meaningful for [`MEANINGFUL_WINDOW`]) decays to [`IDLE_CHECKPOINT`] so a
-    /// decision-blocked or otherwise stuck mission stops rewriting its rows
-    /// once a second. Restart re-anchors to "now": the grace window keeps the
-    /// first minute at the fast cadence before decaying.
-    last_meaningful_at: Option<Instant>,
 }
 
 #[derive(Default)]
 pub(super) struct MissionClocks(HashMap<Id, MissionClock>);
 
-/// Persistence cadence for one mission clock. Run clocks need second
-/// granularity (their budget is per execution), and a mission that just made
-/// a meaningful change may be about to make another; a mission that has been
-/// quiet for [`MEANINGFUL_WINDOW`] with nothing executing only needs its wall
-/// clock persisted once per [`IDLE_CHECKPOINT`] — the churn of a stuck,
-/// decision-blocked mission drops from one commit/second to one per minute.
-fn checkpoint_interval(clock: &MissionClock, now: Instant) -> Duration {
-    if !clock.runs.is_empty() {
-        return CHECKPOINT;
-    }
-    match clock
-        .last_meaningful_at
-        .map(|t| now.saturating_duration_since(t))
-    {
-        Some(quiet_for) if quiet_for >= MEANINGFUL_WINDOW => IDLE_CHECKPOINT,
-        _ => CHECKPOINT,
-    }
-}
-
-/// Waiting for the user's acceptance is not execution time: no dispatch is
-/// possible in that phase, so it never consumes the active-time budget.
+/// Active time is the union of owned execution intervals.
 fn mission_active(mission: &Mission) -> bool {
     matches!(mission.state, MissionState::Running | MissionState::Pausing)
         && mission.phase != Phase::AwaitingAcceptance
@@ -218,17 +185,13 @@ fn run_active(run: &Run) -> bool {
 }
 
 impl MissionClock {
-    fn observe(mission: Option<&Mission>, now: Instant) -> Self {
+    fn observe(now: Instant) -> Self {
         Self {
-            mission: mission.filter(|m| mission_active(m)).map(|m| Counter {
-                anchor: now,
-                base: m.active_time_ms.get(),
-            }),
+            mission: None,
             // Existing Runs belong to a previous owner. Only a committed start
             // in this service creates a Run clock; Unknown stays unestimated.
             runs: HashMap::new(),
             persisted_at: now,
-            last_meaningful_at: Some(now),
         }
     }
 }
@@ -265,7 +228,7 @@ impl MissionService {
             .0
             .get(&transition.mission_id)
             .cloned()
-            .unwrap_or_else(|| MissionClock::observe(old_mission, now));
+            .unwrap_or_else(|| MissionClock::observe(now));
         let old_runs: HashMap<_, _> = current
             .iter()
             .filter_map(|entity| match entity {
@@ -342,14 +305,6 @@ impl MissionService {
                         mission.active_time_ms =
                             counter.value(now).max(mission.active_time_ms.clone());
                     }
-                    if !mission_active(mission) {
-                        next_clock.mission = None;
-                    } else if next_clock.mission.is_none() {
-                        next_clock.mission = Some(Counter {
-                            anchor: now,
-                            base: mission.active_time_ms.get(),
-                        });
-                    }
                 }
                 Entity::Run(run) => {
                     if let Some((_, counter)) = next_clock.runs.get(&run.id) {
@@ -382,6 +337,20 @@ impl MissionService {
                 }
                 _ => {}
             }
+        }
+        // Decide after processing every Run, regardless of upsert order. Parallel
+        // runs share one clock. An idle queue or approval wait has no anchor.
+        let active = transition.upserts.iter().find_map(|entity| match entity {
+            Entity::Mission(m) if !next_clock.runs.is_empty() && mission_active(m) => Some(m),
+            _ => None,
+        });
+        if let Some(mission) = active {
+            next_clock.mission.get_or_insert_with(|| Counter {
+                anchor: now,
+                base: mission.active_time_ms.get(),
+            });
+        } else {
+            next_clock.mission = None;
         }
         // Housekeeping keeps the last meaningful revision; everything else
         // (including create) marks its own revision as meaningful.
@@ -473,7 +442,6 @@ impl MissionService {
         if !result.replayed {
             next_clock.persisted_at = now;
             if !housekeeping {
-                next_clock.last_meaningful_at = Some(now);
                 self.idle.wake();
             }
             if next_clock.mission.is_none() && next_clock.runs.is_empty() {
@@ -485,7 +453,7 @@ impl MissionService {
         Ok(result)
     }
 
-    /// Admission uses the current monotonic total even between checkpoints.
+    /// Include the current execution interval between checkpoints.
     pub(super) fn effective_active_time(&self, mission: &Mission) -> U64String {
         let clocks = self.timing.lock().unwrap_or_else(|p| p.into_inner());
         clocks
@@ -500,7 +468,7 @@ impl MissionService {
             .unwrap_or_else(|| mission.active_time_ms.clone())
     }
 
-    /// Persist quiet missions too. CAS/storage failures retain the anchors;
+    /// Persist active run intervals. CAS/storage failures retain the anchors;
     /// the next pass accounts the whole interval exactly once.
     pub(super) fn checkpoint_time(&self) -> Result<(), MissionRpcError> {
         self.persist_time(false)
@@ -511,47 +479,25 @@ impl MissionService {
     }
 
     fn persist_time(&self, force: bool) -> Result<(), MissionRpcError> {
-        let mut cursor = None;
-        loop {
-            let (missions, next) = self
-                .storage
-                .mission_list(cursor, 50, false)
-                .map_err(Self::store_error)?;
-            for mission in missions {
-                let due = {
-                    let mut clocks = self.timing.lock().unwrap_or_else(|p| p.into_inner());
-                    let now = (self.monotonic)();
-                    // Every timed commit that activates a mission anchors it under this
-                    // lock, so only a mission listed as active without an anchor (after a
-                    // restart) needs its stored row. Loading each paused or finished
-                    // mission's full snapshot on every pass (10/s on the clock thread, twice
-                    // per actor tick) was idle CPU for nothing.
-                    if !clocks.0.contains_key(&mission.id) && mission_active(&mission) {
-                        let current = self.read_mission(&mission.id)?;
-                        if mission_active(&current) {
-                            let clock = MissionClock::observe(Some(&current), now);
-                            clocks.0.insert(current.id.clone(), clock);
-                        }
-                    }
-                    clocks.0.get(&mission.id).is_some_and(|clock| {
-                        let interval = checkpoint_interval(clock, now);
-                        let elapsed = now.saturating_duration_since(clock.persisted_at);
-                        elapsed >= interval || (force && elapsed >= Duration::from_millis(1))
-                    })
-                };
-                if due {
-                    match self.commit_timing(&mission.id, TIME_CHECKPOINT_METHOD) {
-                        Err(e)
-                            if e.code
-                                == term_contracts::mission::MissionErrorCode::RevisionConflict => {}
-                        other => other?,
-                    }
+        let due: Vec<_> = {
+            let clocks = self.timing.lock().unwrap_or_else(|p| p.into_inner());
+            let now = (self.monotonic)();
+            clocks
+                .0
+                .iter()
+                .filter(|(_, clock)| {
+                    let elapsed = now.saturating_duration_since(clock.persisted_at);
+                    elapsed >= CHECKPOINT || (force && elapsed >= Duration::from_millis(1))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in due {
+            match self.commit_timing(&id, TIME_CHECKPOINT_METHOD) {
+                Err(e) if e.code == term_contracts::mission::MissionErrorCode::RevisionConflict => {
                 }
+                other => other?,
             }
-            if next.is_none() {
-                break;
-            }
-            cursor = next;
         }
         Ok(())
     }

@@ -100,6 +100,7 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
         if (!current) return;
         if (!Array.isArray(records) || records.some(row =>
           typeof row?.id !== "string" || !row.id.trim() ||
+          typeof row.active !== "boolean" ||
           typeof row.agent_session_id !== "string" || typeof row.agent !== "string" ||
           typeof row.cwd !== "string" || (row.title != null && typeof row.title !== "string")
         )) {
@@ -206,9 +207,10 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
     setForgetting(new Set(forgettingIds.current));
     // 검색으로 순서가 바뀌어도 행을 다시 그리지 않도록 제거할 때만 현재 위치를 구한다.
     const buttons = dialogRef.current?.querySelectorAll(".agent-session-forget");
-    forgottenAt.current = buttons ? Array.from(buttons).indexOf(button) : null;
+    const at = buttons ? Array.from(buttons).indexOf(button) : null;
     try {
-      await actions.forget(record);
+      // 제거 실패 후 수동 새로고침에 이전 행의 초점 위치가 적용되지 않도록 한다.
+      await actions.forget(record, () => { forgottenAt.current = at; });
     } finally {
       forgettingIds.current.delete(record.id);
       setForgetting(new Set(forgettingIds.current));

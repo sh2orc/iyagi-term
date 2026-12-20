@@ -52,11 +52,12 @@ export function confirmProviderPause(report: Pick<AutomationProviderReport, "pau
 
 /** 목록 조회가 끊겨도 데몬이 확인한 멈춤·재개와 대상 상태를 바로 보여 준다. */
 export async function changeRuleStatus(client: AutomationPauseClient, ruleId: string, action: "pause" | "resume") {
+  const connection = connectionSeq;
   const before: AutomationRuleSnapshot | undefined = useAutomationStore.getState().rules.find(rule => rule.rule_id === ruleId);
   const updated = await client.automationUpdate({ rule_id: ruleId, action,
     ...(before?.execution_revision != null ? { expected_execution_revision: before.execution_revision } : {}),
   });
-  if (!before || !Object.is(client, refreshClient)) return;
+  if (!before || connection !== connectionSeq || !Object.is(client, refreshClient)) return;
   if (updated?.rule_id !== ruleId) throw new Error(t("automation.provider.invalid_response"));
   const { rules } = useAutomationStore.getState();
   const index = rules.findIndex(rule => rule.rule_id === ruleId);
@@ -1136,7 +1137,11 @@ export function startAutomationSync(client: DaemonClient): () => void {
     }
     const read = Symbol();
     inFlight = read;
-    const providerRead = client.automationProviders && useWorkbenchStore.getState().page !== "automation"
+    // 자동화 화면에서는 ProviderPanel이 읽는다. 다만 재연결·세대 변경으로 전체 실행 상태를
+    // 잃은 직후(invalidate가 providerRevision을 null로 되돌린다)에는 여기서도 다시 읽는다 —
+    // 데몬은 멈춰 있는데 화면만 실행 버튼을 여는 상태를 10초 폴링까지 두지 않는다.
+    const providerRead = client.automationProviders
+      && (useWorkbenchStore.getState().page !== "automation" || useAutomationStore.getState().providerRevision === null)
       ? (initial ? readInitialProviders(client) : client.automationProviders({ action: "read" }))
         .then(report => { if (client === refreshClient) confirmProviderPause(report); })
         .catch(() => undefined)

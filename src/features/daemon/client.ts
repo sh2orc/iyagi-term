@@ -521,6 +521,18 @@ export interface HostInfo {
   };
 }
 
+/** Compact projection for mission.progress. Counts exclude cancelled and superseded tasks. */
+export interface MissionProgress {
+  mission_id: string;
+  revision: string;
+  total: number;
+  done: number;
+  running: number;
+  current_task: string | null;
+  automatic_wait: number;
+  running_binding_ids: string[];
+}
+
 export interface DaemonClient {
   /** The native macOS login registration. Omit enabled to inspect it. */
   loginAgent?(enabled?: boolean): Promise<LoginAgentStatus>;
@@ -731,6 +743,7 @@ export interface DaemonClient {
   repositoryInspect(params: RepositoryInspectParams): Promise<RepositoryInspectResult>;
   missionCreate(params: MissionCreateParams): Promise<MutationResult>;
   missionList(params: MissionListParams): Promise<MissionListResult>;
+  missionProgress?(params: { mission_ids: string[] }): Promise<{ items: MissionProgress[] }>;
   /** Materialize (or page through) an immutable entity snapshot, 50 entities per page. */
   missionSnapshot(params: MissionSnapshotParams): Promise<SnapshotPage>;
   /** Committed events strictly after `after_seq`, with the current high watermark. */

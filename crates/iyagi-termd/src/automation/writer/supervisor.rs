@@ -248,7 +248,68 @@ impl Observation {
     }
 }
 
+/// The format asks for shorter fields. A longer one is the provider's own
+/// formatting slip, so a rejection names it instead of failing the request.
+pub(super) const FIELD_MAX_CHARS: usize = 140;
+
 impl Plan {
+    /// The length-checked fields, named so a rejection can say which one.
+    fn fields(&self) -> [(&'static str, &str); 7] {
+        [
+            ("completed", &self.completed),
+            ("remaining", &self.remaining),
+            ("blocker", &self.blocker),
+            ("basis", &self.basis),
+            ("task", &self.task),
+            ("next", &self.next),
+            ("evidence", &self.evidence),
+        ]
+    }
+
+    /// Every field at or over the limit, with the length that has to be cut.
+    pub(super) fn overlong_fields(&self) -> Vec<(&'static str, usize)> {
+        self.fields()
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let length = value.chars().count();
+                (length >= FIELD_MAX_CHARS).then_some((name, length))
+            })
+            .collect()
+    }
+
+    /// Terminal on its own: a plan that repeats the endpoint credential is
+    /// never sent back for revision, whatever else is wrong with it.
+    pub(super) fn echoes_key(&self, key: Option<&str>) -> bool {
+        let Some(key) = key.filter(|key| !key.is_empty()) else {
+            return false;
+        };
+        self.fields()
+            .into_iter()
+            .any(|(_, value)| value.contains(key))
+            || self
+                .commit_message
+                .as_deref()
+                .is_some_and(|message| message.contains(key))
+    }
+
+    /// Field names and lengths only, never the rejected text: that answer is
+    /// untrusted and may carry terminal output or a credential.
+    pub(super) fn overlong_list(overlong: &[(&'static str, usize)]) -> String {
+        overlong
+            .iter()
+            .map(|(name, length)| format!("{name} ({length})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub(super) fn overlong_feedback(overlong: &[(&'static str, usize)]) -> String {
+        format!(
+            "The work plan was rejected: {} must be under {FIELD_MAX_CHARS} characters. \
+             Shorten only those fields, keep the same decision, and return the whole plan again.",
+            Self::overlong_list(overlong)
+        )
+    }
+
     pub(super) fn decode(
         self,
         key: Option<&str>,
@@ -256,27 +317,12 @@ impl Plan {
         report: &mut Report,
         input: &ComposeInput<'_>,
     ) -> Result<Reply, &'static str> {
-        let fields = [
-            &self.completed,
-            &self.remaining,
-            &self.blocker,
-            &self.basis,
-            &self.task,
-            &self.next,
-            &self.evidence,
-        ];
-        if fields.iter().any(|s| s.chars().count() >= 140) {
-            return Err("work plan fields must be under 140 characters");
+        // Checked before the length: an echoed credential is never revisable.
+        if self.echoes_key(key) {
+            return Err("provider echoed a credential");
         }
-        if let Some(key) = key.filter(|s| !s.is_empty()) {
-            if fields.iter().any(|s| s.contains(key))
-                || self
-                    .commit_message
-                    .as_deref()
-                    .is_some_and(|s| s.contains(key))
-            {
-                return Err("provider echoed a credential");
-            }
+        if !self.overlong_fields().is_empty() {
+            return Err("work plan fields must be under 140 characters");
         }
         let next = self.next.trim();
         if next.is_empty()

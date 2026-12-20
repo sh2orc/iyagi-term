@@ -34,6 +34,12 @@
   font-size: 15px;
 }
 
+.mission-list-header button[aria-disabled="true"],
+.fleet-retry-cli[aria-disabled="true"] {
+  color: var(--fg-muted);
+  cursor: default;
+}
+
 .mission-list-filters {
   display: flex;
   flex-wrap: wrap;
@@ -297,12 +303,113 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.mission-batch-picker-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.mission-batch-picker-actions button { max-width: 100%; white-space: normal; }
 .mission-batch ol { max-height: 24vh; overflow: auto; margin: 8px 0; padding-left: 26px; }
 .mission-batch ol:has(input) { list-style: none; padding-left: 0; }
 .mission-batch li { padding: 4px 0; }
 .mission-batch label { display: block; cursor: pointer; }
+.mission-batch-order {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px;
+}
+.mission-batch-order:focus-within {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.mission-batch-order button {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  font-size: 16px;
+}
+.mission-batch-order button:focus-visible { outline-offset: -2px; }
+.mission-batch-order button[aria-disabled="true"] { color: var(--fg-muted); cursor: default; }
 .mission-batch select { margin-right: 8px; }
 .mission-batch [role="alert"] { color: var(--danger); }
+.mission-batch [data-batch-state] { --signal: var(--fg-muted); }
+.mission-batch [data-batch-state="completed"] { --signal: var(--ok); }
+.mission-batch [data-batch-state="running"] { --signal: var(--accent); }
+.mission-batch :is([data-batch-state="sent"], [data-batch-state="sending"]) { --signal: var(--accent-strong); }
+.mission-batch :is([data-batch-state="paused"], [data-batch-state="pausing"], [data-batch-state="unconfirmed"]) {
+  --signal: var(--warn);
+}
+.mission-batch :is([data-batch-state="error"], [data-batch-state="failed"]) { --signal: var(--danger); }
+.mission-batch-distribution {
+  display: flex;
+  gap: 2px;
+  height: 7px;
+  margin-block: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.mission-batch-distribution span { flex-basis: 0; background: var(--signal); }
+.mission-batch-states { display: flex; flex-wrap: wrap; gap: 6px; }
+.mission-batch-states button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 32px;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+.mission-batch-states button::before {
+  content: "";
+  flex: 0 0 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--signal);
+}
+.mission-batch-states button:is(:hover, :focus-visible) { border-color: var(--signal); }
+.mission-batch-attention-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.mission-batch-attention-nav strong { margin-inline-end: auto; }
+.mission-batch-attention-nav button { min-height: 32px; white-space: normal; }
+.mission-batch-attention-nav kbd { color: var(--fg-muted); font-size: 11px; }
+.mission-batch li:has([data-batch-attention]) {
+  border-inline-start: 3px solid var(--warn);
+  padding-inline-start: 8px;
+}
+.mission-batch [data-batch-mission]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--bg-elevated);
+}
+@media (pointer: coarse) {
+  .mission-batch-order button { min-width: 44px; min-height: 44px; }
+  .mission-batch-attention-nav kbd { display: none; }
+  .mission-batch-picker-actions button,
+  .mission-batch-states button,
+  .mission-batch-attention-nav button,
+  .mission-batch [data-batch-mission] { min-height: 44px; }
+}
+
+.mission-fleet-toolbar,
+.mission-fleet-toolbar label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mission-fleet-toolbar label {
+  min-height: 32px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.mission-fleet-toolbar input {
+  accent-color: var(--accent);
+  margin: 0;
+}
 
 .mission-fleet-grid {
   display: grid;
@@ -339,11 +446,110 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   --status-color: var(--danger);
 }
 
+.mission-fleet-grid [data-execution-status] {
+  font-variant-numeric: tabular-nums;
+}
+
+.fleet-control-result:not(:empty) {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.fleet-control-result .mission-fleet-progress { margin-top: 6px; }
+
+.fleet-control-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-inline-start: 3px solid var(--danger);
+  border-radius: 6px;
+  background: var(--bg-raised);
+  font-size: 13px;
+}
+
+.fleet-control-error > div {
+  display: grid;
+  flex: 1 1 260px;
+  min-width: 0;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.fleet-control-error button { min-height: 32px; }
+
+@media (max-width: 480px) {
+  .fleet-control-error > div { flex-basis: 100%; }
+  .fleet-control-error button { flex: 1 1 auto; min-height: 44px; }
+}
+
+.mission-fleet-progress {
+  width: 100%;
+  height: 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg-muted) 20%, transparent);
+}
+
+.mission-fleet-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.mission-fleet-wait {
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: 6px;
+}
+
 .mission-fleet-lanes {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   width: 100%;
   gap: 4px;
+}
+
+.mission-fleet-lanes > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-radius: 4px;
+  padding: 3px 6px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.mission-fleet-lanes > span:not([data-lane]) {
+  color: var(--fg-muted);
+}
+
+.mission-fleet-lanes > [data-lane="running"] {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  font-weight: 600;
+}
+
+.mission-fleet-lanes > [data-lane="attention"] {
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.mission-fleet-run {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.mission-fleet-log-source {
+  display: inline-block;
+  margin-inline-end: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .mission-fleet-output {
@@ -370,7 +576,12 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
 .modal[data-kind="mission-list"]:has(.mission-list-dialog[data-fleet]) {
   width: min(1180px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
-  max-height: 90vh;
+  /* 백드롭 padding-top 12vh + 90vh = 102vh라서 아래쪽이 뷰포트 밖으로 밀린다. */
+  /* 모달 스크롤포트 끝에 맞춘 요소가 화면 밖으로 나가므로 하단 여백까지 뺀다. */
+  max-height: calc(100vh - 12vh - 24px);
+  /* 최소 스크롤로 맞춘 요소가 스크롤포트 끝에 딱 붙으면 정수 스냅과 클립 사각형이 어긋나 */
+  /* 마지막 1px 미만이 잘린다. 스크롤해서 보이게 된 요소에는 하단 여백을 남긴다. */
+  scroll-padding-bottom: 12px;
   box-sizing: border-box;
 }
 .mission-list-dialog[data-fleet] { width: 100%; }
@@ -396,6 +607,7 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
 .mission-map header b { margin-inline-start: 5px; color: var(--accent); }
 .mission-map header div { display: flex; gap: 3px; }
 .mission-map header button { font-size: 12px; min-height: 28px; }
+.mission-batch-picker-actions button[aria-pressed="true"],
 .mission-map header button[aria-pressed="true"] {
   border-color: var(--accent);
   color: var(--accent);
@@ -452,13 +664,26 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   outline-offset: 0;
 }
 .mission-map-nodes button[data-lane="working"] i { box-shadow: 0 0 7px color-mix(in srgb, var(--lane) 42%, transparent); }
+.mission-map-pin { color: var(--warn); }
 .mission-map [data-dense] .mission-map-nodes button {
+  position: relative;
   flex: 0 0 26px;
   min-height: 26px;
   padding: 3px;
   border-radius: 50%;
 }
 .mission-map [data-dense] .mission-map-nodes span { display: none; }
+.mission-map [data-dense] .mission-map-pin {
+  position: absolute;
+  inset-block-start: -2px;
+  inset-inline-end: -2px;
+  width: 12px;
+  line-height: 12px;
+  font-size: 10px;
+  text-align: center;
+  border-radius: 50%;
+  background: var(--bg-panel);
+}
 .mission-map-preview { flex-wrap: wrap; margin: 10px 3px 0; color: var(--fg-muted); }
 .mission-map-preview strong { color: var(--fg); }
 .mission-map-label strong, .mission-map-nodes span, .mission-map-preview > * {
@@ -466,4 +691,8 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
+}
+.mission-map-preview .mission-map-location {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

@@ -109,6 +109,21 @@ test("팀이 없는 첫 실행에서 작성 화면의 빠른 설정으로 팀을
   await expect.poll(async () => (await harnessMissions(page)).map(m => m.state)).toEqual(["running"]);
 });
 
+test("시간 제한 편집 도중 새로고침하면 초안의 마지막 유효한 분 값과 요약이 일치한다", async ({ page }) => {
+  await prepare(page);
+  await page.getByTestId("new-mission-button").press("Enter");
+  await page.getByTestId("create-goal").fill("시간 제한 복원");
+  await page.getByTestId("create-run-settings").locator("summary").click();
+  const minutes = page.getByTestId("create-time-limit");
+  await minutes.fill("35");
+  await minutes.fill("0");
+  await expect(minutes).toBeFocused();
+  await page.reload();
+  await expect(page.getByTestId("create-goal")).toHaveValue("시간 제한 복원");
+  await expect(page.getByTestId("create-run-settings-summary")).toContainText("35분");
+  await expect(minutes).toHaveValue("35", { timeout: 2000 });
+});
+
 test("뒤로 가기와 새로고침 후 입력을 복원하고 생성한 작업의 초안은 지운다", async ({ page }) => {
   await prepare(page);
   const field = (name: string) => page.getByTestId("create-" + name);

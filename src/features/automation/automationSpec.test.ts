@@ -277,6 +277,20 @@ describe("표시 문구", () => {
     expect(ruleTitle(spec({ text: "", steps: ["plan", "build"] }), t)).toContain("plan");
   });
 
+  it.each(["한".normalize("NFD"), "👩🏽‍💻"])("자동 입력 미리보기의 40번째 글자 %s를 분리하지 않는다", last => {
+    const visible = "가".repeat(39) + last;
+    for (const suffix of ["", "끝"]) {
+      const goal = visible + suffix;
+      const preview = suffix ? visible + "…" : visible;
+      const ai = spec({ text: "", writer: { goal } });
+      expect(outgoingPreview(ai, t)).toBe(t("automation.list.aiGoal", { goal: preview }));
+      expect(outgoingFullText(ai)).toBe(suffix ? goal : null);
+      const plain = spec({ text: goal });
+      expect(outgoingPreview(plain, t)).toBe(preview);
+      expect(outgoingFullText(plain)).toBe(suffix ? goal : null);
+    }
+  });
+
   it("전체 보기 글: 미리보기에 다 보이면 없고, 가려진 것이 있으면 전체를 준다", () => {
     // 다 보이는 짧은 텍스트·Enter만 — 되풀이하지 않는다.
     expect(outgoingFullText(spec({ text: "continue" }))).toBeNull();

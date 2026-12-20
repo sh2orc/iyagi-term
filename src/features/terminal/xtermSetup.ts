@@ -843,27 +843,35 @@ export interface TerminalReportingHandlers {
 }
 
 /**
- * 동적 제목(OSC 0/2)과 cwd(OSC 7) 보고를 등록한다. attach마다 한 번
- * 호출하고, 저널 재생 중에 같은 시퀀스가 다시 와도 값 설정이라 멱등이다.
+ * 동적 제목(OSC 0/2)과 cwd(OSC 7) 보고를 등록한다. attach마다 다시 불리지만
+ * 처리기는 터미널마다 한 번만 건다 — 걸 때마다 새 처리기를 더하면 파서의 OSC
+ * 0/2/7 목록이 attach 횟수만큼 자라고(재부착은 같은 view·같은 xterm 인스턴스로
+ * 일어난다), 제목·cwd 시퀀스마다 그 처리기 전부가 payload를 모은다. 쓰이지 않는
+ * 옛 처리기는 터미널이 사는 동안 남는다 — terminalAttention.ts와 같은 가드다.
+ * 다시 부르면 처리기를 늘리지 않고 보고 대상만 최신 것으로 바꾼다.
  */
+const reportingTargets = new WeakMap<object, TerminalReportingHandlers>();
+
 export function registerTerminalReporting(terminal: unknown, handlers: TerminalReportingHandlers): void {
-  const parser = (
-    terminal as {
-      parser?: { registerOscHandler(code: number, handler: (data: string) => boolean): void };
-    }
-  ).parser;
-  if (!parser) return;
+  const term = terminal as {
+    parser?: { registerOscHandler(code: number, handler: (data: string) => boolean): void };
+  } | null;
+  if (!term || typeof term !== "object" || !term.parser) return;
+  const bound = reportingTargets.has(term);
+  reportingTargets.set(term, handlers);
+  if (bound) return;
   const handleTitle = (data: string): boolean => {
+    const current = reportingTargets.get(term);
     const title = sanitizeOscTitle(data);
-    if (title) handlers.onTitle?.(title);
-    else handlers.onTitleCleared?.();
+    if (title) current?.onTitle?.(title);
+    else current?.onTitleCleared?.();
     return true; // swallow — 기본 동작 없음
   };
-  parser.registerOscHandler(0, handleTitle);
-  parser.registerOscHandler(2, handleTitle);
-  parser.registerOscHandler(7, (data) => {
+  term.parser.registerOscHandler(0, handleTitle);
+  term.parser.registerOscHandler(2, handleTitle);
+  term.parser.registerOscHandler(7, (data) => {
     const cwd = cwdFromOsc7(data);
-    if (cwd) handlers.onCwd?.(cwd);
+    if (cwd) reportingTargets.get(term)?.onCwd?.(cwd);
     return true;
   });
 }

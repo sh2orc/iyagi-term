@@ -15,7 +15,6 @@ use term_contracts::mission::types::{Binding, Id};
 
 use crate::agent_runtime::{
     AdapterEvent, CancelReceipt, CancelRejected, DeliveryReceipt, QueuedReason, RunProbe, RunStart,
-    WorkspaceAccess,
 };
 
 pub mod http;
@@ -864,7 +863,7 @@ fn permissions(start: &RunStart) -> Vec<Value> {
     }
     // No arbitrary shell or delegated agents: native permission rules do
     // not provide an OS sandbox for them. Verification belongs to the daemon.
-    if start.workspace_access == WorkspaceAccess::Write {
+    if start.workspace_access.writable() {
         rules.push(rule("edit", "allow"));
     }
     if start.allow_network {

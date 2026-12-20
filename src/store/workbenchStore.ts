@@ -382,7 +382,7 @@ export interface WorkbenchState {
    * mission 계열 상한까지만 만든다. 초과해도 실행을 취소하지 않고 toast로
    * 안내한다. 반환값은 포커스된 탭 id(거부되면 null).
    */
-  openMissionTab(missionId: string, title: string): string | null;
+  openMissionTab(missionId: string, title: string, options?: { fromCreate?: boolean }): string | null;
   /** agent-view 탭 열기 — task ID로 중복 검사(관찰만, 새 실행이 아니다). */
   openAgentViewTab(missionId: string, taskId: string, title: string): string | null;
   setActiveTab(tabId: string, preferredLeafId?: string | null): void;
@@ -639,9 +639,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       };
     }),
 
-  openMissionTab: (missionId, title) => {
+  openMissionTab: (missionId, title, options) => {
     let focusedTabId: string | null = null;
     set((s) => {
+      // 직접 탭을 열면 작성 패널을 닫는다. 제출 응답은 더 최근에 연 초안을 닫지 않도록
+      // 탭 재사용 여부와 관계없이 제출한 패널이 자신의 요청을 확인한 뒤 닫는다.
+      const missionCreate = options?.fromCreate ? s.missionCreate : null;
       const existing = s.tabs.find((t) => t.kind === "mission" && t.missionId === missionId);
       if (existing) {
         // 같은 mission은 한 창에 탭 하나(05 §2) — 새 탭 대신 기존 탭으로 이동.
@@ -651,6 +654,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           activeTabId: existing.id,
           focusedLeafId: null,
           hiddenMissions: removeFromSet(s.hiddenMissions, missionId),
+          missionCreate,
         };
       }
       if (s.tabs.filter((t) => t.kind !== "terminal").length >= MAX_MISSION_TABS) {
@@ -665,6 +669,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         activeTabId: tabId,
         focusedLeafId: null,
         hiddenMissions: removeFromSet(s.hiddenMissions, missionId),
+        missionCreate,
       };
     });
     return focusedTabId;
@@ -699,8 +704,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       // 단축키(붙여넣기·닫기·확대·분할)는 focusedLeafId를 따른다 — 이전 탭의
       // 숨은 pane을 계속 가리키면 입력이 보이지 않는 셸로 간다.
       const focusedLeafId = focusWithinTab(s.tabs, tabId, preferredLeafId ?? s.focusedLeafId);
-      if (s.activeTabId === tabId && focusedLeafId === s.focusedLeafId && !s.missionCreate) return s;
+      if (s.activeTabId === tabId && focusedLeafId === s.focusedLeafId) return s;
       // Explicit tab navigation leaves the full-width composer. Its draft is saved separately.
+      // 뒤로 가기·앞으로 가기 복원도 같은 탭이면 이 경로로 들어온다 — 탭이 실제로 바뀔 때만 닫는다.
       return { activeTabId: tabId, focusedLeafId, missionCreate: null };
     }),
 

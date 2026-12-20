@@ -362,8 +362,7 @@ fn failed_run_commit_rolls_back_host_lease_and_allows_retry() {
 }
 
 #[test]
-fn resumed_prepared_run_restores_consumed_wall_time_and_cancellation_releases_it() {
-    use std::time::Duration;
+fn resumed_agent_has_no_wall_timeout_and_cancellation_releases_it() {
     let rig = Rig::new();
     let id = rig.seed(MissionState::Running, 1, 64);
     let (supervisor, mut gate) = admission(1, host(16 * GIB, 14 * GIB));
@@ -388,15 +387,7 @@ fn resumed_prepared_run_restores_consumed_wall_time_and_cancellation_releases_it
     control(&rig, &id, "resume");
     rig.service.dispatch_tick_with(Some(&mut gate)).unwrap();
     let usage = supervisor.ledger().pending_usage(&run_id).unwrap();
-    assert!(usage.wall_time >= Duration::from_millis(limit - 5000));
-    assert!(
-        usage
-            .options
-            .max_duration
-            .unwrap()
-            .saturating_sub(usage.active_time)
-            <= Duration::from_secs(5)
-    );
+    assert_eq!(usage.options.max_duration, None);
     assert!(!usage.expired);
     control(&rig, &id, "cancel");
     rig.service.dispatch_tick_with(Some(&mut gate)).unwrap();
@@ -404,7 +395,7 @@ fn resumed_prepared_run_restores_consumed_wall_time_and_cancellation_releases_it
 }
 
 #[test]
-fn retry_uses_the_prior_attempts_balance_and_cannot_launch_after_exhaustion() {
+fn previous_wall_time_never_blocks_an_agent_retry() {
     for remaining in [0, 5000] {
         let rig = Rig::new();
         let id = rig.seed(MissionState::Running, 1, 64);
@@ -433,23 +424,14 @@ fn retry_uses_the_prior_attempts_balance_and_cannot_launch_after_exhaustion() {
         let (supervisor, mut gate) = admission(1, host(16 * GIB, 14 * GIB));
         let admitted = rig.service.dispatch_tick_with(Some(&mut gate)).unwrap();
         let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
-        if remaining == 0 {
-            assert_eq!(admitted, 0);
-            assert_eq!(
-                snapshot.tasks[0].blocked_code.as_deref(),
-                Some("run_time_limit")
-            );
-            assert_eq!(snapshot.runs.len(), 1);
-        } else {
-            assert_eq!(admitted, 1);
-            let next = snapshot.runs.iter().find(|r| r.attempt == 2).unwrap();
-            assert_eq!(next.active_time_ms.get(), 0);
-            let usage = supervisor.ledger().pending_usage(&next.id).unwrap();
-            assert!(usage.active_time.as_millis() >= u128::from(consumed));
-            assert!(!usage.expired);
-            control(&rig, &id, "cancel");
-            rig.service.dispatch_tick_with(Some(&mut gate)).unwrap();
-        }
+        assert_eq!(admitted, 1);
+        let next = snapshot.runs.iter().find(|r| r.attempt == 2).unwrap();
+        assert_eq!(next.active_time_ms.get(), 0);
+        let usage = supervisor.ledger().pending_usage(&next.id).unwrap();
+        assert_eq!(usage.options.max_duration, None);
+        assert!(!usage.expired);
+        control(&rig, &id, "cancel");
+        rig.service.dispatch_tick_with(Some(&mut gate)).unwrap();
         assert_eq!(supervisor.ledger().resources().active_count(), 0);
     }
 }

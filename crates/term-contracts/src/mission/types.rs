@@ -343,6 +343,11 @@ pub struct Policy {
     pub max_cost_usd_micros: Option<U64String>,
     pub unknown_cost: UnknownCostPolicy,
     pub allow_network: bool,
+    // Only an explicit grant delegates writer approvals. Old missions retain
+    // their original permissions and serialized request fingerprints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub full_access: Option<bool>,
     pub allow_automatic_plan_apply: bool,
     pub allow_recovery_of_unsent: bool,
     pub allowed_binding_ids: Vec<Id>,
@@ -1545,6 +1550,7 @@ mod tests {
             max_cost_usd_micros: None,
             unknown_cost: UnknownCostPolicy::AllowWithNotice,
             allow_network: false,
+            full_access: None,
             allow_automatic_plan_apply: true,
             allow_recovery_of_unsent: true,
             allowed_binding_ids: Vec::new(),

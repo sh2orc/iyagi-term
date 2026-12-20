@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
-use term_core::mission::retry::attempts_spent;
 
 use super::{
     service::MissionService,
@@ -191,11 +190,77 @@ impl MissionService {
         Ok(())
     }
 
+    // Older daemons parked work before dispatch. Restore only these local
+    // holds and let normal dependency, approval, binding and cost checks run.
+    fn release_legacy_holds(&self, snapshot: &MissionEntities) -> Result<bool, MissionRpcError> {
+        let mut mission = snapshot.mission.clone();
+        if !matches!(
+            mission.state,
+            MissionState::Running | MissionState::Pausing | MissionState::Paused
+        ) {
+            return Ok(false);
+        }
+        let mut released = HashSet::new();
+        let mut changes = Vec::new();
+        for task in &snapshot.tasks {
+            if task.state != TaskState::Blocked
+                || !matches!(
+                    task.blocked_code.as_deref(),
+                    Some(
+                        "attempt_limit"
+                            | "run_time_limit"
+                            | "active_time_limit"
+                            | "automatic_start_limit"
+                    )
+                )
+                || task.active_run_id.is_some()
+                || snapshot
+                    .runs
+                    .iter()
+                    .any(|r| r.task_id == task.id && r.holds_execution_slot())
+            {
+                continue;
+            }
+            let mut next = task.clone();
+            next.state = TaskState::Planned;
+            next.blocked_code = None;
+            next.dispatch_after_unix_ms = None;
+            next.updated_at = term_storage::time::now_iso8601();
+            released.insert(task.id.clone());
+            changes.push(Entity::Task(Box::new(next)));
+        }
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        for decision in &snapshot.decisions {
+            if decision.kind == DecisionKind::Budget
+                && decision.state == DecisionState::Open
+                && decision.blocking
+                && decision.requesting_run_id.is_none()
+                && matches!(decision.affected_task_ids.as_slice(), [id] if released.contains(id))
+                && matches!(decision.options.as_slice(), [stop, adjust]
+                    if stop.id == "stop_mission" && adjust.id == super::engine::ADJUST_LIMITS)
+                && !super::costs::is_cost_decision(decision)
+                && !super::pipeline::is_review_repair_decision(decision)
+            {
+                let mut obsolete = decision.clone();
+                obsolete.state = DecisionState::Obsolete;
+                mission.open_decision_count = mission.open_decision_count.saturating_sub(1);
+                changes.push(Entity::Decision(Box::new(obsolete)));
+            }
+        }
+        self.commit_actor(mission, "engine.release_legacy_holds", changes, vec![])?;
+        Ok(true)
+    }
+
     fn reconcile_failure_snapshot(
         &self,
         snapshot: &MissionEntities,
     ) -> Result<(), MissionRpcError> {
-        if self.reconcile_transient_retry_snapshot(snapshot)? {
+        if self.release_legacy_holds(snapshot)?
+            || self.delegate_conflict(snapshot)?
+            || self.reconcile_transient_retry_snapshot(snapshot)?
+        {
             return Ok(());
         }
         if self.reconcile_plan_repair_snapshot(snapshot)? {
@@ -224,16 +289,13 @@ impl MissionService {
                 .iter()
                 .find(|t| decision.affected_task_ids == [t.id.clone()]);
             let current = task.and_then(|t| latest_failure(snapshot, t));
-            let retry_allowed = task.is_some_and(|t| {
-                attempts_spent(t, &snapshot.runs) < mission.policy.max_attempts_per_task
-            });
             if actionable
                 && !current
                     .is_some_and(|r| super::failure_repair::has_repair_owner(snapshot, &r.id))
                 && current.is_some_and(|r| Some(&r.id) == decision.requesting_run_id.as_ref())
                 && decision.plan_revision == mission.plan_revision
                 && decision.candidate_id == mission.candidate_id
-                && decision.options.iter().any(|o| o.id == RETRY_FAILED_TASK) == retry_allowed
+                && decision.options.iter().any(|o| o.id == RETRY_FAILED_TASK)
             {
                 retained.insert(task.expect("current failure task").id.clone());
             } else {
@@ -257,30 +319,23 @@ impl MissionService {
                 {
                     continue;
                 }
-                let retry_allowed =
-                    attempts_spent(task, &snapshot.runs) < mission.policy.max_attempts_per_task;
-                let guidance = if retry_allowed {
-                    "Inspect its retained result and fix configuration or input before retrying. Retrying creates a new Run within the task attempt budget; unknown messages are not replayed."
-                } else {
-                    "The task attempt limit has been reached. Inspect the retained result. To retry, raise the limit if policy allows. You can also end the mission as failed."
-                };
+                let guidance = "Review the retained result before retrying. A retry creates a new Run and does not replay unknown messages.";
                 let question = workflow::store_artifact(
                     &self.artifacts,
                     &mission.id,
                     "text/plain",
                     format!("Task '{}' failed ({:?}). The previous execution has ended. {guidance} Independent tasks can continue.", task.title, run.failure_code).as_bytes(),
                 )?;
-                let mut options = vec![];
-                if retry_allowed {
-                    options.push(DecisionOption {
+                let options = vec![
+                    DecisionOption {
                         id: RETRY_FAILED_TASK.into(),
                         label: "Retry after fixing the cause".into(),
-                    });
-                }
-                options.push(DecisionOption {
-                    id: STOP_FAILED_MISSION.into(),
-                    label: "End mission as failed".into(),
-                });
+                    },
+                    DecisionOption {
+                        id: STOP_FAILED_MISSION.into(),
+                        label: "End mission as failed".into(),
+                    },
+                ];
                 let (_, decision) = super::engine::new_decision(
                     &mission,
                     DecisionKind::Recovery,
@@ -410,22 +465,6 @@ impl MissionService {
         task: &Task,
         binding_id: Option<&Id>,
     ) -> Result<Task, MissionRpcError> {
-        let spent = attempts_spent(task, &snapshot.runs);
-        if spent >= snapshot.mission.policy.max_attempts_per_task {
-            return Err(MissionRpcError::new(
-                MissionErrorCode::PolicyDenied,
-                "attempt budget exhausted; adjust the policy before retrying",
-            ));
-        }
-        if snapshot.mission.automatic_start_count >= snapshot.mission.policy.max_automatic_starts
-            || self.effective_active_time(&snapshot.mission)
-                >= snapshot.mission.policy.active_time_limit_ms
-        {
-            return Err(MissionRpcError::new(
-                MissionErrorCode::BudgetExceeded,
-                "mission execution budget is exhausted; adjust the policy before retrying",
-            ));
-        }
         let mut next = task.clone();
         // A rejected continuation returns to the integrator for inspection;
         // repeating the same invalid helper input cannot resolve the files.

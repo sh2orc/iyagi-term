@@ -11,8 +11,10 @@
  * 따른다 — 화살표·Home/End·Enter/Space·첫 글자 이동·Esc/Tab.
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
 export interface ActionMenuItem {
   label: string;
@@ -167,6 +169,18 @@ export function menuKeyAction(
 
 export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JSX.Element | null {
   const menuRef = useRef<HTMLDivElement>(null);
+  const focusedItem = useRef<HTMLButtonElement | null>(null);
+  usePrePaintEffect(() => {
+    const item = focusedItem.current;
+    if (!item || (item.isConnected && !item.disabled)) return;
+    focusedItem.current = null;
+    // 실행 중인 CLI가 종료되면 인계 항목이 사라진다. Enter가 다른 명령을 실행하지 않도록
+    // 초점이 비었을 때만 메뉴 자체에서 방향키 탐색을 이어 간다.
+    const active = document.activeElement;
+    if (!active || active === document.body || !active.isConnected || active === item) {
+      menuRef.current?.focus({ preventScroll: true });
+    }
+  }, [items]);
   // 닫기 콜백은 호출부에서 인라인으로 만들어지는 일이 잦다 — ref로 받아
   // 아래 효과가 매 렌더마다 다시 붙어 초점을 첫 항목으로 되돌리지 않게 한다.
   const onCloseRef = useRef(onClose);
@@ -198,6 +212,7 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
       ref={menuRef}
       className="tab-context-menu"
       role="menu"
+      tabIndex={-1}
       aria-label={label}
       // 큰 글자나 줄바꿈으로 항목이 예상보다 높아져도 메뉴 아래쪽까지 스크롤할 수 있게 한다.
       style={{ left: x, top: y, maxHeight: `calc(100vh - ${y + VIEWPORT_MARGIN_PX}px)`, overflowY: "auto", boxSizing: "border-box" }}
@@ -251,6 +266,7 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
           // 흐린 표시는 :disabled가 맡는다 — aria-disabled는 보조기술용 중복 선언.
           disabled={item.disabled}
           aria-disabled={item.disabled ? true : undefined}
+          onFocus={event => { focusedItem.current = event.currentTarget; }}
           onClick={() => {
             // 먼저 닫는다 — 동작이 모달을 열면 그 위에 메뉴가 남으면 안 된다.
             onClose();

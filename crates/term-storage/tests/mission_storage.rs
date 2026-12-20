@@ -38,6 +38,7 @@ fn policy() -> Policy {
         max_cost_usd_micros: None,
         unknown_cost: UnknownCostPolicy::AllowWithNotice,
         allow_network: false,
+        full_access: None,
         allow_automatic_plan_apply: true,
         allow_recovery_of_unsent: true,
         allowed_binding_ids: Vec::new(),

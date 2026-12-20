@@ -122,6 +122,16 @@ export function MobileTerminal({ manager, client, hostId = "local", hostName, ti
       dialog.showModal();
       dialog.querySelector<HTMLInputElement>(".palette-input")?.focus();
     }
+    if (!libraryView?.edit || !dialog) return;
+    // 키보드는 입력란에 초점이 간 뒤 편집 창을 줄인다. 다시 초점을 주지 않고 가려진 칸만 드러낸다.
+    const observer = new ResizeObserver(() => {
+      const field = document.activeElement;
+      if (field instanceof HTMLElement && dialog.contains(field) && field.matches("input, textarea")) {
+        field.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    });
+    observer.observe(dialog);
+    return () => observer.disconnect();
   }, [libraryView]);
   const canUseAuxiliaryKeys = canWrite && phase !== "exited";
 
@@ -703,6 +713,13 @@ export function MobileTerminal({ manager, client, hostId = "local", hostName, ti
             autoFocus
           />
           <button type="submit" className="primary" aria-describedby={draftDescription}
+            // 누르는 중 입력창이 초점을 잃으면 키보드가 닫혀 클릭 전에 전송 버튼이 이동한다.
+            onMouseDown={event => {
+              if (event.button !== 0 || document.activeElement?.id !== id + "-input") return;
+              // 조합 중에는 입력기가 초점 이탈로 마지막 글자를 확정할 수 있게 둔다.
+              if (event.currentTarget.form && isComposingIn(event.currentTarget.form)) return;
+              event.preventDefault();
+            }}
             // 응답이 빨라 전송 잠금이 풀려도 같은 조작으로 재시도하거나 빈 Enter를 보내지 않는다.
             onClick={event => { if (event.detail > 1) event.preventDefault(); }}
             onKeyDown={event => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}

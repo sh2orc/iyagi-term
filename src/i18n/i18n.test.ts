@@ -32,12 +32,15 @@ import { automationCatalog } from "./automationCatalog";
 import { catalog, packCatalog } from "./catalog";
 import { settingsPageCatalog } from "./settingsPageCatalog";
 import { missionSetupCatalog } from "./missionSetupCatalog";
+import { workbenchCatalog } from "./workbenchCatalog";
+import { projectDialogCatalog } from "./projectDialogCatalog";
 
 it("설정·미션 전용 문구를 분리해도 초기 화면의 공유 문구와 양쪽 언어의 전체 번역을 보존한다", () => {
   const startup = packCatalog("startup");
   const missionPage = packCatalog("missionPage");
   const result = packCatalog("missionResult");
   expect(startup.keys).toEqual(expect.arrayContaining([
+    "hosts.invite", "palette.aria", "terminal.overlay.retry",
     "profile.leaveUnsaved", "profile.closeUnsaved", "profile.form.noProbe", "profile.error.programRequired",
     "settings.shortcuts.action", "settings.item.codexFullAutonomy.label", "settings.zai.launch.keyMissing",
     "missions.result.title", "missions.result.refresh", "missions.lead.decisionAnswer", "missions.decision.live", "missions.control.pause",
@@ -50,14 +53,20 @@ it("설정·미션 전용 문구를 분리해도 초기 화면의 공유 문구�
   ]));
   expect(missionPage.keys).toEqual(expect.arrayContaining(["missions.detail.noSelection", "missions.team.empty", "missions.result.runCount"]));
   expect(settingsPageCatalog.keys).toEqual(expect.arrayContaining([
-    "profile.panel.title", "profile.importPreview", "profile.form.editTitle", "profile.form.envSecretNote",
+    "profile.panel.title", "profile.importPreview", "profile.edit", "profile.deleteConfirm",
     "settings.item.missionModels.label", "missions.settings.rolesTitle", "missions.trust.local", "missions.provider.openai",
   ]));
-  expect(startup.keys.length + settingsPageCatalog.keys.length + missionPage.keys.length + missionSetupCatalog.keys.length)
+  expect(workbenchCatalog.keys).toEqual(expect.arrayContaining([
+    "project.title", "project.create", "project.loading", "project.failed", "project.chooseInsertFile",
+    "handoff.title", "queue.aria.drawer", "managed.title", "layoutEditor.title", "menu.native.file", "search.title",
+  ]));
+  expect(projectDialogCatalog.keys).toEqual(expect.arrayContaining(["project.name", "project.files", "project.saveFailed"]));
+  const parts = [startup, workbenchCatalog, projectDialogCatalog, settingsPageCatalog, missionPage, missionSetupCatalog];
+  expect(parts.reduce((count, part) => count + part.keys.length, 0))
     .toBe(catalog.keys.length + result.keys.length);
   for (const lang of ["ko", "en"] as const) {
     const entries = (part: typeof catalog) => part.keys.map((key, i) => [key, part[lang][i]]);
-    expect(Object.fromEntries([...entries(startup), ...entries(settingsPageCatalog), ...entries(missionPage), ...entries(missionSetupCatalog)]))
+    expect(Object.fromEntries(parts.flatMap(entries)))
       .toEqual(Object.fromEntries([...entries(catalog), ...entries(result)]));
   }
 });
@@ -306,4 +315,17 @@ describe("i18n store", () => {
       expect(store.getState().language).toBe("en");
     });
   });
+});
+
+it("미션 목록·관리 실행·빠른 설정이 페이지 사전 없이 쓰는 문구는 초기 사전에 남는다", () => {
+  // 0.1.42의 지연 사전 분리 뒤 함대·할당 보드, 관리 실행의 프로필 편집, 빠른 설정에서 키가 그대로 보였다.
+  expect(packCatalog("startup").keys).toEqual(expect.arrayContaining([
+    "missions.team.liveCount", "missions.team.unassigned", "missions.workspace.lead", "missions.outcome.sameGoal",
+    "missions.quota.options", "missions.retry.waiting", "missions.banner.open", "missions.detail.model",
+    "missions.draft.start", "missions.notice.rateLimit", "missions.planRepair.short",
+    "missions.create.fullAccess", "missions.create.parallel", "missions.create.team", "missions.create.inspect",
+    "missions.create.repoRequired", "missions.create.startFailedLead", "missions.create.submitReason.checking",
+    "missions.settings.advanced", "missions.settings.saveTeam", "profile.form.name", "profile.delete",
+    "missions.result.unknownTask",
+  ]));
 });

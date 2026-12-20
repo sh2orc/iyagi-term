@@ -7,7 +7,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { RpcClientError } from "../daemon/client";
 import { t, useI18nStore } from "../../i18n";
-import { missionError } from "./errors";
+import { missionError, prepareMissionError } from "./errors";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -16,6 +16,17 @@ afterEach(() => {
 
 const limited = (waitMs: number) =>
   missionError(t, new RpcClientError("PROVIDER_RATE_LIMITED", "slow down", true, { retry_after_ms: waitMs })).message;
+
+it("자정을 지나 언어가 바뀌어도 한도 해제 시각은 오류를 받은 때를 기준으로 표시한다", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 8, 17, 23, 45));
+  useI18nStore.setState({ language: "ko" });
+  const error = prepareMissionError(new RpcClientError("PROVIDER_RATE_LIMITED", "wait", true, { retry_after_ms: 45 * 60_000 }));
+  expect(error(t).message).toContain("9월 18일 오전 12:30");
+  vi.setSystemTime(new Date(2026, 8, 18, 0, 10));
+  useI18nStore.setState({ language: "en" });
+  expect(error(t).message).toMatch(/after 12:30\sAM\.$/u);
+});
 
 it("다음 날 이후에 풀리는 한도는 날짜와 함께 알린다", () => {
   useI18nStore.setState({ language: "ko" });

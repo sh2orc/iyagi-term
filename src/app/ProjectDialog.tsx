@@ -6,6 +6,8 @@ import type { DeletedProject } from "../generated/DeletedProject";
 import { isTauri } from "../features/bridge/ipc";
 import { RpcClientError } from "../features/daemon/client";
 import { useI18n } from "../i18n";
+import { registerCatalog } from "../i18n/core";
+import { projectDialogCatalog } from "../i18n/projectDialogCatalog";
 import { metadataText, safeEnvironment } from "../store/metadata";
 import type { TerminalProjects } from "../store/terminalProjects";
 import { useWorkbenchStore } from "../store/workbenchStore";
@@ -13,6 +15,8 @@ import { useController } from "./controllerContext";
 import { cyclePanelTab } from "./dialogFocus";
 import { pendingFileWrite, ProjectFiles } from "./ProjectFiles";
 import "./projects.css";
+
+registerCatalog("projectDialog", projectDialogCatalog);
 
 const MAX_PROJECTS = 16; // crates/iyagi-termd/src/terminal_project/mod.rs
 const MAX_DELETED = 32; // crates/iyagi-termd/src/terminal_project/recovery.rs

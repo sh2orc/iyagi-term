@@ -52,3 +52,60 @@ describe("registerTerminalReporting — 동적 제목", () => {
     expect(() => registerTerminalReporting({}, { onTitle: () => undefined })).not.toThrow();
   });
 });
+
+/**
+ * xterm의 OscParser처럼 ident별 목록에 처리기를 쌓고 마지막에 건 것부터 실행한다.
+ * attach마다 다시 불렀을 때 목록이 자라는지 그대로 관찰한다.
+ */
+function stackingTerminal() {
+  const handlers = new Map<number, ((data: string) => boolean)[]>();
+  const registrations: number[] = [];
+  return {
+    terminal: {
+      parser: {
+        registerOscHandler(code: number, handler: (data: string) => boolean): void {
+          registrations.push(code);
+          handlers.set(code, [...(handlers.get(code) ?? []), handler]);
+        },
+      },
+    },
+    registrations,
+    send(code: number, data: string): boolean {
+      const list = handlers.get(code) ?? [];
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        if (list[index]!(data)) return true;
+      }
+      return false;
+    },
+  };
+}
+
+describe("registerTerminalReporting — 같은 view 재부착", () => {
+  it("다시 불러도 처리기를 늘리지 않고 최신 대상만 받는다", () => {
+    const { terminal, registrations, send } = stackingTerminal();
+    const first: string[] = [];
+    const second: string[] = [];
+    const third: string[] = [];
+    const firstCwd: string[] = [];
+    const secondCwd: string[] = [];
+    registerTerminalReporting(terminal, {
+      onTitle: (title) => first.push(title),
+      onCwd: (cwd) => firstCwd.push(cwd),
+    });
+    registerTerminalReporting(terminal, {
+      onTitle: (title) => second.push(title),
+      onCwd: (cwd) => secondCwd.push(cwd),
+    });
+    registerTerminalReporting(terminal, { onTitle: (title) => third.push(title) });
+    // OSC 0/2/7 처리기는 터미널마다 한 번만 — 재부착이 반복돼도 늘지 않는다.
+    expect(registrations).toEqual([0, 2, 7]);
+    expect(send(0, "첫 제목")).toBe(true);
+    expect(send(2, "  둘째 제목 \x07")).toBe(true);
+    expect(send(7, "file:///Users/me/project")).toBe(true);
+    expect(first).toEqual([]);
+    expect(firstCwd).toEqual([]);
+    expect(second).toEqual([]);
+    expect(secondCwd).toEqual([]);
+    expect(third).toEqual(["첫 제목", "둘째 제목"]);
+  });
+});

@@ -4,12 +4,41 @@ import { applyConnection, useMissionConnectionStore } from "../../features/missi
 import { officeAssignment } from "../../features/missions/officeAssignment";
 import { startMissionSync, useMissionStore } from "../../features/missions/store";
 import { useMissionUiStore } from "../../features/missions/uiStore";
+import { clearTerminalActivity, recordSessionOutput } from "../../features/terminal/activity";
 import {
-  click, compatibleBinding, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue,
+  click, compatibleBinding, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient,
+  pressKey, renderUi, resetAllMissionState, setValue,
 } from "../../features/missions/testSupport";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import AiOffice from "./AiOffice";
+import * as deskModule from "./Desk";
+
+it("Three.js 투영 모델은 투명한 덧칠 없이 세 면과 두 음영만 그린다", () => {
+  const ui = renderUi(deskModule.workstation);
+  try {
+    const boxes = ui.container.querySelectorAll("symbol g[fill]");
+    expect(boxes.length).toBeGreaterThan(0);
+    expect(ui.container.querySelectorAll('symbol polygon[opacity="0"]').length).toBe(0);
+    for (const box of boxes) {
+      const faces = box.querySelectorAll("polygon:not([opacity])");
+      const shadows = box.querySelectorAll('polygon[fill="black"]');
+      expect(box.children).toHaveLength(5);
+      expect(faces).toHaveLength(3);
+      expect(shadows).toHaveLength(2);
+      for (const face of faces) {
+        expect(face.getAttribute("points")?.split(" ")).toHaveLength(4);
+        expect(face.getAttribute("points")).toMatch(/^(?:-?\d+\.\d,-?\d+\.\d ?){4}$/);
+      }
+      for (const [i, opacity] of ["0.35", "0.13"].entries()) {
+        expect(shadows[i].getAttribute("opacity")).toBe(opacity);
+        expect(shadows[i].getAttribute("points")).toBe(faces[i].getAttribute("points"));
+      }
+    }
+  } finally {
+    ui.unmount();
+  }
+});
 
 it("AI 오피스에서 같은 저장소의 동명 미션을 구별해 선택하고 해당 미션의 작업만 연다", async () => {
   resetAllMissionState();
@@ -40,6 +69,8 @@ it("AI 오피스에서 같은 저장소의 동명 미션을 구별해 선택하�
     expect(snapshot).toHaveBeenCalledOnce();
     expect(snapshot).toHaveBeenCalledWith(expect.objectContaining({ mission_id: second.id }));
     expect(ui.container.querySelector(".office-desk")?.textContent).toContain(task.title);
+    expect(ui.container.querySelector('.office-desk use[href="#office-visor"]')).not.toBeNull();
+    expect(ui.container.querySelectorAll('symbol[id="office-visor"]')).toHaveLength(1);
   } finally {
     ui.unmount();
     stop();
@@ -130,6 +161,38 @@ it("refreshes on reconnect and only assigns the selected task after confirmation
     resetAllMissionState();
     useWorkbenchStore.setState(previous);
     useMissionConnectionStore.setState(connection);
+  }
+});
+
+it("목록 조회 실패 후 빈 결과로 갱신하면 터미널과 구분해 AI 작업만 비어 있다고 안내한다", async () => {
+  resetAllMissionState();
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ missionProtocol: 1 });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const list = vi.spyOn(client, "missionList").mockRejectedValue(new Error("offline"));
+  const stop = startMissionSync(client);
+  const ui = renderUi(<AiOffice terminals={[{
+    id: "one", title: "API", cli: "Shell", group: "Group", phase: "live",
+    cwd: null, activity: null, error: false, action: "Open", open: vi.fn(),
+  }]} />);
+  try {
+    expect(ui.container.textContent).toContain(t("missions.fleet.loading"));
+    await flushAsync(3);
+    expect(ui.container.querySelector('[role="alert"]')?.textContent).toBe(t("missions.fleet.staleList"));
+    expect(ui.container.textContent).not.toContain(t("missions.office.noMissions"));
+    list.mockResolvedValue({ items: [], next_cursor: null });
+    click([...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.result.refresh"))!);
+    await flushAsync(3);
+    expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+    expect(ui.container.querySelector(".office-desk")?.textContent).toContain("API");
+    expect(ui.container.textContent).not.toContain(t("missions.list.empty"));
+    expect(ui.container.querySelector('[role="status"]')?.textContent).toBe(t("missions.office.noMissions"));
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous);
   }
 });
 
@@ -318,6 +381,251 @@ it("keeps an earlier model out of a reassigned task and a missing new attempt", 
     .model).toBe("verified");
 });
 
+it("빈 오피스에는 투영 모델을 두지 않고 좌석이 있을 때만 한 세트를 공유한다", () => {
+  resetAllMissionState();
+  const terminals = ["one", "two"].map(id => ({
+    id, title: id, cli: "Shell", group: "Group", cwd: null, phase: "live" as const,
+    activity: null, error: false, action: "Open", open: vi.fn(),
+  }));
+  const ui = renderUi(<AiOffice terminals={[]} />);
+  try {
+    expect(ui.container.querySelectorAll("symbol")).toHaveLength(0);
+    ui.rerender(<AiOffice terminals={terminals} />);
+    expect(ui.container.querySelectorAll('symbol[id="office-bot"]')).toHaveLength(1);
+    expect(ui.container.querySelectorAll('.office-desk use[href="#office-bot"]')).toHaveLength(2);
+    // 터미널 좌석에는 역할 장비가 없다. 참조하지 않는 모델의 도형도 만들지 않는다.
+    const used = new Set([...ui.container.querySelectorAll(".office-desk use")].map(node => node.getAttribute("href")));
+    const symbols = [...ui.container.querySelectorAll("symbol")];
+    expect(new Set(symbols.map(symbol => "#" + symbol.id))).toEqual(used);
+    ui.rerender(<AiOffice terminals={[]} />);
+    expect(ui.container.querySelectorAll("symbol")).toHaveLength(0);
+  } finally {
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
+
+it("마지막 터미널 세션 종료 시 출력 표시와 타이머 구독을 정리하고 재연결 시 복원한다", () => {
+  resetAllMissionState();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  const add = vi.spyOn(document, "addEventListener");
+  const remove = vi.spyOn(document, "removeEventListener");
+  const terminal = {
+    id: "seat", sessionId: "office-output", title: "Terminal", cli: "Shell", group: "Group",
+    cwd: null, phase: "live" as const, activity: null, error: false, action: "Open", open: vi.fn(),
+  };
+  const ui = renderUi(<AiOffice terminals={[terminal]} />);
+  const output = () => ui.container.querySelector(".office-desk .office-output");
+  try {
+    const listener = add.mock.calls.find(([type]) => type === "visibilitychange")?.[1];
+    expect(listener).toBeDefined();
+    expect(vi.getTimerCount()).toBe(1);
+    expect(output()).toBeNull();
+    recordSessionOutput(terminal.sessionId);
+    act(() => { vi.advanceTimersByTime(3000); });
+    expect(output()).not.toBeNull();
+
+    ui.rerender(<AiOffice terminals={[{ ...terminal, phase: "exited" }]} />);
+    expect(output()).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(remove).toHaveBeenCalledWith("visibilitychange", listener);
+    ui.rerender(<AiOffice terminals={[]} />);
+    expect(vi.getTimerCount()).toBe(0);
+    ui.rerender(<AiOffice terminals={[{ ...terminal, sessionId: null }]} />);
+    expect(vi.getTimerCount()).toBe(0);
+
+    ui.rerender(<AiOffice terminals={[terminal]} />);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(output()).not.toBeNull();
+    act(() => { vi.advanceTimersByTime(30000); });
+    expect(output()).toBeNull();
+    ui.rerender(<></>);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    ui.unmount();
+    clearTerminalActivity(terminal.sessionId);
+    add.mockRestore();
+    remove.mockRestore();
+    vi.useRealTimers();
+    resetAllMissionState();
+  }
+});
+
+it("키보드로 탐색하던 좌석이 사라지면 카메라가 선택한 좌석에서 탐색을 이어 간다", () => {
+  resetAllMissionState();
+  const terminals = ["API", "UI", "Docs"].map(title => ({
+    id: title, title, cli: "Shell", group: "Group", phase: "live" as const,
+    cwd: null, activity: null, error: false, action: "Open", open: vi.fn(),
+  }));
+  const ui = renderUi(<AiOffice terminals={terminals} />);
+  const selected = () => ui.container.querySelector<HTMLButtonElement>('.office-desk[aria-pressed="true"]')!;
+  try {
+    selected().focus();
+    pressKey(selected(), "End");
+    expect(selected().textContent).toContain("Docs");
+    expect(document.activeElement === selected()).toBe(true);
+    ui.rerender(<AiOffice terminals={terminals.slice(0, 2)} />);
+    expect(selected().textContent).toContain("API");
+    expect(document.activeElement === selected()).toBe(true);
+    pressKey(document.activeElement!, "ArrowRight");
+    expect(selected().textContent).toContain("UI");
+    expect(ui.container.querySelectorAll('.office-desk[tabindex="0"]')).toHaveLength(1);
+
+    const search = ui.container.querySelector<HTMLInputElement>(".office-finder input")!;
+    search.focus();
+    ui.rerender(<AiOffice terminals={terminals.slice(0, 1)} />);
+    expect(document.activeElement === search).toBe(true);
+  } finally {
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
+
+it("마지막 줄이 짧으면 아래 방향키로 가장 가까운 좌석까지 이동한다", () => {
+  resetAllMissionState();
+  const terminals = ["API", "UI", "Docs", "Build", "QA"].map(title => ({
+    id: title, title, cli: "Shell", group: "Group", phase: "live" as const,
+    cwd: null, activity: null, error: false, action: "Open", open: vi.fn(),
+  }));
+  const ui = renderUi(<AiOffice terminals={terminals} />);
+  const selected = () => ui.container.querySelector<HTMLButtonElement>('.office-desk[aria-pressed="true"]')!;
+  try {
+    selected().focus();
+    pressKey(document.activeElement!, "ArrowRight");
+    pressKey(document.activeElement!, "ArrowRight");
+    expect(selected().textContent).toContain("Docs");
+    pressKey(document.activeElement!, "ArrowDown");
+    expect(selected().textContent).toContain("QA");
+    expect(document.activeElement === selected()).toBe(true);
+    pressKey(document.activeElement!, "ArrowLeft");
+    pressKey(document.activeElement!, "ArrowDown");
+    expect(selected().textContent).toContain("Build");
+  } finally {
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
+
+it("배율 한도에서도 확대·축소 버튼에 포커스를 유지하고 추가 입력을 무시한다", () => {
+  resetAllMissionState();
+  const ui = renderUi(<AiOffice terminals={[{
+    id: "one", title: "API", cli: "Shell", group: "Group", phase: "live",
+    cwd: null, activity: null, error: false, action: "Open", open: vi.fn(),
+  }]} />);
+  try {
+    const reset = ui.container.querySelector<HTMLButtonElement>(".office-camera button[title]")!;
+    for (const [label, steps, limit] of [["missions.office.in", 3, "160%"], ["missions.office.out", 1, "80%"]] as const) {
+      const button = ui.container.querySelector<HTMLButtonElement>(`.office-camera [aria-label="${t(label)}"]`)!;
+      button.focus();
+      for (let i = 0; i < steps; i++) click(button);
+      expect(reset.textContent).toBe(limit);
+      expect(button.disabled).toBe(false);
+      expect(document.activeElement === button).toBe(true);
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      click(button);
+      expect(reset.textContent).toBe(limit);
+      click(reset);
+      expect(reset.textContent).toBe("100%");
+      expect(button.getAttribute("aria-disabled")).not.toBe("true");
+    }
+  } finally {
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
+
+it("배율 복원 버튼은 보이는 배율과 복원 동작을 함께 알린다", () => {
+  resetAllMissionState();
+  const ui = renderUi(<AiOffice terminals={[{
+    id: "one", title: "API", cli: "Shell", group: "Group", phase: "live",
+    cwd: null, activity: null, error: false, action: "Open", open: vi.fn(),
+  }]} />);
+  try {
+    const reset = ui.container.querySelector<HTMLButtonElement>(".office-camera button[title]")!;
+    const zoomIn = ui.container.querySelector<HTMLButtonElement>(`.office-camera [aria-label="${t("missions.office.in")}"]`)!;
+    for (const [steps, value] of [[0, 100], [1, 120], [2, 140]] as const) {
+      for (let i = 0; i < steps; i++) click(zoomIn);
+      expect(reset.textContent).toBe(`${value}%`);
+      // 보이는 배율이 접근 가능한 이름에 들어 있고, 복원 동작도 함께 알린다.
+      const label = reset.getAttribute("aria-label") ?? "";
+      expect(label).toContain(`${value}%`);
+      expect(label).toContain(t("missions.office.reset"));
+      click(reset);
+      expect(reset.textContent).toBe("100%");
+    }
+  } finally {
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
+
+it("같은 좌석을 다시 고르면 보고 있던 상세 탭을 유지하고 다른 좌석은 활동부터 연다", async () => {
+  resetAllMissionState();
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ missionProtocol: 1 });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const design = fakeTask(mission.id, "succeeded", { ordinal: 1, title: "Design" });
+  const build = fakeTask(mission.id, "planned", { ordinal: 2, title: "Build" });
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+  vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, next_cursor: null, expires_at: mission.created_at,
+    revision: "5", at_seq: "5", snapshot_id: "office-tab",
+    entities: [{ kind: "mission", value: mission }, { kind: "task", value: design }, { kind: "task", value: build }],
+  });
+  const stop = startMissionSync(client);
+  const ui = renderUi(<AiOffice initialMission={mission.id} terminals={[]} />);
+  const desks = () => [...ui.container.querySelectorAll<HTMLButtonElement>(".office-desk")];
+  const tab = (name: string) => ui.container.querySelector<HTMLButtonElement>(`[data-testid="detail-tab-${name}"]`)!;
+  try {
+    await flushAsync(3);
+    // 다른 좌석을 고르면 활동 탭부터 연다.
+    click(desks()[1]);
+    expect(desks()[1].getAttribute("aria-pressed")).toBe("true");
+    expect(tab("activity").getAttribute("aria-selected")).toBe("true");
+    click(tab("changes"));
+    expect(tab("changes").getAttribute("aria-selected")).toBe("true");
+    // 같은 좌석을 다시 고르면 보고 있던 탭을 유지한다.
+    click(desks()[1]);
+    expect(desks()[1].getAttribute("aria-pressed")).toBe("true");
+    expect(tab("changes").getAttribute("aria-selected")).toBe("true");
+    // 다른 좌석을 고르면 다시 활동 탭부터 연다.
+    click(desks()[0]);
+    expect(desks()[0].getAttribute("aria-pressed")).toBe("true");
+    expect(tab("activity").getAttribute("aria-selected")).toBe("true");
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it("검색어를 입력할 때 변경 없는 좌석 30개를 다시 렌더링하지 않는다", () => {
+  resetAllMissionState();
+  const terminals = Array.from({ length: 30 }, (_, i) => ({
+    id: String(i), title: "Terminal " + i, cli: i === 17 ? "Codex" : "Shell", group: "Group",
+    cwd: null, phase: "live" as const, activity: null, error: false, action: "Open", open: vi.fn(),
+  }));
+  const renderDesk = vi.spyOn(deskModule, "Desk");
+  const ui = renderUi(<AiOffice terminals={terminals} />);
+  try {
+    expect(renderDesk).toHaveBeenCalledTimes(30);
+    renderDesk.mockClear();
+    const input = ui.container.querySelector<HTMLInputElement>(".office-finder input")!;
+    for (const query of ["C", "Co", "Cod", "Code", "Codex"]) setValue(input, query);
+    expect(ui.container.querySelector(".office-finder output")?.textContent).toContain("1");
+    expect(renderDesk).toHaveBeenCalledTimes(0);
+    pressKey(input, "Enter");
+    expect(ui.container.querySelector('.office-desk[aria-pressed="true"]')?.textContent).toContain("Terminal 17");
+  } finally {
+    renderDesk.mockRestore();
+    ui.unmount();
+    resetAllMissionState();
+  }
+});
+
 it("uses one tab stop for thirty seats and preserves the selection through search, list and zoom", () => {
   resetAllMissionState();
   const open = vi.fn();
@@ -396,6 +704,47 @@ it("ignores a late snapshot from the previous connection while showing the same 
     resetAllMissionState();
     useWorkbenchStore.setState(previous);
     useMissionConnectionStore.setState(connection);
+  }
+});
+
+it.each(["Home", "End"])("%s 키로 같은 좌석에 머무르면 실행 자동 추적을 유지한다", async key => {
+  resetAllMissionState();
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ missionProtocol: 1 });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const active = fakeTask(mission.id, "running", { ordinal: key === "Home" ? 1 : 2 });
+  const other = fakeTask(mission.id, "planned", { ordinal: key === "Home" ? 2 : 1 });
+  const run = fakeRun(mission.id, active, "running");
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+  vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, next_cursor: null, expires_at: mission.created_at,
+    revision: mission.revision, at_seq: "5", snapshot_id: "boundary",
+    entities: [{ kind: "mission", value: mission }, { kind: "task", value: active },
+      { kind: "task", value: other }, { kind: "run", value: run }],
+  });
+  const stop = startMissionSync(client);
+  const ui = renderUi(<AiOffice initialMission={mission.id} terminals={[]} />);
+  try {
+    await flushAsync(3);
+    const desks = ui.container.querySelectorAll<HTMLButtonElement>(".office-desk");
+    const follow = ui.container.querySelector(".office-camera button[aria-pressed]")!;
+    const seat = desks[key === "Home" ? 0 : 1];
+    expect(seat.getAttribute("aria-pressed")).toBe("true");
+    expect(follow.getAttribute("aria-pressed")).toBe("true");
+    seat.focus();
+    pressKey(seat, key);
+    expect(follow.getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement === seat).toBe(true);
+    pressKey(seat, key === "Home" ? "End" : "Home");
+    expect(follow.getAttribute("aria-pressed")).toBe("false");
+    expect(document.activeElement === desks[key === "Home" ? 1 : 0]).toBe(true);
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous);
   }
 });
 

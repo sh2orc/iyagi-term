@@ -732,6 +732,12 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
     }
   }
 
+  // 거절 응답이 빨라도 같은 더블클릭으로 다시 입력하지 않는다. 키보드 클릭은 detail이 0이다.
+  function applyDraft(event: React.MouseEvent<HTMLButtonElement>) {
+    if (event.detail > 1) return;
+    void resolve("apply_draft");
+  }
+
   const keys = confirmationKeys(() => {
     if (busy || confirmation) return;
     if (helpOrigin) toggleHelp(helpOrigin);
@@ -844,7 +850,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
         {canCheckReceipt && <button type="button" disabled={!client}
           aria-describedby={title + "-status"} onClick={() => void checkReceipt()}>{copy.check}</button>}
         {canRetry && <button ref={applyButton} type="button" aria-haspopup={popup} aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
-          disabled={reviewSyncRequired} onClick={() => void resolve("apply_draft")}>{copy.retryApply}</button>}
+          disabled={reviewSyncRequired} onClick={applyDraft}>{copy.retryApply}</button>}
         {!settled && !unconfirmed && <>
           <button type="button" ref={helpButton} disabled={busy} aria-label={copy.help} title={copy.help}
             aria-keyshortcuts={helpOrigin ? "? Escape" : "?"} aria-expanded={!!helpOrigin}
@@ -870,7 +876,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
           <button type="button" ref={discardButton} aria-haspopup={needsDiscardConfirmation ? "dialog" : undefined}
             disabled={!current || busy || reviewSyncRequired} onClick={() => void resolve("discard_draft")}>{copy.discard}</button>
           <button ref={applyButton} type="button" className="primary" aria-haspopup={popup} aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
-            disabled={stale || !valid || busy || reviewSyncRequired} onClick={() => void resolve("apply_draft")}>{copy.apply}</button>
+            disabled={stale || !valid || busy || reviewSyncRequired} onClick={applyDraft}>{copy.apply}</button>
         </>}
       </footer>
     </dialog>

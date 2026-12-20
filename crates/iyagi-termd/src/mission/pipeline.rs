@@ -110,7 +110,6 @@ impl MissionService {
         {
             return Ok(None);
         }
-        super::engine::require_remaining(&snapshot, &run)?;
         let mut task = snapshot
             .tasks
             .iter()

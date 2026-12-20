@@ -8,6 +8,9 @@ export interface MissionGroup {
   members: string[];
 }
 
+export type GroupSaveError = "changed" | "failed";
+type GroupWriteResult = { id: string } | { error: GroupSaveError };
+
 // A group is a local view, never an execution policy. Do not persist goals, logs or paths.
 const changed = "iyagi-mission-groups";
 function subscribe(refresh: () => void) {
@@ -52,32 +55,47 @@ export function useMissionGroups() {
     } catch { return false; }
   }
 
-  function save(id: string | null, name: string, members: string[]): string | null {
-    if (!groups || read(key) !== raw || !name.trim()) return null;
+  function writeCurrent(id: string, rows: MissionGroup[]): GroupWriteResult {
+    const current = read(key);
+    if (current === null) return { error: "failed" };
+    if (current !== raw) {
+      // 다른 창의 storage 이벤트보다 먼저 저장·삭제를 시도해도 최신 목록으로 안내한다.
+      window.dispatchEvent(new Event(changed));
+      return { error: "changed" };
+    }
+    return write(rows) ? { id } : { error: "failed" };
+  }
+
+  function save(id: string | null, name: string, members: string[]): GroupWriteResult {
+    if (!groups || !name.trim()) return { error: "failed" };
     let nextId: string;
-    try { nextId = id ?? newRequestId(); } catch { return null; }
+    try { nextId = id ?? newRequestId(); } catch { return { error: "failed" }; }
     const next = { id: nextId, name: name.trim(), members: [...new Set(members)] };
     const selected = new Set(next.members);
     const rows = groups.map(group => group.id === id ? next
       : { ...group, members: group.members.filter(member => !selected.has(member)) });
     if (!id) rows.push(next);
-    else if (!rows.includes(next)) return null;
-    return write(rows) ? next.id : null;
+    else if (!rows.includes(next)) return { error: "changed" };
+    return writeCurrent(next.id, rows);
   }
 
-  function remove(id: string) {
-    return !!groups && read(key) === raw && write(groups.filter(group => group.id !== id));
+  function remove(id: string): GroupWriteResult {
+    if (!groups) return { error: "failed" };
+    const rows = groups.filter(group => group.id !== id);
+    if (rows.length === groups.length) return { error: "changed" };
+    return writeCurrent(id, rows);
   }
 
-  function attach(id: string, missionId: string) {
-    // Creation can complete after the view unmounts. Merge with the latest membership.
+  function attach(id: string, missionId: string): "attached" | "assignedElsewhere" | "failed" {
+    // 생성 응답을 다시 받기 전에 다른 창에서 배정한 작업은 소속과 표시 순서를 유지한다.
     const rows = decode(read(key));
-    if (!rows?.some(group => group.id === id)) return false;
-    return write(rows.map(group => {
-      const members = group.members.filter(member => member !== missionId);
-      if (group.id === id) members.push(missionId);
-      return { ...group, members };
-    }));
+    if (!rows) return "failed";
+    const owner = rows.find(group => group.members.includes(missionId));
+    if (owner) return owner.id === id ? "attached" : "assignedElsewhere";
+    const target = rows.find(group => group.id === id);
+    if (!target) return "failed";
+    target.members.push(missionId);
+    return write(rows) ? "attached" : "failed";
   }
-  return { groups: groups ?? [], available: groups !== null, save, remove, attach };
+  return { groups: groups ?? [], available: groups !== null, snapshot: raw, save, remove, attach };
 }

@@ -6,7 +6,7 @@ import { RealDaemonClient } from "../bridge/realClient";
 import { setMissionClient } from "./clientAccess";
 import { openMissionFleet } from "./entryPoints";
 import { MissionList } from "./MissionList";
-import { flushAsync, renderUi, resetAllMissionState } from "./testSupport";
+import { click, flushAsync, renderUi, resetAllMissionState } from "./testSupport";
 
 // Keep normal UI runs independent of Cargo. In integration mode, require fresh RPC results.
 function fleetResponses(): typeof fixture {
@@ -28,9 +28,14 @@ it("데몬 목록의 실행 중 미션과 스냅샷의 대기 작업을 관제 �
   const client = new RealDaemonClient({
     channel: () => ({}),
     async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+      if (command === "bridge_connection_status") return { control_alive: true, data_alive: true } as T;
       if (command !== "bridge_rpc") return undefined as T;
       const params = args?.params as Record<string, unknown>;
       if (args?.method === "mission.list" && params.archived === false) return list as T;
+      if (args?.method === "mission.progress") return { items: [{
+        mission_id: mission.id, revision: mission.revision, total: 1, done: 0, running: 0, current_task: null, automatic_wait: 0,
+        running_binding_ids: [],
+      }] } as T;
       if (args?.method === "mission.snapshot" && params.mission_id === mission.id) return snapshot as T;
       throw new Error("Unexpected RPC: " + args?.method);
     },
@@ -40,6 +45,10 @@ it("데몬 목록의 실행 중 미션과 스냅샷의 대기 작업을 관제 �
   openMissionFleet();
   const ui = renderUi(<MissionList onClose={() => {}} />);
   try {
+    await flushAsync(30);
+    expect(ui.container.querySelector(".mission-fleet-grid")).toBeNull();
+    click(ui.container.querySelector("[data-testid=fleet-more-filters]"));
+    click(ui.container.querySelector("[data-testid=fleet-manage]"));
     await flushAsync(30);
     const card = ui.container.querySelector(`.mission-fleet-grid [data-mission-id="${mission.id}"]`);
     expect(card?.textContent).toContain("실행 중 · 구현 중");

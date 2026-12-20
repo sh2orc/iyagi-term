@@ -24,7 +24,6 @@ import { useI18n } from "../../i18n";
 import { createVisibleTicker } from "../visibleTicker";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { useHostWaitText } from "./hostWait";
-import { attemptsSpent } from "./executionKind";
 import {
   selectLiveRunCount,
   selectOpenDecisionCount,
@@ -73,7 +72,6 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const openDecisions = useMissionStore((s) => selectOpenDecisionCount(s, props.missionId));
   const awaitingKey = useMissionStore((s) => selectOpenDecisionTaskKey(s, props.missionId));
   const missionState = useMissionStore((s) => s.missions[props.missionId]?.state ?? null);
-  const maxAttempts = useMissionStore((s) => s.missions[props.missionId]?.policy.max_attempts_per_task ?? null);
   const [visible, setVisible] = useState(TEAM_LIST_PAGE);
   const listRef = useRef<HTMLUListElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -231,7 +229,6 @@ export function TeamList(props: TeamListProps): JSX.Element {
               model={modelByTask[task.id] ?? null}
               missionPaused={missionPaused}
               hostWait={hostWait}
-              maxAttempts={maxAttempts}
               taskById={task.state === "blocked" && task.blocked_code === "dependency_failed" ? taskById : NO_DEPENDENCIES}
               onSelect={props.onSelectTask}
             />
@@ -267,7 +264,6 @@ const TeamRow = memo(function TeamRow(props: {
   missionPaused: boolean;
   /** 호스트 용량 대기 사유 문구 — 호스트가 붙잡지 않았으면 null. */
   hostWait: string | null;
-  maxAttempts: number | null;
   taskById: ReadonlyMap<string, Task>;
   onSelect: (taskId: string) => void;
 }): JSX.Element {
@@ -330,11 +326,6 @@ const TeamRow = memo(function TeamRow(props: {
         ) : null}
         {task.state === "running" && primaryRun && liveRunState ? (
           <RunningActivity run={primaryRun} />
-        ) : null}
-        {task.state === "failed" && task.attempt_count > 0 && props.maxAttempts !== null ? (
-          <span className="muted" data-testid="retry-left">
-            {t("missions.team.retryLeft", { count: Math.max(0, props.maxAttempts - attemptsSpent(task, runs)) })}
-          </span>
         ) : null}
         {showHistory ? (
           <button

@@ -169,22 +169,24 @@ impl MissionService {
                         .reconciled_task_run(&snapshot, t)
                         .is_some_and(|r| Some(&r.id) == decision.requesting_run_id.as_ref())
             });
-            if actionable
-                && current.is_some_and(|t| {
-                    let spent = term_core::mission::retry::attempts_spent(t, &snapshot.runs);
-                    decision.options.iter().any(|o| o.id == RETRY_RECONCILED)
-                        == (spent < mission.policy.max_attempts_per_task)
-                })
-                && is_reconciled_decision(decision)
-                && decision.plan_revision == mission.plan_revision
-                && decision.candidate_id == mission.candidate_id
-            {
-                retained.insert(current.expect("current task").id.clone());
-            } else {
-                let mut next = decision.clone();
-                next.state = DecisionState::Obsolete;
-                mission.open_decision_count = mission.open_decision_count.saturating_sub(1);
-                upserts.push(Entity::Decision(Box::new(next)));
+            // Keep the decision only while its own task is still the reconciled
+            // one; matching on the task keeps the guard and the insert together.
+            match current {
+                Some(current)
+                    if actionable
+                        && decision.options.iter().any(|o| o.id == RETRY_RECONCILED)
+                        && is_reconciled_decision(decision)
+                        && decision.plan_revision == mission.plan_revision
+                        && decision.candidate_id == mission.candidate_id =>
+                {
+                    retained.insert(current.id.clone());
+                }
+                _ => {
+                    let mut next = decision.clone();
+                    next.state = DecisionState::Obsolete;
+                    mission.open_decision_count = mission.open_decision_count.saturating_sub(1);
+                    upserts.push(Entity::Decision(Box::new(next)));
+                }
             }
         }
         if actionable {
@@ -206,10 +208,8 @@ impl MissionService {
                     "text/plain",
                     text.as_bytes(),
                 )?;
-                let mut options = vec![];
-                let spent = term_core::mission::retry::attempts_spent(task, &snapshot.runs);
-                if spent < mission.policy.max_attempts_per_task {
-                    options.push(DecisionOption {
+                let options = vec![
+                    DecisionOption {
                         id: RETRY_RECONCILED.into(),
                         label: if task.is_internal_integration() {
                             "Rebuild integration while preserving quarantined output"
@@ -217,12 +217,12 @@ impl MissionService {
                             "Start a new attempt after reviewing effects"
                         }
                         .into(),
-                    });
-                }
-                options.push(DecisionOption {
-                    id: STOP_RECONCILED.into(),
-                    label: "Stop mission".into(),
-                });
+                    },
+                    DecisionOption {
+                        id: STOP_RECONCILED.into(),
+                        label: "Stop mission".into(),
+                    },
+                ];
                 let (_, decision) = super::engine::new_decision(
                     &mission,
                     DecisionKind::Recovery,

@@ -16,7 +16,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function openPicker(action: ReassignAction) {
+function openPicker(action: ReassignAction, office = false) {
   const client = installMockClient();
   const first = { ...compatibleBinding(), label: "First" };
   const second = { ...compatibleBinding(), label: "Second" };
@@ -29,7 +29,7 @@ function openPicker(action: ReassignAction) {
   const onClose = vi.fn();
   function Picker() {
     const current = useMissionStore((state) => state.missions[mission.id]);
-    return <ModelReassignPicker mission={current} task={task} action={action} onClose={onClose} />;
+    return <ModelReassignPicker office={office} mission={current} task={task} action={action} onClose={onClose} />;
   }
   const ui = renderUi(<Picker />);
   function updatePolicy() {
@@ -169,6 +169,30 @@ it("이전 할 일의 모델 배정이 늦게 끝나도 현재 할 일의 선택
       [first.id, "reassign", binding.id], [second.id, "reassign", binding.id],
     ]);
     expect(ui.container.querySelector("[data-testid=reassign-picker]")).toBeNull();
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("오피스에서 선택한 모델이 정책에서 제외됐다가 다시 허용되면 새로 선택해야 확정할 수 있다", async () => {
+  const { client, mission, ui, updatePolicy } = openPicker("reassign", true);
+  const control = vi.spyOn(client, "missionTaskControl");
+  const confirm = () => ui.container.querySelector("button.primary");
+  const choice = () => ui.container.querySelector("button[aria-pressed]")!;
+  try {
+    await flushAsync();
+    click(choice());
+    expect(confirm()?.textContent).toContain("First");
+    act(updatePolicy);
+    expect(choice().textContent).toContain("Second");
+    expect(confirm()).toBeNull();
+    act(() => seedStore({ missions: [{ ...mission, revision: "7" }] }));
+    expect(choice().textContent).toContain("First");
+    expect(choice().getAttribute("aria-pressed")).toBe("false");
+    expect(confirm()).toBeNull();
+    click(choice());
+    expect(confirm()?.textContent).toContain("First");
+    expect(control).not.toHaveBeenCalled();
   } finally {
     ui.unmount();
   }

@@ -2015,6 +2015,7 @@ export class SessionController {
     this.guardSeen.clear();
     this.startPool.dispose();
     this.pendingAgentResumes.clear();
+    this.preparingAgentResumes.clear();
     const activitySessions = this.activitySessions();
     for (const [viewId, pipeline] of this.pipelines) {
       pipeline.dispose();
@@ -4703,7 +4704,13 @@ export class SessionController {
           : {}),
         dropped: () => this.releaseAgentResumeKey(key, target.leafId),
       };
-      void this.startPool.enqueue(job)?.catch(() => undefined);
+      try {
+        void this.startPool.enqueue(job)?.catch(() => undefined);
+      } catch {
+        // 줄에 세우다 깨져도 열쇠를 남기지 않는다 — 남으면 '이어서 열기'가 영영 무음이 된다.
+        this.releaseAgentResumeKey(key, target.leafId);
+        if (!automatic) this.toast(t("terminal.resume.launchFailed"));
+      }
     }
   }
 
@@ -5210,7 +5217,8 @@ export class SessionController {
     if (finished) pipeline.markExited();
     // OSC 0/2(동적 제목)·OSC 7(cwd) 보고(W1-3/4). 재생 중에 같은
     // 시퀀스가 다시 와도 값 설정이라 멱등이다 — 재접속 후 제목·cwd가
-    // 저널 그대로 복원된다.
+    // 저널 그대로 복원된다. 같은 view로 다시 붙는 자리이므로 보고 대상만
+    // 최신 것으로 바뀐다(파서 처리기는 늘지 않는다).
     registerTerminalReporting(entry.terminal, {
       onTitle: (title) => this.queueTerminalTitle(leafId, title),
       onTitleCleared: () => this.clearMcodeStatus(leafId, sessionId),
@@ -5797,11 +5805,18 @@ export class SessionController {
       ? target.hostId ?? (state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId : undefined)
       : pane?.hostId);
     const key = agentResumeKey(info, hostId);
+    // 지금 막 실행 파일을 찾는 중이면(곧 줄에 선다) 그 요청이 자리를 잡을 때까지 기다린다.
+    if (this.preparingAgentResumes.has(key)) return;
     const pending = this.pendingAgentResumes.get(key);
     if (pending !== undefined) {
-      // 같은 대화가 이미 줄에 있거나 시작 중이다 — 그 자리로 간다.
-      if (pending && useWorkbenchStore.getState().panes[pending]) this.focusLeaf(pending);
-      return;
+      if (this.pendingResumeIsLive(pending)) {
+        // 같은 대화가 이미 줄에 있거나 시작 중이다 — 그 자리로 간다.
+        if (pending) this.focusLeaf(pending);
+        return;
+      }
+      // 줄에도 없고 시작 중도 아닌 낡은 열쇠 — 남겨 두면 이 대화는 앱을 다시 열 때까지
+      // 영영 열리지 않으므로 여기서 치우고 그대로 진행한다.
+      this.pendingAgentResumes.delete(key);
     }
     // 끝났거나 연결에 실패한 pane 자신의 작업은 "실행 중인 대화"로 세지 않는다 —
     // 낡은 스토어가 그 작업을 아직 RUNNING으로 알아도 같은 자리에 이어서 연다.
@@ -5812,17 +5827,25 @@ export class SessionController {
     );
     if (active) {
       this.focusLiveConversation(active);
+      // 옮겨 간 것만으로는 '이어서 열기'가 눌린 줄 모른다 — 조용히 끝나지 않게 알린다.
+      this.toast(t("terminal.resume.alreadyRunning"));
       return;
     }
+    this.preparingAgentResumes.add(key);
     this.pendingAgentResumes.set(key, pane?.leafId ?? "");
-    let queued = false;
+    let owner = pane?.leafId ?? "";
+    let accepted = false;
     try {
       const shell = await this.agentResumeShell(info, hostId);
       if (!shell || this.disposed) return;
       let slot: { leafId: string; viewId: string; sessionId: string | null; fresh: boolean };
       if (pane) {
         const current = useWorkbenchStore.getState().panes[pane.leafId];
-        if (!current || current.viewId !== pane.viewId) return;
+        if (!current || current.viewId !== pane.viewId) {
+          // 실행 파일을 찾는 사이 자리가 바뀌었다 — 버튼이 남아 있으면 다시 누르라고 알린다.
+          if (current) this.notifyResumeSlotChanged(pane.leafId, info);
+          return;
+        }
         slot = { leafId: current.leafId, viewId: current.viewId, sessionId: current.sessionId, fresh: false };
       } else {
         const created = this.createAgentPane(info, hostId);
@@ -5830,6 +5853,7 @@ export class SessionController {
         slot = { ...created, sessionId: null, fresh: true };
       }
       this.pendingAgentResumes.set(key, slot.leafId);
+      owner = slot.leafId;
       let startedViewId: string | null = null;
       const job: AgentStartJob = {
         id: slot.leafId,
@@ -5842,13 +5866,28 @@ export class SessionController {
           }
         },
         settled: () => this.agentStartSettled(slot.leafId, startedViewId),
-        dropped: () => this.releaseAgentResumeKey(key, slot.leafId),
+        dropped: (reason) => {
+          this.releaseAgentResumeKey(key, slot.leafId);
+          // 기다리는 사이 자리가 바뀌어 버려졌다 — 버튼이 남아 있으면 다시 누르라고 알린다.
+          // 사용자가 직접 다른 일을 골라 뺀 것(새 셸·닫기)에는 알리지 않는다.
+          if (reason === "invalid") this.notifyResumeSlotChanged(slot.leafId, info);
+        },
       };
-      queued = true;
-      const started = this.startPool.enqueue(job);
+      let started: Promise<void> | null;
+      try {
+        started = this.startPool.enqueue(job);
+      } catch {
+        // 줄에 세우다 깨지면 열쇠가 남아 다음 클릭이 영영 무음이 된다 — 풀고 알린다.
+        this.releaseAgentResumeKey(key, slot.leafId);
+        this.toast(t("terminal.resume.launchFailed"));
+        return;
+      }
+      // 줄에 남았거나 시작 슬롯을 쥐고 있으면 열쇠는 그 작업이 풀 때까지 둔다.
+      accepted = this.startPool.holds(slot.leafId);
       if (started) await started;
     } finally {
-      if (!queued && this.pendingAgentResumes.get(key) !== undefined) this.pendingAgentResumes.delete(key);
+      this.preparingAgentResumes.delete(key);
+      if (!accepted && this.pendingAgentResumes.get(key) === owner) this.pendingAgentResumes.delete(key);
     }
   }
 
@@ -5865,6 +5904,29 @@ export class SessionController {
   /** 대화 열쇠가 아직 그 자리의 것이면 놓는다(다른 자리가 이어받았으면 그대로 둔다). */
   private releaseAgentResumeKey(key: string, leafId: string): void {
     if (this.pendingAgentResumes.get(key) === leafId) this.pendingAgentResumes.delete(key);
+  }
+
+  /** 지금 막 실행 파일을 찾고 있는 대화(줄에 세우기 전) — 같은 대화를 겹쳐 준비하지 않는다. */
+  private readonly preparingAgentResumes = new Set<string>();
+
+  /** 열쇠가 가리키는 자리가 실제로 줄에 있거나 시작 중인가. */
+  private pendingResumeIsLive(leafId: string): boolean {
+    if (!leafId) return false;
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    if (!pane) return false;
+    return this.startPool.holds(leafId) || pane.phase === "starting" || pane.phase === "live";
+  }
+
+  /** 그 pane이 아직 같은 대화를 이어서 열기를 기다리는가(버려진 뒤에도 버튼이 남아 있는가). */
+  private resumeStillWanted(leafId: string, info: AgentResumeInfo): boolean {
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    return Boolean(pane && pane.resume?.agent === info.agent && pane.resume.agentSessionId === info.agentSessionId);
+  }
+
+  /** 자리가 바뀌어 이어서 열지 못했음을 알린다 — 버튼이 남아 있을 때만(닫았거나 새 셸을 고른 뒤에는 조용히). */
+  private notifyResumeSlotChanged(leafId: string, info: AgentResumeInfo): void {
+    if (this.disposed || !this.resumeStillWanted(leafId, info)) return;
+    this.toast(t("terminal.resume.slotChanged"));
   }
 
   /**

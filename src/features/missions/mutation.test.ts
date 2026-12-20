@@ -5,7 +5,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mission } from "../../generated/Mission";
-import { RpcClientError } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
+import { getMissionClient, setMissionClient } from "./clientAccess";
 import { StaleActionError } from "./errors";
 import { mutateWithResync } from "./mutation";
 import { resetMissionStoreForTests, useMissionStore } from "./store";
@@ -67,6 +68,33 @@ describe("mutateWithResync", () => {
     expect(sync).toHaveBeenCalledTimes(1);
     expect(sync).toHaveBeenCalledWith("mission-1");
     expect(revisions).toEqual(["7", "9"]);
+  });
+
+  it.each(["충돌 응답 전", "동기화 중"])("%s 같은 client를 재등록해도 이전 요청을 새 연결에서 재시도하지 않는다", async timing => {
+    seedMission("7");
+    const previous = getMissionClient();
+    const client = {} as DaemonClient;
+    const reconnect = () => {
+      setMissionClient(null);
+      setMissionClient(client);
+    };
+    const sync = vi.fn(async () => {
+      seedMission("9");
+      if (timing === "동기화 중") reconnect();
+    });
+    const attempt = vi.fn(async () => {
+      if (timing === "충돌 응답 전") reconnect();
+      throw conflict();
+    });
+    setMissionClient(client);
+    useMissionStore.setState({ syncMission: sync });
+    try {
+      await expect(mutateWithResync("mission-1", attempt)).rejects.toBeInstanceOf(StaleActionError);
+      expect(sync).toHaveBeenCalledTimes(timing === "동기화 중" ? 1 : 0);
+      expect(attempt).toHaveBeenCalledTimes(1);
+    } finally {
+      setMissionClient(previous);
+    }
   });
 
   it("동기화 client가 없어 실패하면 오래된 mission으로 다시 요청하지 않는다", async () => {

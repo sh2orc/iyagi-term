@@ -294,7 +294,7 @@ fn freeze(
         timeout_ms: request
             .command
             .timeout_ms
-            .min(super::engine::remaining_ms(&snapshot, &run.task_id)),
+            .min(snapshot.mission.policy.run_time_limit_ms.get()),
         program: program.to_string_lossy().into_owned(),
         cwd: cwd.to_string_lossy().into_owned(),
         isolation: isolation.clone(),

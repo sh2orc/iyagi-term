@@ -13,6 +13,7 @@ import { registerCatalog } from "../../i18n/core";
 import { missionSetupCatalog } from "../../i18n/missionSetupCatalog";
 import { ZAI_MAIN_MODELS } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { openExternal } from "../security/linkOpener";
 import { isTauri } from "../bridge/ipc";
 import { SUBSCRIPTION_REFRESH_EVENT, getMinimaxKeyStatus, getZaiKeyStatus } from "../subscriptions/client";
 import { bindingSupportsRole } from "./bindingSupport";
@@ -23,6 +24,18 @@ import "./missions.css";
 import "./createFlow.css";
 
 registerCatalog("missionSetup", missionSetupCatalog);
+
+const installGuides = [
+  ["codex", "https://developers.openai.com/codex/cli/"],
+  ["claude", "https://code.claude.com/docs/en/quickstart"],
+  ["gemini", "https://geminicli.com/docs/get-started/installation/"],
+  ["opencode", "https://opencode.ai/docs/"],
+] as const;
+
+function missingCli(cli: DetectedRuntime) {
+  return cli.installation === "not_found" ||
+    (cli.installation === "verified" && detectedGrade(cli) === "not_installed");
+}
 
 const teamRoles: Role[]=[...REVIEWED_TEAM_ROLES];
 const roleNames: Partial<Record<Role, string>>={lead:"Lead",builder:"Builder",reviewer:"Reviewer",integrator:"Integrator"};
@@ -310,10 +323,11 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
   const reportDetected=useRef(onDetected);
   useEffect(()=>{reportDetected.current=onDetected;});
 
+  const [guideFallback, setGuideFallback] = useState<string | null>(null);
   const detect=useCallback(async()=>{
     const current=++generation.current;
     const live=()=>mounted.current && current===generation.current;
-    setLoading(true);setDetectError(null);setStatus(null);
+    setLoading(true);setDetectError(null);setStatus(null);setGuideFallback(null);
     try {
       // A client without the method rejects here instead of throwing during render.
       const result: RuntimeDetectResult=await Promise.resolve().then(()=>client.runtimeDetect());
@@ -446,9 +460,12 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
   };
   const routes=setupRoutes(runtimes);
   const detectHintId=useId();
-  const noneFound=!loading && detectError===null && runtimes.every(runtime=>runtime.installation==="not_found");
-  const showHint=noneFound || (!!onOpenSettings && !loading && detectError===null &&
-    runtimes.some(runtime=>runtime.installation==="not_found"));
+  const detected = !loading && detectError === null;
+  const noneFound = detected && runtimes.every(missingCli);
+  const guides = detected ? installGuides.filter(([runtime]) => noneFound ||
+    runtimes.some(cli => cli.runtime === runtime && missingCli(cli))) : [];
+  const showHint = noneFound || (!!onOpenSettings && detected &&
+    runtimes.some(cli => cli.installation !== "verified" || missingCli(cli)));
   const redetect=t("missions.quickSetup.redetect");
   const cards=routes.length>0?<div className="mission-quick-setup-cards">
       {routes.map(route=><RuntimeCard key={route.key} route={route} compact={compact} storedKey={route.keyStore ? keys[route.keyStore] : null}
@@ -478,11 +495,27 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
       </span>}
       <button type="button" aria-describedby={showHint || detectError!==null ? detectHintId : undefined} disabled={loading || busy!==null || missionTeam?.disabled}
         onClick={()=>{rememberFocus();readKeys();void detect();}}>{redetect}</button>
-      {showHint && onOpenSettings && <button type="button" disabled={busy!==null} aria-describedby={detectHintId} onClick={onOpenSettings}>
+      {(showHint || detectError!==null) && onOpenSettings && <button type="button" disabled={busy!==null} aria-describedby={detectHintId} onClick={onOpenSettings}>
         {t(compact ? "missions.create.openSettings" : "missions.settings.advanced")}
       </button>}
     </div>
-    {detectError!==null?<p id={detectHintId} role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError,action:redetect})}</p>:null}
+    {detectError!==null && <p id={detectHintId} role="alert" className="mission-area-error">
+      {t("missions.quickSetup.detectFailed",{error:detectError,action:redetect})}
+      {onOpenSettings && " " + t("missions.quickSetup.manualPath", { section: t("missions.settings.advanced") })}
+    </p>}
+    {guides.length > 0 && <div className="mission-quick-setup-toolbar">
+      <span className="muted">{t("missions.quickSetup.installGuides")}</span>
+      {guides.map(([runtime, url]) => <button key={runtime} type="button" className="link"
+        aria-label={t("missions.quickSetup.installGuide", { name: runtimeNames[runtime] })}
+        onClick={async () => {
+          const current = generation.current;
+          const opened = await openExternal(url);
+          if (current === generation.current) setGuideFallback(opened ? null : url);
+        }}>
+        {runtimeNames[runtime]} ↗
+      </button>)}
+      {guideFallback && <span role="alert">{t("missions.quickSetup.openManually")} <code className="mission-quick-setup-path">{guideFallback}</code></span>}
+    </div>}
     {missionTeam && cards ? <details className="mission-team-single">
       <summary>{t("missions.teamPicker.single")}</summary>
       {cards}

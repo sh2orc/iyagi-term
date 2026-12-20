@@ -1,4 +1,4 @@
-import { attemptsSpent, isDeterministicIntegration, taskRunsInPhase } from "../missions/executionKind";
+import { isDeterministicIntegration, taskRunsInPhase } from "../missions/executionKind";
 import { LIVE_RUN_STATES } from "../missions/selectors";
 import type { GatewayPolicy } from "../../generated/GatewayPolicy";
 import type { GatewayPolicyParams } from "../../generated/GatewayPolicyParams";
@@ -2753,8 +2753,6 @@ export class MockDaemonClient implements DaemonClient {
             throw new RpcClientError("STALE_DECISION", "Integration has no current termination evidence");
           }
           if (params.option_id === "retry_reconciled_task") {
-            const runs = [...state.entities.values()].flatMap(e => e.kind === "run" ? [e.value] : []);
-            if (attemptsSpent(task.value, runs) >= state.mission.policy.max_attempts_per_task) throw new RpcClientError("POLICY_DENIED", "Attempt budget exhausted");
             state.entities.set(task.value.id, { kind: "task", value: { ...task.value, state: "ready", blocked_code: null, workspace_id: null,
               contract: { ...task.value.contract, objective_ref: task.value.integration.plan_ref },
               integration: { ...task.value.integration, step: "automatic" } } });

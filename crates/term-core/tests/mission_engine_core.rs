@@ -40,6 +40,7 @@ fn policy(binding: &Id) -> Policy {
         max_cost_usd_micros: None,
         unknown_cost: UnknownCostPolicy::AllowWithNotice,
         allow_network: false,
+        full_access: None,
         allow_automatic_plan_apply: true,
         allow_recovery_of_unsent: true,
         allowed_binding_ids: vec![binding.clone()],
@@ -1031,7 +1032,7 @@ fn e10_late_result_cannot_resurrect_a_cancelled_task() {
     let outcome = apply_run_terminal(&m, &task, &run, true, None, &MissionRules::default());
     assert_eq!(outcome.task_state, TaskState::Cancelled);
 
-    // Failure below the attempt cap requeues as ready.
+    // A failure never requeues here; only the recovery path may resubmit.
     task.state = TaskState::Running;
     let outcome = apply_run_terminal(
         &m,
@@ -1041,11 +1042,11 @@ fn e10_late_result_cannot_resurrect_a_cancelled_task() {
         Some("provider_down"),
         &MissionRules::default(),
     );
-    assert_eq!(outcome.task_state, TaskState::Ready);
+    assert_eq!(outcome.task_state, TaskState::Failed);
 }
 
 #[test]
-fn e21_attempt_cap_marks_failure_not_infinite_retry() {
+fn failure_requires_recovery_regardless_of_the_attempt_counter() {
     let binding = Id::generate();
     let m = mission(&binding);
     let mut task = Task {
@@ -1110,7 +1111,7 @@ fn e21_attempt_cap_marks_failure_not_infinite_retry() {
         rate_limit: None,
         retry_evidence: None,
     };
-    // attempt_count+1 = 3 >= cap 3 → failed (E21).
+    // Neither count establishes safe replay.
     let outcome = apply_run_terminal(
         &m,
         &task,
@@ -1130,7 +1131,7 @@ fn e21_attempt_cap_marks_failure_not_infinite_retry() {
         Some("quota"),
         &MissionRules::default(),
     );
-    assert_eq!(outcome.task_state, TaskState::Ready);
+    assert_eq!(outcome.task_state, TaskState::Failed);
 }
 
 #[test]
@@ -1144,7 +1145,7 @@ fn stopping_confirms_only_without_unknowns() {
 }
 
 #[test]
-fn start_requires_bindings_and_budget() {
+fn start_requires_bindings_and_ignores_the_legacy_start_counter() {
     let binding = Id::generate();
     let mut m = mission(&binding);
     let rules = MissionRules::default();
@@ -1162,10 +1163,8 @@ fn start_requires_bindings_and_budget() {
     ));
     m.policy.allowed_binding_ids = vec![binding.clone()];
     m.automatic_start_count = 64;
-    assert!(matches!(
-        apply_control(&m, 0, MissionAction::Start, &rules),
-        Err(ControlError::BudgetExhausted(_))
-    ));
+    let (state, _) = apply_control(&m, 0, MissionAction::Start, &rules).unwrap();
+    assert_eq!(state, MissionState::Running);
 }
 
 #[test]

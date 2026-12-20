@@ -71,6 +71,7 @@ import {
   HANDOFF_TARGET_AGENTS,
   aiBaseUrl,
   validAiBaseUrl,
+  validAiModelId,
   aiConnectionError,
   aiConnectionPauseReason,
   aiHost,
@@ -875,9 +876,11 @@ function pendingAiEdits(form: AutomationFormState, goal: HTMLTextAreaElement) {
   }
   for (const [key, selector] of [
     ["name", "#automation-name"], ["stopPhrase", "#automation-stop"], ["phrase", "#automation-phrase"],
+    ["maxFires", "#automation-max"], ["stallLimit", "#automation-stall"], ["priority", "#automation-priority"],
+    ["everyValue", "#automation-every"], ["idleValue", "#automation-idle"],
   ] as const) {
     const input = goal.form?.querySelector<HTMLInputElement>(selector);
-    if (!input || input.value === form[key].replace(/[\r\n]/g, "")) continue;
+    if (!input || input.disabled || input.validity.badInput || input.value === form[key].replace(/[\r\n]/g, "")) continue;
     field ??= input;
     patch[key] = input.value;
   }
@@ -1711,7 +1714,16 @@ export function AutomationPage({ client, handoffController }: {
     setDiscardedDraft(null);
   }, [replaceForm]);
 
+  const syncAiInputs = useCallback((current: AutomationFormState) => {
+    const goal = goalFields.get(current)?.field;
+    if (!goal?.isConnected) return;
+    const edits = pendingAiEdits(current, goal);
+    if (edits) update(edits.patch);
+    return edits?.field;
+  }, [update]);
+
   const discardForm = () => {
+    syncAiInputs(currentForm());
     const discarded = currentForm();
     const creation = localCreation.current;
     const createCancelled = discarded.textMode === "ai" && !!creation && !creation.aiPhase && pendingSpecs.includes(creation);
@@ -1811,13 +1823,14 @@ export function AutomationPage({ client, handoffController }: {
     const syncInputs = (request?: PendingCreation | null) => {
       const current = currentForm();
       if (form.textMode !== "ai" || current.textMode !== "ai") return;
-      // 직접 입력으로 초안 객체가 바뀌어도 같은 생성 요청에 이어진 편집만 동기화한다.
-      if (current !== form && (!request || request.controller.signal.aborted || draftCreations.get(current) !== request)) return;
-      const goal = goalFields.get(current)?.field;
-      if (!goal?.isConnected) return;
-      const edits = pendingAiEdits(current, goal);
-      if (edits) update(edits.patch);
-      return edits?.field;
+      // 직접 입력으로 초안 객체가 바뀌어도 같은 생성 요청이나 같은 규칙의 편집만 이어서 읽는다.
+      if (current !== form) {
+        const sameEdit = form.editingRuleId && form.editBase
+          && current.editingRuleId === form.editingRuleId && current.editBase === form.editBase;
+        const sameCreation = request && !request.controller.signal.aborted && draftCreations.get(current) === request;
+        if (!sameEdit && !sameCreation) return;
+      }
+      return syncAiInputs(current);
     };
     const changedField = syncInputs();
     if (changedField) {
@@ -2181,7 +2194,7 @@ export function AutomationPage({ client, handoffController }: {
       // 대기 중단 뒤 시작한 다음 제출의 잠금을 해제하지 않는다.
       if (!creation?.wait?.signal.aborted) finishRequest(FORM_KEY);
     }
-  }, [ai, client, pendingRequests, connectionNotice, waitingForTarget, creationFailure, saves, managed, importVersion, creations, currentForm, finishRequest, form, goalProblem, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, replaceForm, resetForm, restartsOnSave, setActionError, setForm, startRequest, t, update]);
+  }, [ai, client, pendingRequests, connectionNotice, waitingForTarget, creationFailure, saves, managed, importVersion, creations, currentForm, finishRequest, form, goalProblem, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, replaceForm, resetForm, restartsOnSave, setActionError, setForm, startRequest, syncAiInputs, t]);
 
   const run = useCallback(
     async (
@@ -2676,7 +2689,29 @@ export function AutomationPage({ client, handoffController }: {
         || draft.stopPhrase !== (base?.stop_phrase ?? "")
         || draft.text !== (base?.text ?? "")
         || (base?.steps?.length ? !shallow(draft.steps, base.steps) : draft.steps.some(step => step !== ""));
-      if (mode === "history" || goalChanged || textChanged) {
+      // 대상·CLI 필터·트리거·보호 옵션처럼 저장된 값에서 되짚을 수 있는 설정도 초안을 바꾸면
+      // 잃는다. 본문만 비교하면 확인 없이 덮어쓴다 — 특히 보호 모드·FULL ACCESS 변경이 조용히 사라진다.
+      const liveIds = new Set(live.map(terminal => terminal.sessionId));
+      const baseIds = base?.target.kind === "sessions" ? base.target.session_ids : [];
+      const settingsChanged = base != null && editedSpec != null && (
+        draft.targetKind !== base.target.kind
+        // 끝난 세션은 폼이 미리 빼고(이어서 열린 세션으로 대신 고르고) 있으므로 그 규칙은 비교하지 않는다.
+        || (saved?.ended_reason !== "daemon-restart" && (
+          draft.sessionIds.some(id => !baseIds.includes(id))
+          || baseIds.some(id => liveIds.has(id) && !draft.sessionIds.includes(id))))
+        || editedSpec.protected !== (base.trigger.kind === "manual_context" || base.protected === true)
+        || specFullAccess(editedSpec) !== specFullAccess(base)
+        || editedSpec.submit !== (base.submit || specFullAccess(base))
+        || JSON.stringify(editedSpec.agents ?? null) !== JSON.stringify(base.agents ?? null)
+        || editedSpec.trigger.kind !== base.trigger.kind
+        || (editedSpec.trigger.kind === "every" && base.trigger.kind === "every"
+          && editedSpec.trigger.interval_ms !== base.trigger.interval_ms)
+        || (editedSpec.trigger.kind === "idle" && base.trigger.kind === "idle"
+          && editedSpec.trigger.quiet_ms !== base.trigger.quiet_ms)
+        || (editedSpec.writer?.continuous === true) !== (base.writer?.continuous === true)
+        || specCommitsEnabled(editedSpec) !== specCommitsEnabled(base)
+      );
+      if (mode === "history" || goalChanged || textChanged || settingsChanged) {
         const warningKey = mode === "history" ? "automation.history.replaceWarning"
           : goalChanged ? "automation.list.replaceWarning" : "automation.list.replaceTextWarning";
         setReplacement({ id: rule.rule_id, draft, client, mode, warningKey, fixConnection, opener });
@@ -2684,7 +2719,7 @@ export function AutomationPage({ client, handoffController }: {
       }
     }
     loadRuleForm(rule, mode === "copy" ? "copy" : "edit", fixConnection);
-  }, [client, loadRuleForm]);
+  }, [client, live, loadRuleForm]);
 
   // 기록에는 표시할 이름만 넘기고, 편집을 요청할 때 최신 규칙을 읽는다.
   const editHistoryRule = useCallback((id: string, opener: HTMLButtonElement) => {
@@ -3772,6 +3807,7 @@ export function AutomationPage({ client, handoffController }: {
                 onBlur={event => { if (event.relatedTarget) focusedStop.current = null; }}
                 onClick={() => {
                   focusedStop.current = null;
+                  syncAiInputs(currentForm());
                   // 재시도는 이미 전송됐다. 대기를 풀 때 이전 실패와 재시도 버튼을 다시 표시하지 않는다.
                   setCreationFailure(null);
                   sentAi.wait?.abort();
@@ -4451,14 +4487,18 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
   };
 
   // 프리셋 선택과 조회가 같은 이벤트에서 시작될 수 있으므로 마지막 렌더의 값과 비교한다.
-  // setRangeText 등으로 input 없이 바뀐 주소·키도 응답이 화면을 다시 그리기 전에 보존한다.
+  // setRangeText 등으로 input 없이 바뀐 연결 정보도 응답이 화면을 다시 그리기 전에 보존한다.
   const syncModelInputs = useRef(() => {});
   useLayoutEffect(() => {
     syncModelInputs.current = () => {
       const url = urlFieldRef.current?.value ?? baseUrl;
       const key = keyFieldRef.current?.value ?? apiKey;
+      const typedModel = panelRef.current?.querySelector<HTMLInputElement>("input#automation-ai-model")?.value;
+      const typedLabel = panelRef.current?.querySelector<HTMLInputElement>("#automation-ai-label")?.value;
       if (url !== baseUrl) changeBaseUrl(url);
       if (key !== apiKey) changeApiKey(key);
+      if (typedModel !== undefined && typedModel !== model) setModelField({ value: typedModel, manual: true });
+      if (typedLabel !== undefined && typedLabel !== label) setLabel(typedLabel);
     };
   });
 
@@ -4498,18 +4538,21 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
     try {
       const result = await client.automationAiModels({ base_url: baseUrl, api_key: apiKey });
       if (!isCurrent()) return;
-      if (result.ok && result.models.length > 0) {
-        setModels({ status: "ok", list: result.models });
+      if (result?.ok === true && Array.isArray(result.models) && result.models.length > 0
+        && result.models.every(validAiModelId)) {
+        const list = [...new Set(result.models)];
+        setModels({ status: "ok", list });
         // 한 모델만 있으면 기본값으로 고른다. 이미 직접 입력 중이면 빈 칸도 그대로 둔다.
         setModelField(current => {
           if (current.manual) return current;
-          const removed = current.selection === "auto" && !result.models.includes(current.value);
+          const removed = current.selection === "auto" && !list.includes(current.value);
           if (!removed && current.value.trim() !== "") return current;
-          if (result.models.length === 1) return { value: result.models[0], manual: false, selection: "auto" };
+          if (list.length === 1) return { value: list[0], manual: false, selection: "auto" };
           return removed ? { value: "", manual: false } : current;
         });
       } else {
-        const message = resultFailureText(result.message, t);
+        const message = result?.ok === false && typeof result.message === "string"
+          ? resultFailureText(result.message, t) : t("automation.ai.models.empty");
         setModels({ status: "fail", message, list: previous });
       }
     } catch (err) {
@@ -4592,6 +4635,12 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
     setConfirmClear(false);
     try {
       const result = await client.automationAiTest();
+      // 불완전한 응답으로 연결 확인을 통과하거나 규칙 생성 잠금을 풀지 않는다.
+      if (typeof result?.ok !== "boolean" || (result.message != null && typeof result.message !== "string")
+        || !Number.isFinite(result.elapsed_ms) || result.elapsed_ms < 0) {
+        checks.setState({ result: { ok: false, elapsed_ms: 0 }, action: null });
+        return;
+      }
       checks.setState({ result, action: null });
     } catch (err) {
       checks.setState({ result: { ok: false, message: messageOf(err), elapsed_ms: 0 }, action: null });
@@ -4858,9 +4907,10 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
               }}
               aria-disabled={models.status === "loading" || undefined}
               aria-describedby={keyHeld ? keyNoticeId : models.status === "fail" ? modelFailureId : undefined}
-              onClick={() => {
-                // 키 입력란에서 Tab으로 넘어온 경우에도 초점은 유지하고 중복 조회만 막는다.
-                if (models.status !== "loading") void loadModels(baseUrl, apiKey, dropKey, "manual");
+              onClick={event => {
+                // 첫 요청이 바로 끝나도 같은 더블클릭으로 다시 조회하지 않는다.
+                if (event.detail > 1 || models.status === "loading") return;
+                void loadModels(baseUrl, apiKey, dropKey, "manual");
               }}
             >
               {models.status === "loading" ? t("automation.ai.models.loading") : t("automation.ai.models.load")}

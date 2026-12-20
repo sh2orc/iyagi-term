@@ -266,6 +266,14 @@
   font-size: 12px;
 }
 
+.mission-fallbacks {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  padding: 4px 0 8px;
+}
+.mission-fallbacks summary { cursor: pointer; color: var(--accent); }
+.mission-fallbacks small { display: block; color: var(--fg-muted); padding: 6px 0; }
+.mission-fallbacks label { min-height: 30px; }
 .mission-team-editor-row {
   display: grid;
   grid-template-columns: minmax(10em, 1fr) auto;

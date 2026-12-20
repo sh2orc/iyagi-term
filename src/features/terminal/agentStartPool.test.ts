@@ -324,4 +324,70 @@ describe("AgentStartPool", () => {
     expect(h.pool.enqueue(job("c"))).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("holds: 줄에 있거나 시작 슬롯을 쥐고 있으면 true", () => {
+    const h = harness();
+    const jobs = ["a", "b"].map(job);
+    h.pool.enqueue(jobs[0]);
+    expect(h.pool.holds("a")).toBe(true);
+    h.pool.enqueue(jobs[1]);
+    expect(h.pool.holds("b")).toBe(true);
+    expect(h.pool.holds("c")).toBe(false);
+    h.pool.dispose();
+  });
+});
+
+describe("AgentStartPool: 버려지는 이유", () => {
+  it("직접 취소는 cancelled, 무효가 된 항목은 invalid로 알린다", () => {
+    const h = harness();
+    const reasons: string[] = [];
+    const make = (id: string, invalid = false): AgentStartJob => ({
+      id,
+      start: async () => undefined,
+      settled: () => false,
+      cancelled: () => invalid,
+      dropped: (reason) => {
+        reasons.push(`${id}:${reason}`);
+      },
+    });
+    h.pool.enqueue(make("a"));
+    h.pool.enqueue(make("b"));
+    // 무효가 된 항목은 줄에 세우는 그 자리에서 버려진다.
+    h.pool.enqueue(make("c", true));
+    h.pool.cancel("b");
+    expect(reasons).toEqual(["c:invalid", "b:cancelled"]);
+    h.pool.dispose();
+  });
+});
+
+describe("AgentStartPool: 부수 효과 콜백이 깨져도 줄은 멈추지 않는다", () => {
+  it("압력을 읽다 예외가 나도 시작하고 예외를 밖으로 흘리지 않는다", () => {
+    const pool = new AgentStartPool({
+      pressure: () => {
+        throw new Error("pressure unavailable");
+      },
+      onWait: () => undefined,
+    });
+    const first = job("a");
+    expect(() => pool.enqueue(first)).not.toThrow();
+    expect(first.started).toBe(true);
+    pool.dispose();
+  });
+
+  it("대기 표시가 예외를 내도 줄 세우기·취소가 계속된다", () => {
+    const pool = new AgentStartPool({
+      pressure: () => null,
+      onWait: () => {
+        throw new Error("store unavailable");
+      },
+    });
+    const jobs = ["a", "b"].map(job);
+    pool.enqueue(jobs[0]);
+    expect(jobs[0].started).toBe(true);
+    expect(() => pool.enqueue(jobs[1])).not.toThrow();
+    expect(pool.isQueued("b")).toBe(true);
+    expect(() => pool.cancel("b")).not.toThrow();
+    expect(jobs[1].droppedCount).toBe(1);
+    pool.dispose();
+  });
 });

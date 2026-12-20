@@ -2033,3 +2033,136 @@ describe("비정상 종료 복구 회귀", () => {
     } finally { controller.dispose(); }
   });
 });
+
+/**
+ * "이어서 열기"를 눌렀는데 아무것도 열리지 않는 무음 실패 회귀.
+ * 열쇠(대화별 자리)가 남거나, 줄에서 조용히 버려지거나, 다른 곳에서 실행 중으로
+ * 오판되면 눌러도 아무 반응이 없었다 — 이제는 치유되거나 알린다.
+ */
+describe("이어서 열기 무음 실패 회귀", () => {
+  const exitedPane = (resume: AgentResumeInfo, overrides: Partial<PaneMeta> = {}): PaneMeta =>
+    savedPane({ sessionId: null, workloadId: null, phase: "exited", resume, ...overrides });
+
+  it("줄에 세우다 예외가 나도 열쇠가 남지 않아 다음 클릭이 이어서 연다", async () => {
+    const probe = launchProbe();
+    const resume = info();
+    seedWorkspace(exitedPane(resume));
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    try {
+      const pool = (controller as unknown as { startPool: { enqueue: (job: unknown) => Promise<void> | null } }).startPool;
+      const enqueue = vi.spyOn(pool, "enqueue").mockImplementationOnce(() => {
+        throw new Error("pool broke");
+      });
+      await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+      expect(probe.launches).toHaveLength(0);
+      expect(useWorkbenchStore.getState().toast).toBe(t("terminal.resume.launchFailed"));
+      enqueue.mockRestore();
+
+      await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+      await vi.waitFor(() => expect(probe.launches).toHaveLength(1));
+      expect(probe.launches[0].argv).toContain("agent-session-0001");
+    } finally { controller.dispose(); }
+  });
+
+  it("줄에도 없고 시작 중도 아닌 낡은 열쇠는 스스로 치우고 이어서 연다", async () => {
+    const probe = launchProbe();
+    const resume = info();
+    seedWorkspace(exitedPane(resume));
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    try {
+      const internals = controller as unknown as {
+        pendingAgentResumes: Map<string, string>;
+        startPool: { holds(id: string): boolean };
+      };
+      internals.pendingAgentResumes.set(JSON.stringify(["local", "claude", "agent-session-0001"]), "leaf-1");
+      expect(internals.startPool.holds("leaf-1")).toBe(false);
+
+      await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+      await vi.waitFor(() => expect(probe.launches).toHaveLength(1));
+      expect(probe.launches[0].argv).toContain("agent-session-0001");
+    } finally { controller.dispose(); }
+  });
+
+  it("대기 중 자리가 바뀌어 버려지면 알리고 버튼을 남긴다", async () => {
+    useStartTimers();
+    const probe = launchProbe();
+    const resume = info();
+    const other = info({ recordId: "rec-2", agentSessionId: "agent-session-0002", cwd: "/work/web", title: "web" });
+    seedWorkspace(exitedPane(resume), exitedPane(other, { leafId: "leaf-2", viewId: "view-2" }));
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    try {
+      await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+      expect(probe.launches).toHaveLength(1);
+      // 둘째는 시작 간격 때문에 줄에서 차례를 기다린다.
+      await controller.resumeAgentSession(other, { leafId: "leaf-2" });
+      expect(controller.isStartPending("leaf-2")).toBe(true);
+
+      // 기다리는 사이 자동 복구가 이 자리를 새 view로 바꿨다.
+      useWorkbenchStore.setState((s) => ({
+        panes: { ...s.panes, "leaf-2": { ...s.panes["leaf-2"], viewId: "view-2b" } },
+      }));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(controller.isStartPending("leaf-2")).toBe(false);
+      expect(probe.launches).toHaveLength(1);
+      expect(useWorkbenchStore.getState().toast).toBe(t("terminal.resume.slotChanged"));
+      expect(useWorkbenchStore.getState().panes["leaf-2"]).toMatchObject({ phase: "exited", resume: other });
+
+      // 다시 누르면 그 자리에서 이어서 연다.
+      await controller.resumeAgentSession(other, { leafId: "leaf-2" });
+      expect(probe.launches).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1800);
+      expect(probe.launches).toHaveLength(2);
+      expect(probe.launches[1].argv).toContain("agent-session-0002");
+    } finally {
+      controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("같은 대화가 다른 터미널에서 실행 중이면 옮겨 가고 그 사실을 알린다", async () => {
+    const probe = launchProbe();
+    const resume = info();
+    seedWorkspace(
+      exitedPane(resume),
+      savedPane({ leafId: "leaf-live", viewId: "view-live", sessionId: "s-live", workloadId: "w-live", phase: "live" }),
+    );
+    useWorkbenchStore.setState({
+      workloads: [{
+        workload_id: "w-live", session_id: "s-live", state: "RUNNING", mode: "shell",
+        agent: { agent: "claude", pid: 7, detected_at_ms: 1, session_id: "agent-session-0001" },
+      } as never],
+    });
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    try {
+      await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+      expect(probe.launches).toHaveLength(0);
+      expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-live");
+      expect(useWorkbenchStore.getState().toast).toBe(t("terminal.resume.alreadyRunning"));
+    } finally { controller.dispose(); }
+  });
+
+  it("대기 중 '새 셸'을 고르면 알리지 않고 새 셸을 연다", async () => {
+    useStartTimers();
+    const probe = launchProbe();
+    const resume = info();
+    const other = info({ recordId: "rec-2", agentSessionId: "agent-session-0002", cwd: "/work/web", title: "web" });
+    seedWorkspace(exitedPane(resume), exitedPane(other, { leafId: "leaf-2", viewId: "view-2" }));
+    const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+    try {
+      await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+      await controller.resumeAgentSession(other, { leafId: "leaf-2" });
+      expect(controller.isStartPending("leaf-2")).toBe(true);
+
+      // 사용자가 직접 다른 일을 골랐다 — 버려진 이어서 열기는 조용히 사라지고 새 셸이 열린다.
+      controller.retryPane("leaf-2", { newShell: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.isStartPending("leaf-2")).toBe(false);
+      expect(useWorkbenchStore.getState().toast ?? null).not.toBe(t("terminal.resume.slotChanged"));
+      await vi.waitFor(() => expect(probe.launches).toHaveLength(2));
+      expect(probe.launches[1].argv).not.toContain("agent-session-0002");
+    } finally {
+      controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+});

@@ -60,7 +60,7 @@ export function agentSessionActions(deps: AgentSessionActionDeps) {
       deps.close();
     },
     /** 기록만 지운다(실행 중인 세션에는 손대지 않는다). */
-    async forget(record: AgentSessionRecord): Promise<void> {
+    async forget(record: AgentSessionRecord, beforeReload?: () => void): Promise<void> {
       // 제거 응답을 기다리는 동안 다른 기록에서 발생한 오류는 지우지 않는다.
       deps.onError(null);
       try {
@@ -69,6 +69,7 @@ export function agentSessionActions(deps: AgentSessionActionDeps) {
         deps.onError(translate("agentSessions.forgetFailed"));
         return;
       }
+      beforeReload?.();
       deps.reload();
     },
   };

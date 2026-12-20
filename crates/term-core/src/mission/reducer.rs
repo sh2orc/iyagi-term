@@ -40,8 +40,6 @@ pub enum ControlError {
     },
     #[error("start requires a non-empty binding allowlist")]
     NoBindings,
-    #[error("automatic start budget exhausted ({0})")]
-    BudgetExhausted(u64),
 }
 
 /// Apply a user control action to the mission projection (02 §2 table).
@@ -52,7 +50,7 @@ pub fn apply_control(
     mission: &Mission,
     live_run_count: usize,
     action: MissionAction,
-    rules: &MissionRules,
+    _rules: &MissionRules,
 ) -> Result<(MissionState, ControlIntent), ControlError> {
     use MissionAction::*;
     let next = match action {
@@ -65,9 +63,6 @@ pub fn apply_control(
             }
             if mission.policy.allowed_binding_ids.is_empty() {
                 return Err(ControlError::NoBindings);
-            }
-            if mission.automatic_start_count as u64 >= rules.max_automatic_starts {
-                return Err(ControlError::BudgetExhausted(rules.max_automatic_starts));
             }
             MissionState::Running
         }
@@ -142,7 +137,7 @@ pub fn apply_run_terminal(
     run: &Run,
     succeeded: bool,
     failure_code: Option<&str>,
-    rules: &MissionRules,
+    _rules: &MissionRules,
 ) -> TaskOutcome {
     let _ = mission;
     let _ = run;
@@ -161,18 +156,11 @@ pub fn apply_run_terminal(
             mission_paused_now: false,
         };
     }
-    if task.attempt_count + 1 >= rules.max_attempts_per_task {
-        TaskOutcome {
-            task_state: TaskState::Failed,
-            blocked_code: failure_code.map(str::to_string),
-            mission_paused_now: false,
-        }
-    } else {
-        TaskOutcome {
-            task_state: TaskState::Ready,
-            blocked_code: None,
-            mission_paused_now: false,
-        }
+    // Only the recovery path can establish whether another submission is safe.
+    TaskOutcome {
+        task_state: TaskState::Failed,
+        blocked_code: failure_code.map(str::to_string),
+        mission_paused_now: false,
     }
 }
 

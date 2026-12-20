@@ -2,6 +2,7 @@ import { act } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { TaskState } from "../../generated/TaskState";
 import { t } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
 import { MissionPage } from "./MissionPage";
 import { resetMissionUiStoreForTests, useMissionUiStore } from "./uiStore";
@@ -25,6 +26,26 @@ function expectSummary(container: ParentNode, waiting: number, live: number, don
     t("missions.team.doneCount", { count: done }), t("missions.board.failedCount", { count: failures }),
   ]));
 }
+
+it("보드의 투영 모델은 할 일이 없는 배정 좌석에도 표시하고 마지막 좌석이 사라지면 해제한다", async () => {
+  const mission = fakeMission({ role_bindings: [] });
+  const board = (bindings: typeof mission.role_bindings) =>
+    <OrchestrationBoard mission={{ ...mission, role_bindings: bindings }} decisions={[]} disconnected={false}
+      open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />;
+  const ui = renderUi(board([]));
+  const symbols = () => ui.container.querySelectorAll(".mission-crew symbol");
+  try {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(symbols()).toHaveLength(0);
+    ui.rerender(board([{ role: "builder", primary_binding_id: "builder-one", fallback_binding_ids: [] }]));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const bot = ui.container.querySelector(".crew-station .office-head use")?.getAttribute("href");
+    expect(bot).toBeTruthy();
+    expect([...symbols()].some(symbol => "#" + symbol.id === bot)).toBe(true);
+    ui.rerender(board([]));
+    expect(symbols()).toHaveLength(0);
+  } finally { ui.unmount(); }
+});
 
 it("빈 보드는 초안에서 시작을 안내하고 실행 후 첫 계획이 도착하면 카드를 표시한다", async () => {
   const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0, revision: "5" });
@@ -339,26 +360,34 @@ it.each(["진행", "재접속", "마지막까지 제외"])("대기열에서 선�
     const remove = useMissionBatch.getState().batch!.removeWaiting;
     expect(buttons()).toHaveLength(2);
     expect(buttons()[0].getAttribute("aria-label")).toContain(second.title);
+    buttons()[0].focus();
     click(buttons()[0]);
     expect(buttons()).toHaveLength(1);
+    expect(document.activeElement).toBe(ui.container.querySelector(".orchestration-queue [role=status]"));
     expect(buttons()[0].getAttribute("aria-label")).toContain(third.title);
     expect(parseBatch(localStorage.getItem(BATCH_KEY)!)).toMatchObject({
       through: 0, requests: [sequence.requests[0], sequence.requests[2]],
     });
     if (removeLast) {
+      buttons()[0].focus();
       click(buttons()[0]);
       expect(ui.container.querySelector(".orchestration-queue")).toBeNull();
+      expect(document.activeElement).toBe(ui.container.querySelector(".orchestration-summary input[type=search]"));
       expect(localStorage.getItem(BATCH_KEY)).toBeNull();
     }
     expect(control).not.toHaveBeenCalled();
     expect(useMissionStore.getState().missions[second.id].state).toBe("draft");
     const completed = { ...running, state: "completed" as const, revision: "7" };
     if (scenario === "진행") {
-      act(() => {
+      buttons()[0].focus();
+      await act(async () => {
         upsertMissionSummaries([completed]);
+        // 다음 시작은 같은 응답의 목록 대조를 마친 뒤(마이크로태스크)에 한다. 시작한 뒤의 제외 요청은 무시한다.
+        await Promise.resolve();
         remove(third.id);
+        expect(useMissionBatch.getState().batch?.entries[1]).toMatchObject({ mission: { id: third.id }, status: "sending" });
       });
-      expect(useMissionBatch.getState().batch?.entries[1]).toMatchObject({ mission: { id: third.id }, status: "sending" });
+      expect(document.activeElement).toBe(ui.container.querySelector(".orchestration-summary input[type=search]"));
       await flushAsync();
     } else {
       act(() => { setMissionClient(null); setMissionClient(client); });
@@ -377,12 +406,106 @@ it.each(["진행", "재접속", "마지막까지 제외"])("대기열에서 선�
   }
 });
 
+it.each(["수정", "실행", "보관", "누락"] as const)(
+  "보드에서 대기 초안의 %s 상태를 경고하고 동명 작업의 최신 정보와 제외 대상을 구분한다", change => {
+    const mission = fakeMission();
+    const queued = fakeMission({ state: "draft", title: "이전 이름", repository_path: "/old" });
+    const other = fakeMission({ state: "draft", title: "배포", repository_path: "/new" });
+    const removeWaiting = vi.fn();
+    const batch = {
+      runId: "queue-review", mode: "sequential" as const, stopWaiting: vi.fn(), removeWaiting, dismiss: vi.fn(),
+      entries: [
+        { mission, status: "sent" as const },
+        { mission: queued, status: "waiting" as const },
+        { mission: other, status: "waiting" as const },
+      ],
+    };
+    seedStore({ missions: [mission, queued, other] });
+    useMissionBatch.setState({ batch });
+    const ui = renderUi(<OrchestrationBoard mission={mission} decisions={[]} disconnected={false}
+      open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+    try {
+      const [first, second] = ui.container.querySelectorAll<HTMLElement>(".orchestration-queue li");
+      const button = first.querySelector("button")!;
+      expect(first.querySelector("[role=alert]")).toBeNull();
+      button.focus();
+      act(() => {
+        if (change === "누락") {
+          useMissionStore.setState({ missions: { [mission.id]: mission, [other.id]: other } });
+        } else {
+          upsertMissionSummaries([{
+            ...queued, title: other.title, repository_path: other.repository_path, revision: "6",
+            state: change === "실행" ? "running" : "draft", archived_at: change === "보관" ? queued.created_at : null,
+          }]);
+        }
+      });
+      const label = change === "누락" ? queued.title : [other.title, other.repository_path, queued.id].join(" · ");
+      const warning = first.querySelector("[role=alert]")!;
+      expect(warning.textContent).toContain(t("missions.batch.queueChanged", { title: label }));
+      if (change === "실행") expect(warning.textContent).toContain(t("missions.missionState.running"));
+      if (change === "보관") expect(warning.textContent).toContain(t("missions.list.group.archived"));
+      expect(button.getAttribute("aria-describedby")).toBe(warning.id);
+      expect(button.getAttribute("aria-label")).toBe(t("missions.board.removeQueuedMission", { title: label, position: 2 }));
+      expect(second.querySelector("[role=alert]")).toBeNull();
+      expect(second.querySelector("button")?.hasAttribute("aria-describedby")).toBe(false);
+      if (change === "누락") {
+        act(() => upsertMissionSummaries([queued]));
+        expect(first.querySelector("[role=alert]")).toBeNull();
+        expect(button.hasAttribute("aria-describedby")).toBe(false);
+      }
+      expect(document.activeElement).toBe(button);
+      expect(removeWaiting).not.toHaveBeenCalled();
+      click(button);
+      expect(removeWaiting).toHaveBeenCalledWith(queued.id);
+    } finally { ui.unmount(); useMissionBatch.setState({ batch: null }); }
+  },
+);
+
+it("보드에서 마지막 대기 제외를 저장하지 못하면 미션 이름과 통합 관제 진입점을 제공한다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const first = fakeMission({ state: "draft" });
+  const next = fakeMission({ state: "draft", title: "다음 미션" });
+  const running = { ...first, state: "running" as const, revision: "6" };
+  const raw = JSON.stringify({ ...newBatch([first, next], "sequential"), through: 0 });
+  localStorage.setItem(BATCH_KEY, raw);
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [running, next], next_cursor: null });
+  const control = vi.spyOn(client, "missionControl");
+  const modal = useWorkbenchStore.getState().modal;
+  const remove = vi.spyOn(localStorage, "removeItem");
+  const ui = renderUi(<OrchestrationBoard mission={running} decisions={[]} disconnected={false}
+    open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />);
+  try {
+    await act(async () => { await restoreMissionBatch(); });
+    const button = ui.container.querySelector<HTMLButtonElement>(".orchestration-queue li button")!;
+    button.focus();
+    remove.mockImplementationOnce(() => { throw new Error("storage unavailable"); });
+    click(button);
+    const alert = ui.container.querySelector(".orchestration-queue [role=alert]")!;
+    expect(alert.textContent).toBe(t("missions.board.removeUnconfirmed", { title: next.title }));
+    const review = ui.container.querySelector(".orchestration-queue button")!;
+    expect(review.getAttribute("aria-describedby")).toBe(alert.id);
+    expect(document.activeElement).toBe(review);
+    expect(localStorage.getItem(BATCH_KEY)).toBe(raw);
+    click(review);
+    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    remove.mockRestore();
+    setMissionClient(null);
+    useMissionBatch.setState({ recovery: null });
+    useWorkbenchStore.setState({ modal });
+    localStorage.removeItem(BATCH_KEY);
+    client.dispose();
+  }
+});
+
 it("현재 순차 묶음의 대기 미션만 원래 실행 순서로 표시하고 다음 제출과 취소를 반영한다", () => {
   const mission = fakeMission();
   const second = fakeMission({ title: "Zulu", state: "draft" });
   const third = fakeMission({ title: "Alpha", state: "draft" });
   const batch = {
-    mode: "sequential" as const, stopWaiting: vi.fn(), removeWaiting: vi.fn(), dismiss: vi.fn(),
+    runId: "queue-order", mode: "sequential" as const, stopWaiting: vi.fn(), removeWaiting: vi.fn(), dismiss: vi.fn(),
     entries: [
       { mission, status: "sent" as const },
       { mission: second, status: "waiting" as const },
@@ -391,6 +514,8 @@ it("현재 순차 묶음의 대기 미션만 원래 실행 순서로 표시하�
   };
   const board = (current: typeof mission) => <OrchestrationBoard mission={current} decisions={[]} disconnected={false}
     open={vi.fn()} openTab={vi.fn()} openLead={vi.fn()} openDecision={vi.fn()} />;
+  const modal = useWorkbenchStore.getState().modal;
+  seedStore({ missions: [mission, second, third] });
   useMissionBatch.setState({ batch });
   const ui = renderUi(board(mission));
   const rows = () => [...ui.container.querySelectorAll<HTMLLIElement>(".orchestration-queue li")];
@@ -400,25 +525,58 @@ it("현재 순차 묶음의 대기 미션만 원래 실행 순서로 표시하�
     expect(rows()[1].textContent).toContain(third.title);
     ui.rerender(board(third));
     expect(rows()[1].getAttribute("aria-current")).toBe("true");
-    act(() => useMissionBatch.setState({ batch: { ...batch, failure: { mission, resume: vi.fn() } } }));
-    expect(ui.container.querySelector(".orchestration-queue")?.textContent)
-      .toContain(t("missions.batch.failed", { title: mission.title }));
+    const resume = vi.fn();
+    act(() => useMissionBatch.setState({ batch: { ...batch, failure: { mission, resume } } }));
+    const alert = ui.container.querySelector(".orchestration-queue [role=alert]")!;
+    expect(alert.textContent).toBe(t("missions.batch.failed", { title: mission.title }));
+    // 요약 캐시에 초안이 남아도 전체 활성 목록에서 사라진 순서에만 경고한다.
+    const markMissing = (index: number) => act(() => useMissionBatch.setState({ batch: {
+      ...batch, failure: { mission, resume },
+      entries: batch.entries.map((entry, i) => ({ ...entry, missing: i === index })),
+    } }));
+    markMissing(1);
+    expect(alert.textContent).toBe(t("missions.batch.failedBlocked", { title: mission.title }));
+    const warning = rows()[0].querySelector("[role=alert]")!;
+    expect(warning.textContent).toContain(t("missions.batch.queueChanged", { title: second.title }));
+    expect(rows()[0].querySelector("button")?.getAttribute("aria-describedby")).toBe(warning.id);
+    markMissing(2);
+    expect(alert.textContent).toBe(t("missions.batch.failed", { title: mission.title }));
+    expect(rows()[0].querySelector("[role=alert]")).toBeNull();
+    expect(rows()[1].querySelector("[role=alert]")?.textContent).toContain(third.title);
+    act(() => upsertMissionSummaries([{ ...mission, state: "failed", revision: "6", title: "변경된 이름" }]));
+    expect(alert.textContent).toBe(t("missions.batch.failed", { title: "변경된 이름" }));
+    const review = ui.container.querySelector(".orchestration-queue > button")!;
+    expect(review.getAttribute("aria-describedby")).toBe(alert.id);
+    click(review);
+    expect(useWorkbenchStore.getState().modal?.kind).toBe("mission-list");
+    expect(resume).not.toHaveBeenCalled();
+    expect(batch.stopWaiting).not.toHaveBeenCalled();
     ui.rerender(board(fakeMission()));
     expect(rows()).toHaveLength(0);
     ui.rerender(board(mission));
     act(() => useMissionBatch.setState({ batch: { ...batch, mode: "parallel" } }));
     expect(rows()).toHaveLength(0);
+    act(() => useMissionBatch.setState({ batch }));
+    rows()[0].querySelector("button")!.focus();
     act(() => useMissionBatch.setState({ batch: { ...batch, entries: [
       batch.entries[0], { mission: second, status: "sending" }, batch.entries[2],
     ] } }));
     expect(rows().map(row => row.value)).toEqual([3]);
+    expect(document.activeElement).toBe(ui.container.querySelector(".orchestration-queue [role=status]"));
     expect(ui.container.querySelector(".orchestration-queue [role=status]")?.textContent)
       .toBe(t("missions.board.queue", { count: 1 }));
+    const filter = ui.container.querySelector<HTMLSelectElement>(".orchestration-summary select")!;
+    filter.focus();
     act(() => useMissionBatch.setState({ batch: { ...batch, entries: [
       batch.entries[0], { mission: second, status: "sent" }, { mission: third, status: "skipped" },
     ] } }));
     expect(ui.container.querySelector(".orchestration-queue")).toBeNull();
-  } finally { ui.unmount(); useMissionBatch.setState({ batch: null }); }
+    expect(document.activeElement).toBe(filter);
+  } finally {
+    ui.unmount();
+    useMissionBatch.setState({ batch: null });
+    useWorkbenchStore.setState({ modal });
+  }
 });
 
 it("대기 카드의 계획 순서는 필터를 바꿔도 유지되고 실행이 시작되면 사라진다", () => {

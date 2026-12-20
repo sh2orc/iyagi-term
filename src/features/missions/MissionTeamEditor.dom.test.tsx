@@ -41,6 +41,29 @@ function teamRig(state: "running" | "completed" = "running") {
   return { client, mission, lead, other, unsupported };
 }
 
+it("같은 구독 방식의 대체 모델만 명시적으로 추가하고 기본 배정은 유지한다", async () => {
+  const { client, mission, lead, other } = teamRig();
+  const paid = compatibleBinding();
+  client.bindingList = async () => ({ bindings: [
+    { ...lead, auth_route: "subscription" }, { ...other, auth_route: "subscription" }, { ...paid, auth_route: "api_key" },
+  ] });
+  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const options = ui.container.querySelectorAll<HTMLInputElement>("[data-testid=team-row-builder] [data-fallback-id]");
+    expect(options).toHaveLength(1);
+    expect(options[0].dataset.fallbackId).toBe(other.id);
+    expect(options[0].checked).toBe(false);
+    click(options[0]);
+    click(ui.container.querySelector("[data-testid=team-save]"));
+    await flushAsync();
+    const saved = update.mock.calls[0][0];
+    expect(saved.role_bindings[1]).toEqual({ role: "builder", primary_binding_id: lead.id, fallback_binding_ids: [other.id] });
+    expect(saved.policy.allowed_binding_ids).toEqual([lead.id, other.id]);
+  } finally { ui.unmount(); }
+});
+
 it("필수 역할은 비울 수 없고 선택 역할만 `맡기지 않음`을 가진다", async () => {
   const { mission } = teamRig();
   const ui = renderUi(<MissionTeamEditor mission={mission} />);

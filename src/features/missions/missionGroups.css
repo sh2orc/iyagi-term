@@ -1,4 +1,4 @@
-.mission-group-tools, .mission-group-buttons, .mission-group-picker {
+.mission-group-tools, .mission-group-buttons, .mission-group-picker, .mission-group-search, .mission-group-changes {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -6,7 +6,13 @@
 }
 .mission-group-tools { margin-bottom: 12px; }
 .mission-group-tools > span { flex: 1 1 220px; color: var(--fg-muted); line-height: 1.5; }
-.mission-group-tools button, .mission-group-buttons button, .mission-group-picker button {
+.mission-group-tools [data-deleted-draft], .mission-group-search [data-merge-group] {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.mission-group-tools button, .mission-group-buttons button, .mission-group-picker button,
+.mission-group-search button, .mission-group-changes button, .mission-group-hidden button {
   min-height: 32px;
   border-radius: 8px;
 }
@@ -160,7 +166,7 @@
   border-radius: 12px;
   border: 1px solid var(--accent);
 }
-.mission-group-picker select, .mission-group-editor input[type="text"] {
+.mission-group-picker select, .mission-group-editor :is(input[type="text"],input[type="search"],select) {
   width: 100%;
   box-sizing: border-box;
   min-width: 0;
@@ -172,7 +178,30 @@
   color: var(--fg);
 }
 .mission-group-editor p { margin: 0; }
+.mission-group-search input { flex: 1 1 220px; }
+.mission-group-assignment { margin-bottom: 0; }
+.mission-group-assignment select { flex: 1 1 160px; }
+.fleet-selection [data-group-selection][aria-expanded=true] { color: var(--accent); border-color: var(--accent); }
+.fleet-group-result { color: var(--ok); overflow-wrap: anywhere; }
+.mission-group-editor .muted { font-size: 12px; font-variant-numeric: tabular-nums; }
+.mission-group-hidden ul {
+  margin: 6px 0 0;
+  padding: 0;
+  max-height: 24vh;
+  overflow: auto;
+}
+.mission-group-hidden li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.mission-group-hidden li button { flex: none; }
 .mission-group-editor [role="alert"] { color: var(--danger); }
+.mission-group-changes span { flex: 1 1 220px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .mission-group-buttons { justify-content: flex-end; }
 .mission-group-buttons .link { margin-right: auto; color: var(--danger); }
 .mission-group-choices {
@@ -193,7 +222,11 @@
   cursor: pointer;
 }
 .mission-group-choices label:has(:checked) { background: color-mix(in srgb, var(--accent) 14%, var(--bg-raised)); }
-.mission-group-choices small { margin: 0 0 0 auto; max-width: 40%; }
+.mission-group-choices label > small { margin: 0 0 0 auto; max-width: 40%; }
+.mission-group-choices label > span { min-width: 0; }
+.mission-group-choices span small { white-space: normal; overflow-wrap: anywhere; }
+.mission-group-choices > button { grid-column: 1 / -1; min-height: 36px; }
+.mission-group-choices label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
 .mission-group-details { margin-top: 6px; font-size: 13px; }
 .mission-group-picker .mission-group-clusters {
   flex: 1 0 100%;
@@ -206,6 +239,7 @@
 .mission-group-picker .mission-group-tree button::before { left: -11px; }
 .mission-group-picker .mission-group-tree button { min-height: 36px; padding-block: 6px; }
 .mission-group-tree small:empty { display: none; }
+.mission-group-tree :is(.mission-group-full-id, .mission-group-path) { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 620px) {
   .mission-group-picker .mission-group-clusters {
     display: flex;
@@ -213,5 +247,7 @@
     scroll-snap-type: x proximity;
   }
   .mission-group-picker .mission-group-cluster { flex: 1 0 80%; scroll-snap-align: start; }
-  .mission-group-tools button, .mission-group-add, .mission-group-picker button { min-height: 38px; }
+  .mission-group-tools button, .mission-group-add, .mission-group-picker button,
+  .mission-group-search button, .mission-group-buttons button, .mission-group-changes button, .mission-group-hidden button { min-height: 38px; }
+  .mission-group-choices label { min-height: 44px; box-sizing: border-box; }
 }

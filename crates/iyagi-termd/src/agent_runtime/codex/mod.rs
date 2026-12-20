@@ -149,7 +149,7 @@ impl CodexBindingConfig {
         })
     }
     pub fn from_run(run: &RunStart) -> Result<Self, String> {
-        if run.workspace_access == crate::agent_runtime::WorkspaceAccess::Write
+        if run.workspace_access.writable()
             && !run
                 .workspace
                 .as_ref()
@@ -160,27 +160,17 @@ impl CodexBindingConfig {
             );
         }
         let mut cfg = Self::from_binding(&run.binding)?;
-        cfg.sandbox = match run.workspace_access {
-            crate::agent_runtime::WorkspaceAccess::ReadOnly => "read-only",
-            crate::agent_runtime::WorkspaceAccess::Write => "workspace-write",
+        // Approval policy controls interaction. Even delegated writers stay
+        // in the daemon's worktree, with the mission's network permission.
+        cfg.sandbox = if run.workspace_access.writable() {
+            "workspace-write"
+        } else {
+            "read-only"
         };
-        // The sandbox is the boundary of a mission run, not the approval
-        // prompt: the daemon issues the workspace and the write authority, and
-        // the run cannot widen either. `untrusted` on top of that turns every
-        // command the provider has not pre-trusted into a blocking Decision —
-        // a Lead that opens with `pwd`, `git status` and two `rg` calls stops
-        // four times before it has read a single file, and each answer only
-        // buys the next command. So the policy follows the authority the task
-        // was actually given:
-        //
-        // * read-only (plan/research/review) — nothing is writable and the
-        //   network is off, so there is no escalation left to approve.
-        // * workspace-write (implement/integrate) — writes are already
-        //   confined to this run's worktree, and `on-request` leaves the
-        //   provider free to ask when it wants something beyond that.
         cfg.approval_policy = match run.workspace_access {
-            crate::agent_runtime::WorkspaceAccess::ReadOnly => "never",
             crate::agent_runtime::WorkspaceAccess::Write => "on-request",
+            crate::agent_runtime::WorkspaceAccess::ReadOnly
+            | crate::agent_runtime::WorkspaceAccess::FullAccess => "never",
         };
         cfg.allow_network = run.allow_network;
         Ok(cfg)
@@ -2535,6 +2525,14 @@ mod tests {
         let write = CodexBindingConfig::from_run(&run).expect("write run");
         assert_eq!(write.sandbox, "workspace-write");
         assert_eq!(write.approval_policy, "on-request");
+
+        run.workspace_access = crate::agent_runtime::WorkspaceAccess::FullAccess;
+        let delegated = CodexBindingConfig::from_run(&run).unwrap();
+        assert_eq!(delegated.approval_policy, "never");
+        assert_eq!(delegated.sandbox, "workspace-write");
+        assert!(!delegated.allow_network);
+        run.workspace = None;
+        assert!(CodexBindingConfig::from_run(&run).is_err());
     }
 
     #[test]

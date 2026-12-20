@@ -226,7 +226,7 @@ describe("RunDetail 헤더", () => {
     const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
     expect(ui.container.querySelector("[data-testid=detail-role]")?.textContent).toBe(t("missions.role.testAuthor"));
     expect(ui.container.querySelector("[data-testid=detail-run-state]")?.textContent).toBe(t("missions.runState.awaitingInput"));
-    expect(ui.container.textContent).toContain(t("missions.detail.attemptOf", { n: 2, limit: mission.policy.max_attempts_per_task }));
+    expect(ui.container.textContent).toContain(t("missions.detail.attempt", { n: 2 }));
     expect(ui.container.textContent).not.toContain(run.id);
     expect(ui.container.textContent).not.toContain("awaiting_input");
     expect(ui.container.textContent).not.toContain("test_author");
@@ -773,6 +773,55 @@ describe("RunDetail 활동", () => {
     } finally { ui.unmount(); }
   });
 
+  it.each(["버튼", "맨 아래로 스크롤"])("읽는 중 200줄을 넘으면 화면을 유지하고 최신 출력으로 복귀한다 (%s)", async method => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const lines = Array.from({ length: 200 }, (_, i) => `기록 ${i + 1}\n`);
+    const first = await uploadMockText(client, lines.join(""));
+    const next = await uploadMockText(client, "기록 201");
+    const end = await uploadMockText(client, " 완료\n");
+    const offset = Number(first.bytes) + Number(next.bytes);
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: next, next_offset: String(offset), complete: false })
+      .mockResolvedValueOnce({ body_ref: end, next_offset: String(offset + Number(end.bytes)), complete: true });
+    vi.useFakeTimers();
+    const ui = openRunningActivity();
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+      Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+      Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+      log.scrollTop = 100;
+      dispatch(log, new Event("scroll"));
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, first.bytes, String(offset)]);
+      expect(log.textContent).toBe(lines.join(""));
+      expect(log.scrollTop).toBe(100);
+      expect(log.getAttribute("aria-live")).toBe("off");
+      expect(ui.container.querySelector("[data-testid=activity-truncated]")).toBeNull();
+      const latest = ui.container.querySelector<HTMLButtonElement>("[data-testid=activity-latest]")!;
+      expect(latest.textContent).toBe(t("missions.detail.activityNewOutput"));
+
+      if (method === "버튼") {
+        click(latest);
+        expect(document.activeElement).toBe(log);
+      } else {
+        log.scrollTop = 800;
+        dispatch(log, new Event("scroll"));
+      }
+      expect(log.textContent).toBe(lines.slice(1).join("") + "기록 201 완료\n");
+      expect(log.scrollTop).toBe(1000);
+      expect(log.getAttribute("aria-live")).toBe("polite");
+      expect(ui.container.querySelector("[data-testid=activity-latest]")).toBeNull();
+      expect(ui.container.querySelector("[data-testid=activity-truncated]")).not.toBeNull();
+    } finally {
+      ui.unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it("64KiB 출력 네 페이지에서 마지막 200줄의 빈 줄과 끝 개행을 그대로 표시한다", async () => {
     const client = installMockClient();
     const page = await uploadMockText(client, "log\n".repeat(16384));
@@ -964,14 +1013,22 @@ describe("RunDetail 활동", () => {
       await flushAsync();
       const panel = ui.container.querySelector("#mission-detail-panel-activity")!;
       expect(panel.querySelector('[role="alert"]')?.textContent).toBe(t("missions.detail.activityOffsetError"));
-      click(panel.querySelector("button"));
+      const output = panel.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+      Object.defineProperty(output, "scrollHeight", { configurable: true, value: 1000 });
+      output.scrollTop = 100;
+      dispatch(output, new Event("scroll"));
+      click([...panel.querySelectorAll("button")].find(button => button.textContent === t("missions.detail.activityRefresh"))!);
       await flushAsync();
       expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, "0"]);
       expect(panel.querySelector('[role="status"]')?.textContent).toBe(t("missions.detail.activityLoading"));
       expect(log()).toBe("오래된 출력");
+      expect(output.scrollTop).toBe(100);
+      expect(output.getAttribute("aria-live")).toBe("off");
       await act(async () => finish({ body_ref: fresh, next_offset: fresh.bytes, complete: true }));
       await flushAsync();
       expect(log()).toBe("새 출력");
+      expect(output.scrollTop).toBe(1000);
+      expect(output.getAttribute("aria-live")).toBe("polite");
       expect(panel.querySelector('[role="alert"], [data-testid=activity-loading]')).toBeNull();
     } finally { ui.unmount(); }
   });
@@ -1362,8 +1419,8 @@ describe("RunDetail 제어", () => {
   it("작업 제어 충돌은 재동기화 후 한 번 더 보내고, 다른 오류는 원인 문장과 자세히로 알린다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ revision: "5" });
-    const task = fakeTask(mission.id, "failed");
-    const run = fakeRun(mission.id, task, "failed");
+    const task = fakeTask(mission.id, "failed", { attempt_count: mission.policy.max_attempts_per_task });
+    const run = fakeRun(mission.id, task, "failed", { attempt: task.attempt_count });
     task.active_run_id = null;
     seedStore({ missions: [mission], tasks: [task], runs: [run] });
     const original = useMissionStore.getState().syncMission;
@@ -1387,7 +1444,7 @@ describe("RunDetail 제어", () => {
       const alerts = ui.container.querySelectorAll("[role=alert]");
       expect(alerts).toHaveLength(1);
       const message = alerts[0].querySelector("[data-testid=mission-error-message]")?.textContent ?? "";
-      expect(message).toBe(t("missions.error.code.policyDenied"));
+      expect(message).toBe(t("missions.attempts.denied"));
       expect(message).not.toContain("POLICY_DENIED");
       expect(alerts[0].querySelector("details")?.textContent).toContain("POLICY_DENIED: attempt budget exhausted");
     } finally {

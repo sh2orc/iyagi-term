@@ -27,6 +27,7 @@ import type { Verification } from "../../generated/Verification";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionsAvailable } from "./capability";
+import { useMissionConnectionStore } from "./missionConnection";
 import { newerMission } from "./missionStatus";
 import { startMissionNotifications } from "../notifications/missionNotifications";
 
@@ -76,9 +77,9 @@ export interface MissionStoreState {
   /**
    * 백그라운드 요약 갱신: mission.list 요약(보관 제외)으로 missions map만 고친다.
    * snapshot을 뽑지 않고, 목록 화면의 loading/error도 건드리지 않는다. 이미 더
-   * 새로운(revision) mission은 되돌리지 않는다. 진행 중이면 "한 번 더" 표시를 남기고
+   * 새로운(revision) mission은 되돌리지 않는다. 같은 연결에서 진행 중이면 "한 번 더" 표시를 남기고
    * 같은 약속을 돌려준다 — 진행 중인 조회는 그 뒤의 변경을 담지 못했을 수 있으므로,
-   * 끝나면 한 번 더 읽고 나서 약속을 푼다. 마지막 조회가 성공하면 true.
+   * 끝나면 한 번 더 읽고 나서 약속을 푼다. 연결이 바뀐 응답은 버리고 false를 반환한다.
    */
   refreshSummaries(): Promise<boolean>;
   /**
@@ -117,18 +118,58 @@ const retryOnConnect = new Set<string>();
 let summaryInFlight: Promise<boolean> | null = null;
 /** 요약 갱신이 진행 중일 때 새 요청이 왔다 — 끝나면 한 번 더 읽는다. */
 let summaryAgain = false;
+let summaryGeneration = 0;
+
+// 끊긴 연결의 조회가 끝나지 않아도 새 연결은 즉시 목록을 읽을 수 있다.
+function invalidateSummaryRefresh(): void {
+  summaryGeneration++;
+  summaryInFlight = null;
+  summaryAgain = false;
+}
 
 // 관제 목록과 백그라운드 요약은 별도로 조회한다. 같은 버전의 응답은 조회 시작 순서로 구분한다.
 let listSequence = 0;
-const listOrder = new WeakMap<readonly Mission[], number>();
+type ListRequest = { order: number; archived: boolean; client: Pick<MissionSyncClient, "missionList"> };
+const listRequests = new WeakMap<readonly Mission[], ListRequest>();
 const appliedOrder = new WeakMap<Mission, number>();
+const activeListOrder = new WeakMap<ListRequest["client"], number>();
+const activeListListeners = new Set<(items: readonly Mission[], request: ListRequest) => void>();
 
-async function collectListPages(client: Pick<MissionSyncClient, "missionList">, archived: boolean): Promise<Mission[]> {
+export function currentMissionListOrder(): number {
+  return listSequence;
+}
+
+// 기본은 구독 이후 시작한 전체 활성 목록만 전달한다. 대기열은 이미 반영한 목록 이후부터 이어 받는다.
+export function subscribeActiveMissionLists(
+  client: ListRequest["client"], receive: (items: readonly Mission[], order: number) => void, afterOrder = listSequence,
+) {
+  let latest = Math.max(afterOrder, activeListOrder.get(client) ?? 0);
+  const listener = (items: readonly Mission[], request: ListRequest) => {
+    if (request.client !== client || request.order <= latest) return;
+    latest = request.order;
+    receive(items, request.order);
+  };
+  activeListListeners.add(listener);
+  return () => { activeListListeners.delete(listener); };
+}
+
+function publishActiveList(items: readonly Mission[]) {
+  const request = listRequests.get(items);
+  if (!request || request.archived || request.order <= (activeListOrder.get(request.client) ?? 0)) return;
+  activeListOrder.set(request.client, request.order);
+  for (const listener of activeListListeners) listener(items, request);
+}
+
+async function collectListPages(
+  client: Pick<MissionSyncClient, "missionList">, archived: boolean, current?: () => boolean,
+): Promise<Mission[]> {
   const items: Mission[] = [];
-  listOrder.set(items, ++listSequence);
+  listRequests.set(items, { order: ++listSequence, archived, client });
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   do {
+    // 화면이 닫히거나 연결이 바뀌면 다음 페이지를 요청하거나 부분 목록을 반환하지 않는다.
+    if (current && !current()) throw new DOMException("Mission list request superseded", "AbortError");
     const page = await client.missionList({ cursor, limit: SUMMARY_PAGE_LIMIT, archived });
     items.push(...page.items);
     cursor = page.next_cursor;
@@ -143,7 +184,7 @@ async function collectListPages(client: Pick<MissionSyncClient, "missionList">, 
 /** 목록 요약을 missions map에 넣는다 — 더 새로운 snapshot mission은 지킨다. 바뀐 것이 없으면 상태도 그대로. */
 function upsertSummaries(state: MissionStoreState, items: readonly Mission[]): Record<string, Mission> {
   let missions = state.missions;
-  const order = listOrder.get(items) ?? ++listSequence;
+  const order = listRequests.get(items)?.order ?? ++listSequence;
   for (const mission of items) {
     const current = missions[mission.id];
     if (current?.revision === mission.revision && (appliedOrder.get(current) ?? 0) > order) continue;
@@ -275,6 +316,7 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
     try {
       const items = await collectListPages(client, false);
       set((s) => ({ missions: upsertSummaries(s, items), listLoading: false }));
+      publishActiveList(items);
       return items;
     } catch (error) {
       const message =
@@ -334,34 +376,34 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
     }
     const client = syncClient;
     if (!client) return Promise.resolve(false);
+    const generation = summaryGeneration;
+    const current = () => summaryGeneration === generation && syncClient === client;
     const task = (async (): Promise<boolean> => {
       let ok = false;
       try {
         do {
           summaryAgain = false;
           try {
-            const items = await collectListPages(client, false);
-            // 기다리는 사이 연결이 바뀌었으면(Workbench 재마운트) 이전 데몬의 요약을 쓰지 않는다.
-            if (syncClient !== client) return false;
-            set((s) => {
-              const missions = upsertSummaries(s, items);
-              return missions === s.missions ? s : { missions };
-            });
+            const items = await collectListPages(client, false, current);
+            if (!current()) return false;
+            upsertMissionSummaries(items);
             ok = true;
           } catch {
             // 조회 중 도착한 후속 알림은 처리하되, 새 요청 없이 실패만으로 재시도하지 않는다.
-            if (syncClient !== client) return false;
+            if (!current()) return false;
             ok = false;
           }
-        } while (summaryAgain);
-        return ok;
+        } while (current() && summaryAgain);
+        return current() && ok;
       } finally {
         // await 없이 곧바로 비운다 — 루프 판정과 해제 사이에 끼어든 요청이 사라지지 않게.
-        summaryInFlight = null;
-        summaryAgain = false;
+        if (current()) {
+          summaryInFlight = null;
+          summaryAgain = false;
+        }
       }
     })();
-    summaryInFlight = task;
+    if (current()) summaryInFlight = task;
     return task;
   },
 }));
@@ -558,6 +600,11 @@ export function startMissionSync(client: MissionSyncClient): () => void {
   inFlight.clear();
   const generation = ++syncGeneration;
   syncClient = client;
+  invalidateSummaryRefresh();
+  const stopConnection = useMissionConnectionStore.subscribe((state, previous) => {
+    if (syncGeneration !== generation) return;
+    if (state.status === "disconnected" || state.reconnects !== previous.reconnects) invalidateSummaryRefresh();
+  });
   const stopNotifications = startMissionNotifications(useMissionStore);
   let stopped = false;
   let summaryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -572,9 +619,10 @@ export function startMissionSync(client: MissionSyncClient): () => void {
       if (stopped || syncGeneration !== generation) return;
       const retryOnFailure = hasChangeHint;
       hasChangeHint = false;
+      const requestGeneration = summaryGeneration;
       void useMissionStore.getState().refreshSummaries().then(ok => {
         // 종료 알림 뒤에는 다음 변경이 없을 수 있어 한 번만 다시 조회한다.
-        if (!ok && retryOnFailure) scheduleSummaryRefresh(SUMMARY_REFRESH_DELAY_MS);
+        if (!ok && retryOnFailure && requestGeneration === summaryGeneration) scheduleSummaryRefresh(SUMMARY_REFRESH_DELAY_MS);
       });
     }, delay);
   };
@@ -607,6 +655,7 @@ export function startMissionSync(client: MissionSyncClient): () => void {
     if (summaryTimer !== null) clearTimeout(summaryTimer);
     summaryTimer = null;
     subscription.dispose();
+    stopConnection();
     stopWorkbench();
     stopNotifications();
     if (syncGeneration === generation && syncClient === client) {
@@ -614,6 +663,7 @@ export function startMissionSync(client: MissionSyncClient): () => void {
       inFlight.clear();
       syncClient = null;
       syncGeneration += 1;
+      invalidateSummaryRefresh();
       useMissionStore.setState((state) => {
         let sync = state.sync;
         for (const missionId of retryOnConnect) {
@@ -629,8 +679,10 @@ export function startMissionSync(client: MissionSyncClient): () => void {
 }
 
 /** mission.list 전체 페이지(보관 여부 지정) — 작업 목록 화면이 쓴다. */
-export function listAllMissions(client: Pick<MissionSyncClient, "missionList">, archived: boolean): Promise<Mission[]> {
-  return collectListPages(client, archived);
+export function listAllMissions(
+  client: Pick<MissionSyncClient, "missionList">, archived: boolean, current?: () => boolean,
+): Promise<Mission[]> {
+  return collectListPages(client, archived, current);
 }
 
 /** 목록 요약을 missions map에 반영한다(더 새로운 snapshot mission은 지킨다). */
@@ -639,6 +691,7 @@ export function upsertMissionSummaries(items: readonly Mission[]): void {
     const missions = upsertSummaries(s, items);
     return missions === s.missions ? s : { missions };
   });
+  publishActiveList(items);
 }
 
 /**
@@ -672,8 +725,7 @@ export function resetMissionStoreForTests(): void {
   snapshotReset += 1;
   inFlight.clear();
   retryOnConnect.clear();
-  summaryInFlight = null;
-  summaryAgain = false;
+  invalidateSummaryRefresh();
   useMissionStore.setState({
     missions: {},
     tasks: {},

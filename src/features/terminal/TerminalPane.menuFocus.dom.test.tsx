@@ -20,7 +20,7 @@ import { act, useLayoutEffect, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
-import { useI18nStore } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { useMaximizedPane } from "./paneMaximize";
 import type { SessionController } from "./sessionController";
@@ -226,6 +226,39 @@ function reportStaleWhenUnfocused(stale: Element): () => void {
 }
 
 describe("창 ⋯ 메뉴를 키보드로 연 경우 — 닫으면 연 단추로", () => {
+  it("AI CLI 종료로 초점이 있던 인계 항목이 사라져도 방향키 탐색과 Esc 복귀가 이어진다", () => {
+    const { paneAgent } = useWorkbenchStore.getState();
+    paneAgent("a", { agent: "codex", pid: 42, detected_at_ms: 1 });
+    mount(["a"]);
+    const button = openMenu("keyboard");
+    const handoff = menuItems()[0];
+    expect(handoff.textContent).toBe(t("handoff.title"));
+
+    act(() => paneAgent("a", null));
+    expect(handoff.isConnected).toBe(false);
+    expect(document.activeElement?.getAttribute("role")).toBe("menu");
+    act(() => typeNow("Enter"));
+    expect(menuOpen()).toBe(true);
+    act(() => typeNow("ArrowDown"));
+    expect(document.activeElement).toBe(menuItems()[0]);
+    expect(pressThenType("Escape")).toBe(true);
+    expect(menuOpen()).toBe(false);
+    expect(document.activeElement).toBe(button);
+    expect(requestClosePanes).not.toHaveBeenCalled();
+  });
+
+  it("인계 항목이 사라지기 전에 다른 창으로 옮긴 초점은 가져오지 않는다", () => {
+    const { paneAgent } = useWorkbenchStore.getState();
+    paneAgent("a", { agent: "codex", pid: 42, detected_at_ms: 1 });
+    mount(["a", "b"]);
+    openMenu("keyboard");
+    const handoff = menuItems()[0];
+    act(() => terminals.b.input.focus());
+    act(() => paneAgent("a", null));
+    expect(handoff.isConnected).toBe(false);
+    expect(document.activeElement).toBe(terminals.b.input);
+  });
+
   it("Esc", () => {
     mount(["a"]);
     const button = openMenu("keyboard");

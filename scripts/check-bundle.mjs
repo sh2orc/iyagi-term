@@ -36,11 +36,13 @@ const chunkFor = source => [...chunks.values()].find(({ chunk }) =>
 const mobileHome = new Set(initial);
 collect(chunkFor("/src/features/mobile/MobileApp.tsx").fileName, mobileHome);
 report("Mobile home", mobileHome);
-const automationMessages = chunkFor("/src/i18n/automationCatalog.ts");
 const workbench = new Set();
 collect(chunkFor("/src/app/workbenchEntry.ts").fileName, workbench);
-if (!automationMessages || mobileHome.has(automationMessages.fileName) || !workbench.has(automationMessages.fileName)) {
-  throw new Error("Shared automation messages must load with Workbench, after mobile home");
+for (const source of ["/src/i18n/automationCatalog.ts", "/src/i18n/workbenchCatalog.ts"]) {
+  const messages = chunkFor(source);
+  if (!messages || mobileHome.has(messages.fileName) || !workbench.has(messages.fileName)) {
+    throw new Error(`${source} must load with Workbench, after mobile home`);
+  }
 }
 const inviteCard = chunkFor("/src/features/hosts/InviteDeviceCard.tsx");
 if (!inviteCard || mobileHome.has(inviteCard.fileName)) {
@@ -85,6 +87,9 @@ report("Desktop + first dialog", firstDialog);
 const projectEditor = chunkFor("/src/app/ProjectDialog.tsx");
 if (!projectEditor || firstDialog.has(projectEditor.fileName) || mobileHome.has(projectEditor.fileName)) {
   throw new Error("ProjectDialog must load only when opening projects");
+}
+if (chunkFor("/src/i18n/projectDialogCatalog.ts")?.fileName !== projectEditor.fileName) {
+  throw new Error("Project dialog messages must ship in the lazy ProjectDialog chunk");
 }
 for (const name of ["MissionList", "MissionFleet"]) {
   const component = chunkFor(`/src/features/missions/${name}.tsx`);

@@ -22,7 +22,11 @@ fn path_label<'a>(value: &'a Value, cwd: &Path) -> &'a str {
     let path = Path::new(value.as_str().unwrap_or(""));
     let relative = path.strip_prefix(cwd).unwrap_or(path);
     if relative.is_absolute() || relative.as_os_str().len() > 120 {
-        return label(path.file_name().and_then(|name| name.to_str()).unwrap_or(""));
+        return label(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(""),
+        );
     }
     label(relative.to_str().unwrap_or(""))
 }
@@ -52,14 +56,35 @@ fn command_name(command: &Value) -> String {
     }
     if name.is_empty()
         || name.len() > 40
-        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
     {
         return "…".into();
     }
     const VERBS: &[&str] = &[
-        "run", "test", "build", "check", "typecheck", "lint", "dev", "fmt", "clippy", "install",
-        "status", "diff", "log", "show", "ls-files", "rev-parse", "branch", "commit", "vitest",
-        "tsc", "--version", "--files",
+        "run",
+        "test",
+        "build",
+        "check",
+        "typecheck",
+        "lint",
+        "dev",
+        "fmt",
+        "clippy",
+        "install",
+        "status",
+        "diff",
+        "log",
+        "show",
+        "ls-files",
+        "rev-parse",
+        "branch",
+        "commit",
+        "vitest",
+        "tsc",
+        "--version",
+        "--files",
     ];
     let mut display = label(name).to_owned();
     for part in std::iter::once(verb).chain(words).take(2) {

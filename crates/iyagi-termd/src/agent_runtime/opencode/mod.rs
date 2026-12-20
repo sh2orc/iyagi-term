@@ -388,7 +388,10 @@ impl OpencodeAdapter {
                     // Use precisely the session's tool grants, never a provider
                     // suggestion to remember broader permissions.
                     let tool = props["permission"].as_str().unwrap_or("");
-                    let delegated = run.delegated_tools.as_ref().map(|tools| tools.contains(&tool));
+                    let delegated = run
+                        .delegated_tools
+                        .as_ref()
+                        .map(|tools| tools.contains(&tool));
                     if fresh {
                         run.approvals.insert(id.to_owned());
                     }
@@ -417,9 +420,16 @@ impl OpencodeAdapter {
                                 return false;
                             }
                             let status = if allowed { "approved" } else { "declined" };
-                            let body = if allowed || matches!(
-                                tool, "edit" | "webfetch" | "websearch" | "bash" | "external_directory" | "task"
-                            ) {
+                            let body = if allowed
+                                || matches!(
+                                    tool,
+                                    "edit"
+                                        | "webfetch"
+                                        | "websearch"
+                                        | "bash"
+                                        | "external_directory"
+                                        | "task"
+                                ) {
                                 format!("[review:{status}] OpenCode · {tool}")
                             } else {
                                 format!("[review:{status}] OpenCode")

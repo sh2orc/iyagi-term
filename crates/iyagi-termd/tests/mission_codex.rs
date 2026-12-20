@@ -563,7 +563,10 @@ async fn automatic_review_and_execution_are_distinct_bounded_activity_lines() {
 #[tokio::test]
 async fn delegated_commands_do_not_park_the_team_on_a_manual_approval() {
     use iyagi_termd_lib::agent_runtime::WorkspaceAccess;
-    for access in [WorkspaceAccess::DelegatedReadOnly, WorkspaceAccess::FullAccess] {
+    for access in [
+        WorkspaceAccess::DelegatedReadOnly,
+        WorkspaceAccess::FullAccess,
+    ] {
         // A server still asking the client after native review must receive
         // a single response. Its next message is gated on that response.
         let recorded = Recorded::new("approval_flow.jsonl");

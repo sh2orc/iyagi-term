@@ -84,9 +84,8 @@ fn a_long_plan_is_typed_into_the_terminal_without_a_revision() {
         "outcome":"unknown","evidence":"","completed":"","remaining":"",
         "blocker":"","basis":"","task":"check the build","next":long.clone()
     });
-    let answer =
-        json!({"choices":[{"message":{"role":"assistant","content":plan.to_string()}}]})
-            .to_string();
+    let answer = json!({"choices":[{"message":{"role":"assistant","content":plan.to_string()}}]})
+        .to_string();
     write!(
         reader.get_mut(),
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",

@@ -40,6 +40,8 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceAccess {
     ReadOnly,
+    /// The mission delegates command review, but this role still cannot write.
+    DelegatedReadOnly,
     Write,
     /// Delegate routine edits and commands inside the assigned worktree.
     /// Network access and role/path restrictions remain independent.
@@ -47,6 +49,10 @@ pub enum WorkspaceAccess {
 }
 
 impl WorkspaceAccess {
+    pub fn delegated(self) -> bool {
+        matches!(self, Self::DelegatedReadOnly | Self::FullAccess)
+    }
+
     pub fn writable(self) -> bool {
         matches!(self, Self::Write | Self::FullAccess)
     }

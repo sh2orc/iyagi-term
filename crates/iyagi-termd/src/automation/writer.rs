@@ -1461,39 +1461,11 @@ fn compose_using(
         let mut report = observation.report(input);
         let structured = matches!(&reply, Reply::Plan(_));
         let reply = match reply {
-            Reply::Plan(plan) => {
-                // An overlong field is a formatting slip the provider can fix
-                // once it is told which field and how long it was, so the one
-                // revision budget goes there instead of failing the request.
-                // A credential echo stays terminal and is never revised.
-                let overlong = if plan.echoes_key(key) {
-                    Vec::new()
-                } else {
-                    plan.overlong_fields()
-                };
-                if !overlong.is_empty() {
-                    if attempt != 0 {
-                        return Err(Failure::transient(format!(
-                            "work plan fields must be under {} characters: {}",
-                            supervisor::FIELD_MAX_CHARS,
-                            supervisor::Plan::overlong_list(&overlong)
-                        )));
-                    }
-                    if !keep_going() {
-                        return Err(Failure::interrupted());
-                    }
-                    // Don't replay the untrusted rejected answer: only the
-                    // field names and lengths go back on the masked prompt.
-                    ask_revision(
-                        &mut messages,
-                        &prompt,
-                        &supervisor::Plan::overlong_feedback(&overlong),
-                    );
-                    continue;
-                }
-                plan.decode(key, &observation, &mut report, input)
-                    .map_err(Failure::transient)?
-            }
+            // Field length never blocks auto input: a long plan is used as it
+            // arrived. Only a credential echo is terminal, and decode rejects it.
+            Reply::Plan(plan) => plan
+                .decode(key, &observation, &mut report, input)
+                .map_err(Failure::transient)?,
             other => other,
         };
         if let Some(first) = milestone.take() {
@@ -5421,17 +5393,11 @@ Tests:  12 passed
     }
 
     #[test]
-    fn generated_plan_obeys_prompt_character_limit() {
+    fn a_long_plan_is_typed_as_it_arrived_without_a_revision() {
+        // Field length must never stop auto input: no limit, no revision request.
         let endpoint = endpoint_at("http://localhost/v1", None);
         let request = input("CSV tests passed", &[]);
-        let accepts = |field: &str, length| {
-            let mut plan = generated_work_plan();
-            plan[field] = json!("가".repeat(length));
-            compose_using(&endpoint, &request, &|| true, |_| {
-                parse_reply(&plan.to_string())
-            })
-            .is_ok()
-        };
+        let long = "가".repeat(200);
         for field in [
             "next",
             "evidence",
@@ -5441,49 +5407,35 @@ Tests:  12 passed
             "basis",
             "task",
         ] {
-            assert!(accepts(field, 139), "{field} at 139 characters");
-            assert!(!accepts(field, 140), "{field} at 140 characters");
+            let calls = std::cell::Cell::new(0);
+            let asked = std::cell::RefCell::new(String::new());
+            let mut plan = generated_work_plan();
+            plan[field] = json!(long.clone());
+            let decision = compose_using(&endpoint, &request, &|| true, |messages| {
+                calls.set(calls.get() + 1);
+                *asked.borrow_mut() = messages[1]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                parse_reply(&plan.to_string())
+            })
+            .unwrap_or_else(|failure| panic!("{field} at 200 characters: {failure:?}"));
+            assert_eq!(calls.get(), 1, "{field} must not cost a revision");
+            assert!(
+                !asked.into_inner().contains("Revision request:"),
+                "{field} must not be sent back"
+            );
+            let expected = if field == "next" {
+                Next::Instruction(long.clone())
+            } else {
+                Next::Instruction("Fix CSV quoting".into())
+            };
+            assert_eq!(decision.next, expected, "{field}");
         }
     }
 
     #[test]
-    fn an_overlong_plan_is_revised_once_with_the_offending_fields() {
-        let endpoint = endpoint_at("http://localhost/v1", None);
-        let request = input("CSV tests passed", &[]);
-        let long = "가".repeat(200);
-        let calls = std::cell::Cell::new(0);
-        let first = std::cell::RefCell::new(String::new());
-        let asked = std::cell::RefCell::new(String::new());
-        let decision = compose_using(&endpoint, &request, &|| true, |messages| {
-            calls.set(calls.get() + 1);
-            let content = messages[1]["content"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            if calls.get() == 1 {
-                *first.borrow_mut() = content;
-                let mut plan = generated_work_plan();
-                plan["completed"] = json!(long);
-                plan["next"] = json!(long);
-                return parse_reply(&plan.to_string());
-            }
-            *asked.borrow_mut() = content;
-            parse_reply(&generated_work_plan().to_string())
-        })
-        .expect("the corrected plan is accepted");
-        assert_eq!(calls.get(), 2);
-        assert_eq!(decision.next, Next::Instruction("Fix CSV quoting".into()));
-        assert!(!first.into_inner().contains("Revision request:"));
-        let asked = asked.into_inner();
-        assert!(asked.contains("Revision request:"), "{asked}");
-        assert!(asked.contains("completed (200)"), "{asked}");
-        assert!(asked.contains("next (200)"), "{asked}");
-        // The rejected answer is untrusted: it is named, never quoted back.
-        assert!(!asked.contains(&long), "{asked}");
-    }
-
-    #[test]
-    fn an_overlong_plan_that_echoes_the_credential_is_never_revised() {
+    fn a_plan_that_echoes_the_credential_is_never_revised() {
         let endpoint = endpoint_at("http://localhost/v1", Some("private-value"));
         let request = input("CSV tests passed", &[]);
         let calls = std::cell::Cell::new(0);
@@ -5497,47 +5449,6 @@ Tests:  12 passed
         .expect("a credential echo is terminal");
         assert_eq!(calls.get(), 1);
         assert_eq!(failure.message, "provider echoed a credential");
-    }
-
-    #[test]
-    fn an_overlong_plan_revision_keeps_the_attached_replan_request() {
-        // FULL ACCESS continuous mode retries a NO_STEP answer with REPLAN already
-        // attached to the user turn. A length revision must not replace that request
-        // with "keep the same decision", which is the opposite of what REPLAN asks.
-        let endpoint = endpoint_at("http://localhost/v1", None);
-        let request = ComposeInput {
-            continuous: true,
-            full_access: true,
-            retry_no_step: true,
-            ..input("CSV tests passed", &[])
-        };
-        let long = "가".repeat(200);
-        let calls = std::cell::Cell::new(0);
-        let asked = std::cell::RefCell::new(String::new());
-        let decision = compose_using(&endpoint, &request, &|| true, |messages| {
-            calls.set(calls.get() + 1);
-            let content = messages[1]["content"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            if calls.get() == 1 {
-                let mut plan = generated_work_plan();
-                plan["next"] = json!(long);
-                return parse_reply(&plan.to_string());
-            }
-            *asked.borrow_mut() = content;
-            parse_reply(&generated_work_plan().to_string())
-        })
-        .expect("the corrected plan is accepted");
-        assert_eq!(calls.get(), 2);
-        assert_eq!(decision.next, Next::Instruction("Fix CSV quoting".into()));
-        let asked = asked.into_inner();
-        assert!(asked.contains("Revision request:"), "{asked}");
-        assert!(asked.contains("next (200)"), "{asked}");
-        assert!(
-            asked.contains(REPLAN),
-            "the replan request must survive the length revision: {asked}"
-        );
     }
 
     #[test]

@@ -20,13 +20,13 @@ import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Candidate } from "../../generated/Candidate";
 import type { Finding } from "../../generated/Finding";
 import type { Mission } from "../../generated/Mission";
+import type { FlowResultTarget } from "./flowEvidence";
 import type { MissionState } from "../../generated/MissionState";
-import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import type { Verification } from "../../generated/Verification";
 import { useI18n } from "./resultI18n";
 import { useMissionStore, type MissionStoreState } from "./store";
-import { useMissionUiStore } from "./uiStore";
+import { useMissionUiStore, type ResultAcks } from "./uiStore";
 import {
   selectCandidateFindings,
   selectCandidateVerifications,
@@ -46,7 +46,8 @@ import {
   verificationStatusLabelKey,
 } from "./labels";
 import { newRequestId, useArtifactText } from "./viewUtils";
-import { discardArtifactText, readArtifactText } from "./bodyCache";
+import { discardArtifactText } from "./bodyCache";
+import { ReviewReport, useReviewEvidence } from "./ReviewEvidence";
 import { UsageSummary } from "./UsageSummary";
 import { FindingReview } from "./FindingReview";
 import { ManifestFileList } from "./ManifestFileList";
@@ -59,7 +60,9 @@ import {
 import {
   acceptanceChecklist,
   acceptancePayload,
-  type AcceptanceAcknowledgements,
+  acknowledgementsFor,
+  type ReviewEvidence,
+  runKey,
   type AcceptanceIssue,
   type AcceptanceSnapshot,
   type CommandStatus,
@@ -76,6 +79,8 @@ import "./resultReview.css";
 
 export interface ResultReviewProps {
   mission: Mission;
+  initialSection?: FlowResultTarget;
+  onBackToBoard?: () => void;
   onRefresh: () => void;
   /** 체크리스트·확인 항목의 할 일 링크(할 일 상세 열기). 없으면 링크를 그리지 않는다. */
   onOpenTask?: (taskId: string) => void;
@@ -87,27 +92,44 @@ export interface ResultReviewProps {
   onArchived?: () => void;
 }
 
-interface AckState {
-  verificationIds: string[];
-  humanRequirementIds: string[];
-  /** `${run.id}:${reconciliation_ref.sha256}` — 증거가 바뀌면 확인이 풀린다. */
-  runKeys: string[];
-}
+type AckState = Omit<ResultAcks, "candidateId">;
 
 const NO_ACKS: AckState = { verificationIds: [], humanRequirementIds: [], runKeys: [] };
 const EMPTY_VERIFICATIONS: Verification[] = [];
 const EMPTY_FINDINGS: Finding[] = [];
 const TERMINAL_STATES: ReadonlySet<MissionState> = new Set(["completed", "failed", "cancelled"]);
 const CANCELLABLE_STATES: ReadonlySet<MissionState> = new Set(["draft", "running", "pausing", "paused"]);
-/** 리뷰 결과(AgentResult::Review) 본문 읽기 상한. */
-const REVIEW_RESULT_MAX_BYTES = 256 * 1024;
 const ISSUES_PER_ITEM = 5;
 
-type DiscardPhase = "idle" | "confirm" | "cancelling" | "waiting" | "archiving" | "done" | "failed";
-
-function runKey(run: Run): string {
-  return `${run.id}:${run.reconciliation_ref?.sha256 ?? ""}`;
+function ChecklistIssues({ issues, issueText, issueLink }: {
+  issues: readonly AcceptanceIssue[];
+  issueText: (issue: AcceptanceIssue) => string;
+  issueLink: (issue: AcceptanceIssue) => { label: string; run: () => void } | null;
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const more = issues.length - ISSUES_PER_ITEM;
+  const renderIssue = (issue: AcceptanceIssue, index: number) => {
+    const link = issueLink(issue);
+    return <li key={`${issue.code}-${index}`} data-testid="checklist-issue" data-code={issue.code}>
+      {issueText(issue)}
+      {link && <>{" "}<button type="button" className="link" onClick={link.run} data-testid="checklist-link">
+        {link.label}
+      </button></>}
+    </li>;
+  };
+  return <ul className="result-review-issues">
+    {issues.slice(0, ISSUES_PER_ITEM).map(renderIssue)}
+    {more > 0 && <li>
+      <button type="button" className="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? t("missions.result.issuesLess") : t("missions.result.issuesMore", { count: more })}
+      </button>
+    </li>}
+    {expanded && issues.slice(ISSUES_PER_ITEM).map((issue, i) => renderIssue(issue, i + ISSUES_PER_ITEM))}
+  </ul>;
 }
+
+type DiscardPhase = "idle" | "confirm" | "cancelling" | "waiting" | "archiving" | "done" | "failed";
 
 /** 검증 할 일 제목(`verify: <명령 제목>`)에서 명령 이름만. */
 export function verifyCommandTitle(title: string): string {
@@ -125,19 +147,10 @@ function parseCommandSnapshot(text: string): { title: string | null } | null {
   }
 }
 
-function reviewCandidateOf(text: string): string | null {
-  try {
-    const parsed = JSON.parse(text) as { kind?: unknown; candidate_id?: unknown };
-    return parsed.kind === "review" && typeof parsed.candidate_id === "string" ? parsed.candidate_id : null;
-  } catch {
-    return null;
-  }
-}
-
 function snapshotFor(
   state: MissionStoreState,
   mission: Mission,
-  reviewed: Readonly<Record<string, string | null>>,
+  reviewEvidence: ReviewEvidence | null,
 ): AcceptanceSnapshot {
   const candidateId = mission.candidate_id;
   return {
@@ -149,17 +162,7 @@ function snapshotFor(
     verifications: candidateId ? selectCandidateVerificationsInSnapshotOrder(state, candidateId) : [],
     findings: candidateId ? selectCandidateFindings(state, candidateId) : [],
     decisions: selectMissionDecisions(state, mission.id),
-    reviewedCandidateByRunId: reviewed,
-  };
-}
-
-function acknowledgementsFor(acks: AckState, runs: readonly Run[]): AcceptanceAcknowledgements {
-  return {
-    verificationIds: acks.verificationIds,
-    humanRequirementIds: acks.humanRequirementIds,
-    reconciledRunIds: runs
-      .filter((run) => run.reconciliation_ref !== null && acks.runKeys.includes(runKey(run)))
-      .map((run) => run.id),
+    reviewEvidence,
   };
 }
 
@@ -167,41 +170,6 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   const sorted = [...b].sort();
   return [...a].sort().every((id, index) => id === sorted[index]);
-}
-
-/**
- * 성공한 리뷰 실행의 결과 본문에서 리뷰한 candidate_id를 읽는다(데몬
- * `review_task_complete`와 같은 근거). 읽지 못한 실행은 비워 둔다.
- */
-function useReviewedCandidates(tasks: readonly Task[], runs: readonly Run[]): Record<string, string | null> {
-  const reviewTaskIds = new Set(tasks.filter((task) => task.kind === "review" && task.state === "succeeded").map((task) => task.id));
-  const targets = runs.filter((run) => reviewTaskIds.has(run.task_id) && run.state === "succeeded" && run.result_ref !== null);
-  const key = targets.map((run) => `${run.id}:${run.result_ref?.id ?? ""}`).join("|");
-  const [known, setKnown] = useState<Record<string, string | null>>({});
-  useEffect(() => {
-    const client = getMissionClient();
-    if (!client || targets.length === 0) return;
-    let alive = true;
-    for (const run of targets) {
-      const ref = run.result_ref;
-      if (!ref) continue;
-      const bytes = Number(ref.bytes);
-      if (!Number.isSafeInteger(bytes) || bytes > REVIEW_RESULT_MAX_BYTES) continue;
-      readArtifactText(client, ref.id, bytes)
-        .then((text) => {
-          if (!alive) return;
-          const reviewed = reviewCandidateOf(text);
-          setKnown((previous) => (run.id in previous && previous[run.id] === reviewed ? previous : { ...previous, [run.id]: reviewed }));
-        })
-        .catch(() => undefined);
-    }
-    return () => {
-      alive = false;
-    };
-    // key가 대상 실행과 결과 artifact를 모두 담는다.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return known;
 }
 
 function handleConfirmKey(event: KeyboardEvent<HTMLDivElement>, cancel: () => void) {
@@ -229,7 +197,8 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     useShallow((s) => (candidateId ? selectCandidateVerificationsInSnapshotOrder(s, candidateId) : EMPTY_VERIFICATIONS)),
   );
   const findings = useMissionStore(useShallow((s) => (candidateId ? selectCandidateFindings(s, candidateId) : EMPTY_FINDINGS)));
-  const reviewed = useReviewedCandidates(tasks, runs);
+  const review = useReviewEvidence(mission, candidate, tasks, runs);
+  const reviewed = review.match;
   const tasksById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
 
   // accept binding: 이 화면이 확인하기 시작한 candidate(05 §9).
@@ -252,7 +221,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   const checklist = useMemo(
     () =>
       acceptanceChecklist(
-        { mission, candidate, tasks, runs, verifications: checklistVerifications, findings, decisions, reviewedCandidateByRunId: reviewed },
+        { mission, candidate, tasks, runs, verifications: checklistVerifications, findings, decisions, reviewEvidence: reviewed },
         acknowledgements,
       ),
     [mission, candidate, tasks, runs, checklistVerifications, findings, decisions, reviewed, acknowledgements],
@@ -286,7 +255,26 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     }
   }, [busy]);
   const detailsRef = useRef<HTMLDivElement | null>(null);
+  const checklistRef = useRef<HTMLDivElement | null>(null);
   const importHeading = useRef<HTMLHeadingElement>(null);
+  const initialTarget = useRef(props.initialSection);
+  useEffect(() => {
+    const target = initialTarget.current;
+    if (!target) return;
+    initialTarget.current = undefined;
+    const section = typeof target === "string" ? target : target.section;
+    const root = section === "checklist" ? checklistRef.current : detailsRef.current;
+    const heading = section === "summary" ? resultHeading.current
+      : section === "checklist" ? root?.querySelector<HTMLElement>("h4")
+      : root?.querySelector<HTMLElement>(`[data-anchor="${section}"] > h4`);
+    // A finding may disappear while the result view loads. Never focus a different row or its dismiss form.
+    const item = root && typeof target !== "string" && target.candidateId === candidateId
+      ? [...root.querySelectorAll<HTMLElement>("li[data-anchor]")].find(node => node.dataset.anchor === target.anchor)
+      : null;
+    const destination = item ?? heading ?? resultHeading.current;
+    destination?.focus({ preventScroll: true });
+    destination?.scrollIntoView?.({ block: "start" });
+  }, [candidateId]);
 
   const acceptBlocked = accepted || candidateChanged || candidate === null || !checklist.ready;
   useEffect(() => {
@@ -334,6 +322,9 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
       case "observed_not_acknowledged":
         return t("missions.result.issue.observedUnacknowledged", { command: commandName(issue.commandId) });
       case "review_incomplete":
+        if (review.status === "failed" || review.status === "loading" || review.status === "other") {
+          return t(`missions.flow.reviewEvidence.${review.status}`);
+        }
         return t("missions.result.issue.reviewIncomplete");
       case "open_finding": {
         const found = findings.find((item) => item.id === issue.findingId);
@@ -390,6 +381,11 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
       case "observed_not_acknowledged":
         return { label: t("missions.result.showConfirmations"), run: () => reveal(`ack-verification:${issue.verificationId}`) };
       case "review_incomplete":
+        if (review.status === "loading") return null;
+        if (review.status === "failed") return { label: t("missions.common.retry"), run: () => {
+          checklistRef.current?.querySelector<HTMLElement>('[data-anchor="checklist:review"]')?.focus();
+          review.retry();
+        }};
         return openTaskLink(issue.taskId);
       case "open_finding":
         return { label: t("missions.result.showFinding"), run: () => reveal(`finding:${issue.findingId}`) };
@@ -595,12 +591,16 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
 
   // ------------------------------------------------------------ 렌더
 
+  const backToBoard = props.onBackToBoard && <button type="button" className="result-back-to-board" onClick={props.onBackToBoard}>
+    ← {t("missions.flow.back")}
+  </button>;
   if (candidateId === null) {
     return (
       <section className="mission-result result-review" data-testid="result-review">
         <div className="result-review-summary">
           <header className="mission-result-header">
-            <h3>{t("missions.result.title")}</h3>
+            <h3 ref={resultHeading} tabIndex={-1}>{t("missions.result.title")}</h3>
+            {backToBoard}
           </header>
           <p className="muted">{t("missions.result.noCandidate")}</p>
         </div>
@@ -670,6 +670,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
           <span className={`mission-result-status result-review-status tone-${status.tone}`} data-testid="result-status">
             {status.text}
           </span>
+          {backToBoard}
         </header>
 
         {candidateChanged ? (
@@ -709,13 +710,15 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
             />
           </>
         ) : (
-          <div className="result-review-checklist" data-testid="acceptance-checklist">
-            <h4>{t("missions.result.checklistTitle")}</h4>
+          <div ref={checklistRef} className="result-review-checklist" data-testid="acceptance-checklist">
+            <h4 tabIndex={-1}>{t("missions.result.checklistTitle")}</h4>
             <ul>
               {checklist.items.map((item) => (
                 <li
                   key={item.category}
                   className={item.ok ? "ok" : "unmet"}
+                  data-anchor={`checklist:${item.category}`}
+                  tabIndex={-1}
                   data-testid={`checklist-${item.category}`}
                   data-ok={item.ok ? "true" : "false"}
                 >
@@ -724,29 +727,8 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
                     {item.ok ? t("missions.result.checkMet") : t("missions.result.checkUnmet")}
                   </span>{" "}
                   <span>{t(`missions.result.check.${item.category}`)}</span>
-                  {item.issues.length > 0 ? (
-                    <ul className="result-review-issues">
-                      {item.issues.slice(0, ISSUES_PER_ITEM).map((issue, index) => {
-                        const link = issueLink(issue);
-                        return (
-                          <li key={`${issue.code}-${index}`} data-testid="checklist-issue" data-code={issue.code}>
-                            {issueText(issue)}
-                            {link ? (
-                              <>
-                                {" "}
-                                <button type="button" className="link" onClick={link.run} data-testid="checklist-link">
-                                  {link.label}
-                                </button>
-                              </>
-                            ) : null}
-                          </li>
-                        );
-                      })}
-                      {item.issues.length > ISSUES_PER_ITEM ? (
-                        <li className="muted">{t("missions.result.issuesMore", { count: item.issues.length - ISSUES_PER_ITEM })}</li>
-                      ) : null}
-                    </ul>
-                  ) : null}
+                  {item.issues.length > 0 && <ChecklistIssues key={candidateId} issues={item.issues}
+                    issueText={issueText} issueLink={issueLink} />}
                 </li>
               ))}
               {checklist.experimentalTaskIds.length > 0 ? (
@@ -1034,8 +1016,8 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
 
         <CandidateChanges key={candidate?.manifest_ref.id} candidate={candidate} />
 
-        <section className="mission-result-section">
-          <h4>{t("missions.result.verification")}</h4>
+        <section className="mission-result-section" data-anchor="verification">
+          <h4 tabIndex={-1}>{t("missions.result.verification")}</h4>
           {verifications.length === 0 ? (
             <p className="muted">{t("missions.detail.verificationEmpty")}</p>
           ) : (
@@ -1047,8 +1029,9 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
           )}
         </section>
 
-        <section className="mission-result-section">
-          <h4>{t("missions.result.findingsTitle")}</h4>
+        <section className="mission-result-section" data-anchor="findings">
+          <h4 tabIndex={-1}>{t("missions.result.findingsTitle")}</h4>
+          <ReviewReport key={candidateId} review={review} />
           {findings.length === 0 ? (
             <p className="muted">{t("missions.result.noFindingsText")}</p>
           ) : (

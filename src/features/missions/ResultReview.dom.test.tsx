@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { ResultReview, type ResultReviewProps } from "./ResultReview";
+import { getMissionClient } from "./clientAccess";
 import * as manifestUtils from "./manifest";
 import {
   click,
@@ -52,7 +53,7 @@ function q<T extends HTMLElement = HTMLElement>(root: ParentNode, testId: string
 }
 
 /** 확정 대기 + 검증(기본 observed) 통과 + 리뷰 완료 + human check 1건. */
-function stage(options: { integrity?: InputIntegrity; mission?: Partial<Mission> } = {}) {
+async function stage(options: { integrity?: InputIntegrity; mission?: Partial<Mission> } = {}) {
   const mission = fakeMission({ phase: "awaiting_acceptance", state: "running", ...options.mission });
   const candidate = fakeCandidate(mission.id, { created_at: "2026-09-13T02:00:00.000Z" });
   mission.candidate_id = candidate.id;
@@ -66,9 +67,12 @@ function stage(options: { integrity?: InputIntegrity; mission?: Partial<Mission>
     input_integrity: options.integrity ?? "observed",
   });
   const reviewTask = fakeTask(mission.id, "succeeded", { kind: "review", role: "reviewer", title: "독립 리뷰" });
+  const client = getMissionClient();
   const reviewRun = fakeRun(mission.id, reviewTask, "succeeded", {
     started_at: "2026-09-13T02:05:00.000Z",
-    result_ref: fakeRef("40"),
+    result_ref: client ? await uploadMockText(client, JSON.stringify({
+      kind: "review", candidate_id: candidate.id, findings: [], report_ref: fakeRef("0"),
+    })) : fakeRef(),
   });
   reviewTask.active_run_id = null;
   seedStore({
@@ -86,6 +90,38 @@ function render(mission: Mission, extra: Partial<ResultReviewProps> = {}) {
   return renderUi(<ResultReview {...props} />);
 }
 
+it.each(["verification", "findings"] as const)("팀 관제에서 연 %s 섹션에 처음 한 번만 초점을 둔다", async initialSection => {
+  const { mission } = await stage();
+  const ui = render(mission, { initialSection });
+  try {
+    const heading = ui.container.querySelector(`[data-anchor="${initialSection}"] > h4`);
+    expect(document.activeElement).toBe(heading);
+    const summary = ui.container.querySelector<HTMLElement>(".mission-result-header h3")!;
+    act(() => summary.focus());
+    ui.rerender(<ResultReview mission={{ ...mission, revision: "6" }} onRefresh={vi.fn()} initialSection={initialSection} />);
+    expect(document.activeElement).toBe(summary);
+  } finally { ui.unmount(); }
+});
+
+it.each([true, false])("팀 관제에서 연 지적의 후보 일치 여부(%s)에 따라 지적 또는 섹션에 초점을 둔다", async sameCandidate => {
+  const { mission, candidate, reviewRun } = await stage();
+  const finding = {
+    id: "finding-2", mission_id: mission.id, candidate_id: candidate.id, reviewer_run_id: reviewRun.id,
+    severity: "major", path: "src/login.ts", line: 14, evidence_ref: fakeRef(), requirement_id: null,
+    resolution: "open", resolution_ref: null,
+  } as const;
+  useMissionStore.setState({ findings: {
+    "finding-1": { ...finding, id: "finding-1" }, [finding.id]: finding,
+  } });
+  const ui = render(mission, { initialSection: {
+    section: "findings", candidateId: sameCandidate ? candidate.id : "previous", anchor: "finding:" + finding.id,
+  } });
+  try {
+    const selector = sameCandidate ? 'li[data-anchor="finding:finding-2"]' : '[data-anchor="findings"] > h4';
+    expect(document.activeElement).toBe(ui.container.querySelector(selector));
+  } finally { ui.unmount(); }
+});
+
 /** 활성화된 직접 확인 체크박스를 모두 체크한다. */
 function checkAllConfirmations(root: HTMLElement): void {
   for (const input of root.querySelectorAll<HTMLInputElement>('[data-testid="human-confirmations"] input[type="checkbox"]')) {
@@ -94,9 +130,87 @@ function checkAllConfirmations(root: HTMLElement): void {
 }
 
 describe("확정 체크리스트와 직접 확인", () => {
+  it("늦게 도착한 이전 실행 결과가 교체된 리뷰의 보고서와 완료 판정을 덮어쓰지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const { mission, reviewRun } = await stage({ integrity: "enforced" });
+    const replacement = await uploadMockText(client, JSON.stringify({
+      kind: "review", candidate_id: "another-candidate", findings: [], report_ref: fakeRef("0"),
+    }));
+    const read = client.artifactRead.bind(client);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === reviewRun.result_ref!.id) await wait;
+      return read(params);
+    });
+    const ui = render(mission);
+    try {
+      const row = q(ui.container, "checklist-review")!;
+      expect(row.textContent).toContain(t("missions.flow.reviewEvidence.loading"));
+      act(() => seedStore({ runs: [{ ...reviewRun, result_ref: replacement }] }));
+      await flushAsync();
+      expect(row.textContent).toContain(t("missions.flow.reviewEvidence.other"));
+      release();
+      await flushAsync();
+      expect(row.dataset.ok).toBe("false");
+      expect(row.textContent).toContain(t("missions.flow.reviewEvidence.other"));
+      expect(ui.container.querySelector(".mission-review-report")).toBeNull();
+    } finally { release(); ui.unmount(); client.dispose(); }
+  });
+
+  it("리뷰 기록을 읽지 못하면 재시도할 수 있고 현재 결과가 확인되기 전에는 확정할 수 없다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const { mission, reviewRun } = await stage({ integrity: "enforced" });
+    const read = client.artifactRead.bind(client);
+    let fail = true;
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (fail && params.artifact_id === reviewRun.result_ref!.id) throw new Error("unavailable");
+      return read(params);
+    });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      checkAllConfirmations(ui.container);
+      const row = q(ui.container, "checklist-review")!;
+      const accept = q<HTMLButtonElement>(ui.container, "accept-button")!;
+      expect(row.textContent).toContain(t("missions.flow.reviewEvidence.failed"));
+      expect(accept.disabled).toBe(true);
+      fail = false;
+      click(q(row, "checklist-link"));
+      await flushAsync();
+      expect(row.dataset.ok).toBe("true");
+      expect(accept.disabled).toBe(false);
+      act(() => seedStore({ runs: [{ ...reviewRun, result_ref: fakeRef("12") }] }));
+      expect(accept.disabled).toBe(true);
+      await flushAsync();
+      expect(row.dataset.ok).toBe("false");
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
+  it("여섯 번째부터도 미충족 사유와 직접 확인 링크를 펼칠 수 있다", async () => {
+    const requirements = Array.from({ length: 7 }, (_, index) => ({
+      id: "req-" + index, text: "화면 확인 " + index, human_check: true, verification_ids: [],
+    }));
+    const { mission } = await stage({ mission: { requirements } });
+    const ui = render(mission);
+    try {
+      const row = q(ui.container, "checklist-confirmations")!;
+      const links = () => row.querySelectorAll('[data-testid="checklist-link"]');
+      const toggle = row.querySelector("button[aria-expanded]")!;
+      expect(links()).toHaveLength(5);
+      expect(toggle.textContent).toBe(t("missions.result.issuesMore", { count: 2 }));
+      click(toggle);
+      expect(links()).toHaveLength(7);
+      click(links()[6]);
+      expect(document.activeElement).toBe(ui.container.querySelectorAll('[data-testid="human-check"]')[6]);
+      click(toggle);
+      expect(links()).toHaveLength(5);
+    } finally { ui.unmount(); }
+  });
+
   it("확정 응답과 변경 알림이 유실되면 완료 상태를 다시 읽고 재확정을 제안하지 않는다", async () => {
     const client = installMockClient({ resourceIntervalMs: 0 });
-    const { mission, candidate } = stage({ integrity: "enforced", mission: { revision: "5" } });
+    const { mission, candidate } = await stage({ integrity: "enforced", mission: { revision: "5" } });
     const accept = vi.spyOn(client, "missionAccept").mockImplementationOnce(async () => {
       const completed: Mission = { ...mission, revision: "6", state: "completed", phase: "done",
         accepted_at: "2026-09-13T03:00:00.000Z" };
@@ -132,7 +246,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it("human check와 관찰 검증을 모두 체크해야 확정 버튼이 열리고, 비활성 사유는 첫 미충족 항목이다", async () => {
     installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const ui = render(mission);
     await flushAsync();
     const accept = q<HTMLButtonElement>(ui.container, "accept-button")!;
@@ -162,7 +276,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it.each(["Escape", "취소 버튼"])("결과 확정 확인창을 닫으면 확정 요청 없이 호출 버튼으로 돌아간다 (%s)", async method => {
     const client = installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const accept = vi.fn();
     client.missionAccept = accept;
     const ui = render(mission);
@@ -205,7 +319,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it("확정 요청은 체크한 확인만 싣고 확인창은 결과 요약 안에 그려진다", async () => {
     const client = installMockClient();
-    const { mission, candidate, verification } = stage();
+    const { mission, candidate, verification } = await stage();
     const acceptSpy = vi.fn(async (_params: MissionAcceptParams) => ({ ...MUTATION, mission_id: mission.id }));
     client.missionAccept = acceptSpy;
     const refresh = vi.fn();
@@ -236,7 +350,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it("전송 직전 최신 snapshot의 후보가 다르면 보내지 않고 갱신 안내를 보인다", async () => {
     const client = installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const acceptSpy = vi.spyOn(client, "missionAccept");
     const ui = render(mission);
     await flushAsync();
@@ -257,7 +371,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it("확정 대기가 아니면 상태에 '확정 대기'를 쓰지 않고 버튼 옆에 단계 사유를 보인다", async () => {
     installMockClient();
-    const { mission } = stage({ integrity: "enforced", mission: { phase: "reviewing" } });
+    const { mission } = await stage({ integrity: "enforced", mission: { phase: "reviewing" } });
     const ui = render(mission);
     await flushAsync();
     checkAllConfirmations(ui.container);
@@ -277,7 +391,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it("미충족 항목의 링크는 할 일·결정 열기로 올린다", async () => {
     installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const failed = fakeTask(mission.id, "failed", { title: "API 구현" });
     const decision = fakeDecision(mission.id, { blocking: true });
     seedStore({ tasks: [failed], decisions: [decision] });
@@ -298,7 +412,7 @@ describe("확정 체크리스트와 직접 확인", () => {
 
   it("요구사항 ✓는 명령별로 현재 후보에서 통과 1건 이상일 때만", async () => {
     installMockClient();
-    const { mission, candidate, verification } = stage({ integrity: "enforced" });
+    const { mission, candidate, verification } = await stage({ integrity: "enforced" });
     const status = (ui: ReturnType<typeof render>) => q(ui.container, "req-row")?.dataset.status;
 
     const failedFirst = { ...verification, id: "verification-failed", status: "failed" as const, started_at: "2026-09-13T00:59:00.000Z" };
@@ -330,7 +444,7 @@ describe("불확실 실행 확인", () => {
   it.each(["ko", "en"] as const)("%s UUID 대신 할 일 제목·시도·상태로 묻고 확인 없이는 확정하지 않는다", async (language) => {
     useI18nStore.setState({ language });
     const client = installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const task = fakeTask(mission.id, "succeeded", { title: "로그인 폼 구현", attempt_count: 2 });
     const run = fakeRun(mission.id, task, "unknown", { attempt: 1, reconciliation_ref: fakeRef("30") });
     task.active_run_id = null;
@@ -365,7 +479,7 @@ describe("불확실 실행 확인", () => {
 
   it("종료 증거가 없으면 선택할 수 없고 이유를 보이며, 증거·후보가 바뀌면 체크가 풀린다", async () => {
     const client = installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const task = fakeTask(mission.id, "succeeded");
     const run = fakeRun(mission.id, task, "interrupted", { reconciliation_ref: null });
     seedStore({ tasks: [task], runs: [run] });
@@ -412,8 +526,8 @@ describe("불확실 실행 확인", () => {
 
 describe("accept binding(05 §9)", () => {
   it("후보가 바뀌면 disable + 갱신 요구, 갱신 후 새 후보 기준으로 다시 확인한다", async () => {
-    installMockClient();
-    const { mission, verifyTask, verification } = stage({ integrity: "enforced" });
+    const client = installMockClient();
+    const { mission, verifyTask, verification, reviewRun } = await stage({ integrity: "enforced" });
     const refresh = vi.fn();
     const ui = render(mission, { onRefresh: refresh });
     await flushAsync();
@@ -435,9 +549,15 @@ describe("accept binding(05 §9)", () => {
     await flushAsync();
     expect(refresh).toHaveBeenCalled();
     expect(q(ui.container, "candidate-changed")).toBeNull();
-    // 체크는 새 후보 기준으로 다시 받는다.
+    // 이전 리뷰가 더 늦게 실행됐더라도 새 후보를 확인한 것으로 보지 않는다.
     expect(accept().disabled).toBe(true);
     checkAllConfirmations(ui.container);
+    expect(accept().disabled).toBe(true);
+    expect(q(ui.container, "checklist-review")?.textContent).toContain(t("missions.flow.reviewEvidence.other"));
+    const result = await uploadMockText(client, JSON.stringify({
+      kind: "review", candidate_id: candidateB.id, findings: [], report_ref: fakeRef("0"),
+    }));
+    act(() => seedStore({ runs: [{ ...reviewRun, id: "review-b", result_ref: result }] }));
     await flushAsync();
     expect(accept().disabled).toBe(false);
     ui.unmount();
@@ -445,7 +565,7 @@ describe("accept binding(05 §9)", () => {
 
   it("확정된 결과는 '확정됨'과 가져오기를 강조하고 확정·버리기 버튼을 숨긴다", async () => {
     installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const accepted = { ...mission, state: "completed" as const, phase: "done" as const, accepted_at: "2026-09-13T03:00:00.000Z" };
     seedStore({ missions: [accepted] });
     const ui = render(accepted);
@@ -474,7 +594,7 @@ describe("결과 가져오기", () => {
   it("OID·참조·명령을 보여 주고 복사한다", async () => {
     installMockClient();
     const writeText = clipboardStub();
-    const { mission, candidate } = stage({ integrity: "enforced", mission: { title: "Add login form" } });
+    const { mission, candidate } = await stage({ integrity: "enforced", mission: { title: "Add login form" } });
     const ui = render(mission);
     await flushAsync();
     expect(q(ui.container, "import-commit")?.textContent).toBe(candidate.commit_oid);
@@ -494,7 +614,7 @@ describe("결과 가져오기", () => {
   it("후보가 바뀌면 이전 명령의 복사 안내를 숨기고 늦은 응답도 새 안내를 덮지 않는다", async () => {
     installMockClient();
     const writeText = clipboardStub();
-    const { mission, candidate } = stage({ integrity: "enforced" });
+    const { mission, candidate } = await stage({ integrity: "enforced" });
     const ui = render(mission);
     const branch = () => q(ui.container, "import-command-branch")!;
     const copy = () => click(q(ui.container, "copy-branch")!);
@@ -529,7 +649,7 @@ describe("결과 가져오기", () => {
   it("현재 HEAD가 base와 다르면 경고하고 새 브랜치를 추천한다", async () => {
     const client = installMockClient();
     clipboardStub();
-    const { mission, candidate } = stage({ integrity: "enforced", mission: { title: "Add login form" } });
+    const { mission, candidate } = await stage({ integrity: "enforced", mission: { title: "Add login form" } });
     const inspect = vi.spyOn(client, "repositoryInspect").mockResolvedValue({
       repository_id: "repo", canonical_path: "/repo", head_oid: "d".repeat(40), clean: true, dirty_paths: [], verification_supported: true,
     });
@@ -553,7 +673,7 @@ describe("결과 가져오기", () => {
   it("이미 반영된 결과는 변경 보기를 추천하고 사용자가 원하면 새 브랜치를 선택할 수 있다", async () => {
     const client = installMockClient();
     const writeText = clipboardStub();
-    const { mission, candidate } = stage({ integrity: "enforced" });
+    const { mission, candidate } = await stage({ integrity: "enforced" });
     vi.spyOn(client, "repositoryInspect").mockResolvedValue({
       repository_id: mission.repository_id, canonical_path: mission.repository_path, head_oid: candidate.commit_oid,
       clean: true, dirty_paths: [], verification_supported: true,
@@ -582,7 +702,7 @@ describe("결과 가져오기", () => {
   it("터미널에서 열기: 저장소 경로로 새 터미널 탭을 열고 명령을 복사한다(자동 실행 없음)", async () => {
     installMockClient();
     const writeText = clipboardStub();
-    const { mission, candidate } = stage({ integrity: "enforced", mission: { title: "Add login form" } });
+    const { mission, candidate } = await stage({ integrity: "enforced", mission: { title: "Add login form" } });
     const controller = {
       newTab: vi.fn(() => "tab-new"),
       createFirstPane: vi.fn(() => true),
@@ -608,7 +728,7 @@ describe("결과 가져오기", () => {
 describe("받아들이지 않을 때", () => {
   it("수정 요청은 Lead 대화로 올린다", async () => {
     installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const onRequestChanges = vi.fn();
     const ui = render(mission, { onRequestChanges });
     await flushAsync();
@@ -619,7 +739,7 @@ describe("받아들이지 않을 때", () => {
 
   it.each([false, true])("버리기 확인 중 다른 창에서 확정한 결과는 보관하지 않는다 (화면 갱신 지연 %s)", async delayed => {
     const client = installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const control = vi.spyOn(client, "missionControl").mockResolvedValue({ ...MUTATION, mission_id: mission.id });
     const onArchived = vi.fn();
     const ui = render(mission, { onArchived });
@@ -646,7 +766,7 @@ describe("받아들이지 않을 때", () => {
 
   it.each([false, true])("버리기 확인 중 다른 창에서 보관하면 확인을 닫고 현재 탭을 유지한다 (화면 갱신 지연 %s)", async delayed => {
     const client = installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const control = vi.spyOn(client, "missionControl");
     const onArchived = vi.fn();
     const ui = render(mission, { onArchived });
@@ -673,7 +793,7 @@ describe("받아들이지 않을 때", () => {
 
   it.each(["Escape", "취소 버튼"])("결과 버리기를 취소하면 중단 요청 없이 버리기 버튼으로 돌아간다 (%s)", async method => {
     const client = installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const control = vi.spyOn(client, "missionControl").mockResolvedValue({ ...MUTATION, mission_id: mission.id });
     const ui = render(mission);
     try {
@@ -718,7 +838,7 @@ describe("받아들이지 않을 때", () => {
 
   it("버리기: 확인창 → 중단 → 종료 확인 후 보관", async () => {
     const client = installMockClient();
-    const { mission } = stage();
+    const { mission } = await stage();
     const control = vi.spyOn(client, "missionControl").mockImplementation(async (params: MissionControlParams) => ({
       ...MUTATION,
       mission_id: params.mission_id,
@@ -778,7 +898,7 @@ describe("변경·검증 내용", () => {
 
   it("펼치지 않은 파일까지 선택한 유형의 경로만 복사하고 거절되면 직접 선택할 수 있다", async () => {
     const client = installMockClient();
-    const { mission, candidate } = stage();
+    const { mission, candidate } = await stage();
     const files = Array.from({ length: 22 }, (_, i) => ({ path: `src/작업 폴더/${i}.ts`, change: "modified" }));
     const entries = [...files, { path: "old.ts", change: "deleted" }];
     const manifest = await uploadMockText(client, JSON.stringify({ entries }));
@@ -813,7 +933,7 @@ describe("변경·검증 내용", () => {
 
   it("긴 변경 파일 목록을 더 펼칠 때 새로 보이는 파일의 크기만 계산한다", async () => {
     const client = installMockClient();
-    const { mission, candidate } = stage();
+    const { mission, candidate } = await stage();
     const entries = Array.from({ length: 500 }, (_, index) => ({
       path: `src/feature/file-${index}.ts`, change: "modified", bytes: 1024 + index,
     }));
@@ -861,7 +981,7 @@ describe("변경·검증 내용", () => {
 
   it.each([[1, "offline"], [0, "offline"], [1, "invalid JSON"]] as const)("결과 화면에서 변경 목록 조회 실패 후 재시도하면 확인을 유지하고 파일 %i개를 표시한다 (%s)", async (count, failure) => {
     const client = installMockClient();
-    const { mission, candidate } = stage();
+    const { mission, candidate } = await stage();
     const entries = count ? [{ path: "src/login.ts", change: "modified" }] : [];
     const manifest = await uploadMockText(client, JSON.stringify({ entries }));
     seedStore({ candidates: [{ ...candidate, manifest_ref: manifest }] });
@@ -905,7 +1025,7 @@ describe("변경·검증 내용", () => {
   it.each(["ko", "en"] as const)("%s 전체 변경 파일에서 유형을 고르고 그 유형 안에서 더 펼칠 수 있다", async language => {
     useI18nStore.setState({ language });
     const client = installMockClient();
-    const { mission, candidate } = stage();
+    const { mission, candidate } = await stage();
     const modified = Array.from({ length: 23 }, (_, n) => ({ path: `src/file-${n}.ts`, change: "modified" }));
     const deleted = Array.from({ length: 21 }, (_, n) => ({ path: `old/file-${n}.ts`, change: "deleted" }));
     const entries = [...modified, ...deleted, { path: "docs/new-name.md", change: "renamed" }];
@@ -947,7 +1067,7 @@ describe("변경·검증 내용", () => {
 
   it("변경 유형을 오가도 필터별로 더 펼친 파일을 유지하고 새 변경 목록에서는 처음부터 보여 준다", async () => {
     const client = installMockClient();
-    const { mission, candidate } = stage();
+    const { mission, candidate } = await stage();
     const entries = Array.from({ length: 43 }, (_, index) => ({
       path: `src/file-${index}.ts`, change: index % 2 ? "deleted" : "modified",
     }));
@@ -988,7 +1108,7 @@ describe("변경·검증 내용", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     onTestFinished(() => { vi.unstubAllGlobals(); });
     const client = installMockClient();
-    const { mission, candidate } = stage({ integrity: "enforced" });
+    const { mission, candidate } = await stage({ integrity: "enforced" });
     const entries = [
       { path: "src/login.ts", change: "added", bytes: 1834, sha256: "f".repeat(64) },
       { path: "src/legacy.ts", change: "deleted", bytes: 0, sha256: "" },
@@ -1020,7 +1140,7 @@ describe("변경·검증 내용", () => {
 
   it.each(["offline", "invalid JSON"])("작업 정보가 없을 때 검증 이름 조회 실패를 이름 없음과 구분하고 해당 이름만 다시 읽는다 (%s)", async failure => {
     const client = installMockClient();
-    const { mission, verification } = stage();
+    const { mission, verification } = await stage();
     const snapshot = await uploadMockText(client, JSON.stringify({ title: "통합 시험" }));
     seedStore({ verifications: [{ ...verification, task_id: "missing-task", command_snapshot_ref: snapshot }] });
     const read = client.artifactRead.bind(client);
@@ -1055,7 +1175,7 @@ describe("변경·검증 내용", () => {
 
   it.each([0, 4096])("검증 결과 목록에서 로그 조회가 %i 바이트에서 실패해도 펼친 채로 재시도한다", async failAt => {
     const client = installMockClient();
-    const { mission, verification } = stage();
+    const { mission, verification } = await stage();
     const text = "x".repeat(4095) + "검증 완료\n";
     const log = await uploadMockText(client, text);
     seedStore({ verifications: [{ ...verification, log_ref: log }] });
@@ -1104,7 +1224,7 @@ describe("변경·검증 내용", () => {
 
   it("검증은 명령 이름·결과·무결성 노트를, 남은 한계는 심각도 라벨을 보인다", async () => {
     installMockClient();
-    const { mission, candidate, reviewRun } = stage();
+    const { mission, candidate, reviewRun } = await stage();
     useMissionStore.setState({
       findings: {
         "finding-1": {
@@ -1136,7 +1256,7 @@ function experimentalBinding() {
 describe("데몬 새 기능 연결(계약 A·C·D)", () => {
   it("실험적 연결로 실행한 할 일이 있으면 요약 경고와 확정을 막지 않는 정보 행을 보인다", async () => {
     installMockClient();
-    const { mission, reviewRun } = stage({ integrity: "enforced" });
+    const { mission, reviewRun } = await stage({ integrity: "enforced" });
     seedStore({ runs: [{ ...reviewRun, binding_snapshot: experimentalBinding() }] });
     const ui = render(mission);
     await flushAsync();
@@ -1153,7 +1273,7 @@ describe("데몬 새 기능 연결(계약 A·C·D)", () => {
 
   it("실험적 연결이 없으면 경고와 정보 행을 그리지 않는다", async () => {
     installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const ui = render(mission);
     await flushAsync();
     expect(q(ui.container, "result-experimental-warning")).toBeNull();
@@ -1163,7 +1283,7 @@ describe("데몬 새 기능 연결(계약 A·C·D)", () => {
 
   it("확정 뒤에만 작업 공간 정리를 제안하고, 확인창을 거쳐 정리 결과를 보인다", async () => {
     const client = installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const usage = vi.fn(async (params: WorkspaceUsageParams): Promise<WorkspaceUsageResult> => ({
       missions: [{ mission_id: params.mission_id ?? "", workspaces: 3, bytes: String(10 * 1024 * 1024), cleanable: true, blocked_reason: null }],
       total_bytes: String(10 * 1024 * 1024),
@@ -1205,7 +1325,7 @@ describe("데몬 새 기능 연결(계약 A·C·D)", () => {
 
   it("확정 뒤 사용량 조회가 실패하면 제안을 조용히 숨긴다", async () => {
     const client = installMockClient();
-    const { mission, candidate } = stage({ integrity: "enforced" });
+    const { mission, candidate } = await stage({ integrity: "enforced" });
     const manifest = await uploadMockText(client, JSON.stringify({ entries: [] }));
     seedStore({ candidates: [{ ...candidate, manifest_ref: manifest }] });
     Object.assign(client, { workspaceUsage: vi.fn(async () => { throw new Error("unknown method"); }) });
@@ -1221,7 +1341,7 @@ describe("데몬 새 기능 연결(계약 A·C·D)", () => {
 
   it("사용자 확인으로 정리된 불확실 실행에는 '직접 확인으로 정리됨 · 외부 영향 미확인' 라벨을 붙인다", async () => {
     installMockClient();
-    const { mission } = stage({ integrity: "enforced" });
+    const { mission } = await stage({ integrity: "enforced" });
     const attestedTask = fakeTask(mission.id, "succeeded", { title: "직접 확인한 작업" });
     const observedTask = fakeTask(mission.id, "succeeded", { title: "관측 종료 작업" });
     const attested = fakeRun(mission.id, attestedTask, "interrupted", { reconciliation_ref: fakeRef("300"), reconciliation_kind: "user_attested" });

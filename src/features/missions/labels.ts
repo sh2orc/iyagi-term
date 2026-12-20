@@ -158,6 +158,12 @@ export function missionStateLabelKey(state: MissionState): string {
   }
 }
 
+/** 빠른 모드에서 엔진이 잠시 거치는 reviewing은 리뷰어가 실행 중인 단계가 아니다. */
+export function activePhaseLabelKey(mission: Mission): string | null {
+  if (mission.state !== "running" || (mission.phase === "reviewing" && !mission.policy.require_independent_review)) return null;
+  return phaseLabelKey(mission.phase);
+}
+
 /** Mission phase → 표시 문구 키(05 §1 헤더). */
 export function phaseLabelKey(phase: Phase): string {
   switch (phase) {

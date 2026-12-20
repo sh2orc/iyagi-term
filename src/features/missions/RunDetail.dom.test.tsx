@@ -32,6 +32,7 @@ import {
   fakeVerification,
   flushAsync,
   installMockClient,
+  pressKey,
   renderUi,
   resetAllMissionState,
   seedStore,
@@ -748,6 +749,297 @@ describe("RunDetail 활동", () => {
     }
   });
 
+  it("이전 반복 기록을 묶고 페이지에 걸친 자동 승인과 명령 실패를 구분한다", async () => {
+    const client = installMockClient();
+    const first = await uploadMockText(client,
+      "준비\n[commandExecution] completed\n[reasoning] completed\n[commandExecution] completed\n[review:app");
+    const last = await uploadMockText(client,
+      "roved] npm run build\n[command:failed] npm run build · exit 2 · 324 ms\n[files:done] ~ src/app.ts\n다음 단계");
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: last, next_offset: String(Number(first.bytes) + Number(last.bytes)), complete: true });
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      expect(activity).toHaveBeenNthCalledWith(2, expect.objectContaining({ after_offset: first.bytes }));
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe([
+        "준비", "이전 기록 · 명령 2건 · 세부 정보 없음", "[자동 검토 승인] npm run build",
+        "[명령 실패] npm run build · exit 2 · 324 ms", "[파일 변경 완료] ~ src/app.ts", "다음 단계",
+      ].join("\n"));
+    } finally { ui.unmount(); }
+  });
+
+  it("페이지 사이에 걸친 CRLF에서도 검토 실패와 제공자 재시도를 문제로 분류한다", async () => {
+    const client = installMockClient();
+    const first = await uploadMockText(client, "[commandExecution] completed\r\n[reasoning] completed\r\n[review.input:timedOut]\r");
+    const last = await uploadMockText(client, "\n[provider error 529, retry 1/10]\r\n[command:failed]\r\n재시도 중");
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: last, next_offset: String(Number(first.bytes) + Number(last.bytes)), complete: true });
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      expect(activity).toHaveBeenNthCalledWith(2, expect.objectContaining({ after_offset: first.bytes }));
+      const log = ui.container.querySelector("[data-testid=activity-log]")!;
+      expect(log.textContent).toContain(t("missions.activity.legacy", { count: 1 }));
+      expect(log.textContent).not.toContain("\r");
+      const issues = ui.container.querySelector('[data-activity-filter="problems"]')!;
+      expect(issues.textContent).toBe("문제 3");
+      click(issues);
+      expect(log.textContent).toBe([
+        "[명령 입력 검토 시간 초과]", "[제공자 오류 · 자동 재시도] HTTP 529 · 1/10", "[명령 실패]",
+      ].join("\n"));
+      expect(activity).toHaveBeenCalledTimes(2);
+    } finally { ui.unmount(); }
+  });
+
+  it("실행 기록 필터는 현재 창에서 자동 검토와 실패를 구분하고 읽던 위치를 복원한다", async () => {
+    const client = installMockClient();
+    const body = await uploadMockText(client, [
+      "설명에 등장한 [command:failed] 표시는 본문입니다.",
+      "[review:approved] npm run build",
+      "[review.network:declined] 92 ms",
+      "[review.input:timedOut]",
+      "[provider error 529, retry 1/10]",
+      "[provider error, retry 2]",
+      "[provider error, will retry]",
+      "[command:failed] npm run build · exit 2",
+      "[command:done] npm run build · exit 0",
+      "[files:done] ~ src/app.ts",
+    ].join("\n"));
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValue({ body_ref: body, next_offset: body.bytes, complete: true });
+    const ui = openRunningActivity();
+    const filter = (name: string) => ui.container.querySelector<HTMLButtonElement>(`[data-activity-filter="${name}"]`)!;
+    try {
+      await flushAsync();
+      const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+      const original = log.textContent;
+      Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+      Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+      log.scrollTop = 125;
+      dispatch(log, new Event("scroll"));
+      expect(filter("problems").getAttribute("aria-controls")).toBe(log.id);
+      expect(filter("problems").textContent).toBe("문제 6");
+      click(filter("problems"));
+      expect(filter("problems").getAttribute("aria-pressed")).toBe("true");
+      expect(log.textContent).toBe([
+        "[네트워크 접근 검토 거절] 92 ms", "[명령 입력 검토 시간 초과]",
+        "[제공자 오류 · 자동 재시도] HTTP 529 · 1/10", "[제공자 오류 · 자동 재시도] · 2",
+        "[제공자 오류 · 자동 재시도]", "[명령 실패] npm run build · exit 2",
+      ].join("\n"));
+      expect(log.querySelectorAll(".is-problem")).toHaveLength(6);
+      click(filter("reviews"));
+      expect(log.textContent).toContain("[자동 검토 승인] npm run build");
+      expect(log.textContent).not.toContain("exit");
+      click(filter("changes"));
+      expect(log.textContent).toBe("[파일 변경 완료] ~ src/app.ts");
+      click(filter("all"));
+      expect(log.textContent).toBe(original);
+      expect(log.scrollTop).toBe(125);
+      expect(log.getAttribute("aria-live")).toBe("off");
+      expect(activity).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
+  it("실행 기록의 문제를 양방향으로 순환하고 앞뒤 기록의 다른 문제는 건너뛴다", async () => {
+    const client = installMockClient();
+    const body = await uploadMockText(client, [
+      "준비", "[command:failed] npm test", "[review:declined] git diff", "[command:failed] npm test", "마침",
+    ].join("\n"));
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValue({ body_ref: body, next_offset: body.bytes, complete: true });
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+      const next = ui.container.querySelector<HTMLButtonElement>('[aria-keyshortcuts="F8"]')!;
+      const previous = ui.container.querySelector<HTMLButtonElement>('[aria-keyshortcuts="Shift+F8"]')!;
+      const selected = () => log.querySelector("[data-current-issue] strong");
+      const position = () => ui.container.querySelector('.mission-activity-issues [role="status"]')?.textContent;
+      expect(next.getAttribute("aria-controls")).toBe(log.id);
+      expect(previous.getAttribute("aria-label")).toBe(t("missions.activity.previousIssue"));
+      log.focus();
+      pressKey(log, "F8", { ctrlKey: true, shiftKey: true });
+      pressKey(log, "F8", { isComposing: true });
+      expect(selected()).toBeNull();
+      pressKey(log, "F8");
+      expect(document.activeElement).toBe(log);
+      expect(selected()).toBe(log.querySelectorAll(".is-problem")[0]);
+      expect(position()).toContain("1/3");
+      pressKey(log, "F8", { shiftKey: true });
+      expect(selected()).toBe(log.querySelectorAll(".is-problem")[2]);
+      expect(position()).toContain("3/3");
+      click(previous);
+      expect(position()).toContain("2/3");
+      expect(position()).toContain("git diff");
+      click(next);
+      expect(position()).toContain("3/3");
+      click(ui.container.querySelector('[data-activity-filter="reviews"]'));
+      expect(selected()).toBeNull();
+      click(ui.container.querySelector("[data-activity-context]"));
+      expect(log.textContent).toContain("npm test");
+      pressKey(log, "F8");
+      expect(position()).toContain("1/1");
+      expect(selected()?.textContent).toBe("[자동 검토 거절]");
+      expect(activity).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
+  it("문제를 읽는 동안 새 출력은 보류하고 최신으로 돌아가면 강조와 탐색 위치를 초기화한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const first = await uploadMockText(client, "준비\n[command:failed] npm test\n");
+    const next = await uploadMockText(client, "[command:blocked] cargo test\n");
+    const end = String(Number(first.bytes) + Number(next.bytes));
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: next, next_offset: end, complete: true });
+    vi.useFakeTimers();
+    const ui = openRunningActivity();
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+      Object.defineProperty(log, "scrollHeight", { configurable: true, value: 800 });
+      Object.defineProperty(log, "clientHeight", { configurable: true, value: 150 });
+      log.getBoundingClientRect = () => new DOMRect(0, 100, 300, 150);
+      const label = log.querySelector<HTMLElement>(".is-problem")!;
+      label.getBoundingClientRect = () => new DOMRect(0, 800, 140, 20);
+      pressKey(log, "F8");
+      expect(log.scrollTop).toBe(650);
+      dispatch(log, new Event("scroll"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(log.scrollTop).toBe(650);
+      expect(log.getAttribute("aria-live")).toBe("off");
+      expect(log.querySelector("[data-current-issue]")?.textContent).toContain("npm test");
+      expect(log.textContent).not.toContain("cargo test");
+      expect(ui.container.querySelector("[data-testid=activity-latest-problems]")?.textContent)
+        .toBe(t("missions.detail.activityLatestProblems", { count: 2 }));
+      click(ui.container.querySelector("[data-testid=activity-latest]"));
+      expect(document.activeElement).toBe(log);
+      expect(log.getAttribute("aria-live")).toBe("polite");
+      expect(log.textContent).toContain("cargo test");
+      expect(log.querySelector("[data-current-issue]")).toBeNull();
+      expect(activity).toHaveBeenCalledTimes(3);
+    } finally { ui.unmount(); vi.useRealTimers(); client.dispose(); }
+  });
+
+  it("필터 앞뒤 두 줄은 겹치는 범위만 합치고 같은 내용의 다른 실패와 생략 구간은 구분한다", async () => {
+    const client = installMockClient();
+    const failure = "[command:failed] npm test · exit 1";
+    const body = await uploadMockText(client, [
+      "시작", "준비", "[review:approved] npm test", failure, "재시도", failure, "수정 중",
+      "[files:done] ~ app.ts", "중간 단계", "다시 준비", "검증", failure, "마침",
+    ].join("\n"));
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValue({ body_ref: body, next_offset: body.bytes, complete: true });
+    const ui = openRunningActivity();
+    const filter = (name: string) => ui.container.querySelector('[data-activity-filter="' + name + '"]')!;
+    try {
+      await flushAsync();
+      const log = ui.container.querySelector("[data-testid=activity-log]")!;
+      const full = log.textContent;
+      expect(ui.container.querySelector("[data-activity-context]")).toBeNull();
+      click(filter("problems"));
+      const compact = log.textContent;
+      const toggle = ui.container.querySelector<HTMLButtonElement>("[data-activity-context]")!;
+      expect(toggle.getAttribute("aria-controls")).toBe(log.id);
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      toggle.focus();
+      click(toggle);
+      expect(document.activeElement).toBe(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      const issue = "[명령 실패] npm test · exit 1";
+      expect(log.textContent).toBe([
+        "준비", "[자동 검토 승인] npm test", issue, "재시도", issue, "수정 중", "[파일 변경 완료] ~ app.ts",
+        t("missions.result.logOmitted"), "다시 준비", "검증", issue, "마침",
+      ].join("\n"));
+      expect(log.querySelectorAll("[data-activity-match]")).toHaveLength(3);
+      expect(filter("problems").textContent).toBe("문제 3");
+      click(filter("changes"));
+      expect(log.textContent).toBe([issue, "수정 중", "[파일 변경 완료] ~ app.ts", "중간 단계", "다시 준비"].join("\n"));
+      expect(log.querySelectorAll("[data-activity-match]")).toHaveLength(1);
+      click(filter("reviews"));
+      expect(log.textContent).toBe(["시작", "준비", "[자동 검토 승인] npm test", issue, "재시도"].join("\n"));
+      click(filter("problems"));
+      click(toggle);
+      expect(log.textContent).toBe(compact);
+      click(filter("all"));
+      expect(log.textContent).toBe(full);
+      expect(activity).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); }
+  });
+
+  it("필터 앞뒤 기록을 펼치고 접을 때 화면 안의 첫 일치 항목 위치와 읽기 모드를 유지한다", async () => {
+    const client = installMockClient();
+    const body = await uploadMockText(client, "준비\n[command:failed] npm test\n다시 준비\n[command:failed] npm test\n".repeat(10));
+    vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: body, next_offset: body.bytes, complete: true });
+    const ui = openRunningActivity();
+    try {
+      await flushAsync();
+      click(ui.container.querySelector('[data-activity-filter="problems"]'));
+      const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+      const toggle = ui.container.querySelector<HTMLButtonElement>("[data-activity-context]")!;
+      Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+      Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+      log.scrollTop = 125;
+      dispatch(log, new Event("scroll"));
+      const original = HTMLElement.prototype.getBoundingClientRect;
+      const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this === log) return new DOMRect(0, 100, 300, 200);
+        if (!this.hasAttribute("data-activity-match")) return original.call(this);
+        const index = Array.from(log.querySelectorAll("[data-activity-match]")).indexOf(this);
+        const extra = toggle.getAttribute("aria-pressed") === "true" ? (index + 1) * 20 : 0;
+        return new DOMRect(0, 100 + index * 20 + extra - log.scrollTop, 100, 20);
+      });
+      try {
+        click(toggle);
+        expect(log.scrollTop).toBe(265);
+        expect(log.getAttribute("aria-live")).toBe("off");
+        click(toggle);
+        expect(log.scrollTop).toBe(125);
+        expect(log.getAttribute("aria-live")).toBe("off");
+      } finally { bounds.mockRestore(); }
+    } finally { ui.unmount(); }
+  });
+
+  it.each(["필터", "문제 이동"])("마지막 문제가 표시 범위를 벗어나면 초점과 전체 복귀 동작을 유지한다 · %s", async mode => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const first = await uploadMockText(client, "[command:blocked] cargo test\n");
+    const next = await uploadMockText(client, "작업 계속\n".repeat(200));
+    const offset = String(Number(first.bytes) + Number(next.bytes));
+    vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce({ body_ref: next, next_offset: offset, complete: true });
+    vi.useFakeTimers();
+    const ui = openRunningActivity();
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const log = ui.container.querySelector("[data-testid=activity-log]")!;
+      const issues = ui.container.querySelector<HTMLButtonElement>('[data-activity-filter="problems"]')!;
+      issues.focus();
+      click(issues);
+      if (mode === "문제 이동") ui.container.querySelector<HTMLButtonElement>('[aria-keyshortcuts="F8"]')!.focus();
+      expect(log.textContent).toContain("cargo test");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(ui.container.querySelector(".mission-activity-issues")).toBeNull();
+      expect(document.activeElement).toBe(mode === "문제 이동" ? log : issues);
+      expect(issues.textContent).toBe("문제 0");
+      expect(log.textContent).toBe(t("missions.activity.empty", { filter: "문제" }));
+      const toggle = ui.container.querySelector("[data-activity-context]")!;
+      expect(toggle.getAttribute("aria-disabled")).toBe("true");
+      click(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      click(ui.container.querySelector<HTMLButtonElement>('[data-activity-filter="all"]')!);
+      expect(log.textContent).toBe("작업 계속\n".repeat(200));
+    } finally {
+      ui.unmount();
+      vi.useRealTimers();
+      client.dispose();
+    }
+  });
+
   it.each([
     { count: 200, newline: false },
     { count: 200, newline: true },
@@ -821,6 +1113,67 @@ describe("RunDetail 활동", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["전체", "문제 필터", "표시 범위 이탈"])(
+    "이전 화면을 읽는 중에는 최신 기록의 문제만 별도로 안내한다 · %s", async mode => {
+      const client = installMockClient({ resourceIntervalMs: 0 });
+      const first = await uploadMockText(client, "[files:done] ~ app.ts\n" + "작업 중\n".repeat(199));
+      const next = await uploadMockText(client, "[command:failed] npm test · exit 1\n[review.network:declined]\n복구 중\n");
+      const end = await uploadMockText(client, "다음 작업\n".repeat(200));
+      const offset = String(Number(first.bytes) + Number(next.bytes));
+      const expires = mode === "표시 범위 이탈";
+      const activity = vi.spyOn(client, "missionActivity")
+        .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+        .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: false })
+        .mockResolvedValueOnce({ body_ref: next, next_offset: offset, complete: !expires })
+        .mockResolvedValueOnce({ body_ref: null, next_offset: offset, complete: false })
+        .mockResolvedValueOnce({ body_ref: end, next_offset: String(Number(offset) + Number(end.bytes)), complete: true });
+      vi.useFakeTimers();
+      const ui = openRunningActivity();
+      const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+      try {
+        await tick(0);
+        const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
+        const problems = ui.container.querySelector<HTMLButtonElement>('[data-activity-filter="problems"]')!;
+        const shortcut = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=activity-latest-problems]");
+        Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+        Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+        log.scrollTop = 120;
+        dispatch(log, new Event("scroll"));
+        if (mode === "문제 필터") click(problems);
+        const original = log.textContent;
+        const top = log.scrollTop;
+        const latest = ui.container.querySelector<HTMLButtonElement>("[data-testid=activity-latest]")!;
+        expect(shortcut()).toBeNull();
+        await tick(1000);
+        expect(log.textContent).toBe(original);
+        expect(log.scrollTop).toBe(top);
+        expect(log.getAttribute("aria-live")).toBe("off");
+        expect(problems.textContent).toBe("문제 0");
+        const action = mode === "문제 필터" ? latest : shortcut()!;
+        expect(action.textContent).toBe(t("missions.detail.activityLatestProblems", { count: 2 }));
+        expect(action.getAttribute("aria-controls")).toBe(log.id);
+        if (mode === "문제 필터") expect(shortcut()).toBeNull();
+        action.focus();
+        if (expires) {
+          await tick(1000);
+          expect(shortcut()).toBeNull();
+          expect(document.activeElement).toBe(latest);
+          expect(log.textContent).toBe(original);
+          expect(log.scrollTop).toBe(top);
+          return;
+        }
+        click(action);
+        expect(document.activeElement).toBe(log);
+        expect(log.getAttribute("aria-live")).toBe("polite");
+        expect(problems.getAttribute("aria-pressed")).toBe("true");
+        expect(problems.textContent).toBe("문제 2");
+        expect(log.textContent).toBe("[명령 실패] npm test · exit 1\n[네트워크 접근 검토 거절]");
+        expect(ui.container.querySelector(".mission-activity-actions")).toBeNull();
+        expect(activity).toHaveBeenCalledTimes(3);
+      } finally { ui.unmount(); vi.useRealTimers(); client.dispose(); }
+    },
+  );
 
   it("64KiB 출력 네 페이지에서 마지막 200줄의 빈 줄과 끝 개행을 그대로 표시한다", async () => {
     const client = installMockClient();

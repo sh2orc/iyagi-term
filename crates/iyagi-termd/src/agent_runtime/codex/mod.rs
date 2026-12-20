@@ -21,6 +21,7 @@
 //! Capabilities come from the recorded live-evidence registry for the exact
 //! binding and installed version. Offline transcripts never establish support.
 
+mod activity;
 mod approvals;
 pub mod auth;
 mod daemon_isolation;
@@ -53,7 +54,7 @@ use self::result_schema::provider_result_output_schema;
 pub(crate) use self::result_schema::{parse_flat_result, task_result_output_schema};
 use super::{
     AdapterEvent, AgentAdapter, CancelReceipt, CancelRejected, DeliveryReceipt, EventStream,
-    FencingGate, QueuedReason, RunProbe, RunStart,
+    FencingGate, QueuedReason, RunProbe, RunStart, WorkspaceAccess,
 };
 
 /// `codex app-server` argv verified against the installed 0.153.4 help
@@ -110,9 +111,9 @@ pub struct CodexBindingConfig {
     /// ThreadStartParams.sandbox (SandboxMode enum).
     pub sandbox: &'static str,
     pub allow_network: bool,
-    /// ThreadStartParams.approvalPolicy — untrusted commands surface as
-    /// Decisions (03 §3 step 6).
-    pub approval_policy: &'static str,
+    /// ThreadStartParams.approvalPolicy allows both a preset and granular rules.
+    pub approval_policy: Value,
+    pub approvals_reviewer: &'static str,
     /// Whether the binding evidences `turn/steer` (capability-gated).
     pub steer_supported: bool,
 }
@@ -144,7 +145,8 @@ impl CodexBindingConfig {
             auth_route: binding.auth_route,
             sandbox: "read-only",
             allow_network: false,
-            approval_policy: "untrusted",
+            approval_policy: json!("untrusted"),
+            approvals_reviewer: "user",
             steer_supported: binding.capabilities.steer.supported,
         })
     }
@@ -167,10 +169,18 @@ impl CodexBindingConfig {
         } else {
             "read-only"
         };
-        cfg.approval_policy = match run.workspace_access {
-            crate::agent_runtime::WorkspaceAccess::Write => "on-request",
-            crate::agent_runtime::WorkspaceAccess::ReadOnly
-            | crate::agent_runtime::WorkspaceAccess::FullAccess => "never",
+        (cfg.approval_policy, cfg.approvals_reviewer) = match run.workspace_access {
+            WorkspaceAccess::Write => (json!("on-request"), "user"),
+            WorkspaceAccess::ReadOnly => (json!("never"), "user"),
+            // Send rule reviews to Codex without enabling sandbox escalation,
+            // extra permissions or interactive MCP prompts.
+            WorkspaceAccess::DelegatedReadOnly | WorkspaceAccess::FullAccess => (
+                json!({"granular": {
+                    "rules": true, "sandbox_approval": false, "request_permissions": false,
+                    "mcp_elicitations": false, "skill_approval": false
+                }}),
+                "auto_review",
+            ),
         };
         cfg.allow_network = run.allow_network;
         Ok(cfg)
@@ -1535,6 +1545,7 @@ impl Engine {
             "model": self.cfg.model_id,
             "cwd": self.cwd.to_string_lossy(),
             "approvalPolicy": self.cfg.approval_policy,
+            "approvalsReviewer": self.cfg.approvals_reviewer,
             "sandbox": self.cfg.sandbox,
             "modelProvider": self.cfg.provider_id,
         });
@@ -1658,6 +1669,7 @@ impl Engine {
             ],
             "outputSchema": task_result_output_schema(self.task_kind),
             "approvalPolicy": self.cfg.approval_policy,
+            "approvalsReviewer": self.cfg.approvals_reviewer,
             "sandboxPolicy": self.cfg.sandbox_policy(&self.cwd),
         });
         if let Some(effort) = self.cfg.effort.as_deref() {
@@ -1848,9 +1860,8 @@ impl Engine {
         }
     }
 
-    /// Server→client request: approvals surface as Decision material with
-    /// the EXACT provider request id; anything else is declined with a
-    /// `-32601` response so the server never blocks on us.
+    /// Manual approvals retain the exact provider request id. Delegated runs
+    /// resolve remaining prompts here, without opening a Decision.
     fn handle_server_request(&mut self, value: Value) -> bool {
         let method = value
             .get("method")
@@ -1864,7 +1875,11 @@ impl Engine {
             // app-server output: bound each entry before it is stored or
             // re-emitted (03 §2 caps).
             let wire_id_bytes = wire_id.to_string().len();
-            let (question, item) = if method == "item/fileChange/requestApproval" {
+            let delegated = self.cfg.approvals_reviewer == "auto_review";
+            let (question, item) = if delegated {
+                // No question is shown. Do not retain a patch as reviewed evidence.
+                (String::new(), None)
+            } else if method == "item/fileChange/requestApproval" {
                 (
                     self.file_changes.question(&params),
                     approvals::key(&params, None),
@@ -1883,6 +1898,28 @@ impl Engine {
                         "message": message,
                     },
                 }));
+                return !self.shared.is_terminal();
+            }
+            // Routine commands run under the supplied sandbox without a prompt.
+            // A callback that still reaches us can request an escape. Never turn
+            // that into an unrestricted grant or park a delegated run on a human.
+            if delegated {
+                let decision = map_approval_decision(&method, "decline")
+                    .expect("all configured approval methods support decline");
+                if let Err(error) = self.peer.send(&json!({
+                    "id": wire_id, "result": { "decision": decision }
+                })) {
+                    self.transport_failure(error.to_string());
+                    return false;
+                }
+                if matches!(
+                    method.as_str(),
+                    "item/fileChange/requestApproval" | "applyPatchApproval"
+                ) {
+                    self.emit_activity_line("[files:blocked]");
+                } else {
+                    self.emit_activity_line(&activity::declined_command(&params));
+                }
                 return !self.shared.is_terminal();
             }
             let provider_request_id = wire_id_to_string(&wire_id);
@@ -2003,6 +2040,18 @@ impl Engine {
                 self.emit_activity_delta(delta.to_string());
                 true
             }
+            "item/autoApprovalReview/completed" => {
+                let Some((thread, turn)) = current_thread_and_turn(&self.shared) else {
+                    return true;
+                };
+                if params["threadId"] != thread || params["turnId"] != turn {
+                    return true;
+                }
+                if let Some(line) = activity::review(&params, &self.cwd) {
+                    self.emit_activity_line(&line);
+                }
+                true
+            }
             "item/started" => {
                 if params["item"]["type"] == "fileChange" {
                     self.file_changes.observe(&params, Some(&params["item"]));
@@ -2022,17 +2071,18 @@ impl Engine {
                         "[iyagi: the applied file changes differ from the ones shown for approval]",
                     );
                 }
-                let item = params.get("item").cloned().unwrap_or(Value::Null);
+                let item = &params["item"];
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("?");
                 let item_id = item.get("id").and_then(Value::as_str).unwrap_or("?");
-                if item_type == "agentMessage" && !self.streamed_items.contains(item_id) {
-                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if item_type == "agentMessage" {
+                    if let Some(text) = item["text"]
+                        .as_str()
+                        .filter(|_| !self.streamed_items.contains(item_id))
+                    {
                         self.emit_activity_line(text);
                     }
-                } else if item_type != "agentMessage" {
-                    // Compact lifecycle line only — tool payloads are
-                    // artifact material, not main-IPC bodies (03 §2).
-                    self.emit_activity_line(&format!("[{item_type}] completed"));
+                } else if let Some(line) = activity::completed(item, &self.cwd) {
+                    self.emit_activity_line(&line);
                 }
                 true
             }
@@ -2528,7 +2578,12 @@ mod tests {
 
         run.workspace_access = crate::agent_runtime::WorkspaceAccess::FullAccess;
         let delegated = CodexBindingConfig::from_run(&run).unwrap();
-        assert_eq!(delegated.approval_policy, "never");
+        assert_eq!(delegated.approvals_reviewer, "auto_review");
+        assert_eq!(delegated.approval_policy["granular"]["rules"], true);
+        assert_eq!(
+            delegated.approval_policy["granular"]["sandbox_approval"],
+            false
+        );
         assert_eq!(delegated.sandbox, "workspace-write");
         assert!(!delegated.allow_network);
         run.workspace = None;

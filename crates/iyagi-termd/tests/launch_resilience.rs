@@ -283,7 +283,7 @@ fn a_journal_budget_held_by_pinned_sessions_still_opens_a_shell() {
     db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&first])
         .unwrap();
     // 남은 틈(< 한 세그먼트)도 다른 고정 저널의 몫으로 채운다.
-    let (second, _) = flood("2000000", "4");
+    let (second, _) = flood("2220000", "4");
     db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&second])
         .unwrap();
     let held = journal_run_bytes(&journals, &first) + journal_run_bytes(&journals, &second);

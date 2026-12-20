@@ -29,6 +29,7 @@ import { PendingMessages } from "./PendingMessages";
 import { RoleInstructions } from "./RoleInstructions";
 import { TeamList } from "./TeamList";
 import { OrchestrationBoard } from "./OrchestrationBoard";
+import type { FlowResultTarget } from "./flowEvidence";
 import { RunDetail } from "./RunDetail";
 import {
   DecisionPanel,
@@ -247,11 +248,26 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const autoSelectTask = useMissionUiStore((s) => s.autoSelectTask);
   const openTaskDetail = useMissionUiStore((s) => s.openTaskDetail);
   const chooseRightPane = useMissionUiStore((s) => s.chooseRightPane);
+  const [resultTarget, setResultTarget] = useState<FlowResultTarget>();
+  const rightPane: RightPane = ui?.rightPane ?? (mission ? defaultRightPane(mission.phase, mission.state) : "detail");
+  useEffect(() => {
+    if (!resultTarget || rightPane === "result") return;
+    if (rightPane === "board") {
+      const flow = containerRef.current?.querySelector(".mission-flow");
+      const link = flow && typeof resultTarget !== "string" && resultTarget.candidateId === mission?.candidate_id
+        ? [...flow.querySelectorAll<HTMLButtonElement>("[data-flow-link]")].find(b => b.dataset.flowLink === resultTarget.anchor)
+        : null;
+      const fallback = flow?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
+        ?? flow?.querySelector<HTMLButtonElement>('[aria-current="step"]');
+      (link ?? fallback)?.focus();
+    }
+    setResultTarget(undefined);
+  }, [rightPane, resultTarget, mission?.candidate_id]);
   const observePhase = useMissionUiStore((s) => s.observePhase);
   const closeSheetInUi = useMissionUiStore((s) => s.closeSheet);
   const effectiveUi = useMemo(() => ({ ...defaultMissionUi(), ...ui }), [ui]);
 
-  // 인수 대기로 "바뀌는 순간" 한 번 결과 화면으로(좁은 폭은 결과 탭으로).
+  // 팀 관제에서는 확정 대기에 도착해도 현재 화면을 유지한다.
   const phase = mission?.phase ?? null;
   useEffect(() => {
     if (phase !== null) observePhase(missionId, phase);
@@ -261,6 +277,13 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const autoTaskId = useMissionStore((s) => selectAutoSelectTaskId(s, missionId));
   const hasTasks = useMissionStore((s) => selectTaskList(s, missionId).length > 0);
   const selectedTaskId = effectiveUi.selectedTaskId;
+  const boardOrigin = effectiveUi.boardOrigin;
+  const fromBoard = rightPane === "detail" && boardOrigin?.taskId === selectedTaskId && effectiveUi.sheetOpen;
+  useEffect(() => {
+    // 관제에 복귀할 때 처음 마운트되는 카드 또는 역할 흐름에서 한 번만 사용한다.
+    if (boardOrigin && !fromBoard) patchUi(missionId, { boardOrigin: undefined });
+  }, [boardOrigin, fromBoard, missionId, patchUi]);
+  const backToBoard = () => patchUi(missionId, { rightPane: "board", sheetOpen: false });
   useEffect(() => {
     if (autoTaskId !== null && selectedTaskId === null) autoSelectTask(missionId, autoTaskId);
   }, [autoTaskId, selectedTaskId, missionId, autoSelectTask]);
@@ -269,20 +292,20 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   useEffect(() => {
     const changed = previousSheetOpen.current !== effectiveUi.sheetOpen;
     previousSheetOpen.current = effectiveUi.sheetOpen;
-    if (mode !== "narrow" || !changed) return;
+    if (mode !== "narrow" || !changed || rightPane !== "detail") return;
     if (effectiveUi.sheetOpen) {
       containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
     } else if (selectedTaskId !== null) {
       containerRef.current?.querySelector<HTMLElement>(`[data-task-id="${selectedTaskId}"]`)?.focus();
     }
-  }, [mode, effectiveUi.sheetOpen, selectedTaskId]);
+  }, [mode, effectiveUi.sheetOpen, selectedTaskId, rightPane]);
 
   const [composerJump, setComposerJump] = useState<{ taskId: string | null } | null>(null);
-  const openBoardTask = useCallback((taskId: string, instruct: boolean) => {
-    selectTeamTask(taskId);
+  const openBoardTask = useCallback((taskId: string, instruct: boolean, crewRole?: string) => {
+    selectTaskInUi(missionId, taskId, { from: "board", crewRole });
     if (instruct) setComposerJump({ taskId });
     else containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
-  }, [selectTeamTask]);
+  }, [missionId, selectTaskInUi]);
   useEffect(() => {
     if (!composerJump) return;
     // The input is locked while the receipt is pending. Focus the group so
@@ -414,7 +437,6 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     closeMissionTab(missionId);
   };
 
-  const rightPane: RightPane = effectiveUi.rightPane ?? defaultRightPane(mission.phase, mission.state);
   const paneLabels = {
     board: t("missions.workspace.board"),
     lead: t("missions.workspace.lead"),
@@ -457,6 +479,8 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       {guarded(
         <ResultReview
           mission={mission}
+          initialSection={resultTarget}
+          onBackToBoard={resultTarget && !disconnected ? () => chooseRightPane(missionId, "board") : undefined}
           onRefresh={() => void syncMission(missionId)}
           onOpenTask={onOpenTask}
           onOpenDecision={(decisionId) => setDecisionPanelId(decisionId)}
@@ -532,7 +556,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           {t("missions.workspace.team")}
         </button>
         <button type="button" data-testid="toggle-board" aria-pressed={rightPane === "board"}
-          onClick={() => chooseRightPane(missionId, "board")}>
+          onClick={fromBoard ? backToBoard : () => chooseRightPane(missionId, "board")}>
           {paneLabels.board}
         </button>
         <button type="button" data-testid="toggle-lead" aria-pressed={rightPane === "lead"} onClick={() => {
@@ -580,15 +604,22 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           <main className="mission-workspace-content" data-testid="right-bottom" tabIndex={-1}
             aria-label={rightPane === "detail" ? selectedTaskLive?.title : paneLabels[rightPane]}
             onKeyDown={(event) => {
-              if (mode === "narrow" && rightPane === "detail" && event.key === "Escape" && !event.defaultPrevented) {
+              if (mode === "narrow" && rightPane === "detail" && event.key === "Escape"
+                && !event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
-                closeSheetInUi(missionId);
+                if (fromBoard) backToBoard();
+                else closeSheetInUi(missionId);
               }
             }}>
             {rightPane === "board" ? (
               <OrchestrationBoard key={missionId} mission={mission} decisions={openDecisions} disconnected={disconnected}
                 open={openBoardTask}
+                returnTo={boardOrigin}
                 openDecision={setDecisionPanelId}
+                openResult={target => {
+                  setResultTarget(target);
+                  chooseRightPane(missionId, "result");
+                }}
                 openLead={onRequestChanges}
                 openTab={task => useWorkbenchStore.getState().openAgentViewTab(missionId, task.id, task.title)}
               />
@@ -605,7 +636,9 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
             ) : rightPane === "result" ? resultReview() : (
               <>
                 <div className="mission-workspace-toolbar">
-                  {mode === "narrow" ? (
+                  {fromBoard ? (
+                    <button type="button" className="mission-board-back" onClick={backToBoard}>← {t("missions.flow.back")}</button>
+                  ) : mode === "narrow" ? (
                     <button type="button" onClick={() => closeSheetInUi(missionId)}>{t("missions.workspace.back")}</button>
                   ) : null}
                   <span className="muted">{t("missions.workspace.record")}</span>

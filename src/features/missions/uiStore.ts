@@ -15,6 +15,7 @@ import type { Phase } from "../../generated/Phase";
 
 export type TeamFilter = "all" | "running" | "awaiting" | "waiting" | "done";
 export type BoardFilter = "all" | "missions.board.hideCompleted" | TaskStatusDisplay["labelKey"];
+export type BoardJumpSource = { kind: "card"; taskId: string } | { kind: "flow"; anchor: string };
 export type DetailTab = "activity" | "exec" | "changes" | "verification";
 /** <760px 단일 영역 탐색(05 §7): 현재 보여 주는 영역. */
 export type NarrowView = "lead" | "team" | "result";
@@ -60,7 +61,17 @@ export interface MissionUiState {
   search: string;
   boardFilter: BoardFilter;
   boardQuery: string;
+  /** 팀 관제에서 실행 상세로 진입한 경우에만 복귀 위치를 기억한다. */
+  boardOrigin?: { taskId: string; crewRole?: string };
+  /** 필터 밖의 작업을 잠시 열어도 저장된 검색 조건은 유지한다. */
+  boardJump?: {
+    taskId: string;
+    showAll: boolean;
+    source?: BoardJumpSource;
+  };
   boardCompact: boolean;
+  /** current는 현재 단계를 따라가고, 단계 이름은 사용자가 펼쳐 둔 기록을 유지한다. */
+  boardStage?: "current" | Exclude<Phase, "done">;
   /** Lead pane 비율(0.45..0.7, 기본 0.6 — 05 §1/§7). */
   leadWidthRatio: number;
   /** 오른쪽 목록:상세 높이 비율(기본 0.4 — 05 §7). */
@@ -72,8 +83,8 @@ export interface MissionUiState {
   /**
    * 사용자가 직접 고른 오른쪽 아래 영역(실행 상세 / 결과 검토). null이면 고른 적이
    * 없다 — 화면은 단계 기본값(인수 대기·완료면 결과, 아니면 상세)을 쓴다.
-   * 인수 대기로 바뀌는 순간 한 번 null로 되돌려 결과 화면을 보이고, 그 뒤 사용자가
-   * 다른 곳을 고르면 그 선택을 존중한다(05 §9).
+   * 인수 대기로 바뀌는 순간 한 번 결과 화면을 보인다(05 §9). 팀 관제에서는
+   * 보던 기록과 실행 제어를 유지하고 관제 안에서 확정 조건을 보여 준다.
    */
   rightPane: RightPane | null;
   /** 이 화면이 마지막으로 관찰한 phase — 인수 대기로 "바뀌는 순간"을 한 번만 잡는다. */
@@ -108,7 +119,7 @@ export interface MissionUiStoreState {
   getUi(missionId: string): MissionUiState;
   patchUi(missionId: string, patch: Partial<MissionUiState>): void;
   /** 사용자의 task 선택(같은 행 재클릭은 유지 — 목록 흔들기 없음). */
-  selectTask(missionId: string, taskId: string | null): void;
+  selectTask(missionId: string, taskId: string | null, origin?: { from: "board"; crewRole?: string }): void;
   /**
    * 자동 선택 — 선택이 비어 있을 때만 채운다. side sheet는 열지 않는다(중간 폭에서
    * 사용자가 고르기 전에는 상세가 목록을 가리지 않는다 — 05 §7).
@@ -118,7 +129,7 @@ export interface MissionUiStoreState {
   openTaskDetail(missionId: string, taskId: string): void;
   /** 사용자가 오른쪽 아래 영역을 직접 고른다. */
   chooseRightPane(missionId: string, pane: RightPane): void;
-  /** phase 관찰 — 인수 대기로 바뀌는 순간 결과 화면(좁은 폭은 결과 탭)으로 한 번 전환한다. */
+  /** 확정 대기로 바뀌면 팀 관제와 관제에서 연 실행 상세는 유지하고 그 외에는 결과 화면으로 전환한다. */
   observePhase(missionId: string, phase: Phase): void;
   closeSheet(missionId: string): void;
 }
@@ -206,7 +217,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
       return { perMission: { ...s.perMission, [missionId]: next } };
     }),
 
-  selectTask: (missionId, taskId) => {
+  selectTask: (missionId, taskId, origin) => {
     const current = get().getUi(missionId);
     // 이미 같은 task가 선택돼 있으면 상태를 그대로 둔다(불필요한 리렌더·
     // 스크럽 방지). 다른 작업을 고르면 실행 기록부터 보여 준다.
@@ -221,6 +232,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
         [missionId]: {
           ...current,
           selectedTaskId: taskId,
+          boardOrigin: taskId && origin ? { taskId, crewRole: origin.crewRole } : undefined,
           selectedRunId: null,
           rightPane: "detail",
           detailTab: "activity",
@@ -251,6 +263,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
         [missionId]: {
           ...current,
           selectedTaskId: taskId,
+          boardOrigin: undefined,
           selectedRunId: current.selectedTaskId === taskId ? current.selectedRunId : null,
           selectedByUser: true,
           sheetOpen: true,
@@ -265,14 +278,18 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   chooseRightPane: (missionId, pane) => {
     const current = get().getUi(missionId);
     if (current.rightPane === pane) return;
-    set({ perMission: { ...get().perMission, [missionId]: { ...current, rightPane: pane } } });
+    get().patchUi(missionId, {
+      rightPane: pane,
+      boardOrigin: pane === "board" ? current.boardOrigin : undefined,
+    });
   },
 
   observePhase: (missionId, phase) => {
     const current = get().getUi(missionId);
     if (current.observedPhase === phase) return;
     const next: MissionUiState = { ...current, observedPhase: phase };
-    if (phase === "awaiting_acceptance") {
+    const inBoardDetail = current.rightPane === "detail" && current.sheetOpen && current.boardOrigin?.taskId === current.selectedTaskId;
+    if (phase === "awaiting_acceptance" && current.rightPane !== "board" && !inBoardDetail) {
       // 바뀌는 순간 한 번만: 사용자 선택을 비워 결과를 보이고, 좁은 폭은 결과 탭으로.
       next.rightPane = null;
       next.narrowView = "result";
@@ -283,9 +300,17 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   closeSheet: (missionId) => {
     const current = get().perMission[missionId];
     if (!current || !current.sheetOpen) return;
-    set({ perMission: { ...get().perMission, [missionId]: { ...current, sheetOpen: false } } });
+    get().patchUi(missionId, { sheetOpen: false, boardOrigin: undefined });
   },
 }));
+
+// 확정 대기 중인 작업도 외부에서 팀 관제를 명시적으로 열면 결과 탭으로 전환하지 않는다.
+export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false } = {}) {
+  useMissionUiStore.getState().patchUi(mission.id, {
+    rightPane: "board", sheetOpen: false, boardOrigin: undefined, boardJump: undefined, observedPhase: mission.phase,
+    ...(expandCurrentStage ? { boardStage: "current" as const } : {}),
+  });
+}
 
 /** 시험 전용 초기화. */
 export function resetMissionUiStoreForTests(): void {

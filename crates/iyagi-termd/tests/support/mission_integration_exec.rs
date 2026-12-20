@@ -142,7 +142,7 @@ fn full_access_delegates_conflicts_and_still_waits_for_final_acceptance() {
         .actor(Arc::new(move |run| {
             let expected = match run.task_kind {
                 Some(TaskKind::Implement | TaskKind::Integrate) => WorkspaceAccess::FullAccess,
-                _ => WorkspaceAccess::ReadOnly,
+                _ => WorkspaceAccess::DelegatedReadOnly,
             };
             assert_eq!(run.workspace_access, expected);
             factory(run)

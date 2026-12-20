@@ -1,5 +1,6 @@
 import { act } from "react";
 import { expect, it, vi } from "vitest";
+import { missionListReturn, openFleetOffice, openMissionFleet } from "../../features/missions/entryPoints";
 import { applyConnection, useMissionConnectionStore } from "../../features/missions/missionConnection";
 import { officeAssignment } from "../../features/missions/officeAssignment";
 import { startMissionSync, useMissionStore } from "../../features/missions/store";
@@ -309,6 +310,48 @@ it("tracks success, unresolved decisions, dependencies and the active seat witho
     click(ui.container.querySelector(`.office-camera [aria-label="${t("missions.office.in")}"]`));
     expect(ui.container.querySelector(".office-camera")?.textContent).toContain("120%");
     expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it("3D 공간에서 입장한 작업은 좌석이 없어도 팀 관제로 이어지고 복귀할 방과 검색 조건을 유지한다", async () => {
+  resetAllMissionState();
+  const previous = useWorkbenchStore.getState();
+  const mission = fakeMission({ title: "Release", phase: "awaiting_acceptance" });
+  useWorkbenchStore.setState({ missionProtocol: 1 });
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+  vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, next_cursor: null, expires_at: mission.created_at,
+    revision: mission.revision, at_seq: "5", snapshot_id: "office-board",
+    entities: [{ kind: "mission", value: mission }],
+  });
+  const stop = startMissionSync(client);
+  const scope = {
+    query: "Release", filter: "attention", fleetPage: 0,
+    fleetView: { view: "spaces", manage: false, moreFilters: false, pinnedOnly: false },
+    dashboardPosition: { spaces: { side: -1, limit: 48, cursor: mission.id } },
+  } as const;
+  openFleetOffice(mission.id, scope);
+  const ui = renderUi(<AiOffice initialMission={mission.id} terminals={[]} />);
+  try {
+    await flushAsync(3);
+    expect(ui.container.querySelector(".office-tools")?.textContent).toContain(t("missions.fleet.backToSpaces"));
+    expect(ui.container.querySelector(".office-brief > strong")?.textContent).toBe(t("missions.phase.awaitingAcceptance"));
+    click(ui.container.querySelector(".office-open-board"));
+    await flushAsync(2);
+    expect(useWorkbenchStore.getState().modal).toBeNull();
+    expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
+      rightPane: "board", observedPhase: mission.phase, boardStage: "current", sheetOpen: false,
+    });
+    ui.rerender(<div />);
+    openMissionFleet();
+    expect(missionListReturn(useWorkbenchStore.getState())).toMatchObject({ ...scope, inspectedId: mission.id });
   } finally {
     ui.unmount();
     stop();

@@ -56,6 +56,7 @@ struct RunState {
     interrupted: bool,
     approvals: HashSet<String>,
     seen_approvals: HashSet<String>,
+    delegated_tools: Option<Vec<&'static str>>,
     // Complete snapshots keyed by assistant id prevent repeated SSE updates
     // from charging the same tokens/cost again.
     messages: HashMap<String, Value>,
@@ -90,6 +91,7 @@ impl OpencodeAdapter {
                 "OpenCode launch binding does not match the adapter",
             ));
         }
+        let tools = allowed_tools(start);
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             // A transport owns one server/session/run, even after an uncertain
@@ -104,6 +106,7 @@ impl OpencodeAdapter {
                 start.run_id.clone(),
                 RunState {
                     task_kind: start.task_kind,
+                    delegated_tools: start.workspace_access.delegated().then(|| tools.clone()),
                     token: start.fencing_token,
                     user_message_id: format!("msg_{}", Id::generate().as_str().replace('-', "")),
                     ..Default::default()
@@ -113,7 +116,7 @@ impl OpencodeAdapter {
         let body = json!({
             "model": {"providerID": self.binding.provider_id, "id": self.binding.model_id},
             "title": format!("iyagi run {}", start.run_id),
-            "permission": permissions(start),
+            "permission": permissions(&tools),
         });
         let session = self.transport.post("/session", &body).map_err(|_| {
             self.disconnect(&start.run_id, start.fencing_token, &mut emit);
@@ -382,6 +385,10 @@ impl OpencodeAdapter {
                         return true;
                     }
                     let fresh = run.seen_approvals.insert(id.to_owned());
+                    // Use precisely the session's tool grants, never a provider
+                    // suggestion to remember broader permissions.
+                    let tool = props["permission"].as_str().unwrap_or("");
+                    let delegated = run.delegated_tools.as_ref().map(|tools| tools.contains(&tool));
                     if fresh {
                         run.approvals.insert(id.to_owned());
                     }
@@ -399,6 +406,30 @@ impl OpencodeAdapter {
                                 &mut emit,
                             );
                             terminal = true;
+                        } else if let Some(allowed) = delegated {
+                            let answer = if allowed { "once" } else { "reject" };
+                            if !matches!(
+                                self.answer(run_id, id, answer),
+                                DeliveryReceipt::Delivered { .. }
+                            ) {
+                                self.disconnect(run_id, token, &mut emit);
+                                terminal = true;
+                                return false;
+                            }
+                            let status = if allowed { "approved" } else { "declined" };
+                            let body = if allowed || matches!(
+                                tool, "edit" | "webfetch" | "websearch" | "bash" | "external_directory" | "task"
+                            ) {
+                                format!("[review:{status}] OpenCode · {tool}")
+                            } else {
+                                format!("[review:{status}] OpenCode")
+                            };
+                            emit(AdapterEvent::Activity {
+                                run_id: run_id.clone(),
+                                fencing_token: token,
+                                chunk: super::codex::activity_line(&body, at_line_start),
+                            });
+                            at_line_start = true;
                         } else {
                             emit(AdapterEvent::ApprovalRequested {
                                 run_id: run_id.clone(),
@@ -855,21 +886,24 @@ fn usage_snapshot(info: &Value) -> Value {
     })
 }
 
-fn permissions(start: &RunStart) -> Vec<Value> {
-    let rule = |permission: &str, action: &str| json!({"permission":permission,"pattern":"*","action":action});
-    let mut rules = vec![rule("*", "deny")];
-    for tool in ["read", "glob", "grep"] {
-        rules.push(rule(tool, "allow"));
-    }
+fn allowed_tools(start: &RunStart) -> Vec<&'static str> {
+    let mut tools = vec!["read", "glob", "grep"];
     // No arbitrary shell or delegated agents: native permission rules do
     // not provide an OS sandbox for them. Verification belongs to the daemon.
     if start.workspace_access.writable() {
-        rules.push(rule("edit", "allow"));
+        tools.push("edit");
     }
     if start.allow_network {
-        for tool in ["webfetch", "websearch"] {
-            rules.push(rule(tool, "allow"));
-        }
+        tools.extend(["webfetch", "websearch"]);
+    }
+    tools
+}
+
+fn permissions(tools: &[&str]) -> Vec<Value> {
+    let rule = |permission: &str, action: &str| json!({"permission":permission,"pattern":"*","action":action});
+    let mut rules = vec![rule("*", "deny")];
+    for tool in tools {
+        rules.push(rule(tool, "allow"));
     }
     rules.push(rule("external_directory", "deny"));
     rules

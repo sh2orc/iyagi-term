@@ -59,6 +59,11 @@ export function openFleetOffice(missionId: string, scope: Pick<ListReturn,
   store.openModal(modal);
 }
 
+// 상단에서 직접 연 오피스는 뒤에 있는 탭의 목록 기록을 물려받지 않는다.
+export function fleetOfficeReturn(store: WorkbenchState) {
+  return store.modal?.kind === "ai-office" ? listReturns.get(store.modal) : undefined;
+}
+
 function showFleet(filter?: "failed"): void {
   const store = useWorkbenchStore.getState();
   const modal = { kind: "mission-list" } as const;
@@ -88,6 +93,11 @@ function tabListReturn(store: WorkbenchState) {
 
 export function missionListReturn(store: WorkbenchState) {
   return (store.modal && listReturns.get(store.modal)) || tabListReturn(store);
+}
+
+export function fleetReturnsToSpaces(store: WorkbenchState) {
+  const view = missionListReturn(store)?.fleetView;
+  return view?.view === "spaces" && !view.manage;
 }
 
 export function restoreMissionList(previous: WorkbenchState, position: number): void {

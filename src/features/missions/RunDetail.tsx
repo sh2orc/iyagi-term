@@ -13,7 +13,7 @@
  * - mutation은 mutateWithResync, 오류는 MissionErrorNotice. 낭독 영역 없음.
  */
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { cyclePanelTab } from "../../app/dialogFocus";
@@ -24,6 +24,7 @@ import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import type { Verification } from "../../generated/Verification";
 import { useI18n } from "./resultI18n";
+import { activityFilters, activityWindow, activityWithContext, type ActivityFilter } from "./activityDisplay";
 import { RunResult } from "./RunResult";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { CLI_KIND_LABELS } from "../profiles/types";
@@ -462,12 +463,44 @@ function BlockedReason({ task, run }: { task: Task; run: Run | null }): JSX.Elem
 // ---------------------------------------------------------------- 활동 탭
 
 const emptyOutput = { text: "", truncated: false };
-const initialActivity = { latest: emptyOutput, visible: emptyOutput, following: true };
+const initialActivity = { latest: emptyOutput, visible: emptyOutput, following: true, issue: null as { index: number } | null };
 
 function ActivityTab(props: { active: boolean; missionId: string; runId: string | null; onRetry: () => void }): JSX.Element | null {
   const { t } = useI18n();
   const [activity, setActivity] = useState(initialActivity);
   const { visible, following } = activity;
+  const logId = useId();
+  const [selected, setSelected] = useState<ActivityFilter | null>(null);
+  const filter = selected ?? "all";
+  const [showContext, setShowContext] = useState(false);
+  const expanded = filter !== "all" && showContext;
+  const view = expanded ? filter + ":context" : filter;
+  const { rows, hasEvents } = useMemo(() => activityWindow(visible.text, t), [visible.text, t]);
+  // 앞뒤 기록으로만 표시된 문제는 현재 필터의 탐색 대상에 포함하지 않는다.
+  const issues = useMemo(() => filter === "all" || filter === "problems"
+    ? rows.problems : rows[filter].filter(line => line.problem), [rows, filter]);
+  const currentIssue = activity.issue && issues[activity.issue.index];
+  // 읽던 화면이 유지되는 동안에만 최신 표시 범위의 문제를 따로 집계한다.
+  const held = visible !== activity.latest;
+  const latestProblems = useMemo(() => held ? activityWindow(activity.latest.text, t).rows.problems.length : 0,
+    [held, activity.latest, t]);
+  const display = useMemo(() => {
+    const matches = rows[filter];
+    if (!matches.length) return t("missions.activity.empty", { filter: t("missions.activity.filter." + filter) });
+    const lines = expanded ? activityWithContext(rows.all, matches, t) : matches;
+    if (!hasEvents) return lines.map(line => line.text).join("\n");
+    return lines.map((line, index) => {
+      const { text, label, problem, context } = line;
+      const newline = index ? "\n" : "";
+      if (!label && !context) return newline + text;
+      return <Fragment key={index}>{newline}
+        <span className={context ? "mission-activity-context" : undefined} data-current-issue={line === currentIssue || undefined}>
+          {label && <strong data-activity-match={(filter !== "all" && !context) || undefined}
+            className={problem ? "is-problem" : undefined}>{label}</strong>}{text}
+        </span>
+      </Fragment>;
+    });
+  }, [rows, hasEvents, filter, expanded, currentIssue, t]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<"missions.detail.activityError" | "missions.detail.activityOffsetError" | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -475,7 +508,10 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
   const reconnects = useMissionConnectionStore((s) => s.reconnects);
   const [complete, setComplete] = useState(false);
   const logRef = useRef<HTMLPreElement | null>(null);
-  const readingTop = useRef(0);
+  const latestButton = useRef<HTMLButtonElement | null>(null);
+  const focusedAction = useRef<HTMLElement | null>(null);
+  const readingTop = useRef<Record<string, number>>({});
+  const contextAnchor = useRef<{ index: number; top: number } | null>(null);
 
   useEffect(() => {
     // A reconnect resumes the same run from its committed offset, even after a failed read.
@@ -521,7 +557,7 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
             gap = BigInt(page.next_offset) > BigInt(offset) + BigInt(page.body_ref?.bytes ?? "0");
           } catch { /* Invalid offsets remain the daemon's error to report. */ }
           if (restart) {
-            readingTop.current = 0;
+            readingTop.current = {};
             setActivity(initialActivity);
           }
           if (text || gap) setActivity((current) => {
@@ -547,8 +583,8 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
               cut = boundary + 1;
             }
             const latest = { text: output.slice(cut), truncated: previous.truncated || gap || cut > 0 };
-            // 앞줄이 잘리면 같은 scrollTop에서도 읽던 내용이 밀린다. 그때만 한 화면을 따로 보관한다.
-            const hold = !current.following && (cut > 0 || current.visible !== previous);
+            // 문제를 탐색하거나 앞줄이 잘리면 읽던 화면을 보관하고 새 기록은 별도로 받는다.
+            const hold = !current.following && (current.issue !== null || cut > 0 || current.visible !== previous);
             return { ...current, latest, visible: hold ? current.visible : latest };
           });
           const advanced = page.next_offset !== offset;
@@ -581,29 +617,88 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
     return stopPolling;
   }, [props.active, props.missionId, props.runId, refreshKey, reconnects, complete]);
 
+  // 앞뒤 기록을 펼치거나 접어도 읽던 첫 일치 항목을 같은 높이에 둔다.
+  const toggleContext = () => {
+    if (!rows[filter].length) return;
+    const log = logRef.current;
+    if (log && !following) {
+      const { top, bottom } = log.getBoundingClientRect();
+      const matches = log.querySelectorAll<HTMLElement>("[data-activity-match]");
+      for (let index = 0; index < matches.length; index++) {
+        const rect = matches[index].getBoundingClientRect();
+        if (rect.top >= bottom) break;
+        if (rect.bottom <= top) continue;
+        contextAnchor.current = { index, top: rect.top - top };
+        break;
+      }
+    }
+    setShowContext(value => !value);
+  };
+
   // 다른 상세 탭에서 돌아올 때도 읽던 위치 또는 최신 출력을 복원한다.
   useLayoutEffect(() => {
     const log = logRef.current;
-    if (props.active && log) log.scrollTop = following ? log.scrollHeight : readingTop.current;
-  }, [props.active, visible, following]);
+    const anchor = contextAnchor.current;
+    contextAnchor.current = null;
+    if (!props.active || !log) return;
+    if (activity.issue) {
+      const label = log.querySelector<HTMLElement>("[data-current-issue] strong");
+      if (label) {
+        log.scrollTop += label.getBoundingClientRect().top - log.getBoundingClientRect().top - log.clientHeight / 3;
+        readingTop.current[view] = log.scrollTop;
+        return;
+      }
+    }
+    if (!following && anchor) {
+      const match = log.querySelectorAll<HTMLElement>("[data-activity-match]")[anchor.index];
+      if (match) {
+        log.scrollTop += match.getBoundingClientRect().top - log.getBoundingClientRect().top - anchor.top;
+        readingTop.current[view] = log.scrollTop;
+        return;
+      }
+    }
+    log.scrollTop = following ? log.scrollHeight : (readingTop.current[view] ?? 0);
+  }, [props.active, visible, following, view, activity.issue]);
+
+  // 표시 범위나 자동 추적 상태가 바뀌어 사라진 버튼의 초점만 복원한다.
+  useLayoutEffect(() => {
+    if (!focusedAction.current || focusedAction.current.isConnected) return;
+    focusedAction.current = null;
+    if (document.activeElement === document.body) {
+      (latestButton.current ?? logRef.current)?.focus({ preventScroll: true });
+    }
+  }, [props.active, following, latestProblems, filter, issues.length, hasEvents]);
 
   const setFollowing = (follow: boolean) => {
+    if (follow) readingTop.current = {};
     setActivity(current => ({
-      ...current, following: follow, visible: follow ? current.latest : current.visible,
+      ...current, following: follow, visible: follow ? current.latest : current.visible, issue: null,
     }));
   };
 
   const onScroll = () => {
     const log = logRef.current;
     if (!log) return;
-    readingTop.current = log.scrollTop;
+    // 필터 전환이나 문제 탐색으로 프로그램이 스크롤한 경우 자동 추적을 다시 켜지 않는다.
+    if (!following && (log.scrollHeight <= log.clientHeight || log.scrollTop === readingTop.current[view])) return;
+    readingTop.current[view] = log.scrollTop;
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
     if (atBottom !== following) setFollowing(atBottom);
   };
 
-  const jumpToLatest = () => {
+  const jumpToLatest = (target: ActivityFilter) => {
+    if (target !== filter) setSelected(target);
     setFollowing(true);
     logRef.current?.focus({ preventScroll: true });
+  };
+
+  const moveIssue = (step: -1 | 1) => {
+    if (!issues.length) return;
+    setActivity(current => {
+      const from = current.issue?.index ?? (step === 1 ? -1 : 0);
+      const index = (from + step + issues.length) % issues.length;
+      return { ...current, following: false, issue: { index } };
+    });
   };
 
   if (!props.active) return null;
@@ -635,19 +730,72 @@ function ActivityTab(props: { active: boolean; missionId: string; runId: string 
       </p>
     </>
   );
+  const problemAction = latestProblems > 0 ? t("missions.detail.activityLatestProblems", { count: latestProblems }) : null;
   return (
-    <div className="mission-activity">
+    <div className="mission-activity" onKeyDown={event => {
+      if (!issues.length || event.key !== "F8" || event.defaultPrevented || event.ctrlKey || event.altKey ||
+        event.metaKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      event.preventDefault();
+      if (!event.repeat) moveIssue(event.shiftKey ? -1 : 1);
+    }}>
       {truncatedNotice}
-      <pre ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}
-        role="log" aria-label={t("missions.detail.tab.activity")}
+      {(hasEvents || selected !== null) && (
+        <div className="mission-activity-filters" role="group" aria-label={t("missions.activity.filters")}
+          onFocus={event => { focusedAction.current = event.target; }}
+          onBlur={event => { if (event.relatedTarget) focusedAction.current = null; }}>
+          {activityFilters.map(key => (
+            <button key={key} type="button" data-activity-filter={key} aria-pressed={filter === key}
+              aria-controls={logId} onClick={() => {
+                if (key !== filter && activity.issue) setActivity(current => ({ ...current, issue: null }));
+                setSelected(key);
+              }}>
+              {t("missions.activity.filter." + key)}
+              {key !== "all" && <span className={key === "problems" && rows[key].length ? "is-problem" : undefined}> {rows[key].length}</span>}
+            </button>
+          ))}
+          {issues.length > 0 && <span className="mission-activity-issues">
+            <button type="button" aria-controls={logId} aria-keyshortcuts="Shift+F8"
+              aria-label={t("missions.activity.previousIssue")} title={t("missions.activity.previousIssue") + " (Shift+F8)"}
+              onClick={() => moveIssue(-1)}>↑</button>
+            <span role="status" aria-atomic="true">
+              {activity.issue && currentIssue ? <>
+                {activity.issue.index + 1}/{issues.length}
+                <span className="mission-sr-only"> {currentIssue.label}{currentIssue.text}</span>
+              </> : t("missions.activity.filter.problems")}
+            </span>
+            <button type="button" aria-controls={logId} aria-keyshortcuts="F8"
+              aria-label={t("missions.activity.nextIssue")} title={t("missions.activity.nextIssue") + " (F8)"}
+              onClick={() => moveIssue(1)}>↓</button>
+          </span>}
+          {filter !== "all" && <button type="button" data-activity-context aria-pressed={showContext}
+            aria-disabled={!rows[filter].length} aria-controls={logId} onClick={toggleContext}>
+            {t("missions.activity.context")}
+          </button>}
+        </div>
+      )}
+      <pre id={logId} ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}
+        role="log" aria-label={filter === "all" ? t("missions.detail.tab.activity")
+          : t("missions.detail.tab.activity") + " · " + t("missions.activity.filter." + filter)}
         aria-live={following ? "polite" : "off"} aria-atomic="false">
-        {visible.text}
+        {display}
       </pre>
-      {!following ? (
-        <button type="button" className="mission-activity-latest" onClick={jumpToLatest} data-testid="activity-latest">
-          {t(visible === activity.latest ? "missions.detail.activityLatest" : "missions.detail.activityNewOutput")}
-        </button>
-      ) : null}
+      {!following && (
+        <div className="mission-activity-actions"
+          onFocus={event => { focusedAction.current = event.target; }}
+          onBlur={event => { if (event.relatedTarget) focusedAction.current = null; }}>
+          <button type="button" ref={latestButton} aria-controls={logId}
+            onClick={() => jumpToLatest(filter)} data-testid="activity-latest">
+            {filter === "problems" && problemAction ? problemAction
+              : t(held ? "missions.detail.activityNewOutput" : "missions.detail.activityLatest")}
+          </button>
+          {problemAction && filter !== "problems" && (
+            <button type="button" className="is-problem" aria-controls={logId}
+              onClick={() => jumpToLatest("problems")} data-testid="activity-latest-problems">
+              {problemAction}
+            </button>
+          )}
+        </div>
+      )}
       {requestNotice ?? (
         <span className="muted" role="status" data-testid="activity-status">
           {t(complete ? "missions.detail.activityFinished" : "missions.detail.activityUpdating")}

@@ -2,7 +2,7 @@ import { type KeyboardEvent, type Ref, lazy, memo, Suspense, useCallback, useEff
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { missionTitleIds, phaseLabelKey, primaryCliNames, repeatedMissionTitles } from "./labels";
-import { ExecutionCounts, FleetMissionStatus } from "./MissionFleet";
+import { FleetMissionStatus, InspectorExecutionCounts } from "./MissionFleet";
 import type { SpacesDraft, SpacesPosition, SpacesReader } from "./FleetSpaces";
 import { MissionMap, missionMapLayout, type MissionMapView } from "./MissionMap";
 import { useMapSelection } from "./useMapSelection";
@@ -719,18 +719,20 @@ export const MissionDashboard = memo(function MissionDashboard({
         <h3 dir="auto">{selected.title || fallbackTitle}</h3>
         <span className="muted" id={detailId + "-context"} dir="auto">{context(selected)}</span>
       </div>
-      <FleetMissionStatus mission={selected} />
-      <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
       <div className="fleet-inspector-actions">
-        <FleetBatchButton className="primary" {...guardDestination(selected)} onClick={() => onOpen(selected)}>
+        <FleetBatchButton className="primary" aria-describedby={detailId + "-board"} {...guardDestination(selected)} onClick={() => onOpen(selected)}>
           {t("missions.workspace.board")} →
         </FleetBatchButton>
-        <FleetBatchButton {...guardDestination(selected)} onClick={() => onOffice(selected)}>
+        <FleetBatchButton aria-describedby={detailId + "-office"} {...guardDestination(selected)} onClick={() => onOffice(selected)}>
           {t("missions.office.title")}
         </FleetBatchButton>
+        <small id={detailId + "-board"}>{t("missions.fleet.boardHint")}</small>
+        <small id={detailId + "-office"}>{t("missions.fleet.officeHint")}</small>
       </div>
+      <FleetMissionStatus mission={selected} />
+      <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
       <div className="mission-fleet-toolbar"><FleetOutputToggle /></div>
-      <ExecutionCounts key={selected.id + ":" + refreshKey} mission={selected}
+      <InspectorExecutionCounts key={selected.id} mission={selected} refreshKey={refreshKey}
         primaryClis={primaryCliNames(selected, cliByBinding)} showOutput={showOutput} />
     </aside>
   );
@@ -740,9 +742,10 @@ export const MissionDashboard = memo(function MissionDashboard({
     initialBoardDraft={initialDraft?.groups} readBoardDraft={readGroups}
     inspectorOnly={inspectorOnly} saveViewDraft={saveViewDraft} onLeaveCards={() => setCardDraft(readCards.current?.draft() ?? null)}
     onLeaveSpaces={() => { if (readSpaces.current) setSpacesDraft(readSpaces.current.draft()); }}
-    spaces={<Suspense fallback={<span role="status">{t("missions.fleet.loading")}</span>}>
+    spaces={<Suspense fallback={<div role="status" className="fleet-spaces-loading">{t("missions.fleet.loading")}</div>}>
       <FleetSpaces missions={prioritized} pins={pins} cliByBinding={cliByBinding} groupNames={groupNames} selected={selectedId}
-        refreshKey={refreshKey} onOpen={inspect} roomOrder={roomOrder} draft={spacesDraft} readDraft={readSpaces} />
+        refreshKey={refreshKey} onOpen={inspect} onOffice={onOffice} detailId={detailId}
+        roomOrder={roomOrder} draft={spacesDraft} readDraft={readSpaces} />
     </Suspense>}
     cards={<MissionCards missions={prioritized} cliByBinding={cliByBinding} selected={selectedId} groupNames={groupNames}
       draft={cardDraft} readDraft={readCards} cancelCardStep={cancelCardStep} onSelectionModeChange={onSelectionModeChange}

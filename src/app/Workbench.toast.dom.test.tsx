@@ -58,7 +58,15 @@ it("배치 편집에서 토스트에 초점을 두고 Escape를 누르면 안내
     act(() => useWorkbenchStore.getState().setToast("배치 저장 완료"));
     const dismiss = host.querySelector<HTMLButtonElement>('.toast[role="status"][aria-live="polite"] button')!;
     expect(dismiss.getAttribute("aria-label")).toBe(`배치 저장 완료 — ${t("app.toast.dismiss")}`);
-    dismiss.focus();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    act(() => dismiss.click());
+    expect(writeText).toHaveBeenCalledWith("배치 저장 완료");
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+    Reflect.deleteProperty(navigator, "clipboard");
+    act(() => useWorkbenchStore.getState().setToast("배치 저장 완료"));
+    origin.focus();
+    host.querySelector<HTMLButtonElement>(".toast .toast-dismiss")!.focus();
     escape();
     expect(useWorkbenchStore.getState().page).toBe("layout");
     expect(useWorkbenchStore.getState().toast).toBeNull();

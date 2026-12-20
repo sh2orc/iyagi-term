@@ -450,6 +450,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "approval-interrupted":
     case "multiline-unprotected":
     case "submit-timeout":
+    case "invalid-control-character":
+    case "prompt-changed":
     case "fields-applied":
     case "fields-undone":
     case "approved":

@@ -5,7 +5,7 @@ import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
-import { blockedReasonLabel, phaseLabelKey, roleLabel, runtimeNames, type TaskStatusDisplay } from "./labels";
+import { blockedReasonLabel, roleLabel, runtimeNames, type TaskStatusDisplay } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
 import { officeAssignment, officeExecution, type OfficeBinding } from "./officeAssignment";
 import { lanes, type Lane } from "./orchestrationLanes";
@@ -36,39 +36,49 @@ type CrewActions = {
   decisions: readonly Decision[];
   disconnected: boolean;
   successors: ReadonlyMap<string, { tasks: Task[] }>;
-  open: (id: string, instruct: boolean) => void;
+  open: (id: string, instruct: boolean, crewRole?: string) => void;
   openDecision: (id: string) => void;
   manage?: (id: string, trigger: HTMLButtonElement) => void;
 };
 
-export function MissionCrew({ mission, work, decisions, done, focusTask, openDecision, open, manage, disconnected, successors }: CrewActions & {
+// Keep the workflow and the team stations on the same live status, even while card filters are active.
+export function useCrewWork(state: Mission["state"], work: CrewTask[]) {
+  const running = useMemo(() => work.filter(item => item.task.state === "running"), [work]);
+  const runs = useMissionStore(useShallow(store => running.map(item => selectPrimaryRun(store, item.task))));
+  return useMemo(() => {
+    if (!running.length) return work;
+    let runIndex = 0;
+    return work.map((source): CrewTask => {
+      const { task } = source;
+      if (task.state !== "running") return source;
+      const execution = officeExecution(state, task, officeAssignment(task, runs[runIndex++]).run);
+      return execution ? { ...source, status: execution.labelKey,
+        lane: source.decision ? "attention" : execution.lane } : source;
+    });
+  }, [state, running, runs, work]);
+}
+
+export function MissionCrew({ mission, work, decisions, done, focusTask, openDecision, open, manage, disconnected, successors, returnTo }: CrewActions & {
   work: CrewTask[];
   done: number;
   focusTask: (id: string) => void;
+  returnTo?: { taskId: string; role: string };
 }) {
   const { t } = useI18n();
   const prefix = useId() + "-crew-";
-  const [selectedId, select] = useState<string | null>(null);
+  const [selectedId, select] = useState<string | null>(returnTo?.taskId ?? null);
   const compact = useMissionUiStore(state => state.getUi(mission.id).boardCompact);
   const heading = useRef<HTMLHeadingElement>(null);
   const grid = useRef<HTMLDivElement>(null);
-  const origin = useRef<string | null>(null);
-  const running = useMemo(() => work.filter(item => item.task.state === "running"), [work]);
-  const runs = useMissionStore(useShallow(state => running.map(item => selectPrimaryRun(state, item.task))));
+  const origin = useRef<string | null>(returnTo?.role ?? null);
   const { stations, byId } = useMemo(() => {
     const byId = new Map<string, CrewTask>();
-    // A run can be waiting for input or have lost contact while the task still reports "running".
-    let runIndex = 0;
     const byRole = new Map<Task["role"], Station>();
     for (const entry of mission.role_bindings) {
       byRole.set(entry.role, { role: entry.role, bindingId: entry.primary_binding_id, tasks: [], succeeded: 0 });
     }
-    for (const source of work) {
-      const { task } = source;
-      const execution = task.state === "running"
-        ? officeExecution(mission.state, task, officeAssignment(task, runs[runIndex++]).run) : null;
-      const item: CrewTask = execution ? { ...source, status: execution.labelKey,
-        lane: source.decision ? "attention" : execution.lane } : source;
+    for (const item of work) {
+      const { task } = item;
       byId.set(task.id, item);
       const role = task.role;
       const seat: Station = byRole.get(role) ?? { role, tasks: [], succeeded: 0 };
@@ -81,14 +91,15 @@ export function MissionCrew({ mission, work, decisions, done, focusTask, openDec
       byRole.set(role, seat);
     }
     return { stations: [...byRole.values()], byId };
-  }, [mission.role_bindings, mission.state, work, runs]);
+  }, [mission.role_bindings, work]);
   const selected = selectedId ? byId.get(selectedId) : undefined;
   const station = selected && stations.find(seat => seat.role === selected.task.role);
   const currentId = selected?.task.id;
   useLayoutEffect(() => {
     if (currentId) heading.current?.focus();
     else if (origin.current) {
-      grid.current?.querySelector<HTMLButtonElement>(`[data-flow-role="${origin.current}"]`)?.focus();
+      const seat = grid.current?.querySelector<HTMLButtonElement>(`[data-flow-role="${origin.current}"]`);
+      (seat ?? grid.current)?.focus();
       origin.current = null;
       select(null);
     }
@@ -129,7 +140,7 @@ export function MissionCrew({ mission, work, decisions, done, focusTask, openDec
   return <section className="mission-crew" aria-label={t("missions.crew.title")}>
     {stations.length > 0 && <Suspense fallback={null}><Symbols prefix={prefix} /></Suspense>}
     <div className="mission-crew-header">
-      <strong>{t("missions.crew.title")} · {t(phaseLabelKey(mission.phase))}</strong>
+      <strong>{t("missions.crew.title")}</strong>
       {disconnected && <span>{t("missions.office.unconfirmed")}</span>}
       {work.length > 0 && <span>{t("missions.office.progress", { done, total: work.length })}</span>}
       {!selected && stations.length > 0 && <button type="button" className="crew-density" aria-pressed={compact}
@@ -159,11 +170,11 @@ export function MissionCrew({ mission, work, decisions, done, focusTask, openDec
       <div className="crew-flow-actions">
         {currentDecision && <button type="button" className="primary" disabled={disconnected}
           onClick={() => openDecision(currentDecision)}>{t("missions.board.decide")}</button>}
-        <button type="button" onClick={() => open(selected.task.id, false)}>{t("missions.office.showDetail")}</button>
+        <button type="button" onClick={() => open(selected.task.id, false, origin.current ?? undefined)}>{t("missions.office.showDetail")}</button>
         {messageTargetAcceptsInput(mission, selected.task) && <button type="button" disabled={disconnected}
-          onClick={() => open(selected.task.id, true)}>{t("missions.detail.instruct")}</button>}
+          onClick={() => open(selected.task.id, true, origin.current ?? undefined)}>{t("missions.detail.instruct")}</button>}
       </div>
-    </div> : <div className="mission-crew-grid" ref={grid} data-compact={compact || undefined}>
+    </div> : <div className="mission-crew-grid" ref={grid} tabIndex={-1} data-compact={compact || undefined}>
       {stations.map(seat => {
         const key = seat.role ?? "auto";
         const current = seat.current;

@@ -420,7 +420,8 @@ impl MissionService {
         binding.capabilities =
             self.launch_capabilities(&binding, current.as_ref(), observed.version.as_deref());
         let kind = match start.workspace_access {
-            crate::agent_runtime::WorkspaceAccess::ReadOnly => TaskKind::Research,
+            crate::agent_runtime::WorkspaceAccess::ReadOnly
+            | crate::agent_runtime::WorkspaceAccess::DelegatedReadOnly => TaskKind::Research,
             crate::agent_runtime::WorkspaceAccess::Write
             | crate::agent_runtime::WorkspaceAccess::FullAccess => TaskKind::Implement,
         };

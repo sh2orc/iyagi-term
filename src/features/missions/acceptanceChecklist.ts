@@ -31,7 +31,15 @@ import type { Task } from "../../generated/Task";
 import type { TaskState } from "../../generated/TaskState";
 import type { Verification } from "../../generated/Verification";
 import type { VerificationStatus } from "../../generated/VerificationStatus";
+import type { ResultAcks } from "./uiStore";
 import { isExperimentalBinding } from "./bindingSupport";
+
+/** 후보와 실행뿐 아니라 읽은 결과 artifact까지 일치해야 같은 리뷰다. */
+export interface ReviewEvidence {
+  candidateId: string;
+  runId: string;
+  resultId: string;
+}
 
 export interface AcceptanceSnapshot {
   mission: Mission;
@@ -42,11 +50,7 @@ export interface AcceptanceSnapshot {
   decisions: readonly Decision[];
   /** mission.candidate_id의 Candidate(리뷰 완료 판정에 필요). 없으면 리뷰 미완료. */
   candidate?: Candidate | null;
-  /**
-   * 리뷰 실행 id → 그 실행의 Review 결과(result_ref)가 가리키는 candidate_id.
-   * 읽은 실행만 담는다. 값이 없는 실행은 "후보 생성 이후 시작한 실행"으로 근사한다.
-   */
-  reviewedCandidateByRunId?: Readonly<Record<string, string | null>>;
+  reviewEvidence?: ReviewEvidence | null;
 }
 
 export interface AcceptanceAcknowledgements {
@@ -63,6 +67,21 @@ export const NO_ACKNOWLEDGEMENTS: AcceptanceAcknowledgements = {
   humanRequirementIds: [],
   reconciledRunIds: [],
 };
+
+export function runKey(run: Run): string {
+  return `${run.id}:${run.reconciliation_ref?.sha256 ?? ""}`;
+}
+
+export function acknowledgementsFor(acks: Omit<ResultAcks, "candidateId">, runs: readonly Run[]): AcceptanceAcknowledgements {
+  const runKeys = new Set(acks.runKeys);
+  return {
+    verificationIds: acks.verificationIds,
+    humanRequirementIds: acks.humanRequirementIds,
+    reconciledRunIds: runs
+      .filter((run) => run.reconciliation_ref !== null && runKeys.has(runKey(run)))
+      .map((run) => run.id),
+  };
+}
 
 /** 데몬 reason_code와 같은 이름을 쓴다(다른 것은 주석 표기). */
 export type AcceptanceIssue =
@@ -197,14 +216,8 @@ function byStart(a: Verification, b: Verification): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-function timeOf(iso: string | null | undefined): number | null {
-  if (!iso) return null;
-  const value = Date.parse(iso);
-  return Number.isNaN(value) ? null : value;
-}
-
 /** 요구 명령 id(요구사항 순서, 중복 제거). */
-function requiredCommandIds(mission: Mission): string[] {
+export function requiredCommandIds(mission: Mission): string[] {
   const seen = new Set<string>();
   const ids: string[] = [];
   for (const requirement of mission.requirements) {
@@ -218,35 +231,33 @@ function requiredCommandIds(mission: Mission): string[] {
   return ids;
 }
 
-/**
- * 데몬 `current_review_complete`의 근사: 성공한 review 할 일에 후보 출처가 아닌
- * 성공 실행이 있고, 그 결과가 현재 후보를 가리킨다. 결과 본문을 읽지 못한
- * 실행은 후보 생성 이후에 시작했는지로 판정한다.
- */
-function reviewState(snapshot: AcceptanceSnapshot, tasks: readonly Task[], runs: readonly Run[]): { complete: boolean; taskId: string | null } {
+/** 데몬 current_review_complete와 같은 후보·실행·작업을 최신 스냅샷에서 다시 확인한다. */
+function reviewState(
+  snapshot: AcceptanceSnapshot,
+  tasks: readonly Task[],
+  runs: readonly Run[],
+): { complete: boolean; taskId: string | null } {
   const candidate = snapshot.candidate ?? null;
   const reviewTasks = tasks.filter((task) => task.kind === "review");
   const pending = [...reviewTasks]
     .filter((task) => task.state !== "succeeded" && task.state !== "superseded")
     .sort((a, b) => b.ordinal - a.ordinal)[0];
   const fallbackTaskId = pending?.id ?? ([...reviewTasks].sort((a, b) => b.ordinal - a.ordinal)[0]?.id ?? null);
-  if (!candidate || candidate.id !== snapshot.mission.candidate_id) return { complete: false, taskId: fallbackTaskId };
-  const created = timeOf(candidate.created_at);
-  for (const task of reviewTasks) {
-    if (task.state !== "succeeded") continue;
-    for (const run of runs) {
-      if (run.task_id !== task.id || run.state !== "succeeded" || run.result_ref === null) continue;
-      if (candidate.source_run_ids.includes(run.id)) continue;
-      const known = snapshot.reviewedCandidateByRunId?.[run.id];
-      if (known !== undefined) {
-        if (known === candidate.id) return { complete: true, taskId: task.id };
-        continue;
-      }
-      const started = timeOf(run.started_at);
-      if (created !== null && started !== null && started >= created) return { complete: true, taskId: task.id };
+  if (!candidate || candidate.id !== snapshot.mission.candidate_id || candidate.mission_id !== snapshot.mission.id) {
+    return { complete: false, taskId: fallbackTaskId };
+  }
+  const evidence = snapshot.reviewEvidence;
+  if (evidence?.candidateId === candidate.id && !candidate.source_run_ids.includes(evidence.runId)) {
+    const run = runs.find(r => r.id === evidence.runId && r.state === "succeeded" && r.result_ref?.id === evidence.resultId);
+    if (run && reviewTasks.some(task => task.id === run.task_id && task.state === "succeeded")) {
+      return { complete: true, taskId: run.task_id };
     }
   }
   return { complete: false, taskId: fallbackTaskId };
+}
+
+export function blocksAcceptance(finding: Finding): boolean {
+  return finding.resolution === "open" && (finding.severity === "blocking" || finding.severity === "major");
 }
 
 export function acceptanceChecklist(
@@ -298,7 +309,8 @@ export function acceptanceChecklist(
       }
     }
   }
-  const allCommands = new Set<string>(requiredCommandIds(mission));
+  const requiredCommands = requiredCommandIds(mission);
+  const allCommands = new Set(requiredCommands);
   for (const command of seenFor.keys()) allCommands.add(command);
   for (const command of allCommands) {
     const passed = (passedFor.get(command) ?? []).sort(byStart);
@@ -360,7 +372,7 @@ export function acceptanceChecklist(
   }
   const observedVerificationIds: string[] = [];
   const passedObservedVerificationIds: string[] = [];
-  for (const command of requiredCommandIds(mission)) {
+  for (const command of requiredCommands) {
     for (const verification of passedFor.get(command) ?? []) {
       if (verification.input_integrity === "observed" && !passedObservedVerificationIds.includes(verification.id)) {
         passedObservedVerificationIds.push(verification.id);
@@ -387,8 +399,7 @@ export function acceptanceChecklist(
     if (
       candidateId !== null &&
       finding.candidate_id === candidateId &&
-      finding.resolution === "open" &&
-      (finding.severity === "blocking" || finding.severity === "major")
+      blocksAcceptance(finding)
     ) {
       issues.push({ code: "open_finding", findingId: finding.id, severity: finding.severity });
     }
@@ -427,8 +438,8 @@ export function acceptanceChecklist(
 
   // 화면 행: 적용되는 범주만 고정 순서로.
   const applicable: ChecklistCategory[] = ["stage", "tasks"];
-  if (requiredCommandIds(mission).length > 0) applicable.push("verifications");
-  if (requiredCommandIds(mission).length > 0 && mission.policy.require_enforced_verification) applicable.push("integrity");
+  if (requiredCommands.length > 0) applicable.push("verifications");
+  if (requiredCommands.length > 0 && mission.policy.require_enforced_verification) applicable.push("integrity");
   if (mission.policy.require_independent_review) applicable.push("review");
   applicable.push("findings");
   if (observedVerificationIds.length > 0 || humanRequirementIds.length > 0 || uncertainRuns.some((run) => run.hasEvidence)) {
@@ -446,9 +457,14 @@ export function acceptanceChecklist(
   });
 
   // 정보: 실험적 연결로 실행한 할 일(확정 조건이 아니다 — issues에 넣지 않는다).
-  const experimentalTaskIds = [...tasks]
+  const experimental = new Set<string>();
+  for (const run of runs) {
+    const task = tasksById.get(run.task_id);
+    if (task && !experimental.has(task.id) && isExperimentalBinding(run.binding_snapshot, task.kind)) experimental.add(task.id);
+  }
+  const experimentalTaskIds = tasks
+    .filter((task) => experimental.has(task.id))
     .sort((a, b) => a.ordinal - b.ordinal)
-    .filter((task) => runs.some((run) => run.task_id === task.id && isExperimentalBinding(run.binding_snapshot, task.kind)))
     .map((task) => task.id);
 
   return {

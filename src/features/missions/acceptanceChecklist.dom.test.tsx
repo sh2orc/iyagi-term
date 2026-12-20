@@ -52,6 +52,7 @@ function ready(overrides: Partial<Mission> = {}): Stage {
     candidate,
     tasks: [verifyTask, reviewTask],
     runs: [verifyRun, reviewRun],
+    reviewEvidence: { runId: reviewRun.id, resultId: reviewRun.result_ref!.id, candidateId: candidate.id },
     verifications: [verification],
     findings: [],
     decisions: [],
@@ -258,19 +259,22 @@ describe("acceptanceChecklist — 거절 조건", () => {
     expect(acceptanceChecklist(failedFirst.snapshot, HUMAN_OK).ready).toBe(true);
   });
 
-  it("review_incomplete: 리뷰 할 일이 없거나, 현재 후보 이전 실행이거나, 결과가 다른 후보", () => {
+  it("리뷰의 대상 후보와 실행, 결과 본문이 모두 일치해야 완료로 판정한다", () => {
     const none = ready();
     none.snapshot = { ...none.snapshot, tasks: [none.verifyTask] };
     expect(codes(none.snapshot)).toEqual(["review_incomplete"]);
 
     const before = ready();
-    before.snapshot = { ...before.snapshot, runs: [{ ...before.reviewRun, started_at: "2026-09-13T01:30:00.000Z" }] };
+    before.snapshot = { ...before.snapshot, reviewEvidence: null };
     expect(acceptanceChecklist(before.snapshot, HUMAN_OK).issues).toEqual([{ code: "review_incomplete", taskId: before.reviewTask.id }]);
 
     const other = ready();
-    other.snapshot = { ...other.snapshot, reviewedCandidateByRunId: { [other.reviewRun.id]: "candidate-old" } };
+    const evidence = other.snapshot.reviewEvidence!;
+    other.snapshot = { ...other.snapshot, reviewEvidence: { ...evidence, candidateId: "candidate-old" } };
     expect(codes(other.snapshot)).toEqual(["review_incomplete"]);
-    other.snapshot = { ...other.snapshot, reviewedCandidateByRunId: { [other.reviewRun.id]: other.candidate.id } };
+    other.snapshot = { ...other.snapshot, reviewEvidence: { ...evidence, resultId: "stale-artifact" } };
+    expect(codes(other.snapshot)).toEqual(["review_incomplete"]);
+    other.snapshot = { ...other.snapshot, reviewEvidence: evidence };
     expect(codes(other.snapshot)).toEqual([]);
 
     const source = ready();

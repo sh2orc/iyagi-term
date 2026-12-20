@@ -14,7 +14,7 @@ use super::{
     service::MissionService,
     workflow::{self, MissionEntities},
 };
-use crate::agent_runtime::{AdapterEvent, RunStart};
+use crate::agent_runtime::{AdapterEvent, RunStart, WorkspaceAccess};
 
 pub struct PreparedRun {
     pub start: RunStart,
@@ -656,12 +656,11 @@ impl MissionService {
             task_kind: Some(task.kind),
             mission_id: snapshot.mission.id.clone(),
             owner_daemon_id: self.owner_daemon_id.clone(),
-            workspace_access: if !writer(task.kind) {
-                crate::agent_runtime::WorkspaceAccess::ReadOnly
-            } else if snapshot.mission.policy.full_access == Some(true) {
-                crate::agent_runtime::WorkspaceAccess::FullAccess
-            } else {
-                crate::agent_runtime::WorkspaceAccess::Write
+            workspace_access: match (writer(task.kind), snapshot.mission.policy.full_access) {
+                (true, Some(true)) => WorkspaceAccess::FullAccess,
+                (true, _) => WorkspaceAccess::Write,
+                (false, Some(true)) => WorkspaceAccess::DelegatedReadOnly,
+                (false, _) => WorkspaceAccess::ReadOnly,
             },
             allow_network: snapshot.mission.policy.allow_network,
             run_id: run.id.clone(),
@@ -857,7 +856,9 @@ impl MissionService {
                 " Own implementation decisions within the task contract. Use the existing tools ",
                 "and environment without asking for routine confirmations. Diagnose failures, ",
                 "try alternatives and report the evidence, assumptions and remaining risks ",
-                "for final review. Respect role boundaries and explicit human checks."
+                "for final review. If a command is denied, use an alternative within the ",
+                "granted permissions instead of requesting escalation. Respect role boundaries ",
+                "and explicit human checks."
             )
         } else {
             ""

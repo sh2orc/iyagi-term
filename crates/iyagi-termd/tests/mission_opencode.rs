@@ -564,6 +564,53 @@ fn usage_sums_assistant_snapshots_once_and_preserves_unknowns() {
 }
 
 #[test]
+fn delegated_permissions_follow_session_rules_once_without_a_decision() {
+    for (access, tool, expected) in [
+        (WorkspaceAccess::FullAccess, "edit", "once"),
+        (WorkspaceAccess::DelegatedReadOnly, "read", "once"),
+        (WorkspaceAccess::DelegatedReadOnly, "edit", "reject"),
+        (WorkspaceAccess::FullAccess, "bash", "reject"),
+        (WorkspaceAccess::FullAccess, "webfetch", "reject"),
+        (WorkspaceAccess::FullAccess, "external_directory", "reject"),
+    ] {
+        let mut start = run_start();
+        start.workspace_access = access;
+        let approval = event(
+            "permission.asked",
+            json!({"id":"per_owned","sessionID":"ses_owned","permission":tool,
+                "patterns":["a.rs"],"metadata":{},"always":["*"]}),
+        );
+        let t = Arc::new(RecordedTransport::new(
+            vec![
+                connected(),
+                approval.clone(),
+                approval,
+                update(assistant("msg_final", Some("stop"))),
+                idle(),
+            ],
+            saved(),
+        ));
+        let adapter = OpencodeAdapter::with_transport(start.binding.clone(), t.clone());
+        adapter.start(&start, |_| {}).unwrap();
+        let mut finished = false;
+        adapter
+            .drive_turn(&start.run_id, "prompt", |event| match event {
+                AdapterEvent::ApprovalRequested { .. } => panic!("unexpected manual approval"),
+                AdapterEvent::Result { .. } => finished = true,
+                _ => {}
+            })
+            .unwrap();
+        assert!(finished);
+        let posts = t.posts.lock().unwrap();
+        let mut replies = posts
+            .iter()
+            .filter(|(path, _)| path == "/permission/per_owned/reply");
+        assert_eq!(replies.next().unwrap().1, json!({"reply":expected}));
+        assert!(replies.next().is_none());
+    }
+}
+
+#[test]
 fn approval_answers_are_owned_single_use_and_never_always() {
     let approval = event(
         "permission.asked",

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { getMissionClient, subscribeMissionClient } from "../../features/missions/clientAccess";
-import { openMissionFleet, useMissionEntryState } from "../../features/missions/entryPoints";
+import { fleetReturnsToSpaces, openMissionFleet, useMissionEntryState } from "../../features/missions/entryPoints";
 import { blockedReasonLabel, roleLabel, runtimeNames, taskStatusDisplay } from "../../features/missions/labels";
 import { useMissionConnection } from "../../features/missions/missionConnection";
 import { isFinishedMissionState } from "../../features/missions/missionStatus";
@@ -43,6 +43,7 @@ interface Terminal {
 export default function AiOffice({ initialMission, terminals }: { initialMission?: string; terminals: Terminal[] }) {
   const { t } = useI18n();
   const entry = useMissionEntryState();
+  const backToSpaces = useWorkbenchStore(fleetReturnsToSpaces);
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient);
   const { status, reconnects } = useMissionConnection();
   const [missionId, setMissionId] = useState(initialMission ?? "");
@@ -100,7 +101,9 @@ export default function AiOffice({ initialMission, terminals }: { initialMission
         </option>)}
       </select>
       {available && <button type="button" onClick={() => setRefresh(n => n + 1)}>{t("missions.result.refresh")}</button>}
-      {entry.enabled && <button type="button" onClick={openMissionFleet}>{t("missions.fleet.title")}</button>}
+      {entry.enabled && <button type="button" onClick={openMissionFleet}>
+        {backToSpaces ? <>← {t("missions.fleet.backToSpaces")}</> : t("missions.fleet.title")}
+      </button>}
       <button type="button" onClick={() => openModal({ kind: "terminal-overview" })}>{t("terminalOverview.title")}</button>
       <button type="button" onClick={closeModal}>{t("agentSessions.close")}</button>
     </header>

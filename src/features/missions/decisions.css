@@ -394,13 +394,85 @@
   overflow-y: auto;
 }
 
-.mission-activity-latest {
-  position: sticky;
-  bottom: 4px;
-  align-self: flex-end;
-  margin-top: -28px;
-  font-size: 11px;
-  padding: 2px 10px;
+.mission-activity-filters {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mission-activity-filters button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding: 5px 8px;
+  color: var(--fg);
+  border: 1px solid transparent;
+  background: transparent;
+}
+
+.mission-activity-filters button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.mission-activity-filters button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mission-activity-filters [data-activity-context] { margin-inline-start: auto; }
+.mission-activity-filters [aria-disabled="true"] { color: var(--fg-muted); cursor: default; }
+.mission-activity-issues {
+  display: inline-flex;
+  align-items: center;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border-radius: 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mission-activity-issues button { min-width: 32px; min-height: 30px; color: inherit; }
+.mission-activity-issues button:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.mission-activity-issues [role="status"] { min-width: 4ch; text-align: center; }
+.mission-activity-log [data-current-issue] {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  outline: 1px solid var(--danger);
+  border-radius: 2px;
+}
+.mission-activity-log strong { color: var(--accent); }
+.mission-activity .is-problem { color: var(--danger); font-weight: 700; }
+.mission-activity-log .mission-activity-context,
+.mission-activity-log .mission-activity-context strong { color: var(--fg-muted); font-weight: normal; }
+
+.mission-activity-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 4px;
+}
+
+.mission-activity-actions button {
+  min-height: 30px;
+  font-size: 12px;
+  padding: 4px 8px;
+  white-space: normal;
+}
+
+.mission-activity-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .mission-activity-actions button { min-height: 44px; }
+  .mission-activity-issues button { min-width: 44px; min-height: 44px; }
 }
 
 .mission-detail-section-title {

@@ -54,7 +54,7 @@ export function packCatalog(scope: "base" | "missionResult" | "startup" | "workb
         const fleetShared = /^missions\.(outcome|quota|retry|workspace)\./.test(key)
           || /^missions\.(banner\.open|detail\.model|draft\.start|notice\.(rateLimit|retry)|planRepair\.short|team\.(decisionCount|doneCount|liveCount|unassigned))$/.test(key);
         const missionOnly = !fleetShared
-          && (resultOnly || /^missions\.(agentView|attest|banner|composer|detail|draft|finding|followUp|instructions|limits|messageRecovery|notice|outcome|page|pending|planRepair|quota|retry|team|time|workspace)\./.test(key));
+          && (resultOnly || /^missions\.(agentView|attest|banner|composer|detail|draft|finding|flow|followUp|instructions|limits|messageRecovery|notice|outcome|page|pending|planRepair|quota|retry|team|time|workspace)\./.test(key));
         if (scope === "base" || scope === "missionResult") {
           if (resultOnly !== (scope === "missionResult")) continue;
         } else if (missionOnly !== (scope === "missionPage")) continue;

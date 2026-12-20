@@ -258,7 +258,7 @@ pub(crate) fn configure(
     }
     env.insert("ANTHROPIC_BASE_URL".into(), base_url);
     let permission = match run.workspace_access {
-        WorkspaceAccess::ReadOnly => "plan",
+        WorkspaceAccess::ReadOnly | WorkspaceAccess::DelegatedReadOnly => "plan",
         WorkspaceAccess::Write | WorkspaceAccess::FullAccess => "acceptEdits",
     };
     plan.argv.extend(

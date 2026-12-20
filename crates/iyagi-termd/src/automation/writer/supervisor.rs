@@ -17,7 +17,7 @@ Typed-only inputs may be edited or discarded by the user. Do not attribute resul
 completed: compact cumulative verified milestones, retaining earlier work unless contradicted.
 remaining: the top unmet requirement and its acceptance criterion. blocker: the current root cause if known.
 basis: one observable fact explaining the priority. Unblock dependencies first, then address missing behavior,
-then a targeted check if allowed. Keep each field under 140 characters. Use empty strings for unknowns.
+then a targeted check if allowed. Keep each field to one short sentence. Use empty strings for unknowns.
 task: stable short verb + object + method. Reuse a prior task label for the same action even if paraphrased.
 next: one specific instruction, or the completion/wait control word. Never repeat a prior action in different
 words, except a focused recheck after a relevant fix. Discard stale assumptions when new evidence conflicts."#;
@@ -248,12 +248,8 @@ impl Observation {
     }
 }
 
-/// The format asks for shorter fields. A longer one is the provider's own
-/// formatting slip, so a rejection names it instead of failing the request.
-pub(super) const FIELD_MAX_CHARS: usize = 140;
-
 impl Plan {
-    /// The length-checked fields, named so a rejection can say which one.
+    /// Every text field, checked for an echoed credential.
     fn fields(&self) -> [(&'static str, &str); 7] {
         [
             ("completed", &self.completed),
@@ -264,17 +260,6 @@ impl Plan {
             ("next", &self.next),
             ("evidence", &self.evidence),
         ]
-    }
-
-    /// Every field at or over the limit, with the length that has to be cut.
-    pub(super) fn overlong_fields(&self) -> Vec<(&'static str, usize)> {
-        self.fields()
-            .into_iter()
-            .filter_map(|(name, value)| {
-                let length = value.chars().count();
-                (length >= FIELD_MAX_CHARS).then_some((name, length))
-            })
-            .collect()
     }
 
     /// Terminal on its own: a plan that repeats the endpoint credential is
@@ -292,24 +277,6 @@ impl Plan {
                 .is_some_and(|message| message.contains(key))
     }
 
-    /// Field names and lengths only, never the rejected text: that answer is
-    /// untrusted and may carry terminal output or a credential.
-    pub(super) fn overlong_list(overlong: &[(&'static str, usize)]) -> String {
-        overlong
-            .iter()
-            .map(|(name, length)| format!("{name} ({length})"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    pub(super) fn overlong_feedback(overlong: &[(&'static str, usize)]) -> String {
-        format!(
-            "The work plan was rejected: {} must be under {FIELD_MAX_CHARS} characters. \
-             Shorten only those fields, keep the same decision, and return the whole plan again.",
-            Self::overlong_list(overlong)
-        )
-    }
-
     pub(super) fn decode(
         self,
         key: Option<&str>,
@@ -317,12 +284,9 @@ impl Plan {
         report: &mut Report,
         input: &ComposeInput<'_>,
     ) -> Result<Reply, &'static str> {
-        // Checked before the length: an echoed credential is never revisable.
+        // An echoed credential is terminal; field length never is.
         if self.echoes_key(key) {
             return Err("provider echoed a credential");
-        }
-        if !self.overlong_fields().is_empty() {
-            return Err("work plan fields must be under 140 characters");
         }
         let next = self.next.trim();
         if next.is_empty()

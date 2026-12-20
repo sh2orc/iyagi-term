@@ -7,6 +7,7 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { authRecoveryHint } from "./authRecovery";
+import { activityPreview } from "./activityDisplay";
 import { readArtifactText } from "./bodyCache";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { missionError } from "./errors";
@@ -125,16 +126,32 @@ function summarize(pages: SnapshotPage[]) {
   };
 }
 
-type PreviewCursor = { offset: string; tail: string; lastLine: string; failures: number; retryAt: number };
+type PreviewCursor = {
+  offset: string; tail: string; lastLine: string; failures: number; retryAt: number;
+  pending?: ReturnType<DaemonClient["missionActivity"]>;
+};
 
-// 한 카드에서 가장 최근에 활동한 실행만 따라간다. 출력은 미션 버전과 별도로 갱신된다.
-function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
+// 좁은 카드에서는 긴 명령과 경로만 줄이고 종료 코드와 소요 시간은 남긴다.
+function ProblemLine({ text, heading }: { text: string; heading?: string }) {
+  const result = / · exit -?\d{1,19}(?: · \d{1,20} ms)?$/.exec(text);
+  return <>
+    <span className="mission-fleet-issue-text">
+      {heading && <><strong>{heading}</strong>{" "}</>}
+      <bdi>{result ? text.slice(0, result.index) : text}</bdi>
+    </span>
+    {result && <bdi className="mission-fleet-exit" dir="ltr">{result[0]}</bdi>}
+  </>;
+}
+
+// 카드와 상세 패널에서 각각 한 실행만 따라간다. 출력은 미션 버전과 별도로 갱신된다.
+function ActivityPreview({ client, id, runId, hidden, inspector, cursors, statusRef }: {
   client: DaemonClient; id: string; runId: string; hidden: boolean; cursors: Map<string, PreviewCursor>;
+  inspector: boolean;
   statusRef: RefObject<HTMLSpanElement>;
 }) {
   const { t } = useI18n();
-  const [line, setLine] = useState("");
-  const [failed, setFailed] = useState(false);
+  const [output, setOutput] = useState("");
+  const [status, setStatus] = useState<"loading" | "ready" | "retrying" | "complete">("loading");
   const disconnected = useMissionConnectionStore(state => state.status === "disconnected");
   // 실행 현황을 다시 확인할 때는 이미 요청한 페이지와 다음 조회 시각을 유지한 채 폴링만 멈춘다.
   const visibilityRef = useRef<{ hidden: boolean; poll?: () => void }>({ hidden });
@@ -148,9 +165,13 @@ function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
     const canRead = missionReadGuard(client);
     // 다른 실행을 보는 동안에는 요청을 멈추고, 돌아오면 마지막으로 읽은 본문 다음부터 확인한다.
     let { offset = "0", tail = "", lastLine = "", failures = 0, retryAt: nextReadAt = 0 } = cursors.get(runId) ?? {};
-    cursors.delete(runId);
-    if (failures) setFailed(true);
-    let displayed = "";
+    let pending: PreviewCursor["pending"];
+    if (failures) {
+      setStatus("retrying");
+      setOutput(tail.trimEnd() || lastLine);
+    }
+    // 재연결 직후 빈 로그가 확인돼도 단절 전의 출력과 문제 표시를 함께 지운다.
+    let displayed: string | undefined;
     let restoring = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let reading = false;
@@ -177,6 +198,11 @@ function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
         return;
       }
       reading = true;
+      // 화면에 보이기 전에 완료된 요청은 이전 조회가 정리할 수 있도록 실제 폴링 때 넘겨받는다.
+      if (restoring) {
+        pending = cursors.get(runId)?.pending;
+        cursors.delete(runId);
+      }
       let complete = false;
       let requestingPage = false;
       try {
@@ -186,7 +212,9 @@ function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
         const pageLimit = restoring || offset === "0" ? Math.ceil(1024 * 1024 / (maxBytes - 3)) : 4;
         for (let i = 0; i < pageLimit && visible(); i++) {
           requestingPage = true;
-          const page = await client.missionActivity({ mission_id: id, run_id: runId, after_offset: offset, max_bytes: maxBytes });
+          // 다른 실행을 잠깐 본 뒤 돌아오면 같은 위치의 조회와 본문 읽기를 이어받는다.
+          pending ??= client.missionActivity({ mission_id: id, run_id: runId, after_offset: offset, max_bytes: maxBytes });
+          const page = await pending;
           requestingPage = false;
           if (stopped || !canRead()) return;
           const advanced = page.next_offset !== offset;
@@ -198,11 +226,12 @@ function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
             lastLine = "";
           }
           if (body) {
-            tail = (tail + body).slice(-512);
-            const last = tail.trimEnd().split(/[\r\n]/).pop();
-            if (last) lastLine = last;
+            tail = (tail + body.slice(-2048)).slice(-2048);
+            const trimmed = tail.trimEnd();
+            if (trimmed) lastLine = trimmed.slice(Math.max(trimmed.lastIndexOf("\n"), trimmed.lastIndexOf("\r")) + 1);
           }
           offset = page.next_offset;
+          pending = undefined;
           failures = 0;
           if (page.complete) {
             complete = true;
@@ -222,13 +251,20 @@ function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
         failures++;
       } finally {
         reading = false;
+        // 아직 다른 실행을 보는 중이라면 끝난 요청을 보관하지 않는다.
+        if (stopped && pending) {
+          const saved = cursors.get(runId);
+          if (saved?.pending === pending) delete saved.pending;
+        }
+        pending = undefined;
         if (!stopped && canRead()) {
-          // 복원 중 여러 페이지를 받아도 마지막 출력만 한 번 반영한다.
-          if (lastLine !== displayed) {
-            displayed = lastLine;
-            setLine(Array.from(lastLine).slice(-160).join(""));
+          // 복원 중 여러 페이지를 받아도 같은 실행의 출력과 최근 문제를 한 번에 반영한다.
+          const recent = tail.trimEnd() || lastLine;
+          if (recent !== displayed) {
+            displayed = recent;
+            setOutput(recent);
           }
-          setFailed(failures > 0);
+          setStatus(failures ? "retrying" : complete ? "complete" : "ready");
           if (complete) {
             stop();
             // 변경 알림을 놓쳐도 실행 종료 시 서버에서 미션의 실제 상태를 확인한다.
@@ -259,16 +295,38 @@ function ActivityPreview({ client, id, runId, hidden, cursors, statusRef }: {
       void Promise.resolve().then(poll);
     }
     return () => {
-      if (!stopped) cursors.set(runId, { offset, tail, lastLine, failures, retryAt: failures ? nextReadAt : 0 });
+      if (!stopped && !cursors.has(runId)) {
+        cursors.set(runId, { offset, tail, lastLine, failures, retryAt: failures ? nextReadAt : 0, pending });
+      }
       stop();
     };
   }, [client, id, runId, cursors, statusRef, disconnected]);
+  const preview = useMemo(() => activityPreview(output, t), [output, t]);
   // 새 실행 현황을 기다리는 동안에도 같은 실행의 로그 읽기 위치는 유지한다.
   if (hidden) return null;
-  if (failed && !disconnected) return <span className="muted">{t("missions.fleet.activityRetry")}</span>;
-  return line ? <>
+  if (status === "retrying" && !disconnected) return <>
+    <span className="muted" role={inspector ? "status" : undefined}>{t("missions.fleet.activityRetry")}</span>
+    {/* 재시도 중에는 마지막으로 읽은 줄을 실시간 출력이나 새 문제로 표시하지 않는다. */}
+    {inspector && preview.latest && <span className="muted" data-last-output>
+      {t("missions.fleet.previousOutput")} · <bdi>{preview.latest}</bdi>
+    </span>}
+  </>;
+  if (inspector && !disconnected && !preview.latest) {
+    const notice = status === "loading" ? "missions.detail.activityLoading"
+      : status === "complete" ? "missions.detail.activityFinishedEmpty" : "missions.fleet.waitingOutput";
+    return <span role="status" className="muted" aria-busy={status === "loading"}>{t(notice)}</span>;
+  }
+  return preview.latest ? <>
     {disconnected && <span className="muted">{t("missions.fleet.lastOutput")}</span>}
-    <span className="mission-fleet-output" dir="auto" title={line}>{line}</span>
+    {inspector && !disconnected && status === "complete" &&
+      <span role="status" className="muted">{t("missions.detail.activityFinished")}</span>}
+    <span className="mission-fleet-output" dir="auto" title={preview.latest}
+      data-problem={preview.isProblem || undefined}>
+      {preview.isProblem ? <ProblemLine text={preview.latest} /> : preview.latest}
+    </span>
+    {preview.earlier && <span className="mission-fleet-recent-issue" title={preview.earlier}>
+      <ProblemLine text={preview.earlier} heading={t("missions.fleet.recentIssue")} />
+    </span>}
   </> : null;
 }
 
@@ -278,7 +336,7 @@ function subscribeVisibility(notify: () => void) {
 }
 
 // 관제에서 본 미션을 모두 상세 동기화 대상으로 등록하지 않고 현재 페이지의 집계만 보관한다.
-function useFleetSnapshot(mission: Mission, showOutput: boolean) {
+function useFleetSnapshot(mission: Mission, showOutput: boolean, selectedRunId: string) {
   const { id, revision } = mission;
   const semantic = mission.semantic_revision ?? revision;
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient);
@@ -290,7 +348,9 @@ function useFleetSnapshot(mission: Mission, showOutput: boolean) {
   } | null>(null);
   const snapshot = result?.client === client ? result : null;
   // 시간·활동만 바뀌면 집계는 그대로다. 여러 실행 중 최신 출력을 고를 때만 활동 시각도 필요하다.
-  const trackLatest = showOutput && (snapshot?.summary?.live ?? 0) > 1;
+  const selected = selectedRunId ? snapshot?.summary?.activityRows.find(run => run.id === selectedRunId) : undefined;
+  const multipleRuns = (snapshot?.summary?.live ?? 0) > 1;
+  const trackLatest = showOutput && !selected && multipleRuns;
   // 시간·활동 알림이 자동 재시도 한도를 우회하지 않도록 최종 실패도 같은 상태로 유지한다.
   const sameTasks = snapshot?.revision === revision || !!(snapshot &&
     snapshot.semantic === semantic && BigInt(snapshot.revision) < BigInt(revision));
@@ -364,17 +424,20 @@ function useFleetSnapshot(mission: Mission, showOutput: boolean) {
   const summary = sameTasks ? snapshot?.summary : undefined;
   // 배지와 로그 조회는 같은 실행을 따른다. 갱신 중에는 이미 확인한 실행만 유지하고,
   // 출력을 다시 켜거나 숨긴 창에 복귀하면 최신 실행이 확인될 때까지 기다린다.
-  const candidate = showOutput && !deferred ? snapshot?.summary?.latestId : undefined;
-  const [confirmedRunId, setConfirmedRunId] = useState<string>();
-  const runId = current || candidate === confirmedRunId ? candidate : undefined;
-  useEffect(() => { setConfirmedRunId(runId); }, [runId]);
+  const candidate = showOutput && !deferred ? selected?.id ?? snapshot?.summary?.latestId : undefined;
+  // 고정한 동안에는 활동 시각을 갱신하지 않는다. 자동으로 돌아갈 때 이전 출처를 재사용하지 않는다.
+  const sourceKey = candidate && (selected ? "selected:" : "latest:") + candidate;
+  const [confirmedSource, setConfirmedSource] = useState<string>();
+  const runId = current || sourceKey === confirmedSource ? candidate : undefined;
+  useEffect(() => { setConfirmedSource(runId ? sourceKey : undefined); }, [runId, sourceKey]);
   const retrying = summary === null && snapshot?.retryDelay !== undefined;
   const retry = useCallback(() => {
     if (!canRead()) return;
     retries.current = 0;
     setResult(previous => previous === snapshot ? null : previous);
   }, [canRead, snapshot]);
-  return { client, summary, runId, retrying, disconnected, retry: summary === null && !retrying ? retry : undefined };
+  return { client, summary, runId, selected, multipleRuns, retrying, disconnected,
+    retry: summary === null && !retrying ? retry : undefined };
 }
 
 function SnapshotRetry({ retry, focusTarget, description, count, retryCard }: {
@@ -415,24 +478,69 @@ function SnapshotRetry({ retry, focusTarget, description, count, retryCard }: {
   </div>;
 }
 
-export function ExecutionCounts({ mission, primaryClis, registerWaiting, registerFailure, showOutput }: {
+type ExecutionProps = {
   mission: Mission;
   primaryClis: string;
+  showOutput: boolean;
+};
+
+// 같은 상세 패널을 새로고침하거나 재접속하면 선택만 유지하고 조회 결과와 로그 위치는 새로 받는다.
+export function InspectorExecutionCounts({ refreshKey, ...props }: ExecutionProps & { refreshKey: string }) {
+  // 빈 값은 자동 추적, null은 선택한 실행이 끝나 자동 추적으로 복귀한 상태다.
+  const [source, setSource] = useState<string | null>("");
+  return <ExecutionCounts key={refreshKey} {...props} source={source} onSourceChange={setSource} />;
+}
+
+function ExecutionCounts({
+  mission, primaryClis, registerWaiting, registerFailure, showOutput, source = "", onSourceChange,
+}: ExecutionProps & {
   registerWaiting?: () => () => void;
   registerFailure?: (id: string, retry: () => void) => () => void;
-  showOutput: boolean;
+  source?: string | null;
+  onSourceChange?: (id: string | null) => void;
 }) {
   const { id } = mission;
   const { t, language } = useI18n();
-  const { client, summary: snapshot, runId, retrying, disconnected, retry } = useFleetSnapshot(mission, showOutput);
+  const { client, summary: snapshot, runId, selected, multipleRuns, retrying, disconnected, retry } =
+    useFleetSnapshot(mission, showOutput, source ?? "");
   // 연결 전의 완료 수와 기록은 보존하고, 실행·대기·조치 안내는 연결된 동안만 표시한다.
   const summary = disconnected ? undefined : snapshot;
-  const parallel = (summary?.live ?? 0) > 1;
+  const parallel = !!summary && multipleRuns;
   const unknownTask = t("missions.result.unknownTask");
   const runLabels = useMemo(() => parallel && summary ? missionTitleIds(summary.activityRows, unknownTask) : null,
     [parallel, summary, unknownTask]);
   const activeCli = summary?.activityRows.find(run => run.cli)?.cli;
   const statusRef = useRef<HTMLSpanElement>(null);
+  const focusedPicker = useRef<HTMLSelectElement | null>(null);
+  // 상태 갱신 중에도 선택란은 유지하되 이전 실행 목록은 새 응답이 오기 전까지 숨긴다.
+  const pickerVisible = !!onSourceChange && showOutput && !disconnected && (multipleRuns || !!selected);
+  useEffect(() => {
+    if (!onSourceChange || !summary || selected || source === "") return;
+    if (!summary.live) onSourceChange("");
+    else if (source) onSourceChange(null);
+  }, [source, summary, selected, onSourceChange]);
+  useLayoutEffect(() => {
+    if (pickerVisible || !focusedPicker.current) return;
+    focusedPicker.current = null;
+    if (document.activeElement === document.body) {
+      statusRef.current?.closest<HTMLElement>(".fleet-inspector")?.focus({ preventScroll: true });
+    }
+  }, [pickerVisible]);
+  const options = useMemo(() => {
+    if (!pickerVisible || !summary) return [];
+    // 활동 알림으로 출력 순서가 바뀌어도 열려 있는 선택 목록의 순서는 유지한다.
+    return summary.activityRows.map(run => ({
+      id: run.id,
+      // 좁은 화면에서 긴 제목이 잘려도 동명 실행은 구분할 수 있게 한다.
+      name: [runLabels?.get(run.id), run.cli, run.title || unknownTask].filter(Boolean).join(" · "),
+    })).sort((a, b) => a.name.localeCompare(b.name, language) || a.id.localeCompare(b.id));
+  }, [pickerVisible, summary, unknownTask, runLabels, language]);
+  // 로그 바로 위에 해당 실행을 배치한다. 자동 추적 시에는 집계 순서를 그대로 쓴다.
+  const rows = useMemo(() => {
+    const runs = summary?.activityRows ?? [];
+    return showOutput && selected && summary && selected !== runs.at(-1)
+      ? [...runs.filter(run => run !== selected), selected] : runs;
+  }, [showOutput, summary, selected]);
   const cursors = useMemo(() => new Map<string, PreviewCursor>(), [client, id, showOutput]);
   useEffect(() => {
     if (!summary || !cursors.size) return;
@@ -541,14 +649,28 @@ export function ExecutionCounts({ mission, primaryClis, registerWaiting, registe
         {(snapshot.usage.unknownInput > 0 || snapshot.usage.unknownOutput > 0) && " · " + t("missions.fleet.partial")}
       </span>}
     </>}
+    {summary && <span className="mission-fleet-lanes">
+      {lanes.map(lane => <span key={lane} data-lane={summary.counts[lane] ? lane : undefined}
+        className={lane === "attention" && summary.counts.attention ? "mission-list-decisions" : undefined}>
+        {t("missions.board." + lane)} <b>{summary.counts[lane]}</b>
+      </span>)}
+    </span>}
+    {pickerVisible && <label className="fleet-output-picker">
+      {t("missions.fleet.outputSource")}
+      <select value={selected?.id ?? ""} aria-busy={!summary || undefined}
+        onChange={event => { if (summary) onSourceChange(event.currentTarget.value); }}
+        onFocus={event => { focusedPicker.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedPicker.current = null; }}>
+        {!summary ? <option value={selected?.id ?? ""}>{t("missions.fleet.loading")}</option> : <>
+          <option value="">{t("missions.fleet.followLatest")}</option>
+          {options.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+        </>}
+      </select>
+    </label>}
     {summary && <>
-      <span className="mission-fleet-lanes">
-        {lanes.map(lane => <span key={lane} data-lane={summary.counts[lane] ? lane : undefined}
-          className={lane === "attention" && summary.counts.attention ? "mission-list-decisions" : undefined}>
-          {t("missions.board." + lane)} <b>{summary.counts[lane]}</b>
-        </span>)}
-      </span>
-      {summary.activityRows.map(run => {
+      {source === null && showOutput && summary.live > 0 &&
+        <span role="status" className="muted">{t("missions.fleet.followResumed")}</span>}
+      {rows.map(run => {
         const source = parallel && run.id === runId;
         const label = runLabels?.get(run.id);
         const title = run.title || (parallel ? unknownTask : "");
@@ -563,7 +685,9 @@ export function ExecutionCounts({ mission, primaryClis, registerWaiting, registe
         </span>;
       })}
     </>}
-    {client && runId && <ActivityPreview key={runId} client={client} id={id} runId={runId}
+    {onSourceChange && showOutput && parallel && !runId &&
+      <span className="muted" role="status" aria-busy="true">{t("missions.detail.activityLoading")}</span>}
+    {client && runId && <ActivityPreview key={runId} client={client} id={id} runId={runId} inspector={!!onSourceChange}
       hidden={!snapshot} cursors={cursors} statusRef={statusRef} />}
   </>;
 }

@@ -3,7 +3,7 @@ import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import type { MissionProgress } from "../daemon/client";
 import { createVisibleTicker } from "../visibleTicker";
-import { missionStateLabelKey, primaryCliNames, type LabelTranslate } from "./labels";
+import { activePhaseLabelKey, missionStateLabelKey, primaryCliNames, type LabelTranslate } from "./labels";
 import { ambiguousRepositoryNames, fleetAttention, repositoryName } from "./missionStatus";
 import { useFleetProgress } from "./useFleetProgress";
 
@@ -54,6 +54,8 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
     const stateLabel = attention === "decision" ? t("missions.team.decisionCount", { count: m.open_decision_count })
       : attention === "acceptance" ? t("missions.map.review") : t(missionStateLabelKey(m.state));
     const state = disconnected ? t("missions.fleet.lastKnownState", { state: stateLabel }) : stateLabel;
+    const phaseKey = !disconnected && attention !== "acceptance" ? activePhaseLabelKey(m) : null;
+    const phase = phaseKey ? t(phaseKey) : null;
     const note = check === "unavailable" || (check === "retrying" && disconnected) ? t("missions.fleet.progressMissing")
       : check === "retrying" ? t("missions.fleet.progressRetrying")
       : waiting ? t("missions.fleet.recovering", { count: waiting })
@@ -63,7 +65,7 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
     const activity = m.state === "running" ? fleetActivity(t, liveRow) : null;
     const { repository, path } = repositoryInfo(m);
     const repoLabel = ambiguous.has(repository) ? path : repository;
-    return { attention, state, row, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
+    return { attention, state, phase, row, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
   }, [updates, t, disconnected, deadlines, quietThrough, cliByBinding, ambiguous]);
   return { failed, retrying, recovered, retry, status };
 }

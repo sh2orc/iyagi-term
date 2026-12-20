@@ -560,6 +560,43 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   font-family: monospace;
 }
 
+.mission-fleet-output[data-problem],
+.mission-fleet-recent-issue {
+  border-inline-start: 3px solid var(--warn);
+  padding-inline-start: 6px;
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  box-sizing: border-box;
+}
+
+.mission-fleet-recent-issue {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mission-fleet-grid :is(.mission-fleet-output[data-problem], .mission-fleet-recent-issue) {
+  display: flex;
+  align-items: baseline;
+}
+
+.mission-fleet-grid .mission-fleet-issue-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mission-fleet-grid .mission-fleet-exit {
+  flex: none;
+  white-space: pre;
+  font-variant-numeric: tabular-nums;
+}
+
+.fleet-inspector .mission-fleet-recent-issue {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .mission-fleet-link {
   margin-top: auto;
   color: var(--accent);

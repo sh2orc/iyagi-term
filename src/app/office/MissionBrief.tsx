@@ -4,10 +4,11 @@ import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { MAX_MISSION_TABS, useWorkbenchStore } from "../../store/workbenchStore";
 import { microsToDollars, summarizeUsage } from "../../features/missions/costs";
-import { missionStateLabelKey } from "../../features/missions/labels";
+import { fleetOfficeReturn, rememberMissionList } from "../../features/missions/entryPoints";
+import { activePhaseLabelKey, missionStateLabelKey } from "../../features/missions/labels";
 import { selectMissionRuns } from "../../features/missions/selectors";
 import { openMissionTabAndSync, useMissionStore } from "../../features/missions/store";
-import { useMissionUiStore } from "../../features/missions/uiStore";
+import { showMissionBoard, useMissionUiStore } from "../../features/missions/uiStore";
 import { UsageSummary } from "../../features/missions/UsageSummary";
 import { formatElapsedTime } from "../../features/missions/viewUtils";
 import { confirmPageNavigation } from "../pageRoutes";
@@ -26,21 +27,27 @@ export function MissionBrief({ mission, decisions, labels }: {
   // Keep the oldest request first within each priority, without mutating store data.
   const [first, ...rest] = [...decisions].sort((a, b) => Number(b.blocking) - Number(a.blocking));
 
-  function review(id: string) {
+  function openMission(decisionId?: string) {
     if (!confirmPageNavigation()) return;
-    const decision = useMissionStore.getState().decisions[id];
-    if (decision?.mission_id !== mission.id || decision.state !== "open") return;
-    if (openMissionTabAndSync(mission.id, mission.title) === null) {
+    if (decisionId) {
+      const decision = useMissionStore.getState().decisions[decisionId];
+      if (decision?.mission_id !== mission.id || decision.state !== "open") return;
+    }
+    const origin = fleetOfficeReturn(useWorkbenchStore.getState());
+    const tabId = openMissionTabAndSync(mission.id, mission.title);
+    if (tabId === null) {
       setLimit(true);
       return;
     }
-    useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: id });
+    if (origin?.inspectedId === mission.id) rememberMissionList(tabId, origin);
+    if (decisionId) useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: decisionId });
+    else showMissionBoard(mission, { expandCurrentStage: true });
     useWorkbenchStore.getState().closeModal();
   }
 
   function request(d: Decision) {
     const targets = d.affected_task_ids.map(id => labels.get(id) ?? id).join(", ") || t("missions.office.whole");
-    return <button key={d.id} type="button" data-blocking={d.blocking || undefined} onClick={() => review(d.id)}>
+    return <button key={d.id} type="button" data-blocking={d.blocking || undefined} onClick={() => openMission(d.id)}>
       <b>{t(d.blocking ? "missions.decision.blocking" : "missions.office.nonBlocking")}</b>
       <strong>{t(`missions.banner.kind.${d.kind}`)}</strong>
       <span title={targets}>{targets}</span>
@@ -49,7 +56,7 @@ export function MissionBrief({ mission, decisions, labels }: {
   }
 
   return <section className="office-brief" aria-label={t("missions.office.overview")}>
-    <strong>{t(missionStateLabelKey(mission.state))}</strong>
+    <strong>{t(activePhaseLabelKey(mission) ?? missionStateLabelKey(mission.state))}</strong>
     <span>{t("missions.detail.elapsed")} · {formatElapsedTime(mission.active_time_ms)}</span>
     <details>
       <summary>{t("missions.office.usage")} · {reported}
@@ -57,13 +64,16 @@ export function MissionBrief({ mission, decisions, labels }: {
       </summary>
       <UsageSummary runs={runs} />
     </details>
+    <button type="button" className="office-open-board" title={t("missions.fleet.boardHint")} onClick={() => openMission()}>
+      {t("missions.workspace.board")} →
+    </button>
+    {limit && <p role="alert">{t("missions.tabLimit", { count: MAX_MISSION_TABS })}</p>}
     {first && <div className="office-requests">
       {request(first)}
       {rest.length > 0 && <details>
         <summary>{t("missions.office.moreRequests", { count: rest.length })}</summary>
         <div>{rest.map(request)}</div>
       </details>}
-      {limit && <p role="alert">{t("missions.tabLimit", { count: MAX_MISSION_TABS })}</p>}
     </div>}
   </section>;
 }

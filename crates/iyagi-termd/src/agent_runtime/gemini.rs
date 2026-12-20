@@ -41,7 +41,7 @@ pub(super) fn launch_plan(run: &RunStart) -> io::Result<LaunchPlan> {
             io::Error::new(io::ErrorKind::InvalidInput, "Gemini requires a workspace")
         })?;
     let approval = match run.workspace_access {
-        WorkspaceAccess::ReadOnly => "plan",
+        WorkspaceAccess::ReadOnly | WorkspaceAccess::DelegatedReadOnly => "plan",
         WorkspaceAccess::Write | WorkspaceAccess::FullAccess => "auto_edit",
     };
     // Use only the CLI's local sign-in. Never copy provider keys into the binding or argv.

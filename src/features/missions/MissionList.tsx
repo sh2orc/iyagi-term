@@ -50,7 +50,7 @@ import { useFleetPins } from "./useFleetPins";
 import type { MissionMapView } from "./MissionMap";
 import { useMissionGroups } from "./groupStorage";
 import { MissionBatch, retainBatchSelection, type BatchPickerReturn, type BatchPosition } from "./MissionBatch";
-import { useMissionUiStore } from "./uiStore";
+import { showMissionBoard, useMissionUiStore } from "./uiStore";
 import "./missionList.css";
 
 const SORT_OPTIONS = ["updated", "newest", "oldest", "title"] as const;
@@ -992,12 +992,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
       setTabLimit(true);
       return;
     }
-    if (fleetPage !== undefined) {
-      // 확정 대기 미션도 첫 진입 시 결과 화면으로 전환되지 않게 명시적인 선택을 기록한다.
-      useMissionUiStore.getState().patchUi(mission.id, {
-        rightPane: "board", sheetOpen: false, observedPhase: mission.phase,
-      });
-    }
+    if (fleetPage !== undefined) showMissionBoard(mission, { expandCurrentStage: fleetView.view === "spaces" });
     const workbench = useWorkbenchStore.getState();
     if (workbench.missionCreate) workbench.closeMissionCreate();
     rememberMissionList(tabId, {
@@ -1796,6 +1791,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   const checkingCli = waitingForCli && !disconnected && !cliWarningId && !showLoading;
   const showKeyboardHint = (count !== null && count > 0) || (showEmptyList && entry.enabled && !entry.hidden);
   const enterCards = fleet && view === "cards" && !inspected && (!showManagement || selectingCards);
+  const enterSpaces = fleet && view === "spaces" && !inspected && !(compactFleet && manage);
   const searchDescription = showLoading || resultCount === 0 || ((checkingCli || showEmptyList) && !showKeyboardHint) ? "mission-list-status"
     : (filter !== "all" || needle || pinScope) && showKeyboardHint ? "mission-list-status mission-list-keyboard-hint"
     : showKeyboardHint ? "mission-list-keyboard-hint" : undefined;
@@ -1885,6 +1881,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
           if (event.key !== "ArrowDown") return;
           // 상세 탐색 중에는 보기를 바꿔도 첫 결과로 건너뛰지 않고 현재 작업으로 돌아간다.
           const first = event.currentTarget.querySelector<HTMLElement>(inspected ? ".fleet-inspector"
+            : resultCount && enterSpaces ? "[data-space-id]"
             : resultCount && (!showManagement || enterCards)
               ? ".fleet-card, [data-map-id], [data-group-mission], [data-space-id]" : targets);
           if (first) {
@@ -1932,6 +1929,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
       <header className="mission-list-header">
         <div className="mission-list-heading">
           <h2 id="mission-list-title">{t(fleet ? "missions.fleet.title" : "missions.list.title")}</h2>
+          {fleet && <span className="fleet-purpose">{t("missions.fleet.purpose")}</span>}
           {!fleet && workspace.usage ? (
             <span className="mission-list-workspace-total muted" data-testid="mission-list-workspace-total">
               {t("missions.workspaceCleanup.total", { size: formatStorageSize(workspace.usage.total_bytes) })}
@@ -2003,6 +2001,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
           {showEmptyList ? t("missions.list.emptyKeyboardHint")
             : inspected ? `${t("missions.fleet.enterDetailHint")} ${t(fleetMissions.length > 1 ? "missions.fleet.switchHint" : "missions.fleet.closeHint")}`
             : enterCards ? t("missions.fleet.cardKeyboardHint")
+            : enterSpaces ? t("missions.fleet.spaceKeys")
             : t("missions.list.keyboardHint")}
         </small>
       )}

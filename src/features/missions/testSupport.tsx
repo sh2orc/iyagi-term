@@ -405,7 +405,7 @@ export function installMockClient(options?: ConstructorParameters<typeof MockDae
 }
 
 /** mock에 텍스트 artifact를 올려 ref를 얻는다(fixture의 body_ref용). */
-export async function uploadMockText(client: MockDaemonClient, text: string): Promise<ArtifactRef> {
+export async function uploadMockText(client: Pick<MockDaemonClient, "artifactBegin" | "artifactWrite" | "artifactCommit">, text: string): Promise<ArtifactRef> {
   const bytes = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");

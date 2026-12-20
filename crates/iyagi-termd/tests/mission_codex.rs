@@ -458,6 +458,146 @@ async fn model_list_gap_is_model_unavailable() {
 }
 
 #[tokio::test]
+async fn automatic_review_and_execution_are_distinct_bounded_activity_lines() {
+    use codex::TranscriptLine;
+    use serde_json::json;
+    let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| {
+        let mut lines = codex::load_transcript(&fixture("handshake_success.jsonl"))?;
+        let at = lines
+            .iter()
+            .position(|line| {
+                matches!(line, TranscriptLine::S { msg }
+                    if msg["method"] == "item/agentMessage/delta")
+            })
+            .unwrap();
+        let command = "/bin/zsh -lc 'npm run build --token=private'";
+        let messages = [
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"networkAccess","host":"private","target":"private"},
+                "review":{"status":"denied","rationale":"private"},
+                "startedAtMs":100, "completedAtMs":192
+            }}),
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"writeStdin","stdin":"private"},
+                "review":{"status":"timedOut"}
+            }}),
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"applyPatch","files":["src/app.ts","private"]},
+                "review":{"status":"aborted"}
+            }}),
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"mcpToolCall","toolName":"read_page","server":"private"},
+                "review":{"status":"approved"}
+            }}),
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"execve","program":"/bin/ls","argv":["ls","private"]},
+                "review":{"status":"approved"}
+            }}),
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"requestPermissions","permissions":{"path":"private"}},
+                "review":{"status":"denied"}
+            }}),
+            json!({"method":"item/completed", "params":{"item":{
+                "type":"reasoning", "summary":["private"], "content":["private"]
+            }}}),
+            json!({"method":"item/autoApprovalReview/completed", "params":{
+                "action":{"type":"command", "command":command},
+                "review":{"status":"approved","rationale":"private"}
+            }}),
+            json!({"method":"item/completed", "params":{"item":{
+                "type":"commandExecution", "status":"completed", "command":command,
+                "exitCode":2, "durationMs":324, "aggregatedOutput":"private"
+            }}}),
+            json!({"method":"item/completed", "params":{"item":{
+                "type":"fileChange", "status":"completed",
+                "changes":[{"path":"src/app.ts", "kind":{"type":"update"}, "diff":"private"}]
+            }}}),
+        ];
+        let foreign = TranscriptLine::S {
+            msg: json!({"method":"item/autoApprovalReview/completed", "params":{
+                "threadId": TID, "turnId": "other-turn",
+                "action":{"type":"command","command":"cargo test"},
+                "review":{"status":"denied"}
+            }}),
+        };
+        let events = messages.into_iter().map(|mut msg| {
+            msg["params"]["threadId"] = json!(TID);
+            msg["params"]["turnId"] = json!(UID);
+            TranscriptLine::S { msg }
+        });
+        lines.splice(at + 1..at + 1, events.chain([foreign]));
+        Ok(RecordedPeer::new(lines))
+    }));
+    let mut stream = adapter.subscribe();
+    let mut start = run_start(binding(false));
+    let workspace = tempfile::tempdir().unwrap();
+    start.workspace = Some(workspace.path().into());
+    start.workspace_access = iyagi_termd_lib::agent_runtime::WorkspaceAccess::FullAccess;
+    let id = start.run_id.clone();
+    adapter.start(start).unwrap();
+    assert!(matches!(
+        next_event(&mut stream).await,
+        AdapterEvent::Started { .. }
+    ));
+    let (text, next) = joined_activity(&mut stream).await;
+    assert!(matches!(next, AdapterEvent::Usage { .. }));
+    assert_eq!(
+        text,
+        concat!(
+            "로그인 모듈 확인 중...\n",
+            "[review.network:declined] 92 ms\n",
+            "[review.input:timedOut]\n",
+            "[review.patch:aborted] src/app.ts · +1\n",
+            "[review.mcp:approved] read_page\n",
+            "[review:approved] ls\n",
+            "[review.permissions:declined]\n",
+            "[review:approved] npm run build\n",
+            "[command:failed] npm run build · exit 2 · 324 ms\n",
+            "[files:done] ~ src/app.ts\n",
+            "{\"kind\": \"re"
+        )
+    );
+    adapter.close(&id);
+}
+
+#[tokio::test]
+async fn delegated_commands_do_not_park_the_team_on_a_manual_approval() {
+    use iyagi_termd_lib::agent_runtime::WorkspaceAccess;
+    for access in [WorkspaceAccess::DelegatedReadOnly, WorkspaceAccess::FullAccess] {
+        // A server still asking the client after native review must receive
+        // a single response. Its next message is gated on that response.
+        let recorded = Recorded::new("approval_flow.jsonl");
+        let mut stream = recorded.adapter.subscribe();
+        let mut start = run_start(binding(false));
+        let workspace = tempfile::tempdir().unwrap();
+        start.workspace = Some(workspace.path().into());
+        start.workspace_access = access;
+        let id = start.run_id.clone();
+        recorded.adapter.start(start).unwrap();
+        assert!(matches!(
+            next_event(&mut stream).await,
+            AdapterEvent::Started { .. }
+        ));
+        let (activity, next) = joined_activity(&mut stream).await;
+        assert!(matches!(next, AdapterEvent::Usage { .. }));
+        assert!(activity.contains("\n[command:blocked] cargo test\n"));
+        assert!(matches!(
+            next_event(&mut stream).await,
+            AdapterEvent::Result { .. }
+        ));
+        let replies: Vec<_> = recorded
+            .peer()
+            .sent_messages()
+            .into_iter()
+            .filter(|msg| msg["id"] == 41)
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["result"]["decision"], "decline");
+        recorded.adapter.close(&id);
+    }
+}
+
+#[tokio::test]
 async fn approval_uses_the_exact_provider_request_id_exactly_once() {
     let recorded = Recorded::new("approval_flow.jsonl");
     let adapter = &recorded.adapter;
@@ -1200,6 +1340,9 @@ async fn requested_task_access_controls_sandbox_without_changing_capability_evid
     use iyagi_termd_lib::agent_runtime::WorkspaceAccess;
     for (access, network) in [
         (WorkspaceAccess::ReadOnly, false),
+        (WorkspaceAccess::DelegatedReadOnly, false),
+        (WorkspaceAccess::FullAccess, false),
+        (WorkspaceAccess::FullAccess, true),
         (WorkspaceAccess::Write, false),
         (WorkspaceAccess::Write, true),
     ] {
@@ -1227,7 +1370,24 @@ async fn requested_task_access_controls_sandbox_without_changing_capability_evid
         let turn = sent_with_method(&peer, "turn/start");
         let policy = &turn["params"]["sandboxPolicy"];
         assert_eq!(policy["networkAccess"], network);
-        if access == WorkspaceAccess::Write {
+        for params in [&thread["params"], &turn["params"]] {
+            if access.delegated() {
+                assert_eq!(params["approvalsReviewer"], "auto_review");
+                let rules = &params["approvalPolicy"]["granular"];
+                assert_eq!(rules["rules"], true);
+                assert_eq!(rules["sandbox_approval"], false);
+                assert_eq!(rules["request_permissions"], false);
+            } else {
+                assert_eq!(params["approvalsReviewer"], "user");
+                let expected = if access == WorkspaceAccess::Write {
+                    "on-request"
+                } else {
+                    "never"
+                };
+                assert_eq!(params["approvalPolicy"], expected);
+            }
+        }
+        if access.writable() {
             assert_eq!(thread["params"]["sandbox"], "workspace-write");
             assert_eq!(policy["type"], "workspaceWrite");
             assert_eq!(

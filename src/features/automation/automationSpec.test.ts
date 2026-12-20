@@ -351,6 +351,36 @@ describe("표시 문구", () => {
     expect(automationReasonText(null, t)).toBeNull();
   });
 
+  it("제어 문자가 든 입력 거절은 원문 코드 대신 한국어·영어 문장으로 알린다", () => {
+    // 데몬(inject.rs `checked_text_bytes`)은 탭·Ctrl 조합 같은 터미널 제어 문자가 든 텍스트를
+    // 한 바이트도 치지 않고 `invalid-control-character`로 거절한다. 문구가 없으면 화면에
+    // 코드 원문이 그대로 보이고, 사용자는 무엇을 고쳐야 하는지 알 수 없다.
+    const key = "automation.reason.invalid-control-character";
+    expect(automationReasonText("invalid-control-character", t)).toBe(t(key));
+    const ko = translate("ko", key);
+    const en = translate("en", key);
+    expect(ko).not.toBe(key);
+    expect(en).not.toBe(key);
+    expect(ko).not.toBe(en);
+    expect(ko).toContain("제어 문자");
+    expect(en).toContain("control character");
+  });
+
+  it("입력 줄이 바뀌어 보내지 않은 경우도 원문 코드 대신 한국어·영어 문장으로 알린다", () => {
+    // 데몬(write_job·inject.rs `classify`)은 AI가 쓴 뒤 입력 줄이 바뀌었으면 한 바이트도 쓰지 않고
+    // `prompt-changed`로 거절하며, 그 코드가 기록의 reason_code로 실린다. 문구가 없으면 기록 행과
+    // 토스트에 코드 원문만 보이고, 사용자는 왜 보내지 않았는지 알 수 없다.
+    const key = "automation.reason.prompt-changed";
+    expect(automationReasonText("prompt-changed", t)).toBe(t(key));
+    const ko = translate("ko", key);
+    const en = translate("en", key);
+    expect(ko).not.toBe(key);
+    expect(en).not.toBe(key);
+    expect(ko).not.toBe(en);
+    expect(ko).toContain("입력 줄");
+    expect(en).toContain("input line");
+  });
+
   it("일반 요청 거절과 max_tokens 거절을 구분하고, 예산 소진은 직접 재개만 한국어·영어로 알린다", () => {
     const ko = {
       rejected: translate("ko", "automation.reason.ai-rejected"),

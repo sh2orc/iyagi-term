@@ -108,6 +108,13 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
   const [localView, setLocalView] = useState<MissionMapView>(props.cards ? "cards" : "groups");
   const view = props.view ?? localView;
   const mode = !props.onCreate && view === "groups" ? "status" : view;
+  const map = useRef<HTMLElement>(null);
+  const previousMode = useRef(mode);
+  useLayoutEffect(() => {
+    // 직접 전환할 때만 화면 아래에 가려진 방을 드러낸다. 복귀 중인 상세의 초점은 유지한다.
+    if (mode === "spaces" && previousMode.current !== mode) map.current?.scrollIntoView?.({ block: "nearest" });
+    previousMode.current = mode;
+  }, [mode]);
   const readBoard = useRef<() => GroupBoardDraft | null>(null);
   const [boardDraft, setBoardDraft] = useState(props.initialBoardDraft ?? null);
   // 그룹 화면이 열려 있으면 저장·취소까지 반영한 현재 편집기를 우선한다.
@@ -129,11 +136,11 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
   if (props.inspectorOnly) return <>{props.inspector}</>;
   // 검색·필터로 결과가 비어도 보기 전환과 카드 선택 해제, 초점 복귀를 유지한다.
   if (!props.missions.length && !props.onCreate && !props.filtered) return null;
-  return <section className="mission-map" aria-label={t("missions.map.title")}>
+  return <section ref={map} className="mission-map" aria-label={t("missions.map.title")}>
     <header>
       <strong>{t("missions.map.title")} <b>{props.missions.length}</b></strong>
       {props.cards && props.missions.length > 0 && <span className="muted">
-        {t(!props.inspector ? "missions.fleet.inspectHint"
+        {t(mode === "spaces" ? "missions.fleet.spaceHint" : !props.inspector ? "missions.fleet.inspectHint"
           : props.missions.length > 1 ? "missions.fleet.switchHint" : "missions.fleet.closeHint")}
       </span>}
       <div>

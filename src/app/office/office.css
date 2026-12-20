@@ -220,6 +220,7 @@
   margin: 0 0 10px;
 }
 .office-brief > strong { color: var(--accent); }
+.office-brief .office-open-board { margin-inline-start: auto; color: var(--accent); font-weight: 600; }
 .office-brief > span { color: var(--fg-muted); }
 .office-brief summary { cursor: pointer; padding: 4px 0; }
 .office-brief details[open] { flex-basis: 100%; min-width: 0; }

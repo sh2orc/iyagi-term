@@ -47,6 +47,7 @@ import { ControllerContext, useController } from "./controllerContext";
 import { SplitContainer } from "../features/terminal/SplitContainer";
 import { ResourceStrip } from "../features/monitor/ResourceStrip";
 import { isTauri } from "../features/bridge/ipc";
+import { copyText } from "../features/copyText";
 import { requestCloseTab } from "./tabCommands";
 import { refocusActiveTerminal, useModalFocusReturn } from "./focusTerminal";
 import { keepTabStops } from "./plainTabStops";
@@ -1345,7 +1346,9 @@ function ToastDismissButton({ message, count }: { message: string; count: number
         press.current = null;
         if (start && start !== notice) return;
         const state = useWorkbenchStore.getState();
-        if (state.toast === message && state.toastCount === count) state.setToast(null);
+        if (state.toast !== message || state.toastCount !== count) return;
+        void copyText(message);
+        state.setToast(null);
       }}>
       {message}
     </button>
@@ -1674,7 +1677,7 @@ function NewMissionButton({ expanded }: { expanded: boolean }): JSX.Element | nu
         className="mission-fleet-button"
         disabled={!entry.enabled}
         aria-label={fleetTitle}
-        title={entry.enabled ? fleetTitle : title}
+        title={entry.enabled ? `${fleetTitle}\n${t("missions.fleet.purpose")}` : title}
         data-testid="mission-fleet-button"
         onClick={openMissionFleet}
       >

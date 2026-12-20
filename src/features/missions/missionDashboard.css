@@ -1,4 +1,15 @@
 /* 집계는 검색 범위 전체, 실행 제어는 선택한 카드 또는 관리 화면의 현재 페이지에만 적용된다. */
+.mission-list-dialog[data-fleet] .mission-list-heading {
+  flex: 1 1 360px;
+  display: grid;
+  gap: 3px;
+}
+.fleet-purpose {
+  font-size: 13px;
+  line-height: 1.45;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
 .mission-list-dialog[data-fleet] .fleet-metrics {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -34,6 +45,7 @@
   letter-spacing: -.03em;
 }
 .mission-list-dialog[data-fleet] .mission-map header div { flex-wrap: wrap; }
+.mission-map > header > .muted { flex: 1 1 18rem; line-height: 1.45; }
 .mission-map-layout, .fleet-cards {
   display: grid;
   min-width: 0;
@@ -182,10 +194,36 @@
   overflow-y: auto;
   padding: 3px;
 }
-.fleet-inspector-actions { flex-wrap: wrap; }
-.fleet-inspector-actions button { flex: 1 1 auto; min-height: 34px; }
+.fleet-inspector-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  text-align: center;
+}
+.fleet-inspector-actions button { min-height: 36px; white-space: normal; }
+.fleet-inspector-actions small { font-size: 12px; line-height: 1.4; text-wrap: balance; }
 .fleet-inspector .mission-fleet-progress { min-height: 5px; }
 .fleet-inspector .mission-fleet-output { white-space: pre-wrap; }
+.fleet-output-picker {
+  display: grid;
+  gap: 4px;
+  font-weight: 600;
+  min-width: 0;
+}
+.fleet-output-picker select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  text-overflow: ellipsis;
+  font-weight: normal;
+}
+.fleet-output-picker select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .fleet-output-picker select { min-height: 44px; }
+}
 .fleet-inspector [data-execution-status] { font-size: 14px; }
 .fleet-card:focus-visible, .fleet-inspector:focus-visible {
   outline: 2px solid var(--accent);
@@ -391,6 +429,7 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
   overflow: hidden;
 }
 .fleet-fraction i { display: block; height: 5px; background: var(--signal); }
+.fleet-spaces-loading { min-height: min(320px, 51vh); }
 .fleet-spaces { max-height: 51vh; overflow: auto; padding: 4px; }
 .fleet-spaces h4 { margin: 12px 0 6px; font-size: 14px; overflow-wrap: anywhere; }
 .fleet-rooms {
@@ -398,8 +437,14 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
   gap: 10px;
   grid-template-columns: repeat(auto-fill, minmax(min(225px,100%),1fr));
 }
-.fleet-rooms button {
+.fleet-room-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.fleet-rooms [data-space-id] {
   --signal: var(--fg-muted);
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -418,8 +463,32 @@ button:focus-visible .fleet-now bdi { white-space: normal; }
 .fleet-rooms button[data-tone="attention"] { --signal: var(--warn); }
 .fleet-rooms button[data-tone="running"] { --signal: var(--accent); }
 .fleet-rooms button[data-tone="completed"] { --signal: var(--ok); }
-.fleet-rooms button:is(:hover,:focus-visible,[aria-expanded=true]) { border-color: var(--signal); }
-.fleet-rooms button span { color: var(--signal); font-size: 12px; }
+.fleet-rooms [data-space-id]:is(:hover,:focus-visible,[aria-expanded=true]) { border-color: var(--signal); }
+.fleet-rooms [aria-expanded=true] {
+  box-shadow: inset 0 0 0 1px var(--signal);
+  background: color-mix(in srgb, var(--signal) 10%, var(--bg-panel));
+}
+.fleet-rooms :where([data-space-id]) span { color: var(--signal); font-size: 12px; }
+.fleet-rooms [data-space-id] .fleet-room-detail {
+  margin-top: auto;
+  padding-top: 4px;
+  color: var(--accent);
+  text-align: end;
+  font-weight: 600;
+}
+.fleet-rooms [data-space-id]:has(+ [data-office-id]) { border-radius: 12px 12px 0 0; }
+.fleet-rooms [data-office-id] {
+  min-height: 36px;
+  border-radius: 0 0 12px 12px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
+  color: var(--accent);
+  font-weight: 600;
+  white-space: normal;
+}
+.fleet-rooms [data-office-id]:is(:hover,:focus-visible) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg-panel));
+}
 .fleet-rooms button .fleet-fraction, .fleet-rooms button .fleet-now { color: var(--fg); }
 .fleet-rooms button small { color: var(--fg-muted); font-size: 11px; }
 .fleet-rooms button .fleet-room {

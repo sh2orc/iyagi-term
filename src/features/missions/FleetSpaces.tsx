@@ -86,6 +86,10 @@ function roomColumns(grid: HTMLElement) {
   return (getComputedStyle(grid).gridTemplateColumns || "").trim().split(/\s+/).length;
 }
 
+function roomMissionId(button: HTMLButtonElement) {
+  return button.dataset.spaceId ?? button.dataset.officeId;
+}
+
 // 그룹별 표시 순서를 재사용하고 열 수와 실제 버튼은 이동 시점의 격자에서 읽는다.
 function indexRooms(groups: ReturnType<typeof groupRooms>) {
   const byId = new Map<string, number>();
@@ -102,7 +106,7 @@ function indexRooms(groups: ReturnType<typeof groupRooms>) {
   }
   function buttonAt(index: number) {
     const position = positions[index];
-    const button = position?.grid.current?.children[index - position.start];
+    const button = position?.grid.current?.children[index - position.start]?.firstElementChild;
     return button instanceof HTMLButtonElement ? button : undefined;
   }
   return { indexOf, grids, positions, buttonAt };
@@ -120,7 +124,7 @@ export type SpacesDraft = SpacesPosition & {
 
 export type SpacesReader = SpacesPosition & { draft(): SpacesDraft };
 
-export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cliByBinding, selected, onOpen, refreshKey = "", draft, readDraft }: {
+export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cliByBinding, selected, onOpen, onOffice, detailId, refreshKey = "", draft, readDraft }: {
   missions: Mission[];
   pins?: ReadonlySet<string>;
   groupNames: ReadonlyMap<string, string>;
@@ -131,6 +135,8 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
   draft?: SpacesDraft;
   readDraft?: Ref<SpacesReader>;
   onOpen: (mission: Mission) => void;
+  onOffice?: (mission: Mission) => void;
+  detailId?: string;
 }) {
   const { t } = useI18n();
   const prefix = useId() + "-room-";
@@ -180,14 +186,15 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
     key, label,
     rooms: members.map(({ m, bindings, assignments, name, titleId }) => {
       const pinned = pins?.has(m.id) && t("missions.fleet.pinned");
-      const { attention, state, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
-      const title = [pinned, path, state, cli, activity?.label, fraction, note, assignments, m.id].filter(Boolean).join("\n");
+      const { attention, state, phase, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
+      const progress = phase && attention ? `${state} · ${phase}` : phase ?? state;
+      const title = [pinned, path, progress, cli, activity?.label, fraction, note, assignments, m.id].filter(Boolean).join("\n");
       const description = titleId ? `${path} · ${m.id}` : undefined;
       const content = <>
         {pinned && <span className="mission-list-result-count">{pinned}</span>}
         <strong dir="auto">{pinned && <span aria-hidden="true">★ </span>}{name}</strong>
         {titleId && <small dir="ltr">{titleId}</small>}
-        <span>{state} · {cli || <bdi>{repoLabel}</bdi>}</span>
+        <span>{progress} · {cli || <bdi>{repoLabel}</bdi>}</span>
         {cli && groupNames.has(m.id) && <small dir="auto">{repoLabel}</small>}
         {activity?.content}
         {note && <span className="fleet-note" data-auto={auto || undefined}>{note}</span>}
@@ -195,7 +202,7 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
         <FleetMeter row={row} />
         <small>{assignments}</small>
       </>;
-      return { m, bindings, title, description, content, check, tone: attention ? "attention" : m.state };
+      return { m, bindings, name, title, description, content, check, tone: attention ? "attention" : m.state };
     }),
   })), [teams, pins, t, status, groupNames]);
   const current = indexOf(cursor) !== undefined ? cursor : selected ?? visible[0]?.id;
@@ -231,28 +238,35 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
     const grid = root.current;
     if (!grid || document.activeElement !== document.body) return;
     // Regrouping can remount the same room. If it disappeared, keep its place in display order.
-    const id = button.dataset.spaceId;
+    const id = roomMissionId(button);
     const moved = indexOf(id ?? moreOrigin.current);
     (buttonAt(moved ?? Math.min(before(id) ?? last, last))
       ?? grid.closest(".mission-list-dialog")?.querySelector<HTMLInputElement>(".mission-list-search"))?.focus();
   }, [indexOf, buttonAt, last, next]);
   return <div className="fleet-spaces" ref={root} onFocusCapture={event => {
     const button: EventTarget = event.target;
-    if (button instanceof HTMLButtonElement && button.dataset.spaceId !== undefined) {
+    if (!(button instanceof HTMLButtonElement)) {
+      focused.current = null;
+      return;
+    }
+    const id = roomMissionId(button);
+    if (id !== undefined) {
       focused.current = button;
-      setCursor(button.dataset.spaceId);
+      setCursor(id);
     } else if (button === more.current) {
       focused.current = more.current;
       // 더 보기에 머무는 동안 그룹이 바뀌어 방이 다시 생성될 수 있다.
       const from = event.relatedTarget;
       moreOrigin.current = from instanceof HTMLButtonElement && event.currentTarget.contains(from)
-        ? from.dataset.spaceId : undefined;
+        ? roomMissionId(from) : undefined;
     } else focused.current = null;
   }} onBlurCapture={event => {
     if (event.relatedTarget) focused.current = null;
   }} onKeyDown={event => {
     const room = event.target;
-    if (!(room instanceof HTMLButtonElement) || (room !== more.current && !room.hasAttribute("data-space-id"))) return;
+    if (!(room instanceof HTMLButtonElement)) return;
+    const roomId = roomMissionId(room);
+    if (room !== more.current && roomId === undefined) return;
     if (failed && room.dataset.spaceId) navigateProgress(event, room.dataset.spaceId);
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
       event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -264,14 +278,14 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
       buttonAt(indexOf(moreOrigin.current) ?? last)?.focus();
       return;
     }
-    const index = indexOf(room.dataset.spaceId);
+    const index = indexOf(roomId);
     if (index === undefined) return;
     if (event.key === "Home") return buttonAt(0)?.focus();
     if (event.key === "End") return buttonAt(last)?.focus();
     if (event.key === "ArrowLeft") return buttonAt(index - 1)?.focus();
     if (event.key === "ArrowRight") return buttonAt(index + 1)?.focus();
     // 그룹마다 마지막 줄의 방 수가 다르다. 위아래로 이동할 때는 가능한 한 같은 열을 유지한다.
-    const grid = room.parentElement!;
+    const grid = positions[index].grid.current!;
     const columns = roomColumns(grid);
     const { start } = positions[index];
     const end = start + grid.childElementCount;
@@ -296,17 +310,27 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
     {displayGroups.map(({ key, label, rooms }, groupIndex) => <section key={key}>
       <h4 dir="auto">{label}</h4>
       <div className="fleet-rooms" ref={grids[groupIndex]}>
-        {rooms.map(({ m, bindings, title, description, content, check, tone }, index) =>
-          <button key={m.id} type="button" data-space-id={m.id} data-tone={tone}
-            data-progress-unavailable={check === "unavailable" || undefined}
-            aria-keyshortcuts={failed ? progressKeys : undefined}
-            ref={selectionRef(m.id, index, groupIndex)}
-            tabIndex={current === m.id ? 0 : -1}
-            onClick={() => onOpen(m)} aria-expanded={selected === m.id}
-            aria-description={description} title={title}>
-            <Room bindings={bindings} prefix={prefix} side={side} />
-            {content}
-          </button>)}
+        {rooms.map(({ m, bindings, name, title, description, content, check, tone }, index) =>
+          <div className="fleet-room-card" key={m.id}>
+            <button type="button" data-space-id={m.id} data-tone={tone}
+              data-progress-unavailable={check === "unavailable" || undefined}
+              aria-keyshortcuts={failed ? progressKeys : undefined}
+              ref={selectionRef(m.id, index, groupIndex)}
+              tabIndex={current === m.id ? 0 : -1}
+              onClick={() => onOpen(m)} aria-expanded={selected === m.id}
+              aria-controls={selected === m.id ? detailId : undefined}
+              aria-description={description} title={title}>
+              <Room bindings={bindings} prefix={prefix} side={side} />
+              {content}
+              <span className="fleet-room-detail">{t(selected === m.id ? "missions.fleet.hideDetail" : "missions.fleet.inspect")}</span>
+            </button>
+            {onOffice && <button type="button" data-office-id={m.id}
+              tabIndex={current === m.id ? 0 : -1}
+              aria-label={`${t("missions.fleet.enterOffice")} · ${name}`} aria-description={description ?? m.repository_path}
+              onClick={() => onOffice(m)}>
+              {t("missions.fleet.enterOffice")} <span aria-hidden="true">→</span>
+            </button>}
+          </div>)}
       </div>
     </section>)}
     {next && <button type="button" ref={more} onClick={() => {

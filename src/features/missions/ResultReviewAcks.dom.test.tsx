@@ -8,7 +8,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
 import { ResultReview } from "./ResultReview";
-import { click, fakeCandidate, fakeMission, fakeRef, fakeRun, fakeTask, fakeVerification, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
+import { click, fakeCandidate, fakeMission, fakeRef, fakeRun, fakeTask, fakeVerification, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, uploadMockText } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -54,7 +54,9 @@ it("확정 확인창은 열리면 취소에 초점을 두고, 취소하면 확�
   verifyTask.active_run_id = null;
   const verification = fakeVerification(mission.id, candidate.id, { task_id: verifyTask.id, run_id: verifyRun.id, input_integrity: "enforced" });
   const reviewTask = fakeTask(mission.id, "succeeded", { kind: "review", role: "reviewer", title: "review" });
-  const reviewRun = fakeRun(mission.id, reviewTask, "succeeded", { result_ref: fakeRef("40") });
+  const reviewRun = fakeRun(mission.id, reviewTask, "succeeded", { result_ref: await uploadMockText(client, JSON.stringify({
+    kind: "review", candidate_id: candidate.id, findings: [], report_ref: fakeRef("0"),
+  })) });
   reviewTask.active_run_id = null;
   seedStore({ missions: [mission], candidates: [candidate], tasks: [verifyTask, reviewTask], runs: [verifyRun, reviewRun], verifications: [verification] });
   const ui = renderUi(<ResultReview mission={mission} onRefresh={() => undefined} />);

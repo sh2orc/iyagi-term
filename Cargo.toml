@@ -74,6 +74,10 @@ windows = { version = "0.62" }
 
 [profile.dev]
 debug = 1
+# One packed .dSYM per artifact. macOS defaults to unpacked debuginfo, which
+# leaves every linked .o under target/debug/deps — most of what the build
+# directory grows by each day. Backtraces keep their line numbers.
+split-debuginfo = "packed"
 
 # CLI entrypoint verification hashes large native binaries. Keep hashing fast
 # in development/test builds without relaxing the bounded installation probe.
@@ -82,6 +86,7 @@ opt-level = 3
 
 [profile.test]
 debug = 1
+split-debuginfo = "packed"
 
 [profile.release]
 codegen-units = 16

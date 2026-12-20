@@ -876,6 +876,13 @@ cannot_resurrect_a_cancelled_task`(HEAD의 소스로도 같은 자리에서 실�
   `tracing`, `term-core`의 `uuid`와 dev `tempfile`, `term-platform`의
   `thiserror`. 모두 다른 의존성이 이미 끌어들이는 크레이트라 컴파일되는
   것은 줄지 않고 선언만 사실과 같아졌다(`Cargo.lock` 9줄 감소).
+- `dev`·`test` 프로필에 `split-debuginfo = "packed"`(소유자 선택). macOS
+  기본값(unpacked)에서는 증분 컴파일이 코드젠 유닛 오브젝트(`*.rcgu.o`)를
+  `target/debug/deps`에 남긴다 — 2026-12-20 기준 49,216개·8.47 GiB. 격리
+  타깃에서 같은 빌드로 확인했다: `deps/`의 `.o` 209개 → 0개(증분 캐시의
+  `.o`는 그대로), 백트레이스의 줄 번호 유지, rustc 1.92.0·1.98.0 빌드 통과.
+  Linux·Windows 타깃은 이 값을 경고 없이 받는다(빌드는 하지 않았다).
+  이미 남아 있는 `.o`는 다음 번 `target/debug` 정리까지 그대로다.
 - CI(`ci.yml`): macOS·Windows 작업 다섯 개에 Linux와 같은 per-ref 캐시를
   넣었고, 번들 아티팩트를 `target/release/` 전체에서 실행 파일 두 개로
   좁혔다.

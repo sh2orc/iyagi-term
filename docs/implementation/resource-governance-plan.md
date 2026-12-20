@@ -812,6 +812,101 @@ T1~T6 완료 뒤 사용자 승인으로 시행했다. 동기: 큰 RAM 호스트�
 - **크래시 뒤 Windows priority class**: 원래 class는 메모리에만 있다. 데몬이 죽은 뒤
   장부 복구는 BELOW_NORMAL을 NORMAL로 돌린다.
 
+## 3.7 3차 시행: 코드 수준 자원 검토 (2026-12-20)
+
+소유자 요청으로 코드만 읽고 자원 비용(CPU·메모리·디스크 I/O·깨우기·빌드)을
+검토했고, 빌드·프로파일링은 하지 않았다. 아래 "시행" 항목은 소유자 허락(같은 날,
+이 세션 동안 격리 타깃에서 관련 크레이트의 테스트만)을 받아 **격리 타깃에서
+검증했다**(작업 트리 복사 + 공유 `target/`의 APFS 클론, 로컬 기본 툴체인 rustc
+1.92.0, `--locked --offline`): `term-contracts` 473+6+9, `term-core` lib 125,
+`term-storage` 25 + 통합 69, `term-platform` lib 99, `term-client` 46,
+`term-pty` lib 91, `iyagi-termd --lib` 1207 통과(3 무시), 통합
+`scheduled_commands` 12·`auto_continue` 5·`hello_snapshot` 2, `iyagi-app
+bridge::state` 19 통과, 생성되는 TypeScript 바인딩 변화 없음, 변경한 크레이트의
+clippy `-D warnings` 통과. 검증이 잡아서 고친 것 두 가지: 테스트의 `mut`
+누락, `fetch_update` 반환 값을 버려 생긴 `must_use` 경고. CI가 쓰는 1.98.0과
+Windows·Linux에서는 돌리지 않았다. 커밋은 아직 하지 않았다. 같은 검증에서
+보인 빨간 테스트 둘은 이 작업과 무관하다: `term-core` 통합 `e10_late_result_
+cannot_resurrect_a_cancelled_task`(HEAD의 소스로도 같은 자리에서 실패)와
+`telemetry_stale`(다시 링크한 데몬의 첫 실행이 이 Mac에서 약 2초 걸려 시작
+1.5초 미만 전제를 깨는 것 — 두 번째 실행부터는 0.19초).
+
+### 시행(검증함)
+
+**출력 경로**
+- 프레임 인코딩: `encode_frame`이 길이 접두어 뒤에 바로 직렬화한다(몸통을
+  따로 만들어 복사하지 않는다). `encode_event`는 봉투를 `Value` 트리로 다시
+  만들지 않고 구조체를 넘긴다. 봉투 키 순서가 정렬순에서 구조체 순(`v`,
+  `event`, `payload`)으로 바뀌었는데 내용은 같다.
+- 셸 reader는 이벤트·요청 프레임을 값으로 파싱한다(응답 꼴만 복제한다 —
+  관대한 경로가 원본을 필요로 한다). 브리지는 마지막 채널이 페이로드를
+  가져간다.
+- 자동 계속 검사(`auto_continue`): 테일은 창(512 B)의 두 배를 넘을 때만
+  앞을 자르고, 문구 검색은 첫 바이트가 같은 자리만 전체 비교한다. 비밀
+  검색(`SecretRedactor::contains_secret`)에 같은 첫 바이트 가드.
+- 게이트웨이 SSE 스캐너가 줄 버퍼를 재사용한다(한 줄마다 0에서 다시
+  키우지 않는다).
+
+**주기 작업·시작**
+- 예약 명령 루프: 만료된 것이 없으면 `Storage::scheduled_due_ms`까지
+  저장소를 묻지 않는다. 새 예약·재시도는 바로 앞당기고, 60초
+  (`SCHEDULED_RECHECK_MS`)마다 다시 묻는 것이 안전망이다.
+- Codex 제목 색인(`session_index.jsonl`)은 스탬프(mtime ns + 길이)가 바뀔
+  때만 다시 읽는다.
+- 깨끗한 시작(정리할 워크로드 없음)에서는 `sessions` 표 전체를 읽지 않는다.
+- `claude_usage`의 한도 캐시가 fsync하지 않는다(형제 캐시들과 같은 임시
+  파일 + rename).
+- 아무도 읽지 않는 300표본 호스트 링(`telemetry/ring.rs`)을 지웠다.
+
+**빌드**
+- 공유 의존성의 feature를 워크스페이스 하나로 통일했다(`tokio` `signal`,
+  `rusqlite` `functions`, `reqwest`, `iroh`). 데몬 단독 빌드와 앱 빌드가 다른
+  feature 집합을 쓰면 공유 그래프가 프로필마다 두 번 컴파일됐다. 2026-12-20
+  기준 `target`의 라이브러리 아티팩트 중 릴리스 3.01 GB의 1.64 GB, 디버그
+  4.81 GB의 3.17 GB가 같은 크레이트의 복제본이었다(설치된 툴체인 두 개가
+  섞인 탓도 있다).
+- `iroh`는 기본 feature를 끄고 `tls-ring`·`fast-apple-datapath`만 켠다. 두
+  바이너리가 만드는 것은 `presets::Minimal` 엔드포인트뿐이라 기본 `metrics`·
+  `portmapper`는 쓰이지 않고, `portmapper`가 `igd-next`와 XML 파서 두 개를
+  끌어들였다. `sysinfo`도 `system`·`network`·`disk`만 켠다(`component`·`user`
+  는 쓰는 코드가 없다). `Cargo.lock`에서 `portmapper`·`igd-next`·`xml-rs`·
+  `xmltree` 네 패키지가 빠졌다. macOS에서만 컴파일 확인했다.
+- 쓰이지 않는 직접 의존성 선언 9개를 지웠다: 앱의 `reqwest`·`time`·
+  `thiserror`, `term-contracts`와 `term-pty`의 `base64`, `term-integrations`의
+  `tracing`, `term-core`의 `uuid`와 dev `tempfile`, `term-platform`의
+  `thiserror`. 모두 다른 의존성이 이미 끌어들이는 크레이트라 컴파일되는
+  것은 줄지 않고 선언만 사실과 같아졌다(`Cargo.lock` 9줄 감소).
+- CI(`ci.yml`): macOS·Windows 작업 다섯 개에 Linux와 같은 per-ref 캐시를
+  넣었고, 번들 아티팩트를 `target/release/` 전체에서 실행 파일 두 개로
+  좁혔다.
+
+### 찾았지만 시행하지 않은 것 (이유)
+- **미션 액터·시간 기록**: 다른 세션이 같은 파일을 편집 중이다. 한 패스마다
+  보관하지 않은 미션 전체를 여러 번 재구성하고, 활성 미션마다 1초마다
+  fsync 커밋과 활동 꼬리 파일 전체 다시쓰기를 한다.
+- **디스크에 안 쓴 레코드의 메모리 전달**: 지금은 활성 출력이 flush → 파일
+  열기 → 읽기 → CRC로 한 번 더 돌아온다. 핫 경로의 설계 변경이라 컴파일·
+  테스트와 함께 한다.
+- **청크 경로의 전역 락**: `WATCHES`(VT 파싱이 락 안에서)와 감지 락이 모든
+  세션의 actor 스레드를 한 줄로 세운다. `automation/mod.rs`·`screen.rs`는
+  다른 세션 편집 중이다.
+- **무장한 인계 규칙**: 소스 터미널이 출력을 내는 동안 2초마다 저널과 규칙
+  파일을 fsync한다(출력 경로가 그동안 멈춘다). 고치면 크래시 뒤 복구 지점이
+  그만큼 늦어져서 저장 주기를 먼저 정해야 한다.
+- **사용량 프로브**: 상태줄이 같은 수치를 60초 안에 이미 썼는데도 5분마다
+  (인계 대기 중에는 60초마다) `claude --print`·`codex app-server`를 띄운다.
+  캐시를 먼저 읽으면 회복 감지가 그만큼 늦어진다.
+- **분할 막대 드래그**(`Workbench.tsx`·`pipeline.ts`·`registry.ts`, 다른 세션
+  편집 중): 드래그 프레임마다 탭 바 전체가 다시 그려지고 탭 바 효과가
+  ResizeObserver를 새로 만들며, pane마다 초당 60회 리사이즈 RPC가 나가
+  에이전트 TUI가 매번 SIGWINCH로 다시 그린다. 줌 미리보기가 화면을 덮는
+  동안에도 `fit()`가 화면 전체를 훑는다.
+- **`three`**(`FleetSpaces.tsx` 한 곳, 점 8개 투영): 설치 36.8 MB, 지연
+  청크 수백 kB. 직교 투영 10줄로 대체 가능하지만 미션 세션 편집 중이다.
+- **정책 결정**: 툴체인 고정, `windows` feature 통일, 릴리스 프로필
+  (`codegen-units = 1` + fat LTO; `panic = "abort"`는 `catch_unwind`를 쓰는
+  운영 경로 때문에 불가), 테이블 8개의 보존 규칙.
+
 ## 4. 3단계 (구조 변경 — 설계 메모)
 
 - **셸 에이전트 1급 워크로드화.** `agent_watch`가 찾은 에이전트 pid를 루트로 하는 가상
@@ -824,6 +919,15 @@ T1~T6 완료 뒤 사용자 승인으로 시행했다. 동기: 큰 RAM 호스트�
   사용자가 시작한 빌드를 멈추거나 늦추는 게이트는 시행하지 않았다.
 - **Linux/Windows 보강.** Linux 비위임 환경은 `systemd-run --user --scope -p CPUWeight=`로
   사용자 슬라이스 cgroup 검토. Windows는 pid별 `NtSuspendProcess`로 정지 경로 추가.
+- **디스크에 안 쓴 레코드의 메모리 전달.** 뷰가 붙은 세션의 활성 출력은 pump에서
+  파일 읽기 → 비어 있으면 `flush_now` → 다시 읽기로 돌아온다(레코드당 파일 열기
+  두 번, 64 KiB 버퍼 할당, CRC 두 번, 그리고 64 KiB·250 ms 버퍼링을 우회하는
+  청크별 `write`). 세션에 최근 레코드(약 256 KiB)를 두어 그 안에 든 뷰는
+  메모리에서 바로 배달하고, 파일은 재생과 뒤처진 뷰만 읽게 한다. 검색 지점
+  (`journal_offsets`, 64레코드마다)은 writer가 세그먼트 커서를 함께 발행해야
+  유지된다 — 없으면 긴 출력 뒤 꼬리쪽 재첨부가 저널 머리부터 전체 훑기로
+  퇴화한다. 대가: 활성 레코드를 배달 시점에 디스크 내용과 더는 대조하지
+  않는다(무결성은 재생 때만 확인).
 
 ## 5. 참고: 현재 수치 한눈에
 

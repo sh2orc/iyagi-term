@@ -3,6 +3,7 @@
 //! wrap it in `spawn_blocking` on the async side.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -33,12 +34,22 @@ use crate::writer::{self, Flag, ReplySender, WriterCommand};
 
 /// Read pool depth: enough for concurrent snapshot reads without contention.
 const READ_POOL_SIZE: usize = 4;
+/// After a claim finds nothing due, the store assumes nothing is due for this long.
+/// A new or rescheduled row moves the time earlier at once; this only bounds how
+/// late a row written by a path that bypasses [`Storage`] would be noticed.
+const SCHEDULED_RECHECK_MS: u64 = 60_000;
 
 pub struct Storage {
     commands: Sender<WriterCommand>,
     writer_thread: Option<JoinHandle<()>>,
     reads: ReadPool,
     reconciliation: Mutex<Option<Vec<ReconciledWorkload>>>,
+    /// Wall-clock ms before which no scheduled command can be due, as far as this
+    /// process has observed; `0` while unknown.
+    scheduled_due_ms: AtomicU64,
+    /// Bumped whenever a scheduled command gets a due time, so a claim that found
+    /// nothing can tell whether one arrived while it ran.
+    scheduled_changes: AtomicU64,
 }
 
 impl Storage {
@@ -64,6 +75,8 @@ impl Storage {
             writer_thread: Some(writer_thread),
             reads,
             reconciliation: Mutex::new(Some(report)),
+            scheduled_due_ms: AtomicU64::new(0),
+            scheduled_changes: AtomicU64::new(0),
         })
     }
 
@@ -445,10 +458,13 @@ impl Storage {
 
     /// 새 예약을 저장한다. 레코드는 pending 상태로 만들어 넘겨야 한다.
     pub fn insert_scheduled_command(&self, record: ScheduledCommand) -> StorageResult<()> {
+        let fire_at_ms = record.fire_at_ms;
         self.exec(|reply| WriterCommand::InsertScheduledCommand {
             record: Box::new(record),
             reply,
-        })
+        })?;
+        self.note_scheduled_due(fire_at_ms);
+        Ok(())
     }
 
     /// 만료된 pending을 클레임한다(`pending→firing` 원자 전환). 취소는
@@ -465,16 +481,44 @@ impl Storage {
     }
 
     /// Claim only the command the worker can dispatch now. Other due commands remain cancellable.
+    /// When nothing is due, the store also remembers that nothing needs claiming
+    /// for a while (see [`Storage::scheduled_due_ms`]).
     pub fn claim_next_due_scheduled_command(
         &self,
         now_ms: u64,
     ) -> StorageResult<Option<ScheduledCommand>> {
+        let changes = self.scheduled_changes.load(Ordering::Acquire);
         let mut rows = self.exec(|reply| WriterCommand::ClaimDueScheduledCommands {
             now_ms,
             limit: Some(1),
             reply,
         })?;
+        if rows.is_empty() && changes == self.scheduled_changes.load(Ordering::Acquire) {
+            let recheck = now_ms.saturating_add(SCHEDULED_RECHECK_MS);
+            // A lost race only means another thread just set the hint; either value is safe.
+            let _ =
+                self.scheduled_due_ms
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |due| {
+                        Some(if due > now_ms {
+                            due.min(recheck)
+                        } else {
+                            recheck
+                        })
+                    });
+        }
         Ok(rows.pop())
+    }
+
+    /// Wall-clock ms before which no scheduled command can be due, as far as this
+    /// process has observed; `0` while unknown.
+    pub fn scheduled_due_ms(&self) -> u64 {
+        self.scheduled_due_ms.load(Ordering::Acquire)
+    }
+
+    fn note_scheduled_due(&self, fire_at_ms: u64) {
+        self.scheduled_due_ms
+            .fetch_min(fire_at_ms, Ordering::AcqRel);
+        self.scheduled_changes.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 재시도: 클레임한 행을 pending으로 되돌리고 재시도 시각을 기록한다(원래 예약 시각은 유지).
@@ -487,7 +531,9 @@ impl Storage {
             id: id.clone(),
             next_fire_at_ms,
             reply,
-        })
+        })?;
+        self.note_scheduled_due(next_fire_at_ms);
+        Ok(())
     }
 
     /// 클레임한 행을 종착시킨다(fired/failed/skipped).
@@ -1265,5 +1311,65 @@ mod tests {
         }
         let mode = storage.journal_mode().expect("pool still serves reads");
         assert!(mode.eq_ignore_ascii_case("wal"));
+    }
+
+    /// The dispatcher skips its database poll until the due hint: an idle claim
+    /// moves it forward, a new row moves it back, and a row that is not due yet
+    /// keeps its own time.
+    #[test]
+    fn scheduled_due_hint_skips_idle_polls_but_keeps_the_next_due_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path().join("schedule.sqlite")).expect("open");
+        assert_eq!(
+            storage.scheduled_due_ms(),
+            0,
+            "unknown until the first claim"
+        );
+        assert!(storage
+            .claim_next_due_scheduled_command(1_000)
+            .unwrap()
+            .is_none());
+        assert_eq!(storage.scheduled_due_ms(), 61_000);
+
+        let scheduled = |fire_at_ms| ScheduledCommand {
+            schedule_id: ScheduleId::generate(),
+            session_id: SessionId::generate(),
+            command: "echo".into(),
+            fire_at_ms,
+            status: ScheduledCommandStatus::Pending,
+            attempts: 0,
+            created_at_ms: 1,
+            fired_at_ms: None,
+            reason_code: None,
+        };
+        storage
+            .insert_scheduled_command(scheduled(3_600_000))
+            .unwrap();
+        assert_eq!(
+            storage.scheduled_due_ms(),
+            61_000,
+            "a later row changes nothing"
+        );
+        storage.insert_scheduled_command(scheduled(5_000)).unwrap();
+        assert_eq!(
+            storage.scheduled_due_ms(),
+            5_000,
+            "an earlier row moves the hint"
+        );
+
+        assert!(storage
+            .claim_next_due_scheduled_command(4_000)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            storage.scheduled_due_ms(),
+            5_000,
+            "not due yet: keep its time"
+        );
+        let row = storage
+            .claim_next_due_scheduled_command(5_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.fire_at_ms, 5_000);
     }
 }

@@ -60,10 +60,11 @@ pub fn run(state: Arc<DaemonState>) {
 
 /// 처리할 예약이 더 있으면 폴링 간격을 기다리지 않고 다음 한 건을 확인한다.
 fn dispatch_next(state: &Arc<DaemonState>) -> bool {
-    match state
-        .storage
-        .claim_next_due_scheduled_command(wall_now_ms())
-    {
+    let now = wall_now_ms();
+    if now < state.storage.scheduled_due_ms() {
+        return false;
+    }
+    match state.storage.claim_next_due_scheduled_command(now) {
         Ok(Some(record)) => {
             fire_one(Arc::clone(state), record);
             true

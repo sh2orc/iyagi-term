@@ -577,9 +577,10 @@ impl SecretRedactor {
             let needle = secret.as_bytes();
             !needle.is_empty()
                 && haystack.len() >= needle.len()
-                && haystack
-                    .windows(needle.len())
-                    .any(|window| window == needle)
+                && haystack.windows(needle.len()).any(|window| {
+                    // PTY 청크마다 도는 길이다: 전체 비교는 첫 바이트가 같은 자리에서만.
+                    window[0] == needle[0] && window == needle
+                })
         })
     }
     /// PTY 청크용: 부분 문자열 치환만 한다(JSON 재직렬화 없음). 터미널
@@ -645,6 +646,22 @@ impl SecretRedactor {
 impl crate::exec::output::Redactor for SecretRedactor {
     fn redact(&self, text: &mut String) {
         self.redact_text(text, 0);
+    }
+}
+
+#[cfg(test)]
+mod secret_search_tests {
+    use super::SecretRedactor;
+
+    #[test]
+    fn secret_search_matches_only_whole_needles() {
+        let redactor = SecretRedactor::new(["tok-123".to_string()]);
+        let mut haystack = vec![b'x'; 5_000];
+        haystack.extend_from_slice(b"tok-12");
+        assert!(!redactor.contains_secret(&haystack));
+        haystack.extend_from_slice(b"3");
+        assert!(redactor.contains_secret(&haystack));
+        assert!(!redactor.contains_secret(b""));
     }
 }
 

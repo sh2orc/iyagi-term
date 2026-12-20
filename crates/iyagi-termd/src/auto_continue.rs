@@ -89,11 +89,7 @@ pub fn scan_output(state: &DaemonState, session: &Arc<SessionEntry>, bytes: &[u8
                 cli_pid: None,
                 tail: Vec::new(),
             });
-        entry.tail.extend_from_slice(bytes);
-        let overflow = entry.tail.len().saturating_sub(TAIL_BYTES);
-        if overflow > 0 {
-            entry.tail.drain(..overflow);
-        }
+        push_tail(&mut entry.tail, bytes);
         // 이미 무장했으면 중복 hit은 no-op — 오류 한 번당 continue 한 번.
         if !entry.armed && find_phrase(&entry.tail) {
             entry.armed = true;
@@ -117,9 +113,23 @@ pub fn scan_output(state: &DaemonState, session: &Arc<SessionEntry>, bytes: &[u8
     }
 }
 
-/// 테일 안에서 문구 찾기. ASCII 문구라 바이트 검색으로 족하다.
+/// 청크를 테일에 이어 붙인다. 모든 세션의 모든 출력 청크가 지나는 길이라,
+/// 창의 두 배를 넘을 때만 앞을 잘라 마지막 창만 남긴다 — 청크마다 정확히
+/// 창 크기로 맞추면 매 청크마다 창 전체를 앞으로 옮겼다.
+fn push_tail(tail: &mut Vec<u8>, bytes: &[u8]) {
+    tail.extend_from_slice(bytes);
+    if tail.len() > 2 * TAIL_BYTES {
+        let overflow = tail.len() - TAIL_BYTES;
+        tail.drain(..overflow);
+    }
+}
+
+/// 테일 안에서 문구 찾기. ASCII 문구라 바이트 검색으로 족하다. 첫 바이트가
+/// 같은 자리만 전체 비교를 한다.
 fn find_phrase(tail: &[u8]) -> bool {
-    tail.windows(PHRASE.len()).any(|w| w == PHRASE.as_bytes())
+    let needle = PHRASE.as_bytes();
+    tail.windows(needle.len())
+        .any(|w| w[0] == needle[0] && w == needle)
 }
 
 /// 세션 종료 훅(orchestrator::finalize_session): 상태만 걷는다(방송 없음).
@@ -428,27 +438,25 @@ mod tests {
         let split = phrase.len() / 2;
         let mut hit = false;
         for chunk in [&phrase[..split], &phrase[split..]] {
-            tail.extend_from_slice(chunk);
-            let overflow = tail.len().saturating_sub(TAIL_BYTES);
-            if overflow > 0 {
-                tail.drain(..overflow);
-            }
+            push_tail(&mut tail, chunk);
             hit = hit || find_phrase(&tail);
         }
         assert!(hit, "두 청크로 쪼개진 문구도 테일이 이어 붙인다");
         assert!(find_phrase(PHRASE.as_bytes()));
         assert!(!find_phrase(b"Can't reach the API serve"));
         assert!(!find_phrase(b"API Error: connection error (other)"));
+        // The first byte alone matching is not a phrase.
+        assert!(!find_phrase(b"... Can't reach the API serve ..."));
     }
 
     #[test]
-    fn tail_keeps_only_the_last_window() {
+    fn tail_compacts_to_the_last_window_only_past_twice_the_window() {
         let mut tail = vec![b'a'; TAIL_BYTES];
-        tail.extend_from_slice(b"xyz");
-        let overflow = tail.len().saturating_sub(TAIL_BYTES);
-        tail.drain(..overflow);
+        push_tail(&mut tail, b"xyz");
+        assert_eq!(tail.len(), TAIL_BYTES + 3, "no move under twice the window");
+        push_tail(&mut tail, &vec![b'b'; TAIL_BYTES]);
         assert_eq!(tail.len(), TAIL_BYTES);
-        assert!(tail.ends_with(b"xyz"));
+        assert!(tail.ends_with(&[b'b'; TAIL_BYTES][..]));
     }
 
     #[test]

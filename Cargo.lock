@@ -2644,27 +2644,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "igd-next"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
-dependencies = [
- "bytes",
- "futures",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "log",
- "rand 0.10.2",
- "thiserror 2.0.20",
- "tokio",
- "url",
- "xml-rs",
- "xmltree",
-]
-
-[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2757,7 +2736,6 @@ dependencies = [
  "papaya",
  "pin-project",
  "portable-atomic",
- "portmapper",
  "rand 0.10.2",
  "reqwest 0.13.4",
  "rustc-hash",
@@ -2863,7 +2841,6 @@ dependencies = [
  "hyper-util",
  "iroh-base",
  "iroh-dns",
- "iroh-metrics",
  "lru 0.19.2",
  "n0-error",
  "n0-future",
@@ -2935,7 +2912,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation",
  "plist",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",
@@ -2949,8 +2925,6 @@ dependencies = [
  "term-contracts",
  "term-integrations",
  "term-secrets",
- "thiserror 2.0.20",
- "time",
  "tokio",
  "tracing",
  "uuid",
@@ -4629,32 +4603,6 @@ dependencies = [
  "shell-words",
  "winapi",
  "winreg 0.10.1",
-]
-
-[[package]]
-name = "portmapper"
-version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a"
-dependencies = [
- "bytes",
- "derive_more",
- "hyper-util",
- "igd-next",
- "iroh-metrics",
- "libc",
- "n0-error",
- "n0-future",
- "netwatch",
- "num_enum",
- "rand 0.10.2",
- "serde",
- "smallvec",
- "socket2",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -6563,7 +6511,6 @@ dependencies = [
 name = "term-contracts"
 version = "0.1.44"
 dependencies = [
- "base64 0.22.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6578,10 +6525,8 @@ version = "0.1.44"
 dependencies = [
  "serde",
  "serde_json",
- "tempfile",
  "term-contracts",
  "thiserror 2.0.20",
- "uuid",
 ]
 
 [[package]]
@@ -6616,7 +6561,6 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "tokio",
- "tracing",
  "zeroize",
 ]
 
@@ -6631,7 +6575,6 @@ dependencies = [
  "tempfile",
  "term-contracts",
  "term-core",
- "thiserror 2.0.20",
  "tracing",
  "uuid",
  "windows",
@@ -6642,7 +6585,6 @@ name = "term-pty"
 version = "0.1.44"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "crc32fast",
  "libc",
  "portable-pty",
@@ -8184,21 +8126,6 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
-]
-
-[[package]]
-name = "xml-rs"
-version = "0.8.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
-
-[[package]]
-name = "xmltree"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
-dependencies = [
- "xml-rs",
 ]
 
 [[package]]

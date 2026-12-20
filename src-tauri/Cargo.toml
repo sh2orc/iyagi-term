@@ -30,14 +30,11 @@ tempfile = "3.27"
 uuid = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 term-contracts = { workspace = true }
 term-client = { workspace = true }
 term-integrations = { workspace = true }
 term-secrets = { workspace = true }
-iroh = { version = "1.4.1", features = ["tls-ring"] }
-reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls"] }
-time = { version = "0.3.44", features = ["parsing"] }
+iroh = { workspace = true }
 tauri-plugin-notification = "2"
 tauri-plugin-webdriver = { version = "0.2.4", optional = true }
 

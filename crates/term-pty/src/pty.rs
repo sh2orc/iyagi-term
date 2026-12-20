@@ -449,9 +449,44 @@ struct PollingReader {
 #[cfg(unix)]
 const READER_POLL_STEP_MS: libc::c_int = 250;
 
+/// PTY 출력 reader — [`Read`]에 시간 제한 읽기를 더한 것. 레코드 병합
+/// (`actor.rs`의 reader 스레드)이 "이 시간 안에 더 오는가"를 묻는 데 쓴다.
+pub trait PtyRead: Read + Send {
+    /// 최대 `timeout`까지 기다려 한 번 읽는다. 그 사이 아무것도 오지 않으면
+    /// [`std::io::ErrorKind::WouldBlock`].
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        timeout: std::time::Duration,
+    ) -> std::io::Result<usize>;
+}
+
 #[cfg(unix)]
 impl Read for PollingReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_until(buf, None)
+    }
+}
+
+#[cfg(unix)]
+impl PtyRead for PollingReader {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        timeout: std::time::Duration,
+    ) -> std::io::Result<usize> {
+        self.read_until(buf, Some(std::time::Instant::now() + timeout))
+    }
+}
+
+#[cfg(unix)]
+impl PollingReader {
+    /// `deadline`까지 아무것도 오지 않으면 `WouldBlock`.
+    fn read_until(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -474,9 +509,16 @@ impl Read for PollingReader {
                     revents: 0,
                 },
             ];
-            let (nfds, timeout) = match wake_fd {
-                Some(_) => (2, -1),
-                None => (1, READER_POLL_STEP_MS),
+            let left_ms = deadline.map(|at| {
+                at.saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as libc::c_int
+            });
+            let (nfds, timeout) = match (wake_fd, left_ms) {
+                (Some(_), None) => (2, -1),
+                (Some(_), Some(ms)) => (2, ms),
+                (None, None) => (1, READER_POLL_STEP_MS),
+                (None, Some(ms)) => (1, ms.min(READER_POLL_STEP_MS)),
             };
             // SAFETY: `fds` holds `nfds` valid, initialized pollfds for the
             // duration of the call; the master dup is owned by this reader
@@ -490,6 +532,10 @@ impl Read for PollingReader {
                 return Err(err);
             }
             if ready == 0 {
+                // Nothing arrived before the deadline.
+                if left_ms == Some(0) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
                 continue;
             }
             if fds[0].revents == 0 {
@@ -697,7 +743,7 @@ impl PtyHandle {
     ///
     /// On Unix the reader is a [`PollingReader`] over a private
     /// close-on-exec dup of the master fd, stoppable by [`PtyHandle::close`].
-    pub fn reader(&self) -> Result<Box<dyn Read + Send>, PtyError> {
+    pub fn reader(&self) -> Result<Box<dyn PtyRead>, PtyError> {
         let master = self.master.lock().unwrap_or_else(|p| p.into_inner());
         let master_ref = master
             .as_ref()
@@ -1085,6 +1131,19 @@ impl Read for ConPtyQueryResponder {
             self.maybe_reply(&buf[..n]);
         }
         Ok(n)
+    }
+}
+
+#[cfg(windows)]
+impl PtyRead for ConPtyQueryResponder {
+    /// The ConPTY pipe offers no timed read, so this blocks exactly like
+    /// [`Read::read`]; the actor does not coalesce records on Windows.
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        _timeout: std::time::Duration,
+    ) -> std::io::Result<usize> {
+        self.read(buf)
     }
 }
 

@@ -408,13 +408,19 @@ fn b17_ack_wire_semantics_duplicate_future_old_epoch() {
     let (view_id, epoch, mut data) = attach_reader(&mut control, &daemon, &session);
     let mut collector = OutputCollector::default();
 
-    // Gather ≥ 30 records.
+    // Gather ≥ 30 records — or, when the view's unacked credit (256 KiB) is
+    // spent on fewer, larger records because the PTY reader merges chunks,
+    // whatever arrived before the stream paused.
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut quiet_since = Instant::now();
     while collector.frames < 30 && Instant::now() < deadline {
         if let Some(frame) = data.recv_any(Duration::from_millis(100)) {
             if frame.get("event").and_then(|e| e.as_str()) == Some("session.output") {
                 collector.push(&frame["payload"]);
+                quiet_since = Instant::now();
             }
+        } else if quiet_since.elapsed() >= Duration::from_millis(500) {
+            break;
         }
     }
     let last_seq = collector
@@ -422,7 +428,7 @@ fn b17_ack_wire_semantics_duplicate_future_old_epoch() {
         .first()
         .map(|(_, last, _, _, _)| *last)
         .unwrap_or(0);
-    assert!(last_seq >= 30, "need ≥30 records before probing acks");
+    assert!(last_seq >= 12, "need ≥12 records before probing acks");
 
     // (1) Duplicate ACK: same through_seq twice → ignored, NO error frame,
     //     delivery continues.

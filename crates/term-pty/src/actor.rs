@@ -46,6 +46,10 @@ pub const READER_CHANNEL_CHUNKS: usize = 4;
 /// Drain timeout after root exit + EOF while owned descendants are still
 /// alive (spec §7; injectable via config for tests).
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 레코드 병합 창(소유자 선택, 2026-12-20). 쉬어 있던 뒤의 첫 조각은 지연 없이
+/// 나가고, 이어지는 조각은 이 창마다 하나의 레코드가 된다 — TUI 다시 그리기의
+/// 뒤쪽 조각이 최대 이만큼 늦어진다.
+pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(4);
 /// After the finalize SIGHUP, how long the direct child may take to exit
 /// before it is SIGKILLed (Unix shell sessions; groups escalate separately).
 #[cfg(unix)]
@@ -1104,6 +1108,9 @@ pub struct SessionActorConfig {
     pub clock: Arc<dyn Clock>,
     pub exit_poll_interval: Duration,
     pub drain_timeout: Duration,
+    /// 레코드 병합 창. reader는 쉬어 있던 뒤의 첫 조각을 바로 보내고, 이어지는
+    /// 조각은 이 창마다 하나의 레코드로 묶는다(스트림이 계속되는 한).
+    pub coalesce_window: Duration,
 }
 
 impl SessionActorConfig {
@@ -1125,6 +1132,7 @@ impl SessionActorConfig {
             clock: Arc::new(SystemClock),
             exit_poll_interval: DEFAULT_EXIT_POLL_INTERVAL,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            coalesce_window: DEFAULT_COALESCE_WINDOW,
         }
     }
 }
@@ -1154,6 +1162,7 @@ pub fn start(
         clock,
         exit_poll_interval,
         drain_timeout,
+        coalesce_window,
     } = config;
 
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel::<Control>(CONTROL_MAILBOX);
@@ -1194,6 +1203,8 @@ pub fn start(
     };
 
     // Reader thread: pty master -> bounded chunk channel.
+    // Windows has no timed PTY read (see `PtyRead`): a record stays one read.
+    let coalesce = cfg!(not(windows)) && !coalesce_window.is_zero();
     let reader_pty = Arc::clone(&pty);
     let reader_cancel = Arc::clone(&cancel);
     let reader_shared = Arc::clone(&shared);
@@ -1239,6 +1250,49 @@ pub fn start(
                         // Master closed or terminal destroyed: treat as EOF.
                         send(LoopInput::Eof);
                         return;
+                    }
+                }
+                // The first chunk is out at once. What follows inside the
+                // window becomes one record, window after window while the
+                // stream stays continuous: a TUI redraw's dozens of tiny
+                // writes stop costing a journal record, a frame and an IPC
+                // message each (measured: PTY records average 171 bytes).
+                if !coalesce {
+                    continue;
+                }
+                loop {
+                    let deadline = Instant::now() + coalesce_window;
+                    let mut filled = 0usize;
+                    let mut eof = false;
+                    while filled < buf.len() {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        match reader.read_within(&mut buf[filled..], left) {
+                            Ok(0) => eof = true,
+                            Ok(n) => {
+                                filled += n;
+                                continue;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            // Master closed or terminal destroyed.
+                            Err(_) => eof = true,
+                        }
+                        break;
+                    }
+                    if filled > 0 && !send(LoopInput::Bytes(buf[..filled].to_vec())) {
+                        return;
+                    }
+                    if eof {
+                        send(LoopInput::Eof);
+                        return;
+                    }
+                    if filled == 0 {
+                        // The stream paused for a whole window: back to the
+                        // blocking read, so the next first chunk goes out at once.
+                        break;
                     }
                 }
             }
@@ -2139,5 +2193,116 @@ mod completion_tests {
             8,
             "lost output sits after seq 7"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod coalesce_tests {
+    use super::*;
+
+    /// 출력을 모으는 sink.
+    struct Collect(std::sync::mpsc::Sender<Vec<u8>>);
+    impl OutputSink for Collect {
+        fn can_send(&self) -> bool {
+            true
+        }
+        fn emit(&mut self, event: ActorEvent) {
+            if let ActorEventKind::Output(bytes) = event.kind {
+                let _ = self.0.send(bytes);
+            }
+        }
+    }
+
+    /// raw 모드, 에코 없음. `s` → `solo` 한 조각. `g` → 30 ms 간격의 네 조각
+    /// (TUI 다시 그리기). `q` → 종료. 출력은 이것들뿐이다.
+    fn session(
+        window: Duration,
+    ) -> (
+        std::sync::Arc<SessionActorHandle>,
+        std::thread::JoinHandle<SessionStatus>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let script = "stty raw -echo; printf READY; \
+            while k=$(dd bs=1 count=1 2>/dev/null); do case $k in \
+            s) printf solo;; \
+            g) printf b1; sleep 0.03; printf b2; sleep 0.03; printf b3; sleep 0.03; printf b4;; \
+            q) exit 0;; esac; done";
+        let args = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let pty = Arc::new(
+            PtyHandle::spawn(
+                80,
+                24,
+                "/bin/sh",
+                &args,
+                &std::collections::BTreeMap::new(),
+                &[],
+                None,
+            )
+            .unwrap(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut config = SessionActorConfig::new(SessionId::generate(), 80, 24, Arc::clone(&pty));
+        config.sink = Box::new(Collect(tx));
+        config.coalesce_window = window;
+        let (handle, join) = start(config);
+        let mut ready = Vec::new();
+        while !ready.ends_with(b"READY") {
+            ready.extend(rx.recv_timeout(Duration::from_secs(10)).expect("READY"));
+        }
+        (Arc::new(handle), join, rx)
+    }
+
+    /// `tail`로 끝날 때까지 레코드를 모은다: (이어 붙인 바이트, 레코드 수).
+    fn collect(rx: &std::sync::mpsc::Receiver<Vec<u8>>, tail: &[u8]) -> (Vec<u8>, usize) {
+        let (mut all, mut records) = (Vec::new(), 0);
+        while !all.ends_with(tail) {
+            all.extend_from_slice(&rx.recv_timeout(Duration::from_secs(10)).expect("output"));
+            records += 1;
+        }
+        (all, records)
+    }
+
+    /// 쉬어 있던 뒤의 첫 조각은 창을 기다리지 않고, 이어지는 조각은 창마다
+    /// 하나의 레코드가 된다.
+    #[test]
+    fn first_chunk_goes_at_once_and_the_rest_of_a_redraw_is_one_record() {
+        let window = Duration::from_millis(400);
+        let (handle, join, rx) = session(window);
+
+        // 스트림이 창보다 오래 멈춰 reader가 다시 막힌 읽기로 돌아가게 한다.
+        std::thread::sleep(window * 2);
+        let sent = Instant::now();
+        handle.write_input("s", b"s").unwrap();
+        let (solo, solo_records) = collect(&rx, b"solo");
+        assert_eq!(solo, b"solo");
+        assert_eq!(solo_records, 1);
+        assert!(
+            sent.elapsed() < window * 3 / 4,
+            "첫 조각이 창을 기다렸다: {:?}",
+            sent.elapsed()
+        );
+
+        std::thread::sleep(window * 2);
+        handle.write_input("g", b"g").unwrap();
+        let (redraw, records) = collect(&rx, b"b1b2b3b4");
+        assert_eq!(redraw, b"b1b2b3b4");
+        assert!(
+            records <= 2,
+            "네 번의 쓰기가 레코드 {records}개가 되었다 (첫 조각 + 창 하나여야 한다)"
+        );
+        handle.write_input("q", b"q").unwrap();
+        let _ = join.join();
+    }
+
+    /// 창이 0이면 읽기 한 번이 레코드 하나다(병합을 끄는 스위치).
+    #[test]
+    fn a_zero_window_keeps_one_record_per_read() {
+        let (handle, join, rx) = session(Duration::ZERO);
+        handle.write_input("g", b"g").unwrap();
+        let (redraw, records) = collect(&rx, b"b1b2b3b4");
+        assert_eq!(redraw, b"b1b2b3b4");
+        assert_eq!(records, 4, "30 ms 간격의 네 조각은 그대로 네 레코드다");
+        handle.write_input("q", b"q").unwrap();
+        let _ = join.join();
     }
 }

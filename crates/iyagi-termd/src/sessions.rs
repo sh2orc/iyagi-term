@@ -1701,6 +1701,16 @@ pub(crate) fn read_journal_range(
         {
             *cursor = cursor.split_off(&head.first_seq);
         }
+        // 창 끝 체크포인트는 닫힌 세그먼트의 끝을 가리킬 수 있다 — 키는 다음
+        // 세그먼트의 첫 레코드라 위의 잘라내기에 남는다. 그 세그먼트가 잘리면
+        // 커서도 지운다(남으면 읽기가 HeadTrimmed으로 막힌다).
+        if cursor
+            .values()
+            .next()
+            .is_some_and(|at| at.index < head.first_index)
+        {
+            cursor.retain(|_, at| at.index >= head.first_index);
+        }
     }
     // 증분 경로: `from` 이하의 가장 가까운 체크포인트에서 이어서 스캔한다.
     // 체크포인트는 (seq, 세그먼트 커서)다. 시드된 연속성 검증으로 중간
@@ -1723,6 +1733,15 @@ pub(crate) fn read_journal_range(
             {
                 Ok(window) => {
                     remember_checkpoints(offsets, &window);
+                    let through = window
+                        .last()
+                        .map_or(from, |(record, _)| record.seq)
+                        .min(from + RANGE_WINDOW_RECORDS as u64 - 1);
+                    if let Some((record, at)) =
+                        window.iter().find(|(record, _)| record.seq == through)
+                    {
+                        remember_window_end(offsets, record.seq, *at, record_size(record));
+                    }
                     let mut ranged: Vec<_> = window
                         .into_iter()
                         .map(|(record, _)| record)
@@ -1747,22 +1766,25 @@ pub(crate) fn read_journal_range(
     // [from..=to]를 모으고 체크포인트를 채운다. 매 배치가 파일 전체를
     // 재검증하던 이전 동작(I04 위험의 실체)을 대체한다.
     let mut out = Vec::new();
+    // 이번 읽기가 돌려준 마지막 레코드와 그 위치·크기.
+    let mut delivered: Option<(u64, SegmentCursor, u64)> = None;
     let mut cursor = SegmentCursor::head_of(head.first_index);
     let mut next_seq = head.first_seq;
-    loop {
+    'windows: loop {
         let window = scan_window_segments(path, head, cursor, next_seq, u64::MAX, 256)?;
         if window.is_empty() {
             break;
         }
         remember_checkpoints(offsets, &window);
-        for (record, _) in &window {
+        for (record, at) in &window {
             if record.seq > to {
-                return Ok(out);
+                break 'windows;
             }
             if record.seq >= from {
                 out.push(record.clone());
+                delivered = Some((record.seq, *at, record_size(record)));
                 if out.len() >= RANGE_WINDOW_RECORDS {
-                    return Ok(out);
+                    break 'windows;
                 }
             }
         }
@@ -1774,6 +1796,9 @@ pub(crate) fn read_journal_range(
             offset: last_cursor.offset + record_size(last_record),
         };
         next_seq = last_record.seq + 1;
+    }
+    if let Some((seq, at, size)) = delivered {
+        remember_window_end(offsets, seq, at, size);
     }
     Ok(out)
 }
@@ -1789,6 +1814,39 @@ fn remember_checkpoints(
             cursor.insert(record.seq, *at);
         }
     }
+}
+
+/// 읽기가 멈춘 레코드(`seq`, 세그먼트 `at`에 `size`바이트)의 끝도 체크포인트로
+/// 둔다. 배달은 이어서 그 다음 레코드부터 묻는다 — 64의 배수 자리로 돌아가
+/// 최대 63개를 되짚는 대신 바로 그 레코드에서 읽는다(되짚기는 레코드 하나에
+/// 1.4–23 µs, 크기별 실측). 64의 배수가 아닌 자리의 항목은 이전 것을 지우고
+/// 가장 최근 것만 남는다.
+fn remember_window_end(
+    offsets: &Mutex<std::collections::BTreeMap<u64, SegmentCursor>>,
+    seq: u64,
+    at: SegmentCursor,
+    size: u64,
+) {
+    let end = seq + 1;
+    let mut cursor = offsets.lock().unwrap_or_else(|p| p.into_inner());
+    // 가장 최근의 창 끝이 앞선 것이다. 세그먼트 머리(`bounded_replay_start`)도
+    // 64의 배수가 아닌 자리에 있지만 저먼리 머리를 가리키니 남긴다. 되돌아
+    // 보는 길이는 그 사이에 끼어든 배수 체크포인트 수다(합계는 항목 수 이하).
+    let stale = cursor
+        .range(..end)
+        .rev()
+        .find(|(seq, at)| *seq % RANGE_CHECKPOINT_EVERY != 0 && at.offset != HEADER_LEN as u64)
+        .map(|(seq, _)| *seq);
+    if let Some(stale) = stale {
+        cursor.remove(&stale);
+    }
+    cursor.insert(
+        end,
+        SegmentCursor {
+            index: at.index,
+            offset: at.offset + size,
+        },
+    );
 }
 
 /// Apply an ACK received on a data connection: route it to every view of
@@ -2663,6 +2721,131 @@ mod bounded_replay_tests {
             bounded_replay_start(&base, &head, &offsets, 1, u64::MAX),
             (1, 0)
         );
+    }
+
+    /// 배달 창의 끝도 체크포인트로 남는다: 이어서 묻는 다음 범위는 64의
+    /// 배수 자리로 돌아가 최대 63개를 되짚지 않고 바로 그 레코드에서 읽는다.
+    /// 64의 배수가 아닌 자리의 항목은 항상 가장 최근 것 하나뿐이다.
+    #[test]
+    fn delivery_window_end_is_the_next_read_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (base, head) = rolling_journal(dir.path(), 300);
+        let offsets = Mutex::new(std::collections::BTreeMap::new());
+
+        let first = read_journal_range(&base, &head, 1, 10, &offsets).unwrap();
+        assert_eq!(
+            (first.first().unwrap().seq, first.last().unwrap().seq),
+            (1, 10)
+        );
+        {
+            let map = offsets.lock().unwrap();
+            assert!(map.contains_key(&11), "창 끝(다음 레코드)이 체크포인트다");
+            assert_eq!(
+                map.keys()
+                    .filter(|seq| **seq % 64 != 0)
+                    .copied()
+                    .collect::<Vec<u64>>(),
+                [11]
+            );
+        }
+
+        // 이어지는 범위: 결과는 빈 지도로 읽은 것과 같고, 앞선 창 끝은 지워진다.
+        let fresh = Mutex::new(std::collections::BTreeMap::new());
+        let (next, expected) = (
+            read_journal_range(&base, &head, 11, 40, &offsets).unwrap(),
+            read_journal_range(&base, &head, 11, 40, &fresh).unwrap(),
+        );
+        assert_eq!(
+            (next.first().unwrap().seq, next.last().unwrap().seq),
+            (11, 40)
+        );
+        assert_eq!(next, expected);
+        let map = offsets.lock().unwrap();
+        assert_eq!(
+            map.keys()
+                .filter(|seq| **seq % 64 != 0)
+                .copied()
+                .collect::<Vec<u64>>(),
+            [41]
+        );
+    }
+
+    /// 창 끝 체크포인트가 닫힌 세그먼트의 끝을 가리키던 중 그 세그먼트가 잘리면
+    /// 커서도 지워진다 — 남으면 키는 살아 있어 그 뒤의 읽기가 HeadTrimmed으로
+    /// 막힌다.
+    #[test]
+    fn window_end_in_a_trimmed_segment_is_dropped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("trim.mtj");
+        let mut writer = JournalWriter::open_with(
+            &path,
+            uuid::Uuid::new_v4(),
+            JournalOptions {
+                session_limit: 16 * 1024,
+                segment_cap: Some(4096),
+            },
+            GlobalJournalBudget::shared(64 * 1024 * 1024),
+        )
+        .unwrap();
+        writer.append_resize(80, 24).unwrap();
+        // 첫 세그먼트가 닫힐 때까지 쓴다 — 그 끝이 곧 창 끝 체크포인트다.
+        while writer.segment_snapshot().active_index == 0 {
+            writer.append_output(b"payload-00000\n").unwrap();
+        }
+        writer.flush_now().unwrap();
+        let first_in_second = term_pty::journal::JournalReader::scan_window(
+            term_pty::segments::resolve_segment_path(&path, 1),
+            term_pty::journal::HEADER_LEN as u64,
+            1,
+            u64::MAX,
+            1,
+        )
+        .unwrap()[0]
+            .0
+            .seq;
+        let closed_end = first_in_second - 1;
+        let head = writer.segment_snapshot();
+        let offsets = Mutex::new(std::collections::BTreeMap::new());
+
+        // 배수 체크포인트를 심어 둔 뒤, 닫힌 세그먼트의 마지막 레코드에서
+        // 끝나는 창을 읽는다.
+        read_journal_range(&path, &head, 64, 70, &offsets).unwrap();
+        let from = closed_end - 5;
+        let got: Vec<u64> = read_journal_range(&path, &head, from, closed_end, &offsets)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(got, (from..=closed_end).collect::<Vec<u64>>());
+        assert_eq!(
+            offsets
+                .lock()
+                .unwrap()
+                .get(&(closed_end + 1))
+                .map(|at| at.index),
+            Some(0),
+            "창 끝은 닫힌 세그먼트의 끝을 가리킨다"
+        );
+
+        // 첫 세그먼트가 잘릴 때까지 더 쓴다.
+        while writer.segment_snapshot().first_index == 0 {
+            writer.append_output(b"payload-00000\n").unwrap();
+        }
+        writer.flush_now().unwrap();
+        let head = writer.segment_snapshot();
+        assert_eq!(
+            (head.first_index, head.first_seq),
+            (1, closed_end + 1),
+            "{head:?}"
+        );
+        let got: Vec<u64> =
+            read_journal_range(&path, &head, closed_end + 1, closed_end + 5, &offsets)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.seq)
+                .collect();
+        assert_eq!(got, (closed_end + 1..=closed_end + 5).collect::<Vec<u64>>());
+        drop(writer);
     }
 
     /// 단일 파일(레거시) 저널은 체크포인트로 꼬리 예산만큼 잘라 시작하고, 그

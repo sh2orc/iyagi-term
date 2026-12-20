@@ -314,6 +314,15 @@ jobs:
       # tree; pin the toolchain the code is kept clean against.
       - name: Pin Rust 1.98.0
         run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
+      # Same per-ref cache as linux-check: without it every push and PR rebuilt
+      # the whole workspace from zero (fmt, clippy and about 130 test binaries).
+      - uses: actions/cache@v4
+        with:
+          # Per-ref key — no cross-branch target/ or registry sharing (note 4).
+          key: windows-check-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/
+            target/
       - run: cargo fmt --all --check
       # Same sidecar requirement as linux-check (Tauri build script checks the
       # resource path during clippy/test of the workspace). Separate steps so
@@ -345,6 +354,13 @@ jobs:
       # tree; pin the toolchain the code is kept clean against.
       - name: Pin Rust 1.98.0
         run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
+      - uses: actions/cache@v4
+        with:
+          # Per-ref key — no cross-branch target/ or registry sharing (note 4).
+          key: windows-pty-integration-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/
+            target/
       # Test-binary flags go after `--`; cargo itself rejects `--ignored`.
       - run: cargo test -p term-pty --locked conpty -- --ignored
 
@@ -358,6 +374,15 @@ jobs:
       # tree; pin the toolchain the code is kept clean against.
       - name: Pin Rust 1.98.0
         run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
+      # Same per-ref cache as linux-check: without it every push and PR rebuilt
+      # the whole workspace from zero on the most expensive runner (10x minutes).
+      - uses: actions/cache@v4
+        with:
+          # Per-ref key — no cross-branch target/ or registry sharing (note 4).
+          key: macos-check-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/
+            target/
       - run: cargo fmt --all --check
       # Same sidecar requirement as linux-check (Tauri build script checks the
       # resource path during clippy/test of the workspace).
@@ -444,12 +469,22 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          # Per-ref key — no cross-branch target/ or registry sharing (note 4).
+          key: bundle-windows-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/
+            target/
       - run: npm ci
       - run: npm run tauri build -- --no-bundle
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release-binaries
-          path: target/release/
+          # The two executables only: target/release/ also holds every rlib.
+          path: |
+            target/release/iyagi-app.exe
+            target/release/iyagi-termd.exe
           retention-days: 7
 
   bundle-macos:
@@ -458,10 +493,20 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          # Per-ref key — no cross-branch target/ or registry sharing (note 4).
+          key: bundle-macos-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/
+            target/
       - run: npm ci
       - run: npm run tauri build -- --no-bundle
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release-binaries
-          path: target/release/
+          # The two executables only: target/release/ also holds every rlib.
+          path: |
+            target/release/iyagi-app
+            target/release/iyagi-termd
           retention-days: 7

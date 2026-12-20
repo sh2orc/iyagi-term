@@ -27,7 +27,9 @@ pub fn retry_deadline(run: &Run) -> Option<u64> {
     let reset = retry_after.max(provider_reset);
     let base = match (run.failure_code?, run.attempt) {
         // Do not guess when credits replenish or poll an unknown window.
-        (MissionErrorCode::ProviderRateLimited, _) if reset > observed_at_unix_ms.get() => 10_000u64,
+        (MissionErrorCode::ProviderRateLimited, _) if reset > observed_at_unix_ms.get() => {
+            10_000u64
+        }
         (MissionErrorCode::ProviderUnavailable, 1) => 2_000,
         (MissionErrorCode::ProviderUnavailable, 2) => 10_000,
         _ => return None,

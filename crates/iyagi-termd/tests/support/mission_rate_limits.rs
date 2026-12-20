@@ -295,28 +295,42 @@ fn fleet_progress_and_explicit_same_route_fallback_do_not_restart_live_work() {
         .result;
     let rows = progress["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    let held = rows.iter().find(|r| r["mission_id"] == waiting.as_str()).unwrap();
+    let held = rows
+        .iter()
+        .find(|r| r["mission_id"] == waiting.as_str())
+        .unwrap();
     assert_eq!(held["automatic_wait"], 1);
     assert_eq!(held["total"], 1);
     assert_eq!(held["done"], 0);
-    assert!(rig.service.handle(&conn, "mission.progress", &json!({
-        "mission_ids": vec![waiting.clone(); 51]
-    })).is_err());
+    assert!(rig
+        .service
+        .handle(
+            &conn,
+            "mission.progress",
+            &json!({
+                "mission_ids": vec![waiting.clone(); 51]
+            })
+        )
+        .is_err());
 
-    let mut mission = workflow::load_entities(&rig.storage, &waiting).unwrap().mission;
+    let mut mission = workflow::load_entities(&rig.storage, &waiting)
+        .unwrap()
+        .mission;
     let mut backups = Vec::new();
     for route in [AuthRoute::ApiKey, AuthRoute::Local] {
         let mut binding = rig.binding.clone();
         binding.id = Id::generate();
         binding.auth_route = route;
-        rig.storage.save_mission_binding(
-            Id::generate(),
-            "binding.save",
-            &"a".repeat(64),
-            0,
-            serde_json::to_value(&binding).unwrap(),
-            "2026-09-15T00:00:00Z".into(),
-        ).unwrap();
+        rig.storage
+            .save_mission_binding(
+                Id::generate(),
+                "binding.save",
+                &"a".repeat(64),
+                0,
+                serde_json::to_value(&binding).unwrap(),
+                "2026-09-15T00:00:00Z".into(),
+            )
+            .unwrap();
         mission.policy.allowed_binding_ids.push(binding.id.clone());
         backups.push(binding.id);
     }
@@ -332,11 +346,18 @@ fn fleet_progress_and_explicit_same_route_fallback_do_not_restart_live_work() {
         "configure",
         MissionEventType::Changed,
         vec![],
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
     let after = workflow::load_entities(&rig.storage, &waiting).unwrap();
     assert_eq!(after.runs.len(), 1);
-    assert_eq!(after.runs[0].binding_snapshot.as_ref().unwrap().id, backups[1]);
+    assert_eq!(
+        after.runs[0].binding_snapshot.as_ref().unwrap().id,
+        backups[1]
+    );
     assert_eq!(after.tasks[0].attempt_count, 1);
-    assert_eq!(workflow::load_entities(&rig.storage, &source).unwrap().runs[0], run);
+    assert_eq!(
+        workflow::load_entities(&rig.storage, &source).unwrap().runs[0],
+        run
+    );
 }

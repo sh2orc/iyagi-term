@@ -30,7 +30,10 @@ fn rate_limit_fallback<'a>(
     let primary = bindings.get(task.execution_binding_id()?)?;
     if !primary.enabled
         || !mission.policy.allowed_roles.contains(&role)
-        || !matches!(primary.auth_route, AuthRoute::Subscription | AuthRoute::Local)
+        || !matches!(
+            primary.auth_route,
+            AuthRoute::Subscription | AuthRoute::Local
+        )
     {
         return None;
     }

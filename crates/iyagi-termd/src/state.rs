@@ -1635,14 +1635,11 @@ pub fn encode_event(
     kind: RpcEventKind,
     payload: serde_json::Value,
 ) -> Result<Vec<u8>, term_contracts::rpc::FrameError> {
-    let event = term_contracts::rpc::RpcEvent {
+    term_contracts::rpc::encode_frame(&term_contracts::rpc::RpcEvent {
         v: term_contracts::rpc::PROTOCOL_VERSION,
         event: kind,
         payload,
-    };
-    let value = serde_json::to_value(&event)
-        .map_err(|e| term_contracts::rpc::FrameError::InvalidJson(e.to_string()))?;
-    term_contracts::rpc::encode_frame(&value)
+    })
 }
 
 /// Full-snapshot events coalesce to one pending copy per connection; every

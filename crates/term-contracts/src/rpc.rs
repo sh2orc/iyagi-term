@@ -38,18 +38,21 @@ impl From<std::io::Error> for FrameError {
     }
 }
 
-/// Encode a JSON value as one wire frame. Whole-frame budget (including JSON
+/// Encode a value as one wire frame. Whole-frame budget (including JSON
 /// escaping and metadata) is applied first: an envelope whose encoded frame
 /// would exceed the cap is rejected before it is ever sent.
-pub fn encode_frame(value: &serde_json::Value) -> Result<Vec<u8>, FrameError> {
-    let mut body = serde_json::to_vec(value).map_err(|e| FrameError::InvalidJson(e.to_string()))?;
-    let total = 4usize + body.len();
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
+    // Serialize in place behind the length prefix instead of copying a finished body.
+    let mut out = vec![0u8; 4];
+    let mut serializer = serde_json::Serializer::new(&mut out);
+    value
+        .serialize(&mut serializer)
+        .map_err(|e| FrameError::InvalidJson(e.to_string()))?;
+    let total = out.len();
     if total > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge(total as u32, MAX_FRAME_BYTES as u32));
     }
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.append(&mut body);
+    out[..4].copy_from_slice(&((total - 4) as u32).to_le_bytes());
     Ok(out)
 }
 
@@ -418,6 +421,27 @@ mod tests {
         };
         let frame = roundtrip(serde_json::to_value(&ev).unwrap());
         assert_eq!(frame, Frame::Event(ev));
+    }
+
+    #[test]
+    fn frame_encoding_serializes_structs_without_an_intermediate_value() {
+        let ev = RpcEvent {
+            v: 1,
+            event: RpcEventKind::QueueChanged,
+            payload: serde_json::json!({"revision": 7}),
+        };
+        let bytes = encode_frame(&ev).unwrap();
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        assert_eq!(len + 4, bytes.len());
+        let mut cursor = std::io::Cursor::new(bytes);
+        assert_eq!(
+            decode_frame(&mut cursor).unwrap(),
+            serde_json::to_value(&ev).unwrap()
+        );
+        assert!(matches!(
+            encode_frame(&"x".repeat(70_000)),
+            Err(FrameError::TooLarge(_, _))
+        ));
     }
 
     #[test]

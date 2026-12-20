@@ -654,45 +654,49 @@ async fn reader_loop<R>(
             Ok(pair) => pair,
             Err(_) => break, // EOF or malformed stream: close (01 §3).
         };
-        match Frame::from_json(frame.clone()) {
-            Ok(Frame::Response(resp)) => {
-                let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(tx) = map.remove(&resp.id) {
-                    let _ = tx.send(RawResponse::Typed(resp));
+        if !looks_like_response(&frame) {
+            // Events and requests are parsed by value: cloning the frame first copied
+            // every payload (a 22 KiB base64 string per record) for nothing.
+            match Frame::from_json(frame) {
+                Ok(other) => match events.send(other, size) {
+                    Ok(()) => {}
+                    Err(SinkError::Closed) => break,
+                    // 전송 한도 초과: 조용히 버리지 않고 연결을 실패로 만든다(§9.3).
+                    Err(SinkError::Overflow) => {
+                        overflowed.store(true, Ordering::SeqCst);
+                        tracing::warn!(
+                            "term-client: event delivery budget exceeded; closing connection"
+                        );
+                        break;
+                    }
+                },
+                Err(err) => {
+                    // A single malformed frame does not close the connection
+                    // (read_frame already validated the byte level); malformed
+                    // envelopes are dropped with a redaction-free note.
+                    tracing::warn!(error = %err, "term-client: dropped malformed envelope from daemon");
                 }
             }
-            Err(_) if looks_like_response(&frame) => {
-                // Unknown error code (O1/future peer): resolve verbatim.
-                let id = frame
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(tx) = map.remove(&id) {
-                    let _ = tx.send(RawResponse::Lenient {
-                        result: frame.get("result").cloned(),
-                        error: frame.get("error").cloned(),
-                    });
-                }
+            continue;
+        }
+        if let Ok(Frame::Response(resp)) = Frame::from_json(frame.clone()) {
+            let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tx) = map.remove(&resp.id) {
+                let _ = tx.send(RawResponse::Typed(resp));
             }
-            Ok(other) => match events.send(other, size) {
-                Ok(()) => {}
-                Err(SinkError::Closed) => break,
-                // 전송 한도 초과: 조용히 버리지 않고 연결을 실패로 만든다(§9.3).
-                Err(SinkError::Overflow) => {
-                    overflowed.store(true, Ordering::SeqCst);
-                    tracing::warn!(
-                        "term-client: event delivery budget exceeded; closing connection"
-                    );
-                    break;
-                }
-            },
-            Err(err) => {
-                // A single malformed frame does not close the connection
-                // (read_frame already validated the byte level); malformed
-                // envelopes are dropped with a redaction-free note.
-                tracing::warn!(error = %err, "term-client: dropped malformed envelope from daemon");
+        } else {
+            // Unknown error code (O1/future peer): resolve verbatim.
+            let id = frame
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tx) = map.remove(&id) {
+                let _ = tx.send(RawResponse::Lenient {
+                    result: frame.get("result").cloned(),
+                    error: frame.get("error").cloned(),
+                });
             }
         }
     }

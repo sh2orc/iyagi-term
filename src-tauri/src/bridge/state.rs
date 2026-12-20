@@ -924,13 +924,33 @@ fn flush_session_batch(
 
 fn dispatch_to_channels(channels: &Arc<EventChannels>, payload: Value) {
     let mut guard = channels.lock().expect("event channel lock");
-    guard.retain(|channel| channel.send(payload.clone()).is_ok());
+    let mut remaining = guard.len();
+    let mut payload = payload;
+    guard.retain(|channel| {
+        remaining -= 1;
+        channel.send(for_channel(&mut payload, remaining)).is_ok()
+    });
+}
+
+/// What to hand the next of `remaining + 1` channels: a copy, except that the
+/// last one takes the payload itself (one view is the common case).
+fn for_channel(payload: &mut Value, remaining: usize) -> Value {
+    if remaining == 0 {
+        std::mem::take(payload)
+    } else {
+        payload.clone()
+    }
 }
 
 fn route_session_output(sessions: &Arc<SessionChannels>, session_id: &str, payload: Value) {
     let mut guard = sessions.lock().expect("session channel lock");
     if let Some(views) = guard.get_mut(session_id) {
-        views.retain(|_, channel| channel.send(payload.clone()).is_ok());
+        let mut remaining = views.len();
+        let mut payload = payload;
+        views.retain(|_, channel| {
+            remaining -= 1;
+            channel.send(for_channel(&mut payload, remaining)).is_ok()
+        });
         if views.is_empty() {
             guard.remove(session_id);
         }
@@ -1779,6 +1799,40 @@ mod tests {
     /// A channel whose sends always fail, standing in for a dead webview.
     fn dead_channel() -> EventChannel {
         Channel::new(|_body| Err(tauri::Error::AssetNotFound("dead-channel".into())))
+    }
+
+    #[test]
+    fn the_last_channel_takes_the_payload_and_the_earlier_ones_get_copies() {
+        let mut payload = json!({"a": 1});
+        assert_eq!(for_channel(&mut payload, 2), json!({"a": 1}));
+        assert_eq!(for_channel(&mut payload, 1), json!({"a": 1}));
+        assert_eq!(for_channel(&mut payload, 0), json!({"a": 1}));
+        assert_eq!(payload, Value::Null);
+    }
+
+    #[test]
+    fn every_view_of_a_session_receives_the_whole_payload() {
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let view = || {
+            let sink = Arc::clone(&delivered);
+            test_session_channel(Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(text) = body {
+                    sink.lock()
+                        .unwrap()
+                        .push(serde_json::from_str(&text).unwrap());
+                }
+                Ok(())
+            }))
+        };
+        let sessions = Arc::new(SessionChannels::default());
+        sessions.lock().unwrap().insert(
+            "session".into(),
+            HashMap::from([("first".into(), view()), ("last".into(), view())]),
+        );
+        let payload = json!({"event": "session.output", "payload": {"data_b64": "aGk="}});
+        route_session_output(&sessions, "session", payload.clone());
+        assert_eq!(*delivered.lock().unwrap(), vec![payload.clone(), payload]);
+        assert_eq!(sessions.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

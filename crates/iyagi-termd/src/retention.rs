@@ -146,6 +146,10 @@ fn sweep(state: &Arc<DaemonState>) {
     prune_orchestration(state);
     // 쉬고 있는 세션의 닫힌 세그먼트를 gzip으로 바꾼다(디스크 ~6배).
     compress_idle_segments(state);
+    // 종료된 미션의 오래된 작업공간을 같은 조건으로 자동 정리한다.
+    if let Some(missions) = &state.missions {
+        missions.sweep_stale_workspaces(WORKSPACE_IDLE);
+    }
     // 미션 진행 화면이 남긴 표시용 사본(`mission.activity` 창)도 지운다.
     if let Some(missions) = &state.missions {
         match missions.sweep_display_bodies() {
@@ -859,6 +863,9 @@ fn skip_live_session(live: Option<(bool, bool)>) -> bool {
 /// 세션에 writer도 뷰도 없어야 한다(2026-12-22 실측: 저널 디렉터리의 세그먼트는
 /// gzip -6으로 4.7–24배, 전체로는 약 6배로 줄어든다).
 const COMPRESS_IDLE: Duration = Duration::from_secs(60 * 60);
+/// 종료된 미션의 작업공간을 자동 정리하는 기준(소유자 결정 2026-12-22).
+/// 감시·삭제 조건은 수동 정리 버튼과 같다(`workspace_cleanup.rs`).
+const WORKSPACE_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// 한 번의 스윕에서 압축에 들이는 원본 바이트 상한. 나머지는 다음 스윕이
 /// 이어서 한다 — 스윕 스레드를 시간 단위로 오래 붙잡지 않기 위해서다.
 const COMPRESS_BUDGET_BYTES: u64 = 256 * 1024 * 1024;

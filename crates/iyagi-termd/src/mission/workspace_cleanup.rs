@@ -447,6 +447,46 @@ impl MissionService {
         Ok(serde_json::to_value(result).unwrap_or(Value::Null).into())
     }
 
+    /// 자동 보존(소유자 결정 2026-12-22): 종료된 미션의 작업공간을 마지막
+    /// 쓰기 후 `idle`가 지나면 정리한다. 감시 조건과 삭제 조건은 수동 버튼과
+    /// 완전히 같다(`blocked_reason` + `clean_mission_workspaces`의 git 검사),
+    /// retention 스윕이 시간당 부른다.
+    pub(crate) fn sweep_stale_workspaces(&self, idle: Duration) {
+        let ids = match self.storage.mission_ids_with_workspaces() {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "workspace auto-cleanup id query failed");
+                return;
+            }
+        };
+        let (mut removed, mut freed) = (0u32, 0u64);
+        for id in ids {
+            let snapshot = match workflow::load_entities(&self.storage, &id) {
+                Ok(snapshot) => snapshot,
+                Err(_) => continue,
+            };
+            if blocked_reason(&snapshot).is_some() {
+                continue; // 살아 있거나 미확인 실행이 남은 미션은 그대로.
+            }
+            let Some(dir) = self.mission_dir(&id) else {
+                continue;
+            };
+            if !entries_idle(&dir.join("workspaces"), idle, std::time::SystemTime::now()) {
+                continue;
+            }
+            let result = self.clean_mission_workspaces(&snapshot);
+            removed = removed.saturating_add(result.removed);
+            freed = freed.saturating_add(result.freed_bytes.get());
+        }
+        if removed > 0 || freed > 0 {
+            tracing::info!(
+                missions_removed = removed,
+                freed_bytes = freed,
+                "stale mission workspaces auto-cleaned"
+            );
+        }
+    }
+
     pub(super) fn workspace_cleanup(&self, params: &Value) -> Result<Handled, MissionRpcError> {
         let params: WorkspaceCleanupParams = Self::parse(params)?;
         let _serialized = self
@@ -628,5 +668,69 @@ impl MissionService {
             freed_bytes: U64String::new(freed.min(i64::MAX as u64)).expect("clamped"),
             kept,
         }
+    }
+}
+
+/// `dir` 안의 항목(한 수준)이 전부 `idle`보다 오래됐는지. 항목이 없으면
+/// 정리할 것이 없으므로 거짓이다.
+fn entries_idle(dir: &Path, idle: Duration, now: std::time::SystemTime) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut newest = None;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        let modified = meta.modified().unwrap_or(now);
+        newest = Some(newest.map_or(modified, |at: std::time::SystemTime| at.max(modified)));
+    }
+    newest.is_some_and(|newest| now.duration_since(newest).is_ok_and(|age| age >= idle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 디렉터리 mtime 설정은 유닉스의 읽기 전용 디렉터리 핸들로만 된다
+    /// (Windows는 std가 필요로 하는 핸들 플래그를 주지 않는다).
+    #[test]
+    #[cfg(unix)]
+    fn entries_idle_requires_every_entry_to_be_old_and_nonempty() {
+        let dir = tempfile_dir();
+        let workspaces = dir.join("workspaces");
+        std::fs::create_dir_all(workspaces.join("w1")).unwrap();
+        std::fs::create_dir_all(workspaces.join("w2")).unwrap();
+        let set_mtime = |path: &std::path::Path, at: std::time::SystemTime| {
+            std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+        };
+        let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        for name in ["w1", "w2"] {
+            set_mtime(&workspaces.join(name), old);
+        }
+        assert!(entries_idle(
+            &workspaces,
+            Duration::from_secs(7 * 24 * 3600),
+            std::time::SystemTime::now()
+        ));
+        // 하나라도 새 것이 있으면 아직 아니다.
+        set_mtime(&workspaces.join("w2"), std::time::SystemTime::now());
+        assert!(!entries_idle(
+            &workspaces,
+            Duration::from_secs(7 * 24 * 3600),
+            std::time::SystemTime::now()
+        ));
+        // 비었거나 없는 디렉터리는 정리 대상이 아니다.
+        assert!(!entries_idle(
+            &dir.join("none"),
+            Duration::from_secs(1),
+            std::time::SystemTime::now()
+        ));
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("iyagi-ws-idle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

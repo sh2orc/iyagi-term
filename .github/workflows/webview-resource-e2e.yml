@@ -17,7 +17,7 @@ jobs:
       XDG_RUNTIME_DIR: /tmp/runtime-root
       IYAGI_E2E_ARTIFACT_DIR: ${{ github.workspace }}/artifacts
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # The daemon graph is the whole build here; keep it across runs of the
       # same PR. CARGO_HOME is inside the workspace in this container.
       - uses: actions/cache@v4

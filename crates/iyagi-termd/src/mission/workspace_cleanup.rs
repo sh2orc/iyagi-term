@@ -728,6 +728,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     fn tempfile_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("iyagi-ws-idle-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

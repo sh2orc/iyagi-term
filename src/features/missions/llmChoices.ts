@@ -1,5 +1,5 @@
 import { runtimeNames } from "./labels";
-import { OTHER_LLMS } from "./llmNames";
+import { otherLlm } from "./llmNames";
 import type { SetupRoute, TeamOption } from "./QuickSetup";
 
 
@@ -18,13 +18,14 @@ const modelKey = (option: TeamOption) => {
 /** The LLM a choice belongs to: the unit people pick by. */
 export function llmOf(option: TeamOption): { key: string; name: string } {
   const { provider } = launchOf(option);
-  return OTHER_LLMS[provider] ? { key: provider, name: OTHER_LLMS[provider] }
+  const other = otherLlm(option.runtime, provider);
+  return other ? { key: provider, name: other }
     : { key: option.runtime, name: runtimeNames[option.runtime] };
 }
 
 /** "GLM · glm-5.3" instead of "Claude Code · Z.ai Coding Plan · glm-5.3". */
 export function modelLabel(route: SetupRoute, model: string): string {
-  return `${OTHER_LLMS[route.provider] ?? route.label} · ${model}`;
+  return `${otherLlm(route.detected.runtime, route.provider) ?? route.label} · ${model}`;
 }
 
 /**
@@ -50,7 +51,7 @@ export function menuOptions(options: TeamOption[], inUse: string[]): TeamOption[
     return JSON.stringify([program, provider, model.replace(/\[[^\]]*\]$/, "")]);
   };
   const suffixed = new Set(options.filter(option => "route" in option.source && launchOf(option).model.endsWith("]")).map(plain));
-  const echo = (option: TeamOption) => "route" in option.source && !!OTHER_LLMS[launchOf(option).provider]
+  const echo = (option: TeamOption) => "route" in option.source && !!otherLlm(option.runtime, launchOf(option).provider)
     && !launchOf(option).model.endsWith("]") && suffixed.has(plain(option));
   // A row a role holds always stays, or that role's menu would show no choice for it.
   return options.filter(option => inUse.includes(option.id)

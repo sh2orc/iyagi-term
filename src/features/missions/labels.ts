@@ -25,7 +25,7 @@ import type { MessageParams } from "../../i18n";
 import { LIVE_RUN_STATES } from "./selectors";
 import type { TeamFilter } from "./uiStore";
 import type { OfficeBinding } from "./officeAssignment";
-import { OTHER_LLMS } from "./llmNames";
+import { otherLlm } from "./llmNames";
 
 export const runtimeNames: Record<RuntimeKind, string> = {
   codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", kimi: "Kimi", fake: "Fake",
@@ -66,7 +66,7 @@ export function taskDisplayNames(tasks: readonly Task[], format: (task: Task) =>
 
 /** The LLM a connection runs, as people name it: GLM and MiniMax, not the Claude Code that launches them. */
 export function llmName(binding: Pick<OfficeBinding, "runtime" | "provider_id">): string {
-  return OTHER_LLMS[binding.provider_id ?? ""] ?? runtimeNames[binding.runtime];
+  return otherLlm(binding.runtime, binding.provider_id) ?? runtimeNames[binding.runtime];
 }
 
 export function modelText(binding?: OfficeBinding | null, model: string | null | undefined = binding?.model_id) {

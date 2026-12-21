@@ -93,6 +93,9 @@ describe("LLM units", () => {
     const glm = { id: "g", runtime: "claude" as const, provider_id: "zai-coding-plan", model_id: "glm-5.4[1m]" };
     const claude = { id: "c", runtime: "claude" as const, provider_id: "claude", model_id: "claude-opus-5-5" };
     expect([glm, claude].map(llmName)).toEqual(["GLM", "Claude Code"]);
+    // OpenCode has a provider of the same id; it is not Claude Code launching another LLM.
+    expect(llmName({ runtime: "opencode", provider_id: "zai-coding-plan" })).toBe("OpenCode");
+    expect(llmOf(detected(route("opencode", "zai-coding-plan"), "zai-coding-plan/glm-5.3"))).toEqual({ key: "opencode", name: "OpenCode" });
     expect(modelText(glm)).toBe("GLM · glm-5.4[1m]");
     const names = new Map([glm, claude].map(binding => [binding.id, llmName(binding)]));
     const team = { role_bindings: [{ primary_binding_id: "g" }, { primary_binding_id: "c" }, { primary_binding_id: "g" }] };

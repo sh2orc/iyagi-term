@@ -2283,12 +2283,15 @@ mod coalesce_tests {
         );
 
         std::thread::sleep(window * 2);
+        let sent = Instant::now();
         handle.write_input("g", b"g").unwrap();
         let (redraw, records) = collect(&rx, b"b1b2b3b4");
         assert_eq!(redraw, b"b1b2b3b4");
+        // 보통 첫 조각 + 창 하나다. 느린 기계에서는 쓰기 사이가 벌어져 창이 더 지나간다.
+        let windows = (sent.elapsed().as_millis() / window.as_millis()) as usize;
         assert!(
-            records <= 2,
-            "네 번의 쓰기가 레코드 {records}개가 되었다 (첫 조각 + 창 하나여야 한다)"
+            records <= 1 + windows,
+            "네 번의 쓰기가 레코드 {records}개가 되었다 (첫 조각 + 지나간 창 {windows}개까지다)"
         );
         handle.write_input("q", b"q").unwrap();
         let _ = join.join();

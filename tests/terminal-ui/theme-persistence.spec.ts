@@ -35,6 +35,7 @@ for (const choice of ["light", "dark", "system"] as const) {
     const resolved = choice === "system" ? system : choice;
     await page.emulateMedia({ colorScheme: system });
     await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
     await page.getByRole("button", { name: "설정", exact: true }).click();
     const theme = page.getByRole("combobox", { name: "테마", exact: true });
     if (choice === "system") await theme.selectOption("dark");

@@ -7,7 +7,8 @@ test("명령 팔레트에서 초점이 있는 명령이 비활성화되면 검�
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const protocol = (missionProtocol: number) => page.evaluate(async value => {
     const path = "/src/store/workbenchStore.ts";
-    (await import(path)).useWorkbenchStore.setState({ missionProtocol: value });
+    // 안전망이 데몬 스냅샷을 다시 받아 넣은 값을 덮지 않게 한다(느린 러너에서 실제로 덮었다).
+    (await import(path)).useWorkbenchStore.setState({ missionProtocol: value, revision: Number.MAX_SAFE_INTEGER });
   }, missionProtocol);
   await protocol(1);
   const opener = page.getByTestId("command-palette-button");

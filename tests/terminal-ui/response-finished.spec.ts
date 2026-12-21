@@ -48,6 +48,7 @@ const claudeTurn = (page: Page, workloadId: string): Promise<void> => claudeRepo
 test("다른 탭 에이전트의 응답 종료는 알림센터와 탭 배지로 알리고, 보고 있는 터미널은 조용하다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expect.poll(() => firstTabWorkload(page)).not.toBeNull();
   const workloadId = (await firstTabWorkload(page))!;
   await page.getByTestId("new-tab-button").click();
@@ -80,6 +81,7 @@ test("다른 탭 에이전트의 응답 종료는 알림센터와 탭 배지로 
 test("다른 탭 에이전트의 질문은 훅 없이도 알림센터와 탭 배지로 알리고, 답하면 배지가 꺼진다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expect.poll(() => firstTabWorkload(page)).not.toBeNull();
   const workloadId = (await firstTabWorkload(page))!;
   await page.getByTestId("new-tab-button").click();

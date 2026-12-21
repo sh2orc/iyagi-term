@@ -131,6 +131,7 @@ test("탭 이름 편집은 Enter로만 저장하고 Escape는 취소하며 닫�
 for (const key of ["Escape", "Enter"]) {
   test(`비활성 탭에서 F2 편집을 ${key}로 끝내면 그 탭에서 탐색을 이어간다`, async ({ page }) => {
     await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
     await page.getByTestId("new-tab-button").click();
     await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
     const tabs = page.getByRole("tablist").getByRole("tab");
@@ -162,6 +163,7 @@ for (const key of ["Escape", "Enter"]) {
 
 test("탭을 탐색하고 전환해도 패널 이름에 닫기 버튼이 섞이지 않는다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   const tabs = page.getByRole("tablist").getByRole("tab");
@@ -193,6 +195,7 @@ test("탭을 탐색하고 전환해도 패널 이름에 닫기 버튼이 섞이�
 
 test("F2 편집 중 입력을 비워도 탭과 패널은 저장된 이름을 유지한다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   const tab = page.getByRole("tab", { selected: true });
@@ -219,6 +222,7 @@ test("F2 편집 중 입력을 비워도 탭과 패널은 저장된 이름을 유
 
 test("이름이 같은 탭을 키보드로 구별하고 연결된 패널과 닫기 버튼도 같은 이름으로 찾는다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tablist").getByRole("tab");
   const panel = page.getByRole("tabpanel");
   for (let i = 0; i < 2; i++) {

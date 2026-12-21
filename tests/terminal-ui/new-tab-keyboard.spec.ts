@@ -31,6 +31,7 @@ test("강제 색상에서 방향키로 초점을 옮겨도 현재 워크스페�
   test.skip(browserName !== "chromium", "강제 색상 에뮬레이션은 Chromium에서 확인한다");
   await page.emulateMedia({ forcedColors: "active" });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const add = page.getByTestId("new-tab-button");
   await add.click();
   await add.click();
@@ -52,6 +53,7 @@ test("강제 색상에서 방향키로 초점을 옮겨도 현재 워크스페�
 
 test("화살표로 탐색하는 탭 이름과 Tab으로 이동하는 닫기 단추의 이름을 구분한다", async ({ page, browserName }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   const tabs = page.getByRole("tablist").getByRole("tab");
@@ -75,6 +77,7 @@ test("화살표로 탐색하는 탭 이름과 Tab으로 이동하는 닫기 단�
 
 test("Shift+F10으로 탭 메뉴를 열고 키보드로 새 탭을 왼쪽으로 옮긴다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expectSingleTerminalFocus(page);
   await page.getByTestId("new-tab-button").focus();
   await page.keyboard.press("Enter");
@@ -100,6 +103,7 @@ test("Shift+F10으로 탭 메뉴를 열고 키보드로 새 탭을 왼쪽으로 
 
 test("비활성 빈 탭을 키보드로 닫으면 활성 탭에서 탐색을 이어간다", async ({ page, browserName }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tab");
   const add = page.getByTestId("new-tab-button");
   await add.click();
@@ -123,6 +127,7 @@ test("비활성 빈 탭을 키보드로 닫으면 활성 탭에서 탐색을 이
 
 test("비활성 탭의 닫기에서 Shift+Tab으로 같은 탭에 돌아와 선택한다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   const tabs = page.getByRole("tablist").getByRole("tab");
@@ -149,6 +154,7 @@ async function expectSingleTerminalFocus(page: Page) {
 
 test("탭 막대에서 Tab과 Shift+Tab으로 활성 탭, 닫기, 새 탭 단추를 오간다", async ({ page }) => {
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expectSingleTerminalFocus(page);
   const tab = page.getByRole("tab", { selected: true });
   const close = tab.getByRole("button");

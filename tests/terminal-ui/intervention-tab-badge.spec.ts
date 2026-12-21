@@ -35,6 +35,7 @@ async function requestInput(page: Page, sessionId: string, id: string): Promise<
 test("다른 탭의 확인 요청 배지는 벨을 열어 봐도 남고, 그 탭에 가야 꺼진다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await expect.poll(() => firstTabSession(page)).not.toBeNull();
   const sessionId = (await firstTabSession(page))!;
   await page.getByTestId("new-tab-button").click();

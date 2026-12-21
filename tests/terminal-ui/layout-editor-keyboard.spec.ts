@@ -107,6 +107,7 @@ test("배치 편집의 블록·배치됨 항목을 Tab으로 골라 Enter로 그
 test("사이드바에서 Tab으로 고른 터미널의 화면 밖 블록을 보여 주고 Space로 연다", async ({ page }) => {
   await page.setViewportSize({ width: 800, height: 420 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.getByTestId("new-tab-button").click();
   await page.getByRole("button", { name: "새 터미널", exact: true }).click();
   await expect.poll(() => tabLeaf(page, 1)).toBeTruthy();

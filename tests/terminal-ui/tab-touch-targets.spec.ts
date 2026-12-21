@@ -6,6 +6,7 @@ test.use({ hasTouch: true, isMobile: true });
 for (const width of [320, 375]) {
   test(`${width}px에서 탭 선택·닫기·추가 터치 영역은 각각 44px 이상이다`, async ({ page }) => {
     await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
     const tabs = page.getByRole("tablist").getByRole("tab");
     const add = page.getByTestId("new-tab-button");
     await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();

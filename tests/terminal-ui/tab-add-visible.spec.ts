@@ -19,6 +19,7 @@ function activeCloseIsReachable(page: Page): Promise<boolean> {
 test("탭이 막대를 넘쳐도 새 탭 +는 늘 보이고 활성 탭을 가리지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const add = page.getByTestId("new-tab-button");
   const tabs = page.getByRole("tab");
   const bar = page.locator("nav.tab-bar");
@@ -76,6 +77,7 @@ test("막대가 좁아져도 활성 탭은 가려지지 않는다", async ({ pag
 test("창을 좁혀도 End로 초점을 옮긴 탭은 새 탭 단추 앞에 보이고 Enter로 선택할 수 있다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tab");
   await expect(tabs).toHaveCount(1);
   for (let count = 2; count <= 6; count += 1) {
@@ -107,6 +109,7 @@ test("창을 좁혀도 End로 초점을 옮긴 탭은 새 탭 단추 앞에 보�
 test("마지막 탭으로 말리는 도중에 이미 보이는 탭을 고르면 막대는 그 자리에 멈춘다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tab");
   for (let count = 2; count <= 6; count += 1) {
     await page.getByTestId("new-tab-button").click();
@@ -147,6 +150,7 @@ test("마지막 탭으로 말리는 도중에 이미 보이는 탭을 고르면 
 test("끝의 빈 탭에서 터미널을 열어 탭이 넓어져도 활성 탭이 + 밑에 숨지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tab");
   for (let count = 2; count <= 5; count += 1) {
     await page.getByTestId("new-tab-button").click();
@@ -163,6 +167,7 @@ test("끝의 빈 탭에서 터미널을 열어 탭이 넓어져도 활성 탭이
 async function openOverflowingTabs(page: Page): Promise<void> {
   await page.setViewportSize({ width: 640, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const add = page.getByTestId("new-tab-button");
   for (let count = 2; count <= 3; count += 1) {
     await add.click();
@@ -244,6 +249,7 @@ test("사용자가 다른 탭을 보려고 밀어 둔 막대는 폭이 바뀌어
 test("창을 좁혀도 Tab으로 이동한 비활성 탭의 닫기 단추가 새 탭 단추에 가려지지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tab");
   await expect(tabs).toHaveCount(1);
   for (let count = 2; count <= 6; count++) {
@@ -296,6 +302,7 @@ test("좁은 막대에서 새 탭 단추로부터 Shift+Tab으로 돌아오면 �
 for (const width of [320, 375]) {
   test(`${width}px 미션 작성 화면에서 Home·End로 이동한 탭의 초점과 닫기 단추가 보인다`, async ({ page }) => {
     await prepare(page);
+    await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
     const tabs = page.getByRole("tablist").getByRole("tab");
     const bar = page.locator("nav.tab-bar");
     const add = page.getByTestId("new-tab-button");
@@ -332,6 +339,7 @@ for (const width of [320, 375]) {
 test("320px에서 비활성 탭 이름을 편집해도 입력 칸이 막대와 + 사이에 남는다", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   const tabs = page.getByRole("tablist").getByRole("tab");
   const add = page.getByTestId("new-tab-button");
   for (let i = 0; i < 5; i++) await add.click();

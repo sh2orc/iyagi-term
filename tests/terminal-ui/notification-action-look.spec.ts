@@ -22,6 +22,8 @@ async function openPanel(page: Page, theme: "dark" | "light", language: "ko" | "
     ]);
     usePreferences.getState().setTheme(theme);
     useI18nStore.setState({ language });
+    // 안전망이 데몬 스냅샷을 다시 받아 넣은 값을 덮지 않게 한다(느린 러너에서 실제로 덮었다).
+    useWorkbenchStore.setState({ revision: Number.MAX_SAFE_INTEGER });
     const workbench = useWorkbenchStore.getState();
     const sessionId = (Object.values(workbench.panes) as Array<{ sessionId: string | null }>).find((pane) => pane.sessionId)!.sessionId;
     // 자동으로 멈춘 작업 하나("재개"·"보호"), 다시 만들 수 있는 오래된 초안의 규칙 하나("재생성").

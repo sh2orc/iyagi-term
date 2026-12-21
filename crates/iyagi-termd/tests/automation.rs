@@ -258,7 +258,7 @@ fn output_phrase_rule_fires_without_an_input_approval_delay_and_completes_at_max
     assert_eq!(ended["reason_code"], "completed", "{ended}");
 
     // 보낼 글은 PTY에 들어가지 않았다(에코가 돌려주지 않았다).
-    assert_eq!(records(&mut control, &session, "ping-from-rule"), 1);
+    assert_typed_once(&mut control, &session, "ping-from-rule");
 
     let list = control
         .request("automation.list", json!({}))
@@ -318,7 +318,7 @@ fn a_hook_approval_request_does_not_hold_a_delegated_rule() {
     let fired = wait_change(&mut control, "fired", &["held", "failed", "paused"]);
     assert_eq!(fired["session_id"], json!(session));
     assert_eq!(fired["text"], "go on");
-    assert_eq!(records(&mut control, &session, "go on"), 1);
+    assert_typed_once(&mut control, &session, "go on");
 
     // 사람이 메뉴에 답했다 — 보류가 풀리고, 유예가 지나면 보낼 글을 알린다.
 }
@@ -374,7 +374,7 @@ fn an_agent_done_rule_answers_the_turn_end_a_cli_hook_reports() {
     assert_eq!(draft["text"], "next-turn-please");
     let done = wait_change(&mut control, "target_done", &["fired"]);
     assert_eq!(done["reason_code"], "max-fires", "{done}");
-    assert_eq!(records(&mut control, &session, "next-turn-please"), 1);
+    assert_typed_once(&mut control, &session, "next-turn-please");
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn a_failed_rule_restore_recovers_the_original_schedule_once() {
         true
     );
     assert!(started.elapsed() >= Duration::from_secs(10));
-    assert_eq!(records(&mut control, &session, "restored-rule-input"), 1);
+    assert_typed_once(&mut control, &session, "restored-rule-input");
     let list = control.request("automation.list", json!({})).unwrap();
     assert_eq!(list["rules"].as_array().unwrap().len(), 1);
     let target = &list["rules"][0]["targets"][0];
@@ -893,7 +893,7 @@ fn an_ai_writer_rule_sends_what_the_api_answers_until_it_says_done() {
 
     let draft = wait_fired(&mut control, &["failed", "held", "paused"]);
     assert_eq!(draft["text"], "ai-step-one", "{draft}");
-    assert_eq!(records(&mut control, &session, "ai-step-one"), 1);
+    assert_typed_once(&mut control, &session, "ai-step-one");
     // 사람이 그 터미널에서 보내야 다음 차례에 다시 묻는다.
     send_input(&mut control, &session, &epoch, &view, "by-hand\r");
     let done = wait_change(&mut control, "target_done", &["fired", "failed", "paused"]);
@@ -2395,7 +2395,7 @@ fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
     // 취소한 지시는 알리지도 않는다 — 처음 오는 초안이 새 지시다.
     let draft = wait_fired(&mut control, &["failed", "ended", "paused"]);
     assert_eq!(draft["text"], "fresh-instruction");
-    assert_eq!(records(&mut control, &session, "fresh-instruction"), 1);
+    assert_typed_once(&mut control, &session, "fresh-instruction");
     assert_eq!(records(&mut control, &session, "obsolete-instruction"), 0);
     assert_eq!(ai.requests.lock().unwrap().len(), 2);
 }
@@ -2560,7 +2560,7 @@ fn continuous_ai_keeps_firing_after_done_and_a_stored_cap_until_paused_or_stoppe
     let unexpected = ["paused", "failed", "target_done", "ended"];
     let first = wait_fired(&mut control, &unexpected);
     assert_eq!(first["text"], "first-milestone");
-    assert_eq!(records(&mut control, &session, "first-milestone"), 1);
+    assert_typed_once(&mut control, &session, "first-milestone");
     // 사람이 그 터미널에서 보내야 다음 차례로 간다.
     send_input(&mut control, &session, &epoch, &view, "by-hand\r");
     let second = wait_fired(&mut control, &unexpected);
@@ -2692,7 +2692,7 @@ fn continuous_ai_reaches_the_provider_again_after_a_no_step_wait() {
     }
     let fired = wait_fired(&mut control, &["failed", "paused"]);
     assert_eq!(fired["text"], "next-after-no-step");
-    assert_eq!(records(&mut control, &session, "next-after-no-step"), 1);
+    assert_typed_once(&mut control, &session, "next-after-no-step");
     let requests = ai.requests.lock().unwrap();
     assert!(requests[2].0.starts_with("POST /v1/chat/completions "));
     assert_eq!(requests[1].1["messages"][2]["content"], "NO_STEP");
@@ -3107,6 +3107,13 @@ fn records(control: &mut Client, session: &str, query: &str) -> usize {
         .as_array()
         .unwrap()
         .len()
+}
+
+/// The terminal's own echo and the line the fixture writes back after Enter: one record or
+/// two, depending on whether the second had arrived by now.
+fn assert_typed_once(control: &mut Client, session: &str, text: &str) {
+    let found = records(control, session, text);
+    assert!((1..=2).contains(&found), "{text}: {found} records");
 }
 
 #[cfg(unix)]
@@ -3532,7 +3539,7 @@ fn protected_ai_input_waits_for_approval_and_rejection_never_writes() {
     );
     let fired = wait_fired(&mut control, &["failed"]);
     assert_eq!(fired["text"], "approved-instruction");
-    assert_eq!(records(&mut control, &session, "approved-instruction"), 1);
+    assert_typed_once(&mut control, &session, "approved-instruction");
 
     // The PTY echo of the previous instruction is not new evidence.
     send_input(
@@ -3617,7 +3624,7 @@ fn protected_rule_holds_a_password_prompt_and_releases_after_it_clears() {
     send_input(&mut control, &session, &epoch, &view, "safe\r");
     let fired = wait_fired(&mut control, &["failed"]);
     assert_eq!(fired["text"], "protected-command");
-    assert_eq!(records(&mut control, &session, "protected-command"), 1);
+    assert_typed_once(&mut control, &session, "protected-command");
     let list = control.request("automation.list", json!({})).unwrap();
     assert!(list["history"]
         .as_array()
@@ -3653,7 +3660,7 @@ fn protected_rule_holds_an_unsent_line_and_releases_after_ctrl_u() {
     assert_eq!(records(&mut control, &session, "protected-command"), 0);
     send_input(&mut control, &session, &epoch, &view, "\x15");
     wait_fired(&mut control, &["failed"]);
-    assert_eq!(records(&mut control, &session, "protected-command"), 1);
+    assert_typed_once(&mut control, &session, "protected-command");
 }
 
 #[test]

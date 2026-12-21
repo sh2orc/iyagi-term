@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v5
       # The daemon graph is the whole build here; keep it across runs of the
       # same PR. CARGO_HOME is inside the workspace in this container.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           key: webview-e2e-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
           path: |

@@ -5,6 +5,24 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.48 — 2026-12-21
+
+- **Choose the model and effort for a whole AI mission team at once.** New AI mission and Quick setup offer **Use for whole team**, a **Reasoning effort** level, a per-role view and **Undo**. A model or effort level that is no longer available is flagged, and one click returns only those roles to their defaults.
+- **Change a task's model after a failure or a rate limit** from Team monitor, Mission overview or AI Office. Compare the new model with the current one, then choose **Retry with this model**. Search by name and effort (`codex high`), filter by CLI and effort, and see why a connection is unavailable. Your drafts stay in place, and a mission can turn off automatic backup models when a rate limit is reached.
+- **Lead repairs are visible.** When the Lead takes over a failed required task, that task and the tasks waiting only on it appear under **Waiting**, with **View Lead repair plan** and **Review repair plan**.
+- **AI Office and Team monitor:** seat search (`#7 Codex high`), replying or reviewing an approval request in place, separate instruction and answer drafts at one desk, a **Live output** switch, and task numbers that tell apart parallel agents in the same role. Mission overview now counts running tasks and tasks waiting for input separately.
+- **Terminal GPU rendering is steadier.** Reattaching a pane no longer clears the glyph cache that every terminal shares, shader objects are released after linking so pooled GPU contexts stop piling up, and a pane that stays on the basic renderer shows one notice pointing to Settings → Terminal.
+- **Auto Input** waits for a CLI that freezes for several seconds (seen with mcode) instead of leaving typed text without Enter, closes a paste it opened when a write fails midway, keeps a provider pause when a reply arrives after you leave the page, and the notification list keeps showing whether a rule failed, paused or ended after the toast is gone.
+- Queued workloads that only observe can change their reservation and CPU slots from the queue drawer before they start.
+- Smaller fixes: scheduled commands with control characters are rejected in the dialog instead of being skipped when they run; the memory cap field has − / + buttons (0.01 GiB steps); network rates below 1 B/s show correctly in the status strip; spinner-only title changes no longer rebuild Mission overview and AI Office; Tab reaches buttons in Settings, the layout editor and the mission pages on macOS; terminals running Gemini CLI show their model.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  31,132,488 bytes
+- SHA-256  `3945ab59b14ccd83fb29eb554c69b856bfd870e556b994daf0d14370de5384cc`
+
 ## 0.1.47 — 2026-12-21
 
 - **Work with the AIs as one team** (early): see each agent's recent output as speech bubbles, send one instruction to several agents, and follow their messages and delivery state in Team monitor. Codex can message teammates while running; other runtimes receive messages on their next run. New task batches run in parallel by default. Communication between real CLIs has not been verified yet.

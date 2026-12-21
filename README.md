@@ -28,8 +28,8 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.47](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.47)** (2026-12-21) —
-Talk to your terminal AIs from Mission overview and AI Office, and mission agents can talk as a team (early).
+**Latest: [0.1.48](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.48)** (2026-12-21) —
+Choose the model and effort for a whole AI mission team, change a task's model after a failure, and steadier terminal GPU rendering.
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,17 +43,17 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.47_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.47/IYAGI.Term_0.1.47_aarch64.dmg) | 31.0 MB | `cf2df8bdedaf496a35864d5534d7150b2026eaa6c7d541901705611fa4cb3f24` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.48_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.48/IYAGI.Term_0.1.48_aarch64.dmg) | 31.1 MB | `3945ab59b14ccd83fb29eb554c69b856bfd870e556b994daf0d14370de5384cc` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-Windows installers remain on 0.1.41; the 0.1.47 installer is available for macOS.
+Windows installers remain on 0.1.41; the 0.1.48 installer is available for macOS.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.47_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.48_aarch64.dmg
 ```
 
 ```powershell
@@ -746,7 +746,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.47** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.48** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

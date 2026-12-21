@@ -39,6 +39,19 @@ fn fire_plan(tag: &str, instruction: &str) -> Fired {
     fire_plan_with(tag, instruction, None)
 }
 
+/// The `cli` shell arm only runs from `#[cfg(unix)]` tests, but the helper
+/// body compiles on every target — keep the unix-only symlink out of it.
+/// (windows-check clippy --all-targets failed on this line before.)
+#[cfg(unix)]
+fn fake_claude_at(path: &std::path::Path) {
+    std::os::unix::fs::symlink("/bin/sh", path).unwrap();
+}
+
+#[cfg(not(unix))]
+fn fake_claude_at(path: &std::path::Path) {
+    std::fs::write(path, b"").unwrap();
+}
+
 /// One AI-written fire: the loopback provider answers with a plan whose `next` is
 /// `instruction`, and the daemon must type it. Without `cli` the terminal is a live
 /// echo shell; with it, a fake AI CLI that turns bracketed paste on.
@@ -61,7 +74,7 @@ fn fire_plan_with(tag: &str, instruction: &str, cli: Option<&str>) -> Fired {
                 std::env::temp_dir().join(format!("iyagi-paste-claude-{}", common::uuid_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let claude = dir.join("claude");
-            std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+            fake_claude_at(&claude);
             let mut launch = common::launch_request("shell", &[], "1048576");
             launch["program"] = json!("/bin/sh");
             launch["argv"] = json!([

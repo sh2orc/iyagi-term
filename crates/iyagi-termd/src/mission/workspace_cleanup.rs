@@ -688,14 +688,14 @@ fn entries_idle(dir: &Path, idle: Duration, now: std::time::SystemTime) -> bool 
     newest.is_some_and(|newest| now.duration_since(newest).is_ok_and(|age| age >= idle))
 }
 
-#[cfg(test)]
+/// 디렉터리 mtime 설정은 유닉스의 읽기 전용 디렉터리 핸들로만 된다
+/// (Windows는 std가 필요로 하는 핸들 플래그를 주지 않는다). 모듈 전체를
+/// 유닉스로 게이트해 Windows clippy에 죽은 임포트가 남지 않게 한다.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    /// 디렉터리 mtime 설정은 유닉스의 읽기 전용 디렉터리 핸들로만 된다
-    /// (Windows는 std가 필요로 하는 핸들 플래그를 주지 않는다).
     #[test]
-    #[cfg(unix)]
     fn entries_idle_requires_every_entry_to_be_old_and_nonempty() {
         let dir = tempfile_dir();
         let workspaces = dir.join("workspaces");
@@ -728,7 +728,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     fn tempfile_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("iyagi-ws-idle-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

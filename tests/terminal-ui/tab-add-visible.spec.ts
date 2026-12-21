@@ -249,6 +249,8 @@ test("창을 좁혀도 Tab으로 이동한 비활성 탭의 닫기 단추가 새
   for (let count = 2; count <= 6; count++) {
     await page.getByTestId("new-tab-button").press("Enter");
     await expect(tabs).toHaveCount(count);
+    // 새 탭이 초점을 가져간 뒤에 다음 단추를 눌러야 Enter가 새 탭 화면의 단추로 가지 않는다.
+    await expect(page.locator(".empty-project .empty-actions .primary")).toBeFocused();
   }
   await tabs.last().press("Home");
   await page.keyboard.press("Enter");

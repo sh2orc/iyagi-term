@@ -114,6 +114,8 @@ for (const scenario of ["새로고침", "앱 재시작", "렌더러 비정상 �
       await page.goto(baseURL!);
       // 새 프로필을 잘못 열어 저장소 검사가 무조건 통과하는 경우를 잡는다.
       await page.evaluate(() => localStorage.setItem("recovery-profile", "original"));
+      // 초점은 셸이 열리기 전에도 온다. 그때 친 글자는 받을 셸이 아직 없다.
+      await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
       await expect(page.locator(".xterm-helper-textarea:focus")).toHaveCount(1);
       await page.keyboard.type(manual);
       await expect.poll(() => calls.map(call => call.split(":").at(-1)).join("")).toBe(manual);

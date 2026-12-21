@@ -1297,6 +1297,9 @@ xterm 버퍼)
 
 | 항목 | 값 | 위치 |
 |---|---|---|
+| 저널 닫힌 세그먼트 압축 | 시간당 스윕, 마지막 쓰기 1시간 뒤 gzip -6(실측 6.6배), 회당 원시 256 MiB 상한, writer·뷰 없는 세션만 | `crates/iyagi-termd/src/retention.rs` `COMPRESS_IDLE` |
+| 미션 작업공간 보존 | 종료 미션의 깨끗한 worktree를 7일 뒤 자동 정리(수동 버튼과 같은 감시조건) | `retention.rs` `WORKSPACE_IDLE` |
+| 무장 인계 체크포인트 | 저널·규칙 파일 fsync 10초 창(첫 관찰은 즉시) | `handoff_rules.rs` `CHECKPOINT_SYNC_EVERY` |
 | 메모리 CRITICAL / WARNING / 회복 | 가용 <1GiB 또는 커널 critical / <12% 또는 커널 warn 10샘플 / ≥max(10%, S) 10초(커널 신호가 남아 있으면 회복 없음) | `crates/term-core/src/pressure.rs`, `term-platform/src/telemetry/kernel_pressure.rs` |
 | CRITICAL → WARNING 하향 | 원시 분류가 CRITICAL을 벗어난 지 10초 | 같은 파일 |
 | CPU WARNING / CRITICAL / 회복 | ≥85% / ≥95% / ≤70% 10초 | 같은 파일 |

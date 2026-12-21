@@ -109,9 +109,12 @@ case "${1:-check}" in
     LINT="$TARGET/lint"
     # Own rustup home: the cross targets are not added to your toolchains.
     export RUSTUP_HOME="$LINT/rustup" RUSTUP_TOOLCHAIN="$TOOLCHAIN" CARGO_TARGET_DIR="$LINT" CARGO_INCREMENTAL=0
+    # The Tauri build script otherwise wants a staged daemon binary for each target.
+    export TAURI_CONFIG='{"bundle":{"externalBin":[]}}'
     rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --no-self-update \
       --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu >&2
-    # clippy never links, so a C toolchain that only creates the files it is asked for is enough.
+    # clippy never links, so a C toolchain that only creates the files it is asked for is enough,
+    # and so is a pkg-config that finds every library (WebKitGTK on Linux).
     mkdir -p "$LINT/stub"
     # Not named `cc`: the stub directory is first on PATH and rustc links host build scripts with `cc`.
     cat > "$LINT/stub/stub" <<'STUB'
@@ -121,6 +124,7 @@ for a in "$@"; do
   case "$a" in
     -E) echo clang; echo msvc ;;
     -V|'/?') echo "OVERVIEW: LLVM Resource Converter" ;;
+    --modversion) echo 999.0.0 ;;
     -Fo*|/Fo*) : > "${a#???}" ;;
     -OUT:*|-out:*|/OUT:*|/out:*) : > "${a#?????}" ;;
   esac
@@ -129,21 +133,19 @@ for a in "$@"; do
 done
 STUB
     chmod +x "$LINT/stub/stub"
-    for tool in clang-cl cl.exe llvm-lib lib.exe llvm-rc rc.exe ml64.exe nasm; do ln -sf stub "$LINT/stub/$tool"; done
+    for tool in clang-cl cl.exe llvm-lib lib.exe llvm-rc rc.exe ml64.exe nasm pkg-config; do ln -sf stub "$LINT/stub/$tool"; done
     failed=""
     for os in ${*:-host windows linux}; do
       case "$os" in
-        # The Tauri build script needs the staged sidecar; any dev run of the app leaves one.
         host) cargo clippy --workspace --all-targets --locked -- -D warnings || failed="$failed host" ;;
         windows | linux)
           triple=x86_64-unknown-linux-gnu
           [ "$os" = windows ] && triple=x86_64-pc-windows-msvc
-          # shortcut: iyagi-app is left out of the cross checks (WebKitGTK needs pkg-config, Windows
-          # needs a staged .exe sidecar); add it when a platform-only mistake lands in src-tauri.
-          env PATH="$LINT/stub:$PATH" "CC_${triple//-/_}=$LINT/stub/clang-cl" \
-            "CXX_${triple//-/_}=$LINT/stub/clang-cl" "AR_${triple//-/_}=$LINT/stub/llvm-lib" \
-            cargo clippy --workspace --exclude iyagi-app --all-targets --locked --target "$triple" \
-            -- -D warnings || failed="$failed $os"
+          env PATH="$LINT/stub:$PATH" PKG_CONFIG="$LINT/stub/pkg-config" PKG_CONFIG_ALLOW_CROSS=1 \
+            "CC_${triple//-/_}=$LINT/stub/clang-cl" "CXX_${triple//-/_}=$LINT/stub/clang-cl" \
+            "AR_${triple//-/_}=$LINT/stub/llvm-lib" \
+            cargo clippy --workspace --all-targets --locked --target "$triple" -- -D warnings \
+            || failed="$failed $os"
           ;;
         *) echo "selfdev: lint takes host, windows, linux" >&2; exit 2 ;;
       esac

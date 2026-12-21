@@ -714,7 +714,7 @@ scripts/selfdev.sh lint [host|windows|linux]           # push 전에 CI의 clipp
 데몬을 먼저 종료합니다. 그러지 않으면 앱이 옛 빌드에 붙습니다.
 
 `lint`는 CI가 고정한 툴체인으로 CI의 `cargo clippy … -D warnings`를 이 기계용으로, 그리고 Windows와
-Linux용 교차 검사로(데스크톱 앱 크레이트 제외) 돌립니다. 다른 플랫폼에서만 컴파일되는 실수를 push 전에
+Linux용 교차 검사로 돌립니다. 다른 플랫폼에서만 컴파일되는 실수를 push 전에
 찾습니다. 툴체인과 타깃은 사용자의 rustup이 아니라 `target/selfdev/lint`에 설치됩니다.
 
 이 스크립트는 앱 안의 터미널이 물려받는 `IYAGI_*`, `TS_RS_*`, `CARGO_*` 변수를 지웁니다. 이 변수가

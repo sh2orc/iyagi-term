@@ -760,8 +760,7 @@ The daemon keeps running after the app closes, so `daemon` and `app` first stop 
 left on the self-development data directory; otherwise the app would attach to the old build.
 
 `lint` runs CI's `cargo clippy … -D warnings` with the toolchain CI pins, for this machine and as a cross
-check for Windows and Linux (without the desktop app crate), so a mistake that only another platform
-compiles is found before the push. The toolchain and its targets go to `target/selfdev/lint`, not into
+check for Windows and Linux, so a mistake that only another platform compiles is found before the push. The toolchain and its targets go to `target/selfdev/lint`, not into
 your rustup.
 
 The script drops the `IYAGI_*`, `TS_RS_*` and `CARGO_*` variables a terminal inside the app inherits.

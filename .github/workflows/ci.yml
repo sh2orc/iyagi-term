@@ -153,7 +153,8 @@ jobs:
           "$1" --ignored --exact "$smoke" --format=pretty | tee "$HOME/result"
           grep -Fxq "test $smoke ... ok" "$HOME/result"
           SH
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing test binary must not hide every binary after it.
+      - run: cargo test --workspace --locked --no-fail-fast
       # `git status` also catches newly exported types that were never committed.
       # The container user differs from the checkout owner; without this git
       # refuses the repository ("dubious ownership", exit 128).
@@ -401,7 +402,8 @@ jobs:
       - name: Stage the sidecar binary the Tauri build script requires
         run: node scripts/prepare-bundle.mjs --profile debug
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing test binary must not hide every binary after it.
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # ---------- Frontend (containerized; every ref) ----------
   frontend:
@@ -431,16 +433,32 @@ jobs:
       - run: npm run test:unit
       - run: npm run build:frontend
 
+  # Split into parts: the 2,600 terminal-ui tests run one at a time and would not
+  # fit one job's timeout, and as a second step of one job they never ran at all
+  # while a mission-ui test was red.
   browser-ui:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: node:22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: mission-ui, shard: 1/2 }
+          - { suite: mission-ui, shard: 2/2 }
+          - { suite: terminal-ui, shard: 1/8 }
+          - { suite: terminal-ui, shard: 2/8 }
+          - { suite: terminal-ui, shard: 3/8 }
+          - { suite: terminal-ui, shard: 4/8 }
+          - { suite: terminal-ui, shard: 5/8 }
+          - { suite: terminal-ui, shard: 6/8 }
+          - { suite: terminal-ui, shard: 7/8 }
+          - { suite: terminal-ui, shard: 8/8 }
     steps:
       - uses: actions/checkout@v5
       - run: npm ci
       - run: npx playwright install --with-deps chromium webkit
-      - run: npm run test:mission-ui
-      - run: npm run test:terminal-ui
+      - run: npm run test:${{ matrix.suite }} -- --shard=${{ matrix.shard }}
 
   # ---------- Bundles ----------
   bundle-linux:

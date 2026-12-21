@@ -120,6 +120,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const error = teamSave?.error;
   const sectionRef = useRef<HTMLElement>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
+  const saveError = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const emptyNotice = useRef<HTMLParagraphElement>(null);
   const editable = EDITABLE_STATES.includes(mission.state);
@@ -335,7 +336,11 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   useEffect(() => {
     if (busy || (document.activeElement !== document.body && document.activeElement !== saveButton.current)) return;
     if (saved) closeButton.current?.focus();
-    else if (error && canSave) saveButton.current?.focus();
+    else if (error && canSave) {
+      saveButton.current?.focus();
+      // 오류는 저장 버튼 아래에 생기므로 낮은 화면에서는 스크롤하지 않으면 보이지 않는다.
+      saveError.current?.scrollIntoView?.({ block: "nearest" });
+    }
   }, [busy, saved, error, canSave]);
 
   const save = async () => {
@@ -775,9 +780,9 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
             : dirty && teamSave?.status !== "unconfirmed" ? t("missions.team.unsaved") : null}
         </span>
       </div>
-      {error ? (
+      {error ? <div ref={saveError}>
         <MissionErrorNotice error={error} onRetry={canSave ? () => void save() : undefined} />
-      ) : null}
+      </div> : null}
     </section>
   );
 }

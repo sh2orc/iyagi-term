@@ -479,9 +479,11 @@
 }
 /* 확대 시 여러 줄이 된 헤더가 목록과 상세 본문을 밀어내면 페이지를 스크롤한다. */
 .mission-workspace.mode-narrow { overflow-y: auto; }
-.mission-workspace.mode-narrow .mission-workspace-body { min-height: 16em; }
+.mission-workspace.mode-narrow .mission-workspace-body { min-height: 17em; }
 /* 낮은 화면에서도 상세 헤더와 생략 안내 아래에 로그를 읽을 공간을 남긴다. */
 .mission-workspace.mode-narrow .mission-workspace-body:has(.mission-activity) { min-height: 32em; }
+/* 추가 지시를 펼치면 그 높이만큼 로그가 한 줄 아래로 줄어들므로 페이지를 더 스크롤하게 한다. */
+.mission-workspace.mode-narrow .mission-workspace-body:has(.mission-activity):has(.mission-task-composer) { min-height: 40em; }
 .mission-workspace.mode-narrow .mission-workspace-team {
   flex: 1 1 0;
   border-right: 0;

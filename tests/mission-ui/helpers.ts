@@ -37,6 +37,15 @@ export async function expandRuleCard(scope: Locator | Page): Promise<void> {
   if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
 }
 
+/** 사이에 있는 단추 수와 관계없이 `key`만 눌러 `target`까지 간다. 닿지 못하면 실패한다. */
+export async function tabTo(page: Page, target: Locator, key: "Tab" | "Shift+Tab" = "Tab"): Promise<void> {
+  for (let i = 0; i < 30; i++) {
+    await page.keyboard.press(key);
+    if (await target.evaluate(el => el === document.activeElement)) break;
+  }
+  await expect(target).toBeFocused({ timeout: 1500 });
+}
+
 interface HarnessApi {
   reset(): void;
   seedMission(options?: { title?: string; goal?: string; agents?: number }): Promise<string>;

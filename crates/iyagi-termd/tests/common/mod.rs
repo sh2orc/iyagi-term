@@ -476,7 +476,8 @@ impl Drop for DaemonProc {
 }
 
 /// Runs only as a child of `spawn_placement_fixture`; production binaries never
-/// accept or read this fixture. Tests may pin CPU and memory telemetry.
+/// accept or read this fixture. Tests may pin CPU and memory telemetry; without a
+/// pin the CPU reads idle, because the tests themselves fill a 3-core CI runner.
 pub fn run_placement_fixture_daemon() {
     use term_platform::telemetry::{
         CpuReading, DiskReading, InterfaceReading, MemoryReading, PlatformSource, ProcessReading,
@@ -487,7 +488,7 @@ pub fn run_placement_fixture_daemon() {
         inner: SysinfoSource,
         mount: String,
         memory: Option<MemoryReading>,
-        cpu: Option<CpuReading>,
+        cpu: CpuReading,
     }
     impl PlatformSource for FixtureSource {
         fn refresh_host(&mut self) {
@@ -506,7 +507,7 @@ pub fn run_placement_fixture_daemon() {
             self.memory.unwrap_or_else(|| self.inner.read_memory())
         }
         fn read_cpu(&self) -> CpuReading {
-            self.cpu.clone().unwrap_or_else(|| self.inner.read_cpu())
+            self.cpu.clone()
         }
         fn read_disks(&self) -> Vec<DiskReading> {
             vec![DiskReading {
@@ -551,6 +552,10 @@ pub fn run_placement_fixture_daemon() {
                 logical_count: values[0].parse().expect("fixed logical CPU count"),
                 cores_used: Some(values[1].parse().expect("fixed used CPU cores")),
             }
+        })
+        .unwrap_or_else(|| CpuReading {
+            logical_count: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            cores_used: Some(0.0),
         });
     // Or a mock GPU, like IYAGI_FIXTURE_GPU, for a test that also pins memory.
     let mock_gpu = std::path::Path::new(&dir).join("mock-gpu").exists();

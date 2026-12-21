@@ -185,6 +185,8 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 600;
+  /* 글꼴마다 줄 높이가 달라 위의 45px 예상과 어긋나면 End로 간 마지막 행이 화면 밖으로 밀린다. */
+  line-height: 16px;
 }
 
 .mission-list-meta {
@@ -195,6 +197,7 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   gap: 4px 10px;
   color: var(--fg-muted);
   font-size: 12px;
+  line-height: 15px;
 }
 
 .mission-list-repo {

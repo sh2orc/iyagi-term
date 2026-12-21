@@ -16,12 +16,14 @@ const TAIL: &str = "LONGPLAN-TAIL-END";
 /// 가짜 AI CLI: 괄호 붙여넣기를 켜고(`?2004h`) 준비 표시를 찍은 뒤 읽은 것을 그대로 되돌린다.
 /// `cat -v`가 표식을 `^[[200~`·`^[[201~`로 보여 주므로 저널에서 찾을 수 있다. 바깥
 /// `sh -c '…'`에 그대로 들어가므로 작은따옴표를 쓰지 않는다.
+#[cfg(unix)]
 const PASTE_CLI: &str = "printf \"\\033[?2004hREADY\"; cat -v";
 
 /// 가짜 AI CLI: 붙여넣기를 켜고 첫 덩어리(4 KiB)만 읽어 보여 준 뒤 읽기를 멈춘다 — 그래서
 /// 다음 청크는 "CLI가 입력을 받지 않는다"는 가드에 걸린다. 3초 뒤 다시 읽어, 규칙이 붙여넣기를
 /// 닫았는지 저널에 남긴다. `exec`로 바꾸지 않는다 — 에이전트 감시가 보는 프로세스 이름이
 /// `claude`여야 한다.
+#[cfg(unix)]
 const STALL_CLI: &str = "printf \"\\033[?2004hREADY\"; head -c 4096 | cat -v; sleep 3; cat -v";
 
 /// One AI-written fire against a live echo shell: the loopback provider answers
@@ -61,6 +63,7 @@ fn fire_plan_with(tag: &str, instruction: &str, cli: Option<&str>) -> Fired {
                 std::env::temp_dir().join(format!("iyagi-paste-claude-{}", common::uuid_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let claude = dir.join("claude");
+            #[cfg(unix)]
             std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
             let mut launch = common::launch_request("shell", &[], "1048576");
             launch["program"] = json!("/bin/sh");

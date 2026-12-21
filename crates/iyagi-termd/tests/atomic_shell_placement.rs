@@ -1529,7 +1529,7 @@ fn simultaneous_clients_cannot_both_reserve_the_last_slot() {
 
 #[test]
 fn required_atomic_shell_cannot_start_when_managed_slot_is_reserved() {
-    let daemon = DaemonProc::spawn(
+    let daemon = DaemonProc::spawn_placement_fixture(
         "atomic-shell-placement",
         Some(common::relaxed_admission(json!({
             "limits": {"managed_concurrency": 1}
@@ -1800,7 +1800,7 @@ fn ordinary_launch_rejects_unrecognised_gpu_fields_without_starting_a_workload()
 
 #[test]
 fn concurrent_unknown_gpu_requirements_cannot_launch_reserved_shells() {
-    let daemon = DaemonProc::spawn(
+    let daemon = DaemonProc::spawn_placement_fixture(
         "unknown-gpu-requests",
         Some(common::relaxed_admission(json!({}))),
     );
@@ -1876,7 +1876,7 @@ fn gpu_requirement_is_not_dropped_from_a_multi_resource_reserved_launch() {
 
 #[test]
 fn gpu_requirements_are_never_ignored_by_shell_launch_methods() {
-    let daemon = DaemonProc::spawn(
+    let daemon = DaemonProc::spawn_placement_fixture(
         "unsupported-gpu",
         Some(common::relaxed_admission(json!({}))),
     );
@@ -2205,6 +2205,10 @@ fn reserved_shell_resident_memory_offsets_only_its_own_reservation() {
                 }
             }
         }
+    }
+    if slot_capacity() < 2 {
+        eprintln!("two reserved shells require at least four logical CPUs");
+        return;
     }
     const GIB: u64 = 1 << 30;
     let data_dir = tempfile::tempdir().expect("temp data dir").keep();

@@ -264,7 +264,8 @@ fn a_password_prompt_after_the_command_withholds_the_enter() {
 
 /// 판정 뒤 셸이 앞을 프로그램에 넘기면(잡 제어) 그 프로그램에 Enter를 치지 않는다 — 글자는 그 프로그램 입력 칸에
 /// 남았을 수 있어 `failed("left-unsent")`로 알린다. 셸이 내장 `read -n`으로 명령 네 바이트를 읽은 뒤 줄 단위로
-/// 읽는 프로그램을 앞에 띄운다(셸만 읽던 때 판정했다).
+/// 읽는 프로그램을 앞에 띄운다(셸만 읽던 때 판정했다). 끝의 `:`가 없으면 bash 5는 마지막 명령을 자식 없이 셸
+/// 자리에서 실행해 앞에 있는 프로그램이 바뀌지 않는다.
 #[cfg(unix)]
 #[test]
 fn a_program_taking_the_terminal_after_the_check_gets_no_enter() {
@@ -274,7 +275,7 @@ fn a_program_taking_the_terminal_after_the_check_gets_no_enter() {
     );
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let script = "set -m; stty -icanon min 1 time 0; printf 'READY\\n'; read -r -n 4 _; \
-                  stty icanon; /bin/sh -c 'IFS= read -r l; printf \"CHILD-GOT\\n\"'";
+                  stty icanon; /bin/sh -c 'IFS= read -r l; printf \"CHILD-GOT\\n\"'; :";
     let mut launch = launch_request("shell", &["-c", script], "1048576");
     launch["program"] = json!("/bin/bash");
     let session = launch_shell(&mut control, launch);

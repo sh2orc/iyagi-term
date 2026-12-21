@@ -989,14 +989,16 @@ fn assert_a_never_started_execution_is_closed_after_the_restart(
     db.execute_batch("DROP TRIGGER refuse_exec_insert; DROP TRIGGER refuse_exec_update;")
         .unwrap();
     // The aborted launch's guardian outlives its daemon; no record names it.
+    // Only macOS has one: Linux observes a launch through its cgroup.
     let guardian_of_aborted_launch = || {
         std::process::Command::new("pgrep")
             .args(["-f", exec.id.as_str()])
             .output()
             .is_ok_and(|found| !found.stdout.is_empty())
     };
-    assert!(
+    assert_eq!(
         guardian_of_aborted_launch(),
+        cfg!(target_os = "macos"),
         "nothing to retire: the test proves nothing"
     );
 

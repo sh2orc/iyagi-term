@@ -440,7 +440,8 @@ function createHarness(mock: MockDaemonClient): MockDaemonTestApi {
         ],
         affected_task_ids: [],
         blocking: options.blocking ?? false,
-        plan_revision: 1,
+        // 데몬은 미션의 현재 계획 버전으로 묻는다. 어긋나면 화면이 지난 요청으로 보고 답을 막는다.
+        plan_revision: mock.missions.find(m => m.id === missionId)?.plan_revision ?? 0,
         candidate_id: null,
         answer_ref: null,
         selected_option_id: null,

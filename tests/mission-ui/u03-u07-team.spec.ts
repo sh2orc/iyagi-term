@@ -114,7 +114,6 @@ test("320px에서 추가 지시 업로드 실패 후 키보드로 수정해 같�
   const input = page.getByTestId("task-composer-input");
   const send = page.getByTestId("task-composer-send");
   const alert = page.getByTestId("task-composer").getByRole("alert");
-  await page.keyboard.press("Tab");
   await expect(input).toBeFocused();
   await page.keyboard.insertText("입력 확인");
   const submit = async () => {

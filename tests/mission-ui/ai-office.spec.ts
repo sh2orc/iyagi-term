@@ -297,7 +297,7 @@ for (const count of [6, 30]) {
     await expect(office.locator(".office-desk").nth(count === 6 ? 5 : 7)).toBeInViewport({ ratio: 0.99 });
     await page.screenshot({ path: testInfo.outputPath("desktop.png") });
     await office.getByRole("button", { name: "다음 실행 중인 작업" }).press("Enter");
-    await expect(selected.locator("strong")).toHaveText("작업 4");
+    await expect(selected.locator("strong")).toHaveText("#4 · 작업 4");
     await expect(office.locator(".mission-detail-title")).toHaveText("작업 4");
     await expect(office.locator(".office-attention")).toContainText("비용 한도 초과");
     await expect(office.locator(".office-attention")).toContainText("후속 작업 1건 대기");

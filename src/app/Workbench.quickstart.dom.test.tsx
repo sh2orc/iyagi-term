@@ -460,6 +460,8 @@ it.each(["empty", "settings", "palette", "복구 안내"] as const)("%s에서 �
     previous.addTab("empty", "Empty");
     await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
     act(() => useWorkbenchStore.setState({ missionProtocol: 1 }));
+    // 미션 목록은 비동기로 온다. 기다리지 않으면 느린 실행에서 안내가 아직 비어 있다.
+    await flushAsync();
     if (location === "settings") {
       act(() => useWorkbenchStore.getState().openSettings("missions"));
       await act(async () => { await vi.dynamicImportSettled(); });

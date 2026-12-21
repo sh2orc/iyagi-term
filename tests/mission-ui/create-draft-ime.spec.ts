@@ -1,6 +1,6 @@
 import { beginComposition } from "../compose";
 import { expect, test, type Page } from "@playwright/test";
-import { prepare } from "./helpers";
+import { prepare, tabTo } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await prepare(page);
@@ -16,14 +16,8 @@ test("작성 사이드바의 닫기와 목표, 작업 구성 단추를 Tab과 Sh
   await expect(goal).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(close).toBeFocused({ timeout: 1500 });
-  for (const control of [goal, outline, add]) {
-    await page.keyboard.press("Tab");
-    await expect(control).toBeFocused({ timeout: 1500 });
-  }
-  for (const control of [outline, goal, close]) {
-    await page.keyboard.press("Shift+Tab");
-    await expect(control).toBeFocused({ timeout: 1500 });
-  }
+  for (const control of [goal, outline, add]) await tabTo(page, control);
+  for (const control of [outline, goal, close]) await tabTo(page, control, "Shift+Tab");
   await page.keyboard.press("Escape");
   await expect(panel).toBeHidden();
 });

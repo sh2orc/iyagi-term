@@ -235,7 +235,7 @@ test("묶음 실행에서 모의 CLI 실패 후 계속하면 다음 미션만 �
   const queue = page.getByRole("region", { name: /순차 실행 대기열/ });
   await expect(queue).toContainText("미션이 실패해 순차 실행을 멈췄습니다");
   await expect(queue.getByRole("listitem")).toHaveCount(2);
-  await page.locator(".orchestration-board").getByRole("button", { name: "통합 관제" }).click();
+  await queue.getByRole("button", { name: "통합 관제" }).click();
   const batch = page.getByRole("region", { name: "초안 묶음 실행" });
   const rows = batch.getByRole("listitem");
   await expect(rows.filter({ hasText: "순서 대기" })).toHaveCount(2);
@@ -510,10 +510,12 @@ async function failedCliFixture(page: Page, action: "retry" | "changeModel" | "r
       await expect(title).toHaveAccessibleDescription("실행 실패");
       await card.getByRole("button", { name: /재시도 및 복구 옵션/ }).click();
       if (action === "cancel") return id;
-      const alternative = page.getByRole("group", { name: "새 모델 선택" }).getByRole("button", { name: "대체 모델 · fixture-alt" });
+      const alternative = page.getByTestId("reassign-picker").getByRole("button", { name: /^Codex · 대체 모델 · fixture-alt/ });
       if (action === "changeModel") {
         await page.getByRole("button", { name: "모델 변경 후 재시도", exact: true }).click();
         await alternative.click();
+        await page.getByTestId("confirm-model-retry").click();
+        await expect(page.getByTestId("reassign-picker")).toHaveCount(0);
       } else {
         await page.getByTestId("task-retry").click();
       }
@@ -534,7 +536,7 @@ async function failedCliFixture(page: Page, action: "retry" | "changeModel" | "r
         await alternative.click();
         await expect.poll(() => calls.jsonValue()).toEqual(["reassign"]);
         await expect(title).toHaveAccessibleDescription(/^실행 대기(?: 계획 순서 · 1번째)?$/);
-        await expect(card).not.toContainText("fixture-alt");
+        await expect(card).toContainText("배정 모델 · Codex · openai · fixture-alt");
         await calls.dispose();
       }
     }

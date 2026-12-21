@@ -1074,7 +1074,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         }
         return;
       }
-      if (!sessionCurrent() || !pickerRef.current) return;
+      // 재시도가 성공하면 할 일 상태와 함께 action이 바뀌어 연결 목록을 새로 읽는다. 목록 세션으로 판단하면 선택기가 남는다.
+      if (!connected() || !pickerRef.current) return;
       props.onDone?.(binding.id);
       // 할 일을 바꾸면 이전 선택기는 사라지지만 RunDetail의 열림 상태는 공유된다.
       // 늦게 끝난 배정이 새로 연 선택기를 닫지 않도록 요청한 선택기가 남아 있을 때만 닫는다.

@@ -491,8 +491,10 @@ test("생성 요청 실패 안내로 초점을 옮기고 입력을 유지한 채
 });
 
 test("320×667에서 제출 버튼에서 Shift+Tab으로 돌아온 목표 입력란이 잘리지 않는다", async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 667 });
+  // 작성 화면을 열기 전에 폭을 줄이면 상단 버튼이 없는 모바일 화면으로 바뀐다.
   await page.getByTestId("new-mission-button").press("Enter");
+  await expect(page.getByTestId("mission-create")).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 667 });
   const dialog = await fillDialog(page, "모바일 검증");
   await fillRepositoryAndRequirement(dialog);
   await dialog.getByTestId("create-run-settings").locator("summary").press("Enter");

@@ -19,7 +19,7 @@ for (const layout of ["700", "zoom200"] as const) {
     }, id);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
     await page.getByTestId("toggle-detail").click();
-    await expect(page.getByText("자동 재시도 대기 · 상세에서 시각 확인", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("team-row-extra").getByText(/^자동 재시도 대기 · .+ 이후$/)).toBeVisible();
     await page.getByTestId("team-row").first().click();
     const notice = page.getByTestId("retry-notice");
     await expect(notice).toContainText("모델에 요청을 보내기 전에");

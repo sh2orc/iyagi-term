@@ -1,4 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { chromium, expect, type Page, test } from "@playwright/test";
 import { harnessMissions, prepare } from "./helpers";
 
@@ -208,10 +210,10 @@ async function openBlankMission(page: Page) {
   await expect(page.getByTestId("create-goal")).toHaveValue("");
 }
 
-test("새로고침 중 복제한 탭은 원본 초안을 복원하지 않는다", async ({ baseURL }, testInfo) => {
+test("새로고침 중 복제한 탭은 원본 초안을 복원하지 않는다", async ({ baseURL }) => {
   // window.open과 달리 실제 탭 복제는 방문 기록과 sessionStorage를 함께 복사한다.
-  const ext = testInfo.outputPath("duplicate");
-  mkdirSync(ext, { recursive: true });
+  // 시험 결과 폴더 이름에는 한글이 들어간다. 언어 설정이 없는 Linux에서는 Chromium이 그 경로를 읽지 못한다.
+  const ext = mkdtempSync(join(tmpdir(), "duplicate-tab-"));
   writeFileSync(ext + "/manifest.json", JSON.stringify({
     manifest_version: 3, name: "Duplicate tab", version: "1", background: { service_worker: "worker.js" },
   }));
@@ -252,6 +254,7 @@ test("새로고침 중 복제한 탭은 원본 초안을 복원하지 않는다"
     await expect(page.getByTestId("create-goal")).toHaveValue("원본 목표");
   } finally {
     await context.close();
+    rmSync(ext, { recursive: true, force: true });
   }
 });
 

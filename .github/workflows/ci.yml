@@ -235,7 +235,7 @@ jobs:
           grep -Eq '^ *Class: +ELF64$' "$staging/header"
           grep -Eq '^ *Data: +.*little endian$' "$staging/header"
           grep -Eq "^ *Machine: +${machine}$" "$staging/header"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: iyagi-termd-linux-${{ matrix.arch }}
           path: dist/iyagi-termd-linux-${{ matrix.arch }}.tar.gz
@@ -468,7 +468,7 @@ jobs:
       # A real .deb (pure-Rust bundler, no FUSE/linuxdeploy needed) so the
       # sidecar staging and deb depends are exercised, not just the binary.
       - run: npm run tauri build -- --bundles deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: deb-bundle
           path: target/release/bundle/deb/
@@ -489,7 +489,7 @@ jobs:
             target/
       - run: npm ci
       - run: npm run tauri build -- --no-bundle
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-release-binaries
           # The two executables only: target/release/ also holds every rlib.
@@ -513,7 +513,7 @@ jobs:
             target/
       - run: npm ci
       - run: npm run tauri build -- --no-bundle
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-release-binaries
           # The two executables only: target/release/ also holds every rlib.

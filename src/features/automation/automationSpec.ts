@@ -212,6 +212,12 @@ export function aiBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "").replace(/\/+chat\/completions$/, "");
 }
 
+/** `http://`는 데몬과 같이 이 컴퓨터의 주소만 받는다 — 다른 서버로는 키와 화면 내용이 평문으로 간다. */
+function plainHttpStaysLocal(url: URL): boolean {
+  return url.protocol !== "http:" || url.hostname === "localhost" || url.hostname === "[::1]"
+    || /^127(\.\d{1,3}){3}$/.test(url.hostname);
+}
+
 /** 조회와 저장 모두 데몬이 실제로 사용하는 기본 주소를 검사한다. */
 export function validAiBaseUrl(raw: string): boolean {
   const url = raw.trim();
@@ -219,7 +225,7 @@ export function validAiBaseUrl(raw: string): boolean {
     || CONTROL.test(url) || WHITESPACE.test(url) || /[?#]/.test(url)) return false;
   try {
     const parsed = new URL(aiBaseUrl(url));
-    return !!parsed.hostname && !parsed.username && !parsed.password;
+    return !!parsed.hostname && !parsed.username && !parsed.password && plainHttpStaysLocal(parsed);
   } catch {
     return false;
   }

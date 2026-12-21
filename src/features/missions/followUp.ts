@@ -13,7 +13,7 @@ import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { readArtifactText } from "./bodyCache";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
-import { focusedRepositoryHint, openMissionCreate } from "./entry";
+import { focusedRepositoryHint, openMissionCreate, type OpenMissionCreateOptions } from "./entry";
 
 export type NewMissionSource = "follow-up" | "same-goal" | "choose-repository";
 
@@ -41,6 +41,7 @@ export function newMissionGoalDraft(mission: Pick<Mission, "title">, source: New
 /** 저장소 복구 시에는 원래 경로나 현재 터미널을 추정하지 않고 사용자가 직접 선택한다. */
 export async function openNewMissionFrom(
   mission: Mission, source: NewMissionSource, stillCurrent: () => boolean = () => true,
+  open: (path: string | null, options: OpenMissionCreateOptions) => void = openMissionCreate,
 ): Promise<void> {
   cancelPendingOpen?.();
   const path = source === "choose-repository" ? null
@@ -62,7 +63,7 @@ export async function openNewMissionFrom(
   try {
     const goal = await readGoalText(mission);
     if (cancelPendingOpen === cancel && stillCurrent()) {
-      openMissionCreate(path, {
+      open(path, {
         goal: newMissionGoalDraft(mission, source, goal),
         ...(source === "follow-up" ? { followUpOf: mission.id } : { sameGoalOf: mission.id }),
       });

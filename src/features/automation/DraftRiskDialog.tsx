@@ -5,11 +5,13 @@ import patterns from "../../../crates/iyagi-termd/src/automation/draft-risk.json
 
 type Risk = keyof typeof patterns;
 const rules = (Object.keys(patterns) as Risk[]).map(key => ({ key, pattern: new RegExp(patterns[key]) }));
+// `git branch -D` differs from `-d` only in letter case, which the lowercase pass removes.
+const CASED_RULES = new Set<Risk>(["branch-force-delete"]);
 
 // Match draft.rs on the final single-line edit, independently of earlier copy or preview decisions.
 export function draftRisks(text: string) {
   const line = text.replace(/['"\\]/g, "").replace(/[A-Z]/g, c => c.toLowerCase());
-  return rules.filter(rule => rule.pattern.test(line)).map(rule => rule.key);
+  return rules.filter(rule => rule.pattern.test(CASED_RULES.has(rule.key) ? text : line)).map(rule => rule.key);
 }
 
 const labels = {
@@ -27,6 +29,12 @@ const labels = {
     publish: "원격 저장소나 배포 환경을 변경할 수 있습니다.",
     database: "데이터베이스의 테이블이나 데이터를 삭제할 수 있습니다.",
     terminate: "실행 중인 작업이 종료되어 저장하지 않은 내용이 사라질 수 있습니다.",
+    discard: "커밋하지 않은 변경을 버리고 파일을 되돌릴 수 있습니다.",
+    "stash-drop": "보관한 stash를 지워 복구하기 어려울 수 있습니다.",
+    "branch-force-delete": "브랜치를 강제로 지우면 합치지 않은 커밋을 잃을 수 있습니다.",
+    "crontab-remove": "예약 작업(crontab) 전체를 지울 수 있습니다.",
+    interpreter: "명령줄에 적은 코드는 무엇이든 실행할 수 있습니다.",
+    powershell: "내려받았거나 조립한 코드를 검토 없이 실행할 수 있습니다.",
   },
   en: {
     title: "Confirm risky command", cancel: "Cancel and edit", confirm: "Accept risk and insert",
@@ -42,6 +50,12 @@ const labels = {
     publish: "This may change a remote repository or deployment.",
     database: "This may delete database tables or records.",
     terminate: "Stopping running processes may lose unsaved work.",
+    discard: "This may discard uncommitted changes by restoring files.",
+    "stash-drop": "Dropped or cleared stashes may be difficult to recover.",
+    "branch-force-delete": "Force-deleting a branch may lose commits that were never merged.",
+    "crontab-remove": "This may delete every scheduled cron job.",
+    interpreter: "Code passed on the command line can do anything.",
+    powershell: "This may run downloaded or assembled code without review.",
   },
 };
 

@@ -8,7 +8,7 @@ export function confirmPageNavigation(): boolean {
   const request = useWorkbenchStore.getState().missionCreate;
   if (!request || isTauri()) return true;
   const path = request.repositoryPath?.trim() ? request.repositoryPath : "";
-  const key = missionDraftKey(path, request.goal, request.followUpOf, request.sameGoalOf);
+  const key = missionDraftKey(path, request.goal, request.followUpOf, request.sameGoalOf, request.draftId);
   return !hasUnsavedDraftInput(key) || window.confirm(t("missions.create.leaveWarning"));
 }
 

@@ -33,12 +33,14 @@ test("첫 화면의 빠른 실행 버튼에서 실행 전 자율 권한 경고�
   await expect(toggle).toBeChecked();
   const path = await card.locator(".empty-cli-path").innerText();
   await card.focus();
-  await expect(card).toHaveAccessibleDescription(/승인·샌드박스 없이 실행됩니다/, { timeout: 2000 });
+  // 샌드박스는 확인한 OS(macOS)에서만 기본이므로 두 문구 다 맞다.
+  const warning = /승인 없이, 샌드박스 안에서 실행됩니다|승인·샌드박스 없이 실행됩니다/;
+  await expect(card).toHaveAccessibleDescription(warning, { timeout: 2000 });
   await toggle.press("Space");
   await expect(toggle).not.toBeChecked();
   await expect(card).toHaveAccessibleDescription(path);
   await toggle.press("Space");
-  await expect(card).toHaveAccessibleDescription(/승인·샌드박스 없이 실행됩니다/);
+  await expect(card).toHaveAccessibleDescription(warning);
 });
 
 test("첫 화면에서 빠른 실행 실패 후 누르고 있던 Enter를 떼고 다시 눌러야 재시도한다", async ({ page }) => {

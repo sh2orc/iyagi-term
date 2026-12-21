@@ -5,8 +5,10 @@
 //!
 //! * Unix — a UDS in the 0700 runtime dir;
 //! * Windows — a named pipe with a per-launch random name (instance ACL is
-//!   the process default; the one-time 256-bit nonce + verified peer
-//!   identity carry the authentication, see the ADR in `done/I04-daemon.md`).
+//!   the process default). The one-time 256-bit nonce carries the
+//!   authentication: the peer identity compared at hello is the one the peer
+//!   itself reports, so it catches a mix-up, not an impostor that has the
+//!   nonce (see the ADR in `done/I04-daemon.md`).
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};

@@ -125,11 +125,14 @@ as release assets.
 
 > [!IMPORTANT]
 > When IYAGI launches Claude Code or Codex for you — the one-click **quickstart cards** in an empty
-> tab, managed runs and session resume — **full autonomy is on by default**. It adds
-> `--dangerously-skip-permissions` (Claude Code) or `--dangerously-bypass-approvals-and-sandbox`
-> (Codex), so the agent acts without asking for approval. Turn it off with the toggle beside the
-> quickstart cards or under **Settings › Integrations**. A CLI you type into a pane yourself runs
-> exactly as you typed it.
+> tab, managed runs and session resume — **full autonomy is on by default**, so the agent acts
+> without asking for approval. On macOS it runs **inside the CLI's own sandbox**: file writes stay in
+> the working folder and the internet is blocked. To let Codex reach the network, or to run either CLI
+> without the sandbox, use the sandbox switches under **Settings › Integrations**. On Windows and Linux
+> the sandbox is off by default and IYAGI adds `--dangerously-skip-permissions` (Claude Code) or
+> `--dangerously-bypass-approvals-and-sandbox` (Codex). Turn full autonomy off with the toggle beside
+> the quickstart cards or in the same settings. A CLI you type into a pane yourself runs exactly as
+> you typed it.
 
 ## Why IYAGI
 
@@ -516,6 +519,22 @@ level, where the work actually runs:
   managed runs, with desktop notifications while the window is hidden. Claude's questions
   and permission requests and Claude/Codex finished responses need no setup; the rest works
   through Claude/Codex hooks and an injected OpenCode plugin — your global CLI config is never edited
+- **Swarm for agent terminals**: agents you start in separate terminals on one checkout are told when
+  another one edits a file they read or edited. The note reaches the agent on its next tool call and the
+  terminal in the notification center. There are no locks, nothing is typed into the terminal, and idle
+  agents are not woken. Agents list each other with `iyagi-termd swarm peers` and write to one peer or to
+  everyone in the repository with `iyagi-termd swarm send`; each note carries the full command. An agent
+  that opens a file a peer is editing is told so on that same call. File notices need the CLI's
+  `PostToolUse` hook:
+  - Claude Code and Codex: Settings → the Claude or Codex hook card → Apply (Codex runs a new hook only
+    after you trust it in `/hooks`)
+  - Kimi Code: add `PostToolUse` and `UserPromptSubmit` to `config.toml` with the command the handoff
+    dialog shows (`… hook --agent kimi`). Kimi takes its notes at the next prompt, not after a tool call
+  - MiniMax Code: add `PostToolUse` to `~/.minimax/hooks.json` (with top-level `"enabled": true`) with the
+    same command and `--agent mcode`
+  - OpenCode: nothing to set up. The plugin Iyagi injects into its terminals reports file paths and
+    adds the notes to the next tool result
+  - Gemini CLI reports no file edits; it reads notes with `iyagi-termd swarm inbox`
 - **AI summary** (pane menu, off by default): a status and up to three lines for each terminal you turn
   on, written through the AI connection saved for Auto Input. A suggested reply is a draft that you
   review and send
@@ -722,6 +741,30 @@ docker run --rm --platform linux/arm64 \
 The named volumes keep build and cargo caches between runs. `--platform linux/arm64` is for
 Apple Silicon; omit it on x86_64 hosts. The image pins Rust 1.91, the workspace MSRV.
 </details>
+
+### Self-development loop
+
+An agent that edits IYAGI from a terminal inside the installed app must not rebuild or restart the
+daemon it runs in. `scripts/selfdev.sh` gives it a separate build and data directory.
+
+```sh
+scripts/selfdev.sh check                               # build daemon + fixture into target/selfdev, smoke the binary
+scripts/selfdev.sh check -p iyagi-termd --test swarm   # the same, plus the cargo tests you name
+scripts/selfdev.sh daemon                              # run that build on .data/selfdev (foreground)
+scripts/selfdev.sh app                                 # desktop app + daemon on their own data directory
+```
+
+The script drops the `IYAGI_*`, `TS_RS_*` and `CARGO_*` variables a terminal inside the app inherits.
+With them set, a test run writes into the live data directory or rewrites `src/generated`. It refuses
+to build with less than 8 GiB of free disk, and on macOS the first run starts from a copy-on-write
+clone of `target/debug`, so only this workspace compiles. The installed app keeps running the released
+daemon; a change reaches it with the next app build.
+
+`app` selects its data directory with `XDG_DATA_HOME`, and its terminals inherit that variable: a tool
+that keeps its login under the XDG data directory (OpenCode) starts logged out there. Terminals of
+`daemon` keep your own environment. Hooks registered in your CLI configs find the daemon that owns
+their terminal through `IYAGI_DATA_DIR`, so an agent in a self-development terminal reports to that
+daemon and not to the installed one.
 
 ### Releasing
 

@@ -501,8 +501,7 @@ impl MissionService {
         // The path may have changed since an unrelated CLI failure. Verification
         // and integration have their own workspace preparation paths.
         let needs_worktree = !matches!(task.kind, TaskKind::Verify | TaskKind::Integrate);
-        if (needs_worktree
-            || task.blocked_code.as_deref() == Some("workspace_directory_collision"))
+        if (needs_worktree || task.blocked_code.as_deref() == Some("workspace_directory_collision"))
             && workspace_directory_collision(&self.artifacts.workspaces_dir(&snapshot.mission.id))
         {
             return Err(Self::with_reason(
@@ -565,9 +564,11 @@ impl MissionService {
         }
         // Linked checkouts can share a Git directory outside the checkout.
         // A missing worktrees directory is normal: Git creates it on demand.
-        if retry_worktree && identity.is_some_and(|repo| {
-            workspace_directory_collision(&repo.common_dir.join("worktrees"))
-        }) {
+        if retry_worktree
+            && identity.is_some_and(|repo| {
+                workspace_directory_collision(&repo.common_dir.join("worktrees"))
+            })
+        {
             return Err(Self::with_reason(
                 MissionRpcError::new(
                     MissionErrorCode::InvalidState,
@@ -620,8 +621,10 @@ impl MissionService {
         }
         if let Some((binding, expected_revision)) = selection {
             let target = self.validate_task_binding(&snapshot.mission, &next, binding)?;
-            next.pending_binding_fingerprint =
-                Some(Self::checked_launch_fingerprint(&target, expected_revision)?);
+            next.pending_binding_fingerprint = Some(Self::checked_launch_fingerprint(
+                &target,
+                expected_revision,
+            )?);
             next.binding_id = Some(binding.clone());
         } else if let Some(binding) = next.execution_binding_id() {
             let target = self.validate_task_binding(&snapshot.mission, &next, binding)?;

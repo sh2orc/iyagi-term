@@ -207,6 +207,13 @@ impl ReservationLedger {
         &self.config
     }
 
+    /// Replace the static admission policy. A test gives a CI runner the CPU slots
+    /// of a developer machine this way; swapping in a new ledger instead would
+    /// drop the dispatch policy and the model history bound to this one.
+    pub fn set_config(&mut self, config: AdmissionConfig) {
+        self.config = config;
+    }
+
     fn lock(&self) -> MutexGuard<'_, LedgerState> {
         // Every ledger mutation is a single HashMap op performed after the
         // admission read, so a panicked owner cannot leave half-written

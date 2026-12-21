@@ -359,6 +359,8 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     ...(submit && trigger.kind !== "manual_context" ? commitOptions(full, form.suggestCommits) : {}),
   } : null;
   const priority = Number(form.priority.trim());
+  // AI가 쓴 글이 맨 셸에 닿으면 그대로 셸 명령이 된다 — "모든 터미널"을 겨눈 AI 규칙은 사람이 먼저 본다.
+  const aiOnAnyTerminal = writer !== null && form.agentMode === "any";
   const spec: AutomationSpec = {
     name: form.name.trim(),
     ...(form.priority.trim() !== "" && priority !== 0 ? { priority } : {}),
@@ -368,7 +370,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     text: steps === null && writer === null ? form.text : "",
     steps,
     writer,
-    protected: form.trigger === "manual_context" || form.protected,
+    protected: form.trigger === "manual_context" || form.protected || aiOnAnyTerminal,
     // manual context는 사람이 지시를 넣는 방식이라 데몬이 FULL ACCESS와의 조합을 거절한다 — 보내지 않는다.
     submit,
     stop_phrase: stopPhrase === "" ? null : stopPhrase,

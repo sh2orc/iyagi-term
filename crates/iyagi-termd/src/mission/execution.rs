@@ -624,19 +624,17 @@ impl MissionService {
         })?;
         // The sibling marker never enters the agent's patch capture.
         if marker.exists() {
-            let value: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&marker)
-                    .map_err(workspace_error(
-                        MissionErrorCode::WorkspaceBusy,
-                        "read workspace ownership marker",
-                    ))?,
-            )
-            .map_err(|_| {
-                error(
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&marker).map_err(workspace_error(
                     MissionErrorCode::WorkspaceBusy,
-                    "invalid workspace ownership marker",
-                )
-            })?;
+                    "read workspace ownership marker",
+                ))?)
+                .map_err(|_| {
+                    error(
+                        MissionErrorCode::WorkspaceBusy,
+                        "invalid workspace ownership marker",
+                    )
+                })?;
             if value != owner {
                 return Err(error(
                     MissionErrorCode::WorkspaceBusy,
@@ -658,12 +656,10 @@ impl MissionService {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let mut file = options
-                .open(&marker)
-                .map_err(workspace_error(
-                    MissionErrorCode::WorkspaceBusy,
-                    "create workspace ownership marker",
-                ))?;
+            let mut file = options.open(&marker).map_err(workspace_error(
+                MissionErrorCode::WorkspaceBusy,
+                "create workspace ownership marker",
+            ))?;
             file.write_all(owner.to_string().as_bytes())
                 .and_then(|_| file.sync_all())
                 .map_err(workspace_error(
@@ -675,8 +671,9 @@ impl MissionService {
             let repo = Path::new(&snapshot.mission.repository_path);
             crate::workspace::add_detached_worktree(repo, &base, &path).map_err(|cause| {
                 // A linked checkout may have its administrative directory outside the checkout.
-                let collision = crate::workspace::repository_identity(repo)
-                    .is_ok_and(|repo| workspace_directory_collision(&repo.common_dir.join("worktrees")));
+                let collision = crate::workspace::repository_identity(repo).is_ok_and(|repo| {
+                    workspace_directory_collision(&repo.common_dir.join("worktrees"))
+                });
                 Self::with_reason(
                     error(
                         MissionErrorCode::Internal,
@@ -690,11 +687,10 @@ impl MissionService {
                 )
             })?;
         }
-        let identity = crate::workspace::repository_identity(&path)
-            .map_err(workspace_error(
-                MissionErrorCode::WorkspaceBusy,
-                "inspect prepared worktree",
-            ))?;
+        let identity = crate::workspace::repository_identity(&path).map_err(workspace_error(
+            MissionErrorCode::WorkspaceBusy,
+            "inspect prepared worktree",
+        ))?;
         let source =
             crate::workspace::repository_identity(Path::new(&snapshot.mission.repository_path))
                 .map_err(workspace_error(
@@ -702,12 +698,10 @@ impl MissionService {
                     "inspect original repository",
                 ))?;
         if identity.canonical_path
-            != path
-                .canonicalize()
-                .map_err(workspace_error(
-                    MissionErrorCode::WorkspaceBusy,
-                    "resolve prepared worktree path",
-                ))?
+            != path.canonicalize().map_err(workspace_error(
+                MissionErrorCode::WorkspaceBusy,
+                "resolve prepared worktree path",
+            ))?
             || identity.common_dir != source.common_dir
             || identity.head_oid != base
         {
@@ -716,19 +710,16 @@ impl MissionService {
                 "prepared workspace identity or base changed",
             ));
         }
-        crate::workspace::ensure_clean(&path)
-            .map_err(workspace_error(
-                MissionErrorCode::WorkspaceBusy,
-                "verify clean worktree",
-            ))?;
+        crate::workspace::ensure_clean(&path).map_err(workspace_error(
+            MissionErrorCode::WorkspaceBusy,
+            "verify clean worktree",
+        ))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .map_err(workspace_error(
-                    MissionErrorCode::Internal,
-                    "set workspace permissions",
-                ))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).map_err(
+                workspace_error(MissionErrorCode::Internal, "set workspace permissions"),
+            )?;
         }
         // Re-read after Git: pause/cancel/plan changes can win while it runs.
         snapshot = workflow::load_entities(&self.storage, &intent.mission_id)?;
@@ -1093,7 +1084,10 @@ impl MissionService {
             }
         }
         if let Some(tasks) = document["tasks"].as_array_mut() {
-            for entry in tasks.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            for entry in tasks
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
                 entry.remove("pending_binding_fingerprint");
                 if !planning {
                     entry.remove("binding_id");

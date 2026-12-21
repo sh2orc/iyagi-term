@@ -91,7 +91,9 @@ test("640×400 초기 화면에서 AI CLI 카드가 스크롤 없이 보이고 �
     expect(clipped.length, language).toBeGreaterThan(0);
     for (const cut of clipped) expect(cut, `${language}: 카드가 초기 화면에 다 보인다`).toBeLessThanOrEqual(0);
     const note = page.locator(".empty-cli-entry").first().locator(".cli-autonomy-compact-note");
-    await expect(note).toHaveText(language === "ko" ? "승인·샌드박스 없이 실행됩니다." : "Runs without approvals or sandbox limits.");
+    // 샌드박스는 확인한 OS(macOS)에서만 기본이므로 두 문구 다 맞다.
+    await expect(note).toHaveText(language === "ko" ? /승인 없이, 샌드박스 안에서 실행됩니다\.|승인·샌드박스 없이 실행됩니다\./
+      : /Runs without approvals, in its sandbox\.|Runs without approvals or sandbox limits\./);
     const noteCut = await note.evaluate((element) => {
       const view = document.querySelector(".split-scroll")!.getBoundingClientRect();
       return element.getBoundingClientRect().bottom - view.bottom;

@@ -217,15 +217,20 @@ fn probe_model(entry: &Value) -> Option<ProbeModel> {
     let mut efforts: Vec<String> = Vec::new();
     if let Some(options) = entry
         .get("supportedReasoningEfforts")
+        .or_else(|| entry.get("supported_reasoning_efforts"))
+        .or_else(|| entry.get("supported_reasoning_levels"))
         .and_then(Value::as_array)
     {
         for option in options {
             if efforts.len() >= MAX_EFFORTS_PER_MODEL {
                 break;
             }
-            let Some(effort) =
-                text(option.get("reasoningEffort")).filter(|e| admissible(e, MAX_EFFORT_BYTES))
-            else {
+            let level = option
+                .get("reasoningEffort")
+                .or_else(|| option.get("reasoning_effort"))
+                .or_else(|| option.get("effort"))
+                .unwrap_or(option);
+            let Some(effort) = text(Some(level)).filter(|e| admissible(e, MAX_EFFORT_BYTES)) else {
                 continue;
             };
             if !efforts.contains(&effort) {
@@ -346,6 +351,20 @@ mod tests {
             "the second page repeats includeHidden and carries the cursor"
         );
         assert!(peer.mismatches().is_empty());
+    }
+
+    #[test]
+    fn reads_effort_values_without_replacing_them_with_the_default() {
+        let model = probe_model(&json!({
+            "model": "gpt-6.3-astra",
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"}, {"effort": "high"}, "ultra",
+                {"reasoning_effort": "persistent"}, "high", "bad\nlevel", null
+            ]
+        }))
+        .unwrap();
+        assert_eq!(model.efforts, ["low", "high", "ultra", "persistent"]);
     }
 
     #[test]

@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 description = "State machine, admission control, queue and idempotency. Pure logic, no OS/UI."
 
+[lints]
+workspace = true
+
 [dependencies]
 term-contracts = { workspace = true }
 serde = { workspace = true }

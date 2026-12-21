@@ -525,7 +525,9 @@ fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
         assert_eq!(ctx["execution_assignment"], expected);
         let tasks = ctx["tasks"].as_array().unwrap();
         assert!(tasks.iter().any(|t| t["id"] == ctx["task_id"]));
-        assert!(tasks.iter().all(|t| t.get("pending_binding_fingerprint").is_none()));
+        assert!(tasks
+            .iter()
+            .all(|t| t.get("pending_binding_fingerprint").is_none()));
         assert!(ctx["policy"]["max_parallel_runs"].is_number());
         assert!(ctx["policy"]["require_independent_review"].is_boolean());
         if ctx["task_kind"] == "plan" {
@@ -536,7 +538,9 @@ fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
             assert!(ctx["role_bindings"].is_null());
             assert!(ctx["policy"].get("allowed_binding_ids").is_none());
             assert!(tasks.iter().all(|t| t.get("binding_id").is_none()));
-            assert!(tasks.iter().any(|t| t["role"] == "builder" && t["title"] == "Write api"));
+            assert!(tasks
+                .iter()
+                .any(|t| t["role"] == "builder" && t["title"] == "Write api"));
         }
         seen.lock().unwrap().push((
             ctx["task_kind"].as_str().unwrap().to_owned(),
@@ -1810,7 +1814,9 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
          BEGIN SELECT RAISE(ABORT, 'display publication outage'); END;",
     )
     .unwrap();
-    assert!(reopened.handle(&rig.conn, "mission.activity", &poll).is_err());
+    assert!(reopened
+        .handle(&rig.conn, "mission.activity", &poll)
+        .is_err());
     db.execute_batch("DROP TRIGGER reject_window").unwrap();
     let pending: String = db
         .query_row(
@@ -1823,7 +1829,10 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
     reopened.sweep_display_bodies().unwrap();
     assert!(file(&pending).is_file(), "unexpired upload is recoverable");
     // Simulate the partial staging file left by an interrupted write.
-    let partial = rig.dir.path().join(format!("missions/artifacts/uploads/{pending}.part"));
+    let partial = rig
+        .dir
+        .path()
+        .join(format!("missions/artifacts/uploads/{pending}.part"));
     std::fs::write(&partial, b"partial").unwrap();
     db.execute(
         "UPDATE orch_uploads SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",

@@ -5,15 +5,10 @@ import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import { compactModelLabel } from "./agentModel";
+import { CODEX_EFFORTS } from "../codexModels";
 
 export const routeNames = { opencode: "OpenCode", kimi: "Kimi Code", codex: "Codex", claude: "Claude Code", zai: "Claude Code · Z.ai Coding Plan", minimax: "Claude Code · MiniMax M Plan" };
 /** Claude Code, Codex, Z.ai and MiniMax have fixed model sets; OpenCode and Kimi report their own list. */
-// shortcut: copied from Codex 0.174.0's catalog (~/.codex/models_cache.json, 2026-12-08); update when Codex ships new models.
-const GPT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-const CODEX_EFFORTS: Readonly<Record<string, readonly string[]>> = {
-  "gpt-6.2-sol": [...GPT_EFFORTS, "ultra"], "gpt-6.2-astra": [...GPT_EFFORTS, "ultra"], "gpt-6.1-sol": [...GPT_EFFORTS, "ultra"],
-  "gpt-6-luna": GPT_EFFORTS,
-};
 // shortcut: copied from Claude Code 2.1.337's /model picker, default first (2026-12-08); update when the picker changes.
 const FIXED_MODELS: Partial<Record<HandoffProvider, readonly string[]>> = {
   claude: ["claude-opus-5-5", "claude-fable-5-1", "claude-haiku-4-5-20251001", "claude-sonnet-5", "claude-opus-5", "claude-fable-5",

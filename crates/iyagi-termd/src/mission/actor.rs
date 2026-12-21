@@ -446,7 +446,8 @@ impl MissionActor {
         // Reconcile twice around provider events, but retry a failed question
         // write only on the next tick.
         let mut deferred_questions = HashSet::new();
-        self.service.reconcile_task_failures(&mut deferred_questions)?;
+        self.service
+            .reconcile_task_failures(&mut deferred_questions)?;
         self.service.route_messages()?;
         self.dispatch_deliveries()?;
         // Consume a bounded number per actor pass. Pending events stay in
@@ -775,7 +776,8 @@ impl MissionActor {
             }
         }
         self.settle_controls()?;
-        self.service.reconcile_task_failures(&mut deferred_questions)?;
+        self.service
+            .reconcile_task_failures(&mut deferred_questions)?;
         self.service.route_messages()?;
         if !self.dispatch_permitted {
             return Ok(());

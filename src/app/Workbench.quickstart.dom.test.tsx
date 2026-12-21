@@ -564,7 +564,8 @@ it.each([
     const entry = codex.closest(".empty-cli-entry")!;
     const autonomy = entry.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     const note = document.getElementById(autonomy.getAttribute("aria-describedby") ?? "");
-    expect(note?.textContent).toBe(t("settings.item.codexFullAutonomy.compact"));
+    // 샌드박스는 확인한 OS(macOS)에서만 기본이므로 짧은 경고는 둘 중 하나다.
+    expect([t("settings.item.codexFullAutonomy.compact"), t("settings.item.codexSandbox.compact")]).toContain(note?.textContent);
     expect(note?.hidden).toBe(false);
     const descriptions = (card: HTMLButtonElement) =>
       card.getAttribute("aria-describedby")?.split(/\s+/).map(id => document.getElementById(id)?.textContent);

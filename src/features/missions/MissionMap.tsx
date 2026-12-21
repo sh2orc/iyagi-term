@@ -99,6 +99,7 @@ interface MapProps {
   filtered?: boolean;
   cards?: ReactNode;
   spaces?: ReactNode;
+  replyShortcuts?: ReactNode;
   inspector?: ReactNode;
   inspectedId?: string;
 }
@@ -160,6 +161,7 @@ export const MissionMap = memo(function MissionMap(props: MapProps) {
         </details> : otherViews}
       </div>
     </header>
+    {props.replyShortcuts}
     <div className="mission-map-layout" data-inspecting={!!props.inspector || undefined}>
       <div className="mission-map-content">
         {mode === "cards" ? props.cards : mode === "spaces" ? props.spaces : mode === "groups" && props.onCreate

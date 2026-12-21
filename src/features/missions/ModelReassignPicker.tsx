@@ -139,7 +139,12 @@ function effortVariants(selected: Binding, candidates: Binding[], task: Task) {
 }
 
 function isFailureAlternative(binding: Binding, assignedId: Task["binding_id"], failed: Binding | null) {
-  if (binding.id !== assignedId && binding.id !== failed?.id) return true;
+  if (binding.id !== assignedId && binding.id !== failed?.id) {
+    // 이름과 ID만 다른 복사본은 모델 변경이 아니다. CLI 기본 모델은 동일하다고 추정하지 않는다.
+    return !failed || !binding.model_id.trim() || !sameLaunchSettings(binding, failed) ||
+      !sameCostAndResources(binding, failed) || binding.runtime_version !== failed.runtime_version ||
+      (binding.experimental_version ?? null) !== (failed.experimental_version ?? null);
+  }
   return failed?.id === binding.id && !!binding.model_id.trim() && !sameLaunchSettings(binding, failed);
 }
 
@@ -310,6 +315,18 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     setSelected(binding);
   };
   const origin = useMissionUiStore(s => s.perMission[props.mission.id]?.retryBindingHint);
+  // 선택기를 연 순간(할 일이 바뀌면 그 순간)의 전제 — 사용자는 이 상태를 보고 모델을 바꾸기로 했다.
+  const guardRef = useRef<TaskActionGuard | null>(null);
+  if (guardRef.current === null || guardRef.current.taskId !== props.task.id) {
+    guardRef.current = props.reviewingRetry && origin?.guard.taskId === props.task.id ? origin.guard : {
+      ...selectTaskActionGuard(useMissionStore.getState(), props.task),
+      ...(props.failureDecision && { failureDecisionId: props.failureDecision.id, requireFailureAlternative: true }),
+    };
+  }
+  // 재시도 대상이나 한도 대기 시간이 바뀌면 기존 선택으로 제출할 수 없다.
+  const guard = guardRef.current;
+  const acceptsModel = (binding: Binding) => !guard.requireFailureAlternative ||
+    isFailureAlternative(binding, props.task.binding_id, failedBinding);
   // 전체 목록에서 다시 고른 후보는 이 확인 화면에만 둔다. 취소하면 배정과 설정 출처를 그대로 둔다.
   const [choice, setChoice] = useState<{ origin: NonNullable<typeof origin>; hint: NonNullable<typeof origin> }>();
   const hint = props.reviewingRetry && choice && choice.origin === origin ? choice.hint : origin;
@@ -329,7 +346,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const eligibleConnection = (binding: Binding) => (!reviewing || binding === fromSettings) &&
     binding.enabled && binding.id !== previousBinding &&
     (!props.questionId || binding.id !== props.task.binding_id) &&
-    (!props.failureDecision || isFailureAlternative(binding, props.task.binding_id, failedBinding));
+    acceptsModel(binding);
   const bindings = catalog.status === "ready" ? catalog.bindings.filter((binding) =>
     eligibleConnection(binding) && props.mission.policy.allowed_binding_ids.includes(binding.id)
   ) : [];
@@ -437,7 +454,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     for (const binding of catalog.bindings) {
       if (binding.enabled || binding === settingsTarget) continue;
       // 복구 결정의 모델 변경 목록에는 다시 활성화한 뒤 선택할 수 있는 대안만 표시한다.
-      if (props.failureDecision && !isFailureAlternative(binding, props.task.binding_id, failedBinding)) continue;
+      if (!acceptsModel(binding)) continue;
       if (teamIds.has(binding.id) || binding.id === failedBinding?.id ||
         props.mission.policy.allowed_binding_ids.includes(binding.id)) {
         if (reviewing) hasDisabledAlternative = true;
@@ -447,7 +464,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   }
   const canExpandReview = reviewing && sameAttempt && !disconnected && !needsSync && catalog.status === "ready" &&
     ((hasDisabledAlternative && !!props.onOpenSettings) || catalog.bindings.some(binding => binding.enabled &&
-      binding !== fromSettings && (canAddBindings || props.mission.policy.allowed_binding_ids.includes(binding.id))));
+      binding !== fromSettings && acceptsModel(binding) &&
+      (canAddBindings || props.mission.policy.allowed_binding_ids.includes(binding.id))));
   const additionsBlocked = !!teamBlocker;
   const missingTeamWarning = teamBlocker && !blockingBinding
     ? t(teamBlocker.primary ? "missions.detail.missingTeamPrimary" : "missions.detail.missingTeamFallback", {
@@ -798,16 +816,6 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const loadError = catalog.status === "failed"
     ? missionError(t, catalog.cause ?? new Error(t("missions.sync.noClient")))
     : null;
-  // 선택기를 연 순간(할 일이 바뀌면 그 순간)의 전제 — 사용자는 이 상태를 보고 모델을 바꾸기로 했다.
-  const guardRef = useRef<TaskActionGuard | null>(null);
-  if (guardRef.current === null || guardRef.current.taskId !== props.task.id) {
-    guardRef.current = props.reviewingRetry && origin?.guard.taskId === props.task.id ? origin.guard : {
-      ...selectTaskActionGuard(useMissionStore.getState(), props.task),
-      ...(props.failureDecision && { failureDecisionId: props.failureDecision.id }),
-    };
-  }
-  // 재시도 대상이나 한도 대기 시간이 바뀌면 기존 선택으로 제출할 수 없다.
-  const guard = guardRef.current;
   const targetChanged = useMissionStore(state =>
     (props.action === "retry" || reconciledAssignment || guard.quotaReset !== undefined || (guard.state === "blocked" && !!props.task.replacement_of)) &&
       !taskActionGuardHolds(state, guard));
@@ -955,11 +963,12 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           }
         }
         // 추가 허용도 미션을 변경하므로 충돌 후 원래 실패 결정이 유효한지 먼저 확인한다.
-        if (props.failureDecision) {
+        if (guard.requireFailureAlternative) {
           const state = useMissionStore.getState();
           const task = state.tasks[guard.taskId];
-          if (props.action !== "retry" || !task ||
-            !canRetryFailureWithModel(state, latest, task, props.failureDecision, binding)) return null;
+          const decision = props.failureDecision ?? (guard.failureDecisionId && state.decisions[guard.failureDecisionId]);
+          if (props.action !== "retry" || !task || !decision ||
+            !canRetryFailureWithModel(state, latest, task, decision, binding)) return null;
         }
         // 질문이 이미 닫혔다면 미션의 허용 목록도 변경하지 않는다.
         if (props.questionId) {
@@ -1266,7 +1275,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
       </>}
       {reviewing && catalog.status === "ready" && !fromSettings && !needsSync && !pickerError &&
         <p role="alert">{t("missions.detail.reviewBindingUnavailable")}</p>}
-      {reviewing && fromSettings && !canAddBindings && !needsSync && !disconnected &&
+      {reviewing && fromSettings && !acceptsModel(fromSettings) && !needsSync && !disconnected &&
+        <p role="alert">{t("missions.detail.reviewChangeRequired")}</p>}
+      {reviewing && fromSettings && acceptsModel(fromSettings) && !canAddBindings && !needsSync && !disconnected &&
         !props.mission.policy.allowed_binding_ids.includes(fromSettings.id) &&
         <p role="status">{t("missions.detail.reviewAllowPaused")}</p>}
       {added && visibleBindings.includes(added) && !error && !selectionAvailable && !busy && !checking &&
@@ -1316,6 +1327,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
             {efforts.map(item => <option key={item} value={item}>Effort {item || defaultEffortLabel}</option>)}
           </select>}
           {(filteredBySetting || noMatches || hiddenGrant || hiddenAlternative) && <button type="button" ref={clearSearchRef}
+            aria-describedby={hiddenAlternative && catalog.status === "ready" ? searchStatusId : undefined}
             onClick={() => revealTarget ? revealOption(revealTarget) : resetSearch()}
             disabled={busy || props.taskControl?.busy}>{hiddenAlternative
               ? t("missions.detail.revealAlternative") : revealTarget
@@ -1335,6 +1347,11 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
                 : <>{t(options.length ? "missions.detail.noModelMatches" : emptyLabel)} {t("missions.groups.clearSearchHint")}</>}
             {sharedAuthCount > 0 && <> · {t("missions.detail.sharedAuthMatches", { count: sharedAuthCount })}</>}
             {hiddenGrant && <> {t("missions.detail.updatedBindingHidden", { model: connectionLabel(hiddenGrant, true) })}</>}
+            {hiddenAlternative && <><br />
+              {t(availableToAdd.includes(hiddenAlternative)
+                ? "missions.detail.alternativeNeedsApproval" : "missions.detail.alternativeAllowed")}
+              {" · "}<bdi style={{ overflowWrap: "anywhere" }}>{connectionLabel(hiddenAlternative, true)}</bdi>
+            </>}
           </small>}
           {searchAuthShortcut && otherAuthButton}
         </div>}

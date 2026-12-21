@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import { createStore, useStore, type StoreApi } from "zustand";
 import { shallow } from "zustand/shallow";
 import type { DaemonClient } from "../daemon/client";
+import { modelEfforts } from "../codexModels";
 import type { Binding } from "../../generated/Binding";
 import type { BindingProbeResult } from "../../generated/BindingProbeResult";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
@@ -17,11 +18,11 @@ import type { RepositoryInspectResult } from "../../generated/RepositoryInspectR
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { errorText, isDeterministicIntegration, newRequestId } from "./viewUtils";
-import { CUSTOM_MODEL_OPTION, bindingForSave, findReadyTeam, dollarsToMicros, missionPolicy, newBinding, parseCommandArgs, validConnectionRefs } from "./configuration";
+import { CUSTOM_MODEL_OPTION, bindingForSave, findReadyTeam, dollarsToMicros, missionPolicy, newBinding, parseCommandArgs, suggestedTeamName, validConnectionRefs } from "./configuration";
 import { microsToDollars } from "./costs";
 import { MissionStartSteps } from "./MissionStartSteps";
 import { MissionGuide } from "./MissionGuide";
-import { openMissionRecoveryList, useMissionEntryState } from "./entryPoints";
+import { openMissionRecoveryList, requestNewMission, useMissionEntryState } from "./entryPoints";
 import { isFinishedMissionState } from "./missionStatus";
 import { notifyBindingAvailability, notifyBindingEdited, sameAuthSettings } from "./usePendingBinding";
 import { openMissionTabAndSync, useMissionStore, type MissionStoreState } from "./store";
@@ -718,12 +719,12 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const choiceVersion=(choice: NewConnectionChoice): string | null=>
     detectedRuntimes[choice.runtime]?.version ?? (choice.from ? refSources.find(b=>b.id===choice.from)?.runtime_version ?? null : null);
   // Effort rungs a pick's model advertises: a runtime pick reads detect's catalog, a connection
-  // pick reads its probe. Nothing advertised means no select — the runtime default stands.
+  // pick reads its probe. Known Codex models can also be selected without a live catalog.
   const pickEffortOptions=(choice: NewConnectionChoice): string[]=>{
     const detected = detectedRuntimes[choice.runtime];
     const fromDetect=providerModels(detected, choice.provider).find(model=>model.id===choice.model)?.efforts ?? [];
     const fromProbe=choice.from ? (probedModels[choice.from] ?? []).find(model=>model.id===choice.model)?.efforts ?? [] : [];
-    return [...new Set([...fromProbe,...fromDetect])];
+    return modelEfforts(choice.runtime, choice.provider, choice.model, [...fromProbe, ...fromDetect]);
   };
   // The pickers group candidates by the route that would run them: a runtime's own provider first,
   // then a second provider the same CLI serves (Claude Code → Z.ai Coding Plan), then OpenCode's
@@ -820,7 +821,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     const catalog=source && detected?.program===source.program ? providerModels(detected,source.provider_id) : [];
     const advertised=source && probedModels[source.id]?.find(item=>item.id===source.model_id)?.efforts;
     const levels=choice ? pickEffortOptions(choice) : [...new Set([
-      ...(advertised?.length ? advertised : catalog.find(item=>item.id===source?.model_id)?.efforts ?? []),
+      ...(source ? modelEfforts(source.runtime, source.provider_id, source.model_id,
+        advertised?.length ? advertised : catalog.find(item=>item.id===source.model_id)?.efforts) : []),
       ...(stored ? [stored] : []),
     ])];
     const label=choice ? runtimeNames[choice.runtime]+" · "+choiceLabel(choice)
@@ -840,8 +842,14 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const consentKey=JSON.stringify(consentChoices.map(item=>[item.key,
     item.choice ? choiceVersion(item.choice) : item.source?.experimental_version]));
   const teamConsent=consentedTeam===consentKey;
+  const suggestedName = assigned.every(Boolean) ? suggestedTeamName(assignments.map(item => {
+    const runtime = item.choice?.runtime ?? item.source?.runtime;
+    if (!runtime) return "";
+    return mixedRoles || mixedEfforts ? runtimeNames[runtime] : item.label + (item.effort ? " · " + item.effort : "");
+  }), templates) : "";
   const saveTeam=()=>perform(async()=>{
-    if (!teamName.trim() || assigned.some(value=>!value)) throw new Error(t("missions.settings.teamRequired"));
+    const label = teamName.trim() || suggestedName;
+    if (!label || assigned.some(value=>!value)) throw new Error(t("missions.settings.teamRequired"));
     if (invalidEffort) return;
     if (teamConsentNeeded && !teamConsent) throw new Error(t("missions.settings.teamConsentRequired"));
     // Match effort as well as model so another team's saved connection is never retuned.
@@ -921,7 +929,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       if (!bindingSupportsRole(connection,role)) unsupported.push(role);
     }
     const role_bindings=roles.map(role=>({role,primary_binding_id:ids[role],fallback_binding_ids:[]}));
-    const draft = { label: teamName, repository_id: null, role_bindings, policy: missionPolicy([...new Set(Object.values(ids))]) };
+    const draft = { label, repository_id: null, role_bindings, policy: missionPolicy([...new Set(Object.values(ids))]) };
     // A lost reply can leave the team saved. Replay only for the same resolved roles and policy.
     const key = JSON.stringify(draft);
     if (session.pending?.key !== key) {
@@ -1060,7 +1068,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   // A stored effort the runtime no longer advertises stays selectable — the select must not drop it silently.
   const advertisedEfforts=probed.find(model=>model.id===storedModelId)?.efforts;
   const effortOptions=[...new Set([
-    ...(advertisedEfforts?.length ? advertisedEfforts : detectedModels.find(model=>model.id===storedModelId)?.efforts ?? []),
+    ...modelEfforts(binding.runtime, binding.provider_id, storedModelId,
+      advertisedEfforts?.length ? advertisedEfforts : detectedModels.find(model=>model.id===storedModelId)?.efforts),
     ...(binding.effort?[binding.effort]:[]),
     ...(savedBinding?.effort && sameTarget(savedBinding,binding) ? [savedBinding.effort] : []),
   ])];
@@ -1071,6 +1080,9 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     && !savedBinding.experimental_version && !roles.some(role=>bindingSupportsRole(savedBinding,role));
   const readyTeam = useMemo(() => findReadyTeam(templates, bindings.filter(item=>!failedInstallation(item)), preparedTeamId),
     [templates, bindings, failedInstallation, preparedTeamId]);
+  const entry = useMissionEntryState();
+  const profileDirty = useWorkbenchStore(s => s.profileDirty);
+  const composerOpen = useWorkbenchStore(s => s.missionCreate !== null);
   const openCodeSetup = (program: string) => {
     if (retryMode) {
       if (advancedForm.current) advancedForm.current.open=true;
@@ -1086,6 +1098,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   };
   const setupOrigin=recovery?.bindingId===null && recovery.client===client && binding===initialBinding.current &&
     !estimatedCost && !modelManual ? recovery : null;
+  const justSaved = !setupOrigin && !entry.hidden && !teamDraft && preparedTeam?.source === "manual" &&
+    readyTeam?.id === preparedTeam.id ? readyTeam : undefined;
   const recoveryTeam=setupOrigin && preparedTeam?.source==="manual" && !teamDraft
     ? templates.find(template=>template.id===preparedTeam.id) : undefined;
   const setup=<>
@@ -1353,6 +1367,16 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       </select>
     </Field>;
   };
+  const connectionHelp = groups.flatMap(group => {
+    if (!group.hintKey) return [];
+    const selected = assignments.some(({ choice, source }) => {
+      const provider = choice?.provider ?? source?.provider_id;
+      const runtime = choice?.runtime ?? source?.runtime;
+      return runtime && group.key === runtime + ":" + provider;
+    });
+    return [{ selected, note: <p key={group.key} className="mission-field-note"
+      data-testid={`team-hint-${group.key}`}>{t(group.hintKey)}</p> }];
+  });
   const teamSettings=<>
     <section className="mission-settings-card" data-setting-id="missionTeams">
       <header className="mission-settings-card-head">
@@ -1368,8 +1392,11 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
         </Field>
         {sameModelForAll && teamEffort(assignments[0],true)}
       </div>
-      <Field label={t("missions.settings.teamName")} span short>
-        <input value={teamName} disabled={busy} onChange={e=>editTeam({teamName:e.target.value})}/>
+      <Field label={t("missions.settings.teamName")} span short
+        hint={justSaved ? t("missions.start.team", { team: justSaved.label })
+          : suggestedName && !teamName.trim() ? t("missions.teamPicker.autoName", { name: suggestedName }) : undefined}>
+        <input value={teamName} disabled={busy} placeholder={justSaved?.label ?? suggestedName}
+          onChange={e=>editTeam({teamName:e.target.value})}/>
       </Field>
       <details className="mission-settings-advanced mission-team-roles" open={initiallyMixed}>
         <summary>{t("missions.settings.rolesTitle")}
@@ -1393,7 +1420,11 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           <p className="mission-field-note">{t("missions.settings.rolesNote")}</p>
         </div>
       </details>
-      {groups.flatMap(group=>group.hintKey?[<p key={group.key} className="mission-field-note" data-testid={`team-hint-${group.key}`}>{t(group.hintKey)}</p>]:[])}
+      {connectionHelp.filter(item => item.selected).map(item => item.note)}
+      {connectionHelp.some(item => !item.selected) && <details className="mission-settings-advanced">
+        <summary>{t("missions.settings.otherConnections")}</summary>
+        {connectionHelp.filter(item => !item.selected).map(item => item.note)}
+      </details>}
       {invalidEffort && <p role="alert" className="mission-area-error">{t("missions.teamPicker.effortUnavailable", {
         model:roleLabel(t,invalidEffort.role)+" · "+invalidEffort.label, effort:invalidEffort.effort,
       })}</p>}
@@ -1408,7 +1439,14 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
         })}</p>
       </div>:null}
       <div className="mission-settings-actions">
-        <button type="button" className="primary" disabled={busy || !!invalidEffort || (teamConsentNeeded && !teamConsent)} onClick={()=>void saveTeam()}>{t("missions.settings.saveTeam")}</button>
+        {justSaved
+          ? <button type="button" key="open" className="primary" data-testid="start-with-saved-team"
+              disabled={busy || checkingTeam || !entry.enabled || profileDirty}
+              title={entry.reasonKey ? t(entry.reasonKey) : profileDirty ? t("profile.closeUnsaved") : justSaved.label}
+              onClick={()=>requestNewMission(undefined, justSaved.id, "select")}>
+              {t(composerOpen ? "missions.teamPicker.applyToDraft" : "missions.teamPicker.startWithTeam")} →
+            </button>
+          : <button type="button" key="save" className="primary" disabled={busy || !!invalidEffort || (teamConsentNeeded && !teamConsent)} onClick={()=>void saveTeam()}>{t("missions.settings.saveTeam")}</button>}
         {setupOrigin && recoveryTeam &&
           <ReturnToTask missionId={setupOrigin.missionId} taskId={setupOrigin.taskId} retryGuard={setupOrigin.retryGuard} busy={busy}
             candidates={bindings.filter(item=>recoveryTeam.policy.allowed_binding_ids.includes(item.id) && !failedInstallation(item))}/>}

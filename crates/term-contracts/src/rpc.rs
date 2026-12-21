@@ -555,3 +555,136 @@ mod tests {
         assert_eq!(hello.daemon_version, "");
     }
 }
+
+/// Random-input checks for the frame codec: no dependency, no nightly tooling.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+
+    /// xorshift64* with a fixed seed, so a failure replays.
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| (self.next() & 0xff) as u8).collect()
+        }
+    }
+
+    /// A small random JSON value at most `depth` levels deep, so one frame holds it.
+    fn random_json(rng: &mut XorShift64, depth: usize) -> serde_json::Value {
+        const WORDS: [&str; 7] = ["", "a", "키", "\n\t", "back\\slash", "\"quoted\"", "://u@h"];
+        match rng.below(if depth == 0 { 4 } else { 6 }) {
+            0 => serde_json::Value::Null,
+            1 => serde_json::Value::Bool(rng.next() & 1 == 0),
+            2 => serde_json::Value::from(rng.next()),
+            3 => serde_json::Value::from((rng.next() as i64) / 2),
+            4 => serde_json::Value::Array(
+                (0..rng.below(3))
+                    .map(|_| random_json(rng, depth - 1))
+                    .collect(),
+            ),
+            _ => {
+                let mut text = String::new();
+                for _ in 0..rng.below(3) {
+                    text.push_str(WORDS[rng.below(WORDS.len())]);
+                }
+                serde_json::Value::String(text)
+            }
+        }
+    }
+
+    /// `depth` nested one-child arrays and objects around one scalar.
+    fn deep_json(rng: &mut XorShift64, depth: usize) -> serde_json::Value {
+        let mut value = random_json(rng, 0);
+        for _ in 0..depth {
+            value = if rng.next() & 1 == 0 {
+                serde_json::Value::Array(vec![value])
+            } else {
+                serde_json::Value::Object([("k".to_string(), value)].into_iter().collect())
+            };
+        }
+        value
+    }
+
+    #[test]
+    fn random_values_survive_one_frame() {
+        let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..4_000 {
+            let value = random_json(&mut rng, 5);
+            let bytes = encode_frame(&value).expect("small value fits one frame");
+            let mut cursor = std::io::Cursor::new(bytes);
+            assert_eq!(decode_frame(&mut cursor).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn nesting_is_read_to_the_cap_and_refused_beyond_it() {
+        let mut rng = XorShift64(0x94D0_49BB_1331_11EB);
+        for depth in 0..48usize {
+            let bytes = encode_frame(&deep_json(&mut rng, depth)).unwrap();
+            let decoded = decode_frame(&mut std::io::Cursor::new(bytes));
+            if depth <= MAX_JSON_DEPTH {
+                assert!(decoded.is_ok(), "depth {depth}");
+            } else {
+                assert!(
+                    matches!(decoded, Err(FrameError::TooDeep(_))),
+                    "depth {depth}"
+                );
+            }
+        }
+    }
+
+    /// Cut, bit-flipped, extended and re-addressed frames are either refused or
+    /// read whole; a frame is never accepted with fewer bytes than it announces.
+    #[test]
+    fn damaged_frames_are_refused_or_read_whole() {
+        let mut rng = XorShift64(0xD1B5_4A32_D192_ED03);
+        let mut accepted = 0;
+        for step in 0..8_000 {
+            let bytes = if step & 1 == 0 {
+                let len = rng.below(300);
+                rng.bytes(len)
+            } else {
+                let depth = if rng.below(7) == 0 { rng.below(45) } else { 4 };
+                let frame = encode_frame(&random_json(&mut rng, depth)).unwrap();
+                let mut cut = frame[..rng.below(frame.len() + 1)].to_vec();
+                match rng.below(4) {
+                    1 if !cut.is_empty() => {
+                        let at = rng.below(cut.len());
+                        cut[at] ^= 1 << rng.below(8);
+                    }
+                    2 => {
+                        let extra = rng.below(9);
+                        cut.extend_from_slice(&rng.bytes(extra));
+                    }
+                    3 if cut.len() >= 4 => {
+                        cut[..4].copy_from_slice(&(rng.next() as u32).to_le_bytes())
+                    }
+                    _ => {}
+                }
+                cut
+            };
+            let mut cursor = std::io::Cursor::new(&bytes);
+            if decode_frame(&mut cursor).is_ok() {
+                let announced = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64 + 4;
+                assert_eq!(cursor.position(), announced);
+                assert!(announced <= bytes.len() as u64);
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 0, "some cut frames are still whole");
+    }
+}

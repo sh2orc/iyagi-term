@@ -235,7 +235,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
         {(source.agent === "kimi" ? pane?.agent?.session_source !== "hook" : data.choices.some(c => c.kind === "kimi")) && reader.includes("handoff-history") &&
           <details><summary>{t("handoff.kimiHook")}</summary>
             <p>{t("handoff.kimiHookHelp")}</p>
-            <pre>{["SessionStart", "TurnStarted", "StopFailure", "Stop", "SessionEnd"].map(event =>
+            <pre>{["SessionStart", "TurnStarted", "StopFailure", "Stop", "SessionEnd", "PostToolUse", "UserPromptSubmit"].map(event =>
               `[[hooks]]\nevent = "${event}"\ncommand = ${JSON.stringify(kimiHookCommand)}`).join("\n\n")}</pre>
           </details>}
         {automationRuleId && !canArm && <p role="status">{t("automation.handoff.sourceHook")}</p>}

@@ -14,6 +14,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { shallow } from "zustand/shallow";
 import { DEFAULT_FONT_SIZE } from "../features/terminal/zoom";
+import { currentPlatform } from "../features/terminal/shortcuts";
 import {
   DEFAULT_TAB_SWIPE,
   TAB_SWIPE_SENSITIVITIES,
@@ -152,6 +153,14 @@ export interface PreferenceValues {
   claudeFullAutonomy: boolean;
   codexFullAutonomy: boolean;
   /**
+   * 자율 권한이 켜져 있을 때 CLI 자체 샌드박스 안에서만 돌린다(작업 폴더 밖 쓰기·외부 접속 차단).
+   * 샌드박스가 실제로 막는지 확인한 OS는 macOS뿐이라(2026-12-21) 거기서만 켜진 채로 시작한다.
+   */
+  claudeSandbox: boolean;
+  codexSandbox: boolean;
+  /** Codex 샌드박스 안에서 외부 접속까지 허락한다(패키지 설치, git fetch). */
+  codexSandboxNetwork: boolean;
+  /**
    * 새로 만드는 AI 자동 입력 규칙의 FULL ACCESS 기본값 — 켜면 승인 대기·화면 승인 메뉴·암호
    * 입력 가드를 건너뛰고 끝까지 진행한다. 규칙마다 저장된 `spec.full_access`가 언제나
    * 우선하며, 이 값은 새 규칙 폼의 시작값일 뿐이다.
@@ -250,10 +259,17 @@ export const LEGACY_DEFAULT_FONT_FAMILY = "Consolas, 'Courier New', monospace";
 export const MIN_SCROLLBACK_LINES = 100;
 export const MAX_SCROLLBACK_LINES = 100_000;
 
+export function sandboxDefault(): boolean {
+  return currentPlatform() === "darwin";
+}
+
 export const DEFAULT_PREFERENCES: PreferenceValues = {
   theme: "system",
   claudeFullAutonomy: true,
   codexFullAutonomy: true,
+  claudeSandbox: sandboxDefault(),
+  codexSandbox: sandboxDefault(),
+  codexSandboxNetwork: false,
   automationFullAccess: false,
   claudeProvider: "anthropic",
   zaiMainModel: ZAI_MAIN_MODELS[0],
@@ -316,6 +332,9 @@ export const SETTINGS_RESET_KEYS = [
 export const SETTINGS_KEPT_KEYS = [
   "claudeFullAutonomy",
   "codexFullAutonomy",
+  "claudeSandbox",
+  "codexSandbox",
+  "codexSandboxNetwork",
   "automationFullAccess",
   "claudeProvider",
   "zaiMainModel",
@@ -362,7 +381,7 @@ function normalizeFontStack(stack: string): string {
 }
 
 /** 색조만 버전을 기록해 예전 기본색과 사용자가 새로 고른 같은 색을 구별한다. */
-type PersistedPreferences = PreferenceValues & { agentTintVersion: 1 };
+type PersistedPreferences = PreferenceValues & { agentTintVersion: 3 };
 
 /** 저장된 값 → 유효한 설정. 모르는 값·타입은 기본값으로 떨어뜨린다. */
 export function sanitizePreferences(raw: unknown): PreferenceValues {
@@ -388,6 +407,9 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
       : DEFAULT_PREFERENCES.quitBehavior,
     claudeFullAutonomy: typeof value.claudeFullAutonomy === "boolean" ? value.claudeFullAutonomy : DEFAULT_PREFERENCES.claudeFullAutonomy,
     codexFullAutonomy: typeof value.codexFullAutonomy === "boolean" ? value.codexFullAutonomy : DEFAULT_PREFERENCES.codexFullAutonomy,
+    claudeSandbox: typeof value.claudeSandbox === "boolean" ? value.claudeSandbox : DEFAULT_PREFERENCES.claudeSandbox,
+    codexSandbox: typeof value.codexSandbox === "boolean" ? value.codexSandbox : DEFAULT_PREFERENCES.codexSandbox,
+    codexSandboxNetwork: typeof value.codexSandboxNetwork === "boolean" ? value.codexSandboxNetwork : false,
     automationFullAccess: typeof value.automationFullAccess === "boolean"
       ? value.automationFullAccess
       : DEFAULT_PREFERENCES.automationFullAccess,
@@ -439,7 +461,7 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
       typeof value.agentBackgrounds === "boolean"
         ? value.agentBackgrounds
         : DEFAULT_PREFERENCES.agentBackgrounds,
-    agentBackgroundColors: sanitizeAgentBackgroundColors(value.agentBackgroundColors, value.agentTintVersion !== 1),
+    agentBackgroundColors: sanitizeAgentBackgroundColors(value.agentBackgroundColors, value.agentTintVersion),
     tabSwitchEffect:
       typeof value.tabSwitchEffect === "boolean"
         ? value.tabSwitchEffect
@@ -509,15 +531,17 @@ function sanitizeShortcutOverrides(raw: unknown): ShortcutOverrides {
   return result;
 }
 
-/** 색조 버전이 없는 설정에는 직접 고르지 않은 옛 기본색도 저장되어 있다. */
-function sanitizeAgentBackgroundColors(raw: unknown, migrateLegacy: boolean): Record<AgentTintKey, string> {
+/** 버전이 낮은 저장본에는 직접 고르지 않은 옛 기본색도 저장되어 있다. */
+function sanitizeAgentBackgroundColors(raw: unknown, version: unknown): Record<AgentTintKey, string> {
   const out = { ...DEFAULT_PREFERENCES.agentBackgroundColors };
   if (typeof raw === "object" && raw !== null) {
+    // 버전 기록이 없는 저장본은 버전 0 — 그 뒤 세대의 옛 기본색이 전부 섞여 있을 수 있다.
+    const retired = LEGACY_AGENT_TINTS.slice(typeof version === "number" ? version : 0);
     for (const key of AGENT_TINT_KEYS) {
       const value = (raw as Record<string, unknown>)[key];
       if (!isHexColor(value)) continue;
       const color = value.toLowerCase();
-      if (migrateLegacy && LEGACY_AGENT_TINTS[key].includes(color)) continue;
+      if (retired.some((generation) => generation[key]?.includes(color))) continue;
       out[key] = color;
     }
   }
@@ -527,6 +551,8 @@ function sanitizeAgentBackgroundColors(raw: unknown, migrateLegacy: boolean): Re
 export interface PreferencesState extends PreferenceValues {
   setTheme(theme: ThemePreference): void;
   setCliAutonomy(kind: "claude" | "codex", enabled: boolean): void;
+  /** 자율 권한으로 띄운 CLI를 샌드박스 안에 둘지(끄면 샌드박스 없이 실행된다). */
+  setCliSandbox(key: "claudeSandbox" | "codexSandbox" | "codexSandboxNetwork", enabled: boolean): void;
   /** 새 자동 입력 규칙의 FULL ACCESS 기본값. 저장된 규칙의 `spec.full_access`는 건드리지 않는다. */
   setAutomationFullAccess(enabled: boolean): void;
   /** Claude Code 제공자 — 모르는 값은 Claude Code 자체 인증으로 되돌린다. */
@@ -687,6 +713,8 @@ export const usePreferences = create<PreferencesState>()(
       ...DEFAULT_PREFERENCES,
       setTheme: (theme) => set({ theme }),
       setCliAutonomy: (kind, enabled) => set(kind === "claude" ? { claudeFullAutonomy: enabled } : { codexFullAutonomy: enabled }),
+      setCliSandbox: (key, enabled) =>
+        set(key === "claudeSandbox" ? { claudeSandbox: enabled } : key === "codexSandbox" ? { codexSandbox: enabled } : { codexSandboxNetwork: enabled }),
       setAutomationFullAccess: (enabled) => set({ automationFullAccess: enabled }),
       setClaudeProvider: (provider) =>
         set({
@@ -761,6 +789,9 @@ export const usePreferences = create<PreferencesState>()(
         theme: state.theme,
         claudeFullAutonomy: state.claudeFullAutonomy,
         codexFullAutonomy: state.codexFullAutonomy,
+        claudeSandbox: state.claudeSandbox,
+        codexSandbox: state.codexSandbox,
+        codexSandboxNetwork: state.codexSandboxNetwork,
         automationFullAccess: state.automationFullAccess,
         claudeProvider: state.claudeProvider,
         gatewayObservability: state.gatewayObservability,
@@ -784,7 +815,7 @@ export const usePreferences = create<PreferencesState>()(
         optionAsMeta: state.optionAsMeta,
         gpuRenderer: state.gpuRenderer,
         agentBackgrounds: state.agentBackgrounds,
-        agentTintVersion: 1,
+        agentTintVersion: 3,
         agentBackgroundColors: state.agentBackgroundColors,
         tabSwitchEffect: state.tabSwitchEffect,
         interventionTextBadge: state.interventionTextBadge,

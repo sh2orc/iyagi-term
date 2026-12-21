@@ -74,7 +74,7 @@ export function MissionStartSteps(props: Props) {
   const checking = props.location === "settings"
     ? props.checkingTeam && !team
     : terminal && !creating && entry.enabled && !!client && savedTeam === null;
-  const justPrepared = props.location === "settings" && team?.id === props.preparedTeamId;
+  const justPrepared = props.location === "settings" && !!team && team.id === props.preparedTeamId;
   const next = blocked ? null : management && !justPrepared ? "manage" : checking ? null : team || failed ? "create" : "setup";
   const recover = next === "manage" && management === "failed";
   const action = (step: string) => ({
@@ -106,10 +106,10 @@ export function MissionStartSteps(props: Props) {
             onBlur={() => setFocusRestored(false)}
             onClick={event => {
               if (checking || blocked) return;
-              if (requestNewMission(undefined, team?.id) && props.location === "empty") {
+              if (requestNewMission(undefined, team?.id, justPrepared ? "select" : "suggest") && props.location === "empty") {
                 opener.current = { button: event.currentTarget, tabId: useWorkbenchStore.getState().activeTabId };
               }
-            }}>{t("app.empty.missionNew")}</button>
+            }}>{t(justPrepared && creating ? "missions.teamPicker.applyToDraft" : "app.empty.missionNew")}</button>
         </li>
         <li aria-current={next === "manage" ? "step" : undefined}>
           <p id={id + "-manage"}>{next === "manage" && <strong>{t("missions.start.next")} </strong>}{t(recover ? "missions.start.recover" : "missions.start.manage")}</p>

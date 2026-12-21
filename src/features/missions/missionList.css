@@ -733,3 +733,153 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.mission-list-create-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+.mission-list-dialog[data-fleet] .mission-list-create-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+.mission-list-dialog[data-fleet] .mission-list-create-actions button:not(.primary) {
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
+  color: var(--fg);
+}
+.mission-list-dialog[data-fleet] .mission-list-create-actions button:enabled:hover,
+.fleet-draft-row button:enabled:hover {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.mission-list-create-actions .mission-icon { flex: none; }
+.fleet-drafts {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+.fleet-draft-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
+  font-size: 12px;
+}
+.fleet-draft-row > :is(bdi, select, span) {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 12rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.fleet-draft-row button, .fleet-draft-row select {
+  min-height: 32px;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  color: var(--fg);
+}
+.fleet-draft-row .mission-icon {
+  vertical-align: -3px;
+  margin-inline-end: 6px;
+  color: var(--accent);
+}
+.fleet-draft-row[data-testid="fleet-saved-team"] {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: color-mix(in srgb, var(--ok) 6%, var(--bg-panel));
+}
+.fleet-draft-row[data-testid="fleet-saved-team"] .mission-icon { color: var(--ok); }
+.fleet-draft-row button:first-of-type { margin-inline-start: auto; font-weight: 600; }
+.fleet-draft-row [data-testid="fleet-discard-draft"] {
+  color: var(--fg-muted);
+  background: transparent;
+  border-color: transparent;
+}
+.fleet-draft-row [data-testid="fleet-confirm-discard"],
+.fleet-draft-row [data-testid="fleet-discard-draft"]:hover { color: var(--danger); }
+@media (max-width: 620px), (any-pointer: coarse) {
+  .fleet-draft-row button, .fleet-draft-row select { min-height: 44px; }
+  .fleet-draft-row > :is(bdi, select, span) { flex-basis: 100%; }
+  .fleet-draft-row > strong { flex-grow: 1; }
+  .fleet-draft-row > :is(bdi, select) { order: 1; }
+}
+.mission-list-dialog[data-fleet] .mission-list-empty {
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: clamp(18px, 5vh, 48px) 12px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-panel));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.mission-list-dialog[data-fleet] .mission-list-empty .mission-list-create-actions {
+  justify-content: center;
+  margin-top: 6px;
+}
+.mission-list-dialog[data-fleet] .mission-list-empty button {
+  min-height: 40px;
+  padding-inline: 18px;
+}
+.mission-list-dialog[data-fleet] .mission-list-empty:has([data-cards]) {
+  background: none;
+  border: 0;
+  padding-block: clamp(10px, 3vh, 32px);
+}
+.mission-list-dialog[data-fleet] .mission-list-empty-title {
+  font-size: 16px;
+  letter-spacing: -.02em;
+}
+.mission-list-empty .mission-list-create-actions[data-cards] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 238px), 1fr));
+  width: min(100%, 650px);
+  gap: 12px;
+}
+.mission-list-dialog[data-fleet] .mission-list-create-actions[data-cards] button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  align-content: start;
+  gap: 4px 12px;
+  border-radius: 14px;
+  padding: 18px;
+  text-align: start;
+  font-size: 15px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.mission-list-create-actions[data-cards] .mission-icon {
+  grid-row: 1 / span 2;
+  width: 22px;
+  height: 22px;
+  padding: 8px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  border-radius: 11px;
+}
+.mission-list-create-actions[data-cards] small {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 1.55;
+  font-weight: 400;
+  color: inherit;
+}
+@media (max-width: 620px), (any-pointer: coarse) {
+  .mission-list-dialog[data-fleet] .mission-list-create-actions button { min-height: 44px; }
+}

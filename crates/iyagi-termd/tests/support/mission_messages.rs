@@ -167,7 +167,9 @@ fn builder_retry_on_lead_connection_preserves_role_and_receives_a_custom_answer(
                 })));
             }
             assert_eq!(ctx["messages"][0]["body"], "Keep the current assignment.");
-            assert!(run.prompt_stdin.contains("assignment_changed or previous_auth_failure"));
+            assert!(run
+                .prompt_stdin
+                .contains("assignment_changed or previous_auth_failure"));
             assert_eq!(
                 ctx["messages"][0]["in_reply_to"]["question_text"],
                 "Restore the original provider?"

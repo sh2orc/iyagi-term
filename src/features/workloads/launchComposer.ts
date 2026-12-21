@@ -23,7 +23,7 @@ import {
   type PlatformFlag,
 } from "../profiles/validation";
 
-import { effectiveLaunchCommand } from "./autonomy";
+import { effectiveLaunchCommand, type AutonomySetting } from "./autonomy";
 import { claudeProviderEnvConflicts } from "./claudeProvider";
 
 const MAX_CPU_SLOTS = 1024; // term-contracts LaunchPolicy::validate
@@ -43,7 +43,8 @@ export interface ManagedRunFormInput {
   cwd: string;
   /** 프로필 고정 prefix 뒤에 붙는 사용자 추가 인수. */
   extraArgv: string[];
-  fullAutonomy?: boolean;
+  /** `true` is autonomy inside the CLI's sandbox; pass the whole setting to carry the sandbox choices. */
+  fullAutonomy?: boolean | AutonomySetting;
   /**
    * Claude 제공자 선택자(claudeProviderFor 결과). null이면 라우팅하지 않는다 —
    * 프로필 kind가 claude가 아니거나 설정이 Anthropic이면 호출자가 null을 준다.

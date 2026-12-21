@@ -26,34 +26,34 @@ export const AGENT_TINT_KEYS: readonly AgentTintKey[] = ["claude", "zai", "minim
 /**
  * 기본 색조 — 서로 확실히 구분되는 색상(hue)들. 여기서 쓰는 건 색상과
  * 채도뿐이고 밝기는 TINT_BASE_BACKGROUND에서 온다. 그래서 값이 밝아 보여도
- * 실제 배경은 어둡게 나온다(색상환 위치: 15°·256°·334°·157°·216°·44°·86°로 일곱 방향에
- * 흩어 둔다 — 86°는 Kimi 금색과 Codex 초록 사이 가장 넓은 자리다).
+ * 실제 배경은 어둡게 나온다(색상환 위치: 15°·256°·52°·157°·216°·188°·60°).
+ * MiniMax 둘(ccm의 minimax 52°, mcode 60°)은 주인이 노란색 계열로 정했다.
+ * Kimi는 옛 금색(44°)이 그 노란색과 한 면처럼 보여 188°로 옮겼다 — Codex
+ * 초록과 OpenCode 파랑 사이, 다른 색에서 가장 멀리 떨어진 자리다.
  */
 export const DEFAULT_AGENT_TINTS: Record<AgentTintKey, string> = {
   claude: "#e0521f", // Claude 테라코타
   zai: "#6d3df5", // Z.ai 보라
-  minimax: "#e0277a", // MiniMax 분홍
+  minimax: "#dcc320", // MiniMax(ccm) 금빛 노랑
   codex: "#06a86b", // Codex 초록
   opencode: "#1f6fe8", // OpenCode 파랑
-  kimi: "#d9aa26", // Kimi 금색
-  mcode: "#89d723", // MiniMax Code 라임
+  kimi: "#10c8e6", // Kimi 청록
+  mcode: "#d8d820", // MiniMax Code 노랑
 };
 
 /**
- * 예전에 기본값으로 나갔던 색조들 — 저장된 설정이 이 값 그대로면 사용자가
- * 고른 색이 아니라 옛 기본값이므로 새 기본값으로 옮긴다(preferences.ts).
- * 이게 없으면 기본색을 바꿔도 한 번이라도 앱을 켠 사용자에게는 영영
- * 반영되지 않는다 — agentBackgroundColors가 localStorage에 저장되기 때문.
+ * 세대별 옛 기본색 — `LEGACY_AGENT_TINTS[i]`는 색조 버전 `i` 저장본에 섞여
+ * 있을 수 있는, 사용자가 고르지 않은 기본값이다(버전 0 = 버전 기록이 없는
+ * 저장본). 저장된 설정이 이 값 그대로면 옛 기본값이므로 새 기본값으로
+ * 옮긴다(preferences.ts). 이게 없으면 기본색을 바꿔도 한 번이라도 앱을 켠
+ * 사용자에게는 영영 반영되지 않는다 — agentBackgroundColors가 localStorage에
+ * 저장되기 때문. 기본색을 바꿀 때는 버전을 올리고 그 세대의 색을 더한다.
  */
-export const LEGACY_AGENT_TINTS: Readonly<Record<AgentTintKey, readonly string[]>> = {
-  claude: ["#c96442"],
-  zai: ["#7a5af8"],
-  minimax: [],
-  codex: ["#189a6c"],
-  opencode: ["#3d7bd9"],
-  kimi: [],
-  mcode: [],
-};
+export const LEGACY_AGENT_TINTS: readonly Partial<Record<AgentTintKey, readonly string[]>>[] = [
+  { claude: ["#c96442"], zai: ["#7a5af8"], codex: ["#189a6c"], opencode: ["#3d7bd9"] },
+  { minimax: ["#e0277a"], mcode: ["#89d723"] }, // 분홍·라임 → 노란색
+  { kimi: ["#d9aa26"] }, // 금색 → 청록
+];
 
 /**
  * pane 배경의 채도 상한. 색조가 읽힐 만큼은 필요하고, 넘기면 배경이

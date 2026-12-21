@@ -10728,8 +10728,11 @@ describe("AutomationPage", () => {
     const [codexModelPick, codexEffort] = codex.querySelectorAll("select");
     // GPT는 고정 목록이고, 추론 강도는 모델마다 Codex가 받는 것만 보인다.
     expect([...codexModelPick.options].map(option => option.value))
-      .toEqual(["", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna", "<typed>"]);
+      .toEqual(["", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna", "<typed>"]);
     const efforts = () => [...codexEffort.options].map(option => option.value);
+    choose(codexModelPick, "gpt-6.3-astra");
+    expect(efforts()).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "<typed>"]);
     choose(codexModelPick, "gpt-6-luna");
     expect(efforts()).toEqual(["", "low", "medium", "high", "xhigh", "max", "<typed>"]);
     choose(codexModelPick, "gpt-6.2-sol");

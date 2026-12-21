@@ -17,7 +17,7 @@ use term_contracts::workload::ProcessOwnership;
 use crate::error::StorageResult;
 use crate::mission::types::{AppliedTransition, MissionStoreResult};
 use crate::ops;
-use crate::types::{AgentSessionUpsert, LaunchIntent, LaunchIntentOutcome};
+use crate::types::{AgentSessionUpsert, InputSource, LaunchIntent, LaunchIntentOutcome};
 
 pub(crate) type ReplySender<T> = Sender<StorageResult<T>>;
 
@@ -149,6 +149,10 @@ pub(crate) enum WriterCommand {
     },
     InsertScheduledCommand {
         record: Box<ScheduledCommand>,
+        reply: ReplySender<()>,
+    },
+    RecordInputSource {
+        source: Box<InputSource>,
         reply: ReplySender<()>,
     },
     ClaimDueScheduledCommands {
@@ -459,6 +463,9 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
             }
             WriterCommand::InsertScheduledCommand { record, reply } => {
                 let _ = reply.send(ops::insert_scheduled_command(&mut conn, &record));
+            }
+            WriterCommand::RecordInputSource { source, reply } => {
+                let _ = reply.send(ops::record_input_source(&mut conn, &source));
             }
             WriterCommand::ClaimDueScheduledCommands {
                 now_ms,

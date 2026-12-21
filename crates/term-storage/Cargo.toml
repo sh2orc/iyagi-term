@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 description = "SQLite metadata persistence: migrations, single-writer, request fingerprints, reconciliation."
 
+[lints]
+workspace = true
+
 [dependencies]
 term-contracts = { workspace = true }
 rusqlite = { workspace = true }

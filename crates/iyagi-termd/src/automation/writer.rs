@@ -2485,7 +2485,7 @@ fn normalize_instruction(text: &str) -> String {
             c if c.is_control() => {}
             // 방향·서식 제어 문자는 `char::is_control`이 아니다 — 그대로 두면 검토 화면과
             // 터미널에서 글자 순서가 뒤바뀌어, 사람이 본 것과 실제로 치이는 글이 달라진다.
-            c if matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {}
+            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
             c => visible.push(c),
         }
     }
@@ -2971,8 +2971,27 @@ impl ProviderHttp {
             (Self::Gateway(t), true) => (t, "ai.gateway.http"),
             (Self::Gateway(t), false) => (t, "ai.gateway.http_error"),
         };
-        tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "{event}");
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(elapsed_ms, "{event}");
+        #[cfg(test)]
+        TIMING_LOG.with_borrow_mut(|log| log.push((event, elapsed_ms)));
     }
+}
+
+// 시험 전용: 이 스레드가 완료한 HTTP 호출의 (이름, 걸린 밀리초). 시험이 로그 줄로
+// 확인하면 안 된다 — tracing은 호출점의 관심을 프로세스 전역에 캐시하고, 같은 호출점을
+// 구독자 없는 다른 시험 스레드가 건드리면 이 스레드에 구독자를 달아도 INFO 줄이
+// 사라진다(CI 러너에서만 실패했다). 호출은 그 스레드에서 끝나므로 스레드별로 충분하다.
+#[cfg(test)]
+thread_local! {
+    static TIMING_LOG: std::cell::RefCell<Vec<(&'static str, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 이 스레드가 지금까지 기록한 호출을 비우며 돌려준다.
+#[cfg(test)]
+pub(crate) fn take_recorded_timing() -> Vec<(&'static str, u64)> {
+    TIMING_LOG.with_borrow_mut(std::mem::take)
 }
 
 /// 응답을 읽는다: 3xx·상한 초과·오류 상태는 사람이 읽는 한 줄과 그 갈래로 알린다(키는
@@ -4511,8 +4530,22 @@ Tests:  12 passed
             .enable_all()
             .build()
             .unwrap();
-        let daemon = crate::Daemon::start(dir.path().to_owned(), runtime.handle().clone()).unwrap();
+        // Two routes run at once and each needs a CPU slot (a 3-core runner has
+        // one), and the roomy host sample planted below has to outlive the
+        // test: the telemetry loop otherwise replaces it with the real host's
+        // memory and pressure every second, which defers model calls on a
+        // small or busy runner.
+        let daemon = crate::Daemon::start_with_setup(
+            dir.path().to_owned(),
+            runtime.handle().clone(),
+            |state| {
+                crate::test_host::developer_machine(state);
+                crate::test_host::freeze_telemetry(state);
+            },
+        )
+        .unwrap();
         let state = &daemon.state;
+        crate::test_host::after_first_telemetry_tick(state);
         let mut sample = state.host.lock().unwrap().0.clone().unwrap();
         sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
         sample.physical_available_bytes =

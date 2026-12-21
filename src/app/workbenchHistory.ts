@@ -164,20 +164,21 @@ export function useWorkbenchHistory(): void {
         if (readProjectPointer().id !== projectId) return;
       } catch { return null; }
       // 원본 작업이나 목표가 있는 초안은 일반 초안으로 복원할 수 없어 이탈 전에 경고한다.
-      if (request.goal || request.followUpOf || request.sameGoalOf) return null;
+      if (request.teamFirst || request.goal || request.followUpOf || request.sameGoalOf) return null;
       return request.repositoryPath ?? "";
     };
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       const path = reloadPath();
       if (path === undefined) return;
-      if (path !== null && !hasUnsavedMissionInput(path) && saveMissionReload(projectId, path, true)) return;
+      const draftId = useWorkbenchStore.getState().missionCreate?.draftId;
+      if (path !== null && !hasUnsavedMissionInput(path, draftId) && saveMissionReload(projectId, path, true, draftId)) return;
       event.preventDefault();
       event.returnValue = true;
     };
     const onPageHide = (event: PageTransitionEvent) => {
       if (event.persisted) return;
       const path = reloadPath();
-      if (path != null) saveMissionReload(projectId, path);
+      if (path != null) saveMissionReload(projectId, path, false, useWorkbenchStore.getState().missionCreate?.draftId);
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     window.addEventListener("pagehide", onPageHide);

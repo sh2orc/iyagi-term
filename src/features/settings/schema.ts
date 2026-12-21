@@ -217,6 +217,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
   item("tabSwipeWrap", "trackpad", ["wrap", "순환", "끝", "처음", "마지막", "cycle"]),
   item("tabSwitchEffect", "trackpad", ["animation", "애니메이션", "전환", "효과", "transition", "슬라이드", "slide", "motion", "모션"]),
   item("claudeFullAutonomy", "integrations", ["claude", "자율", "권한", "autonomy", "permissions"]),
+  item("claudeSandbox", "integrations", ["claude", "샌드박스", "sandbox", "자율", "권한", "autonomy", "permissions"]),
   item("automationFullAccess", "integrations", [
     "automation",
     "자동 입력",
@@ -228,6 +229,8 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "자율",
   ]),
   item("codexFullAutonomy", "integrations", ["codex", "자율", "권한", "autonomy", "permissions"]),
+  item("codexSandbox", "integrations", ["codex", "샌드박스", "sandbox", "자율", "권한", "autonomy", "permissions"]),
+  item("codexSandboxNetwork", "integrations", ["codex", "네트워크", "network", "샌드박스", "sandbox"]),
   item("codexUsage", "integrations", ["codex", "subscription", "구독", "사용량", "quota"]),
   item("claudeUsage", "integrations", ["claude", "statusline", "구독", "사용량", "quota"]),
   item("apiKeyPool", "integrations", [

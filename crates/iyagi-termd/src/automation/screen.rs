@@ -538,6 +538,8 @@ pub(crate) struct WatchFacts {
     pub screen_block: Option<&'static str>,
     /// FULL ACCESS가 지금 화면의 승인 메뉴에 보낼 답(빈 문자열이면 Enter만).
     pub approval_answer: Option<&'static str>,
+    /// 그 메뉴의 지문 — 답한 뒤에도 같으면 그 답은 효과가 없었다(`approval::AnsweredMenu`).
+    pub approval_menu: Option<u64>,
     pub kimi_quota_blocked: bool,
     /// 입력 줄에 치다 만 글이 남아 있다(사람의 초안·Enter가 먹히지 않은 지난 보냄).
     pub line_dirty: bool,
@@ -1009,6 +1011,11 @@ impl SessionWatch {
                     (self.approval_requested_ms.is_some() && self.screen_block().is_none())
                         .then_some("")
                 })
+            } else {
+                None
+            },
+            approval_menu: if with_screen {
+                guard::approval_menu(&self.screen)
             } else {
                 None
             },

@@ -904,16 +904,41 @@ fn validate_ai_url(url: &str) -> Result<(), SpecError> {
         return Err("the API address exceeds 512 bytes");
     }
     let lower = url.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"));
-    if rest.is_none_or(str::is_empty) {
+    let secure = lower.strip_prefix("https://");
+    let plain = lower.strip_prefix("http://");
+    if secure.or(plain).is_none_or(str::is_empty) {
         return Err("the API address must start with http:// or https://");
+    }
+    // 평문 http는 API 키와 터미널 화면 내용을 그대로 보낸다 — 이 머신의
+    // 서버(Ollama·LM Studio)로만 허용한다.
+    if plain.is_some_and(|rest| !is_loopback_host(rest)) {
+        return Err("a plain http:// API address is allowed on this machine only; use https://");
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("the API address must not contain spaces or control characters");
     }
     Ok(())
+}
+
+/// 평문 `http://` 주소(`http://` 뒤)의 호스트가 이 머신인가: `localhost`,
+/// `127.x.x.x`, `[::1]`.
+fn is_loopback_host(rest: &str) -> bool {
+    // userinfo가 있으면 마지막 `@` 뒤가 호스트다(`127.0.0.1:x@evil.example`).
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']').map_or("", |(host, _)| host),
+        None => host_port
+            .rsplit_once(':')
+            .map_or(host_port, |(host, _)| host),
+    };
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets[0] == "127"
+        && octets[1..].iter().all(|part| part.parse::<u8>().is_ok())
 }
 
 fn validate_ai_key(key: Option<&str>) -> Result<(), SpecError> {
@@ -1559,6 +1584,33 @@ mod tests {
             error(params("https://example.com", "m", Some(&"k".repeat(4_097)))),
             "the API key exceeds 4096 bytes"
         );
+        // 평문 http는 이 머신의 서버로만 — 다른 곳이면 키와 화면 내용이 그대로 간다.
+        for local in [
+            "http://localhost:1234/v1",
+            "HTTP://LOCALHOST/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://127.1.2.3",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(params(local, "m", None).validate().is_ok(), "{local}");
+        }
+        for remote in [
+            "http://example.com/v1",
+            "http://api.openai.com/v1",
+            "http://127.0.0.1.evil.example/v1",
+            "http://127.0.0.1:9@evil.example/v1",
+            "http://evil.example@127.0.0.1:9@evil.example",
+            "http://[::1.evil.example]/v1",
+            "http://[::]/v1",
+            "http://192.168.0.2:11434/v1",
+            "http://0.0.0.0:11434/v1",
+        ] {
+            assert_eq!(
+                error(params(remote, "m", None)),
+                "a plain http:// API address is allowed on this machine only; use https://",
+                "{remote}"
+            );
+        }
         // 키는 응답에 실리지 않는다 — 결과 타입에는 키 필드가 없다.
         let result = AutomationAiConfigResult {
             supports_continuous: Some(true),

@@ -327,8 +327,7 @@ impl MissionService {
             return Err(invalid("the reduced policy conflicts with an owned run; pause and drain or cancel it first"));
         }
         let mut upserts = Vec::new();
-        let reassigned =
-            self.unstarted_assignments(&snapshot, &params, &bindings, &mut upserts)?;
+        let reassigned = self.unstarted_assignments(&snapshot, &params, &bindings, &mut upserts)?;
         // Turning independent review off retires review work that never
         // started (no Run), like a plan retirement: the acceptance gate still
         // requires every required task to be succeeded or superseded, and no

@@ -5,8 +5,8 @@ import { prepare } from "../mission-ui/helpers";
 // MiniMax Code(mcode)는 상태 표시·대기 알림이 들어왔지만 색조 표에는 빠져 있어, 여러 에이전트를
 // 나란히 둔 탭에서 mcode 창만 테마 기본 배경으로 남았다.
 
-/** tintedSurface(어두운 테마 배경 #1e1f24, DEFAULT_AGENT_TINTS.mcode #89d723) = #101608 */
-const MCODE_SURFACE = "#101608";
+/** tintedSurface(어두운 테마 배경 #1e1f24, DEFAULT_AGENT_TINTS.mcode #d8d820) = #161608 */
+const MCODE_SURFACE = "#161608";
 
 async function setTheme(page: Page, theme: "dark" | "light"): Promise<void> {
   await page.evaluate(`import("/src/store/preferences.ts").then((m) => m.usePreferences.getState().setTheme("${theme}"))`);

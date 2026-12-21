@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { makeLeaf, type SplitNode } from "../terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
-import { focusedRepositoryHint, openMissionCreate, paneRepositoryHint } from "./entry";
+import { focusedRepositoryHint, openMissionCreate, paneRepositoryHint, terminalRepositoryHints } from "./entry";
 import { requestNewMission } from "./entryPoints";
 
 function row(ids: readonly string[]): SplitNode {
@@ -71,6 +71,17 @@ describe("paneRepositoryHint", () => {
   });
 });
 
+it("lists local terminal folders in tab order, skipping duplicates and remote or detached panes", () => {
+  const state = useWorkbenchStore.getState();
+  expect(terminalRepositoryHints(state)).toEqual(["/work/app", "/work/other", "/work/third"]);
+  expect(terminalRepositoryHints({ tabs: state.tabs, panes: {
+    ...state.panes,
+    b: pane("b", { project: "/work/app" }),
+    c: pane("c", { hostId: "remote", cwd: "/remote" }),
+    detached: pane("detached", { cwd: "/detached" }),
+  } })).toEqual(["/work/app"]);
+});
+
 describe("focusedRepositoryHint", () => {
   it("uses the focused pane of the terminal tab being viewed", () => {
     expect(focusedRepositoryHint(useWorkbenchStore.getState())).toBe("/work/app");
@@ -113,6 +124,20 @@ describe("focusedRepositoryHint", () => {
 });
 
 describe("openMissionCreate", () => {
+  it("keeps the active draft identity when applying a team from settings", () => {
+    const previous = useWorkbenchStore.getState();
+    try {
+      useWorkbenchStore.setState({ missionProtocol: 1 });
+      openMissionCreate("/another/folder", { goal: "기존 목표", followUpOf: "previous", groupId: "initial" });
+      expect(requestNewMission(false, "chosen", "select")).toBe(true);
+      expect(useWorkbenchStore.getState().missionCreate).toMatchObject({
+        kind: "mission-create", repositoryPath: "/another/folder", goal: "기존 목표", followUpOf: "previous",
+        templateId: "chosen", selectTemplate: true,
+      });
+      expect(useWorkbenchStore.getState().missionCreate?.groupId).toBeUndefined();
+    } finally { useWorkbenchStore.setState(previous); }
+  });
+
   it("opens the sidebar without blocking or switching the terminal", () => {
     openMissionCreate("/work/app");
     expect(useWorkbenchStore.getState().modal).toBeNull();

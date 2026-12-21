@@ -2195,7 +2195,10 @@ fn full_access_waits_before_asking_again_after_two_dropped_replies() {
         );
         std::thread::sleep(Duration::from_millis(100));
     };
-    assert!(wait_ms <= 31_000, "backoff longer than the first step: {wait_ms} ms");
+    assert!(
+        wait_ms <= 31_000,
+        "backoff longer than the first step: {wait_ms} ms"
+    );
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(
         ai.requests.lock().unwrap().len(),
@@ -2861,10 +2864,7 @@ fn a_half_typed_line_is_never_erased_into_the_shell_when_the_cli_exits() {
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let mut launch = common::launch_request("shell", &[], "1048576");
     launch["program"] = json!("/bin/sh");
-    launch["argv"] = json!([
-        "-c",
-        format!("'{}' 600; {}", claude.display(), LINE_SHELL)
-    ]);
+    launch["argv"] = json!(["-c", format!("'{}' 600; {}", claude.display(), LINE_SHELL)]);
     let launched = control.request("workload.launch", launch).unwrap();
     let session = launched["session_id"].as_str().unwrap().to_string();
     let workload = launched["workload_id"].clone();

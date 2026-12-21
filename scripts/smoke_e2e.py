@@ -22,8 +22,10 @@ IS_WINDOWS = os.name == "nt"
 EXE = ".exe" if IS_WINDOWS else ""
 REPO = Path(__file__).resolve().parent.parent
 DATA = Path(tempfile.mkdtemp(prefix="iyagi-smoke-"))
-FIXTURE = REPO / "target" / "debug" / f"term-fixture{EXE}"
-DAEMON = REPO / "target" / "debug" / f"iyagi-termd{EXE}"
+# scripts/selfdev.sh points this at its own build output.
+TARGET = Path(os.environ.get("IYAGI_SMOKE_TARGET_DIR") or REPO / "target" / "debug")
+FIXTURE = TARGET / f"term-fixture{EXE}"
+DAEMON = TARGET / f"iyagi-termd{EXE}"
 
 
 class Client:

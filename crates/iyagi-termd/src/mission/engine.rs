@@ -1261,7 +1261,10 @@ impl MissionService {
         )?;
         // The mission revision covers reassignment, but a shared connection
         // can be edited independently. Pin only the worker this answer resumes.
-        let binding_revision = params.expected_binding_revision.as_ref().map(U64String::get);
+        let binding_revision = params
+            .expected_binding_revision
+            .as_ref()
+            .map(U64String::get);
         let mut reply_fingerprint = None;
         if let Some(revision) = binding_revision {
             if decision.kind == DecisionKind::Product && decision.affected_task_ids.len() == 1 {
@@ -1784,7 +1787,10 @@ impl MissionService {
             )
         })?;
         use term_contracts::mission::rpc::TaskControlAction;
-        let binding_revision = params.expected_binding_revision.as_ref().map(U64String::get);
+        let binding_revision = params
+            .expected_binding_revision
+            .as_ref()
+            .map(U64String::get);
         if binding_revision.is_some()
             && (params.binding_id.is_none() || params.action == TaskControlAction::Cancel)
         {

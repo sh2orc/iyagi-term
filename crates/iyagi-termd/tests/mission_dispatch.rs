@@ -250,7 +250,11 @@ fn team_update_moves_only_selected_unstarted_tasks_in_one_revision() {
     let id = rig.seed(MissionState::Running, 5, 64);
     assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
     let before = workflow::load_entities(&rig.storage, &id).unwrap();
-    let waiting: Vec<_> = before.tasks.iter().filter(|t| t.attempt_count == 0).collect();
+    let waiting: Vec<_> = before
+        .tasks
+        .iter()
+        .filter(|t| t.attempt_count == 0)
+        .collect();
     assert_eq!(waiting.len(), 3);
     let mut new = rig.binding.clone();
     new.id = Id::generate();
@@ -304,7 +308,10 @@ fn team_update_moves_only_selected_unstarted_tasks_in_one_revision() {
     let result = update(&request).unwrap().result;
     assert_eq!(update(&request).unwrap().result, result);
     let after = workflow::load_entities(&rig.storage, &id).unwrap();
-    assert_eq!(after.mission.revision.get(), before.mission.revision.get() + 1);
+    assert_eq!(
+        after.mission.revision.get(),
+        before.mission.revision.get() + 1
+    );
     assert_eq!(after.runs, before.runs);
     for task in &after.tasks {
         if task.id == waiting[0].id || task.id == waiting[1].id {
@@ -375,10 +382,17 @@ fn team_confirms_only_the_selected_changed_connection_before_dispatch() {
         |params: &serde_json::Value| rig.service.handle(&conn, "mission.policy.update", params);
     update(&request).unwrap();
     let after = workflow::load_entities(&rig.storage, &id).unwrap();
-    let ready = after.tasks.iter().find(|t| t.id == held.tasks[0].id).unwrap();
+    let ready = after
+        .tasks
+        .iter()
+        .find(|t| t.id == held.tasks[0].id)
+        .unwrap();
     assert_eq!(ready.state, TaskState::Ready);
     assert!(ready.blocked_code.is_none());
-    assert!(ready.pending_binding_fingerprint.as_ref().is_some_and(|fp| fp != &stale));
+    assert!(ready
+        .pending_binding_fingerprint
+        .as_ref()
+        .is_some_and(|fp| fp != &stale));
     assert!(after.tasks.contains(&held.tasks[1]));
     // A fresh request cannot silently overwrite a healthy assignment.
     request["request_id"] = json!(Id::generate());

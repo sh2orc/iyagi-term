@@ -72,15 +72,35 @@ fn valid_line(text: &str) -> bool {
 
 // Match the final edited line, not the AI preview. The UI consumes the same
 // patterns. This is a conservative warning for common commands, not a shell parser.
+
+/// Rules matched against the text as typed: `git branch -D` differs from `-d`
+/// only in letter case, which the lowercase pass removes.
+const CASED_RULES: [&str; 1] = ["branch-force-delete"];
+
+/// One rule of `draft-risk.json`: its name and its pattern.
+type Rule = (String, String);
+
 pub(super) fn needs_confirmation(text: &str) -> bool {
-    static RULES: std::sync::OnceLock<regex::RegexSet> = std::sync::OnceLock::new();
-    let rules = RULES.get_or_init(|| {
+    static RULES: std::sync::OnceLock<(regex::RegexSet, Vec<regex::Regex>)> =
+        std::sync::OnceLock::new();
+    let (rules, cased) = RULES.get_or_init(|| {
         let patterns: std::collections::BTreeMap<String, String> =
             serde_json::from_str(include_str!("draft-risk.json")).expect("draft risk rules");
-        regex::RegexSet::new(patterns.into_values()).expect("draft risk patterns")
+        let (cased, folded): (Vec<Rule>, Vec<Rule>) = patterns
+            .into_iter()
+            .partition(|(key, _)| CASED_RULES.contains(&key.as_str()));
+        let cased = cased
+            .into_iter()
+            .map(|(_, pattern)| regex::Regex::new(&pattern).expect("draft risk patterns"))
+            .collect();
+        (
+            regex::RegexSet::new(folded.into_iter().map(|(_, pattern)| pattern))
+                .expect("draft risk patterns"),
+            cased,
+        )
     });
     let line = text.replace(['\'', '"', '\\'], "").to_ascii_lowercase();
-    rules.is_match(&line)
+    rules.is_match(&line) || cased.iter().any(|rule| rule.is_match(text))
 }
 
 // Explicit acknowledgement of these exact bytes for this one-shot draft.
@@ -746,6 +766,55 @@ mod tests {
                 super::check_confirmation("draft", line, None).is_ok(),
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn destructive_and_inline_code_commands_need_confirmation() {
+        for line in [
+            "git checkout -- .",
+            "git checkout .",
+            "git restore .",
+            "git checkout -- src/app.ts",
+            "git -C repo restore -- a.txt",
+            "git stash drop",
+            "git stash clear",
+            "git branch -D old",
+            "git branch -d --force old",
+            "git branch --delete --force old",
+            "crontab -r",
+            "python -c \"import os\"",
+            "python3 -Ic \"print(1)\"",
+            "node -e \"1\"",
+            "bun --eval \"1\"",
+            "ruby -e \"puts 1\"",
+            "perl -e \"unlink q(x)\"",
+            "php -r 'echo 1;'",
+            "iex (iwr http://x)",
+            "Invoke-Expression $cmd",
+            "rd /s /q build",
+        ] {
+            assert!(needs_confirmation(line), "{line}");
+        }
+        for line in [
+            "git checkout main",
+            "git checkout -b feat",
+            "git checkout --orphan new",
+            "git restore --staged x",
+            "git stash",
+            "git stash pop",
+            "git branch -d old",
+            "git branch --delete old",
+            "crontab -l",
+            "python script.py",
+            "python -m venv .venv",
+            "node --check server.js",
+            "ruby -c app.rb",
+            "python tool.py -c config",
+            "npx vitest run",
+            "iex -S mix",
+        ] {
+            assert!(!needs_confirmation(line), "{line}");
         }
     }
 

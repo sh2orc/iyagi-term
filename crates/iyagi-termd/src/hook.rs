@@ -10,10 +10,13 @@
 //! | `SessionStart`/`SessionEnd`/`UserPromptSubmit`/`Stop` | `agent_session.report` |
 //! | `TurnStarted`/`StopFailure` (Kimi), `SubscriptionLimit` (OpenCode) | `agent_session.report` |
 //! | `Notification`/`PermissionRequest` | `intervention.report` |
+//! | `PostToolUse`/`UserPromptSubmit` (iyagi 터미널 안에서만) | 위 보고에 더해 `swarm.touch` — 응답의 스웜 알림을 표준 출력으로 |
 //! | 그 밖 | 아무것도 하지 않는다 |
 //!
 //! **이 명령은 실행·승인·입력 주입을 하지 않는다**(§2.1: 알림 텍스트를
-//! 읽고 PTY에 yes를 넣지 않는다). 그리고 **무슨 일이 있어도 0으로
+//! 읽고 PTY에 yes를 넣지 않는다). 하나만 예외다 — 스웜 알림(다른 에이전트가
+//! 이 터미널이 만지던 파일을 고쳤다, 동료의 메시지)은 hook 출력으로
+//! CLI의 컨텍스트에 덧붙는다([`crate::swarm`]). 그리고 **무슨 일이 있어도 0으로
 //! 끝난다** — hook이 실패를 들고 돌아가면 CLI가 사용자에게 오류를 보인다.
 //! 데몬이 꺼져 있는 것은 hook의 잘못이 아니다.
 //!
@@ -39,8 +42,9 @@ use crate::orchestrator::{ENV_SESSION_ID, ENV_WORKLOAD_ID};
 use crate::paths::Paths;
 use crate::sessions::SyncStream;
 
-/// 표준 입력 상한 — hook 페이로드는 알림 문구지 로그가 아니다.
-const STDIN_LIMIT: usize = 64 * 1024;
+/// 표준 입력 상한. `PostToolUse` 페이로드에는 쓴 파일의 내용과 도구 결과가 통째로
+/// 실린다 — 알림 문구만 오던 때의 64 KiB로는 큰 파일의 접촉을 놓친다.
+const STDIN_LIMIT: usize = 4 * 1024 * 1024;
 
 /// 프레임 한 번 읽기 상한. hook은 **CLI를 붙들고** 돌기 때문에(hook이
 /// 끝나야 CLI가 다음 일을 한다) 데몬이 연결만 받아 놓고 조용한 상황에서
@@ -79,6 +83,23 @@ impl HookOrigin {
     }
 }
 
+/// Claude Code의 `PreToolUse`: 거절 규칙이 막는 호출이면 그 답. `home`은 사용자의 홈 폴더다.
+fn tool_policy_reply(
+    payload: &serde_json::Value,
+    agent: &str,
+    home: &std::path::Path,
+) -> Option<String> {
+    if agent != "claude" {
+        return None;
+    }
+    let cwd = payload
+        .get("cwd")
+        .and_then(|value| value.as_str())
+        .map(std::path::Path::new)
+        .unwrap_or_else(|| std::path::Path::new(""));
+    term_integrations::tool_policy::hook_reply(payload, cwd, home)
+}
+
 /// hook은 언제나 0으로 끝난다. 실패는 stderr 한 줄이다.
 pub fn run(data_dir: &std::path::Path, agent: &str) -> i32 {
     if let Err(message) = report_from_stdin(data_dir, agent) {
@@ -95,23 +116,54 @@ fn report_from_stdin(data_dir: &std::path::Path, agent: &str) -> Result<(), Stri
         .map_err(|e| format!("stdin read: {e}"))?;
     let payload: serde_json::Value =
         serde_json::from_str(&input).map_err(|e| format!("stdin is not JSON: {e}"))?;
-
-    let (method, params) = match classify(&payload, agent, &HookOrigin::from_process()) {
-        Action::Ignore => return Ok(()),
-        Action::AgentSession(report) => (
-            methods::AGENT_SESSION_REPORT,
-            serde_json::to_value(&*report).map_err(|e| format!("encode: {e}"))?,
-        ),
-        Action::Intervention(report) => (
-            methods::INTERVENTION_REPORT,
-            serde_json::to_value(&*report).map_err(|e| format!("encode: {e}"))?,
-        ),
-    };
-    let reply = send_rpc_inner(data_dir, method, params, Some(RPC_DEADLINE))?;
-    if let Some(error) = reply.get("error") {
-        return Err(format!("daemon rejected: {error}"));
+    // 거절 규칙이 먼저다: 도구 호출을 막을 때는 그 답만 CLI에 주고 다른 보고는 하지 않는다.
+    if let Some(reply) = tool_policy_reply(
+        &payload,
+        agent,
+        &std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default(),
+    ) {
+        println!("{reply}");
+        return Ok(());
     }
-    Ok(())
+
+    let origin = HookOrigin::from_process();
+    let encode =
+        |report: serde_json::Result<serde_json::Value>| report.map_err(|e| format!("encode: {e}"));
+    let reported = match classify(&payload, agent, &origin) {
+        Action::Ignore => Ok(()),
+        Action::AgentSession(report) => encode(serde_json::to_value(&*report))
+            .and_then(|params| post(data_dir, methods::AGENT_SESSION_REPORT, params))
+            .map(drop),
+        Action::Intervention(report) => encode(serde_json::to_value(&*report))
+            .and_then(|params| post(data_dir, methods::INTERVENTION_REPORT, params))
+            .map(drop),
+    };
+    // 스웜: 만진 파일을 알리고 쌓인 알림을 받아 CLI가 읽는 hook 출력으로 내보낸다.
+    // 앞의 보고와 따로다 — 그쪽이 거절돼도 알림은 전한다.
+    let pty = origin.pty_session_id.as_deref();
+    let touch = crate::swarm::hook_touch(&payload, agent, pty, &origin.ancestor_pids);
+    if let Some((event, params)) = touch {
+        let reply = post(data_dir, crate::swarm::methods::TOUCH, params)?;
+        if let Some(output) = crate::swarm::hook_output(event, &reply) {
+            println!("{output}");
+        }
+    }
+    reported
+}
+
+/// 요청 하나를 보내고 데몬의 거절을 오류로 바꾼다.
+fn post(
+    data_dir: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let reply = send_rpc_inner(data_dir, method, params, Some(RPC_DEADLINE))?;
+    match reply.get("error") {
+        Some(error) => Err(format!("daemon rejected: {error}")),
+        None => Ok(reply),
+    }
 }
 
 /// hook 이벤트 이름 → 어느 보고인가. 세션 이벤트인데 세션 id를 못 읽으면
@@ -217,6 +269,8 @@ fn map_agent_session_payload(
             }
         }
         ("kimi", "TurnStarted") => AgentSessionEvent::Prompt,
+        // Kimi의 차례 시작은 위의 `TurnStarted`가 알린다 — 이것은 스웜 알림을 받는 길로만 쓴다.
+        ("kimi", "UserPromptSubmit") => return None,
         _ => map_event(hook_event, start_source)?,
     };
 
@@ -539,6 +593,31 @@ mod tests {
 
     const CLAUDE_SOURCE: &str = "claude-code-hook";
     const SESSION: &str = "7db2598e-c360-48fe-a2d5-0240993c9f7a";
+
+    /// 거절 규칙: 막히는 Claude 도구 호출은 그 답만 돌아오고, 허용된 호출·다른 CLI·
+    /// 다른 이벤트에는 아무 답도 없다.
+    #[test]
+    fn a_denied_claude_tool_call_gets_the_policy_reply_and_nothing_else_does() {
+        let home = std::path::Path::new("/users/me");
+        let denied = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cat /users/me/.ssh/id_rsa" },
+            "cwd": "/repo",
+        });
+        let reply = tool_policy_reply(&denied, "claude", home).expect("denied");
+        assert!(reply.contains("\"permissionDecision\":\"deny\""));
+        assert!(tool_policy_reply(&denied, "codex", home).is_none());
+        let allowed = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "tool_input": { "file_path": "/repo/src/lib.rs" },
+            "cwd": "/repo",
+        });
+        assert!(tool_policy_reply(&allowed, "claude", home).is_none());
+        let other = serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Read" });
+        assert!(tool_policy_reply(&other, "claude", home).is_none());
+    }
 
     fn origin() -> HookOrigin {
         HookOrigin {

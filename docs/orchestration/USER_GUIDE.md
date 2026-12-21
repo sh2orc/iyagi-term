@@ -5,13 +5,60 @@ AI missions are a preview available in every build. Operational and internal det
 
 ## Quick start
 
-1. Open **New AI mission** and enter a goal. You can also right-click the terminal pane in your repository and choose **New AI mission here…**.
-2. Keep the suggested team or choose **Use for whole team** beside a model to use it across roles. To pick another model, open **Model for the whole team**. For a saved team, choose **Change model and effort**.
-3. Keep the default **Reasoning effort** or choose a supported level. In **Customize by role**, you can use the same model with high effort for implementation and low effort for review. **Compact view** shows each role’s level. Choosing a level there applies it to all roles using that model. Choose **Undo** to restore the previous settings.
-4. Check the repository and whether to include uncommitted changes. Choose **Start task** to proceed automatically, or select **Review first** and **Request plan**. Pressing `Cmd/Ctrl+Enter` in the goal field submits the selected mode.
-5. Follow the agents and stages in **Team monitor**. If a task fails, read the cause in **Mission workflow** and select **View retry and recovery options**. After verification and review, inspect the changes in **Result**, select **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
+1. In **Mission overview**, choose **New AI mission** and enter a goal. The current terminal supplies the repository when available. In the desktop app, drop one Git folder onto **Repository**. You can also expand **Repository** to choose a folder from open local terminals or recent missions, or enter a Git path.
+2. Choose **Model for the whole team** or select a saved **Team**. Adjust **Reasoning effort** if the model supports it. Check permissions, then choose **Start task**. Saving a team is optional. Uncommitted changes are included by default. To approve the plan before execution, choose **Review first** and **Request plan**.
+3. Follow progress in **Team monitor**. Review changes in **Result**, select **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
+
+With an empty goal, choose **Fix a bug**, **Add a feature** or **Review code**. Replace the selected text with the subject of your task. Choosing an example leaves permissions unchanged and does not start the mission.
+
+Check the goal status, working folder, model or team name and permission mode at the top. Select any item to jump to its settings. If the bottom button reads **Enter a goal** or **Choose a working folder**, it takes you to the missing field without starting the mission.
+
+Dropping a folder or choosing one from the list checks it immediately. Choose **Restore previous folder** to undo the selection. When retrying the same goal, review any permissions reset by the path change, even after restoring the folder.
+
+Press `Cmd/Ctrl+Enter` in the goal field to submit. Expand **Tasks, acceptance criteria, groups and help** to break down the work or define what counts as done. Select a message with an arrow beside the start button to jump to the field that needs attention. **Back to mission overview** or Esc restores your search and filters.
+
+## Continue a draft
+
+In **Mission overview**, find the folder and goal under **Drafts**, then choose **Continue draft**. Choose **New AI mission** to start a separate draft in the same folder. The list stays in this window and may be lost on refresh.
+
+For an unsent draft, choose **Discard draft** and confirm to remove just that draft. If you already sent a request, choose **Review request**. Opening it does not resend the request.
+
+## Create a team or change models
+
+In **Mission overview → New AI mission**, open **Compare saved teams** when you have at least two teams. Compare roles, models, effort and review settings, then select a team. Your goal and folder stay in place.
+
+Choose **Create team** in **Mission overview**. When one verified, signed-in model can cover the required roles, the editor suggests it for the team. Leave the name blank to use the suggestion.
+
+Choose **Use models from a saved team** to copy its primary models and reasoning effort by role. Backup models are excluded. The new team keeps its name and review setting. If review is on and the source has no reviewer, select a reviewer model before saving. **Undo** restores the previous assignments.
+
+Both lists offer search by name, model or role when you have four or more teams. Press Enter to select a single match or use the up and down arrows to move through the results. Press Esc inside the list to close it without changing your selection.
+
+In compact view, select **Implement** to open just the builder’s model and reasoning effort settings where supported. Select another robot to switch roles. Choose **Done editing** or press Esc in the editor to collapse it and keep your changes. **Edit all roles** shows the entire lineup. Turning off review removes the reviewer.
+
+- **Save team and draft mission** opens the composer with the team selected. You decide when to start.
+- **Save team only** returns to the overview and leaves any existing mission draft unchanged. Choose **New AI mission with this team** beside the confirmation to use it right away.
+
+If you pressed Esc during team setup, choose **Continue team setup** to restore the name, manual model choices and review setting in the same window and connection.
+
+Select a saved team in **New AI mission**. If it uses several models, expand the model summary. Select a role name such as **Builder · implementation** beside a model to change that role’s model and effort. Even with the same model, you can set high effort for implementation and low effort for review. Choose **Back to saved team** to see the original settings again.
+
+To use one model for all roles, choose **Change model and effort or create a team**, then **Model for the whole team**. Choose **Undo** to restore your previous settings.
+
+If a model error prevents mission creation, choose **Change model**. Pick another model in the composer, check the goal and repository, then start again. Changing the model does not retry automatically.
+
+Before starting, check **Run settings** for review status and the parallel limit. The summary also shows when network access is allowed. Expand it to change these settings.
+
+If the mission was created but failed to start, choose **Start again** to retry the same mission. Saved settings are locked during this step. If a repository change or another issue requires recreating the mission, you can edit the inputs again.
 
 **Use for whole team** appears when a model supports all assigned roles and has one effort level selected. This applies the model and effort to this mission only. Choose **Back to saved team** to restore the original assignments.
+
+To switch between edited teams, open **Team** and choose a team under **Edits for this mission**. Choose from **Saved teams** for the original settings. Reopening the same mission draft in this window keeps each team’s last model and effort edits. Reloading the window or changing connections clears the list. Previous edits for changed or deleted teams are hidden.
+
+Saving a team is optional. To reuse the setup, expand **Save as a team (optional)**. Leave the name blank to use the suggestion.
+
+After saving a team in Settings, choose **New AI mission with this team**. If the composer is open, choose **Use this team in my draft** to keep your goal and folder while switching teams. Submitted missions retain their original team for retries. If a team disappears, select a team or model to continue.
+
+If Codex shows a warning about unverified automation, choose the model and effort first. Select **Use experimentally** only if you accept the warning. Changing effort may require a separate connection.
 
 If a connection changes while starting a mission, check the model and effort for the listed roles before trying again. If an effort level becomes unavailable, select **Use defaults only for unavailable effort levels**. The team keeps its models and all other effort settings.
 
@@ -75,9 +122,19 @@ In **Team overview → Check first**, use the task number and role to open a que
 
 In **Mission overview**, cards and **3D rooms** show running tasks separately from tasks awaiting input. Several approval requests for one task count as one waiting task. If another agent is still working, you’ll see the title of a running task.
 
-Select a team and choose **Reply here** or **Review approval request** to respond to an agent without leaving the overview. After saving your answer, choose **Next request** to review another agent’s request or **← Mission details** to return. Review and submit each response individually.
+Select a team and choose **Reply here** or **Review approval request**. Choose **View another request** before submitting, or **Next request** after saving an answer. Switching requests never submits a response.
 
-If you switched teams while writing, return to **Mission details** and choose **Resume reply**. When a blocking request comes first, a shortcut below it opens one draft. Expand the remaining requests to see any other drafts.
+When the team has at least two other requests, expand **More decision requests** to choose by role and task. Blocking requests appear first. Choose **Resume reply** to return to a draft or **Open in Team monitor** to go straight to a decision such as plan review, a budget limit or failure recovery. Press Esc inside the list to close just the list.
+
+Expand **Task counts, run history and tokens** to see usage and progress totals.
+
+After answering a team's last request, choose **View next team’s requests** to focus the first request from the next team awaiting input in the current list. Open the request to review and submit your response.
+
+**Next needing attention** shows the title of the destination mission. The dashboard remembers the agent conversation and independently pinned log for up to 12 recent missions, even when you close details or switch between cards and 3D rooms. Refreshing the dashboard clears these positions. Filtering out a mission clears its position. If the run ended, choose a new recipient.
+
+Select a failed or cancelled mission in cards or 3D rooms and choose **New mission with the same goal**. After a failure, review the previous team and model and change them if needed. If the failure points to a single task, **View failed task** opens it directly. For a completed mission, choose **Start a follow-up mission from this result**. Opening a draft does not start a run. **Back to mission overview** restores your search and selection.
+
+If you switched teams while writing, choose **Resume reply** above the cards or 3D spaces. Each shortcut identifies another team and task in the current results and opens the original question. For the selected team, a shortcut in **Mission details** below the blocking request opens one draft. Expand the remaining requests to see any others.
 
 Choose **Open in Team monitor** to see the full workflow. For plan approvals and failure recovery, choose **Open decision** to continue in Team monitor.
 

@@ -119,10 +119,13 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 
 > [!IMPORTANT]
 > IYAGI가 대신 Claude Code나 Codex를 실행할 때 — 빈 탭의 원클릭 **빠른 시작 카드**, 관리 실행,
-> 세션 재개 — **완전 자율 권한이 기본으로 켜져 있습니다**. `--dangerously-skip-permissions`
-> (Claude Code)나 `--dangerously-bypass-approvals-and-sandbox`(Codex)를 붙이므로 에이전트가
-> 승인을 묻지 않고 작업합니다. 승인 확인을 원하면 빠른 시작 카드 옆 토글이나 **설정 › 연동**에서
-> 끄세요. pane에 직접 입력한 CLI는 입력한 그대로 실행됩니다.
+> 세션 재개 — **완전 자율 권한이 기본으로 켜져 있어** 에이전트가 승인을 묻지 않고 작업합니다.
+> macOS에서는 **CLI 자체 샌드박스 안에서** 돌아 파일 쓰기는 작업 폴더 안으로 제한되고 인터넷 접속은
+> 막힙니다. Codex에 네트워크를 허용하거나 샌드박스 없이 실행하려면 **설정 › 연동**의 샌드박스
+> 스위치를 바꾸세요. Windows와 Linux에서는 샌드박스가 기본으로 꺼져 있고
+> `--dangerously-skip-permissions`(Claude Code)나 `--dangerously-bypass-approvals-and-sandbox`(Codex)를
+> 붙입니다. 승인 확인을 원하면 빠른 시작 카드 옆 토글이나 같은 설정에서 완전 자율 권한을 끄세요.
+> pane에 직접 입력한 CLI는 입력한 그대로 실행됩니다.
 
 ## 왜 IYAGI인가
 
@@ -478,6 +481,22 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - 권한 요청·질문·응답 완료·관리 실행 종료를 모으는 알림 센터, 창이 숨어 있으면 데스크톱 알림.
   Claude의 질문·권한 요청과 Claude·Codex의 응답 완료는 등록하지 않아도 모이고, 나머지는 Claude/Codex
   hooks와 주입형 OpenCode 플러그인으로 동작합니다. CLI 전역 설정은 건드리지 않습니다
+- **에이전트 터미널 스웜**: 한 체크아웃에서 따로 띄운 에이전트들은, 자기가 읽거나 고친 파일을 다른
+  에이전트가 고치면 알림을 받습니다. 알림은 에이전트의 다음 도구 호출 때 전달되고, 그 터미널의 알림
+  센터에도 남습니다. 잠금이 없고, 터미널에 글자를 입력하지 않으며, 쉬는 에이전트를 깨우지 않습니다.
+  에이전트는 `iyagi-termd swarm peers`로 서로를 확인하고 `iyagi-termd swarm send`로 한 동료나 같은
+  저장소의 모두에게 메시지를 보냅니다. 알림마다 전체 명령이 함께 적혀 있습니다. 동료가 고치고 있는
+  파일을 처음 여는 에이전트는 그 호출에서 바로 그 사실을 듣습니다. 파일 알림에는 CLI의 `PostToolUse`
+  hook이 필요합니다.
+  - Claude Code·Codex: 설정 → Claude 또는 Codex hook 카드 → 적용(Codex는 새 hook을 `/hooks`에서
+    신뢰해야 실행합니다)
+  - Kimi Code: 전환 대화상자가 보여 주는 명령(`… hook --agent kimi`)으로 `config.toml`에 `PostToolUse`와
+    `UserPromptSubmit`을 추가합니다. Kimi는 도구 호출 뒤가 아니라 다음 입력 때 알림을 받습니다
+  - MiniMax Code: 같은 명령에 `--agent mcode`를 써서 `~/.minimax/hooks.json`에 `PostToolUse`를
+    추가합니다(최상위 `"enabled": true` 필요)
+  - OpenCode: 설정할 것이 없습니다. Iyagi가 터미널에 주입하는 플러그인이 파일 경로를 알리고, 받은
+    알림을 다음 도구 결과에 덧붙입니다
+  - Gemini CLI는 파일 편집을 알리지 않습니다. `iyagi-termd swarm inbox`로 알림을 읽습니다
 - **AI 요약**(터미널 메뉴, 기본 꺼짐): 켠 터미널마다 상태와 세 줄 이내의 요약을 보여 줍니다. 자동 입력에
   저장한 AI 연결을 쓰며, 제안한 답은 사람이 검토하고 보내는 초안입니다
 - 상태 표시줄이 실행 중인 빌드와 시험(cargo, rustc, xcodebuild, Vitest, Jest, tsc)을 보여 주고, 앱이 시작할
@@ -676,6 +695,29 @@ docker run --rm --platform linux/arm64 \
 네임드 볼륨이 빌드·cargo 캐시를 실행 사이에 유지합니다. `--platform linux/arm64`는 Apple
 Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크스페이스 MSRV인 Rust 1.91을 고정합니다.
 </details>
+
+### 자가 개발 루프
+
+설치된 앱 안의 터미널에서 IYAGI 자체를 고치는 에이전트는 자기가 돌고 있는 데몬을 다시 빌드하거나
+재시작하면 안 됩니다. `scripts/selfdev.sh`가 별도의 빌드 디렉터리와 데이터 디렉터리를 줍니다.
+
+```sh
+scripts/selfdev.sh check                               # 데몬·픽스처를 target/selfdev에 빌드하고 바이너리 스모크
+scripts/selfdev.sh check -p iyagi-termd --test swarm   # 위에 더해 지정한 cargo 테스트 실행
+scripts/selfdev.sh daemon                              # 그 빌드를 .data/selfdev에서 실행(포그라운드)
+scripts/selfdev.sh app                                 # 별도 데이터 디렉터리의 데스크톱 앱과 데몬
+```
+
+이 스크립트는 앱 안의 터미널이 물려받는 `IYAGI_*`, `TS_RS_*`, `CARGO_*` 변수를 지웁니다. 이 변수가
+남아 있으면 테스트가 실사용 데이터 디렉터리에 쓰거나 `src/generated`를 다시 만듭니다. 디스크 여유가
+8 GiB보다 적으면 빌드하지 않고, macOS에서는 첫 실행 때 `target/debug`의 copy-on-write 복제에서
+시작해 이 워크스페이스만 컴파일합니다. 설치된 앱은 릴리스된 데몬을 계속 쓰며, 변경은 다음 앱 빌드에
+반영됩니다.
+
+`app`은 `XDG_DATA_HOME`으로 데이터 디렉터리를 고르고, 그 터미널도 이 변수를 물려받습니다. 로그인
+정보를 XDG 데이터 디렉터리에 두는 도구(OpenCode)는 거기서 로그아웃 상태로 시작합니다. `daemon`의
+터미널은 원래 환경을 그대로 씁니다. CLI 설정에 등록된 hook은 `IYAGI_DATA_DIR`로 자기 터미널을 띄운
+데몬을 찾으므로, 자가 개발 터미널의 에이전트는 설치된 데몬이 아니라 그 데몬에 보고합니다.
 
 ### 릴리스
 

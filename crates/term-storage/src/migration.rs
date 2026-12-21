@@ -6,7 +6,8 @@
 //! (`docs/implementation/schema-0002-agent-sessions.sql`), and migration 0003
 //! is the orchestration schema (O1 spec `01-contracts.md` §5); 0003 lives
 //! under `migrations/` so the reference DDL and the applied DDL cannot drift
-//! apart.
+//! apart. Migration 0016 adds `input_sources`, the counted history of who sent
+//! terminal input over the daemon's connections.
 //!
 //! Applied versions are tracked in `schema_migrations`, which migration 0001
 //! creates and self-records — that file ends with its own
@@ -61,6 +62,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         15,
         include_str!("../migrations/0015_automation_recovery.sql"),
     ),
+    (16, include_str!("../migrations/0016_input_sources.sql")),
 ];
 
 const SCHEMA_0001: &str = include_str!("../../../docs/implementation/schema.sql");
@@ -299,12 +301,13 @@ mod tests {
             "automation_fire_requests",
             "automation_epoch",
             "automation_recovery",
+            "input_sources",
         ] {
             assert!(object_exists(&conn, table), "table {table} missing");
         }
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 
@@ -315,7 +318,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 
@@ -349,7 +352,7 @@ mod tests {
         assert!(!object_exists(&conn, "fixture_rate_index"));
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert!(object_exists(&conn, "orch_run_rate_limit_reset"));
         assert!(object_exists(&conn, "orch_execs_pending"));
@@ -398,7 +401,7 @@ mod tests {
         // The connection stays usable and previously applied versions survive.
         assert_eq!(
             versions(&conn),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 

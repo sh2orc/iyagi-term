@@ -3018,7 +3018,10 @@ export function AutomationPage({ client, handoffController }: {
           checked={form.protected}
           disabled={form.trigger === "manual_context"}
           aria-describedby="automation-protection-note"
-          onChange={(event) => update({ protected: event.target.checked })}
+          // AI가 쓰는 규칙은 "모든 터미널"을 겨눌 때 보호 모드여야 한다 — 끄면 AI CLI만 겨눈다.
+          onChange={(event) => update((current) => !event.target.checked && current.textMode === "ai" && current.agentMode === "any"
+            ? { protected: false, agentMode: "anyAi" }
+            : { protected: event.target.checked })}
         />
         {t("automation.form.protected")}
       </label>
@@ -3628,7 +3631,10 @@ export function AutomationPage({ client, handoffController }: {
                       name="automation-agents"
                       value={mode}
                       checked={form.agentMode === mode}
-                      onChange={() => update({ agentMode: mode })}
+                      // AI가 쓰는 규칙에서 "모든 터미널"을 고르면 맨 셸에도 닿는다 — 사람이 먼저 본다.
+                      onChange={() => update((current) => mode === "any" && current.textMode === "ai"
+                        ? { agentMode: mode, protected: true }
+                        : { agentMode: mode })}
                     />
                     {t(`automation.form.agents.${mode}`)}
                   </label>

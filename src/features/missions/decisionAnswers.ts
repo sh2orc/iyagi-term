@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { MissionUiError } from "./errors";
 import type { LabelTranslate } from "./labels";
@@ -31,6 +32,15 @@ export function answerBusy(decision: Decision) {
 // Lists subscribe to IDs only. Typing more text in an existing draft does not redraw the office.
 export function useReplyDrafts(missionId?: string): ReadonlySet<string> {
   return useAnswers(state => missionId ? state.get(missionId)?.drafts ?? noDrafts : noDrafts);
+}
+
+// 관제에는 본문을 전달하지 않는다. 같은 답변을 계속 입력하는 동안 ID 집합은 그대로다.
+export function useReplyDraftIndex(exclude?: string) {
+  return useAnswers(useShallow(state => {
+    const index = new Map<string, ReadonlySet<string>>();
+    for (const [id, answers] of state) if (id !== exclude && answers.drafts.size) index.set(id, answers.drafts);
+    return index;
+  }));
 }
 
 export function moreRequestsLabel(t: LabelTranslate, rest: readonly Pick<Decision, "kind" | "id">[], drafts: ReadonlySet<string>) {

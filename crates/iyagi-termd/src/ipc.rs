@@ -29,6 +29,8 @@ use crate::auth::constant_time_eq;
 use crate::dispatch;
 use crate::state::{CoalescedOut, ConnHandle, ConnRole, DaemonState};
 
+mod input_ledger;
+
 /// This daemon's build id, reported in `HelloResult.daemon_version`: the crate
 /// version plus the commit/source fingerprint stamped at build time by `build.rs`
 /// (`IYAGI_GIT_SHA`). The app builds the same-shaped string from its own
@@ -455,8 +457,24 @@ async fn handle_iroh_connection(
     }
 }
 
+/// A paired device may type into terminals, so it gets the session RPCs. It
+/// does not set up the host's automation: a rule or AI key it saved would
+/// outlive its revocation.
 fn method_allowed_for_origin(origin: &Origin, method: &str) -> bool {
-    !matches!(origin, Origin::Remote { .. }) || !method.starts_with("remote.")
+    use term_contracts::rpc::methods;
+    if !matches!(origin, Origin::Remote { .. }) {
+        return true;
+    }
+    !method.starts_with("remote.")
+        && !matches!(
+            method,
+            methods::AUTOMATION_CREATE
+                | methods::AUTOMATION_CREATE_PROTECTED
+                | methods::AUTOMATION_UPDATE
+                | methods::AUTOMATION_UPDATE_PROTECTED
+                | methods::AUTOMATION_AI_SET
+                | methods::AUTOMATION_AI_CLEAR
+        )
 }
 
 // A blocked device first sends a control hello when adding a host. Read only
@@ -832,7 +850,7 @@ where
                             req.id,
                             RpcError::new(
                                 ErrorCode::InvalidArgument,
-                                "remote management RPC requires a local origin",
+                                "this RPC needs a local connection (not available to a paired device)",
                             ),
                         );
                         let value = serde_json::to_value(error).unwrap_or_default();
@@ -873,6 +891,13 @@ where
                             }
                             continue 'connection;
                         }
+                    }
+                    // Who sent this input — a person at this computer or a paired device — is
+                    // counted per minute before the input goes on.
+                    if role_for_loop == ConnRole::Control
+                        && req.method == term_contracts::rpc::methods::SESSION_INPUT
+                    {
+                        input_ledger::note(&state_for_loop, &req.params, &origin);
                     }
                     let started = std::time::Instant::now();
                     // 인라인 처리 동안에도 보낼 프레임은 큐에서 꺼내 둔다 — 그러지 않으면
@@ -1121,6 +1146,7 @@ mod tests {
 
     #[test]
     fn remote_management_methods_require_a_local_origin() {
+        use term_contracts::rpc::methods;
         let remote = Origin::Remote {
             device_id: iroh::SecretKey::generate().public(),
         };
@@ -1129,6 +1155,22 @@ mod tests {
         assert!(!method_allowed_for_origin(&remote, "remote.status"));
         assert!(!method_allowed_for_origin(&remote, "remote.revoke"));
         assert!(method_allowed_for_origin(&remote, "system.snapshot"));
+        // A rule or AI key a paired device saved would outlive its revocation.
+        for method in [
+            methods::AUTOMATION_CREATE,
+            methods::AUTOMATION_CREATE_PROTECTED,
+            methods::AUTOMATION_UPDATE,
+            methods::AUTOMATION_UPDATE_PROTECTED,
+            methods::AUTOMATION_AI_SET,
+            methods::AUTOMATION_AI_CLEAR,
+        ] {
+            assert!(
+                method_allowed_for_origin(&Origin::Local, method),
+                "{method}"
+            );
+            assert!(!method_allowed_for_origin(&remote, method), "{method}");
+        }
+        assert!(method_allowed_for_origin(&remote, "automation.list"));
     }
 
     #[tokio::test]

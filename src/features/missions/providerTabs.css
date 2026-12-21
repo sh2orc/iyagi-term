@@ -1,0 +1,32 @@
+/* Provider picker above the quick-setup cards. Only the picked provider's card is shown. */
+.mission-provider-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.mission-provider-tabs button {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg-muted);
+  background: transparent;
+  font-size: 13px;
+}
+.mission-provider-tabs button:is(:hover, [aria-selected="true"]) { border-color: var(--accent); color: var(--fg); }
+.mission-provider-tabs button[aria-selected="true"] {
+  font-weight: 700;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+/* Ready to use: the button's title says why. */
+.mission-provider-tabs button[data-ready]::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-start: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  vertical-align: middle;
+}
+.mission-provider-tabs :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (any-pointer: coarse) {
+  .mission-provider-tabs button { min-height: 40px; }
+}
+.mission-provider-panel { min-width: 0; max-width: 560px; }

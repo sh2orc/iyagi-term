@@ -600,14 +600,14 @@ impl ArtifactStore {
                 return Err((
                     MissionErrorCode::ContentExpired,
                     "artifact body expired; metadata and hash remain".into(),
-                ))
+                ));
             }
             other => {
                 forget_window();
                 return Err((
                     MissionErrorCode::Internal,
                     format!("artifact body state {other:?}"),
-                ))
+                ));
             }
         }
         let body_error = |operation: &str, error: std::io::Error| {
@@ -770,7 +770,11 @@ impl ArtifactStore {
         'upload: for (id, _) in expired {
             // Commit renames the file before registering it. Claim the upload
             // in the writer before deleting either possible location.
-            if self.storage.mission_upload_claim_expired(id.clone()).is_err() {
+            if self
+                .storage
+                .mission_upload_claim_expired(id.clone())
+                .is_err()
+            {
                 continue;
             }
             let temp = self.uploads_root().join(format!("{id}.part"));

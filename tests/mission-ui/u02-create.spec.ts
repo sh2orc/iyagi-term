@@ -55,6 +55,25 @@ async function fillRepositoryAndRequirement(dialog: Locator): Promise<void> {
   await expect(dialog.getByTestId("create-submit-reason")).toHaveCount(0);
 }
 
+test("창 너비에 따라 목표와 팀을 나란히 또는 한 열로 보여 주고 입력값을 유지한다", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByTestId("new-mission-button").click();
+  const form = await fillDialog(page, "넓은 화면에서 시작한 작업");
+  const goal = form.getByTestId("create-goal");
+  const team = form.getByTestId("create-team");
+  const selected = await team.inputValue();
+  const goalBox = (await goal.boundingBox())!;
+  const teamBox = (await team.boundingBox())!;
+  expect(teamBox.x).toBeGreaterThan(goalBox.x + goalBox.width);
+  expect(teamBox.y).toBeLessThan(goalBox.y + goalBox.height);
+  await page.setViewportSize({ width: 375, height: 667 });
+  const narrowGoal = (await goal.boundingBox())!;
+  expect((await team.boundingBox())!.y).toBeGreaterThan(narrowGoal.y + narrowGoal.height);
+  await expect(goal).toHaveValue("넓은 화면에서 시작한 작업");
+  await expect(team).toHaveValue(selected);
+  expect(await form.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+});
+
 test("닫기·취소·Esc 후 같은 미션을 다시 열면 미저장 템플릿 이름과 목표를 복원한다", async ({ page }) => {
   const open = page.getByTestId("new-mission-button");
   await open.press("Enter");
@@ -164,7 +183,7 @@ test("필수 입력의 이름과 도움말을 구분하고 팀 선택 오류를 
   await expect(repo).toHaveAccessibleName("저장소");
   await expect(repo).toHaveAccessibleDescription(/로컬 Git 저장소/);
   await expect(team).toHaveAccessibleName("팀");
-  await expect(team).toHaveAccessibleDescription("팀 선택은 필수입니다.");
+  await expect(team).toHaveAccessibleDescription("저장한 팀을 고르거나 이번 작업에 쓸 모델을 직접 지정하세요.");
   await expect(submit).toHaveAccessibleName("작업 시작");
   const selected = await team.inputValue();
   await team.selectOption("");
@@ -173,7 +192,7 @@ test("필수 입력의 이름과 도움말을 구분하고 팀 선택 오류를 
   for (const control of [team, submit]) await expect(control).toHaveAccessibleDescription("팀을 선택하세요.");
   await team.selectOption(selected);
   await expect(team).not.toHaveAttribute("aria-invalid", "true");
-  await expect(team).toHaveAccessibleDescription("팀 선택은 필수입니다.");
+  await expect(team).toHaveAccessibleDescription("저장한 팀을 고르거나 이번 작업에 쓸 모델을 직접 지정하세요.");
   await expect(submit).toBeEnabled();
   await expect(submit).toHaveAccessibleDescription("");
 });
@@ -245,9 +264,10 @@ test("접힌 실행 설정의 비용 상한 오류로 초점을 옮겨 키보드
   await toggle.press("Enter");
   await expect(cost).toBeHidden();
 
-  // 접힌 실행 설정 다음에는 도움말을 거쳐 작업 시작으로 이동한다.
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Tab");
+  // 작업 구성과 완료 조건 등 선택 항목을 지나 시작 버튼까지 키보드로 이동한다.
+  for (let i = 0; i < 16 && !(await submit.evaluate(el => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
   await expect(submit).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(dialog.getByTestId("create-error")).toContainText("소수점 이하 6자리");
@@ -639,9 +659,12 @@ test.describe("좁은 화면의 작업 작성", () => {
     const alert = form.getByTestId("create-error").getByRole("alert");
     await expect(alert).toBeInViewport({ ratio: 1 });
     expect(await form.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
-    const errorBox = (await alert.boundingBox())!;
-    const actions = (await form.locator(".mission-create-actions").boundingBox())!;
-    expect(errorBox.y + errorBox.height).toBeLessThanOrEqual(actions.y);
+    // 이유 줄이 생기며 하단 높이가 바뀐다 — 자리가 잡힌 뒤의 위치를 본다.
+    await expect.poll(async () => {
+      const errorBox = (await alert.boundingBox())!;
+      const actions = (await form.locator(".mission-create-actions").boundingBox())!;
+      return errorBox.y + errorBox.height - actions.y;
+    }, { timeout: 1500 }).toBeLessThanOrEqual(0);
     expect(await harnessMissions(page)).toHaveLength(0);
 
     await page.keyboard.type("/repo");

@@ -36,9 +36,9 @@ import { isNativePasteKey, terminalLeafIdOf } from "../features/terminal/nativeP
 import { attachTabSwipe } from "../features/terminal/tabSwipeDom";
 import { tabSwitchDirectionForOrder } from "../features/terminal/tabSwitchEffect";
 import { imageFileOf, pastedText } from "../features/terminal/clipboardImage";
-import { leafIdAtPoint, markDropTarget, toCssPoint } from "../features/terminal/dropPaste";
+import { dropLeafId, markDropTarget, toCssPoint } from "../features/terminal/dropPaste";
 import { tauriPasteImagePort } from "../features/terminal/pasteImage";
-import { listenFileDrop } from "../features/app/fileDrop";
+import { listenFileDrop, routeFolderDrop } from "../features/app/fileDrop";
 import { flashToast, setToastPaused, useWorkbenchStore } from "../store/workbenchStore";
 import { isStartingRecoveryPending } from "../store/workloadState";
 import { TerminalProjects } from "../store/terminalProjects";
@@ -76,7 +76,7 @@ import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
 import { paneAgentLabel, resolveAgentActivity } from "../features/terminal/agentNames";
 import { activitySessionKey, useTerminalActivity } from "../features/terminal/activity";
 import { NotificationAnnouncements, NotificationBell } from "../features/notifications/NotificationBell";
-import { autonomyArgv, autonomyEnabled } from "../features/workloads/autonomy";
+import { autonomyArgv, autonomySetting } from "../features/workloads/autonomy";
 import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor } from "../features/workloads/claudeProvider";
 import { AutonomyToggle } from "../features/workloads/AutonomyToggle";
 import { listenQuitRequested, tauriQuitPort } from "../features/app/quit";
@@ -700,12 +700,19 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     let active = true;
     let unlisten: (() => void) | null = null;
     void listenFileDrop((event) => {
+      if (!active) return;
       if (event.kind === "leave") {
+        routeFolderDrop(null);
         markDropTarget(null, document);
         return;
       }
       const point = toCssPoint(event.position, window.devicePixelRatio);
-      const leafId = leafIdAtPoint(point.x, point.y, document);
+      const target = document.elementFromPoint(point.x, point.y);
+      if (routeFolderDrop(target, event.kind === "drop" ? event.paths : undefined)) {
+        markDropTarget(null, document);
+        return;
+      }
+      const leafId = dropLeafId(target);
       if (event.kind === "over") {
         markDropTarget(leafId, document);
         return;
@@ -720,6 +727,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       .catch(() => undefined);
     return () => {
       active = false;
+      routeFolderDrop(null);
       markDropTarget(null, document);
       unlisten?.();
     };
@@ -1390,6 +1398,8 @@ function EmptyProject({ restoring, onRetryRestore, onChooseShell }: {
   const pendingQuickstarts = useWorkbenchStore((s) => s.pendingQuickstarts);
   const claudeAutonomy = usePreferences(s => s.claudeFullAutonomy);
   const codexAutonomy = usePreferences(s => s.codexFullAutonomy);
+  const claudeSandbox = usePreferences(s => s.claudeSandbox);
+  const codexSandbox = usePreferences(s => s.codexSandbox);
   const { t } = useI18n();
   const probe = getManagedRunDeps()?.probe;
   const [scan, setScan] = useState<Awaited<ReturnType<typeof scanAgentPrograms>> | null>(null);
@@ -1456,7 +1466,7 @@ function EmptyProject({ restoring, onRetryRestore, onChooseShell }: {
         program: candidate.interpreter?.executable ?? candidate.program,
         argv: [
           ...(candidate.interpreter?.scriptArgvPrefix ?? []),
-          ...autonomyArgv(kind, [], autonomyEnabled(kind, usePreferences.getState())),
+          ...autonomyArgv(kind, [], autonomySetting(kind, usePreferences.getState())),
         ],
         cwd: controller.defaultCwd(),
         priority: 1,
@@ -1537,6 +1547,7 @@ function EmptyProject({ restoring, onRetryRestore, onChooseShell }: {
               const detail = pending ? t("app.empty.cliPending") : candidate.program;
               const detailId = `${quickstartId}-${candidate.kind}`;
               const warn = candidate.kind === "claude" ? claudeAutonomy : candidate.kind === "codex" && codexAutonomy;
+              const sandbox = candidate.kind === "claude" ? claudeSandbox : codexSandbox;
               return (
                 <div className="empty-cli-entry" key={`${candidate.kind}:${candidate.program}`}>
                   <button
@@ -1554,7 +1565,9 @@ function EmptyProject({ restoring, onRetryRestore, onChooseShell }: {
                     <span className="empty-cli-name">{candidate.kind}</span>
                     <span id={detailId} className="empty-cli-path">{detail}</span>
                   </button>
-                  {warn && <span hidden id={`${detailId}-warning`}>{t(`settings.item.${candidate.kind}FullAutonomy.compact`)}</span>}
+                  {/* The card's own warning repeats the toggle's note: inside the sandbox, or with nothing holding the agent. */}
+                  {warn && <span hidden id={`${detailId}-warning`}>{t(sandbox ? `settings.item.${candidate.kind}Sandbox.compact`
+                    : `settings.item.${candidate.kind}FullAutonomy.compact`)}</span>}
                   <AutonomyToggle kind={candidate.kind} disabled={pending} />
                   <span className="empty-cli-announcement" role="status">
                     {pending ? `${candidate.kind}: ${detail}` : ""}

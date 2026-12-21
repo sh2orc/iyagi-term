@@ -196,6 +196,17 @@ describe("specFromForm", () => {
     expect(formFromRule(source, liveTerminals(tabs, panes), NOW).priority).toBe("-2");
   });
 
+  it("AI가 쓰는 규칙이 '모든 터미널'을 겨누면 보호 모드로 저장된다 — 맨 셸에 친 글은 명령이 된다", () => {
+    const ai = (patch: Partial<AutomationFormState>): ReturnType<typeof specFromForm> => specFromForm(base({
+      textMode: "ai", text: "", goal: "Finish the importer", protected: false, ...patch,
+    }));
+    expect(ai({ agentMode: "any" }).protected).toBe(true);
+    // AI CLI만 겨누면, 그리고 고정된 글을 보내는 규칙이면 사용자가 고른 대로다.
+    expect(ai({ agentMode: "anyAi" }).protected).toBe(false);
+    expect(ai({ agentMode: "only", agents: ["codex"] }).protected).toBe(false);
+    expect(specFromForm(base({ agentMode: "any" })).protected).toBe(false);
+  });
+
   it("값·단위를 ms로, 문구·이름의 앞뒤 공백을 걷어 계약 모양으로 바꾼다", () => {
     const spec = specFromForm(
       base({ name: "  nudge ", idleValue: "2.5", idleUnit: "m", stopPhrase: "  ALL DONE ", maxFires: "20" }),

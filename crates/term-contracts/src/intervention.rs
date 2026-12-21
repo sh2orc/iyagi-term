@@ -89,6 +89,22 @@ pub mod limits {
     pub const DEDUP_ENTRIES: usize = 128;
 }
 
+const TITLE_UNSAFE: &str = "title must not contain control or bidirectional characters";
+const DETAIL_UNSAFE: &str = "detail must not contain control or bidirectional characters";
+const HINT_UNSAFE: &str = "session_hint must be one line without control characters";
+
+/// 알림 문구는 에이전트가 좌우할 수 있다: ESC·CR 등의 제어 문자와 양방향
+/// 제어 문자는 로그 줄을 위조하거나 알림을 위장할 수 있어 거절한다.
+/// `multiline`면 줄바꿈과 탭은 둔다 — CLI 알림 문구는 여러 줄일 수 있다.
+fn has_control_or_bidi(text: &str, multiline: bool) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{007f}'..='\u{009f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        ) || (c.is_control() && (!multiline || !matches!(c, '\n' | '\t')))
+    })
+}
+
 impl InterventionReport {
     /// 신뢰할 수 없는 입력 검증. 잘라내지 않고 통째로 거절한다.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -102,14 +118,23 @@ impl InterventionReport {
         if self.title.len() > TITLE_MAX {
             return Err("title exceeds 200 UTF-8 bytes");
         }
+        if has_control_or_bidi(&self.title, true) {
+            return Err(TITLE_UNSAFE);
+        }
         if let Some(detail) = &self.detail {
             if detail.len() > DETAIL_MAX {
                 return Err("detail exceeds 2000 UTF-8 bytes");
+            }
+            if has_control_or_bidi(detail, true) {
+                return Err(DETAIL_UNSAFE);
             }
         }
         if let Some(hint) = &self.session_hint {
             if hint.len() > SESSION_HINT_MAX {
                 return Err("session_hint exceeds 4096 chars");
+            }
+            if has_control_or_bidi(hint, false) {
+                return Err(HINT_UNSAFE);
             }
         }
         if let Some(kind) = &self.notification_type {
@@ -246,6 +271,44 @@ mod tests {
         assert!(r.validate().is_err());
         r = report();
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn control_and_bidi_characters_are_refused_in_notice_text() {
+        for bad in [
+            "a\u{1b}[31mb",
+            "a\u{0d}b",
+            "a\u{0}b",
+            "a\u{7f}b",
+            "a\u{85}b",
+            "a\u{202e}b",
+            "a\u{2066}b",
+        ] {
+            let mut r = report();
+            r.title = bad.into();
+            assert_eq!(r.validate(), Err(TITLE_UNSAFE), "title {bad:?}");
+            let mut r = report();
+            r.detail = Some(bad.into());
+            assert_eq!(r.validate(), Err(DETAIL_UNSAFE), "detail {bad:?}");
+            let mut r = report();
+            r.session_hint = Some(bad.into());
+            assert_eq!(r.validate(), Err(HINT_UNSAFE), "hint {bad:?}");
+        }
+        // 세션 단서는 한 줄이다.
+        for breakable in ["a\nb", "a\tb"] {
+            let mut r = report();
+            r.session_hint = Some(breakable.into());
+            assert_eq!(r.validate(), Err(HINT_UNSAFE), "hint {breakable:?}");
+        }
+    }
+
+    #[test]
+    fn line_breaks_stay_allowed_in_title_and_detail() {
+        // CLI 알림 문구는 여러 줄일 수 있다 — 거절하면 승인 알림이 사라진다.
+        let mut r = report();
+        r.title = "Claude needs your permission\nto use Bash".into();
+        r.detail = Some("cmd:\tls\nsecond line".into());
+        assert_eq!(r.validate(), Ok(()));
     }
 
     #[test]

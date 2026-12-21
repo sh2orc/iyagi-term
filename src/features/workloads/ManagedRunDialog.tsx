@@ -40,7 +40,7 @@ import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor, claudeProviderN
 import { formatLaunchError } from "./managedRunErrors";
 import { formatGiB } from "../monitor/format";
 import { usePreferences } from "../../store/preferences";
-import { autonomyEnabled, effectiveLaunchCommand } from "./autonomy";
+import { autonomyEnabled, effectiveLaunchCommand, sandboxPreference } from "./autonomy";
 import { AutonomyToggle } from "./AutonomyToggle";
 import { HostSelect } from "../hosts/HostSelect";
 import { placementSnapshot, type HostClientManager } from "../bridge/hostClients";
@@ -217,6 +217,13 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   }, [client, targetHost, capabilitiesAttempt]);
 
   const fullAutonomy = usePreferences((s) => profile ? autonomyEnabled(profile.descriptor.kind, s) : false);
+  // One object per change of its three switches (a selector must not return a fresh object).
+  const sandbox = usePreferences((s) => profile ? sandboxPreference(profile.descriptor.kind, s) : true);
+  const sandboxNetwork = usePreferences((s) => s.codexSandboxNetwork);
+  const autonomy = useMemo(
+    () => ({ enabled: fullAutonomy, sandbox, network: sandboxNetwork }),
+    [fullAutonomy, sandbox, sandboxNetwork],
+  );
   // Claude 프로필만 제공자 라우팅(Z.ai) 대상. 데몬 지원은 방금 조회한 capabilities가
   // 우선이고, 아직 없으면 snapshot 미러(workbenchStore)를 쓴다. 구 데몬이면
   // 실행 버튼을 잠근다 — 조용히 Anthropic으로 떨어지지 않는다.
@@ -242,7 +249,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const routingRefused = routing !== null && !routing.ok;
   const claudeProvider = routing?.ok ? routing.provider : null;
   const extraArgs = useMemo(() => parseArgvText(argvText), [argvText]);
-  const effective = profile ? effectiveLaunchCommand(profile, extraArgs, fullAutonomy) : null;
+  const effective = profile ? effectiveLaunchCommand(profile, extraArgs, autonomy) : null;
   const budget = effective ? validateArgvBudget(effective.argv) : null;
   const programCheck = profile ? validateProfileForLaunch(profile, platformFlag) : null;
   const defaultCwd = (targetHost === "local" ? profile?.cwd.trim() : "") || terminalCwd?.trim() || "";
@@ -256,11 +263,11 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       profile
         ? composeLaunchRequest(
             targetHost === "local" ? profile : { ...profile, cwd: "" },
-            { profileId: profile.id, cwd: launchCwd, extraArgv: extraArgs, fullAutonomy, claudeProvider, priority, policy: numericPolicy, cols: 80, rows: 24 },
+            { profileId: profile.id, cwd: launchCwd, extraArgv: extraArgs, fullAutonomy: autonomy, claudeProvider, priority, policy: numericPolicy, cols: 80, rows: 24 },
             { uuid: UUID, platform: platformFlag },
           )
         : null,
-    [profile, launchCwd, extraArgs, fullAutonomy, claudeProvider, priority, numericPolicy, platformFlag, targetHost],
+    [profile, launchCwd, extraArgs, autonomy, claudeProvider, priority, numericPolicy, platformFlag, targetHost],
   );
   const composeRef = useRef(compose);
   composeRef.current = compose;
@@ -405,7 +412,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   };
 
   const fixedPrefix = profile
-    ? effectiveLaunchCommand(profile, [], fullAutonomy).argv
+    ? effectiveLaunchCommand(profile, [], autonomy).argv
     : [];
 
   const launchForm = (

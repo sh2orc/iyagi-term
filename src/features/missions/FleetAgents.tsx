@@ -40,8 +40,8 @@ function rosterSelector() {
 const filters = ["all", "waiting", "working", "unread"] as const;
 export type AgentFilter = typeof filters[number];
 // Keep these filters across view switches without re-rendering the mission list on every keystroke.
-export function createAgentFilters() {
-  return createStore<{ filter: AgentFilter; query: string }>(() => ({ filter: "all", query: "" }));
+export function createAgentFilters(initial?: { filter: AgentFilter; query: string }) {
+  return createStore<{ filter: AgentFilter; query: string }>(() => initial ?? { filter: "all", query: "" });
 }
 const Symbols = memo(DeskSymbols);
 

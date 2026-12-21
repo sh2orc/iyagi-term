@@ -231,7 +231,16 @@ impl Paths {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for sub in ["config", "data", "runtime", "remote", "uploads"] {
+            for sub in [
+                "config",
+                "data",
+                "data/journals",
+                "runtime",
+                "remote",
+                "uploads",
+                "data/missions",
+                "data/missions/artifacts",
+            ] {
                 let meta = fs::metadata(root.join(sub))?;
                 let mut perms = meta.permissions();
                 perms.set_mode(0o700);
@@ -692,6 +701,40 @@ mod tests {
 
         paths.write_endpoint("  \n").expect("write");
         assert_eq!(paths.published_endpoint(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_tightens_the_journal_and_mission_directories_of_an_older_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("tempdir");
+        let directories = [
+            "config",
+            "data",
+            "data/journals",
+            "runtime",
+            "remote",
+            "uploads",
+            "data/missions",
+            "data/missions/artifacts",
+        ];
+        Paths::init(base.path()).expect("paths");
+        // An older build left the journal and mission directories to the umask.
+        for sub in directories {
+            std::fs::set_permissions(
+                base.path().join(sub),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        Paths::init(base.path()).expect("paths again");
+        for sub in directories {
+            let mode = std::fs::metadata(base.path().join(sub))
+                .expect("directory")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{sub}");
+        }
     }
 
     #[cfg(unix)]

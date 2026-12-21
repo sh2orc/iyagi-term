@@ -299,7 +299,10 @@ fn expired_diagnostic_upload_removes_only_the_unregistered_body() {
              BEGIN SELECT RAISE(ABORT, 'fixture publish outage'); END;",
         )
         .unwrap();
-    assert_eq!(save().unwrap_err().code, MissionErrorCode::StorageUnavailable);
+    assert_eq!(
+        save().unwrap_err().code,
+        MissionErrorCode::StorageUnavailable
+    );
     connection
         .execute_batch(
             "DROP TRIGGER fail_publish;
@@ -361,7 +364,10 @@ fn expired_diagnostic_upload_removes_only_the_unregistered_body() {
         .unwrap()
         .is_empty());
     assert!(rig.storage.mission_upload(id).unwrap().is_none());
-    assert!(rig.storage.mission_artifact_commit(id.clone(), late).is_err());
+    assert!(rig
+        .storage
+        .mission_artifact_commit(id.clone(), late)
+        .is_err());
     assert!(rig.storage.mission_artifact(id).unwrap().is_none());
     assert_eq!(
         artifacts.read_mission_body(&rig.id, &saved, 4096).unwrap(),
@@ -433,7 +439,10 @@ fn unsent_failure_releases_workspace_even_when_diagnostic_storage_fails() {
     actor.tick().unwrap();
     let recovered = rig.snapshot();
     assert_eq!(recovered.mission.open_decision_count, 1);
-    assert_eq!(recovered.decisions.iter().filter(|d| is_failure(d)).count(), 1);
+    assert_eq!(
+        recovered.decisions.iter().filter(|d| is_failure(d)).count(),
+        1
+    );
     assert_eq!(decision(&rig).requesting_run_id.as_ref(), Some(&run.id));
     let question = ArtifactStore::new(rig.storage.clone(), root)
         .read_mission_body(&rig.id, &decision(&rig).question_ref, 4096)
@@ -526,7 +535,10 @@ fn unresolvable_workspace_links_block_planning_and_model_retry_until_moved() {
                 std::os::unix::fs::symlink(target, path).unwrap();
             },
             |path| {
-                assert_eq!(std::fs::read_link(path).unwrap(), std::path::Path::new(target));
+                assert_eq!(
+                    std::fs::read_link(path).unwrap(),
+                    std::path::Path::new(target)
+                );
                 assert_eq!(
                     std::fs::read(path.with_file_name("regular-file")).unwrap(),
                     b"keep"
@@ -546,7 +558,9 @@ fn check_planning_workspace_collision(
     std::fs::create_dir_all(&directory).unwrap();
     let collision = directory.join("workspaces");
     create(&collision);
-    let mut actor = rig.actor(Arc::new(|_| panic!("workspace failure must precede launch")));
+    let mut actor = rig.actor(Arc::new(|_| {
+        panic!("workspace failure must precede launch")
+    }));
     rig.tick_until(&mut actor, |s| {
         s.runs.iter().any(|run| run.state == RunState::Failed)
     });
@@ -591,7 +605,11 @@ fn check_collision_retries(
             answer(&rig, &choice, "retry_failed_task"),
         ),
     ] {
-        let err = rig.service.handle(&rig.conn, method, &params).err().unwrap();
+        let err = rig
+            .service
+            .handle(&rig.conn, method, &params)
+            .err()
+            .unwrap();
         assert_eq!(err.code, MissionErrorCode::InvalidState);
         assert_eq!(err.details.reason_code.as_deref(), Some(reason));
     }
@@ -985,12 +1003,16 @@ fn implementation_retry_checks_for_new_workspace_collision_after_auth_failure() 
     actor.shutdown();
     let before = rig.snapshot();
     let task = before.tasks.iter().find(|t| t.id == independent).unwrap();
-    assert!(before.runs.iter().any(|r| r.task_id == independent
-        && r.failure_code == Some(MissionErrorCode::AuthRequired)));
+    assert!(before.runs.iter().any(
+        |r| r.task_id == independent && r.failure_code == Some(MissionErrorCode::AuthRequired)
+    ));
     let directory = rig.dir.path().join("missions").join(rig.id.as_str());
     let binding = &before.mission.policy.allowed_binding_ids[0];
     for (collision, reason) in [
-        (directory.join("workspaces"), "workspace_directory_collision"),
+        (
+            directory.join("workspaces"),
+            "workspace_directory_collision",
+        ),
         (
             rig.repo.path().join(".git/worktrees"),
             "git_worktrees_directory_collision",
@@ -1031,7 +1053,9 @@ fn implementation_workspace_collision_blocks_retry_until_the_file_is_moved() {
         std::fs::rename(&collision, directory.join("saved-workspaces")).unwrap();
     }
     std::fs::write(&collision, b"keep").unwrap();
-    let mut actor = rig.actor(Arc::new(|_| panic!("workspace failure must precede launch")));
+    let mut actor = rig.actor(Arc::new(|_| {
+        panic!("workspace failure must precede launch")
+    }));
     rig.tick_until(&mut actor, |s| {
         s.tasks
             .iter()

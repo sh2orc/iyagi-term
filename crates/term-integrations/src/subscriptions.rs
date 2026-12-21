@@ -705,6 +705,7 @@ fn zai_client() -> Option<reqwest::Client> {
         return Some(client.clone());
     }
     let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(8))
         .build()
         .ok()?;

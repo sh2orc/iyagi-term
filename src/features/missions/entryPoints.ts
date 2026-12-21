@@ -9,12 +9,14 @@
 import { t } from "../../i18n";
 import { flashToast, useWorkbenchStore, type ModalState, type TabState, type WorkbenchState } from "../../store/workbenchStore";
 import type { MissionListFilter, MissionSort } from "./MissionList";
+import type { AgentFilter } from "./FleetAgents";
 import type { BatchPickerReturn, BatchPosition } from "./MissionBatch";
 import type { DashboardPosition } from "./MissionDashboard";
 import type { FleetChatPosition, NoteVisit } from "./fleetInbox";
 import type { MissionMapView } from "./MissionMap";
 import { missionEntryState, PRODUCTION_BUILD, type MissionEntryState } from "./capability";
 import { focusedRepositoryHint, openMissionCreate } from "./entry";
+import { freshMissionDraftId } from "./createDraft";
 import { officeDetailTab, useMissionUiStore } from "./uiStore";
 
 export { missionEntryState, type MissionEntryState } from "./capability";
@@ -33,6 +35,9 @@ export function openMissionList(): void {
 // 검색어는 방문 기록에 쓰지 않고 상세 탭과 복귀한 대화상자의 수명 동안만 보관한다.
 type ListReturn = {
   query: string; filter: MissionListFilter; source: string | null;
+  agentsOpen?: boolean;
+  agentFilters?: { filter: AgentFilter; query: string };
+  savedTeam?: { id: string; label: string; clientVersion: number };
   fleetPage?: number; sort?: MissionSort; scrollTop?: number; focusMissionId?: string; inspectedId?: string;
   batchOriginId?: string;
   batchPosition?: BatchPosition;
@@ -41,6 +46,48 @@ type ListReturn = {
   fleetView?: { view: MissionMapView; manage: boolean; moreFilters: boolean; pinnedOnly: boolean };
 };
 const listReturns = new WeakMap<TabState | ModalState, ListReturn>();
+
+type CreateRequest = NonNullable<WorkbenchState["missionCreate"]>;
+
+// Keep navigation state in memory when the composer replaces the fleet modal.
+export function openMissionFromFleet(scope: Omit<ListReturn, "source">, options: {
+  teamFirst?: true; groupId?: string; path?: string | null;
+  fresh?: boolean; draftId?: number; templateId?: string;
+  goal?: string | null; sameGoalOf?: string | null; followUpOf?: string | null;
+} = {}) {
+  const store = useWorkbenchStore.getState();
+  const path = options.path === undefined ? focusedRepositoryHint(store) : options.path;
+  const draftId = options.fresh ? freshMissionDraftId(path ?? "") : options.draftId;
+  const request: CreateRequest = options.teamFirst && store.missionCreate
+    ? { ...store.missionCreate, teamFirst: true }
+    : {
+      kind: "mission-create", repositoryPath: path,
+      ...(draftId !== undefined && { draftId }),
+      ...(options.templateId && { templateId: options.templateId, selectTemplate: true as const }),
+      ...(options.goal && { goal: options.goal }),
+      ...(options.sameGoalOf && { sameGoalOf: options.sameGoalOf }),
+      ...(options.followUpOf && { followUpOf: options.followUpOf }),
+      ...(options.teamFirst && { teamFirst: true as const }),
+      ...(options.groupId !== undefined && { groupId: options.groupId }),
+    };
+  listReturns.set(request, { ...scope, source: store.activeTabId });
+  store.openModal(request);
+}
+
+export function returnToMissionFleet(request: CreateRequest, savedTeam?: ListReturn["savedTeam"]) {
+  const store = useWorkbenchStore.getState();
+  const origin = listReturns.get(request);
+  if (store.missionCreate !== request) return;
+  store.closeMissionCreate();
+  if (!origin || origin.source !== store.activeTabId || store.modal || store.page !== "terminal") return;
+  const modal = { kind: "mission-list" } as const;
+  listReturns.set(modal, savedTeam ? { ...origin, savedTeam } : origin);
+  store.openModal(modal);
+}
+
+export function missionFleetOrigin(request: CreateRequest) {
+  return listReturns.get(request);
+}
 
 // A prior tab's search or fleet view can hide the mission that just left settings.
 export function openMissionRecoveryList(archivedId?: string): void {
@@ -199,7 +246,7 @@ export function restoreMissionList(previous: WorkbenchState, position: number): 
  * 비활성이면 사유를 잠깐 알린다. 숨김 상태(프로덕션 + 프로토콜 없음)에서는 아무것도 하지 않는다.
  * 대화상자를 열었으면 true.
  */
-export function requestNewMission(production: boolean = PRODUCTION_BUILD, templateId?: string): boolean {
+export function requestNewMission(production: boolean = PRODUCTION_BUILD, templateId?: string, intent: "suggest" | "select" = "suggest"): boolean {
   const store = useWorkbenchStore.getState();
   const entry = missionEntryState(store.missionProtocol, production);
   if (entry.hidden) return false;
@@ -207,6 +254,16 @@ export function requestNewMission(production: boolean = PRODUCTION_BUILD, templa
     if (entry.reasonKey) flashToast(t(entry.reasonKey));
     return false;
   }
-  openMissionCreate(focusedRepositoryHint(store), { templateId });
+  if (intent === "select" && templateId && store.missionCreate) {
+    // 설정으로 이동하기 전의 저장소와 후속 작업을 유지한다. 그룹은 작성 중에 바뀌었을 수 있다.
+    const request: CreateRequest = {
+      ...store.missionCreate, teamFirst: undefined, groupId: undefined, templateId, selectTemplate: true,
+    };
+    const origin = listReturns.get(store.missionCreate);
+    if (origin) listReturns.set(request, origin);
+    store.openModal(request);
+  } else {
+    openMissionCreate(focusedRepositoryHint(store), { templateId, selectTemplate: intent === "select" });
+  }
   return true;
 }

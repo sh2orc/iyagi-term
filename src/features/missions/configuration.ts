@@ -79,6 +79,18 @@ export function missionRoleBindings<T extends { role: Role }>(bindings: readonly
   return requireReview ? [...bindings] : bindings.filter((binding) => binding.role !== "reviewer");
 }
 
+/** Keep the same name visible in the empty field and in the save request. */
+export function suggestedTeamName(models: string[], teams: readonly TeamTemplate[]): string {
+  const labels = [...new Set(models.filter(Boolean))];
+  if (!labels.length) return "";
+  const base = labels.join(" + ");
+  const used = new Set(teams.map(team => team.label));
+  if (!used.has(base)) return base;
+  let index = 2;
+  while (used.has(base + " (" + index + ")")) index++;
+  return base + " (" + index + ")";
+}
+
 /** 이 앱이 만드는 모든 연결의 자원 정책 — 설정 화면은 이 값을 보여 주거나 고치지 않는다. */
 export function defaultResourcePolicy(): Binding["resource_policy"] {
   return { reservation_bytes: "2147483648", cpu_slots: 1, enforcement: "observe", memory_max_bytes: null, cpu_max_cores: null, pids_max: null };

@@ -198,6 +198,12 @@ enum Command {
     /// Capture Claude Code subscription rate-limit fields for iyagi's
     /// local usage display, then preserve the user's original status line.
     ClaudeUsage,
+    /// Coordinate with the other agent terminals of this repository: list
+    /// them, send a note, or read the notes waiting for this terminal.
+    Swarm {
+        #[command(subcommand)]
+        command: iyagi_termd_lib::swarm::SwarmCommand,
+    },
     /// Provision or inspect orchestration provider connections locally.
     Connection {
         #[command(subcommand)]
@@ -279,6 +285,22 @@ enum ServiceCommand {
 /// 개발 함정).
 fn cli_version() -> &'static str {
     Box::leak(iyagi_termd_lib::ipc::build_version().into_boxed_str())
+}
+
+/// `hook`과 `swarm`은 터미널 안에서 돈다. `--data-dir`가 없으면 그 터미널을 띄운 데몬의
+/// 디렉터리(`IYAGI_DATA_DIR` — 데몬이 PTY에 넣는다)를 쓴다: CLI 설정에 등록된 hook 명령에는
+/// `--data-dir`가 없어서, 기본 위치가 아닌 데몬(개발용 격리 데몬)의 터미널에서 돈 hook이
+/// 설치된 앱의 데몬으로 새던 것을 막는다.
+fn terminal_data_dir(
+    explicit: &Option<std::path::PathBuf>,
+    resolved: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if explicit.is_some() {
+        return resolved;
+    }
+    std::env::var_os("IYAGI_DATA_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or(resolved, std::path::PathBuf::from)
 }
 
 fn run_remote(data_dir: &std::path::Path, command: RemoteCommand) -> i32 {
@@ -473,6 +495,16 @@ fn init_logging(
         let logs_dir = data_dir.join("logs");
         let appender = std::fs::create_dir_all(&logs_dir)
             .map_err(|error| error.to_string())
+            .map(|()| {
+                // The daemon's own folder: for its owner only where the file system allows it.
+                #[cfg(unix)]
+                if let Ok(meta) = std::fs::metadata(&logs_dir) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o700);
+                    let _ = std::fs::set_permissions(&logs_dir, perms);
+                }
+            })
             .and_then(|()| daily_log_appender(&logs_dir).map_err(|error| error.to_string()));
         match appender {
             Ok(appender) => {
@@ -869,7 +901,9 @@ fn main() {
                     }
                 }
             }
-            Command::Hook { agent } => iyagi_termd_lib::hook::run(&data_dir, &agent),
+            Command::Hook { agent } => {
+                iyagi_termd_lib::hook::run(&terminal_data_dir(&cli.data_dir, data_dir), &agent)
+            }
             Command::Remote { command } => run_remote(&data_dir, command),
             Command::Integrations { command } => run_integrations(command),
             Command::Service { command } => run_service(command),
@@ -877,6 +911,10 @@ fn main() {
             Command::Connection { command } => {
                 iyagi_termd_lib::connections::run_cli(&data_dir, command)
             }
+            Command::Swarm { command } => iyagi_termd_lib::swarm::run_cli(
+                &terminal_data_dir(&cli.data_dir, data_dir),
+                command,
+            ),
             // On unix this replaces the process on success and never returns.
             Command::ClaudeExec {
                 provider,

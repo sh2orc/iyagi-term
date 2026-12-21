@@ -9,6 +9,9 @@
 //! 모양(번호 선택지·y/n 괄호·"다시 묻지 않기")이 아니면 잡지 않는다 — 에이전트가
 //! 대화로 "진행할까요?"라고 물을 때 `continue`를 보내는 것이 이 기능의 쓰임새다.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 /// 승인·선택 메뉴에만 나오는 문구(소문자, 곧은 따옴표로 정규화한 화면과 비교).
 const MENU_PHRASES: &[&str] = &[
     // Claude Code·Codex·Gemini 승인 메뉴의 선택지.
@@ -170,6 +173,15 @@ pub(crate) fn approval_answer(screen: &str) -> Option<&'static str> {
     }
     // 허용/거부·승인/거절이 함께 보이는 메뉴 — 기본 선택을 Enter로 받아들인다.
     Some("")
+}
+
+/// `approval_answer`이 답할 메뉴의 지문. 답한 뒤에도 같은 지문이 보이면 그 답은 효과가
+/// 없었다는 뜻이다(`super::approval`). 메뉴가 아니면 `None`.
+pub(crate) fn approval_menu(screen: &str) -> Option<u64> {
+    approval_answer(screen)?;
+    let mut hasher = DefaultHasher::new();
+    normalize(answer_region(screen)).hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// 소문자(ASCII) + 둥근 따옴표를 곧은 따옴표로.

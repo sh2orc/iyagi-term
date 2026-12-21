@@ -13,6 +13,7 @@
 //! * `shell_profiles` — zsh `ccd`/`ccg` 프로필 설치(동의 기반).
 //! * `powershell_profiles` — PowerShell 7·Windows PowerShell `ccd`/`ccg` 설치.
 //! * `hooks_json` — CLI hooks settings.json 편집(claude/codex 공용).
+//! * `tool_policy` — Claude `PreToolUse` hook의 거절 규칙(자격 증명 저장소·기기 장악).
 //!
 //! 이 crate에 tauri/React/Ratatui 타입이 들어가지 않는다. bridge는 얇은
 //! re-export로 기존 경로를 유지한다.
@@ -28,3 +29,4 @@ pub mod powershell_profiles;
 pub mod shell_profiles;
 pub mod subscriptions;
 pub mod system;
+pub mod tool_policy;

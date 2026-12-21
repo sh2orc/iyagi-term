@@ -174,7 +174,10 @@ fn repository_inspection_and_draft_ignore_inherited_git_paths() {
     let inspection_error = client
         .request("repository.inspect", json!({"path":subdirectory}))
         .unwrap_err();
-    assert_eq!(inspection_error["details"]["reason_code"], "repository_changed");
+    assert_eq!(
+        inspection_error["details"]["reason_code"],
+        "repository_changed"
+    );
     let changed = client
         .request(
             "mission.control",

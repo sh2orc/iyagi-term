@@ -227,20 +227,24 @@ fn changed_effort_requires_confirmation_before_waiting_for_an_account_reset() {
     limited_run(&rig, 10_000);
     let id = rig.seed(MissionState::Running, 1, 64);
     let conn = ConnectionId::generate();
-    let assign = || {
-        let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
-        rig.service
+    let assign =
+        || {
+            let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
+            rig.service
             .handle(&conn, "mission.task.control", &json!({
                 "request_id": Id::generate(), "mission_id": id,
                 "expected_revision": snapshot.mission.revision, "task_id": snapshot.tasks[0].id,
                 "action": "reassign", "binding_id": rig.binding.id,
             }))
             .unwrap();
-    };
+        };
     assign();
     assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
     let held = workflow::load_entities(&rig.storage, &id).unwrap();
-    assert_eq!(held.tasks[0].blocked_code.as_deref(), Some("provider_rate_limited"));
+    assert_eq!(
+        held.tasks[0].blocked_code.as_deref(),
+        Some("provider_rate_limited")
+    );
     let mut document = rig.storage.mission_bindings().unwrap().remove(0);
     document["effort"] = json!("high");
     rig.storage
@@ -255,7 +259,10 @@ fn changed_effort_requires_confirmation_before_waiting_for_an_account_reset() {
         .unwrap();
     assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
     let changed = workflow::load_entities(&rig.storage, &id).unwrap();
-    assert_eq!(changed.tasks[0].blocked_code.as_deref(), Some("binding_changed"));
+    assert_eq!(
+        changed.tasks[0].blocked_code.as_deref(),
+        Some("binding_changed")
+    );
     assert!(changed.tasks[0].dispatch_after_unix_ms.is_none());
     assert_eq!(changed.tasks[0].attempt_count, 0);
     assert!(changed.runs.is_empty());
@@ -263,8 +270,14 @@ fn changed_effort_requires_confirmation_before_waiting_for_an_account_reset() {
     assign();
     assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
     let waiting = workflow::load_entities(&rig.storage, &id).unwrap();
-    assert_eq!(waiting.tasks[0].blocked_code.as_deref(), Some("provider_rate_limited"));
-    assert_eq!(waiting.tasks[0].dispatch_after_unix_ms, held.tasks[0].dispatch_after_unix_ms);
+    assert_eq!(
+        waiting.tasks[0].blocked_code.as_deref(),
+        Some("provider_rate_limited")
+    );
+    assert_eq!(
+        waiting.tasks[0].dispatch_after_unix_ms,
+        held.tasks[0].dispatch_after_unix_ms
+    );
 }
 
 #[test]

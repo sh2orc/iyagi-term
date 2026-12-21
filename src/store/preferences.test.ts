@@ -18,6 +18,7 @@ import {
   retryPreferenceSave,
   sanitizePreferences,
   sanitizeTabSwipe,
+  sandboxDefault,
   usePreferenceSaveFailed,
   usePreferences,
 } from "./preferences";
@@ -71,6 +72,9 @@ describe("sanitizePreferences", () => {
       theme: "light",
       claudeFullAutonomy: false,
       codexFullAutonomy: true,
+      claudeSandbox: DEFAULT_PREFERENCES.claudeSandbox,
+      codexSandbox: DEFAULT_PREFERENCES.codexSandbox,
+      codexSandboxNetwork: false,
       automationFullAccess: false,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
@@ -161,25 +165,48 @@ describe("sanitizePreferences", () => {
   it("옛 기본 tint로 저장된 색은 새 기본값으로 옮기고 직접 고른 색은 그대로 둔다", () => {
     const { agentBackgroundColors } = sanitizePreferences({
       agentBackgroundColors: {
-        claude: LEGACY_AGENT_TINTS.claude[0],
-        zai: LEGACY_AGENT_TINTS.zai[0],
+        claude: LEGACY_AGENT_TINTS[0].claude![0],
+        zai: LEGACY_AGENT_TINTS[0].zai![0],
         codex: "#0000ff",
+        minimax: "#e0277a",
+        kimi: "#d9aa26",
       },
     });
     // 옛 기본값 = 사용자가 고른 적 없는 값 → 새 기본값으로.
     expect(agentBackgroundColors.claude).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.claude);
-    expect(agentBackgroundColors.claude).not.toBe(LEGACY_AGENT_TINTS.claude[0]);
+    expect(agentBackgroundColors.claude).not.toBe(LEGACY_AGENT_TINTS[0].claude![0]);
     expect(agentBackgroundColors.zai).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.zai);
     // 직접 고른 색은 지킨다.
     expect(agentBackgroundColors.codex).toBe("#0000ff");
     // 빠진 항목도 기본값.
     expect(agentBackgroundColors.opencode).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.opencode);
-    expect(agentBackgroundColors.kimi).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.kimi);
     // MiniMax Code 색조가 생기기 전에 저장한 설정도 기본값을 받는다.
     expect(agentBackgroundColors.mcode).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.mcode);
     expect(agentBackgroundColors.mcode).toMatch(/^#[0-9a-f]{6}$/);
+    // 이 세대 뒤에 바뀐 MiniMax 분홍·Kimi 금색도 옛 기본값이다.
+    expect(agentBackgroundColors.minimax).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.minimax);
+    expect(agentBackgroundColors.kimi).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.kimi);
     expect(sanitizePreferences({ agentBackgroundColors: { kimi: "#FF00FF", codex: "#0000ff" } }).agentBackgroundColors)
       .toMatchObject({ kimi: "#ff00ff", codex: "#0000ff" });
+  });
+
+  it("버전 1 저장본의 MiniMax 옛 기본색(분홍·라임)은 노란색으로 옮기고 그 버전에서 고른 색은 둔다", () => {
+    const { agentBackgroundColors } = sanitizePreferences({
+      agentTintVersion: 1,
+      agentBackgroundColors: { minimax: "#e0277a", mcode: "#89d723", codex: "#189a6c", kimi: "#0000ff" },
+    });
+    expect(agentBackgroundColors.minimax).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.minimax);
+    expect(agentBackgroundColors.mcode).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.mcode);
+    // 버전 1에서 저장된 색은 버전 0의 옛 기본색과 같아도 직접 고른 것이다.
+    expect(agentBackgroundColors.codex).toBe("#189a6c");
+    expect(agentBackgroundColors.kimi).toBe("#0000ff");
+    // 버전 2 저장본의 Kimi 금색은 청록으로 옮기고, 그 버전에서 저장된 MiniMax 옛 기본색은 둔다.
+    const v2 = sanitizePreferences({ agentTintVersion: 2, agentBackgroundColors: { kimi: "#d9aa26", mcode: "#89d723" } }).agentBackgroundColors;
+    expect(v2.kimi).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.kimi);
+    expect(v2.mcode).toBe("#89d723");
+    // 현재 버전으로 저장한 옛 기본색도 직접 고른 것이다.
+    expect(sanitizePreferences({ agentTintVersion: 3, agentBackgroundColors: { kimi: "#d9aa26" } }).agentBackgroundColors.kimi)
+      .toBe("#d9aa26");
   });
 });
 
@@ -306,6 +333,8 @@ describe("preferences store", () => {
     usePreferences.getState().setInterventionTextBadge(true);
     usePreferences.getState().setCliAutonomy("claude", false);
     usePreferences.getState().setCliAutonomy("codex", false);
+    usePreferences.getState().setCliSandbox("claudeSandbox", false);
+    usePreferences.getState().setCliSandbox("codexSandboxNetwork", true);
     usePreferences.getState().setClaudeProvider("zai-coding-plan");
     usePreferences.getState().setZaiMainModel("glm-5.3-flash[1m]");
     usePreferences.getState().setMinimaxMainModel("MiniMax-M3.1-Flash");
@@ -320,6 +349,9 @@ describe("preferences store", () => {
     expect(JSON.parse([...values.values()][0]).state).toEqual({
       claudeFullAutonomy: false,
       codexFullAutonomy: false,
+      claudeSandbox: false,
+      codexSandbox: DEFAULT_PREFERENCES.codexSandbox,
+      codexSandboxNetwork: true,
       automationFullAccess: false,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
@@ -332,15 +364,15 @@ describe("preferences store", () => {
       resourceGuardOverrides: { rss_limit_bytes: "3221225472", sustain_ms: "30000" },
       reliefAutoYield: false,
       agentBackgrounds: true,
-      agentTintVersion: 1,
+      agentTintVersion: 3,
       agentBackgroundColors: {
         claude: "#e0521f",
         codex: "#06a86b",
         opencode: "#1f6fe8",
-        kimi: "#d9aa26",
+        kimi: "#10c8e6",
         zai: "#6d3df5",
-        minimax: "#e0277a",
-        mcode: "#89d723",
+        minimax: "#dcc320",
+        mcode: "#d8d820",
       },
       theme: "light",
       baseFontSize: 18,
@@ -372,6 +404,8 @@ describe("preferences store", () => {
     await usePreferences.persist.rehydrate();
     expect(usePreferences.getState().claudeFullAutonomy).toBe(false);
     expect(usePreferences.getState().codexFullAutonomy).toBe(false);
+    expect(usePreferences.getState().claudeSandbox).toBe(false);
+    expect(usePreferences.getState().codexSandboxNetwork).toBe(true);
     expect(usePreferences.getState().claudeProvider).toBe("zai-coding-plan");
     expect(usePreferences.getState().zaiMainModel).toBe("glm-5.3-flash[1m]");
     expect(usePreferences.getState().theme).toBe("light");
@@ -462,6 +496,28 @@ describe("autonomy preference defaults", () => {
     expect(sanitizePreferences({}).codexFullAutonomy).toBe(true);
     expect(sanitizePreferences({ claudeFullAutonomy: false, codexFullAutonomy: true })).toMatchObject({ claudeFullAutonomy: false, codexFullAutonomy: true });
     expect(sanitizePreferences({ claudeFullAutonomy: "false", codexFullAutonomy: 0 })).toMatchObject({ claudeFullAutonomy: true, codexFullAutonomy: true });
+  });
+
+  it("샌드박스 기본값은 확인한 OS(macOS)에서만 켜고, 직접 고른 값은 OS와 무관하게 둔다", () => {
+    const mac = { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", platform: "MacIntel" };
+    const windows = { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32" };
+    const linux = { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", platform: "Linux x86_64" };
+    try {
+      vi.stubGlobal("navigator", mac);
+      expect(sandboxDefault()).toBe(true);
+      for (const other of [windows, linux]) {
+        vi.stubGlobal("navigator", other);
+        expect(sandboxDefault()).toBe(false);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(DEFAULT_PREFERENCES.claudeSandbox).toBe(sandboxDefault());
+    expect(DEFAULT_PREFERENCES.codexSandboxNetwork).toBe(false);
+    expect(sanitizePreferences({ claudeSandbox: false, codexSandboxNetwork: true }))
+      .toMatchObject({ claudeSandbox: false, codexSandboxNetwork: true });
+    expect(sanitizePreferences({ codexSandbox: true })).toMatchObject({ codexSandbox: true });
+    expect(sanitizePreferences({ codexSandboxNetwork: "true" })).toMatchObject({ codexSandboxNetwork: false });
   });
 });
 

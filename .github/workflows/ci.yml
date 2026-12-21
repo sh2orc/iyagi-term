@@ -66,6 +66,21 @@ concurrency:
 # Jobs with an `if:` run on pushes to the default branch or tags only;
 # pull_request events never match.
 jobs:
+  # ---------- Format gate (every ref) ----------
+  # A job of its own on purpose. As the first step of the check jobs, one
+  # unformatted file switched clippy and every Rust test off for that push
+  # (releases 0.1.44 to 0.1.48 had no Rust verification in CI). The check
+  # jobs below now build, lint and test whatever the formatting state is.
+  fmt-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # Same pin as macos-check and windows-check: rustfmt's output differs
+      # between versions, and this tree is kept formatted against 1.98.0.
+      - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --no-self-update && rustup default 1.98.0
+      - run: cargo fmt --all --check
+
   # ---------- Linux (containerized; every ref) ----------
   linux-check:
     runs-on: ubuntu-latest
@@ -75,9 +90,9 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/.cargo
     steps:
       - uses: actions/checkout@v5
-      # The rust:1.91 image ships only the default components — the fmt/clippy
-      # gates below need both added before they can run at all.
-      - run: rustup component add rustfmt clippy
+      # The rust:1.91 image ships only the default components — the clippy
+      # gate below needs it added before it can run at all.
+      - run: rustup component add clippy
       # The workspace includes src-tauri: its gtk/webkit2gtk -sys build scripts
       # need the GTK dev packages (pkg-config) even for `cargo check`.
       - name: Install host deps
@@ -93,8 +108,6 @@ jobs:
           path: |
             .cargo/registry/
             target/
-      # fmt runs no build scripts — keep the fast gate first.
-      - run: cargo fmt --all --check
       # iyagi-app is in --workspace, and its Tauri build script requires the
       # triple-suffixed sidecar resource to exist for clippy/test. The debug
       # daemon is enough here (bundle-linux stages the release one via npm);
@@ -315,7 +328,7 @@ jobs:
       - name: Pin Rust 1.98.0
         run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
       # Same per-ref cache as linux-check: without it every push and PR rebuilt
-      # the whole workspace from zero (fmt, clippy and about 130 test binaries).
+      # the whole workspace from zero (clippy and about 130 test binaries).
       - uses: actions/cache@v4
         with:
           # Per-ref key — no cross-branch target/ or registry sharing (note 4).
@@ -323,7 +336,6 @@ jobs:
           path: |
             ~/.cargo/registry/
             target/
-      - run: cargo fmt --all --check
       # Same sidecar requirement as linux-check (Tauri build script checks the
       # resource path during clippy/test of the workspace). Separate steps so
       # a failed build stops here instead of surfacing as a missing file.
@@ -383,7 +395,6 @@ jobs:
           path: |
             ~/.cargo/registry/
             target/
-      - run: cargo fmt --all --check
       # Same sidecar requirement as linux-check (Tauri build script checks the
       # resource path during clippy/test of the workspace).
       - run: cargo build -p iyagi-termd --locked

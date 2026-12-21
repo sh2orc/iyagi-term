@@ -7,7 +7,7 @@
  */
 
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
-import { autonomyArgv } from "../workloads/autonomy";
+import { autonomyArgv, type AutonomySetting } from "../workloads/autonomy";
 import { t } from "../../i18n";
 import { normalizeHostId } from "../bridge/hostKeys";
 
@@ -141,7 +141,7 @@ export function paneResumeCommand(pane: {
 export function resumeArgv(
   agent: ResumableAgent,
   sessionId: string,
-  autonomy: boolean,
+  autonomy: boolean | AutonomySetting,
 ): string[] | null {
   if (!isSafeSessionId(sessionId)) return null;
   if (agent === "codex") return ["resume", sessionId, ...autonomyArgv("codex", [], autonomy)];

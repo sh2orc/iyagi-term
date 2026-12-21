@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type Ref, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Mission } from "../../generated/Mission";
+import type { Decision } from "../../generated/Decision";
 import { useI18n } from "../../i18n";
 import { missionTitleIds, phaseLabelKey, primaryCliNames, repeatedMissionTitles, roleLabel } from "./labels";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
@@ -10,6 +11,7 @@ import { MissionMap, missionMapLayout, type MissionMapView } from "./MissionMap"
 import { useMapSelection } from "./useMapSelection";
 import { GroupSelection, type GroupBoardDraft, type GroupSelectionDraft } from "./MissionGroups";
 import { FleetBatchButton } from "./FleetBatchButton";
+import { FleetReplyShortcuts } from "./FleetDecisionReview";
 import { FleetOutputToggle } from "./FleetOutputToggle";
 import { FleetTargetPreview } from "./FleetTargetPreview";
 import type { MissionGroup } from "./groupStorage";
@@ -24,6 +26,7 @@ import "./missionDashboard.css";
 type Bindings = ReadonlyMap<string, string> | null;
 interface Props {
   detailId: string;
+  continuation?: JSX.Element;
   inspectorOnly?: boolean;
   saveViewDraft: Ref<() => void>;
   initialDraft?: DashboardDraft;
@@ -129,6 +132,7 @@ export type DashboardDraft = {
 
 export type DashboardReader = {
   checkList(items: readonly Mission[]): void;
+  rememberInspector(): void;
   position(): DashboardPosition | undefined;
   draft(): DashboardDraft;
 };
@@ -539,7 +543,7 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
 export const MissionDashboard = memo(function MissionDashboard({
   missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onRepair, onModelChoice, onOffice, onCreate, filtered, refreshKey, groups, groupNames,
   pins, onPinsChange, targetsCurrent, disabled, getControlTargets, onControl, onControlChanged, view, onViewChange, detailId, inspectorOnly, saveViewDraft, cancelCardStep,
-  onSelectionModeChange, initialDraft, readDashboard, pendingInspectionId,
+  onSelectionModeChange, initialDraft, readDashboard, pendingInspectionId, continuation,
 }: Props) {
   const { t } = useI18n();
   const showOutput = useMissionUiStore(state => state.showFleetOutput);
@@ -551,7 +555,6 @@ export const MissionDashboard = memo(function MissionDashboard({
   const [pinChanged, setPinChanged] = useState(false);
   const [destinationChanged, setDestinationChanged] = useState(false);
   const focusedNavigation = useRef<HTMLDivElement | null>(null);
-  const inspect = useCallback((m: Mission) => onSelect(m.id), [onSelect]);
   const selectedId = selected?.id;
   const pinned = selectedId !== undefined && pins.has(selectedId);
   // 상세 버튼은 초점을 유지하므로 누른 사이 대상이나 고정 상태가 바뀌면 반대 동작을 실행하지 않는다.
@@ -571,12 +574,42 @@ export const MissionDashboard = memo(function MissionDashboard({
   const readSpaces = useRef<SpacesReader>(null);
   const [spacesDraft, setSpacesDraft] = useState(initialDraft?.spaces);
   const readInspector = useRef<FleetInspectorReader>(null);
-  const [resume, setResume] = useState(initialDraft?.inspector);
+  const [resume, setResume] = useState<(FleetInspectorPosition & { focusRequest?: boolean; reply?: Decision }) | undefined>(initialDraft?.inspector);
+  // 같은 관제에서 작업을 오갈 때만 위치를 보관한다. 실행·메모 본문이나 구독은 보관하지 않는다.
+  const positions = useRef(new Map<string, FleetInspectorPosition>());
+  useLayoutEffect(() => { positions.current.clear(); }, [refreshKey]);
   useLayoutEffect(() => {
-    // 첫 상세가 열린 뒤나 사용자가 복귀를 취소한 뒤에는 수동 탐색에 적용하지 않는다.
+    if (positions.current.size) {
+      const visible = new Set(missions.map(m => m.id));
+      for (const id of positions.current.keys()) if (!visible.has(id)) positions.current.delete(id);
+    }
+  }, [missions]);
+  const rememberInspector = useCallback(() => {
+    const previous = readInspector.current?.();
+    if (!selectedId) return;
+    const cache = positions.current;
+    cache.delete(selectedId);
+    if (previous?.missionId === selectedId) {
+      cache.set(selectedId, previous);
+      if (cache.size > 12) cache.delete(cache.keys().next().value!);
+    }
+  }, [selectedId]);
+  const inspect = useCallback((m: Mission, request?: "first" | Decision) => {
+    if (m.id !== selectedId) {
+      const saved = positions.current.get(m.id);
+      positions.current.delete(m.id);
+      rememberInspector();
+      setResume(request ? { ...saved, missionId: m.id,
+        ...(request === "first" ? { focusRequest: true } : { reply: request }) } : saved);
+    }
+    onSelect(m.id);
+  }, [selectedId, onSelect, rememberInspector]);
+  useLayoutEffect(() => {
+    // 상세가 마운트될 때 한 번만 전달하고 이후의 수동 탐색과 분리한다.
     if (resume && (selectedId || resume.missionId !== pendingInspectionId)) setResume(undefined);
   }, [resume, selectedId, pendingInspectionId]);
   useImperativeHandle(readDashboard, () => ({
+    rememberInspector,
     checkList(items: readonly Mission[]) {
       progressSource.checkList(items);
       if (readCards.current) return readCards.current.checkList(items);
@@ -610,7 +643,7 @@ export const MissionDashboard = memo(function MissionDashboard({
         inspector: readInspector.current?.(),
       };
     },
-  }), [cardDraft, spacesDraft, progressSource]);
+  }), [cardDraft, spacesDraft, progressSource, rememberInspector]);
   useLayoutEffect(() => {
     if (!cardDraft) return;
     if (!inspectorOnly && mode === "cards" && readCards.current) {
@@ -650,12 +683,19 @@ export const MissionDashboard = memo(function MissionDashboard({
   const position = selected ? ordered.indexOf(selected) : -1;
   const previousMission = ordered[position - 1];
   const nextMission = position >= 0 ? ordered[position + 1] : undefined;
-  const nextAttention = useMemo(() => {
-    if (position < 0) return;
-    for (let step = 1; step < ordered.length; step++) {
+  const { nextAttention, nextRequestTeam } = useMemo(() => {
+    let nextAttention: Mission | undefined;
+    let nextRequestTeam: Mission | undefined;
+    for (let step = 1; position >= 0 && step < ordered.length; step++) {
       const other = ordered[(position + step) % ordered.length];
-      if (fleetAttention(other)) return other;
+      const reason = fleetAttention(other);
+      if (reason) nextAttention ??= other;
+      if (reason === "decision" && other.state !== "stopping") {
+        nextRequestTeam = other;
+        break;
+      }
     }
+    return { nextAttention, nextRequestTeam };
   }, [position, ordered]);
   useLayoutEffect(() => {
     setPinChanged(false);
@@ -723,6 +763,7 @@ export const MissionDashboard = memo(function MissionDashboard({
           aria-keyshortcuts="ArrowRight" {...destinationProps(nextMission)}>→</FleetBatchButton>
         <FleetBatchButton data-next-attention {...destinationProps(nextAttention)}>
           {t("missions.fleet.nextAttention")}
+          {nextAttention && <bdi aria-hidden="true">{nextAttention.title || fallbackTitle}</bdi>}
         </FleetBatchButton>
       </div>}
       {destinationChanged && <p role="status">{t("missions.fleet.destinationChanged")}</p>}
@@ -731,19 +772,31 @@ export const MissionDashboard = memo(function MissionDashboard({
         <span className="muted" id={detailId + "-context"} dir="auto">{context(selected)}</span>
       </div>
       <div className="fleet-inspector-actions">
-        <FleetBatchButton className="primary" aria-describedby={detailId + "-board"} {...guardDestination(selected)} onClick={() => onOpen(selected)}>
+        <FleetBatchButton className="primary" title={t("missions.fleet.boardHint")} aria-describedby={detailId + "-board"} {...guardDestination(selected)} onClick={() => onOpen(selected)}>
           {t("missions.workspace.board")} →
         </FleetBatchButton>
-        <FleetBatchButton aria-describedby={detailId + "-office"} {...guardDestination(selected)} onClick={() => onOffice(selected)}>
+        <FleetBatchButton title={t("missions.fleet.officeHint")} aria-describedby={detailId + "-office"} {...guardDestination(selected)} onClick={() => onOffice(selected)}>
           {t("missions.office.title")}
         </FleetBatchButton>
-        <small id={detailId + "-board"}>{t("missions.fleet.boardHint")}</small>
-        <small id={detailId + "-office"}>{t("missions.fleet.officeHint")}</small>
+        <small hidden id={detailId + "-board"}>{t("missions.fleet.boardHint")}</small>
+        <small hidden id={detailId + "-office"}>{t("missions.fleet.officeHint")}</small>
       </div>
-      <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
-      <div className="mission-fleet-toolbar"><FleetOutputToggle /></div>
+      <div className="mission-fleet-toolbar fleet-inspector-options">
+        <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
+        <FleetOutputToggle />
+      </div>
       <InspectorExecutionCounts key={selected.id} mission={selected} refreshKey={refreshKey}
+        continuation={continuation}
         initialPosition={resume} readPosition={readInspector}
+        initialReview={resume?.missionId === selected.id ? resume.reply : undefined}
+        focusRequest={resume?.missionId === selected.id && resume.focusRequest}
+        afterRequests={nextRequestTeam && <FleetBatchButton data-next-request-team={nextRequestTeam.id}
+          {...destinationProps(nextRequestTeam)} onClick={() => {
+            if (targetsCurrent([nextRequestTeam])) inspect(nextRequestTeam, "first");
+            else setDestinationChanged(true);
+          }}>
+          {t("missions.fleet.nextRequestTeam")} · <bdi>{nextRequestTeam.title || fallbackTitle}</bdi> →
+        </FleetBatchButton>}
         canReview={() => {
           if (targetsCurrent([selected])) return true;
           setDestinationChanged(true);
@@ -767,6 +820,9 @@ export const MissionDashboard = memo(function MissionDashboard({
   const map = <MissionMap missions={prioritized} pins={pins} cliByBinding={cliByBinding} filtered={filtered} inspectedId={selectedId}
     laneLayout={laneLayout} groupClusters={groupClusters}
     view={view} onViewChange={onViewChange} onCreate={onCreate} onOpen={inspect}
+    replyShortcuts={onDecision && <FleetReplyShortcuts missions={prioritized} selectedId={selectedId} resume={(mission, reply) => {
+      inspect(mission, targetsCurrent([mission]) ? reply : undefined);
+    }} />}
     initialBoardDraft={initialDraft?.groups} readBoardDraft={readGroups}
     inspectorOnly={inspectorOnly} saveViewDraft={saveViewDraft} onLeaveCards={() => setCardDraft(readCards.current?.draft() ?? null)}
     onLeaveSpaces={() => { if (readSpaces.current) setSpacesDraft(readSpaces.current.draft()); }}

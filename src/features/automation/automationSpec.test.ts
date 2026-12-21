@@ -254,6 +254,11 @@ describe("표시 문구", () => {
     const ok = { base_url: " https://api.openai.com/v1 ", model: " gpt-4o-mini ", api_key: null };
     expect(aiConnectionError(ok)).toBeNull();
     expect(aiConnectionError({ ...ok, base_url: "http://localhost:11434/v1" })).toBeNull();
+    expect(aiConnectionError({ ...ok, base_url: "http://127.0.0.1:8000/v1" })).toBeNull();
+    expect(aiConnectionError({ ...ok, base_url: "http://[::1]:8000/v1" })).toBeNull();
+    // 평문 http는 이 컴퓨터의 주소만 — 다른 서버로는 키와 화면 내용이 그대로 보인다.
+    expect(aiConnectionError({ ...ok, base_url: "http://api.example.com/v1" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: "http://127.0.0.1@api.example.com/v1" })).toBe("automation.ai.error.url");
     expect(aiConnectionError({ ...ok, base_url: "api.openai.com/v1" })).toBe("automation.ai.error.url");
     expect(aiConnectionError({ ...ok, base_url: "https://" })).toBe("automation.ai.error.url");
     expect(aiConnectionError({ ...ok, base_url: "https://api.openai.com /v1" })).toBe("automation.ai.error.url");

@@ -14,8 +14,72 @@ use term_contracts::workload::WorkloadRecord;
 use crate::enums::*;
 use crate::error::{StorageError, StorageResult};
 use crate::types::{
-    QueuedWorkload, RequestOutcome, RequestResolution, ScheduledCommandCursor, SessionRecord,
+    InputOrigin, InputSource, QueuedWorkload, RequestOutcome, RequestResolution,
+    ScheduledCommandCursor, SessionRecord,
 };
+
+/// Counted minutes of terminal input from `since_ms` on, oldest first.
+pub(crate) fn list_input_sources(
+    conn: &Connection,
+    since_ms: u64,
+    limit: u32,
+) -> StorageResult<Vec<InputSource>> {
+    let mut stmt = conn.prepare(
+        "SELECT minute_ms, session_id, workload_id, origin, device_id, inputs, bytes
+         FROM input_sources
+         WHERE minute_ms >= ?1
+         ORDER BY minute_ms, id
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![since_ms as i64, limit], |row| {
+        Ok(InputSourceRow {
+            minute_ms: row.get(0)?,
+            session_id: row.get(1)?,
+            workload_id: row.get(2)?,
+            origin: row.get(3)?,
+            device_id: row.get(4)?,
+            inputs: row.get(5)?,
+            bytes: row.get(6)?,
+        })
+    })?;
+    let mut sources = Vec::new();
+    for row in rows {
+        let row = row?;
+        let (session_id, workload_id) = (row.session_id, row.workload_id);
+        let origin = match row.origin.as_str() {
+            "local" => InputOrigin::Local,
+            "remote" => InputOrigin::Remote,
+            other => {
+                return Err(StorageError::corrupt(format!("bad input origin {other:?}")));
+            }
+        };
+        sources.push(InputSource {
+            minute_ms: u64::try_from(row.minute_ms)
+                .map_err(|_| StorageError::corrupt("negative input minute"))?,
+            session_id: SessionId::parse(&session_id)
+                .map_err(|_| StorageError::corrupt(format!("bad session id {session_id:?}")))?,
+            workload_id: WorkloadId::parse(&workload_id)
+                .map_err(|_| StorageError::corrupt(format!("bad workload id {workload_id:?}")))?,
+            origin,
+            device_id: row.device_id,
+            inputs: u32::try_from(row.inputs)
+                .map_err(|_| StorageError::corrupt("bad input count"))?,
+            bytes: u64::try_from(row.bytes)
+                .map_err(|_| StorageError::corrupt("bad input byte count"))?,
+        });
+    }
+    Ok(sources)
+}
+
+struct InputSourceRow {
+    minute_ms: i64,
+    session_id: String,
+    workload_id: String,
+    origin: String,
+    device_id: Option<String>,
+    inputs: i64,
+    bytes: i64,
+}
 
 /// Parse helper shared with write ops: outcome + workload id strings from the
 /// requests ledger plus the workload's current state.

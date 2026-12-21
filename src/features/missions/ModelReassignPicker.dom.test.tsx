@@ -1502,6 +1502,55 @@ it.each([true, false])("비활성 팀 예비 연결을 검색하면 실행 없�
   } finally { ui.unmount(); client.dispose(); }
 });
 
+it.each(["모델 변경", "복사본", "미허용 복사본", "인증 변경", "강도 변경", "로그인 복구"])("실패 결정에서 설정 복귀 후 재시도 후보를 구분한다 · %s", async mode => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const original = { ...compatibleBinding(), model_id: "original", effort: "low" };
+  const copy = mode.includes("복사본") || mode === "인증 변경";
+  const saved = { ...original, revision: "2", effort: mode === "강도 변경" ? "high" : "low",
+    ...(copy && { id: crypto.randomUUID(), label: "Copy" }),
+    ...(mode === "인증 변경" && { credential_ref: "other-login" }),
+  };
+  const other = { ...compatibleBinding(), model_id: "alternative" };
+  mission.policy.allowed_binding_ids = mode === "미허용 복사본" ? [original.id, other.id] : [saved.id, other.id];
+  const task = fakeTask(mission.id, "failed", { binding_id: original.id });
+  const run = fakeRun(mission.id, task, "failed", { binding_snapshot: original, failure_code: "AUTH_REQUIRED" });
+  task.active_run_id = null;
+  const decision = fakeDecision(mission.id, {
+    kind: "recovery", requesting_run_id: run.id, affected_task_ids: [task.id],
+    options: [{ id: "retry_failed_task", label: "Retry" }, { id: "stop_failed_mission", label: "Stop" }],
+  });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision] });
+  const guard = selectTaskActionGuard(useMissionStore.getState(), task);
+  guard.failureDecisionId = decision.id;
+  if (mode !== "로그인 복구") guard.requireFailureAlternative = true;
+  useMissionUiStore.getState().openTaskDetail(mission.id, task.id, undefined, {
+    id: saved.id, revision: saved.revision, openPicker: true, guard,
+  });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [saved, other] });
+  const control = vi.spyOn(client, "missionTaskControl");
+  const update = vi.spyOn(client, "missionPolicyUpdate");
+  const ui = renderUi(<ModelReassignPicker reviewingRetry mission={mission} task={task} action="retry" onClose={vi.fn()} />);
+  try {
+    await flushAsync();
+    const confirm = () => ui.container.querySelector("[data-testid=confirm-model-retry]");
+    if (mode === "모델 변경" || mode.includes("복사본")) {
+      expect(confirm()).toBeNull();
+      expect(ui.container.querySelector("[data-testid=allow-retry-model]")).toBeNull();
+      expect(ui.container.textContent).toContain(t("missions.detail.reviewChangeRequired"));
+      click([...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.detail.showAllBindings"))!);
+      expect(ui.container.querySelector(`[data-model-option="${saved.id}"]`)).toBeNull();
+      click(ui.container.querySelector(`[data-model-option="${other.id}"]`));
+      expect(confirm()?.getAttribute("data-model-option")).toBe(other.id);
+    } else {
+      expect(confirm()?.getAttribute("data-model-option")).toBe(saved.id);
+    }
+    expect(ui.container.textContent).not.toContain(t("missions.detail.reviewChangeRequired"));
+    expect(control).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it("설정 복귀 후 다른 모델이 없으면 같은 실패 시도에서 연결 추가 설정을 연다", async () => {
   const client = installMockClient();
   const previous = useWorkbenchStore.getState();
@@ -2414,6 +2463,11 @@ it.each([true, false])("검색 결과가 거절된 연결뿐이면 필터를 지
     await flushAsync();
     expect(input.value).toBe("alpha");
     expect(ui.container.querySelector(`[data-model-option="${next.id}"]`)).toBeNull();
+    const status = document.getElementById(input.getAttribute("aria-describedby")!)!;
+    expect(reveal()!.getAttribute("aria-describedby")).toBe(status.id);
+    const preview = t(allowed ? "missions.detail.alternativeAllowed" : "missions.detail.alternativeNeedsApproval");
+    expect(status.textContent).toContain(preview);
+    expect(status.textContent).toContain(next.model_id);
     for (const key of ["ArrowDown", "Enter"]) {
       input.focus();
       pressKey(input, key);
@@ -2422,6 +2476,7 @@ it.each([true, false])("검색 결과가 거절된 연결뿐이면 필터를 지
     }
     click(reveal()!);
     expect(input.value).toBe("");
+    expect(ui.container.textContent).not.toContain(preview);
     expect(document.activeElement?.getAttribute("data-model-option")).toBe(next.id);
     expect(ui.container.querySelector('[data-testid="confirm-model-retry"]')).toBeNull();
     expect(control).toHaveBeenCalledOnce();
@@ -3433,7 +3488,9 @@ it.each(["ko", "en"] as const)("%s 모델 검색에서 선택 가능·추가 허
       count: 1, selectable: 0, additional: 1, unavailable: 0,
     }));
     setValue(input, "docs-broken");
-    expect(status()).toBe(t("missions.detail.modelMatchesUnavailable", { count: 1 }));
+    // 상태 문구 뒤에 검색어로 가려진 대안의 이름이 붙는다.
+    expect(status()).toContain(t("missions.detail.modelMatchesUnavailable", { count: 1 }));
+    expect(status()).toContain(ready.model_id);
     setValue(input, "docs-ready");
     expect(status()).toBe(t("missions.detail.modelMatches", { count: 1 }));
     setValue(input, "");

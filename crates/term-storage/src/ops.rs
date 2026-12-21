@@ -17,8 +17,8 @@ use crate::error::{StorageError, StorageResult};
 use crate::queries;
 use crate::time::now_iso8601;
 use crate::types::{
-    AgentSessionUpsert, LaunchIntent, LaunchIntentOutcome, ProcessOwnershipRow, ReconciledWorkload,
-    RequestOutcome,
+    AgentSessionUpsert, InputOrigin, InputSource, LaunchIntent, LaunchIntentOutcome,
+    ProcessOwnershipRow, ReconciledWorkload, RequestOutcome,
 };
 
 /// Reason code recorded for daemon-restart reconciliation events (spec §6).
@@ -750,6 +750,43 @@ pub(crate) fn insert_scheduled_command(
             record.reason_code,
         ],
     )?;
+    Ok(())
+}
+
+// -- input sources -----------------------------------------------------------
+
+/// How long a counted minute of terminal input is kept.
+pub(crate) const INPUT_SOURCE_RETENTION_MS: i64 = 30 * 86_400_000;
+
+/// Save one counted minute of terminal input, and in the same write drop the
+/// minutes that are past the retention.
+pub(crate) fn record_input_source(
+    conn: &mut Connection,
+    source: &InputSource,
+) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO input_sources
+            (minute_ms, session_id, workload_id, origin, device_id, inputs, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            source.minute_ms as i64,
+            source.session_id.as_str(),
+            source.workload_id.as_str(),
+            match source.origin {
+                InputOrigin::Local => "local",
+                InputOrigin::Remote => "remote",
+            },
+            source.device_id,
+            source.inputs,
+            source.bytes as i64,
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM input_sources WHERE minute_ms <= ?1",
+        params![source.minute_ms as i64 - INPUT_SOURCE_RETENTION_MS],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

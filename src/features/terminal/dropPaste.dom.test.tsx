@@ -125,6 +125,9 @@ describe("markDropTarget", () => {
       replacement.dataset.fileDropDisabled = "true";
       markDropTarget("63", document);
       expect(replacement.classList.contains("drop-target")).toBe(false);
+      const beforeLeaving = scans.mock.calls.length;
+      for (let i = 0; i < 100; i++) markDropTarget(null, document);
+      expect(scans).toHaveBeenCalledTimes(beforeLeaving);
     } finally {
       scans.mockRestore();
       markDropTarget(null, document);

@@ -152,3 +152,31 @@
   - 확인하지 않은 것: Windows·Linux 실행과 clippy, 바꾼 미션 UI 시험의 실행, GitHub에서의 `release.yml` 실행.
 - 작업 중 같은 작업 트리에서 다른 Claude 세션들(Z.ai 라우팅, 미션 UX 등)이 `state.rs`, `sessions.rs`, `orchestrator.rs`, `lib.rs`, `codex/mod.rs`, term-contracts 등을 동시에 편집했다. 수정 에이전트는 부분 치환만 사용했고, 편집 범위는 세션 간 메시지로 조율했다. 병합 전 diff 검토 때 두 작업이 섞여 있음을 감안해야 한다.
 - 규모: 감사 85기, 수정·리뷰 36기, 통합 검증 7기, 3차 20기. 약 150기, 1,000만 토큰 이상.
+
+## 2026-12-21 — 자율 에이전트 쪽 구멍
+
+위 감사는 터미널·IPC·릴리스 표면을 다뤘다. 그 뒤 들어온 자율 기능(자동 입력, 원격 페어링, 권한 검사를 끈 에이전트 실행)은 위협 모델 A1(악성 리포지토리 콘텐츠·에이전트 출력)에서 가장 큰 표면인데 감사 밖이었다. 이날 검토하고 고친 것은 다음과 같다. 모두 0.1.49에 들어갔다.
+
+**실제 실행으로 확인한 것** (이 Mac, Claude Code 2.1.352, codex-cli 0.179.0, 임시 폴더):
+
+- Codex `-s workspace-write`: 작업 폴더 안 쓰기는 되고 `~/.cache` 쓰기·루프백 접속·인터넷 접속은 거절된다. 파일 읽기(`~/.ssh` 목록)는 막지 않는다. `/private/tmp` 아래는 쓸 수 있다.
+- Claude Code `--settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}'`(bypass 플래그 없음): Bash가 승인 없이 돌고, 홈 폴더 쓰기·`~/.ssh` 목록·인터넷 접속은 거절된다. `"network":{"allowLocalBinding":true}}`를 더하면 로컬 포트는 열리고 인터넷은 계속 막힌다. 앱이 넣는 `--permission-mode acceptEdits`는 이 실행에 포함하지 않았다.
+- 확인하지 않은 것: 대화형(TUI) 세션, Windows·Linux, 샌드박스 우회 시도.
+
+| 항목 | 상태 | 위치 |
+|---|---|---|
+| 자율 권한으로 띄운 Claude Code·Codex를 CLI 자체 샌드박스 안에서 | 구현. macOS에서만 기본 켬, 설정에서 끄면 옛 플래그 | `src/features/workloads/autonomy.ts`, `preferences.ts`(`claudeSandbox`·`codexSandbox`·`codexSandboxNetwork`) |
+| `ccd`·`ccg`·`ccm` | 구현. macOS는 같은 샌드박스 플래그, `IYAGI_NO_SANDBOX=1`이면 옛 동작. PowerShell은 그대로 | `term-integrations/src/shell_profiles.rs` |
+| "모든 터미널"을 겨눈 AI 작성 규칙 | 구현. 보호 모드로만 저장된다 | `automationForm.ts`, `AutomationPage.tsx` |
+| Claude `PreToolUse` 거절 규칙 | 구현. 자격 증명 저장소 접근, Keychain 읽기, `sudo`·`doas`, 디스크 초기화·종료, 다운로드를 셸에 바로 넘기는 명령, `rm -rf /` | `term-integrations/src/tool_policy.rs`, `iyagi-termd/src/hook.rs`, `claude_hooks.rs` |
+| 입력 출처 기록 | 구현. `session.input`을 분 단위로 출처(이 컴퓨터의 사람·페어링된 기기)와 횟수·바이트만 저장하고 30일 뒤 지운다. 본문은 저장하지 않는다. 읽는 화면은 아직 없다 | `iyagi-termd/src/ipc/input_ledger.rs`, `term-storage/migrations/0016_input_sources.sql` |
+| 페어링된 기기가 자동 입력 규칙을 만들거나 고치는 것 | 막음 | `ipc.rs` `method_allowed_for_origin` |
+| 평문 `http://` AI 주소 | 루프백만 허용 | `term-contracts/src/automation.rs`, `automationSpec.ts` |
+| 파일 권한 | `data/journals`·`data/missions*`·`logs` 0700, 저널 세그먼트·DB와 `-wal`·`-shm` 0600 | `paths.rs`, `journal.rs`, `storage.rs`, `main.rs` |
+| Kimi·Z.ai HTTP 클라이언트의 리다이렉트 | 따라가지 않음 | `kimi.rs`, `subscriptions.rs` |
+| 훅 알림 제목·본문의 제어·양방향 문자 | 거절 | `term-contracts/src/intervention.rs` |
+| `unsafe` 금지, 거절 명령 표 6개 규칙, RPC 프레임·링크·초대장 속성 시험 | 추가 | 각 크레이트 |
+
+**데몬 쪽 자동 입력 차단은 넣지 않았다.** AI가 쓴 글이 맨 셸에 닿으면 검토로 보내는 판정을 `automation/mod.rs`에 넣었다가 되돌렸다. `tests/automation.rs`의 통합 시험 12개가 맨 셸에 AI 글을 바로 쓰는 동작에 의존하고, "모든 터미널"을 고른 AI 규칙은 사용자의 명시적 선택이기도 하다. 대신 폼에서 그 조합을 보호 모드로만 저장하게 했다. API로 직접 만든 규칙과 예전에 저장된 규칙은 예전 동작을 유지한다.
+
+**남은 것:** FULL ACCESS 규칙이 보안 질문에 자동으로 답하는 것, 외부 전송 전 가리기의 누락(`pass=`·`AccountKey=`·`?key=`), 로컬 게이트웨이를 정책 지점으로 쓰는 것, 입력 출처 기록을 보는 화면, Claude 훅 카드의 안내 문구에 `PreToolUse` 더하기, GitHub의 룰셋·`release` 환경·Dependabot 알림 켜기(소유자만 가능).

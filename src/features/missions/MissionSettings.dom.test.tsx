@@ -3019,16 +3019,16 @@ it("고급 설정에서 제공자를 바꾸면 해당 모델만 표시하고 이
   } finally { handle.unmount(); client.dispose(); }
 });
 
-it("hides the effort select when neither the model nor the connection has an effort", async () => {
+it("uses model-specific Codex efforts when detection has no levels and leaves unknown models alone", async () => {
   const client=stubDetect(installMockClient(),[detectedRuntime("codex",[{id:"gpt-6-astra",efforts:[]}])]);
   const handle=renderUi(<MissionSettings client={client}/>);
   try {
     await flushAsync();
     const modelSelect=fieldIn(handle.container,"missions.settings.model") as HTMLSelectElement;
     setValue(modelSelect,"gpt-6-astra");
-    // The model is a known candidate; it just advertises no effort, so an empty dropdown is not shown.
     expect(modelChoicesIn(handle.container)).toEqual(["gpt-6-astra"]);
-    expect(effortSelectIn(handle.container)).toBeNull();
+    expect([...effortSelectIn(handle.container)!.options].map(option=>option.value))
+      .toEqual(["","low","medium","high","xhigh","max","ultra"]);
     setValue(modelSelect,CUSTOM_MODEL_OPTION);
     setValue(manualModelIn(handle.container)!,"a-typed-model-not-in-the-list");
     expect(effortSelectIn(handle.container)).toBeNull();
@@ -3179,6 +3179,39 @@ it("페이지 새로고침 후 새 클라이언트가 저장된 CLI 연결과 �
     useWorkbenchStore.setState(previous);
     client.dispose();
   }
+});
+
+it("설정에서 Codex 강도를 선택하고 추천 이름으로 저장한 팀을 새 작업에 바로 쓴다", async () => {
+  const previous = useWorkbenchStore.getState();
+  useWorkbenchStore.setState({ page: "settings", settingsGroup: "missions", missionProtocol: 1, modal: null, missionCreate: null });
+  const model = "gpt-6.3-astra";
+  const client = stubDetect(installMockClient({ resourceIntervalMs: 0 }), [
+    { ...detectedRuntime("codex", [{ id: model, efforts: [] }]), grade: "verified", verified_roles: [...teamRoles] },
+  ]);
+  const create = vi.spyOn(client, "missionCreate");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const card = ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    const all = fieldIn(card, "missions.settings.allRoles") as HTMLSelectElement;
+    setValue(all, [...all.options].find(option => option.textContent === model)!.value);
+    setValue(card.querySelector<HTMLSelectElement>("[data-team-effort=all]")!, "ultra");
+    const name = fieldIn(card, "missions.settings.teamName") as HTMLInputElement;
+    expect(name.value).toBe("");
+    const suggested = name.placeholder;
+    expect(suggested).toContain(model);
+    expect(suggested).toContain("ultra");
+    click(buttonIn(card, "missions.settings.saveTeam"));
+    await flushAsync(10);
+    const { templates } = await client.templateList({ repository_id: null });
+    expect(templates).toHaveLength(1);
+    expect(templates[0].label).toBe(suggested);
+    expect((await client.bindingList()).bindings[0].effort).toBe("ultra");
+    click(card.querySelector("[data-testid=start-with-saved-team]"));
+    expect(useWorkbenchStore.getState().missionCreate?.templateId).toBe(templates[0].id);
+    expect(useWorkbenchStore.getState().missionCreate?.selectTemplate).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); useWorkbenchStore.setState(previous); }
 });
 
 it("설정 재진입 시 저장된 연결을 확인하는 동안 팀 생성을 안내하지 않고 확인 후 같은 팀으로 작성을 연다", async () => {

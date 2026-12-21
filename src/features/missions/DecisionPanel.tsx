@@ -12,7 +12,7 @@
  * - 낭독(aria-live)은 배너가 맡는다 — 패널은 낭독 영역을 만들지 않는다.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useShallow } from "zustand/react/shallow";
 import "./resultI18n";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
@@ -55,6 +55,7 @@ export interface DecisionPanelProps {
   decision: Decision;
   /** 같은 결정이 배경의 미션 탭에도 열려 있을 수 있다. */
   office?: boolean;
+  resumeReplyFrom?: RefObject<HTMLButtonElement | null>;
   /** obsolete 안내의 이동 대상(현재 open decision). */
   currentDecisionId: string | null;
   onJumpToCurrent: () => void;
@@ -372,6 +373,20 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const tooLarge = new TextEncoder().encode(trimmed).byteLength > DECISION_ANSWER_MAX_BYTES;
   const context = productContext(decision, task, replyKey);
   const draftChanged = product && !!trimmed && draftContext !== context;
+  const resumePending = useRef(!!props.resumeReplyFrom);
+  useEffect(() => {
+    if (!resumePending.current || productQuestionUnavailable) return;
+    resumePending.current = false;
+    // 늦게 도착한 질문이 다른 입력란의 초점을 빼앗거나 변경된 배정 안내를 건너뛰지 않는다.
+    if (draftChanged || !product || !trimmed || closed || busy || choosingModel ||
+        document.activeElement !== props.resumeReplyFrom?.current) return;
+    const field = panelRef.current?.querySelector<HTMLTextAreaElement>(".mission-decision-text textarea");
+    if (field) {
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+      field.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [productQuestionUnavailable, draftChanged, product, trimmed, closed, busy, choosingModel, props.resumeReplyFrom]);
   const refreshDraft = draftChanged && !!assignmentDraft && draftBinding !== replyKey;
   const answerChanged = !!lastAnswer && (
     (lastAnswer.bindingId !== undefined && lastAnswer.bindingId !== task?.binding_id) ||

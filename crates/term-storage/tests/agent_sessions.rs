@@ -43,7 +43,7 @@ fn workload(storage: &Storage, tag: &str) -> WorkloadId {
 #[test]
 fn migration_0002_applies_on_a_fresh_db_and_on_an_existing_version_1_db() {
     let dir = tempfile::TempDir::new().unwrap();
-    let expected_versions: Vec<i64> = (1..=15).collect();
+    let expected_versions: Vec<i64> = (1..=16).collect();
     let fresh = dir.path().join("fresh.db3");
     {
         let _storage = open(&fresh).unwrap();

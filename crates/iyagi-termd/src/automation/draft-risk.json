@@ -1,5 +1,5 @@
 {
-  "delete": "(?:^|[ ;&|()`/<>])(?:rm|rmdir|shred|remove-item|ri|del|erase)(?:[ ;&|()`<>]|$)",
+  "delete": "(?:^|[ ;&|()`/<>])(?:rm|rmdir|shred|remove-item|ri|del|erase|rd)(?:[ ;&|()`<>]|$)",
   "disk": "(?:^|[ ;&|()`/<>])(?:dd|mkfs(?:\\.[a-z0-9_-]+)?|wipefs|blkdiscard)(?:[ ;&|()`<>]|$)",
   "permissions": "(?:^|[ ;&|()`/<>])(?:chmod|chown|chgrp) +[^;&|()`]*?(?:-[a-z]*r[a-z]*|--recursive|777)(?:[ ;&|()`<>]|$)",
   "download": "(?:^|[ ;&|()`/<>])(?:curl|wget)(?: [^;]*)?[|](?:[^;|]*[ /])?(?:sh|bash|zsh|dash|ksh|fish|powershell|pwsh)(?:[ ;&|()`<>]|$)",
@@ -7,5 +7,11 @@
   "terminate": "(?:^|[ ;&|()`/<>])(?:killall|pkill|shutdown|reboot)(?:[ ;&|()`<>]|$)",
   "overwrite": "(?:^| )>>? *(?:/|\\.{1,2}/|~/|[a-z0-9_.-])|\\b(?:sed +[^;]*-i|perl +[^;]*-pi)\\b",
   "publish": "\\b(?:git +(?:-c +[^ ;&|()`]+ +)*push|docker +push|(?:npm|pnpm|yarn) +run +deploy|(?:netlify|flyctl|fly|serverless|sls) +deploy|vercel +(?:--prod|deploy)|kubectl +(?:apply|delete|replace)|terraform +(?:apply|destroy)|pulumi +up|helm +(?:upgrade|install))\\b",
-  "database": "\\b(?:drop +table|truncate +table|delete +from)\\b"
+  "database": "\\b(?:drop +table|truncate +table|delete +from)\\b",
+  "discard": "(?:^|[ ;&|()`/<>])git +(?:[^ ;&|()`]+ +)*(?:checkout|restore) +[^;&|()`]*?(?:--(?:[ ;&|()`<>]|$)|\\./?(?:[ ;&|()`<>]|$))",
+  "stash-drop": "(?:^|[ ;&|()`/<>])git +(?:[^ ;&|()`]+ +)*stash +(?:drop|clear)(?:[ ;&|()`<>]|$)",
+  "branch-force-delete": "(?:^|[ ;&|()`/<>])[gG][iI][tT] +(?:[^ ;&|()`]+ +)*[bB][rR][aA][nN][cC][hH] +(?:[^;&|()`]*? )?(?:-[a-zA-Z]*D[a-zA-Z]*(?:[ ;&|()`<>]|$)|(?:--delete|-d)(?:[ ;&|()`<>]|$)[^;&|()`]*?--force(?:[ ;&|()`<>]|$)|-[a-z]*(?:d[a-z]*f|f[a-z]*d)[a-z]*(?:[ ;&|()`<>]|$))",
+  "crontab-remove": "(?:^|[ ;&|()`/<>])crontab +(?:[^;&|()`]*? )?-r(?:[ ;&|()`<>]|$)",
+  "interpreter": "(?:^|[ ;&|()`/<>])(?:(?:py|python[0-9.]*|deno) +(?:-[a-z0-9.=-]+ )*-[a-z]*c[a-z]*|(?:node|bun|deno) +(?:-[a-z0-9.=-]+ )*-(?:[a-z]*e[a-z]*|[a-z]*p[a-z]*|-eval|-print)|(?:ruby|perl) +(?:-[a-z0-9.=-]+ )*-[a-z]*e[a-z]*|php +(?:-[a-z0-9.=-]+ )*-[a-z]*r[a-z]*)(?:[ ;&|()`<>]|$)",
+  "powershell": "(?:^|[ ;&|()`/<>])(?:iex +[^ -]|invoke-expression +[^ ])"
 }

@@ -122,7 +122,7 @@ import {
   type ResumableAgent,
 } from "../agentSessions/types";
 import { rememberClaudeProvider, rememberedClaudeProvider } from "../agentSessions/claudeProviderMemory";
-import { autonomyArgv, autonomyEnabled } from "../workloads/autonomy";
+import { autonomyArgv, autonomySetting } from "../workloads/autonomy";
 import type { ClaudeProvider } from "../../generated/ClaudeProvider";
 import type { CliKind } from "../profiles/types";
 import {
@@ -3188,6 +3188,21 @@ export class SessionController {
           title: t("notifications.diskLow.title"),
           detail: t("monitor.strip.diskLowDetail", { floor: formatGiB(JOURNAL_DISK_FLOOR_BYTES), free: reason }),
         };
+      // 스웜 알림의 사유는 "보낸 터미널\n내용" 두 줄이다(데몬 `swarm.rs`의 `notify`).
+      case "swarm_file_edited": {
+        const [agent = "", path = ""] = reason.split("\n", 2);
+        return {
+          title: t("notifications.swarmFileEdited.title"),
+          detail: t("notifications.swarmFileEdited.detail", { agent, path }),
+        };
+      }
+      case "swarm_message": {
+        const [agent = "", text = ""] = reason.split("\n", 2);
+        return {
+          title: t("notifications.swarmMessage.title"),
+          detail: t("notifications.swarmMessage.detail", { agent, text }),
+        };
+      }
       default:
         return { title: notice.title, detail: notice.detail ?? null };
     }
@@ -5964,7 +5979,7 @@ export class SessionController {
     const argv = resumeArgv(
       info.agent,
       info.agentSessionId,
-      autonomyEnabled(info.agent, usePreferences.getState()),
+      autonomySetting(info.agent, usePreferences.getState()),
     );
     if (!argv) {
       this.toast(t("terminal.resume.launchFailed"));
@@ -7679,7 +7694,7 @@ export class SessionController {
     const args = target.kind === "codex" ? ["-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"'] : [];
     args.push(...handoffModelArgv(target.provider, target.selection));
     const argv = [...(target.interpreter?.scriptArgvPrefix ?? []),
-      ...autonomyArgv(target.kind, args, autonomyEnabled(target.kind, prefs))];
+      ...autonomyArgv(target.kind, args, autonomySetting(target.kind, prefs))];
     const env: Record<string, string> = {};
     if (target.provider === "kimi" && target.selection.effort) env.KIMI_MODEL_THINKING_EFFORT = target.selection.effort;
     return {

@@ -219,9 +219,12 @@ impl<S: GateStream> GateServer<S> {
         }
     }
 
-    /// Wait for `HelperHello` (default deadline 5 s) and verify BOTH the
+    /// Wait for `HelperHello` (default deadline 5 s) and check BOTH the
     /// one-time nonce (string equality) and the reported identity
     /// (pid + start_token + boot_id, `ProcessIdentity::same_process`).
+    /// The nonce is the authentication: the identity is what the peer says
+    /// about itself (no kernel peer credentials are read here), so it rules
+    /// out a mix-up, not a caller that already holds the nonce.
     pub fn wait_hello(
         &mut self,
         expected_nonce: &str,

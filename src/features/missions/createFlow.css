@@ -287,6 +287,45 @@ p.mission-experimental-badge {
 /* 시작할 수 없을 때: 이유는 단추 위 한 줄, 단추는 흐리게 — 예전에는 비활성 "작업 시작"이 활성과 똑같이 보였다. */
 .mission-create-actions { flex-wrap: wrap; }
 .mission-create-actions .mission-create-submit-reason { flex-basis: 100%; }
+.mission-create-actions .mission-create-fix {
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-create-fix::after { content: " →"; content: " →" / ""; }
+.mission-create .mission-create-location[data-drag-over] {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
+}
+.mission-folder-hint {
+  display: inline-block;
+  margin-inline-start: 10px;
+  font-weight: 400;
+  color: var(--fg-muted);
+}
+.mission-create-repo-actions .mission-folder-restore {
+  max-width: 100%;
+  min-height: 34px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-create-recent {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  margin-bottom: 8px;
+  text-overflow: ellipsis;
+}
+.mission-create .mission-create-quick-setup :is(select, input[type="checkbox"]):focus,
+.mission-create .outline-preview:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .mission-create-actions button:disabled { opacity: 0.55; cursor: not-allowed; }
 .mission-create-sidebar .mission-create-section { flex-shrink: 0; }
 .mission-create-sidebar .mission-create-field { flex-shrink: 0; min-width: 0; }
@@ -308,6 +347,45 @@ p.mission-experimental-badge {
 .mission-create-sidebar .mission-create-team > select {
   width: 100%;
   min-width: 0;
+}
+
+.mission-create-essentials,
+.mission-create-brief,
+.mission-create-policy {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-width: 0;
+  gap: 16px;
+}
+.mission-create-policy { gap: 10px; }
+.mission-create-policy .mission-create-section-values { overflow-wrap: anywhere; }
+.mission-create-policy .mission-policy-warning { color: var(--warn); }
+.mission-create-policy .mission-create-field > label > :is(select, input:not([type="checkbox"], [type="radio"])) {
+  min-width: 0;
+  box-sizing: border-box;
+}
+.mission-create-essentials > .mission-create-team {
+  container: mission-team / inline-size;
+}
+@container mission-composer (min-width: 880px) {
+  .mission-create-sidebar .mission-create { max-width: 1080px; }
+  .mission-create-essentials {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+    grid-template-rows: min-content 1fr;
+    grid-template-areas: "brief team" "policy team";
+    column-gap: 24px;
+    align-items: start;
+  }
+  .mission-create-brief { grid-area: brief; }
+  .mission-create-policy { grid-area: policy; }
+  .mission-create-policy .mission-plan-choice > div { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mission-create-essentials > .mission-create-team {
+    grid-area: team;
+    border-inline-start: 1px solid var(--border);
+    padding-inline-start: 20px;
+  }
 }
 
 .mission-create-sidebar .mission-create-heading {
@@ -492,6 +570,40 @@ p.mission-experimental-badge {
   overflow-wrap: anywhere;
 }
 .mission-team-preview dd { margin: 0; color: var(--fg); }
+.mission-role-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  min-width: 0;
+}
+.mission-role-links button.link {
+  max-width: 100%;
+  min-height: 28px;
+  height: auto;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.mission-role-links button.link:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
+@media (any-pointer: coarse) {
+  .mission-role-links button.link { min-height: 44px; }
+}
+.mission-team-preview .mission-saved-effort {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 5px;
+}
+.mission-team-preview .mission-saved-effort select {
+  min-height: 32px;
+  min-width: 0;
+  flex: 1 1 9em;
+  max-width: 100%;
+}
 .mission-team-preview .mission-team-apply { grid-column: 2; }
 .mission-team-apply { justify-self: start; min-width: 0; }
 .mission-team-apply button, button.mission-team-apply {
@@ -530,6 +642,10 @@ p.mission-experimental-badge {
     .mission-create-sidebar .mission-create:not(:has(.mission-create-submit-reason)) {
       scroll-padding-bottom: 6rem;
     }
+  }
+  /* 이유 줄이 함께 고정되면 하단이 두 배 가까이 높다 — 입력란 아래의 오류까지 그 위로 드러낸다. */
+  @container mission-composer (min-height: 480px) {
+    .mission-create-sidebar .mission-create:has(.mission-create-submit-reason) { scroll-padding-bottom: 12rem; }
   }
   /* 키보드가 올라온 뒤에도 입력란과 두 버튼을 함께 표시할 공간을 남긴다. */
   @container mission-composer (min-height: 150px) and (max-height: 270px) {
@@ -570,7 +686,13 @@ p.mission-experimental-badge {
   border-inline-start: 3px solid var(--accent);
   padding-inline-start: 8px;
 }
-@container mission-composer (min-width: 480px) {
+@container mission-team (max-width: 400px) {
+  .mission-create-team .mission-team-preview > div:has(.mission-role-links) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mission-team-preview > div:has(.mission-role-links) .mission-team-apply { grid-column: 1; }
+}
+@container mission-team (min-width: 480px) {
   .mission-create-team .mission-team-preview > div:has(.mission-team-apply) {
     grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
   }
@@ -746,3 +868,394 @@ p.mission-experimental-badge {
 .mission-role-preview .mission-effort-row > span { color: var(--fg-muted); }
 .mission-role-preview .mission-effort-row { border-inline-start-color: var(--cli-color, var(--accent)); }
 .mission-role-preview .mission-effort { align-self: end; }
+
+/* Keep model and effort adjacent. Narrow sidebars wrap in the same tab order. */
+.mission-role-picker[data-single-model] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+}
+.mission-role-picker[data-single-model] > * { flex: 1 1 100%; min-width: 0; }
+.mission-role-picker[data-single-model] > .mission-shared-model { flex: 3 1 210px; }
+.mission-role-picker[data-single-model] > .mission-role-preview { flex: 1 1 130px; }
+.mission-role-picker[data-single-model] .mission-effort-row {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.mission-role-picker[data-single-model] :is(.mission-shared-model, .mission-effort) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+
+/* Keep optional sections on one line when closed. Open editors get the full width. */
+.mission-create-extras {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.mission-create-extras > details { flex: 1 1 14rem; }
+.mission-create-extras > details[open] { flex-basis: 100%; }
+.mission-create-extras .mission-group-picker { padding: 0; border: 0; }
+.mission-folder-ready { color: var(--ok); }
+.mission-saved-models > summary, .mission-role-picker .mission-model-summary {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--fg);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-role-picker .mission-model-summary { display: block; }
+.mission-model-summary::before { content: "▸ "; }
+.mission-model-summary[aria-expanded="true"]::before { content: "▾ "; }
+.mission-model-summary bdi, .mission-saved-models > summary bdi {
+  display: block;
+  color: var(--fg-muted);
+}
+.mission-role-preview[hidden],
+.mission-model-summary[aria-expanded="true"] bdi,
+.mission-saved-models[open] > summary bdi { display: none; }
+
+/* The overview stacks the essentials until both model and permission controls fit. */
+.mission-create-sidebar .mission-create-fleet {
+  max-width: 760px;
+  align-self: flex-start;
+  max-height: 100%;
+  gap: 12px;
+}
+.mission-create-fleet .mission-create-essentials,
+.mission-create-fleet .mission-create-brief {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.mission-create-fleet .mission-create-essentials > .mission-create-team {
+  padding-inline-start: 0;
+  border: 0;
+}
+.mission-folder-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.mission-folder-shortcuts > button {
+  max-width: 100%;
+  min-height: 38px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.mission-create-fleet .mission-create-more { flex: none; min-width: 0; }
+.mission-create-more > summary {
+  cursor: pointer;
+  padding-block: 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+.mission-create-more > .mission-create-extras { margin-top: 12px; }
+@container mission-composer (min-height: 331px) {
+  .mission-create-fleet textarea[data-testid="create-goal"] { min-height: 106px; }
+}
+
+.mission-create-sidebar .mission-team-create {
+  align-self: flex-start;
+  max-height: 100%;
+  max-width: 660px;
+  scroll-padding-block: 14px;
+}
+.mission-team-create > * { flex-shrink: 0; }
+.mission-team-create .mission-create-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.mission-team-create .mission-role-picker { padding: 16px; gap: 14px; }
+.mission-team-create .mission-role-save { padding-top: 14px; }
+.mission-team-create .mission-role-save input {
+  flex-basis: 100%;
+  padding: 6px 10px;
+  color: var(--fg);
+  border: 1px solid var(--border);
+}
+.mission-team-create .mission-role-save :is(input, button) { min-height: 40px; }
+.mission-team-create .mission-role-save button {
+  flex: 1 1 auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-team-create .mission-team-back { align-self: flex-start; min-height: 34px; }
+@media (max-width: 620px), (any-pointer: coarse) {
+  .mission-team-create :is(button, select, .mission-create-check, .mission-role-save input) { min-height: 44px; }
+  .mission-team-create .mission-role-picker { padding: 10px; }
+}
+
+/* Keep the same order for keyboard navigation and narrow windows. */
+.mission-create-fleet .mission-create-heading {
+  flex: none;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+:is(.mission-create-fleet, .mission-team-create) .mission-create-heading h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mission-create-heading .mission-icon { flex: none; }
+.mission-create-heading h2 .mission-icon {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  padding: 7px;
+  width: 19px;
+  height: 19px;
+  border-radius: 10px;
+}
+.mission-create-fleet .mission-create-heading > .icon-button { margin-inline-start: auto; }
+.mission-jump, .mission-goal-examples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.mission-jump {
+  display: grid;
+  flex-basis: 100%;
+  min-width: 0;
+  grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr) minmax(0, 1.25fr) minmax(0, 1fr);
+}
+.mission-goal-examples > span { margin-inline-end: 4px; }
+.mission-create-fleet :is(.mission-jump, .mission-goal-examples) button:not(.link) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  font-size: 12px;
+  color: var(--fg);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-goal-examples .mission-icon { color: var(--accent); flex: none; }
+.mission-create-fleet .mission-jump button:not(.link) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 8px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 6px 9px;
+  text-align: start;
+  font-weight: 600;
+  line-height: 1.3;
+  background: color-mix(in srgb, var(--bg-raised) 60%, var(--bg-panel));
+}
+.mission-jump button > .mission-icon {
+  grid-row: 1 / span 2;
+  color: var(--accent);
+  width: 18px;
+  height: 18px;
+}
+.mission-jump button > span {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+.mission-jump button > bdi {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.mission-jump [data-ready] span .mission-icon {
+  width: 13px;
+  height: 13px;
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  border-radius: 50%;
+  stroke-width: 2.6;
+}
+.mission-jump [data-full] .mission-icon { color: var(--warn); }
+.mission-create-fleet:has([data-testid="create-goal"]:focus) [data-jump="mission"],
+.mission-create-fleet:has(.mission-create-location:focus-within) [data-jump="folder"],
+.mission-create-fleet:has(.mission-create-team:focus-within) [data-jump="team"],
+.mission-create-fleet:has(.mission-plan-choice:focus-within) [data-jump="access"] {
+  box-shadow: inset 0 -2px var(--accent);
+}
+.mission-create-fleet :is(.mission-jump, .mission-goal-examples) button:not(.link):is(:enabled:hover, [aria-pressed="true"]) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-panel));
+}
+.mission-create-fleet :is(.mission-jump, .mission-goal-examples) button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mission-create-fleet .mission-create-brief > label.mission-create-field > span {
+  font-size: 15px;
+  letter-spacing: -.02em;
+}
+.mission-create-fleet .mission-create-brief > label.mission-create-field > textarea {
+  font-size: 14px;
+  border-radius: 12px;
+}
+@container mission-composer (min-width: 880px) {
+  .mission-create-sidebar .mission-create-fleet { max-width: 1016px; gap: 16px; }
+  .mission-create-fleet .mission-create-essentials {
+    display: grid;
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+    grid-template-areas: "brief brief" "team policy";
+    grid-template-rows: auto auto;
+    gap: 16px 20px;
+  }
+  .mission-create-fleet .mission-create-brief {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .mission-create-fleet .mission-create-brief > * { grid-column: 1 / -1; }
+  .mission-create-fleet .mission-create-brief > label:has(~ .mission-goal-examples) { grid-column: 1; }
+  .mission-create-fleet .mission-goal-examples {
+    grid-column: 2;
+    display: grid;
+    align-content: start;
+    min-width: 148px;
+  }
+  .mission-create-fleet .mission-goal-examples button:not(.link) { justify-content: start; }
+  .mission-create-fleet .mission-goal-examples > span { line-height: 1.6; }
+  .mission-create-fleet .mission-jump { flex: 1 1 560px; order: 1; }
+  .mission-create-fleet .mission-create-heading > .icon-button { order: 2; margin-inline-start: 0; }
+  .mission-create-fleet .mission-create-heading h2 { margin-inline-end: auto; }
+}
+@container mission-composer (min-width: 590px) and (min-height: 600px) {
+  .mission-create-sidebar .mission-create-fleet:has(.mission-jump) { scroll-padding-top: 136px; }
+  .mission-create-fleet .mission-create-heading:has(.mission-jump) {
+    position: sticky;
+    top: 0;
+    margin: -20px -20px 0;
+    padding: 14px 20px 12px;
+    z-index: 2;
+    background: var(--bg-panel);
+  }
+}
+@container mission-composer (max-width: 589px) {
+  .mission-jump { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mission-goal-examples > span { flex-basis: 100%; }
+}
+@media (max-width: 620px), (any-pointer: coarse) {
+  .mission-create-fleet :is(.mission-jump, .mission-goal-examples) button:not(.link),
+  .mission-create-fleet .mission-goal-examples button.link { min-height: 44px; }
+}
+
+/* The same role colors and figures appear at the desks in Team monitor. */
+.mission-team-seats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 106px), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.mission-team-seats [data-role="lead"] { --shell: #79dddc; }
+.mission-team-seats [data-role="builder"] { --shell: #81bdff; }
+.mission-team-seats [data-role="reviewer"] { --shell: #bda7ff; }
+.mission-team-seats [data-role="integrator"] { --shell: #f8c971; }
+.mission-team-seats button {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 3px;
+  padding: 8px 4px;
+  border: 1px solid color-mix(in srgb, var(--shell) 40%, var(--border));
+  border-radius: 12px;
+  background: linear-gradient(color-mix(in srgb, var(--shell) 14%, transparent), transparent), var(--bg-raised);
+  color: var(--fg);
+  font-weight: 600;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-team-seats button:enabled:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--shell) 20%, var(--bg-raised));
+}
+.mission-team-seats button[aria-expanded="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: color-mix(in srgb, var(--shell) 21%, var(--bg-raised));
+}
+.mission-team-seats button::after {
+  content: "";
+  position: absolute;
+  inset: 9px 10px auto auto;
+  width: 5px;
+  height: 5px;
+  border: solid var(--fg-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.mission-team-seats button[aria-expanded="true"]::after {
+  top: 12px;
+  transform: rotate(225deg);
+  border-color: var(--accent);
+}
+.mission-team-create .mission-role-line[data-inline] {
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-inline-start: 4px solid var(--cli-color, var(--accent));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--cli-color, var(--accent)) 6%, var(--bg-panel));
+}
+.mission-role-line[data-inline] .mission-seat-done {
+  justify-self: end;
+  min-height: 34px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+.mission-role-line[data-inline] :is(select, .mission-role-shortcuts button) { min-height: 36px; }
+@media (max-width: 620px), (any-pointer: coarse) {
+  .mission-role-line[data-inline] :is(select, .mission-role-shortcuts button, .mission-seat-done) { min-height: 44px; }
+}
+.mission-team-seats button svg { width: 46px; height: 38px; }
+.mission-team-seats button small { min-width: 0; max-width: 100%; font-size: 11px; color: var(--fg-muted); font-weight: 400; }
+.mission-team-seats button bdi {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mission-team-create .mission-create-quick-setup { container: team-setup / inline-size; }
+@container team-setup (max-width: 475px) {
+  .mission-team-seats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mission-team-seats button svg { width: 38px; height: 31px; }
+}
+:is(.mission-team-create, .mission-create-team) .mission-role-line:focus-within {
+  outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  outline-offset: 4px;
+  border-radius: 5px;
+}
+.mission-team-create .mission-role-save button { border-radius: 9px; font-weight: 600; }
+.mission-team-create .mission-role-save button.primary { flex-grow: 3; }

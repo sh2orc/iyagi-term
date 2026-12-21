@@ -5,6 +5,8 @@ import { keepTabStops } from "../../app/plainTabStops";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { MissionCreate } from "./MissionCreate";
+import { MissionTeamCreate } from "./MissionTeamCreate";
+import { missionFleetOrigin, rememberMissionList, returnToMissionFleet } from "./entryPoints";
 
 /** Full workbench composer. Keep the underlying terminal mounted at its current size. */
 export function MissionCreateSidebar(): JSX.Element | null {
@@ -65,12 +67,15 @@ export function MissionCreateSidebar(): JSX.Element | null {
       // 체크박스는 연결된 설명(label)까지 보여야 실제로 읽을 수 있다.
       const control = field.matches('input[type="checkbox"]') ? field.closest("label") ?? field : field;
       const view = scroller.getBoundingClientRect();
+      const heading = scroller.querySelector<HTMLElement>(".mission-create-heading");
+      const top = heading && !heading.contains(control) && getComputedStyle(heading).position === "sticky"
+        ? Math.max(view.top, heading.getBoundingClientRect().bottom) : view.top;
       const actions = panel.querySelector<HTMLElement>(".mission-create-actions");
       const limit = actions && getComputedStyle(actions).position === "sticky"
         ? Math.min(actions.getBoundingClientRect().top, view.bottom) : view.bottom;
       const rect = control.getBoundingClientRect();
       if (rect.bottom > limit) scroller.scrollTop += rect.bottom - limit;
-      else if (rect.top < view.top) scroller.scrollTop -= view.top - rect.top;
+      else if (rect.top < top) scroller.scrollTop -= top - rect.top;
     };
     window.addEventListener("keydown", trackKeyboard, true);
     window.addEventListener("pointerdown", trackPointer, true);
@@ -89,7 +94,9 @@ export function MissionCreateSidebar(): JSX.Element | null {
   useLayoutEffect(() => {
     const panel = sidebar.current;
     if (panel && !panel.contains(document.activeElement)) {
-      panel.querySelector<HTMLTextAreaElement>('[data-testid="create-goal"]')?.focus();
+      panel.querySelector<HTMLElement>(
+        '[data-testid="create-goal"]:not(:disabled), [data-testid="start-error"], [data-testid="create-retry-start"]:not(:disabled)',
+      )?.focus();
     }
   }, [request]);
   // 닫으면(Esc·취소·×) 안의 입력 칸이 빠져 초점이 body로 떨어진다 — 대화상자(modal)가 아니라 Workbench의 되돌리기가
@@ -99,23 +106,29 @@ export function MissionCreateSidebar(): JSX.Element | null {
     return () => refocusActiveTerminal(controller);
   }, [open, controller]);
   if (!request) return null;
+  const origin = missionFleetOrigin(request);
   return (
-    <section ref={sidebar} className="mission-create-sidebar" aria-label={t("missions.create.title")} data-testid="mission-create-sidebar">
-      <MissionCreate
-        key={JSON.stringify([request.repositoryPath, request.goal, request.followUpOf, request.sameGoalOf])}
+    <section ref={sidebar} className="mission-create-sidebar"
+      aria-label={t(request.teamFirst ? "missions.fleet.createTeam" : "missions.create.title")} data-testid="mission-create-sidebar">
+      {request.teamFirst ? <MissionTeamCreate request={request} /> : <MissionCreate
+        key={JSON.stringify([request.repositoryPath, request.goal, request.followUpOf, request.sameGoalOf, request.draftId])}
+        draftId={request.draftId}
         openRequest={request}
         initialRepositoryPath={request.repositoryPath ?? null}
         initialGoal={request.goal ?? null}
         initialGroupId={request.groupId}
         initialTemplateId={request.templateId}
+        selectTemplate={request.selectTemplate}
         followUpOf={request.followUpOf ?? null}
         sameGoalOf={request.sameGoalOf ?? null}
+        onBackToFleet={origin ? () => returnToMissionFleet(request) : undefined}
+        onCreatedTab={origin ? tabId => rememberMissionList(tabId, origin) : undefined}
         onClose={() => {
           // A previous asynchronous submission must not dismiss a newer draft.
           const current = useWorkbenchStore.getState().missionCreate;
           if (current === request) close();
         }}
-      />
+      />}
     </section>
   );
 }

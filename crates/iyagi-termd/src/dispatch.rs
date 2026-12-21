@@ -842,6 +842,12 @@ pub async fn route(
             run_blocking(move || host_upload_end(&state, &params).map(Some)).await
         }
         methods::DAEMON_SHUTDOWN => daemon_shutdown(&state, &request.params).map(Some),
+        // 스웜은 작업 등록부를 훑고 `.git`을 찾아 올라간다 — blocking worker에서 돈다.
+        method if crate::swarm::is_method(method) => {
+            let state = Arc::clone(&state);
+            let (method, params) = (method.to_string(), request.params.clone());
+            run_blocking(move || crate::swarm::rpc(&state, &method, &params).map(Some)).await
+        }
         other => Err(RpcError::new(
             ErrorCode::InvalidArgument,
             format!("unknown method {other:?}"),
@@ -1404,7 +1410,7 @@ fn foreign_report(
 
 /// hook 보고의 출처(PTY 환경 변수·조상 pid)로 workload를 가린다 —
 /// [`match_hook_workload`]와 같은 근거·순서지만 에이전트 pid는 고치지 않는다.
-fn match_origin_workload(
+pub(crate) fn match_origin_workload(
     state: &Arc<DaemonState>,
     workload_id: Option<&str>,
     pty_session_id: Option<&str>,

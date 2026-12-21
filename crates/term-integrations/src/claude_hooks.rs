@@ -14,9 +14,10 @@
 //!   사용자의 다른 hook은 절대 건드리지 않는다.
 //! - 관리 대상 이벤트는 `Notification`(승인 알림) + `SessionStart` +
 //!   `SessionEnd`(세션 시작·종료 — resume용 session-id 캡처, 데몬 쪽 처리는
-//!   별도) 셋이다. 이미 있는 이벤트는 건드리지 않고 없는 이벤트만 채운다
-//!   — 구버전(Notification만 등록)에서 업그레이드해도 기존 등록은 그대로
-//!   두고 나머지 둘만 보강한다.
+//!   별도) + `PostToolUse`(스웜: 어느 터미널이 어떤 파일을 읽고 고쳤는지 알리고
+//!   동료의 알림을 받아 온다 — matcher 없이 모든 도구 뒤에 돈다) 넷이다. 이미 있는 이벤트는 건드리지 않고 없는 이벤트만 채운다
+//!   — 구버전(Notification만, 또는 앞의 셋만 등록)에서 업그레이드해도 기존
+//!   등록은 그대로 두고 없는 것만 보강한다.
 //! - JSON 조작의 실제 구현은 `hooks_json`(Claude·Codex 공용)에 있다 —
 //!   이 모듈은 이벤트 목록·마커 판정자·타임아웃만 정하는 얇은 어댑터다.
 
@@ -29,7 +30,14 @@ use super::hooks_json::{self, HooksSpec};
 pub use hooks_json::{HooksError, HooksStatus};
 
 /// 관리 대상 이벤트(순서는 등록 순서에 영향을 주지 않는다 — 존재 여부만 본다).
-pub const MANAGED_EVENTS: [&str; 3] = ["Notification", "SessionStart", "SessionEnd"];
+/// `PreToolUse`는 거절 규칙이다(`tool_policy`): 자격 증명 저장소 접근·기기 장악 명령만 막는다.
+pub const MANAGED_EVENTS: [&str; 5] = [
+    "Notification",
+    "SessionStart",
+    "SessionEnd",
+    "PostToolUse",
+    "PreToolUse",
+];
 
 /// 완전히 등록됐을 때의 엔트리 수.
 pub const EXPECTED_ENTRIES: usize = MANAGED_EVENTS.len();
@@ -169,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_creates_missing_skeleton_for_all_three_events() {
+    fn inject_creates_missing_skeleton_for_all_managed_events() {
         let mut settings = json!({ "theme": "dark" });
         assert!(inject_hook(&mut settings, "iyagi-termd hook").unwrap());
         for event in MANAGED_EVENTS {

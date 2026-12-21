@@ -532,6 +532,8 @@ pub struct DaemonState {
     pub journal_budget: Arc<Mutex<term_pty::journal::GlobalJournalBudget>>,
     /// 최근 개입 신호 링(W1-5: `intervention.list`가 반환) + 멱등 판정.
     pub interventions: Mutex<InterventionRing>,
+    /// 같은 체크아웃의 에이전트 터미널끼리 주고받는 파일 접촉·메시지([`crate::swarm`]).
+    pub swarm: crate::swarm::Board,
     /// Daemon-wide raw/transport output budgets (8/24 MiB, shared by views).
     pub flow_budget: Arc<Mutex<term_pty::flow::GlobalOutputBudget>>,
 

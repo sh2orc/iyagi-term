@@ -2016,7 +2016,9 @@ describe("DecisionPanel 실패·한도 결정", () => {
         try {
           click([...picker.querySelectorAll("button")].find(b => b.textContent === t("missions.detail.manageBindings"))!);
           expect(useWorkbenchStore.getState().settingsBindingOrigin).toMatchObject({
-            missionId: mission.id, taskId: task.id, retryGuard: { failedRunId: run.id, failureDecisionId: decision.id },
+            missionId: mission.id, taskId: task.id, retryGuard: {
+              failedRunId: run.id, failureDecisionId: decision.id, requireFailureAlternative: true,
+            },
           });
           expect(control).not.toHaveBeenCalled();
           expect(answer).not.toHaveBeenCalled();

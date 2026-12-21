@@ -507,6 +507,8 @@ export interface TaskActionGuard {
   failedRunId: string | null;
   /** 복구 결정에서 시작한 재시도는 그 결정이 열려 있는 동안에만 유효하다. */
   failureDecisionId?: string;
+  /** 모델 변경으로 진입한 경우에만 원래 연결을 제외한다. 로그인 복구는 같은 연결을 허용한다. */
+  requireFailureAlternative?: boolean;
   /** 할 일을 붙잡고 있는 실행 id(없으면 null). */
   holdingRunId: string | null;
   quotaReset?: Task["dispatch_after_unix_ms"];

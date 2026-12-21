@@ -170,9 +170,8 @@ fn fire_plan_with(tag: &str, instruction: &str, cli: Option<&str>) -> Fired {
         let event = client
             .wait_event("automation.changed", Duration::from_secs(10))
             .expect("missing automation event");
-        match event["change"].as_str() {
-            Some("fired" | "failed") => break event,
-            _ => {}
+        if let Some("fired" | "failed") = event["change"].as_str() {
+            break event;
         }
     };
     // Exactly one provider request: the plan was used as it arrived.

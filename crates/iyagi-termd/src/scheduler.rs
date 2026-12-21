@@ -625,9 +625,15 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
-            .unwrap()
-            .state;
+        // The owner below holds a CPU slot and the model call needs another:
+        // a 3-core runner has only one.
+        let state = crate::Daemon::start_with_setup(
+            dir.path().into(),
+            runtime.handle().clone(),
+            crate::test_host::developer_machine,
+        )
+        .unwrap()
+        .state;
         let (queue, _clock, big, small, requests, owner, mut turns) = starved_head_queue(&state);
         assert_eq!(
             turns.keys().collect::<Vec<_>>(),
@@ -688,7 +694,7 @@ mod tests {
             crate::Daemon::start_with_setup(dir.path().into(), runtime.handle().clone(), |state| {
                 // The daemon's ledger, on a clock the test moves.
                 state.ledger = term_core::ReservationLedger::with_model_time(
-                    *state.ledger.config(),
+                    crate::test_host::admission_config(state),
                     move || clock.load(Ordering::SeqCst),
                 );
             })

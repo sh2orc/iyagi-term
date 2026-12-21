@@ -5,8 +5,8 @@ import { prepare } from "../mission-ui/helpers";
 // 줄×셀 높이만큼만 칠하고 그 아래 남는 띠는 .xterm-viewport가 칠하는데, 그 색이 테마 패널색으로
 // 남아 창마다 아래쪽에 다른 색 줄이 생겼다(밝은 테마에서는 어두운 창 밑에 밝은 띠).
 
-/** tintedSurface(어두운 테마 배경 #1e1f24, DEFAULT_AGENT_TINTS.kimi #d9aa26) = #161208 */
-const KIMI_SURFACE = "rgb(22, 18, 8)";
+/** tintedSurface(어두운 테마 배경 #1e1f24, DEFAULT_AGENT_TINTS.kimi #10c8e6) = #081416 */
+const KIMI_SURFACE = "rgb(8, 20, 22)";
 
 /** xterm이 칠하지 않는 마지막 줄 아래 띠의 색 — .xterm-viewport의 배경. */
 function band(page: Page, leafId: string): Promise<string> {

@@ -76,7 +76,10 @@ fn explicit_unknown_outcome_waits_for_termination_and_a_recovery_choice() {
     assert!(pending.runs[0].result_ref.is_some());
     assert!(pending.runs[0].holds_execution_slot());
     assert_eq!(pending.tasks[0].state, TaskState::Blocked);
-    assert_eq!(pending.tasks[0].blocked_code.as_deref(), Some("outcome_unknown"));
+    assert_eq!(
+        pending.tasks[0].blocked_code.as_deref(),
+        Some("outcome_unknown")
+    );
     assert_eq!(pending.tasks[0].active_run_id.as_ref(), Some(&run.id));
     assert_eq!(pending.workspaces[0].state, WorkspaceState::Quarantined);
     assert_eq!(pending.workspaces[0].writer_run_id.as_ref(), Some(&run.id));

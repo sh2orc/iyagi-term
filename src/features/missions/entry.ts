@@ -6,7 +6,7 @@
  * 채워 연다 — 작성 패널이 열리자마자 그 경로를 확인한다.
  */
 
-import { findLeaf } from "../terminal/splitTree";
+import { findLeaf, leafHostId, listLeaves } from "../terminal/splitTree";
 import { normalizeHostId } from "../bridge/hostKeys";
 import { useWorkbenchStore, type PaneMeta, type WorkbenchState } from "../../store/workbenchStore";
 
@@ -27,13 +27,28 @@ export function focusedRepositoryHint(state: WorkbenchState): string | null {
   return paneRepositoryHint(state.panes[leafId]);
 }
 
+/** Visible local panes only, ordered by tab and layout. */
+export function terminalRepositoryHints({ tabs, panes }: Pick<WorkbenchState, "tabs" | "panes">): string[] {
+  const paths = new Set<string>();
+  for (const tab of tabs) {
+    if (tab.kind !== "terminal") continue;
+    for (const leaf of listLeaves(tab.root)) {
+      if (leafHostId(leaf) !== "local") continue;
+      const folder = paneRepositoryHint(panes[leaf.id]);
+      if (folder?.trim()) paths.add(folder);
+    }
+  }
+  return [...paths];
+}
+
 /**
  * 새 AI 작업 작성 패널 옵션 — goal은 목표 입력의 초기값(후속 작업·같은 목표로 다시),
  * followUpOf는 이전 결과 위에서 시작할 확정된 작업 id(계약 E).
  */
 export interface OpenMissionCreateOptions {
-  /** 설정에서 안내한 팀. 기존 초안의 선택이 우선한다. */
+  /** 추천 팀은 기존 초안을 유지한다. 사용자가 직접 고른 팀만 초안에 적용한다. */
   templateId?: string;
+  selectTemplate?: boolean;
   groupId?: string;
   goal?: string | null;
   followUpOf?: string | null;
@@ -52,6 +67,7 @@ export function openMissionCreate(repositoryPath?: string | null, options?: Open
     repositoryPath: path,
     ...(options?.groupId !== undefined ? { groupId: options.groupId } : {}),
     ...(options?.templateId ? { templateId: options.templateId } : {}),
+    ...(options?.templateId && options.selectTemplate ? { selectTemplate: true as const } : {}),
     ...(goal === null ? {} : { goal }),
     ...(followUpOf === null ? {} : { followUpOf }),
     ...(sameGoalOf === null ? {} : { sameGoalOf }),

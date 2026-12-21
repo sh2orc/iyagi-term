@@ -53,7 +53,10 @@ export function toCssPoint(
 
 /** 그 자리에 있는 터미널 pane의 leaf id(터미널 본문 또는 비대화형 헤더). */
 export function leafIdAtPoint(x: number, y: number, doc: Document): string | null {
-  const target = doc.elementFromPoint(x, y);
+  return dropLeafId(doc.elementFromPoint(x, y));
+}
+
+export function dropLeafId(target: Element | null): string | null {
   const terminal = terminalLeafIdOf(target);
   if (terminal !== null) return terminal;
   // xterm 바깥의 본문 여백도 같은 터미널에 속한다. 내부 컨트롤까지 포함하지 않는다.
@@ -73,13 +76,19 @@ const dragPanes = new WeakMap<Document, HTMLElement>();
 /** 끄는 동안 대상 pane만 테두리로 표시한다(null이면 전부 지운다). */
 export function markDropTarget(leafId: string | null, doc: Document): void {
   const current = dragPanes.get(doc);
+  // Moving over a folder field should not scan every terminal on each drag event.
+  if (leafId === null) {
+    current?.classList.remove("drop-target");
+    dragPanes.delete(doc);
+    return;
+  }
   if (current?.isConnected && current.dataset.leafId === leafId) {
     current.classList.toggle("drop-target", !current.hasAttribute("data-file-drop-disabled"));
     return;
   }
   dragPanes.delete(doc);
   for (const pane of Array.from(doc.querySelectorAll<HTMLElement>("[data-leaf-id]"))) {
-    const target = leafId !== null && pane.dataset.leafId === leafId;
+    const target = pane.dataset.leafId === leafId;
     if (target) dragPanes.set(doc, pane);
     // 원격 창도 실제 드롭 시에는 지원하지 않는다는 안내를 받을 수 있도록 강조만 제외한다.
     pane.classList.toggle("drop-target", target && !pane.hasAttribute("data-file-drop-disabled"));

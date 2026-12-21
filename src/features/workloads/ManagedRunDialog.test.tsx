@@ -87,17 +87,24 @@ function submitButton(html: string): string {
 
 describe("관리 실행 대화상자 — 기본 구성", () => {
   it("프로필/cwd/인수/정책/우선순위 요소와 안내 문구를 렌더한다", () => {
-    const html = renderDialog();
-    expect(html).toContain("관리 실행");
-    expect(html).toContain("프로필");
-    expect(html).toContain("claude · Claude Code — C:\\Tools\\agent.exe");
-    expect(html).toContain("작업 디렉터리");
-    expect(html).toContain("추가 인수");
-    expect(html).toContain("우선순위");
-    expect(html).toContain("실행 형태");
-    expect(html).toContain("C:\\Tools\\agent.exe");
-    expect(html).toContain("1/256개 · 30/65536바이트"); // argv 예산 표시
-    expect(html).toContain("PTY/CLI를 미리 만들지 않습니다");
+    // 샌드박스가 켜지면 고정 접두사가 여러 인수로 늘어난다 — 예산 표시는 꺼진 쪽으로 고정한다.
+    const sandbox = usePreferences.getState().claudeSandbox;
+    usePreferences.setState({ claudeSandbox: false });
+    try {
+      const html = renderDialog();
+      expect(html).toContain("관리 실행");
+      expect(html).toContain("프로필");
+      expect(html).toContain("claude · Claude Code — C:\\Tools\\agent.exe");
+      expect(html).toContain("작업 디렉터리");
+      expect(html).toContain("추가 인수");
+      expect(html).toContain("우선순위");
+      expect(html).toContain("실행 형태");
+      expect(html).toContain("C:\\Tools\\agent.exe");
+      expect(html).toContain("1/256개 · 30/65536바이트"); // argv 예산 표시
+      expect(html).toContain("PTY/CLI를 미리 만들지 않습니다");
+    } finally {
+      usePreferences.setState({ claudeSandbox: sandbox });
+    }
   });
 
   it("enforcement 세그먼트: 관측만 / 가능하면 적용 / 필수", () => {

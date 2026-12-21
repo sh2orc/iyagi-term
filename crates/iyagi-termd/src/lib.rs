@@ -68,8 +68,11 @@ pub mod sessions;
 pub mod state;
 pub mod summary;
 pub mod supervisor;
+pub mod swarm;
 pub mod telemetry_loop;
 mod terminal_project;
+#[cfg(test)]
+mod test_host;
 pub mod workspace;
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -299,6 +302,7 @@ impl Daemon {
             finalized_sessions: Mutex::new(std::collections::VecDeque::new()),
             finished_workloads: Mutex::new(std::collections::VecDeque::new()),
             interventions: Mutex::new(crate::state::InterventionRing::new()),
+            swarm: crate::swarm::Board::default(),
             journal_budget,
             flow_budget: term_pty::flow::GlobalOutputBudget::shared(),
             data_tokens: auth::DataTokens::new(DaemonConfig::load().data_token_ttl()),

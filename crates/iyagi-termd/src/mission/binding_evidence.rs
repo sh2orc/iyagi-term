@@ -322,8 +322,10 @@ impl MissionService {
         task.state == TaskState::Blocked
             && task.active_run_id.is_none()
             && task.blocked_code.as_deref().is_some_and(|code| {
-                matches!(code, "binding_missing" | "binding_unavailable" | "binding_changed")
-                    || code.starts_with("capability_")
+                matches!(
+                    code,
+                    "binding_missing" | "binding_unavailable" | "binding_changed"
+                ) || code.starts_with("capability_")
             })
     }
 

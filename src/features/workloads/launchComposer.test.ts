@@ -329,9 +329,9 @@ describe("composeLaunchRequest — 검증 문구 i18n", () => {
 
 
 describe("composeLaunchRequest autonomy", () => {
-  it("defaults to full autonomy when no preference is supplied", () => {
+  it("defaults to autonomy inside the CLI's sandbox when no preference is supplied", () => {
     const result = composeLaunchRequest(nativeProfile(), form({ fullAutonomy: undefined }), { uuid, platform: "windows" });
-    expect(result.ok && result.request.argv).toEqual(["--dangerously-bypass-approvals-and-sandbox", "--verbose"]);
+    expect(result.ok && result.request.argv).toEqual(["-a", "never", "-s", "workspace-write", "--verbose"]);
   });
   it("unchecked strips flags from both the saved profile and extra launch args", () => {
     const profile = nativeProfile();

@@ -35,7 +35,7 @@
 //! the caller must stop reading the PTY.
 
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -93,6 +93,19 @@ pub fn segment_target_for(session_limit: u64, segment_cap: u64) -> u64 {
     (session_limit / 8)
         .max(MIN_SEGMENT_BYTES)
         .min(segment_cap.max(MIN_SEGMENT_BYTES))
+}
+
+/// Create (or truncate) a journal file for this user only: it is the
+/// terminal's raw output.
+fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// How a writer treats its session limit.
@@ -476,7 +489,22 @@ impl JournalWriter {
         global: Arc<Mutex<GlobalJournalBudget>>,
     ) -> Result<Self, JournalFlowError> {
         let path = path.as_ref().to_path_buf();
-        let file = File::create(&path).map_err(|source| JournalFlowError::Io {
+        // The directory holds raw terminal output only: one that is missing
+        // is created private. An existing directory stays as its owner left it.
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir).map_err(|source| JournalFlowError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        }
+        let file = create_private(&path).map_err(|source| JournalFlowError::Io {
             path: path.clone(),
             source,
         })?;
@@ -944,7 +972,7 @@ impl JournalWriter {
             refund();
             return Err(self.write_io_error(source));
         }
-        let file = match File::create(&self.path) {
+        let file = match create_private(&self.path) {
             Ok(file) => file,
             Err(source) => {
                 // Put the segment back under the active name: the writer's
@@ -2171,6 +2199,40 @@ mod tests {
         assert!(writer.first_seq() > 1);
         assert_eq!(global.lock().unwrap().used(), writer.journal_bytes());
         assert_eq!(journal_files_bytes(&path), writer.journal_bytes());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn journal_files_and_a_missing_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        // The directory does not exist yet: the writer creates it for itself.
+        let dir = base.path().join("journals");
+        let path = dir.join("private.mtj");
+        let mut writer = rolling(&path, 64 * 1024, GlobalJournalBudget::shared(1 << 20));
+        writer.append_resize(80, 24).unwrap();
+        let payload = vec![b'p'; 1000];
+        for _ in 0..16 {
+            writer.append_output(&payload).unwrap(); // closes the first segment
+        }
+        writer.finalize().unwrap();
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&dir), 0o700);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2, "a closed segment and the active file");
+        for file in files {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.48"
+version = "0.1.49"
 edition = "2021"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -71,6 +71,10 @@ clap = { version = "4", features = ["derive"] }
 rand = "0.8"
 libc = "0.2"
 windows = { version = "0.62" }
+
+# The contract, core, storage and client crates hold no `unsafe`; keep it so.
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [profile.dev]
 debug = 1

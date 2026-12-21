@@ -6151,7 +6151,9 @@ mod stop_policy_tests {
 /// launch that committed RUNNING first could never be recorded as failed when
 /// the actor never started: the row and the broadcast stayed RUNNING for a
 /// workload with no session (2026-09-17 audit, 남은 과제 #10).
-#[cfg(test)]
+// Both tests need a Unix file that blocks a directory path; on Windows the
+// imports were the only content and failed clippy's `-D warnings`.
+#[cfg(all(test, unix))]
 mod running_commit_order_tests {
     use super::*;
     use crate::Daemon;

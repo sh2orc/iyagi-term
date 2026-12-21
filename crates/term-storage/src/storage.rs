@@ -27,8 +27,8 @@ use crate::mission::types::{
 use crate::ops;
 use crate::queries;
 use crate::types::{
-    AgentSessionUpsert, LaunchIntent, LaunchIntentOutcome, QueuedWorkload, ReconciledWorkload,
-    RequestResolution, ScheduledCommandCursor, SessionRecord,
+    AgentSessionUpsert, InputSource, LaunchIntent, LaunchIntentOutcome, QueuedWorkload,
+    ReconciledWorkload, RequestResolution, ScheduledCommandCursor, SessionRecord,
 };
 use crate::writer::{self, Flag, ReplySender, WriterCommand};
 
@@ -52,6 +52,35 @@ pub struct Storage {
     scheduled_changes: AtomicU64,
 }
 
+/// The database holds terminal titles, commands and automation history. A
+/// file an older build left 0644 is closed before SQLite opens it, together
+/// with the `-wal` and `-shm` side files it left beside the database (SQLite
+/// keeps a side file that already exists, and gives a new one the database's
+/// mode). Best effort: a file that cannot be changed is opened as before.
+#[cfg(unix)]
+fn close_database_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    let side = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    for file in [path.to_path_buf(), side("-wal"), side("-shm")] {
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o077 != 0 {
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(&file, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn close_database_file(_path: &Path) {}
+
 impl Storage {
     /// Open (creating if needed), migrate to the latest schema version, and
     /// run crash reconciliation: every workload left in a non-terminal state
@@ -59,6 +88,7 @@ impl Storage {
     /// lifecycle event, and the report is retrievable once via
     /// [`Storage::take_reconciliation_report`] (spec §6).
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Storage> {
+        close_database_file(path.as_ref());
         let mut conn = Connection::open(path.as_ref())?;
         migration::check_supported_version(&conn)?;
         configure_write_connection(&conn)?;
@@ -452,6 +482,20 @@ impl Storage {
             keep_at_most,
             reply,
         })
+    }
+
+    /// Save one counted minute of terminal input — where it came from and how much,
+    /// never the text. Minutes past the retention are dropped in the same write.
+    pub fn record_input_source(&self, source: InputSource) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::RecordInputSource {
+            source: Box::new(source),
+            reply,
+        })
+    }
+
+    /// Counted minutes of terminal input from `since_ms` on, oldest first.
+    pub fn list_input_sources(&self, since_ms: u64, limit: u32) -> StorageResult<Vec<InputSource>> {
+        self.read(|conn| queries::list_input_sources(conn, since_ms, limit))
     }
 
     // -- scheduled commands ---------------------------------------------------
@@ -1326,6 +1370,27 @@ mod tests {
         }
         let mode = storage.journal_mode().expect("pool still serves reads");
         assert!(mode.eq_ignore_ascii_case("wal"));
+    }
+
+    /// A file an older build left world-readable is closed on the next open,
+    /// and the side files SQLite creates afterwards are private as well.
+    #[test]
+    #[cfg(unix)]
+    fn open_closes_a_world_readable_database_and_its_side_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("history.sqlite");
+        drop(Storage::open(&path).expect("first open"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let storage = Storage::open(&path).expect("second open");
+        for name in ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm"] {
+            let Ok(meta) = std::fs::metadata(dir.path().join(name)) else {
+                assert_ne!(name, "history.sqlite", "the database file exists");
+                continue;
+            };
+            assert_eq!(meta.permissions().mode() & 0o077, 0, "{name}");
+        }
+        drop(storage);
     }
 
     /// The dispatcher skips its database poll until the due hint: an idle claim

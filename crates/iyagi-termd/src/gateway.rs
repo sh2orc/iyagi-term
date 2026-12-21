@@ -2329,30 +2329,22 @@ mod tests {
     }
 
     /// 업스트림 SSE가 중간에 끊기면 종결 청크 없이 닫는다(클라이언트가
-    /// 잘린 응답을 완결로 믿지 않게) — 장부엔 실패로 남는다.
+    /// 잘린 응답을 완결로 믿지 않게) — 장부엔 실패로 남는다. 완결된 본문만 시간
+    /// 기록에 남는다. 로그 줄이 아니라 `writer::take_recorded_timing`으로 본다(이유는
+    /// 그쪽에 있다).
     #[test]
     fn gateway_http_timing_only_records_complete_upstream_bodies() {
-        use std::io::Seek;
-
         let (addr, upstream) = scripted_upstream(vec![
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 7\r\n\r\nprivate",
             "HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\nprivate",
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9\r\n\r\npartial",
             "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npartial",
         ]);
-        let mut log = tempfile::tempfile().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_target(false)
-            .with_level(false)
-            .with_writer(Mutex::new(log.try_clone().unwrap()))
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let mut statuses = Vec::new();
         rt.block_on(async {
             let (gateway, port, task, _dir) = pool_gateway(
                 format!("http://{addr}"),
@@ -2363,21 +2355,19 @@ mod tests {
             let (workload, session) = ids();
             let route = gateway.issue_route(&workload, &session).unwrap();
             for _ in 0..4 {
-                roundtrip(port, &route.token, "/v1/messages").await;
+                let reply = roundtrip(port, &route.token, "/v1/messages").await;
+                statuses.push(reply.lines().next().unwrap_or("").to_owned());
             }
             task.abort();
         });
         upstream.join().unwrap();
-        log.rewind().unwrap();
-        let mut text = String::new();
-        log.read_to_string(&mut text).unwrap();
-        let mut events = text.lines().filter(|line| line.starts_with("ai.gateway."));
-        for name in ["ai.gateway.http", "ai.gateway.http_error"] {
-            let line = events.next().unwrap();
-            let ms = line.strip_prefix(&format!("{name} elapsed_ms=")).unwrap();
-            assert!(ms.parse::<u64>().is_ok());
-        }
-        assert!(events.next().is_none());
+        // 요청을 처리한 것은 이 스레드이므로 기록도 이 스레드에 있다.
+        let recorded = crate::automation::writer::take_recorded_timing();
+        assert_eq!(
+            recorded.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["ai.gateway.http", "ai.gateway.http_error"],
+            "statuses {statuses:?}"
+        );
     }
 
     #[test]
@@ -2596,13 +2586,18 @@ mod tests {
                 handle,
                 |state| {
                     state.ledger = term_core::ReservationLedger::with_model_time(
-                        *state.ledger.config(),
+                        // Two streams must fit at once: a 3-core runner has one slot.
+                        crate::test_host::admission_config(state),
                         move || clock.load(Ordering::SeqCst),
                     );
+                    // The roomy sample planted below must outlive the test: the
+                    // telemetry loop otherwise replaces it with the real host.
+                    crate::test_host::freeze_telemetry(state);
                 },
             )
             .unwrap()
             .state;
+            crate::test_host::after_first_telemetry_tick(&state);
             let gib: u64 = 1 << 30;
             let measured = |bytes: u64| Metric::measured("test", U64String::new(bytes).unwrap());
             let normal = || {

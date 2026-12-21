@@ -323,9 +323,10 @@ test("좁은 창에서 작업 작성 사이드바를 Tab으로 이동하면 하�
   await open(page, 640, "ko");
   await page.getByTestId("new-mission-button").press("Enter");
   await expect(page.getByTestId("create-goal")).toBeFocused();
-  const model = page.getByTestId("quick-setup-model").nth(1);
+  // 작성 화면은 팀 전체 모델 하나를 먼저 보여 준다. 그 앞에 목표 예시·이동 단추들이 Tab 순서에 든다.
+  const model = page.getByTestId("assign-team-model");
   await expect(model).toBeVisible();
-  for (let i = 0; i < 12 && !(await model.evaluate(el => el === document.activeElement)); i++) {
+  for (let i = 0; i < 20 && !(await model.evaluate(el => el === document.activeElement)); i++) {
     await page.keyboard.press("Tab");
   }
   await expect(model).toBeFocused();

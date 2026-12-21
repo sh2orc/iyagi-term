@@ -861,6 +861,7 @@ function SnapshotRetry({ retry, focusTarget, description, count, retryCard }: {
 
 type ExecutionProps = {
   mission: Mission;
+  continuation?: JSX.Element;
   primaryClis: string;
   showOutput: boolean;
   onDecision?: (id: string) => void;
@@ -878,17 +879,20 @@ export type FleetInspectorPosition = {
   notes?: NoteVisit;
 };
 export type FleetInspectorReader = () => FleetInspectorPosition | undefined;
-type ReviewPosition = { request: string; receipt: string | null };
+type ReviewPosition = "first" | { request: string; receipt: string | null };
 
-export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosition, canReview, ...props }: ExecutionProps & {
+export function InspectorExecutionCounts({ refreshKey, initialPosition, initialReview, readPosition, canReview, focusRequest, afterRequests, ...props }: ExecutionProps & {
   canReview?: () => boolean;
+  initialReview?: Decision;
+  focusRequest?: boolean;
+  afterRequests?: JSX.Element;
   refreshKey: string;
   initialPosition?: FleetInspectorPosition;
   readPosition?: Ref<FleetInspectorReader>;
 }) {
   const missionId = props.mission.id;
-  const [review, setReview] = useState<Decision>();
-  const returnReview = useRef<ReviewPosition | null>(null);
+  const [review, setReview] = useState<Decision | undefined>(initialReview);
+  const returnReview = useRef<ReviewPosition | null>(focusRequest ? "first" : null);
   const openReview = canReview && props.onDecision ? (request: Decision) => {
     if (request.mission_id === missionId && canReview()) setReview(request);
   } : undefined;
@@ -942,7 +946,7 @@ export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosi
   }, [addressPeer, pendingChat]);
   if (review?.mission_id === missionId && openReview && props.onDecision) {
     return <FleetDecisionReview key={review.id} mission={props.mission} target={review} next={openReview}
-      openBoard={props.onDecision} close={() => {
+      openBoard={props.onDecision} afterRequests={afterRequests} close={() => {
         returnReview.current = { request: review.id, receipt: review.answer_message_id };
         setReview(undefined);
       }} />;
@@ -981,6 +985,7 @@ export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosi
 }
 
 function ExecutionCounts({
+  continuation,
   mission, primaryClis, registerWaiting, registerFailure, showOutput, source, onSourceChange, onDecision, onReview, onRepair, onModelChoice, chatRun, onChat,
   pendingChat, missedChat, onRestoreChat, onReturnRunChange, followChat, previewRun, onPreview, bookmarks, initialNotes, onInitialNotes, returnReview,
 }: ExecutionProps & {
@@ -1033,13 +1038,15 @@ function ExecutionCounts({
   const statusRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     if (!summary || !returnReview?.current) return;
-    const { request, receipt } = returnReview.current;
+    const destination = returnReview.current;
     returnReview.current = null;
     // 목록을 다시 읽는 동안 사용자가 다른 곳으로 이동했다면 초점을 옮기지 않는다.
     const inspector = statusRef.current?.closest(".fleet-inspector");
     if (!inspector || document.activeElement !== inspector) return;
-    const item = Array.from(inspector.querySelectorAll<HTMLButtonElement>("[data-fleet-reply], [data-fleet-draft]"))
-      .find(button => receipt ? button.dataset.fleetReply === receipt : button.dataset.fleetDraft === request);
+    const item = destination === "first" ? inspector.querySelector<HTMLButtonElement>("[data-fleet-decision]")
+      : Array.from(inspector.querySelectorAll<HTMLButtonElement>("[data-fleet-reply], [data-fleet-draft], [data-fleet-decision]"))
+        .find(({ dataset }) => destination.receipt ? dataset.fleetReply === destination.receipt
+          : (dataset.fleetDraft ?? dataset.fleetDecision) === destination.request);
     if (!item) return;
     const panel = item.closest("details");
     if (panel) panel.open = true;
@@ -1199,6 +1206,7 @@ function ExecutionCounts({
     const preview = showOutput && (item === request || moreOpen) ? item.question : null;
     const resume = item === request && item.kind === "product" && replyDrafts.has(item.id);
     return <button type="button" key={item.id} className="fleet-open-decision"
+      data-fleet-decision={item.id}
       data-fleet-draft={resume ? item.id : undefined}
       onClick={() => openRequest(item.id)}>
       <b>{item.blocking && t("missions.decision.blocking") + " · "}
@@ -1216,8 +1224,25 @@ function ExecutionCounts({
     </button>;
   };
   const showInput = mission.state === "running" && !!summary?.inputCount;
+  const missionStatus = <FleetMissionStatus mission={mission} awaitingOnly={showInput && summary?.awaitingOnly} />;
+  const stats = snapshot && <>
+    {snapshot.pastClis && <span>{t("missions.list.cliHistory", { names: snapshot.pastClis })}</span>}
+    {!registerWaiting && <span className="fleet-usage">
+      {t("missions.fleet.tokens", {
+        input: snapshot.usage.input.toLocaleString(language),
+        output: snapshot.usage.output.toLocaleString(language),
+      })}
+      {(snapshot.usage.unknownInput > 0 || snapshot.usage.unknownOutput > 0) && " · " + t("missions.fleet.partial")}
+    </span>}
+    {summary && <span className="mission-fleet-lanes">
+      {lanes.map(lane => <span key={lane} data-lane={summary.counts[lane] ? lane : undefined}
+        className={lane === "attention" && summary.counts.attention ? "mission-list-decisions" : undefined}>
+        {t("missions.board." + lane)} <b>{summary.counts[lane]}</b>
+      </span>)}
+    </span>}
+  </>;
   return <>
-    <FleetMissionStatus mission={mission} awaitingOnly={showInput && summary?.awaitingOnly} />
+    {onChat ? <div className="fleet-overview-status">{missionStatus}</div> : missionStatus}
     {mission.state === "failed" && (
       <span className="mission-list-decisions" data-failed-task-id={summary ? matchingFailure?.taskId : undefined}>
         {matchingFailure && `${matchingFailure.title} · ${t("missions.board.lastRun")} · ${t("missions.team.attempt", { n: matchingFailure.attempt })} · `}
@@ -1230,11 +1255,17 @@ function ExecutionCounts({
         {error?.action === "login" && <>{failedBinding && matchingFailure?.assignedId && failedBinding.id !== matchingFailure.assignedId
           ? t("missions.talk.authHistory", { runtime: runtimeNames[failedBinding.runtime] })
           : authRecoveryHint(failedBinding ?? null, language)}{" "}</>}
-        {error?.action === "change_model"
+        {!continuation && (error?.action === "change_model"
           ? t("missions.fleet.changeModel", { action: t("missions.outcome.sameGoal"), team: t("missions.create.team") })
-          : t("missions.fleet.afterFailure", { action: t("missions.outcome.sameGoal") })}
+          : t("missions.fleet.afterFailure", { action: t("missions.outcome.sameGoal") }))}
       </span>
     )}
+    {continuation && <div className="fleet-continue">
+      {continuation}
+      {mission.state === "failed" && summary && matchingFailure && onRepair &&
+        <button type="button" key={matchingFailure.taskId} data-fleet-failure={matchingFailure.taskId}
+          onClick={() => onRepair(matchingFailure.taskId)}>{t("missions.fleet.inspectFailure")}</button>}
+    </div>}
     {/* 포커스된 카드의 조회 상태만 알리고 실시간 출력은 반복해서 읽지 않는다. */}
     <span ref={statusRef} data-execution-status aria-atomic="true" aria-live={registerFailure ? undefined : "polite"}
       className={errorText ? "mission-list-decisions" : !summary ? "muted" : undefined}>
@@ -1374,22 +1405,7 @@ function ExecutionCounts({
       {!activeCli && (summary.live > 0 || !summary.pastClis) && primaryClis &&
         <span>{t("missions.list.primaryCli", { names: primaryClis })}</span>}
     </>}
-    {snapshot && <>
-      {snapshot.pastClis && <span>{t("missions.list.cliHistory", { names: snapshot.pastClis })}</span>}
-      {!registerWaiting && <span className="fleet-usage">
-        {t("missions.fleet.tokens", {
-          input: snapshot.usage.input.toLocaleString(language),
-          output: snapshot.usage.output.toLocaleString(language),
-        })}
-        {(snapshot.usage.unknownInput > 0 || snapshot.usage.unknownOutput > 0) && " · " + t("missions.fleet.partial")}
-      </span>}
-    </>}
-    {summary && <span className="mission-fleet-lanes">
-      {lanes.map(lane => <span key={lane} data-lane={summary.counts[lane] ? lane : undefined}
-        className={lane === "attention" && summary.counts.attention ? "mission-list-decisions" : undefined}>
-        {t("missions.board." + lane)} <b>{summary.counts[lane]}</b>
-      </span>)}
-    </span>}
+    {!onChat && stats}
     {pickerVisible && <div className="fleet-output-picker">
       <div className="fleet-output-heading">
         <label htmlFor={prefix + "source"}>{t("missions.fleet.outputSource")}</label>
@@ -1488,6 +1504,10 @@ function ExecutionCounts({
       <span role="status">{t(chatRun ? "missions.talk.otherNotes" : "missions.talk.newPeers", { count: arrivals.total })}</span>
       <bdi>{t("missions.fleet.nextNote", { name: arrivals.name })}</bdi>
     </button>}
+    {onChat && stats && <details className="fleet-run-stats">
+      <summary>{t("missions.fleet.runStats")}</summary>
+      <div>{stats}</div>
+    </details>}
   </>;
 }
 

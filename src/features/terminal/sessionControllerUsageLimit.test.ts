@@ -366,3 +366,42 @@ describe("저널 저장 실패 알림", () => {
     expect(item.detail).toBe(failure.detail);
   });
 });
+
+// 스웜 알림(데몬 `swarm.rs`): 다른 터미널의 에이전트가 이 터미널이 만지던 파일을 고쳤거나
+// 메시지를 보냈다. 데몬은 영어 제목과 "보낸 터미널\n내용"만 보낸다.
+describe("스웜 알림", () => {
+  const notice = (notification_type: string, detail: string): InterventionNotice => ({
+    report_id: `swarm:pty-leaf-1:${notification_type}`,
+    kind: "notification",
+    title: "English fallback",
+    detail,
+    source: "iyagi-swarm",
+    reported_at: "2026-12-21T00:00:00Z",
+    notification_type,
+    pty_session_id: "pty-leaf-1",
+  });
+
+  it("같은 파일 수정과 동료 메시지를 언어별 문구로 그 터미널에 붙인다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    controller.handleEvent({
+      kind: "intervention.reported",
+      payload: notice("swarm_file_edited", "claude ab12cd34 (리뷰)\n/repo/src/lib.rs"),
+    });
+    controller.handleEvent({
+      kind: "intervention.reported",
+      payload: notice("swarm_message", "kimi 99887766\nFoo 이름을 바꾸는 중"),
+    });
+    const [message, edited] = useNotificationStore.getState().items;
+    expect(edited).toMatchObject({
+      sessionId: "pty-leaf-1",
+      title: t("notifications.swarmFileEdited.title"),
+      detail: t("notifications.swarmFileEdited.detail", { agent: "claude ab12cd34 (리뷰)", path: "/repo/src/lib.rs" }),
+    });
+    expect(edited.detail).toContain("/repo/src/lib.rs");
+    expect(message).toMatchObject({
+      sessionId: "pty-leaf-1",
+      title: t("notifications.swarmMessage.title"),
+      detail: "kimi 99887766: Foo 이름을 바꾸는 중",
+    });
+  });
+});

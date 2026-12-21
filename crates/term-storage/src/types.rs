@@ -227,6 +227,31 @@ pub struct AgentSessionUpsert {
     pub source: AgentSessionSource,
 }
 
+/// Who sent terminal input that arrived over a daemon connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// A person at this computer, through the app's own window.
+    Local,
+    /// A paired device.
+    Remote,
+}
+
+/// One minute of terminal input on one connection: where it came from and how much arrived.
+/// Never the text — nothing here may hold what a person typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputSource {
+    /// Start of that minute, in wall-clock ms.
+    pub minute_ms: u64,
+    pub session_id: SessionId,
+    pub workload_id: WorkloadId,
+    pub origin: InputOrigin,
+    /// The paired device, for [`InputOrigin::Remote`].
+    pub device_id: Option<String>,
+    /// Inputs (keystroke chunks, pastes) received in that minute.
+    pub inputs: u32,
+    pub bytes: u64,
+}
+
 /// `sessions` row projection for the sessions listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {

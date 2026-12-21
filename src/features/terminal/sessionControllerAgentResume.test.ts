@@ -24,6 +24,7 @@ import type { DaemonClient, DaemonEvent } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { usePreferences } from "../../store/preferences";
+import { SANDBOX_FLAGS } from "../workloads/autonomy";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { MAX_PANES_PER_TAB, makeLeaf } from "./splitTree";
 import { paneLimitText } from "../monitor/statusStrings";
@@ -894,27 +895,44 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
 
   it.each([
     [
-      "claude · 자율 실행 켬",
+      "claude · 자율 실행 켬 · 샌드박스 끔",
       info(),
       true,
+      false,
       ["--dangerously-skip-permissions", "--resume", "agent-session-0001"],
     ],
-    ["claude · 자율 실행 끔", info(), false, ["--resume", "agent-session-0001"]],
-    ["opencode · 같은 세션 재개", info({ agent: "opencode", program: "C:/tools/opencode.exe" }), true, ["--session", "agent-session-0001"]],
     [
-      "codex · 자율 실행 켬(하위 명령이 먼저)",
+      "claude · 자율 실행 켬 · 샌드박스 켬",
+      info(),
+      true,
+      true,
+      [...SANDBOX_FLAGS.claude, "--resume", "agent-session-0001"],
+    ],
+    ["claude · 자율 실행 끔", info(), false, true, ["--resume", "agent-session-0001"]],
+    ["opencode · 같은 세션 재개", info({ agent: "opencode", program: "C:/tools/opencode.exe" }), true, true, ["--session", "agent-session-0001"]],
+    [
+      "codex · 자율 실행 켬 · 샌드박스 끔(하위 명령이 먼저)",
       info({ agent: "codex", program: "C:/tools/codex.exe" }),
       true,
+      false,
       ["resume", "agent-session-0001", "--dangerously-bypass-approvals-and-sandbox"],
+    ],
+    [
+      "codex · 자율 실행 켬 · 샌드박스 켬",
+      info({ agent: "codex", program: "C:/tools/codex.exe" }),
+      true,
+      true,
+      ["resume", "agent-session-0001", ...SANDBOX_FLAGS.codex],
     ],
     [
       "codex · 자율 실행 끔",
       info({ agent: "codex", program: "C:/tools/codex.exe" }),
       false,
+      true,
       ["resume", "agent-session-0001"],
     ],
-  ])("%s", async (_name, resume, autonomy, argv) => {
-    usePreferences.setState({ claudeFullAutonomy: autonomy, codexFullAutonomy: autonomy });
+  ])("%s", async (_name, resume, autonomy, sandbox, argv) => {
+    usePreferences.setState({ claudeFullAutonomy: autonomy, codexFullAutonomy: autonomy, claudeSandbox: sandbox, codexSandbox: sandbox });
     const probe = launchProbe();
     const controller = new SessionController({
       client: probe.client,

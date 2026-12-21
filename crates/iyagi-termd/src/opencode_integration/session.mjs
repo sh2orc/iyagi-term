@@ -1,5 +1,17 @@
 import reporter from "./reporter.mjs";
 
+// What a finished tool call tells the swarm: the file it read or changed, by path only. A patch
+// is reduced to its file header lines, so no file content leaves OpenCode.
+export function touched(tool, args) {
+  const path = value => (typeof value === "string" && value && value.length <= 4096 ? value : undefined);
+  if (typeof args?.patchText === "string") {
+    const heads = args.patchText.match(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): .+$/gm) ?? [];
+    return { name: "apply_patch", input: { command: ["*** Begin Patch", ...heads.slice(0, 32)].join("\n") } };
+  }
+  const file = path(args?.filePath);
+  return { name: String(tool).slice(0, 64), input: file ? { file_path: file } : {} };
+}
+
 // Legacy server-plugin API, also supported by OpenCode 1.18.x.
 export default async function IyagiSession({ client, directory }) {
   const report = reporter();
@@ -39,6 +51,15 @@ export default async function IyagiSession({ client, directory }) {
         await report("Stop", current, currentDir);
       }
     }),
+    // Swarm: tell the daemon which file this call touched, and hand the notes it returns (a peer
+    // agent edited a file this terminal worked on, a peer's message) to the model with the result.
+    "tool.execute.after": async (input, output) => {
+      const id = current ?? input?.sessionID;
+      const printed = await report("PostToolUse", id, currentDir, touched(input?.tool, input?.args));
+      let note;
+      try { note = JSON.parse(printed).hookSpecificOutput?.additionalContext; } catch { return; }
+      if (typeof note === "string" && note && typeof output?.output === "string") output.output += `\n\n${note}`;
+    },
     "chat.message": input => serial(async () => {
       // Metadata lookup distinguishes the main conversation from agent-created
       // children, whose events must never replace the terminal's resume ID.

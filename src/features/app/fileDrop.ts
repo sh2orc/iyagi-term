@@ -16,6 +16,31 @@ export type FileDropEvent =
 
 export type FileDropListener = (handler: (event: FileDropEvent) => void) => Promise<() => void>;
 
+// Reuse the window's native drop listener. Folder fields receive raw paths, never shell-quoted text.
+const folderFields = new WeakMap<HTMLElement, (paths: readonly string[]) => void>();
+let highlighted: HTMLElement | null = null;
+
+export function bindFolderDrop(field: HTMLElement, receive: (paths: readonly string[]) => void) {
+  folderFields.set(field, receive);
+  return () => {
+    folderFields.delete(field);
+    if (highlighted === field) routeFolderDrop(null);
+  };
+}
+
+export function routeFolderDrop(target: Element | null, paths?: readonly string[]): boolean {
+  const field = target?.closest<HTMLElement>("[data-folder-drop]") ?? null;
+  const receive = field?.isConnected && folderFields.get(field);
+  const preview = !paths && receive ? field : null;
+  if (highlighted !== preview) {
+    highlighted?.removeAttribute("data-drag-over");
+    preview?.setAttribute("data-drag-over", "");
+    highlighted = preview;
+  }
+  if (paths && receive) receive(paths);
+  return !!field;
+}
+
 export const listenFileDrop: FileDropListener = async (handler) => {
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   let suppressPreview = false;

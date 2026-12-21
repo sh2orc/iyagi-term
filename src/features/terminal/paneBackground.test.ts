@@ -110,6 +110,18 @@ describe("agentTintKey", () => {
     expect(agentTintKey(null)).toBeNull();
     expect(agentTintKey(undefined)).toBeNull();
   });
+  it("MiniMax(ccm)와 MiniMax Code의 기본색은 노란색 계열이다", () => {
+    for (const key of ["minimax", "mcode"] as const) {
+      const hue = hexToHsl(DEFAULT_AGENT_TINTS[key])!.h;
+      expect(hue).toBeGreaterThanOrEqual(50);
+      expect(hue).toBeLessThanOrEqual(65);
+    }
+  });
+  it("Kimi의 기본색은 청록이다 — 옛 금색은 MiniMax 노랑과 한 면처럼 보였다", () => {
+    const hue = hexToHsl(DEFAULT_AGENT_TINTS.kimi)!.h;
+    expect(hue).toBeGreaterThanOrEqual(180);
+    expect(hue).toBeLessThanOrEqual(200);
+  });
 });
 
 describe("paneBackgroundColor", () => {
@@ -162,7 +174,7 @@ describe("paneBackgroundColor", () => {
       .toBe(tintedSurface(DARK, DEFAULT_AGENT_TINTS.mcode));
     expect(paneBackgroundColor(prefs({ agentBackgroundColors: colors }), { custom: null, agent: mcode }, DARK))
       .toBe(tintedSurface(DARK, "#ff00ff"));
-    // Kimi·Codex 사이 자리라 다른 에이전트와 같은 면이면 pane을 구분할 수 없다.
+    // 다른 에이전트와 같은 면이면 pane을 구분할 수 없다.
     const others = Object.entries(DEFAULT_AGENT_TINTS).filter(([key]) => key !== "mcode")
       .map(([, tint]) => tintedSurface(DARK, tint));
     expect(others).not.toContain(paneBackgroundColor(prefs(), { custom: null, agent: mcode }, DARK));

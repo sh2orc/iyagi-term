@@ -20,6 +20,7 @@
 //! 잠금 순서: `ENGINE` → (놓고) → `WATCHES`. 두 잠금을 겹쳐 쥐지 않는다.
 //! 저장·방송·스레드 생성은 잠금 밖에서 한다(`Outbox`).
 
+mod approval;
 pub(crate) mod commit;
 pub(crate) mod context;
 mod decide;
@@ -951,6 +952,8 @@ struct TargetRt {
     prompt_changed: bool,
     /// FULL ACCESS: 받은 AI 답을 터미널이 움직여 연달아 버린 수(입력이 닿으면 0으로).
     discard_streak: u32,
+    /// 마지막으로 답한 승인 메뉴 — 답한 뒤에도 그대로면 간격을 늘린다(`approval`).
+    answered_menu: approval::AnsweredMenu,
     review_draft: Option<draft::Draft>,
     /// 이 터미널에 AI가 써 보낸 최근 지시(다음 부름에 준다 — 오래된 것이 앞).
     ai_sent: Vec<writer::Sent>,
@@ -1048,6 +1051,7 @@ impl TargetRt {
             last_pty_submitted: None,
             next_fire_mono: None,
             held_notified: None,
+            answered_menu: approval::AnsweredMenu::default(),
             fire_state: FireState::Idle,
             write_permit: None,
             handoff_claimed: false,
@@ -1102,6 +1106,7 @@ impl TargetRt {
             last_pty_submitted: None,
             next_fire_mono: None,
             held_notified: None,
+            answered_menu: approval::AnsweredMenu::default(),
             fire_state: FireState::Idle,
             write_permit: None,
             handoff_claimed: false,
@@ -2123,14 +2128,11 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
             rule.ended_reason = Some("daemon-restart".into());
             rule.updated_at_ms = wall;
             swept.push(rule.clone());
-        } else if book_lost && rule.status == AutomationStatus::Active {
-            rule.status = AutomationStatus::Paused;
-            rule.updated_at_ms = wall;
-            swept.push(rule.clone());
         } else if rule.status == AutomationStatus::Active
-            && pause_marker(state, &rule.rule_id)
-                .try_exists()
-                .map_err(unavailable)?
+            && (book_lost
+                || pause_marker(state, &rule.rule_id)
+                    .try_exists()
+                    .map_err(unavailable)?)
         {
             rule.status = AutomationStatus::Paused;
             rule.updated_at_ms = wall;
@@ -2751,6 +2753,22 @@ fn step_target(
     // 같은 터미널에 다른 쓰기가 있으면 넘긴다(쿨다운·미전송 글 보호는 그대로).
     if spec.full_access == Some(true) {
         if let Some(answer) = f.approval_answer {
+            let menu = f.approval_menu;
+            // 답한 뒤에도 같은 메뉴가 그대로면 그 답은 효과가 없었다 — 간격을 늘려 답하고
+            // (`approval::AnsweredMenu`), 몇 번을 답해도 남으면 보류로 한 번만 알린다.
+            if t.answered_menu.unchanged(menu) && !t.answered_menu.may_answer_again(now) {
+                t.reason = Some("approval-pending");
+                if t.answered_menu.stuck() && t.answered_menu.note_stuck() {
+                    out.event(
+                        rule,
+                        AutomationChange::Held,
+                        Some(&t.session_id),
+                        Some("approval-pending"),
+                        preview(&rule.spec, t.fires),
+                    );
+                }
+                return;
+            }
             let last_fired = if out.writing_sessions.contains(&t.session_id)
                 || out.fires.iter().any(|job| job.session_id == t.session_id)
             {
@@ -2780,6 +2798,7 @@ fn step_target(
                     Some(FULL_ACCESS_APPROVE),
                     None,
                 );
+                t.answered_menu.answered(menu, now);
                 out.fires.push(FireJob {
                     config_version: None,
                     correlation_id: uuid::Uuid::new_v4(),
@@ -2813,6 +2832,9 @@ fn step_target(
                 });
                 return;
             }
+        } else {
+            // 메뉴가 사라졌다 — 지난 답은 효과가 있었다. 같은 글의 다음 메뉴는 첫 답부터.
+            t.answered_menu.cleared();
         }
     }
     // Approval menus do not require a model call. Keep answering them while
@@ -8862,6 +8884,84 @@ mod tests {
     }
 
     #[test]
+    fn a_full_access_rule_backs_off_from_an_approval_menu_that_does_not_clear() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("claude"))];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.full_access = Some(true);
+        let facts = |menu: Option<u64>| {
+            HashMap::from([(
+                id.clone(),
+                match menu {
+                    Some(_) => WatchFacts {
+                        approval_requested: true,
+                        screen_block: Some("approval-pending"),
+                        approval_answer: Some("y"),
+                        approval_menu: menu,
+                        ..WatchFacts::default()
+                    },
+                    None => WatchFacts::default(),
+                },
+            )])
+        };
+        // 한 번 걷고 (보낸 승인 답 수, 이벤트 상자). 보낸 답은 끝났다고 친다.
+        let step = |rt: &mut RuleRt, menu: Option<u64>, at: u64| -> (usize, Outbox) {
+            let mut out = Outbox::default();
+            step_rule(rt, &live, &facts(menu), at, &mut out);
+            rt.targets[0].fire_state = FireState::Idle;
+            (out.fires.iter().filter(|job| job.approve_only).count(), out)
+        };
+        let holds = |out: &Outbox| {
+            out.events
+                .iter()
+                .filter(|e| {
+                    e.change == AutomationChange::Held
+                        && e.reason_code.as_deref() == Some("approval-pending")
+                })
+                .count()
+        };
+
+        // 첫 답은 바로, 메뉴가 그대로면 두 번째 답은 쿨다운만 지나서(여기서는 3.5초 뒤).
+        assert_eq!(step(&mut rt, Some(7), 1_000).0, 1, "첫 답");
+        assert_eq!(step(&mut rt, Some(7), 4_500).0, 1, "두 번째 답");
+        // 세 번째 답은 10초 뒤 — 그 전에는 치지 않고 이유만 보인다.
+        let (answers, out) = step(&mut rt, Some(7), 10_000);
+        assert_eq!(answers, 0, "10초를 기다린다");
+        assert_eq!(rt.targets[0].reason, Some("approval-pending"));
+        assert_eq!(holds(&out), 0, "세 번 답하기 전에는 알리지 않는다");
+        assert_eq!(step(&mut rt, Some(7), 14_500).0, 1, "세 번째 답");
+        // 세 번 답했는데도 그대로다 — 네 번째 답은 30초 뒤고, 보류로 정확히 한 번 알린다.
+        let (answers, out) = step(&mut rt, Some(7), 15_000);
+        assert_eq!(answers, 0);
+        assert_eq!(holds(&out), 1, "멈춘 메뉴는 한 번 알린다");
+        assert_eq!(
+            holds(&step(&mut rt, Some(7), 16_000).1),
+            0,
+            "두 번은 알리지 않는다"
+        );
+        assert_eq!(step(&mut rt, Some(7), 44_500).0, 1, "네 번째 답");
+        // 다른 메뉴면 쉬지 않는다.
+        assert_eq!(step(&mut rt, Some(8), 45_000).0, 1, "다른 메뉴는 첫 답부터");
+        assert_eq!(step(&mut rt, Some(8), 46_000).0, 1, "그 메뉴의 두 번째 답");
+        assert_eq!(
+            step(&mut rt, Some(8), 46_500).0,
+            0,
+            "그 메뉴도 10초를 기다린다"
+        );
+        // 같은 글이라도 사라졌다가 다시 뜨면 끊긴 메뉴가 아니다.
+        let (answers, _) = step(&mut rt, None, 47_000);
+        assert_eq!(answers, 0, "메뉴가 사라졌다");
+        assert_ne!(rt.targets[0].reason, Some("approval-pending"));
+        assert_eq!(
+            step(&mut rt, Some(8), 47_500).0,
+            1,
+            "다시 뜬 같은 글은 첫 답부터"
+        );
+    }
+
+    #[test]
     fn a_full_access_rule_does_not_wait_for_a_secret_prompt_or_an_approval_hook() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, Some("claude"))];
@@ -11996,11 +12096,17 @@ mod tests {
         assert!(ai_step(&mut rt, &live, 0).is_none());
         let job = ai_step(&mut rt, &live, 60_000).unwrap();
         ai_finish(&mut rt, &job, dropped(), 61_000);
-        assert_eq!(shown(&rt, 61_000), (reason.clone(), Some(62_500 + WALL), None));
+        assert_eq!(
+            shown(&rt, 61_000),
+            (reason.clone(), Some(62_500 + WALL), None)
+        );
         let job = ai_step(&mut rt, &live, 62_500).unwrap();
         ai_finish(&mut rt, &job, dropped(), 63_000);
         // 30초 backoff 내내 틱이 까닭과 시각을 지우지 않는다("잠시 뒤"로 돌아가지 않는다).
-        assert_eq!(shown(&rt, 63_000), (reason.clone(), Some(93_000 + WALL), None));
+        assert_eq!(
+            shown(&rt, 63_000),
+            (reason.clone(), Some(93_000 + WALL), None)
+        );
         for now in [80_000, 92_999] {
             assert!(ai_step(&mut rt, &live, now).is_none());
             assert_eq!(shown(&rt, now), (reason.clone(), Some(93_000 + WALL), None));

@@ -39,13 +39,15 @@ for (const route of routes) {
       observer.observe(document.getElementById("root")!, { childList: true, subtree: true });
       return { seen, observer };
     }, route.module);
+    // WebKit은 앱의 요청이 끝나기 전에 부른 위 import를 따로 요청하기도 한다. 클릭이 더하지 않으면 된다.
+    const prepared = [...requests];
     await button.click();
     await expect(target).toBeVisible();
     expect(await loading.evaluate(({ seen, observer }) => {
       observer.disconnect();
       return seen;
     })).not.toContain("불러오는 중…");
-    expect(requests).toEqual([route.module]);
+    expect(requests).toEqual(prepared);
   });
 }
 

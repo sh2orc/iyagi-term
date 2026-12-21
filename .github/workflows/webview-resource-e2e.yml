@@ -18,7 +18,14 @@ jobs:
       IYAGI_E2E_ARTIFACT_DIR: ${{ github.workspace }}/artifacts
     steps:
       - uses: actions/checkout@v5
-      - run: rustup component add rustfmt clippy
+      # The daemon graph is the whole build here; keep it across runs of the
+      # same PR. CARGO_HOME is inside the workspace in this container.
+      - uses: actions/cache@v4
+        with:
+          key: webview-e2e-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            .cargo/registry/
+            target/
       - name: Install WebKitGTK, Node, and virtual display dependencies
         run: >
           apt-get update -qq && apt-get install -y -qq

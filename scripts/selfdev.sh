@@ -6,6 +6,7 @@
 #   scripts/selfdev.sh check [cargo test args…]  build daemon + fixture, run the given tests, smoke the binary
 #   scripts/selfdev.sh daemon                     run the built daemon on its own data dir (foreground)
 #   scripts/selfdev.sh app                        desktop app + daemon on their own data dir (tauri dev)
+#   scripts/selfdev.sh stop                       stop the daemon those two leave running on that data dir
 #   scripts/selfdev.sh lint [host|windows|linux]  CI's clippy gate, cross-checked for Windows and Linux
 #   scripts/selfdev.sh env                        print the isolated paths
 #
@@ -51,6 +52,20 @@ seed_target() {
   fi
 }
 
+# The daemon outlives the app by design: one left from an earlier run would keep serving the old
+# build to the next `app`. The pattern names the self-development data directory, so the
+# installed daemon (another --data-dir) is never matched.
+stop_daemon() {
+  local pattern="iyagi-termd --data-dir $DATA/xdg/Iyagi"
+  pkill -f -- "$pattern" 2>/dev/null || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -f -- "$pattern" >/dev/null || return 0
+    sleep 0.5
+  done
+  echo "selfdev: the daemon on $DATA did not stop" >&2
+  exit 4
+}
+
 case "${1:-check}" in
   check)
     [ $# -gt 0 ] && shift
@@ -67,6 +82,7 @@ case "${1:-check}" in
   daemon)
     [ -x "$TARGET/debug/iyagi-termd" ] || { echo "selfdev: run \`scripts/selfdev.sh check\` first" >&2; exit 2; }
     mkdir -p "$DATA/xdg/Iyagi"
+    stop_daemon
     echo "selfdev: endpoint and token under $DATA/xdg/Iyagi/runtime" >&2
     # The directory `app` uses, given by flag and not by XDG_DATA_HOME: terminals of this daemon
     # then keep your real XDG data (an OpenCode login lives there).
@@ -75,6 +91,7 @@ case "${1:-check}" in
   app)
     require_disk
     seed_target
+    stop_daemon
     mkdir -p "$DATA/xdg"
     PORT="${IYAGI_SELFDEV_PORT:-1431}"
     # Own build output and dev-server port: it runs next to a dev app started the usual way
@@ -134,12 +151,16 @@ STUB
     [ -z "$failed" ] || { echo "selfdev: clippy failed for:$failed" >&2; exit 1; }
     echo "selfdev: clippy $TOOLCHAIN clean (${*:-host windows linux})"
     ;;
+  stop)
+    stop_daemon
+    echo "selfdev: no daemon is running on $DATA"
+    ;;
   env)
     echo "target=$TARGET"
     echo "data=$DATA"
     ;;
   *)
-    sed -n '2,11p' "${BASH_SOURCE[0]}" >&2
+    sed -n '2,12p' "${BASH_SOURCE[0]}" >&2
     exit 2
     ;;
 esac

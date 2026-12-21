@@ -706,8 +706,12 @@ scripts/selfdev.sh check                               # 데몬·픽스처를 ta
 scripts/selfdev.sh check -p iyagi-termd --test swarm   # 위에 더해 지정한 cargo 테스트 실행
 scripts/selfdev.sh daemon                              # 그 빌드를 .data/selfdev에서 실행(포그라운드)
 scripts/selfdev.sh app                                 # 별도 데이터 디렉터리·개발 포트의 데스크톱 앱과 데몬
+scripts/selfdev.sh stop                                # `daemon`·`app`이 그 데이터 디렉터리에 남긴 데몬 종료
 scripts/selfdev.sh lint [host|windows|linux]           # push 전에 CI의 clippy 관문을 다른 두 플랫폼까지 확인
 ```
+
+데몬은 앱을 닫아도 계속 돌기 때문에, `daemon`과 `app`은 이전 실행이 자가 개발 데이터 디렉터리에 남긴
+데몬을 먼저 종료합니다. 그러지 않으면 앱이 옛 빌드에 붙습니다.
 
 `lint`는 CI가 고정한 툴체인으로 CI의 `cargo clippy … -D warnings`를 이 기계용으로, 그리고 Windows와
 Linux용 교차 검사로(데스크톱 앱 크레이트 제외) 돌립니다. 다른 플랫폼에서만 컴파일되는 실수를 push 전에

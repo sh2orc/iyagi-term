@@ -752,8 +752,12 @@ scripts/selfdev.sh check                               # build daemon + fixture 
 scripts/selfdev.sh check -p iyagi-termd --test swarm   # the same, plus the cargo tests you name
 scripts/selfdev.sh daemon                              # run that build on .data/selfdev (foreground)
 scripts/selfdev.sh app                                 # desktop app + daemon on their own data directory and dev port
+scripts/selfdev.sh stop                                # stop the daemon `daemon` or `app` left on that data directory
 scripts/selfdev.sh lint [host|windows|linux]           # CI's clippy gate before a push, also for the other two platforms
 ```
+
+The daemon keeps running after the app closes, so `daemon` and `app` first stop the one an earlier run
+left on the self-development data directory; otherwise the app would attach to the old build.
 
 `lint` runs CI's `cargo clippy … -D warnings` with the toolchain CI pins, for this machine and as a cross
 check for Windows and Linux (without the desktop app crate), so a mistake that only another platform

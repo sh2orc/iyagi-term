@@ -5,6 +5,25 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.49 — 2026-12-21
+
+- **Claude Code and Codex now run inside their own sandbox when full autonomy is on (macOS default).** They still work without approval prompts, but file writes stay in the working folder and the internet is blocked. Codex also blocks local ports; Claude cannot read SSH credentials. If a task needs package installs or `git fetch`, turn on **Allow network access inside the Codex sandbox**, or turn off **Keep Claude in its sandbox** / **Keep Codex in its sandbox** in Settings. The `ccd`, `ccg` and `ccm` shell functions use the same sandbox once you apply them again in Settings; set `IYAGI_NO_SANDBOX=1` for the old behavior. A Claude profile that brings its own `--settings` is not sandboxed and asks for permission instead. Windows and Linux keep the previous behavior.
+- **Swarm for agent terminals.** Agents you start in separate terminals on one checkout are told when another one edits a file they read or edited, and can write to each other with `iyagi-termd swarm peers` and `iyagi-termd swarm send`. Nothing is typed into a terminal and idle agents are not woken. Claude Code and Codex need one click on **Apply** on their hook cards in Settings (Codex also asks you to trust the hook in `/hooks`); Kimi Code and MiniMax Code need a config entry; OpenCode needs nothing. Setup per CLI is in the [README](https://github.com/sh2orc/iyagi-term#readme).
+- **Tool deny rules for Claude Code.** With the hook applied, calls that reach credential stores or the Keychain, `sudo`, disk wipes, shutdown, `rm -rf /` and downloads piped into a shell are refused even when permission checks are off. The rules match text, so a harmless command that mentions a path such as `.ssh/` can be refused too.
+- **Starting an AI mission is simpler.** Mission overview lists your **Drafts** and has **Create team**. The composer shows goal, folder, model and permissions at the top, offers example goals, accepts a Git folder dropped onto **Repository**, and keeps your edits per team. Compare saved teams side by side, copy models from one team to another, and click a role to change only its model and effort. Saving a team is optional.
+- **Quick setup** shows one provider at a time behind a row of provider tabs and remembers the last one you used.
+- **Mission overview** links straight to the failed task, moves to the next team's request after you answer, and brings you back to a reply you left unfinished in another team.
+- **Auto Input** no longer answers the same approval menu every 3 seconds forever: it waits 10, 30 and then 60 seconds between answers and notifies you once when the menu does not go away. An AI-written rule that targets every terminal is always saved in protected mode, and more commands that discard work or run inline code (`git restore .`, `git branch -D`, `python -c`) need your confirmation.
+- **Security:** plain `http://` AI addresses are accepted only for this computer, paired devices can no longer create or change Auto Input rules, and journals, logs and the database are readable only by your account. The daemon also counts terminal input per minute by source (this computer or a paired device), never the text, and deletes the counts after 30 days.
+- MiniMax panes (mcode and ccm) are tinted yellow and Kimi panes teal. Colors you chose yourself stay.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals. Then open the Claude and Codex hook cards in Settings and choose **Apply** once to get the new hooks.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  31,232,886 bytes
+- SHA-256  `a71bea8a1e97258bd5650676ad343f97d7349b56f4c120f7d485add584b32bde`
+
 ## 0.1.48 — 2026-12-21
 
 - **Choose the model and effort for a whole AI mission team at once.** New AI mission and Quick setup offer **Use for whole team**, a **Reasoning effort** level, a per-role view and **Undo**. A model or effort level that is no longer available is flagged, and one click returns only those roles to their defaults.

@@ -81,3 +81,8 @@ windows = { workspace = true, features = [
 # keyring의 macOS 저장소가 OS 상태 코드를 담는 오류 타입 — 저장소 실패를 분류하는 데 쓴다.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
+
+# sha2 0.10 hashes in software on aarch64 unless `asm` is on: 0.8 s instead of 0.2 s for
+# the 340 MB Claude Code binary, twice at every CLI detection and connection check.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

@@ -121,6 +121,24 @@ mod tests {
         )
     }
 
+    /// The published SHA-256 of "abc", across a block boundary too: the hash comes from
+    /// CPU instructions on Apple Silicon and from portable code elsewhere.
+    #[test]
+    fn the_digest_is_standard_sha256_on_every_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cli");
+        fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            capture(&file).unwrap().sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        fs::write(&file, vec![b'a'; 1_000_000]).unwrap();
+        assert_eq!(
+            capture(&file).unwrap().sha256,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
     #[test]
     fn changed_bytes_are_detected_even_with_the_same_length_and_version_text() {
         let dir = tempfile::tempdir().unwrap();

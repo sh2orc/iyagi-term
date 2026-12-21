@@ -6,6 +6,19 @@ import { endTimeText } from "../automation/automationSpec";
 
 beforeEach(resetAllMissionState);
 
+it.each(["ko", "en"] as const)("%s 예정 시각이 없거나 유효하지 않으면 시각 미정으로 안내한다", language => {
+  useI18nStore.setState({ language });
+  const task = fakeTask(fakeMission().id, "blocked", { blocked_code: "transient_retry", dispatch_after_unix_ms: null });
+  const ui = renderUi(<RetryNotice task={task} />);
+  try {
+    expect(ui.container.textContent).toContain(t("missions.notice.retryUnknown"));
+    ui.rerender(<RateLimitNotice task={{ ...task, blocked_code: "provider_rate_limited",
+      dispatch_after_unix_ms: "18446744073709551615" }} />);
+    expect(ui.container.textContent).toContain(t("missions.notice.rateLimitUnknown"));
+    expect(ui.container.textContent).not.toContain("Invalid Date");
+  } finally { ui.unmount(); }
+});
+
 it.each(["ko", "en"] as const)("%s 자동 재시도 시각과 보존되는 실패를 설명한다", language => {
   useI18nStore.setState({ language });
   const after = Date.UTC(2026, 8, 16, 10, 30);
@@ -71,5 +84,7 @@ it("대기 안내는 한 줄 상태·모델 변경 행동·자세히로 보여 �
   expect(ui.container.querySelector("[role=status], [aria-live]")).toBeNull();
   click(ui.container.querySelector("[data-testid=rate-limit-change-model]")!);
   expect(onChangeModel).toHaveBeenCalledTimes(1);
+  ui.rerender(<RateLimitNotice task={{ ...task, active_run_id: "new-run" }} onChangeModel={onChangeModel} />);
+  expect(ui.container.querySelector("[data-testid=rate-limit-notice]")).toBeNull();
   ui.unmount();
 });

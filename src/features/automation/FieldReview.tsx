@@ -61,7 +61,8 @@ type UndoStep =
 
 const undoLimit = 32;
 const masked = (choice: Choice) => choice.kind === "edit" && choice.text === "[redacted]";
-const omitFromHistory = (choice: Choice) => masked(choice) || (choice.kind === "edit" && choice.text.length > 4000);
+// 길이 상한이 없어 긴 수정도 되돌릴 수 있다 — 가려진 줄만 이력에서 뺀다.
+const omitFromHistory = (choice: Choice) => masked(choice);
 
 // 가려진 줄의 과거 값과 전체 스냅샷만 폐기한다. 다른 줄과 Enter 변경은 독립적이다.
 function withoutMaskedLines(steps: UndoStep[], choices: Choice[]) {
@@ -91,16 +92,16 @@ type ReviewError =
   | { kind: "editConflict"; rows: number[]; submit: boolean; duringPreview: boolean };
 
 // The daemon joins only retained lines with a one-byte LF, even after an empty line.
+// `row.bytes`는 JSON으로 인코딩한 크기라 줄마다 따옴표 2개가 붙는다 — 합친 글은 줄바꿈
+// 하나가 2바이트가 되므로, 각 줄의 전송 크기의 합이 합친 글의 전송 크기와 정확히 같다.
 function firstOverLimit(report: Report, choices: Choice[]) {
   let total = 0;
-  let separator = 0;
   for (const [i, choice] of choices.entries()) {
     if (choice.kind === "reject") continue;
     const row = report.rows[i];
     if (!row) return -1;
-    total += separator + row.bytes;
+    total += row.bytes;
     if (total > report.limit) return i;
-    separator = 1;
   }
   return -1;
 }
@@ -715,7 +716,7 @@ export function FieldReview(props: Props) {
         </section>}
         <div role="status" aria-atomic="true">
           {report?.text && <>
-            <strong id={id + "-result"}>{t("automation.fields.result", { bytes: report.bytes, limit: report.limit })} · {t(report.submit ? "automation.history.enter" : "automation.history.type")}</strong>
+            <strong id={id + "-result"}>{t("automation.fields.result", { bytes: report.bytes })} · {t(report.submit ? "automation.history.enter" : "automation.history.type")}</strong>
             <pre id={id + "-text"} tabIndex={0} role="group" aria-labelledby={id + "-result"}>{report.text}</pre>
             {report.confirmation && <p id={id + "-confirm"}>{t("automation.fields.confirm")}</p>}
           </>}

@@ -423,6 +423,43 @@ fn accept(rig: &Rig) {
 }
 
 #[test]
+fn cancelled_plan_requires_original_base_before_retry() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    cancel(&rig, &rig.snapshot().tasks[0]);
+    let before = rig.snapshot();
+    let task = &before.tasks[0];
+    assert_eq!(task.kind, TaskKind::Plan);
+    assert_eq!(task.state, TaskState::Cancelled);
+    let moved = rig.dir.path().join("moved-repo");
+    std::fs::rename(rig.repo.path(), &moved).unwrap();
+    for binding in [None, task.binding_id.as_ref()] {
+        let mut params = task_params(&rig, task, "retry");
+        params["binding_id"] = json!(binding);
+        let err = rig
+            .service
+            .handle(&rig.conn, "mission.task.control", &params)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.details.reason_code.as_deref(),
+            Some("planning_base_unavailable")
+        );
+    }
+    let after = rig.snapshot();
+    assert_eq!(after.mission.revision, before.mission.revision);
+    assert_eq!(after.tasks, before.tasks);
+    assert_eq!(after.runs, before.runs);
+    std::fs::rename(moved, rig.repo.path()).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        task_params(&rig, task, "retry"),
+    );
+    assert_eq!(rig.snapshot().tasks[0].state, TaskState::Ready);
+}
+
+#[test]
 fn cancelled_required_writer_waits_through_restart_then_explicit_retry_completes() {
     let (rig, mut actor) = planned();
     let old = writer(&rig);

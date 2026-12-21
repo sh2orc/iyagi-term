@@ -17,12 +17,27 @@ it("validates the combined selection and never reflects an invalid edit", () => 
   const accept = { kind: "accept" } as const;
   const reject = { kind: "reject" } as const;
   const edit = (text: string) => ({ kind: "edit" as const, text });
-  expect(preview([accept, reject])).toMatchObject({ text: "first", bytes: 5, issue: null });
-  expect(preview([reject, edit("한글")])).toMatchObject({ text: "한글", bytes: 6 });
+  // bytes는 전송 크기(JSON 인코딩)다 — 따옴표 2개가 붙는다.
+  expect(preview([accept, reject])).toMatchObject({ text: "first", bytes: 7, issue: null });
+  expect(preview([reject, edit("한글")])).toMatchObject({ text: "한글", bytes: 8 });
   expect(preview([reject, reject])).toMatchObject({ text: null, issue: "empty" });
   expect(preview([accept, accept], true)).toMatchObject({ text: null, issue: "submit" });
   expect(preview([accept, edit("repeat")])).toMatchObject({ text: null, issue: "trigger" });
-  expect(preview([edit("한".repeat(1333)), accept])).toMatchObject({ text: null, issue: "length" });
+  // 검토 전송 상한 안의 긴 줄은 그대로 통과한다.
+  const long = "한".repeat(1333);
+  expect(preview([edit(long), accept])).toMatchObject({ text: long + "\nsecond", issue: null, limit: 32 * 1024 });
+  // 상한을 넘는 글만 길이 오류로 거절하고 화면에 되비추지 않는다.
+  const huge = "한".repeat(11_000);
+  const tooLong = preview([edit(huge), accept]);
+  expect(tooLong).toMatchObject({ text: null, issue: "length", limit: 32 * 1024 });
+  expect(tooLong.rows[0]?.issue).toBe("length");
+  expect(JSON.stringify(tooLong)).not.toContain(huge);
+  // 원문 바이트 수로는 상한 안이지만 전송 크기로는 넘는 글 — 따옴표는 2바이트가 된다.
+  const quoted = preview([edit("\"".repeat(16_384)), accept]);
+  expect(quoted).toMatchObject({ text: null, issue: "length" });
+  expect(quoted.rows[0]?.bytes).toBe(32_770);
+  // 바로 앞 한 글자는 상한 안이다(따옴표 2개 포함 32,768바이트) — 둘째 줄은 빼고 잰다.
+  expect(preview([edit("\"".repeat(16_383)), reject])).toMatchObject({ issue: null, bytes: 32_768 });
   const secret = preview([accept, edit("token=private-value")]);
   expect(secret).toMatchObject({ text: null, issue: "sensitive" });
   expect(JSON.stringify(secret)).not.toContain("private-value");

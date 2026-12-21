@@ -18,7 +18,13 @@ interface Internals {
   dispose(): void;
 }
 
-test.use({ viewport: { width: 900, height: 600 }, deviceScaleFactor: 2 });
+// Chromium은 deviceScaleFactor를 흉내 내면 device-pixel-content-box를 CSS 크기로 알려 캔버스 백킹이 1배가 되고,
+// 화면에는 터미널의 왼쪽 아래 1/4만 확대돼 비교가 나머지를 보지 못한다. 그래서 Chromium만 실제 배율 2로 띄운다.
+test.use({
+  viewport: async ({ browserName }, use) => use(browserName === "chromium" ? null : { width: 900, height: 600 }),
+  deviceScaleFactor: async ({ browserName }, use) => use(browserName === "chromium" ? undefined : 2),
+  launchOptions: [async ({ browserName }, use) => use(browserName === "chromium" ? { args: ["--force-device-scale-factor=2", "--window-size=900,600"] } : {}), { scope: "worker" }],
+});
 
 test("색이 끝없이 바뀌어도 아틀라스는 창 넓이에 묶이고, 남은 GPU 복사본을 놓으며, 화면은 깨지지 않는다", async ({ page }) => {
   await page.route("**/renderer-memory.html", (route) => route.fulfill({
@@ -94,6 +100,19 @@ test("색이 끝없이 바뀌어도 아틀라스는 창 넓이에 묶이고, 남
   expect(seen.mipLevels).toBe(0);
   expect(seen.leftAfterFill).toBe(0);
   expect(seen.leftAfterZoom).toBe(0);
+  // 화면 비교가 터미널 전체를 보려면 캔버스가 화면 상자와 같은 CSS 크기이고 백킹이 그 DPR배여야 한다.
+  // 글꼴마다 칸 크기가 달라(CI는 Linux) 숫자 대신 관계를 본다.
+  const canvases = await page.locator(".xterm-screen canvas:not([class])").evaluateAll((list: HTMLCanvasElement[]) => list.map((canvas) => {
+    const box = canvas.getBoundingClientRect(), screen = canvas.parentElement!.getBoundingClientRect();
+    return { css: [box.width, box.height], screen: [screen.width, screen.height], backing: [canvas.width, canvas.height], dpr: devicePixelRatio };
+  }));
+  expect(canvases).toHaveLength(2);
+  for (const { css, screen, backing, dpr } of canvases) {
+    expect(dpr).toBe(2);
+    expect(css[0] * css[1]).toBeGreaterThan(0);
+    expect(css).toEqual(screen);
+    expect(backing, "캔버스 백킹 = CSS 크기 × DPR").toEqual(css.map((size) => Math.round(size * dpr)));
+  }
   const shown = await page.screenshot();
   await page.evaluate(() => (window as unknown as { redraw: () => Promise<unknown> }).redraw());
   expect((await page.screenshot()).equals(shown), "새로 그린 화면과 같다").toBe(true);

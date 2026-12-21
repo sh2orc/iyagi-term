@@ -117,6 +117,14 @@ describe("상태·이유 문구", () => {
     expect(scheduleReasonText(null, t)).toBeNull();
     expect(scheduleReasonText("", t)).toBeNull();
   });
+
+  it("화면 응답을 확인하지 못해 Enter를 보내지 않은 예약도 원문 코드 대신 문장으로 알린다", () => {
+    // 데몬(scheduled_commands.rs `fire_one`)은 명령을 쓴 뒤 2초 동안 화면 응답을 확인하지 못하면
+    // `submit-timeout`으로 실패를 확정한다. 문구가 없으면 예약 목록과 알림에 코드 원문이 그대로 보인다.
+    expect(scheduleReasonText("submit-timeout", t)).toBe(t("automation.reason.submit-timeout"));
+    expect(t("automation.reason.submit-timeout")).not.toBe("automation.reason.submit-timeout");
+    expect(t("automation.reason.submit-timeout")).not.toBe("submit-timeout");
+  });
 });
 
 describe("명령 바이트 상한", () => {

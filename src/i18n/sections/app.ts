@@ -606,6 +606,11 @@ export const ko = {
   "layoutEditor.groupDeleted": "그룹을 지웠습니다 — 터미널 {n}개는 계속 실행되며 ‘배치 안 됨’에 있습니다.",
   "palette.layoutEditor": "배치 편집 열기",
   "agentSessions.time.days": "{n}일 전",
+  "app.time.startedAt": "시작 시각: {time}",
+  "app.resources.change": "자원 변경",
+  "app.resources.apply": "적용",
+  "app.resources.cpuSlotsRange": "CPU 슬롯은 1–1024 사이의 정수여야 합니다.",
+  "app.resources.changeFailed": "자원 변경에 실패했습니다",
 } satisfies Record<string, string>;
 
 export const en: Record<keyof typeof ko, string> = {
@@ -1208,6 +1213,11 @@ export const en: Record<keyof typeof ko, string> = {
   "layoutEditor.groupDeleted": "Group deleted — {n} terminals keep running under Unplaced.",
   "palette.layoutEditor": "Open layout editor",
   "agentSessions.time.days": "{n} d ago",
+  "app.time.startedAt": "Start time: {time}",
+  "app.resources.change": "Change resources",
+  "app.resources.apply": "Apply",
+  "app.resources.cpuSlotsRange": "CPU slots must be a whole number from 1 to 1024.",
+  "app.resources.changeFailed": "Failed to change resources",
 };
 
 export const appSection: SectionMessages = { ko, en };

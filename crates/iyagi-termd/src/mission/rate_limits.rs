@@ -21,6 +21,7 @@ fn rate_limit_fallback<'a>(
     if mission.state != MissionState::Running
         || mission.open_decision_count != 0
         || task.attempt_count != 0
+        || task.pending_binding_fingerprint.is_some()
         || task.active_run_id.is_some()
         || task.kind == TaskKind::Verify
     {
@@ -130,13 +131,20 @@ impl MissionService {
                     if task.active_run_id.is_some() || !(held || task.state == TaskState::Ready) {
                         continue;
                     }
-                    let until = task
+                    let limited = task
                         .execution_binding_id()
                         .and_then(|id| bindings.get(id))
-                        .and_then(|b| reset_deadline(b, &runs, now));
+                        .and_then(|b| reset_deadline(b, &runs, now).map(|until| (b, until)));
                     let mut next = task.clone();
-                    match until {
-                        Some(until) => {
+                    match limited {
+                        // An Effort edit can change the launch without changing
+                        // the account's reset time. Waiting cannot resolve it.
+                        Some((binding, _)) if Self::queued_binding_changed(task, binding) => {
+                            next.state = TaskState::Blocked;
+                            next.blocked_code = Some("binding_changed".into());
+                            next.dispatch_after_unix_ms = None;
+                        }
+                        Some((_, until)) => {
                             if let Some(candidate) =
                                 rate_limit_fallback(&snapshot.mission, task, &bindings, &runs, now)
                             {

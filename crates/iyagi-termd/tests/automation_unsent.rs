@@ -28,6 +28,13 @@ const FAKE_CLI: &str = "printf READY; \
        chunk=$(dd bs=4096 count=1 2>/dev/null | tr -d \"\\r\\n\"); printf \"READ[%s]\" \"$chunk\"; \
      done";
 
+/// 잠깐 멈춘 AI CLI: `READY`를 찍고 5초 동안 입력을 읽지 않다가(바쁜 mcode의 막힌 이벤트 루프처럼) 읽은
+/// 덩어리를 `READ[…]`로 보여 준다. Enter만 따로 오면 `READ[]`다.
+const FROZEN_CLI: &str = "printf READY; sleep 5; \
+     n=0; while [ $n -lt 20000 ]; do n=$((n+1)); \
+       chunk=$(dd bs=4096 count=1 2>/dev/null | tr -d \"\\r\\n\"); printf \"READ[%s]\" \"$chunk\"; \
+     done";
+
 /// 가짜 AI CLI 하나를 띄운 데몬과, 고정 글 "rule-payload"를 보내는 규칙. 끝나면 CLI를 치운다(실패해도).
 struct Prompt {
     control: Client,
@@ -48,6 +55,11 @@ impl Drop for Prompt {
 
 /// CLI를 띄워 입력 칸이 준비될 때까지 기다린 뒤 규칙을 만든다(아직 보내지 않는다).
 fn spawn_prompt(tag: &str, submit: bool) -> Prompt {
+    spawn_cli(tag, submit, FAKE_CLI)
+}
+
+/// `script`를 가짜 AI CLI로 띄운다 — 나머지는 [`spawn_prompt`]와 같다.
+fn spawn_cli(tag: &str, submit: bool, script: &str) -> Prompt {
     let dir = std::env::temp_dir().join(format!("iyagi-unsent-claude-{}", uuid_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let claude = dir.join("claude");
@@ -61,7 +73,7 @@ fn spawn_prompt(tag: &str, submit: bool) -> Prompt {
         format!(
             "stty -icanon -echo; exec '{}' -c '{}'",
             claude.display(),
-            FAKE_CLI
+            script
         )
     ]);
     let launched = control.request("workload.launch", launch).unwrap();
@@ -363,4 +375,21 @@ fn text_typed_without_enter_is_not_typed_again_until_the_person_submits() {
     wait_change(&mut prompt.control, "fired", &["held", "failed"]);
     wait_records(&mut prompt.control, &prompt.session, "rule-payload", 2);
     assert_eq!(fires(&mut prompt.control, &prompt.rule), 2);
+}
+
+/// 글자를 쓴 뒤 CLI가 잠깐 멈춰 읽지 않아도(바쁜 mcode는 이벤트 루프가 20초쯤 멈췄다) 규칙은 Enter를
+/// 버리지 않는다 — CLI가 글자를 읽고 그릴 때까지 기다렸다가 Enter를 따로 보낸다. 전에는 2초 뒤 Enter 앞
+/// 검사가 읽지 않은 입력을 보고 막아 글자만 입력 칸에 남았다(`left-unsent`).
+#[test]
+fn a_rule_sends_enter_once_a_frozen_cli_reads_its_text() {
+    let mut prompt = spawn_cli("automation-unsent-frozen", true, FROZEN_CLI);
+    fire_now(&mut prompt.control, &prompt.rule);
+    let fired = wait_change(&mut prompt.control, "fired", &["failed"]);
+    assert_eq!(fired["text"], "rule-payload", "{fired}");
+    wait_records(&mut prompt.control, &prompt.session, "READ[]", 1);
+    assert_eq!(
+        records(&mut prompt.control, &prompt.session, "READ[rule-payload]"),
+        1
+    );
+    assert_eq!(fires(&mut prompt.control, &prompt.rule), 1);
 }

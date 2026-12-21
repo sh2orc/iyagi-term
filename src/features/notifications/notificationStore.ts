@@ -9,6 +9,7 @@
  */
 
 import { create } from "zustand";
+import type { AutomationChange } from "../../generated/AutomationChange";
 
 /**
  * 알림 종류. "resource"는 자원 가드가 스스로 작업을 일시정지했다는 알림이다(08 §5) —
@@ -54,6 +55,8 @@ export interface NotificationItem {
   /** 자동 입력 초안의 규칙 — 신선도 확인과 대상별 재생성에 쓴다. */
   automationRuleId?: string;
   draftText?: string;
+  /** 자동 입력 알림의 사건 종류(실패·멈춤·끝 등) — 토스트가 사라진 뒤에도 행에서 구분한다. */
+  automationChange?: AutomationChange;
   /** 사용자가 확인했는지(패널 열람·항목 클릭). */
   acknowledged: boolean;
   /** 이력에서 복원한 알림은 미읽음이어도 새 도착으로 공지하지 않는다. */

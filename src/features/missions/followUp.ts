@@ -15,11 +15,11 @@ import { readArtifactText } from "./bodyCache";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { focusedRepositoryHint, openMissionCreate } from "./entry";
 
-export type NewMissionSource = "follow-up" | "same-goal";
+export type NewMissionSource = "follow-up" | "same-goal" | "choose-repository";
 
 let cancelPendingOpen: (() => void) | null = null;
 
-async function readGoalText(mission: Mission): Promise<string | null> {
+export async function readGoalText(mission: Mission): Promise<string | null> {
   const client = getMissionClient();
   if (!client) return null;
   try {
@@ -32,16 +32,19 @@ async function readGoalText(mission: Mission): Promise<string | null> {
 /** 새 작업 대화상자에 넣을 목표 초안. */
 export function newMissionGoalDraft(mission: Pick<Mission, "title">, source: NewMissionSource, goal: string | null): string | null {
   const original = goal?.trim() || null;
-  if (source === "same-goal") return original === null ? null : goal;
+  if (source !== "follow-up") return original === null ? null : goal;
   return original !== null
     ? t("missions.followUp.goalDraft", { title: mission.title, goal: original })
     : t("missions.followUp.goalDraftNoGoal", { title: mission.title });
 }
 
-/** 끝난 작업에서 새 작업 대화상자를 연다(같은 저장소를 먼저 채운다). */
-export async function openNewMissionFrom(mission: Mission, source: NewMissionSource): Promise<void> {
+/** 저장소 복구 시에는 원래 경로나 현재 터미널을 추정하지 않고 사용자가 직접 선택한다. */
+export async function openNewMissionFrom(
+  mission: Mission, source: NewMissionSource, stillCurrent: () => boolean = () => true,
+): Promise<void> {
   cancelPendingOpen?.();
-  const path = mission.repository_path || focusedRepositoryHint(useWorkbenchStore.getState());
+  const path = source === "choose-repository" ? null
+    : mission.repository_path || focusedRepositoryHint(useWorkbenchStore.getState());
   // 목표를 기다리는 동안 새 초안을 열었다가 닫아도 이전 요청은 다시 열지 않는다.
   const unsubscribe = useWorkbenchStore.subscribe((next, previous) => {
     if (next.missionCreate !== previous.missionCreate || next.activeTabId !== previous.activeTabId
@@ -58,7 +61,7 @@ export async function openNewMissionFrom(mission: Mission, source: NewMissionSou
   cancelPendingOpen = cancel;
   try {
     const goal = await readGoalText(mission);
-    if (cancelPendingOpen === cancel) {
+    if (cancelPendingOpen === cancel && stillCurrent()) {
       openMissionCreate(path, {
         goal: newMissionGoalDraft(mission, source, goal),
         ...(source === "follow-up" ? { followUpOf: mission.id } : { sameGoalOf: mission.id }),

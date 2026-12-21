@@ -64,6 +64,10 @@ impl ArtifactStore {
         }
     }
 
+    pub(super) fn workspaces_dir(&self, mission: &Id) -> PathBuf {
+        self.root.join(mission.as_str()).join("workspaces")
+    }
+
     pub(super) fn activity_path(&self, mission: &Id, run: &Id) -> PathBuf {
         self.root
             .join(mission.as_str())
@@ -456,6 +460,29 @@ impl ArtifactStore {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        // Register before writing so an interrupted write or failed sync
+        // leaves a cleanup record even if the daemon exits.
+        let expires_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + 3600;
+        let row = UploadRow {
+            id: upload_id.clone(),
+            // Engine-owned write: the synthetic label only names the upload row.
+            client_id: DISPLAY_CLIENT.into(),
+            mission_id: Some(mission_id.clone()),
+            expected_bytes: body.len() as i64,
+            next_offset: 0,
+            expected_sha256: sha256,
+            media_type: "text/plain".into(),
+            temp_relative_path: temp_relative,
+            committed_artifact_id: None,
+            expires_at: term_storage::time::iso8601_from_unix(expires_epoch, 0),
+        };
+        self.storage
+            .mission_upload_insert(row)
+            .map_err(store_artifact_error)?;
         let mut file = std::fs::File::create(&temp_path).map_err(|e| {
             (
                 MissionErrorCode::StorageUnavailable,
@@ -472,30 +499,6 @@ impl ArtifactStore {
                 )
             })?;
         drop(file);
-        // Same 1 h staging expiry convention as `begin_checked`; a failed
-        // publish leaves the row for sweep_expired_uploads.
-        let expires_epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-            + 3600;
-        let row = UploadRow {
-            id: upload_id.clone(),
-            // Engine-owned write: the synthetic label only names the upload row.
-            client_id: DISPLAY_CLIENT.into(),
-            mission_id: Some(mission_id.clone()),
-            expected_bytes: body.len() as i64,
-            next_offset: body.len() as i64,
-            expected_sha256: sha256,
-            media_type: "text/plain".into(),
-            temp_relative_path: temp_relative,
-            committed_artifact_id: None,
-            expires_at: term_storage::time::iso8601_from_unix(expires_epoch, 0),
-        };
-        if let Err(error) = self.storage.mission_upload_insert(row) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(store_artifact_error(error));
-        }
         self.commit(&ArtifactCommitParams { upload_id })
     }
 
@@ -541,6 +544,8 @@ impl ArtifactStore {
     /// The reuse map is dropped each pass, so a reference handed out is never
     /// close to its expiry. A failed delete stays listed for the next pass.
     pub(crate) fn sweep_display_bodies(&self) -> Result<usize, MissionStoreError> {
+        // Display windows bypass begin_checked, including its upload sweep.
+        self.sweep_expired_uploads();
         self.activity_windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -569,11 +574,20 @@ impl ArtifactStore {
     /// read: caller-scope check happens in the engine layer; here we serve
     /// bounded slices of available bodies (01 §3: max 4 KiB).
     pub fn read(&self, params: &ArtifactReadParams) -> Result<ArtifactReadResult, ArtifactError> {
+        // Retention may run through another store instance. Only evict the
+        // failed reference so a newer window for the same offsets survives.
+        let forget_window = || {
+            self.activity_windows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|_, reference| reference.id != params.artifact_id);
+        };
         let row = self
             .storage
             .mission_artifact(&params.artifact_id)
             .map_err(store_artifact_error)?
             .ok_or_else(|| {
+                forget_window();
                 (
                     MissionErrorCode::NotFound,
                     format!("artifact {} not found", params.artifact_id),
@@ -582,12 +596,14 @@ impl ArtifactStore {
         match row.content_state.as_str() {
             "available" => {}
             "expired" => {
+                forget_window();
                 return Err((
                     MissionErrorCode::ContentExpired,
                     "artifact body expired; metadata and hash remain".into(),
                 ))
             }
             other => {
+                forget_window();
                 return Err((
                     MissionErrorCode::Internal,
                     format!("artifact body state {other:?}"),
@@ -600,10 +616,7 @@ impl ArtifactStore {
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
             ) {
-                self.activity_windows
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .retain(|_, reference| reference.id != params.artifact_id);
+                forget_window();
             }
             (
                 MissionErrorCode::Internal,
@@ -748,17 +761,27 @@ impl ArtifactStore {
         Ok(artifact_reference(&row))
     }
 
-    /// Remove uncommitted uploads older than the 1 h window (01 §3). Only
-    /// paths the rows themselves name are touched.
+    /// Remove uncommitted uploads older than the 1 h window (01 §3).
     fn sweep_expired_uploads(&self) {
         let now = (self.now)();
         let Ok(expired) = self.storage.mission_expired_uploads(&now) else {
             return;
         };
-        for (id, temp_relative) in expired {
-            let path = self.artifacts_root().join(&temp_relative);
-            if path.starts_with(self.uploads_root()) {
-                let _ = std::fs::remove_file(&path);
+        'upload: for (id, _) in expired {
+            // Commit renames the file before registering it. Claim the upload
+            // in the writer before deleting either possible location.
+            if self.storage.mission_upload_claim_expired(id.clone()).is_err() {
+                continue;
+            }
+            let temp = self.uploads_root().join(format!("{id}.part"));
+            for path in [temp, self.body_path(&id)] {
+                if let Err(error) = std::fs::remove_file(path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(upload_id = %id, kind = ?error.kind(),
+                            "expired upload file cleanup failed");
+                        continue 'upload;
+                    }
+                }
             }
             let _ = self.storage.mission_upload_drop(id);
         }

@@ -80,58 +80,130 @@ pub(super) fn link_result(
     events.push(event);
 }
 
+/// 문장 속에서도 뒤에 값이 오면 비밀로 보는 이름 — `password=…`, `Incorrect API key
+/// provided: …`. 대입·헤더 문맥이거나 값이 구분자로 도입될 때만 가린다.
+const ASSIGNED_MARKERS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_key",
+    "access-key",
+    "private_key",
+    "private-key",
+    "secret_key",
+    "secret-key",
+    "credentials",
+    "api key",
+    "비밀번호",
+    "api 키",
+];
+
+/// 그 자체로는 흔한 단어라 구조적 위치(CLI 플래그·줄 맨 앞·구분자 뒤)나 대입 문맥이 있어야
+/// 비밀로 보는 이름 — `Run the basic tests`·`Review the token refresh flow`는 아니다.
+const CONTEXTUAL_MARKERS: &[&str] = &[
+    "token",
+    "secret",
+    "credential",
+    "authorization",
+    "cookie",
+    "bearer",
+    "basic",
+    "암호",
+    "토큰",
+];
+
+/// 마커 앞이 구조적 위치인가 — CLI 플래그(`--token abc`), 줄 맨 앞(`Bearer abc`),
+/// 구분자 뒤(`Authorization: Bearer abc`).
+fn structural(before: &str) -> bool {
+    before.ends_with('-')
+        || before
+            .rsplit('\n')
+            .next()
+            .is_some_and(|line| line.trim().is_empty())
+        || before.trim_end().ends_with([':', '='])
+}
+
+/// 마커 뒤에 붙은 값의 첫 낱말.
+fn first_word(value: &str) -> &str {
+    value
+        .trim_start()
+        .trim_start_matches(['"', '\'', '[', '(', '<', '$', '{'])
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '`')
+        })
+        .next()
+        .unwrap_or_default()
+}
+
+/// 값이 토큰 꼴인가 — 길거나 숫자가 섞인 ASCII 낱말. `usage`·`refresh` 같은 문장 낱말은
+/// 아니다.
+fn token_like(value: &str) -> bool {
+    let value = first_word(value);
+    value.is_ascii()
+        && (value.len() >= 8 || value.len() >= 6 && value.bytes().any(|b| b.is_ascii_digit()))
+}
+
 // Mask the entire field, including continuations and escaped quoted values.
 // The prompt scrubber intentionally permits prose and short values. Audit
 // storage is more conservative with assignments, CLI flags and auth headers.
 pub(crate) fn sensitive(value: &str) -> bool {
+    // 난독화 문자를 먼저 걷는다 — `tok\u{200b}en=hidden` 같은 형태도 같은 판정을 받는다.
+    let value = &writer::strip_ignorable(value);
     let lower = value.to_ascii_lowercase();
-    let markers = [
-        "password",
-        "passwd",
-        "passphrase",
-        "token",
-        "secret",
-        "api_key",
-        "api-key",
-        "apikey",
-        "access_key",
-        "access-key",
-        "private_key",
-        "private-key",
-        "secret_key",
-        "secret-key",
-        "credentials",
-        "api key",
-        "authorization",
-        "cookie",
-        "credential",
-        "bearer",
-        "basic",
-        "비밀번호",
-        "암호",
-        "토큰",
-        "api 키",
-    ];
-    markers.iter().any(|key| {
-        lower.match_indices(key).any(|(at, _)| {
-            let suffix = &lower[at + key.len()..];
-            // Preserve the writer's sanitized authentication diagnostic.
-            if *key == "api key" && suffix.trim_end() == " provided: ***" {
-                return false;
-            }
-            let suffix = suffix.trim_start_matches(['"', '\'']);
-            suffix.starts_with([':', '=', ' ', '\t', '\n', '\r'])
-        })
-    }) || value
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .filter(|word| word.len() >= 11)
-        .any(|word| {
-            writer::TOKEN_PREFIXES.iter().any(|(prefix, _)| {
-                word.strip_prefix(prefix)
-                    .is_some_and(|rest| rest.len() >= 8)
+    ASSIGNED_MARKERS
+        .iter()
+        .map(|key| (*key, true))
+        .chain(CONTEXTUAL_MARKERS.iter().map(|key| (*key, false)))
+        .any(|(key, assigned)| {
+            lower.match_indices(key).any(|(at, _)| {
+                let suffix = &lower[at + key.len()..];
+                // Preserve the writer's sanitized authentication diagnostic.
+                if key == "api key" && suffix.trim_end() == " provided: ***" {
+                    return false;
+                }
+                let quoted = suffix.trim_start_matches(['"', '\'']);
+                // 대입·헤더: `token=abc`, `"api_key": "abc"`, `Authorization: Bearer abc`.
+                if quoted.starts_with([':', '=']) {
+                    return assigned || structural(&lower[..at]) || token_like(&quoted[1..]);
+                }
+                if suffix.starts_with(['\n', '\r']) {
+                    // 값이 다음 줄에 있다 — `password\nhidden`처럼 줄에 걸쳐 나뉜 비밀을 막는다.
+                    // 문장 속 낱말(`Review the token\nrefresh flow`)은 값이 토큰 꼴일 때만.
+                    return assigned || token_like(suffix);
+                }
+                if !suffix.starts_with([' ', '\t']) {
+                    return false;
+                }
+                let before = &lower[..at];
+                if before.ends_with('-') {
+                    // CLI 플래그 값은 길이와 상관없이 가린다 — `curl --token abc`.
+                    return !first_word(suffix).is_empty();
+                }
+                if structural(before) {
+                    return token_like(suffix);
+                }
+                // 문장 속에서는 `Incorrect API key provided: live-value`처럼 값이 구분자로
+                // 도입될 때만 비밀로 본다.
+                assigned
+                    && suffix
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|word| word.ends_with([':', '=']))
             })
         })
-        || mask_secrets(value) != value
+        || value
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|word| word.len() >= 11)
+            .any(|word| {
+                writer::TOKEN_PREFIXES.iter().any(|(prefix, _)| {
+                    word.strip_prefix(prefix)
+                        .is_some_and(|rest| rest.len() >= 8)
+                })
+            })
+        || mask_secrets(value) != *value
 }
 
 pub(super) fn normalize(event: &mut AutomationChangedPayload) {
@@ -149,6 +221,22 @@ pub(super) fn normalize(event: &mut AutomationChangedPayload) {
     }
     event.text = event.text.as_deref().map(clip_for_event);
     event.detail = event.detail.as_deref().map(clip_detail);
+}
+
+/// 기록에 남은 텍스트가 `text`와 같은 원문인가. 이벤트 텍스트는 4,000바이트에서 잘리므로
+/// 길이 상한을 두지 않는 긴 지시문은 잘린 채로 남는다 — 신뢰도 보정·중복 판정이 긴 글에서
+/// 조용히 무력화되지 않게, 잘린 형태까지 같으면 같은 원문으로 본다.
+///
+/// 기록에는 잘린 글자만 남으므로 앞 4,000바이트가 같은 다른 원문과 구별할 수 없다. 그래서
+/// 이 함수는 **보내지 않는 쪽으로만** 쓴다 — 중복 억제(다시 묻지 않고 기다린다)와 검토
+/// 화면의 신뢰도 보정(같은 원문의 판정을 이어받는다). 자동 전송 신뢰를 주는 안전 증거
+/// (`safety::evidence`)는 이 함수를 쓰지 않고 정확히 같은 글만 센다: 앞부분만 같은 다른
+/// 글이 검토 없이 자동 전송을 얻으면 안 되기 때문이다.
+pub(super) fn same_text(stored: &str, text: &str) -> bool {
+    stored == text
+        || (text.len() > limits::EVENT_TEXT_MAX
+            && stored.ends_with('…')
+            && stored == clip_for_event(text))
 }
 
 pub(super) fn page(
@@ -531,6 +619,34 @@ mod tests {
     }
 
     #[test]
+    fn prose_around_secret_words_is_not_sensitive() {
+        // 문장 속의 흔한 단어는 규칙 생성 거절·이름 가림·AI 지시 차단을 일으키지 않는다.
+        for plain in [
+            "Run the basic tests",
+            "Basic usage: run the importer",
+            "Review the token refresh flow",
+            "Check the credential store",
+            "Fix cookie parsing",
+            "the token: expired, so log in again",
+            "토큰 사용량 확인",
+            "암호 모듈 점검",
+        ] {
+            assert!(!sensitive(plain), "{plain}");
+        }
+        for secret in [
+            "password=hunter2",
+            "curl --token abc",
+            "Bearer abc1234",
+            "Authorization: Bearer abc",
+            "password\nhidden",
+            "Incorrect API key provided: live-value",
+            "tok\u{200b}en=hidden-value",
+        ] {
+            assert!(sensitive(secret), "{secret}");
+        }
+    }
+
+    #[test]
     fn cursor_handles_equal_times_and_new_entries_across_frame_boundaries() {
         let mut events: VecDeque<_> = (0..120)
             .map(|_| {
@@ -577,6 +693,20 @@ mod tests {
             assert_eq!(page.matched, 1, "prefix {prefix:?}");
             assert_eq!(page.history, [fired.clone()]);
         }
+    }
+
+    #[test]
+    fn a_clipped_event_text_still_identifies_its_original() {
+        let long = "가".repeat(2_000); // 6,000 bytes — 이벤트에는 잘려 남는다
+        let clipped = clip_for_event(&long);
+        assert!(clipped.ends_with('…') && clipped.len() <= limits::EVENT_TEXT_MAX);
+        assert!(same_text(&clipped, &long));
+        assert!(same_text(&long, &long));
+        assert!(same_text("short", "short"));
+        assert!(!same_text("short", "other"));
+        assert!(!same_text(&clipped, "short"));
+        // 앞 4,000바이트가 같은 다른 원문은 구별할 수 없다 — 기록에 남은 것이 전부다.
+        assert!(same_text(&clipped, &format!("{long}!")));
     }
 
     #[test]

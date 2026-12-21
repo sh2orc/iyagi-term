@@ -7,12 +7,15 @@ import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import type { MissionControlAction } from "../../generated/MissionControlAction";
+import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n, type MessageParams } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openBoardOffice, openMissionFleet } from "./entryPoints";
 import { syncMissionFromHint, useMissionStore } from "./store";
 import {
+  LIVE_RUN_STATES,
+  matchesTaskInput,
   selectAutoSelectTaskId,
   selectLiveRunCount,
   selectMissionRuns,
@@ -22,6 +25,7 @@ import {
 import {
   defaultMissionUi,
   defaultRightPane,
+  rememberBoardSeat,
   useMissionUiStore,
   type RightPane,
 } from "./uiStore";
@@ -31,7 +35,7 @@ import { RoleInstructions } from "./RoleInstructions";
 import { TeamList } from "./TeamList";
 import { OrchestrationBoard } from "./OrchestrationBoard";
 import type { FlowResultTarget } from "./flowEvidence";
-import { RunDetail } from "./RunDetail";
+import { AttemptRecord, RunDetail } from "./RunDetail";
 import {
   DecisionPanel,
   isTaskFailureDecision,
@@ -43,6 +47,10 @@ import { PolicyLimitsEditor } from "./CostPolicyEditor";
 import { DraftRepositoryEditor } from "./DraftRepositoryEditor";
 import { MissionTeamEditor } from "./MissionTeamEditor";
 import { getMissionClient } from "./clientAccess";
+import { teamBindingId } from "./officeAssignment";
+import { missionWaitKey } from "./orchestrationLanes";
+import { useRepairLinks } from "./useRepairLinks";
+import { useBindingCatalog } from "./usePendingBinding";
 import { openNewMissionFrom } from "./followUp";
 import { repositoryName } from "./missionStatus";
 import { missionStateLabelKey, phaseLabelKey, runCliNames } from "./labels";
@@ -54,6 +62,7 @@ import {
   CONNECTION_POLL_MS,
   checkMissionConnection,
   classifySyncError,
+  missionReadGuard,
   syncErrorCause,
   syncRetryDelayMs,
   useMissionConnection,
@@ -251,6 +260,9 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const selectTeamTask = useCallback((taskId: string) => selectTaskInUi(missionId, taskId), [missionId, selectTaskInUi]);
   const autoSelectTask = useMissionUiStore((s) => s.autoSelectTask);
   const openTaskDetail = useMissionUiStore((s) => s.openTaskDetail);
+  const openAttempt = useCallback((run: Run) => {
+    if (run.mission_id === missionId) openTaskDetail(missionId, run.task_id, run.id);
+  }, [missionId, openTaskDetail]);
   const chooseRightPane = useMissionUiStore((s) => s.chooseRightPane);
   const [resultTarget, setResultTarget] = useState<FlowResultTarget>();
   const rightPane: RightPane = ui?.rightPane ?? (mission ? defaultRightPane(mission.phase, mission.state) : "detail");
@@ -280,14 +292,26 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   // 빈 상태(05 §5): 선택이 없으면 실행 중인 Lead 또는 첫 실행 중 할 일을 고른다.
   const autoTaskId = useMissionStore((s) => selectAutoSelectTaskId(s, missionId));
   const hasTasks = useMissionStore((s) => selectTaskList(s, missionId).length > 0);
+  // The side list and the open task share one catalog read. The board owns its own roster.
+  const navigationTasks = useMissionStore(s => rightPane === "board" || disconnected || summaryOnly
+    ? null : selectTaskList(s, missionId));
+  const roles = mission?.role_bindings;
+  const pendingIds = useMemo(() => !roles || !navigationTasks ? [] : navigationTasks.flatMap(task => {
+    if (task.active_run_id || !["planned", "ready", "blocked", "awaiting_input"].includes(task.state)) return [];
+    const id = teamBindingId(task, roles);
+    return id ? [id] : [];
+  }), [navigationTasks, roles]);
+  const { models, failed: catalogFailed, retry: retryCatalog } = useBindingCatalog(pendingIds, 0, navigationTasks);
   const selectedTaskId = effectiveUi.selectedTaskId;
-  const boardOrigin = effectiveUi.boardOrigin;
+  // 통합 관제에서 연 탭에 이전 시도의 작업이 남아 있어도 새 스냅샷으로 배정을 대조한다.
+  const boardOrigin = rightPane === "board" && loading && effectiveUi.boardOrigin?.modelChoice
+    ? undefined : effectiveUi.boardOrigin;
   const fromBoard = rightPane === "detail" && boardOrigin?.taskId === selectedTaskId && effectiveUi.sheetOpen;
   useEffect(() => {
     // 관제에 복귀할 때 처음 마운트되는 카드 또는 역할 흐름에서 한 번만 사용한다.
     if (boardOrigin && !fromBoard && mission && !summaryOnly) patchUi(missionId, { boardOrigin: undefined });
   }, [boardOrigin, fromBoard, mission, summaryOnly, missionId, patchUi]);
-  const backToBoard = () => patchUi(missionId, { rightPane: "board", sheetOpen: false });
+  const backToBoard = () => patchUi(missionId, { rightPane: "board", sheetOpen: false, selectedRunId: null });
   useEffect(() => {
     if (autoTaskId !== null && selectedTaskId === null) autoSelectTask(missionId, autoTaskId);
   }, [autoTaskId, selectedTaskId, missionId, autoSelectTask]);
@@ -297,15 +321,16 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     const changed = previousSheetOpen.current !== effectiveUi.sheetOpen;
     previousSheetOpen.current = effectiveUi.sheetOpen;
     if (mode !== "narrow" || !changed || rightPane !== "detail") return;
-    if (effectiveUi.sheetOpen) {
+    if (effectiveUi.sheetOpen && !effectiveUi.selectedRunId) {
       containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
-    } else if (selectedTaskId !== null) {
+    } else if (!effectiveUi.sheetOpen && selectedTaskId !== null) {
       containerRef.current?.querySelector<HTMLElement>(`[data-task-id="${selectedTaskId}"]`)?.focus();
     }
-  }, [mode, effectiveUi.sheetOpen, selectedTaskId, rightPane]);
+  }, [mode, effectiveUi.sheetOpen, effectiveUi.selectedRunId, selectedTaskId, rightPane]);
 
   const [composerJump, setComposerJump] = useState<{ taskId: string | null } | null>(null);
   const openBoardTask = useCallback((taskId: string, instruct: boolean, crewRole?: string) => {
+    rememberBoardSeat(missionId, taskId);
     selectTaskInUi(missionId, taskId, { from: "board", crewRole });
     if (instruct) setComposerJump({ taskId });
     else containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
@@ -322,6 +347,14 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
 
   // 결정 배너/패널(05 §8): 배너는 현재 질문을 이 페이지 안에서 연다.
   const openDecisions = useMissionStore(useShallow((s) => selectOpenDecisions(s, missionId)));
+  const needsRecovery = useMissionStore(s => openDecisions.some(decision =>
+    isTaskFailureDecision(decision) && decision.affected_task_ids.some(id => {
+      const task = s.tasks[id];
+      if (task?.mission_id !== missionId || task.state !== "failed") return false;
+      if (!decision.requesting_run_id) return true;
+      const run = s.runs[decision.requesting_run_id];
+      return run?.task_id === id && run.attempt === task.attempt_count && run.state === "failed";
+    })));
   const { decisionPanelId } = effectiveUi;
   const setDecisionPanelId = useCallback((id: string | null) => {
     patchUi(missionId, { decisionPanelId: id });
@@ -341,11 +374,12 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       containerRef.current?.querySelector<HTMLElement>(".mission-decision-situation")?.focus();
     }
   }, [rightPane, boardOrigin, effectiveUi.officeReturn, panelDecision, summaryOnly]);
-  // 차단 요청이 없으면 방금 응답한 실행의 남은 승인부터 이어서 검토한다.
-  const answeredRun = panelDecision?.state === "answered" && panelDecision.kind === "approval"
+  // 다른 에이전트로 넘어가기 전에 같은 실행의 질문과 승인을 이어서 검토한다.
+  const answeredRun = panelDecision?.state === "answered" && (panelDecision.kind === "approval" || panelDecision.kind === "product")
     ? panelDecision.requesting_run_id : null;
   const nextOpenDecision = openDecisions.find(decision => decision.blocking)
-    ?? (answeredRun ? openDecisions.find(d => d.kind === "approval" && d.requesting_run_id === answeredRun) : undefined)
+    ?? (answeredRun ? openDecisions.find(d => d.requesting_run_id === answeredRun &&
+      (d.kind === "approval" || d.kind === "product")) : undefined)
     ?? openDecisions[0] ?? null;
   const nextOpenDecisionId = nextOpenDecision?.id ?? null;
   const panelState = panelDecision?.state ?? null;
@@ -488,9 +522,18 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     guarded(
       <RunDetail
         mission={mission}
+        teamModels={models ?? null}
         task={task}
         revealComposer={composerJump?.taskId === task.id}
+        onSelectRelatedTask={related => {
+          flushSync(() => {
+            if (fromBoard) openBoardTask(related.id, false);
+            else selectTeamTask(related.id);
+          });
+          containerRef.current?.querySelector<HTMLElement>(".mission-detail-title")?.focus();
+        }}
         onOpenQuestion={openTaskDecision}
+        onOpenPreviousAttempt={runId => patchUi(missionId, { selectedRunId: runId, selectedByUser: true, sheetOpen: true })}
         detailTab={effectiveUi.detailTab}
         onDetailTabChange={(tab) => patchUi(missionId, { detailTab: tab })}
         onOpenLead={() => {
@@ -533,7 +576,13 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     >
       <MissionHeader
         mission={mission}
+        needsRecovery={needsRecovery}
+        decisions={openDecisions}
         disconnected={disconnected}
+        onOpenTask={taskId => {
+          flushSync(() => onOpenTask(taskId));
+          containerRef.current?.querySelector<HTMLElement>(".mission-detail-title")?.focus();
+        }}
         onOpenRunId={onOpenRunId}
         onErrorAction={onErrorAction}
         onArchived={onArchived}
@@ -573,13 +622,16 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
                 '.mission-workspace-nav > button[aria-pressed="true"]'))?.focus();
             }
           }}
+          onOpenAttempt={openAttempt}
           onOpenTask={onOpenTask}
         />
       ) : null}
       {!summaryOnly && <nav className="mission-workspace-nav" aria-label={mission.title.trim() || t("missions.tabTitle")}>
         {effectiveUi.officeReturn?.source && <button type="button" ref={officeBack} data-testid="board-open-office"
           onClick={() => openBoardOffice(missionId)}>
-          ← {t(effectiveUi.officeReturn.taskId ? "missions.office.backToSeat" : "missions.office.title")}
+          ← {t(!effectiveUi.officeReturn.taskId ? "missions.office.title"
+            : effectiveUi.officeReturn.recordId || effectiveUi.officeReturn.trackedRunId
+              ? "missions.office.backToRecord" : "missions.office.backToSeat")}
         </button>}
         <button type="button" aria-pressed={rightPane === "detail"} data-testid="toggle-detail"
           onClick={() => { chooseRightPane(missionId, "detail"); if (mode === "narrow") closeSheetInUi(missionId); }}>
@@ -613,16 +665,25 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           if (!sourceId) setComposerJump({ taskId });
         }} />
       </nav>}
+      {catalogFailed && <div className="mission-catalog-error" role="alert">
+        {t("missions.office.catalogError")}
+        <button type="button" onClick={() => {
+          containerRef.current?.querySelector<HTMLButtonElement>('[data-testid="toggle-detail"]')?.focus();
+          retryCatalog();
+        }}>{t("missions.detail.refreshBindings")}</button>
+      </div>}
       {!summaryOnly && <div className="mission-body mission-workspace-body">
         {showNavigation ? (
           <div className="mission-workspace-team" aria-label={t("missions.workspace.team")}
             role={showContent ? "complementary" : "main"} tabIndex={showContent ? undefined : -1}>
             <TeamList
               missionId={missionId}
+              models={models}
               selectedTaskId={rightPane === "detail" ? effectiveUi.selectedTaskId : null}
               filter={effectiveUi.filter}
               search={effectiveUi.search}
               onSelectTask={selectTeamTask}
+              onOpenAttempt={openAttempt}
               onOpenDecision={disconnected ? undefined : openTaskDecision}
               focusOnlyOnMove={mode === "narrow"}
               onFilterChange={(filter) => patchUi(missionId, { filter })}
@@ -658,7 +719,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
               <LeadConversation
                 mission={mission}
                 disconnected={disconnected}
-                onOpenRun={(run) => openTaskDetail(missionId, run.task_id)}
+                onOpenRun={openAttempt}
                 onStartFollowUp={() => void openNewMissionFrom(mission, "follow-up")}
                 onStartSameGoal={() => void openNewMissionFrom(mission, "same-goal")}
                 onOpenSettings={() => useWorkbenchStore.getState().openSettings("missions")}
@@ -672,14 +733,21 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
                   ) : mode === "narrow" ? (
                     <button type="button" onClick={() => closeSheetInUi(missionId)}>{t("missions.workspace.back")}</button>
                   ) : null}
-                  <span className="muted">{t("missions.workspace.record")}</span>
-                  {selectedTaskLive ? (
+                  <span className="muted">{t(effectiveUi.selectedRunId ? "missions.team.recordOnly" : "missions.workspace.record")}</span>
+                  {selectedTaskLive && effectiveUi.selectedRunId ? (
+                    <button type="button" onClick={() => {
+                      flushSync(() => patchUi(missionId, { selectedRunId: null, detailTab: "activity" }));
+                      containerRef.current?.querySelector<HTMLElement>(".mission-detail-title")?.focus();
+                    }}>{t("missions.team.currentTask")}</button>
+                  ) : selectedTaskLive ? (
                     <button type="button" onClick={() => useWorkbenchStore.getState().openAgentViewTab(missionId, selectedTaskLive.id, selectedTaskLive.title)}>
                       {t("missions.workspace.openTab")}
                     </button>
                   ) : null}
                 </div>
-                {selectedTaskLive ? runDetail(selectedTaskLive) : (
+                {selectedTaskLive && effectiveUi.selectedRunId ? (
+                  <AttemptRecord key={effectiveUi.selectedRunId} task={selectedTaskLive} runId={effectiveUi.selectedRunId} />
+                ) : selectedTaskLive ? runDetail(selectedTaskLive) : (
                   <p className="muted mission-detail-empty">
                     {mission.state === "draft"
                       ? t("missions.draft.empty", { start: t("missions.draft.start") })
@@ -775,10 +843,29 @@ function controlAllowed(mission: Mission, action: HeaderControl): boolean {
   }
 }
 
+// 승인 대기 중인 실행도 슬롯을 차지한다. 다른 에이전트가 일하는 동안에는 팀 전체를 대기로 표시하지 않는다.
+function inputWaitKey(runs: readonly Run[], liveCount: number, decisions: readonly Decision[], idleTasks: readonly Task[] | null) {
+  if (liveCount) {
+    for (const run of runs) {
+      if (!LIVE_RUN_STATES.includes(run.state) || run.state === "awaiting_input") continue;
+      if (run.state !== "running" || !decisions.some(d => (d.kind === "approval" || d.kind === "product") &&
+        d.requesting_run_id === run.id && d.affected_task_ids.includes(run.task_id))) return null;
+    }
+    return "missions.taskStatus.awaitingInput";
+  }
+  if (decisions.some(d => d.blocking && !isTaskFailureDecision(d))) return "missions.decision.title";
+  // 질문을 결과로 반환한 실행은 이미 종료되어 있을 수 있다.
+  return idleTasks?.some(task => task.state === "awaiting_input" && decisions.some(d => matchesTaskInput(task, d)))
+    ? "missions.taskStatus.awaitingInput" : null;
+}
+
 /** mission header — 제목 · 상태 · phase · 제어 드롭다운(05 §1·§8). */
 function MissionHeader(props: {
   mission: Mission;
+  needsRecovery: boolean;
+  decisions: readonly Decision[];
   disconnected: boolean;
+  onOpenTask: (taskId: string) => void;
   onOpenRunId: (runId: string) => void;
   onErrorAction: (action: MissionErrorAction) => void;
   onArchived: () => void;
@@ -787,6 +874,15 @@ function MissionHeader(props: {
   const mission = props.mission;
   const liveRuns = useMissionStore((s) => selectLiveRunCount(s, mission.id));
   const runs = useMissionStore(s => selectMissionRuns(s, mission.id));
+  const active = mission.state === "running" && !mission.archived_at && !props.disconnected;
+  const idleTasks = useMissionStore(s => active && !liveRuns ? selectTaskList(s, mission.id) : null);
+  const { waitingForPlan } = useRepairLinks(idleTasks && !props.decisions.length ? mission.id : null);
+  const waitKey = useMemo(() => {
+    if (mission.state === "running" && !liveRuns && props.needsRecovery) return "missions.taskStatus.recovery";
+    if (!active) return null;
+    if (liveRuns || props.decisions.length) return inputWaitKey(runs, liveRuns, props.decisions, idleTasks);
+    return idleTasks && missionWaitKey(mission, idleTasks, waitingForPlan);
+  }, [active, mission, runs, liveRuns, props.decisions, props.needsRecovery, idleTasks, waitingForPlan]);
   const clis = useMemo(() => runCliNames(runs, liveRuns), [runs, liveRuns]);
   // 멈추는 중: 실행 자리를 잡은 실행(live + 종료 증거 없는 불확실 실행)을 센다. 첫 실행 열기는
   // 종료 증거가 없는 실행을 먼저 연다 — 상세에서 "프로세스 종료를 직접 확인했습니다" 동선이 보인다.
@@ -1061,8 +1157,10 @@ function MissionHeader(props: {
         {mission.policy.full_access && <span className="mission-full-access" title={t("missions.create.fullAccessHint")}>{t("missions.create.fullAccess")}</span>}
         <span className="muted mission-header-repo" title={mission.repository_path}>{repositoryName(mission.repository_path)}</span>
         {clis && <span>{liveRuns ? `CLI · ${clis}` : t("missions.list.cliHistory", { names: clis })}</span>}
-        <span ref={stateLabel} tabIndex={-1} className={`mission-state state-${mission.state}`} role="status">{t(missionStateLabelKey(mission.state))}</span>
-        {!draft && !terminal && <span className="muted" role="status">· {t(phaseLabelKey(mission.phase))}</span>}
+        <span ref={stateLabel} tabIndex={-1} className={`mission-state state-${waitKey === "missions.taskStatus.recovery" ? "failed" : waitKey ? "waiting" : mission.state}`} role="status">
+          {t(waitKey ?? missionStateLabelKey(mission.state))}
+        </span>
+        {!draft && !terminal && !waitKey && <span className="muted" role="status">· {t(phaseLabelKey(mission.phase))}</span>}
         <span className="muted mission-elapsed" data-testid="mission-elapsed" title={t("missions.time.definition")}>
           {t("missions.time.budget", { elapsed: formatElapsedTime(mission.active_time_ms) })}
         </span>
@@ -1271,14 +1369,20 @@ function MissionHeader(props: {
         ) : null}
         {teamOpen ? (
           <div
-            className="mission-inline-confirm mission-limits-popover"
+            className="mission-inline-confirm mission-limits-popover mission-team-popover"
             role="dialog"
             aria-label={t("missions.team.title")}
             aria-describedby={`team-applies-${mission.id}`}
             data-testid="mission-team-popover"
             onKeyDown={panelKeys}
           >
-            <MissionTeamEditor mission={mission} onClose={closeEditor} />
+            <MissionTeamEditor mission={mission} onClose={closeEditor} onOpenTask={taskId => {
+              closeEditor();
+              props.onOpenTask(taskId);
+            }} onOpenSettings={bindingId => {
+              closeEditor();
+              useWorkbenchStore.getState().openSettings("missions", bindingId);
+            }} />
           </div>
         ) : null}
         {draft ? (
@@ -1352,13 +1456,20 @@ function MissionHeader(props: {
             {lastAction.current === "start" && error.reasonCode !== null && RECREATE_REASONS.has(error.reasonCode) ? (
               <button
                 type="button"
-                onClick={() => {
-                  setError(null);
-                  void openNewMissionFrom(mission, "same-goal");
+                disabled={blocked}
+                onClick={event => {
+                  const button = event.currentTarget;
+                  const connected = missionReadGuard(getMissionClient());
+                  const source = error.reasonCode === "repository_changed" ? "choose-repository" : "same-goal";
+                  void openNewMissionFrom(mission, source, () => {
+                    const current = useMissionStore.getState().missions[mission.id];
+                    return button.isConnected && connected() && current?.state === "draft"
+                      && current.revision === mission.revision && !controlPending.current;
+                  });
                 }}
                 data-testid="mission-start-recreate"
               >
-                {t("missions.outcome.sameGoal")}
+                {t(error.reasonCode === "repository_changed" ? "missions.detail.chooseRepository" : "missions.outcome.sameGoal")}
               </button>
             ) : null}
             <button type="button" className="link" onClick={() => setError(null)}>

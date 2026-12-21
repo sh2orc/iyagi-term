@@ -473,3 +473,12 @@
 .fleet-talk [data-receipt=dismissed] b { color: var(--fg-muted); }
 .fleet-talk [data-receipt=sent] b { color: var(--ok); }
 .fleet-talk [data-receipt=check] b, .fleet-talk [role=alert] { color: var(--warn); }
+
+/* 같은 통합 관제의 지도(다섯 보기 모두): 가로로 넓고 키가 낮은 창에서 상세를 위아래로 쌓으면(missionDashboard.css 29vh·35vh)
+   상세(최소 265px)가 대화상자를 채워 선택한 항목이 위로 밀려난다. 넓은 창처럼 상세 옆에 두고 목록은 상세 높이까지 쓴다.
+   `.mission-map >`는 missionDashboard.css의 같은 선택자보다 명시도를 높여, 스타일시트를 불러오는 순서와 무관하게 이기게 한다. */
+@media (min-width: 640px) and (max-width: 899px) and (max-height: 560px) {
+  .mission-map > .mission-map-layout[data-inspecting] { grid-template-columns: minmax(0, 1fr) minmax(280px, 40%); }
+  .mission-map > .mission-map-layout[data-inspecting] .mission-map-content { max-height: none; }
+  .mission-map > .mission-map-layout[data-inspecting] :is(.fleet-spaces, .fleet-cards, .mission-group-clusters) { max-height: clamp(265px, 56vh, 680px); }
+}

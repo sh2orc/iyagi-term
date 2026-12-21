@@ -3,7 +3,7 @@ import type { Policy } from "../../generated/Policy";
 import type { Role } from "../../generated/Role";
 import type { RuntimeKind } from "../../generated/RuntimeKind";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
-import { bindingSupportsRole, isExperimentalBinding, roleTaskKind } from "./bindingSupport";
+import { canAssignRole, isExperimentalBinding, roleTaskKind, validResourcePolicy } from "./bindingSupport";
 import defaults from "../../../docs/orchestration/defaults.json";
 import { newRequestId } from "./viewUtils";
 
@@ -59,7 +59,7 @@ export function checkTeamRoles(template: TeamTemplate | null, bindings: Binding[
   for (const role of requiredMissionRoles(requireReview, roles)) {
     const entry = template.role_bindings.find(candidate => candidate.role === role);
     const model = entry && configured.get(entry.primary_binding_id);
-    if (!model || !bindingSupportsRole(model, role)) missing.push(role);
+    if (!model || !canAssignRole(model, role)) missing.push(role);
     else if (isExperimentalBinding(model, roleTaskKind(role))) experimental = true;
   }
   return { missing, experimental };
@@ -99,14 +99,7 @@ export function validConnectionRefs(binding: Pick<Binding, "credential_ref" | "e
   return (binding.credential_ref===null || new RegExp(`^keyring:${uuid}$`).test(binding.credential_ref))
     && (binding.endpoint_ref===null || new RegExp(`^${uuid}$`).test(binding.endpoint_ref));
 }
-/** The ranges the daemon holds a connection's resource policy to (`LaunchPolicy::validate`). */
-export function validResourcePolicy(policy: Binding["resource_policy"]): boolean {
-  const positiveBytes = (value: string) => /^\d+$/.test(value) && /[1-9]/.test(value);
-  return Number.isInteger(policy.cpu_slots) && policy.cpu_slots >= 1 && policy.cpu_slots <= 1024
-    && positiveBytes(policy.reservation_bytes) && (policy.memory_max_bytes === null || positiveBytes(policy.memory_max_bytes))
-    && (policy.cpu_max_cores === null || (Number.isFinite(policy.cpu_max_cores) && policy.cpu_max_cores > 0 && policy.cpu_max_cores <= 1024))
-    && (policy.pids_max === null || (Number.isInteger(policy.pids_max) && policy.pids_max >= 1));
-}
+export { validResourcePolicy };
 /**
  * 설정 화면은 연결의 resource_policy를 보여 주지 않으니, binding.save가 범위를 검사하기 전에 저장된
  * 올바르지 않은 정책은 보낼 때 템플릿 값으로 바로잡는다. 올바른 값은 다른 클라이언트가 저장한 것도 그대로 둔다.

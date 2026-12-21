@@ -38,6 +38,7 @@ import { retryPreferenceSave, usePreferenceSaveFailed, usePreferences } from "..
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useCompositionKeys } from "./useCompositionKeys";
+import { keepTabStops } from "./plainTabStops";
 import { useI18n, useI18nStore, useLanguageSaveFailed } from "../i18n";
 import { registerCatalog } from "../i18n/core";
 import { settingsPageCatalog } from "../i18n/settingsPageCatalog";
@@ -119,6 +120,8 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   const currentGroupRef = useRef<HTMLButtonElement>(null);
   const focusPanel = useRef(false);
   const contentRef = useRef<HTMLDivElement>(null);
+  // 머리말·탐색 메뉴는 tabIndex를 직접 적는다. 패널 본문의 단추·체크 상자도 WebKit 기본 Tab에 닿게 한다.
+  useEffect(() => keepTabStops(contentRef.current), []);
   const probe = getManagedRunDeps()?.probe ?? null;
   const [profileCloseAttempt, setProfileCloseAttempt] = useState(0);
   const onProfileDirtyChange = useCallback((dirty: boolean) => {
@@ -259,6 +262,8 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
     if (highlight === null || waitingForIntegration) return;
     const row = contentRef.current?.querySelector<HTMLElement>(`.settings-panel:not([hidden]) [data-setting-id="${highlight.id}"]`);
     if (!row) return;
+    const folded = row.closest<HTMLDetailsElement>("details.mission-settings-more");
+    if (folded) folded.open = true;
     const label = row.querySelector<HTMLLabelElement>(".setting-label");
     const control = label?.control;
     const target = control && !control.matches(":disabled") ? control

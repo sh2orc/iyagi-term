@@ -1,10 +1,10 @@
 //! Bounded working state for one rule/target. Only the selected instruction
 //! reaches the PTY. Evidence is checked against fresh output, then discarded.
-use super::{clean_instruction, continuation, one_line, ComposeInput, Next, Reply, Sent};
+use super::{continuation, normalize_instruction, one_line, ComposeInput, Next, Reply, Sent};
 use crate::automation::history;
 use serde::Deserialize;
 use term_contracts::automation::{
-    limits, AutomationWorkOutcome as Outcome, AutomationWorkProgress, AutomationWorkStep,
+    AutomationWorkOutcome as Outcome, AutomationWorkProgress, AutomationWorkStep,
 };
 
 pub(super) const FORMAT: &str = r#"Return exactly one JSON object (no Markdown):
@@ -290,10 +290,9 @@ impl Plan {
         }
         let next = self.next.trim();
         if next.is_empty()
-            || next.len() > limits::TEXT_MAX_BYTES
             || next.starts_with(['{', '['])
             || next.contains("```")
-            || clean_instruction(next) != next
+            || normalize_instruction(next) != next
         {
             return Err("invalid next instruction");
         }

@@ -66,6 +66,15 @@ export function normalizeProgramPath(path: string, platform: PlatformFlag): stri
   return p.replace(/\/+$/, "");
 }
 
+/**
+ * 데몬이 실행 파일 경로에서 거절하는 상위 폴더 이동(`..`)이 있는가 —
+ * launch.rs `LaunchRequest::validate`의 `components().any(ParentDir)` 미러.
+ * POSIX에서는 `\`가 파일 이름의 일부이므로 구분자를 플랫폼별로 나눈다.
+ */
+function hasTraversalSegment(path: string, platform: PlatformFlag): boolean {
+  return (platform === "windows" ? path.split(/[\\/]/) : path.split("/")).includes("..");
+}
+
 export function shimRejectionMessage(program: string): string {
   const ext = fileExtension(program).replace(".", "");
   return t("profile.error.shimRejected", { ext });
@@ -107,6 +116,9 @@ export function validateProgram(input: ProgramValidationInput): ValidationOk | (
     if (!isAbsolutePath(exe, platform)) {
       return { ok: false, field: "interpreterExecutable", message: t("profile.error.interpreterAbsolute") };
     }
+    if (hasTraversalSegment(exe, platform)) {
+      return { ok: false, field: "interpreterExecutable", message: t("profile.error.programTraversal") };
+    }
     if (interpreter.scriptArgvPrefix.length === 0 || interpreter.scriptArgvPrefix.every((a) => !a.trim())) {
       return {
         ok: false,
@@ -118,6 +130,9 @@ export function validateProgram(input: ProgramValidationInput): ValidationOk | (
   }
   if (!isAbsolutePath(program, platform)) {
     return { ok: false, field: "program", message: t("profile.error.programAbsolute") };
+  }
+  if (hasTraversalSegment(program, platform)) {
+    return { ok: false, field: "program", message: t("profile.error.programTraversal") };
   }
   if (platform === "windows" && isWindowsShellShim(program)) {
     return { ok: false, field: "program", message: shimRejectionMessage(program) };
@@ -173,6 +188,25 @@ export function validateArgvBudget(args: readonly string[]): ArgvBudget {
     bytesOverflow,
     ok: !countOverflow && !bytesOverflow,
   };
+}
+
+/**
+ * 데몬이 실행 요청 하나에 쓰는 64 KiB 예산(launch.rs `LaunchRequest::validate`) —
+ * program + argv(인수마다 +1) + env_overrides(항목마다 +2)의 UTF-8 바이트 합.
+ * `validateArgvBudget`은 argv만 세므로, 실행 요청을 조립할 때 이 합으로 다시 확인한다.
+ */
+export function launchRequestBytes(
+  program: string,
+  argv: readonly string[],
+  envOverrides: Readonly<Record<string, string>>,
+): number {
+  const encoder = new TextEncoder();
+  let total = encoder.encode(program).length;
+  for (const arg of argv) total += encoder.encode(arg).length + 1;
+  for (const [key, value] of Object.entries(envOverrides)) {
+    total += encoder.encode(key).length + encoder.encode(value).length + 2;
+  }
+  return total;
 }
 
 export function argvBudgetMessage(budget: ArgvBudget): string | null {
@@ -266,14 +300,21 @@ export function envOverridesForLaunch(entries: readonly ProfileEnvEntry[]): { [k
 
 // ---------------------------------------------------------------- cwd 검증
 
+/** 데몬이 거절하는 제어 문자(유니코드 Cc) — launch.rs "cwd must be a non-empty control-free path". */
+// eslint-disable-next-line no-control-regex -- Mirror Rust `char::is_control` (Unicode Cc) for the daemon's cwd rule.
+const CONTROL_CHARACTER = /[\u0000-\u001F\u007F-\u009F]/;
+
 /**
  * cwd 텍스트 검증(존재 여부는 daemon이 검사 — 01 §4 CWD_UNAVAILABLE).
- * 절대 경로 형식만 허용한다.
+ * 절대 경로 형식과 제어 문자 없는 값만 허용한다.
  */
 export function validateCwd(cwd: string, platform: PlatformFlag): ValidationResult {
   if (!cwd.trim()) return { ok: false, message: t("profile.error.cwdRequired") };
   if (!isAbsolutePath(cwd.trim(), platform)) {
     return { ok: false, message: t("profile.error.cwdAbsolute") };
+  }
+  if (CONTROL_CHARACTER.test(cwd.trim())) {
+    return { ok: false, message: t("profile.error.cwdControl") };
   }
   return { ok: true };
 }

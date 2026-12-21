@@ -1,4 +1,4 @@
-import { type Ref, useImperativeHandle, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, type Ref, useImperativeHandle, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { DaemonClient } from "../daemon/client";
 import type { Binding } from "../../generated/Binding";
 import type { BindingProbeResult } from "../../generated/BindingProbeResult";
@@ -6,8 +6,9 @@ import type { CompatibilityGrade } from "../../generated/CompatibilityGrade";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { Role } from "../../generated/Role";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
-import { roleLabel, runtimeNames } from "./labels";
+import { bindingLabel, distinctBindingNames, roleLabel, runtimeNames } from "./labels";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
+import type { MissionTeamDraft } from "./createDraft";
 import { useI18n, type MessageParams } from "../../i18n";
 import { registerCatalog } from "../../i18n/core";
 import { missionSetupCatalog } from "../../i18n/missionSetupCatalog";
@@ -16,7 +17,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openExternal } from "../security/linkOpener";
 import { isTauri } from "../bridge/ipc";
 import { SUBSCRIPTION_REFRESH_EVENT, getMinimaxKeyStatus, getZaiKeyStatus } from "../subscriptions/client";
-import { bindingSupportsRole } from "./bindingSupport";
+import { canAssignRole, sameBindingSelection, validResourcePolicy } from "./bindingSupport";
 import { missionError } from "./errors";
 import { CUSTOM_MODEL_OPTION, bindingForSave, missionPolicy, newBinding, REVIEWED_TEAM_ROLES } from "./configuration";
 import { errorText, newRequestId } from "./viewUtils";
@@ -91,10 +92,15 @@ type Tone="progress" | "success" | "blocked" | "error";
 /** Keys (not rendered text) survive a language switch while the message stays on screen. */
 type Message={key: string; params?: MessageParams} | {text: string} | {probeError: unknown}
   | {probeStatus: Exclude<BindingProbeResult["installation"], "verified">};
-interface ActionStatus { route: string; tone: Tone; message: Message }
+interface ActionStatus { route: string; tone: Tone; message: Message; verifiedBindingId?: string }
 
-export type PrepareRoles = () => Promise<TeamTemplate["role_bindings"] | null>;
+export type PrepareRoles = (onResolved?: (binding: Binding) => void) => Promise<TeamTemplate["role_bindings"] | null>;
 interface MissionTeamProps {
+  /** Updated catalog when a connection changed between preparation and mission creation. */
+  changedBindings?: Binding[];
+  draft?: MissionTeamDraft;
+  onDraft?: (draft: MissionTeamDraft) => void;
+  startFromTemplate?: boolean;
   autoAssign?: boolean;
   template?: TeamTemplate | null;
   requireReview: boolean;
@@ -114,12 +120,15 @@ export interface QuickSetupProps {
   /** Marks this block as a settings row so 설정 검색 can scroll to it. */
   settingId?: string;
   headingRef?: Ref<HTMLHeadingElement>;
+  onSetupStart?: () => void;
   onTeamCreated?: (template: TeamTemplate) => void;
   /**
    * The daemon stored this connection (right after saving, and again after the probe
    * records its result) — even when setup stops before a team is created.
    */
-  onBindingSaved?: (binding: Binding) => void;
+  onBindingSaved?: (binding: Binding, probe?: BindingProbeResult) => void;
+  /** A verified connection may support an existing task even if team creation failed. */
+  renderTaskRecovery?: (bindingId: string) => ReactNode;
   /**
    * What `runtime.detect` reported, handed up after every successful (re-)detect so an
    * embedder can reuse it instead of running detection a second time — each run spawns
@@ -251,12 +260,78 @@ export function quickTeamShape(available: readonly Role[]): QuickTeamShape | nul
 }
 
 // Reuse the same saved connection, consent and capability checks for both setup paths.
+function effortLevels(route: SetupRoute, model: string) {
+  const catalog = route.keyStore
+    ? route.detected.alt_models?.find(item => item.provider_id === route.provider)?.models
+    : route.detected.models;
+  return [...new Set(catalog?.find(item => item.id === model)?.efforts ?? [])];
+}
+
+function EffortSelect({ name, levels, value, disabled, change, showDefault, invalid, describedBy }: {
+  showDefault?: boolean;
+  invalid?: boolean;
+  describedBy?: string;
+  name: string; levels: string[]; value: string | null; disabled: boolean; change: (value: string) => void;
+}) {
+  const { t } = useI18n();
+  const defaultOnly = !levels.length && value === "";
+  if (defaultOnly && !showDefault) return null;
+  const label = t(value === null ? "missions.teamPicker.applyEffort" : "missions.teamPicker.effort");
+  return <label className="mission-effort">
+    <span>{label}</span>
+    <select value={value ?? "__mixed__"} disabled={disabled || defaultOnly} data-testid="mission-effort" aria-invalid={invalid || undefined}
+      aria-label={label + " · " + name} aria-describedby={describedBy}
+      onChange={event => change(event.target.value)}>
+      {value === null && <option value="__mixed__" disabled>{t("missions.teamPicker.mixedEffort")}</option>}
+      <option value="">{t(defaultOnly ? "missions.teamPicker.defaultOnly" : "missions.settings.effortDefault")}</option>
+      {levels.map(level => <option key={level} value={level}>{level}</option>)}
+      {value && !levels.includes(value) && <option value={value} disabled={invalid}>{value}</option>}
+    </select>
+  </label>;
+}
+
+// Probing updates capability and version evidence. It must still describe the
+// selected CLI, account, model and effort, even if another window edited it.
+function sameLaunchTarget(before: Binding, after: Binding) {
+  return after.enabled && before.id === after.id && before.runtime === after.runtime &&
+    before.program === after.program && before.provider_id === after.provider_id &&
+    before.auth_route === after.auth_route && before.credential_ref === after.credential_ref &&
+    before.endpoint_ref === after.endpoint_ref && before.model_id === after.model_id &&
+    (before.effort ?? null) === (after.effort ?? null);
+}
+
+// Effort is part of the daemon's launch identity. Never alter an existing team's
+// binding to change the effort of one new mission.
+export async function withEffort(client: DaemonClient, source: Binding, effort: string | null, known: Binding[],
+  onSaved?: QuickSetupProps["onBindingSaved"]) {
+  if ((source.effort ?? null) === effort) return source;
+  const existing = known.find(item => item.enabled && item.effort === effort && item.runtime === source.runtime &&
+    item.program === source.program && item.provider_id === source.provider_id && item.model_id === source.model_id &&
+    item.auth_route === source.auth_route && item.credential_ref === source.credential_ref && item.endpoint_ref === source.endpoint_ref &&
+    item.experimental_version === source.experimental_version && item.estimated_run_cost_usd_micros === source.estimated_run_cost_usd_micros &&
+    JSON.stringify(item.resource_policy) === JSON.stringify(source.resource_policy));
+  const fresh = newBinding(source.runtime);
+  const binding = existing ?? (await client.bindingSave({ request_id: newRequestId(), expected_revision: "0", binding: {
+    ...source, id: fresh.id, revision: "0", effort, runtime_version: null, checked_at: null,
+    capabilities: fresh.capabilities, local_evidence: null,
+  } })).binding;
+  const expected = { ...source, id: existing?.id ?? fresh.id, effort };
+  if (!sameLaunchTarget(expected, binding)) return;
+  if (!existing) onSaved?.(binding);
+  const probe = await client.bindingProbe({ binding_id: binding.id });
+  if (!sameLaunchTarget(expected, probe.binding)) return;
+  onSaved?.(probe.binding, probe);
+  return probe.installation === "verified" ? probe.binding : undefined;
+}
+
 async function probeRoute(client: DaemonClient, route: SetupRoute, model: string, experimentalVersion: string | null,
-  report: (tone: Tone, message: Message) => void, onBindingSaved?: (binding: Binding) => void) {
+  report: (tone: Tone, message: Message) => void, onBindingSaved?: QuickSetupProps["onBindingSaved"], effort: string | null = null) {
   const {program,runtime}=route.detected,provider=route.provider;
   const {bindings}=await client.bindingList();
-  const existing=bindings.find(b=>b.runtime===runtime && b.program===program && b.provider_id===provider && b.model_id===model
-    && b.auth_route==="subscription" && b.credential_ref===null && b.endpoint_ref===null && b.enabled);
+  const matchesRoute=(b: Binding)=>b.runtime===runtime && b.program===program && b.provider_id===provider && b.model_id===model
+    && b.auth_route==="subscription" && b.credential_ref===null && b.endpoint_ref===null && b.enabled && (b.effort ?? null)===effort;
+  const matches=bindings.filter(matchesRoute);
+  const existing=matches.find(binding=>validResourcePolicy(binding.resource_policy)) ?? matches[0];
   // Consent is per connection, once (11 §3.4): a stored consent stands whatever version it
   // names, so an updated CLI reuses the connection instead of asking again.
   const consented=!!existing?.experimental_version;
@@ -273,10 +348,19 @@ async function probeRoute(client: DaemonClient, route: SetupRoute, model: string
   } else {
     report("progress",{key:"missions.quickSetup.step.saveBinding"});
     binding=(await client.bindingSave({request_id:newRequestId(),expected_revision:"0",binding:{
-      ...newBinding(runtime),label:`${route.label} · ${model}`,program,provider_id:provider,model_id:model,
+      ...newBinding(runtime),label:`${route.label} · ${model}`,program,provider_id:provider,model_id:model,effort,
       auth_route:"subscription",credential_ref:null,endpoint_ref:null,enabled:true,experimental_version:experimentalVersion,
     }})).binding;
     onBindingSaved?.(binding);
+  }
+  // 저장 응답이 선택한 실행 설정과 달라지면 그 연결을 확인하거나 팀에 넣지 않는다.
+  if (!matchesRoute(binding)) {
+    report("blocked", { key: "missions.teamPicker.probeChanged" });
+    return null;
+  }
+  if (!validResourcePolicy(binding.resource_policy)) {
+    report("blocked", { key: "missions.team.repairConnection", params: { model: bindingLabel(binding) } });
+    return null;
   }
   report("progress",{key:"missions.quickSetup.step.probe"});
   let probe: BindingProbeResult;
@@ -287,9 +371,13 @@ async function probeRoute(client: DaemonClient, route: SetupRoute, model: string
     return null;
   }
   // The probe stores its result (new revision) whether or not setup continues.
-  onBindingSaved?.(probe.binding);
+  onBindingSaved?.(probe.binding,probe);
   if (probe.installation!=="verified") {
     report("blocked",{probeStatus:probe.installation});
+    return null;
+  }
+  if (!sameLaunchTarget(binding, probe.binding)) {
+    report("blocked", { key: "missions.teamPicker.probeChanged" });
     return null;
   }
   return probe;
@@ -301,11 +389,12 @@ async function probeRoute(client: DaemonClient, route: SetupRoute, model: string
  * execution is verified — or, for an unverified CLI version, explicitly accepted as
  * experimental by the user. Nothing unverified is presented as ready.
  */
-export function QuickSetup({client, missionTeam, compact=false, settingId, headingRef, onTeamCreated, onBindingSaved, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
+export function QuickSetup({client, missionTeam, compact=false, settingId, headingRef, onSetupStart, onTeamCreated, onBindingSaved, renderTaskRecovery, onDetected, onOpenCodeSetup, onOpenSettings}: QuickSetupProps): JSX.Element {
   const {t}=useI18n();
   const [runtimes,setRuntimes]=useState<DetectedRuntime[]>([]);
   const [loading,setLoading]=useState(true),[detectError,setDetectError]=useState<string|null>(null);
   const [models,setModels]=useState<Partial<Record<string, string>>>({});
+  const [efforts,setEfforts]=useState<Record<string, string>>({});
   /** Cards the user accepted for experimental use, holding the version observed at consent time
    * (display only — consent is per connection and does not expire when the CLI updates, 11 §3.4). */
   const [consents,setConsents]=useState<Partial<Record<string, string>>>({});
@@ -333,9 +422,13 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
       const result: RuntimeDetectResult=await Promise.resolve().then(()=>client.runtimeDetect());
       if (!live()) return;
       setRuntimes(result.runtimes);
+      const routes = setupRoutes(result.runtimes);
+      // 사라진 연결이 나중에 다른 기본 모델로 돌아와도 과거의 강도를 물려주지 않는다.
+      const routeKeys = new Set(routes.map(route => route.key));
+      setEfforts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => routeKeys.has(key))));
       setModels(previous=>{
         const next: Partial<Record<string, string>>={};
-        for (const route of setupRoutes(result.runtimes)) {
+        for (const route of routes) {
           // 탐지된 모델이 없으면 다음 탐지에서 기본값을 다시 찾되, 사용자가 직접 비운 값은 유지한다.
           next[route.key]=previous[route.key] ?? (defaultModel(route) || undefined);
         }
@@ -376,6 +469,8 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
   const createTeam=async(route: SetupRoute)=>{
     const detected=route.detected,runtime=detected.runtime,model=(models[route.key] ?? "").trim();
     if (inFlight.current || loading || !model || detected.installation!=="verified" || runtime==="opencode") return;
+    const effort = efforts[route.key] || null;
+    if (effort && !effortLevels(route, model).includes(effort)) return;
     // A derived route launches on the stored key alone: without one the daemon rejects the run with
     // `zai_key_missing` or `minimax_key_missing`, so the card stops here instead of saving a connection that cannot run.
     if (route.keyStore && keys[route.keyStore]===false) return;
@@ -386,15 +481,18 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
     const experimental=isUnverifiedGrade(grade);
     const experimentalVersion=experimental && detected.version && consents[route.key]===detected.version ? detected.version : null;
     if (experimental && experimentalVersion===null) return;
-    const report=(tone: Tone, message: Message)=>{if (mounted.current) setStatus({route:route.key,tone,message});};
+    let verifiedBindingId: string | undefined;
+    const report=(tone: Tone, message: Message)=>{if (mounted.current) setStatus({route:route.key,tone,message,verifiedBindingId});};
     inFlight.current=true;setBusy(route.key);
     try {
-      const probe=await probeRoute(client,route,model,experimentalVersion,report,binding=>{
-        if (mounted.current) onBindingSaved?.(binding);
-      });
+      onSetupStart?.();
+      const probe=await probeRoute(client,route,model,experimentalVersion,report,(binding,result)=>{
+        if (mounted.current) onBindingSaved?.(binding,result);
+      }, effort);
       if (!probe) return;
+      verifiedBindingId=probe.binding.id;
       // `supported: true` counts whether it comes from evidence or from the experimental opt-in.
-      const supported=teamRoles.filter(role=>bindingSupportsRole(probe.binding,role));
+      const supported=teamRoles.filter(role=>canAssignRole(probe.binding,role));
       let shape: QuickTeamShape | null;
       if (experimentalVersion!==null) {
         const allowed=experimentalRoles(detected);
@@ -417,19 +515,28 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
       const id=probe.binding.id;
       const plan=shape;
       const {templates}=await client.templateList({repository_id:null});
-      let template=templates.find(candidate=>candidate.repository_id===null
+      // 한 모델로 시작할 때 기존 팀의 다른 허용 연결이나 한도 초과 시 대체 모델을 가져오지 않는다.
+      const matchesTeam = (candidate: TeamTemplate) => candidate.repository_id===null
         && candidate.policy.require_independent_review===plan.requireReview
+        && candidate.policy.allowed_binding_ids.length===1 && candidate.policy.allowed_binding_ids[0]===id
         && candidate.role_bindings.length===plan.roles.length
-        && plan.roles.every(role=>candidate.role_bindings.some(entry=>entry.role===role && entry.primary_binding_id===id)));
+        && plan.roles.every(role=>candidate.role_bindings.some(entry=>entry.role===role &&
+          entry.primary_binding_id===id && !entry.fallback_binding_ids.length));
+      let template=templates.find(matchesTeam);
       if (!template) {
         const policy=missionPolicy([id]);
+        const label=probe.binding.label + (probe.binding.effort ? " · Effort " + probe.binding.effort : "");
         template=(await client.templateSave({request_id:newRequestId(),expected_revision:"0",template:{
           id:newRequestId(),revision:"0",
-          label:plan.requireReview ? probe.binding.label : t("missions.quickSetup.reviewSkippedLabel",{label:probe.binding.label}),
+          label:plan.requireReview ? label : t("missions.quickSetup.reviewSkippedLabel",{label}),
           repository_id:null,
           role_bindings:plan.roles.map(role=>({role,primary_binding_id:id,fallback_binding_ids:[]})),
           policy:plan.requireReview ? policy : {...policy,allowed_roles:[...plan.roles],require_independent_review:false},
         }})).template;
+        if (!matchesTeam(template)) {
+          report("blocked", { key: "missions.teamPicker.probeChanged" });
+          return;
+        }
       }
       report("success",{key:"missions.quickSetup.done",params:{label:template.label}});
       if (mounted.current) onTeamCreated?.(template);
@@ -473,6 +580,12 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
         // A new model drops this card's last outcome: it described the previous model's attempt.
         model={models[route.key] ?? ""} onModel={value=>{
           setModels(previous=>({...previous,[route.key]:value}));
+          if (value.trim() === models[route.key]?.trim()) return;
+          setEfforts(previous=>({...previous,[route.key]:""}));
+          setStatus(current=>current?.route===route.key ? null : current);
+        }}
+        effort={efforts[route.key] ?? ""} onEffort={value=>{
+          setEfforts(previous=>({...previous,[route.key]:value}));
           setStatus(current=>current?.route===route.key ? null : current);
         }}
         consented={!!route.detected.version && consents[route.key]===route.detected.version}
@@ -480,13 +593,7 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
         busy={busy!==null || loading || !!missionTeam?.disabled} running={busy===route.key} onCreate={()=>{rememberFocus();void createTeam(route);}}
         status={status?.route===route.key ? {tone:status.tone,text:render(status.message)} : null}/>)}
     </div>:null;
-  return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
-    {compact?null:<>
-      <h3 ref={headingRef} tabIndex={-1}>{t("missions.quickSetup.title")}</h3>
-      <p className="muted">{t("missions.quickSetup.intro")}</p>
-    </>}
-    {missionTeam && <MissionTeamPicker {...missionTeam} client={client} routes={routes} keys={keys}
-      checking={loading || busy!==null} runtimes={runtimes} />}
+  const setupControls = <>
     <div className="mission-quick-setup-toolbar">
       {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
       {showHint && <span id={detectHintId} role="status" className="muted">
@@ -516,15 +623,29 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
       </button>)}
       {guideFallback && <span role="alert">{t("missions.quickSetup.openManually")} <code className="mission-quick-setup-path">{guideFallback}</code></span>}
     </div>}
-    {missionTeam && cards ? <details className="mission-team-single">
+  </>;
+  const needsSetup = noneFound || detectError !== null || !routes.some(route =>
+    route.detected.installation === "verified" && route.detected.login === "found" && !route.keyStore);
+  return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
+    {compact?null:<>
+      <h3 ref={headingRef} tabIndex={-1}>{t("missions.quickSetup.title")}</h3>
+      <p className="muted">{t("missions.quickSetup.intro")}</p>
+    </>}
+    {missionTeam && <MissionTeamPicker key={missionTeam.template?.id ?? ""} {...missionTeam} client={client} routes={routes} keys={keys}
+      checking={loading || busy!==null} runtimes={runtimes} />}
+    {missionTeam && cards ? <details className="mission-team-single" open={needsSetup}>
       <summary>{t("missions.teamPicker.single")}</summary>
+      {setupControls}
       {cards}
-    </details> : cards}
+    </details> : <>{setupControls}{cards}</>}
+    {!busy && status?.verifiedBindingId && status.tone!=="progress" &&
+      renderTaskRecovery?.(status.verifiedBindingId)}
   </section>;
 }
 
 type TeamOption = {
   id: string;
+  levels: string[];
   runtime: Binding["runtime"];
   label: string;
   roles: Role[];
@@ -532,19 +653,37 @@ type TeamOption = {
   source: { saved: Binding } | { route: SetupRoute; model: string; consent: string | null };
 };
 
-function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssign, requireReview, disabled, checking, prepare, onReady, onHint, onSave, saving }:
+function verifiedSuggestion(choice: TeamOption) {
+  return choice.automatic && "route" in choice.source && !choice.source.consent &&
+    choice.source.route.detected.login === "found";
+}
+
+function MissionTeamPicker({ client, routes, keys, runtimes, template, draft, onDraft, startFromTemplate, autoAssign, requireReview, disabled, checking, prepare, onReady, onHint, onSave, saving, changedBindings }:
   MissionTeamProps & { client: DaemonClient; routes: SetupRoute[]; keys: Record<KeyStore, boolean | null>;
     runtimes: DetectedRuntime[]; checking: boolean }) {
   const { t } = useI18n();
-  const [saved, setSaved] = useState<Binding[]>([]);
+  const [saved, setSaved] = useState<Binding[] | null>(null);
   const [catalogError, setCatalogError] = useState(false);
-  const [teamName, setTeamName] = useState("");
   const saveButton = useRef<HTMLButtonElement>(null);
-  const [picks, setPicks] = useState<Partial<Record<Role, string>>>({});
-  const [customizing, setCustomizing] = useState(false);
-  const [previous, setPrevious] = useState<typeof picks | null>(null);
+  const [suggested, setSuggested] = useState<MissionTeamDraft["picks"]>({});
+  const [localDraft, setLocalDraft] = useState<MissionTeamDraft>();
+  const selection = onDraft ? draft : localDraft;
+  const setSelection = onDraft ?? setLocalDraft;
+  const customizing = !!selection;
+  const efforts: MissionTeamDraft["efforts"] = selection?.efforts ?? {};
+  const roleEfforts: Partial<Record<Role, string>> = selection?.roleEfforts ?? {};
+  const teamName = selection?.teamName ?? "";
+  const [restoreName] = useState(!!teamName);
+  const [previous, setPrevious] = useState<Omit<MissionTeamDraft, "teamName"> | null>(null);
   const [consent, setConsent] = useState("");
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (!customizing) {
+      setPrevious(null);
+      setConsent("");
+      setError("");
+    }
+  }, [customizing]);
   useEffect(() => {
     let alive = true;
     if (!checking) void client.bindingList().then(result => {
@@ -554,6 +693,13 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
     });
     return () => { alive = false; };
   }, [client, runtimes, checking]);
+  useEffect(() => {
+    if (!changedBindings) return;
+    setSaved(changedBindings);
+    setCatalogError(false);
+    setConsent("");
+    setPrevious(null);
+  }, [changedBindings]);
 
   const choices: TeamOption[] = [];
   for (const route of routes) {
@@ -569,32 +715,114 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
       choices.push({
         id: JSON.stringify([route.key, cli.program, route.provider, model]), runtime: cli.runtime, roles,
         label: `${route.label} · ${model}`, automatic: roles.length > 0 && !route.keyStore && cli.login !== "not_found",
-        source: { route, model, consent: experimental ? cli.version : null },
+        levels: effortLevels(route, model), source: { route, model, consent: experimental ? cli.version : null },
       });
     }
   }
-  for (const binding of saved) {
-    const roles = teamRoles.filter(role => bindingSupportsRole(binding, role));
+  for (const binding of saved ?? []) {
+    const roles = teamRoles.filter(role => canAssignRole(binding, role));
+    const route = routes.find(item => item.detected.runtime === binding.runtime && item.provider === binding.provider_id &&
+      item.detected.program === binding.program);
     if (roles.length) choices.push({
       id: binding.id, runtime: binding.runtime, roles, automatic: false,
-      label: [...new Set([runtimeNames[binding.runtime], binding.label, binding.model_id])].join(" · "),
+      label: bindingLabel({ ...binding, effort: null }),
+      levels: route ? effortLevels(route, binding.model_id) : [],
       source: { saved: binding },
     });
   }
   const roles = teamRoles.filter(role => requireReview || role !== "reviewer");
   const available = (role: Role) => choices.filter(option => option.roles.includes(role));
-  const assignments = roles.map(role => ({ role, choice: available(role).find(option => option.id === picks[role]) }));
-  const selected = [...new Set(assignments.flatMap(({ choice }) => choice ? [choice] : []))];
-  const risks = selected.filter(({ source }) => "consent" in source && source.consent);
-  const signature = JSON.stringify(risks.map(({ id, source }) => [id, "consent" in source && source.consent]));
+  // Re-detection can change login or role support without changing the option ID.
+  // Keep the original suggestion for a later successful scan, never in a manual edit.
+  const picks = { ...(selection?.picks ?? suggested) };
+  const lostSuggestions: Role[] = [];
+  if (autoAssign && !template && !customizing) {
+    for (const role of teamRoles) {
+      if (!picks[role] || available(role).some(item => item.id === picks[role] && verifiedSuggestion(item))) continue;
+      delete picks[role];
+      if (roles.includes(role)) lostSuggestions.push(role);
+    }
+  }
+  const hasIntegrator = available("integrator").some(option => option.id === picks.integrator);
+  const shared = choices.filter(option => roles.every(role =>
+    (role === "integrator" && !hasIntegrator) || option.roles.includes(role)));
+  const storedEffort = (choice: TeamOption) => "saved" in choice.source ? choice.source.saved.effort ?? "" : "";
+  const baseEffort = (choice: TeamOption) => efforts[choice.id] ?? storedEffort(choice);
+  const assignments = roles.map(role => {
+    const choice = available(role).find(option => option.id === picks[role]);
+    return { role, choice, effort: choice ? roleEfforts[role] ?? baseEffort(choice) : "" };
+  });
+  // Several roles can use the same connection with different launch settings.
+  const groups = new Map<TeamOption, Map<string, Role[]>>();
+  for (const { role, choice, effort } of assignments) {
+    if (!choice) continue;
+    const levels = groups.get(choice) ?? new Map<string, Role[]>();
+    levels.set(effort, [...(levels.get(effort) ?? []), role]);
+    groups.set(choice, levels);
+  }
+  const selected = [...groups.keys()];
+  const launches = [...groups].flatMap(([choice, levels]) => [...levels].map(([effort, roles]) => ({ choice, effort, roles })));
+  const effortOf = (choice: TeamOption) => {
+    const levels = groups.get(choice);
+    if (!levels) return baseEffort(choice);
+    return levels.size === 1 ? [...levels.keys()][0] : null;
+  };
+  const optionEffort = (choice: TeamOption, role?: Role) => {
+    if (!role) return effortOf(choice);
+    return picks[role] === choice.id ? roleEfforts[role] ?? baseEffort(choice) : baseEffort(choice);
+  };
+  // An override can make two saved connections look identical in just one role's menu.
+  const names = new Map<Role | undefined, ReturnType<typeof distinctBindingNames>>();
+  const choiceName = (choice: TeamOption, name = choice.label, role?: Role) => {
+    if (!("saved" in choice.source)) return name;
+    let distinct = names.get(role);
+    if (!distinct) {
+      distinct = distinctBindingNames(choices.flatMap(item => "saved" in item.source
+        ? [{ ...item.source.saved, effort: optionEffort(item, role) || null }] : []));
+      names.set(role, distinct);
+    }
+    return distinct(choice.source.saved, name);
+  };
+  const unsupported = (choice: TeamOption, value: string) =>
+    !!value && value !== storedEffort(choice) && !choice.levels.includes(value);
+  const invalidEfforts = launches.filter(({ choice, effort }) => unsupported(choice, effort));
+  const invalidEffort = invalidEfforts[0];
+  const hintId = useId();
+  const affectedRoles = invalidEfforts.flatMap(item => item.roles);
+  const assignedRoles = (choice: TeamOption) => assignments.filter(item => item.choice === choice)
+    .map(item => roleLabel(t, item.role)).join(" · ");
+  const optionLabel = (choice: TeamOption, role?: Role) => {
+    const effort = optionEffort(choice, role);
+    if (effort === null) return choiceName(choice) + " · " + t("missions.teamPicker.mixedEffort");
+    return choiceName(choice, effort ? choice.label + " · Effort " + effort : choice.label, role);
+  };
+  const risks = launches.filter(({ choice, effort }) => "saved" in choice.source
+    ? choice.source.saved.experimental_version && effort !== storedEffort(choice)
+    : choice.source.consent);
+  const signature = JSON.stringify(risks.map(({ choice, effort }) => [choice.id, effort,
+    "saved" in choice.source ? choice.source.saved.experimental_version : choice.source.consent]));
   const complete = assignments.every(({ role, choice }) => choice || (role === "integrator" && !picks[role]));
-  const ready = complete && !checking && (!risks.length || consent === signature);
+  const missingPick = assignments.some(({ role, choice }) => picks[role] && !choice);
+  const loading = checking || (saved === null && (missingPick || !!startFromTemplate));
+  const ready = complete && !loading && !invalidEffort && (!risks.length || consent === signature);
   useEffect(() => {
     onReady(ready);
     return () => onReady(false);
   }, [ready, onReady]);
-  const hint = checking ? t("missions.create.submitReason.checking")
+  const hint = loading ? t("missions.create.submitReason.checking")
     : !choices.some(option => option.roles.length) ? t("missions.teamPicker.unavailable")
+    : invalidEfforts.length > 1 ? t("missions.teamPicker.effortsUnavailable", {
+      roles: affectedRoles.map(role => roleLabel(t, role)).join(", "),
+    })
+    : invalidEffort ? t("missions.teamPicker.effortUnavailable", {
+      model: invalidEffort.roles.length === roles.length ? invalidEffort.choice.label
+        : invalidEffort.roles.map(role => roleLabel(t, role)).join(" · ") + " · " + invalidEffort.choice.label,
+      effort: invalidEffort.effort,
+    })
+    : lostSuggestions.length ? t("missions.teamPicker.suggestionLost", {
+      roles: lostSuggestions.map(role => roleLabel(t, role)).join(", "),
+    })
+    : missingPick ? t("missions.teamPicker.modelUnavailable")
     : complete && !ready ? t("missions.teamPicker.consent")
     : selected.length && !complete ? t("missions.teamPicker.missing", {
       roles: assignments.filter(({ choice, role }) => !choice && (role !== "integrator" || picks[role]))
@@ -612,18 +840,10 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
     restoreFocus.current = false;
     if (!restore || document.activeElement !== document.body || !editor.current) return;
     const selects = [...editor.current.querySelectorAll("select")];
-    const next = selects.find(select => !select.value && select.required)
+    const next = selects.find(select => select.getAttribute("aria-invalid") === "true" || (!select.value && select.required))
       ?? editor.current.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? selects[0];
     next?.focus();
-  }, [picks, customizing]);
-  const update = (next: typeof picks, undo = false) => {
-    restoreFocus.current = !!editor.current?.contains(document.activeElement);
-    setCustomizing(true);
-    setPrevious(undo ? null : picks);
-    setPicks(next);
-    setConsent("");
-    setError("");
-  };
+  }, [suggested, selection]);
   const templatePicks: typeof picks = {};
   for (const entry of template?.role_bindings ?? []) {
     if (roles.includes(entry.role) && available(entry.role).some(option => option.id === entry.primary_binding_id)) {
@@ -634,11 +854,14 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
   const defaults = new Map(roles.map(role => {
     const byCli = new Map<Binding["runtime"], TeamOption>();
     for (const option of available(role)) {
-      if (option.automatic && !byCli.has(option.runtime)) byCli.set(option.runtime, option);
+      if (option.automatic && (!lostSuggestions.length || verifiedSuggestion(option)) && !byCli.has(option.runtime)) {
+        byCli.set(option.runtime, option);
+      }
     }
     return [role, [...byCli.values()]] as const;
   }));
-  const unassigned = [...defaults].filter(([role, options]) => !picks[role] && options.length);
+  const unassigned = [...defaults].filter(([role, options]) =>
+    options.length && !assignments.some(item => item.role === role && item.choice));
   const canFill = unassigned.length > 0;
   const hasPicks = roles.some(role => picks[role]);
   const distribution = new Map<Binding["runtime"], number>();
@@ -649,7 +872,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
     const next = { ...picks };
     const load = new Map(distribution);
     const eligible = unassigned.map(([role, options]) => [role, verifiedOnly
-      ? options.filter(({ source }) => "route" in source && !source.consent && source.route.detected.login === "found")
+      ? options.filter(verifiedSuggestion)
       : options] as const);
     for (const [role, candidates] of eligible.sort((a, b) => a[1].length - b[1].length)) {
       if (!candidates.length) continue;
@@ -664,47 +887,130 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
   // Suggest only complete, verified assignments. No network probe, binding write or
   // template save happens here. A clear or manual edit always wins over detection.
   useEffect(() => {
-    if (!autoAssign || template || checking || disabled || customizing || !canFill) return;
+    if (startFromTemplate && template && !checking && !disabled && !customizing) {
+      if (roles.some(role => templatePicks[role] !== picks[role])) setSuggested(templatePicks);
+      return;
+    }
+    if (!autoAssign || template || checking || disabled || customizing || !canFill || lostSuggestions.length) return;
     const next = distribute(true);
     if (roles.every(role => role === "integrator" || next[role]) && roles.some(role => next[role] !== picks[role])) {
-      setPicks(next);
+      setSuggested(next);
     }
   });
-  const compactTeam = autoAssign && !customizing && complete && !risks.length && !error;
-
-  // Only the mission owns this mapping. A shared model is checked once, then checked for every assigned role.
-  useImperativeHandle(prepare, () => !ready ? null : async () => {
+  const compactTeam = (selection?.compact ?? !!(autoAssign || startFromTemplate)) && complete && !error;
+  const editDraft = (patch: Partial<MissionTeamDraft>, undo = false) => {
+    if (patch.picks || patch.efforts || patch.roleEfforts) {
+      restoreFocus.current = !!editor.current?.contains(document.activeElement);
+      setPrevious(undo ? null : { picks, efforts, roleEfforts, compact: compactTeam });
+      setConsent("");
+    }
+    setSelection({ picks, efforts, roleEfforts, teamName, compact: compactTeam, ...patch });
     setError("");
-    const resolved = new Map<TeamOption, Binding>();
+  };
+  const update = (next: typeof picks, wholeTeam?: TeamOption) => {
+    const overrides = { ...roleEfforts };
+    const level = wholeTeam && effortOf(wholeTeam);
+    for (const role of teamRoles) {
+      if (level != null || next[role] !== picks[role]) delete overrides[role];
+    }
+    // Applying a model already used by one role also applies the effort shown in the menu.
+    editDraft({ picks: next, roleEfforts: overrides, compact: !!wholeTeam,
+      efforts: wholeTeam && level != null ? { ...efforts, [wholeTeam.id]: level } : efforts });
+  };
+  const setSharedEffort = (choice: TeamOption, value: string) => {
+    const overrides = { ...roleEfforts };
+    for (const role of teamRoles) if (picks[role] === choice.id) delete overrides[role];
+    editDraft({ efforts: { ...efforts, [choice.id]: value }, roleEfforts: overrides });
+  };
+  const applyToTeam = (choice: TeamOption) => {
+    const next = teamRoles.filter(role => choice.roles.includes(role) &&
+      (role !== "integrator" || !complete || !!picks.integrator));
+    update(Object.fromEntries(next.map(role => [role, choice.id])), choice);
+  };
+  const resetUnavailableEfforts = () => {
+    const next = { ...efforts };
+    const overrides = { ...roleEfforts };
+    for (const { choice, roles: affected } of invalidEfforts) {
+      for (const role of affected) {
+        if (overrides[role] !== undefined) overrides[role] = "";
+        else next[choice.id] = "";
+      }
+    }
+    editDraft({ efforts: next, roleEfforts: overrides });
+  };
+  const choosingModel = autoAssign && !customizing && !hasPicks && shared.length > 0;
+  const showRoles = !compactTeam && !choosingModel && choices.length > 0;
+
+  // Resolve each connection and effort once, then check support for every assigned role.
+  useImperativeHandle(prepare, () => !ready ? null : async (onResolved?: (binding: Binding) => void) => {
+    setError("");
+    const resolved = new Map<string, Binding>();
     const latest = selected.some(({ source }) => "saved" in source) ? (await client.bindingList()).bindings : [];
+    // Check all saved roles before saving or probing any new connections. Other
+    // missions using the same CLI can advance its run counters while we edit.
+    const changed = assignments.filter(({ role, choice }) => {
+      if (!choice || !("saved" in choice.source)) return false;
+      const current = latest.find(item => item.id === choice.id);
+      return !current || !sameBindingSelection(choice.source.saved, current) || !canAssignRole(current, role);
+    });
+    if (changed.length) {
+      const nextEfforts = { ...efforts };
+      const overrides = { ...roleEfforts };
+      for (const { choice } of changed) if (choice) {
+        delete nextEfforts[choice.id];
+        for (const role of teamRoles) if (picks[role] === choice.id) delete overrides[role];
+      }
+      setSaved(latest);
+      setPrevious(null);
+      setConsent("");
+      setSelection({ picks, efforts: nextEfforts, roleEfforts: overrides, teamName, compact: false });
+      setError(t("missions.teamPicker.changed", { roles: changed.map(item => roleLabel(t, item.role)).join(", ") }));
+      return null;
+    }
     const result: TeamTemplate["role_bindings"] = [];
-    for (const { role, choice } of assignments) {
+    const byBindingId = new Map<string, Binding>();
+    for (const { role, choice, effort: level } of assignments) {
       if (!choice) continue;
-      let binding = resolved.get(choice);
+      const key = JSON.stringify([choice.id, level]);
+      let binding = resolved.get(key);
       let failure = "";
       if (!binding) {
         const source = choice.source;
+        const effort = level || null;
         if ("saved" in source) {
-          binding = latest.find(item => item.id === source.saved.id && item.revision === source.saved.revision);
+          const current = latest.find(item => item.id === source.saved.id);
+          if (current) binding = await withEffort(client, current, effort, latest);
         } else {
           const probe = await probeRoute(client, source.route, source.model, source.consent, (_tone, message) => {
             if ("probeError" in message) failure = missionError(t, message.probeError).message;
             if ("probeStatus" in message) failure = t(`missions.settings.probeStatus.${message.probeStatus}`);
-          });
+            if ("key" in message && message.key === "missions.teamPicker.probeChanged") failure = t(message.key);
+            if ("key" in message && message.key === "missions.team.repairConnection") failure = t(message.key, message.params);
+          }, undefined, effort);
           binding = probe?.binding;
         }
+        if (binding && (binding.effort ?? null) !== effort) binding = undefined;
       }
-      if (!binding || !bindingSupportsRole(binding, role)) {
-        setError([t("missions.teamPicker.failed", { role: roleLabel(t, role), model: choice.label }), failure].filter(Boolean).join(" "));
+      if (!binding || !canAssignRole(binding, role)) {
+        setError([t("missions.teamPicker.failed", { role: roleLabel(t, role), model: optionLabel(choice, role) }), failure].filter(Boolean).join(" "));
         return null;
       }
-      resolved.set(choice, binding);
+      // A detected model and a saved connection can resolve to the same ID.
+      // Do not merge different launch settings if that ID changed during setup.
+      const prior = byBindingId.get(binding.id);
+      if (prior && !sameLaunchTarget(prior, binding)) {
+        setError(t("missions.teamPicker.probeChanged"));
+        return null;
+      }
+      resolved.set(key, binding);
+      if (!prior || BigInt(binding.revision) > BigInt(prior.revision)) byBindingId.set(binding.id, binding);
       result.push({ role, primary_binding_id: binding.id, fallback_binding_ids: [] });
     }
+    if (onResolved) byBindingId.forEach(onResolved);
     return result;
   });
 
-  const locked = disabled || checking;
+  const locked = disabled || loading;
   const save = async () => {
     if (!onSave || locked || !ready || !teamName.trim()) return;
     setError("");
@@ -720,35 +1026,77 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
   return <div ref={editor} className="mission-role-picker" data-testid="mission-role-picker">
     <div className="mission-role-picker-head">
       <strong>{t("missions.teamPicker.title")}</strong>
-      {compactTeam && <button type="button" disabled={locked} data-testid="edit-cli-team"
-        onClick={() => { restoreFocus.current = true; setCustomizing(true); }}>{t("missions.teamPicker.edit")}</button>}
-      {!compactTeam && (canFill || !hasPicks) && <button type="button" data-testid="assign-clis" disabled={locked || !canFill}
-        onClick={() => update(distribute(false))}>{t(hasPicks ? "missions.teamPicker.fill" : "missions.teamPicker.auto")}</button>}
-      {!compactTeam && !canFill && complete && <span>✓ {t("missions.teamPicker.assigned")}</span>}
+      {(compactTeam || choosingModel || (complete && !error)) && <button type="button" disabled={locked}
+        data-testid="edit-cli-team" aria-expanded={showRoles}
+        onClick={() => { restoreFocus.current = true; editDraft({ compact: showRoles }); }}>
+        {t(showRoles ? "missions.crew.compact" : "missions.teamPicker.edit")}
+      </button>}
+      {(showRoles || lostSuggestions.length > 0) && canFill && <button type="button" data-testid="assign-clis" disabled={locked}
+        onClick={() => update(distribute(false))}>{t(missingPick || lostSuggestions.length ? "missions.teamPicker.replaceMissing"
+          : hasPicks ? "missions.teamPicker.fill" : "missions.teamPicker.auto")}</button>}
+      {!compactTeam && !canFill && ready && <span>✓ {t("missions.teamPicker.assigned")}</span>}
     </div>
+    {shared.length > 0 && <label className="mission-shared-model">
+      <span>{t("missions.teamPicker.shared")}</span>
+      <select data-testid="assign-team-model" disabled={locked}
+        value={complete && selected.length === 1 ? selected[0].id : ""}
+        onChange={event => {
+          const choice = shared.find(option => option.id === event.target.value);
+          if (choice) applyToTeam(choice);
+        }}>
+        <option value="" disabled>{t(complete ? "missions.teamPicker.mixed" : "missions.settings.selectModel")}</option>
+        {shared.filter(choice => "route" in choice.source).map(choice =>
+          <option key={choice.id} value={choice.id}>{optionLabel(choice)}</option>)}
+        {shared.some(choice => "saved" in choice.source) && <optgroup label={t("missions.settings.savedConnections")}>
+          {shared.filter(choice => "saved" in choice.source).map(choice =>
+            <option key={choice.id} value={choice.id}>{optionLabel(choice)}</option>)}
+        </optgroup>}
+      </select>
+    </label>}
+    {!showRoles && selected.length > 0 && <div className="mission-role-preview"
+      data-testid={compactTeam ? "auto-cli-team" : undefined}>
+      {selected.map(choice => {
+        const names = assignedRoles(choice);
+        const sharedByTeam = complete && selected.length === 1 && shared.includes(choice);
+        const level = effortOf(choice);
+        const invalid = invalidEfforts.some(item => item.choice === choice);
+        const canShare = selected.length > 1 && !invalid && level !== null && shared.includes(choice);
+        return <div className="mission-effort-row" key={choice.id} data-cli={choice.runtime}>
+          <strong className={sharedByTeam ? "mission-sr-only" : undefined}><bdi>{choiceName(choice)}</bdi></strong>
+          {level === null ? launches.filter(item => item.choice === choice).map(item =>
+            <span key={item.effort} className="mission-effort-summary" data-invalid={unsupported(choice, item.effort) || undefined}>
+              {item.roles.map(role => roleLabel(t, role)).join(" · ")}
+              <b>{unsupported(choice, item.effort) && "! "}{item.effort || t("missions.settings.effortDefault")}</b>
+            </span>) : <span>{names}</span>}
+          <EffortSelect name={names + " · " + choiceName(choice)} levels={choice.levels} value={level}
+            disabled={locked} showDefault invalid={invalid}
+            describedBy={!loading && invalid ? hintId : undefined}
+            change={value => setSharedEffort(choice, value)} />
+          {canShare && <button type="button" className="mission-team-apply link" disabled={locked}
+            aria-label={t("missions.teamPicker.applyToAllNamed", { model: optionLabel(choice) })}
+            onClick={() => applyToTeam(choice)}>{t("missions.teamPicker.applyToAll")}</button>}
+        </div>;
+      })}
+    </div>}
+    {compactTeam && previous && <button type="button" className="link" disabled={locked}
+      onClick={() => editDraft(previous, true)}>{t("missions.teamPicker.undo")}</button>}
     {template && !hasPicks && Object.keys(templatePicks).length > 0 &&
       <button type="button" className="mission-role-copy" disabled={locked} onClick={() => update(templatePicks)}>
         {t("missions.teamPicker.copy", { team: template.label })}
       </button>}
-    {compactTeam && <div className="mission-role-preview" data-testid="auto-cli-team">
-      {selected.map(option => <div key={option.id}>
-        <strong>{option.label}</strong>
-        <span>{assignments.filter(item => item.choice === option).map(item => roleLabel(t, item.role)).join(" · ")}</span>
-      </div>)}
-    </div>}
     {!compactTeam && (hasPicks || previous) && <div className="mission-role-mix">
       {[...distribution].map(([runtime, count]) =>
         <span key={runtime} data-cli={runtime}>{runtimeNames[runtime]} <b>× {count}</b></span>)}
-      {hasPicks && <button type="button" className="link" disabled={locked} onClick={() => update({})}>
+      {hasPicks && <button type="button" className="link" disabled={locked}
+        onClick={() => editDraft({ picks: {}, efforts: {}, roleEfforts: {}, compact: false })}>
         {t("missions.teamPicker.clear")}
       </button>}
-      {previous && <button type="button" className="link" disabled={locked} onClick={() => update(previous, true)}>
+      {previous && <button type="button" className="link" disabled={locked} onClick={() => editDraft(previous, true)}>
         {t("missions.teamPicker.undo")}
       </button>}
     </div>}
-    {!compactTeam && roles.map(role => {
+    {showRoles && assignments.map(({ role, choice: current, effort }) => {
       const options = available(role);
-      const current = options.find(option => option.id === picks[role]);
       const shortcuts = defaults.get(role) ?? [];
       return <div className="mission-role-line" key={role} data-cli={current?.runtime}>
         <span>{roleLabel(t, role)}</span>
@@ -757,42 +1105,56 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, autoAssig
             const { runtime } = option;
             const active = current?.runtime === runtime;
             return <button type="button" key={runtime} disabled={locked} data-cli={runtime}
-              aria-pressed={active} title={active && current ? current.label : option.label}
+              aria-pressed={active} title={optionLabel(active && current ? current : option, role)}
               onClick={() => { if (!active) update({ ...picks, [role]: option.id }); }}>
               {runtimeNames[runtime]}
             </button>;
           })}
         </div>}
-        <select required={role !== "integrator"} aria-label={roleLabel(t, role)} data-testid={`assign-${role}`} disabled={locked}
-          value={picks[role] ?? ""} onChange={event => update({ ...picks, [role]: event.target.value })}>
-          {!current && picks[role] && <option value={picks[role]} disabled>{t("missions.office.modelUnknown")}</option>}
-          <option value="">{t(role === "integrator" ? "missions.create.optional" : "missions.settings.selectModel")}</option>
-          {options.filter(option => "route" in option.source).map(option =>
-            <option key={option.id} value={option.id}>{option.label}</option>)}
-          {options.some(option => "saved" in option.source) && <optgroup label={t("missions.settings.savedConnections")}>
-            {options.filter(option => "saved" in option.source).map(option =>
-              <option key={option.id} value={option.id}>{option.label}</option>)}
-          </optgroup>}
-        </select>
+        <div className="mission-role-model">
+          <select required={role !== "integrator"} aria-label={roleLabel(t, role)} data-testid={`assign-${role}`} disabled={locked}
+            aria-invalid={(!loading && ((!current && !!picks[role]) || lostSuggestions.includes(role))) || undefined}
+            aria-describedby={!loading && lostSuggestions.includes(role) ? hintId : undefined}
+            value={picks[role] ?? ""} onChange={event => update({ ...picks, [role]: event.target.value })}>
+            {!current && picks[role] && <option value={picks[role]} disabled>{t("missions.office.modelUnknown")}</option>}
+            <option value="">{t(role === "integrator" ? "missions.create.optional" : "missions.settings.selectModel")}</option>
+            {options.filter(option => "route" in option.source).map(option =>
+              <option key={option.id} value={option.id}>{optionLabel(option, role)}</option>)}
+            {options.some(option => "saved" in option.source) && <optgroup label={t("missions.settings.savedConnections")}>
+              {options.filter(option => "saved" in option.source).map(option =>
+                <option key={option.id} value={option.id}>{optionLabel(option, role)}</option>)}
+            </optgroup>}
+          </select>
+          {current && <EffortSelect name={roleLabel(t, role) + " · " + choiceName(current, current.label, role)}
+            levels={current.levels} value={effort} disabled={locked} showDefault invalid={unsupported(current, effort)}
+            describedBy={!loading && unsupported(current, effort) ? hintId : undefined}
+            change={value => editDraft({ roleEfforts: { ...roleEfforts, [role]: value } })} />}
+        </div>
       </div>;
     })}
-    {!compactTeam && !hint && <p className="muted" role="status">{selected.length
+    {showRoles && !hint && <p className="muted" role="status">{selected.length
       ? t("missions.teamPicker.summary")
       : t("missions.teamPicker.hint")}</p>}
     {risks.length > 0 && <div className="mission-quick-setup-experimental">
       <label><input type="checkbox" checked={consent === signature} disabled={locked}
         onChange={event => setConsent(event.target.checked ? signature : "")} />
         {t("missions.quickSetup.experimental.use")}</label>
-      <p>{t("missions.settings.teamExperimentalRisk", { models: risks.map(option => option.label).join(", ") })}</p>
+      <p>{t("missions.settings.teamExperimentalRisk", {
+        models: risks.map(({ choice, roles }) => optionLabel(choice, roles[0])).join(", "),
+      })}</p>
     </div>}
-    {hint && !checking && <p role="status">{hint}</p>}
-    {onSave && <details className="mission-role-save">
+    {hint && !loading && <p id={hintId} role="status">{hint}</p>}
+    {invalidEffort && !loading && <button type="button" className="mission-effort-repair"
+      disabled={locked} aria-describedby={hintId} onClick={resetUnavailableEfforts}>
+      {t("missions.teamPicker.resetUnavailable", { count: affectedRoles.length })}
+    </button>}
+    {onSave && <details className="mission-role-save" open={restoreName}>
       <summary>{t("missions.teamPicker.saveAs")}</summary>
       <p className="muted">{t("missions.teamPicker.saveHint")}</p>
       <div>
         <input type="text" data-testid="role-team-name" value={teamName} disabled={locked}
           aria-label={t("missions.settings.teamName")} placeholder={t("missions.settings.teamName")}
-          onChange={event => { setTeamName(event.target.value); setError(""); }}
+          onChange={event => editDraft({ teamName: event.target.value })}
           onKeyDown={event => {
             if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             event.preventDefault();
@@ -816,7 +1178,8 @@ const gradeBadge: Record<CompatibilityGrade, {key: string; tone: "is-verified" |
   not_installed:{key:"missions.quickSetup.grade.not_installed",tone:"is-blocked"},
 };
 
-function RuntimeCard({route, compact, storedKey, model, onModel, consented, onConsent, busy, running, onCreate, onOpenCodeSetup, status}: {
+function RuntimeCard({route, compact, storedKey, model, onModel, effort, onEffort, consented, onConsent, busy, running, onCreate, onOpenCodeSetup, status}: {
+  effort: string; onEffort: (value: string) => void;
   onOpenCodeSetup?: QuickSetupProps["onOpenCodeSetup"];
   route: SetupRoute; compact: boolean; storedKey: boolean | null; model: string; onModel: (value: string) => void;
   consented: boolean; onConsent: (accepted: boolean) => void;
@@ -826,6 +1189,9 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
   const reasonId=useId(),riskId=useId(),probeId=useId();
   const detected=route.detected;
   const name=route.label;
+  const trimmed=model.trim();
+  const levels=effortLevels(route, trimmed);
+  const effortHintId=useId();
   const grade=routeGrade(route);
   const missing=detected.installation==="not_found" || (detected.installation==="verified" && grade==="not_installed");
   const opencode=detected.runtime==="opencode";
@@ -835,8 +1201,8 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
   // when the typed id happens to match a choice, so the text field does not vanish mid-word.
   const [manual,setManual]=useState(false);
   const manualEntry=choices.length===0 || manual || !choices.includes(model);
-  const trimmed=model.trim();
   const installed=!missing && detected.installation==="verified";
+  const invalidEffort=installed && !opencode && !!effort && !levels.includes(effort);
   // Consent is needed only where this version has no evidence at all — a model other than the
   // pinned one is not a reason to ask (11 §8).
   const unverified=installed && !opencode && isUnverifiedGrade(grade);
@@ -845,7 +1211,7 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
   const needsConsent=unverified && !consented;
   // A key the store does not have is the one thing this card cannot fix on its own.
   const keyBlocked=route.keyStore!==null && storedKey===false;
-  const disabled=busy || missing || opencode || !installed || !trimmed || needsConsent || keyBlocked || (unverified && !canConsent);
+  const disabled=busy || missing || opencode || !installed || !trimmed || invalidEffort || needsConsent || keyBlocked || (unverified && !canConsent);
   // Installed and usable except for the model field: say so next to the disabled button.
   const needsModel=installed && !opencode && !trimmed && !needsConsent && !keyBlocked;
   const consentMissing=canConsent && needsConsent;
@@ -904,6 +1270,11 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
         {manualEntry ? <input value={model} disabled={busy || missing} autoComplete="off" spellCheck={false} data-testid="quick-setup-model-manual"
           aria-label={t("missions.quickSetup.modelCustomInput")} onChange={e=>onModel(e.target.value)}/> : null}
       </label>}
+    {!opencode && !missing && <EffortSelect name={name + " · " + trimmed} levels={levels} showDefault={!!trimmed}
+      value={effort} invalid={invalidEffort} describedBy={invalidEffort ? effortHintId : undefined} disabled={busy} change={onEffort} />}
+    {invalidEffort && <p id={effortHintId} role="status" className="mission-quick-setup-reason">
+      {t("missions.teamPicker.effortUnavailable", { model: trimmed, effort })}
+    </p>}
     {unverified ? (canConsent && experimentalShape ? <div className="mission-quick-setup-experimental" data-testid="quick-setup-experimental">
       <label className="mission-quick-setup-experimental-toggle">
         <input type="checkbox" checked={consented} disabled={busy} aria-describedby={riskId}
@@ -919,7 +1290,9 @@ function RuntimeCard({route, compact, storedKey, model, onModel, consented, onCo
       ? <button type="button" disabled={busy} onClick={()=>onOpenCodeSetup(detected.program)}>
           {t(compact ? "missions.create.openSettings" : "missions.settings.advanced")}
         </button>
-      : <button type="button" disabled={disabled} aria-busy={running} aria-describedby={!installed?probeId:needsModel || consentMissing || keyBlocked?reasonId:undefined} onClick={onCreate}>{t("missions.quickSetup.create")}</button>}
+      : <button type="button" disabled={disabled} aria-busy={running}
+          aria-describedby={!installed ? probeId : invalidEffort ? effortHintId : needsModel || consentMissing || keyBlocked ? reasonId : undefined}
+          onClick={onCreate}>{t("missions.quickSetup.create")}</button>}
     {keyBlocked?<p id={reasonId} className="mission-quick-setup-reason">{t(`missions.quickSetup.${route.keyStore}KeyRequired`)}</p>
       :needsModel?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.modelRequired")}</p>
       :consentMissing?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.experimental.consentRequired")}</p>:null}

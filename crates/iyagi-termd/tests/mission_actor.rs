@@ -448,8 +448,8 @@ fn actor_drives_plan_writers_real_verification_review_and_user_acceptance() {
     );
 }
 
-#[test]
-fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
+// Stub the probes and adapters, but save distinct runtime, role and effort settings.
+fn mixed_runtime_rig() -> Rig {
     let mut rig = Rig::new(true, &["status", "--porcelain"]);
     rig.service = Arc::new(
         MissionService::new(
@@ -470,6 +470,9 @@ fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
         binding.runtime = runtime;
         binding.provider_id = provider_id.into();
         binding.auth_route = AuthRoute::Subscription;
+        if runtime == RuntimeKind::Codex {
+            binding.effort = Some("high".into());
+        }
         let id = binding.id.clone();
         rpc(
             &rig.service,
@@ -503,21 +506,37 @@ fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
         "mission.policy.update",
         json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,"policy":policy,"role_bindings":role_bindings}),
     );
+    rig
+}
 
+#[test]
+fn one_workflow_dispatches_different_runtime_bindings_through_the_public_api() {
+    let rig = mixed_runtime_rig();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let seen = observed.clone();
     let normal = factory(Arc::new(Mutex::new(Vec::new())));
     let factory: AdapterFactory = Arc::new(move |run| {
         let ctx = context(run);
-        assert_eq!(
-            ctx["execution_assignment"],
-            json!({"role":ctx["role"], "binding_id":run.binding.id,
-                "runtime":run.binding.runtime, "model_id":run.binding.model_id})
-        );
+        let mut expected = json!({"role":ctx["role"], "binding_id":run.binding.id,
+            "runtime":run.binding.runtime, "model_id":run.binding.model_id});
+        if run.binding.runtime == RuntimeKind::Codex {
+            expected["effort"] = json!("high");
+        }
+        assert_eq!(ctx["execution_assignment"], expected);
+        let tasks = ctx["tasks"].as_array().unwrap();
+        assert!(tasks.iter().any(|t| t["id"] == ctx["task_id"]));
+        assert!(tasks.iter().all(|t| t.get("pending_binding_fingerprint").is_none()));
+        assert!(ctx["policy"]["max_parallel_runs"].is_number());
+        assert!(ctx["policy"]["require_independent_review"].is_boolean());
         if ctx["task_kind"] == "plan" {
             assert!(ctx["role_bindings"].is_array());
+            assert!(ctx["policy"]["allowed_binding_ids"].is_array());
+            assert!(tasks.iter().any(|t| t.get("binding_id").is_some()));
         } else {
             assert!(ctx["role_bindings"].is_null());
+            assert!(ctx["policy"].get("allowed_binding_ids").is_none());
+            assert!(tasks.iter().all(|t| t.get("binding_id").is_none()));
+            assert!(tasks.iter().any(|t| t["role"] == "builder" && t["title"] == "Write api"));
         }
         seen.lock().unwrap().push((
             ctx["task_kind"].as_str().unwrap().to_owned(),
@@ -1108,6 +1127,17 @@ fn approval_answer_is_delivered_to_the_exact_live_provider_request() {
         s.runs.iter().any(|r| r.state == RunState::AwaitingInput)
     });
     let snapshot = rig.snapshot();
+    let progress = rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.progress",
+        json!({"mission_ids": [rig.id]}),
+    );
+    let row = &progress["items"][0];
+    assert_eq!(row["awaiting_input"], 1);
+    assert_eq!(row["running"], 0);
+    assert!(row["current_task"].is_null());
+    assert_eq!(row["running_binding_ids"], json!([]));
     let params = json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":snapshot.mission.revision,"decision_id":snapshot.decisions[0].id,"option_id":"accept","answer_ref":null});
     let first = rpc(
         &rig.service,
@@ -1704,7 +1734,8 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
         let root = rig.dir.path().join("missions/artifacts");
         root.join(&id[..2]).join(id)
     };
-    assert_eq!(reopened.sweep_display_bodies().unwrap(), 0);
+    // Sweep through the other service so the reader still has its cached ID.
+    assert_eq!(rig.service.sweep_display_bodies().unwrap(), 0);
     assert!(file(&stale).is_file());
     let db = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
     db.execute(
@@ -1724,7 +1755,7 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
     };
     let kept = evidence();
     assert!(kept > 0, "the mission holds evidence artifacts too");
-    assert!(reopened.sweep_display_bodies().unwrap() > 1);
+    assert!(rig.service.sweep_display_bodies().unwrap() > 1);
     assert!(!file(&stale).exists());
     assert_eq!(evidence(), kept, "mission evidence never expires here");
     let read = json!({"artifact_id":stale,"offset":"0","max_bytes":4096});
@@ -1736,10 +1767,16 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
         error.code,
         term_contracts::mission::MissionErrorCode::ContentExpired
     );
-    assert_eq!(reopened.sweep_display_bodies().unwrap(), 0);
+    assert_eq!(rig.service.sweep_display_bodies().unwrap(), 0);
     let again = rpc(&reopened, &rig.conn, "mission.activity", poll.clone());
+    assert_ne!(again["body_ref"]["id"], page["body_ref"]["id"]);
+    assert_eq!(again["next_offset"], page["next_offset"]);
     assert_eq!(again["body_ref"]["sha256"], page["body_ref"]["sha256"]);
     assert!(file(again["body_ref"]["id"].as_str().unwrap()).is_file());
+    // A delayed read of the expired ID must not evict its replacement.
+    assert!(reopened.handle(&rig.conn, "artifact.read", &read).is_err());
+    let cached = rpc(&reopened, &rig.conn, "mission.activity", poll.clone());
+    assert_eq!(cached["body_ref"]["id"], again["body_ref"]["id"]);
 
     // A broken display file must not pin retries to an unreadable window.
     let mut window = again;
@@ -1763,6 +1800,42 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
         );
         assert_eq!(body["complete"], true);
     }
+
+    // A display-only client never calls artifact.begin. Retention must also
+    // reclaim failed publications without touching the last readable window.
+    let readable = file(window["body_ref"]["id"].as_str().unwrap());
+    reopened.sweep_display_bodies().unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_window BEFORE INSERT ON orch_artifacts
+         BEGIN SELECT RAISE(ABORT, 'display publication outage'); END;",
+    )
+    .unwrap();
+    assert!(reopened.handle(&rig.conn, "mission.activity", &poll).is_err());
+    db.execute_batch("DROP TRIGGER reject_window").unwrap();
+    let pending: String = db
+        .query_row(
+            "SELECT id FROM orch_uploads WHERE client_id = 'daemon.display'
+             AND committed_artifact_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    reopened.sweep_display_bodies().unwrap();
+    assert!(file(&pending).is_file(), "unexpired upload is recoverable");
+    // Simulate the partial staging file left by an interrupted write.
+    let partial = rig.dir.path().join(format!("missions/artifacts/uploads/{pending}.part"));
+    std::fs::write(&partial, b"partial").unwrap();
+    db.execute(
+        "UPDATE orch_uploads SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+        [&pending],
+    )
+    .unwrap();
+    reopened.sweep_display_bodies().unwrap();
+    assert!(!file(&pending).exists());
+    assert!(!partial.exists());
+    assert!(readable.is_file());
+    let restored = rpc(&reopened, &rig.conn, "mission.activity", poll);
+    assert_eq!(restored["body_ref"]["sha256"], page["body_ref"]["sha256"]);
 }
 
 #[test]

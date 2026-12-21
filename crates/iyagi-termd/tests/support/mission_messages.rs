@@ -106,27 +106,30 @@ fn body(rig: &Rig, text: &[u8]) -> ArtifactRef {
 
 #[test]
 fn builder_retry_on_lead_connection_preserves_role_and_receives_a_custom_answer() {
-    let rig = Rig::new(true, &["status", "--porcelain"]);
-    let mut mission = rig.snapshot().mission;
-    let lead = mission.role_bindings.iter().find(|r| r.role == Role::Lead)
-        .unwrap().primary_binding_id.clone();
-    let builder = fake_binding();
-    rpc(&rig.service, &rig.conn, "binding.save",
-        json!({"request_id":Id::generate(),"expected_revision":"0","binding":builder}));
-    mission.policy.allowed_binding_ids.push(builder.id.clone());
-    mission.role_bindings.iter_mut().find(|r| r.role == Role::Builder)
-        .unwrap().primary_binding_id = builder.id.clone();
-    rpc(&rig.service, &rig.conn, "mission.policy.update", json!({
-        "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":mission.revision,
-        "policy":mission.policy,"role_bindings":mission.role_bindings
-    }));
+    let rig = mixed_runtime_rig();
+    let mission = rig.snapshot().mission;
+    let lead = mission
+        .role_bindings
+        .iter()
+        .find(|r| r.role == Role::Lead)
+        .unwrap()
+        .primary_binding_id
+        .clone();
+    let builder = mission
+        .role_bindings
+        .iter()
+        .find(|r| r.role == Role::Builder)
+        .unwrap()
+        .primary_binding_id
+        .clone();
 
     let normal = factory(Arc::new(Mutex::new(Vec::new())));
     let expected = lead.clone();
     let mut actor = rig.actor(Arc::new(move |run| {
         let ctx = context(run);
         if ctx["task_contract"]["allowed_paths"][0] == "api.txt" {
-            if run.binding.id == builder.id {
+            if run.binding.id == builder {
+                assert_eq!(run.binding.runtime, RuntimeKind::Claude);
                 return Ok(scripted(FakeScript {
                     steps: vec![FakeStep::Fail {
                         code: "AUTH_REQUIRED".into(),
@@ -136,12 +139,24 @@ fn builder_retry_on_lead_connection_preserves_role_and_receives_a_custom_answer(
                 }));
             }
             assert_eq!(run.binding.id, expected);
+            assert_eq!(run.binding.runtime, RuntimeKind::Codex);
+            assert_eq!(ctx["execution_assignment"]["runtime"], "codex");
+            assert_eq!(ctx["execution_assignment"]["effort"], "high");
             assert_eq!(ctx["execution_assignment"]["role"], "builder");
             assert_eq!(ctx["execution_assignment"]["binding_id"], expected.as_str());
-            assert_eq!(ctx["previous_auth_failure"], json!({
-                "scope": "previous_binding", "applies_to_current_assignment": false,
-            }));
+            assert_eq!(
+                ctx["previous_auth_failure"],
+                json!({
+                    "scope": "previous_binding", "applies_to_current_assignment": false,
+                })
+            );
             assert!(ctx["role_bindings"].is_null());
+            // The other Builder still uses Claude. Its task must be visible
+            // for coordination without exposing a conflicting assignment.
+            assert!(!run.prompt_stdin.contains(builder.as_str()));
+            assert!(ctx["tasks"].as_array().unwrap().iter().any(|t| {
+                t["title"] == "Write ui" && t["role"] == "builder" && t["id"].is_string()
+            }));
             if ctx["messages"].as_array().unwrap().is_empty() {
                 return Ok(scripted(script(ProviderResult::Question {
                     question_text: "Restore the original provider?".into(),
@@ -152,35 +167,95 @@ fn builder_retry_on_lead_connection_preserves_role_and_receives_a_custom_answer(
                 })));
             }
             assert_eq!(ctx["messages"][0]["body"], "Keep the current assignment.");
+            assert!(run.prompt_stdin.contains("assignment_changed or previous_auth_failure"));
             assert_eq!(
                 ctx["messages"][0]["in_reply_to"]["question_text"],
                 "Restore the original provider?"
             );
-            assert_eq!(ctx["messages"][0]["in_reply_to"]["options"][0]["id"], "restore_builder");
-            assert!(ctx["messages"][0]["in_reply_to"].get("assignment_changed").is_none());
+            assert_eq!(
+                ctx["messages"][0]["in_reply_to"]["options"][0]["id"],
+                "restore_builder"
+            );
+            assert_eq!(ctx["messages"][0]["in_reply_to"]["option_selected"], false);
+            assert!(ctx["messages"][0]["in_reply_to"]
+                .get("assignment_changed")
+                .is_none());
         }
         normal(run)
     }));
-    rig.tick_until(&mut actor, |s| s.tasks.iter().any(|t| t.state == TaskState::Failed)
-        && s.tasks.iter().any(|t| t.title == "Write ui" && t.state == TaskState::Succeeded));
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|t| t.state == TaskState::Failed)
+            && s.tasks
+                .iter()
+                .any(|t| t.title == "Write ui" && t.state == TaskState::Succeeded)
+    });
     let before = rig.snapshot();
-    let task = before.tasks.iter().find(|t| t.state == TaskState::Failed).unwrap();
-    rpc(&rig.service, &rig.conn, "mission.task.control", json!({
-        "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,
-        "task_id":task.id,"action":"retry","binding_id":lead
-    }));
-    rig.tick_until(&mut actor, |s| s.decisions.iter().any(|d| d.kind == DecisionKind::Product));
+    let task = before
+        .tasks
+        .iter()
+        .find(|t| t.state == TaskState::Failed)
+        .unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        json!({
+            "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,
+            "task_id":task.id,"action":"retry","binding_id":lead
+        }),
+    );
+    rig.tick_until(&mut actor, |s| {
+        s.decisions.iter().any(|d| d.kind == DecisionKind::Product)
+    });
     let waiting = rig.snapshot();
-    let question = waiting.decisions.iter().find(|d| d.kind == DecisionKind::Product).unwrap();
+    let question = waiting
+        .decisions
+        .iter()
+        .find(|d| d.kind == DecisionKind::Product)
+        .unwrap();
     let answer = body(&rig, b"Keep the current assignment.");
-    rpc(&rig.service, &rig.conn, "mission.decision.answer", json!({
+    let binding = rig
+        .storage
+        .mission_bindings()
+        .unwrap()
+        .into_iter()
+        .find(|b| b["id"] == json!(lead))
+        .unwrap();
+    let mut params = json!({
         "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":waiting.mission.revision,
-        "decision_id":question.id,"option_id":null,"answer_ref":answer
-    }));
-    rig.tick_until(&mut actor, |s| s.tasks.iter().any(|t| t.id == task.id && t.state == TaskState::Succeeded));
+        "decision_id":question.id,"option_id":null,"answer_ref":answer,"expected_binding_revision":"0"
+    });
+    let stale = rig
+        .service
+        .handle(&rig.conn, "mission.decision.answer", &params)
+        .err()
+        .unwrap();
+    assert_eq!(
+        stale.details.reason_code.as_deref(),
+        Some("binding_revision_changed")
+    );
+    let unchanged = rig.snapshot();
+    assert_eq!(unchanged.mission.revision, waiting.mission.revision);
+    assert_eq!(unchanged.messages, waiting.messages);
+    assert_eq!(unchanged.decisions, waiting.decisions);
+    assert_eq!(unchanged.tasks, waiting.tasks);
+    params["request_id"] = json!(Id::generate());
+    params["expected_binding_revision"] = binding["revision"].clone();
+    rpc(&rig.service, &rig.conn, "mission.decision.answer", params);
+    let queued = rig.snapshot();
+    let resumed = queued.tasks.iter().find(|t| t.id == task.id).unwrap();
+    assert_eq!(resumed.state, TaskState::Ready);
+    assert_eq!(resumed.binding_id.as_ref(), Some(&lead));
+    assert!(resumed.pending_binding_fingerprint.is_some());
+    rig.tick_until(&mut actor, |s| {
+        s.tasks
+            .iter()
+            .any(|t| t.id == task.id && t.state == TaskState::Succeeded)
+    });
     let after = rig.snapshot();
     assert!(after.messages.iter().any(|m| m.body_ref == answer
-        && m.target_task_id.as_ref() == Some(&task.id) && m.delivery == MessageDelivery::Delivered));
+        && m.target_task_id.as_ref() == Some(&task.id)
+        && m.delivery == MessageDelivery::Delivered));
     actor.shutdown();
 }
 
@@ -189,29 +264,52 @@ fn parallel_product_answers_are_scoped_to_the_worker_even_with_control_option_id
     let rig = Rig::new(true, &["status", "--porcelain"]);
     let mut mission = rig.snapshot().mission;
     let alternate = fake_binding();
-    rpc(&rig.service, &rig.conn, "binding.save", json!({
-        "request_id":Id::generate(),"expected_revision":"0","binding":alternate
-    }));
-    mission.policy.allowed_binding_ids.push(alternate.id.clone());
-    rpc(&rig.service, &rig.conn, "mission.policy.update", json!({
-        "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":mission.revision,
-        "policy":mission.policy,"role_bindings":mission.role_bindings
-    }));
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({
+            "request_id":Id::generate(),"expected_revision":"0","binding":alternate
+        }),
+    );
+    mission
+        .policy
+        .allowed_binding_ids
+        .push(alternate.id.clone());
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({
+            "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":mission.revision,
+            "policy":mission.policy,"role_bindings":mission.role_bindings
+        }),
+    );
     let replacement = alternate.id.clone();
     let normal = factory(Arc::new(Mutex::new(Vec::new())));
     let mut actor = rig.actor(Arc::new(move |run| {
         let ctx = context(run);
         if ctx["task_kind"] == "implement" {
             let path = ctx["task_contract"]["allowed_paths"][0].as_str().unwrap();
-            let choice = if path == "api.txt" { "stop_mission" } else { "adjust_limits" };
+            let choice = if path == "api.txt" {
+                "stop_mission"
+            } else {
+                "adjust_limits"
+            };
             let question = format!("Which example should I use in {path}?");
             if ctx["messages"].as_array().unwrap().is_empty() {
                 return Ok(scripted(script(ProviderResult::Question {
                     question_text: question,
-                    options: vec![DecisionOption {
-                        id: choice.into(),
-                        label: format!("Use the {path} example"),
-                    }],
+                    options: vec![
+                        DecisionOption {
+                            id: choice.into(),
+                            label: format!("Use the {path} example"),
+                        },
+                        DecisionOption {
+                            id: "restore_old_login".into(),
+                            label: "Restore the old connection before continuing".into(),
+                        },
+                    ],
                 })));
             }
             assert_eq!(ctx["messages"].as_array().unwrap().len(), 1);
@@ -220,8 +318,14 @@ fn parallel_product_answers_are_scoped_to_the_worker_even_with_control_option_id
             assert_eq!(ctx["execution_assignment"]["role"], "builder");
             let reply = &ctx["messages"][0];
             assert_eq!(reply["in_reply_to"]["question_text"], question);
+            assert_eq!(reply["in_reply_to"]["option_selected"], true);
+            assert_eq!(reply["in_reply_to"]["options_omitted"], true);
+            assert!(reply["in_reply_to"].get("options").is_none());
+            assert!(!run.prompt_stdin.contains("restore_old_login"));
             assert_eq!(
-                reply["in_reply_to"].get("assignment_changed").and_then(Value::as_bool),
+                reply["in_reply_to"]
+                    .get("assignment_changed")
+                    .and_then(Value::as_bool),
                 (path == "api.txt").then_some(true),
             );
             let answer: Value = serde_json::from_str(reply["body"].as_str().unwrap()).unwrap();
@@ -231,33 +335,71 @@ fn parallel_product_answers_are_scoped_to_the_worker_even_with_control_option_id
         normal(run)
     }));
     rig.tick_until(&mut actor, |s| {
-        s.tasks.iter().filter(|t| t.state == TaskState::AwaitingInput).count() == 2
+        s.tasks
+            .iter()
+            .filter(|t| t.state == TaskState::AwaitingInput)
+            .count()
+            == 2
     });
     let waiting = rig.snapshot();
-    let api = waiting.tasks.iter().find(|t| t.title == "Write api").unwrap();
-    rpc(&rig.service, &rig.conn, "mission.task.control", json!({
-        "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":waiting.mission.revision,
-        "task_id":api.id,"action":"reassign","binding_id":alternate.id
-    }));
+    let progress = rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.progress",
+        json!({"mission_ids": [rig.id]}),
+    );
+    assert_eq!(progress["items"][0]["awaiting_input"], 2);
+    assert_eq!(progress["items"][0]["running"], 0);
+    let api = waiting
+        .tasks
+        .iter()
+        .find(|t| t.title == "Write api")
+        .unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        json!({
+            "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":waiting.mission.revision,
+            "task_id":api.id,"action":"reassign","binding_id":alternate.id
+        }),
+    );
     let assigned = rig.snapshot();
     assert_eq!(assigned.mission.open_decision_count, 2);
-    assert!(assigned.tasks.iter().any(|t| t.id == api.id && t.state == TaskState::AwaitingInput));
+    assert!(assigned
+        .tasks
+        .iter()
+        .any(|t| t.id == api.id && t.state == TaskState::AwaitingInput));
     for (index, choice) in ["stop_mission", "adjust_limits"].iter().enumerate() {
         let before = rig.snapshot();
-        let question = before.decisions.iter().find(|d| {
-            d.kind == DecisionKind::Product && d.options.iter().any(|o| o.id == *choice)
-        }).unwrap();
-        rpc(&rig.service, &rig.conn, "mission.decision.answer", json!({
-            "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,
-            "decision_id":question.id,"option_id":choice,"answer_ref":null
-        }));
+        let question = before
+            .decisions
+            .iter()
+            .find(|d| d.kind == DecisionKind::Product && d.options.iter().any(|o| o.id == *choice))
+            .unwrap();
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.decision.answer",
+            json!({
+                "request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,
+                "decision_id":question.id,"option_id":choice,"answer_ref":null
+            }),
+        );
         let after = rig.snapshot();
         assert_eq!(after.mission.state, MissionState::Running);
         assert_eq!(after.mission.open_decision_count as usize, 1 - index);
-        assert!(after.tasks.iter().any(|t| t.id == question.affected_task_ids[0] && t.state == TaskState::Ready));
+        assert!(after
+            .tasks
+            .iter()
+            .any(|t| t.id == question.affected_task_ids[0] && t.state == TaskState::Ready));
     }
     rig.tick_until(&mut actor, |s| {
-        s.tasks.iter().filter(|t| t.kind == TaskKind::Implement && t.state == TaskState::Succeeded).count() == 2
+        s.tasks
+            .iter()
+            .filter(|t| t.kind == TaskKind::Implement && t.state == TaskState::Succeeded)
+            .count()
+            == 2
     });
     actor.shutdown();
 }
@@ -841,45 +983,83 @@ fn parallel_workers_can_exchange_fenced_notes_without_replaying_activity() {
         steps.extend((0..600).map(|_| FakeStep::Delay { ms: 50 }));
         Ok(Arc::new(ObservedAdapter {
             gate: receiver.clone(),
-            inner: scripted(FakeScript { steps, ..Default::default() }),
+            inner: scripted(FakeScript {
+                steps,
+                ..Default::default()
+            }),
         }))
     }));
     rig.tick_until(&mut actor, |s| {
-        s.runs.iter().filter(|r| r.state == RunState::Running).count() == 2
+        s.runs
+            .iter()
+            .filter(|r| r.state == RunState::Running)
+            .count()
+            == 2
     });
     let snapshot = rig.snapshot();
-    let mut workers = snapshot.runs.iter().filter(|r| r.state == RunState::Running);
+    let mut workers = snapshot
+        .runs
+        .iter()
+        .filter(|r| r.state == RunState::Running);
     let a = workers.next().unwrap();
     let b = workers.next().unwrap();
-    let apply = |event| rig.service.apply_adapter_event(&rig.id, &event, None).unwrap();
+    let apply = |event| {
+        rig.service
+            .apply_adapter_event(&rig.id, &event, None)
+            .unwrap()
+    };
     let line = format!("TEAM_NOTE {} Ready to review the API", b.task_id.as_str());
     apply(AdapterEvent::Activity {
-        run_id: a.id.clone(), fencing_token: a.fencing_token.get(), chunk: line.clone(),
+        run_id: a.id.clone(),
+        fencing_token: a.fencing_token.get(),
+        chunk: line.clone(),
     });
     for (token, text) in [
         (a.fencing_token.get() + 1, line.clone()),
-        (a.fencing_token.get(), format!("TEAM_NOTE {} self", a.task_id.as_str())),
-        (a.fencing_token.get(), format!("TEAM_NOTE {} outside", Id::generate().as_str())),
+        (
+            a.fencing_token.get(),
+            format!("TEAM_NOTE {} self", a.task_id.as_str()),
+        ),
+        (
+            a.fencing_token.get(),
+            format!("TEAM_NOTE {} outside", Id::generate().as_str()),
+        ),
     ] {
-        apply(AdapterEvent::TeamNote { run_id: a.id.clone(), fencing_token: token, line: text });
+        apply(AdapterEvent::TeamNote {
+            run_id: a.id.clone(),
+            fencing_token: token,
+            line: text,
+        });
     }
-    assert!(!rig.snapshot().messages.iter().any(|m| m.role == MessageRole::Agent));
+    assert!(!rig
+        .snapshot()
+        .messages
+        .iter()
+        .any(|m| m.role == MessageRole::Agent));
     for (sender, text) in [
-        (a, line.clone()), (a, line),
+        (a, line.clone()),
+        (a, line),
         (b, format!("TEAM_NOTE {} Acknowledged", a.task_id.as_str())),
     ] {
         apply(AdapterEvent::TeamNote {
-            run_id: sender.id.clone(), fencing_token: sender.fencing_token.get(), line: text,
+            run_id: sender.id.clone(),
+            fencing_token: sender.fencing_token.get(),
+            line: text,
         });
     }
     rig.tick_until(&mut actor, |s| {
-        s.messages.iter().filter(|m| m.role == MessageRole::Agent &&
-            m.delivery == MessageDelivery::Delivered).count() == 2
+        s.messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Agent && m.delivery == MessageDelivery::Delivered)
+            .count()
+            == 2
     });
     let calls = gate.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 2);
     for (sender, receiver) in [(a, b), (b, a)] {
-        assert!(calls.iter().any(|(id, text)| id == &receiver.id && text.contains(sender.task_id.as_str())));
+        assert!(calls
+            .iter()
+            .any(|(id, text)| id == &receiver.id && text.contains(sender.task_id.as_str())));
     }
     actor.shutdown();
 }

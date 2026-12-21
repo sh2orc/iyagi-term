@@ -159,8 +159,10 @@ export type FitAddonFactory = () => FitAddonLike;
 /** mount 동안만 살아 있는 렌더러 부착물(GPU 렌더러 등). */
 export interface RendererLike {
   dispose(): void;
-  /** Invalidate cached GPU drawing state when a retained renderer is reattached. */
+  /** Invalidate cached GPU drawing state, including what is shared with other renderers. */
   refresh?(): void;
+  /** Redraw a retained renderer that was reattached, keeping what it shares with other renderers. */
+  reattach?(): void;
   /** 컨텍스트를 잃어 지금은 아무것도 그릴 수 없는가. */
   isLost?(): boolean;
 }
@@ -178,7 +180,10 @@ export interface RendererHooks {
  * RENDERER_CONTEXT_CAP으로 묶어 가장 오래 숨은 pane의 것부터 회수한다. 메모리
  * 압력(WARNING 이상)이나 오래 숨음(RENDERER_HIDDEN_TTL_MS)에도 숨은 것은 회수한다.
  */
-export type RendererFactory = (terminal: TerminalLike, hooks: RendererHooks) => RendererLike | null;
+export type RendererFactory = ((terminal: TerminalLike, hooks: RendererHooks) => RendererLike | null) & {
+  /** 보이는 pane이 렌더러를 만들지 못했거나 재시도를 다 써 DOM 렌더러에 머문다 — 사용자 안내용. */
+  onFallback?: () => void;
+};
 export type ResizeObserverFactory = (callback: () => void) => ResizeObserverLike;
 export type DomFactory = () => RegistryDom;
 
@@ -193,6 +198,8 @@ export interface RegistryDom {
   };
   parentElement: { getBoundingClientRect(): { width: number; height: number } } | null;
   remove(): void;
+  /** 실제 DOM에만 있다 — 떼기 전에 초점이 안에 있는지 본다. */
+  contains?(node: Node): boolean;
 }
 
 export interface RegistryDeps {
@@ -309,7 +316,7 @@ class RegistryEntryImpl implements RegistryEntry {
     if (this.mounted) {
       this.resizeObserver?.disconnect();
       this.resizeObserver = null;
-      this.dom.remove();
+      this.detachDom();
       this.mounted = false;
     }
     parent.appendChild(this.dom);
@@ -339,7 +346,7 @@ class RegistryEntryImpl implements RegistryEntry {
     this.syncRenderer();
     // A retained canvas can have stale texture/model state after being detached.
     // Equal dimensions do not trigger resize, so fit alone cannot repair it.
-    if (retainedRenderer && this.renderer === retainedRenderer) this.refreshRenderer();
+    if (retainedRenderer && this.renderer === retainedRenderer) this.refreshRenderer(true);
     this.registry.onEntryShown(this);
     this.refit();
     this.watchCellMetrics();
@@ -365,7 +372,7 @@ class RegistryEntryImpl implements RegistryEntry {
     // DOM + subscriptions only. 세션 생성/kill은 여기 없다(U09).
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this.dom.remove();
+    this.detachDom();
     this.mounted = false;
     this.lastFit = null;
     // 렌더러는 폐기하지 않는다 — 재부착 시 WebGL 재생성을 피한다.
@@ -374,6 +381,17 @@ class RegistryEntryImpl implements RegistryEntry {
     // 숨은 pane의 렌더러만 회수한다(WebGL 컨텍스트 예산 보호). 메모리 압력이
     // WARNING 이상이면 곧바로, 오래 숨어 있으면 시간이 지나서 회수한다.
     this.registry.onEntryHidden(this);
+  }
+
+  /**
+   * 떼기 전에 안에 있는 초점부터 놓는다. WebKit은 초점 있는 요소를 떼어도 blur를 보내지 않아 xterm이 초점을
+   * 쥔 채 남았다 — 포커스 보고(DECSET 1004)의 ESC[O가 빠지고 다시 누르면 ESC[I만 겹쳤으며, 분할 뒤에는 보이는
+   * 두 pane이 함께 활성 커서였다. Chromium이 떼면서 보내는 blur를 붙어 있을 때 먼저 일으킨다.
+   */
+  private detachDom(): void {
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    if (active && this.dom.contains?.(active)) (active as HTMLElement).blur();
+    this.dom.remove();
   }
 
   /**
@@ -405,11 +423,17 @@ class RegistryEntryImpl implements RegistryEntry {
     } catch {
       this.renderer = null;
     }
+    if (!this.renderer) create.onFallback?.();
   }
 
   /** 컨텍스트 상실 뒤 재생성 예약(보이는 동안만, RENDERER_RETRY_DELAYS_MS 순서로). */
   private scheduleRendererRetry(): void {
-    if (this.rendererRetryTimer !== null || this.rendererRetries >= RENDERER_RETRY_DELAYS_MS.length) return;
+    if (this.rendererRetryTimer !== null) return;
+    if (this.rendererRetries >= RENDERER_RETRY_DELAYS_MS.length) {
+      // 숨은 pane은 다시 보일 때 새로 만드므로 DOM에 머무는 보이는 pane만 알린다.
+      if (this.mounted) this.registry.rendererForMount()?.onFallback?.();
+      return;
+    }
     const delay = RENDERER_RETRY_DELAYS_MS[this.rendererRetries];
     this.rendererRetries += 1;
     this.rendererRetryTimer = setTimeout(() => {
@@ -452,8 +476,11 @@ class RegistryEntryImpl implements RegistryEntry {
       this.droppingRenderer = false;
     }
   }
-  /** 보이는 렌더러의 글리프를 다시 굽고 화면 전체를 다시 그린다(숨은 것은 다음 mount가 한다). */
-  refreshRenderer(): void {
+  /**
+   * 보이는 렌더러의 글리프를 다시 굽고 화면 전체를 다시 그린다(숨은 것은 다음 mount가 한다).
+   * 재부착(`reattached`)은 그 렌더러만 다시 그린다 — 다른 pane과 함께 쓰는 아틀라스는 비우지 않는다.
+   */
+  refreshRenderer(reattached = false): void {
     if (!this.mounted || !this.renderer) return;
     try {
       // 창이 보이는 채 잠든 경우에도 컨텍스트가 이미 사라졌다면 3초 동안
@@ -465,7 +492,8 @@ class RegistryEntryImpl implements RegistryEntry {
         else this.scheduleRendererRetry();
         return;
       }
-      this.renderer.refresh?.();
+      if (reattached && this.renderer.reattach) this.renderer.reattach();
+      else this.renderer.refresh?.();
     } catch {
       // 한 pane의 GPU 복구 실패가 다른 pane의 복구나 재부착을 막아선 안 된다.
       // DOM 폴백을 유지하고 기존 지수 재시도 정책으로 WebGL을 다시 붙인다.

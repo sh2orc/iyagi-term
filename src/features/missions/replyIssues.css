@@ -1,0 +1,22 @@
+.reply-issues { min-width: 0; overflow-wrap: anywhere; }
+.reply-issues[open] { flex-basis: 100%; }
+.reply-issues summary { cursor: pointer; color: var(--warn); }
+.reply-issues > div {
+  max-height: 24dvh;
+  overflow: auto;
+  background: var(--bg);
+  border-radius: 8px;
+  padding: 8px;
+}
+.reply-issues p { margin: 4px 0; }
+.reply-issue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.reply-issue > span { flex: 1 1 16rem; min-width: 0; }
+.reply-issues .reply-issue small { display: block; color: var(--warn); }
+.reply-record { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }

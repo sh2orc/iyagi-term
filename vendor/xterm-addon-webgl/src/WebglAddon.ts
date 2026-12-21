@@ -105,6 +105,11 @@ export class WebglAddon extends Disposable implements ITerminalAddon , IWebglApi
     this._renderer?.clearTextureAtlas();
   }
 
+  /** Redraws this terminal from scratch without clearing the atlas it shares (repo-only). */
+  public refreshGpuState(): void {
+    this._renderer?.refreshGpuState();
+  }
+
   /** Whether the WebGL context is currently lost, ie. nothing can be drawn. */
   public get isContextLost(): boolean {
     return this._renderer?.isContextLost ?? false;

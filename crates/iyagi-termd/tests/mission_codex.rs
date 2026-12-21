@@ -168,6 +168,50 @@ async fn joined_activity(stream: &mut EventStream) -> (String, AdapterEvent) {
     }
 }
 
+#[tokio::test]
+async fn turn_start_status_without_a_completion_notification() {
+    for (status, http_status, expected) in [
+        ("failed", Some(401), MissionErrorCode::AuthRequired),
+        ("failed", Some(429), MissionErrorCode::ProviderRateLimited),
+        ("interrupted", None, MissionErrorCode::OutcomeUnknown),
+        ("completed", None, MissionErrorCode::ResultInvalid),
+    ] {
+        let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| {
+            let mut lines = codex::load_transcript(&fixture("handshake_success.jsonl"))?;
+            let index = lines
+                .iter()
+                .position(|line| {
+                    matches!(line, codex::TranscriptLine::S { msg }
+                        if msg["result"]["turn"]["id"] == UID)
+                })
+                .expect("recorded turn/start response");
+            lines.truncate(index + 1);
+            if let codex::TranscriptLine::S { msg } = &mut lines[index] {
+                let turn = &mut msg["result"]["turn"];
+                turn["status"] = serde_json::json!(status);
+                if let Some(code) = http_status {
+                    turn["error"] = serde_json::json!({
+                        "message": "provider rejected request",
+                        "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": code}}
+                    });
+                }
+            }
+            Ok(RecordedPeer::new(lines))
+        }));
+        let mut stream = adapter.subscribe();
+        adapter.start(run_start(binding(false))).expect("start");
+        assert!(matches!(
+            next_event(&mut stream).await,
+            AdapterEvent::Started { provider_turn_id: Some(id), .. } if id == UID
+        ));
+        let event = next_event(&mut stream).await;
+        assert!(
+            matches!(&event, AdapterEvent::Failed { code, .. } if *code == expected),
+            "{status} {http_status:?}: {event:?}"
+        );
+    }
+}
+
 /// A provider error Codex will retry is its own activity line: it neither
 /// sticks to the half-streamed sentence before it nor to the text after it.
 #[tokio::test]
@@ -1492,8 +1536,13 @@ async fn only_current_completed_commentary_addresses_teammates_once() {
     use serde_json::json;
     let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| {
         let mut lines = codex::load_transcript(&fixture("handshake_success.jsonl"))?;
-        let at = lines.iter().position(|line| matches!(line, TranscriptLine::S { msg }
-            if msg["method"] == "item/agentMessage/delta")).unwrap();
+        let at = lines
+            .iter()
+            .position(|line| {
+                matches!(line, TranscriptLine::S { msg }
+            if msg["method"] == "item/agentMessage/delta")
+            })
+            .unwrap();
         let note = |id: &str, phase: &str, turn: &str| TranscriptLine::S {
             msg: json!({"method":"item/completed", "params":{
                 "threadId":TID, "turnId":turn,
@@ -1501,12 +1550,15 @@ async fn only_current_completed_commentary_addresses_teammates_once() {
                     "text":"TEAM_NOTE 8a93cb2d-9499-4fff-ae7d-cc769b06aed8 Schema ready"}
             }}),
         };
-        lines.splice(at..at, [
-            note("other", "commentary", "another-turn"),
-            note("answer", "final_answer", UID),
-            note("comment", "commentary", UID),
-            note("comment", "commentary", UID),
-        ]);
+        lines.splice(
+            at..at,
+            [
+                note("other", "commentary", "another-turn"),
+                note("answer", "final_answer", UID),
+                note("comment", "commentary", UID),
+                note("comment", "commentary", UID),
+            ],
+        );
         Ok(RecordedPeer::new(lines))
     }));
     let mut stream = adapter.subscribe();
@@ -1516,7 +1568,9 @@ async fn only_current_completed_commentary_addresses_teammates_once() {
     let mut count = 0;
     loop {
         let event = next_event(&mut stream).await;
-        if event.is_terminal() { break; }
+        if event.is_terminal() {
+            break;
+        }
         if let AdapterEvent::TeamNote { run_id, line, .. } = event {
             assert_eq!(run_id, id);
             assert!(line.ends_with("Schema ready"));

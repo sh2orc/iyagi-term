@@ -336,6 +336,8 @@ pub enum AutomationCommitResult {
 ///   `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
 ///   `cli-draft`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
 ///   `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
+///   `ai-body-not-listed`만은 예외로, 응답이 한 프레임에 들지 않아 본문·초안을 응답 사본에서
+///   뺀 대상에 실리는 표시 전용 값이다 — 데몬이 들고 있는 대상의 사유는 바뀌지 않는다.
 /// - `detail` — 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
 /// - `draft_stale` — 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
 /// - `pending_text` — 승인을 기다리는 AI 입력. 기록이 밀려나도 목록에서 그대로 검토할 수 있다.
@@ -995,6 +997,11 @@ pub mod limits {
     pub const EVENT_TEXT_MAX: usize = TEXT_MAX_BYTES;
     /// 이유를 풀어 쓴 한 줄의 상한(바이트, 문자 경계에서 자른다).
     pub const DETAIL_MAX: usize = 300;
+    /// 사람이 검토하는 본문(검토 대기 제안·줄별 편집)의 전송 상한. 자동 입력 경로에는
+    /// 상한이 없지만, 검토 본문은 목록·검토 요청·응답 한 프레임(64 KiB)에 실려야 한다.
+    /// 단위는 **JSON으로 인코딩한 바이트**다 — 프레임 상한이 인코딩된 크기 기준이라 `"`·
+    /// `\`·`\n`은 2바이트가 되고, 원문 바이트 수로만 재면 32KiB짜리 글도 한 프레임을 넘는다.
+    pub const REVIEW_TEXT_MAX_BYTES: usize = 32 * 1024;
     /// AI에게 맡기는 목표 상한.
     pub const GOAL_MAX_BYTES: usize = 4_000;
     /// AI 연결의 주소·모델·키 상한.

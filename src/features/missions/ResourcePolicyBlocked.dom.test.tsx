@@ -48,7 +48,10 @@ it.each(["ko", "en"] as const)("%s 실행 상세: 정책 차단은 연결 다시
     expect(actions?.getAttribute("aria-labelledby")).toBe(notice!.querySelector("[data-testid=capability-notice-line]")!.id);
     expect(actions!.querySelector("[data-testid=capability-change-model]")).not.toBeNull();
     click(actions!.querySelector("[data-testid=capability-open-settings]"));
-    expect(useWorkbenchStore.getState()).toMatchObject({ page: "settings", settingsGroup: "missions" });
+    expect(useWorkbenchStore.getState()).toMatchObject({
+      page: "settings", settingsGroup: "missions", settingsBindingId: binding.id,
+      settingsBindingOrigin: { missionId: mission.id, taskId: task.id },
+    });
   } finally {
     ui.unmount();
     useWorkbenchStore.setState(previous);

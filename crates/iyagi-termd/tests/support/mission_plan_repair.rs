@@ -156,6 +156,30 @@ fn two_automatic_corrections_are_independent_of_legacy_limits() {
 }
 
 #[test]
+fn queued_plan_repair_does_not_confirm_an_edited_model() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let contexts = Arc::new(Mutex::new(vec![]));
+    let mut actor = rig.actor(repair_factory(1, contexts.clone()));
+    wait(&rig, &mut actor, 1);
+    let queued = rig.snapshot();
+    let mut binding: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    binding.model_id = "changed-during-repair".into();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":binding.revision,"binding":binding}),
+    );
+    rig.tick_until(&mut actor, |s| {
+        s.tasks[0].blocked_code.as_deref() == Some("binding_changed")
+    });
+    assert_eq!(rig.snapshot().runs, queued.runs);
+    assert_eq!(contexts.lock().unwrap().len(), 1);
+    actor.shutdown();
+}
+
+#[test]
 fn paused_repair_survives_service_restart_and_resumes_once() {
     let mut rig = Rig::new(true, &["status", "--porcelain"]);
     let contexts = Arc::new(Mutex::new(vec![]));

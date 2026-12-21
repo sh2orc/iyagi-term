@@ -24,6 +24,7 @@ const REQUEST_REJECTED: u8 = 10;
 const BUDGET_EXHAUSTED: u8 = 11;
 const MAX_TOKENS_REJECTED: u8 = 12;
 const EMPTY_REPLY: u8 = 13;
+const REPLY_TOO_LONG: u8 = 14;
 const TTL: u64 = 120_000;
 const FILE_LIMIT: usize = 8192;
 const TOTAL: usize = 16384;
@@ -98,6 +99,7 @@ impl Ticket {
                 REQUEST_REJECTED => Some(AI_REJECTED.into()),
                 EMPTY_REPLY => Some(AI_EMPTY_REPLY.into()),
                 MAX_TOKENS_REJECTED => Some(AI_MAX_TOKENS.into()),
+                REPLY_TOO_LONG => Some(AI_REPLY_TOO_LONG.into()),
                 _ => None,
             },
         }
@@ -113,6 +115,7 @@ impl Ticket {
             Some(AI_REJECTED) => REQUEST_REJECTED,
             Some(AI_EMPTY_REPLY) => EMPTY_REPLY,
             Some(AI_MAX_TOKENS) => MAX_TOKENS_REJECTED,
+            Some(AI_REPLY_TOO_LONG) => REPLY_TOO_LONG,
             _ => FAILED,
         };
         let _ = self
@@ -262,20 +265,32 @@ fn safe_path(path: &str, document: bool) -> bool {
 
 fn sensitive_name(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [
-        "secret",
-        "token",
-        "passwd",
-        "password",
-        "credential",
-        "private",
-        "auth",
-        "key",
-        ".env",
-        "config",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
+    // 경로 구성요소·낱말 경계로만 본다 — `keyboard.ts`·`author.rs`·`configure.ts` 같은 평범한
+    // 이름은 막지 않고, `id_rsa`·`api_key.txt`·`.env`·`config.json`은 막는다.
+    lower.contains(".env")
+        || lower.split(['/', '.', '_', '-']).any(|word| {
+            matches!(
+                word,
+                "secret"
+                    | "secrets"
+                    | "secretkey"
+                    | "token"
+                    | "tokens"
+                    | "apikey"
+                    | "apikeys"
+                    | "accesskey"
+                    | "passwd"
+                    | "password"
+                    | "credential"
+                    | "credentials"
+                    | "private"
+                    | "privatekey"
+                    | "auth"
+                    | "key"
+                    | "keys"
+                    | "config"
+            )
+        })
 }
 
 // Open relative to directory descriptors. No symlink following even if a
@@ -396,8 +411,7 @@ fn safe_text(raw: &str) -> bool {
 }
 
 fn mask(raw: &str, endpoint: &writer::Endpoint) -> String {
-    let plain = raw.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], "");
-    let mut clean = writer::mask_prompt(&plain);
+    let mut clean = writer::mask_prompt(raw);
     if let Some(key) = endpoint.key.as_ref().filter(|s| !s.is_empty()) {
         clean = clean.replace(key.as_str(), "[redacted]");
     }
@@ -997,6 +1011,29 @@ mod tests {
             assert!(!safe_path(bad, false), "{bad}");
         }
         assert!(!safe_path("src/page.ts", true));
+    }
+
+    #[test]
+    fn plain_file_names_are_not_treated_as_secrets() {
+        for plain in [
+            "src/keyboard.ts",
+            "src/author.rs",
+            "src/monkey.ts",
+            "src/configure.ts",
+            "src/tokenizer.ts",
+        ] {
+            assert!(safe_path(plain, false), "{plain}");
+        }
+        for secret in [
+            "src/api_key.txt",
+            "src/secrets.json",
+            "src/credentials.json",
+            "src/auth.json",
+            "src/private.txt",
+            "config.ts",
+        ] {
+            assert!(!safe_path(secret, false), "{secret}");
+        }
     }
     #[test]
     fn files_are_bounded_and_not_links() {

@@ -90,7 +90,7 @@ import { startDiskDrainWatch } from "../features/monitor/diskDrainNotice";
 import { setMissionClient } from "../features/missions/clientAccess";
 import { restoreMissionBatch } from "../features/missions/missionBatchStore";
 import { MissionStartSteps } from "../features/missions/MissionStartSteps";
-import { openMissionFleet, openMissionList, useMissionEntryState } from "../features/missions/entryPoints";
+import { openMissionFleet, openMissionList, openWorkspaceOffice, useMissionEntryState } from "../features/missions/entryPoints";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { SettingsButton } from "./SettingsButton";
 import { AutomationPage, LayoutEditorPage, SettingsPage, confirmPageNavigation } from "./pageRoutes";
@@ -101,7 +101,7 @@ const GraphDrawer = lazy(() => import("../features/monitor/GraphDrawer").then(m 
 const QueueDrawer = lazy(() => import("../features/workloads/QueueDrawer").then(m => ({ default: m.QueueDrawer })));
 const ModalHost = lazy(() => import("./Modals").then(m => ({ default: m.ModalHost })));
 const MissionCreateSidebar = lazy(() => import("../features/missions/MissionCreateSidebar").then((m) => ({ default: m.MissionCreateSidebar })));
-const MissionPage = lazy(() => import("../features/missions/MissionPage").then((m) => ({ default: m.MissionPage })));
+const MissionPage = lazy(() => import("../features/missions/MissionPagePlainTab").then((m) => ({ default: m.MissionPagePlainTab })));
 const MissionAgentView = lazy(() => import("../features/missions/MissionAgentView").then((m) => ({ default: m.MissionAgentView })));
 
 /** 스크롤백 검색은 앱에 하나 — 강조 색은 찾을 때의 테마를 따른다. */
@@ -1132,8 +1132,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             <BroadcastToggle />
             <button type="button" className="icon-button" title={i18n.t("missions.office.title")}
               aria-label={i18n.t("missions.office.title")}
-              onClick={() => useWorkbenchStore.getState().openModal({ kind: "ai-office",
-                missionId: activeTab?.kind === "mission" ? activeTab.missionId : undefined })}>
+              onClick={() => openWorkspaceOffice(activeTab?.kind === "mission" ? activeTab.missionId : undefined)}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden="true">
                 <path d="m12 2 10 5.5v9L12 22 2 16.5v-9L12 2Zm0 20v-9.5L2 7.5m10 5L22 7.5M7 5l10 5v5" />
               </svg>

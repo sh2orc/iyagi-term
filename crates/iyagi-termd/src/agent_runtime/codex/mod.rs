@@ -1702,10 +1702,19 @@ impl Engine {
             .provider_turn_id
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(turn.to_string());
-        self.shared.turn_active.store(true, Ordering::Release);
-        if let Err(error) = flush_interrupt(&self.shared, self.peer.as_ref()) {
-            self.transport_failure(error.to_string());
-            return false;
+        let initial_turn = &response["result"]["turn"];
+        // A start response can already report failure or interruption. Success
+        // still requires the correlated turn/completed and its structured result.
+        let ended_early = matches!(
+            initial_turn["status"].as_str(),
+            Some("failed" | "interrupted")
+        );
+        if !ended_early {
+            self.shared.turn_active.store(true, Ordering::Release);
+            if let Err(error) = flush_interrupt(&self.shared, self.peer.as_ref()) {
+                self.transport_failure(error.to_string());
+                return false;
+            }
         }
 
         // Started carries the provider's exact ids (03 §1).
@@ -1715,6 +1724,9 @@ impl Engine {
             provider_session_id: Some(thread.to_string()),
             provider_turn_id: Some(turn.to_string()),
         });
+        if ended_early {
+            return self.handle_turn_completed(initial_turn);
+        }
         true
     }
 
@@ -2080,15 +2092,20 @@ impl Engine {
                 if item_type == "agentMessage" {
                     // Only a standalone, completed commentary item from this turn can
                     // address a teammate. Deltas, tool output and final JSON cannot.
-                    if self.team_items.len() < 3 && item_id != "?" && !item_id.is_empty()
-                        && item_id.len() <= 256 && item["phase"].as_str() == Some("commentary")
+                    if self.team_items.len() < 3
+                        && item_id != "?"
+                        && !item_id.is_empty()
+                        && item_id.len() <= 256
+                        && item["phase"].as_str() == Some("commentary")
                         && current_thread_and_turn(&self.shared).is_some_and(|(thread, turn)| {
                             params["threadId"].as_str() == Some(thread.as_str())
                                 && params["turnId"].as_str() == Some(turn.as_str())
                         })
                     {
                         if let Some(line) = item["text"].as_str().map(str::trim).filter(|line| {
-                            line.starts_with("TEAM_NOTE ") && line.len() <= 1120 && !line.contains(['\n', '\r'])
+                            line.starts_with("TEAM_NOTE ")
+                                && line.len() <= 1120
+                                && !line.contains(['\n', '\r'])
                         }) {
                             if self.team_items.insert(item_id.to_owned()) {
                                 self.emit(AdapterEvent::TeamNote {
@@ -2338,6 +2355,26 @@ fn positive_u64(value: Option<&Value>) -> Option<u64> {
 /// codexErrorInfo → MissionErrorCode (camelCase string forms and the
 /// object forms both map conservatively).
 fn map_codex_error(info: Option<&Value>) -> MissionErrorCode {
+    // Only trust the tagged upstream status, never a number in provider text.
+    if let Some((tag, detail)) = info
+        .and_then(Value::as_object)
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.iter().next())
+    {
+        if matches!(
+            tag.as_str(),
+            "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+                | "responseTooManyFailedAttempts"
+        ) {
+            return match detail.get("httpStatusCode").and_then(Value::as_u64) {
+                Some(401) => MissionErrorCode::AuthRequired,
+                Some(429) => MissionErrorCode::ProviderRateLimited,
+                _ => MissionErrorCode::ProviderUnavailable,
+            };
+        }
+    }
     match info.and_then(Value::as_str) {
         Some("unauthorized") => MissionErrorCode::AuthRequired,
         Some("usageLimitExceeded") | Some("rateLimitExceeded") => {
@@ -2468,6 +2505,37 @@ mod tests {
         let connection = json!({"httpConnectionFailed": {"httpStatusCode": 502}});
         assert_eq!(code(connection), MissionErrorCode::ProviderUnavailable);
         assert_eq!(map_codex_error(None), MissionErrorCode::ProviderUnavailable);
+    }
+
+    #[test]
+    fn upstream_status_distinguishes_auth_and_limits_from_outages() {
+        for tag in [
+            "httpConnectionFailed",
+            "responseStreamConnectionFailed",
+            "responseStreamDisconnected",
+            "responseTooManyFailedAttempts",
+        ] {
+            for (status, expected) in [
+                (json!(401), MissionErrorCode::AuthRequired),
+                (json!(429), MissionErrorCode::ProviderRateLimited),
+                (json!(503), MissionErrorCode::ProviderUnavailable),
+                (json!(null), MissionErrorCode::ProviderUnavailable),
+                (json!("401"), MissionErrorCode::ProviderUnavailable),
+            ] {
+                let info = json!({(tag): {"httpStatusCode": status}});
+                assert_eq!(map_codex_error(Some(&info)), expected, "{info}");
+            }
+        }
+        for info in [
+            json!({"unknown": {"httpStatusCode": 401}}),
+            json!({"httpConnectionFailed": {"message": "HTTP 429"}}),
+            json!({"httpConnectionFailed": {"httpStatusCode": 401}, "other": {}}),
+        ] {
+            assert_eq!(
+                map_codex_error(Some(&info)),
+                MissionErrorCode::ProviderUnavailable
+            );
+        }
     }
 
     #[test]

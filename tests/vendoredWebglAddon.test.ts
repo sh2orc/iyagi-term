@@ -58,6 +58,28 @@ describe("vendored WebGL addon (vendor/xterm-addon-webgl)", () => {
     expect(bundle).toContain("if (rows !== this.lineLengths.length)");
   });
 
+  it("carries the reattach redraw that keeps the shared atlas", () => {
+    expect(bundle).toContain("refreshGpuState() {");
+  });
+
+  it("stops the cursor blink of a detached terminal", () => {
+    expect(bundle).toContain("if (!this._core.screenElement?.isConnected) {");
+  });
+
+  it("frees the shaders of a linked program (contexts are reused)", () => {
+    expect(bundle).toContain("gl.detachShader(program, shader);");
+  });
+
+  it("shrinks dropped canvases and releases a renderer that fails to start", () => {
+    // README "풀에 넣지 않는 컨텍스트의 캔버스도 줄인다": 풀에 넣을지 정하기 전에 줄인다.
+    expect(bundle).toMatch(
+      /canvas\.width = 1;\s*canvas\.height = 1;\s*if \(!reusable \|\| gl\.isContextLost\(\) \|\| pool\.length >= 12 \/\* MAX_POOLED \*\/\)/,
+    );
+    // README "만들다 실패한 렌더러가 가져간 것을 돌려준다": 해제 때와 같은 release를 부르고, 그 컨텍스트는 풀에 넣지 않는다.
+    expect(bundle).toMatch(/returnContext\(\{ canvas: this\._canvas, gl: this\._gl \}, \w+, !!preserveDrawingBuffer, !this\._retired\);/);
+    expect(bundle).toMatch(/catch \((\w+)\) \{\s*this\._retired = true;\s*this\.dispose\(\);\s*release\(\);\s*throw \1;\s*\}\s*this\._register\(toDisposable\(release\)\);/);
+  });
+
   it("is what the terminal setup loads (not the npm package)", () => {
     const setup = readFileSync(new URL("../src/features/terminal/xtermSetup.ts", import.meta.url), "utf8");
     const renderer = readFileSync(new URL("../src/features/terminal/webglRenderer.ts", import.meta.url), "utf8");

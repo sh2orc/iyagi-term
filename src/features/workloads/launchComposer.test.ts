@@ -9,6 +9,7 @@ import type { LaunchRequest } from "../../generated/LaunchRequest";
 import type { LaunchProfile } from "../profiles/types";
 import { defaultProfilePolicy } from "../profiles/types";
 import { t, useI18nStore } from "../../i18n";
+import { MAX_ARGV_TOTAL_BYTES } from "../profiles/validation";
 import { composeLaunchRequest, type ManagedRunFormInput } from "./launchComposer";
 
 let seq = 0;
@@ -182,6 +183,21 @@ describe("composeLaunchRequest — 실행 직전 차단", () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.errors.some((e) => e.includes("인수가 너무 많습니다"))).toBe(true);
+  });
+
+  it("데몬의 64 KiB 예산은 실행 파일·인수·환경 변수까지 센다 — argv만 통과해도 데몬이 거절할 요청은 미리 막는다", () => {
+    // launch.rs LaunchRequest::validate: total = program + Σ(argv + 1) + Σ(env key + value + 2).
+    const withEnv = (bytes: number) => {
+      const profile = nativeProfile();
+      profile.env = [{ key: "BIG", value: "x".repeat(bytes), secretRef: null }];
+      return composeLaunchRequest(profile, form({ profileId: "p-codex", extraArgv: [] }), { uuid, platform: "windows" });
+    };
+    // 60 KiB 환경 변수 + 실행 파일은 예산 안쪽이다 — 지나치게 막지 않는다.
+    expect(withEnv(60 * 1024).ok).toBe(true);
+    // 환경 변수만으로 예산을 넘기면 argv가 비어 있어도 데몬이 거절한다.
+    const over = withEnv(MAX_ARGV_TOTAL_BYTES);
+    expect(over.ok).toBe(false);
+    if (!over.ok) expect(over.errors.some((e) => e.includes(String(MAX_ARGV_TOTAL_BYTES)))).toBe(true);
   });
 
   it("argv 바이트 상한 초과", () => {

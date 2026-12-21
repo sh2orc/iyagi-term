@@ -492,6 +492,24 @@ p.mission-experimental-badge {
   overflow-wrap: anywhere;
 }
 .mission-team-preview dd { margin: 0; color: var(--fg); }
+.mission-team-preview .mission-team-apply { grid-column: 2; }
+.mission-team-apply { justify-self: start; min-width: 0; }
+.mission-team-apply button, button.mission-team-apply {
+  max-width: 100%;
+  min-height: 28px;
+  white-space: normal;
+  text-align: start;
+}
+.mission-create-fallbacks {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mission-create-fallbacks label { cursor: pointer; min-height: 28px; }
+.mission-create-fallbacks [role=status] { line-height: 1.55; }
+.mission-create-fallbacks strong { color: var(--fg); }
 @media (max-width: 620px), (any-pointer: coarse) {
   .outline-preview > .outline-actions > button,
   .mission-create .mission-requirement-row > button,
@@ -547,9 +565,16 @@ p.mission-experimental-badge {
 }
 .mission-create-team .mission-team-preview > div {
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
   padding: 4px;
   border-inline-start: 3px solid var(--accent);
   padding-inline-start: 8px;
+}
+@container mission-composer (min-width: 480px) {
+  .mission-create-team .mission-team-preview > div:has(.mission-team-apply) {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
+  }
+  .mission-team-preview .mission-team-apply { grid-column: 3; }
 }
 .mission-role-picker {
   display: grid;
@@ -565,7 +590,58 @@ p.mission-experimental-badge {
   flex-wrap: wrap;
 }
 .mission-role-picker-head strong { font-size: 14px; }
-.mission-role-picker-head button, .mission-create-team .mission-team-switch {
+.mission-role-picker .mission-shared-model,
+.mission-quick-setup .mission-effort {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+  font-weight: 600;
+}
+.mission-role-picker .mission-shared-model select,
+.mission-quick-setup .mission-effort select {
+  flex: 1 1 13em;
+  min-width: 0;
+  width: 100%;
+  min-height: 34px;
+}
+.mission-effort-row { min-width: 0; overflow-wrap: anywhere; }
+.mission-effort-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+.mission-effort-summary b { color: var(--fg); }
+.mission-effort-summary[data-invalid] b { color: var(--warn); }
+.mission-effort-repair { justify-self: start; white-space: normal; overflow-wrap: anywhere; }
+.mission-role-model {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  align-items: center;
+}
+.mission-role-model > select { flex: 2 1 16em; }
+.mission-quick-setup .mission-role-model .mission-effort {
+  flex: 1 1 18em;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.mission-quick-setup .mission-role-model .mission-effort select { flex-basis: 8em; color: var(--fg); }
+.mission-role-picker select[aria-invalid="true"] {
+  border-color: var(--warn);
+  box-shadow: inset 3px 0 var(--warn);
+}
+.mission-create-team .mission-connected-team {
+  min-height: 32px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mission-role-picker-head button, .mission-effort-repair, .mission-create-team .mission-team-switch {
   padding: 6px 10px;
   border-radius: 7px;
   min-height: 34px;
@@ -667,4 +743,6 @@ p.mission-experimental-badge {
   overflow-wrap: anywhere;
   font-size: 12px;
 }
-.mission-role-preview span { color: var(--fg-muted); }
+.mission-role-preview .mission-effort-row > span { color: var(--fg-muted); }
+.mission-role-preview .mission-effort-row { border-inline-start-color: var(--cli-color, var(--accent)); }
+.mission-role-preview .mission-effort { align-self: end; }

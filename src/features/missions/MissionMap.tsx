@@ -228,10 +228,13 @@ function MissionLanes({ missions, pins, cliByBinding, onOpen, byRepo, inspectedI
         {items.map((m, index) => {
           const state = lane(m);
           const name = m.title || fallbackTitle;
-          const hint = [name, m.repository_path, describe(m), m.id].join(" · ");
+          // 이름과 툴팁은 제목·상태만. 경로·ID는 제목이 겹칠 때만 보조 설명으로 둔다(3D 방과 같다).
+          const label = name + " · " + describe(m);
           return <button key={m.id} type="button" data-lane={state} data-map-id={m.id}
             ref={selectionRef(m.id, index, groupIndex)} aria-current={m.id === inspectedId || undefined}
-            title={hint} aria-label={hint} tabIndex={current?.id === m.id ? 0 : -1}
+            title={label} aria-label={label}
+            aria-description={titleIds.has(m.id) ? `${m.repository_path} · ${m.id}` : undefined}
+            tabIndex={current?.id === m.id ? 0 : -1}
             onMouseEnter={e => setHover({ id: m.id, button: e.currentTarget })} onMouseLeave={() => setHover(null)}
             onFocus={e => {
               focused.current = { button: e.currentTarget, index: positions.get(m.id)! };
@@ -249,7 +252,7 @@ function MissionLanes({ missions, pins, cliByBinding, onOpen, byRepo, inspectedI
         })}
       </div>
     </div>;
-  }), [clusters, current, byRepo, t, fallbackTitle, describe, onOpen, inspectedId, positions, selectionRef, pins]);
+  }), [clusters, current, byRepo, t, fallbackTitle, describe, onOpen, inspectedId, positions, selectionRef, pins, titleIds]);
   if (!preview) return null;
   const titleId = titleIds.get(preview.id);
   const repoLabel = repoLabels.get(preview.repository_path)!;

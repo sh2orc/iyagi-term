@@ -8,20 +8,95 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-#[test]
-fn a_long_plan_is_typed_into_the_terminal_without_a_revision() {
+/// Both ends of the instruction. The journal search is a substring match, so
+/// the tail is what proves the whole text arrived and nothing was cut.
+const HEAD: &str = "LONGPLAN-HEAD";
+const TAIL: &str = "LONGPLAN-TAIL-END";
+
+/// 가짜 AI CLI: 괄호 붙여넣기를 켜고(`?2004h`) 준비 표시를 찍은 뒤 읽은 것을 그대로 되돌린다.
+/// `cat -v`가 표식을 `^[[200~`·`^[[201~`로 보여 주므로 저널에서 찾을 수 있다. 바깥
+/// `sh -c '…'`에 그대로 들어가므로 작은따옴표를 쓰지 않는다.
+const PASTE_CLI: &str = "printf \"\\033[?2004hREADY\"; cat -v";
+
+/// 가짜 AI CLI: 붙여넣기를 켜고 첫 덩어리(4 KiB)만 읽어 보여 준 뒤 읽기를 멈춘다 — 그래서
+/// 다음 청크는 "CLI가 입력을 받지 않는다"는 가드에 걸린다. 3초 뒤 다시 읽어, 규칙이 붙여넣기를
+/// 닫았는지 저널에 남긴다. `exec`로 바꾸지 않는다 — 에이전트 감시가 보는 프로세스 이름이
+/// `claude`여야 한다.
+const STALL_CLI: &str = "printf \"\\033[?2004hREADY\"; head -c 4096 | cat -v; sleep 3; cat -v";
+
+/// One AI-written fire against a live echo shell: the loopback provider answers
+/// with a plan whose `next` is `instruction`, and the daemon must type it.
+struct Fired {
+    // Held so the daemon outlives the assertions below.
+    _daemon: DaemonProc,
+    client: Client,
+    session: Value,
+    rule_id: Value,
+    event: Value,
+}
+
+fn fire_plan(tag: &str, instruction: &str) -> Fired {
+    fire_plan_with(tag, instruction, None)
+}
+
+/// One AI-written fire: the loopback provider answers with a plan whose `next` is
+/// `instruction`, and the daemon must type it. Without `cli` the terminal is a live
+/// echo shell; with it, a fake AI CLI that turns bracketed paste on.
+fn fire_plan_with(tag: &str, instruction: &str, cli: Option<&str>) -> Fired {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let daemon = DaemonProc::spawn("ai-long-plan", Some(common::relaxed_admission(json!({}))));
+    let daemon = DaemonProc::spawn(tag, Some(common::relaxed_admission(json!({}))));
     let (mut client, _hello) = Client::control(&daemon.endpoint, &daemon.token);
-    let shell = client
-        .request(
-            "workload.launch",
-            common::launch_request("shell", &["echo", "--raw"], "1048576"),
-        )
-        .unwrap();
+    let shell = match cli {
+        None => client
+            .request(
+                "workload.launch",
+                common::launch_request("shell", &["echo", "--raw"], "1048576"),
+            )
+            .unwrap(),
+        Some(script) => {
+            // 가짜 `claude` — 에이전트 감시가 이 CLI를 알아봐야 `cli_reads_input`이 그 CLI를 본다.
+            let dir =
+                std::env::temp_dir().join(format!("iyagi-paste-claude-{}", common::uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let claude = dir.join("claude");
+            std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+            let mut launch = common::launch_request("shell", &[], "1048576");
+            launch["program"] = json!("/bin/sh");
+            launch["argv"] = json!([
+                "-c",
+                format!(
+                    "stty -icanon -echo; exec '{}' -c '{}'",
+                    claude.display(),
+                    script
+                )
+            ]);
+            let launched = client.request("workload.launch", launch).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if common::snapshot_workload(&mut client, &launched["workload_id"])
+                    .and_then(|workload| workload["agent"]["pid"].as_u64())
+                    .is_some()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the fake claude was never detected"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // CLI는 이미 실행됐다 — 링크는 더 필요 없다.
+            let _ = std::fs::remove_dir_all(&dir);
+            launched
+        }
+    };
     assert_eq!(shell["state"], "RUNNING");
+    if cli.is_some() {
+        // 괄호 붙여넣기를 켠 출력이 데몬에 닿은 뒤에 쏜다.
+        wait_journal(&mut client, &shell["session_id"], "READY");
+    }
     client
         .request("automation.ai.set", json!({"base_url":url,"model":"local"}))
         .unwrap();
@@ -78,11 +153,9 @@ fn a_long_plan_is_typed_into_the_terminal_without_a_revision() {
         .unwrap()
         .contains("Check the build"));
 
-    // Far over the removed limit: 260 characters in the instruction itself.
-    let long = "가".repeat(260);
     let plan = json!({
         "outcome":"unknown","evidence":"","completed":"","remaining":"",
-        "blocker":"","basis":"","task":"check the build","next":long.clone()
+        "blocker":"","basis":"","task":"check the build","next":instruction
     });
     let answer = json!({"choices":[{"message":{"role":"assistant","content":plan.to_string()}}]})
         .to_string();
@@ -93,19 +166,132 @@ fn a_long_plan_is_typed_into_the_terminal_without_a_revision() {
     )
     .unwrap();
 
-    let fired = loop {
+    let event = loop {
         let event = client
             .wait_event("automation.changed", Duration::from_secs(10))
             .expect("missing automation event");
         match event["change"].as_str() {
-            Some("fired") => break event,
-            Some("failed") => panic!("a long plan must not fail: {event}"),
+            Some("fired" | "failed") => break event,
             _ => {}
         }
     };
-    assert_eq!(fired["rule_id"], rule_id);
-    assert_eq!(fired["session_id"], shell["session_id"]);
-    assert_eq!(fired["text"], long);
-    // Exactly one provider request: the long plan was used as it arrived.
+    // Exactly one provider request: the plan was used as it arrived.
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    Fired {
+        _daemon: daemon,
+        client,
+        session: shell["session_id"].clone(),
+        rule_id,
+        event,
+    }
+}
+
+/// The terminal's own journal contains `query` (bounded substring search).
+fn journal_has(client: &mut Client, session: &Value, query: &str) -> bool {
+    client
+        .request(
+            "session.search",
+            json!({"session_id":session,"query":query}),
+        )
+        .expect("session.search")["matches"]
+        .as_array()
+        .is_some_and(|matches| !matches.is_empty())
+}
+
+fn wait_journal(client: &mut Client, session: &Value, query: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !journal_has(client, session, query) {
+        assert!(
+            Instant::now() < deadline,
+            "the terminal never received {query:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn fires(client: &mut Client, rule_id: &Value) -> u64 {
+    let list = client.request("automation.list", json!({})).unwrap();
+    list["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .find(|rule| rule["rule_id"] == *rule_id)
+        .and_then(|rule| rule["targets"].as_array())
+        .and_then(|targets| targets.first())
+        .and_then(|target| target["fires"].as_u64())
+        .expect("the rule's target")
+}
+
+#[test]
+fn a_long_plan_is_typed_into_the_terminal_without_a_revision() {
+    // Far over the removed limit: 260 characters in the instruction itself.
+    let long = format!("{HEAD} {} {TAIL}", "가".repeat(260));
+    let mut fired = fire_plan("ai-long-plan", &long);
+    assert_eq!(fired.event["change"], "fired", "{}", fired.event);
+    assert_eq!(fired.event["rule_id"], fired.rule_id);
+    assert_eq!(fired.event["session_id"], fired.session);
+    assert_eq!(fired.event["text"], long);
+    // The whole instruction reached the terminal, not just the event.
+    wait_journal(&mut fired.client, &fired.session, HEAD);
+    wait_journal(&mut fired.client, &fired.session, TAIL);
+    assert_eq!(fires(&mut fired.client, &fired.rule_id), 1);
+}
+
+#[test]
+fn a_plan_next_longer_than_one_input_chunk_reaches_the_terminal_in_full() {
+    // 6,000 bytes: the input queue takes 4 KiB per write, so this only arrives
+    // when the body is split — and the tail proves nothing was cut.
+    let long = format!("{HEAD} {} {TAIL}", "가".repeat(2_000));
+    assert!(long.len() > 4_096, "longer than one input chunk");
+    let mut fired = fire_plan("ai-long-plan-chunked", &long);
+    assert_eq!(fired.event["change"], "fired", "{}", fired.event);
+    let shown = fired.event["text"]
+        .as_str()
+        .expect("the fired text")
+        .to_owned();
+    assert!(shown.starts_with(HEAD), "{shown}");
+    // The event carries a clipped copy for display; the terminal gets all of it.
+    assert!(shown.ends_with('…'), "the event text is clipped: {shown}");
+    wait_journal(&mut fired.client, &fired.session, HEAD);
+    wait_journal(&mut fired.client, &fired.session, TAIL);
+    assert_eq!(fires(&mut fired.client, &fired.rule_id), 1);
+}
+
+/// 여러 줄짜리 장문 지시는 괄호 붙여넣기 하나로 들어간다 — 나눠 써도 시작·종료 표식이 각각
+/// 닿고, 본문은 전부 닿는다.
+#[cfg(unix)]
+#[test]
+fn a_long_multiline_plan_is_typed_as_one_bracketed_paste() {
+    let long = format!("{HEAD}\n{}\n{TAIL}", "x".repeat(12_000));
+    assert!(long.len() > 4_096 * 2, "several input chunks");
+    let mut fired = fire_plan_with("ai-long-plan-paste", &long, Some(PASTE_CLI));
+    assert_eq!(fired.event["change"], "fired", "{}", fired.event);
+    wait_journal(&mut fired.client, &fired.session, HEAD);
+    wait_journal(&mut fired.client, &fired.session, TAIL);
+    // `cat -v`가 표식을 `^[[200~`·`^[[201~`로 보여 준다.
+    wait_journal(&mut fired.client, &fired.session, "^[[200~");
+    wait_journal(&mut fired.client, &fired.session, "^[[201~");
+    assert_eq!(fires(&mut fired.client, &fired.rule_id), 1);
+}
+
+/// 나눠 쓰다가 둘째 청크에서 막히면 규칙은 남은 글자를 다시 보내지 않고 멈춘다 — 대신 자기가
+/// 연 괄호 붙여넣기를 닫는다. 종료 표식이 없으면 앱이 붙여넣기 모드에 갇혀 사람의 다음
+/// 입력까지 삼키고 Ctrl-U로도 지워지지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_paste_left_open_by_a_failed_chunk_is_closed_before_the_rule_gives_up() {
+    let long = format!("{HEAD}\n{}\n{TAIL}", "x".repeat(12_000));
+    let mut fired = fire_plan_with("ai-long-plan-paste-open", &long, Some(STALL_CLI));
+    assert_eq!(fired.event["change"], "failed", "{}", fired.event);
+    assert_eq!(fired.event["reason_code"], "left-unsent", "{}", fired.event);
+    // 붙여넣기는 열렸다(첫 덩어리가 CLI에 닿았다) — 그리고 규칙이 닫았다.
+    wait_journal(&mut fired.client, &fired.session, "^[[200~");
+    wait_journal(&mut fired.client, &fired.session, "^[[201~");
+    // 남은 글자는 다시 보내지 않는다 — 끝까지 닿지 않는다.
+    assert!(
+        !journal_has(&mut fired.client, &fired.session, TAIL),
+        "the rule typed the rest after it stopped"
+    );
+    assert_eq!(fires(&mut fired.client, &fired.rule_id), 0);
 }

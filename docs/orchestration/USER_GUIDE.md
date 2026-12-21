@@ -5,17 +5,81 @@ AI missions are a preview available in every build. Operational and internal det
 
 ## Quick start
 
-1. **Prepare** — Install your coding CLI and sign in with the official CLI (`codex login` for Codex; run `claude` and use `/login` for Claude Code, or run `gemini` and sign in for Gemini CLI). In **Settings → AI missions → Quick setup**, click **Search again** if your CLI is missing. Check the model on the Codex, Claude Code or Gemini CLI card. If **Use experimentally** appears, read the warning and select it only if you agree. For a single model across all roles, click **Create team with this model**. Skip this step to mix CLIs. The combination currently verified for all four roles is Codex 0.154.0 on Apple Silicon macOS with ChatGPT subscription and `gpt-5.6-luna`.
-2. **Start** — Right-click a terminal pane in the repository folder and choose **New AI mission here…**, or click **New AI mission** in the top bar (`Cmd/Ctrl+Shift+M`). Check the Git repository and enter a goal. Without a saved team, **FULL ACCESS** suggests role assignments from supported CLIs with a local sign-in record. Start with the suggestion or choose **Edit assignments**. If a saved team is selected, click **Assign CLIs for this mission** to customize it. Under **AI CLI by role**, pick models or click **Distribute CLIs**. **Fill empty roles** keeps your existing choices. Saving a team is optional. Choose **Start task** for automatic execution, or select **Review first** and choose **Request plan**. Pressing `Cmd/Ctrl+Enter` in the goal field submits the selected mode. When you have uncommitted changes, **Start with the uncommitted changes included** is on by default, so the mission starts from the working tree you are looking at. The app never commits or stashes anything for you. Clear the box to start from the current commit (HEAD) instead, which then requires a clean worktree.
-3. **Progress** — The mission opens in **Team monitor**. Select a role and use **Task flow** to trace prerequisites and downstream tasks. Open **Check first** to handle pending decisions and requests for input. The Lead splits the goal into tasks and Builders work in their own copies (workspaces). You are asked only when needed, under **Decision needed**.
-4. **Check** — The combined result is checked with your repository's verification commands and an independent review (quick mode skips the review).
-5. **Accept** — Look over the changes in **Result**, click **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
+1. Open **New AI mission** and enter a goal. You can also right-click the terminal pane in your repository and choose **New AI mission here…**.
+2. Keep the suggested team or choose **Use for whole team** beside a model to use it across roles. To pick another model, open **Model for the whole team**. For a saved team, choose **Change model and effort**.
+3. Keep the default **Reasoning effort** or choose a supported level. In **Customize by role**, you can use the same model with high effort for implementation and low effort for review. **Compact view** shows each role’s level. Choosing a level there applies it to all roles using that model. Choose **Undo** to restore the previous settings.
+4. Check the repository and whether to include uncommitted changes. Choose **Start task** to proceed automatically, or select **Review first** and **Request plan**. Pressing `Cmd/Ctrl+Enter` in the goal field submits the selected mode.
+5. Follow the agents and stages in **Team monitor**. If a task fails, read the cause in **Mission workflow** and select **View retry and recovery options**. After verification and review, inspect the changes in **Result**, select **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
+
+**Use for whole team** appears when a model supports all assigned roles and has one effort level selected. This applies the model and effort to this mission only. Choose **Back to saved team** to restore the original assignments.
+
+If a connection changes while starting a mission, check the model and effort for the listed roles before trying again. If an effort level becomes unavailable, select **Use defaults only for unavailable effort levels**. The team keeps its models and all other effort settings.
+
+After **Search again**, a role may be empty if the app could no longer confirm sign-in or role support for a suggested model. Check sign-in and search again, or pick a model yourself. Choose **Fill roles with missing connections** to assign verified models to the empty roles.
+
+If your saved team has backup models, review their order for each role under **Use backup models when a rate limit is reached**. Clear the checkbox to wait for the primary model instead. The choice applies only to this mission. Tasks that have already started won’t switch automatically.
+
+You can wait for the rate limit to reset without replying. Check the expected reset time in **Team monitor**. Select **Change model** on the agent, in the **Mission overview** details, or at the agent’s desk in **AI Office**. Opening the picker does not start a run.
+
+In AI Office, select a different model to compare it with the current assignment or the role default. For retries, the comparison uses the last failed attempt when available. Check the CLI and Effort, then choose **Assign model** or **Retry with this model**. The task keeps its role and the team keeps its default model.
+
+If you see **Model connection disabled**, choose **Open settings** to enable and save that connection. You can also choose another model when answering a question or retrying a task. Your draft stays in place. Check the receiving model and Effort, then send or retry when ready.
+
+When **Effort for this model** appears, use it to change the level without searching again. It lists permitted connections in the current results with matching account, cost and execution settings. If several connections share a level, choose one from the model list. The task starts only when you confirm **Retry with this model**.
+
+The model picker shows a search field when it has five or more options. When multiple CLIs or effort levels are available, use the filters to narrow the list. For example, choose **Codex** and **Effort high** to match both settings regardless of the connection name. **Effort Default** means the connection has no explicit effort setting. Results include connections that need approval.
+
+If a settings change hides your selected model, choose **Clear filters and show updated model**. The picker moves focus to the updated option. Review its settings and select it again to proceed.
+
+You can search with several terms, such as `codex high`. Connection IDs distinguish saved connections with identical names and effort levels. If other effort levels match your CLI and search terms, choose **Clear effort filter** to see them. In the search field, Enter focuses the first available option. Esc clears the query, then the filters when the query is empty. After changing the search or filters, select the model again before retrying.
+
+When you create a single-model team in Quick setup, the app reuses or creates a team that uses only the selected connection. Existing teams keep their fallback models. If the CLI no longer offers your selected effort after a rescan, choose the default or another available level.
+
+Changing effort checks for a matching connection and creates one if needed. Your original team keeps its settings. If a connection changed while you were editing, review the updated model and effort for the listed roles and start again. Your goal stays in the draft.
+
+Reopening the draft in the same app session restores your model and effort choices. Save a team to reuse them after a reload. **Fill roles with missing connections** replaces unavailable assignments and fills empty roles. **Undo** restores the previous models and effort levels.
+
+If your model is missing, open **Installation and connection settings** or **Settings → AI missions → Quick setup**. Install your CLI, sign in and click **Search again**. Choose **Use experimentally** only if you understand and accept the warning.
+
+Uncommitted changes are included by default. Clearing that option uses the current commit and requires a clean worktree. The app never commits or stashes your changes.
 
 For OpenCode, select **Manual entry (advanced)** on its **Quick setup** card to configure and save the connection. Follow [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) and [Saved OpenCode connections](USER_GUIDE_DETAILS.md#saved-opencode-connections).
 
 ## Parallel work and orchestration
 
-In **Mission overview**, select a team and choose **Open decision** to review a pending request. Requests blocking new runs come first, oldest first within each priority. Review and submit your answer separately.
+In **Mission overview**, select a card or a 3D room to see each active agent’s model and configured Effort, when available. Once the Lead takes over a failure, the failed task and any tasks waiting solely on that repair appear under **Waiting**. Select **View Lead repair plan** to open the task. When approval is needed, **Review repair plan** opens the proposal without applying it.
+
+In **Team tasks**, use **Waiting** to find tasks assigned to the Lead for repair. **Done** shows successful tasks only. Failed, cancelled and superseded tasks remain in **All**. Plans awaiting approval appear under **Needs input**.
+
+In **AI Office**, select a failed task or its Lead to see a green arrow between the desks. Use **View Lead repair plan** or **Failed task history** below the map to switch desks. The same links work in list view.
+
+When the Lead takes over a failed required task, **Team monitor** lists it under **Waiting** as **Assigned to Lead for repair**. Select **View Lead repair plan** to see the plan. Open **Failed task history** on the plan card to return to the original task and its run log. When an application request arrives, select **Review repair plan** to inspect it. Opening the request does not approve it.
+
+In **Team monitor → Mission workflow**, you can see why a task is waiting for a retry or a provider limit reset. The earliest known time appears first, alongside the number of other tasks running. Failures and approvals that need your attention take priority.
+
+Choose **Manage run** to open the task without losing your search. Expand a stage to see the other waiting tasks. The scheduler checks eligibility again at the indicated time, so a task may start later.
+
+In **Team tasks** and **Team monitor**, combine a task number, role, model, and reasoning effort in the search field. For example, `Codex high #3` finds task 3 if it uses Codex with high effort. While a retry is queued, search uses the next assignment. See **Attempt history** or **Last run** for the previous model. If the assignment fails to load, **Refresh model list** reloads it without restarting any work.
+
+In **Team monitor → Team overview**, task numbers distinguish agents working in parallel in the same role. Choose **Chat** on a card to write to that agent, or open a pending question or approval request directly from the card. Choose **Show in team** in the conversation to find the agent again. If you open a card in the task list, **← Team overview** restores your search and returns you to the agent.
+
+Select an agent in **Task flow** and check the task number next to **Show seat in AI Office**. Use that button or **AI Office** in the toolbar to open the selected seat. When you view a past attempt in **Team tasks**, the toolbar opens the same record in AI Office.
+
+In **AI Office**, enter a query such as `#7 Codex high` to preview matching tasks, models and statuses. Typing keeps the current chat recipient. Select a result, press Enter for the next match or Shift+Enter for the previous match. Press Esc in the search field to clear the query.
+
+Choose **Chat** for a running agent or **Write for next run** for a waiting task. Look for **Live input available** or **Next run only** in the fleet agent list and the office run details. Sending an instruction leaves a waiting task in the queue.
+
+Select the draft count at the top of the map to open the indicated **Instruction** or **Reply**. Instructions and answers to questions have separate drafts at the same desk. Use the same button to move to the next draft. You can read and copy instructions for finished tasks. Search for `Draft` to pick a desk directly. Check the recipient again if the run or assignment changes.
+
+In **Team overview → Check first**, use the task number and role to open a question, approval, or recovery request. The three highest-priority items appear first. Choose **Show more** to see the rest. A failed task shows how many downstream tasks are waiting. Separate requests on those tasks still appear individually.
+
+In **Mission overview**, cards and **3D rooms** show running tasks separately from tasks awaiting input. Several approval requests for one task count as one waiting task. If another agent is still working, you’ll see the title of a running task.
+
+Select a team and choose **Reply here** or **Review approval request** to respond to an agent without leaving the overview. After saving your answer, choose **Next request** to review another agent’s request or **← Mission details** to return. Review and submit each response individually.
+
+If you switched teams while writing, return to **Mission details** and choose **Resume reply**. When a blocking request comes first, a shortcut below it opens one draft. Expand the remaining requests to see any other drafts.
+
+Choose **Open in Team monitor** to see the full workflow. For plan approvals and failure recovery, choose **Open decision** to continue in Team monitor.
 
 In **AI Office**, select a terminal workstation. If you have input access to its agent, choose **Chat** to see recent output and send a single line followed by Enter. Drafts stay with each agent when you switch seats. If a new agent takes over a seat, you can still read the previous draft separately. Closing the office clears drafts.
 
@@ -73,7 +137,13 @@ If a retry goes unconfirmed after a successful write, the result shows **Check t
 
 The workflow at the top of **Team monitor** tracks progress from planning through acceptance. With the stages collapsed, use the button beside a warning to open a blocking review finding, failed check, or remaining acceptance condition. Expand the stage to see all items.
 
-Each stage shows separate counts for **Running** and **Awaiting input**. If the Lead revises a plan while a Builder keeps working, both stages show activity. Expand a stage to see tasks awaiting input first. Choose **Answer decision** or **Review approval request** beside the task. **Chat** selects the task as the recipient and opens its saved draft. You decide when to send it.
+Each stage shows separate counts for **Running** and **Awaiting input**. If the Lead revises a plan while a Builder keeps working, both stages show activity. When all active agents are waiting for answers or approvals, **Needs input** appears beside the mission title.
+
+The current stage shows how many tasks failed even while others are running. Expand it to see tasks awaiting input and failed tasks first.
+
+- Choose **Answer decision** or **Review approval request** beside the task.
+- Choose **View retry and recovery options** beside a failed task to decide how to proceed.
+- **Chat** selects the task as the recipient and opens its saved draft. You decide when to send it.
 
 Choose **Check review records** if the review covers a different candidate or its record could not be read. If required work remains after review, expand **Acceptance** and select a task to find its card.
 
@@ -83,17 +153,39 @@ Log previews use the last eight nonempty lines available for the current run. If
 
 **AI Office** opens at your chat recipient’s seat with the task draft. If no chat is open, it follows your pinned log. Select a working agent and choose **Chat** below the map to write to it. **Go to chat** returns to the open conversation.
 
+When a pinned run ends, its saved log stays at the same seat. You can also open earlier runs from **Attempt history** at the seat or **CLI processes → Execution record** on the team board. These logs are read-only. Choose **View current task** to check the assigned model and send instructions.
+
 When you enter a room from the fleet view, you can continue reading the same note in either view. Choose **Reply** in the office and return to the fleet view to continue chatting with the sender. **Back to received note** takes you to the original note and draft. Closing the chat in the office also closes it in the fleet view. Your pinned log stays in place. If the note is no longer available, choose **Jump to latest** to open the newest note for that run.
 
 With an agent chat open, choose **Team monitor** in the fleet view or **Continue chat in Team monitor** in AI Office. The same conversation and draft open in Team chat. If you select another running agent there, the fleet view opens that conversation when you return. Your pinned log stays in place. If the run changes, select the current agent before sending.
 
-In Team monitor, choose **Continue chat in AI Office** to reopen the same seat and conversation. If you opened a question or approval request from the office, choose **Return to seat in AI Office** at the top of the mission to return to your original seat. If the run changed, only the seat opens. Open the new chat and check your draft before sending.
+In **AI Office**, select a seat and choose **Reply here** or **Review approval request**. You can also open a request from **Needs attention** or the top of the office. When the top button says **Team monitor**, you can review the request there and return to the original chat or run record. Opening or closing a request never sends an answer or grants approval. Reopen the same request to continue writing your reply.
+
+Turn on **Live output** to preview a seat’s question or approval summary at the top of AI Office. Expand the list to load the remaining previews. The monitors and AI Office share this setting. Turning it off keeps tasks running and lets you open requests individually.
+
+When a run ends with a question, check the model and Effort. If the assignment changes, the request shows the original CLI and the model that will receive your reply. If you see **Model connection disabled**, open the question to re-enable the connection or choose another model.
+
+The seat shows when an answer, approval or denial has been saved. **Awaiting delivery** changes to **Delivered** once receipt is confirmed. Choose **Next request** to review a blocking request first. Requests with the same priority appear in arrival order.
+
+Search for **Reply draft** in AI Office or choose **Resume reply** on the board to return to an unfinished answer. Collapsed request lists show the number of drafts. Lists and search results keep the reply text private. Drafts stay in memory until you reload or close the window.
+
+In **Team monitor**, select **Needs a response** even when Team chat is collapsed. Blocking requests open first, with the oldest request first at each priority. A question shared by several agents counts once. Opening a request never sends a reply or grants approval.
+
+A saved reply can still be rejected or have unconfirmed delivery. Open **Mission overview → Mission details → Check reply delivery**, select the entry, then choose the attempt number. This opens the log of the run that requested approval or the later run designated to receive the answer. If that link cannot be verified, the log stays unavailable. Replies are never resent automatically. Check the log before sending again.
+
+Press **Esc** in the log to return to the reply, then again to return to mission details. Focus returns to the selected entry if the issue is still open. **Check reply delivery** is also available in **Team monitor** and **AI Office**.
+
+Review decisions that affect the whole team in **Team monitor**. You can also choose **Team monitor** from a seat’s request to open it there. Choose **Return to seat in AI Office** to go back.
+
+In Team monitor, choose **Continue chat in AI Office** to reopen the same seat and conversation. If the run changed, only the seat opens. Open the new chat and check your draft before sending.
 
 Choose **Answer decision** or **Review approval request** beside an agent to open its request. Blocking requests come first. Expand **More decision requests** in the chat to open any remaining request. Turn logs on to preview short questions and approval requests. The request list at the top of the fleet view shows who asked, which CLI they used and when.
 
-Each seat shows instruction delivery beneath the name. Use **Seats to check** above the map to cycle through seats with delivery issues. The map counts seats. Each seat counts instructions that need review. Moving between seats never resends a message.
+Each seat shows instruction delivery beneath the name. Use **Seats to check** above the map to cycle through seats with delivery issues. The map counts seats. Each seat counts instructions that need review. In the seat details, choose **Check delivery** or, if logs are hidden, **View instruction**. Moving between seats never resends a message.
 
-Each agent shows the delivery status of your latest instruction and a count of any earlier instructions still queued. Earlier failed or unconfirmed instructions stay under **Check delivery** even after a later message arrives. Turn on logs and open the entry to read the original. Check whether the agent already received it before resending to avoid duplicate work. Press Esc to return to your regular draft.
+Each agent shows the delivery status of your latest instruction and a count of any earlier instructions still queued. In chat, choose **Your last instruction** to read earlier instructions. **Delivered** means the instruction reached the agent. Check the task result to see whether the work is complete.
+
+Earlier failed or unconfirmed instructions stay under **Check delivery** even after a later message arrives. With logs hidden, choose **View instruction** on the agent card or in chat. Only the selected instruction opens. Other notes and run logs stay hidden. Check whether the agent already received the instruction before resending to avoid duplicate work. Press Esc to return to your regular draft.
 
 In the fleet inspector, select **Team notes** on another agent’s card to preview notes for its current run. Your chat recipient, draft and pinned log stay in place. If live output is off, enable **Show received notes in this chat**. Press **Esc** to return to the card or choose **Reply** to open the sender’s composer.
 
@@ -113,9 +205,19 @@ For example, while writing to the API agent, you can preview a note the UI agent
 
 In **Team monitor → Team chat**, select a working robot to message its task or contact Lead about the whole mission. Bubbles show run logs. Delivery confirms receipt. Check the result to see what changed.
 
+Each card shows the model and any recorded Effort. **Live input available** means the current run can receive instructions. **Next run only** means the instruction waits until the next run. Sending it does not start a run. If **Run status unconfirmed** persists, choose **Resync** above the composer. Your draft stays in place.
+
+Select the draft count and recipient at the top of Team chat to open that draft. Select it again to move to the next draft. You can read and copy drafts for finished tasks. If the agent changed, review and select the new recipient before sending.
+
 When you enter Team monitor from the fleet or AI Office, you can resume the note you were reading. If live output is off, enable **Show received notes in this chat**. While replying, the inbox heading shows who received the original note and the composer shows who will receive your reply. Browsing other notes keeps the reply addressed to the same agent. **Back to received note** restores the original note and that recipient’s draft. Choose **Show all messages** to see the team history.
 
+**Team chat** shows four agents by default. Agents with pending questions or approvals, new notes, delivery issues, drafts or an active conversation stay visible even when there are more than four. **Needs a response** counts each request once. Choose **Show more agents** to expand the list or **Resume draft** to keep writing to an agent.
+
 Team chat puts robots with blocking requests first, then sorts requests of equal priority from oldest to newest. Expand **More decision requests** under a robot to open another request without switching chat recipients. If the model changed after an agent asked a question, **Requested via** identifies the original CLI and **After reply** shows the next model.
+
+Check the role, model and Effort under **After your reply**. If a settings change interrupts sending, your draft stays available. Review the new settings, edit the reply or choose **Keep existing text**, then select **Send answer**.
+
+If model settings change while a task is queued after an answer or retry, select a model again on that task. The saved reply stays with the task, so you only need to send it once.
 
 Select **Review approval request** to inspect the request and allow or deny it. **Send more instructions to this task** keeps the approval pending. You can also open the request from the team task list's **Needs input** filter or the seat details in the 3D office.
 
@@ -127,11 +229,30 @@ When chat is collapsed, choose **New AI notes** beside an agent’s name to open
 
 Select a sender or recipient's task name to locate its card. Choose **← Team chat** on the card to return. Inspecting a task keeps your draft addressed to the same recipient.
 
-Each active robot and the **To** field show the latest instruction’s delivery status and the number of earlier instructions still queued. Choose **Check delivery** under a robot to open the latest failed or unconfirmed instruction for that run. Your draft and selected recipient stay in place.
+Choose the latest instruction under a robot or in the conversation to read your instructions one at a time. **View queued instruction** shows whether an instruction is waiting for a run or already assigned and awaiting delivery. With logs hidden, **View original message** reveals just the selected instruction. New arrivals leave your reading position and draft intact. Choose **Latest instruction** to catch up or press Esc to close.
+
+Choose **Check delivery** under a robot to open the latest failed or unconfirmed instruction for that run. To review a specific instruction, select it in the history and choose **Review delivery issue**. The agent stays visible while you read the history, even when you collapse the list. Press Esc to close the review. Your draft and selected recipient stay in place.
+
+In task details or a separate agent tab, expand **Send more instructions to this task** to check the receiving model, delivery timing and latest instruction. Use the question or approval button above to respond to a request. **Check delivery** shows issues for this task only. Press Esc to return to your new instruction draft. If the recipient or model settings changed while you were editing a replacement, confirm the new recipient before sending.
+
+If you sent several follow-ups, the review shows the delivery status of the latest one. Choose **Review follow-up instruction** to inspect a failed or unconfirmed follow-up, or **Review next delivery issue** to move to another outstanding instruction. Neither action sends a message.
 
 Use **Check delivery** at the top of the team chat to review all eligible instructions, including those marked **Previous run**. Check the task history first because an unconfirmed instruction may already have taken effect. If the run or assignment changed, choose **Select current agent** or **Select next run** in the editor. Review the text and choose **Send as a new message** to send it.
 
-**Reply** selects the run that wrote the note. If that run ends while you type, the draft stays in place and sending pauses. To address the agent taking over the task, choose **Select current agent**, review the draft and send it.
+**Reply** opens the chat for the run that wrote the note. If that run has ended, choose **Answer decision** to open an outstanding question.
+
+When you return to a chat in the fleet, team view or AI Office, choose **Chat with current agent** if a new agent has taken over the same task. Use the task number to distinguish identical titles. A separately pinned log stays in place.
+
+If the agent changes while you write or you start a draft in a chat whose run has ended, your draft stays in place. You must select a recipient before sending, even after switching views or reopening the app. Older drafts without a saved recipient also need a one-time check.
+
+When records are available, compare the attempt number, model and Effort for the previous and current runs. If you wrote the draft while the task was waiting, you can also see what changed since then.
+
+- For a running task, choose **Select current agent**.
+- For a waiting task, choose **Select next run**. If the connection is disabled, choose **Open settings** and enable it first.
+
+Selecting a recipient does not start a run or send instructions. Review the draft and choose **Send**.
+
+If the app cannot check the next model before sending, it keeps the draft and pauses delivery. Choose **Send** again when the connection recovers. **Check delivery** uses the original request for instructions you already sent.
 
 Select a waiting task in **To** to see decisions blocking new runs and **Unfinished prerequisites**. In team chat or the list of tasks holding up review, choose **Answer decision** or **Review approval request** beside a prerequisite to open the request. **Chat** switches the recipient to the agent assigned to that task. Drafts stay separate for each task until you send them.
 
@@ -153,19 +274,34 @@ New batches default to parallel starts. Choose sequential execution before start
    - Team monitor stays open when a result reaches acceptance. Expand **Acceptance** to see remaining conditions and select **View details and actions** to jump to the corresponding checklist item. Confirmations apply only to that candidate. Accept the result from the result screen.
    - Select a task in a stage’s history to locate its card. Choose **← Mission workflow** on the card to return to that entry. Following a prerequisite or downstream task outside your filters temporarily shows all cards. Choose **Restore search and filter** to bring back the previous view or **Keep showing all** to clear the filters.
    - Open activity from a card title or a role’s task flow. **Back to Team monitor** returns to that card or task flow. On narrow screens, Esc also takes you back. If the result becomes ready for acceptance while you read, the result tab shows an indicator. Send instructions from the task composer or open individual agents in separate tabs.
+   - In an agent tab, select **Review and answer question** or **Review approval request** to open the decision in the mission tab. The agent tab stays open. Check the role and task at the top of the decision. Expand **More decision requests** in the agent tab to pick a different request. After you respond, blocking requests take priority, followed by questions and approvals from the same run.
+   - If you change the model or Effort while a question is pending, the run details show the settings for the next run. The activity log keeps the model and Effort that produced the question. If you see a previous sign-in failure, check which CLI reported it.
+   - After switching from Claude to Codex, check the Codex model and Effort under **Retry settings**. The Claude sign-in error belongs to the earlier attempt. If you retry with the same connection, expand **How to sign in** in the run details for its authentication instructions.
+   - Changing the model or Effort can keep the same sign-in settings. **Show a different sign-in option** moves focus to a connection with different settings. It does not grant permission or retry the task.
 4. On a running card, select **View logs and progress** to inspect output or **Manage run** to stop the run. On a failed card, select **View retry and recovery options** to see available actions. Use **Open decision** to respond to a pending question. Check the combined result for verification and acceptance.
 5. Open **Mission overview**. When the app detects AI in open terminals, each pane running an agent gets its own robot. Select **Needs input** to find requests or **New output** to see unread activity. Select a robot to jump to its exact pane. For agents that do not report their status, recent output is used to estimate activity.
    - Select **Team missions** to compare progress across missions. Select **Needs attention** to see pending decisions, results awaiting confirmation and failed missions. Select a mission to see **Mission details**, then open **Team monitor** to manage runs. Use **Terminal agents** to return to your open terminals.
    - Open **Filters and tools** for sorting, detailed status filters and page controls. Expand **Other views** to group missions by group, status or repository.
-   - For a sign-in failure, check the CLI and model under **Failed run**. If another connection is allowed, choose **Retry with a different model**. Selecting a connection immediately retries just that task. A Builder using the Lead’s Codex connection still works as a Builder.
+   - Open **Retry settings** for a failed AI task and pick a saved connection. If you change the model or Effort, select **Prepare and check connection**. The original connection stays unchanged. A separate one is saved only if no connection matches. Changes saved under **Edit shared connection** apply to other tasks using that connection.
+   - If the installation check is interrupted after saving, select **Check now** to check the same connection again. **Return to task without retrying** keeps the assignment and run state unchanged. Expand **Other AI task settings** for team and verification settings.
+   - If the original connection is missing, select **Choose another connection**. Pick a saved connection or select **New model connection**.
+   - In run details, **Review before retrying** compares the CLI, model and Effort of the last failed attempt with your selection. It shows the current assignment if no run snapshot is available. Choose **Edit model and Effort** to keep editing your selection.
+   - Choose **Show all model connections** to compare another model. **Allow for this mission** grants permission to use the connection. **Retry with this model** retries the task. **Cancel** keeps the original assignment.
+   - In a failure decision or run details, choose **Retry with a different model**. Select a model, check its CLI and Effort below it, then choose **Retry with this model**. Selecting another model updates the comparison. A Builder using the Lead’s Codex connection still works as a Builder.
    - When an agent reports a blocker, check which CLI and model reported it. Enter any additional instructions, then choose **Change model**. The list excludes the connection that reported the blocker. If another window changes the assignment before the retry, your instructions stay in the draft. Check the latest assignment and choose again.
-   - When an automatic repair replaces a failed task with the same kind and role, it keeps the task’s last assignment. For example, if you switched from Claude to Codex, the replacement keeps Codex even if the plan names the previous Claude connection. Plans that name a connection outside the allowed list are rejected. For a plan awaiting your approval, check **Connection change if applied** before applying or revising it. Team defaults apply to new tasks.
+   - When an automatic repair replaces a failed task with the same kind and role, it keeps the task’s last assignment. For example, if you switched from Claude to Codex, the replacement keeps Codex even if the plan names the previous Claude connection. Plans that name a connection outside the allowed list are rejected. For a plan awaiting your approval, check **Connection change if applied** before applying or revising it.
+   - If the connection’s model or Effort changes during repair, compare **Last run of the replaced task** with the new settings, then choose **Assign model**. Renaming a connection alone does not require confirmation.
+   - A repair that keeps the last run’s settings also keeps that assignment during a rate limit. Wait for the reset or choose another model yourself. Confirming a change to Effort alone leaves the existing rate limit in place.
+   - In **Mission controls → Change the team**, choose the default model for new tasks. To move existing work, select **Also update all unstarted tasks** or choose individual entries under **Tasks assigned to other models** before saving. Running and previously attempted tasks keep their assignments.
    - If an attempt **Ended with a question**, choose **Review and answer question**. If the agent asks to restore a previous connection, check the role and model under **After your reply**. Choose **Draft a reply to continue with this assignment** when available or write your own answer. Review the text before selecting **Send answer**.
+   - For example, a Builder switched from Claude to Codex keeps the Builder role even when sharing the Lead’s connection. Sending your own answer leaves the proposed restore option unselected, even if it was the only choice.
    - To resume with another model, select **Change next run’s model** before answering. Choosing an allowed model saves the assignment for this task immediately. Compare **Requested via** and **After reply** on the question card in the fleet inspector. If you see a sign-in failure from an earlier run, check which CLI encountered it.
-   - If a generated reply asks the previous agent to continue, choose **Rewrite draft for the new agent** or edit it yourself. For a draft you wrote, you can also choose **Keep existing text**. If the assignment changed after a failed attempt to send an option, select an option again or write your own reply. Tool approvals remain tied to the requesting run.
+   - If the model or effort changes after a reply is generated, choose **Rewrite draft with current settings** or edit it yourself. For a draft you wrote, you can also choose **Keep existing text**. If the assignment changed after a failed attempt to send an option, select an option again or write your own reply. Tool approvals remain tied to the requesting run.
 6. In **Mission map → 3D rooms**, select a room and choose **Enter AI Office**. The workflow at the top highlights the current stage and shows how many tasks are running in parallel or awaiting a reply.
    - Select **Verify** or **Review** to open that stage in Team monitor. Failed checks and open findings belong to the current candidate. The stage you select stays open as work progresses. Choose **Follow current stage** to resume automatic updates.
-   - If you selected a seat or opened a chat before inspecting a stage, choose **Return to seat in AI Office**. You can resume your draft while the same run is active. Choose **Back to 3D rooms** to return to the room list.
+   - **Review** shows how many findings block acceptance. When independent review is required, the office marks a revision as reviewed only when the review matches the current result.
+   - Choose **Return to seat in AI Office** to reopen the **Changes** or **Verification** tab you were viewing. You can resume a chat draft while the same run is active. Choose **Back to 3D rooms** to return to the room list.
+   - If you were viewing an earlier attempt or a log pinned from the dashboard, choose **Return to log in AI Office**. If a retry started while you were away, the original log opens in read-only mode.
 7. In **Groups → New group**, give the group a name and select missions to monitor together. You can also create a mission inside an empty group. Use **Edit** to move missions or delete a group. Groups are saved locally per project. Ungrouped missions appear under their repository. Editing a group leaves running missions and team settings unchanged. In **Status** and **Repository** views, use the arrow keys and Enter to open a mission. Logs and bulk controls below the map cover only the current page.
 
 New missions default to **FULL ACCESS** in both the mission view and fleet dashboard. The team applies plans and edits code in the assigned worktree. When a conflict has a confirmed exit and an assigned Integrator, the Integrator attempts to resolve it. You review the verified result and decide on final acceptance. Role, path, network and cost policies still apply. To delegate an existing mission, use **Mission controls → Limits for this mission…**.

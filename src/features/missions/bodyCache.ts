@@ -38,7 +38,12 @@ let totalBytes = 0;
 type ArtifactReader = Pick<DaemonClient, "artifactRead">;
 const clientIds = new WeakMap<ArtifactReader, number>();
 let nextClientId = 0;
-let pending = new Map<string, Promise<string>>();
+let pending = new WeakMap<ArtifactReader, Map<string, Promise<string>>>();
+
+/** 같은 클라이언트로 재연결해도 이전 전송의 미완료 페이지는 공유하지 않는다. */
+export function invalidatePendingArtifactReads(client: ArtifactReader): void {
+  pending.delete(client);
+}
 
 function cacheKey(client: ArtifactReader, artifactId: string): string {
   let clientId = clientIds.get(client);
@@ -89,7 +94,7 @@ export function resetBodyCacheForTests(): { entries: number; bytes: number } {
   const stats = { entries: cache.size, bytes: totalBytes };
   cache.clear();
   totalBytes = 0;
-  pending = new Map();
+  pending = new WeakMap();
   return stats;
 }
 
@@ -124,26 +129,32 @@ export async function readArtifactText(
   if (hit !== undefined) return hit;
   const key = cacheKey(client, artifactId);
   // 결정 배너와 패널이 같은 본문을 열면 마지막 페이지까지 한 번만 읽는다.
-  const reads = pending;
+  let reads = pending.get(client);
+  if (!reads) {
+    reads = new Map();
+    pending.set(client, reads);
+  }
   const existing = reads.get(key);
   if (existing) return existing;
-  const request = readPages(client, artifactId, byteLength);
+  const current = () => pending.get(client) === reads;
+  const request = readPages(client, artifactId, byteLength, current);
   reads.set(key, request);
   try {
     const text = await request;
-    if (reads === pending) store(key, text);
+    if (current()) store(key, text);
     return text;
   } finally {
     reads.delete(key);
   }
 }
 
-async function readPages(client: ArtifactReader, artifactId: string, byteLength: number): Promise<string> {
+async function readPages(client: ArtifactReader, artifactId: string, byteLength: number, current: () => boolean): Promise<string> {
   let offset = 0;
   let text = "";
   const decoder = new TextDecoder();
   for (;;) {
     const page = await client.artifactRead({ artifact_id: artifactId, offset: String(offset), max_bytes: 4096 });
+    if (!current()) throw new Error("Connection changed while reading artifact");
     const nextOffset = Number(page.next_offset);
     const bytes = base64ToBytes(page.data_b64);
     if (!Number.isSafeInteger(nextOffset) || nextOffset !== offset + bytes.byteLength || (!page.complete && nextOffset === offset)) {

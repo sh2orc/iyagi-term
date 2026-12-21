@@ -6742,6 +6742,20 @@ export class SessionController {
     }
   }
 
+  /**
+   * 대기 중 작업의 자원 정책 변경(`workload.update_policy` — 데몬은 QUEUED에서만 받는다).
+   * 돌려주는 값은 호스트에 맞춰 적용된 정책이고, 화면 반영은 데몬의 workload.changed 이벤트가 올린다.
+   */
+  async updateQueuedPolicy(workloadId: string, policy: LaunchRequest["policy"], expectedHostId?: string): Promise<LaunchRequest["policy"] | null> {
+    try {
+      const hostId = expectedHostId === undefined ? this.hostForWorkload(workloadId) : normalizeHostId(expectedHostId);
+      return (await this.clientForHost(hostId).workloadUpdatePolicy({ workload_id: workloadId, policy })).policy;
+    } catch (error) {
+      this.toast(errorMessage(error, t("app.resources.changeFailed")));
+      return null;
+    }
+  }
+
   async runManaged(input: {
     program: string;
     argv: string[];

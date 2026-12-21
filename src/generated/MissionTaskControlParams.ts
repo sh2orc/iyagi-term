@@ -3,4 +3,4 @@ import type { Id } from "./Id";
 import type { TaskControlAction } from "./TaskControlAction";
 import type { U64String } from "./U64String";
 
-export type MissionTaskControlParams = { request_id: Id, mission_id: Id, expected_revision: U64String, task_id: Id, action: TaskControlAction, binding_id: Id | null, };
+export type MissionTaskControlParams = { request_id: Id, mission_id: Id, expected_revision: U64String, task_id: Id, action: TaskControlAction, binding_id: Id | null, expected_binding_revision?: U64String | null, };

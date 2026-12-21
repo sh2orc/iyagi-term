@@ -562,7 +562,7 @@ impl MissionService {
                 let result = match skip {
                     None => self.commit_dispatch(choice, gate.as_mut()),
                     Some(SkipReason::MissingBinding) => self
-                        .block_task(&choice.mission_id, &choice.task_id, "binding_missing")
+                        .block_task(choice, "binding_missing", None)
                         .map(|_| DispatchOutcome::Deferred),
                     // No persisted no-op events on capacity waits.
                     Some(_) => Ok(DispatchOutcome::Deferred),
@@ -695,7 +695,7 @@ impl MissionService {
                     Some(binding)
                 }
                 _ => {
-                    self.block_task(&mission.id, &task.id, "binding_unavailable")?;
+                    self.block_task(choice, "binding_unavailable", Some(&mission.revision))?;
                     return Ok(DispatchOutcome::Deferred);
                 }
             }
@@ -703,8 +703,16 @@ impl MissionService {
             None
         };
         if let Some(binding) = binding.as_ref() {
+            if Self::queued_binding_changed(task, binding) {
+                self.block_task(choice, "binding_changed", Some(&mission.revision))?;
+                return Ok(DispatchOutcome::Deferred);
+            }
             if let Some(missing) = Self::missing_launch_support(binding, task.kind) {
-                self.block_task(&mission.id, &task.id, &format!("capability_{missing}"))?;
+                self.block_task(
+                    choice,
+                    &format!("capability_{missing}"),
+                    Some(&mission.revision),
+                )?;
                 return Ok(DispatchOutcome::Deferred);
             }
             if let Some(until) = self.rate_limit_deadline(binding)? {
@@ -757,6 +765,7 @@ impl MissionService {
         let now = self.now_iso();
         let mut next_task = task.clone();
         next_task.state = TaskState::Running;
+        next_task.pending_binding_fingerprint = None;
         next_task.blocked_code = None;
         next_task.dispatch_after_unix_ms = None;
         next_task.attempt_count = choice.attempt;
@@ -843,12 +852,24 @@ impl MissionService {
         Ok(DispatchOutcome::Committed)
     }
 
-    fn block_task(&self, mission_id: &Id, task_id: &Id, code: &str) -> Result<(), MissionRpcError> {
-        let snapshot = super::workflow::load_entities(&self.storage, mission_id)?;
+    fn block_task(
+        &self,
+        choice: &scheduler::DispatchChoice,
+        code: &str,
+        expected_revision: Option<&U64String>,
+    ) -> Result<(), MissionRpcError> {
+        let snapshot = super::workflow::load_entities(&self.storage, &choice.mission_id)?;
+        if expected_revision.is_some_and(|revision| revision != &snapshot.mission.revision) {
+            return Ok(());
+        }
+        let task_id = &choice.task_id;
         let Some(mut task) = snapshot.tasks.into_iter().find(|t| &t.id == task_id) else {
             return Ok(());
         };
+        // A user may have reassigned this task since the scheduler selected it.
         if task.active_run_id.is_some()
+            || task.execution_binding_id() != choice.binding_id.as_ref()
+            || task.attempt_count.saturating_add(1) != choice.attempt
             || !matches!(
                 task.state,
                 TaskState::Ready | TaskState::Planned | TaskState::Blocked
@@ -1238,6 +1259,50 @@ impl MissionService {
             params.answer_ref.clone(),
             Id::generate(),
         )?;
+        // The mission revision covers reassignment, but a shared connection
+        // can be edited independently. Pin only the worker this answer resumes.
+        let binding_revision = params.expected_binding_revision.as_ref().map(U64String::get);
+        let mut reply_fingerprint = None;
+        if let Some(revision) = binding_revision {
+            if decision.kind == DecisionKind::Product && decision.affected_task_ids.len() == 1 {
+                let task = snapshot
+                    .tasks
+                    .iter()
+                    .find(|t| {
+                        t.id == decision.affected_task_ids[0]
+                            && t.state == TaskState::AwaitingInput
+                            && t.active_run_id.is_none()
+                            && snapshot.runs.iter().any(|r| {
+                                Some(&r.id) == decision.requesting_run_id.as_ref()
+                                    && r.task_id == t.id
+                                    && r.mission_id == mission.id
+                                    && r.attempt == t.attempt_count
+                                    && r.state == RunState::Succeeded
+                            })
+                    })
+                    .ok_or_else(|| {
+                        MissionRpcError::new(
+                            MissionErrorCode::StaleDecision,
+                            "the task no longer awaits this answer",
+                        )
+                    })?;
+                let id = task.execution_binding_id().ok_or_else(|| {
+                    MissionRpcError::new(MissionErrorCode::ModelUnavailable, "no reply binding")
+                })?;
+                let binding = self.validate_task_binding(&mission, task, id)?;
+                reply_fingerprint =
+                    Some(Self::checked_launch_fingerprint(&binding, Some(revision))?);
+            } else if !(failure
+                && params.option_id.as_deref() == Some(super::failures::RETRY_FAILED_TASK)
+                || reconciled
+                    && params.option_id.as_deref() == Some(super::reconciliation::RETRY_RECONCILED))
+            {
+                return Err(MissionRpcError::new(
+                    MissionErrorCode::InvalidArgument,
+                    "expected_binding_revision requires a returned question or task retry",
+                ));
+            }
+        }
         // The conversation records the selected answer, not the original
         // question reused as if it were the user's response. A free-text-only
         // answer is its own body; any option is recorded as a structured
@@ -1386,7 +1451,8 @@ impl MissionService {
                         && params.option_id.as_deref()
                             == Some(super::reconciliation::RETRY_RECONCILED) =>
                 {
-                    let next = self.prepare_reconciled_retry(&snapshot, &decision)?;
+                    let next =
+                        self.prepare_reconciled_retry(&snapshot, &decision, binding_revision)?;
                     transition.upserts.push(Entity::Task(Box::new(next)));
                 }
                 DecisionKind::Recovery
@@ -1395,7 +1461,18 @@ impl MissionService {
                             == Some(super::failures::RETRY_FAILED_TASK) =>
                 {
                     let task = self.failure_decision_task(&snapshot, &decision)?;
-                    let next = self.retry_failed_task(&snapshot, task, None)?;
+                    let selection = if let Some(revision) = binding_revision {
+                        let id = task.execution_binding_id().ok_or_else(|| {
+                            MissionRpcError::new(
+                                MissionErrorCode::ModelUnavailable,
+                                "no retry binding",
+                            )
+                        })?;
+                        Some((id, Some(revision)))
+                    } else {
+                        None
+                    };
+                    let next = self.retry_failed_task(&snapshot, task, selection)?;
                     transition.upserts.push(Entity::Task(Box::new(next)));
                 }
                 DecisionKind::Recovery if params.option_id.as_deref() == Some("resume_unsent") => {
@@ -1441,7 +1518,11 @@ impl MissionService {
                         serde_json::from_slice(&bytes).map_err(|e| {
                             MissionRpcError::new(MissionErrorCode::ResultInvalid, e.to_string())
                         })?;
-                    let (mut applied, entities) = self.plan_entities(&snapshot, &proposal)?;
+                    let (mut applied, entities) = self.plan_entities(
+                        &snapshot,
+                        &proposal,
+                        super::planning::PlanAdoption::Reviewed,
+                    )?;
                     applied.revision =
                         U64String::new(params.expected_revision.get() + 1).expect("revision");
                     applied.updated_at = term_storage::time::now_iso8601();
@@ -1639,6 +1720,9 @@ impl MissionService {
                                 let mut next = task.clone();
                                 next.state = TaskState::Ready;
                                 next.blocked_code = None;
+                                if let Some(fingerprint) = reply_fingerprint.take() {
+                                    next.pending_binding_fingerprint = Some(fingerprint);
+                                }
                                 next.updated_at = term_storage::time::now_iso8601();
                                 transition.upserts.push(Entity::Task(Box::new(next)));
                             }
@@ -1700,6 +1784,15 @@ impl MissionService {
             )
         })?;
         use term_contracts::mission::rpc::TaskControlAction;
+        let binding_revision = params.expected_binding_revision.as_ref().map(U64String::get);
+        if binding_revision.is_some()
+            && (params.binding_id.is_none() || params.action == TaskControlAction::Cancel)
+        {
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                "expected_binding_revision requires a selected binding",
+            ));
+        }
         let mut run_upserts = Vec::new();
         let mut outbox = Vec::new();
         match params.action {
@@ -1719,11 +1812,13 @@ impl MissionService {
                     outbox.extend(intent);
                 }
                 task.state = TaskState::Cancelled;
+                task.pending_binding_fingerprint = None;
                 task.dispatch_after_unix_ms = None;
                 task.updated_at = self.now_iso();
             }
             TaskControlAction::Retry => {
-                task = self.retry_failed_task(&snapshot, &task, params.binding_id.as_ref())?;
+                let selection = params.binding_id.as_ref().map(|id| (id, binding_revision));
+                task = self.retry_failed_task(&snapshot, &task, selection)?;
             }
             TaskControlAction::Reassign => {
                 if mission.state == term_contracts::mission::types::MissionState::Stopping {
@@ -1762,8 +1857,17 @@ impl MissionService {
                         format!("live run {} must end before reassign", run.id),
                     ));
                 }
-                self.validate_task_binding(&mission, &task, &new_binding)?;
+                let target = self.validate_task_binding(&mission, &task, &new_binding)?;
+                task.pending_binding_fingerprint =
+                    Some(Self::checked_launch_fingerprint(&target, binding_revision)?);
                 task.binding_id = Some(new_binding);
+                // Explicit assignment confirms the current target, even for the same ID.
+                // The scheduler still checks dependencies, approvals and capacity.
+                if Self::blocked_by_binding(&task) {
+                    task.state = TaskState::Ready;
+                    task.blocked_code = None;
+                    task.dispatch_after_unix_ms = None;
+                }
                 task.updated_at = self.now_iso();
             }
         }

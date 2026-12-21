@@ -47,7 +47,6 @@ it.each(["run", "task"])("원본 %s 기록이 없으면 완료된 Lead 계획을
   }
 });
 
-it("적용 승인을 기다리는 수정 계획의 Lead에는 계속 진행 중으로 보인다", () => {
-  const limit = fakeMission().policy.max_repair_cycles;
-  expect(noticeLine("failed")).toBe(t("missions.notice.requiredRepairWorking", { cycle: 1, limit }));
+it("완료된 수정 계획은 원본이 대체되기 전까지 적용 대기로 보인다", () => {
+  expect(noticeLine("failed")).toBe(t("missions.requiredRepair.applyPending"));
 });

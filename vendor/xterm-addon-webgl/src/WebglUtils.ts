@@ -18,16 +18,33 @@ export const PROJECTION_MATRIX = new Float32Array([
 
 export function createProgram(gl: WebGLRenderingContext, vertexSource: string, fragmentSource: string): WebGLProgram | undefined {
   const program = throwIfFalsy(gl.createProgram());
-  gl.attachShader(program, throwIfFalsy(createShader(gl, gl.VERTEX_SHADER, vertexSource)));
-  gl.attachShader(program, throwIfFalsy(createShader(gl, gl.FRAGMENT_SHADER, fragmentSource)));
-  gl.linkProgram(program);
-  const success = gl.getProgramParameter(program, gl.LINK_STATUS);
-  if (success) {
-    return program;
+  const shaders: WebGLShader[] = [];
+  let success = false;
+  try {
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]] as const) {
+      // Attached as soon as it exists, so the cleanup below detaches only what is attached.
+      const shader = throwIfFalsy(createShader(gl, type, source));
+      gl.attachShader(program, shader);
+      shaders.push(shader);
+    }
+    gl.linkProgram(program);
+    success = gl.getProgramParameter(program, gl.LINK_STATUS);
+    if (!success) {
+      console.error(gl.getProgramInfoLog(program));
+    }
+  } finally {
+    // The linked program keeps what it needs. Shaders left attached outlive deleteProgram, and the
+    // context is pooled for the next renderer, so each renderer created on it would add two more.
+    // A shader that fails to compile throws here too: the one made before it and the program go with it.
+    for (const shader of shaders) {
+      gl.detachShader(program, shader);
+      gl.deleteShader(shader);
+    }
+    if (!success) {
+      gl.deleteProgram(program);
+    }
   }
-
-  console.error(gl.getProgramInfoLog(program));
-  gl.deleteProgram(program);
+  return success ? program : undefined;
 }
 
 export function createShader(gl: WebGLRenderingContext, type: number, source: string): WebGLShader | undefined {

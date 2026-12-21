@@ -1164,6 +1164,35 @@ describe("NotificationBell 자동 입력 알림", () => {
     await act(async () => buttonByText(el, t("automation.draft.regenerate"))!.click());
     expect(toast).toHaveBeenLastCalledWith(t("automation.error.request", { message: "daemon connection closed" }));
   });
+
+  // 재생성은 초안 상태뿐 아니라 대상에서 빠진 터미널, 다른 규칙이 쓰는 중, 규칙 편집 중에도 거절된다 —
+  // 데몬 원문("the selected terminal is not a target of this rule" 등)이 토스트에 그대로 나오면 안 된다.
+  it.each([
+    ["automation_target_missing", "INVALID_ARGUMENT", "the selected terminal is not a target of this rule"],
+    ["automation_session_busy", "INVALID_STATE", "another rule is already writing to this terminal"],
+    ["automation_review_changed", "BUSY", "review update in progress"],
+  ] as const)("재생성 거절 %s도 데몬 원문 대신 풀어 쓴 문구로 알린다", async (reason, code, message) => {
+    useAutomationStore.setState({ rules: [{
+      rule_id: "r-1", status: "active", spec: { writer: { goal: "최신 상태로 마무리" } },
+      targets: [{ session_id: "sess-a", phase: "paused", reason_code: "cli-draft", fires: 1, draft_stale: true }],
+    } as AutomationRule] });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: pane("a", "sess-a") },
+    });
+    useNotificationStore.setState({
+      items: [auto({ id: "automation:r1:sess-a:paused:1", automationRuleId: "r-1", sessionId: "sess-a", draftText: "x", detail: "x" })],
+      panelOpen: true,
+    });
+    const regenerateAutomationDraft = vi.fn(async (): Promise<void> => {
+      throw new RpcClientError(code, message, false, { reason_code: reason });
+    });
+    const toast = vi.fn();
+    const el = render({ toast, regenerateAutomationDraft });
+    await act(async () => buttonByText(el, t("automation.draft.regenerate"))!.click());
+    expect(toast).toHaveBeenLastCalledWith(t(`automation.error.rejected.${reason}`));
+    expect(String(toast.mock.lastCall?.[0])).not.toContain(message);
+  });
   it.each([undefined, "remote"])("같은 세션 ID의 로컬·원격 초안은 복사 버튼 이름과 이동 대상이 일치한다 (hostId %s)", async (hostId) => {
     const target = hostId ?? "local";
     const other = hostId ? "local" : "remote";

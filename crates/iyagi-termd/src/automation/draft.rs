@@ -55,10 +55,13 @@ impl Draft {
     }
 }
 
+/// 초안으로 넣는 한 줄의 상한(바이트) — 이보다 긴 AI 지시는 사람이 줄여서 보낸다.
+const DRAFT_LINE_MAX_BYTES: usize = 4_096;
+
 fn valid_line(text: &str) -> bool {
     // Test for content without stripping joiners from emoji or other scripts.
     static CONTENT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    text.len() <= 4096
+    text.len() <= DRAFT_LINE_MAX_BYTES
         && CONTENT
             .get_or_init(|| regex::Regex::new(r"[^\s\p{Default_Ignorable_Code_Point}]").unwrap())
             .is_match(text)
@@ -137,7 +140,7 @@ fn blocked_reason(id: &SessionId, now: u64, session: Option<bool>) -> Option<&'s
         &GuardFacts {
             line_dirty: watch.line_dirty,
             last_fired: watch.last_injected_ms,
-            ..prompt_guards(watch)
+            ..rule_guards(watch)
         },
         now,
     )
@@ -196,6 +199,26 @@ pub(super) fn resolve(
         .expected_rule_revision
         .as_deref()
         .ok_or_else(changed)?;
+    if apply {
+        // AI 지시가 길면 초안 그대로는 넣을 수 없다 — 한 줄·상한 안으로 줄여 보낸다.
+        if let Some(text) = params.draft_text.as_deref() {
+            if text.len() > DRAFT_LINE_MAX_BYTES {
+                return Err(invalid(
+                    "draft text is too long; shorten it to one line of at most 4096 bytes",
+                ));
+            }
+            if !valid_line(text) {
+                return Err(invalid("invalid draft action or single-line input"));
+            }
+            // 검토 적용 경로(fields.rs)와 같은 규칙 — 비밀처럼 보이는 글은 터미널 입력 줄에
+            // 넣지 않는다.
+            if safety::risk(text) == term_contracts::automation::AutomationFieldRisk::Sensitive {
+                return Err(invalid(
+                    "draft text looks like a secret; remove it before applying",
+                ));
+            }
+        }
+    }
     if params.spec.is_some()
         || params.request_id.is_some()
         || params.expected_session_ids.is_some()
@@ -204,7 +227,6 @@ pub(super) fn resolve(
         || apply != params.draft_text.is_some()
         || lookup != params.draft_apply_key.is_some()
         || (!apply && params.draft_confirmation_sha256.is_some())
-        || params.draft_text.as_deref().is_some_and(|s| !valid_line(s))
     {
         return Err(invalid("invalid draft action or single-line input"));
     }

@@ -74,6 +74,7 @@ describe("reviewed draft submission", () => {
   it.each([
     [new RpcClientError("INVALID_STATE", "changed", false, { reason_code: "OUTPUT_CHANGED" }), "summary.sendOutputChanged"],
     [new RpcClientError("INVALID_STATE", "full", false, { reason_code: "DRAFT_HISTORY_FULL" }), "summary.sendHistoryFull"],
+    [new RpcClientError("INVALID_STATE", "session is suspended by the resource guard; resume it first", false, { reason_code: "GUARD_SUSPENDED" }), "summary.sendSuspended"],
     [new RpcClientError("NOT_INPUT_OWNER", "owner"), "summary.sendNotOwner"],
     [new RpcClientError("STALE_EPOCH", "epoch"), "summary.sendNotOwner"],
     [new RpcClientError("BUSY", "stalled", true, { reason_code: "INPUT_STALLED" }), "summary.sendBusy"],

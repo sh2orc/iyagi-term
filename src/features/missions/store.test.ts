@@ -16,6 +16,8 @@ import type { TaskState } from "../../generated/TaskState";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import { missionListGroup, selectMissionTabBadge } from "./missionStatus";
+import { useMissionConnectionStore } from "./missionConnection";
+import { getMissionClientVersion } from "./clientAccess";
 import { fakeMessage, fakeRun, fakeTask } from "./testSupport";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
 import {
@@ -300,6 +302,27 @@ describe("missionStore — syncMission", () => {
     expect(useMissionStore.getState().missions["m-1"]).toMatchObject({ title: "새 연결의 작업" });
     expect(Object.keys(useMissionStore.getState().tasks)).toEqual(["new"]);
     expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ atSeq: "20", loading: false, error: null });
+  });
+
+  it("재연결 뒤 도착한 상세 응답은 조회를 시작한 연결로 구분한다", async () => {
+    const { reconnects } = useMissionConnectionStore.getState();
+    const clientVersion = getMissionClientVersion();
+    const old = defer<SnapshotPage>();
+    fake.script = vi.fn<FakeMissionClient["script"]>()
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValue(page([missionEntity("m-1", "새 연결")], null));
+    try {
+      const pending = useMissionStore.getState().syncMission("m-1");
+      useMissionConnectionStore.setState({ reconnects: reconnects + 1 });
+      old.resolve(page([missionEntity("m-1", "이전 연결")], null));
+      await pending;
+      const connection = () => useMissionStore.getState().sync["m-1"].snapshotConnection;
+      expect(connection()).toEqual({ clientVersion, reconnects });
+      await useMissionStore.getState().syncMission("m-1", "reconnect");
+      expect(connection()).toEqual({ clientVersion, reconnects: reconnects + 1 });
+    } finally {
+      useMissionConnectionStore.setState({ reconnects });
+    }
   });
 
   it("동기화 도중 연결이 끊기면 로딩을 풀고 같은 client의 재연결에서 다시 읽는다", async () => {

@@ -14,6 +14,16 @@
   color: var(--fg-muted);
 }
 
+.mission-draft-recipient {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mission-draft-recipient span { color: var(--warn); }
+
 .mission-composer-row {
   display: flex;
   gap: 6px;
@@ -53,6 +63,67 @@
 .mission-message-recovery-form p { margin: 0; overflow-wrap: anywhere; }
 .mission-message-recovery-form label { overflow-wrap: anywhere; }
 
+.task-instructions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.task-instruction-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.task-instruction-status:empty { display: none; }
+.task-instruction-status .instruction-receipt:has(.receipt-history) { flex-basis: 100%; }
+.task-instruction-status .task-review-toggle {
+  color: var(--warn);
+  font-size: 12px;
+  min-height: 28px;
+  height: auto;
+  white-space: normal;
+}
+.task-instruction-review:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.instruction-receipt {
+  min-width: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.instruction-receipt button {
+  min-height: 28px;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: inherit;
+}
+.instruction-receipt .receipt-toggle {
+  text-align: start;
+  color: var(--fg-muted);
+  padding: 2px 0;
+}
+.instruction-receipt .receipt-toggle:hover, .instruction-receipt .receipt-toggle[aria-expanded=true] { color: var(--accent); }
+.instruction-receipt :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.receipt-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 5px;
+  border-inline-start: 2px solid var(--accent);
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
+  overflow-wrap: anywhere;
+}
+.receipt-history > small { font-size: inherit; }
+.receipt-history :is([data-delivery=unknown], [data-delivery=rejected], .receipt-review) { color: var(--warn); }
+.receipt-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.receipt-nav:empty { display: none; }
+.receipt-nav button:not(.link) { min-width: 30px; font-size: 16px; }
+.receipt-text {
+  margin: 0;
+  max-height: 9em;
+  overflow: auto;
+  width: 100%;
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.45;
+}
+@media (any-pointer: coarse) {
+  .instruction-receipt button { min-height: 44px; }
+  .receipt-nav button:not(.link) { min-width: 44px; }
+}
+
 .team-delivery-review {
   margin-top: 8px;
   border-inline-start: 3px solid var(--warn);
@@ -66,7 +137,9 @@
   white-space: pre-wrap;
   margin: 6px 0;
 }
-.team-delivery-review [data-chat-locate] {
+.team-delivery-review select { max-width: 100%; }
+.team-delivery-review:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.team-delivery-review :is([data-chat-locate], .review-next) {
   display: block;
   max-width: 100%;
   white-space: normal;

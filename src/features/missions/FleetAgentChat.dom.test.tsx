@@ -2,10 +2,83 @@ import { act, createRef } from "react";
 import { expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { newBinding } from "./configuration";
+import { instructionRecipient, restoreMessageDraft, setMessageDraft } from "./messageSubmission";
 import { InspectorExecutionCounts, type FleetInspectorPosition, type FleetInspectorReader } from "./MissionFleet";
 import { startMissionSync, upsertMissionSummaries, useMissionStore } from "./store";
 import { click, fakeDecision, fakeMessage, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient,
-  pressKey, renderUi, resetAllMissionState, setValue, uploadMockText } from "./testSupport";
+  pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
+
+it.each(["대화 중", "복원"] as const)("같은 제목의 병렬 작업과 구분해 같은 할 일의 새 담당자에게 연결한다 · %s", async mode => {
+  resetAllMissionState();
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { title: "API" });
+  const first = fakeRun(mission.id, task, "running", { binding_snapshot: newBinding("claude") });
+  const other = fakeTask(mission.id, "running", { title: task.title });
+  const peer = fakeRun(mission.id, other, "running", { observed_model: "other-model" });
+  const retry = { ...task, attempt_count: 2 };
+  const next = fakeRun(mission.id, retry, "running", {
+    observed_model: "current-model", binding_snapshot: { ...newBinding("codex"), effort: "high" },
+  });
+  const text = "작성하던 추가 지시";
+  let replaced = mode === "복원";
+  if (replaced) {
+    await restoreMessageDraft(mission.id, task.id);
+    setMessageDraft(mission.id, task.id, text, null, instructionRecipient(task, mission));
+  }
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+  vi.spyOn(client, "missionSnapshot").mockImplementation(async () => ({
+    mission_id: mission.id, snapshot_id: "chat", at_seq: mission.revision, revision: mission.revision,
+    expires_at: mission.created_at, next_cursor: null, entities: [
+      { kind: "mission" as const, value: mission },
+      { kind: "task" as const, value: other }, { kind: "run" as const, value: peer },
+      { kind: "task" as const, value: replaced ? retry : task }, { kind: "run" as const, value: replaced ? next : first },
+    ],
+  }));
+  const send = vi.spyOn(client, "missionMessage");
+  const logs = vi.spyOn(client, "missionActivity");
+  const stop = startMissionSync(client);
+  const position = createRef<FleetInspectorReader>();
+  const ui = renderUi(<InspectorExecutionCounts mission={mission} primaryClis="" refreshKey="same"
+    showOutput={false} readPosition={position} initialPosition={{ missionId: mission.id, source: peer.id,
+      chat: { taskId: task.id, runId: first.id, returnChat: { taskId: other.id, runId: peer.id } } }} />);
+  const field = () => ui.container.querySelector<HTMLTextAreaElement>("[data-testid=task-composer-input]");
+  const submit = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+  try {
+    await flushAsync(16);
+    if (!replaced) {
+      setValue(field()!, text);
+      replaced = true;
+      act(() => seedStore({ tasks: [retry], runs: [{ ...first, state: "failed" }, { ...next, state: "starting" }] }));
+      expect(ui.container.querySelector(".fleet-chat-change button")).toBeNull();
+      expect(submit().disabled).toBe(true);
+      act(() => seedStore({ runs: [next] }));
+    } else expect(field()).toBeNull();
+    const notice = ui.container.querySelector(".fleet-chat-change")!;
+    expect(notice.textContent).toContain("Codex · current-model · Effort high");
+    expect(notice.textContent).not.toContain("other-model");
+    expect(notice.textContent).toContain(t(mode === "복원" ? "missions.fleet.openCurrentChat" : "missions.talk.readdress"));
+    click(notice.querySelector("button"));
+    await flushAsync(16);
+    expect(field()?.value).toBe(text);
+    expect(document.activeElement).toBe(field());
+    expect(ui.container.querySelector("[data-testid=task-recipient]")?.textContent).toContain("Codex · current-model · Effort high");
+    expect(position.current?.()?.source).toBe(peer.id);
+    expect(position.current?.()?.chat).toEqual({ taskId: task.id, runId: next.id, returnChat: { taskId: other.id, runId: peer.id } });
+    if (mode === "복원") {
+      expect(submit().disabled).toBe(true);
+      click(ui.container.querySelector("[data-testid=draft-recipient]"));
+    }
+    expect(submit().disabled).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    expect(logs).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+  }
+});
 
 it.each(["교체", "목록 없음", "지난 시도"] as const)("종료된 질문의 작성자와 다음 실행 모델을 구분한다 · %s", async mode => {
   resetAllMissionState();
@@ -133,11 +206,13 @@ it.each(["담당 유지", "담당 교체"])("최근 전송이 성공해도 미�
   const second = fakeRun(mission.id, b, "running");
   const toA = { target_task_id: a.id, run_id: first.id };
   const failed = fakeMessage(mission.id, "user", {
-    ...toA, delivery: "unknown", body_ref: await uploadMockText(client, "API 문서도 수정해 주세요."),
+    ...toA, delivery: "unknown", created_at: "2026-09-13T01:30:00.000Z",
+    body_ref: await uploadMockText(client, "API 문서도 수정해 주세요."),
   });
   const replaced = fakeMessage(mission.id, "user", { ...toA, delivery: "rejected" });
   const followUp = fakeMessage(mission.id, "user", {
     ...toA, supersedes_message_id: replaced.id, created_at: "2026-09-13T02:00:00.000Z",
+    body_ref: await uploadMockText(client, "문서 수정 지시를 보완합니다."),
   });
   const answer = fakeMessage(mission.id, "user", {
     ...toA, delivery: "rejected", created_at: "2026-09-13T03:00:00.000Z",
@@ -160,7 +235,7 @@ it.each(["담당 유지", "담당 교체"])("최근 전송이 성공해도 미�
       { kind: "decision", value: closed },
     ],
   });
-  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: false });
+  const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: false });
   const read = vi.spyOn(client, "artifactRead");
   const send = vi.spyOn(client, "missionMessage").mockResolvedValue({
     mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: ["replacement"],
@@ -180,8 +255,8 @@ it.each(["담당 유지", "담당 교체"])("최근 전송이 성공해도 미�
     expect(row(first.id).textContent).toContain(t("missions.talk.queuedInstructions", { count: 1 }));
     expect(row(second.id).querySelector("[data-delivery=queued]")).not.toBeNull();
     expect(row(first.id).textContent).toContain(t("missions.office.reviewHidden", { count: 1 }));
-    expect(row(first.id).querySelector("button.fleet-delivery-action")).toBeNull();
-    ui.rerender(view(true));
+    const hidden = mode === "담당 교체";
+    if (!hidden) ui.rerender(view(true));
     await flushAsync();
     expect(read).not.toHaveBeenCalled();
     click(row(first.id).querySelector("button.fleet-delivery-action"));
@@ -189,12 +264,33 @@ it.each(["담당 유지", "담당 교체"])("최근 전송이 성공해도 미�
     const panel = ui.container.querySelector(".fleet-agent-chat")!;
     expect(panel.querySelector(".team-original")?.textContent).toBe("API 문서도 수정해 주세요.");
     expect(read.mock.calls.map(([p]) => p.artifact_id)).toEqual([failed.body_ref.id]);
+    if (hidden) expect(activity).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     pressKey(panel, "Escape");
     await flushAsync();
     expect(panel.querySelector("[data-delivery=delivered]")?.textContent)
       .toContain(t("missions.talk.queuedInstructions", { count: 1 }));
     setValue(field(), "새 지시 초안");
+    click(panel.querySelector(".receipt-toggle"));
+    await flushAsync(15);
+    expect(panel.querySelector(".receipt-nav")?.textContent).toContain("3/3");
+    if (hidden) {
+      expect(panel.querySelector(".receipt-text")).toBeNull();
+      click(panel.querySelector(".receipt-nav button"));
+      expect(panel.querySelector(".receipt-text")).toBeNull();
+      click(panel.querySelector(".receipt-review"));
+      await flushAsync();
+      expect(panel.querySelector(".team-original")?.textContent).toBe("API 문서도 수정해 주세요.");
+      expect(read.mock.calls.map(([p]) => p.artifact_id)).toEqual([failed.body_ref.id]);
+      expect(activity).not.toHaveBeenCalled();
+      pressKey(panel, "Escape");
+      await flushAsync();
+    } else {
+      expect(panel.querySelector(".receipt-text")?.textContent).toBe("문서 수정 지시를 보완합니다.");
+      pressKey(panel.querySelector(".receipt-history")!, "Escape");
+    }
+    expect(panel.querySelector(".receipt-history")).toBeNull();
+    expect(field().value).toBe("새 지시 초안");
     click(panel.querySelector("button.fleet-delivery-action"));
     await flushAsync();
     click(panel.querySelector("[data-testid=message-replace-open]"));
@@ -625,6 +721,8 @@ it("다른 실행의 메모만 읽어도 대화와 고정 로그를 유지하고
     click(ui.container.querySelector(`[data-fleet-run="${b.id}"] button`));
     click(trigger());
     await flushAsync();
+    // 새 실행은 할 일의 시도 횟수도 함께 올린다 — 어긋나면 이 실행은 대화 대상이 아니다.
+    uiTask.attempt_count = 2;
     b = fakeRun(mission.id, uiTask, "running", { attempt: 2 });
     notes.push(await makeNote(4, "New run"));
     await refresh("8", true);

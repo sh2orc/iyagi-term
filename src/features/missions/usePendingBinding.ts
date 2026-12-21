@@ -1,33 +1,163 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { getMissionClient, subscribeMissionClient } from "./clientAccess";
-import type { OfficeBinding } from "./officeAssignment";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { shallow } from "zustand/shallow";
+import type { Binding } from "../../generated/Binding";
+import type { Task } from "../../generated/Task";
+import { bindingSupportsTask, canAssignTask, installationCheckFailed } from "./bindingSupport";
+import { blockedByBinding, waitingForQuota } from "./executionKind";
+import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
+import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
+import type { LabelTranslate } from "./labels";
+import { assignmentKey, type OfficeBinding } from "./officeAssignment";
 
 type BindingName = OfficeBinding & { label: string };
 
-// 한 계획에서 여러 연결을 비교할 때도 카탈로그는 한 번만 읽고 표시용 필드만 남긴다.
-export function usePendingBindings(ids: readonly string[]) {
-  const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
-  const key = ids.length ? JSON.stringify([...new Set(ids)].sort()) : "";
-  const [pending, setPending] = useState<{ client: typeof client; key: string; names: Map<string, BindingName> }>();
-  useEffect(() => {
-    setPending(undefined);
-    if (!client || !key) return;
-    const wanted = new Set<string>(JSON.parse(key));
-    let active = true;
-    void client.bindingList().then(({ bindings }) => {
-      if (!active) return;
-      const names = new Map<string, BindingName>();
-      for (const { id, label, model_id, runtime } of bindings) {
-        if (wanted.has(id)) names.set(id, { id, label, model_id, runtime });
-      }
-      setPending({ client, key, names });
-    }, () => { /* Never fall back to the previous run's model. */ });
-    return () => { active = false; };
-  }, [client, key]);
-  return pending?.client === client && pending?.key === key ? pending.names : undefined;
+// Keep opaque references off display objects and out of serialized UI keys.
+const launchDetails = new WeakMap<OfficeBinding, Pick<Binding,
+  "program" | "auth_route" | "credential_ref" | "endpoint_ref" | "estimated_run_cost_usd_micros" | "resource_policy" | "capabilities"> &
+  { installationFailed: boolean }>();
+
+export function reviewedInstallationFailed(binding?: OfficeBinding) {
+  return !!binding && launchDetails.get(binding)?.installationFailed === true;
 }
 
-export function usePendingBinding(id: string | null) {
-  const names = usePendingBindings(id ? [id] : []);
+export function reviewedTaskUnsupported(binding: OfficeBinding | undefined, kind: Task["kind"]) {
+  const capabilities = binding && launchDetails.get(binding)?.capabilities;
+  return !!binding && !!capabilities && !bindingSupportsTask({
+    enabled: binding.enabled !== false, runtime: binding.runtime, capabilities,
+  }, kind);
+}
+
+export function reviewedEstimate(binding?: OfficeBinding) {
+  return binding && launchDetails.get(binding)?.estimated_run_cost_usd_micros;
+}
+
+export function reviewedResources(binding?: OfficeBinding) {
+  return binding && launchDetails.get(binding)?.resource_policy;
+}
+
+// A model or Effort edit alone does not change sign-in. A connection can keep
+// its ID while switching providers, executables, endpoints or credentials.
+export function sameAuthSettings(before: Binding, target: Binding | OfficeBinding): boolean | undefined {
+  if (before.runtime !== target.runtime ||
+      (target.provider_id !== undefined && before.provider_id !== target.provider_id)) return false;
+  const route = "auth_route" in target ? target : launchDetails.get(target);
+  if (!route || target.provider_id === undefined) return undefined;
+  return before.auth_route === route.auth_route && before.program === route.program &&
+    before.credential_ref === route.credential_ref && before.endpoint_ref === route.endpoint_ref;
+}
+
+export function retryAuthStatus(failed: Binding | null, retryId: string | null | undefined, saved?: OfficeBinding) {
+  if (!retryId) return "current";
+  if (!saved || saved.id !== retryId || saved.enabled === false) return "unconfirmed";
+  if (!failed) return "current";
+  const same = sameAuthSettings(failed, saved);
+  if (same === undefined) return "unconfirmed";
+  if (!same) return "changed";
+  return failed.id !== saved.id || failed.model_id !== saved.model_id || (failed.effort ?? null) !== (saved.effort ?? null)
+    ? "shared" : "current";
+}
+
+// Return only display-safe changes, never paths or opaque references.
+export function retryRouteChanges(t: LabelTranslate, before: Binding, target: Binding | OfficeBinding) {
+  const next = "auth_route" in target ? target : launchDetails.get(target);
+  const changes: string[] = [];
+  if (!next) return changes;
+  if (before.auth_route !== next.auth_route) {
+    changes.push(t("missions.settings.auth") + " · " + t(`missions.settings.auth.${before.auth_route}`) +
+      " → " + t(`missions.settings.auth.${next.auth_route}`));
+  }
+  if (before.runtime === target.runtime && before.program !== next.program) changes.push(t("missions.detail.programChanged"));
+  if (before.credential_ref !== next.credential_ref) changes.push(t("missions.detail.credentialChanged"));
+  if (before.endpoint_ref !== next.endpoint_ref) changes.push(t("missions.detail.endpointChanged"));
+  return changes;
+}
+
+export function matchesReviewedBinding(reviewed: OfficeBinding | undefined, fresh: Binding, retryKind?: Task["kind"]) {
+  const details = reviewed && launchDetails.get(reviewed);
+  return !!details && reviewed?.enabled !== false && fresh.enabled && assignmentKey(reviewed) === assignmentKey(fresh) &&
+    (!retryKind || (canAssignTask(fresh, retryKind) && details.estimated_run_cost_usd_micros === fresh.estimated_run_cost_usd_micros &&
+      shallow(details.resource_policy, fresh.resource_policy))) &&
+    details.program === fresh.program && details.auth_route === fresh.auth_route &&
+    details.credential_ref === fresh.credential_ref && details.endpoint_ref === fresh.endpoint_ref;
+}
+
+// Editing a connection keeps its ID. Invalidate only mounted views that display it.
+const edits = new Set<(id: string) => void>();
+
+export function notifyBindingEdited(client: NonNullable<ReturnType<typeof getMissionClient>>, id: string) {
+  if (client === getMissionClient()) for (const update of edits) update(id);
+}
+
+export function subscribeBindingEdits(update: (id: string) => void) {
+  edits.add(update);
+  return () => { edits.delete(update); };
+}
+
+// 새 연결이나 설치 확인 결과는 목록을 갱신하되 기존 메시지 수신자 변경으로 처리하지 않는다.
+const availability = new Set<(id: string) => void>();
+
+export function notifyBindingAvailability(client: NonNullable<ReturnType<typeof getMissionClient>>, id: string) {
+  if (client === getMissionClient()) for (const update of availability) update(id);
+}
+
+export function subscribeBindingCatalog(update: (id: string) => void) {
+  const unsubscribe = subscribeBindingEdits(update);
+  availability.add(update);
+  return () => { unsubscribe(); availability.delete(update); };
+}
+
+// An attempt that needs a reply or retry can reveal edits made in another window.
+export function bindingBlockKey(tasks?: readonly Task[] | null, includeEndedAttempts = false) {
+  return JSON.stringify(tasks?.filter(task => task.binding_id && (blockedByBinding(task) || waitingForQuota(task) ||
+    (includeEndedAttempts && (task.state === "awaiting_input" || task.state === "failed") && !task.active_run_id)))
+    .map(task => [task.id, task.binding_id, task.blocked_code, task.attempt_count]) ?? []);
+}
+
+// 한 계획에서 여러 연결을 비교할 때도 카탈로그는 한 번만 읽고 표시용 필드만 남긴다.
+export function useBindingCatalog(ids: readonly string[], refresh = 0, tasks?: readonly Task[] | null) {
+  const clientVersion = useSyncExternalStore(subscribeMissionClient, getMissionClientVersion, getMissionClientVersion);
+  const session = useMissionConnectionStore(s => !ids.length || s.status === "disconnected" ? null : s.reconnects);
+  const key = useMemo(() => ids.length ? JSON.stringify([...new Set(ids)].sort()) : "", [ids]);
+  const [revision, setRevision] = useState(0);
+  const blocks = useMemo(() => key ? bindingBlockKey(tasks, true) : "", [tasks, key]);
+  const request = useMemo(() => ({ clientVersion, session, key, revision, refresh, blocks }),
+    [clientVersion, session, key, revision, refresh, blocks]);
+  const [result, setResult] = useState<{ request: typeof request; models: Map<string, BindingName> | null }>();
+  useEffect(() => {
+    const client = getMissionClient();
+    if (!client || request.session === null || !request.key || request.clientVersion !== getMissionClientVersion()) return;
+    const connected = missionReadGuard(client);
+    if (!connected() || request.session !== useMissionConnectionStore.getState().reconnects) return;
+    const wanted = new Set<string>(JSON.parse(request.key));
+    let active = true;
+    const update = (id: string) => {
+      if (wanted.has(id)) setRevision(value => value + 1);
+    };
+    const unsubscribe = subscribeBindingCatalog(update);
+    void client.bindingList().then(({ bindings }) => {
+      if (!active || !connected()) return;
+      const models = new Map<string, BindingName>();
+      for (const binding of bindings) {
+        if (!wanted.has(binding.id)) continue;
+        const { id, label, model_id, runtime, provider_id, effort, program, auth_route, credential_ref, endpoint_ref } = binding;
+        const name = { id, label, model_id, runtime, provider_id, effort, enabled: binding.enabled };
+        launchDetails.set(name, { capabilities: binding.capabilities, installationFailed: installationCheckFailed(binding), program, auth_route, credential_ref, endpoint_ref,
+          estimated_run_cost_usd_micros: binding.estimated_run_cost_usd_micros, resource_policy: { ...binding.resource_policy } });
+        models.set(id, name);
+      }
+      setResult({ request, models });
+    }, () => { if (active && connected()) setResult({ request, models: null }); });
+    return () => { active = false; unsubscribe(); };
+  }, [request]);
+  const models = result?.request === request ? result.models : undefined;
+  return { models: models ?? undefined, failed: models === null, retry: () => setRevision(value => value + 1) };
+}
+
+export function usePendingBindings(ids: readonly string[]) {
+  return useBindingCatalog(ids).models;
+}
+
+export function usePendingBinding(id: string | null, task?: Task) {
+  const names = useBindingCatalog(id ? [id] : [], 0, task ? [task] : undefined).models;
   return id ? names?.get(id) : undefined;
 }

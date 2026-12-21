@@ -999,7 +999,7 @@ fn probe(
 pub(crate) enum Reply {
     Plan(Box<supervisor::Plan>),
     NoStep,
-    /// 입력할 지시(제어 문자를 걷고 상한 안으로 자른 글).
+    /// 입력할 지시(제어 문자를 걷은 글 — 평문 답은 상한 안으로 자르고, 계획의 `next`는 그대로 둔다).
     Instruction(String),
     /// 목표를 이뤘다(한 줄 요약이 있으면 함께).
     Done(Option<String>),
@@ -1901,7 +1901,14 @@ pub(crate) fn mask_secrets(text: &str) -> String {
 
 // -p는 포트·패키지도 지정한다. 외부 요청에서는 가리되 규칙 자체를 민감하다고 판정하지 않는다.
 pub(super) fn mask_prompt(text: &str) -> String {
-    mask_text(text, true)
+    // 난독화 문자를 먼저 걷어야 `API_KE\u{200b}Y=…`처럼 쪼개진 이름도 온전히 잡힌다.
+    // 미리보기·이력·작성 요청이 같은 결과를 내도록 여기서 한 번에 처리한다.
+    mask_text(&strip_ignorable(text), true)
+}
+
+/// 폭 없는 공백·결합 문자·BOM — 이름 사이에 끼워 넣어 마스킹을 피하게 하는 글자.
+pub(super) fn strip_ignorable(text: &str) -> String {
+    text.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], "")
 }
 
 fn mask_text(text: &str, mask_short_password: bool) -> String {
@@ -2010,7 +2017,8 @@ fn token_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
         }) else {
             continue;
         };
-        // 숫자가 없어도 형식과 길이가 일치하는 키는 가린다.
+        // 숫자가 없어도 형식과 길이가 일치하는 키는 가린다. `sk_test_examples` 같은 평범한
+        // 식별자는 형식·길이가 맞지 않아 여기서 걸리지 않는다.
         let fixed_format = match (prefix, rest.len()) {
             ("AKIA" | "ASIA", 16) => rest.bytes().all(|b| b.is_ascii_uppercase()),
             ("sk_test_" | "sk_live_" | "rk_test_" | "rk_live_", 24) => {
@@ -2092,10 +2100,12 @@ fn auth_scheme_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
             if !header && matches!(scheme, "token " | "apikey ") {
                 continue;
             }
+            // 이력 판정(history::sensitive)과 같은 규칙 — 짧아도 숫자·기호가 섞였으면 가린다.
             let token_like = value.len() >= 8
-                && value
-                    .bytes()
-                    .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
+                || value.len() >= 6
+                    && value
+                        .bytes()
+                        .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
             if !value.is_empty() && (header || token_like) {
                 spans.push((start, end));
             }
@@ -2322,7 +2332,8 @@ fn same_but_digits(a: &str, b: &str) -> bool {
 }
 
 /// AI의 답을 가린다. 생각 블록(`<think>…</think>`)과 코드 울타리를 걷고, 첫 줄이
-/// `DONE`·`HOLD`·`NO_STEP`이면 그 뜻으로, 아니면 지시 글로 본다.
+/// `DONE`·`HOLD`·`NO_STEP`이면 그 뜻으로, 아니면 지시 글로 본다. 지시 글은 길이와
+/// 무관하게 그대로 입력한다 — 상한에서 자르지 않는다(계획의 `next`도 같은 길).
 pub(crate) fn parse_reply(raw: &str) -> Result<Reply, Failure> {
     let without_thinking = strip_thinking(raw);
     let text = unwrap_fence(without_thinking.trim());
@@ -2363,11 +2374,24 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, Failure> {
             Control::NoStep => Reply::NoStep,
         });
     }
-    let instruction = clean_instruction(text);
-    if instruction.is_empty() {
+    let instruction = normalize_instruction(text);
+    if instruction.is_empty() || !has_visible_text(&instruction) {
         return Err(Failure::empty_reply());
     }
     Ok(Reply::Instruction(instruction))
+}
+
+/// 눈에 보이는 글자가 하나도 없는가(공백·기본 무시 문자뿐). 화면은 이런 본문을 검토 대상으로
+/// 쓸 수 없어 응답을 통째로 버린다 — 데몬이 먼저 빈 답·빈 편집으로 본다. 판정은 화면과 같은
+/// 유니코드 속성(`White_Space`·`Default_Ignorable_Code_Point`)을 쓴다.
+pub(crate) fn has_visible_text(text: &str) -> bool {
+    static VISIBLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    VISIBLE
+        .get_or_init(|| {
+            regex::Regex::new(r"[^\p{White_Space}\p{Default_Ignorable_Code_Point}]")
+                .expect("a valid Unicode property pattern")
+        })
+        .is_match(text)
 }
 
 #[derive(Clone, Copy)]
@@ -2450,8 +2474,8 @@ fn unwrap_fence(text: &str) -> &str {
 }
 
 /// 터미널에 칠 글로 고른다: 줄바꿈만 남기고 제어 문자를 걷는다(탭은 공백 넷 — 입력 칸의
-/// 자동 완성을 부르지 않게), 빈 줄은 하나까지, 상한을 넘으면 줄·낱말 경계에서 자른다.
-fn clean_instruction(text: &str) -> String {
+/// 자동 완성을 부르지 않게), 빈 줄은 하나까지. 길이는 건드리지 않는다.
+fn normalize_instruction(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut visible = String::with_capacity(normalized.len());
     for c in normalized.chars() {
@@ -2459,6 +2483,9 @@ fn clean_instruction(text: &str) -> String {
             '\n' => visible.push('\n'),
             '\t' => visible.push_str("    "),
             c if c.is_control() => {}
+            // 방향·서식 제어 문자는 `char::is_control`이 아니다 — 그대로 두면 검토 화면과
+            // 터미널에서 글자 순서가 뒤바뀌어, 사람이 본 것과 실제로 치이는 글이 달라진다.
+            c if matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {}
             c => visible.push(c),
         }
     }
@@ -2479,24 +2506,7 @@ fn clean_instruction(text: &str) -> String {
         }
         collapsed.push_str(line);
     }
-    truncate_text(collapsed.trim(), limits::TEXT_MAX_BYTES)
-}
-
-fn truncate_text(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let head = &text[..end];
-    let cut = head
-        .rfind('\n')
-        .or_else(|| head.rfind(' '))
-        .filter(|&at| at > max / 2)
-        .unwrap_or(end);
-    text[..cut].trim_end().to_string()
+    collapsed.trim().to_string()
 }
 
 /// 공백을 하나로 접은 한 줄(제어 문자 없이, 200글자까지).
@@ -3851,6 +3861,16 @@ mod tests {
         );
         assert!(parse_reply("<think>only thinking").is_err());
         assert!(parse_reply("   ").is_err());
+        // 폭 없는 문자만 남은 답은 화면이 검토 본문으로 쓸 수 없다 — 빈 답으로 본다.
+        for invisible in ["\u{200b}\u{200d}", " \u{200b} \u{200d} ", "\u{feff}"] {
+            assert_eq!(
+                parse_reply(invisible).unwrap_err().kind,
+                FailureKind::EmptyReply,
+                "{invisible:?}"
+            );
+        }
+        assert!(has_visible_text("빌드 확인"));
+        assert!(!has_visible_text(" \u{200b} "));
     }
 
     #[test]
@@ -3868,7 +3888,7 @@ mod tests {
     }
 
     #[test]
-    fn instructions_lose_control_characters_and_stay_within_the_text_limit() {
+    fn instructions_lose_control_characters_and_keep_long_replies_whole() {
         let Reply::Instruction(text) =
             parse_reply("Fix\x1b[31m it\tnow\r\n\r\n\r\n\r\nthen\x07 commit").unwrap()
         else {
@@ -3876,17 +3896,17 @@ mod tests {
         };
         assert_eq!(text, "Fix[31m it    now\n\nthen commit");
 
+        // 상한 없이 전부 입력한다 — 긴 평문 답도 잘리지 않는다.
         let long = "word ".repeat(2_000);
         let Reply::Instruction(text) = parse_reply(&long).unwrap() else {
             panic!("an instruction");
         };
-        assert!(text.len() <= limits::TEXT_MAX_BYTES);
-        assert!(text.ends_with("word"), "cut at a word boundary");
+        assert_eq!(text, long.trim_end());
         let korean = "가".repeat(2_000);
         let Reply::Instruction(text) = parse_reply(&korean).unwrap() else {
             panic!("an instruction");
         };
-        assert!(text.len() <= limits::TEXT_MAX_BYTES);
+        assert_eq!(text, korean);
     }
 
     #[test]
@@ -5432,6 +5452,25 @@ Tests:  12 passed
             };
             assert_eq!(decision.next, expected, "{field}");
         }
+    }
+
+    #[test]
+    fn a_plan_next_longer_than_the_text_limit_is_typed_in_full() {
+        // 길이 상한은 없다: 4,000바이트를 넘는 지시문도 자르지 않고 그대로 입력한다.
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let request = input("CSV tests passed", &[]);
+        let long = "가".repeat(2_000); // 6,000 bytes
+        assert!(long.len() > limits::TEXT_MAX_BYTES);
+        let calls = std::cell::Cell::new(0);
+        let mut plan = generated_work_plan();
+        plan["next"] = json!(long.clone());
+        let decision = compose_using(&endpoint, &request, &|| true, |_| {
+            calls.set(calls.get() + 1);
+            parse_reply(&plan.to_string())
+        })
+        .unwrap_or_else(|failure| panic!("a long next instruction must not fail: {failure:?}"));
+        assert_eq!(calls.get(), 1, "no revision request");
+        assert_eq!(decision.next, Next::Instruction(long));
     }
 
     #[test]

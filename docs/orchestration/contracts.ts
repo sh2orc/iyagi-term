@@ -358,8 +358,10 @@ export interface Rpc {
   'mission.message': { params: Mutation & { target_task_id: Id | null; body_ref: ArtifactRef; supersedes_message_id?: Id | null }; result: MutationResult };
   'mission.plan.apply': { params: Mutation & { proposal_ref: ArtifactRef }; result: MutationResult };
   // retry + binding_id atomically changes the binding and authorizes a new attempt.
-  'mission.task.control': { params: Mutation & { task_id: Id; action: 'cancel' | 'retry' | 'reassign'; binding_id: Id | null }; result: MutationResult };
-  'mission.policy.update': { params: Mutation & { policy: Policy; role_bindings: RoleBinding[] }; result: MutationResult };
+  'mission.task.control': { params: Mutation & { task_id: Id; action: 'cancel' | 'retry' | 'reassign'; binding_id: Id | null; expected_binding_revision?: U64 | null }; result: MutationResult };
+  'mission.policy.update': { params: Mutation & { policy: Policy; role_bindings: RoleBinding[];
+    unstarted_assignments?: { task_id: Id; previous_binding_id: Id; binding_id: Id; expected_binding_revision: U64 }[];
+  }; result: MutationResult };
   'mission.finding.resolve': { params: Mutation & { finding_id: Id; resolution: 'dismissed'; reason_ref: ArtifactRef }; result: MutationResult };
   'mission.decision.answer': { params: Mutation & { decision_id: Id; option_id: string | null; answer_ref: ArtifactRef | null }; result: MutationResult };
   'mission.request.get': { params: { request_id: Id }; result: { state: 'not_found' | 'committed'; result: MutationResult | null } };

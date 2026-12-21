@@ -6,6 +6,7 @@ import type { AutomationFieldRequest } from "../../generated/AutomationFieldRequ
 import type { AutomationPageClient } from "./AutomationPage";
 import { registerCatalog } from "../../i18n/core";
 import { automationPageCatalog } from "../../i18n/automationPageCatalog";
+import { wireBytes } from "./fieldReport";
 import { FieldReview } from "./FieldReview";
 
 registerCatalog("automationPage", automationPageCatalog);
@@ -13,7 +14,8 @@ registerCatalog("automationPage", automationPageCatalog);
 it.each(["corrected", "token=private-example"])("취소 직전 이벤트 없이 바뀐 값은 복구 시 검증과 민감값 보호를 거친다 (%s)", async value => {
   const automationFields = vi.fn(async ({ choices, submit }: AutomationFieldRequest) => {
     const text = choices[0]?.kind === "edit" ? choices[0].text : "original";
-    const bytes = text.length;
+    // 데몬과 같은 전송 크기(JSON 인코딩)여야 reportError가 응답을 모순으로 보지 않는다.
+    const bytes = wireBytes(text);
     return { text, bytes, submit, limit: 4000, confirmation: false, issue: null,
       rows: [{ bytes, issue: null, confidence: 50, accepted: 0, misses: 0 }] };
   });

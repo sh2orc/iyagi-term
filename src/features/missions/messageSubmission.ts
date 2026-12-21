@@ -2,16 +2,20 @@ import { useEffect, useMemo, useReducer, useState } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
+import type { Binding } from "../../generated/Binding";
 import type { Mission } from "../../generated/Mission";
 import type { Message } from "../../generated/Message";
 import type { MissionMessageParams } from "../../generated/MissionMessageParams";
+import type { MutationResult } from "../../generated/MutationResult";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { t } from "../../i18n";
 import { utf8ByteLength } from "../schedule/scheduleText";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
-import { getMissionClient } from "./clientAccess";
-import { useMissionStore } from "./store";
+import { getMissionClient, getMissionClientVersion } from "./clientAccess";
+import { matchesRecipientRun, teamBindingId, type OfficeBinding } from "./officeAssignment";
+import { matchesReviewedBinding, notifyBindingEdited, subscribeBindingEdits } from "./usePendingBinding";
+import { syncMissionFromHint, useMissionStore } from "./store";
 import { selectDecisionByAnswerMessage, selectMissionMessages } from "./selectors";
 import { errorText, newRequestId, isDeterministicIntegration } from "./viewUtils";
 import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody, type PendingRecipients } from "./messageJournal";
@@ -27,8 +31,15 @@ function messageErrorText(cause: unknown): string {
     ? missionError(t, cause).message : errorText(cause);
 }
 
-type Attempt = { text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams; unsent?: boolean; recipient?: string };
-type Draft = { text: string; edit?: Promise<number | undefined>; busy: boolean; ready: boolean; error: string | null; attempt?: Attempt; operation?: string; deferredText?: string; saved?: boolean };
+type Attempt = {
+  text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams;
+  unsent?: boolean; recipient?: string; reviewedBinding?: OfficeBinding;
+};
+type Draft = {
+  text: string; recipient?: string; edit?: Promise<number | undefined>; busy: boolean; ready: boolean;
+  error: string | null; attempt?: Attempt; operation?: string; deferredText?: string;
+  savedBodyHash?: string; savedEventSeq?: string;
+};
 const EMPTY: Draft = { text: "", busy: false, ready: false, error: null };
 const UNUSED: Draft = { ...EMPTY, ready: true };
 
@@ -41,13 +52,13 @@ function warnPendingEdit(event: BeforeUnloadEvent) {
   event.returnValue = true;
 }
 
-async function persistEdit(key: string, text: string) {
+async function persistEdit(key: string, text: string, recipient?: string) {
   // 작성기가 닫혀도 다른 대화의 암호화·저장이 끝나기 전에는 새로고침을 확인한다.
   const guard = typeof window !== "undefined" && !isTauri();
   if (guard && ++pendingEdits === 1) window.addEventListener("beforeunload", warnPendingEdit);
   try {
     const revision = await storage.reserveRevision();
-    await storage.save(key, text ? { text } : null, Date.now(), revision);
+    await storage.save(key, text ? { text, ...(recipient !== undefined && { recipient }) } : null, Date.now(), revision);
     return revision;
   } catch {
     // Storage may be unavailable. Keep the in-memory draft, never fall back to plaintext.
@@ -100,6 +111,28 @@ export function useMessageDraft(missionId: string, taskId: string | null, source
   return draft;
 }
 
+export function useUnsentReplacementText(message: Message, replacement?: Message) {
+  const linked = replacement?.supersedes_message_id === message.id &&
+    replacement.mission_id === message.mission_id && replacement.target_task_id === message.target_task_id &&
+    replacement.role === "user" && message.role === "user";
+  const draft = useMessageDraft(message.mission_id, message.target_task_id, message.id, message.role === "user");
+  // The receipt can arrive before the replacement appears in the conversation.
+  // After restart the linked message supplies the same digest.
+  const replacementHash = draft.savedBodyHash ?? (linked ? replacement.body_ref.sha256 : undefined);
+  const text = replacementHash && draft.ready && hasEditableDraft(draft) ? draft.text : "";
+  const [checked, setChecked] = useState<{ text: string; hash: string }>();
+  useEffect(() => {
+    if (!text) return;
+    let active = true;
+    void sha256HexAuto(new TextEncoder().encode(text.trim())).then(hash => {
+      if (active) setChecked({ text, hash });
+    });
+    return () => { active = false; };
+  }, [text]);
+  return checked?.text === text && checked.hash !== message.body_ref.sha256 &&
+    checked.hash !== replacementHash ? text : "";
+}
+
 function hasEditableDraft(draft: Draft | undefined) {
   return !!draft && !draft.busy && !draft.attempt?.params && !!draft.text.trim();
 }
@@ -125,11 +158,12 @@ export function useMessageDraftRecipients(missionId: string, tasks: readonly Tas
   }));
 }
 
-async function adoptPending(key: string, params: MissionMessageParams, deferredText = "", edit = useDraftStore.getState().entries[key]?.edit): Promise<void> {
+async function adoptPending(key: string, params: MissionMessageParams, deferredText = "", edit = useDraftStore.getState().entries[key]?.edit,
+  recipient = useDraftStore.getState().entries[key]?.recipient): Promise<void> {
   const operation = newRequestId();
   // 저장 확인에는 원래 params를 쓰되, 새 전송에는 읽고 검증한 본문만 재사용한다.
   let attempt: Attempt = { text: "", uploadId: params.request_id, params };
-  useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...EMPTY, ready: true, busy: true, attempt, operation, deferredText } } }));
+  useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...EMPTY, ready: true, busy: true, attempt, operation, deferredText, recipient } } }));
   let text = deferredText, error: string | null = null;
   try {
     const client = getMissionClient();
@@ -170,9 +204,11 @@ export async function restoreMessageDraft(missionId: string, taskId: string | nu
     if (current?.operation !== operation) return;
     // A keystroke (including clearing the field) during either read wins.
     const restored = stored && !current.edit
-      ? { ...current, text: submitted ? "" : stored.text, edit: Promise.resolve(stored.revision) }
+      ? { ...current, text: submitted ? "" : stored.text, edit: Promise.resolve(stored.revision),
+          // Keep the original recipient if a receipt check later rejects this request.
+          recipient: taskId && stored.text.trim() ? stored.recipient ?? "" : undefined }
       : current;
-    if (pending) await adoptPending(key, pending, restored.text, restored.edit);
+    if (pending) await adoptPending(key, pending, restored.text, restored.edit, restored.recipient);
     else useDraftStore.setState(s => ({
       entries: { ...s.entries, [key]: { ...restored, ready: true, operation: undefined, error: null } },
       // A different window may have resolved the selected receipt since the index was read.
@@ -184,12 +220,25 @@ export async function restoreMessageDraft(missionId: string, taskId: string | nu
   }
 }
 
-export function setMessageDraft(missionId: string, taskId: string | null, text: string, sourceId: string | null = null): void {
+export function setMessageDraft(missionId: string, taskId: string | null, text: string, sourceId: string | null = null,
+  recipient?: string, pinnedRunId?: string): void {
   const key = messageScope(missionId, taskId, sourceId);
   useDraftStore.setState(s => {
     const draft = s.entries[key] ?? EMPTY;
     if (draft.busy || draft.attempt?.params) return s;
-    return { entries: { ...s.entries, [key]: { ...draft, text, edit: persistEdit(key, text), error: null, saved: false,
+    // Editing an existing draft must not silently move it to a different run.
+    let original = taskId && text.trim() ? draft.recipient ?? recipient : undefined;
+    if (taskId && pinnedRunId && text.trim()) {
+      // A second view may already have selected a replacement. Editing in
+      // the old chat must still require review, even after a reload.
+      const store = useMissionStore.getState();
+      if (store.tasks[taskId]?.active_run_id !== pinnedRunId) {
+        const run = store.runs[pinnedRunId];
+        original = run?.id === pinnedRunId && run.task_id === taskId && run.mission_id === missionId
+          ? JSON.stringify([taskId, run.id, run.attempt, run.binding_snapshot?.id ?? null]) : "";
+      }
+    }
+    return { entries: { ...s.entries, [key]: { ...draft, text, recipient: original, edit: persistEdit(key, text, original), error: null, savedBodyHash: undefined,
       attempt: draft.attempt?.text === text.trim() ? draft.attempt : undefined } } };
   });
 }
@@ -200,8 +249,10 @@ export function messageTargetAcceptsInput(mission: Mission, task: Task | null): 
       && !["succeeded", "failed", "cancelled", "superseded"].includes(task.state)));
 }
 
-export function liveRecipient(mission: Mission, task: Task, run: Pick<Run, "id" | "task_id" | "mission_id" | "state">) {
-  return run.mission_id === mission.id && run.task_id === task.id && task.active_run_id === run.id &&
+type RecipientRun = Pick<Run, "id" | "task_id" | "mission_id" | "attempt" | "state">;
+
+export function liveRecipient(mission: Mission, task: Task, run: RecipientRun) {
+  return task.mission_id === mission.id && matchesRecipientRun(task, run) &&
     (run.state === "running" || run.state === "awaiting_input") &&
     (task.state === "running" || task.state === "awaiting_input") && messageTargetAcceptsInput(mission, task);
 }
@@ -213,8 +264,70 @@ export function canReplaceInstruction(mission: Mission, message: Message, task: 
     message.target_task_id === (task?.id ?? null) && messageTargetAcceptsInput(mission, task);
 }
 
-export function instructionRecipient(task: Task | null | undefined) {
-  return task ? JSON.stringify([task.id, task.active_run_id, task.attempt_count, task.binding_id]) : undefined;
+export function instructionRecipient(task: Task | null | undefined, mission: Mission, assigned?: OfficeBinding | null) {
+  if (!task) return undefined;
+  const id = teamBindingId(task, mission.role_bindings);
+  const identity = [task.id, task.active_run_id, task.attempt_count, id];
+  // A running agent keeps its launch snapshot. Only an upcoming run follows connection edits.
+  if (!task.active_run_id && assigned && assigned.id === id) {
+    return JSON.stringify([...identity, {
+      runtime: assigned.runtime, model: assigned.model_id, effort: assigned.effort ?? null, provider: assigned.provider_id,
+    }]);
+  }
+  return JSON.stringify(identity);
+}
+
+// Running drafts store only identifiers. Queued drafts store the selected
+// settings, which can differ from the model that eventually started.
+export function useDraftRecipientChange(mission: Mission, task: Task | undefined,
+  previous: string | undefined, assigned?: OfficeBinding): {
+    previousRun?: { id: string; attempt: number };
+    previousModel?: { model: string; effort: string | null; provider?: string };
+  } {
+  const current = useMissionStore(s => {
+    if (!previous || !task?.active_run_id) return;
+    const run = s.runs[task.active_run_id];
+    return run?.id === task.active_run_id && run.mission_id === mission.id && run.task_id === task.id
+      ? run : undefined;
+  });
+  if (!previous || !task || task.mission_id !== mission.id) return {};
+  try {
+    const identity: unknown = JSON.parse(previous);
+    if (!Array.isArray(identity) || identity[0] !== task.id) return {};
+    const [, runId, attempt] = identity;
+    if (typeof runId === "string" && runId && runId !== task.active_run_id && Number.isSafeInteger(attempt)) {
+      return { previousRun: { id: runId, attempt } };
+    }
+    const next = task.active_run_id ? current?.binding_snapshot : assigned;
+    const before: { model?: unknown; runtime?: unknown; effort?: unknown; provider?: unknown } | null = identity[4];
+    if (!next || runId !== null || typeof before?.model !== "string") return {};
+    const provider = typeof before.provider === "string" ? before.provider : undefined;
+    const model = current?.observed_model?.trim() || current?.requested_model?.trim() || next.model_id;
+    if (before.runtime !== next.runtime || before.model !== model || before.effort !== (next.effort ?? null)
+      || (provider !== undefined && provider !== next.provider_id)) {
+      return { previousModel: { model: before.model, effort: typeof before.effort === "string" ? before.effort : null, provider } };
+    }
+  } catch { /* A draft with unreadable metadata still requires recipient selection. */ }
+  return {};
+}
+
+/** The same draft can be open in the office, task details and team chat. */
+export function readdressDraft(mission: Mission, task: Task, assigned?: OfficeBinding | null, sourceId: string | null = null) {
+  const store = useMissionStore.getState();
+  const latest = store.tasks[task.id];
+  const current = store.missions[mission.id];
+  const nextId = !task.active_run_id && teamBindingId(task, mission.role_bindings);
+  if (nextId && (!assigned || assigned.id !== nextId || assigned.enabled === false)) return false;
+  const recipient = instructionRecipient(task, mission, assigned);
+  if (!current || !latest || !messageTargetAcceptsInput(current, latest) ||
+    instructionRecipient(latest, current, assigned) !== recipient) return false;
+  const key = messageScope(mission.id, task.id, sourceId);
+  const draft = useDraftStore.getState().entries[key];
+  if (draft?.busy || draft?.operation) return false;
+  if (!draft?.text.trim() || draft.attempt?.params || draft.recipient === recipient) return true;
+  const edit = persistEdit(key, draft.text, recipient);
+  useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...draft, recipient, edit, error: null } } }));
+  return true;
 }
 
 export function previousInstructionRun(message: Message, task?: Task) {
@@ -246,14 +359,18 @@ export function messageRequestRejected(cause: unknown): boolean {
   ].includes(String(cause.code));
 }
 
-export async function submitMessage(mission: Mission, task: Task | null, source?: Message, eligible?: () => boolean): Promise<void> {
+export async function submitMessage(mission: Mission, task: Task | null, source?: Message, eligible?: () => boolean,
+  assigned?: OfficeBinding | null): Promise<void> {
   const taskId = source ? source.target_task_id : task?.id ?? null;
   const key = messageScope(mission.id, taskId, source?.id ?? null);
   const draft = useDraftStore.getState().entries[key] ?? EMPTY;
   if (!draft.ready || draft.busy) return;
-  // A journal write can fail before the first send. Keep the original assignment
-  // for that retry, even if the editor closed and reopened in the meantime.
-  const recipient = draft.attempt?.unsent ? draft.attempt.recipient : instructionRecipient(task);
+  // After a journal write fails, a remounted editor may have no catalog yet.
+  // Keep the original selection for the fresh binding check below.
+  const originalBinding = draft.attempt?.unsent ? draft.attempt.reviewedBinding : undefined;
+  const reviewed = assigned ?? originalBinding;
+  const recipient = draft.attempt?.unsent ? draft.attempt.recipient : instructionRecipient(task, mission, reviewed);
+  if (task && !draft.attempt?.params && draft.recipient !== undefined && draft.recipient !== recipient) return;
   const latestTarget = () => {
     const store = useMissionStore.getState();
     const latestMission = store.missions[mission.id] ?? mission;
@@ -261,16 +378,18 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
     // The review can be closed or switched to another message during the upload.
     // Recheck the original in the shared store even if its editor has unmounted.
     const original = source && store.messages[source.id];
+    const sameRecipient = instructionRecipient(latestTask, latestMission, reviewed) === recipient;
     const allowed = source
       ? !!original && original.target_task_id === taskId && original.run_id === source.run_id &&
-        instructionRecipient(latestTask) === recipient &&
+        sameRecipient &&
         original.body_ref.id === source.body_ref.id &&
         canReplaceInstruction(latestMission, original, latestTask ?? null, {
           decisionAnswer: !!selectDecisionByAnswerMessage(store, mission.id, source.id),
           replaced: selectMissionMessages(store, mission.id).some(message => message.supersedes_message_id === source.id),
         })
-      : (!taskId || !!latestTask) && messageTargetAcceptsInput(latestMission, latestTask ?? null);
-    return { mission: latestMission, allowed: allowed && (!eligible || eligible()) };
+      : (!taskId || (!!latestTask && sameRecipient)) && messageTargetAcceptsInput(latestMission, latestTask ?? null);
+    const changed = !source && !!latestTask && !sameRecipient && messageTargetAcceptsInput(latestMission, latestTask);
+    return { mission: latestMission, changed, allowed: allowed && (!eligible || eligible()) };
   };
   if (!draft.attempt?.params && (!latestTarget().allowed || !draft.text.trim()
     || (!source && !task && isEmptyTaskExtension(draft.text))
@@ -284,10 +403,12 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
   const current = () => useDraftStore.getState().entries[key]?.operation === operation;
   const update = (patch: Partial<Draft>) => useDraftStore.setState(s => current()
     ? { entries: { ...s.entries, [key]: { ...s.entries[key], ...patch } } } : s);
-  let committed = false;
+  let committed: MutationResult | undefined;
+  let stopWatching: (() => void) | undefined;
   try {
     const client = getMissionClient();
     if (!client) throw new Error(t("missions.sync.noClient"));
+    const version = getMissionClientVersion();
     if (!attempt.params) {
       const reference = attempt.reference ?? await uploadTextArtifact(client, attempt.text, {
         missionId: mission.id, requestId: attempt.uploadId,
@@ -295,40 +416,85 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       if (!current()) return;
       attempt = { ...attempt, reference };
       update({ attempt });
-      const latest = latestTarget();
-      if (!latest.allowed) throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
-      attempt = { ...attempt, unsent: true, recipient, params: { request_id: newRequestId(), mission_id: mission.id,
-        expected_revision: latest.mission.revision, target_task_id: taskId, body_ref: reference,
-        ...(source ? { supersedes_message_id: source.id } : {}) } };
-      update({ attempt });
     }
-    // Replay the exact request, including its old revision, even if the target
-    // has since stopped. The daemon checks its receipt before current state.
-    // An atomic persistent slot prevents a different app window from replacing
-    // an unresolved request. Persistence must finish before message mutation.
+    // Check the next model before another window can replay the journal entry.
+    // An edit can keep both the binding ID and the mission revision unchanged.
+    let edited = false;
+    const newSend = !attempt.params || attempt.unsent;
+    const pendingId = newSend && task && !task.active_run_id && teamBindingId(task, mission.role_bindings);
+    if (pendingId && latestTarget().allowed) {
+      stopWatching = subscribeBindingEdits(id => { if (id === pendingId) edited = true; });
+      let fresh: Binding | undefined;
+      try {
+        const { bindings } = await client.bindingList();
+        fresh = bindings.find(binding => binding.id === pendingId);
+      } catch {
+        // No receipt exists yet. Keep the uploaded body for a retry.
+        if (!current()) return;
+        attempt = { ...attempt, params: undefined, unsent: false };
+        throw new Error(t("missions.composer.modelCheckFailed"));
+      }
+      if (!current()) return;
+      // A failed journal write can outlive a catalog refresh. The persisted
+      // recipient deliberately omits CLI paths and authentication references.
+      if (!fresh?.enabled || edited || !matchesReviewedBinding(reviewed, fresh) ||
+        (attempt.unsent && reviewed !== originalBinding && !matchesReviewedBinding(originalBinding, fresh)) ||
+        instructionRecipient(task, mission, fresh) !== recipient) {
+        attempt = { ...attempt, params: undefined, unsent: false };
+        if (!edited) notifyBindingEdited(client, pendingId);
+        if (fresh && !fresh.enabled) throw new Error(t("missions.composer.modelDisabled"));
+        throw new Error(t(fresh ? "missions.composer.modelChanged" : "missions.composer.modelMissing"));
+      }
+    }
+    if (newSend) {
+      const latest = latestTarget();
+      if (!latest.allowed || version !== getMissionClientVersion()) {
+        attempt = { ...attempt, params: undefined, unsent: false };
+        if (version !== getMissionClientVersion()) throw new Error(t("missions.sync.noClient"));
+        if (latest.changed) { update({ attempt }); return; }
+        throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
+      }
+      if (!attempt.params) {
+        attempt = {
+          ...attempt, unsent: true, recipient, reviewedBinding: pendingId && assigned ? assigned : undefined,
+          params: {
+            request_id: newRequestId(), mission_id: mission.id, expected_revision: latest.mission.revision,
+            target_task_id: taskId, body_ref: attempt.reference!,
+            ...(source ? { supersedes_message_id: source.id } : {}),
+          },
+        };
+        update({ attempt });
+      }
+    }
+    // Replay existing requests unchanged. Only a new send can be withdrawn if
+    // the assignment changed while the durable receipt was being reserved.
     await getMessageJournal().save(attempt.params!);
     if (!current()) return;
-    // A new request has not reached the daemon yet. The target can close while
-    // the recovery record is being stored; discard that record before letting
-    // the user edit the unsent draft. Existing requests must still be replayed.
-    if (attempt.unsent && !latestTarget().allowed) {
+    const target = attempt.unsent ? latestTarget() : null;
+    if (target && (!target.allowed || edited || version !== getMissionClientVersion())) {
       await getMessageJournal().forget(attempt.params!);
       attempt = { ...attempt, params: undefined, unsent: false };
+      if (version !== getMissionClientVersion()) throw new Error(t("missions.sync.noClient"));
+      if (edited) throw new Error(t("missions.composer.modelChanged"));
+      if (target.changed) {
+        update({ attempt });
+        return;
+      }
       throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
     }
     // From this point a lost reply must be checked against the same request.
-    if (attempt.unsent) attempt = { ...attempt, unsent: false };
+    if (attempt.unsent) attempt = { ...attempt, unsent: false, reviewedBinding: undefined };
     try {
-      await client.missionMessage(attempt.params!);
-      committed = true;
+      committed = await client.missionMessage(attempt.params!);
     } catch (cause) {
       if (!messageRequestRejected(cause)) throw cause;
       await getMessageJournal().forget(attempt.params!);
       void useMissionStore.getState().syncMission(mission.id);
-      // 복원에 실패했다면 화면에는 이미 이 창의 초안이 보인다. 다음 전송에서 다시 올린다.
-      const retry = attempt.reference
-        ? { attempt: { ...attempt, params: undefined } }
-        : { attempt: undefined, deferredText: undefined };
+      // Another window's rejected body must never inherit this draft's recipient.
+      const retry = draft.deferredText
+        ? { text: draft.deferredText, attempt: undefined, deferredText: undefined }
+        : { attempt: attempt.reference ? { ...attempt, params: undefined } : undefined,
+            recipient: taskId && attempt.reference ? draft.recipient ?? attempt.recipient ?? "" : undefined };
       update({ ...retry, error: messageErrorText(cause) });
       return;
     }
@@ -339,16 +505,27 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
     }
     // Retain the exact request if clearing the journal fails, even on success.
     await getMessageJournal().forget(attempt.params!);
+    const savedEventSeq = committed.event_seq;
     useDraftStore.setState(s => {
       if (!current()) return s;
-      return { entries: { ...s.entries, [key]: { ...EMPTY, ready: true, text: draft.deferredText ?? "", edit: draft.deferredText ? draft.edit : undefined, saved: !!source } } };
+      return { entries: { ...s.entries, [key]: { ...EMPTY, ready: true, text: draft.deferredText ?? "",
+        recipient: draft.deferredText ? draft.recipient : undefined, edit: draft.deferredText ? draft.edit : undefined,
+        savedEventSeq, savedBodyHash: source ? attempt.params!.body_ref.sha256 : undefined } } };
     });
-    void useMissionStore.getState().syncMission(mission.id);
+    // A snapshot already in flight can predate the message even when the
+    // change notification never arrives. Keep the receipt's event watermark.
+    const store = useMissionStore.getState();
+    if (version === getMissionClientVersion() && store.sync[mission.id]) {
+      void syncMissionFromHint(mission.id, savedEventSeq);
+    } else {
+      void store.syncMission(mission.id);
+    }
   } catch (cause) {
     if (cause instanceof PendingMessageConflict) {
       if (current()) await adoptPending(key, cause.pending, committed ? draft.deferredText : draft.text);
     } else update({ attempt, error: messageErrorText(cause) });
   } finally {
+    stopWatching?.();
     update({ busy: false, operation: undefined });
     useDraftStore.setState(s => ({ receiptRevision: s.receiptRevision + 1 }));
   }

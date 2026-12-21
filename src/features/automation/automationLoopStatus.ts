@@ -130,10 +130,14 @@ export function automationFailureText(detail: string | null | undefined, languag
 export interface AutomationLoopStatus {
   /** 데몬이 설명을 남긴 AI 실패가 있는 대상 수(끝난 규칙 제외). */
   failures: number;
+  /** FULL ACCESS가 받은 답을 버리고 다시 묻기를 기다리는 대상 수(실행 중인 규칙). */
+  dropped: number;
   /** 사용량 한도 복구를 포함한 가장 이른 자동 재시도 시각. */
   retryAtMs: number | null;
   /** 첫 실패의 원인. */
   cause: AutomationFailureCause;
+  /** 그 원인을 정한 실패의 설명 — AI가 기다리자고 한 이유까지 옮길 때 쓴다. */
+  detail: string | null;
   /** 실행 중인 AI 작성 규칙 가운데 남은 호출이 가장 적은 값. 예산이 없으면 null. */
   budgetRemaining: number | null;
   budgetLimit: number | null;
@@ -141,20 +145,26 @@ export interface AutomationLoopStatus {
 
 export function automationLoopStatus(rules: readonly AutomationRuleSnapshot[], nowMs: number): AutomationLoopStatus {
   const status: AutomationLoopStatus = {
-    failures: 0, retryAtMs: null, cause: "unknown", budgetRemaining: null, budgetLimit: null,
+    failures: 0, dropped: 0, retryAtMs: null, cause: "unknown", detail: null, budgetRemaining: null, budgetLimit: null,
   };
   for (const rule of rules) {
     if (rule.status === "ended") continue;
     for (const target of rule.targets) {
       const failure = targetFailure(target);
       if (failure) {
-        if (status.cause === "unknown") status.cause = automationFailureCause(failure.detail);
+        if (status.cause === "unknown") {
+          status.cause = automationFailureCause(failure.detail);
+          status.detail = failure.detail;
+        }
         status.failures += 1;
       }
       if (rule.status !== "active" || target.in_flight) continue;
+      // 버린 답 뒤의 대기는 실패가 아니라 설명이 없다 — 사유 코드로 세고 그 시각도 싣는다.
+      const dropped = target.phase === "watching" && target.reason_code === "reply-dropped";
+      if (dropped) status.dropped += 1;
       // 한도 복구 예약은 실패 설명 없이도 대상에 남는다.
       const next = scheduledQuotaRetryAt(target)
-        ?? (failure && target.phase === "watching" ? target.next_fire_at_ms ?? null : null);
+        ?? ((failure || dropped) && target.phase === "watching" ? target.next_fire_at_ms ?? null : null);
       if (next !== null && next > nowMs && (status.retryAtMs === null || next < status.retryAtMs)) status.retryAtMs = next;
     }
     const budget = rule.status === "active" && rule.spec.writer ? rule.call_budget ?? null : null;

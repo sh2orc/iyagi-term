@@ -1,6 +1,7 @@
 import type { OutlineProposal, OutlineStep } from "./outline";
 import type { DaemonClient } from "../daemon/client";
 import type { MissionCreateParams } from "../../generated/MissionCreateParams";
+import type { Role } from "../../generated/Role";
 import { create } from "zustand";
 import { auditText, safePath } from "../../store/metadata";
 
@@ -15,6 +16,8 @@ export interface CreatedMissionDraft {
   id: string;
   revision: string;
   title: string;
+  /** Reuse the daemon receipt if the start request may already have succeeded. */
+  pendingStartId?: string;
   groupNoticeKey?: "missions.groups.attachFailed" | "missions.groups.keptAssignment";
   recreateReason?: string;
 }
@@ -25,11 +28,26 @@ export interface OutlineUndo {
   applied: { goal: string; steps: OutlineStep[]; requirements: RequirementDraft[] };
 }
 
+// IDs for detected models can contain the CLI path. Keep these choices in the
+// current workbench only, outside reloadDraft and without experimental consent.
+export interface MissionTeamDraft {
+  picks: Partial<Record<Role, string>>;
+  efforts: Record<string, string>;
+  /** Overrides apply only to the current pick. An empty string selects the model default. */
+  roleEfforts?: Partial<Record<Role, string>>;
+  compact: boolean;
+  teamName: string;
+}
+
 export interface MissionCreateDraft {
   repositoryPath: string;
+  /** 검증 미지원 기본값을 이미 적용한 저장소. 사용자가 이후 바꾼 확인 방식을 보존한다. */
+  humanDefaultsRepositoryId?: string;
   locationOpen: boolean;
   includeUncommitted: boolean;
   goal: string;
+  /** 원본 조회가 실패한 뒤 아직 목표를 편집하지 않은 초안만 다시 채운다. */
+  awaitingOriginalGoal?: boolean;
   steps?: OutlineStep[];
   instruction?: string;
   outlineTemplateName?: string;
@@ -37,6 +55,8 @@ export interface MissionCreateDraft {
   undo?: OutlineUndo | null;
   groupId?: string;
   templateId: string | null;
+  teamDraft?: MissionTeamDraft;
+  primaryOnly?: boolean;
   reviewChoice: boolean | null;
   requirements: RequirementDraft[];
   maxParallel: number;
@@ -130,11 +150,13 @@ function reloadDraft(draft: MissionCreateDraft): MissionCreateDraft {
   }));
   return {
     repositoryPath: safePath(draft.repositoryPath) ?? "",
+    humanDefaultsRepositoryId: safeInput(draft.humanDefaultsRepositoryId ?? "") || undefined,
     goal: safeInput(draft.goal), steps, requirements,
     locationOpen: draft.locationOpen === true,
     includeUncommitted: draft.includeUncommitted === true,
     groupId: safeInput(draft.groupId ?? "") || undefined,
     templateId: safeInput(draft.templateId ?? "") || null,
+    ...(draft.primaryOnly === true && { primaryOnly: true }),
     reviewChoice: typeof draft.reviewChoice === "boolean" ? draft.reviewChoice : null,
     maxParallel: Number.isInteger(draft.maxParallel) ? draft.maxParallel : 4,
     maxAttempts: Number.isInteger(draft.maxAttempts) ? draft.maxAttempts : 2,
@@ -144,16 +166,18 @@ function reloadDraft(draft: MissionCreateDraft): MissionCreateDraft {
   };
 }
 
-function basicDraftKey(path: string) {
-  return JSON.stringify([path, null, null, null]);
+export function missionDraftKey(path: string, goal?: string | null, followUpOf?: string | null, sameGoalOf?: string | null) {
+  // 같은 미션의 원본 조회 성공 여부가 달라져도 편집 중인 초안은 하나다.
+  return JSON.stringify([path, sameGoalOf ? null : goal ?? null, followUpOf?.trim() || null, sameGoalOf ?? null]);
 }
 
 /** 저장에서 제외하는 입력은 브라우저를 떠나기 전에 취소할 기회를 준다. */
 export function hasUnsavedMissionInput(initialPath: string): boolean {
-  const key = basicDraftKey(initialPath);
+  const key = missionDraftKey(initialPath);
   const draft = useMissionCreateDraftStore.getState().drafts[key];
-  // 앱 내부 이동에서는 유지되지만 새로고침하면 같은 생성 요청이나 다시 만들기를 이어갈 수 없다.
-  return !!draft?.pendingCreate || !!draft?.createdMission?.recreateReason || hasUnsavedDraftInput(key);
+  // 새로고침하면 같은 생성·시작 요청이나 다시 만들기를 이어갈 수 없다.
+  return !!draft?.pendingCreate || !!draft?.createdMission?.pendingStartId || !!draft?.createdMission?.recreateReason ||
+    !!draft?.teamDraft || hasUnsavedDraftInput(key);
 }
 
 export function hasUnsavedDraftInput(draftKey: string): boolean {
@@ -171,7 +195,7 @@ export function hasUnsavedDraftInput(draftKey: string): boolean {
 }
 
 export function saveMissionReload(projectId: string, initialPath: string, probe = false): boolean {
-  const draft = useMissionCreateDraftStore.getState().drafts[basicDraftKey(initialPath)];
+  const draft = useMissionCreateDraftStore.getState().drafts[missionDraftKey(initialPath)];
   if (!draft || draft.createdMission) return true;
   try {
     sessionStorage.removeItem(reloadKey);
@@ -208,7 +232,7 @@ export function takeMissionReload(projectId: string, onFailure: () => void): str
     if (saved.projectId !== projectId || (path !== "" && !safePath(path))) return null;
     const draft = reloadDraft(saved.draft);
     if (!draft.requirements.length) throw Error("invalid draft");
-    const key = basicDraftKey(path);
+    const key = missionDraftKey(path);
     useMissionCreateDraftStore.setState(state => ({ drafts: { ...state.drafts, [key]: draft } }));
     return path;
   } catch {

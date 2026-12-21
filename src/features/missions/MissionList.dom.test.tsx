@@ -23,7 +23,7 @@ import { loadedProjectId } from "../../store/workspaceStorage";
 import { makeLeaf, split } from "../terminal/splitTree";
 import { activitySessionKey, useTerminalActivity } from "../terminal/activity";
 import { MAX_MISSION_TABS, useWorkbenchStore, type TabState, type WorkbenchState } from "../../store/workbenchStore";
-import { missionListReturn, openFailedMissionFleet, openFleetOffice, openMissionFleet, openMissionList, rememberMissionList, restoreMissionList } from "./entryPoints";
+import { missionListReturn, openFailedMissionFleet, openFleetOffice, openMissionFleet, openMissionList, openMissionRecoveryList, rememberMissionList, restoreMissionList } from "./entryPoints";
 import { OrchestrationBoard } from "./OrchestrationBoard";
 import { dismissArchiveUndoToast } from "./ArchiveUndoToast";
 import { useMissionUiStore } from "./uiStore";
@@ -34,7 +34,7 @@ import { resetMissionConnectionForTests } from "./missionConnection";
 import { useFleetPins } from "./useFleetPins";
 import { useFleetWindow } from "./useFleetProgress";
 import { formatMissionUpdatedAt, MissionList, missionMatchesQuery } from "./MissionList";
-import { click, dispatch, fakeDecision, fakeRun, fakeTask, fakeMission, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue, uploadMockText } from "./testSupport";
+import { click, dispatch, fakeDecision, fakeMessage, fakeRun, fakeTask, fakeMission, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue, uploadMockText } from "./testSupport";
 import { listAllMissions, startMissionSync, SUMMARY_REFRESH_DELAY_MS, upsertMissionSummaries, useMissionStore } from "./store";
 import * as missionStatus from "./missionStatus";
 import * as viewUtils from "./viewUtils";
@@ -3423,6 +3423,26 @@ describe("MissionList 빈 상태·보관", () => {
     } finally { ui.unmount(); }
   });
 
+  it("설정에서 찾은 미션의 보관 해제 버튼에 초점이 있을 때 외부 복구로 행이 사라지면 검색창으로 돌아간다", async () => {
+    const archived = fakeMission({ state: "completed", phase: "done", revision: "4", archived_at: "2026-09-13T02:00:00Z" });
+    const client = installListClient([], [archived]);
+    openMissionRecoveryList(archived.id);
+    const ui = renderUi(<div role="dialog"><MissionList onClose={vi.fn()} /></div>);
+    try {
+      await flushAsync();
+      const [row] = rows(ui.container);
+      expect(document.activeElement).toBe(row.querySelector(".mission-list-open"));
+      const button = row.querySelector<HTMLButtonElement>(".mission-list-unarchive")!;
+      button.focus();
+      expect(document.activeElement).toBe(button);
+
+      act(() => upsertMissionSummaries([{ ...archived, archived_at: null, revision: "5" }]));
+      expect(button.isConnected).toBe(false);
+      expect(document.activeElement).toBe(ui.container.querySelector(".mission-list-search"));
+      expect(client.controlCalls).toHaveLength(0);
+    } finally { ui.unmount(); }
+  });
+
   it("보관 해제 실패 후 다른 화면에서 복구되면 전체 목록에 이전 오류와 재시도를 남기지 않는다", async () => {
     const archived = fakeMission({ state: "completed", phase: "done", revision: "4", archived_at: "2026-09-13T02:00:00Z" });
     const control = vi.fn().mockRejectedValue(new RpcClientError("INTERNAL", "unarchive failed"));
@@ -5977,6 +5997,40 @@ describe("미션 통합 관제", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(150); });
       expect(bindingList).toHaveBeenCalledTimes(1);
       expect(missionProgress).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); vi.useRealTimers(); }
+  });
+
+  it("카드와 3D 공간은 응답 대기를 실행 수와 분리하고 모두 기다리면 실행 단계와 제목을 숨긴다", async () => {
+    const mixed = fakeMission({ title: "API", open_decision_count: 2 });
+    const waiting = fakeMission({ title: "Web", open_decision_count: 1 });
+    const missionProgress = vi.fn().mockResolvedValue({ items: [mixed, waiting].map(m => ({
+      mission_id: m.id, revision: m.revision, done: 1, total: 4, running: m === mixed ? 1 : 0,
+      awaiting_input: m === mixed ? 2 : 1, automatic_wait: 0, running_binding_ids: [],
+      current_task: m === mixed ? "API 구현" : "이전 작업",
+    })) });
+    installListClient([mixed, waiting], [], { missionProgress });
+    vi.useFakeTimers();
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    const check = (view: "card" | "space") => {
+      const button = (m: Mission) => ui.container.querySelector<HTMLButtonElement>(`[data-${view}-id="${m.id}"]`)!;
+      const active = button(mixed);
+      expect(active.textContent).toContain(t("missions.flow.runningTasks", { count: 1 }));
+      expect(active.textContent).toContain(t("missions.flow.waitingTasks", { count: 2 }));
+      expect(active.title).toContain("API 구현");
+      const idle = button(waiting);
+      expect(idle.title).toContain(t("missions.flow.waitingTasks", { count: 1 }));
+      expect(idle.textContent).not.toContain(t("missions.phase.implementing"));
+      expect(idle.title).not.toContain("이전 작업");
+      expect(idle.querySelector(".fleet-now bdi")).toBeNull();
+    };
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      check("card");
+      click([...ui.container.querySelectorAll(".mission-map header button")].find(b => b.textContent === t("missions.map.spaces"))!);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      check("space");
     } finally { ui.unmount(); vi.useRealTimers(); }
   });
 
@@ -13785,13 +13839,117 @@ describe("미션 통합 관제", () => {
     } finally { ui.unmount(); }
   });
 
+  it.each([false, true])("통합 관제에서 같은 이름의 작업 중 모델을 바꿀 대상만 넘긴다 (한도 대기 %s)", async limited => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ open_decision_count: 0 });
+    const peer = fakeTask(mission.id, "blocked", { title: "API", ordinal: 0, blocked_code: "dependency_failed" });
+    const held = fakeTask(mission.id, "blocked", {
+      title: peer.title, ordinal: 1, blocked_code: limited ? "provider_rate_limited" : "binding_changed",
+      dispatch_after_unix_ms: limited ? String(Date.now() + 60000) : null, binding_id: "builder", attempt_count: 0,
+    });
+    peer.depends_on = [held.id];
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+      mission_id: mission.id, snapshot_id: "snap", at_seq: mission.revision, revision: mission.revision,
+      expires_at: mission.created_at, next_cursor: null,
+      entities: [{ kind: "mission", value: mission }, { kind: "task", value: peer }, { kind: "task", value: held }],
+    });
+    Object.assign(client, { missionProgress: async () => ({ items: [] }) });
+    const control = vi.spyOn(client, "missionTaskControl");
+    const stop = startMissionSync(client);
+    useMissionUiStore.setState({ showFleetOutput: false });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    try {
+      await flushAsync(2);
+      click(ui.container.querySelector("[data-card-id]"));
+      await flushAsync(2);
+      const choice = ui.container.querySelector(".fleet-inspector [data-fleet-model]");
+      expect(choice?.textContent).toContain("#2 API");
+      expect(choice?.textContent).toContain(t(limited ? "missions.cost.changeModel" : "missions.board.chooseModel"));
+      click(choice);
+      expect(useMissionUiStore.getState().getUi(mission.id).boardOrigin).toEqual({
+        taskId: held.id,
+        modelChoice: { mission_id: mission.id, id: held.id, binding_id: held.binding_id,
+          attempt_count: held.attempt_count, blocked_code: held.blocked_code,
+          ...(limited && { resetAt: held.dispatch_after_unix_ms }) },
+      });
+      expect(control).not.toHaveBeenCalled();
+    } finally { ui.unmount(); stop(); client.dispose(); }
+  });
+
+  it.each([false, true])("Lead 수정 계획에 묶인 실패와 후속 작업은 대기로 세고 담당 계획을 연다 (검토 대기 %s)", async review => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ open_decision_count: review ? 1 : 0 });
+    const source = fakeTask(mission.id, "failed", { title: "API" });
+    const failure = fakeRun(mission.id, source, "failed", { failure_code: "PROVIDER_UNAVAILABLE" });
+    source.active_run_id = null;
+    const child = fakeTask(mission.id, "blocked", { blocked_code: "dependency_failed", depends_on: [source.id] });
+    const plan = fakeTask(mission.id, review ? "succeeded" : "running", {
+      role: "lead", kind: "plan", title: "API 복구", repair_cycle: 1, failure_repair_run_ids: [failure.id],
+    });
+    const lead = fakeRun(mission.id, plan, review ? "succeeded" : "running", {
+      binding_snapshot: { ...newBinding("codex"), effort: "high" }, requested_model: null,
+    });
+    if (review) plan.active_run_id = null;
+    const request = fakeDecision(mission.id, {
+      kind: "plan", blocking: true, affected_task_ids: [plan.id], requesting_run_id: lead.id,
+    });
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+      mission_id: mission.id, snapshot_id: "snap", at_seq: mission.revision, revision: mission.revision,
+      expires_at: mission.created_at, next_cursor: null,
+      entities: [
+        { kind: "mission", value: mission },
+        ...[child, source, plan].map(value => ({ kind: "task" as const, value })),
+        ...[failure, lead].map(value => ({ kind: "run" as const, value })),
+        ...(review ? [{ kind: "decision" as const, value: request }] : []),
+      ],
+    });
+    Object.assign(client, { missionProgress: async () => ({ items: [{
+      mission_id: mission.id, revision: mission.revision, done: 0, total: 3, running: review ? 0 : 1,
+      automatic_wait: 0, current_task: review ? null : plan.title, running_binding_ids: [],
+      repair_cycle: review ? null : 1, repair_pending: review,
+    }] }) });
+    vi.useFakeTimers();
+    const stop = startMissionSync(client);
+    useMissionUiStore.setState({ showFleetOutput: false });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+    try {
+      await tick(0);
+      await tick(150);
+      const card = ui.container.querySelector("[data-card-id]")!;
+      expect(card.textContent).toContain(review ? t("missions.requiredRepair.applyPending") : t("missions.flow.replanning", { count: 1 }));
+      click(card);
+      await tick(0);
+      const panel = ui.container.querySelector(".fleet-inspector")!;
+      expect(panel.querySelector("[data-lane=waiting] b")?.textContent).toBe("2");
+      expect(panel.querySelector("[data-lane=attention] b")?.textContent).toBe(review ? "1" : undefined);
+      if (review) {
+        expect(panel.querySelector(".fleet-open-repair")).toBeNull();
+        const button = panel.querySelector(".fleet-open-decision");
+        expect(button?.textContent).toContain(t("missions.requiredRepair.review"));
+        click(button);
+        expect(useMissionUiStore.getState().getUi(mission.id).decisionPanelId).toBe(request.id);
+      } else {
+        expect(panel.querySelector("[data-fleet-run]")?.textContent).toContain("Effort high");
+        click(panel.querySelector(".fleet-open-repair"));
+        expect(useMissionUiStore.getState().getUi(mission.id).boardOrigin).toEqual({ taskId: plan.id });
+      }
+    } finally { ui.unmount(); stop(); client.dispose(); vi.useRealTimers(); }
+  });
+
   it.each(["질문 열기", "AI 오피스", "팀 관제", "실행 교체"])("%s 후 복귀할 때 대화 수신자와 별도로 고정한 로그를 대조한다", async destination => {
     const client = installMockClient({ resourceIntervalMs: 0 });
     const mission = fakeMission({ open_decision_count: 1 });
     const builder = fakeTask(mission.id, "running", { title: "API 구현" });
     const review = fakeTask(mission.id, "running", { title: "화면 검토", role: "reviewer" });
-    const a = fakeRun(mission.id, builder, "running");
-    const b = fakeRun(mission.id, review, "running");
+    const binding = newBinding("codex");
+    binding.capabilities.steer = { supported: true, reason_code: null };
+    const a = fakeRun(mission.id, builder, "running", { binding_snapshot: binding });
+    const b = fakeRun(mission.id, review, "running", { binding_snapshot: binding });
     const question = fakeDecision(mission.id, {
       affected_task_ids: [review.id], requesting_run_id: b.id,
       question_ref: await uploadMockText(client, "Which layout?"),
@@ -13821,6 +13979,9 @@ describe("미션 통합 관제", () => {
       await flushAsync();
       click(ui.container.querySelector("[data-card-id]"));
       await flushAsync();
+      const timing = (id: string) => ui.container.querySelector(`.fleet-inspector [data-fleet-run="${id}"] .fleet-agent-info`)?.textContent;
+      expect(timing(a.id)).toContain(t("missions.talk.liveInput"));
+      expect(timing(b.id)).not.toContain(t("missions.talk.liveInput"));
       click(ui.container.querySelector(`[data-fleet-run="${a.id}"] button`));
       await flushAsync();
       setValue(input()!, "API 초안");
@@ -13842,6 +14003,8 @@ describe("미션 통합 관제", () => {
         const request = ui.container.querySelector(".fleet-open-decision");
         expect(request?.textContent).toContain("Which layout?");
         click(request);
+        expect(useMissionUiStore.getState().getUi(mission.id).decisionPanelId).toBeNull();
+        click(ui.container.querySelector(".fleet-decision-review .link"));
         expect(useMissionUiStore.getState().getUi(mission.id).decisionPanelId).toBe(question.id);
         expect(useMissionUiStore.getState().getUi(mission.id).boardOrigin).toBeUndefined();
       }
@@ -14432,10 +14595,85 @@ describe("미션 통합 관제", () => {
     } finally { ui.unmount(); }
   });
 
-  it("실패 카드에서 보드의 실행 기록을 열면 마지막 실패 시도의 원인과 로그를 표시한다", async () => {
+  it.each([
+    ["unsent", "INTERNAL", null, "missions.detail.planSetupFailed", null, false],
+    ["unsent", "INTERNAL", "workspace_directory_collision", "missions.detail.workspaceDirectoryCollision", null, false],
+    ["acknowledged", "INTERNAL", null, "missions.detail.repeatedInternal", null, false],
+    ["acknowledged", "AUTH_REQUIRED", null, "missions.detail.internalFailure", null, false],
+    ["acknowledged", "AUTH_REQUIRED", null, "missions.detail.internalFailure", "INTERNAL", false],
+    ["unsent", "INTERNAL", "workspace_directory_collision", "missions.detail.workspaceDirectoryCollision", "INTERNAL", false],
+    ["acknowledged", "INTERNAL", null, "missions.detail.repeatedInternal", "INTERNAL", false],
+    ["acknowledged", "INTERNAL", null, "missions.detail.internalFailure", "INTERNAL", true],
+    ["acknowledged", "INTERNAL", null, "missions.error.code.providerUnavailable", "PROVIDER_UNAVAILABLE", false],
+  ] as const)("관제 카드에서 계획 준비 실패와 단일·연속 내부 오류를 구별한다 (%#)", async (dispatch, previousCode, blockedCode, expected, missionCode, multipleFailures) => {
+    const mission = fakeMission({ state: "failed", failure_code: missionCode });
+    const task = fakeTask(mission.id, "failed", { kind: "plan", role: "lead", attempt_count: 2, blocked_code: blockedCode });
+    const previous = fakeRun(mission.id, task, "failed", { attempt: 1, failure_code: previousCode });
+    const run = fakeRun(mission.id, task, "failed", {
+      failure_code: "INTERNAL", dispatch_state: dispatch, workspace_id: "workspace",
+    });
+    task.active_run_id = null;
+    const other = multipleFailures ? [{ kind: "task", value: fakeTask(mission.id, "failed") }] : [];
+    installListClient([mission], [], {
+      missionSnapshot: async () => ({
+        entities: [{ kind: "task", value: task }, { kind: "run", value: run }, { kind: "run", value: previous }, ...other], next_cursor: null,
+      }),
+    });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      const card = ui.container.querySelector(`.mission-fleet-grid [data-mission-id="${mission.id}"]`)!;
+      const description = document.getElementById(card.getAttribute("aria-describedby")!)!.textContent;
+      for (const key of ["missions.detail.planSetupFailed", "missions.detail.workspaceDirectoryCollision",
+        "missions.detail.repeatedInternal", "missions.detail.internalFailure", "missions.error.code.internal",
+        "missions.error.code.providerUnavailable"] as const) {
+        const message = t(key, { missionId: mission.id, path: mission.repository_path, commit: mission.base_oid.slice(0, 12) });
+        if (key === expected) expect(description).toContain(message);
+        else expect(description).not.toContain(message);
+      }
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    ["unsent", null, true],
+    ["unsent", "INTERNAL", true],
+    ["acknowledged", "INTERNAL", false],
+    ["missing", "INTERNAL", false],
+    ["unsent", "PROVIDER_UNAVAILABLE", false],
+  ] as const)("복수 실패의 작업 트리 생성 오류는 모든 기록과 일치할 때만 안내한다 (%#)", async (second, code, common) => {
+    const mission = fakeMission({ state: "failed", failure_code: code });
+    const entities = (["unsent", second] as const).flatMap((dispatch, index) => {
+      const task = fakeTask(mission.id, "failed", {
+        title: `Builder-${index}`, blocked_code: dispatch === "unsent" ? "git_worktree_creation_failed" : null,
+      });
+      if (dispatch === "missing") return [{ kind: "task", value: task }];
+      const run = fakeRun(mission.id, task, "failed", {
+        failure_code: "INTERNAL", dispatch_state: dispatch, workspace_id: `workspace-${index}`,
+      });
+      task.active_run_id = null;
+      return [{ kind: "task", value: task }, { kind: "run", value: run }];
+    });
+    installListClient([mission], [], { missionSnapshot: async () => ({ entities, next_cursor: null }) });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      const card = ui.container.querySelector(".mission-fleet-grid .mission-list-open")!;
+      const description = document.getElementById(card.getAttribute("aria-describedby")!)!.textContent;
+      const hint = t("missions.detail.worktreeCreationFailed", { path: mission.repository_path });
+      expect(description?.includes(hint)).toBe(common);
+      expect(description).not.toContain("Builder-0");
+      expect(card.querySelector("[data-failed-task-id]")).toBeNull();
+      if (!common) expect(description).toContain(t(code === "PROVIDER_UNAVAILABLE"
+        ? "missions.error.code.providerUnavailable" : "missions.detail.internalFailure"));
+    } finally { ui.unmount(); }
+  });
+
+  it.each([null, "MODEL_UNAVAILABLE"] as const)("실패 카드와 보드 실행 기록에 같은 마지막 실패 시도의 원인과 로그를 표시한다 (미션 오류 %s)", async code => {
     const { MissionPage } = await import("./MissionPage");
     const client = installMockClient({ resourceIntervalMs: 0 });
-    const mission = fakeMission({ state: "failed", failure_code: null });
+    const mission = fakeMission({ state: "failed", failure_code: code });
     const task = fakeTask(mission.id, "failed", { attempt_count: 2 });
     const first = fakeRun(mission.id, task, "failed", { attempt: 1, failure_code: "AUTH_REQUIRED" });
     const latest = fakeRun(mission.id, task, "failed", { attempt: 2, failure_code: "MODEL_UNAVAILABLE" });
@@ -14460,14 +14698,19 @@ describe("미션 통합 관제", () => {
       await flushAsync();
       const card = ui.container.querySelector(`.mission-fleet-grid [data-mission-id="${mission.id}"]`)!;
       const description = document.getElementById(card.getAttribute("aria-describedby")!)!;
-      expect(description.textContent).toContain(task.title);
+      expect(description.textContent).toContain(
+        [task.title, t("missions.board.lastRun"), t("missions.team.attempt", { n: latest.attempt })].join(" · "),
+      );
       expect(description.textContent).toContain(t("missions.error.code.modelUnavailable"));
       expect(description.textContent).toContain(t("missions.fleet.changeModel", {
         action: t("missions.outcome.sameGoal"), team: t("missions.create.team"),
       }));
       expect(card.textContent).not.toContain(t("missions.error.code.authRequired"));
       expect(card.textContent).not.toContain(t("missions.outcome.failedNoCode"));
+      const boardQuery = "hidden-by-saved-search";
+      act(() => useMissionUiStore.getState().patchUi(mission.id, { boardQuery }));
       click(card);
+      expect(useMissionUiStore.getState().getUi(mission.id).boardOrigin).toEqual({ taskId: task.id });
       const store = useWorkbenchStore.getState();
       const tab = store.tabs.find(item => item.id === store.activeTabId);
       if (tab?.kind !== "mission") throw new Error("mission tab missing");
@@ -14475,6 +14718,9 @@ describe("미션 통합 관제", () => {
       ui.rerender(<MissionPage missionId={tab.missionId} />);
       await flushAsync();
       const row = ui.container.querySelector(`[data-board-task="${task.id}"]`)!;
+      expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
+        boardQuery, boardJump: { taskId: task.id, showAll: true },
+      });
       expect(row.textContent).toContain(t("missions.error.code.modelUnavailable"));
       click([...row.querySelectorAll("button")].find(button => button.textContent === t("missions.detail.tab.activity"))!);
       await flushAsync();
@@ -14542,12 +14788,13 @@ describe("미션 통합 관제", () => {
   });
 
   it.each([
-    [newBinding("codex"), "AUTH_REQUIRED", "codex login"],
-    [{ ...newBinding("opencode"), credential_ref: "private-credential" }, null, "API 키"],
-    [null, "AUTH_REQUIRED", "인증 방식"],
-  ] as const)("실패 카드에 인증 방식에 맞는 복구 안내를 표시한다 (%#)", async (binding, failure_code, expected) => {
+    [newBinding("codex"), "AUTH_REQUIRED", "codex login", null],
+    [{ ...newBinding("opencode"), credential_ref: "private-credential" }, null, "API 키", null],
+    [null, "AUTH_REQUIRED", "인증 방식", null],
+    [newBinding("claude"), "AUTH_REQUIRED", "Claude Code", newBinding("codex").id],
+  ] as const)("실패 카드에 인증 방식에 맞는 복구 안내를 표시한다 (%#)", async (binding, failure_code, expected, binding_id) => {
     const mission = fakeMission({ state: "failed", failure_code });
-    const task = fakeTask(mission.id, "failed");
+    const task = fakeTask(mission.id, "failed", { binding_id });
     const run = fakeRun(mission.id, task, "failed", { failure_code: "AUTH_REQUIRED", binding_snapshot: binding });
     installListClient([mission], [], {
       missionSnapshot: async () => ({
@@ -14564,7 +14811,50 @@ describe("미션 통합 관제", () => {
       expect(text).toContain(expected);
       expect(text).toContain(t("missions.outcome.sameGoal"));
       expect(text).not.toContain("private-credential");
+      if (binding_id) expect(text).toContain(t("missions.talk.authHistory", { runtime: "Claude Code" }));
       if (binding?.runtime !== "codex") expect(text).not.toMatch(/codex login|\/login/);
+    } finally { ui.unmount(); }
+  });
+
+  it.each([
+    ["codex", "AUTH_REQUIRED", "AUTH_REQUIRED"],
+    ["claude", "AUTH_REQUIRED", "AUTH_REQUIRED"],
+    ["claude", "AUTH_REQUIRED", "MODEL_UNAVAILABLE"],
+    ["codex", null, "AUTH_REQUIRED"],
+    ["codex", null, "MODEL_UNAVAILABLE"],
+    ["claude", null, "MODEL_UNAVAILABLE"],
+    ["codex", null, null],
+    ["claude", null, null],
+  ] as const)("복수 실패에서 미션 또는 공통 오류만 안내한다 (첫 CLI %s, 미션 %s, Claude %s)", async (first, missionCode, claudeCode) => {
+    const mission = fakeMission({ state: "failed", failure_code: missionCode });
+    const entities = ([first, first === "codex" ? "claude" : "codex"] as const).flatMap(runtime => {
+      const binding = newBinding(runtime);
+      const task = fakeTask(mission.id, "failed", { binding_id: binding.id });
+      const run = fakeRun(mission.id, task, "failed", {
+        failure_code: runtime === "codex" ? "AUTH_REQUIRED" : claudeCode, binding_snapshot: binding,
+      });
+      task.active_run_id = null;
+      return [{ kind: "task", value: task }, { kind: "run", value: run }];
+    });
+    installListClient([mission], [], { missionSnapshot: async () => ({ entities, next_cursor: null }) });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      const card = ui.container.querySelector(".mission-fleet-grid .mission-list-open")!;
+      const text = document.getElementById(card.getAttribute("aria-describedby")!)!.textContent;
+      expect(ui.container.querySelector(".mission-fleet-grid [data-execution-status]")?.textContent)
+        .toContain(t("missions.team.doneCount", { count: 0 }) + " / 2");
+      if (missionCode || claudeCode === "AUTH_REQUIRED") {
+        expect(text).toContain(t("missions.error.code.authRequired"));
+        expect(text).toContain("인증 방식");
+      } else {
+        expect(text).toContain(t("missions.fleet.multipleFailures", { count: 2 }));
+        expect(text).not.toContain(t("missions.error.code.authRequired"));
+        expect(text).not.toContain(t("missions.error.code.modelUnavailable"));
+        expect(text).not.toContain(t("missions.outcome.failedNoCode"));
+      }
+      expect(text).not.toMatch(/codex login|\/login/);
     } finally { ui.unmount(); }
   });
 
@@ -14590,6 +14880,8 @@ describe("미션 통합 관제", () => {
       const reason = t("missions.error.code.providerUnavailable");
       const history = t("missions.outcome.failedNoCode");
       expect(card(failed.id).textContent).toContain(reason);
+      expect(card(failed.id).textContent).not.toContain(task.title + " · " + t("missions.board.lastRun"));
+      expect(card(failed.id).querySelector("[data-failed-task-id]")).toBeNull();
       expect(card(failed.id).textContent).not.toContain(t("missions.error.code.authRequired"));
       expect(card(failed.id).textContent).not.toContain("인증 방식");
       expect(card(failed.id).textContent).not.toContain(history);
@@ -14819,7 +15111,7 @@ describe("미션 통합 관제", () => {
     } finally { ui.unmount(); }
   });
 
-  it("관제에서 복구된 실행은 종료 확인이 필요하며 확인 후에는 그 안내를 지운다", async () => {
+  it("관제에서 실행 종료가 확인되면 새 시도 여부를 안내하고 해당 복구 결정을 연다", async () => {
     const mission = fakeMission({ state: "running", revision: "5", open_decision_count: 1 });
     const task = fakeTask(mission.id, "blocked", { blocked_code: "outcome_unknown" });
     const run = fakeRun(mission.id, task, "unknown", { failure_code: "OUTCOME_UNKNOWN" });
@@ -14837,17 +15129,32 @@ describe("미션 통합 관제", () => {
     try {
       await flushAsync();
       expect(description()).toContain(t("missions.runState.unknown"));
+      expect(description()).not.toContain(t("missions.recovery.summary"));
       expect(description()).toContain(t("missions.board.decide"));
       expect(description()).toContain(t("missions.team.liveCount", { count: 0 }));
+      const recovery = fakeDecision(mission.id, {
+        kind: "recovery", requesting_run_id: run.id, affected_task_ids: [task.id],
+        options: [
+          { id: "retry_reconciled_task", label: "Retry" },
+          { id: "stop_reconciled_mission", label: "Stop" },
+        ],
+      });
       snapshot.mockResolvedValue({ entities: [
-        { kind: "task", value: { ...task, blocked_code: "outcome_unknown_ended" } },
+        { kind: "task", value: { ...task, active_run_id: null, blocked_code: "outcome_unknown_ended" } },
         { kind: "run", value: { ...run, reconciliation_ref: run.context_ref } },
-        { kind: "decision", value: decision },
+        { kind: "decision", value: recovery },
       ], next_cursor: null });
       act(() => upsertMissionSummaries([{ ...mission, revision: "6" }]));
       await flushAsync();
       expect(description()).not.toContain(t("missions.runState.unknown"));
+      expect(description()).toContain(t("missions.recovery.summary"));
       expect(description()).toContain(t("missions.board.decide"));
+      click(ui.container.querySelector("[data-card-id]"));
+      await flushAsync();
+      const button = ui.container.querySelector(".fleet-inspector .fleet-open-decision");
+      expect(button?.textContent).toContain(t("missions.recovery.summary"));
+      click(button);
+      expect(useMissionUiStore.getState().getUi(mission.id).decisionPanelId).toBe(recovery.id);
     } finally { ui.unmount(); }
   });
 
@@ -14941,6 +15248,9 @@ describe("미션 통합 관제", () => {
     const ui = renderUi(<MissionList onClose={vi.fn()} />);
     const checkRows = (root: Element) => {
       const row = (id: string) => root.querySelector(`[data-fleet-run="${id}"]`)?.textContent;
+      const status = root.querySelector("[data-execution-status]")?.textContent;
+      expect(status).toContain(t("missions.flow.runningTasks", { count: 1 }));
+      expect(status).toContain(t("missions.flow.waitingTasks", { count: 2 }));
       expect(row(pending.id)).toContain(count > 1 ? t("missions.tabBadge.decision", { count }) : t("missions.runState.awaitingInput"));
       expect(row(pending.id)).not.toContain(t("missions.runState.running"));
       expect(row(independent.id)).toContain(t("missions.runState.running"));
@@ -14966,9 +15276,203 @@ describe("미션 통합 관제", () => {
       act(() => upsertMissionSummaries([snapshot]));
       await flushAsync();
       const resumed = ui.container.querySelector(`.fleet-inspector [data-fleet-run="${pending.id}"]`)!;
+      expect(panel.querySelector("[data-execution-status]")?.textContent).toContain(t("missions.flow.runningTasks", { count: 2 }));
+      expect(panel.querySelector("[data-execution-status]")?.textContent).toContain(t("missions.flow.waitingTasks", { count: 1 }));
       expect(resumed.textContent).toContain(t("missions.runState.running"));
       expect(resumed.querySelector("[data-fleet-request]")).toBeNull();
     } finally { ui.unmount(); }
+  });
+
+  it("관제 상세에서 질문에 직접 답하고 다음 승인 요청을 검토하되 자동 제출하지 않는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ open_decision_count: 2 });
+    const api = fakeTask(mission.id, "running", { title: "API 구현" });
+    const uiTask = fakeTask(mission.id, "running", { title: "화면 검토", role: "reviewer" });
+    const a = fakeRun(mission.id, api, "awaiting_input");
+    const b = fakeRun(mission.id, uiTask, "awaiting_input");
+    const question = fakeDecision(mission.id, {
+      requesting_run_id: a.id, affected_task_ids: [api.id], blocking: true,
+      question_ref: await uploadMockText(client, "호환성을 유지할까요?"),
+    });
+    const approval = fakeDecision(mission.id, {
+      kind: "approval", requesting_run_id: b.id, affected_task_ids: [uiTask.id],
+      question_ref: await uploadMockText(client, JSON.stringify({ provider_request_id: "ask", question: "Read UI files?" })),
+      options: [{ id: "accept", label: "Allow" }, { id: "decline", label: "Deny" }],
+    });
+    let answered = false;
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    vi.spyOn(client, "missionSnapshot").mockImplementation(async () => {
+      const revision = answered ? "6" : "5";
+      return {
+        mission_id: mission.id, revision, at_seq: revision, snapshot_id: "view-" + revision,
+        expires_at: mission.created_at, next_cursor: null, entities: [
+          { kind: "mission" as const, value: { ...mission, revision, open_decision_count: answered ? 1 : 2 } },
+          { kind: "task" as const, value: api }, { kind: "task" as const, value: uiTask },
+          { kind: "run" as const, value: answered ? { ...a, state: "running" as const } : a },
+          { kind: "run" as const, value: b }, { kind: "decision" as const, value: approval },
+          { kind: "decision" as const, value: answered ? { ...question, state: "answered" as const, selected_option_id: "keep" } : question },
+        ],
+      };
+    });
+    const answer = vi.spyOn(client, "missionDecisionAnswer").mockImplementation(async () => {
+      answered = true;
+      return { mission_id: mission.id, event_seq: "6", revision: "6", entity_ids: [] };
+    });
+    const stop = startMissionSync(client);
+    useMissionUiStore.setState({ showFleetOutput: false });
+    const close = vi.fn();
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={close} />);
+    const panel = () => ui.container.querySelector(".fleet-decision-review")!;
+    try {
+      await flushAsync();
+      click(ui.container.querySelector("[data-card-id]"));
+      await flushAsync();
+      click(ui.container.querySelector(".fleet-open-decision"));
+      await flushAsync();
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushAsync();
+      expect(panel().textContent).toContain("호환성을 유지할까요?");
+      expect(answer).not.toHaveBeenCalled();
+      click(panel().querySelector("[data-option-id=keep]"));
+      await flushAsync();
+      expect(answer).toHaveBeenCalledWith(expect.objectContaining({ decision_id: question.id, option_id: "keep" }));
+      expect(panel().textContent).toContain(t("missions.office.replySaved"));
+      expect(panel().querySelector("[data-fleet-next-request]")?.textContent).toContain(t("missions.banner.kind.approval"));
+      click(panel().querySelector("[data-fleet-next-request]"));
+      await flushAsync();
+      expect(panel().textContent).toContain("Read UI files?");
+      expect(panel().querySelector("[data-option-id=accept]")).not.toBeNull();
+      click(panel().querySelector(".mission-fleet-toolbar button"));
+      await flushAsync();
+      const remaining = ui.container.querySelector(".fleet-open-decision");
+      expect(remaining?.textContent).toContain(uiTask.title);
+      click(remaining);
+      await flushAsync();
+      expect(panel().querySelector("[data-option-id=accept]")).not.toBeNull();
+      act(() => useMissionStore.setState(s => ({
+        tasks: { ...s.tasks, [uiTask.id]: { ...uiTask, active_run_id: "replacement-run" } },
+      })));
+      expect(panel().querySelector("[data-option-id=accept]")).toBeNull();
+      expect(panel().textContent).toContain(t("missions.office.requestEnded"));
+      expect(answer).toHaveBeenCalledTimes(1);
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(close).not.toHaveBeenCalled();
+    } finally { ui.unmount(); stop(); client.dispose(); }
+  });
+
+  it("차단 요청을 유지하면서 다른 에이전트에게 쓰던 답변을 상세에서 바로 이어 쓴다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ open_decision_count: 2 });
+    const task = fakeTask(mission.id, "running", { title: "결제 검토", role: "reviewer" });
+    const run = fakeRun(mission.id, task, "awaiting_input");
+    const question = fakeDecision(mission.id, {
+      requesting_run_id: run.id, affected_task_ids: [task.id], options: [],
+      question_ref: await uploadMockText(client, "검토 범위는 어디까지인가요?"),
+    });
+    const blocker = fakeDecision(mission.id, { blocking: true, kind: "budget" });
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+      mission_id: mission.id, revision: mission.revision, at_seq: "5", snapshot_id: "draft",
+      expires_at: mission.created_at, next_cursor: null, entities: [
+        { kind: "mission", value: mission }, { kind: "task", value: task }, { kind: "run", value: run },
+        { kind: "decision", value: question }, { kind: "decision", value: blocker },
+      ],
+    });
+    const answer = vi.spyOn(client, "missionDecisionAnswer");
+    const stop = startMissionSync(client);
+    useMissionUiStore.setState({ showFleetOutput: false });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    const input = () => ui.container.querySelector<HTMLTextAreaElement>(".fleet-decision-review textarea")!;
+    try {
+      await flushAsync();
+      click(ui.container.querySelector("[data-card-id]"));
+      await flushAsync();
+      click(ui.container.querySelector(".fleet-other-requests summary"));
+      click(ui.container.querySelector(".fleet-other-requests .fleet-open-decision"));
+      await flushAsync();
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushAsync();
+      setValue(input(), "결제 취소까지");
+      pressKey(input(), "Escape", { isComposing: true });
+      expect(input().value).toBe("결제 취소까지");
+      pressKey(input(), "Escape");
+      await flushAsync();
+      const inspector = ui.container.querySelector(".fleet-inspector")!;
+      expect(inspector.querySelector(".fleet-open-decision")?.textContent).toContain(t("missions.banner.kind.budget"));
+      expect(inspector.querySelector(".fleet-other-requests")).toBeNull();
+      const resume = inspector.querySelector("[data-fleet-draft]");
+      expect(document.activeElement).toBe(resume);
+      expect(resume?.textContent).toContain(task.title);
+      expect(resume?.textContent).not.toContain("결제 취소까지");
+      click(resume);
+      await flushAsync();
+      expect(input().value).toBe("결제 취소까지");
+      expect(answer).not.toHaveBeenCalled();
+    } finally { ui.unmount(); stop(); client.dispose(); }
+  });
+
+  it("답변 전달 확인은 연결된 시도의 기록만 요청하고 전달이 확인되면 기록을 닫는다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running", { attempt_count: 3 });
+    const ask = fakeRun(mission.id, task, "succeeded", { attempt: 1 });
+    const recipient = fakeRun(mission.id, task, "failed", { attempt: 2 });
+    const current = fakeRun(mission.id, task, "running");
+    const receipt = fakeMessage(mission.id, "system", { run_id: recipient.id, target_task_id: task.id, delivery: "unknown" });
+    const unrelated = fakeMessage(mission.id, "system", { run_id: current.id, target_task_id: task.id, delivery: "rejected" });
+    const decision = fakeDecision(mission.id, {
+      state: "answered", answer_message_id: receipt.id, requesting_run_id: ask.id, affected_task_ids: [task.id],
+    });
+    vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+    vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+      mission_id: mission.id, revision: mission.revision, at_seq: "5", snapshot_id: "receipts",
+      expires_at: mission.created_at, next_cursor: null, entities: [
+        { kind: "mission", value: mission }, { kind: "task", value: task },
+        { kind: "run", value: ask }, { kind: "run", value: recipient }, { kind: "run", value: current },
+        { kind: "message", value: receipt }, { kind: "message", value: unrelated }, { kind: "decision", value: decision },
+      ],
+    });
+    const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: true });
+    const stop = startMissionSync(client);
+    useMissionUiStore.setState({ showFleetOutput: false });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    const issue = () => ui.container.querySelector("[data-fleet-reply]");
+    const record = () => ui.container.querySelector("[data-testid=attempt-record]");
+    try {
+      await flushAsync();
+      click(ui.container.querySelector("[data-card-id]"));
+      await flushAsync();
+      expect(ui.container.querySelectorAll("[data-fleet-reply]")).toHaveLength(1);
+      click(ui.container.querySelector(".fleet-reply-issues summary"));
+      click(issue());
+      await flushAsync();
+      expect(ui.container.querySelector("[data-delivery=unknown]")).not.toBeNull();
+      expect(activity).not.toHaveBeenCalled();
+      click(ui.container.querySelector(".fleet-decision-review .mission-fleet-toolbar button"));
+      await flushAsync();
+      expect(document.activeElement).toBe(issue());
+      click(issue());
+      await flushAsync();
+      click(ui.container.querySelector(".fleet-delivery-problem .reply-record"));
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushAsync();
+      expect(record()?.textContent).toContain(t("missions.team.attempt", { n: 2 }));
+      expect(activity).toHaveBeenCalledWith(expect.objectContaining({ run_id: recipient.id }));
+      expect(activity).not.toHaveBeenCalledWith(expect.objectContaining({ run_id: current.id }));
+      pressKey(record()!, "Escape");
+      expect(record()).toBeNull();
+      click(ui.container.querySelector(".fleet-delivery-problem .reply-record"));
+      await flushAsync();
+      expect(record()).not.toBeNull();
+      act(() => useMissionStore.setState(s => ({
+        messages: { ...s.messages, [receipt.id]: { ...receipt, delivery: "delivered" } },
+      })));
+      expect(record()).toBeNull();
+      expect(ui.container.querySelector("[data-delivery=delivered]")).not.toBeNull();
+    } finally { ui.unmount(); stop(); client.dispose(); }
   });
 
   it("통합 관제에서 현재 실행의 승인 요청을 열고 이전 시도의 승인으로 연결하지 않는다", async () => {
@@ -14991,8 +15495,13 @@ describe("미션 통합 관제", () => {
       await flushAsync();
       const button = ui.container.querySelector(".fleet-inspector .fleet-open-decision");
       expect(button?.textContent).toContain(t("missions.talk.reviewApproval"));
+      expect(ui.container.querySelector(".fleet-inspector .mission-fleet-state")?.textContent).toBe(t("missions.taskStatus.awaitingInput"));
+      expect(ui.container.querySelector(".fleet-inspector [data-execution-status]")?.textContent)
+        .toContain(t("missions.flow.waitingTasks", { count: 1 }));
       expect(ui.container.querySelector(".fleet-other-requests")).toBeNull();
       click(button);
+      expect(ui.container.querySelector(".fleet-decision-review")).not.toBeNull();
+      click(ui.container.querySelector(".fleet-decision-review .link"));
       expect(useMissionUiStore.getState().getUi(mission.id).decisionPanelId).toBe(approval.id);
     } finally { ui.unmount(); }
   });
@@ -17074,6 +17583,8 @@ describe("미션 통합 관제", () => {
   it("관제에서 로그를 바꿔도 지정한 담당자에게만 보내고 실행이 교체되면 초안을 보존한다", async () => {
     const client = installMockClient({ resourceIntervalMs: 0 });
     const mission = fakeMission();
+    // 전송이 revision을 올리면 다음 조회도 같은 revision을 돌려줘야 동기화가 끝난다.
+    let current = mission;
     const api = fakeTask(mission.id, "running", { title: "API 구현" });
     const review = fakeTask(mission.id, "running", { title: "화면 검토", role: "reviewer" });
     const first = fakeRun(mission.id, api, "running");
@@ -17081,10 +17592,10 @@ describe("미션 통합 관제", () => {
     const old = { ...first, id: "previous-run" };
     vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
     vi.spyOn(client, "missionSnapshot").mockImplementation(async () => ({
-      mission_id: mission.id, snapshot_id: "snap", at_seq: mission.revision, revision: mission.revision,
+      mission_id: mission.id, snapshot_id: "snap", at_seq: current.revision, revision: current.revision,
       expires_at: mission.created_at, next_cursor: null,
       entities: [
-        { kind: "mission" as const, value: mission },
+        { kind: "mission" as const, value: current },
         { kind: "task" as const, value: api }, { kind: "run" as const, value: first },
         { kind: "task" as const, value: review }, { kind: "run" as const, value: second },
         { kind: "run" as const, value: old },
@@ -17094,8 +17605,9 @@ describe("미션 통합 관제", () => {
     vi.spyOn(client, "missionActivity").mockImplementation(async ({ run_id }) => ({
       body_ref: run_id === first.id ? question : null, next_offset: question.bytes, complete: true,
     }));
-    const send = vi.spyOn(client, "missionMessage").mockResolvedValue({
-      mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: ["instruction"],
+    const send = vi.spyOn(client, "missionMessage").mockImplementation(async () => {
+      current = { ...mission, revision: "6", semantic_revision: "6" };
+      return { mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: ["instruction"] };
     });
     // 목 데몬은 이 작업을 모른다. 본문 업로드만 작업 없이 받고 전송 경로는 그대로 둔다.
     const begin = client.artifactBegin.bind(client);
@@ -18331,6 +18843,80 @@ describe("미션 통합 관제", () => {
           expect(document.activeElement).toBe(card);
         }
       } finally { ui.unmount(); }
+    },
+  );
+
+  it.each([
+    { code: "CONTENT_EXPIRED", busy: false, card: false },
+    { code: "NOT_FOUND", busy: true, card: false },
+    { code: "CONTENT_EXPIRED", busy: false, card: true },
+  ] as const)(
+    "관제 로그 본문이 계속 없으면 자동 조회를 멈추고 수동 복구한다 · $code · 카드 $card", async ({ code, busy, card }) => {
+      const client = installMockClient({ resourceIntervalMs: 0 });
+      const mission = fakeMission();
+      const task = fakeTask(mission.id, "running");
+      const run = fakeRun(mission.id, task, "running");
+      const first = await uploadMockText(client, "검사");
+      const next = await uploadMockText(client, " 완료");
+      vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+      vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+        mission_id: mission.id, snapshot_id: "1", revision: mission.revision, at_seq: "1",
+        expires_at: mission.created_at, next_cursor: null,
+        entities: [{ kind: "task", value: task }, { kind: "run", value: run }],
+      });
+      const activity = vi.spyOn(client, "missionActivity").mockResolvedValue({
+        body_ref: first, next_offset: first.bytes, complete: false,
+      });
+      vi.useFakeTimers();
+      openMissionFleet();
+      const ui = renderUi(<MissionList onClose={vi.fn()} />);
+      const tick = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+      try {
+        await tick();
+        if (!card) {
+          click(ui.container.querySelector("[data-card-id]"));
+          await tick();
+        }
+        const panel = ui.container.querySelector(card ? ".mission-fleet-grid .mission-list-open" : ".fleet-inspector")!;
+        expect(panel.querySelector(".mission-fleet-output")?.textContent).toBe("검사");
+        activity.mockClear().mockResolvedValue({
+          body_ref: next, next_offset: String(Number(first.bytes) + Number(next.bytes)), complete: false,
+        });
+        const missing = new RpcClientError(code, "missing body");
+        if (busy) activity.mockRejectedValueOnce(new RpcClientError("BUSY", "busy", true));
+        vi.spyOn(client, "artifactRead").mockRejectedValueOnce(missing).mockRejectedValueOnce(missing);
+        await tick(1000);
+        expect(panel.textContent).toContain(t("missions.fleet.activityRetry"));
+        await tick(5000);
+        const offsets = busy ? [first.bytes, first.bytes, first.bytes] : [first.bytes, first.bytes];
+        expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(offsets);
+        if (card) {
+          expect(panel.textContent).toContain(t("missions.fleet.outputMissing", { toggle: t("missions.fleet.liveOutput") }));
+          expect(panel.querySelector("button")).toBeNull();
+          activity.mockResolvedValue({ body_ref: next, next_offset: next.bytes, complete: false });
+          const toggle = () => click(ui.container.querySelector("[data-testid=fleet-output-toggle]"));
+          toggle();
+          await tick();
+          toggle();
+          await tick();
+          expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual([...offsets, "0"]);
+          expect(panel.querySelector(".mission-fleet-output")?.textContent).toContain("완료");
+          return;
+        }
+        expect(panel.textContent).toContain(t("missions.detail.activityBodyMissing"));
+        expect(panel.querySelector("[data-last-output] bdi")?.textContent).toBe("검사");
+        const refresh = [...panel.querySelectorAll("button")].find(b => b.textContent === t("missions.detail.activityRefresh"))!;
+        click(refresh);
+        await tick();
+        expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual([...offsets, first.bytes]);
+        expect(panel.querySelector(".mission-fleet-output")?.textContent).toBe("검사 완료");
+        expect(panel.querySelector("[data-last-output]")).toBeNull();
+        expect(refresh.isConnected).toBe(false);
+      } finally {
+        ui.unmount();
+        vi.useRealTimers();
+        client.dispose();
+      }
     },
   );
 

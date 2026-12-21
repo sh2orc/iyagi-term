@@ -300,6 +300,17 @@ describe("specFromForm", () => {
     expect(ruleFormError(base({ sessionIds: [] }))).toBe("automation.error.targets");
     expect(ruleFormError(base({ maxFires: "0" }))).toBe("automation.error.maxFires");
   });
+
+  it("보낼 텍스트에 탭 같은 터미널 제어 문자가 있으면 저장 전에 막는다 — CR/LF는 그대로", () => {
+    // 저장 검사는 길이와 NUL만 본다. 데몬은 보내는 때에만 거절하므로(inject.rs), 그대로 저장하면 규칙이 매회 실패한다.
+    for (const control of ["\t", "\u0003", "\u001b", "\u007f"]) {
+      expect(ruleFormError(base({ text: `echo a${control}b` })), JSON.stringify(control)).toBe("automation.error.onceControl");
+      expect(ruleFormError(base({ textMode: "steps", steps: [`echo a${control}b`, "echo next"] })), `단계 ${JSON.stringify(control)}`)
+        .toBe("automation.error.onceControl");
+    }
+    expect(ruleFormError(base({ text: "echo 한글\r\necho next" }))).toBeNull();
+    expect(ruleFormError(base({ textMode: "steps", steps: ["echo\ra", "echo\nb"] }))).toBeNull();
+  });
 });
 
 describe("formHasDraft", () => {

@@ -5,13 +5,21 @@ vi.mock("../../vendor/xterm-addon-webgl/addon-webgl", () => ({
   WebglAddon: class {
     isContextLost = false;
     dispose = vi.fn();
+    clearTextureAtlas = vi.fn();
+    refreshGpuState = vi.fn();
     onContextLoss(callback: () => void) { this.notifyLoss = callback; }
     notifyLoss = () => {};
   },
 }));
 
 function loadRenderer(lostDuringLoad: boolean) {
-  let addon!: { isContextLost: boolean; dispose: () => void; notifyLoss: () => void };
+  let addon!: {
+    isContextLost: boolean;
+    dispose: () => void;
+    notifyLoss: () => void;
+    clearTextureAtlas: () => void;
+    refreshGpuState: () => void;
+  };
   const terminal = {
     loadAddon(value: typeof addon) {
       addon = value;
@@ -42,5 +50,15 @@ describe("WebGL renderer activation", () => {
     addon.notifyLoss();
     expect(addon.dispose).toHaveBeenCalledTimes(1);
     expect(onDead).toHaveBeenCalledTimes(1);
+  });
+
+  it("redraws a reattached pane without clearing the atlas other panes share", () => {
+    const { renderer, addon } = loadRenderer(false);
+    renderer?.reattach?.();
+    expect(addon.refreshGpuState).toHaveBeenCalledTimes(1);
+    expect(addon.clearTextureAtlas).not.toHaveBeenCalled();
+    // 잠자기 복귀 같은 복구는 여전히 공유 아틀라스를 다시 굽는다.
+    renderer?.refresh?.();
+    expect(addon.clearTextureAtlas).toHaveBeenCalledTimes(1);
   });
 });

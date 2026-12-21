@@ -1,3 +1,4 @@
+.reply-connection-off { color: var(--warn); overflow-wrap: anywhere; }
 .fleet-question-history {
   flex: 1 0 100%;
   color: var(--fg-muted);

@@ -1414,6 +1414,9 @@ it("묶음 오류 안내를 읽은 행부터 조치 항목을 앞뒤로 순환�
     expect(row.textContent).toContain(t("missions.batch.confirmedAfterError"));
     click(previous);
     expect(document.activeElement).toBe(failed);
+    act(() => upsertMissionSummaries([{ ...c, state: "failed", revision: "8", failure_code: "INTERNAL" }]));
+    expect(failed.closest("li")?.textContent).toContain(t("missions.detail.internalFailure"));
+    expect(failed.closest("li")?.textContent).not.toContain(t("missions.error.code.internal"));
     expect(control).toHaveBeenCalledTimes(3);
     expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
   } finally { dispose(); }

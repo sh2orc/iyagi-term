@@ -12,8 +12,10 @@ import { t } from "../../i18n";
 import type { LaunchProfile } from "../profiles/types";
 import { MIN_RESERVATION_BYTES } from "../profiles/types";
 import {
+  MAX_ARGV_TOTAL_BYTES,
   argvBudgetMessage,
   envOverridesForLaunch,
+  launchRequestBytes,
   validateArgvBudget,
   validateCwd,
   validateEnvEntries,
@@ -111,6 +113,14 @@ export function composeLaunchRequest(
     if (conflicts.length > 0) {
       errors.push(t("launch.claudeProviderEnvConflict", { keys: conflicts.join(", ") }));
     }
+  }
+
+  // 4-2) 데몬의 64 KiB 예산은 program + argv(인수마다 +1) + env_overrides(항목마다 +2)까지
+  //      센다(launch.rs LaunchRequest::validate). 3)의 argv 예산만으로는 데몬이 거절할
+  //      요청이 통과하므로, 실행 직전에 같은 합으로 확인한다.
+  const requestBytes = launchRequestBytes(effective.program, effective.argv, env_overrides);
+  if (requestBytes > MAX_ARGV_TOTAL_BYTES) {
+    errors.push(t("launch.requestBytes", { bytes: requestBytes, maxBytes: MAX_ARGV_TOTAL_BYTES }));
   }
 
   // 5) 정책 수치.

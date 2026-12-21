@@ -45,6 +45,8 @@ const resultLinkTargets = vi.hoisted(() => ({ taskId: "", decisionId: "" }));
 vi.mock("./RunDetail", async () => {
   const { createElement } = await import("react");
   return {
+    AttemptRecord: (props: { runId: string }) =>
+      createElement("div", { "data-testid": "attempt-record" }, props.runId),
     RunDetail: (props: { task: { id: string; title: string } }) =>
       createElement("div", { "data-testid": "run-detail", "data-task-id": props.task.id }, props.task.title),
   };
@@ -139,6 +141,118 @@ afterEach(async () => {
   dismissArchiveUndoToast();
   await flushAsync(1);
   vi.unstubAllGlobals();
+});
+
+it("시도 이력은 답변한 질문과 다음 실행을 구분하고 현재 할 일로 복귀한다", () => {
+  fakeSync();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { attempt_count: 2 });
+  const asking = fakeRun(mission.id, task, "succeeded", { attempt: 1, requested_model: "former" });
+  const current = fakeRun(mission.id, task, "running", { requested_model: "current" });
+  const question = fakeDecision(mission.id, { state: "answered", affected_task_ids: [task.id], requesting_run_id: asking.id });
+  seedStore({ missions: [mission], tasks: [task], runs: [asking, current], decisions: [question] });
+  openTab(mission);
+  useMissionUiStore.getState().openTaskDetail(mission.id, task.id);
+  const view = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    click(query(view.container, "attempt-toggle"));
+    const row = [...query(view.container, "attempt-list")!.querySelectorAll("li")].find(li => li.textContent?.includes("former"))!;
+    expect(row.textContent).toContain(t("missions.detail.questionReturned"));
+    click(row.querySelector("button"));
+    expect(query(view.container, "attempt-record")?.textContent).toBe(asking.id);
+    expect(query(view.container, "run-detail")).toBeNull();
+    click([...view.container.querySelectorAll("button")].find(b => b.textContent === t("missions.team.currentTask"))!);
+    expect(ui(mission.id).selectedRunId).toBeNull();
+    expect(query(view.container, "run-detail")?.dataset.taskId).toBe(task.id);
+    act(() => useMissionUiStore.getState().selectTask(mission.id, task.id, { from: "board", runId: asking.id }));
+    expect(query(view.container, "attempt-record")?.textContent).toBe(asking.id);
+    click([...view.container.querySelectorAll("button")].find(b => b.textContent === t("missions.team.currentTask"))!);
+    expect(view.container.querySelector(".mission-board-back")).not.toBeNull();
+    expect(ui(mission.id).boardOrigin?.taskId).toBe(task.id);
+  } finally { view.unmount(); }
+});
+
+it("실행 가능한 다른 일이 없을 때만 작업 제목 옆에 자동 대기 사유를 표시한다", () => {
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "blocked", { blocked_code: "transient_retry" });
+  const next = fakeTask(mission.id, "blocked", { blocked_code: "awaiting_dependency", depends_on: [task.id] });
+  seedStore({ missions: [mission], tasks: [task, next] });
+  const ui = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const header = ui.container.querySelector(".mission-header-title")!;
+    const state = header.querySelector(".mission-state")!;
+    expect(state.textContent).toBe(t("missions.blocked.transientRetry"));
+    expect(header.textContent).not.toContain(t("missions.phase.implementing"));
+    const peer = fakeTask(mission.id, "ready");
+    act(() => seedStore({ tasks: [peer] }));
+    expect(state.textContent).toBe(t("missions.missionState.running"));
+    act(() => seedStore({ tasks: [{ ...peer, state: "succeeded" }, { ...task, blocked_code: "provider_rate_limited" }] }));
+    expect(state.textContent).toBe(t("missions.blocked.providerRateLimited"));
+    act(() => seedStore({ missions: [{ ...mission, state: "paused" }] }));
+    expect(state.textContent).toBe(t("missions.missionState.paused"));
+  } finally { ui.unmount(); }
+});
+
+it("승인과 질문에 모두 응답해야 할 때만 실행 표시를 응답 필요로 바꾼다", () => {
+  fakeSync();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const peer = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const other = fakeRun(mission.id, peer, "awaiting_input");
+  const approval = fakeDecision(mission.id, { kind: "approval", requesting_run_id: run.id, affected_task_ids: [task.id] });
+  const question = fakeDecision(mission.id, { requesting_run_id: other.id, affected_task_ids: [peer.id] });
+  seedStore({ missions: [mission], tasks: [task, peer], runs: [run, other], decisions: [approval, question] });
+  const handle = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const header = handle.container.querySelector(".mission-header-title")!;
+    const state = header.querySelector(".mission-state")!;
+    expect(state.textContent).toBe(t("missions.taskStatus.awaitingInput"));
+    expect(header.textContent).not.toContain(t("missions.phase.implementing"));
+    act(() => seedStore({ decisions: [{ ...approval, state: "answered" }] }));
+    expect(state.textContent).toBe(t("missions.missionState.running"));
+    act(() => seedStore({
+      tasks: [{ ...task, state: "succeeded", active_run_id: null }, { ...peer, state: "awaiting_input", active_run_id: null }],
+      runs: [{ ...run, state: "succeeded" }, { ...other, state: "succeeded" }],
+    }));
+    expect(state.textContent).toBe(t("missions.taskStatus.awaitingInput"));
+    act(() => seedStore({ missions: [{ ...mission, state: "paused" }] }));
+    expect(state.textContent).toBe(t("missions.missionState.paused"));
+  } finally { handle.unmount(); }
+});
+
+it("결정이 없어도 필수 작업이 멈춘 사유를 표시하고 다른 작업을 시작할 수 있으면 해제한다", () => {
+  fakeSync();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "blocked", { blocked_code: "binding_changed" });
+  seedStore({ missions: [mission], tasks: [task] });
+  const handle = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const status = handle.container.querySelector(".mission-header .mission-state")!;
+    expect(status.textContent).toBe(t("missions.taskStatus.needsModel"));
+    act(() => seedStore({ tasks: [{ ...task, state: "failed", blocked_code: null }] }));
+    expect(status.textContent).toBe(t("missions.taskStatus.recovery"));
+    act(() => seedStore({ tasks: [fakeTask(mission.id, "ready")] }));
+    expect(status.textContent).toBe(t("missions.missionState.running"));
+  } finally { handle.unmount(); }
+});
+
+it("실패 복구를 기다리는 동안 실행 표시를 바꾸고 병렬 실행이 있으면 실행 상태를 유지한다", () => {
+  const mission = fakeMission({ phase: "planning" });
+  const task = fakeTask(mission.id, "failed", { kind: "plan", role: "lead" });
+  const run = fakeRun(mission.id, task, "failed");
+  const decision = fakeDecision(mission.id, { kind: "recovery", requesting_run_id: run.id,
+    affected_task_ids: [task.id], options: [{ id: "stop_failed_mission", label: "Stop" }] });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision] });
+  const handle = renderUi(<MissionPage missionId={mission.id} />);
+  try {
+    const header = handle.container.querySelector(".mission-header-title")!;
+    expect(header.querySelector(".mission-state")?.textContent).toBe(t("missions.taskStatus.recovery"));
+    expect(header.textContent).not.toContain(t("missions.phase.planning"));
+    const peer = fakeTask(mission.id, "running");
+    act(() => seedStore({ tasks: [peer], runs: [fakeRun(mission.id, peer, "running")] }));
+    expect(header.querySelector(".mission-state")?.textContent).toBe(t("missions.missionState.running"));
+  } finally { handle.unmount(); }
 });
 
 it("실행 중 단계만 바뀌어도 같은 상태 영역에서 알리고 조작 중인 버튼의 초점을 유지한다", () => {
@@ -447,19 +561,25 @@ describe("결정 배너(05 §8)", () => {
     } finally { handle.unmount(); }
   });
 
-  it("같은 실행의 승인을 이어서 검토하고 새 차단 요청이 생기면 먼저 표시한다", () => {
+  it.each([
+    ["approval", "approval"], ["product", "approval"], ["approval", "product"],
+  ] as const)("같은 실행의 요청을 이어서 검토하고 새 차단 요청을 우선한다 (%s → %s)", (kind, nextKind) => {
     const mission = fakeMission();
     const task = fakeTask(mission.id, "awaiting_input");
     const run = fakeRun(mission.id, task, "awaiting_input");
-    const first = fakeDecision(mission.id, { kind: "approval", requesting_run_id: run.id, affected_task_ids: [task.id] });
+    const first = fakeDecision(mission.id, { kind, requesting_run_id: run.id, affected_task_ids: [task.id] });
     const other = fakeDecision(mission.id, { created_at: "2026-09-13T01:01:00.000Z" });
-    const second = { ...first, id: "second", created_at: "2026-09-13T01:02:00.000Z" };
+    const second = { ...first, kind: nextKind, id: "second", created_at: "2026-09-13T01:02:00.000Z" };
     const third = { ...first, id: "third", created_at: "2026-09-13T01:03:00.000Z" };
     seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [first, other, second, third] });
     const handle = renderUi(<MissionPage missionId={mission.id} />);
     try {
       click(query(handle.container, "decision-banner-open"));
       expect(ui(mission.id).decisionPanelId).toBe(first.id);
+      const header = handle.container.querySelector(".mission-decision-header");
+      expect(header?.textContent).toContain(t("missions.role.builder"));
+      expect(header?.querySelector("[data-testid=decision-affected-task]")?.textContent).toBe(task.title);
+      expect(handle.container.querySelectorAll("[data-testid=decision-affected-task]")).toHaveLength(1);
       act(() => seedStore({ decisions: [{ ...first, state: "answered" }] }));
       expect(ui(mission.id).decisionPanelId).toBe(second.id);
       const blocker = fakeDecision(mission.id, { kind: "budget", blocking: true });
@@ -628,6 +748,39 @@ describe("실행 제어 메뉴(05 §8)", () => {
     click(query(handle.container, "mission-limits")!);
     expect(query(handle.container, "policy-limits-editor")).not.toBeNull();
     handle.unmount();
+  });
+
+  it("팀 기본 모델과 다른 기존 배정을 열면 해당 할 일 상세로 이동하고 변경 초안을 유지한다", async () => {
+    fakeSync();
+    const client = installMockClient();
+    const current = compatibleBinding();
+    const next = compatibleBinding();
+    client.bindingList = async () => ({ bindings: [current, next] });
+    const update = vi.spyOn(client, "missionPolicyUpdate");
+    const mission = fakeMission({ role_bindings: [
+      { role: "lead", primary_binding_id: current.id, fallback_binding_ids: [] },
+      { role: "builder", primary_binding_id: current.id, fallback_binding_ids: [] },
+    ] });
+    mission.policy.allowed_roles = ["lead", "builder"];
+    mission.policy.require_independent_review = false;
+    const task = fakeTask(mission.id, "ready", { binding_id: current.id });
+    seedStore({ missions: [mission], tasks: [task] });
+    useMissionUiStore.getState().patchUi(mission.id, { rightPane: "board" });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-control"));
+      click(query(handle.container, "mission-team"));
+      await flushAsync();
+      setValue(query(handle.container, "team-common") as HTMLSelectElement, next.id);
+      click(handle.container.querySelector(".mission-team-exceptions summary"));
+      click(handle.container.querySelector(".mission-team-exceptions button"));
+      await flushAsync();
+      expect(query(handle.container, "mission-team-popover")).toBeNull();
+      expect(ui(mission.id)).toMatchObject({ rightPane: "detail", selectedTaskId: task.id, sheetOpen: true });
+      expect(ui(mission.id).teamEdits?.builder?.value).toBe(next.id);
+      expect(query(handle.container, "run-detail")?.getAttribute("data-task-id")).toBe(task.id);
+      expect(update).not.toHaveBeenCalled();
+    } finally { handle.unmount(); }
   });
 
   it.each(["닫기", "Escape", "다른 미션"])("팀 편집 중 %s 후 다시 열면 해당 미션의 미저장 배정만 복원한다", async exit => {
@@ -1817,6 +1970,54 @@ describe("종료 확인 대기와 멈춘 실행(계약 C)", () => {
 });
 
 describe("초안 저장소 변경", () => {
+  it.each([false, true])("재연결 후 입력 경로를 유지하고 새 연결에서 확인한 커밋만 저장한다 (이전 응답 지연 %s)", async delayed => {
+    const client = installMockClient();
+    const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0, requirements: [] });
+    seedStore({ missions: [mission] });
+    fakeSync();
+    applyConnection("connected", 1);
+    const repo = await client.repositoryInspect({ path: "/replacement" });
+    const fresh = { ...repo, head_oid: "c".repeat(40) };
+    let finish!: () => void;
+    const old = new Promise<typeof repo>(resolve => { finish = () => resolve(repo); });
+    const inspect = vi.spyOn(client, "repositoryInspect").mockReturnValueOnce(old).mockResolvedValue(fresh);
+    const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue({
+      mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "mission-control"));
+      click(query(handle.container, "mission-change-repo"));
+      const path = query(handle.container, "draft-repo-path") as HTMLInputElement;
+      const submit = query(handle.container, "draft-repo-submit") as HTMLButtonElement;
+      setValue(path, "/replacement");
+      click(submit);
+      if (!delayed) {
+        finish();
+        await flushAsync();
+        expect(submit.textContent).toBe(t("missions.draft.saveRepo"));
+      }
+      act(() => applyConnection("connected", 2));
+      await flushAsync();
+      expect(path.value).toBe("/replacement");
+      expect(submit.disabled).toBe(false);
+      expect(submit.textContent).toBe(t("missions.create.inspect"));
+      click(submit);
+      await flushAsync();
+      expect(inspect).toHaveBeenCalledTimes(2);
+      expect(update).not.toHaveBeenCalled();
+      if (delayed) {
+        finish();
+        await flushAsync();
+      }
+      expect(submit.textContent).toBe(t("missions.draft.saveRepo"));
+      click(submit);
+      await flushAsync();
+      expect(update).toHaveBeenCalledOnce();
+      expect(update.mock.calls[0][0].repository_change?.head_oid).toBe(fresh.head_oid);
+    } finally { handle.unmount(); client.dispose(); }
+  });
+
   it.each(["Tab", "Escape"])("IME 조합 중 %s 입력 시 저장소 경로와 초점을 유지하고 일반 Escape로 닫는다", async key => {
     const client = installMockClient();
     const mission = fakeMission({ state: "draft", phase: "planning", plan_revision: 0 });
@@ -1948,6 +2149,17 @@ describe("초안 저장소 변경", () => {
       const pathError = document.getElementById(path.getAttribute("aria-describedby")!);
       expect(pathError?.getAttribute("role")).toBe("alert");
       expect(pathError?.textContent).toBe(t("missions.error.reason.notRepository"));
+      vi.mocked(client.repositoryInspect).mockRejectedValueOnce(
+        new RpcClientError("INVALID_STATE", "changed", false, { reason_code: "repository_changed" }),
+      );
+      setValue(path, "/work/replaced");
+      act(() => submit.focus());
+      click(submit);
+      await flushAsync();
+      expect(document.activeElement).toBe(path);
+      expect(path.getAttribute("aria-invalid")).toBe("true");
+      expect(document.getElementById(path.getAttribute("aria-describedby")!)?.textContent)
+        .toBe(t("missions.error.reason.repositoryChanged"));
       expect(update).not.toHaveBeenCalled();
       setValue(path, "/work/first");
       expect(path.hasAttribute("aria-invalid")).toBe(false);
@@ -2287,6 +2499,33 @@ describe("초안 시작·삭제", () => {
     await flushAsync(4);
     expect(useWorkbenchStore.getState().missionCreate).toMatchObject({ kind: "mission-create", repositoryPath: mission.repository_path });
     handle.unmount();
+  });
+
+  it.each([false, true])("저장소 교체로 시작이 거절되면 아직 유효한 초안의 목표만 복원한다 (상태 변경 %s)", async changed => {
+    const client = installMockClient();
+    const goal = "배포 안내 갱신";
+    const mission = fakeMission({ state: "draft", phase: "planning", goal_ref: await uploadMockText(client, goal) });
+    seedStore({ missions: [mission] });
+    openTab(mission);
+    fakeSync();
+    const control = vi.spyOn(client, "missionControl").mockRejectedValueOnce(
+      new RpcClientError("INVALID_STATE", "changed", false, { reason_code: "repository_changed" }),
+    );
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      await flushAsync();
+      click(query(handle.container, "mission-start"));
+      await flushAsync();
+      const recreate = query(handle.container, "mission-start-recreate")!;
+      expect(recreate.textContent).toBe(t("missions.detail.chooseRepository"));
+      click(recreate);
+      if (changed) act(() => seedStore({ missions: [{ ...mission, state: "running", revision: "6" }] }));
+      await flushAsync();
+      expect(useWorkbenchStore.getState().missionCreate).toEqual(changed ? null : {
+        kind: "mission-create", repositoryPath: null, goal, sameGoalOf: mission.id,
+      });
+      expect(control).toHaveBeenCalledOnce();
+    } finally { handle.unmount(); client.dispose(); }
   });
 
   it("시작 시 CLI가 사라지면 초안에 설치·경로 안내를 표시하고 AI 작업 설정을 연다", async () => {

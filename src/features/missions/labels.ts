@@ -15,7 +15,7 @@ import type { Run } from "../../generated/Run";
 import type { RunState } from "../../generated/RunState";
 import type { TaskState } from "../../generated/TaskState";
 import type { Task } from "../../generated/Task";
-import { waitsForDependency } from "./orchestrationLanes";
+import { automaticWaitKey, waitsForDependency } from "./orchestrationLanes";
 import type { VerificationStatus } from "../../generated/VerificationStatus";
 import type { InputIntegrity } from "../../generated/InputIntegrity";
 import type { DecisionOption } from "../../generated/DecisionOption";
@@ -24,10 +24,84 @@ import type { Role } from "../../generated/Role";
 import type { MessageParams } from "../../i18n";
 import { LIVE_RUN_STATES } from "./selectors";
 import type { TeamFilter } from "./uiStore";
+import type { OfficeBinding } from "./officeAssignment";
 
 export const runtimeNames: Record<RuntimeKind, string> = {
   codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", fake: "Fake",
 };
+
+// 검색어와 표시 문자열은 호출부에서 정규화한다. high로 xhigh 연결을 선택하지 않는다.
+export function matchesModelTerm(fields: string, term: string) {
+  return term === "high" ? /\bhigh\b/.test(fields) : fields.includes(term);
+}
+
+export function matchesTaskWords(ordinal: number, words: string[], fields: string) {
+  return words.every(word => /^#\d+$/.test(word)
+    ? ordinal + 1 === Number(word.slice(1)) : matchesModelTerm(fields, word));
+}
+
+// 같은 제목의 작업도 관제와 오피스에서 동일한 작업 번호로 구분한다.
+export function taskDisplayNames(tasks: readonly Task[], format: (task: Task) => string = task => task.title) {
+  const labels = new Map<string, string>();
+  const reserved = new Set<string>(), repeated = new Set<string>();
+  for (const task of tasks) {
+    const name = format(task);
+    if (reserved.has(name)) repeated.add(name);
+    reserved.add(name);
+    labels.set(task.id, name);
+  }
+  for (const task of tasks) {
+    const name = labels.get(task.id)!;
+    if (!repeated.has(name)) continue;
+    const number = "#" + (task.ordinal + 1);
+    let suffix = number;
+    while (reserved.has(name + " · " + suffix)) suffix = "(" + suffix + ")";
+    const label = name + " · " + suffix;
+    labels.set(task.id, label);
+    reserved.add(label);
+  }
+  return labels;
+}
+
+export function modelText(binding?: OfficeBinding | null, model: string | null | undefined = binding?.model_id) {
+  return [binding && runtimeNames[binding.runtime], model, binding?.effort && "Effort " + binding.effort]
+    .filter(Boolean).join(" · ");
+}
+
+// 저장된 다음 배정에서만 기본 강도를 표시한다. 과거 실행에 기록이 없으면 추정하지 않는다.
+export function nextModelText(t: LabelTranslate, binding?: OfficeBinding | null, previousProvider?: string) {
+  if (!binding) return t("missions.office.modelUnknown");
+  const provider = previousProvider && previousProvider !== binding.provider_id ? binding.provider_id : null;
+  return [modelText(binding), !binding.effort && "Effort " + t("missions.settings.effortDefault"), provider]
+    .filter(Boolean).join(" · ");
+}
+
+// An earlier attempt keeps its own runtime, model and effort even after reassignment.
+export function runModelText(run: Run) {
+  return modelText(run.binding_snapshot, run.observed_model?.trim() || run.requested_model?.trim() || undefined);
+}
+
+type NamedBinding = OfficeBinding & { label: string };
+
+/** Keep named connections distinct without repeating an auto-generated CLI or model. */
+export function bindingLabel(binding: NamedBinding) {
+  const label = binding.label.trim();
+  const runtime = runtimeNames[binding.runtime];
+  const parts = label.split(" · ");
+  return [parts[0] === runtime ? "" : runtime, label, parts.at(-1) === binding.model_id ? "" : binding.model_id,
+    binding.effort && "Effort " + binding.effort]
+    .filter(Boolean).join(" · ");
+}
+
+// Keep the same suffix across role, backup and transfer lists. Only compare the
+// displayed names, never use credentials, paths or endpoints to tell them apart.
+export function distinctBindingNames(bindings: readonly NamedBinding[]) {
+  const ids = missionTitleIds(bindings.map(binding => ({ id: binding.id, title: bindingLabel(binding) })), "");
+  return (binding: NamedBinding, label = bindingLabel(binding)) => {
+    const suffix = ids.get(binding.id);
+    return suffix ? label + " · " + suffix : label;
+  };
+}
 
 export function repeatedMissionTitles(missions: readonly Pick<Mission, "title">[], fallback: string) {
   const seen = new Set<string>();
@@ -81,13 +155,17 @@ export function runCliNames(runs: readonly Run[], liveCount: number): string {
 export interface TaskStatusDisplay {
   /** 할 일 또는 실행 상태의 i18n 키. */
   labelKey: `missions.taskStatus.${Exclude<TaskState, "awaiting_input" | "awaiting_review"> | "awaitingInput" | "awaitingReview" | "starting"}`
-    | "missions.runState.stopping" | "missions.blocked.awaitingDependency";
+    | "missions.runState.stopping" | "missions.blocked.awaitingDependency" | "missions.requiredRepair.assigned"
+    | "missions.requiredRepair.applyPending"
+    | NonNullable<ReturnType<typeof automaticWaitKey>>;
   /** 색 외 수단용 글리프(아이콘 역할). */
   glyph: string;
 }
 
 /** Task 상태 → 표시(05 §5 표). running은 Run 상태와 조합해 별도 키를 쓴다. */
 export function taskStatusDisplay(task: TaskState | Task, liveRunState: RunState | null, approvalPending = false): TaskStatusDisplay {
+  const automatic = typeof task !== "string" && automaticWaitKey(task);
+  if (automatic) return { labelKey: automatic, glyph: "◷" };
   if (typeof task !== "string" && waitsForDependency(task)) {
     return { labelKey: "missions.blocked.awaitingDependency", glyph: "◷" };
   }
@@ -141,7 +219,7 @@ export function taskMatchesFilter(state: TaskState, filter: TeamFilter): boolean
     case "waiting":
       return state === "planned" || state === "ready" || state === "blocked" || state === "awaiting_review";
     case "done":
-      return state === "succeeded" || state === "failed" || state === "cancelled" || state === "superseded";
+      return state === "succeeded";
   }
 }
 
@@ -268,6 +346,15 @@ export function instructionDeliveryKey(mission: Mission, run: Run | null | undef
   return waiting || steer === false ? "missions.talk.next" : "missions.talk.delivery";
 }
 
+// Only describe confirmed delivery modes. A missing capability or a pending
+// dispatch is not evidence that this run can accept an instruction now.
+export function instructionTimingKey(mission: Mission, run: Run | null) {
+  if (run?.state !== "running") return;
+  const timing = instructionDeliveryKey(mission, run);
+  if (timing === "missions.talk.now") return "missions.talk.liveInput";
+  if (timing === "missions.talk.next") return "missions.talk.queuedInput";
+}
+
 /** 역할 → 사람 문구. null(자동 단계)은 "자동". */
 export function roleLabel(t: LabelTranslate, role: Role | string | null | undefined): string {
   if (role === null || role === undefined) return t("missions.role.automatic");
@@ -292,6 +379,12 @@ const RUN_STATE_KEYS = {
 export function runStateLabel(t: LabelTranslate, state: RunState | string): string {
   const key = (RUN_STATE_KEYS as Record<string, string>)[state];
   return key ? t(key) : t("missions.runState.unknown");
+}
+
+export function attemptInternalLabel(t: LabelTranslate, run: Run): string {
+  const reason = t("missions.detail.attemptInternal");
+  return run.dispatch_state === "unsent" && run.binding_snapshot
+    ? reason + " · " + t("missions.notice.cliNotSent") : reason;
 }
 
 const SEVERITY_KEYS: Record<FindingSeverity, string> = {
@@ -325,6 +418,7 @@ const BLOCKED_KEYS: Record<string, string> = {
   "provider_blocked:implementation_dead_end": "missions.blocked.technical",
   binding_missing: "missions.blocked.bindingMissing",
   binding_unavailable: "missions.blocked.bindingUnavailable",
+  binding_changed: "missions.blocked.bindingChanged",
   // 저장된 연결의 resource_policy가 범위 밖(디스패치) — capability_ 접두사 문장보다 먼저 본다.
   capability_resource_policy: "missions.blocked.resourcePolicy",
   // 실행 실패 code가 그대로 blocked_code로 남는 경우(SCREAMING_SNAKE로 정규화).
@@ -337,7 +431,7 @@ const BLOCKED_KEYS: Record<string, string> = {
 };
 
 /** 데몬이 Rust Debug 형식(`AuthRequired`, `Some(AuthRequired)`)으로 남긴 code를 wire 형식으로. */
-function normalizeDebugCode(code: string): string {
+export function normalizeDebugCode(code: string): string {
   const inner = /^Some\((.+)\)$/.exec(code)?.[1] ?? code;
   if (!/^[A-Z][A-Za-z]+$/.test(inner)) return inner;
   return inner.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase();
@@ -354,6 +448,13 @@ export function blockedReasonLabel(t: LabelTranslate, code: string | null | unde
   const normalizedCode = normalizeDebugCode(code);
   const normalized = Object.hasOwn(BLOCKED_KEYS, normalizedCode) ? BLOCKED_KEYS[normalizedCode] : undefined;
   return normalized ? t(normalized) : t("missions.blocked.unknown");
+}
+
+/** Buttons beside the status already explain how to recover. */
+export function compactBlockedReason(t: LabelTranslate, code: string | null): string {
+  if (code === "binding_changed") return t("missions.team.changed");
+  if (code === "binding_unavailable") return t("missions.team.unavailable");
+  return blockedReasonLabel(t, code);
 }
 
 /** 결정 선택지 id → i18n 키(데몬 slug 전체). */

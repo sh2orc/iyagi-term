@@ -511,6 +511,11 @@ pub struct Task {
     // Daemon-owned link from a Lead repair task to exact failed executions.
     #[serde(default)]
     pub failure_repair_run_ids: Vec<Id>,
+    // Daemon-owned launch guard for a queued retry or explicit assignment.
+    // Old tasks have no guard. Clients never supply or interpret this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub pending_binding_fingerprint: Option<String>,
     // Daemon-owned integration execution mode; never supplied by a planner.
     #[serde(default)]
     pub integration: Option<IntegrationTask>,

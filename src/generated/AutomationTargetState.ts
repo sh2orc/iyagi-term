@@ -15,6 +15,8 @@ import type { SessionId } from "./SessionId";
  *   `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
  *   `cli-draft`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
  *   `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
+ *   `ai-body-not-listed`만은 예외로, 응답이 한 프레임에 들지 않아 본문·초안을 응답 사본에서
+ *   뺀 대상에 실리는 표시 전용 값이다 — 데몬이 들고 있는 대상의 사유는 바뀌지 않는다.
  * - `detail` — 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
  * - `draft_stale` — 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
  * - `pending_text` — 승인을 기다리는 AI 입력. 기록이 밀려나도 목록에서 그대로 검토할 수 있다.

@@ -95,6 +95,36 @@ WKWebView(Tauri)에서 한글·색이 많은 TUI 출력(Claude Code 등)을 오�
 `resize`), 그리고 쓰이지 않게 된 import를 지웠다. 링크 레이어는 글리프를 그리지 않으므로 렌더링 결과는
 같다. 업스트림을 올릴 때 이 수정이 들어갔는지 따로 확인해야 한다.
 
+**다시 붙인 pane 하나만 새로 그리는 `refreshGpuState()`를 더했다.**
+
+`clearTextureAtlas()`는 아틀라스를 함께 쓰는 모든 터미널의 글리프를 지워, 보이는 다른 pane까지 다음 프레임에
+모델을 다시 만들고 글리프를 다시 굽게 한다(#6055). 숨겼다 다시 붙인 pane(탭 복귀·분할)은 자기 모델과 아틀라스
+페이지 텍스처만 새로 하면 되므로, 앱은 그때 이 메서드를 쓴다. 잠자기 복귀처럼 공유 아틀라스 자체를 다시 구워야
+하는 복구는 그대로 `clearTextureAtlas()`다(`src/features/terminal/registry.ts`의 `refreshRenderer`).
+
+**숨긴 pane의 커서 깜박임을 멈춘다.** 앱은 탭을 숨길 때 pane의 DOM만 떼고 렌더러는 남긴다. WebKit은 초점이 있던
+터미널을 떼어도 blur를 보내지 않아(Chromium은 보낸다), 깜박임 타이머가 600ms마다 아무도 보지 않는 프레임을
+계속 예약했다. 깜박일 때 화면 요소가 문서에 없으면 멈추고, 다음 focus가 다시 시작한다.
+
+**렌더러를 버릴 때 커서 깜박임 타이머도 멈춘다.** 깜박임 관리자를 담는 `_cursorBlinkStateManager`만
+`_register`로 등록되지 않아(업스트림 0.19.0도 같다), `dispose()`한 렌더러의 600ms 타이머와 프레임 예약이 남았다.
+보이는 채 초점이 있던 pane의 렌더러를 버리면(컨텍스트 상실, WebGL 끄기) 그 타이머가 버린 렌더러와 터미널을 붙든
+채 계속 돌았다. 등록해 두어 해제 때 함께 지운다(`tests/webglCursorBlink.test.ts`).
+
+**풀에 넣지 않는 컨텍스트의 캔버스도 줄인다.** 위 4·7번의 `ContextPool`은 풀에 넣는 컨텍스트만 1×1로 줄였다.
+잃은 컨텍스트, 프레임이 계속 실패해 포기한 렌더러의 컨텍스트, 풀(12개)이 찬 뒤의 컨텍스트는 터미널 크기의
+그리기 버퍼를 쥔 채 GC를 기다렸다. `returnContext()`가 풀에 넣을지 정하기 전에 먼저 줄이고, 포기한 렌더러는
+`reusable` 인자를 `false`로 넘긴다(`tests/webglContextRelease.test.ts`).
+
+**만들다 실패한 렌더러가 가져간 것을 돌려준다.** 시작 도중 컨텍스트를 잃으면 `gl.createProgram()`·`createBuffer()`
+등이 null을 돌려 생성자가 던진다. 애드온은 렌더러를 받지 못해 아무도 `dispose()`하지 않았고, WebGL 캔버스와 링크
+레이어 캔버스가 터미널 화면 요소에 남은 채 테마·옵션·창·링크 이벤트 구독과 `ResizeObserver`가 렌더러를 붙들었다.
+앱이 다시 만들 때마다(`src/features/terminal/registry.ts`, 2·8·30초 뒤) 한 벌씩 더 쌓였다. 생성자 본문을 `try`로
+감싸, 던지면 등록한 것을 해제하고 해제 때와 같은 `release`로 캔버스를 뗀 뒤, 그 컨텍스트는 풀에 넣지 않고 줄여서
+다시 던진다(`tests/webglContextRelease.test.ts`). `createProgram()`도 링크 성공·실패나 셰이더 컴파일 예외와
+관계없이 붙인 셰이더를 떼어 지우고, 성공하지 못하면 프로그램도 지운다 — 풀에서 다시 쓰는 컨텍스트에 렌더러마다
+셰이더가 쌓이지 않게(`tests/rectangleRenderer.test.ts`).
+
 **분수 DPR(Windows 125%/150% 배율)에서 글자가 옅게 번져 보이던 두 군데.**
 
 정수 DPR 화면(macOS 망망 2, 배율 100%)에서는 아래 두 경로가 처음부터 무해해 증상이 없었다 — Windows에서만

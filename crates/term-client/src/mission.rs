@@ -227,6 +227,7 @@ impl crate::client::Client {
             })?,
             option_id,
             answer_ref: None,
+            expected_binding_revision: None,
         })
         .expect("mission decision params serialize");
         self.call("mdec", methods::MISSION_DECISION_ANSWER, params)
@@ -530,6 +531,7 @@ impl crate::client::Client {
                     .expect("revision fits the contract range"),
                 policy,
                 repository_change: None,
+                unstarted_assignments: None,
                 role_bindings,
             })
             .expect("mission policy params serialize");
@@ -568,6 +570,7 @@ impl crate::client::Client {
             task_id: task,
             action,
             binding_id: binding,
+            expected_binding_revision: None,
         })
         .expect("task control params serialize");
         self.call("mtsk", methods::MISSION_TASK_CONTROL, params)

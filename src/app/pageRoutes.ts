@@ -1,14 +1,14 @@
 import { createElement, lazy, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type PropsWithRef } from "react";
 import { t, useI18n } from "../i18n";
 import { isTauri } from "../features/bridge/ipc";
-import { hasUnsavedDraftInput } from "../features/missions/createDraft";
+import { hasUnsavedDraftInput, missionDraftKey } from "../features/missions/createDraft";
 import { useWorkbenchStore } from "../store/workbenchStore";
 
 export function confirmPageNavigation(): boolean {
   const request = useWorkbenchStore.getState().missionCreate;
   if (!request || isTauri()) return true;
   const path = request.repositoryPath?.trim() ? request.repositoryPath : "";
-  const key = JSON.stringify([path, request.goal ?? null, request.followUpOf?.trim() || null, request.sameGoalOf ?? null]);
+  const key = missionDraftKey(path, request.goal, request.followUpOf, request.sameGoalOf);
   return !hasUnsavedDraftInput(key) || window.confirm(t("missions.create.leaveWarning"));
 }
 

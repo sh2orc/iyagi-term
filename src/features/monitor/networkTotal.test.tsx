@@ -160,6 +160,11 @@ it("the status strip shows the host's network rate, not the first listed interfa
   expect(netSegment(host([link("en0", 0, 0), link("lo0", 9, 9, true)]))).toBe("NET ↓ 0 B/s ↑ 0 B/s");
 });
 
+it("상태 표시줄도 1 B/s 미만인 실제 전송량을 0으로 접지 않는다", () => {
+  // 그래프 drawer(formatBytesPerSec)와 같은 값은 같은 글자로 보인다 — 0.4 B/s는 "0 B/s"가 아니다.
+  expect(netSegment(host([link("en0", 0.4, 0)]))).toBe("NET ↓ &lt;1 B/s ↑ 0 B/s · en0");
+});
+
 it("the graph records the host's network rate and restarts it only when the physical set changes", () => {
   const graph = new GraphCollector();
   graph.push(host(macInterfaces()));

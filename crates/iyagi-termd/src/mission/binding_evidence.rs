@@ -316,6 +316,31 @@ impl MissionService {
         Self::missing_binding_capability(binding, kind)
     }
 
+    // Only holds raised by model admission can be lifted by a new assignment.
+    // Dependency, provider-limit and approval waits have their own owners.
+    pub(super) fn blocked_by_binding(task: &Task) -> bool {
+        task.state == TaskState::Blocked
+            && task.active_run_id.is_none()
+            && task.blocked_code.as_deref().is_some_and(|code| {
+                matches!(code, "binding_missing" | "binding_unavailable" | "binding_changed")
+                    || code.starts_with("capability_")
+            })
+    }
+
+    pub(super) fn require_assignment_support(
+        &self,
+        binding: &Binding,
+        kind: TaskKind,
+    ) -> Result<(), MissionRpcError> {
+        if let Err(reason) = binding.resource_policy.validate() {
+            return Err(Self::with_reason(
+                MissionRpcError::new(MissionErrorCode::InvalidArgument, reason),
+                "resource_policy",
+            ));
+        }
+        self.require_binding_capability(binding, kind)
+    }
+
     pub(super) fn require_binding_capability(
         &self,
         binding: &Binding,

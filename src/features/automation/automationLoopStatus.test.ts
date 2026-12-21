@@ -49,7 +49,7 @@ const NOT_EXPOSED = [
   "HTTP 503 Service Unavailable",
   "could not connect to api.example.com: Connection refused (os error 61)",
 ] as const;
-const EMPTY = { failures: 0, retryAtMs: null, cause: "unknown", budgetRemaining: null, budgetLimit: null };
+const EMPTY = { failures: 0, dropped: 0, retryAtMs: null, cause: "unknown", detail: null, budgetRemaining: null, budgetLimit: null };
 
 function target(over: Partial<AutomationTargetState> = {}): AutomationTargetState {
   return { session_id: "s1", phase: "watching", fires: 0, ...over };
@@ -184,7 +184,9 @@ describe("automationLoopStatus", () => {
       [rule({ targets: [target({ reason_code: "ai-error", detail: "no usable provider response", next_fire_at_ms: NOW + 60_000 })] })],
       NOW,
     );
-    expect(status).toEqual({ ...EMPTY, failures: 1, retryAtMs: NOW + 60_000, cause: "no-response" });
+    expect(status).toEqual({
+      ...EMPTY, failures: 1, retryAtMs: NOW + 60_000, cause: "no-response", detail: "no usable provider response",
+    });
   });
 
   it("작성 중인 대상의 이전 실패와 끝난 대상은 세지 않는다", () => {
@@ -222,7 +224,7 @@ describe("automationLoopStatus", () => {
       target({ detail: "policy refused" }),
       target({ session_id: "s2", detail: "provider circuit open" }),
     ] })], NOW);
-    expect(status).toMatchObject({ failures: 2, cause: "circuit-open" });
+    expect(status).toMatchObject({ failures: 2, cause: "circuit-open", detail: "provider circuit open" });
   });
 
   it("실행 중인 AI 작성 규칙 가운데 남은 호출이 가장 적은 예산을 싣는다", () => {
@@ -233,5 +235,18 @@ describe("automationLoopStatus", () => {
       rule({ rule_id: "r4", spec: { ...rule().spec, writer: null }, call_budget: { remaining: 0, limit: 64 } }),
     ], NOW);
     expect(status).toMatchObject({ budgetRemaining: 5, budgetLimit: 64 });
+  });
+
+  it("버린 답 뒤의 대기는 실패가 아니어도 세고 다시 묻는 시각을 싣는다", () => {
+    const dropped = (over: Partial<AutomationTargetState> = {}) =>
+      target({ reason_code: "reply-dropped", next_fire_at_ms: NOW + 30_000, ...over });
+    expect(automationLoopStatus([rule({ targets: [dropped()] })], NOW))
+      .toEqual({ ...EMPTY, dropped: 1, retryAtMs: NOW + 30_000 });
+    // backoff가 늘어 새 시각이 오면 그 시각을 싣는다.
+    expect(automationLoopStatus([rule({ targets: [dropped({ next_fire_at_ms: NOW + 60_000 })] })], NOW).retryAtMs)
+      .toBe(NOW + 60_000);
+    // 다시 묻는 중이거나 멈춘 규칙은 기다리는 것이 아니다.
+    expect(automationLoopStatus([rule({ targets: [dropped({ in_flight: true })] })], NOW)).toEqual(EMPTY);
+    expect(automationLoopStatus([rule({ status: "paused", targets: [dropped()] })], NOW)).toEqual(EMPTY);
   });
 });

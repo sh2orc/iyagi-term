@@ -17,6 +17,7 @@ import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { queueWaitText } from "./statusStrings";
 import {
   displayMetric,
+  formatBytesPerSec,
   formatCoreNumber,
   formatGiB,
   metricNumber,
@@ -208,8 +209,10 @@ function buildSegments(host: HostSample, t: TFunc, journalMount: string | null, 
 
   const net = networkTotal(host.interfaces);
   const absent = absentMetric<number>(t("monitor.strip.noNetInterface"));
-  const netRx = displayMetric(net ? net.rx : absent, (v) => formatRate(v));
-  const netTx = displayMetric(net ? net.tx : absent, (v) => formatRate(v));
+  // 전송률은 그래프 drawer와 같은 규칙(formatBytesPerSec)으로 읽는다 — 1 B/s 미만의
+  // 실제 값이 "0 B/s"로 접히면 트래픽이 있는 인터페이스 이름만 남고 전송량은 0으로 보인다.
+  const netRx = displayMetric(net ? net.rx : absent, (v) => formatBytesPerSec(v));
+  const netTx = displayMetric(net ? net.tx : absent, (v) => formatBytesPerSec(v));
 
   const disk = journalDisk(host.disks, journalMount);
   const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
@@ -289,8 +292,4 @@ function unavailable(reason: string): { text: string; unavailableReason: string 
 
 function absentMetric<T>(reason: string): Metric<T> {
   return { value: null, source: "monitor", quality: "unavailable", reason };
-}
-
-function formatRate(bytesPerSec: number): string {
-  return `${formatGiB(bytesPerSec)}/s`;
 }

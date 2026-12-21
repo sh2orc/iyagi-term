@@ -12,6 +12,7 @@ import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import type { AutomationTrigger } from "../../generated/AutomationTrigger";
 import { RpcClientError } from "../daemon/client";
+import { wireBytes } from "./fieldReport";
 import { formatDuration, utf8ByteLength, type TFunc } from "../schedule/scheduleText";
 
 /** term-contracts `automation::limits`의 거울. */
@@ -34,6 +35,9 @@ export const AUTOMATION_LIMITS = {
   MAX_LIVE_RULES: 32,
   MAX_AGENTS: 8,
   GOAL_MAX_BYTES: 4_000,
+  /** 검토 경로로 보낼 수 있는 본문 상한 — 목록·검토 응답 한 프레임에 실려야 한다.
+   *  단위는 JSON으로 인코딩한 바이트(`"`·`\`·`\n`은 2바이트). */
+  REVIEW_TEXT_MAX_BYTES: 32 * 1024,
   AI_URL_MAX_BYTES: 512,
   AI_LABEL_MAX_BYTES: 120,
   AI_MODEL_MAX_BYTES: 200,
@@ -93,6 +97,16 @@ export function automationTextIssue(
   text: string, bytes = utf8ByteLength(text), limit: number = AUTOMATION_LIMITS.TEXT_MAX_BYTES,
 ): "tooLong" | "hasNul" | null {
   if (bytes > limit) return "tooLong";
+  return text.includes("\0") ? "hasNul" : null;
+}
+
+/**
+ * 검토 본문의 전송 크기 문제 — 데몬 `fields::check`와 같은 단위(JSON 인코딩 바이트, 32KiB)다.
+ * 규칙 텍스트 상한(4,000바이트)을 그대로 쓰면 데몬이 정상 저장한 4,001~32KiB 검토 본문에서
+ * 저장 응답을 통째로 버린다.
+ */
+export function reviewTextIssue(text: string): "tooLong" | "hasNul" | null {
+  if (wireBytes(text) > AUTOMATION_LIMITS.REVIEW_TEXT_MAX_BYTES) return "tooLong";
   return text.includes("\0") ? "hasNul" : null;
 }
 
@@ -377,6 +391,11 @@ export function contextFailureText(reason: string | null | undefined, t: TFunc):
 export function automationReasonText(reason: string | null | undefined, t: TFunc): string | null {
   if (reason == null || reason === "") return null;
   switch (reason) {
+    // 대상 행이 따로 그리는 상태(취소·검토용 초안 작성)도 입력 권한이 바뀐 행에는 사유 문구로 함께 보인다.
+    case "ai-cancelled":
+      return t("automation.target.cancelled");
+    case "ai-review-writing":
+      return t("automation.target.reviewWriting");
     case "ai-request-superseded":
       return t("automation.error.rejected.automation_request_superseded");
     case "delivery-unconfirmed":
@@ -391,6 +410,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "handoff-quota":
     case "cli-quota":
     case "retry-wait":
+    case "reply-dropped":
     case "steps-done":
     case "no-progress":
     case "end-time":
@@ -434,6 +454,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-auth":
     case "ai-rejected":
     case "ai-max-tokens":
+    case "ai-reply-too-long":
+    case "ai-body-not-listed":
     case "ai-reconnected":
     case "ai-approval":
     case "rollout-started":
@@ -441,6 +463,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "rollout-promoted":
     case "rollout-reverted":
     case "version-published":
+    case "full-access-approve":
+    case "priority-changed":
     case "ai-sensitive":
     case "ai-policy-blocked":
     case "auto-authorized":
@@ -458,6 +482,11 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "rejected":
     case "undone":
     case "released":
+    case "ai-draft-applying":
+    case "ai-draft-applied":
+    case "ai-draft-undo-sent":
+    case "ai-draft-discarded":
+    case "ai-draft-unknown":
     case "initializing":
       return t(`automation.reason.${reason}`);
     default:
@@ -501,7 +530,11 @@ export function targetNeedsAttention(target: AutomationTargetState): boolean {
   return aiConnectionPauseReason(target) !== null
     || (target.phase === "held" && holdNeedsAttention(target.reason_code))
     || (target.phase === "paused" && (target.reason_code === "cli-draft" || target.reason_code === "ai-approval"
-      || target.reason_code === "ai-budget" || target.review_status === "partial"));
+      || target.reason_code === "ai-budget" || target.reason_code === "ai-reply-too-long"
+      || target.reason_code === "ai-body-not-listed"
+      // 민감·정책 차단으로 멈춘 대상은 다시 시도해도 같은 결과다 — 사람이 규칙을 고쳐야 한다.
+      || target.reason_code === "ai-sensitive" || target.reason_code === "ai-policy-blocked"
+      || target.review_status === "partial"));
 }
 
 /**

@@ -304,4 +304,61 @@ it("AI 실패가 있으면 설명에 원인을 우리말로 싣는다 — 모르
   act(() => useAutomationStore.setState({ rules: [mixed] }));
   expect(description()).toContain("AI 오류 2건");
   expect(description()).toContain("AI 공급자 오류가 거듭돼 잠시 쉬고 있습니다");
+
+  // AI가 사용자를 기다리자고 한 이유는 사용자가 할 일이라 pane 배지처럼 상단 바에도 싣는다.
+  act(() => useAutomationStore.setState({ rules: [failed("the AI asked to wait for the user (approve the DB migration) — asking again later")] }));
+  expect(description()).toContain("AI가 사용자 응답을 기다리자고 답했습니다 (approve the DB migration)");
+  expect(open.title).toContain("approve the DB migration");
+});
+
+it("FULL ACCESS가 답을 버리고 기다리면 상단에 알리고 늘어난 재시도 시각으로 갱신한다", () => {
+  const first = Date.now() + 30_000;
+  const second = first + 60_000;
+  const waiting = (at: number, over: Partial<AutomationRule["targets"][number]> = {}): AutomationRule => ({
+    ...rule(),
+    spec: { ...rule().spec, writer: { goal: "g" } },
+    targets: [{ session_id: "s1", phase: "watching", fires: 0, reason_code: "reply-dropped", next_fire_at_ms: at, ...over }],
+  });
+  const open = render([waiting(first)]);
+  const description = () => document.getElementById(open.getAttribute("aria-describedby")!)?.textContent ?? "";
+  const badge = () => host!.querySelector(".automation-global-badge")?.textContent ?? "";
+  const retry = (at: number) => `약 ${new Date(at).toLocaleTimeString("ko")}에 다시 시도`;
+  expect(description()).toContain("버린 AI 답 1건 — 다시 묻기 전 대기");
+  expect(description()).toContain(retry(first));
+  expect(description()).not.toContain("AI 오류");
+  expect(badge()).toContain("답 버림 1");
+  // 또 버려 backoff가 늘면 새 시각으로 바뀐다.
+  act(() => useAutomationStore.setState({ rules: [waiting(second)] }));
+  expect(description()).toContain(retry(second));
+  expect(open.title).not.toContain(retry(first));
+  // 다시 묻기 시작하면 대기 안내를 거둔다.
+  act(() => useAutomationStore.setState({ rules: [waiting(second, { in_flight: true })] }));
+  expect(description()).not.toContain("버린 AI 답");
+  expect(description()).not.toContain("다시 시도");
+  expect(badge()).not.toContain("답 버림");
+});
+
+it("상태가 그대로여도 재시도까지 남은 시간이 매초 줄고, 시각이 지나면 안내와 타이머를 거둔다", () => {
+  vi.useFakeTimers({ now: new Date("2026-12-21T03:00:00Z") });
+  try {
+    const open = render([{
+      ...rule(),
+      spec: { ...rule().spec, writer: { goal: "g" } },
+      targets: [{ session_id: "s1", phase: "watching", fires: 0, reason_code: "reply-dropped", next_fire_at_ms: Date.now() + 3_000 }],
+    }]);
+    const description = () => document.getElementById(open.getAttribute("aria-describedby")!)?.textContent ?? "";
+    const badge = () => host!.querySelector(".automation-global-badge")?.textContent ?? "";
+    expect(description()).toContain("(3초 남음)");
+    expect(open.title).toContain("(3초 남음)");
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(description()).toContain("(2초 남음)");
+    expect(open.title).toContain("(2초 남음)");
+    // 알림 영역인 배지 글자에는 매초 바뀌는 시간을 넣지 않는다.
+    expect(badge()).not.toContain("남음");
+    act(() => { vi.advanceTimersByTime(2_000); });
+    expect(description()).not.toContain("다시 시도");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

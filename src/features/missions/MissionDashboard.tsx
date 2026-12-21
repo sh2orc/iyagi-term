@@ -4,16 +4,18 @@ import { useI18n } from "../../i18n";
 import { missionTitleIds, phaseLabelKey, primaryCliNames, repeatedMissionTitles, roleLabel } from "./labels";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { fleetCrew, fleetShell } from "./fleetShell";
-import { FleetMissionStatus, InspectorExecutionCounts, type FleetInspectorPosition, type FleetInspectorReader } from "./MissionFleet";
+import { InspectorExecutionCounts, type FleetInspectorPosition, type FleetInspectorReader } from "./MissionFleet";
 import FleetSpaces, { type SpacesDraft, type SpacesPosition, type SpacesReader } from "./FleetSpaces";
 import { MissionMap, missionMapLayout, type MissionMapView } from "./MissionMap";
 import { useMapSelection } from "./useMapSelection";
 import { GroupSelection, type GroupBoardDraft, type GroupSelectionDraft } from "./MissionGroups";
 import { FleetBatchButton } from "./FleetBatchButton";
+import { FleetOutputToggle } from "./FleetOutputToggle";
 import { FleetTargetPreview } from "./FleetTargetPreview";
 import type { MissionGroup } from "./groupStorage";
 import { fleetAttention, isFinishedMissionState } from "./missionStatus";
 import { useMissionUiStore } from "./uiStore";
+import type { ModelChoiceTarget } from "./orchestrationLanes";
 import { FleetProgressContext, useFleetProgressSource, useFleetWindow } from "./useFleetProgress";
 import { FleetMeter, navigateProgress, progressKeys, ProgressNotice, subscribeFleetMinute, useFleetStatus } from "./FleetProgress";
 import { formatElapsedTime } from "./viewUtils";
@@ -39,6 +41,8 @@ interface Props {
   onCreate?: (group?: string, repository?: string) => void;
   onOpen: (mission: Mission) => void;
   onDecision?: (mission: Mission, decisionId: string) => void;
+  onRepair?: (mission: Mission, taskId: string) => void;
+  onModelChoice?: (mission: Mission, target: ModelChoiceTarget) => void;
   onOffice: (mission: Mission) => void;
   selected: Mission | null;
   pendingInspectionId?: string | null;
@@ -271,13 +275,13 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
   // 방향키 이동과 선택 변경은 버튼 상태만 바꾼다. 작업 정보와 진행률은 표시 데이터가 바뀔 때 갱신한다.
   const crewPrefix = useId() + "-crew-";
   const cards = useMemo(() => visible.map(m => {
-    const { attention, state, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
+    const { attention, state, awaitingOnly, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
     const title = m.title || fallbackTitle;
     const titleId = titleIds.get(m.id);
     const showFullId = titleId === m.id && m.id.length > 6;
     const group = groupNames.get(m.id);
     const pinned = pins.has(m.id);
-    const phase = !isFinishedMissionState(m.state) && m.state !== "draft" && attention !== "acceptance"
+    const phase = !awaitingOnly && !isFinishedMissionState(m.state) && m.state !== "draft" && attention !== "acceptance"
       ? t(phaseLabelKey(m.phase)) : "";
     const roles = m.role_bindings.length ? t("missions.fleet.roleAssignments", {
       roles: m.role_bindings.map(binding => roleLabel(t, binding.role)).join(" / "),
@@ -532,19 +536,8 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
   </>;
 });
 
-export function FleetOutputToggle() {
-  const { t } = useI18n();
-  const show = useMissionUiStore(state => state.showFleetOutput);
-  return <label title={t("missions.fleet.liveOutputHint")}>
-    <input type="checkbox" checked={show} data-testid="fleet-output-toggle"
-      aria-description={t("missions.fleet.liveOutputHint")}
-      onChange={event => useMissionUiStore.setState({ showFleetOutput: event.currentTarget.checked })} />
-    {t("missions.fleet.liveOutput")}
-  </label>;
-}
-
 export const MissionDashboard = memo(function MissionDashboard({
-  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onOffice, onCreate, filtered, refreshKey, groups, groupNames,
+  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onRepair, onModelChoice, onOffice, onCreate, filtered, refreshKey, groups, groupNames,
   pins, onPinsChange, targetsCurrent, disabled, getControlTargets, onControl, onControlChanged, view, onViewChange, detailId, inspectorOnly, saveViewDraft, cancelCardStep,
   onSelectionModeChange, initialDraft, readDashboard, pendingInspectionId,
 }: Props) {
@@ -747,11 +740,23 @@ export const MissionDashboard = memo(function MissionDashboard({
         <small id={detailId + "-board"}>{t("missions.fleet.boardHint")}</small>
         <small id={detailId + "-office"}>{t("missions.fleet.officeHint")}</small>
       </div>
-      <FleetMissionStatus mission={selected} />
       <span>{t("missions.fleet.duration")} · {formatElapsedTime(selected.active_time_ms)}</span>
       <div className="mission-fleet-toolbar"><FleetOutputToggle /></div>
       <InspectorExecutionCounts key={selected.id} mission={selected} refreshKey={refreshKey}
         initialPosition={resume} readPosition={readInspector}
+        canReview={() => {
+          if (targetsCurrent([selected])) return true;
+          setDestinationChanged(true);
+          return false;
+        }}
+        onModelChoice={onModelChoice && (target => {
+          if (targetsCurrent([selected]) && target.mission_id === selected.id) onModelChoice(selected, target);
+          else setDestinationChanged(true);
+        })}
+        onRepair={onRepair && (taskId => {
+          if (targetsCurrent([selected])) onRepair(selected, taskId);
+          else setDestinationChanged(true);
+        })}
         onDecision={onDecision && (id => {
           if (targetsCurrent([selected])) onDecision(selected, id);
           else setDestinationChanged(true);

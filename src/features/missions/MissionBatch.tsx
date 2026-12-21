@@ -2,7 +2,7 @@ import { useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
-import { missionError, MissionErrorNotice } from "./errors";
+import { missionError, MissionErrorNotice, missionFailureSummary } from "./errors";
 import { FleetBatchButton } from "./FleetBatchButton";
 import { missionStateLabelKey, phaseLabelKey, primaryCliNames } from "./labels";
 import {
@@ -516,7 +516,7 @@ export function MissionBatch({ drafts, filteredMissions, incompleteResultsId, li
             {warningId && current.state !== "draft" && <> · {t("missions.batch.restore.lastState", {
               state: t(missionStateLabelKey(current.state)) + phase,
             })}</>}
-            {execution === "failed" && current.failure_code && <strong> · {missionError(t, { code: current.failure_code }).message}</strong>}
+            {execution === "failed" && current.failure_code && <strong> · {missionFailureSummary(t, current.failure_code).message}</strong>}
             {attention === "decision" && <strong> · {t("missions.team.decisionCount", { count: current.open_decision_count })}</strong>}
           </span>
           {queued && <>

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref, type RefObject } from "react";
-import { flushSync } from "react-dom";
+// 프로덕션은 작업 화면 문구를 늦게 읽는다. 미션 목록·관제는 작업 화면을 열기 전에도 그 문구를 쓴다.
+import "./resultI18n";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type Ref, type RefObject } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import type { Mission } from "../../generated/Mission";
 import type { Message } from "../../generated/Message";
@@ -13,44 +15,52 @@ import { authRecoveryHint } from "./authRecovery";
 import { activityPreview, appendPreviewTail } from "./activityDisplay";
 import { readArtifactText } from "./bodyCache";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
-import { missionError } from "./errors";
-import { RequestPreview } from "./ChatRequests";
+import { missionFailureSummary } from "./errors";
+import { RequestModels, RequestPreview } from "./ChatRequests";
+import { moreRequestsLabel, useReplyDrafts } from "./decisionAnswers";
 import { summarizeUsage } from "./costs";
-import { FleetAgentChat, FleetChatButton, FleetChatReturn, FleetNotePreview, type FleetRecipient } from "./FleetAgentChat";
+import { FleetAgentChat, FleetChatButton, FleetChatReturn, FleetNotePreview, ResumeAgentChat, type FleetRecipient } from "./FleetAgentChat";
+import { FleetDecisionReview, reviewableRequest } from "./FleetDecisionReview";
+import { replyIssues, savedReplyLabel } from "./ReplyIssues";
 import { liveRecipient } from "./messageSubmission";
 import { fleetShell } from "./fleetShell";
 import {
-  fleetChatPosition, fleetInboxes, instructionReceipt, newerNote, pendingNotes, rememberNote,
+  deliveryReviewLabel, fleetChatPosition, fleetInboxes, instructionReceipt, newerNote, pendingNotes, rememberNote,
   type FleetChatPosition, type NoteCursor, type NoteStamp, type NoteVisit,
 } from "./fleetInbox";
-import { missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, roleLabel, runCliNames, runStateLabel, runtimeNames } from "./labels";
+import { compactBlockedReason, deliveryLabelKey, instructionTimingKey, missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, roleLabel, runCliNames, runStateLabel, runtimeNames, taskStatusDisplay } from "./labels";
+import { assignmentKey, officeExecution } from "./officeAssignment";
+import { repairLinks } from "./useRepairLinks";
 import { missionReadGuard, syncRetryDelayMs, useMissionConnectionStore } from "./missionConnection";
 import { fleetAttention, isFinishedMissionState, missionListGroup, repositoryName } from "./missionStatus";
-import { laneFor, lanes, waitsForDependency } from "./orchestrationLanes";
-import { AutomaticWaitSummary } from "./RateLimitNotice";
-import { isCurrentRequest, isReturnedQuestion, LIVE_RUN_STATES, matchesTaskInput, requestOrder,
-  selectPriorAuthFailure, selectPrimaryRun, taskDecisions } from "./selectors";
-import { usePendingBindings } from "./usePendingBinding";
+import { canOpenModelChoice, earlierWait, laneFor, lanes, modelChoiceTarget, needsModelChoice, sameModelHold, waitsForDependency, type ModelChoiceTarget } from "./orchestrationLanes";
+import { AutomaticWaitSummary, automaticWaitText } from "./RateLimitNotice";
+import { displayRun, hasRepeatedInternalFailure, isCurrentRequest, isReconciledDecision, isReturnedQuestion, LIVE_RUN_STATES, matchesTaskInput, requestOrder,
+  planningSetupFailureKey, selectPriorAuthFailure, selectPrimaryRun, selectRepairOwners, taskDecisions } from "./selectors";
+import { useBindingCatalog } from "./usePendingBinding";
 import { collectSnapshotPages, upsertMissionSummaries, useMissionStore } from "./store";
 import { formatClock } from "./viewUtils";
 
 export const FLEET_PAGE_SIZE = 6;
 
-function summarize(pages: SnapshotPage[], missionId: string, inspector: boolean) {
+function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) {
+  const missionId = mission.id;
   const tasks: Task[] = [];
   const requests: Decision[] = [];
   const messages: Message[] = [];
-  const answers = new Set<string>();
+  const answers = new Map<string, Decision>();
+  const receipts: Message[] = [];
   const activeRuns: Run[] = [];
   const pastRuns: Run[] = [];
   let latest: Run | null = null;
   for (const page of pages) {
     for (const entity of page.entities) {
-      if (inspector && entity.kind === "message" && entity.value.role !== "system" && entity.value.target_task_id) {
-        messages.push(entity.value);
+      if (inspector && entity.kind === "message" && entity.value.target_task_id) {
+        if (entity.value.role !== "system") messages.push(entity.value);
+        else if (entity.value.delivery === "unknown" || entity.value.delivery === "rejected") receipts.push(entity.value);
       }
       if (inspector && entity.kind === "decision" && entity.value.mission_id === missionId && entity.value.answer_message_id) {
-        answers.add(entity.value.answer_message_id);
+        if (!answers.has(entity.value.answer_message_id)) answers.set(entity.value.answer_message_id, entity.value);
       }
       if (entity.kind === "task" && entity.value.mission_id === missionId) tasks.push(entity.value);
       if (entity.kind === "run") {
@@ -95,49 +105,90 @@ function summarize(pages: SnapshotPage[], missionId: string, inspector: boolean)
   }
   const inboxes = inspector ? fleetInboxes(missionId, messages,
     id => byId.get(id)?.active_run_id, id => answers.has(id)) : null;
-  const pending = taskDecisions(byId, requests);
+  const pending = taskDecisions(byId, currentRequests);
   const counts = { attention: 0, running: 0, waiting: 0, finished: 0 };
-  const runningIds = new Set(activeRuns.filter(run => run.state === "running" && !inputs.has(run.id) &&
-    byId.get(run.task_id)?.state !== "awaiting_input")
-    .map(run => run.task_id));
-  const waitingRuns = new Map(activeRuns.filter(run => run.state === "awaiting_input" && run.mission_id === missionId)
-    .map(run => [run.id, run.task_id]));
+  const runningIds = new Set<string>();
+  const waitingRuns = new Set<string>();
+  const inputTasks = new Set<string>();
+  for (const run of activeRuns) {
+    const task = byId.get(run.task_id);
+    // A partially answered approval can have a running provider. Keep stopping
+    // runs out of both counts and never carry an old approval across retries.
+    if (run.state === "awaiting_input" || (run.state === "running" && task?.active_run_id === run.id &&
+        (inputs.has(run.id) || task.state === "awaiting_input"))) {
+      waitingRuns.add(run.id);
+      inputTasks.add(run.task_id);
+    } else if (run.state === "running") runningIds.add(run.task_id);
+  }
   let dependency: { task: string; parentId: string } | undefined;
   let done = 0;
   let total = 0;
+  let failedTasks = 0;
+  let commonFailureCode: Run["failure_code"] = null;
+  let commonSetupFailure: ReturnType<typeof planningSetupFailureKey> = null;
   let automaticWait: Task | undefined;
-  let earliest = Infinity;
   let readyTask: string | undefined;
   let plannedTask: string | undefined;
   let awaitingInput: { title: string; approval: boolean } | undefined;
   let awaitingReview: string | undefined;
-  let blocked: { title: string; needsDecision: boolean; unresolved?: Run["state"] } | undefined;
-  let runFailure: { title: string; code: NonNullable<Run["failure_code"]>; authBinding: Run["binding_snapshot"] } | undefined;
+  let blocked: { title: string; needsDecision: boolean; unresolved?: Run["state"]; reconciled?: boolean; modelChoice?: ModelChoiceTarget } | undefined;
+  let runFailure: { taskId: string; title: string; attempt: number; code: NonNullable<Run["failure_code"]>; authBinding: Run["binding_snapshot"];
+    assignedId: Task["binding_id"];
+    repeatedInternal: boolean } | undefined;
   let runs: Record<string, Run> | undefined;
   const runIndex = () => {
     runs ??= Object.fromEntries([...pastRuns, ...activeRuns].map(run => [run.id, run]));
     return runs;
   };
   const primaryRun = (task: Task) => selectPrimaryRun({ runs: runIndex() }, task);
+  let history: { runs: Record<string, Run>; tasks: Record<string, Task> } | undefined;
+  let repairs: ReturnType<typeof repairLinks> | undefined;
+  if (!mission.archived_at && ["running", "pausing", "paused"].includes(mission.state) &&
+      tasks.some(task => task.failure_repair_run_ids?.length)) {
+    history = { runs: runIndex(), tasks: Object.fromEntries(byId) };
+    repairs = repairLinks(byId, selectRepairOwners(history, missionId), pending);
+  }
+  // A later repair can cover a different failure while the earlier failed
+  // plan is still in history. Snapshot page order is not creation order.
+  let plan: Task | undefined;
+  if (repairs) {
+    for (const id of repairs.sources.keys()) {
+      const candidate = byId.get(id);
+      if (candidate && (!plan || candidate.ordinal > plan.ordinal)) plan = candidate;
+    }
+  }
+  const planId = plan?.id;
+  const execution = plan && officeExecution(mission.state, plan, displayRun(plan, primaryRun(plan)));
+  const repair = plan && repairs && {
+    id: plan.id, cycle: plan.repair_cycle, count: repairs.sources.get(plan.id)?.length ?? 0,
+    modelChoice: needsModelChoice(mission, { task: plan, decision: pending.get(plan.id) }) ? modelChoiceTarget(plan) : undefined,
+    blocked: plan.state === "blocked" ? plan.blocked_code : null,
+    status: repairs.applying.has(plan.id) ? "missions.requiredRepair.applyPending" as const
+      : execution?.labelKey ?? taskStatusDisplay(plan, null).labelKey,
+  };
   for (const task of tasks) {
     const needsDecision = pending.has(task.id);
-    const input = task.active_run_id ? inputs.get(task.active_run_id) : undefined;
-    const approval = input?.kind === "approval";
-    const waitingForInput = !!input || task.state === "awaiting_input" || (task.state === "running" &&
-      !!task.active_run_id && waitingRuns.get(task.active_run_id) === task.id);
-    const lane = waitingForInput ? "attention" : laneFor(task, needsDecision);
-    counts[lane]++;
+    if (task.state === "failed") failedTasks++;
     if (task.state !== "cancelled" && task.state !== "superseded") total++;
-    const dependencyWait = waitsForDependency(task);
-    if (task.state === "blocked" && lane === "waiting" && !dependencyWait) {
-      const after = Number(task.dispatch_after_unix_ms ?? Infinity);
-      if (!automaticWait || after < earliest) {
-        automaticWait = task;
-        earliest = Number.isFinite(after) ? after : Infinity;
-      }
+    // The original failure remains in history. Only its Lead plan needs action.
+    if (repairs?.waitingForPlan.has(task.id) || repairs?.applying.has(task.id)) {
+      counts[needsDecision ? "attention" : "waiting"]++;
       continue;
     }
-    if (!needsDecision && task.state === "ready") readyTask ??= task.title;
+    const input = task.active_run_id ? inputs.get(task.active_run_id) : undefined;
+    const approval = input?.kind === "approval";
+    // A returned question can outlive the provider process.
+    if (task.state === "awaiting_input" && !task.active_run_id) inputTasks.add(task.id);
+    const waitingForInput = inputTasks.has(task.id);
+    const lane = waitingForInput ? "attention" : task.id === planId && execution && !needsDecision
+      ? execution.lane : laneFor(task, needsDecision);
+    counts[lane]++;
+    const dependencyWait = waitsForDependency(task);
+    if (task.state === "blocked" && lane === "waiting" && !dependencyWait) {
+      automaticWait = earlierWait(automaticWait, task);
+      continue;
+    }
+    if (!needsDecision && task.state === "ready" && task.id !== planId) readyTask ??= task.title;
     if (!dependency && !needsDecision && (task.state === "planned" || dependencyWait)) {
       plannedTask ??= task.title;
       const parentId = task.depends_on.find(id => runningIds.has(id));
@@ -145,8 +196,12 @@ function summarize(pages: SnapshotPage[], missionId: string, inspector: boolean)
     }
     if (needsDecision && waitingForInput) awaitingInput ??= { title: task.title, approval };
     if (task.state === "awaiting_review") awaitingReview ??= task.title;
-    if (task.state === "blocked" && lane === "attention" && (!blocked || (needsDecision && !blocked.needsDecision && !blocked.unresolved))) {
-      blocked = { title: task.title, needsDecision };
+    if (task.id !== planId && task.state === "blocked" && lane === "attention" && !blocked?.unresolved && !blocked?.needsDecision) {
+      // A blocked dependant may precede the task that can actually be reassigned.
+      if (needsDecision) blocked = { title: task.title, needsDecision, reconciled: isReconciledDecision(pending.get(task.id)) };
+      else if (!blocked?.modelChoice && needsModelChoice(mission, { task })) {
+        blocked = { title: `#${task.ordinal + 1} ${task.title}`, needsDecision, modelChoice: modelChoiceTarget(task) };
+      } else blocked ??= { title: task.title, needsDecision };
     }
     if (task.state === "blocked" && task.blocked_code === "outcome_unknown" && !blocked?.unresolved) {
       const run = primaryRun(task);
@@ -154,10 +209,19 @@ function summarize(pages: SnapshotPage[], missionId: string, inspector: boolean)
         blocked = { title: task.title, needsDecision, unresolved: run.state };
       }
     }
-    if (task.state === "failed" && !runFailure) {
-      const run = primaryRun(task);
-      if (run?.state === "failed" && run.failure_code) {
-        runFailure = { title: task.title, code: run.failure_code,
+    if (task.state === "failed" && (failedTasks === 1 || commonFailureCode)) {
+      const run = displayRun(task, primaryRun(task));
+      // 하나라도 기록이 없거나 원인이 다르면 첫 할 일의 오류를 미션 전체에 적용하지 않는다.
+      const code = run?.state === "failed" ? run.failure_code : null;
+      commonFailureCode = failedTasks === 1 || commonFailureCode === code ? code : null;
+      // 같은 INTERNAL이라도 CLI 전송 전 준비 단계와 전송 후 실패를 구분한다.
+      if (failedTasks === 1) commonSetupFailure = planningSetupFailureKey(task, run);
+      else if (commonSetupFailure && (!commonFailureCode || planningSetupFailureKey(task, run) !== commonSetupFailure)) {
+        commonSetupFailure = null;
+      }
+      if (failedTasks === 1 && run?.state === "failed" && run.failure_code) {
+        runFailure = { taskId: task.id, title: task.title, attempt: run.attempt, code: run.failure_code, assignedId: task.binding_id,
+          repeatedInternal: hasRepeatedInternalFailure({ runs: runIndex() }, task, run),
           authBinding: run.failure_code === "AUTH_REQUIRED" ? run.binding_snapshot : null };
       }
     }
@@ -166,25 +230,32 @@ function summarize(pages: SnapshotPage[], missionId: string, inspector: boolean)
   // 최근 출력 바로 위에 해당 실행의 상태와 제목을 둔다.
   const activityRows = activeRuns.filter(run => run !== latest);
   if (latest) activityRows.push(latest);
-  let history: { runs: Record<string, Run>; tasks: Record<string, Task> } | undefined;
   return {
-    counts, done, total, automaticWait, awaitingInput, awaitingReview, blocked, runFailure,
+    counts, done, total, failedTasks, commonFailureCode, commonSetupFailure, automaticWait, awaitingInput, awaitingReview, blocked, runFailure, repair,
+    replyIssues: replyIssues(missionId, byId, receipts, id => answers.get(id)),
     requests: currentRequests.map(request => {
       const task = request.affected_task_ids.length === 1 ? byId.get(request.affected_task_ids[0]) : undefined;
       const author = request.requesting_run_id ? runIndex()[request.requesting_run_id] : undefined;
       const runtime = author && author.task_id === task?.id ? author.binding_snapshot?.runtime : undefined;
       const returned = !!task && !!author && isReturnedQuestion(request, task, author);
-      const nextBindingId = returned && author.binding_snapshot?.id !== task.binding_id ? task.binding_id : null;
+      const nextBindingId = returned ? task.binding_id : null;
       if (inspector && returned) history ??= { runs: runIndex(), tasks: Object.fromEntries(byId) };
-      const previous = history && returned ? selectPriorAuthFailure(history, task, author) : null;
+      const previous = inspector && history && returned ? selectPriorAuthFailure(history, task, author) : null;
       return {
         id: request.id, kind: request.kind, blocking: request.blocking, task: task?.title, nextBindingId,
+        review: inspector && reviewableRequest(request, task, author) ? request : undefined,
+        reconciled: isReconciledDecision(request),
+        authorAssignment: returned ? assignmentKey(author.binding_snapshot) : null,
+        authorProvider: returned ? author.binding_snapshot?.provider_id : undefined,
+        repairId: task && repairs?.sources.has(task.id) ? task.id : undefined,
         role: task?.role, cli: runtime && runtimeNames[runtime], createdAt: request.created_at,
         priorAuth: previous?.binding_snapshot ? runtimeNames[previous.binding_snapshot.runtime] : undefined,
         question: request.kind === "product" || request.kind === "approval" ? request.question_ref : null,
       };
     }),
     hasTasks: tasks.length > 0, live: activeRuns.length, latestId: latest?.id,
+    executing: runningIds.size, inputCount: inputTasks.size,
+    awaitingOnly: inputTasks.size > 0 && waitingRuns.size === activeRuns.length,
     readyTask, waitingTask: dependency?.task ?? plannedTask,
     runningParent: dependency && byId.get(dependency.parentId)?.title,
     activityRows: activityRows.map(run => {
@@ -192,10 +263,12 @@ function summarize(pages: SnapshotPage[], missionId: string, inspector: boolean)
       const inbox = task?.active_run_id === run.id ? inboxes?.get(task.id) : undefined;
       const input = task?.active_run_id === run.id ? inputs.get(run.id) : undefined;
       return {
-        id: run.id, state: run.state, title: task?.title ?? "",
-        task, task_id: run.task_id, mission_id: run.mission_id,
+        id: run.id, state: run.state, title: task?.title ?? "", waitingForInput: waitingRuns.has(run.id),
+        task, task_id: run.task_id, mission_id: run.mission_id, attempt: run.attempt,
+        timing: inspector && !input && task?.state === "running" ? instructionTimingKey(mission, run) : undefined,
         cli: run.binding_snapshot && runtimeNames[run.binding_snapshot.runtime],
         observedModel: run.observed_model?.trim(), requestedModel: run.requested_model?.trim(),
+        assignedModel: run.binding_snapshot?.model_id?.trim(), effort: run.binding_snapshot?.effort,
         last: inbox?.last && { created_at: inbox.last.created_at, delivery: inbox.last.delivery, queued: inbox.queued },
         issue: inbox?.issues[0] && { id: inbox.issues[0].id, count: inbox.issues.length },
         peers: inbox?.peers.map(({ id, created_at }) => ({ id, created_at })) ?? [],
@@ -213,6 +286,7 @@ const previewErrors = {
   POLICY_DENIED: "missions.fleet.activityDenied",
   AUTH_REQUIRED: "missions.fleet.activityAuthRequired",
   NOT_FOUND: "missions.fleet.activityMissing",
+  BODY_MISSING: "missions.detail.activityBodyMissing",
 } as const;
 type PreviewStop = "complete" | { code: keyof typeof previewErrors };
 const previewWaitMessages = {
@@ -225,6 +299,7 @@ type PreviewWait = keyof typeof previewWaitMessages;
 
 type PreviewCursor = {
   offset: string; tail: string; failures: number; nextReadAt: number;
+  missingBody?: boolean;
   revision?: string;
   stopped?: PreviewStop;
   ended?: boolean;
@@ -296,6 +371,7 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
     const canRead = missionReadGuard(client);
     // 다른 실행을 보는 동안에는 요청을 멈추고, 돌아오면 마지막으로 읽은 본문 다음부터 확인한다.
     let offset = "0", tail = "", failures = 0, nextReadAt = 0;
+    let missingBody = false;
     // 실행 종료는 마지막 페이지에서 확인한다. 본문을 다 읽어야 출력 조회도 끝난다.
     let ended = false;
     const waitingStatus = (): PreviewWait => {
@@ -319,6 +395,7 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
       if (!saved || saved === restored) return;
       restored = saved;
       ({ offset, tail, failures, nextReadAt, revision: readRevision, ended = false } = saved);
+      missingBody = saved.missingBody ?? false;
       // 새 활동이 확인되면 정상 조회만 앞당긴다. 오류 재시도는 원래 대기 시간을 지킨다.
       if (!failures && readRevision !== revisionRef.current) nextReadAt = 0;
       // 조회 시각이 지났거나 응답을 기다리는 중이면 이전 출력을 최신으로 표시하지 않는다.
@@ -428,8 +505,8 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
           if (stopped && page.body_ref) {
             if (page.complete) {
               // 종료는 먼저 반영하고 마지막 본문은 이 실행으로 돌아올 때 같은 참조로 읽는다.
-              cursors.set(runId, { offset, tail, failures: 0, nextReadAt: 0, revision: readRevision, ended, pending });
-            } else if (gap) cursors.set(runId, { offset, tail, failures, nextReadAt: 0, revision: readRevision, ended });
+              cursors.set(runId, { offset, tail, failures: 0, missingBody, nextReadAt: 0, revision: readRevision, ended, pending });
+            } else if (gap) cursors.set(runId, { offset, tail, failures, missingBody, nextReadAt: 0, revision: readRevision, ended });
             return;
           }
           if (deferredPollAt !== undefined && displayed) setStatus(waitingStatus());
@@ -453,6 +530,7 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
           }
           pending = undefined;
           failures = 0;
+          missingBody = false;
           // 다음 조회 시각이 이미 지났다면 보류했던 출력만 최신으로 표시하지 않고 한 번 더 읽는다.
           if (!advanced || !page.body_ref) break;
           const overdue = deferredPollAt !== undefined && Date.now() >= deferredPollAt;
@@ -461,21 +539,28 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
         restoring = false;
       } catch (cause) {
         // 본문이 사라진 경우에는 같은 위치에서 페이지를 다시 받으면 복구될 수 있다.
+        const unavailableBody = !requestingPage && cause instanceof RpcClientError &&
+          (cause.code === "CONTENT_EXPIRED" || cause.code === "NOT_FOUND");
         if (cause instanceof RpcClientError && (cause.code === "POLICY_DENIED" || cause.code === "AUTH_REQUIRED" ||
           (requestingPage && cause.code === "NOT_FOUND" && !cause.retryable))) {
           stopReason = { code: cause.code };
           tail = "";
+        } else if (missingBody && unavailableBody) {
+          // 같은 위치에서 재조회해도 본문이 없으면 수동 갱신으로 전환한다.
+          stopReason = { code: "BODY_MISSING" };
         } else {
           if (requestingPage && offset !== "0" && cause instanceof RpcClientError && cause.code === "INVALID_ARGUMENT") {
             offset = "0";
             tail = "";
+            missingBody = false;
           }
+          if (unavailableBody) missingBody = true;
           failures++;
         }
         // 다른 실행으로 전환해도 아직 인계되지 않은 같은 요청의 오류와 대기 시간을 보존한다.
         if (!stopReason && stopped && ownsRequest()) {
           cursors.set(runId, {
-            offset, tail, revision: readRevision, failures, ended,
+            offset, tail, revision: readRevision, failures, missingBody, ended,
             nextReadAt: Date.now() + syncRetryDelayMs(failures - 1),
           });
         }
@@ -483,7 +568,7 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
         reading = false;
         // 종료 응답은 출처가 바뀌어도 한 번만 저장하고, 현재 화면의 출력은 해당 실행만 갱신한다.
         if (stopReason && ownsRequest()) {
-          cursors.set(runId, { offset, tail, failures: 0, nextReadAt: 0, stopped: stopReason });
+          cursors.set(runId, { offset, tail, failures: 0, nextReadAt: 0, ended, stopped: stopReason });
           if (!ended && stopReason !== "complete" && stopReason.code === "NOT_FOUND") {
             void useMissionStore.getState().refreshSummaries();
           }
@@ -525,7 +610,7 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
     }
     return () => {
       if (!stopped && !cursors.has(runId)) {
-        savedOnStop = { offset, tail, failures, nextReadAt, revision: readRevision, ended, pending };
+        savedOnStop = { offset, tail, failures, missingBody, nextReadAt, revision: readRevision, ended, pending };
         cursors.set(runId, savedOnStop);
       }
       stop();
@@ -536,16 +621,34 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
   if (hidden) return null;
   const detailed = surface !== "card";
   if (typeof status === "object") {
-    return <>
-      <span id={errorId} className="muted" role={detailed ? "status" : undefined}>{t(previewErrors[status.code])}</span>
-      {surface === "inspector" && <button ref={refreshRef} type="button" aria-describedby={errorId} aria-disabled={disconnected}
-        onClick={() => {
+    const missing = status.code === "BODY_MISSING";
+    const speaker = surface === "team" && missing ? statusRef.current?.closest<HTMLButtonElement>(".team-speaker") : null;
+    const refreshButton = <button ref={refreshRef} type="button" aria-describedby={errorId} aria-disabled={disconnected}
+        className={speaker ? "team-speaker-review" : undefined}
+        onClick={event => {
+          // 말풍선은 대화 버튼 안에 있다. 포털의 클릭이 대화까지 열지 않도록 한다.
+          if (speaker) event.stopPropagation();
           if (disconnected) return;
-          statusRef.current?.closest<HTMLElement>(".fleet-inspector")?.focus({ preventScroll: true });
-          cursors.delete(runId);
-          setStatus("loading");
+          (speaker ?? statusRef.current?.closest<HTMLElement>(".fleet-inspector"))?.focus({ preventScroll: true });
+          const saved = cursors.get(runId);
+          if (missing && saved) {
+            cursors.set(runId, { ...saved, stopped: undefined });
+            setStatus(saved.ended ? "finalLoading" : "loading");
+          } else {
+            cursors.delete(runId);
+            setStatus("loading");
+          }
           setRefresh(value => value + 1);
-        }}>{t("missions.detail.activityRefresh")}</button>}
+        }}>{t("missions.detail.activityRefresh")}</button>;
+    return <>
+      <span id={errorId} className="muted" role={detailed ? "status" : undefined}>
+        {missing && !detailed ? t("missions.fleet.outputMissing", { toggle: t("missions.fleet.liveOutput") })
+          : t(previewErrors[status.code])}
+      </span>
+      {missing && preview.latest && <span className="muted" data-last-output>
+        {t("missions.fleet.previousOutput")} · <bdi>{preview.latest}</bdi>
+      </span>}
+      {surface === "inspector" ? refreshButton : speaker?.parentElement && createPortal(refreshButton, speaker.parentElement)}
     </>;
   }
   if (!disconnected && status !== "ready" && status !== "complete") {
@@ -583,17 +686,27 @@ function ActivityPreview({ client, id, runId, revision, hidden, surface, session
   </> : null;
 }
 
-export function TeamOutput({ missionId, runId }: { missionId: string; runId: string }) {
-  // 팀 대화는 재연결 때도 열린 채로 남는다. 말풍선의 조회와 읽기 위치만 새 연결에 맞춰 교체한다.
+// 접은 카드의 조회는 중단하고 같은 실행을 다시 펼칠 때만 읽던 위치에서 이어 간다.
+export function useTeamOutputSession(missionId: string, enabled: boolean, roster: readonly { task: Task }[]) {
   const clientVersion = useSyncExternalStore(subscribeMissionClient, getMissionClientVersion, getMissionClientVersion);
   const reconnects = useMissionConnectionStore(state => state.reconnects);
   const client = getMissionClient();
-  const source = `${clientVersion}:${reconnects}:${missionId}:${runId}`;
+  const source = `${clientVersion}:${reconnects}:${missionId}`;
+  const session = usePreviewSession(client, source, enabled);
+  useEffect(() => {
+    if (!session.cursors.size) return;
+    const active = new Set(roster.map(({ task }) => task.active_run_id));
+    for (const id of session.cursors.keys()) if (!active.has(id)) session.cursors.delete(id);
+  }, [roster, session]);
+  return { missionId, source, client, session };
+}
+
+export function TeamOutput({ output, runId }: { output: ReturnType<typeof useTeamOutputSession>; runId: string }) {
+  const { missionId, source, client, session } = output;
   const statusRef = useRef<HTMLSpanElement>(null);
-  const session = usePreviewSession(client, source);
   if (!client?.missionActivity) return null;
   return <span ref={statusRef} className="team-bubble">
-    <ActivityPreview key={source} id={missionId} runId={runId} client={client} statusRef={statusRef}
+    <ActivityPreview key={source + ":" + runId} id={missionId} runId={runId} client={client} statusRef={statusRef}
       hidden={false} surface="team" speech session={session} />
   </span>;
 }
@@ -671,7 +784,7 @@ function useFleetSnapshot(mission: Mission, showOutput: boolean, selectedRunId: 
       const head = pages[0].entities[0];
       const newer = head?.kind === "mission" && head.value.id === id && BigInt(head.value.revision) > BigInt(revision)
         ? head.value : undefined;
-      const summary = summarize(pages, id, inspector);
+      const summary = summarize(pages, newer ?? mission, inspector);
       retries.current = 0;
       pending.current = null;
       setResult({ client, revision: newer?.revision ?? revision,
@@ -687,7 +800,7 @@ function useFleetSnapshot(mission: Mission, showOutput: boolean, selectedRunId: 
       if (pending.current === request) pending.current = null;
     });
     return () => { request.active = false; };
-  }, [client, id, revision, semantic, snapshot, current, deferred, disconnected, canRead, inspector]);
+  }, [client, id, revision, semantic, snapshot, current, deferred, disconnected, canRead, inspector, mission]);
   // 병렬 실행의 최신 활동을 확인하는 동안에도 유효한 집계는 유지한다.
   const summary = sameTasks ? snapshot?.summary : undefined;
   // 배지와 로그 조회는 같은 실행을 따른다. 갱신 중에는 이미 확인한 실행만 유지하고,
@@ -751,6 +864,8 @@ type ExecutionProps = {
   primaryClis: string;
   showOutput: boolean;
   onDecision?: (id: string) => void;
+  onRepair?: (taskId: string) => void;
+  onModelChoice?: (target: ModelChoiceTarget) => void;
 };
 
 // 복귀 기록에는 탐색에 필요한 ID, 메모 시각과 로그 추적 방식만 남긴다.
@@ -763,14 +878,20 @@ export type FleetInspectorPosition = {
   notes?: NoteVisit;
 };
 export type FleetInspectorReader = () => FleetInspectorPosition | undefined;
+type ReviewPosition = { request: string; receipt: string | null };
 
-export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosition, ...props }: ExecutionProps & {
+export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosition, canReview, ...props }: ExecutionProps & {
+  canReview?: () => boolean;
   refreshKey: string;
   initialPosition?: FleetInspectorPosition;
   readPosition?: Ref<FleetInspectorReader>;
 }) {
-  const { t } = useI18n();
   const missionId = props.mission.id;
+  const [review, setReview] = useState<Decision>();
+  const returnReview = useRef<ReviewPosition | null>(null);
+  const openReview = canReview && props.onDecision ? (request: Decision) => {
+    if (request.mission_id === missionId && canReview()) setReview(request);
+  } : undefined;
   const initial = initialPosition?.missionId === missionId ? initialPosition : undefined;
   // null은 고정한 실행이 끝나 자동 추적으로 복귀했다는 안내를 표시하는 동안만 쓴다.
   const [{ source, followChat }, setLog] = useState<{ source?: string | null; followChat?: boolean }>({
@@ -819,9 +940,17 @@ export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosi
       setChat(null);
     }
   }, [addressPeer, pendingChat]);
+  if (review?.mission_id === missionId && openReview && props.onDecision) {
+    return <FleetDecisionReview key={review.id} mission={props.mission} target={review} next={openReview}
+      openBoard={props.onDecision} close={() => {
+        returnReview.current = { request: review.id, receipt: review.answer_message_id };
+        setReview(undefined);
+      }} />;
+  }
   return <>
-    <ExecutionCounts key={refreshKey} {...props} source={source} followChat={followChat} onSourceChange={selectSource}
-      pendingChat={pendingChat} onRestoreChat={restoreChat} onReturnRunChange={setReturnRun}
+    <ExecutionCounts key={refreshKey} {...props} onReview={openReview} source={source} followChat={followChat} onSourceChange={selectSource}
+      returnReview={returnReview}
+      pendingChat={pendingChat} missedChat={missedChat} onRestoreChat={restoreChat} onReturnRunChange={setReturnRun}
       bookmarks={bookmarks} initialNotes={initialNotes} onInitialNotes={setInitialNotes}
       previewRun={preview?.runId} onPreview={(target, arrival) =>
         setPreview(!arrival && preview?.runId === target.runId ? null : { ...target, arrival })}
@@ -830,7 +959,6 @@ export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosi
         if (chatRun === target.runId) setChat(null);
         else addressPeer(target);
       }} />
-    {missedChat && <small className="muted" role="status">{t("missions.fleet.previousChatEnded")}</small>}
     {missedChat?.returnChat && <FleetChatReturn missionId={missionId} origin={missedChat.returnChat} onReply={addressPeer} />}
     {preview && preview.task.mission_id === missionId && <FleetNotePreview key={preview.runId}
       mission={props.mission} target={{ ...preview, noteCursor: bookmarks.get(preview.runId)?.cursor }}
@@ -843,14 +971,21 @@ export function InspectorExecutionCounts({ refreshKey, initialPosition, readPosi
       showOutput={props.showOutput} onReply={addressPeer} onCursor={cursor => remember(chatRun, cursor)}
       showRecipientLog={props.showOutput && returnRun === chatRun
         ? () => selectSource(chatRun, true) : undefined}
-      refreshKey={refreshKey} onDecision={props.onDecision} close={() => setChat(null)} />}
+      refreshKey={refreshKey} onDecision={openReview ? id => {
+        const store = useMissionStore.getState();
+        const request = store.decisions[id];
+        if (request && reviewableRequest(request, store.tasks[chat.task.id], store.runs[chatRun])) openReview(request);
+        else props.onDecision?.(id);
+      } : props.onDecision} close={() => setChat(null)} />}
   </>;
 }
 
 function ExecutionCounts({
-  mission, primaryClis, registerWaiting, registerFailure, showOutput, source, onSourceChange, onDecision, chatRun, onChat,
-  pendingChat, onRestoreChat, onReturnRunChange, followChat, previewRun, onPreview, bookmarks, initialNotes, onInitialNotes,
+  mission, primaryClis, registerWaiting, registerFailure, showOutput, source, onSourceChange, onDecision, onReview, onRepair, onModelChoice, chatRun, onChat,
+  pendingChat, missedChat, onRestoreChat, onReturnRunChange, followChat, previewRun, onPreview, bookmarks, initialNotes, onInitialNotes, returnReview,
 }: ExecutionProps & {
+  onReview?: (request: Decision) => void;
+  returnReview?: MutableRefObject<ReviewPosition | null>;
   registerWaiting?: () => () => void;
   registerFailure?: (id: string, retry: () => void) => () => void;
   source?: string | null;
@@ -864,11 +999,13 @@ function ExecutionCounts({
   onInitialNotes?: (notes: NoteVisit["initial"] | null) => void;
   onChat?: (target: FleetRecipient) => void;
   pendingChat?: FleetInspectorPosition["chat"];
+  missedChat?: FleetChatPosition;
   onRestoreChat?: (target: FleetRecipient | null) => void;
   onReturnRunChange?: (runId: string | undefined) => void;
 }) {
   const { id } = mission;
-  const { t, language } = useI18n();
+  const i18n = useI18n();
+  const { t, language } = i18n;
   // 복귀할 대화를 확인하기 전에 다른 실행의 최신 로그를 먼저 요청하지 않는다.
   const waitForChat = !!pendingChat && source === undefined;
   const { client, summary: snapshot, runId, selected, multipleRuns, retrying, disconnected, retry, reload } =
@@ -888,12 +1025,54 @@ function ExecutionCounts({
   }, [summary, initialNotes, onInitialNotes]);
   const prefix = useId() + "-fleet-";
   const requests = onDecision && missionListGroup(mission) === "decision" ? summary?.requests ?? [] : [];
+  const replyDrafts = useReplyDrafts(mission.id);
   const request = requests[0];
+  const draft = onReview && replyDrafts.size ? requests.find(item =>
+    item !== request && item.review && item.kind === "product" && replyDrafts.has(item.id)) : undefined;
+  const rest = requests.filter(item => item !== request && item !== draft);
+  const statusRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (!summary || !returnReview?.current) return;
+    const { request, receipt } = returnReview.current;
+    returnReview.current = null;
+    // 목록을 다시 읽는 동안 사용자가 다른 곳으로 이동했다면 초점을 옮기지 않는다.
+    const inspector = statusRef.current?.closest(".fleet-inspector");
+    if (!inspector || document.activeElement !== inspector) return;
+    const item = Array.from(inspector.querySelectorAll<HTMLButtonElement>("[data-fleet-reply], [data-fleet-draft]"))
+      .find(button => receipt ? button.dataset.fleetReply === receipt : button.dataset.fleetDraft === request);
+    if (!item) return;
+    const panel = item.closest("details");
+    if (panel) panel.open = true;
+    item.focus();
+  }, [summary, returnReview]);
+  const repair = summary?.repair;
+  const repairText = repair ? t("missions.requiredRepair.summary", {
+    count: repair.count, cycle: repair.cycle,
+    status: repair.blocked ? compactBlockedReason(t, repair.blocked) : t(repair.status),
+  }) : "";
+  const chooseModel = (target: ModelChoiceTarget, label: string) => (
+    <button type="button" key={target.id} className="fleet-open-repair" data-fleet-model={target.id}
+      onClick={() => {
+        const store = useMissionStore.getState();
+        const sync = store.sync[id];
+        if (sync?.hasSnapshot && BigInt(sync.revision) >= BigInt(mission.revision) &&
+            !sameModelHold(target, store.tasks[target.id])) {
+          statusRef.current?.closest<HTMLElement>(".fleet-inspector")?.focus({ preventScroll: true });
+          reload();
+          return;
+        }
+        onModelChoice?.(target);
+      }}>
+      <bdi>{label}</bdi><span>{t(target.blocked_code === "provider_rate_limited"
+        ? "missions.cost.changeModel" : "missions.board.chooseModel")} →</span>
+    </button>
+  );
   const [moreOpen, setMoreOpen] = useState(false);
-  const assignments = usePendingBindings(requests.flatMap(item => item.nextBindingId ? [item.nextBindingId] : []));
+  const { models: assignments, failed: catalogFailed, retry: retryCatalog } =
+    useBindingCatalog(requests.flatMap(item => item.nextBindingId ? [item.nextBindingId] : []));
   useEffect(() => {
-    if (summary && requests.length < 2) setMoreOpen(false);
-  }, [summary, requests.length]);
+    if (summary && !rest.length) setMoreOpen(false);
+  }, [summary, rest.length]);
   const parallel = !!summary && multipleRuns;
   // 자동 추적 중에는 선택값이 비어 있어도 출력 배지가 다른 담당자로 이동할 수 있다.
   const recipientRun = chatRun && runId && summary?.activityRows.some(
@@ -915,7 +1094,10 @@ function ExecutionCounts({
           noteCursor: pendingChat.noteCursor, returnNote: pendingChat.returnNote, returnChat: pendingChat.returnChat } : null);
   }, [pendingChat, summary, mission, onRestoreChat, runLabels]);
   const activeCli = summary?.activityRows.find(run => run.cli)?.cli;
-  const statusRef = useRef<HTMLSpanElement>(null);
+  // The inspector already has a snapshot. Wait until chat opens to load a full conversation.
+  const replacement = missedChat && summary?.activityRows.find(row => row.task && row.task.id === missedChat.taskId &&
+    row.id !== missedChat.runId && liveRecipient(mission, row.task, row));
+  const currentConnection = missedChat && missionReadGuard(client);
   const pickerRef = useInspectorOutputRef();
   const pinRef = useInspectorOutputRef();
   // 상태 갱신 중에도 선택란은 유지하되 이전 실행 목록은 새 응답이 오기 전까지 숨긴다.
@@ -982,9 +1164,15 @@ function ExecutionCounts({
     : !client ? t("missions.fleet.error") : retry ? t("missions.fleet.snapshotError") : null;
   const completed = snapshot && t("missions.team.doneCount", { count: snapshot.done }) +
     (snapshot.total > 0 ? ` / ${snapshot.total}` : "");
-  const runFailure = mission.failure_code ? undefined : snapshot?.runFailure;
-  const code = mission.failure_code ?? runFailure?.code;
-  const error = mission.state === "failed" && code ? missionError(t, { code, message: "" }) : null;
+  const snapshotFailure = snapshot?.runFailure;
+  // 실패 종료 시 데몬이 실행 오류를 미션에 복사한다. 여러 실패 중 어느 실행인지 추측하지 않는다.
+  const matchingFailure = snapshot?.failedTasks === 1 && (!mission.failure_code || snapshotFailure?.code === mission.failure_code)
+    ? snapshotFailure : undefined;
+  const setupFailure = !mission.failure_code || mission.failure_code === snapshot?.commonFailureCode
+    ? snapshot?.commonSetupFailure : null;
+  const failedBinding = matchingFailure?.authBinding;
+  const code = mission.failure_code ?? snapshot?.commonFailureCode;
+  const error = mission.state === "failed" && code ? missionFailureSummary(t, code) : null;
   const openRequest = (requestId: string, run?: { id: string; task_id: string }) => {
     const store = useMissionStore.getState();
     const latest = store.decisions[requestId];
@@ -999,7 +1187,9 @@ function ExecutionCounts({
       reload();
       return;
     }
-    onDecision?.(requestId);
+    const review = requests.find(item => item.id === requestId)?.review;
+    if (onReview && review) onReview(review);
+    else onDecision?.(requestId);
   };
   const decisionButton = (item: FleetRequest) => {
     const author = [item.role && roleLabel(t, item.role), item.task].filter(Boolean).join(" · ");
@@ -1007,24 +1197,39 @@ function ExecutionCounts({
     const recipientCli = item.nextBindingId ? next && runtimeNames[next.runtime] : item.cli;
     // 대용량 변경 요청은 전체 결정을 열었을 때 읽는다.
     const preview = showOutput && (item === request || moreOpen) ? item.question : null;
-    return <button type="button" key={item.id} className="fleet-open-decision" onClick={() => openRequest(item.id)}>
-      <b>{item.blocking && t("missions.decision.blocking") + " · "}{t(`missions.banner.kind.${item.kind}`)}</b>
-      <bdi>{author}{item.cli && " · " + t("missions.fleet.requestedBy", { cli: item.cli })}
-        {item.nextBindingId && " → " + t("missions.talk.afterReply", {
-          model: next ? [runtimeNames[next.runtime], next.model_id].filter(Boolean).join(" · ") : t("missions.office.modelUnknown"),
-        })}</bdi>
+    const resume = item === request && item.kind === "product" && replyDrafts.has(item.id);
+    return <button type="button" key={item.id} className="fleet-open-decision"
+      data-fleet-draft={resume ? item.id : undefined}
+      onClick={() => openRequest(item.id)}>
+      <b>{item.blocking && t("missions.decision.blocking") + " · "}
+        {t(item.reconciled ? "missions.recovery.summary" : `missions.banner.kind.${item.kind}`)}</b>
+      <bdi>{author}{author && (item.cli || item.nextBindingId) && " · "}
+        <RequestModels cli={item.cli} authorAssignment={item.authorAssignment}
+          authorProvider={item.authorProvider} next={item.nextBindingId ? next ?? null : undefined} /></bdi>
       <time dateTime={item.createdAt}>{formatClock(item.createdAt)}</time>
-      <span>{t(item.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide")} →</span>
+      <span>{t(item.repairId && item.kind === "plan" ? "missions.requiredRepair.review"
+        : item.kind === "approval" ? "missions.talk.reviewApproval"
+        : item.kind === "product" && replyDrafts.has(item.id) ? "missions.decision.resumeDraft"
+        : onReview && item.review ? "missions.office.answerHere" : "missions.board.decide")} →</span>
       {preview && <RequestPreview kind={item.kind} question={preview}
         priorAuth={recipientCli && recipientCli !== item.priorAuth ? item.priorAuth : undefined} />}
     </button>;
   };
+  const showInput = mission.state === "running" && !!summary?.inputCount;
   return <>
+    <FleetMissionStatus mission={mission} awaitingOnly={showInput && summary?.awaitingOnly} />
     {mission.state === "failed" && (
-      <span className="mission-list-decisions">
-        {runFailure && `${runFailure.title} · ${t("missions.board.lastRun")} · `}
-        {error ? error.message : snapshot && t("missions.outcome.failedNoCode")}{" "}
-        {error?.action === "login" && <>{authRecoveryHint(snapshot?.runFailure?.authBinding ?? null, language)}{" "}</>}
+      <span className="mission-list-decisions" data-failed-task-id={summary ? matchingFailure?.taskId : undefined}>
+        {matchingFailure && `${matchingFailure.title} · ${t("missions.board.lastRun")} · ${t("missions.team.attempt", { n: matchingFailure.attempt })} · `}
+        {setupFailure
+          ? t(setupFailure, { missionId: mission.id, path: mission.repository_path, commit: mission.base_oid.slice(0, 12) })
+          : matchingFailure?.repeatedInternal ? t("missions.detail.repeatedInternal")
+          : error ? error.message
+          : snapshot && snapshot.failedTasks > 1 ? t("missions.fleet.multipleFailures", { count: snapshot.failedTasks })
+          : snapshot && t("missions.outcome.failedNoCode")}{" "}
+        {error?.action === "login" && <>{failedBinding && matchingFailure?.assignedId && failedBinding.id !== matchingFailure.assignedId
+          ? t("missions.talk.authHistory", { runtime: runtimeNames[failedBinding.runtime] })
+          : authRecoveryHint(failedBinding ?? null, language)}{" "}</>}
         {error?.action === "change_model"
           ? t("missions.fleet.changeModel", { action: t("missions.outcome.sameGoal"), team: t("missions.create.team") })
           : t("missions.fleet.afterFailure", { action: t("missions.outcome.sameGoal") })}
@@ -1034,7 +1239,10 @@ function ExecutionCounts({
     <span ref={statusRef} data-execution-status aria-atomic="true" aria-live={registerFailure ? undefined : "polite"}
       className={errorText ? "mission-list-decisions" : !summary ? "muted" : undefined}>
       {errorText ?? (retrying ? t("missions.fleet.retrying") : !summary ? t("missions.fleet.loading") :
-        <strong>{t("missions.team.liveCount", { count: summary.live })} · {completed}</strong>)}
+        <strong>{showInput ? <>
+          {summary.executing > 0 && <>{t("missions.flow.runningTasks", { count: summary.executing })} · </>}
+          <span className="mission-list-decisions">{t("missions.flow.waitingTasks", { count: summary.inputCount })}</span>
+        </> : t("missions.team.liveCount", { count: summary.live })} · {completed}</strong>)}
       {disconnected && completed && ` · ${completed}`}
     </span>
     {!registerFailure && <SnapshotRetry retry={retry}
@@ -1044,12 +1252,66 @@ function ExecutionCounts({
         <span style={{ width: `${100 * snapshot.done / snapshot.total}%` }} />
       </span>
     )}
+    {missedChat && onChat && <ResumeAgentChat task={replacement?.task}
+      model={replacement && [replacement.cli, replacement.observedModel || replacement.requestedModel || replacement.assignedModel,
+        replacement.effort && "Effort " + replacement.effort].filter(Boolean).join(" · ")}
+      open={() => {
+        if (!replacement?.task || !currentConnection?.()) return;
+        const store = useMissionStore.getState();
+        const sync = store.sync[id];
+        const current = store.tasks[missedChat.taskId];
+        if (sync?.hasSnapshot && BigInt(sync.revision) >= BigInt(mission.revision) &&
+            (!current || !liveRecipient(mission, current, replacement))) {
+          statusRef.current?.closest<HTMLElement>(".fleet-inspector")?.focus({ preventScroll: true });
+          reload();
+          return;
+        }
+        onChat({ task: replacement.task, runId: replacement.id, label: runLabels?.get(replacement.id), cli: replacement.cli,
+          returnNote: missedChat.returnNote?.taskId !== missedChat.taskId ? missedChat.returnNote : undefined,
+          returnChat: missedChat.returnChat?.taskId !== missedChat.taskId ? missedChat.returnChat : undefined });
+      }} />}
     {summary && <>
+      {catalogFailed && <div className="mission-catalog-error" role="alert">
+        {t("missions.office.catalogError")}
+        <button type="button" onClick={() => {
+          // 다시 읽는 동안 단추가 사라진다 — 초점은 검사기에 둔다.
+          statusRef.current?.closest<HTMLElement>(".fleet-inspector")?.focus({ preventScroll: true });
+          retryCatalog();
+        }}>{t("missions.detail.refreshBindings")}</button>
+      </div>}
       {request && decisionButton(request)}
-      {requests.length > 1 && <details className="fleet-other-requests" open={moreOpen}
+      {draft && <button type="button" className="link fleet-resume-reply" data-fleet-draft={draft.id}
+        onClick={() => openRequest(draft.id)}>
+        {[t("missions.decision.resumeDraft"), draft.role && roleLabel(t, draft.role), draft.task].filter(Boolean).join(" · ")} →
+      </button>}
+      {onReview && summary.replyIssues.length > 0 &&
+        <details className="reply-issues fleet-reply-issues" onKeyDown={event => {
+          if (!event.currentTarget.open || event.key !== "Escape" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          event.preventDefault();
+          if (event.repeat) return;
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary>{t("missions.office.replyIssues", { count: summary.replyIssues.length })}</summary>
+          <div>{summary.replyIssues.map(({ message, task, decision }) =>
+            <button type="button" key={message.id} data-fleet-reply={message.id}
+              onClick={() => onReview(decision)}>
+              <strong>#{task.ordinal + 1} {roleLabel(t, task.role)} · {task.title}</strong>
+              <small>{formatClock(message.created_at)} · {t(savedReplyLabel(decision))} · {t(deliveryLabelKey(message.delivery))} →</small>
+            </button>)}</div>
+        </details>}
+      {repair && request?.repairId !== repair.id && (repair.modelChoice && onModelChoice
+        ? chooseModel(repair.modelChoice, repairText)
+        : onRepair
+        ? <button type="button" key={repair.id} className="fleet-open-repair" data-repair-task={repair.id}
+          onClick={() => onRepair(repair.id)}>
+          {repairText}<span>{t("missions.requiredRepair.view")} →</span>
+        </button>
+        : <span className="fleet-repair">{repairText}</span>)}
+      {rest.length > 0 && <details className="fleet-other-requests" open={moreOpen}
         onToggle={event => setMoreOpen(event.currentTarget.open)}>
-        <summary>{t("missions.office.moreRequests", { count: requests.length - 1 })}</summary>
-        {requests.slice(1).map(decisionButton)}
+        <summary>{moreRequestsLabel(t, rest, replyDrafts)}</summary>
+        {rest.map(decisionButton)}
       </details>}
       {!request && mission.state === "running" && summary.awaitingInput && (
         <span className="mission-list-decisions">
@@ -1062,9 +1324,14 @@ function ExecutionCounts({
           {t("missions.fleet.reviewTask", { task: summary.awaitingReview, status: t("missions.taskStatus.awaitingReview") })}
         </span>
       )}
-      {summary.blocked && (mission.state === "running" || summary.blocked.unresolved) && (
+      {summary.blocked?.modelChoice
+        ? onModelChoice
+          ? chooseModel(summary.blocked.modelChoice, summary.blocked.title + " · " + compactBlockedReason(t, summary.blocked.modelChoice.blocked_code))
+          : <span className="mission-list-decisions"><bdi>{summary.blocked.title}</bdi> · {compactBlockedReason(t, summary.blocked.modelChoice.blocked_code)}</span>
+        : summary.blocked && (mission.state === "running" || summary.blocked.unresolved) && (
         <span className="mission-list-decisions">
           {summary.blocked.unresolved && `${runStateLabel(t, summary.blocked.unresolved)} · `}
+          {summary.blocked.reconciled && !onDecision && `${t("missions.recovery.summary")} · `}
           {t("missions.fleet.blockedTask", {
             task: summary.blocked.title,
             action: t(summary.blocked.needsDecision ? "missions.board.decide" : "missions.board.blockedDetails"),
@@ -1097,8 +1364,12 @@ function ExecutionCounts({
           task: summary.waitingTask, parent: summary.runningParent, section: t("missions.board.requires"),
         })}</span>
       )}
-      {mission.state === "running" && summary.automaticWait && <AutomaticWaitSummary task={summary.automaticWait} />}
-      {waiting && !summary.automaticWait && <span><strong>{t("missions.board.waiting")}</strong> · {t("missions.fleet.waitingTasks")}</span>}
+      {mission.state === "running" && summary.automaticWait && (onModelChoice && !request &&
+        canOpenModelChoice(mission, { task: summary.automaticWait })
+        ? chooseModel(modelChoiceTarget(summary.automaticWait),
+          `#${summary.automaticWait.ordinal + 1} ${summary.automaticWait.title} · ${automaticWaitText(summary.automaticWait, i18n)}`)
+        : <AutomaticWaitSummary task={summary.automaticWait} />)}
+      {waiting && !summary.automaticWait && !repair && <span><strong>{t("missions.board.waiting")}</strong> · {t("missions.fleet.waitingTasks")}</span>}
       {!parallel && activeCli && <span>CLI · {activeCli}</span>}
       {!activeCli && (summary.live > 0 || !summary.pastClis) && primaryClis &&
         <span>{t("missions.list.primaryCli", { names: primaryClis })}</span>}
@@ -1155,14 +1426,11 @@ function ExecutionCounts({
           {title && <> · <bdi>{title}</bdi></>}
           {label && <> · <bdi dir="ltr" title={run.id}>{label}</bdi></>}
         </>;
-        const model = run.observedModel
-          ? ` · ${t("missions.detail.model")} · ${run.observedModel}`
-          : run.requestedModel && ` · ${t("missions.office.requestedModel")} · ${run.requestedModel}`;
-        // 여러 승인 중 일부만 처리한 실행은 running으로 돌아와도 입력 대기일 수 있다.
-        // 카드와 상세에서 현재 배정만 반영하고 중단 중인 실행의 상태는 유지한다.
-        const input = run.input;
-        const waitingForInput = run.state === "awaiting_input" ||
-          (run.state === "running" && task?.active_run_id === run.id && (!!input || task.state === "awaiting_input"));
+        const modelName = run.observedModel || run.requestedModel || run.assignedModel;
+        const modelLabel = run.observedModel ? "missions.detail.model"
+          : run.requestedModel ? "missions.office.requestedModel" : "missions.office.assignedModel";
+        const model = <>{modelName && ` · ${t(modelLabel)} · ${modelName}`}{run.effort && " · Effort " + run.effort}</>;
+        const { input, waitingForInput } = run;
         const state = waitingForInput && input && input.count > 1 ? t("missions.tabBadge.decision", { count: input.count })
           : runStateLabel(t, waitingForInput ? "awaiting_input" : run.state);
         if (!onChat || !task || !liveRecipient(mission, task, run)) {
@@ -1179,12 +1447,15 @@ function ExecutionCounts({
           (pending ? " · " + t("missions.talk.newPeers", { count: pending }) : "");
         const action = t(input?.kind === "approval" ? "missions.talk.reviewApproval" : "missions.talk.answer");
         const issue = run.issue;
+        const reviewLabel = issue && deliveryReviewLabel(t, showOutput, issue.count);
         return <div key={run.id} data-fleet-run={run.id} className="fleet-agent-run"
           style={fleetShell(task.binding_id ?? task.id)} data-chatting={selectedChat || undefined}>
           <DeskFigure compact role={task.role ?? undefined} prefix={prefix} />
           <div className="fleet-agent-info">
             <strong>{sourceTag}{role}{taskLabel}</strong>
-            <small className="muted">{cli}{state}{model}</small>
+            <small className="muted">{cli}{state}{model}
+              {!selectedChat && mission.state === "running" && run.timing && <> · {t(run.timing)}</>}
+            </small>
             {!selectedChat && run.last && <small data-delivery={run.last.delivery}>
               {instructionReceipt(t, run.last, run.last.queued)}
             </small>}
@@ -1198,13 +1469,11 @@ function ExecutionCounts({
             <button type="button" className="link fleet-notes-action" data-fresh={pending > 0 || undefined}
               aria-expanded={previewRun === run.id} aria-label={noteLabel + " · " + name}
               onClick={() => onPreview(target)}>{noteLabel}</button>}
-          {!selectedChat && issue && (showOutput
-            ? <button type="button" key={issue.id} className="link fleet-delivery-action"
-                aria-label={t("missions.talk.reviewDelivery", { count: issue.count }) + " · " + name}
-                onClick={() => onChat({ ...target, reviewId: issue.id })}>
-                {t("missions.talk.reviewDelivery", { count: issue.count })} →
-              </button>
-            : <small className="fleet-delivery-action">{t("missions.office.reviewHidden", { count: issue.count })}</small>)}
+          {!selectedChat && issue && <button type="button" key={issue.id} className="link fleet-delivery-action"
+            aria-label={reviewLabel + " · " + name}
+            onClick={() => onChat({ ...target, reviewId: issue.id })}>
+            {reviewLabel} →
+          </button>}
         </div>;
       })}
     </>}
@@ -1222,18 +1491,18 @@ function ExecutionCounts({
   </>;
 }
 
-export function FleetMissionStatus({ mission }: { mission: Mission }) {
+export function FleetMissionStatus({ mission, awaitingOnly }: { mission: Mission; awaitingOnly?: boolean }) {
   const { t } = useI18n();
   const disconnected = useMissionConnectionStore(state => state.status === "disconnected");
   const state = t(missionStateLabelKey(mission.state));
   const attention = fleetAttention(mission);
   return <>
     <span className="mission-fleet-state" data-attention={attention ?? undefined}>
-      {attention === "decision" && <strong>{t("missions.list.group.decision")} · </strong>}
-      {disconnected ? t("missions.fleet.lastKnownState", { state }) : state}
+      {attention === "decision" && !awaitingOnly && <strong>{t("missions.list.group.decision")} · </strong>}
+      {disconnected ? t("missions.fleet.lastKnownState", { state }) : awaitingOnly ? t("missions.taskStatus.awaitingInput") : state}
       {mission.state === "draft"
         ? ` · ${t("missions.fleet.startDraft", { start: t("missions.draft.start") })}`
-        : !isFinishedMissionState(mission.state) && ` · ${t(phaseLabelKey(mission.phase))}`}
+        : !awaitingOnly && !isFinishedMissionState(mission.state) && ` · ${t(phaseLabelKey(mission.phase))}`}
     </span>
     {attention === "acceptance" && (
       <span className="mission-list-decisions">
@@ -1253,7 +1522,7 @@ export function MissionFleet({ missions, page, onPage, onOpen, cliByBinding, sho
   cliByBinding: ReadonlyMap<string, string> | null;
   page: number;
   onPage: (page: number) => void;
-  onOpen: (mission: Mission) => void;
+  onOpen: (mission: Mission, focusTaskId?: string) => void;
 }) {
   const { t } = useI18n();
   const descriptionPrefix = useId();
@@ -1366,13 +1635,15 @@ export function MissionFleet({ missions, page, onPage, onOpen, cliByBinding, sho
           onFocus={event => event.currentTarget.querySelector("[data-execution-status]")?.setAttribute("aria-live", "polite")}
           onBlur={event => event.currentTarget.querySelector("[data-execution-status]")?.removeAttribute("aria-live")}
           onKeyDown={event => { if (event.key === "Enter" && event.repeat) event.preventDefault(); }}
-          onClick={() => onOpen(mission)}>
+          onClick={event => {
+            const failure = event.currentTarget.querySelector<HTMLElement>("[data-failed-task-id]");
+            onOpen(mission, failure?.dataset.failedTaskId);
+          }}>
           <strong className="mission-list-title" title={mission.title}>{mission.title || fallbackTitle}</strong>
           {repositoryLabel(mission.repository_path)}
           {showId.has(mission.id) && <span className="muted">ID · {mission.id}</span>}
           <span id={descriptionPrefix + mission.id} style={{ display: "contents" }}>
-            <FleetMissionStatus mission={mission} />
-            {activated && <ExecutionCounts mission={mission} primaryClis={primaryCliNames(mission, cliByBinding)}
+            {!activated ? <FleetMissionStatus mission={mission} /> : <ExecutionCounts mission={mission} primaryClis={primaryCliNames(mission, cliByBinding)}
               registerWaiting={registerWaiting} registerFailure={registerFailure} showOutput={showOutput} />}
           </span>
           <span className="mission-fleet-link">{t("missions.workspace.board")} →</span>

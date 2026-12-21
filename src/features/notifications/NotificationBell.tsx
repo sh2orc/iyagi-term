@@ -27,7 +27,7 @@ import { copyText } from "../copyText";
 import { missionNotificationKindKey } from "./missionNotifications";
 import { currentPlatform } from "../terminal/shortcuts";
 import { useController } from "../../app/controllerContext";
-import { automationDraftNeedsReview, endTimeText } from "../automation/automationSpec";
+import { automationDraftNeedsReview, changeKey, endTimeText } from "../automation/automationSpec";
 import { isAutomationDraftStale } from "../automation/draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
 import { useAutomationStore } from "../automation/automationStore";
@@ -246,7 +246,9 @@ export function NotificationBell(): JSX.Element | null {
 
 /** 데몬이 `reason_code`로 알린 재생성 거절 — 자동 입력 화면(ruleRequestErrorText)처럼 영어 원문 대신 풀어 쓴다. */
 const REGENERATE_REJECTIONS = new Set(["automation_draft_changed", "automation_draft_current", "automation_rule_missing", "automation_rule_not_running",
-  "automation_paused", "automation_not_ai_writer"]);
+  "automation_paused", "automation_not_ai_writer",
+  // 초안 상태와 무관하게 재생성 요청 자체가 거절되는 경우 — 대상에서 빠진 터미널, 다른 규칙이 같은 터미널에 쓰는 중, 규칙 편집 중.
+  "automation_target_missing", "automation_session_busy", "automation_review_changed"]);
 
 function regenerateErrorText(error: unknown, t: ReturnType<typeof useI18n>["t"]): string {
   const reason = error instanceof RpcClientError ? error.details?.reason_code : undefined;
@@ -603,6 +605,8 @@ function NotificationPanel(props: {
                 {isNew && <span className="notif-announcements">{t("notifications.newItem")}</span>}
                 <span className="notif-kind">
                   {t(notificationKindKey(item))}
+                  {/* 토스트가 사라진 뒤에도 실패·멈춤·끝을 행에서 가린다. 예전 항목은 종류만 적는다. */}
+                  {item.kind === "automation" && item.automationChange && ` · ${t(changeKey(item.automationChange))}`}
                 </span>
                 {/* 두 줄을 넘는 제목은 잘린다(workbench.css) — 마우스로도 전부 읽게 툴팁. 화면 낭독은 단추 내용으로 이미 전부 읽는다. */}
                 <span className="notif-title" title={item.title}>{item.title}</span>

@@ -55,10 +55,10 @@ async function stringifyCalls(work: () => unknown | Promise<unknown>): Promise<n
   const spy = vi.spyOn(JSON, "stringify");
   try {
     await work();
+    // finally에서 return하면 work가 던진 예외가 삼켜진다 — 세는 일만 하다가 실패를 놓친다.
+    return spy.mock.calls.length;
   } finally {
-    const calls = spy.mock.calls.length;
     spy.mockRestore();
-    return calls;
   }
 }
 
@@ -266,5 +266,12 @@ describe("놓친 기록 알림", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("stringifyCalls", () => {
+  it("세는 도중의 실패를 삼키지 않는다", async () => {
+    // finally에서 return하면 work가 던진 예외가 삼켜진다 — 개수만 보는 시험은 refresh가 죽어도 통과한다.
+    await expect(stringifyCalls(() => { throw new Error("boom"); })).rejects.toThrow("boom");
   });
 });

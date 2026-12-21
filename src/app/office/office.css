@@ -80,9 +80,10 @@
   flex: 1;
   overflow: auto;
   min-height: 140px;
-  overscroll-behavior: contain;
   scrollbar-color: #536783 #17243c;
 }
+/* 넘치는 지도(Floor.tsx data-pannable)만 가장자리에서 대화상자로 스크롤을 넘기지 않는다. 스크롤할 것이 없으면 지도 위 스와이프가 대화상자를 움직인다. */
+.office-viewport[data-pannable] { overscroll-behavior: contain; }
 .office-viewport:not([data-compact]) { touch-action: pan-x pan-y; }
 .office-world {
   min-height: 100%;
@@ -105,6 +106,8 @@
 .office-desks { display: grid; position: relative; margin: auto; }
 .office-wires { position: absolute; top: 0; left: 0; pointer-events: none; }
 .office-wires > path { fill: none; stroke: #9bf4ff; stroke-width: 2.5; stroke-dasharray: 5 4; }
+/* 실행 중인 좌석에 닿지 않은 연결선(Floor.tsx data-idle)은 움직이지 않는다. 선택자가 더 구체적이라 아래 애니메이션 규칙을 이긴다. */
+.office-wires > path[data-idle] { animation: none; }
 .ai-office .office-desk {
   position: relative;
   display: flex;
@@ -147,6 +150,9 @@
 .office-name span { font-size: 12px; color: #bdd0e9; }
 .office-seat-title { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .office-seat-title bdi { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.office-seat-title .office-seat-draft {
+  flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; color: #ffd485; font-size: 11px;
+}
 .office-name .office-note-count {
   flex: none;
   padding: 1px 5px;
@@ -158,6 +164,15 @@
 }
 .office-name .office-note-count[data-fresh] { background: #8cf4da; color: #0d3542; }
 .office-map .office-summary .office-note-seats { border-color: #54b3b4; color: #8cf4da; }
+.office-map .office-summary .office-draft-seats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  color: #ffd485;
+  border-color: #bc9151;
+}
+.office-draft-seats bdi { max-width: 15em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .office-map button.office-next-note:not(.office-desk) {
   display: flex;
   align-items: center;
@@ -197,7 +212,15 @@
 }
 .office-desk[data-tone="attention"] .office-state { color: #331726; background: #ffaaa1; }
 .office-camera { padding-block: 7px; }
-.office-map .office-camera .office-seat-chat { border-color: #90eaff; color: #90eaff; font-weight: 600; }
+.office-map .office-camera :is(.office-seat-chat, .office-seat-queue) { border-color: #90eaff; color: #90eaff; font-weight: 600; }
+.office-map .office-camera .office-seat-model { border-color: var(--accent); color: var(--accent); }
+.office-map .office-camera .office-seat-model[data-tone="attention"] { border-color: var(--warn); color: var(--warn); }
+.office-map .office-camera .office-seat-request {
+  color: #ffdf9a;
+  background: #3b3021;
+  border-color: #d2a356;
+  font-weight: 600;
+}
 @media (any-pointer: coarse) {
   .office-camera button { min-width: 44px; min-height: 44px; }
 }
@@ -224,11 +247,14 @@
 .office-room .mission-detail-header { padding: 12px; gap: 8px; }
 .office-inspector .fleet-agent-chat { border: 1px solid var(--accent); }
 .office-drag { cursor: grab; padding: 8px; border: 1px dashed var(--accent); }
+.ai-office .mission-reassign-picker:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ai-office .mission-reassign-picker button { height: auto; min-height: 34px; white-space: normal; overflow-wrap: anywhere; }
 .ai-office .mission-reassign-picker button[aria-pressed] { display: flex; align-items: center; text-align: left; }
 .ai-office .mission-reassign-picker svg { flex: none; pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
-  .office-desk[data-typing] .office-head { animation: office-nod 2.6s ease-in-out infinite; }
-  .office-desk[data-typing] .office-hands { animation: office-type .45s ease-in-out infinite alternate; }
+  /* SVG 좌석의 transform은 값이 바뀔 때마다 레이아웃을 다시 한다. 두 단계로만 움직여 매 프레임 레이아웃을 피한다. */
+  .office-desk[data-typing] .office-head { animation: office-nod 2.6s steps(2, end) infinite; }
+  .office-desk[data-typing] .office-hands { animation: office-type .45s steps(2, jump-none) infinite alternate; }
   .office-wires > path { animation: office-path 3s linear infinite; }
 }
 @keyframes office-nod { 50% { transform: translateY(2px); } }
@@ -279,6 +305,7 @@
 .office-brief p { margin: 4px 0; }
 .office-brief > details { min-width: 0; overflow-wrap: anywhere; }
 .office-brief summary b { color: var(--warn); }
+.office-request-result > :is(.reply-record, small) { grid-column: 1 / -1; justify-self: start; }
 .office-stages {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -288,6 +315,9 @@
 }
 .office-stages button {
   text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
   min-width: 0;
   height: auto;
   padding: 5px 8px;
@@ -332,8 +362,11 @@
   gap: 6px 12px;
 }
 .office-requests button + button { margin-top: 5px; }
-.office-requests button span:last-child { margin-left: auto; color: var(--accent); }
+.office-request-action { margin-inline-start: auto; color: var(--accent); }
+.office-reply-route { color: var(--fg-muted); overflow-wrap: anywhere; }
+.office-requests :is(.fleet-question-history, .fleet-question-preview) { order: 1; white-space: normal; }
 .office-wires > path[data-waiting] { stroke: #ffd485; stroke-dasharray: 3 5; animation: none; }
+.office-wires > path[data-repair-from] { stroke: #88e6ba; stroke-dasharray: 10 4; animation: none; }
 .office-wires > path[data-note-from] { stroke: #e2acff; stroke-width: 3; stroke-dasharray: 9 3; }
 .office-map .office-note-sender strong, .office-map .office-note-sender button { color: #e2acff; }
 .office-map .office-note-sender button { white-space: normal; overflow-wrap: anywhere; height: auto; }
@@ -390,7 +423,26 @@
   padding: 7px 10px;
 }
 .office-finder input::placeholder { color: #b2bfd7; }
-.office-key-help {
+.office-search-results {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 0 12px 8px;
+  font-size: 12px;
+  color: #c2cfe3;
+}
+.office-search-results button {
+  flex: 1 1 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(42%);
+  gap: 3px 6px;
+  text-align: left;
+}
+.office-search-results button > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.office-search-results b { color: var(--signal); font-weight: 500; }
+.office-search-results button span { grid-column: 1 / -1; color: #c2cfe3; }
+.office-key-help, .office-state-notice {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -418,7 +470,46 @@
 .office-viewport[data-compact] .office-seat-title { flex-wrap: wrap; }
 .office-viewport[data-compact] .office-state { position: static; max-width: 100%; justify-self: end; }
 .office-inspector { display: flex; min-width: 0; min-height: 0; }
+.office-inspector:has(.office-request-result) { flex-direction: column; gap: 6px; }
+.office-request-result {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: center;
+  padding: 4px 8px;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--bg-panel);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.office-request-result:is([data-delivery="unknown"], [data-delivery="rejected"]) {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.office-request-result .office-next-request {
+  grid-column: 1 / -1;
+  min-width: 0;
+  text-align: start;
+  color: var(--accent);
+}
+.office-next-request span {
+  display: block;
+  color: var(--fg);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.office-request { width: 100%; min-width: 0; overflow: auto; overflow-wrap: anywhere; }
+.office-request .mission-decision.mission-decision-bounded { max-height: none; overflow: visible; margin: 0; }
+.office-request .mission-decision-footer { position: static; }
+.office-request .office-record-tools { padding-bottom: 8px; }
+.office-request .office-record-tools > button:first-child { margin-inline-end: auto; }
+.office-request .mission-decision button.primary { background: var(--accent); color: var(--bg); font-weight: bold; }
 .office-inspector .mission-detail-title { overflow-wrap: anywhere; white-space: normal; }
+.office-record-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.office-attempts { align-self: flex-start; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+.office-inspector button.office-attempts { overflow-wrap: anywhere; white-space: normal; text-align: start; }
 .office-attention {
   background: var(--bg);
   border: 1px solid var(--border);
@@ -438,6 +529,8 @@
 }
 .office-attention button + button { margin-top: 5px; }
 .office-attention button span { color: var(--fg); font-size: 12px; }
+.office-attention button:has(b) { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.office-attention button b { grid-area: 1 / 2 / 3; color: var(--warn); font-size: 12px; }
 @media (min-width: 841px) and (min-height: 551px) {
   .office-room:has(.office-inspector) { grid-template-rows: auto minmax(0, 1fr); }
   .office-room:has(.office-inspector) .office-map { grid-column: 1; grid-row: 1 / 3; }
@@ -447,11 +540,12 @@
 }
 @media (max-width: 840px), (max-height: 550px) {
   .office-back, .office-jump-detail { display: block; }
+  .office-request { max-height: 70dvh; }
   .office-attention { grid-row: 1; }
   .office-attention > div { display: flex; gap: 7px; max-height: 105px; }
   .office-attention button { flex: 0 0 min(94%, 320px); }
   .office-attention button + button { margin-top: 0; }
-  .office-finder, .office-running { padding: 0 6px 6px; }
+  .office-finder, .office-running, .office-search-results { padding: 0 6px 6px; }
   .office-running button.office-running-seat { gap: 2px 6px; padding: 5px 6px; }
   .office-running-seat span {
     display: -webkit-box;

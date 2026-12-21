@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
@@ -6,16 +6,16 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { ChatRequests } from "./ChatRequests";
-import { instructionReceipt, selectFleetInboxes, type ChatAddress, type FleetChatPosition, type NoteCursor, type NoteStamp } from "./fleetInbox";
+import { deliveryReviewLabel, selectFleetInboxes, type ChatAddress, type FleetChatPosition, type NoteCursor, type NoteStamp } from "./fleetInbox";
 import { PeerNoteReader } from "./PeerNoteReader";
-import { deliveryLabelKey, instructionDeliveryKey, missionTitleIds, roleLabel, runtimeNames } from "./labels";
+import { deliveryLabelKey, instructionDeliveryKey, missionTitleIds, roleLabel, runModelText, runtimeNames } from "./labels";
 import { MessageComposer } from "./MessageComposer";
-import { liveRecipient, messageTargetAcceptsInput, useHasTaskDraft } from "./messageSubmission";
+import { liveRecipient, messageTargetAcceptsInput, readdressDraft, useHasTaskDraft } from "./messageSubmission";
 import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
 import { LIVE_RUN_STATES, selectOpenDecisions, taskInputs } from "./selectors";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { useTeamNote } from "./teamNote";
-import { TeamDeliveryReview } from "./TeamDelivery";
+import { InstructionReceipt, TeamDeliveryReview } from "./TeamDelivery";
 import { formatClock, useArtifactText } from "./viewUtils";
 import "./fleetAgentChat.css";
 
@@ -74,6 +74,54 @@ function labeledRecipient(store: MissionStoreState, target: FleetRecipient, fall
   })), fallback);
   const binding = store.runs[target.runId]?.binding_snapshot;
   return { ...target, label: labels.get(target.runId), cli: binding && runtimeNames[binding.runtime] };
+}
+
+// Opening a restored chat leaves any hidden draft addressed to its original run.
+export function ResumeAgentChat({ task, model, open, editing, selectDraft }: {
+  task?: Task; model?: string; open: () => void; editing?: boolean; selectDraft?: boolean;
+}) {
+  const { t } = useI18n();
+  const description = useId();
+  return <div className="fleet-chat-change">
+    <small id={description} role="status">
+      {t(editing ? "missions.fleet.recipientChanged" : "missions.fleet.previousChatEnded")}
+      {task && <><br /><bdi>{["#" + (task.ordinal + 1), roleLabel(t, task.role), task.title,
+        t("missions.team.attempt", { n: task.attempt_count }), model].filter(Boolean).join(" · ")}</bdi></>}
+    </small>
+    {task && <button key={task.active_run_id} type="button" aria-describedby={description} onClick={open}>
+      {t(selectDraft ? "missions.talk.readdress" : "missions.fleet.openCurrentChat")} →
+    </button>}
+  </div>;
+}
+
+export function ChangedFleetChat({ mission, previous, onReply, editing }: {
+  mission: Mission; previous: FleetChatPosition; onReply: NoteProps["onReply"]; editing?: boolean;
+}) {
+  const { t } = useI18n();
+  const client = useSyncExternalStore(subscribeMissionClient, getMissionClient);
+  const offline = useMissionConnectionStore(s => s.status === "disconnected") || !client;
+  const currentConnection = missionReadGuard(client);
+  const draft = useHasTaskDraft(mission.id, previous.taskId);
+  function replacement(store: MissionStoreState) {
+    const task = store.tasks[previous.taskId];
+    const runId = task?.active_run_id;
+    if (!runId || runId === previous.runId || task.mission_id !== mission.id || task.id !== previous.taskId ||
+        recipientState(store, { task, runId }) !== "ready") return;
+    return store.runs[runId];
+  }
+  const run = useMissionStore(replacement);
+  const task = useMissionStore(s => !offline && run ? s.tasks[previous.taskId] : undefined);
+  const selectDraft = editing && draft;
+  return <ResumeAgentChat task={task} model={run && runModelText(run)} editing={editing} selectDraft={selectDraft} open={() => {
+    const store = useMissionStore.getState();
+    if (!currentConnection() || !task || !run || replacement(store)?.id !== run.id) return;
+    if (selectDraft && !readdressDraft(mission, task)) return;
+    onReply(labeledRecipient(store, {
+      task: store.tasks[task.id], runId: run.id,
+      returnChat: previous.returnChat?.taskId !== task.id ? previous.returnChat : undefined,
+      returnNote: previous.returnNote?.taskId !== task.id ? previous.returnNote : undefined,
+    }, t("missions.result.unknownTask")));
+  }} />;
 }
 
 // 메모를 받은 실행과 미리보기를 열기 전에 대화하던 실행은 다를 수 있다.
@@ -288,11 +336,16 @@ export function FleetAgentChat({ mission, target, refreshKey, close, onDecision,
   const request = requests[0];
   const stillAssigned = useMissionStore(s => s.tasks[target.task.id]?.active_run_id === target.runId);
   const [reviewId, setReviewId] = useState<string | null>(target.reviewId ?? null);
-  const reviewing = showOutput && !!reviewId && status !== "changed" && status !== "returned";
-  useEffect(() => {
-    if (!showOutput || status === "changed" || status === "returned") setReviewId(null);
+  // 전송 문제를 직접 열면 선택한 지시만 읽는다. 로그나 팀 메모 공개 범위는 바꾸지 않는다.
+  const reviewing = !!reviewId && status !== "changed" && status !== "returned";
+  const hadOutput = useRef(showOutput);
+  useLayoutEffect(() => {
+    if ((hadOutput.current && !showOutput) || status === "changed" || status === "returned") setReviewId(null);
+    hadOutput.current = showOutput;
   }, [showOutput, status]);
-  const name = [t("missions.talk.to"), roleLabel(t, target.task.role), target.cli,
+  const model = run?.id === target.runId && run.mission_id === id && run.task_id === target.task.id
+    ? runModelText(run) : undefined;
+  const name = [t("missions.talk.to"), roleLabel(t, target.task.role), model || target.cli,
     target.task.title || t("missions.result.unknownTask"), target.label]
     .filter(Boolean).join(" · ");
   const currentConnection = missionReadGuard(client);
@@ -354,7 +407,7 @@ export function FleetAgentChat({ mission, target, refreshKey, close, onDecision,
       {target.returnNote && <FleetChatReturn missionId={id} origin={target.returnNote} onReply={onReply}
         returnChat={target.returnChat?.runId !== target.returnNote.runId ? target.returnChat : undefined} />}
     </div>}
-    {!globalOutput && !offline && (showNotes || hasNotes || !!inbox?.issues.length) &&
+    {!globalOutput && !offline && (showNotes || (!reviewing && hasNotes)) &&
       <label className="fleet-note-toggle">
         <input type="checkbox" checked={showNotes} onChange={event => setShowNotes(event.target.checked)} />
         {t("missions.office.showNotes")}
@@ -381,7 +434,7 @@ export function FleetAgentChat({ mission, target, refreshKey, close, onDecision,
         <button type="button" onClick={() => void useMissionStore.getState().syncMission(id)}>{t("missions.sync.retry")}</button>
       </>}
       {!offline && (status === "changed" || (status === "returned" && !request)) &&
-        <small role="status">{t("missions.fleet.recipientChanged")}</small>}
+        <ChangedFleetChat mission={mission} previous={{ ...target, taskId: target.task.id }} editing onReply={onReply} />}
       {/* 로그 선택은 관제의 실행 목록을 따른다. 대화 동기화 중에도 같은 배정이면 버튼을 유지한다. */}
       {!reviewing && !offline && stillAssigned && status !== "changed" && showRecipientLog &&
         <button ref={logButtonRef} type="button" onClick={() => {
@@ -390,22 +443,23 @@ export function FleetAgentChat({ mission, target, refreshKey, close, onDecision,
         }}>{t("missions.fleet.recipientLog")}</button>}
       <button type="button" className="link" onClick={dismiss}>{t("missions.common.close")}</button>
     </div>
-    {!showOutput && status === "ready" && !!inbox?.issues.length &&
-      <small className="fleet-delivery-action">
-        {t("missions.talk.reviewDelivery", { count: inbox.issues.length })}
-      </small>}
-    {(reviewing || (!offline && showOutput && status === "ready" && !!inbox?.issues.length)) &&
+    {(reviewing || (!offline && status === "ready" && !!inbox?.issues.length)) &&
       <button type="button" className="fleet-delivery-action" aria-expanded={reviewing}
         onClick={() => reviewing ? closeReview() : setReviewId(inbox?.issues[0]?.id ?? null)}>
-        {reviewing ? t("missions.talk.closeReview") : t("missions.talk.reviewDelivery", { count: inbox?.issues.length ?? 0 })}
+        {reviewing ? t("missions.talk.closeReview") : deliveryReviewLabel(t, showOutput, inbox?.issues.length ?? 0)}
       </button>}
     {reviewing && reviewId ? (stillAssigned && <TeamDeliveryReview mission={mission} names={new Map([[target.task.id, name]])}
       issues={inbox?.issues ?? []} replacements={inbox?.replacements ?? new Map()} id={reviewId} select={setReviewId}
       sendGuard={eligible} sendBlocked={offline || status !== "ready"} />)
       : <MessageComposer mission={mission} task={target.task} recipient={name} disconnected={offline}
-          sendBlocked={status !== "ready"} eligible={eligible} placeholder={t("missions.detail.instructPlaceholder")} />}
-    {!reviewing && inbox?.last && <small role="status" data-delivery={inbox.last.delivery}>
-      {instructionReceipt(t, inbox.last, inbox.queued)}
-    </small>}
+          pinnedRunId={target.runId} sendBlocked={status !== "ready"} eligible={eligible} placeholder={t("missions.detail.instructPlaceholder")} />}
+    {!reviewing && inbox?.last && <InstructionReceipt key={target.runId}
+      last={inbox.last} queued={inbox.queued} recipient={name} runId={target.runId}
+      disabled={offline || status !== "ready"} showOutput={showOutput}
+      issues={inbox.issues} replacements={inbox.replacements}
+      review={messageId => {
+        setReviewId(messageId);
+        panel.current?.querySelector<HTMLButtonElement>("button.fleet-delivery-action")?.focus();
+      }} />}
   </section>;
 }

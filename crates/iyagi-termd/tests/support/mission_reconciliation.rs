@@ -4,7 +4,7 @@ use super::*;
 use iyagi_termd_lib::agent_runtime::AdapterEvent;
 use term_contracts::mission::MissionErrorCode;
 
-fn uncertain_exec() -> (Rig, ExecRecord) {
+fn spawned_exec() -> (Rig, ExecRecord) {
     let instant = Instant::now();
     let rig = Rig::with_clock(
         false,
@@ -17,6 +17,11 @@ fn uncertain_exec() -> (Rig, ExecRecord) {
     exec.launch_manifest_ref = store.prepare(exec.clone(), &body).unwrap();
     exec = observed_spawn(exec);
     store.update(exec.clone()).unwrap();
+    (rig, exec)
+}
+
+fn uncertain_exec() -> (Rig, ExecRecord) {
+    let (rig, exec) = spawned_exec();
     let run = rig.snapshot().runs[0].clone();
     rig.service
         .apply_adapter_event(
@@ -48,6 +53,41 @@ fn decision(rig: &Rig) -> Decision {
 fn answer(rig: &Rig, decision: &Decision, option: &str) -> Value {
     json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":rig.snapshot().mission.revision,
         "decision_id":decision.id,"option_id":option,"answer_ref":null})
+}
+
+#[test]
+fn explicit_unknown_outcome_waits_for_termination_and_a_recovery_choice() {
+    let (rig, exec) = spawned_exec();
+    let snapshot = rig.snapshot();
+    let run = &snapshot.runs[0];
+    let event = AdapterEvent::Failed {
+        run_id: run.id.clone(),
+        fencing_token: run.fencing_token.get(),
+        code: MissionErrorCode::OutcomeUnknown,
+        message: "provider interrupted the turn without a cancel request".into(),
+    };
+    assert!(rig
+        .service
+        .apply_adapter_event(&rig.id, &event, Some(&snapshot.workspaces[0]))
+        .unwrap());
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
+    let pending = rig.snapshot();
+    assert_eq!(pending.runs[0].state, RunState::Unknown);
+    assert!(pending.runs[0].result_ref.is_some());
+    assert!(pending.runs[0].holds_execution_slot());
+    assert_eq!(pending.tasks[0].state, TaskState::Blocked);
+    assert_eq!(pending.tasks[0].blocked_code.as_deref(), Some("outcome_unknown"));
+    assert_eq!(pending.tasks[0].active_run_id.as_ref(), Some(&run.id));
+    assert_eq!(pending.workspaces[0].state, WorkspaceState::Quarantined);
+    assert_eq!(pending.workspaces[0].writer_run_id.as_ref(), Some(&run.id));
+
+    finish(&rig, exec);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
+    let after = rig.snapshot();
+    assert_eq!(after.runs.len(), 1);
+    assert!(after.runs[0].reconciliation_ref.is_some());
+    assert!(after.workspaces[0].writer_run_id.is_none());
+    assert_eq!(decision(&rig).kind, DecisionKind::Recovery);
 }
 
 #[test]
@@ -128,6 +168,52 @@ fn termination_proof_workspace_release_and_recovery_decision_roll_back_together(
 }
 
 #[test]
+fn reconciled_retry_preserves_recovery_choice_when_git_worktrees_is_blocked() {
+    let (rig, exec) = uncertain_exec();
+    finish(&rig, exec);
+    rig.service.recover_on_startup().unwrap();
+    rig.service.dispatch_tick().unwrap();
+    let choice = decision(&rig);
+    let before = rig.snapshot();
+    let blocker = rig.repo.path().join(".git/worktrees");
+    let saved = blocker.with_file_name("saved-worktrees");
+    std::fs::rename(&blocker, &saved).unwrap();
+    std::fs::write(&blocker, b"keep").unwrap();
+    for with_revision in [false, true] {
+        let mut params = answer(&rig, &choice, "retry_reconciled_task");
+        if with_revision {
+            params["expected_binding_revision"] =
+                rig.storage.mission_bindings().unwrap()[0]["revision"].clone();
+        }
+        let err = rig
+            .service
+            .handle(&rig.conn, "mission.decision.answer", &params)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, MissionErrorCode::InvalidState);
+        assert_eq!(
+            err.details.reason_code.as_deref(),
+            Some("git_worktrees_directory_collision")
+        );
+        let after = rig.snapshot();
+        assert_eq!(after.mission.revision, before.mission.revision);
+        assert_eq!(after.tasks, before.tasks);
+        assert_eq!(after.runs, before.runs);
+        assert_eq!(decision(&rig).id, choice.id);
+    }
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+    std::fs::remove_file(&blocker).unwrap();
+    std::fs::rename(saved, blocker).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        answer(&rig, &choice, "retry_reconciled_task"),
+    );
+    assert_eq!(rig.snapshot().tasks[0].state, TaskState::Ready);
+}
+
+#[test]
 fn explicit_recovery_creates_one_new_attempt_and_preserves_unknown_run_and_worktree() {
     let (rig, exec) = uncertain_exec();
     finish(&rig, exec);
@@ -136,7 +222,22 @@ fn explicit_recovery_creates_one_new_attempt_and_preserves_unknown_run_and_workt
     let before = rig.snapshot();
     let old = before.runs[0].clone();
     let choice = decision(&rig);
-    let params = answer(&rig, &choice, "retry_reconciled_task");
+    let mut params = answer(&rig, &choice, "retry_reconciled_task");
+    params["expected_binding_revision"] = json!("0");
+    let stale = rig
+        .service
+        .handle(&rig.conn, "mission.decision.answer", &params)
+        .err()
+        .unwrap();
+    assert_eq!(
+        stale.details.reason_code.as_deref(),
+        Some("binding_revision_changed")
+    );
+    assert_eq!(decision(&rig).id, choice.id);
+    assert_eq!(rig.snapshot().runs, before.runs);
+    params["request_id"] = json!(Id::generate());
+    params["expected_binding_revision"] =
+        rig.storage.mission_bindings().unwrap()[0]["revision"].clone();
     let response = rpc(
         &rig.service,
         &rig.conn,

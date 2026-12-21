@@ -1,8 +1,29 @@
+import { shallow } from "zustand/shallow";
 import type { Binding } from "../../generated/Binding";
 import type { LocalEvidence } from "../../generated/LocalEvidence";
 import type { Role } from "../../generated/Role";
 import type { Support } from "../../generated/Support";
 import type { TaskKind } from "../../generated/TaskKind";
+
+// 다른 작업의 실행 통계를 기록해도 연결 revision이 올라간다. 실행 설정은 그대로이고
+// 새 실행 기록이 확인될 때만 그 차이를 허용한다. 작업 지원 여부는 최신 목록으로 따로 검사한다.
+export function sameBindingSelection(before: Binding, after: Binding): boolean {
+  const { revision, local_evidence, capabilities, resource_policy, ...settings } = before;
+  const { revision: nextRevision, local_evidence: evidence, capabilities: nextCapabilities,
+    resource_policy: nextPolicy, ...nextSettings } = after;
+  if (!shallow(settings, nextSettings) || !shallow(resource_policy, nextPolicy)) return false;
+  if (revision === nextRevision) return true;
+  if (!evidence?.runs.last_at || evidence.model_id !== after.model_id || evidence.version !== after.runtime_version ||
+    evidence.probed_at !== (local_evidence?.probed_at ?? null)) return false;
+  // run_evidence.rs는 한 번 저장할 때 한 카운터만 1 올린다. 그 외의 저장이 섞이면 재선택한다.
+  let runs = 0;
+  for (const key of ["succeeded_read_only", "succeeded_write", "cancelled", "invalid_result"] as const) {
+    const delta = evidence.runs[key] - (local_evidence?.runs[key] ?? 0);
+    if (delta < 0) return false;
+    runs += delta;
+  }
+  return runs > 0 && BigInt(nextRevision) - BigInt(revision) === BigInt(runs);
+}
 
 const roleKinds: Record<Role, TaskKind> = {
   lead: "plan", researcher: "research", architect: "design", builder: "implement",
@@ -17,7 +38,9 @@ export function roleTaskKind(role: Role): TaskKind {
 function writesWorkspace(kind: TaskKind): boolean {
   return ["implement", "test_author", "integrate", "document"].includes(kind);
 }
-export function bindingSupportsTask(binding: Binding, kind: TaskKind): boolean {
+export function bindingSupportsTask(
+  binding: Pick<Binding, "enabled" | "runtime" | "capabilities">, kind: TaskKind,
+): boolean {
   if (!binding.enabled) return false;
   if (kind === "verify" || binding.runtime === "fake") return true;
   const c = binding.capabilities;
@@ -27,8 +50,41 @@ export function bindingSupportsTask(binding: Binding, kind: TaskKind): boolean {
 export function bindingSupportsRole(binding: Binding, role: Role): boolean {
   return bindingSupportsTask(binding, roleKinds[role]);
 }
+/** The ranges the daemon holds a connection's resource policy to (`LaunchPolicy::validate`). */
+export function validResourcePolicy(policy: Binding["resource_policy"]): boolean {
+  if (!policy) return false;
+  const positiveBytes = (value: string) => /^\d+$/.test(value) && /[1-9]/.test(value);
+  return Number.isInteger(policy.cpu_slots) && policy.cpu_slots >= 1 && policy.cpu_slots <= 1024
+    && positiveBytes(policy.reservation_bytes) && (policy.memory_max_bytes === null || positiveBytes(policy.memory_max_bytes))
+    && (policy.cpu_max_cores === null || (Number.isFinite(policy.cpu_max_cores) && policy.cpu_max_cores > 0 && policy.cpu_max_cores <= 1024))
+    && (policy.pids_max === null || (Number.isInteger(policy.pids_max) && policy.pids_max >= 1));
+}
+
+// binding.probe는 설치 확인이 실패해도 시각을 기록하지만 버전은 비운다.
+export function installationCheckFailed(binding: Binding): boolean {
+  return binding.runtime !== "fake" && !!binding.checked_at && binding.runtime_version === null;
+}
+
+// Previously saved connections may have valid capabilities but unusable launch limits.
+export function canAssignTask(binding: Binding, kind: TaskKind): boolean {
+  return (kind === "verify" || !installationCheckFailed(binding))
+    && bindingSupportsTask(binding, kind) && validResourcePolicy(binding.resource_policy);
+}
+
+export function canAssignRole(binding: Binding, role: Role): boolean {
+  return canAssignTask(binding, roleKinds[role]);
+}
+
+export function canBackUp(primary: Binding | undefined, candidate: Binding, role: Role): boolean {
+  return !!primary && candidate.id !== primary.id && candidate.auth_route === primary.auth_route &&
+    (primary.auth_route === "subscription" || primary.auth_route === "local") && canAssignRole(candidate, role);
+}
+
 export function capabilityBlocked(code: string | null): boolean {
   return code?.startsWith("capability_") ?? false;
+}
+export function bindingBlocked(code: string | null): boolean {
+  return code === "binding_missing" || code === "binding_unavailable" || code === "binding_changed";
 }
 /** 디스패치가 세운 blocked_code: 저장된 연결의 resource_policy가 LaunchPolicy 범위 밖이다(기능 문제가 아니다). */
 export const RESOURCE_POLICY_BLOCKED = "capability_resource_policy";

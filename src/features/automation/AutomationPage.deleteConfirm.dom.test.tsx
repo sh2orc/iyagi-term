@@ -159,6 +159,29 @@ describe("규칙 삭제 확인", () => {
     expect(h.deletedIds()).toEqual(["r-1"]);
   });
 
+  it("막는 것은 단추를 누르는 키의 반복만이다 — 방향키의 반복은 그대로 둔다", async () => {
+    const h = await open();
+    const deleteButton = h.button("r-1");
+    /** 반복 keydown 하나. 반환은 기본 동작이 막혔는지다(false = 막았다). */
+    const repeat = async (key: string) => {
+      let allowed = true;
+      await act(async () => {
+        allowed = deleteButton.dispatchEvent(new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true, repeat: true }));
+      });
+      return allowed;
+    };
+    // 길게 누른 Enter의 반복은 누름으로 이어지므로 막는다.
+    expect(await repeat("Enter")).toBe(false);
+    // 방향키·Page 키의 반복은 목록을 스크롤할 뿐이니 그대로 둔다 — 확인이 걸린 뒤에도 같다.
+    expect(await repeat("ArrowDown"), "ArrowDown").toBe(true);
+    expect(await repeat("PageDown"), "PageDown").toBe(true);
+    await h.enter(deleteButton);
+    expect(label(deleteButton)).toBe(t("automation.list.deleteConfirm"));
+    expect(await repeat("ArrowDown"), "확인이 걸린 뒤의 ArrowDown").toBe(true);
+    expect(await repeat("Enter"), "확인이 걸린 뒤의 Enter").toBe(false);
+    expect(h.deletedIds()).toEqual([]);
+  });
+
   it("대조: 문구를 보고 다시 누르면 한 번만 지운다", async () => {
     const h = await open();
     const deleteButton = h.button("r-1");

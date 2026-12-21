@@ -47,6 +47,24 @@ it("Lead가 복구를 맡은 원래 작업은 중복 재시도를 막고 새 계
   plan.unmount();
 });
 
+it("실패 기록에서는 현재 수정 계획의 질문만 바로 열 수 있다", () => {
+  const { mission, task, repair } = setup();
+  const waiting = { ...repair, state: "awaiting_input" as const, attempt_count: 2 };
+  const run = fakeRun(mission.id, waiting, "succeeded");
+  waiting.active_run_id = null;
+  const old = fakeDecision(mission.id, { affected_task_ids: [repair.id], requesting_run_id: "earlier", blocking: true });
+  const current = fakeDecision(mission.id, { affected_task_ids: [repair.id], requesting_run_id: run.id });
+  seedStore({ tasks: [waiting], runs: [run], decisions: [old, current] });
+  const open = vi.fn();
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity"
+    onDetailTabChange={() => {}} onOpenQuestion={open} />);
+  try {
+    expect(ui.container.textContent).toContain(t("missions.requiredRepair.needsInput"));
+    click(ui.container.querySelector("[data-review-plan]"));
+    expect(open.mock.calls).toEqual([[current.id]]);
+  } finally { ui.unmount(); }
+});
+
 it("완료 미션·취소된 계획·다른 미션에 복구 진행을 표시하지 않는다", () => {
   const { mission, task, repair } = setup();
   for (const props of [

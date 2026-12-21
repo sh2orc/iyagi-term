@@ -359,6 +359,27 @@ it("3D 공간에서 그룹이 바뀌면 같은 방의 초점을 복원하고 회
   } finally { ui.unmount(); }
 });
 
+it("3D 공간에서 그룹이 바뀌면 사무실 입장 버튼의 초점을 같은 방의 새 사무실 버튼으로 복원한다", () => {
+  const missions = [fakeMission(), fakeMission()];
+  const target = missions[1];
+  const spaces = (name: string) => <FleetSpaces missions={missions} groupNames={new Map([[target.id, name]])}
+    cliByBinding={null} onOpen={vi.fn()} onOffice={vi.fn()} />;
+  const ui = renderUi(spaces("API"));
+  try {
+    const office = () => ui.container.querySelector<HTMLButtonElement>(`[data-office-id="${target.id}"]`)!;
+    const room = () => ui.container.querySelector<HTMLButtonElement>(`[data-space-id="${target.id}"]`)!;
+    act(() => office().focus());
+    const old = office();
+    ui.rerender(spaces("Backend"));
+    expect(old.isConnected).toBe(false);
+    expect(document.activeElement).toBe(office());
+    // 방 버튼의 초점은 그대로 방 버튼으로 돌아온다.
+    act(() => room().focus());
+    ui.rerender(spaces("Delivery"));
+    expect(document.activeElement).toBe(room());
+  } finally { ui.unmount(); }
+});
+
 it("3D 방 이동과 회전은 팀 정보를 재사용하고 새 진행률과 역할 변경은 즉시 반영한다", async () => {
   const readTitle = vi.fn(() => "Build");
   const readBinding = vi.fn(() => "lead-cli");
@@ -613,6 +634,36 @@ it.each(["groups", "spaces"] as const)("%s에서 기본 제목과 짧은 ID까�
     expect(task(first.id).textContent).not.toContain("123456");
     expect(task(first.id).hasAttribute("aria-description")).toBe(false);
     expect(task(first.id).getAttribute("aria-label") ?? "").not.toContain(first.id);
+  } finally { ui.unmount(); }
+});
+
+// 상태별·저장소별 칸은 방향키로 옮길 때마다 저장소 전체 경로와 전체 ID까지 읽혔다.
+it("상태별 칸은 이름을 제목·상태로 줄이고 제목이 겹칠 때만 경로와 전체 ID를 보조 설명에 넣는다", () => {
+  const first = fakeMission({ id: "first-123456", title: "Build", repository_path: "/repo/one" });
+  const second = fakeMission({ id: "second-123456", title: "Build", repository_path: "/repo/two" });
+  const other = fakeMission({ id: "other-789012", title: "Deploy", repository_path: "/repo/three" });
+  const map = (missions: typeof first[]) => <MissionMap missions={missions} cliByBinding={null} onOpen={vi.fn()} />;
+  const ui = renderUi(map([first, second, other]));
+  const cell = (id: string) => ui.container.querySelector<HTMLButtonElement>(`[data-map-id="${id}"]`)!;
+  // 이름과 툴팁(title도 보조 설명이 된다)에는 경로·ID가 없어야 한다.
+  const plain = ({ id, title, repository_path }: typeof first) => {
+    const label = cell(id).getAttribute("aria-label")!;
+    expect(label.startsWith(title + " · ")).toBe(true);
+    for (const text of [label, cell(id).title]) {
+      expect(text).not.toContain(repository_path);
+      expect(text).not.toContain(id);
+    }
+  };
+  try {
+    for (const mission of [first, second]) {
+      plain(mission);
+      expect(cell(mission.id).getAttribute("aria-description")).toBe(`${mission.repository_path} · ${mission.id}`);
+    }
+    plain(other);
+    expect(cell(other.id).hasAttribute("aria-description")).toBe(false);
+    ui.rerender(map([first, other]));
+    plain(first);
+    expect(cell(first.id).hasAttribute("aria-description")).toBe(false);
   } finally { ui.unmount(); }
 });
 

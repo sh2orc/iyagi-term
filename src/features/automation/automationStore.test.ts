@@ -121,6 +121,32 @@ describe("useAutomationStore.refresh", () => {
     expect(h.client.automationUpdate).toHaveBeenCalledTimes(1);
   });
 
+  it("필드 적용 중 BUSY로 거절되면 실행 충돌로 잠그지 않고 다시 시도할 수 있다", async () => {
+    const rule = {
+      rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
+      status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "paused", fires: 0, review_id: "same", reason_code: "ai-approval",
+        review_status: "pending", pending_text: "original" }],
+    } satisfies AutomationListResult["rules"][number];
+    const h = harness(async () => ({ rules: [rule], history: [] }));
+    const state = useAutomationStore.getState;
+    await state().refresh(h.client);
+    h.client.automationUpdate = vi.fn(async () => {
+      throw new RpcClientError("BUSY", "review update in progress", true,
+        { reason_code: "automation_review_changed" });
+    });
+    const request = { rule_id: "r", session_id: "a", review_id: "same", action: "approve" } as const;
+    // 데몬은 필드 적용 창 동안 BUSY로 거절한다 — 접수되지 않은 일시적 상태다.
+    expect(await submitReview(h.client, request, rule)).toBe("retry");
+    expect(state().reviewRequests).toEqual([]);
+    // 같은 검토본의 승인과 거절, 줄별 수정이 모두 다시 열려 있다.
+    expect(await submitReview(h.client, request, rule)).toBe("retry");
+    expect(await submitReview(h.client, { ...request, action: "reject" })).toBe("retry");
+    expect(beginFieldMutation(h.client, "r", "a", "same")).toBeDefined();
+  });
+
   it("승인 RPC와 응답 유실 후 결과 조회 중에는 같은 검토본의 중복 승인·거절·수정을 막는다", async () => {
     const rule: AutomationRule = {
       rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
@@ -493,7 +519,7 @@ describe("useAutomationStore.refresh", () => {
       draft: { ...defaultForm(null, 0), editingRuleId: "r", sessionIds: ["removed"] },
       editRevision: "spec",
     };
-    expect(restoreReviewDraft(entry, [running("r", "1")])).toBe(false);
+    expect(restoreReviewDraft(entry, [running("r", "1")])).toBeNull();
   });
 
   it("복원할 때 제거된 대상만 제외하고 현재 유효한 대상은 유지한다", async () => {
@@ -517,6 +543,32 @@ describe("useAutomationStore.refresh", () => {
       await settle();
       expect(useAutomationStore.getState().rules).toEqual([current]);
       expect(useAutomationStore.getState().draft?.sessionIds).toEqual(["valid"]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("모든 터미널 규칙이 검토 중이던 터미널을 조용히 빼도 새로고침 뒤 목록을 보이고 초안을 지킨다", async () => {
+    // 데몬은 닫힌 터미널을 모든 터미널 규칙에서 사건 없이 빼므로 실행 버전이 그대로다.
+    const storage = new Map<string, string>();
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    useAutomationStore.setState({ draft: null });
+    const closed = { session_id: "closed", phase: "paused" as const, review_id: "closed-review", review_status: "pending" as const, fires: 0 };
+    const original = { ...running("r", "1"), targets: [closed] };
+    const draft = { ...defaultForm(null, 0), editingRuleId: "r", targetKind: "all" as const, sessionIds: [], goal: "keep", editBase: original.spec };
+    saveReviewReload([original], draft, undefined, []);
+    const current = { ...original, targets: [] };
+    const h = harness(async () => ({ rules: [current], history: [] }));
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(useAutomationStore.getState().rules).toEqual([current]);
+      expect(useAutomationStore.getState().draft).toMatchObject({ targetKind: "all", goal: "keep", editingRuleId: "r" });
     } finally {
       stop();
     }

@@ -1,12 +1,14 @@
 /** 실행·멈춤 수는 상시 보이고, 검토·보류·미확인 상태는 읽기 도구에도 알린다. */
-import { useContext, useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ControllerContext } from "../../app/controllerContext";
 import { automationPageEvents, confirmPageNavigation } from "../../app/pageRoutes";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
-import { automationFailureCauseText, automationLoopStatus } from "./automationLoopStatus";
+import { formatDuration } from "../schedule/scheduleText";
+import { createVisibleTicker } from "../visibleTicker";
+import { automationFailureText, automationLoopStatus } from "./automationLoopStatus";
 import { globalAutomationSummary } from "./automationSpec";
 import { useAutomationStore, confirmProviderPause, readInitialProviders } from "./automationStore";
 import "./automationBadge.css";
@@ -15,19 +17,26 @@ import "./automationBadge.css";
 const loopLabels = {
   ko: {
     failure: (n: number) => `AI 오류 ${n}건`,
-    retryAt: (time: string) => `약 ${time}에 다시 시도`,
+    retryAt: (time: string, left: string) => `약 ${time}에 다시 시도 (${left} 남음)`,
     budget: (remaining: number, limit: number) => `AI 호출 ${remaining}/${limit} 남음`,
     errorShort: (n: number) => `오류 ${n}`,
+    dropped: (n: number) => `버린 AI 답 ${n}건 — 다시 묻기 전 대기`,
+    droppedShort: (n: number) => `답 버림 ${n}`,
     low: "곧 멈춤",
   },
   en: {
     failure: (n: number) => `${n} AI ${n === 1 ? "error" : "errors"}`,
-    retryAt: (time: string) => `retries around ${time}`,
+    retryAt: (time: string, left: string) => `retries around ${time} (${left} left)`,
     budget: (remaining: number, limit: number) => `${remaining}/${limit} AI calls left`,
     errorShort: (n: number) => `${n} ${n === 1 ? "error" : "errors"}`,
+    dropped: (n: number) => `${n} discarded AI ${n === 1 ? "reply" : "replies"} — waiting to ask again`,
+    droppedShort: (n: number) => `${n} discarded`,
     low: "pauses soon",
   },
 };
+// 재시도 예약이 있는 동안만 1초마다 다시 그린다(숨은 창에서는 멈추고, 예약이 없으면 타이머를 내린다).
+const subscribeSecond = createVisibleTicker(1_000);
+const noTick = () => () => {};
 
 export function AutomationButton(): JSX.Element {
   const { t, language } = useI18n();
@@ -54,6 +63,11 @@ export function AutomationButton(): JSX.Element {
   const providerPaused = useAutomationStore(s => s.providerPaused);
   // AI 오류가 났는지, 규칙이 스스로 다시 시도하는지, AI 호출 예산이 얼마나 남았는지.
   const loop = useAutomationStore(useShallow(s => automationLoopStatus(s.rules, Date.now())));
+  // 상태가 그대로여도 남은 시간을 줄인다. 다시 그릴 때 위 계산도 새 시각으로 돌아 지난 예약을 거둔다.
+  // 남은 시간은 설명·툴팁에만 싣는다 — 알림 영역인 배지 글자에 넣으면 읽기 도구가 매초 읽는다.
+  const retryAt = loop.retryAtMs;
+  const retryLeft = useSyncExternalStore(retryAt === null ? noTick : subscribeSecond,
+    () => retryAt === null ? 0 : Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)), () => 0);
   // 규칙 상세의 호출 잔량 표시와 같은 기준으로 10% 이하에서 경고한다.
   const lowBudget = loop.budgetLimit !== null && loop.budgetRemaining !== null
     && loop.budgetRemaining * 10 <= loop.budgetLimit;
@@ -67,11 +81,14 @@ export function AutomationButton(): JSX.Element {
     summary.attention > 0 ? t("automation.attentionCount", { n: summary.attention }) : null,
     summary.unconfirmed > 0 ? t("automation.list.pauseUnconfirmed", { n: summary.unconfirmed }) : null,
     loop.failures > 0 ? copy.failure(loop.failures) : null,
-    loop.failures > 0 ? automationFailureCauseText(loop.cause, language) : null,
-    loop.retryAtMs !== null ? copy.retryAt(new Date(loop.retryAtMs).toLocaleTimeString(language)) : null,
+    // pane 배지와 같은 문장 — 모르는 원인은 실패 수만 알린다.
+    loop.failures > 0 ? automationFailureText(loop.detail, language) : null,
+    loop.dropped > 0 ? copy.dropped(loop.dropped) : null,
+    retryAt !== null ? copy.retryAt(new Date(retryAt).toLocaleTimeString(language), formatDuration(retryLeft * 1000, t)) : null,
     loop.budgetRemaining !== null && loop.budgetLimit !== null ? copy.budget(loop.budgetRemaining, loop.budgetLimit) : null,
   ].filter(Boolean).join(" · ");
-  const loopBadge = [loop.failures > 0 ? copy.errorShort(loop.failures) : "", lowBudget ? copy.low : ""].filter(Boolean).join(" · ");
+  const loopBadge = [loop.failures > 0 ? copy.errorShort(loop.failures) : "", loop.dropped > 0 ? copy.droppedShort(loop.dropped) : "",
+    lowBudget ? copy.low : ""].filter(Boolean).join(" · ");
   const toggleProviders = async () => {
     if (!client?.automationProviders || providerRequest.current) return;
     const action = providerPaused ? "resume" : "pause";

@@ -131,9 +131,14 @@ pub struct MissionProgress {
     pub total: u32,
     pub done: u32,
     pub running: u32,
+    /// Tasks waiting for user input, including approvals on live runs.
+    pub awaiting_input: u32,
     pub current_task: Option<String>,
     pub automatic_wait: u32,
     pub running_binding_ids: Vec<String>,
+    /// Current required-task repair, excluding prior adopted or retired plans.
+    pub repair_cycle: Option<u32>,
+    pub repair_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -248,6 +253,10 @@ pub struct MissionTaskControlParams {
     pub action: TaskControlAction,
     // Reassign selects a binding; Retry may atomically select it for the new attempt.
     pub binding_id: Option<Id>,
+    // Omit for legacy callers so replay fingerprints remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub expected_binding_revision: Option<U64String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -257,6 +266,16 @@ pub struct DraftRepositoryChange {
     pub canonical_path: String,
     pub repository_id: Id,
     pub head_oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct UnstartedAssignment {
+    pub task_id: Id,
+    pub previous_binding_id: Id,
+    pub binding_id: Id,
+    pub expected_binding_revision: U64String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -271,6 +290,10 @@ pub struct MissionPolicyUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub repository_change: Option<DraftRepositoryChange>,
+    // Explicit task selection only. Omission keeps existing assignments and replay keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unstarted_assignments: Option<Vec<UnstartedAssignment>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -303,6 +326,10 @@ pub struct MissionDecisionAnswerParams {
     pub decision_id: Id,
     pub option_id: Option<String>,
     pub answer_ref: Option<ArtifactRef>,
+    // Returned questions and failed or reconciled task retries. Keep legacy replay hashes stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub expected_binding_revision: Option<U64String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

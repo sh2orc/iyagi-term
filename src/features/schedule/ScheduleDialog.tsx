@@ -45,8 +45,21 @@ function quickTime(offset: number): { value: string; instant: number } {
   return { value: toLocalInputValue(instant), instant };
 }
 
-function validCommand(command: string): boolean {
-  return command !== "" && !command.includes("\0") && utf8ByteLength(command) <= COMMAND_MAX_BYTES;
+/**
+ * 명령의 첫 문제(i18n 키) — 없으면 null.
+ * 예약 실행의 PTY 쓰기(inject.rs)는 CR/LF를 제외한 ASCII 제어 문자를 한 바이트도 쓰기 전에
+ * 거절한다. 데몬의 schedule.create는 이 검사를 하지 않으므로, 예약만 만들어 두고 실행 시각에
+ * 건너뛰는 대신 여기서 막는다(자동 입력의 "한 번(시각)"과 같은 규칙).
+ */
+function commandIssue(command: string): "schedule.error.command" | "schedule.error.control" | null {
+  if (command === "" || command.includes("\0") || utf8ByteLength(command) > COMMAND_MAX_BYTES) {
+    return "schedule.error.command";
+  }
+  for (const char of command) {
+    const code = char.charCodeAt(0);
+    if ((code < 0x20 && char !== "\r" && char !== "\n") || code === 0x7f) return "schedule.error.control";
+  }
+  return null;
 }
 
 function timeErrorKey(fireAt: number) {
@@ -152,8 +165,9 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       else setError(t("schedule.target.none"));
       return;
     }
-    if (!validCommand(command)) {
-      setError({ field: "command", message: t("schedule.error.command") });
+    const commandProblem = commandIssue(command);
+    if (commandProblem) {
+      setError({ field: "command", message: t(commandProblem) });
       return;
     }
     // 퀵칩은 실제 시각을 기억한다. 서머타임 종료 때는 같은 로컬 시각이 두 번
@@ -291,7 +305,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
           onChange={(e) => {
             commandRevision.current += 1;
             setCommand(e.target.value);
-            if (commandError && validCommand(e.target.value)) setError(null);
+            if (commandError && !commandIssue(e.target.value)) setError(null);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) submit();

@@ -5,15 +5,15 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { fleetOfficeReturn } from "../../features/missions/entryPoints";
 import { FleetAgentChat, type VisibleNoteSender } from "../../features/missions/FleetAgentChat";
-import { fleetChatPosition, instructionReceipt, type FleetChatPosition, type FleetInbox, type NoteStamp } from "../../features/missions/fleetInbox";
-import { deliveryLabelKey, runtimeNames, type LabelTranslate } from "../../features/missions/labels";
+import { deliveryReviewLabel, fleetChatPosition, instructionReceipt, type FleetChatPosition, type FleetInbox, type NoteStamp } from "../../features/missions/fleetInbox";
+import { deliveryLabelKey, runModelText, type LabelTranslate } from "../../features/missions/labels";
 import { useHasTaskDraft } from "../../features/missions/messageSubmission";
-import { useMissionUiStore } from "../../features/missions/uiStore";
+import { useMissionUiStore, type OfficeSeat } from "../../features/missions/uiStore";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { Seat } from "./Desk";
 
 export type OfficeSelection =
-  | { kind: "seat"; taskId: string }
+  | ({ kind: "seat" } & OfficeSeat)
   | { kind: "source"; runId: string }
   | ({ kind: "chat"; restored?: boolean; focusNotes?: number } & FleetChatPosition)
   | null;
@@ -22,11 +22,18 @@ export type OfficeSelection =
 export function initialOfficeSelection(missionId?: string): OfficeSelection {
   const store = useWorkbenchStore.getState();
   const modal = store.modal;
+  if (missionId && modal?.kind === "ai-office" && modal.missionId === missionId && modal.seat) {
+    return { kind: "seat", ...modal.seat };
+  }
   const fromBoard = modal?.kind === "ai-office" && modal.fromBoard && modal.missionId === missionId;
   if (missionId && fromBoard) {
     const saved = useMissionUiStore.getState().getUi(missionId).officeReturn;
     if (saved?.chat) return { kind: "chat", ...saved.chat, restored: true };
-    if (saved) return saved.taskId ? { kind: "seat", taskId: saved.taskId } : null;
+    if (saved) {
+      if (!saved.taskId) return null;
+      return { kind: "seat", taskId: saved.taskId, recordId: saved.recordId,
+        trackedRunId: saved.trackedRunId, detailTab: saved.detailTab };
+    }
   }
   const origin = fleetOfficeReturn(store);
   const position = origin?.dashboardPosition?.inspector;
@@ -92,22 +99,20 @@ export function OfficeConversation({ mission, task, run, chat, select, label, in
           {t("missions.talk.direct")}{draft && " · " + t("missions.talk.draft")}
           {!!inbox?.peers.length && " · " + t("missions.talk.noteCount", { count: inbox.peers.length })}
         </button>
-        {inbox && issue && (showOutput
-          ? <button key={issue.id} type="button" className="office-review"
-              onFocus={event => { focusedReview.current = event.currentTarget; }}
-              onBlur={event => { if (event.relatedTarget) focusedReview.current = null; }}
-              onClick={() => {
-                setReviewId(issue.id);
-                open();
-              }}>{t("missions.talk.reviewDelivery", { count: inbox.issues.length })}</button>
-          : <small className="office-review">{t("missions.office.reviewHidden", { count: inbox.issues.length })}</small>)}
+        {inbox && issue && <button key={issue.id} type="button" className="office-review"
+          onFocus={event => { focusedReview.current = event.currentTarget; }}
+          onBlur={event => { if (event.relatedTarget) focusedReview.current = null; }}
+          onClick={() => {
+            setReviewId(issue.id);
+            open();
+          }}>{deliveryReviewLabel(t, showOutput, inbox.issues.length)}</button>}
       </div>
       {inbox?.last && <small className="muted" data-delivery={inbox.last.delivery}>
         {instructionReceipt(t, inbox.last, inbox.queued)}
       </small>}
     </>;
   }
-  const cli = run.binding_snapshot && runtimeNames[run.binding_snapshot.runtime];
+  const cli = runModelText(run);
   return <FleetAgentChat mission={mission} showOutput={showOutput} onDecision={onDecision} focusNotes={chat.focusNotes}
     onNoteSender={onNoteSender} lastSeen={lastSeen}
     target={{ task, runId: chat.runId, cli, label, restored: chat.restored, reviewId,

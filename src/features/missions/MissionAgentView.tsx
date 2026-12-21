@@ -8,7 +8,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { useMissionStore } from "./store";
+import { selectOpenDecisions } from "./selectors";
+import { openMissionTabAndSync, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { RunDetail } from "./RunDetail";
 import { missionError, MissionErrorNotice } from "./errors";
@@ -36,9 +37,9 @@ function goalPreview(text: string): string {
 export function MissionAgentView(props: { missionId: string; taskId: string }): JSX.Element {
   const { t } = useI18n();
   const mission = useMissionStore((s) => s.missions[props.missionId] ?? null);
-  const task = useMissionStore((s) => s.tasks[props.taskId] ?? null);
+  const task = useMissionStore((s) => s.tasks[props.taskId]?.mission_id === props.missionId ? s.tasks[props.taskId] : null);
   const syncMission = useMissionStore((s) => s.syncMission);
-  const { reconnects } = useMissionConnection();
+  const { reconnects, status } = useMissionConnection();
   const previousReconnects = useRef(reconnects);
   const syncStatus = useMissionStore((s) => s.sync[props.missionId] ?? null);
   const detailTab = useMissionUiStore((s) => s.perMission[props.missionId]?.agentDetailTabs[props.taskId] ?? "activity");
@@ -136,6 +137,22 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
     );
   }
 
+  // 별도 탭은 실행 기록을 유지하고, 질문과 승인은 같은 작업의 기존 결정 화면에서 처리한다.
+  const openInMission = (decisionId?: string) => {
+    const state = useMissionStore.getState();
+    const current = state.missions[mission.id];
+    if (!current || state.tasks[task.id]?.mission_id !== current.id || status === "disconnected") return;
+    if (decisionId && !selectOpenDecisions(state, current.id).some(item => item.id === decisionId)) return;
+    if (openMissionTabAndSync(current.id, current.title) === null) return;
+    const ui = useMissionUiStore.getState();
+    if (decisionId) {
+      ui.patchUi(current.id, { decisionPanelId: decisionId });
+    } else {
+      ui.closeSheet(current.id);
+      ui.chooseRightPane(current.id, "lead");
+      ui.patchUi(current.id, { narrowView: "lead", decisionPanelId: null });
+    }
+  };
   // 재연결 때 인증이 만료돼도 기존 실행 기록을 읽으면서 같은 탭에서 다시 조회할 수 있다.
   return (
     <div className="mission-page mode-wide mission-agent-view" data-testid="mission-agent-view">
@@ -156,6 +173,9 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
       <RunDetail
         mission={mission}
         task={task}
+        onOpenQuestion={status === "disconnected" ? undefined : openInMission}
+        onOpenLead={status === "disconnected" ? undefined : () => openInMission()}
+        onSelectRelatedTask={related => useWorkbenchStore.getState().openAgentViewTab(mission.id, related.id, related.title)}
         detailTab={detailTab}
         onDetailTabChange={(tab) => {
           const { agentDetailTabs } = useMissionUiStore.getState().getUi(props.missionId);

@@ -712,12 +712,14 @@ fn parse_answer(content: &str) -> Result<SummaryRecord, String> {
 fn answer_content(answer: &Value) -> Option<String> {
     let choice = answer.get("choices")?.get(0)?;
     // A truncated or failed response can still contain syntactically valid JSON.
+    // Providers name a cut differently (`max_tokens`, `sensitive`, …): only `stop` or none is whole.
+    let finish = &choice["finish_reason"];
     if !answer["error"].is_null()
         || !choice["error"].is_null()
-        || matches!(
-            choice["finish_reason"].as_str(),
-            Some("length" | "content_filter" | "error")
-        )
+        || !(finish.is_null()
+            || finish
+                .as_str()
+                .is_some_and(|reason| reason.eq_ignore_ascii_case("stop")))
     {
         return None;
     }
@@ -937,6 +939,59 @@ mod tests {
         reply["choices"][0]["error"] = Value::Null;
         reply["error"] = json!({"message": "generation failed"});
         assert_eq!(answer_content(&reply), None);
+    }
+
+    /// 끝 이유의 이름은 주소마다 다르다(Z.ai·MiniMax `sensitive`·`network_error`, Anthropic 계열
+    /// `max_tokens`) — writer.rs `read_reply`처럼 `stop`이 아니면 문법이 맞아도 쓰지 않는다.
+    #[test]
+    fn a_reply_cut_off_under_another_finish_reason_supplies_no_content() {
+        let content = json!({"status":"waiting_input", "summary":"asks", "needs_attention":true,
+            "suggested_input":"yes"})
+        .to_string();
+        let reply = |reason: Value| json!({"choices": [{"finish_reason": reason, "message": {"content": content}}]});
+        for reason in [
+            json!("max_tokens"),
+            json!("sensitive"),
+            json!("network_error"),
+            json!("overlength"),
+            json!("unknown"),
+            json!(""),
+            json!(42),
+            json!(["stop"]),
+        ] {
+            assert_eq!(answer_content(&reply(reason.clone())), None, "{reason}");
+        }
+        for reason in [json!("stop"), json!("STOP"), Value::Null] {
+            assert_eq!(
+                answer_content(&reply(reason.clone())).as_ref(),
+                Some(&content),
+                "{reason}"
+            );
+        }
+        let missing = json!({"choices": [{"message": {"content": content}}]});
+        assert_eq!(answer_content(&missing).as_ref(), Some(&content));
+    }
+
+    /// 끝 이유를 빼는 제공자도 받는다. 그때 잘린 제안을 막는 것은 온전한 JSON과 닫힌 펜스뿐이다.
+    #[test]
+    fn a_reply_without_finish_reason_still_needs_a_whole_json_answer() {
+        let whole = r#"{"status":"waiting_input","summary":"asks","needs_attention":true,"suggested_input":"git push --force-with-lease origin main"}"#;
+        let read = |content: &str| {
+            let answer = json!({"choices": [{"message": {"content": content}}]});
+            parse_answer(&answer_content(&answer).expect("no finish reason is accepted"))
+        };
+        assert_eq!(
+            read(whole).unwrap().suggested_input.as_deref(),
+            Some("git push --force-with-lease origin main")
+        );
+        for cut in [
+            whole[..whole.len() - 20].to_owned(),
+            whole[..whole.len() - 1].to_owned(),
+            format!("```json\n{whole}\n``"),
+            format!("```json\n{whole}\n"),
+        ] {
+            assert!(read(&cut).is_err(), "{cut}");
+        }
     }
 
     #[test]

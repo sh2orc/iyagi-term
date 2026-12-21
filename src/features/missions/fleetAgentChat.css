@@ -1,7 +1,6 @@
 .fleet-delivery-action { color: var(--warn); overflow-wrap: anywhere; white-space: normal; }
 .fleet-agent-chat .fleet-delivery-action { justify-self: start; }
 .fleet-agent-chat .team-delivery-review { margin: 0; min-width: 0; }
-.fleet-agent-chat .team-delivery-review select { max-width: 100%; }
 .fleet-agent-chat, .fleet-note-preview {
   background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
   min-width: 0;
@@ -19,6 +18,19 @@
 .fleet-note-preview .fleet-agent-chat-tools strong { flex: 1 1 12em; }
 .fleet-note-retry { justify-self: start; white-space: normal; text-align: start; }
 .fleet-agent-chat-tools small { flex: 1 1 12em; }
+.fleet-chat-change {
+  display: flex;
+  flex: 1 1 20em;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg-muted);
+}
+.fleet-chat-change small { flex: 1 1 14em; }
+.fleet-chat-change bdi { color: var(--fg); }
+.fleet-chat-change button { white-space: normal; }
 .fleet-agent-chat-tools .link { margin-inline-start: auto; }
 .fleet-agent-chat .mission-composer-recipient { color: var(--fg); font-size: inherit; }
 .fleet-chat-returns { display: flex; flex-wrap: wrap; gap: 6px; }

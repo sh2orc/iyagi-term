@@ -16,6 +16,7 @@ const labels = {
     choose: "직접 입력할 터미널 선택", list: "터미널 목록",
     clear: "검색 해제 후 ", waiting: "자동 재시도 대기", failed: "AI 작성 실패", queued: "재시도 접수 · 처리 확인 중",
     deliveryFailed: "터미널 입력 실패", limit: "AI 요청이 너무 잦습니다.", error: "AI 요청을 처리하지 못했습니다.", next: "다음 시도 예상", trigger: "다음 실행 조건을 기다립니다.",
+    manualOnly: "자동으로 다시 보내지 않습니다.", afterTurn: "AI CLI가 다음 응답을 마친 뒤 재시도 간격과 안전 확인을 거쳐 다시 시도합니다.", afterPhrase: "지정한 출력 문구가 새로 나온 뒤 재시도 간격과 안전 확인을 거쳐 다시 시도합니다.",
   },
   en: {
     retry: "Retry options", review: "Go to draft", manual: "Type in terminal", view: "View terminal",
@@ -23,8 +24,19 @@ const labels = {
     choose: "Choose terminal to type in", list: "Terminal list",
     clear: "Clear search · ", waiting: "Waiting for automatic retry", failed: "AI writing failed", queued: "Retry accepted · Checking progress",
     deliveryFailed: "Terminal input failed", limit: "AI rate limit reached.", error: "AI request failed.", next: "Estimated retry", trigger: "Waiting for the next trigger.",
+    manualOnly: "Won't resend automatically.", afterTurn: "Retries after the AI CLI finishes its next reply, once the retry interval and safety checks allow.", afterPhrase: "Retries after the trigger phrase appears again, once the retry interval and safety checks allow.",
   },
 };
+
+/** 쓰지 못한 보냄을 데몬이 다시 하는 조건(decide.rs `due`·`throttle`). 보장할 수 없으면 아무것도 약속하지 않는다. */
+function deliveryRetry(trigger: string, target: CachedTarget, copy: typeof labels.ko, language: string): string | null {
+  // 수동 문맥은 데몬이 다음 시각을 매번 지우고 스스로 다시 보내지 않는다.
+  if (trigger === "manual_context") return copy.manualOnly;
+  if (target.phase !== "watching") return null;
+  if (target.next_fire_at_ms != null) return `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`;
+  // 실패는 차례 끝·문구 일치를 소비하지 않는다. 시각이 없으면 그 조건이 새로 생겨야 한다. 주기·조용한 시간은 늘 시각이 있다.
+  return trigger === "agent_done" ? copy.afterTurn : trigger === "output" ? copy.afterPhrase : null;
+}
 
 function recovery(rule: AutomationRule, target: CachedTarget) {
   if (target.phase === "done" || target.in_flight) return null;
@@ -116,8 +128,9 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
             ? automationFailureText(target.detail, language) ?? copy.error
             : t(`automation.reason.${target.reason_code}`)
         : kind === "failed" || kind === "deliveryFailed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
-      const next = kind === "waiting" && (target.next_fire_at_ms == null
-        ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);
+      const next = kind === "deliveryFailed" ? deliveryRetry(rule.spec.trigger.kind, target, copy, language)
+        : kind === "waiting" && (target.next_fire_at_ms == null
+          ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);
       // max_tokens 거절은 모델 변경이 필요해 대상 행에 수동 재시도 버튼이 없다.
       const checkOnly = contextFailure || kind === "deliveryFailed" || kind === "unconfirmed"
         || target.reason_code === "ai-max-tokens";

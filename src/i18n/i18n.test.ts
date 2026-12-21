@@ -326,6 +326,7 @@ it("미션 목록·관리 실행·빠른 설정이 페이지 사전 없이 쓰�
     "missions.create.fullAccess", "missions.create.parallel", "missions.create.team", "missions.create.inspect",
     "missions.create.repoRequired", "missions.create.startFailedLead", "missions.create.submitReason.checking",
     "missions.settings.advanced", "missions.settings.saveTeam", "profile.form.name", "profile.delete",
+    "missions.settings.effortDefault", "missions.teamPicker.effort", "missions.teamPicker.defaultOnly",
     "missions.result.unknownTask",
   ]));
 });

@@ -1,15 +1,107 @@
 import { act } from "react";
 import { expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError } from "../daemon/client";
+import { newBinding } from "./configuration";
 import { applyConnection, resetMissionConnectionForTests } from "./missionConnection";
 import { MissionAgentView } from "./MissionAgentView";
 import { startMissionSync, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
+import { notifyBindingEdited } from "./usePendingBinding";
 import {
-  click, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient,
+  click, compatibleBinding, fakeDecision, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient,
   renderUi, resetAllMissionState, seedStore, uploadMockText,
 } from "./testSupport";
+
+it("별도 탭에서 질문한 모델과 같은 연결의 새 배정을 구분하고 해당 결정만 연다", async () => {
+  resetAllMissionState();
+  resetMissionConnectionForTests();
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission({ open_decision_count: 2, goal_ref: await uploadMockText(client, "목표") });
+  const binding = { ...compatibleBinding(), model_id: "current-codex", effort: "high" };
+  const task = fakeTask(mission.id, "awaiting_input", { binding_id: binding.id, attempt_count: 3 });
+  const previous = fakeRun(mission.id, task, "failed", {
+    attempt: 1, failure_code: "AUTH_REQUIRED", binding_snapshot: newBinding("claude"),
+  });
+  const asking = fakeRun(mission.id, task, "succeeded", {
+    requested_model: "asking-codex", binding_snapshot: { ...binding, model_id: "asking-codex", effort: "low" },
+  });
+  task.active_run_id = null;
+  const question = fakeDecision(mission.id, {
+    affected_task_ids: [task.id], requesting_run_id: asking.id, question_ref: await uploadMockText(client, "Claude 인증을 복원할까요?"),
+  });
+  const other = fakeDecision(mission.id, { blocking: true });
+  vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, snapshot_id: "snapshot", at_seq: mission.revision, revision: mission.revision,
+    expires_at: mission.created_at, next_cursor: null,
+    entities: [
+      { kind: "mission", value: mission }, { kind: "task", value: task },
+      { kind: "run", value: previous }, { kind: "run", value: asking },
+      { kind: "decision", value: other }, { kind: "decision", value: question },
+    ],
+  });
+  const catalog = vi.spyOn(client, "bindingList").mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue({ bindings: [binding] });
+  vi.spyOn(client, "missionActivity").mockResolvedValue({ body_ref: null, next_offset: "0", complete: true });
+  const read = vi.spyOn(client, "artifactRead");
+  const answer = vi.spyOn(client, "missionDecisionAnswer");
+  const control = vi.spyOn(client, "missionTaskControl");
+  const original = useWorkbenchStore.getState().openMissionTab;
+  const open = vi.fn().mockReturnValueOnce(null).mockReturnValue("mission-tab");
+  useWorkbenchStore.setState({ openMissionTab: open });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: other.id });
+  const stop = startMissionSync(client);
+  const ui = renderUi(<MissionAgentView missionId={mission.id} taskId={task.id} />);
+  try {
+    await flushAsync(4);
+    const selected = () => useMissionUiStore.getState().getUi(mission.id).decisionPanelId;
+    const button = () => ui.container.querySelector("[data-testid=detail-answer-question]");
+    const notice = ui.container.querySelector(".mission-catalog-error");
+    expect(notice?.textContent).toContain(t("missions.talk.afterReply", { model: t("missions.office.modelUnknown") }));
+    click(notice!.querySelector("button"));
+    await flushAsync();
+    expect(catalog).toHaveBeenCalledTimes(2);
+    expect(ui.container.querySelector(".mission-catalog-error")).toBeNull();
+    expect(ui.container.querySelector("[data-testid=detail-model]")?.textContent).toBe("current-codex");
+    expect(ui.container.querySelector("[data-testid=detail-effort]")?.textContent).toBe("high");
+    expect(ui.container.querySelector("[data-testid=question-history]")?.textContent).toContain("asking-codex · Effort low");
+    catalog.mockResolvedValue({ bindings: [{ ...binding, enabled: false }] });
+    act(() => notifyBindingEdited(client, binding.id));
+    await flushAsync();
+    const disabled = () => ui.container.querySelector(".mission-detail-request [data-testid=disabled-connection]");
+    expect(disabled()?.textContent).toContain("Codex · current-codex · Effort high");
+    expect(button()).not.toBeNull();
+    catalog.mockResolvedValue({ bindings: [binding] });
+    act(() => notifyBindingEdited(client, binding.id));
+    await flushAsync();
+    expect(disabled()).toBeNull();
+    expect(ui.container.querySelector(".fleet-question-preview")).toBeNull();
+    expect(read.mock.calls.some(([p]) => p.artifact_id === question.question_ref.id)).toBe(false);
+    click(button());
+    expect(selected()).toBe(other.id);
+    act(() => useMissionUiStore.setState({ showFleetOutput: true }));
+    await flushAsync();
+    expect(ui.container.querySelector(".fleet-question-history")?.textContent).toBe(t("missions.talk.authHistory", { runtime: "Claude Code" }));
+    expect(ui.container.querySelector(".fleet-question-preview")?.textContent).toContain("Claude 인증");
+    click(button());
+    expect(open).toHaveBeenCalledWith(mission.id, mission.title);
+    expect(selected()).toBe(question.id);
+    await flushAsync();
+    expect(answer).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+    act(() => applyConnection("disconnected", 1));
+    expect(button()).toBeNull();
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    useWorkbenchStore.setState({ openMissionTab: original });
+    resetMissionConnectionForTests();
+    resetAllMissionState();
+  }
+});
 
 it("재연결 시 인증이 만료되면 기존 실행 기록을 유지하고 로그인 안내 후 같은 탭에서 다시 조회한다", async () => {
   resetAllMissionState();

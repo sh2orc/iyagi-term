@@ -13,6 +13,7 @@ import {
   decisionOptionLabel,
   inputIntegrityLabelKey,
   inputIntegrityNoteKey,
+  nextModelText,
   roleLabel,
   runStateLabel,
   severityLabel,
@@ -20,6 +21,13 @@ import {
 
 beforeEach(() => {
   useI18nStore.setState({ language: "ko" });
+});
+
+it("다음 모델은 기본 강도와 변경된 제공자를 표시하고 조회 실패는 구분한다", () => {
+  const next = { id: "same", runtime: "codex" as const, provider_id: "new", model_id: "builder", effort: null };
+  expect(nextModelText(t, next, "old")).toBe("Codex · builder · Effort 기본값 · new");
+  expect(nextModelText(t, { ...next, effort: "high" }, "new")).toBe("Codex · builder · Effort high");
+  expect(nextModelText(t, undefined, "old")).toBe(t("missions.office.modelUnknown"));
 });
 
 const ROLES: Role[] = ["lead", "researcher", "architect", "builder", "test_author", "reviewer", "specialist", "diagnostician", "integrator", "documenter"];

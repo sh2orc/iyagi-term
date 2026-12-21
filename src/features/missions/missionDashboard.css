@@ -183,6 +183,58 @@
   scroll-margin-block: 12px;
 }
 .fleet-inspector h3 { margin: 0; font-size: 16px; }
+.fleet-decision-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  flex: none;
+}
+.fleet-decision-review .mission-decision.mission-decision-bounded {
+  margin: 0;
+  min-width: 0;
+  max-height: none;
+  overflow: visible;
+}
+.fleet-decision-review .mission-decision-footer {
+  position: static;
+}
+.fleet-decision-review > button {
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fleet-inspector .fleet-resume-reply {
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: 32px;
+}
+.fleet-inspector .fleet-reply-issues { flex: none; }
+.fleet-reply-issues button {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  height: auto;
+  padding: 8px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fleet-reply-issues button + button { margin-top: 4px; }
+.fleet-reply-issues small,
+.fleet-decision-review :is([data-delivery=unknown], [data-delivery=rejected]) { color: var(--warn); }
+.fleet-delivery-problem {
+  padding: 8px;
+  border-inline-start: 3px solid var(--warn);
+  background: var(--bg);
+}
+.fleet-delivery-problem p { margin: 0 0 6px; }
+.fleet-delivery-problem .mission-detail {
+  margin-top: 8px;
+  max-height: 38dvh;
+  overflow: auto;
+}
 .fleet-agent-run {
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr) auto;
@@ -235,6 +287,19 @@
 .fleet-agent-actions button { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
 .fleet-agent-info :is([data-delivery=unknown], [data-delivery=rejected]) { color: var(--warn); }
 .fleet-other-requests summary { cursor: pointer; color: var(--warn); }
+.fleet-inspector .fleet-open-repair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
+  border-color: var(--accent);
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.fleet-open-repair span { margin-inline-start: auto; color: var(--accent); }
 .fleet-other-requests .fleet-open-decision { margin-block-start: 6px; width: 100%; }
 .fleet-inspector .fleet-open-decision {
   display: flex;
@@ -532,6 +597,7 @@
   font-variant-numeric: tabular-nums;
   color: var(--signal);
 }
+.fleet-now [data-waiting] { color: var(--warn); }
 .fleet-now bdi { flex: 1 1 6em; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 button:focus-visible .fleet-now bdi { white-space: normal; }
 .fleet-note, .fleet-rooms button .fleet-note { color: var(--warn); }

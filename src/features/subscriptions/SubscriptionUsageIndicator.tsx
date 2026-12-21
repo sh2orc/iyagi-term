@@ -331,7 +331,7 @@ type Translate = (key: string, params?: Record<string, string | number>) => stri
 
 function reasonText(reason: string | null, t: Translate): string {
   const known = new Set([
-    "cli_not_found", "subscription_login_required", "integration_required", "not_configured",
+    "cli_not_found", "subscription_login_required", "integration_required", "cache_invalid", "not_configured",
     "auth_failed", "no_data", "network_error", "timeout", "credential_store_error",
     "api_key_invalid", "provider_error", "response_invalid", "client_error", "cli_start_failed", "protocol_error",
     "kimi_login_stale", "kimi_key_rejected",

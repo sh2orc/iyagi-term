@@ -1,11 +1,12 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { cyclePanelTab } from "../../app/dialogFocus";
 import type { DraftRepositoryChange } from "../../generated/DraftRepositoryChange";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { missionError, StaleActionError } from "./errors";
+import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
 import { syncMissionFromHint, useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { newRequestId } from "./viewUtils";
@@ -28,7 +29,8 @@ export function DraftRepositoryEditor({ mission, disconnected, close }: {
   const [checked, setChecked] = useState<{
     target: DraftRepositoryChange;
     revision: string;
-    client: ReturnType<typeof getMissionClient>;
+    path: string;
+    current: () => boolean;
   } | null>(null);
   const [error, setError] = useState<{ message: string; invalidPath: boolean } | null>(null);
   const pathInput = useRef<HTMLInputElement>(null);
@@ -45,27 +47,42 @@ export function DraftRepositoryEditor({ mission, disconnected, close }: {
     if (error?.invalidPath) pathInput.current?.focus();
     else submitButton.current?.focus();
   }, [busy, error, checked]);
-  const pending = useRef(false);
+  const pending = useRef<(() => boolean) | null>(null);
+  const clientVersion = useSyncExternalStore(subscribeMissionClient, getMissionClientVersion, getMissionClientVersion);
+  const reconnects = useMissionConnectionStore(state => state.reconnects);
+  useEffect(() => {
+    // Keep the typed path, but don't wait for an old connection to finish inspecting it.
+    if (pending.current && !pending.current()) {
+      pending.current = null;
+      setProgress(null);
+    }
+    setChecked(previous => previous?.current() ? previous : null);
+    setError(null);
+  }, [clientVersion, reconnects]);
   const client = getMissionClient();
-  const target = checked && checked.revision === mission.revision && checked.client === client ? checked.target : null;
+  const target = checked && checked.revision === mission.revision && checked.path === path && checked.current()
+    ? checked.target : null;
   const verify = mission.policy.allowed_verification_ids.length > 0 || mission.requirements.some(r => r.verification_ids.length);
 
   const submit = async () => {
     if (pending.current || disconnected || !client) return;
-    pending.current = true;
+    const current = missionReadGuard(client);
+    if (!current() || (target && !checked?.current())) return;
+    pending.current = current;
     setProgress(target ? "missions.common.saving" : "missions.draft.checkingRepo");
     setError(null);
     try {
       if (!target) {
         const info = await client.repositoryInspect({ path });
-        if (getMissionClient() !== client || useMissionStore.getState().missions[mission.id]?.revision !== mission.revision) {
+        if (!current()) return;
+        if (useMissionStore.getState().missions[mission.id]?.revision !== mission.revision) {
           throw new StaleActionError();
         }
         if (!info.clean) return setError({ message: t("missions.error.reason.dirtyWorktree"), invalidPath: true });
         if (info.canonical_path === mission.repository_path) return setError({ message: t("missions.draft.sameRepo"), invalidPath: true });
         if (verify && info.repository_id !== mission.repository_id) return setError({ message: t("missions.draft.repoVerification"), invalidPath: true });
         const { canonical_path, repository_id, head_oid } = info;
-        setChecked({ target: { canonical_path, repository_id, head_oid }, revision: mission.revision, client });
+        setChecked({ target: { canonical_path, repository_id, head_oid }, revision: mission.revision, path, current });
         return;
       }
       // Never retry a repository switch against a revision the user did not inspect.
@@ -73,27 +90,31 @@ export function DraftRepositoryEditor({ mission, disconnected, close }: {
         request_id: newRequestId(), mission_id: mission.id, expected_revision: mission.revision,
         policy: mission.policy, role_bindings: mission.role_bindings, repository_change: target,
       });
-      if (getMissionClient() !== client) return;
+      if (!current()) return;
       syncMissionFromHint(mission.id, result.event_seq);
       useWorkbenchStore.getState().setToast(t("missions.draft.repoSaved"));
       if (useMissionUiStore.getState().getUi(mission.id).repositoryDraft === draft) setPath(mission.repository_path);
       close();
     } catch (cause) {
+      if (!current()) return;
       setChecked(null);
       const failure = missionError(t, cause);
       setError({
-        invalidPath: failure.reasonCode === "not_a_repository" || failure.reasonCode === "repository_verification_bound",
+        invalidPath: failure.reasonCode === "not_a_repository" || failure.reasonCode === "repository_changed"
+          || failure.reasonCode === "repository_verification_bound",
         message: failure.reasonCode === "repository_change_blocked" ? t("missions.draft.repoBlocked")
           : failure.reasonCode === "repository_verification_bound" ? t("missions.draft.repoVerification")
           : failure.reasonCode === "repository_target_changed" ? t("missions.draft.repoChanged")
           : failure.message,
       });
-      if (failure.code === "REVISION_CONFLICT" && getMissionClient() === client) {
+      if (failure.code === "REVISION_CONFLICT") {
         void useMissionStore.getState().syncMission(mission.id);
       }
     } finally {
-      pending.current = false;
-      setProgress(null);
+      if (pending.current === current) {
+        pending.current = null;
+        setProgress(null);
+      }
     }
   };
 

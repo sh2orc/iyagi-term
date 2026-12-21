@@ -1,30 +1,40 @@
-import { useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { useCallback, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEventHandler, type Ref } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
+import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import type { Message } from "../../generated/Message";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { useI18n } from "../../i18n";
-import { blockedReasonLabel, deliveryLabelKey, instructionDeliveryKey, roleLabel, runtimeNames, taskStatusDisplay } from "./labels";
+import { compactBlockedReason, deliveryLabelKey, instructionDeliveryKey, instructionTimingKey, roleLabel, runModelText, runtimeNames, taskDisplayNames, taskStatusDisplay } from "./labels";
+import { ResumeAgentChat } from "./FleetAgentChat";
 import type { CrewTask } from "./MissionCrew";
 import { laneFor } from "./orchestrationLanes";
-import { parentPreviewCount, TaskPrerequisites, unfinishedParents } from "./TaskPrerequisites";
-import { ChatRequests, MoreRequests, RequestPreview } from "./ChatRequests";
+import { parentPreviewCount, TaskModelAction, TaskPrerequisites, unfinishedParents, type ManageTask } from "./TaskPrerequisites";
+import { ChatRequests, MoreRequests, RequestModels, requestAction, RequestPreview } from "./ChatRequests";
+import { ReplyIssues } from "./ReplyIssues";
+import { useReplyDrafts } from "./decisionAnswers";
 import { rememberBoardChat } from "./entryPoints";
 import { useHostWait } from "./hostWait";
 import { MessageComposer } from "./MessageComposer";
-import { liveRecipient, messageTargetAcceptsInput, previousInstructionRun, useMessageDraftRecipients } from "./messageSubmission";
-import { TeamOutput } from "./MissionFleet";
-import { officeAssignment, type OfficeBinding } from "./officeAssignment";
-import { usePendingBindings } from "./usePendingBinding";
-import { isCurrentRequest, isReturnedQuestion, matchesTaskInput, requestOrder, selectLiveRunCount, selectMissionMessages, selectPriorAuthFailure, taskInputs } from "./selectors";
+import { InstructionRecipient } from "./InstructionRecipient";
+import { DisabledConnection } from "./DisabledConnection";
+import { AutomaticWaitText } from "./RateLimitNotice";
+import { waitingForQuota } from "./executionKind";
+import { liveRecipient, messageTargetAcceptsInput, previousInstructionRun, readdressDraft, useMessageDraftRecipients } from "./messageSubmission";
+import { TeamOutput, useTeamOutputSession } from "./MissionFleet";
+import { assignmentKey, matchesRecipientRun, officeExecution, runModelDisplay, teamAssignment, teamBindingId, type OfficeBinding } from "./officeAssignment";
+import { useBindingCatalog } from "./usePendingBinding";
+import { isCurrentRequest, isReturnedQuestion, isTaskAnswer, matchesTaskInput, requestOrder, selectDecisionByAnswerMessage,
+  selectLiveRunCount, selectMissionMessages, selectPrimaryRun, selectPriorAuthFailure, taskInputs } from "./selectors";
+import { AnswerReceipt } from "./AnswerReceipt";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { useTeamNote } from "./teamNote";
-import { TeamDeliveryReview, useTeamDelivery } from "./TeamDelivery";
-import { useMissionUiStore } from "./uiStore";
+import { InstructionReceipt, TeamDeliveryReview, useTeamDelivery } from "./TeamDelivery";
+import { rememberBoardSeat, useMissionUiStore } from "./uiStore";
 import { fleetShell } from "./fleetShell";
-import { instructionReceipt, notePosition, selectFleetInboxes, type NoteCursor, type NoteOrigin } from "./fleetInbox";
+import { deliveryReviewLabel, notePosition, selectFleetInboxes, type NoteCursor, type NoteOrigin } from "./fleetInbox";
 import { PeerNoteReader } from "./PeerNoteReader";
 import { formatClock, useArtifactText } from "./viewUtils";
 
@@ -36,14 +46,22 @@ function currentAuthor(store: MissionStoreState, missionId: string, taskId: stri
   return !!mission && !!task && !!run && liveRecipient(mission, task, run);
 }
 
-function Note({ message, recipients, reply, focusTask, names, replaced }: {
+function Note({ message, recipients, reply, focusTask, names, replaced, preview }: {
+  preview?: boolean;
   replaced: boolean;
   message: Message; recipients: readonly Task[]; reply: Reply;
   names: ReadonlyMap<string, string>; focusTask: Props["focusTask"];
 }) {
   const { t } = useI18n();
   const [retry, setRetry] = useState(0);
-  const body = useArtifactText(message.body_ref, retry);
+  const answer = useMissionStore(s => {
+    if (message.role !== "system") return null;
+    const decision = selectDecisionByAnswerMessage(s, message.mission_id, message.id);
+    return isTaskAnswer(message, decision) ? decision : null;
+  });
+  // Read only the user's text. The system envelope can contain an option ID
+  // such as "stop_mission", which is just a choice authored by the agent.
+  const body = useArtifactText(message.role === "system" ? (preview ? null : answer?.answer_ref ?? null) : message.body_ref, retry);
   const note = useTeamNote(message, body.text);
   const sender = note.sender;
   const runId = note.senderRunId;
@@ -51,7 +69,8 @@ function Note({ message, recipients, reply, focusTask, names, replaced }: {
     message.target_task_id ? s.tasks[message.target_task_id] : undefined));
   const canReply = useMissionStore(s => !!sender && !!runId && sender.id !== message.target_task_id &&
     currentAuthor(s, message.mission_id, sender.id, runId));
-  const from = sender ? names.get(sender.id) ?? note.from : note.from;
+  const from = answer ? t("missions.talk.yourAnswer") : sender ? names.get(sender.id) ?? note.from : note.from;
+  const choice = answer?.options.find(option => option.id === answer.selected_option_id);
   function name(fallback: string, taskId: string | null, side: "from" | "to") {
     if (!taskId) return fallback;
     const label = names.get(taskId);
@@ -60,9 +79,11 @@ function Note({ message, recipients, reply, focusTask, names, replaced }: {
     return <button type="button" className="link" data-chat-locate={anchor}
       aria-label={t("missions.talk.locate", { name: label })} onClick={() => focusTask(taskId, anchor)}>{label}</button>;
   }
+  if (message.role === "system" && !answer) return null;
   return <article className="team-note" data-delivery={message.delivery} data-replaced={replaced || undefined}>
     <header><b>{name(from, sender?.id ?? null, "from")} → {name(note.to, message.target_task_id, "to")}</b>
-      <span>{formatClock(message.created_at)} · {t(deliveryLabelKey(message.delivery))}
+      <span>{formatClock(message.created_at)} · {answer
+        ? <AnswerReceipt message={message} decision={answer} fromBoard /> : t(deliveryLabelKey(message.delivery))}
         {previous && " · " + t("missions.talk.previousRun")}
         {replaced && " · " + t("missions.talk.replaced")}</span>
       {sender && runId && canReply && recipients.some(task => task.id === sender.id && task.active_run_id === runId) &&
@@ -75,20 +96,28 @@ function Note({ message, recipients, reply, focusTask, names, replaced }: {
         }}
           aria-label={t("missions.talk.replyTo", { name: from })}>{t("missions.talk.reply")}</button>}
     </header>
-    {body.error ? <button type="button" onClick={() => setRetry(n => n + 1)}>{t("missions.result.refresh")}</button>
-      : <p dir="auto">{note.text ?? t("missions.list.loading")}</p>}
+    {answer && !preview && choice && <p dir="auto">{choice.label}</p>}
+    {(!answer || (!preview && answer.answer_ref)) && (body.error
+      ? <button type="button" onClick={() => setRetry(n => n + 1)}>{t("missions.result.refresh")}</button>
+      : <p dir="auto">{note.text ?? t("missions.list.loading")}</p>)}
   </article>;
 }
 
 type Props = {
   mission: Mission; tasks: readonly Task[]; disconnected: boolean;
   workById?: ReadonlyMap<string, CrewTask>;
+  boardModels?: ReadonlyMap<string, OfficeBinding> | null;
+  refreshBoardModels?: () => void;
+  showCrewTask?: (id: string) => void;
   addressRef?: Ref<AddressTeamTask>;
+  manage?: ManageTask;
   incomingNote?: NoteOrigin;
+  returnReplyId?: string;
   decisions?: readonly Decision[]; openDecision?: (id: string) => void; focusTask?: (id: string, anchor?: string) => void;
 };
 
 const PAGE_SIZE = 12;
+const SPEAKER_PREVIEW = 4;
 
 type InboxPosition = {
   taskId: string; runId: string; label: string;
@@ -160,7 +189,7 @@ function TeamNotes({ missionId, notes, peers, names, recipients, expanded, focus
       list.current.focus({ preventScroll: true });
     }
   };
-  if (!expanded && notes.at(-1)?.role !== "agent") return null;
+  if (!expanded && notes.at(-1)?.role === "user") return null;
   return <>
     {expanded && ((!inbox && peers.length > 0) || total > PAGE_SIZE || pending > 0) &&
       <div className="team-note-nav">
@@ -184,31 +213,47 @@ function TeamNotes({ missionId, notes, peers, names, recipients, expanded, focus
           if (!hold) setHold({ newest, page: 0 });
         } else if (!pending && hold) setHold(undefined);
       }}>
-      {history.slice(start, end).reverse().map(message => <Note key={message.id} message={message}
+      {history.slice(start, end).reverse().map(message => <Note key={message.id} message={message} preview={!expanded}
         names={names} recipients={recipients} reply={reply} focusTask={focusTask} replaced={replacements.has(message.id)} />)}
     </div>
   </>;
 }
 
-function RequestStamp({ request, author, next }: {
-  request: Decision; author?: OfficeBinding | null; next?: OfficeBinding | null;
+function RequestStamp({ request, run, next }: {
+  request: Decision; run: Run | null; next?: OfficeBinding | null;
 }) {
-  const { t } = useI18n();
+  const author = run?.binding_snapshot;
   return <small className="team-request-stamp">
-    {author && t("missions.fleet.requestedBy", { cli: runtimeNames[author.runtime] }) + " · "}
     <time dateTime={request.created_at}>{formatClock(request.created_at)}</time>
-    {next !== undefined && <> → {t("missions.talk.afterReply", {
-      model: next ? runtimeNames[next.runtime] + " · " + next.model_id : t("missions.office.modelUnknown"),
-    })}</>}
+    {(author || next !== undefined) && <> · <RequestModels cli={author && run ? runModelText(run) : undefined}
+      authorAssignment={assignmentKey(author)} authorProvider={author?.provider_id} next={next} /></>}
   </small>;
 }
 
-function DeliveryHint({ mission, tasks, workById, selected, decisions, focusTask, openDecision, openChat, full, disconnected }: Props & {
+function SpeakerStamp({ mission, task, run, disconnected }: {
+  mission: Mission; task: Task; run: Run | null; disconnected: boolean;
+}) {
+  const { t } = useI18n();
+  const execution = officeExecution(mission.state, task, run);
+  const timing = execution && instructionTimingKey(mission, run);
+  const status = !disconnected && execution && t(timing ?? execution.labelKey);
+  const { model, labelKey } = runModelDisplay(run);
+  const description = run && runModelText(run);
+  if (!status && !description) return null;
+  return <small className="team-speaker-stamp">
+    {status && <span data-live={timing === "missions.talk.liveInput" || undefined}>{status}</span>}
+    {status && description && " · "}
+    {description && <bdi title={model ? t(labelKey) + " · " + description : undefined}>{description}</bdi>}
+  </small>;
+}
+
+function DeliveryHint({ mission, tasks, workById, selected, assigned, decisions, focusTask, openDecision, openChat, manage, full, disconnected }: Props & {
+  assigned?: OfficeBinding;
   selected: Task; full: boolean; openChat: (id: string) => void;
 }) {
   const { t } = useI18n();
-  const active = useMissionStore(s => selected.active_run_id ? s.runs[selected.active_run_id] : null);
-  const { run, binding, model, labelKey } = officeAssignment(selected, active ?? null);
+  const primary = useMissionStore(s => selectPrimaryRun(s, selected));
+  const { run, binding, model, labelKey } = teamAssignment(selected, primary, assigned);
   const showOutput = useMissionUiStore(s => s.showFleetOutput);
   const requests = taskInputs(selected, decisions ?? []);
   const question = requests[0];
@@ -240,15 +285,17 @@ function DeliveryHint({ mission, tasks, workById, selected, decisions, focusTask
   const status = t(instructionDeliveryKey(mission, run, question?.kind, waiting));
   return <div className="team-delivery">
     <small>{binding && runtimeNames[binding.runtime] + " · "}{model && t(labelKey) + " " + model + " · "}
-      {status}</small>
+      {binding?.effort && "Effort " + binding.effort + " · "}{status}</small>
     {question && openDecision ? <ChatRequests requests={requests} showOutput={showOutput} open={openDecision} />
       : decision && openDecision && <button key={decision.id} type="button" disabled={disconnected} onClick={() => openDecision(decision.id)}>
       {t(decision.kind === "approval" ? "missions.talk.reviewApproval" : related ? "missions.talk.answer" : "missions.talk.gate")} ↗</button>}
-    {!!parents.length && focusTask && <TaskPrerequisites key={selected.id} task={selected} parents={parents} source="chat"
+    {!decision && <TaskModelAction mission={mission} item={workById?.get(selected.id)} disconnected={disconnected} manage={manage} />}
+    {!!parents.length && focusTask && <TaskPrerequisites key={selected.id} task={selected} parents={parents} source="chat" manage={manage}
       mission={mission} decisions={decisions} disconnected={disconnected} locate={focusTask}
       openDecision={openDecision} openChat={openChat} />}
     {waiting && !parents.length && !decision && mission.state === "running" &&
-      <small>{selected.blocked_code ? blockedReasonLabel(t, selected.blocked_code)
+      <small>{waitingForQuota(selected) ? <AutomaticWaitText task={selected} />
+        : selected.blocked_code ? compactBlockedReason(t, selected.blocked_code)
         : selected.dispatch_after_unix_ms ? t("missions.talk.delayed")
         : full ? t("missions.talk.full")
         : queue ? t("missions.detail.queuePosition", queue) : ready && (reason ?? t("missions.team.readyReason"))}</small>}
@@ -268,12 +315,20 @@ export function TeamConversation(props: Props) {
   const liveCount = useMissionStore(s => selectLiveRunCount(s, mission.id));
   const messages = useMissionStore(s => selectMissionMessages(s, mission.id));
   const showLogs = useMissionUiStore(s => s.showFleetOutput);
-  const notes = useMemo(() => messages.filter(m => m.role !== "system"), [messages]);
+  const decisions = useMissionStore(s => s.decisions);
+  const notes = useMemo(() => messages.filter(m => m.role !== "system" ||
+    isTaskAnswer(m, selectDecisionByAnswerMessage({ decisions }, mission.id, m.id))), [messages, decisions, mission.id]);
   const { issues, latest, queued, replacements } = useTeamDelivery(mission, notes);
   const [reviewId, setReviewId] = useState<string | null>(null);
   const reviewToggle = useRef<HTMLButtonElement>(null);
   const reviewOrigin = useRef<HTMLButtonElement | null>(null);
-  const [missedChat, setMissedChat] = useState(false);
+  const [missedChat, setMissedChat] = useState<{ taskId: string; runId: string }>();
+  const replacement = useMissionStore(s => {
+    if (!missedChat || disconnected) return;
+    const task = s.tasks[missedChat.taskId];
+    const runId = task?.active_run_id;
+    if (runId && runId !== missedChat.runId && currentAuthor(s, mission.id, missedChat.taskId, runId)) return s.runs[runId];
+  });
   const peers = useMemo(() => notes.filter(note => note.role === "agent"), [notes]);
   const inboxes = useMissionStore(s => notes.length ? selectFleetInboxes(s, mission.id) : undefined);
   const newestPeer = peers.at(-1)?.id ?? null;
@@ -348,7 +403,7 @@ export function TeamConversation(props: Props) {
     setReading(next && { ...next, since: newestPeer, pending: pendingPeers(), revealed: arrival && !showLogs });
     // Browsing notes does not change the draft, the recipient or the fleet's pinned chat.
     if (!expanded) useMissionUiStore.getState().patchUi(mission.id, {
-      teamChat: { expanded: true, target, replyRunId, returnNote, lastPeer: newestPeer },
+      teamChat: { expanded: true, target, replyRunId, draftRuns: chat?.draftRuns, returnNote, lastPeer: newestPeer },
     });
   };
   useLayoutEffect(() => {
@@ -373,14 +428,26 @@ export function TeamConversation(props: Props) {
       (backToHistory.current ?? teamToggle.current)?.focus({ preventScroll: true });
     }
   });
-  const setChat = (expanded: boolean, target: string, replyRunId?: string, origin?: NoteOrigin) => {
-    setMissedChat(false);
+  const drafts = useMessageDraftRecipients(mission.id, tasks);
+  const replyDrafts = useReplyDrafts(mission.id);
+  const setChat = (expanded: boolean, target: string, requestedRun?: string, origin?: NoteOrigin, readdress = false) => {
+    setMissedChat(undefined);
     if (!expanded) {
       setBookmark(undefined);
       setReading(undefined);
     }
     const store = useMissionStore.getState();
-    const runId = replyRunId ?? store.tasks[target]?.active_run_id;
+    // Only an explicit recipient change may move an existing draft to a retry.
+    // The currently selected task keeps its pin in replyRunId, the others in draftRuns.
+    const draftRuns = new Map(chat?.draftRuns);
+    for (const id of draftRuns.keys()) if (!drafts.has(id)) draftRuns.delete(id);
+    if (chat?.target && chat.target !== target && chat.replyRunId && drafts.has(chat.target)) {
+      draftRuns.set(chat.target, chat.replyRunId);
+    }
+    const previous = chat?.target === target ? chat.replyRunId : draftRuns.get(target);
+    const pinned = !readdress && drafts.has(target) ? previous ?? requestedRun : requestedRun;
+    draftRuns.delete(target);
+    const runId = pinned ?? store.tasks[target]?.active_run_id;
     const back = origin && origin.runId !== runId ? origin : undefined;
     const position = expanded && runId && currentAuthor(store, mission.id, target, runId)
       ? { taskId: target, runId, ...(back ? { returnNote: back } : origin && { noteCursor: origin.cursor }) } : undefined;
@@ -388,41 +455,33 @@ export function TeamConversation(props: Props) {
     useMissionUiStore.getState().patchUi(mission.id, {
       officeReturn: target ? { taskId: target, chat: position } : undefined,
       teamChat: {
-        expanded, target, replyRunId: replyRunId ?? position?.runId, returnNote: back, lastPeer: newestPeer,
+        expanded, target, replyRunId: pinned ?? position?.runId, draftRuns, returnNote: back, lastPeer: newestPeer,
         pendingPeers: expanded ? undefined : pendingPeers(),
       },
     });
   };
-  const names = useMemo(() => {
-    const labels = new Map<string, string>();
-    const seen = new Set<string>(), repeated = new Set<string>();
-    for (const task of tasks) {
-      const name = [roleLabel(t, task.role), task.title].join(" · ");
-      if (seen.has(name)) repeated.add(name);
-      seen.add(name);
-      labels.set(task.id, name);
-    }
-    for (const task of tasks) {
-      const name = labels.get(task.id)!;
-      if (repeated.has(name)) labels.set(task.id, name + " · #" + (task.ordinal + 1));
-    }
-    return labels;
-  }, [tasks, t]);
+  const names = useMemo(() => taskDisplayNames(tasks, task => [roleLabel(t, task.role), task.title].join(" · ")), [tasks, t]);
   const editable = messageTargetAcceptsInput(mission, null) && mission.state !== "draft";
-  const drafts = useMessageDraftRecipients(mission.id, tasks);
   const hasDrafts = mission.state !== "draft" && drafts.size > 0;
   const recipients = useMemo(() => tasks.filter(task => messageTargetAcceptsInput(mission, task)), [mission, tasks]);
   // 종료된 대상은 초안을 읽을 때만 목록에 남긴다. 답장과 발화자 목록은 수신 가능한 대상만 사용한다.
   const closedDrafts = hasDrafts ? tasks.filter(task => drafts.has(task.id) && !messageTargetAcceptsInput(mission, task)) : [];
   const selected = target ? tasks.find(task => task.id === target) : undefined;
+  const canMessageSelected = editable && !!selected && messageTargetAcceptsInput(mission, selected);
   const replacementRun = selected?.active_run_id;
+  const pendingRun = useMissionStore(s => !!selected && !!replacementRun && !matchesRecipientRun(selected, s.runs[replacementRun]));
+  const checkingRun = useMissionStore(s => pendingRun && !!s.sync[mission.id]?.loading);
   const activeInbox = replacementRun ? inboxes?.get(target) : undefined;
   const lastInstruction = replacementRun ? activeInbox?.last : latest.get(target || null);
   const queuedCount = replacementRun ? activeInbox?.queued : queued.get(target || null);
   const canReaddress = useMissionStore(s => replyChanged && !!replacementRun &&
     currentAuthor(s, mission.id, target, replacementRun));
+  const canQueue = replyChanged && canMessageSelected && !replacementRun &&
+    ["planned", "ready", "blocked", "awaiting_input"].includes(selected.state);
+  const changedRequests = replyChanged && editable && selected && !disconnected
+    ? taskInputs(selected, props.decisions ?? []) : [];
   // A completed question clears active_run_id, but its author still needs an answer.
-  const speakers = useMemo(() => recipients
+  const roster = useMemo(() => recipients
     .filter(task => task.state === "awaiting_input" || (task.active_run_id && task.state === "running"))
     .map(task => ({ task, requests: taskInputs(task, props.decisions ?? []) }))
     .sort((a, b) => {
@@ -430,34 +489,105 @@ export function TeamConversation(props: Props) {
       if (first && second) return requestOrder(first, second);
       return Number(!!second) - Number(!!first);
     }), [recipients, props.decisions]);
+  const output = useTeamOutputSession(mission.id, showLogs, roster);
+  const [showEveryone, setShowEveryone] = useState(false);
+  const [openReceipts, setOpenReceipts] = useState<ReadonlySet<string>>(() => new Set());
+  const keepReceiptVisible = useCallback((runId: string) => {
+    setOpenReceipts(previous => new Set(previous).add(runId));
+    return () => setOpenReceipts(previous => {
+      const next = new Set(previous);
+      next.delete(runId);
+      return next;
+    });
+  }, []);
+  const { speakers, hiddenCount, requestCount } = useMemo(() => {
+    const requests = new Set<string>();
+    const keep = new Set<string>();
+    const cards = roster.map(item => {
+      const { task } = item;
+      for (const request of item.requests) requests.add(request.id);
+      const inbox = task.active_run_id ? inboxes?.get(task.id) : undefined;
+      const fresh = arrivals.size && inbox ? inbox.peers.reduce((n, m) => n + Number(arrivals.has(m.id)), 0) : 0;
+      // Never tuck away an active conversation, an unsent draft or a request behind the preview limit.
+      if (item.requests.length || task.state === "awaiting_input" || fresh || inbox?.issues.length ||
+          drafts.has(task.id) || (expanded && task.id === target) ||
+          (task.active_run_id && openReceipts.has(task.active_run_id)) ||
+          (reading?.taskId === task.id && reading.runId === task.active_run_id)) keep.add(task.id);
+      return { ...item, inbox, fresh };
+    });
+    for (const { task } of cards) {
+      if (keep.size >= SPEAKER_PREVIEW) break;
+      keep.add(task.id);
+    }
+    const hiddenCount = cards.length - keep.size;
+    return {
+      speakers: showEveryone || !hiddenCount ? cards : cards.filter(({ task }) => keep.has(task.id)),
+      hiddenCount, requestCount: requests.size,
+    };
+  }, [roster, inboxes, arrivals, drafts, expanded, target, reading, openReceipts, showEveryone]);
+  useLayoutEffect(() => {
+    if (showEveryone && roster.length <= SPEAKER_PREVIEW) setShowEveryone(false);
+  }, [showEveryone, roster.length]);
   // A returned question may outlive a model change. Read its author from the run,
-  // and look up all changed assignments in a single catalog request.
+  // and look up all next assignments together, including edits that kept their ID.
   const authorRuns = useMissionStore(useShallow(s => speakers.map(({ task, requests }) => {
-    const id = requests[0]?.requesting_run_id;
+    if (!requests[0]) {
+      const active = task.active_run_id ? s.runs[task.active_run_id] : null;
+      return matchesRecipientRun(task, active) ? active : null;
+    }
+    const id = requests[0].requesting_run_id;
     const run = id ? s.runs[id] : null;
-    return run?.mission_id === task.mission_id && run.task_id === task.id && run.attempt === task.attempt_count
+    return run && run.id === id && run.mission_id === task.mission_id && run.task_id === task.id && run.attempt === task.attempt_count
       ? run : null;
   })));
-  const changedBindings = speakers.map(({ task, requests }, index) => {
+  const replyBindings = speakers.map(({ task, requests }, index) => {
     const run = authorRuns[index];
-    return run && requests[0] && isReturnedQuestion(requests[0], task, run) && task.binding_id !== run.binding_snapshot?.id
+    return run && requests[0] && isReturnedQuestion(requests[0], task, run)
       ? task.binding_id : null;
   });
-  const assignments = usePendingBindings(disconnected ? [] : changedBindings.filter((id): id is string => !!id));
+  const pendingIds = !disconnected && props.boardModels === undefined
+    ? replyBindings.filter((id): id is string => !!id) : [];
+  const selectedBinding = selected && teamBindingId(selected, mission.role_bindings);
+  if (props.boardModels === undefined && !disconnected && expanded && selectedBinding && !selected?.active_run_id) {
+    pendingIds.push(selectedBinding);
+  }
+  const catalog = useBindingCatalog(pendingIds, 0, selected ? [selected] : undefined);
+  const assignments = props.boardModels === undefined ? catalog.models : props.boardModels;
+  const selectedModel = selectedBinding ? assignments?.get(selectedBinding) : undefined;
+  const unconfirmed = !!selectedBinding && !replacementRun && !selectedModel;
+  const disabledNext = canQueue && selectedModel?.enabled === false ? selectedModel : null;
+  const refreshModels = props.boardModels === undefined ? catalog.retry : props.refreshBoardModels;
   const priorAuth = useMissionStore(useShallow(s => showLogs ? speakers.map(({ task, requests }, index) => {
     const run = authorRuns[index];
     if (!run || !requests[0] || !isReturnedQuestion(requests[0], task, run)) return undefined;
-    const next = changedBindings[index];
+    const next = replyBindings[index];
     const runtime = next ? assignments?.get(next)?.runtime : run.binding_snapshot?.runtime;
     const old = selectPriorAuthFailure(s, task, run)?.binding_snapshot?.runtime;
     return old && runtime && old !== runtime ? runtimeNames[old] : undefined;
   }) : []));
   const focusEditor = useRef(false);
+  const focusComposer = () => {
+    const panel = editor.current;
+    if (!panel) return;
+    const action = panel.querySelector<HTMLButtonElement>(".team-recipient-change button:not(:disabled)");
+    (action ?? panel.querySelector<HTMLTextAreaElement>("textarea:not(:disabled)")
+      ?? panel.querySelector<HTMLButtonElement>(".mission-composer button:not(:disabled)")
+      ?? panel.querySelector("select"))?.focus();
+  };
+  const chooseRecipient = (runId?: string) => {
+    const state = useMissionStore.getState();
+    const task = state.tasks[target];
+    if (disconnected || !task || !messageTargetAcceptsInput(state.missions[mission.id] ?? mission, task)) return;
+    if (runId ? !currentAuthor(state, mission.id, target, runId) : !!task.active_run_id) return;
+    if (!selected || !readdressDraft(mission, selected, selectedModel)) return;
+    focusEditor.current = true;
+    setChat(true, target, runId, undefined, true);
+  };
   const address = (id: string, runId?: string, origin?: NoteOrigin) => {
-    setMissedChat(false);
-    if (expanded && id === target && (runId === replyRunId || (!runId && !replyChanged))) {
-      if (origin) setChat(true, id, runId, origin);
-      editor.current?.querySelector("textarea")?.focus();
+    setMissedChat(undefined);
+    if (expanded && id === target && (!runId || runId === replyRunId || (replyChanged && drafts.has(id)))) {
+      if (origin) setChat(true, id, replyRunId ?? runId, origin);
+      focusComposer();
       return;
     }
     focusEditor.current = true;
@@ -503,7 +633,7 @@ export function TeamConversation(props: Props) {
       if (chat?.expanded && target === id && !replyRunId) {
         useMissionUiStore.getState().patchUi(mission.id, { teamChat: { ...chat, expanded: false, replyRunId: runId } });
       }
-      setMissedChat(true);
+      setMissedChat({ taskId: id, runId });
       return false;
     }
     if (!editable || !recipients.some(task => task.id === id)) return false;
@@ -511,13 +641,24 @@ export function TeamConversation(props: Props) {
     return true;
   });
   useLayoutEffect(() => {
-    if (focusEditor.current) editor.current?.querySelector("textarea")?.focus();
+    if (focusEditor.current) focusComposer();
     focusEditor.current = false;
-  }, [expanded, target, replyRunId]);
-  if (!editable && !notes.length && !hasDrafts && !missedChat) return null;
+  }, [expanded, target, replyRunId, missedChat]);
+  const byId = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks]);
+  const replyIssues = <ReplyIssues missionId={mission.id} tasks={byId} returnMessageId={props.returnReplyId}
+    open={(taskId, runId, replyMessageId) => {
+      rememberBoardSeat(mission.id, taskId);
+      useMissionUiStore.getState().selectTask(mission.id, taskId, { from: "board", runId, replyMessageId });
+    }} />;
+  if (!editable && !notes.length && !hasDrafts && !missedChat) return replyIssues;
   const options = [...recipients, ...closedDrafts];
   const inboxTitle = reading && t("missions.talk.inbox", { name: names.get(reading.taskId) ?? reading.label });
   const label = (task: Task) => names.get(task.id) ?? task.title;
+  const first = roster[0];
+  const nextRequest = first?.requests[0];
+  const requestBadge = requestCount > 0 && <strong className="team-request-count" role="status" aria-atomic="true">
+    {t("missions.talk.requestCount", { count: requestCount })}
+  </strong>;
   const openArrival = () => {
     if (!nextNote || !nextTask?.active_run_id) return;
     const position = {
@@ -528,51 +669,106 @@ export function TeamConversation(props: Props) {
   };
   const arrivalCount = t(reading ? "missions.talk.otherNotes" : "missions.talk.newPeers", { count: arrivals.size });
   const shortcut = nextTask && <button type="button" className="team-note-count team-next-note" key={nextNote?.id}
-    onFocus={event => { focusedNote.current = event.currentTarget; }}
-    onBlur={event => { if (event.relatedTarget) focusedNote.current = null; }}
     title={t("missions.talk.openArrival", { name: label(nextTask) })}
     aria-description={t("missions.talk.openArrival", { name: label(nextTask) })} onClick={openArrival}>
     <span role="status">{arrivalCount}</span> → <bdi>{label(nextTask)}</bdi>
   </button>;
   const draftLabel = (id: string | null, canSend: boolean) => drafts.has(id)
     ? " · " + t(canSend ? "missions.talk.draft" : "missions.talk.readOnlyDraft") : "";
+  // Use the same recipient order as the selector. The empty value addresses Lead.
+  const draftTargets = hasDrafts ? options.filter(task => drafts.has(task.id)).map(task => task.id) : [];
+  if (hasDrafts && drafts.has(null)) draftTargets.unshift("");
+  const currentDraft = draftTargets.indexOf(target);
+  const nextDraft = !expanded && currentDraft >= 0 ? target : draftTargets[currentDraft + 1] ?? draftTargets[0];
+  const offerDraft = nextDraft !== undefined && (!expanded || nextDraft !== target);
+  const draftTask = nextDraft ? byId.get(nextDraft) : undefined;
+  const draftName = draftTask ? label(draftTask) : roleLabel(t, "lead");
+  const draftReadOnly = !messageTargetAcceptsInput(mission, draftTask ?? null);
+  const draftCount = hasDrafts && t("missions.talk.draftCount", { count: drafts.size });
+  const reviewInstruction = (id: string, origin: HTMLButtonElement) => {
+    reviewOrigin.current = origin;
+    setReviewId(id);
+    reviewToggle.current?.focus();
+  };
+  const closeReview = () => {
+    setReviewId(null);
+    const origin = reviewOrigin.current;
+    reviewOrigin.current = null;
+    if (origin?.isConnected && !origin.disabled) origin.focus();
+    else (issues.length ? reviewToggle : teamToggle).current?.focus();
+  };
+  const reviewKeyDown: KeyboardEventHandler<HTMLElement> = event => {
+    if (!reviewId || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing ||
+      event.nativeEvent.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) closeReview();
+  };
+  const receipt = { disabled: disconnected, showOutput: showLogs, issues, replacements, review: reviewInstruction };
   return <section className="team-talk" aria-label={t("missions.talk.team")}>
-    {missedChat && <p role="status">{t("missions.fleet.previousChatEnded")}</p>}
-    <header>
+    {missedChat && <ResumeAgentChat task={replacement && recipients.find(item =>
+      item.id === missedChat.taskId && item.active_run_id === replacement.id)}
+      model={replacement && runModelText(replacement)} open={() => {
+        if (!replacement || disconnected || !currentAuthor(useMissionStore.getState(), mission.id, missedChat.taskId, replacement.id)) return;
+        focusEditor.current = true;
+        setChat(true, missedChat.taskId, replacement.id, undefined, true);
+      }} />}
+    <header onFocusCapture={event => { focusedNote.current = event.target; }}
+      onBlurCapture={event => { if (event.relatedTarget) focusedNote.current = null; }}>
       <button type="button" ref={teamToggle} aria-expanded={expanded} onClick={() => setChat(!expanded, target, replyRunId, returnNote)}>
         {t("missions.talk.team")} · {notes.length}
         {!expanded && !shortcut && arrivals.size > 0 && <strong className="team-note-count"> · {arrivalCount}</strong>}
-        {hasDrafts && " · " + t("missions.talk.draftCount", { count: drafts.size })} {expanded ? "▴" : "▾"}
+        {!offerDraft && draftCount && " · " + draftCount} {expanded ? "▴" : "▾"}
       </button>
+      {offerDraft && <button type="button" className="team-next-draft"
+        title={t(draftReadOnly ? "missions.talk.readOnlyDraft" : "missions.talk.resumeDraft") + " · " + draftName}
+        onClick={event => {
+          if (event.detail > 1) return;
+          if (nextDraft === target) address(target, replyRunId, returnNote);
+          else address(nextDraft);
+        }}>
+        {draftCount} → <bdi>{draftName}</bdi>
+        {draftReadOnly && <small>{t("missions.talk.readOnly")}</small>}
+      </button>}
       {!expanded && shortcut}
+      {nextRequest && props.openDecision ? <button type="button" key={nextRequest.id} className="team-next-request"
+        disabled={disconnected} title={nextRequest.affected_task_ids.length === 1 ? label(first.task) : undefined}
+        onClick={event => { if (event.detail <= 1) props.openDecision?.(nextRequest.id); }}>
+        {requestBadge}
+        <span>{nextRequest.affected_task_ids.length === 1 && `#${first.task.ordinal + 1} · `}
+          {t(requestAction(nextRequest, replyDrafts))} →</span>
+      </button> : requestBadge}
+      {hiddenCount > 0 && <button type="button" className="team-roster-toggle"
+        aria-controls={prefix + "speakers"} aria-expanded={showEveryone}
+        onClick={() => setShowEveryone(value => !value)}>
+        {t(showEveryone ? "missions.talk.fewerSpeakers" : "missions.talk.moreSpeakers", { count: hiddenCount })}
+      </button>}
       {editable && <span>{disconnected ? t("missions.disconnected") :
         t("missions.talk.live", { count: liveCount, max: mission.policy.max_parallel_runs })}</span>}
       {(issues.length > 0 || reviewId) && <button type="button" className="team-review-toggle" ref={reviewToggle}
-        aria-expanded={!!reviewId} onClick={() => {
-          if (!reviewId) return setReviewId(issues[0]?.id ?? null);
-          setReviewId(null);
-          const origin = reviewOrigin.current;
-          reviewOrigin.current = null;
-          if (origin?.isConnected && !origin.disabled) origin.focus();
-          else if (origin || !issues.length) teamToggle.current?.focus();
-        }}>
-        {reviewId ? t("missions.talk.closeReview") : t("missions.talk.reviewDelivery", { count: issues.length })}
+        aria-expanded={!!reviewId} disabled={disconnected && !reviewId}
+        onClick={() => reviewId ? closeReview() : setReviewId(issues[0]?.id ?? null)}
+        onKeyDown={reviewKeyDown}>
+        {reviewId ? t("missions.talk.closeReview") : deliveryReviewLabel(t, showLogs, issues.length)}
       </button>}
-      {editable && <button type="button" onClick={() => address("")}>
+      {replyIssues}
+      {editable && !(offerDraft && nextDraft === "") && <button type="button" onClick={() => address("")}>
         {t("missions.talk.toLead")}</button>}
     </header>
     {reviewId && <TeamDeliveryReview mission={mission} names={names} id={reviewId}
-      issues={issues} replacements={replacements} select={setReviewId} focusTask={props.focusTask} sendBlocked={disconnected} />}
-    {!!speakers.length && <div className="team-speakers">
+      issues={issues} replacements={replacements} select={setReviewId} focusTask={props.focusTask}
+      onKeyDown={reviewKeyDown} sendBlocked={disconnected} />}
+    {!!speakers.length && <div className="team-speakers" id={prefix + "speakers"}>
       <DeskSymbols prefix={prefix} />
-      {speakers.map(({ task, requests }, index) => {
+      {speakers.map(({ task, requests, inbox: delivery, fresh }, index) => {
         const question = requests[0];
-        const next = changedBindings[index];
+        const next = replyBindings[index];
         const approval = question?.kind === "approval";
         const open = props.openDecision;
         const answer = question && open ? () => open(question.id) : undefined;
+        const resumeDraft = drafts.has(task.id) && !(expanded && target === task.id);
+        const chatAction = t(resumeDraft ? "missions.talk.resumeDraft" : "missions.detail.instruct");
         const runId = task.active_run_id;
-        const delivery = runId ? inboxes?.get(task.id) : undefined;
         const receiptId = delivery?.last ? prefix + "receipt-" + task.id : undefined;
         const speaker = <button key={task.id} type="button" className="team-speaker" disabled={!!answer && disconnected}
           aria-describedby={receiptId}
@@ -581,43 +777,40 @@ export function TeamConversation(props: Props) {
           <DeskFigure compact role={task.role ?? undefined} prefix={prefix} />
           <span><b>{label(task)}{question?.blocking && " · " + t("missions.decision.blocking")}
             {(answer || task.state === "awaiting_input") && " · " +
-              t(!answer ? "missions.taskStatus.awaitingInput" : approval ? "missions.talk.reviewApproval" : "missions.talk.answer")}
-          </b>{question && <RequestStamp request={question} author={authorRuns[index]?.binding_snapshot}
-            next={next ? assignments?.get(next) ?? null : undefined} />}</span>
+              t(answer && question ? requestAction(question, replyDrafts) : "missions.taskStatus.awaitingInput")}
+          </b>{!answer && resumeDraft && <span className="team-draft-link">{chatAction}</span>}
+          {question ? <RequestStamp request={question} run={authorRuns[index]}
+            next={next ? assignments?.get(next) ?? null : undefined} />
+            : <SpeakerStamp mission={mission} task={task} run={authorRuns[index]} disconnected={disconnected} />}</span>
           {showLogs && (question ? <span className="team-bubble team-question">
             <RequestPreview kind={question.kind} question={question.question_ref} priorAuth={priorAuth[index]}
               fallback={t(approval ? "missions.talk.waitApproval" : "missions.taskStatus.awaitingInput")} />
           </span>
-            : task.active_run_id && <TeamOutput missionId={mission.id} runId={task.active_run_id} />)}
+            : authorRuns[index] && <TeamOutput output={output} runId={authorRuns[index].id} />)}
         </button>;
         const issue = delivery?.issues[0];
+        const reviewLabel = issue && delivery && deliveryReviewLabel(t, showLogs, delivery.issues.length);
         const inbox = delivery?.peers;
         const count = inbox?.length ?? 0;
-        const fresh = inbox && arrivals.size ? inbox.filter(note => arrivals.has(note.id)).length : 0;
         const inboxLabel = count ? t("missions.talk.received", { count }) +
           (fresh ? " · " + t("missions.talk.newPeers", { count: fresh }) : "") : "";
         const selectedInbox = reading?.taskId === task.id && reading.runId === runId;
-        return <div key={task.id} className={answer ? "team-speaker-request" : "team-speaker-slot"}
+        return <div key={task.id} data-speaker-task={task.id} className={answer ? "team-speaker-request" : "team-speaker-slot"}
           onFocusCapture={event => { focusedSpeaker.current = { element: event.target, card: event.currentTarget }; }}
           onBlurCapture={event => { if (event.relatedTarget) focusedSpeaker.current = null; }}>
           {speaker}
-          {delivery?.last && <small id={receiptId} className="team-speaker-receipt" data-delivery={delivery.last.delivery}>
-            {instructionReceipt(t, delivery.last, delivery.queued)}
-          </small>}
+          {delivery?.last && <InstructionReceipt {...receipt} key={"receipt-" + runId} id={receiptId} className="team-speaker-receipt"
+            runId={runId} keepVisible={keepReceiptVisible} last={delivery.last} queued={delivery.queued} recipient={label(task)} />}
           {delivery && issue && <button type="button" key={issue.id} className="team-speaker-review"
-            disabled={disconnected} aria-label={t("missions.talk.reviewDelivery", { count: delivery.issues.length }) + " · " + label(task)}
-            onClick={event => {
-              reviewOrigin.current = event.currentTarget;
-              setReviewId(issue.id);
-              reviewToggle.current?.focus();
-            }}>
-            {t("missions.talk.reviewDelivery", { count: delivery.issues.length })}
+            disabled={disconnected} aria-label={reviewLabel + " · " + label(task)}
+            onClick={event => reviewInstruction(issue.id, event.currentTarget)}>
+            {reviewLabel}
           </button>}
           {requests.length > 1 && open && <MoreRequests key={"requests-" + (runId ?? "returned")} requests={requests}
             name={label(task)} disabled={disconnected} showOutput={showLogs && !disconnected} open={open} />}
-          {answer && <button type="button" className="link" aria-label={t("missions.detail.instruct") + " · " + label(task)}
+          {answer && <button type="button" className="link" aria-label={chatAction + " · " + label(task)}
             aria-pressed={expanded && target === task.id} onClick={() => address(task.id)}>
-            {t("missions.detail.instruct")}
+            {chatAction}
           </button>}
           {runId && count > 0 && <button type="button" className="team-inbox" key={runId}
             aria-label={inboxLabel + " · " + label(task)} data-fresh={!!fresh || undefined}
@@ -676,19 +869,51 @@ export function TeamConversation(props: Props) {
         {recipients.map(task => <option key={task.id} value={task.id}>{label(task)}{draftLabel(task.id, true)}</option>)}
         {closedDrafts.map(task => <option key={task.id} value={task.id}>{label(task)}{draftLabel(task.id, false)}</option>)}
       </select></label>
-      {!replyChanged && lastInstruction && <small className="team-last-instruction" role="status" data-delivery={lastInstruction.delivery}>
-        {instructionReceipt(t, lastInstruction, queuedCount ?? 0)}
-      </small>}
-      {replyChanged && <div className="team-delivery" role="status">
-        <small>{t("missions.talk.replyChanged")}</small>
-        {canReaddress && replacementRun &&
-          <button type="button" onClick={() => address(target, replacementRun)}>{t("missions.talk.readdress")}</button>}
+      {selected && props.showCrewTask && !replyChanged && <button type="button" className="link team-show-agent"
+        aria-label={t("missions.crew.showTask") + " · " + label(selected)}
+        onClick={() => props.showCrewTask?.(selected.id)}>{t("missions.crew.showTask")} ↗</button>}
+      {!replyChanged && !pendingRun && lastInstruction && <InstructionReceipt {...receipt} key={JSON.stringify([target, replacementRun])}
+        className="team-last-instruction" last={lastInstruction} queued={queuedCount ?? 0} runId={replacementRun}
+        recipient={selected ? label(selected) : roleLabel(t, "lead")} />}
+      {canMessageSelected && !disconnected && unconfirmed && refreshModels && (assignments || catalog.failed) &&
+        <div className="mission-catalog-error" role="status">
+          {t(catalog.failed ? "missions.office.catalogError" : "missions.team.missingBinding")}
+          <button type="button" onClick={() => { focusComposer(); refreshModels(); }}>
+            {t("missions.detail.refreshBindings")}
+          </button>
+        </div>}
+      {pendingRun && canMessageSelected && !disconnected && <div className="team-delivery team-check-run">
+        <small role="status">{t(checkingRun ? "missions.sync.loading" : "missions.office.runUnconfirmed")}</small>
+        <button type="button" disabled={checkingRun} onClick={() => {
+          focusComposer();
+          void useMissionStore.getState().syncMission(mission.id);
+        }}>{t("missions.sync.retry")}</button>
       </div>}
-      {editable && !disconnected && !replyChanged && (selected ? <DeliveryHint key={"delivery-" + selected.id} {...props} selected={selected}
+      {replyChanged && !pendingRun && canMessageSelected && <div className="team-delivery team-recipient-change" role="status">
+        <small>{t("missions.talk.replyChanged")}
+          {(canReaddress || canQueue) && !disabledNext && !unconfirmed &&
+            <InstructionRecipient mission={mission} task={selected} previous={replyRunId ? { id: replyRunId } : undefined}
+              assigned={selectedModel} showDefaultEffort={!!canQueue} />}
+        </small>
+        {props.openDecision && changedRequests.length > 0 &&
+          <ChatRequests requests={changedRequests} showOutput={showLogs} open={props.openDecision} />}
+        {canReaddress && replacementRun &&
+          <button type="button" disabled={disconnected} onClick={() => chooseRecipient(replacementRun)}>
+            {t("missions.talk.readdress")}</button>}
+        {disabledNext ? <DisabledConnection task={selected} binding={disabledNext} busy={disconnected} />
+          : canQueue && <>
+            <small>{t("missions.messageRecovery.nextRun")}</small>
+            <button type="button" disabled={disconnected || unconfirmed} onClick={() => chooseRecipient()}>
+              {t("missions.messageRecovery.selectNext")}</button>
+          </>}
+      </div>}
+      {editable && !disconnected && !replyChanged && !pendingRun && (selected ? <DeliveryHint key={"delivery-" + selected.id} {...props} selected={selected}
+        assigned={selectedModel}
         openChat={id => address(id)} full={liveCount >= mission.policy.max_parallel_runs} /> : !target && <small>{t("missions.talk.delivery")}</small>)}
       {(!target || selected) && (editable || drafts.has(target || null)) && <MessageComposer key={target || "lead"} mission={mission} task={selected}
-        sendBlocked={replyChanged}
-        eligible={replyRunId ? () => currentAuthor(useMissionStore.getState(), mission.id, target, replyRunId) : undefined}
+        sendBlocked={replyChanged || pendingRun} pinnedRunId={replyRunId} assigned={selectedModel}
+        eligible={replyRunId ? () => currentAuthor(useMissionStore.getState(), mission.id, target, replyRunId)
+          : selected && replacementRun ? () => matchesRecipientRun(selected, useMissionStore.getState().runs[replacementRun]) : undefined}
         recipient={selected ? label(selected) : t("missions.lead.composerLabel")} disconnected={disconnected}
         placeholder={t(selected ? "missions.detail.instructPlaceholder" : "missions.lead.composerPlaceholder")} />}
     </div>}

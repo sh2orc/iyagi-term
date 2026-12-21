@@ -6,6 +6,7 @@
  */
 
 import { create } from "zustand";
+import type { OfficeSeat } from "../features/missions/uiStore";
 import { flushWorkspaceSave, readWorkspace, scheduleWorkspaceSave } from "./workspaceStorage";
 import {
   flushWorkloadMemorySave,
@@ -59,6 +60,7 @@ import {
 import { applyRegroupPlan, type RegroupPlan } from "../features/terminal/regroup";
 import type { LayoutPlacement } from "../features/terminal/layoutDrag";
 import { missionProtocolVersion } from "../features/missions/capability";
+import type { TaskActionGuard } from "../features/missions/selectors";
 import type { PanePhase } from "../features/monitor/statusStrings";
 import { parseU64 } from "../features/monitor/format";
 import { decodeResumeInfo, type AgentResumeInfo } from "../features/agentSessions/types";
@@ -233,7 +235,7 @@ export type ModalState =
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */
   | { kind: "agent-sessions" }
   | { kind: "terminal-overview" }
-  | { kind: "ai-office"; missionId?: string; fromBoard?: boolean }
+  | { kind: "ai-office"; missionId?: string; fromBoard?: boolean; seat?: OfficeSeat }
   /**
    * 끝난 에이전트 대화 여러 개를 한 번에 되살리기 전 확인(대기열 "모두 재개").
    * 한 번에 프로세스 여러 개를 띄우므로 개수를 보이고 확인을 받는다.
@@ -353,6 +355,9 @@ export interface WorkbenchState {
   page: WorkbenchPage;
   /** 직접 선택한 설정 그룹(관리 실행 진입점 → "run"). 검색 중 자동 미리보기는 제외하며 페이지를 떠나면 null. */
   settingsGroup: SettingsGroupId | null;
+  /** 관제에서 요청한 모델 연결. 설정 폼에서 한 번만 사용한다. */
+  settingsBindingId: string | null;
+  settingsBindingOrigin: { missionId: string; taskId: string; retryAttempt?: number; retryGuard?: TaskActionGuard } | null;
   profileDirty: boolean;
   /** 같은 그룹을 다시 요청해도 검색 미리보기와 구별한다. 방문 기록에는 저장하지 않는다. */
   settingsRequestId: number;
@@ -526,7 +531,7 @@ export interface WorkbenchState {
   closeModal(): void;
   setPage(page: WorkbenchPage): void;
   /** 설정 페이지를 그 그룹으로 연다(메뉴 막대의 설정…·키보드 단축키). 모달·탭 이름 편집은 닫는다. */
-  openSettings(group: SettingsGroupId): void;
+  openSettings(group: SettingsGroupId, bindingId?: string, origin?: WorkbenchState["settingsBindingOrigin"]): void;
   /** 자동 입력 화면을 연다. leafId(없으면 초점 pane)를 새 규칙의 대상으로 미리 고른다. */
   openAutomation(leafId?: string | null): void;
   setToast(message: string | null): void;
@@ -575,6 +580,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeMissionCreate: () => set({ missionCreate: null }),
   page: "terminal",
   settingsGroup: null,
+  settingsBindingId: null,
+  settingsBindingOrigin: null,
   profileDirty: false,
   settingsRequestId: 0,
   automationLeafId: null,
@@ -1426,13 +1433,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   // 화면이 바뀌면 숨는 쪽의 탭 이름 편집 칸은 입력 초점을 받을 수 없다 — 편집 상태를 남기지 않는다
   // (남으면 window 단축키가 전부 막힌다).
   setPage: (page) => set(s => ({
-    page, modal: null, settingsGroup: null, renamingTabId: null,
+    page, modal: null, settingsGroup: null, settingsBindingId: null, settingsBindingOrigin: null, renamingTabId: null,
     overviewTargetTabId: page === "terminal" && (s.modal?.kind === "terminal-overview" ||
       (s.modal?.kind === "mission-list" && s.tabs.some(tab => tab.id === s.activeTabId && tab.kind === "terminal")))
       ? s.activeTabId : null,
   })),
-  openSettings: (group) => set(s => ({
+  openSettings: (group, bindingId, origin) => set(s => ({
     page: "settings", modal: null, settingsGroup: group, renamingTabId: null,
+    settingsBindingId: group === "missions" ? bindingId ?? null : null,
+    settingsBindingOrigin: group === "missions" ? origin ?? null : null,
     settingsRequestId: s.settingsRequestId + 1,
   })),
   openAutomation: (leafId) =>

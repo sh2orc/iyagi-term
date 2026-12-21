@@ -4,6 +4,7 @@ import { sessionLastOutputAt } from "../features/terminal/activity";
 import { agentDisplayName } from "../features/terminal/agentNames";
 import { layoutRoster, type RosterPlaced, type RosterUnplaced } from "../features/terminal/layoutRoster";
 import { numberDuplicateLabels } from "../features/terminal/numberDuplicateLabels";
+import { persistedTitle } from "../features/terminal/osc";
 import { createVisibleTicker } from "../features/visibleTicker";
 import { useI18n } from "../i18n";
 import { paneWorkload, useWorkbenchStore, type WorkbenchState } from "../store/workbenchStore";
@@ -27,13 +28,20 @@ const LastOutput = memo(function LastOutput({ sessionId, hostId }: { sessionId: 
 
 type OverviewSource = Pick<WorkbenchState, "panes" | "workloads" | "workloadBySession">;
 
+// 작업 중인 CLI는 맨 앞 스피너(점자·반원)를 초당 한 번 바꾼다. 그 프레임만으로 관제와 AI 오피스 좌석을
+// 다시 만들지 않는다. 대기 표시(✳)로 바뀌거나 스피너가 생기고 사라지는 것은 상태 변화라 반영한다.
+function sameOverviewTitle(before: string, after: string) {
+  const text = persistedTitle(before);
+  return before === after || (text !== before && persistedTitle(after) !== after && text === persistedTitle(after));
+}
+
 function sameOverviewPanes(before: OverviewSource["panes"], after: OverviewSource["panes"]) {
   if (before === after) return true;
   const keys = Object.keys(after);
   return keys.length === Object.keys(before).length && keys.every(id => {
     const old = before[id], pane = after[id];
     return old === pane || (old && old.sessionId === pane.sessionId && old.workloadId === pane.workloadId &&
-      old.hostId === pane.hostId && old.title === pane.title && old.cwd === pane.cwd &&
+      old.hostId === pane.hostId && sameOverviewTitle(old.title, pane.title) && old.cwd === pane.cwd &&
       old.phase === pane.phase && old.agent === pane.agent && old.viewId === pane.viewId &&
       old.readOnly === pane.readOnly && old.ownerViewId === pane.ownerViewId && old.reconnecting === pane.reconnecting &&
       old.mcodeStatus === pane.mcodeStatus && old.mcodeActivity === pane.mcodeActivity);

@@ -88,9 +88,12 @@ impl MessageEffects {
 fn team_note(line: &str) -> Option<(&str, &str)> {
     let (target, text) = line.strip_prefix("TEAM_NOTE ")?.split_once(' ')?;
     let text = text.trim();
-    (target.len() == 36 && Id::parse(target).ok()?.as_str() == target
-        && !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control))
-        .then_some((target, text))
+    (target.len() == 36
+        && Id::parse(target).ok()?.as_str() == target
+        && !text.is_empty()
+        && text.len() <= 1024
+        && !text.chars().any(char::is_control))
+    .then_some((target, text))
 }
 
 // Addressed lines travel only through the message outbox. Keep the original
@@ -99,7 +102,8 @@ pub(super) fn shared_report(report: &str) -> std::borrow::Cow<'_, str> {
     if !report.contains("TEAM_NOTE ") {
         return report.into();
     }
-    report.split_inclusive('\n')
+    report
+        .split_inclusive('\n')
         .filter(|line| team_note(line).is_none())
         .collect::<String>()
         .into()
@@ -114,20 +118,33 @@ impl MissionService {
         report: &str,
     ) -> Result<MessageEffects, MissionRpcError> {
         let mut effects = MessageEffects::default();
-        if matches!(sender.kind, TaskKind::Plan | TaskKind::Verify | TaskKind::Review | TaskKind::Integrate)
-            || snapshot.mission.state != MissionState::Running
-            || run.task_id != sender.id || run.mission_id != snapshot.mission.id
+        if matches!(
+            sender.kind,
+            TaskKind::Plan | TaskKind::Verify | TaskKind::Review | TaskKind::Integrate
+        ) || snapshot.mission.state != MissionState::Running
+            || run.task_id != sender.id
+            || run.mission_id != snapshot.mission.id
         {
             return Ok(effects);
         }
         let mut sent = std::collections::HashSet::new();
         for (target, text) in report.lines().filter_map(team_note).take(12) {
             let Some(peer) = snapshot.tasks.iter().find(|t| {
-                t.id.as_str() == target && t.id != sender.id && t.mission_id == sender.mission_id
-                    && (matches!(t.state, TaskState::Planned | TaskState::Ready | TaskState::Running)
-                        || (t.state == TaskState::Blocked && t.blocked_code.as_deref() == Some("awaiting_dependency")))
-                    && !matches!(t.kind, TaskKind::Plan | TaskKind::Verify | TaskKind::Review | TaskKind::Integrate)
-            }) else { continue };
+                t.id.as_str() == target
+                    && t.id != sender.id
+                    && t.mission_id == sender.mission_id
+                    && (matches!(
+                        t.state,
+                        TaskState::Planned | TaskState::Ready | TaskState::Running
+                    ) || (t.state == TaskState::Blocked
+                        && t.blocked_code.as_deref() == Some("awaiting_dependency")))
+                    && !matches!(
+                        t.kind,
+                        TaskKind::Plan | TaskKind::Verify | TaskKind::Review | TaskKind::Integrate
+                    )
+            }) else {
+                continue;
+            };
             // Cap retained input even across repair cycles. Never create a task or a new turn.
             if sent.contains(target) {
                 continue;
@@ -139,11 +156,16 @@ impl MissionService {
             // in the immutable body so routing and retries cannot change attribution.
             let body = format!(
                 "[TEAM_NOTE {} {}] {}",
-                sender.id.as_str(), run.id.as_str(), text,
+                sender.id.as_str(),
+                run.id.as_str(),
+                text,
             );
             if body.len() > self.limits.max_message_bytes
                 || previous.enumerate().any(|(index, m)| {
-                    index >= 7 || self.message_body(&sender.mission_id, m).is_ok_and(|old| old == body)
+                    index >= 7
+                        || self
+                            .message_body(&sender.mission_id, m)
+                            .is_ok_and(|old| old == body)
                 })
             {
                 continue;
@@ -154,7 +176,12 @@ impl MissionService {
                 target_task_id: Some(peer.id.clone()),
                 role: MessageRole::Agent,
                 run_id: None,
-                body_ref: workflow::store_artifact(&self.artifacts, &sender.mission_id, "text/plain", body.as_bytes())?,
+                body_ref: workflow::store_artifact(
+                    &self.artifacts,
+                    &sender.mission_id,
+                    "text/plain",
+                    body.as_bytes(),
+                )?,
                 delivery: MessageDelivery::Queued,
                 supersedes_message_id: None,
                 created_at: term_storage::time::now_iso8601(),

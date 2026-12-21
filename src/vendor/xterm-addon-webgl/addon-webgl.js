@@ -4257,15 +4257,15 @@ function takeContext(document2, preserveDrawingBuffer) {
   }
   return void 0;
 }
-function returnContext(context, document2, preserveDrawingBuffer) {
+function returnContext(context, document2, preserveDrawingBuffer, reusable = true) {
   const { canvas, gl } = context;
-  if (gl.isContextLost() || pool.length >= 12 /* MAX_POOLED */) {
+  canvas.width = 1;
+  canvas.height = 1;
+  if (!reusable || gl.isContextLost() || pool.length >= 12 /* MAX_POOLED */) {
     return;
   }
   gl.bindVertexArray(null);
   gl.useProgram(null);
-  canvas.width = 1;
-  canvas.height = 1;
   gl.clearColor(0, 0, 0, 0);
   const entry = { canvas, gl, document: document2, preserveDrawingBuffer };
   pool.push(entry);
@@ -4420,15 +4420,29 @@ var PROJECTION_MATRIX = new Float32Array([
 ]);
 function createProgram(gl, vertexSource, fragmentSource) {
   const program = throwIfFalsy(gl.createProgram());
-  gl.attachShader(program, throwIfFalsy(createShader(gl, gl.VERTEX_SHADER, vertexSource)));
-  gl.attachShader(program, throwIfFalsy(createShader(gl, gl.FRAGMENT_SHADER, fragmentSource)));
-  gl.linkProgram(program);
-  const success = gl.getProgramParameter(program, gl.LINK_STATUS);
-  if (success) {
-    return program;
+  const shaders = [];
+  let success = false;
+  try {
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
+      const shader = throwIfFalsy(createShader(gl, type, source));
+      gl.attachShader(program, shader);
+      shaders.push(shader);
+    }
+    gl.linkProgram(program);
+    success = gl.getProgramParameter(program, gl.LINK_STATUS);
+    if (!success) {
+      console.error(gl.getProgramInfoLog(program));
+    }
+  } finally {
+    for (const shader of shaders) {
+      gl.detachShader(program, shader);
+      gl.deleteShader(shader);
+    }
+    if (!success) {
+      gl.deleteProgram(program);
+    }
   }
-  console.error(gl.getProgramInfoLog(program));
-  gl.deleteProgram(program);
+  return success ? program : void 0;
 }
 function createShader(gl, type, source) {
   const shader = throwIfFalsy(gl.createShader(type));
@@ -6604,7 +6618,7 @@ var WebglRenderer = class extends Disposable {
     this._decorationService = _decorationService;
     this._optionsService = _optionsService;
     this._themeService = _themeService;
-    this._cursorBlinkStateManager = new MutableDisposable();
+    this._cursorBlinkStateManager = this._register(new MutableDisposable());
     this._charAtlasDisposable = this._register(new MutableDisposable());
     this._observerDisposable = this._register(new MutableDisposable());
     this._model = new RenderModel();
@@ -6636,57 +6650,63 @@ var WebglRenderer = class extends Disposable {
     if (!this._gl) {
       throw new Error("WebGL2 not supported " + this._gl);
     }
-    this._register(this._themeService.onChangeColors(() => this._handleColorChange()));
-    this._cellColorResolver = new CellColorResolver(this._terminal, this._optionsService, this._model.selection, this._decorationService, this._coreBrowserService, this._themeService);
-    this._core = this._terminal._core;
-    this._renderLayers = [
-      new LinkRenderLayer(this._core.screenElement, 2, this._terminal, this._core.linkifier, this._coreBrowserService, _optionsService, this._themeService)
-    ];
-    this.dimensions = createRenderDimensions();
-    this._devicePixelRatio = this._coreBrowserService.dpr;
-    this._updateDimensions();
-    this._updateCursorBlink();
-    this._register(_optionsService.onOptionChange(() => this._handleOptionsChanged()));
-    this._deviceMaxTextureSize = this._gl.getParameter(this._gl.MAX_TEXTURE_SIZE);
-    this._register(addDisposableListener(this._canvas, "webglcontextlost", (e) => {
-      console.log("webglcontextlost event received");
-      e.preventDefault();
-      this._charAtlas?.markContentsLost();
-      this._contextRestorationTimeout = setTimeout(
-        () => {
-          this._contextRestorationTimeout = void 0;
-          console.warn("webgl context not restored; firing onContextLoss");
-          this._onContextLoss.fire(e);
-        },
-        3e3
-        /* ms */
-      );
-    }));
-    this._register(addDisposableListener(this._canvas, "webglcontextrestored", (e) => {
-      console.warn("webglcontextrestored event received");
-      clearTimeout(this._contextRestorationTimeout);
-      this._contextRestorationTimeout = void 0;
-      removeTerminalFromCache(this._terminal);
-      this._initializeWebGLState();
-      this._requestRedrawViewport();
-    }));
-    this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, this._coreBrowserService.window, (w, h) => this._setCanvasDevicePixelDimensions(w, h));
-    this._register(this._coreBrowserService.onWindowChange((w) => {
-      this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, w, (w2, h) => this._setCanvasDevicePixelDimensions(w2, h));
-    }));
-    this._core.screenElement.appendChild(this._canvas);
-    [this._rectangleRenderer.value, this._glyphRenderer.value] = this._initializeWebGLState();
-    this._isAttached = this._core.screenElement.isConnected;
-    this._register(toDisposable(() => {
-      for (const l of this._renderLayers) {
+    const release = () => {
+      for (const l of this._renderLayers ?? []) {
         l.dispose();
       }
       this._canvas.parentElement?.removeChild(this._canvas);
       removeTerminalFromCache(this._terminal);
-      if (!this._retired) {
-        returnContext({ canvas: this._canvas, gl: this._gl }, document2, !!preserveDrawingBuffer);
-      }
-    }));
+      returnContext({ canvas: this._canvas, gl: this._gl }, document2, !!preserveDrawingBuffer, !this._retired);
+    };
+    try {
+      this._register(this._themeService.onChangeColors(() => this._handleColorChange()));
+      this._cellColorResolver = new CellColorResolver(this._terminal, this._optionsService, this._model.selection, this._decorationService, this._coreBrowserService, this._themeService);
+      this._core = this._terminal._core;
+      this._renderLayers = [
+        new LinkRenderLayer(this._core.screenElement, 2, this._terminal, this._core.linkifier, this._coreBrowserService, _optionsService, this._themeService)
+      ];
+      this.dimensions = createRenderDimensions();
+      this._devicePixelRatio = this._coreBrowserService.dpr;
+      this._updateDimensions();
+      this._updateCursorBlink();
+      this._register(_optionsService.onOptionChange(() => this._handleOptionsChanged()));
+      this._deviceMaxTextureSize = this._gl.getParameter(this._gl.MAX_TEXTURE_SIZE);
+      this._register(addDisposableListener(this._canvas, "webglcontextlost", (e) => {
+        console.log("webglcontextlost event received");
+        e.preventDefault();
+        this._charAtlas?.markContentsLost();
+        this._contextRestorationTimeout = setTimeout(
+          () => {
+            this._contextRestorationTimeout = void 0;
+            console.warn("webgl context not restored; firing onContextLoss");
+            this._onContextLoss.fire(e);
+          },
+          3e3
+          /* ms */
+        );
+      }));
+      this._register(addDisposableListener(this._canvas, "webglcontextrestored", (e) => {
+        console.warn("webglcontextrestored event received");
+        clearTimeout(this._contextRestorationTimeout);
+        this._contextRestorationTimeout = void 0;
+        removeTerminalFromCache(this._terminal);
+        this._initializeWebGLState();
+        this._requestRedrawViewport();
+      }));
+      this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, this._coreBrowserService.window, (w, h) => this._setCanvasDevicePixelDimensions(w, h));
+      this._register(this._coreBrowserService.onWindowChange((w) => {
+        this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, w, (w2, h) => this._setCanvasDevicePixelDimensions(w2, h));
+      }));
+      this._core.screenElement.appendChild(this._canvas);
+      [this._rectangleRenderer.value, this._glyphRenderer.value] = this._initializeWebGLState();
+      this._isAttached = this._core.screenElement.isConnected;
+    } catch (e) {
+      this._retired = true;
+      this.dispose();
+      release();
+      throw e;
+    }
+    this._register(toDisposable(release));
   }
   get textureAtlas() {
     return this._charAtlas?.pages[0].canvas;
@@ -6813,6 +6833,15 @@ var WebglRenderer = class extends Disposable {
     this._clearModel(true);
     this._requestRedrawViewport();
   }
+  /**
+   * Rebuilds only this renderer's model and atlas page textures, then redraws the viewport. Unlike
+   * {@link clearTextureAtlas} it keeps the glyphs of the atlas shared with other terminals.
+   */
+  refreshGpuState() {
+    this._clearModel(true);
+    this._glyphRenderer.value?.invalidateAtlasTextures();
+    this._requestRedrawViewport();
+  }
   clear() {
     this._clearModel(true);
     for (const l of this._renderLayers) {
@@ -6907,6 +6936,10 @@ var WebglRenderer = class extends Disposable {
   _updateCursorBlink() {
     if (this._terminal.options.cursorBlink && this._coreService.decPrivateModes.cursorBlink !== false) {
       this._cursorBlinkStateManager.value = new CursorBlinkStateManager(() => {
+        if (!this._core.screenElement?.isConnected) {
+          this._cursorBlinkStateManager.value?.pause();
+          return;
+        }
         this._requestRedrawCursor();
       }, this._coreBrowserService);
     } else {
@@ -7288,6 +7321,10 @@ var WebglAddon = class extends Disposable {
   }
   clearTextureAtlas() {
     this._renderer?.clearTextureAtlas();
+  }
+  /** Redraws this terminal from scratch without clearing the atlas it shares (repo-only). */
+  refreshGpuState() {
+    this._renderer?.refreshGpuState();
   }
   /** Whether the WebGL context is currently lost, ie. nothing can be drawn. */
   get isContextLost() {

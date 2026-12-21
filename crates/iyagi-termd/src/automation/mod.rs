@@ -193,7 +193,7 @@ pub fn claim_injection(
     session_id: &SessionId,
     submitted: bool,
 ) -> Result<u64, &'static str> {
-    claim_injection_inner(state, session_id, submitted, false)
+    claim_injection_inner(state, session_id, submitted, false, true)
 }
 
 fn claim_delegated_injection(
@@ -212,8 +212,12 @@ fn claim_delegated_injection(
         map.insert(session_id.clone(), SessionWatch::new(workload_id));
     }
     let watch = map.get_mut(session_id).ok_or("session-gone")?;
-    watch.claim_delegated(now, submitted)?;
-    Ok(now)
+    // 같은 밀리초에 잡힌 두 차례를 구별한다(위 `claim_injection_inner`와 같은 이유).
+    let attempt = watch
+        .last_injected_ms
+        .map_or(now, |at| now.max(at.saturating_add(1)));
+    watch.claim_delegated(attempt, submitted)?;
+    Ok(attempt)
 }
 
 /// 출력이 아직 없어도 커널의 줄 입력 큐에 안전하게 맡길 수 있는 셸만 첫 출력 전 입력을 허용한다.
@@ -224,7 +228,13 @@ pub fn claim_shell_injection(
     session_id: &SessionId,
     submitted: bool,
 ) -> Result<u64, &'static str> {
-    claim_injection_inner(state, session_id, submitted, shell_input_can_queue(actor))
+    claim_injection_inner(
+        state,
+        session_id,
+        submitted,
+        shell_input_can_queue(actor),
+        false,
+    )
 }
 
 #[cfg(unix)]
@@ -244,6 +254,8 @@ fn claim_injection_inner(
     session_id: &SessionId,
     submitted: bool,
     can_queue_before_output: bool,
+    // 자동 입력 규칙의 차례인가(셸 명령·팔레트는 `false`).
+    rule: bool,
 ) -> Result<u64, &'static str> {
     let now = state.now_ms();
     let mut guard = watches();
@@ -264,19 +276,29 @@ fn claim_injection_inner(
     if watch.last_output_ms.is_none() && !can_queue_before_output {
         return Err("initializing");
     }
+    let guards = if rule {
+        rule_guards(watch)
+    } else {
+        prompt_guards(watch)
+    };
     if let Some(reason) = decide::guard(
         &GuardFacts {
             line_dirty: watch.line_dirty,
             // 다른 규칙·예약이 방금 쳤으면 잇달아 치지 않는다.
             last_fired: watch.last_injected_ms,
-            ..prompt_guards(watch)
+            ..guards
         },
         now,
     ) {
         return Err(reason);
     }
-    watch.on_injected(now, submitted);
-    Ok(now)
+    // 같은 밀리초에 잡힌 두 차례를 구별한다 — 쓰는 동안의 소유권은 "시도 시각이 그대로인지"로
+    // 본다(`block_after_claim`). 시각이 겹치면 두 쓰기가 한 줄에 섞인다.
+    let attempt = watch
+        .last_injected_ms
+        .map_or(now, |at| now.max(at.saturating_add(1)));
+    watch.on_injected(attempt, submitted);
+    Ok(attempt)
 }
 
 fn prompt_guards(watch: &mut SessionWatch) -> GuardFacts {
@@ -289,9 +311,25 @@ fn prompt_guards(watch: &mut SessionWatch) -> GuardFacts {
     }
 }
 
+/// 자동 입력 규칙의 가드 — 에이전트가 응답을 만들거나 도구를 돌리는 중이면 지금 치면
+/// 차례 중간에 끼어든다(CLI는 다음 메시지로 줄 세우거나 섞는다). 틱의 결정 시점에만
+/// 보던 검사를 차례를 잡는 순간·청크 사이·Enter 직전·초안 적용에도 되풀이한다. 셸 명령
+/// (예약·팔레트)은 앞 그룹이 셸인지로 이미 가리므로 이 검사를 더하지 않는다.
+fn rule_guards(watch: &mut SessionWatch) -> GuardFacts {
+    GuardFacts {
+        agent_busy: watch.agent_status.as_deref() == Some("busy"),
+        ..prompt_guards(watch)
+    }
+}
+
 /// 차례를 잡은 뒤에도 글자와 Enter 사이에 새 물음이 뜰 수 있다. 이 시도가 만든
 /// 쿨다운과 편집 중인 초안은 제외하고, PTY에 쓸 때마다 다시 살핀다.
-fn block_after_claim(session_id: &SessionId, attempt_ms: u64, now: u64) -> Option<&'static str> {
+fn block_after_claim(
+    session_id: &SessionId,
+    attempt_ms: u64,
+    now: u64,
+    rule: bool,
+) -> Option<&'static str> {
     let mut guard = watches();
     let Some(watch) = guard.as_mut()?.get_mut(session_id) else {
         return Some("initializing");
@@ -302,7 +340,14 @@ fn block_after_claim(session_id: &SessionId, attempt_ms: u64, now: u64) -> Optio
     if watch.last_injected_ms.is_some_and(|at| at != attempt_ms) {
         return Some("cooldown");
     }
-    decide::guard(&prompt_guards(watch), now)
+    decide::guard(
+        &if rule {
+            rule_guards(watch)
+        } else {
+            prompt_guards(watch)
+        },
+        now,
+    )
 }
 
 /// 대신 친 글자는 들어갔는데 Enter를 치지 못했다 — 보내지 않은 글자가 줄에 남았다.
@@ -359,6 +404,15 @@ fn output_and_input_times(session_id: &SessionId) -> (Option<u64>, Option<u64>) 
         .map_or((None, None), |watch| {
             (watch.last_output_ms, watch.last_user_input_ms)
         })
+}
+
+/// 화면에 보인 글자가 나온 마지막 시각 — 크기 변경 뒤의 다시 그리기도 포함한다.
+/// 에코 대기(`inject`)가 "출력으로 세지 않는 다시 그리기" 때문에 눈먼 채 상한에 닿지 않게 한다.
+fn last_drawn_ms(session_id: &SessionId) -> Option<u64> {
+    watches()
+        .as_ref()
+        .and_then(|map| map.get(session_id))
+        .and_then(|watch| watch.last_drawn_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +949,8 @@ struct TargetRt {
     paused_at: u64,
     // 답이 오기 전에 입력줄이 바뀐 초안은 이후 출력이 없어도 검토가 필요하다.
     prompt_changed: bool,
+    /// FULL ACCESS: 받은 AI 답을 터미널이 움직여 연달아 버린 수(입력이 닿으면 0으로).
+    discard_streak: u32,
     review_draft: Option<draft::Draft>,
     /// 이 터미널에 AI가 써 보낸 최근 지시(다음 부름에 준다 — 오래된 것이 앞).
     ai_sent: Vec<writer::Sent>,
@@ -1011,6 +1067,7 @@ impl TargetRt {
             parked_at: 0,
             paused_at: 0,
             prompt_changed: false,
+            discard_streak: 0,
             review_draft: None,
             ai_sent: Vec::new(),
             report: None,
@@ -1064,6 +1121,7 @@ impl TargetRt {
             parked_at: 0,
             paused_at: 0,
             prompt_changed: false,
+            discard_streak: 0,
             review_draft: None,
             ai_sent: Vec::new(),
             report: None,
@@ -1147,10 +1205,18 @@ impl TargetRt {
         }
     }
 
+    /// FULL ACCESS가 받은 답을 버렸을 때 다음 자동 호출 시각: 두 번째 연속 폐기부터 실패와 같은
+    /// backoff(30초부터 두 배씩)를 둬 버릴 답에 유료 호출을 되풀이하지 않는다.
+    fn discarded_reply(&mut self, at: u64) -> u64 {
+        self.discard_streak = self.discard_streak.saturating_add(1);
+        at.saturating_add(decide::backoff_ms(self.discard_streak).max(decide::OUTPUT_SETTLE_MS))
+    }
+
     /// 재개: 멈춤·보류를 풀고 시계를 지금부터 다시 센다.
     fn rearm(&mut self, now: u64, trigger: &AutomationTrigger) {
         self.interruption = None;
         self.prompt_changed = false;
+        self.discard_streak = 0;
         self.review_draft = None;
         if self.fire_state == FireState::ReviewOnly {
             self.fire_state = FireState::Stopping;
@@ -1868,6 +1934,8 @@ struct FireOutcome {
     detail: Option<String>,
     /// 이 시각(데몬 단조 ms) 전에는 다시 하지 않는다 — AI API가 알린 기다릴 시간.
     retry_at: Option<u64>,
+    /// AI 답을 받았지만 터미널이 움직여 쓰기 전에 버렸다(`written`이 없는 경우까지).
+    replied: bool,
 }
 
 impl FireOutcome {
@@ -1883,6 +1951,7 @@ impl FireOutcome {
             review_draft: None,
             detail: None,
             retry_at: None,
+            replied: false,
         }
     }
 }
@@ -1910,6 +1979,13 @@ const AI_BUDGET: &str = "ai-budget";
 const AI_REJECTED: &str = "ai-rejected";
 /// AI API가 구조화된 응답에서 `max_tokens` 파라미터를 명시적으로 거절했다.
 const AI_MAX_TOKENS: &str = "ai-max-tokens";
+/// 검토 경로로 보낼 수 없는 길이의 AI 답 — 검토 본문은 목록·검토 응답 한 프레임에 실려야
+/// 한다. 검토 없이 바로 치는 자동 입력 경로에는 상한이 없다.
+const AI_REPLY_TOO_LONG: &str = "ai-reply-too-long";
+/// 목록·단건 응답이 한 프레임에 들지 않아 본문·초안을 응답 사본에서 뺀 대상의 사유. 데몬
+/// 상태에는 남지 않는다 — 대상의 진짜 사유(`ai-approval`·`cli-draft`)는 그대로다. 그대로
+/// 두면 화면이 "검토 대기인데 검토가 없다"는 응답을 보고 저장 결과까지 통째로 버린다.
+const AI_BODY_NOT_LISTED: &str = "ai-body-not-listed";
 /// AI 연결을 바꿔 연결 문제로 멈췄거나 쉬던 터미널을 다시 돌린다(기록의 이유).
 const AI_RECONNECTED: &str = "ai-reconnected";
 /// AI 연결이 없다(쉬는 시간 뒤 다시 본다).
@@ -1935,6 +2011,8 @@ const FULL_ACCESS_APPROVE: &str = "full-access-approve";
 const NO_PROGRESS: &str = "no-progress";
 /// 쓰기 직전에 다시 보니 막혀 있어 이번에는 쓰지 않았다(실패 아님).
 const DEFERRED: &str = "deferred";
+/// FULL ACCESS가 받은 답을 버리고(작성 중 터미널이 움직였다) 다시 묻기까지 기다린다.
+const REPLY_DROPPED: &str = "reply-dropped";
 /// 로컬 자원 한도로 미룬 AI 호출을 다시 시도하기까지 쉬는 시간.
 const ADMISSION_RETRY_MS: u64 = 5_000;
 /// AI CLI가 입력을 받지 않는다(끝나는 중·멈춤·뒤로 보냄) — 아무것도 치지 않았다.
@@ -2019,9 +2097,23 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
     for mut rule in stored {
         // Older unversioned configurations predate secret validation.
         safety::mask_metadata(&mut rule.spec);
+        // 한 규칙의 버전 북이 깨져도 자동 입력 전체가 멈추지 않는다 — 그 규칙만 멈춰 세우고
+        // 북은 그대로 둔다(사람이 고칠 수 있게).
+        let mut book_lost = false;
         if versions::managed(&rule.spec) {
-            if let Some(route) = versions::rollout::restore(state, &rule.rule_id)? {
-                routes.insert(rule.rule_id.clone(), route);
+            match versions::rollout::restore(state, &rule.rule_id) {
+                Ok(Some(route)) => {
+                    routes.insert(rule.rule_id.clone(), route);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(
+                        rule_id = %rule.rule_id.as_str(),
+                        %error,
+                        "automation version book could not be restored"
+                    );
+                    book_lost = true;
+                }
             }
         }
         if rule.status != AutomationStatus::Ended
@@ -2029,6 +2121,10 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
         {
             rule.status = AutomationStatus::Ended;
             rule.ended_reason = Some("daemon-restart".into());
+            rule.updated_at_ms = wall;
+            swept.push(rule.clone());
+        } else if book_lost && rule.status == AutomationStatus::Active {
+            rule.status = AutomationStatus::Paused;
             rule.updated_at_ms = wall;
             swept.push(rule.clone());
         } else if rule.status == AutomationStatus::Active
@@ -2067,7 +2163,23 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
         .map_err(unavailable)?;
     let recovered = state.storage.recovered_approvals().map_err(unavailable)?;
     for rule in swept {
-        save_rule(state, rule);
+        // 저장에 실패하면 메모리와 저장소가 갈린다 — 조용히 넘어가지 않고 로그로 남긴다.
+        if save_rule(state, rule.clone()) == Saved::Failed {
+            tracing::warn!(
+                rule_id = %rule.rule_id.as_str(),
+                "automation rule state could not be persisted after restart"
+            );
+        }
+    }
+    // 끝난 규칙 정리 — `create`만 정리하면 버전 관리 경로로 쌓인 끝난 규칙이 남는다.
+    if state
+        .storage
+        .prune_ended_automation_rules(limits::KEEP_ENDED_RULES)
+        .is_err()
+    {
+        state
+            .automation_monitor
+            .storage_error(state.now_ms(), "prune");
     }
     {
         let mut guard = engine();
@@ -2085,6 +2197,7 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
             .collect();
         rules.sort_by(|a, b| rule_priority(&a.rule).cmp(&rule_priority(&b.rule)));
         engine.rules = rules;
+        prune_memory(engine);
         engine.history = Arc::new(history.into());
         engine.history_days = days;
         engine.history_revision = uuid::Uuid::new_v4().to_string();
@@ -2793,7 +2906,10 @@ fn step_target(
             // 그렇다고 보인다 — 신호 없는 CLI에서는 영영 보내지 않는다. 에이전트가 아직
             // 작업 중이라고 알리면 그것을 보인다 — 화면에 응답이 끝난 것처럼 보여도
             // (Claude가 백그라운드 에이전트를 기다리며 중간 보고를 남겼다) 기다리는 까닭이다.
-            t.reason = if t.clock.fail_streak > 0 && t.last_failure.is_some() {
+            t.reason = if throttled.is_some() && t.reason == Some(REPLY_DROPPED) {
+                // 버린 답 뒤의 대기가 끝날 때까지 그 까닭을 보인다.
+                t.reason
+            } else if t.clock.fail_streak > 0 && t.last_failure.is_some() {
                 // 수동 실행이 실패했을 때 다음 정기 실행이 멀어도 실패와 재시도 대상을 숨기지 않는다.
                 t.last_failure
             } else if spec.trigger != AutomationTrigger::AgentDone {
@@ -2814,6 +2930,7 @@ fn step_target(
                 // 마지막 실패의 실제 이유를 보인다.
                 let reason = match t.last_failure {
                     _ if t.reason == Some(WRITER_QUEUED) => WRITER_QUEUED,
+                    _ if t.reason == Some(REPLY_DROPPED) => REPLY_DROPPED,
                     Some(failure) if reason == "retry-wait" => failure,
                     _ => reason,
                 };
@@ -3318,6 +3435,7 @@ fn write_job(
         mode,
         turn,
         block,
+        true,
     )
     .map_err(TypeError::reason)?;
     crate::model_watch::note_input(state.now_ms(), &job.workload_id);
@@ -3417,6 +3535,7 @@ fn run_job_with(
                         report: failure.report.map(|report| *report),
                         detail: failure.detail,
                         retry_at: failure.retry_at,
+                        replied: failure.replied,
                         ..FireOutcome::of(Err(failure.reason))
                     };
                 }
@@ -3439,7 +3558,11 @@ fn run_job_with(
             let history = engine().as_ref().map(|e| Arc::clone(&e.history));
             history.is_some_and(|events| quality::repeated(&events, job, text, wall_now_ms()))
         });
-    let result = if needs_review {
+    let result = if needs_review && json_len(text) > limits::REVIEW_TEXT_MAX_BYTES {
+        // 넘치는 답은 검토 창에 실어 보낼 수 없다 — 검토를 열지 않고 사유와 함께 거절한다.
+        // 프레임 상한은 JSON으로 인코딩한 바이트 기준이라 원문 바이트 수로 재면 안 된다.
+        Err(AI_REPLY_TOO_LONG)
+    } else if needs_review {
         Err(AI_APPROVAL)
     } else {
         write_job(state, job, text, turn)
@@ -3461,6 +3584,8 @@ struct Unwritten {
     reason: &'static str,
     detail: Option<String>,
     retry_at: Option<u64>,
+    /// 답은 왔지만 그사이 터미널이 움직여 버렸다.
+    replied: bool,
 }
 
 /// AI에게 다음 지시를 받는다. 받지 못했거나 칠 글이 아닌 답이면 그 결과(이유·풀어 쓴
@@ -3475,6 +3600,7 @@ fn compose_for(
         reason,
         detail,
         retry_at: None,
+        replied: false,
     };
     // 시작 전 이미 바뀐 입력줄의 문맥으로는 요청하지 않는다.
     if ai.request.input_changed()
@@ -3642,8 +3768,12 @@ fn compose_for(
     };
     // 부르는 사이 터미널이 움직였으면(새 차례·사람의 취소·다른 쓰기) 그 전 화면을 보고 쓴
     // 답은 버린다 — 다음 틱이 다시 가린다.
+    let dropped = Unwritten {
+        replied: reply.is_ok(),
+        ..unwritten(DEFERRED, None)
+    };
     if !keep_going() {
-        return Err(unwritten(DEFERRED, None));
+        return Err(dropped);
     }
     // 이전 프롬프트의 완료 판정이나 오류로 새 차례를 끝내지 않는다.
     if !matches!(
@@ -3654,7 +3784,7 @@ fn compose_for(
         })
     ) && session_moved_since(&job.session_id, job.decided_at)
     {
-        return Err(unwritten(DEFERRED, None));
+        return Err(dropped);
     }
     if let Ok(decision) = &mut reply {
         // Reject a self-triggering instruction before considering any Git write.
@@ -3706,6 +3836,7 @@ fn unwritten_from(failure: writer::Failure, now: u64) -> Unwritten {
         reason,
         detail,
         retry_at: None,
+        replied: false,
     };
     match failure.kind {
         // 로컬 자원 한도로 아직 못 부르는 것은 AI 오류가 아니다 — 실패로 세지 않고
@@ -4122,7 +4253,8 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
                             DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | AI_SHELL_CHANGED
                             | NO_PROGRESS | AI_DONE | AI_NO_STEP | CLI_DRAFT | AI_APPROVAL
                             | AI_ERROR | AI_EMPTY_REPLY | AI_RATE_LIMITED | AI_NOT_CONFIGURED
-                            | AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET,
+                            | AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET
+                            | AI_REPLY_TOO_LONG,
                         ) => {}
                         Err(reason) => out.event_with_detail(
                             rule,
@@ -4237,7 +4369,10 @@ fn apply_outcome(
         detail,
         retry_at,
         review_draft,
+        replied,
     } = outcome;
+    // 아래 폐기 경로에서만 본다: 쓰려던 글이 있었거나 답을 받은 뒤 버렸다.
+    let reply_dropped = replied || written.is_some();
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
     // 새 소유자에게 이전 응답을 노출하거나 다음 틱에 자동 재시도하지 않는다.
     // Esc로 중단한 작성은 단순 보류가 아니다. 같은 출력 문구로 다시 호출하거나
@@ -4256,7 +4391,8 @@ fn apply_outcome(
             | AI_AUTH
             | AI_REJECTED
             | AI_MAX_TOKENS
-            | AI_QUOTA)
+            | AI_QUOTA
+            | AI_REPLY_TOO_LONG)
     );
     let result = if job
         .writer
@@ -4282,7 +4418,8 @@ fn apply_outcome(
             | AI_REJECTED
             | AI_MAX_TOKENS
             | AI_QUOTA
-            | AI_BUDGET)
+            | AI_BUDGET
+            | AI_REPLY_TOO_LONG)
     ) {
         match &job.writer {
             Some(ai) if ai.request.cancelled() => Err(AI_INPUT_CANCELLED),
@@ -4318,7 +4455,12 @@ fn apply_outcome(
             ai.context.is_none()
                 && ai.config_generation == AI_CONFIG_GENERATION.load(Ordering::Relaxed)
         }) {
-            let retry_at = completed_at.saturating_add(decide::OUTPUT_SETTLE_MS);
+            // 수동 요청은 기존처럼 바로 다시 쓴다(실패 backoff도 수동 요청에는 걸지 않는다).
+            let retry_at = if ai.forced {
+                completed_at.saturating_add(decide::OUTPUT_SETTLE_MS)
+            } else {
+                t.discarded_reply(completed_at)
+            };
             t.phase = AutomationTargetPhase::Watching;
             t.reason = Some("retry-wait");
             t.prompt_changed = true;
@@ -4406,12 +4548,17 @@ fn apply_outcome(
             written.as_deref(),
         );
         // Use the exact published text, including event redaction. Never apply a clipped preview.
+        // 긴 지시는 이벤트에 잘려 실린다 — 잘린 표시가 원문에서 나온 것일 때만 원문을 초안으로
+        // 둔다(가려진 텍스트는 초안으로 적용할 수 없다).
         if let Some(draft) = &mut t.review_draft {
-            draft.preview = out
-                .events
-                .last()
-                .and_then(|event| event.text.clone())
-                .filter(|text| Some(text) == written.as_ref() && text != "[redacted]");
+            let published = out.events.last().and_then(|event| event.text.as_deref());
+            draft.preview = written
+                .as_deref()
+                .filter(|text| *text != "[redacted]")
+                .filter(|text| {
+                    published == Some(term_contracts::automation::clip_for_event(text).as_str())
+                })
+                .map(str::to_owned);
         }
         return;
     }
@@ -4458,7 +4605,8 @@ fn apply_outcome(
                 | AI_REJECTED
                 | AI_MAX_TOKENS
                 | AI_QUOTA
-                | AI_BUDGET)
+                | AI_BUDGET
+                | AI_REPLY_TOO_LONG)
         );
     t.settle_manual_fire(match result {
         _ if stopped => AutomationFireStatus::Cancelled,
@@ -4702,14 +4850,28 @@ fn apply_outcome(
     match result {
         // 보내지 않았다 — 조건·횟수·실패 수 모두 그대로, 다음 틱이 다시 가린다.
         Err(DEFERRED) => {
-            // Let a burst of new output settle before spending another request.
             if current
+                && !already_done
+                && reply_dropped
+                && job.full_access
+                && job.writer.as_ref().is_some_and(|ai| !ai.forced)
+            {
+                let until = t.discarded_reply(completed_at);
+                t.clock.settle_until = Some(until);
+                if rule.status == AutomationStatus::Active {
+                    // "잠시 뒤"가 아니라 답을 버린 까닭과 다시 묻는 시각을 보인다(backoff는 최대 30분).
+                    t.phase = AutomationTargetPhase::Watching;
+                    t.reason = Some(REPLY_DROPPED);
+                    t.next_fire_mono = Some(until);
+                }
+            } else if current
                 && !already_done
                 && job
                     .writer
                     .as_ref()
                     .is_some_and(|ai| !ai.forced && ai.request.output_changed())
             {
+                // Let a burst of new output settle before spending another request.
                 t.clock.settle_until = Some(completed_at.saturating_add(decide::OUTPUT_SETTLE_MS));
             } else if current && !already_done && retry_at.is_some() {
                 // 로컬 자원 한도로 미룬 호출은 실패가 아니라 짧은 대기다.
@@ -4780,8 +4942,8 @@ fn apply_outcome(
         // FULL ACCESS keeps the target watching through provider errors. A scheduled
         // handoff still takes precedence over the next connection attempt.
         Err(
-            reason
-            @ (AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET | "ai-sensitive"),
+            reason @ (AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET
+            | AI_REPLY_TOO_LONG | "ai-sensitive"),
         ) => {
             if !already_done && t.phase != AutomationTargetPhase::Paused {
                 let auto_retry = job.full_access
@@ -4844,6 +5006,7 @@ fn apply_outcome(
             t.fires = t.fires.saturating_add(1);
             t.no_step_retry_at = None;
             t.clock.fail_streak = 0;
+            t.discard_streak = 0;
             t.clock.retry_not_before = None;
             t.last_failure = None;
             t.detail = None;
@@ -5071,10 +5234,11 @@ fn snapshot_with_context(
         .iter()
         .map(|t| t.state_with_context(now_mono, now_wall, context))
         .collect();
-    if rule.targets.iter().any(|t| t.progress.is_some()) {
-        let size = json_len(&rule);
-        fit_progress(rule.targets.iter_mut().rev(), size);
-    }
+    // 응답 사본만 줄인다 — 한 규칙의 진행 상황·검토 본문이 한 프레임을 넘기면 그 호출만
+    // 실패하고, 데몬이 들고 있는 검토는 그대로다.
+    let size = json_len(&rule);
+    let size = fit_progress(rule.targets.iter_mut().rev(), size);
+    fit_review_text(rule.targets.iter_mut().rev(), size);
     rule
 }
 
@@ -5129,6 +5293,30 @@ pub fn create(
         ended_reason: None,
         targets: Vec::new(),
     };
+    // 저장 전에 확인한다 — 이 규칙까지 넣은 살아 있는 규칙 전체가 목록 한 프레임에 들어가야
+    // 한다. 넘치는 정의를 저장하면 목록 조회가 통째로 실패해 다른 규칙까지 멈춘다.
+    let mut trial = RuleRt {
+        rule: rule.clone(),
+        targets: Vec::new(),
+        parked: Vec::new(),
+    };
+    sync_targets(&mut trial, &live, now, &mut Outbox::default());
+    if change_overflows_list_frame(
+        engine,
+        now,
+        wall,
+        &context,
+        (
+            &rule.rule_id,
+            snapshot_with_context(&trial, now, wall, &context),
+        ),
+    ) {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "the automation rules would not fit one list frame",
+            "automation_rules_too_large",
+        ));
+    }
     state
         .storage
         .insert_automation_rule(rule.clone())
@@ -5197,6 +5385,8 @@ fn prune_memory(engine: &mut Engine) {
     engine
         .execution_revisions
         .retain(|id, _| !drop.contains(id));
+    // 메모리에서 빠진 규칙의 롤아웃 경로도 함께 버린다 — 남으면 누수다.
+    engine.routes.retain(|id, _| !drop.contains(id));
 }
 
 /// Read the retained history independently of the space occupied by live rules.
@@ -5264,7 +5454,8 @@ pub fn list(state: &Arc<DaemonState>) -> Result<AutomationListResult, RpcError> 
     });
     // 답은 한 프레임(64 KiB)에 들어가야 한다 — 넘치면 데몬이 연결째 끊었다. 기록은 최신부터
     // 남는 자리만큼만 싣는다(저장은 그대로 1,000건).
-    // shortcut: 규칙만으로 자리를 넘기면 기록 없이 보내고 ipc가 이 호출만 실패시킨다 — 규칙이 커지면 쪽 나눔으로.
+    // 규칙만으로 자리를 넘기면 기록 없이 보내고, 끝난 규칙부터 응답에서 뺀다. 살아 있는 규칙만으로
+    // 넘칠 때만 이 호출이 이유를 알리며 실패한다 — 그때는 규칙을 줄이거나 쪽 나눔이 필요하다.
     let size = fit_call_budgets(&mut rules, LIST_FRAME_BUDGET);
     let size = fit_progress(
         rules
@@ -5273,6 +5464,25 @@ pub fn list(state: &Arc<DaemonState>) -> Result<AutomationListResult, RpcError> 
             .flat_map(|s| s.rule.targets.iter_mut().rev()),
         size,
     );
+    // 진행 상황을 다 덜어 내도 넘치면 검토 본문을 응답 사본에서만 뺀다(보지 못한 글은
+    // 승인할 수 없으므로 검토 ID도 함께 뺀다).
+    let size = fit_review_text(
+        rules
+            .iter_mut()
+            .rev()
+            .flat_map(|s| s.rule.targets.iter_mut().rev()),
+        size,
+    );
+    // 그래도 넘치면 끝난 규칙(기록으로만 남는 규칙)을 응답에서만 뺀다 — 살아 있는 규칙을 멈추거나
+    // 지울 수 없게 되는 편이 낫다.
+    let size = fit_ended_rules(&mut rules, size);
+    if size > LIST_FRAME_BUDGET {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "the live automation rules do not fit one list frame",
+            "automation_list_too_large",
+        ));
+    }
     let room = LIST_FRAME_BUDGET.saturating_sub(size);
     Ok(AutomationListResult {
         rules,
@@ -5372,8 +5582,140 @@ fn fit_progress<'a>(
     size
 }
 
+// 여러 대상이 각자 큰 검토 본문·초안을 들고 있으면 목록 응답이 한 프레임을 넘는다. 응답
+// 사본에서만 낮은 우선순위 대상의 본문과 검토·초안 ID를 빼고 경고를 남긴다 — 데몬이 들고
+// 있는 검토는 그대로이며, 화면은 본문을 볼 수 있을 때만 승인할 수 있다.
+fn fit_review_text<'a>(
+    targets: impl Iterator<Item = &'a mut AutomationTargetState>,
+    mut size: usize,
+) -> usize {
+    for target in targets {
+        if size <= LIST_FRAME_BUDGET {
+            break;
+        }
+        if target.pending_text.is_none() && target.draft_preview.is_none() {
+            continue;
+        }
+        let before = json_len(target);
+        target.pending_text = None;
+        target.review_id = None;
+        // 본문 없이 "검토 대기"로 남기면 화면이 볼 수 없는 검토를 열게 된다 — 상태도 함께 뺀다.
+        target.review_status = None;
+        target.draft_preview = None;
+        target.draft_id = None;
+        // 검토 사유는 바꾼다 — 그대로 두면 화면이 열 수 없는 검토를 "검토 대기"로 세고, 저장
+        // 응답은 "검토 대기인데 검토가 없다"는 모순 때문에 통째로 버려진다. 본문과 무관한 다른
+        // 사유(롤아웃 중지 등)까지 가리면 사람이 원래 사유를 볼 수 없으므로 그대로 남긴다.
+        if matches!(
+            target.reason_code.as_deref(),
+            Some(AI_APPROVAL | "left-unsent")
+        ) {
+            target.reason_code = Some(AI_BODY_NOT_LISTED.into());
+        }
+        size = size.saturating_sub(before.saturating_sub(json_len(target)));
+        tracing::warn!(
+            session_id = ?target.session_id,
+            "automation list dropped a review body that does not fit one frame"
+        );
+    }
+    size
+}
+
+/// 살아 있는 규칙이 한 프레임에 들어오도록 끝난 규칙을 응답에서만 뺀다(뒤에서부터).
+fn fit_ended_rules(rules: &mut Vec<AutomationRuleSnapshot>, mut size: usize) -> usize {
+    let mut dropped = 0usize;
+    while size > LIST_FRAME_BUDGET {
+        let Some(index) = rules
+            .iter()
+            .rposition(|snapshot| snapshot.rule.status == AutomationStatus::Ended)
+        else {
+            break;
+        };
+        let removed = rules.remove(index);
+        size = size.saturating_sub(json_len(&removed).saturating_add(1));
+        dropped += 1;
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "automation list dropped ended rules that do not fit one frame"
+        );
+    }
+    size
+}
+
+/// 저장하려는 규칙까지 넣어 살아 있는 규칙 전체가 목록 응답에서 차지하는 바이트.
+/// `list`와 같은 축소 순서를 그대로 쓴다 — 끝난 규칙과 기록은 응답에서 빠질 수 있다.
+fn live_rules_frame_size(
+    engine: &Engine,
+    now: u64,
+    wall: u64,
+    context: &HashMap<SessionId, u64>,
+    candidate: Option<(&AutomationId, AutomationRule)>,
+) -> usize {
+    let replacing = candidate.as_ref().map(|(id, _)| *id);
+    let mut rules: Vec<AutomationRuleSnapshot> = engine
+        .rules
+        .iter()
+        .filter(|rt| rt.rule.status != AutomationStatus::Ended)
+        .filter(|rt| replacing.is_none_or(|id| &rt.rule.rule_id != id))
+        .map(|rt| {
+            let mut snapshot = snapshot_with_context(rt, now, wall, context);
+            if let Some(route) = engine.routes.get(&snapshot.rule_id) {
+                route.annotate(&mut snapshot);
+            }
+            engine.versioned(snapshot)
+        })
+        .collect();
+    if let Some((id, mut rule)) = candidate {
+        if let Some(route) = engine.routes.get(id) {
+            route.annotate(&mut rule);
+        }
+        rules.push(engine.versioned(rule));
+    }
+    let size = fit_call_budgets(&mut rules, LIST_FRAME_BUDGET);
+    let size = fit_progress(
+        rules
+            .iter_mut()
+            .rev()
+            .flat_map(|s| s.rule.targets.iter_mut().rev()),
+        size,
+    );
+    fit_review_text(
+        rules
+            .iter_mut()
+            .rev()
+            .flat_map(|s| s.rule.targets.iter_mut().rev()),
+        size,
+    )
+}
+
+/// 이 변경이 목록 응답을 한 프레임 밖으로 밀어내는가.
+/// 넘치는 정의를 저장하면 목록 조회가 통째로 실패해 다른 규칙까지 멈출 수 없다. 이미 넘쳐
+/// 있는 상태라면 더 키우지 않는 한 막지 않는다 — 줄이는 편집·되돌리기까지 막으면 사람이
+/// 고칠 수 없다.
+fn change_overflows_list_frame(
+    engine: &Engine,
+    now: u64,
+    wall: u64,
+    context: &HashMap<SessionId, u64>,
+    candidate: (&AutomationId, AutomationRule),
+) -> bool {
+    let before = live_rules_frame_size(engine, now, wall, context, None);
+    let after = live_rules_frame_size(engine, now, wall, context, Some(candidate));
+    after > LIST_FRAME_BUDGET && after > before
+}
+
+/// 직렬화한 크기. 실패는 지금 응답 타입에서 도달할 수 없지만, 조용히 가장 큰 값으로 두면
+/// 예산 계산이 전부 덜어 내고도 실패를 숨긴다 — 로그로 남긴다.
 fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    serde_json::to_vec(value).map_or_else(
+        |error| {
+            tracing::error!(%error, "automation response size could not be measured");
+            usize::MAX
+        },
+        |bytes| bytes.len(),
+    )
 }
 
 // 세대는 모든 발급에서 증가하므로 같은 대상 집합에서 하나라도 새로 실행되면
@@ -5640,6 +5982,36 @@ fn update_rule(
             );
         if fire_now || single_write {
             out.writing_sessions = engine.other_writers(&params.rule_id);
+        }
+        // 정의를 바꾸면 살아 있는 규칙 전체가 목록 한 프레임에 들어가야 한다 — 넘치는 정의를
+        // 저장하면 목록 조회가 통째로 실패해 다른 규칙까지 멈춘다.
+        if let Some(spec) = params.spec.as_ref() {
+            let mut masked = spec.clone();
+            safety::mask_metadata(&mut masked);
+            let candidate = engine
+                .rules
+                .iter()
+                .find(|rt| rt.rule.rule_id == params.rule_id)
+                .map(|rt| {
+                    let mut rule = snapshot_with_context(rt, now, wall, &context);
+                    rule.spec = masked;
+                    rule
+                });
+            if let Some(candidate) = candidate {
+                if change_overflows_list_frame(
+                    engine,
+                    now,
+                    wall,
+                    &context,
+                    (&params.rule_id, candidate),
+                ) {
+                    return Err(rejected(
+                        ErrorCode::InvalidState,
+                        "the automation rules would not fit one list frame",
+                        "automation_rules_too_large",
+                    ));
+                }
+            }
         }
         let Some(rt) = engine
             .rules
@@ -7106,6 +7478,22 @@ mod tests {
         assert_eq!(blocked(&mut watch), Some("agent-waiting"));
         watch.on_agent_status(10_005, Some("idle"));
         assert_eq!(blocked(&mut watch), None);
+    }
+
+    #[test]
+    fn a_busy_agent_blocks_an_automation_rule_but_not_a_shell_command() {
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_output(10_000, b"prompt $ ");
+        watch.on_agent(10_001, Some((7, "claude")), Some("busy"));
+        // 자동 입력 규칙: 에이전트가 작업 중이면 차례를 잡지 않고, 쓰는 사이에도 막는다.
+        assert_eq!(
+            decide::guard(&rule_guards(&mut watch), 10_100),
+            Some("agent-busy")
+        );
+        // 셸 명령(예약·팔레트)은 앞 그룹이 셸인지로 이미 가린다 — 여기서는 바뀌지 않는다.
+        assert_eq!(decide::guard(&prompt_guards(&mut watch), 10_100), None);
+        watch.on_agent_status(10_200, Some("idle"));
+        assert_eq!(decide::guard(&rule_guards(&mut watch), 10_300), None);
     }
 
     #[test]
@@ -10217,10 +10605,15 @@ mod tests {
         entries[0].session_id = Some(SessionId::generate());
         assert!(!quality::repeated(&entries, &job, "exact", 124));
         entries[0].session_id = Some(id);
-        for masked in ["[redacted]", "API_KEY=test", "exact…"] {
+        for masked in ["[redacted]", "API_KEY=test"] {
             entries[0].text = Some(masked.into());
             assert!(!quality::repeated(&entries, &job, masked, 124));
         }
+        // `…`로 끝나는 새 후보도 같은 글이면 억제한다 — 후보에서 통째로 빼면 거절한 글이
+        // 다시 나갈 수 있다. 잘림 표식은 기록 쪽 어림 비교에만 쓴다.
+        entries[0].text = Some("exact…".into());
+        assert!(quality::repeated(&entries, &job, "exact…", 124));
+        assert!(!quality::repeated(&entries, &job, "git status", 124));
         entries[0].text = Some("exact".into());
         let mut approved = entries[0].clone();
         approved.reason_code = Some("approved".into());
@@ -11354,6 +11747,162 @@ mod tests {
     }
 
     #[test]
+    fn a_review_body_that_does_not_fit_one_frame_is_dropped_from_the_response() {
+        let id = SessionId::generate();
+        let mut rt = ai_rule(&id);
+        assert!(ai_step(&mut rt, &[terminal(&id, Some("codex"))], 0).is_none());
+        let mut snapshot = snapshot_with_context(&rt, 0, 0, &HashMap::new());
+        let mut lower = snapshot.targets[0].clone();
+        lower.session_id = SessionId::generate();
+        snapshot.targets.push(lower);
+        for target in snapshot.targets.iter_mut() {
+            target.pending_text = Some("x".repeat(limits::REVIEW_TEXT_MAX_BYTES));
+            target.review_id = Some("review".into());
+            target.review_status = Some(AutomationReviewStatus::Pending);
+            target.reason_code = Some(AI_APPROVAL.into());
+        }
+        let before = json_len(&snapshot);
+        let kept_reason = snapshot.targets[0].reason_code.clone();
+        assert!(
+            before > LIST_FRAME_BUDGET,
+            "두 검토 본문은 한 프레임에 들지 않는다"
+        );
+        // 낮은 우선순위부터 뺀다 — 가장 먼저 보여 줄 검토는 그대로 남는다.
+        let size = fit_review_text(snapshot.targets.iter_mut().rev(), before);
+        assert!(size <= LIST_FRAME_BUDGET);
+        assert_eq!(size, json_len(&snapshot));
+        assert!(snapshot.targets[0].pending_text.is_some());
+        assert_eq!(snapshot.targets[0].review_id.as_deref(), Some("review"));
+        assert_eq!(snapshot.targets[0].reason_code, kept_reason);
+        assert!(snapshot.targets[1].pending_text.is_none());
+        assert!(snapshot.targets[1].review_id.is_none());
+        assert!(
+            snapshot.targets[1].review_status.is_none(),
+            "본문 없는 검토를 화면이 열면 안 된다"
+        );
+        assert_eq!(
+            snapshot.targets[1].reason_code.as_deref(),
+            Some(AI_BODY_NOT_LISTED),
+            "본문 없는 검토를 \"검토 대기\"로 남기면 화면이 응답을 통째로 버린다"
+        );
+    }
+
+    #[test]
+    fn a_dropped_body_keeps_a_reason_that_is_not_a_review() {
+        let id = SessionId::generate();
+        let mut rt = ai_rule(&id);
+        assert!(ai_step(&mut rt, &[terminal(&id, Some("codex"))], 0).is_none());
+        let mut snapshot = snapshot_with_context(&rt, 0, 0, &HashMap::new());
+        let mut lower = snapshot.targets[0].clone();
+        lower.session_id = SessionId::generate();
+        snapshot.targets.push(lower);
+        for target in snapshot.targets.iter_mut() {
+            target.pending_text = Some("x".repeat(limits::REVIEW_TEXT_MAX_BYTES));
+            target.review_id = Some("review".into());
+            target.review_status = Some(AutomationReviewStatus::Pending);
+            target.reason_code = Some("rollout-stopped".into());
+        }
+        let before = json_len(&snapshot);
+        assert!(
+            before > LIST_FRAME_BUDGET,
+            "두 검토 본문은 한 프레임에 들지 않는다"
+        );
+        let size = fit_review_text(snapshot.targets.iter_mut().rev(), before);
+        assert!(size <= LIST_FRAME_BUDGET);
+        assert!(snapshot.targets[1].pending_text.is_none());
+        assert_eq!(
+            snapshot.targets[1].reason_code.as_deref(),
+            Some("rollout-stopped"),
+            "본문과 무관한 사유까지 가리면 사람이 원래 사유를 볼 수 없다"
+        );
+    }
+
+    #[test]
+    fn ended_rules_leave_the_response_before_a_live_rule_is_hidden() {
+        let engine = Engine::default();
+        let snapshot = |ended: bool| {
+            let mut rule = engine.versioned(ai_rule(&SessionId::generate()).rule);
+            rule.rule.status = if ended {
+                AutomationStatus::Ended
+            } else {
+                AutomationStatus::Active
+            };
+            rule
+        };
+        let mut rules = vec![snapshot(false), snapshot(true)];
+        assert!(
+            json_len(&rules) <= LIST_FRAME_BUDGET,
+            "규칙 두 개는 한 프레임에 든다"
+        );
+        let smaller = fit_ended_rules(&mut rules, LIST_FRAME_BUDGET + 1);
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].rule.status == AutomationStatus::Active);
+        assert!(smaller <= LIST_FRAME_BUDGET);
+        // 살아 있는 규칙만으로 넘치면 더 뺄 것이 없다 — 목록 호출이 이유를 알린다.
+        let mut live = vec![snapshot(false)];
+        let over = fit_ended_rules(&mut live, LIST_FRAME_BUDGET + 1);
+        assert_eq!(live.len(), 1);
+        assert!(over > LIST_FRAME_BUDGET);
+    }
+
+    #[test]
+    fn a_rule_that_would_not_fit_the_list_frame_is_refused_before_it_is_saved() {
+        let engine = Engine::default();
+        let mut rt = ai_rule(&SessionId::generate());
+        rt.rule.status = AutomationStatus::Active;
+        let candidate = snapshot_with_context(&rt, 0, 0, &HashMap::new());
+        let id = candidate.rule_id.clone();
+        assert!(!change_overflows_list_frame(
+            &engine,
+            0,
+            0,
+            &HashMap::new(),
+            (&id, candidate.clone())
+        ));
+        // 정의 본문은 응답에서 줄일 수 없다 — 넘치면 저장 전에 거절해야 한다.
+        let mut huge = candidate.clone();
+        huge.spec.text = "x".repeat(LIST_FRAME_BUDGET);
+        assert!(change_overflows_list_frame(
+            &engine,
+            0,
+            0,
+            &HashMap::new(),
+            (&id, huge)
+        ));
+    }
+
+    #[test]
+    fn an_already_overflowing_list_still_accepts_a_change_that_shrinks_it() {
+        let mut engine = Engine::default();
+        let mut rt = ai_rule(&SessionId::generate());
+        rt.rule.status = AutomationStatus::Active;
+        rt.rule.spec.text = "x".repeat(LIST_FRAME_BUDGET);
+        let id = rt.rule.rule_id.clone();
+        let current = snapshot_with_context(&rt, 0, 0, &HashMap::new());
+        engine.rules.push(rt);
+        // 이미 넘쳐 있으면 줄이는 편집까지 막으면 사람이 고칠 수 없다.
+        let mut smaller = current.clone();
+        smaller.spec.text = String::new();
+        assert!(!change_overflows_list_frame(
+            &engine,
+            0,
+            0,
+            &HashMap::new(),
+            (&id, smaller)
+        ));
+        // 더 키우는 변경은 막는다.
+        let mut bigger = current;
+        bigger.spec.text = "x".repeat(LIST_FRAME_BUDGET * 2);
+        assert!(change_overflows_list_frame(
+            &engine,
+            0,
+            0,
+            &HashMap::new(),
+            (&id, bigger)
+        ));
+    }
+
+    #[test]
     fn no_new_step_consumes_no_send_and_waits_for_new_output() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, Some("codex"))];
@@ -11397,6 +11946,68 @@ mod tests {
             assert!(ai_step(&mut rt, &live, retry - 1).is_none());
             assert!(ai_step(&mut rt, &live, retry).is_some());
         }
+    }
+
+    #[test]
+    fn full_access_backs_off_from_the_second_dropped_reply_until_a_send_lands() {
+        let id = SessionId::generate();
+        let live = [terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.full_access = Some(true);
+        let dropped = || FireOutcome {
+            replied: true,
+            ..FireOutcome::of(Err(DEFERRED))
+        };
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        ai_finish(&mut rt, &job, dropped(), 61_000);
+        assert!(ai_step(&mut rt, &live, 62_499).is_none());
+        let job = ai_step(&mut rt, &live, 62_500).unwrap();
+        ai_finish(&mut rt, &job, dropped(), 63_000);
+        assert!(ai_step(&mut rt, &live, 92_999).is_none());
+        assert_eq!(rt.targets[0].next_fire_mono, Some(93_000));
+        assert_eq!(rt.targets[0].clock.fail_streak, 0);
+        let job = ai_step(&mut rt, &live, 93_000).unwrap();
+        ai_finish(&mut rt, &job, FireOutcome::of(Ok(())), 94_000);
+        assert_eq!(rt.targets[0].discard_streak, 0);
+        let job = ai_step(&mut rt, &live, 200_000).unwrap();
+        ai_finish(&mut rt, &job, dropped(), 201_000);
+        assert!(ai_step(&mut rt, &live, 202_499).is_none());
+        assert!(ai_step(&mut rt, &live, 202_500).is_some());
+    }
+
+    #[test]
+    fn full_access_shows_the_dropped_reply_and_when_it_asks_again() {
+        let id = SessionId::generate();
+        let live = [terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.full_access = Some(true);
+        let dropped = || FireOutcome {
+            replied: true,
+            ..FireOutcome::of(Err(DEFERRED))
+        };
+        // 화면 시각은 단조 시각에 이만큼 더한 값이다.
+        const WALL: u64 = 1_000_000;
+        let shown = |rt: &RuleRt, now: u64| {
+            let state = rt.targets[0].state(now, now + WALL);
+            (state.reason_code, state.next_fire_at_ms, state.detail)
+        };
+        let reason = Some(REPLY_DROPPED.to_string());
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        ai_finish(&mut rt, &job, dropped(), 61_000);
+        assert_eq!(shown(&rt, 61_000), (reason.clone(), Some(62_500 + WALL), None));
+        let job = ai_step(&mut rt, &live, 62_500).unwrap();
+        ai_finish(&mut rt, &job, dropped(), 63_000);
+        // 30초 backoff 내내 틱이 까닭과 시각을 지우지 않는다("잠시 뒤"로 돌아가지 않는다).
+        assert_eq!(shown(&rt, 63_000), (reason.clone(), Some(93_000 + WALL), None));
+        for now in [80_000, 92_999] {
+            assert!(ai_step(&mut rt, &live, now).is_none());
+            assert_eq!(shown(&rt, now), (reason.clone(), Some(93_000 + WALL), None));
+        }
+        let job = ai_step(&mut rt, &live, 93_000).unwrap();
+        ai_finish(&mut rt, &job, FireOutcome::of(Ok(())), 94_000);
+        assert_ne!(shown(&rt, 94_000).0, reason);
     }
 
     #[test]

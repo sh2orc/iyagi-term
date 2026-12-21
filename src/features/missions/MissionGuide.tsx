@@ -1,5 +1,7 @@
 import { memo } from "react";
 import { useI18n } from "../../i18n";
+// 프로덕션은 작업 화면 문구를 늦게 읽는다. 새 AI 작업·미션 설정·빠른 설정은 모두 이 안내를 함께 읽으므로 여기서 등록한다.
+import "./resultI18n";
 
 /** 펼치면 기본 흐름 다섯 줄만 보인다: 준비 → 시작 → 진행 → 확인 → 확정. */
 export const MISSION_GUIDE_STEPS = ["configure", "goal", "work", "review", "accept"] as const;

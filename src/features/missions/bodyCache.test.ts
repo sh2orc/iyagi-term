@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { bytesToBase64 } from "../daemon/base64";
 import type { DaemonClient } from "../daemon/client";
-import { BODY_CACHE_MAX_BYTES, BODY_CACHE_MAX_ENTRIES, bodyCacheStats, readArtifactText, resetBodyCacheForTests } from "./bodyCache";
+import { BODY_CACHE_MAX_BYTES, BODY_CACHE_MAX_ENTRIES, bodyCacheStats, invalidatePendingArtifactReads, readArtifactText, resetBodyCacheForTests } from "./bodyCache";
 beforeEach(() => { resetBodyCacheForTests(); });
 it("decodes a multibyte character split across artifact pages", async () => {
   const bytes = new TextEncoder().encode("a\uAC00b");
@@ -57,6 +57,27 @@ it("keeps overlapping and cached reads from different daemon clients independent
   expect(await readBoth()).toEqual(["one", "two"]);
   expect(first.artifactRead).toHaveBeenCalledTimes(1);
   expect(second.artifactRead).toHaveBeenCalledTimes(1);
+});
+
+it("isolates pending reads across reconnects without dropping completed bodies or other clients", async () => {
+  const reader = (text: string) => ({
+    artifactRead: vi.fn<DaemonClient["artifactRead"]>().mockResolvedValue({
+      data_b64: btoa(text), next_offset: String(text.length), complete: true,
+    }),
+  });
+  const first = reader("one");
+  const other = reader("two");
+  await readArtifactText(first, "saved", 3);
+  const old = readArtifactText(first, "active", 3);
+  const concurrent = readArtifactText(other, "active", 3);
+  invalidatePendingArtifactReads(first);
+  const fresh = readArtifactText(first, "active", 3);
+  const shared = readArtifactText(other, "active", 3);
+  await expect(old).rejects.toThrow("Connection changed");
+  expect(await Promise.all([fresh, concurrent, shared])).toEqual(["one", "two", "two"]);
+  expect(await readArtifactText(first, "saved", 3)).toBe("one");
+  expect(first.artifactRead).toHaveBeenCalledTimes(3);
+  expect(other.artifactRead).toHaveBeenCalledTimes(1);
 });
 
 it.each(["", "a"])("bounds metadata for repeated visits to small bodies (%j) and keeps recently read entries", async text => {

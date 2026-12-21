@@ -137,7 +137,21 @@ fn retry_decision_is_atomic_replays_and_preserves_the_failed_run() {
     actor.shutdown();
     let old = rig.snapshot().runs[0].clone();
     let choice = decision(&rig);
-    let params = answer(&rig, &choice, "retry_failed_task");
+    let mut params = answer(&rig, &choice, "retry_failed_task");
+    params["expected_binding_revision"] = json!("0");
+    let stale = rig
+        .service
+        .handle(&rig.conn, "mission.decision.answer", &params)
+        .err()
+        .unwrap();
+    assert_eq!(
+        stale.details.reason_code.as_deref(),
+        Some("binding_revision_changed")
+    );
+    assert_eq!(decision(&rig).id, choice.id);
+    params["request_id"] = json!(Id::generate());
+    params["expected_binding_revision"] =
+        rig.storage.mission_bindings().unwrap()[0]["revision"].clone();
     let result = rpc(
         &rig.service,
         &rig.conn,
@@ -146,6 +160,7 @@ fn retry_decision_is_atomic_replays_and_preserves_the_failed_run() {
     );
     let snapshot = rig.snapshot();
     assert_eq!(snapshot.tasks[0].state, TaskState::Ready);
+    assert!(snapshot.tasks[0].pending_binding_fingerprint.is_some());
     assert_eq!(
         snapshot.tasks[0].attempt_count, 1,
         "only dispatch consumes an attempt"
@@ -272,6 +287,586 @@ fn ended_failure_can_retry_after_all_legacy_limits_without_policy_changes() {
 }
 
 #[test]
+fn expired_diagnostic_upload_removes_only_the_unregistered_body() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let root = rig.dir.path().join("missions");
+    let artifacts = ArtifactStore::new(rig.storage.clone(), root.clone());
+    let connection = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+    let save = || workflow::store_artifact(&artifacts, &rig.id, "text/plain", b"diagnostic");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_publish BEFORE INSERT ON orch_artifacts
+             BEGIN SELECT RAISE(ABORT, 'fixture publish outage'); END;",
+        )
+        .unwrap();
+    assert_eq!(save().unwrap_err().code, MissionErrorCode::StorageUnavailable);
+    connection
+        .execute_batch(
+            "DROP TRIGGER fail_publish;
+             UPDATE orch_uploads SET expires_at = '2000-01-01T00:00:00Z'
+             WHERE committed_artifact_id IS NULL;",
+        )
+        .unwrap();
+    let expired = rig
+        .storage
+        .mission_expired_uploads("2001-01-01T00:00:00Z")
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    let id = &expired[0].0;
+    let body = root
+        .join("artifacts")
+        .join(&id.as_str()[..2])
+        .join(id.as_str());
+    assert_eq!(std::fs::read(&body).unwrap(), b"diagnostic");
+
+    // A directory in place of the file makes unlink fail even as root.
+    let held = root.join("held-diagnostic");
+    std::fs::rename(&body, &held).unwrap();
+    std::fs::create_dir(&body).unwrap();
+    let saved = save().unwrap();
+    assert_eq!(
+        rig.storage
+            .mission_expired_uploads("2001-01-01T00:00:00Z")
+            .unwrap(),
+        expired
+    );
+    // A stale sweep cannot claim a committed upload. A writer that read the
+    // expired upload before cleanup cannot register it while cleanup is pending.
+    connection
+        .execute(
+            "UPDATE orch_uploads SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+            [saved.id.as_str()],
+        )
+        .unwrap();
+    assert!(rig
+        .storage
+        .mission_upload_claim_expired(saved.id.clone())
+        .is_err());
+    assert!(rig.storage.mission_upload_drop(saved.id.clone()).is_err());
+    let mut late = rig.storage.mission_artifact(&saved.id).unwrap().unwrap();
+    late.id = id.clone();
+    late.relative_path = format!("artifacts/{}/{id}", &id.as_str()[..2]);
+    assert!(rig
+        .storage
+        .mission_artifact_commit(id.clone(), late.clone())
+        .is_err());
+    std::fs::remove_dir(&body).unwrap();
+    std::fs::rename(&held, &body).unwrap();
+    let reopened = ArtifactStore::new(rig.storage.clone(), root);
+    workflow::store_artifact(&reopened, &rig.id, "text/plain", b"next").unwrap();
+    assert!(!body.exists());
+    assert!(rig
+        .storage
+        .mission_expired_uploads("2001-01-01T00:00:00Z")
+        .unwrap()
+        .is_empty());
+    assert!(rig.storage.mission_upload(id).unwrap().is_none());
+    assert!(rig.storage.mission_artifact_commit(id.clone(), late).is_err());
+    assert!(rig.storage.mission_artifact(id).unwrap().is_none());
+    assert_eq!(
+        artifacts.read_mission_body(&rig.id, &saved, 4096).unwrap(),
+        b"diagnostic"
+    );
+}
+
+#[test]
+fn unsent_failure_releases_workspace_even_when_diagnostic_storage_fails() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let root = rig.dir.path().join("missions");
+    let directory = root.join(rig.id.as_str());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("workspaces"), b"keep").unwrap();
+    // Let the prompt commit before workspace allocation. Fail the diagnostic
+    // and recovery question writes, leaving the state tables writable.
+    let connection = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_diagnostic BEFORE INSERT ON orch_artifacts
+             WHEN EXISTS (SELECT 1 FROM orch_entities
+                          WHERE mission_id = NEW.mission_id AND kind = 'workspace')
+             BEGIN SELECT RAISE(ABORT, 'fixture diagnostic outage'); END;",
+        )
+        .unwrap();
+    let mut actor = rig.actor(Arc::new(|_| panic!("no CLI should start")));
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|task| task.state == TaskState::Failed)
+    });
+    let snapshot = rig.snapshot();
+    let run = &snapshot.runs[0];
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.dispatch_state, RunDispatchState::Unsent);
+    assert_eq!(run.failure_code, Some(MissionErrorCode::Internal));
+    assert!(run.result_ref.is_none());
+    assert!(snapshot.tasks[0].active_run_id.is_none());
+    assert_eq!(
+        snapshot.tasks[0].blocked_code.as_deref(),
+        Some("workspace_directory_collision")
+    );
+    assert!(snapshot.workspaces[0].writer_run_id.is_none());
+    assert_eq!(snapshot.workspaces[0].state, WorkspaceState::Retained);
+    assert!(outbox_settled(&rig.storage.mission_outbox().unwrap()));
+
+    // Keep the outage through another tick. Dependency updates must still
+    // commit even though the recovery question cannot be published yet.
+    actor.set_dispatch_permitted(false);
+    let independent = add_independent_and_dependents(&rig);
+    actor.tick().unwrap();
+    let pending = rig.snapshot();
+    assert!(!pending.decisions.iter().any(is_failure));
+    assert_eq!(pending.mission.open_decision_count, 0);
+    assert_eq!(
+        pending
+            .tasks
+            .iter()
+            .filter(|t| t.blocked_code.as_deref() == Some("dependency_failed"))
+            .count(),
+        2
+    );
+    assert!(pending.tasks.iter().any(|t| {
+        t.id == independent && t.state == TaskState::Planned && t.blocked_code.is_none()
+    }));
+
+    connection
+        .execute_batch("DROP TRIGGER fail_diagnostic")
+        .unwrap();
+    actor.tick().unwrap();
+    actor.tick().unwrap();
+    let recovered = rig.snapshot();
+    assert_eq!(recovered.mission.open_decision_count, 1);
+    assert_eq!(recovered.decisions.iter().filter(|d| is_failure(d)).count(), 1);
+    assert_eq!(decision(&rig).requesting_run_id.as_ref(), Some(&run.id));
+    let question = ArtifactStore::new(rig.storage.clone(), root)
+        .read_mission_body(&rig.id, &decision(&rig).question_ref, 4096)
+        .unwrap();
+    assert!(String::from_utf8(question)
+        .unwrap()
+        .contains("No result was saved"));
+    assert_eq!(recovered.runs.len(), 1);
+    actor.shutdown();
+}
+
+#[test]
+fn planning_retry_checks_for_new_git_worktrees_collision_after_auth_failure() {
+    let (rig, actor) = failed_rig();
+    let blocker = rig.repo.path().join(".git/worktrees");
+    if blocker.is_dir() {
+        std::fs::rename(&blocker, blocker.with_file_name("saved-worktrees")).unwrap();
+    }
+    std::fs::write(&blocker, b"keep").unwrap();
+    check_collision_retries(
+        rig,
+        actor,
+        blocker,
+        "git_worktrees_directory_collision",
+        |path| assert_eq!(std::fs::read(path).unwrap(), b"keep"),
+    );
+}
+
+#[test]
+fn git_worktree_creation_failure_is_identified_before_cli_dispatch() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    // Block Git's administrative directory without relying on filesystem permissions.
+    let blocker = rig.repo.path().join(".git/worktrees");
+    std::fs::write(&blocker, b"keep").unwrap();
+    let mut actor = rig.actor(Arc::new(|_| panic!("worktree failure must precede launch")));
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|run| run.state == RunState::Failed)
+    });
+    let snapshot = rig.snapshot();
+    let run = &snapshot.runs[0];
+    assert_eq!(run.dispatch_state, RunDispatchState::Unsent);
+    assert_eq!(run.failure_code, Some(MissionErrorCode::Internal));
+    assert!(run.workspace_id.is_some());
+    assert_eq!(
+        snapshot.tasks[0].blocked_code.as_deref(),
+        Some("git_worktrees_directory_collision")
+    );
+    let root = rig.dir.path().join("missions");
+    let body = ArtifactStore::new(rig.storage.clone(), root)
+        .read_mission_body(&rig.id, run.result_ref.as_ref().unwrap(), 4096)
+        .unwrap();
+    assert!(body.starts_with(b"cannot create detached Git worktree: "));
+    check_collision_retries(
+        rig,
+        actor,
+        blocker,
+        "git_worktrees_directory_collision",
+        |path| assert_eq!(std::fs::read(path).unwrap(), b"keep"),
+    );
+}
+
+#[test]
+fn planning_workspace_collision_records_the_unsent_failure_without_overwriting_the_file() {
+    check_planning_workspace_collision(
+        |path| std::fs::write(path, b"keep").unwrap(),
+        |path| assert_eq!(std::fs::read(path).unwrap(), b"keep"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_workspace_link_blocks_planning_and_model_retry_until_moved() {
+    let target = std::path::Path::new("missing-workspaces");
+    check_planning_workspace_collision(
+        |path| std::os::unix::fs::symlink(target, path).unwrap(),
+        |path| {
+            assert_eq!(std::fs::read_link(path).unwrap(), target);
+            assert!(!path.exists());
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unresolvable_workspace_links_block_planning_and_model_retry_until_moved() {
+    for target in ["workspaces", "regular-file/child"] {
+        check_planning_workspace_collision(
+            |path| {
+                std::fs::write(path.with_file_name("regular-file"), b"keep").unwrap();
+                std::os::unix::fs::symlink(target, path).unwrap();
+            },
+            |path| {
+                assert_eq!(std::fs::read_link(path).unwrap(), std::path::Path::new(target));
+                assert_eq!(
+                    std::fs::read(path.with_file_name("regular-file")).unwrap(),
+                    b"keep"
+                );
+            },
+        );
+    }
+}
+
+fn check_planning_workspace_collision(
+    create: impl FnOnce(&std::path::Path),
+    check_preserved: impl FnOnce(&std::path::Path),
+) {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let root = rig.dir.path().join("missions");
+    let directory = root.join(rig.id.as_str());
+    std::fs::create_dir_all(&directory).unwrap();
+    let collision = directory.join("workspaces");
+    create(&collision);
+    let mut actor = rig.actor(Arc::new(|_| panic!("workspace failure must precede launch")));
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|run| run.state == RunState::Failed)
+    });
+    let snapshot = rig.snapshot();
+    let run = &snapshot.runs[0];
+    assert_eq!(run.dispatch_state, RunDispatchState::Unsent);
+    assert_eq!(run.failure_code, Some(MissionErrorCode::Internal));
+    assert_eq!(
+        snapshot.tasks[0].blocked_code.as_deref(),
+        Some("workspace_directory_collision")
+    );
+    let body = ArtifactStore::new(rig.storage.clone(), root)
+        .read_mission_body(&rig.id, run.result_ref.as_ref().unwrap(), 4096)
+        .unwrap();
+    assert!(body.starts_with(b"a file occupies the workspaces directory: "));
+    check_collision_retries(
+        rig,
+        actor,
+        collision,
+        "workspace_directory_collision",
+        check_preserved,
+    );
+}
+
+fn check_collision_retries(
+    rig: Rig,
+    mut actor: MissionActor,
+    collision: std::path::PathBuf,
+    reason: &str,
+    check_preserved: impl FnOnce(&std::path::Path),
+) {
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(is_failure));
+    let before = rig.snapshot();
+    let task = &before.tasks[0];
+    let binding = &before.mission.policy.allowed_binding_ids[0];
+    let choice = decision(&rig);
+    for (method, params) in [
+        ("mission.task.control", retry(&rig, task, None)),
+        ("mission.task.control", retry(&rig, task, Some(binding))),
+        (
+            "mission.decision.answer",
+            answer(&rig, &choice, "retry_failed_task"),
+        ),
+    ] {
+        let err = rig.service.handle(&rig.conn, method, &params).err().unwrap();
+        assert_eq!(err.code, MissionErrorCode::InvalidState);
+        assert_eq!(err.details.reason_code.as_deref(), Some(reason));
+    }
+    let after = rig.snapshot();
+    assert_eq!(after.mission.revision, before.mission.revision);
+    assert_eq!(after.tasks, before.tasks);
+    assert_eq!(after.runs, before.runs);
+    assert_eq!(decision(&rig).id, choice.id);
+    check_preserved(&collision);
+
+    std::fs::rename(&collision, collision.with_file_name("saved-file")).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        retry(&rig, task, None),
+    );
+    let recovered = rig.snapshot();
+    assert_eq!(recovered.tasks[0].state, TaskState::Ready);
+    assert_eq!(recovered.tasks[0].blocked_code, None);
+    assert_eq!(recovered.tasks[0].attempt_count, task.attempt_count);
+    actor.shutdown();
+}
+
+#[test]
+fn missing_planning_repository_preserves_failure_and_attempt_count() {
+    let (rig, mut actor) = failed_rig();
+    let before = rig.snapshot();
+    let task = &before.tasks[0];
+    assert_eq!(task.kind, TaskKind::Plan);
+    let moved = rig.dir.path().join("moved-repo");
+    std::fs::rename(rig.repo.path(), &moved).unwrap();
+    for binding in [None, task.binding_id.as_ref()] {
+        let err = rig
+            .service
+            .handle(
+                &rig.conn,
+                "mission.task.control",
+                &retry(&rig, task, binding),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.details.reason_code.as_deref(),
+            Some("planning_base_unavailable")
+        );
+    }
+    let after = rig.snapshot();
+    assert_eq!(after.mission.revision, before.mission.revision);
+    assert_eq!(after.tasks[0].attempt_count, task.attempt_count);
+    assert!(after.decisions.iter().any(is_failure));
+    std::fs::rename(moved, rig.repo.path()).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        retry(&rig, task, None),
+    );
+    assert_eq!(rig.snapshot().tasks[0].state, TaskState::Ready);
+    actor.shutdown();
+}
+
+#[test]
+fn planning_retry_rejects_redirected_git_directory_even_with_the_same_commit() {
+    let (rig, mut actor) = failed_rig();
+    let before = rig.snapshot();
+    let task = &before.tasks[0];
+    let repo = rig.repo.path();
+    let link = repo.join(".git");
+    let moved = repo.join("saved-git");
+    std::fs::rename(&link, &moved).unwrap();
+    std::fs::write(&link, "gitdir: saved-git\n").unwrap();
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), before.mission.base_oid);
+    for binding in [None, task.binding_id.as_ref()] {
+        let err = rig
+            .service
+            .handle(
+                &rig.conn,
+                "mission.task.control",
+                &retry(&rig, task, binding),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.details.reason_code.as_deref(),
+            Some("planning_base_unavailable")
+        );
+    }
+    let after = rig.snapshot();
+    assert_eq!(after.mission.revision, before.mission.revision);
+    assert_eq!(after.tasks, before.tasks);
+    assert_eq!(after.runs, before.runs);
+    assert!(after.decisions.iter().any(is_failure));
+
+    std::fs::remove_file(&link).unwrap();
+    std::fs::rename(&moved, &link).unwrap();
+    git(repo, &["commit", "--allow-empty", "-qm", "advance HEAD"]);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        retry(&rig, task, None),
+    );
+    let restored = rig.snapshot();
+    assert_eq!(restored.tasks[0].state, TaskState::Ready);
+    assert_eq!(restored.mission.base_oid, before.mission.base_oid);
+
+    // Redirect again after the retry was accepted, before the actor prepares it.
+    std::fs::rename(&link, &moved).unwrap();
+    std::fs::write(&link, "gitdir: saved-git\n").unwrap();
+    rig.tick_until(&mut actor, |s| s.tasks[0].state == TaskState::Failed);
+    let rejected = rig.snapshot();
+    let run = rejected.runs.iter().max_by_key(|r| r.attempt).unwrap();
+    assert_eq!(run.attempt, task.attempt_count + 1);
+    assert_eq!(run.dispatch_state, RunDispatchState::Unsent);
+    assert_eq!(run.failure_code, Some(MissionErrorCode::InvalidState));
+    assert!(run.workspace_id.is_none());
+    assert!(run.exec_id.is_none());
+    assert_eq!(
+        rejected.tasks[0].blocked_code.as_deref(),
+        Some("planning_base_unavailable")
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::fs::rename(&moved, &link).unwrap();
+    actor.shutdown();
+}
+
+#[test]
+fn queued_retry_requires_reassignment_if_the_same_binding_changes_model() {
+    let (rig, mut actor) = failed_rig();
+    let task = rig.snapshot().tasks[0].clone();
+    let mut binding: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    let before = rig.snapshot();
+    let mut stale = retry(&rig, &task, Some(&binding.id));
+    stale["expected_binding_revision"] = json!("0");
+    let error = rig
+        .service
+        .handle(&rig.conn, "mission.task.control", &stale)
+        .err()
+        .unwrap();
+    assert_eq!(error.code, MissionErrorCode::ModelUnavailable);
+    assert_eq!(
+        error.details.reason_code.as_deref(),
+        Some("binding_revision_changed")
+    );
+    let unchanged = rig.snapshot();
+    assert_eq!(unchanged.mission.revision, before.mission.revision);
+    assert_eq!(unchanged.tasks, before.tasks);
+    assert_eq!(unchanged.runs, before.runs);
+    assert_eq!(unchanged.decisions, before.decisions);
+    let mut selected = retry(&rig, &task, Some(&binding.id));
+    selected["expected_binding_revision"] = json!(binding.revision);
+    rpc(&rig.service, &rig.conn, "mission.task.control", selected);
+    let queued = rig.snapshot();
+    assert!(queued.tasks[0].pending_binding_fingerprint.is_some());
+    binding.model_id = "changed-while-queued".into();
+    let saved = rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":binding.revision,"binding":binding}),
+    );
+    actor.tick().unwrap();
+    let blocked = rig.snapshot();
+    assert_eq!(blocked.tasks[0].state, TaskState::Blocked);
+    assert_eq!(
+        blocked.tasks[0].blocked_code.as_deref(),
+        Some("binding_changed")
+    );
+    assert_eq!(blocked.tasks[0].attempt_count, task.attempt_count);
+    assert_eq!(blocked.runs, queued.runs);
+    let mut reassign = json!({"request_id":Id::generate(),"mission_id":rig.id,
+        "expected_revision":blocked.mission.revision,"task_id":task.id,
+        "action":"reassign","binding_id":binding.id,"expected_binding_revision":binding.revision});
+    let error = rig
+        .service
+        .handle(&rig.conn, "mission.task.control", &reassign)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.details.reason_code.as_deref(),
+        Some("binding_revision_changed")
+    );
+    assert_eq!(rig.snapshot().tasks, blocked.tasks);
+    reassign["request_id"] = json!(Id::generate());
+    reassign["expected_binding_revision"] = saved["binding"]["revision"].clone();
+    rpc(&rig.service, &rig.conn, "mission.task.control", reassign);
+    // A display-only change increments the revision but leaves the target intact.
+    binding.label = "Renamed connection".into();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":saved["binding"]["revision"],"binding":binding}),
+    );
+    actor.tick().unwrap();
+    let dispatched = rig.snapshot();
+    assert!(dispatched.tasks[0].pending_binding_fingerprint.is_none());
+    assert_eq!(dispatched.runs.len(), queued.runs.len() + 1);
+    let run = dispatched
+        .runs
+        .iter()
+        .find(|run| run.task_id == task.id && run.attempt == task.attempt_count + 1)
+        .unwrap();
+    assert_eq!(
+        run.binding_snapshot.as_ref().unwrap().model_id,
+        binding.model_id
+    );
+    actor.shutdown();
+}
+
+#[test]
+fn reassignment_releases_a_retry_blocked_by_a_disabled_binding() {
+    let (rig, mut actor) = failed_rig();
+    let task = rig.snapshot().tasks[0].clone();
+    let mut binding: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        retry(&rig, &task, Some(&binding.id)),
+    );
+    binding.enabled = false;
+    let saved = rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":binding.revision,"binding":binding}),
+    );
+    actor.tick().unwrap();
+    let blocked = rig.snapshot();
+    assert_eq!(blocked.tasks[0].state, TaskState::Blocked);
+    assert_eq!(
+        blocked.tasks[0].blocked_code.as_deref(),
+        Some("binding_unavailable")
+    );
+    assert_eq!(blocked.runs.len(), 1);
+    let reassign = || {
+        json!({"request_id":Id::generate(),"mission_id":rig.id,
+            "expected_revision":rig.snapshot().mission.revision,"task_id":task.id,
+            "action":"reassign","binding_id":binding.id})
+    };
+    assert_eq!(
+        rig.service
+            .handle(&rig.conn, "mission.task.control", &reassign())
+            .err()
+            .unwrap()
+            .code,
+        MissionErrorCode::ModelUnavailable
+    );
+    assert_eq!(rig.snapshot().tasks[0], blocked.tasks[0]);
+    let mut restored = saved["binding"].clone();
+    restored["enabled"] = json!(true);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":restored["revision"],"binding":restored}),
+    );
+    rpc(&rig.service, &rig.conn, "mission.task.control", reassign());
+    let ready = rig.snapshot();
+    assert_eq!(ready.tasks[0].state, TaskState::Ready);
+    assert_eq!(ready.tasks[0].blocked_code, None);
+    assert_eq!(ready.tasks[0].attempt_count, task.attempt_count);
+    assert_eq!(ready.runs, blocked.runs);
+    actor.tick().unwrap();
+    let dispatched = rig.snapshot();
+    assert_eq!(dispatched.runs.len(), 2);
+    assert_eq!(dispatched.tasks[0].attempt_count, task.attempt_count + 1);
+    actor.shutdown();
+}
+
+#[test]
 fn binding_change_and_retry_commit_once_without_rewriting_old_execution() {
     let (rig, mut actor) = failed_rig();
     let original = rig.snapshot();
@@ -377,6 +972,104 @@ fn add_independent_and_dependents(rig: &Rig) -> Id {
 }
 
 #[test]
+fn implementation_retry_checks_for_new_workspace_collision_after_auth_failure() {
+    let (rig, mut actor) = failed_rig();
+    actor.shutdown();
+    let independent = add_independent_and_dependents(&rig);
+    let mut actor = rig.actor(failed_factory(MissionErrorCode::AuthRequired));
+    rig.tick_until(&mut actor, |s| {
+        s.tasks
+            .iter()
+            .any(|t| t.id == independent && t.state == TaskState::Failed)
+    });
+    actor.shutdown();
+    let before = rig.snapshot();
+    let task = before.tasks.iter().find(|t| t.id == independent).unwrap();
+    assert!(before.runs.iter().any(|r| r.task_id == independent
+        && r.failure_code == Some(MissionErrorCode::AuthRequired)));
+    let directory = rig.dir.path().join("missions").join(rig.id.as_str());
+    let binding = &before.mission.policy.allowed_binding_ids[0];
+    for (collision, reason) in [
+        (directory.join("workspaces"), "workspace_directory_collision"),
+        (
+            rig.repo.path().join(".git/worktrees"),
+            "git_worktrees_directory_collision",
+        ),
+    ] {
+        let saved = collision.with_file_name("saved-directory");
+        let existed = collision.is_dir();
+        if existed {
+            std::fs::rename(&collision, &saved).unwrap();
+        }
+        std::fs::write(&collision, b"keep").unwrap();
+        for selection in [None, Some(binding)] {
+            let params = retry(&rig, task, selection);
+            let err = rig
+                .service
+                .handle(&rig.conn, "mission.task.control", &params)
+                .err()
+                .unwrap();
+            assert_eq!(err.details.reason_code.as_deref(), Some(reason));
+        }
+        assert_eq!(rig.snapshot().mission.revision, before.mission.revision);
+        assert_eq!(std::fs::read(&collision).unwrap(), b"keep");
+        std::fs::remove_file(&collision).unwrap();
+        if existed {
+            std::fs::rename(saved, collision).unwrap();
+        }
+    }
+}
+
+#[test]
+fn implementation_workspace_collision_blocks_retry_until_the_file_is_moved() {
+    let (rig, mut actor) = failed_rig();
+    actor.shutdown();
+    let independent = add_independent_and_dependents(&rig);
+    let directory = rig.dir.path().join("missions").join(rig.id.as_str());
+    let collision = directory.join("workspaces");
+    if collision.is_dir() {
+        std::fs::rename(&collision, directory.join("saved-workspaces")).unwrap();
+    }
+    std::fs::write(&collision, b"keep").unwrap();
+    let mut actor = rig.actor(Arc::new(|_| panic!("workspace failure must precede launch")));
+    rig.tick_until(&mut actor, |s| {
+        s.tasks
+            .iter()
+            .any(|t| t.id == independent && t.state == TaskState::Failed)
+    });
+    let before = rig.snapshot();
+    let task = before.tasks.iter().find(|t| t.id == independent).unwrap();
+    assert_eq!(
+        task.blocked_code.as_deref(),
+        Some("workspace_directory_collision")
+    );
+    let params = retry(&rig, task, None);
+    let err = rig
+        .service
+        .handle(&rig.conn, "mission.task.control", &params)
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.details.reason_code.as_deref(),
+        Some("workspace_directory_collision")
+    );
+    assert_eq!(rig.snapshot().mission.revision, before.mission.revision);
+    assert_eq!(std::fs::read(&collision).unwrap(), b"keep");
+    std::fs::rename(&collision, directory.join("saved-file")).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        retry(&rig, task, None),
+    );
+    let after = rig.snapshot();
+    let ready = after.tasks.iter().find(|t| t.id == independent).unwrap();
+    assert_eq!(ready.state, TaskState::Ready);
+    assert_eq!(ready.blocked_code, None);
+    actor.shutdown();
+}
+
+#[test]
 fn dependency_failures_are_visible_while_independent_work_continues() {
     let (rig, mut actor) = failed_rig();
     actor.shutdown();
@@ -413,7 +1106,12 @@ fn dependency_failures_are_visible_while_independent_work_continues() {
     assert!(!decision(&rig).blocking);
     // A retry clears both direct and transitive failures without launching
     // either dependent while the parent is still waiting on the user.
-    let mut asking = snapshot.tasks.iter().find(|t| t.state == TaskState::Failed).unwrap().clone();
+    let mut asking = snapshot
+        .tasks
+        .iter()
+        .find(|t| t.state == TaskState::Failed)
+        .unwrap()
+        .clone();
     asking.state = TaskState::AwaitingInput;
     workflow::commit_upserts(
         &rig.service,
@@ -428,8 +1126,13 @@ fn dependency_failures_are_visible_while_independent_work_continues() {
     let waiting = rig.snapshot();
     assert_eq!(waiting.runs.len(), 2);
     assert_eq!(
-        waiting.tasks.iter().filter(|t| !t.depends_on.is_empty()
-            && t.state == TaskState::Planned && t.blocked_code.is_none()).count(),
+        waiting
+            .tasks
+            .iter()
+            .filter(|t| !t.depends_on.is_empty()
+                && t.state == TaskState::Planned
+                && t.blocked_code.is_none())
+            .count(),
         2
     );
     actor.shutdown();

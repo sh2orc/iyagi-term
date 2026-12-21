@@ -36,7 +36,7 @@ const enum Constants {
 
 export class WebglRenderer extends Disposable implements IRenderer {
   private _renderLayers: IRenderLayer[];
-  private _cursorBlinkStateManager: MutableDisposable<CursorBlinkStateManager> = new MutableDisposable();
+  private _cursorBlinkStateManager: MutableDisposable<CursorBlinkStateManager> = this._register(new MutableDisposable());
   private _charAtlasDisposable = this._register(new MutableDisposable());
   private _charAtlas: ITextureAtlas | undefined;
   private _devicePixelRatio: number;
@@ -101,74 +101,81 @@ export class WebglRenderer extends Disposable implements IRenderer {
       throw new Error('WebGL2 not supported ' + this._gl);
     }
 
-    this._register(this._themeService.onChangeColors(() => this._handleColorChange()));
-
-    this._cellColorResolver = new CellColorResolver(this._terminal, this._optionsService, this._model.selection, this._decorationService, this._coreBrowserService, this._themeService);
-
-    this._core = (this._terminal as any)._core;
-
-    this._renderLayers = [
-      new LinkRenderLayer(this._core.screenElement!, 2, this._terminal, this._core.linkifier!, this._coreBrowserService, _optionsService, this._themeService)
-    ];
-    this.dimensions = createRenderDimensions();
-    this._devicePixelRatio = this._coreBrowserService.dpr;
-    this._updateDimensions();
-    this._updateCursorBlink();
-    this._register(_optionsService.onOptionChange(() => this._handleOptionsChanged()));
-
-    this._deviceMaxTextureSize = this._gl.getParameter(this._gl.MAX_TEXTURE_SIZE);
-
-    this._register(addDisposableListener(this._canvas, 'webglcontextlost', (e) => {
-      console.log('webglcontextlost event received');
-      // Prevent the default behavior in order to enable WebGL context restoration.
-      e.preventDefault();
-      // The page canvases live in the same process as the context and are usually gone with it.
-      // The atlas is shared, so it outlives this renderer's context: without this, every terminal
-      // keeps drawing cached glyphs whose pixels are blank, which neither a restored context nor
-      // clearing the screen repairs.
-      this._charAtlas?.markContentsLost();
-      // Wait a few seconds to see if the 'webglcontextrestored' event is fired.
-      // If not, dispatch the onContextLoss notification to observers.
-      this._contextRestorationTimeout = setTimeout(() => {
-        this._contextRestorationTimeout = undefined;
-        console.warn('webgl context not restored; firing onContextLoss');
-        this._onContextLoss.fire(e);
-      }, 3000 /* ms */);
-    }));
-    this._register(addDisposableListener(this._canvas, 'webglcontextrestored', (e) => {
-      console.warn('webglcontextrestored event received');
-      clearTimeout(this._contextRestorationTimeout);
-      this._contextRestorationTimeout = undefined;
-      // The texture atlas and glyph renderer must be fully reinitialized
-      // because their contents have been lost.
-      removeTerminalFromCache(this._terminal);
-      this._initializeWebGLState();
-      this._requestRedrawViewport();
-    }));
-
-    this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, this._coreBrowserService.window, (w, h) => this._setCanvasDevicePixelDimensions(w, h));
-    this._register(this._coreBrowserService.onWindowChange(w => {
-      this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, w, (w, h) => this._setCanvasDevicePixelDimensions(w, h));
-    }));
-
-    this._core.screenElement!.appendChild(this._canvas);
-
-    [this._rectangleRenderer.value, this._glyphRenderer.value] = this._initializeWebGLState();
-
-    this._isAttached = this._core.screenElement!.isConnected;
-
-    this._register(toDisposable(() => {
-      for (const l of this._renderLayers) {
+    // Also run when the constructor throws: nobody holds a renderer that failed to start, so nobody
+    // would dispose it, and its canvases would stay in the terminal with its context out of the pool.
+    const release = (): void => {
+      for (const l of this._renderLayers ?? []) {
         l.dispose();
       }
       this._canvas.parentElement?.removeChild(this._canvas);
       removeTerminalFromCache(this._terminal);
       // The GL resources are gone by now: their owners were registered first. A context whose frames
-      // kept failing is not worth handing to the next terminal.
-      if (!this._retired) {
-        returnContext({ canvas: this._canvas, gl: this._gl }, document, !!preserveDrawingBuffer);
-      }
-    }));
+      // kept failing, or that could not start a renderer, is not worth handing to the next terminal.
+      returnContext({ canvas: this._canvas, gl: this._gl }, document, !!preserveDrawingBuffer, !this._retired);
+    };
+    try {
+      this._register(this._themeService.onChangeColors(() => this._handleColorChange()));
+
+      this._cellColorResolver = new CellColorResolver(this._terminal, this._optionsService, this._model.selection, this._decorationService, this._coreBrowserService, this._themeService);
+
+      this._core = (this._terminal as any)._core;
+
+      this._renderLayers = [
+        new LinkRenderLayer(this._core.screenElement!, 2, this._terminal, this._core.linkifier!, this._coreBrowserService, _optionsService, this._themeService)
+      ];
+      this.dimensions = createRenderDimensions();
+      this._devicePixelRatio = this._coreBrowserService.dpr;
+      this._updateDimensions();
+      this._updateCursorBlink();
+      this._register(_optionsService.onOptionChange(() => this._handleOptionsChanged()));
+
+      this._deviceMaxTextureSize = this._gl.getParameter(this._gl.MAX_TEXTURE_SIZE);
+
+      this._register(addDisposableListener(this._canvas, 'webglcontextlost', (e) => {
+        console.log('webglcontextlost event received');
+        // Prevent the default behavior in order to enable WebGL context restoration.
+        e.preventDefault();
+        // The page canvases live in the same process as the context and are usually gone with it.
+        // The atlas is shared, so it outlives this renderer's context: without this, every terminal
+        // keeps drawing cached glyphs whose pixels are blank, which neither a restored context nor
+        // clearing the screen repairs.
+        this._charAtlas?.markContentsLost();
+        // Wait a few seconds to see if the 'webglcontextrestored' event is fired.
+        // If not, dispatch the onContextLoss notification to observers.
+        this._contextRestorationTimeout = setTimeout(() => {
+          this._contextRestorationTimeout = undefined;
+          console.warn('webgl context not restored; firing onContextLoss');
+          this._onContextLoss.fire(e);
+        }, 3000 /* ms */);
+      }));
+      this._register(addDisposableListener(this._canvas, 'webglcontextrestored', (e) => {
+        console.warn('webglcontextrestored event received');
+        clearTimeout(this._contextRestorationTimeout);
+        this._contextRestorationTimeout = undefined;
+        // The texture atlas and glyph renderer must be fully reinitialized
+        // because their contents have been lost.
+        removeTerminalFromCache(this._terminal);
+        this._initializeWebGLState();
+        this._requestRedrawViewport();
+      }));
+
+      this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, this._coreBrowserService.window, (w, h) => this._setCanvasDevicePixelDimensions(w, h));
+      this._register(this._coreBrowserService.onWindowChange(w => {
+        this._observerDisposable.value = observeDevicePixelDimensions(this._canvas, w, (w, h) => this._setCanvasDevicePixelDimensions(w, h));
+      }));
+
+      this._core.screenElement!.appendChild(this._canvas);
+
+      [this._rectangleRenderer.value, this._glyphRenderer.value] = this._initializeWebGLState();
+
+      this._isAttached = this._core.screenElement!.isConnected;
+    } catch (e) {
+      this._retired = true;
+      this.dispose();
+      release();
+      throw e;
+    }
+    this._register(toDisposable(release));
   }
 
   public get textureAtlas(): HTMLCanvasElement | undefined {
@@ -335,6 +342,16 @@ export class WebglRenderer extends Disposable implements IRenderer {
     this._requestRedrawViewport();
   }
 
+  /**
+   * Rebuilds only this renderer's model and atlas page textures, then redraws the viewport. Unlike
+   * {@link clearTextureAtlas} it keeps the glyphs of the atlas shared with other terminals.
+   */
+  public refreshGpuState(): void {
+    this._clearModel(true);
+    this._glyphRenderer.value?.invalidateAtlasTextures();
+    this._requestRedrawViewport();
+  }
+
   public clear(): void {
     this._clearModel(true);
     for (const l of this._renderLayers) {
@@ -455,6 +472,12 @@ export class WebglRenderer extends Disposable implements IRenderer {
     // The app disables cursorBlink for reduced motion. DECSCUSR may opt out, but cannot override that preference.
     if (this._terminal.options.cursorBlink && this._coreService.decPrivateModes.cursorBlink !== false) {
       this._cursorBlinkStateManager.value = new CursorBlinkStateManager(() => {
+        // WebKit fires no blur when a focused terminal is detached (a hidden tab), so the blink would keep
+        // scheduling frames nobody sees. Stop until the next focus resumes it.
+        if (!this._core.screenElement?.isConnected) {
+          this._cursorBlinkStateManager.value?.pause();
+          return;
+        }
         this._requestRedrawCursor();
       }, this._coreBrowserService);
     } else {

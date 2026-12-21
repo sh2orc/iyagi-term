@@ -86,10 +86,10 @@ test("연결 저장 오류에서 잘못된 주소와 모델 입력으로 돌아�
   await expect(url).toBeFocused();
   await expect(url).toHaveAttribute("aria-invalid", "true");
   await expect(url).toHaveAttribute("aria-errormessage", (await panel.getByRole("alert").getAttribute("id"))!);
-  await expect(url).toHaveAccessibleDescription(/API 주소는 http/);
+  await expect(url).toHaveAccessibleDescription(/https:\/\/로 시작하는 API 주소를 입력하세요/);
 
   await url.fill("no-scheme");
-  await expect(url).toHaveAccessibleDescription(/API 주소는 http/);
+  await expect(url).toHaveAccessibleDescription(/https:\/\/로 시작하는 API 주소를 입력하세요/);
   await url.fill("https://example.test/v1");
   await expect(url).not.toHaveAttribute("aria-invalid", "true");
   await expect(url).not.toHaveAttribute("aria-errormessage");

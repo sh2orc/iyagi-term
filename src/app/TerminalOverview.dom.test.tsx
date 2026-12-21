@@ -588,3 +588,61 @@ it("opens AI Office from overview and jumps to the selected remote pane", async 
   act(() => host.querySelector<HTMLButtonElement>(".office-terminal button:not(.office-chat-toggle)")!.click());
   expect(store.getState()).toMatchObject({ activeTabId: "second", focusedLeafId: "c", modal: null });
 });
+
+it("스피너 글리프만 바뀐 제목으로는 AI 오피스 좌석을 다시 만들지 않고, 대기 표시·제목·출력 변경은 반영한다", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  // Claude Code는 작업 중 제목 맨 앞 반원(◐ \u25d0, ◑ \u25d1)을 초당 한 번 바꾸고, 대기 중에는 ✳(\u2733)을 붙인다.
+  const title = (value: string) => act(() => store.setState(s => ({ panes: { ...s.panes, c: { ...s.panes.c, title: value } } })));
+  title("\u25d0 Review");
+  render();
+  await act(async () => {
+    [...host.querySelectorAll("button")].find(button => button.textContent === t("missions.office.title"))!.click();
+    await import("./office/AiOffice");
+  });
+  const desk = () => host.querySelectorAll<HTMLButtonElement>(".office-desk")[2];
+  const seatTitle = () => desk().querySelector(".office-seat-title")!.textContent;
+  expect(seatTitle()).toBe("\u25d0 Review");
+  const build = vi.spyOn(roster, "layoutRoster");
+  try {
+    title("\u25d1 Review");
+    title("\u25d0 Review");
+    expect(build).not.toHaveBeenCalled();
+    expect(seatTitle()).toBe("\u25d0 Review");
+    title("\u2733 Review");
+    expect(seatTitle()).toBe("\u2733 Review");
+    title("\u2733 Review the API");
+    expect(seatTitle()).toBe("\u2733 Review the API");
+    expect(build).toHaveBeenCalled();
+  } finally {
+    build.mockRestore();
+  }
+  expect(desk().textContent).not.toContain(t("missions.office.output"));
+  act(() => {
+    recordSessionOutput("overview", "remote");
+    vi.advanceTimersByTime(3000);
+  });
+  expect(desk().textContent).toContain(t("missions.office.output"));
+});
+
+it("AI 오피스는 따라가는 좌석의 상태 변경만 스크린 리더에 알리고 스피너 프레임·제목 변경·좌석 이동으로는 알리지 않는다", async () => {
+  const update = (changes: Partial<PaneMeta>) =>
+    act(() => store.setState(s => ({ panes: { ...s.panes, c: { ...s.panes.c, ...changes } } })));
+  update({ title: "\u25d0 Review" });
+  render();
+  await act(async () => {
+    [...host.querySelectorAll("button")].find(button => button.textContent === t("missions.office.title"))!.click();
+    await import("./office/AiOffice");
+  });
+  const notice = () => host.querySelector(".office-state-notice");
+  act(() => host.querySelectorAll<HTMLButtonElement>(".office-desk")[2].click());
+  expect(notice()?.getAttribute("role")).toBe("status");
+  expect(notice()!.textContent).toBe("");
+  update({ title: "\u25d1 Review" });
+  update({ title: "\u2733 Review" });
+  expect(notice()!.textContent).toBe("");
+  update({ phase: "failed" });
+  // 맨 앞 상태 글리프(✳)는 읽지 않는다.
+  expect(notice()!.textContent).toBe(`Review · ${panePhaseText("failed")}`);
+  act(() => host.querySelectorAll<HTMLButtonElement>(".office-desk")[0].click());
+  expect(notice()!.textContent).toBe("");
+});

@@ -243,7 +243,9 @@ it("앞 작업이 대기열에서 빠져도 다음 작업의 취소 버튼에 �
   }));
   useWorkbenchStore.setState({ workloads, queue });
   render(controller);
-  const second = container!.querySelectorAll<HTMLButtonElement>(".queue-list button")[1];
+  // 행의 단추는 취소 하나가 아니다(관측만 작업에는 자원 변경이 뒤따른다) — 취소 단추만 센다.
+  const second = [...container!.querySelectorAll<HTMLButtonElement>(".queue-list button")]
+    .filter((button) => button.textContent === t("queue.cancel"))[1];
   second.focus();
   expect(document.activeElement).toBe(second);
   act(() => useWorkbenchStore.setState({ queue: queue.slice(1), workloads: workloads.slice(1) }));

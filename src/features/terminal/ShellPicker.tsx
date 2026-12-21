@@ -574,6 +574,8 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
                     type="button"
                     tabIndex={0}
                     className="shell-picker-setdefault"
+                    // 행마다 같은 글자라 화면 낭독기가 대상 셸을 알 수 있게 이름에 붙인다(보이는 글자가 앞).
+                    aria-label={`${t("terminal.setDefault")} · ${display(profile)}`}
                     onClick={() => {
                       setDefault(profile.id);
                       menu.current?.focus();

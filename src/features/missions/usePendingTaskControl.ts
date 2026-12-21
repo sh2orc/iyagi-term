@@ -1,0 +1,35 @@
+import { useSyncExternalStore } from "react";
+import { create } from "zustand";
+import { getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
+import { useMissionConnectionStore } from "./missionConnection";
+
+// 관리 패널을 다시 열거나 상세 화면으로 이동해도 같은 연결의 작업 제어는 한 번만 보낸다.
+type PendingControl = {
+  clientVersion: number;
+  reconnects: number;
+  taskId: string;
+  action: "retry" | "cancel" | "model";
+};
+const usePendingControls = create<PendingControl[]>(() => []);
+
+export function usePendingTaskControl(taskId: string | null) {
+  const clientVersion = useSyncExternalStore(subscribeMissionClient, getMissionClientVersion, getMissionClientVersion);
+  const reconnects = useMissionConnectionStore(state => state.reconnects);
+  const matchesTask = (entry: PendingControl) => entry.clientVersion === clientVersion
+    && entry.reconnects === reconnects && entry.taskId === taskId;
+  const pendingAction = usePendingControls(entries => entries.find(matchesTask)?.action ?? null);
+  const beginControl = (action: PendingControl["action"]) => {
+    if (!taskId || getMissionClientVersion() !== clientVersion || useMissionConnectionStore.getState().reconnects !== reconnects
+      || usePendingControls.getState().some(matchesTask)) return false;
+    usePendingControls.setState(entries => [
+      ...entries.filter(entry => entry.clientVersion === clientVersion && entry.reconnects === reconnects),
+      { clientVersion, reconnects, taskId, action },
+    ], true);
+    return true;
+  };
+  const endControl = () => {
+    usePendingControls.setState(entries => entries.filter(entry => !matchesTask(entry)), true);
+  };
+
+  return { clientVersion, reconnects, pendingAction, beginControl, endControl };
+}

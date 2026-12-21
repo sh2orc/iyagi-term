@@ -1,5 +1,6 @@
-import { isDeterministicIntegration, taskRunsInPhase } from "../missions/executionKind";
-import { LIVE_RUN_STATES } from "../missions/selectors";
+import { blockedByBinding, isDeterministicIntegration, taskRunsInPhase, unstartedForTeamChange } from "../missions/executionKind";
+import { canAssignRole, canAssignTask } from "../missions/bindingSupport";
+import { isReturnedQuestion, isTaskFailureDecision, LIVE_RUN_STATES } from "../missions/selectors";
 import type { GatewayPolicy } from "../../generated/GatewayPolicy";
 import type { GatewayPolicyParams } from "../../generated/GatewayPolicyParams";
 import type { GatewayStatus } from "../../generated/GatewayStatus";
@@ -2641,6 +2642,14 @@ export class MockDaemonClient implements DaemonClient {
         throw new RpcClientError("NOT_FOUND", "알 수 없는 task입니다.");
       }
       let task = { ...current.value };
+      if (params.expected_binding_revision != null) {
+        if (!params.binding_id || params.action === "cancel") {
+          throw new RpcClientError("INVALID_ARGUMENT", "expected_binding_revision requires a selected binding");
+        }
+        if (this.bindings.get(params.binding_id)?.revision !== params.expected_binding_revision) {
+          throw new RpcClientError("MODEL_UNAVAILABLE", "binding changed", false, { reason_code: "binding_revision_changed" });
+        }
+      }
       if (isDeterministicIntegration(task) && task.integration == null
         && (params.action === "reassign" || params.binding_id != null)) {
         throw new RpcClientError("POLICY_DENIED", "Automatic integration does not use a model binding");
@@ -2658,6 +2667,13 @@ export class MockDaemonClient implements DaemonClient {
         case "reassign":
           if (!params.binding_id) {
             throw new RpcClientError("INVALID_ARGUMENT", "reassign에는 binding_id가 필요합니다.");
+          }
+          if (blockedByBinding(task)) {
+            const target = this.bindings.get(params.binding_id);
+            if (!target || !canAssignTask(target, task.kind)) {
+              throw new RpcClientError("MODEL_UNAVAILABLE", "Choose a usable connection");
+            }
+            task = { ...task, state: "ready", blocked_code: null, dispatch_after_unix_ms: null };
           }
           task = { ...task, binding_id: params.binding_id };
           break;
@@ -2678,6 +2694,49 @@ export class MockDaemonClient implements DaemonClient {
         throw new RpcClientError("INVALID_STATE", "running/paused/draft 미션에서만 정책을 바꿀 수 있습니다.");
       }
       const target = params.repository_change;
+      const changes: Change[] = [{ entity_kind: "mission", entity_id: state.mission.id, operation: "upsert" }];
+      if (params.unstarted_assignments) {
+        const items = params.unstarted_assignments;
+        if (target || !items.length || state.mission.state === "draft" || state.mission.archived_at ||
+            new Set(items.map(item => item.task_id)).size !== items.length) {
+          throw new RpcClientError("INVALID_STATE", "Choose unstarted tasks in an active mission");
+        }
+        const held = new Set<string>();
+        for (const entity of state.entities.values()) {
+          if (entity.kind === "run") held.add(entity.value.task_id);
+          if (entity.kind === "decision" && entity.value.state === "open") {
+            for (const id of entity.value.affected_task_ids) held.add(id);
+          }
+        }
+        // Validate the entire selection before publishing any changes.
+        const updates = items.map(item => {
+          const entity = state.entities.get(item.task_id);
+          const task = entity?.kind === "task" ? entity.value : null;
+          const binding = this.bindings.get(item.binding_id);
+          if (!task?.role || !unstartedForTeamChange(task) || held.has(task.id) ||
+              task.binding_id !== item.previous_binding_id || (item.previous_binding_id === item.binding_id && !blockedByBinding(task)) ||
+              (task.kind === "review" && state.mission.policy.require_independent_review && !params.policy.require_independent_review) ||
+              !params.policy.allowed_binding_ids.includes(item.binding_id) || !params.policy.allowed_roles.includes(task.role) ||
+              !params.role_bindings.some(r => r.role === task.role && r.primary_binding_id === item.binding_id) ||
+              !binding || !canAssignTask(binding, task.kind) || !canAssignRole(binding, task.role)) {
+            throw new RpcClientError("INVALID_STATE", "Unstarted assignment changed");
+          }
+          if (binding.revision !== item.expected_binding_revision) {
+            throw new RpcClientError("MODEL_UNAVAILABLE", "Binding changed", false, { reason_code: "binding_revision_changed" });
+          }
+          const next = { ...task, binding_id: binding.id, updated_at: new Date().toISOString() };
+          if (blockedByBinding(task)) {
+            next.state = "ready";
+            next.blocked_code = null;
+            next.dispatch_after_unix_ms = null;
+          }
+          return next;
+        });
+        for (const task of updates) {
+          state.entities.set(task.id, { kind: "task", value: task });
+          changes.push({ entity_kind: "task", entity_id: task.id, operation: "upsert" });
+        }
+      }
       if (target) {
         const m = state.mission;
         if (m.state !== "draft" || m.phase !== "planning" || m.archived_at || m.follow_up_of || m.base_snapshot ||
@@ -2702,7 +2761,7 @@ export class MockDaemonClient implements DaemonClient {
         policy: cloneJson(params.policy),
         role_bindings: params.role_bindings.map((b) => ({ ...b })),
       };
-      return [{ entity_kind: "mission", entity_id: state.mission.id, operation: "upsert" }];
+      return changes;
     });
   }
 
@@ -2742,6 +2801,28 @@ export class MockDaemonClient implements DaemonClient {
           open ? { decision_id: open.value.id } : undefined);
       }
       const extra: Change[] = [];
+      if (params.expected_binding_revision != null) {
+        const decision = current.value;
+        const retry = isTaskFailureDecision(decision) && params.option_id === "retry_failed_task";
+        if (decision.affected_task_ids.length !== 1 || (decision.kind !== "product" && !retry)) {
+          throw new RpcClientError("INVALID_ARGUMENT", "Expected a returned question or failed task retry");
+        }
+        const task = state.entities.get(decision.affected_task_ids[0]);
+        const run = decision.requesting_run_id ? state.entities.get(decision.requesting_run_id) : null;
+        if (task?.kind !== "task" || run?.kind !== "run" || (retry
+          ? task.value.state !== "failed" || task.value.active_run_id || run.value.state !== "failed"
+            || run.value.task_id !== task.value.id || run.value.attempt !== task.value.attempt_count
+          : !isReturnedQuestion(decision, task.value, run.value))) {
+          throw new RpcClientError("STALE_DECISION", "This task no longer awaits the decision");
+        }
+        const binding = task.value.binding_id && this.bindings.get(task.value.binding_id);
+        if (!binding || !binding.enabled) throw new RpcClientError("MODEL_UNAVAILABLE", "Select an enabled connection");
+        if (binding.revision !== params.expected_binding_revision) {
+          throw new RpcClientError("MODEL_UNAVAILABLE", "binding changed", false, { reason_code: "binding_revision_changed" });
+        }
+        state.entities.set(task.value.id, { kind: "task", value: { ...task.value, state: "ready", blocked_code: null } });
+        extra.push({ entity_kind: "task", entity_id: task.value.id, operation: "upsert" });
+      }
       if (current.value.kind === "recovery" && current.value.options.some(o => o.id === "stop_reconciled_mission")) {
         const run = current.value.requesting_run_id ? state.entities.get(current.value.requesting_run_id) : null;
         const task = run && run.kind === "run" ? state.entities.get(run.value.task_id) : null;

@@ -16,7 +16,7 @@ import { RpcClientError } from "../daemon/client";
 import { commitOptions, specCommitsEnabled, triggerSummary } from "./automationSpec";
 import { auditText, isRedactedGoal } from "./auditMask";
 import type { AutomationPageClient } from "./AutomationPage";
-import { useAutomationStore } from "./automationStore";
+import { refreshIfCurrent } from "./automationStore";
 
 export type VersionImport = { id: string | null; spec: AutomationSpec; opener?: HTMLElement; onSaved: () => void };
 const next = { draft: "validate", validated: "compare", compared: "approve", approved: "publish" } as const;
@@ -227,10 +227,10 @@ export function VersionPanel({ client, rules, incoming, labelFor, initiallyOpen 
           setSpec(result.current);
           setConfirmed(false);
           setError("");
-          void useAutomationStore.getState().refresh(client);
+          void refreshIfCurrent(client);
         }
         setBook(result);
-        if (result.rollout?.phase === "stopped") void useAutomationStore.getState().refresh(client);
+        if (result.rollout?.phase === "stopped") void refreshIfCurrent(client);
         setError(previous => previous === "watchError" ? "" : previous);
       } catch {
         if (!cancelled && serial === active.current) setError(previous => previous || "watchError");
@@ -289,7 +289,7 @@ export function VersionPanel({ client, rules, incoming, labelFor, initiallyOpen 
         action, revision: book.revision, rule_id: book.rule_id, ...(plan ? { plan } : {}),
         ...(action === "save" ? { spec } : {}), ...(version != null ? { version } : {}),
       });
-      if (["publish", "canary", "stop", "revert", "promote"].includes(action)) await useAutomationStore.getState().refresh(client);
+      if (["publish", "canary", "stop", "revert", "promote"].includes(action)) await refreshIfCurrent(client);
       if (serial !== active.current) return;
       if (action === "discard") {
         focusStatus.current = true;

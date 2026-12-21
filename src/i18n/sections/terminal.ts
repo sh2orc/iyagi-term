@@ -306,6 +306,7 @@ export const ko = {
   "terminal.agent.gemini": "Gemini CLI",
   "terminal.agent.kimi": "Kimi CLI",
   "terminal.agent.mcode": "MiniMax Code",
+  "terminal.gpuFallback": "GPU 렌더러를 쓸 수 없어 일부 터미널을 기본 렌더러로 그립니다(박스 테두리가 줄마다 끊겨 보일 수 있음). 탭으로 돌아오면 다시 시도하고, 계속되면 설정 › 터미널 › GPU(WebGL) 렌더러를 끄세요.",
 } satisfies Record<string, string>;
 
 export const en: Record<keyof typeof ko, string> = {
@@ -609,6 +610,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.agent.gemini": "Gemini CLI",
   "terminal.agent.kimi": "Kimi CLI",
   "terminal.agent.mcode": "MiniMax Code",
+  "terminal.gpuFallback": "The GPU renderer is unavailable, so some terminals use the default renderer (box borders may break between rows). Returning to the tab tries again; if it keeps happening, turn off Settings › Terminal › GPU (WebGL) renderer.",
 };
 
 export const terminalSection: SectionMessages = { ko, en };

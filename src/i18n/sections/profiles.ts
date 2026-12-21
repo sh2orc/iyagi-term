@@ -125,8 +125,10 @@ export const ko = {
   "profile.error.scriptPrefixRequired":
     "interpreter 형태에서는 argv prefix에 스크립트 경로(예: C:\\...\\cli.js)가 최소 1개 필요합니다.",
   "profile.error.programAbsolute": "프로그램 경로는 절대 경로여야 합니다(실행될 경로를 정확히 표시하기 위함).",
+  "profile.error.programTraversal": "실행 파일 경로에 상위 폴더 이동(..)이 있습니다. 정규화된 경로를 입력하세요.",
   "profile.error.cwdRequired": "작업 디렉터리를 입력하세요(절대 경로).",
   "profile.error.cwdAbsolute": "작업 디렉터리는 절대 경로여야 합니다. 존재 여부는 실행 시 확인됩니다.",
+  "profile.error.cwdControl": "작업 디렉터리에 제어 문자(탭 등)가 있습니다. 제거하세요.",
   "profile.error.argvBoth": "인수가 너무 많습니다: {count}개(상한 {maxCount}개) · {bytes}바이트(상한 {maxBytes}바이트).",
   "profile.error.argvCount": "인수가 너무 많습니다: {count}개(상한 {maxCount}개).",
   "profile.error.argvBytes": "인수 크기가 상한을 넘습니다: {bytes}바이트(상한 {maxBytes}바이트).",
@@ -330,8 +332,10 @@ export const en: Record<keyof typeof ko, string> = {
   "profile.error.scriptPrefixRequired":
     "The interpreter form needs at least one script path in the argv prefix (e.g. C:\\...\\cli.js).",
   "profile.error.programAbsolute": "The program path must be absolute, so the exact command that runs is shown.",
+  "profile.error.programTraversal": "The executable path contains a parent-directory segment (..). Enter the normalized path.",
   "profile.error.cwdRequired": "Enter the working directory (absolute path).",
   "profile.error.cwdAbsolute": "The working directory must be an absolute path. Existence is checked at launch.",
+  "profile.error.cwdControl": "The working directory contains control characters (such as tabs). Remove them.",
   "profile.error.argvBoth": "Too many arguments: {count} (limit {maxCount}) · {bytes} bytes (limit {maxBytes} bytes).",
   "profile.error.argvCount": "Too many arguments: {count} (limit {maxCount}).",
   "profile.error.argvBytes": "Argument size exceeds the limit: {bytes} bytes (limit {maxBytes} bytes).",

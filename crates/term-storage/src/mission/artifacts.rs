@@ -7,6 +7,10 @@ use term_contracts::mission::types::Id;
 
 use super::types::{MissionStoreError, MissionStoreResult};
 
+/// The daemon takes ownership of expired uploads until both files are gone.
+/// This label cannot collide with a client connection UUID or daemon.display.
+const CLEANUP_CLIENT: &str = "daemon.cleanup";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UploadRow {
     pub id: Id,
@@ -147,8 +151,8 @@ pub fn get_upload(conn: &Connection, id: &Id) -> MissionStoreResult<Option<Uploa
         .query_row(
             "SELECT id, client_id, mission_id, expected_bytes, next_offset, expected_sha256,
                 media_type, temp_relative_path, committed_artifact_id, expires_at
-             FROM orch_uploads WHERE id = ?1",
-            params![id.as_str()],
+             FROM orch_uploads WHERE id = ?1 AND client_id != ?2",
+            params![id.as_str(), CLEANUP_CLIENT],
             row_to_upload,
         )
         .optional()?;
@@ -164,8 +168,9 @@ pub fn advance_upload(
     to_offset: i64,
 ) -> MissionStoreResult<()> {
     let updated = conn.execute(
-        "UPDATE orch_uploads SET next_offset = ?3 WHERE id = ?1 AND next_offset = ?2",
-        params![id.as_str(), from_offset, to_offset],
+        "UPDATE orch_uploads SET next_offset = ?3 WHERE id = ?1 AND next_offset = ?2
+         AND client_id != ?4",
+        params![id.as_str(), from_offset, to_offset, CLEANUP_CLIENT],
     )?;
     if updated != 1 {
         return Err(MissionStoreError::InvalidState(format!(
@@ -185,12 +190,15 @@ pub fn commit_upload(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let committed: Option<String> = tx
         .query_row(
-            "SELECT committed_artifact_id FROM orch_uploads WHERE id = ?1",
-            params![upload_id.as_str()],
+            "SELECT committed_artifact_id FROM orch_uploads WHERE id = ?1 AND client_id != ?2",
+            params![upload_id.as_str(), CLEANUP_CLIENT],
             |row| row.get(0),
         )
         .optional()?
-        .flatten();
+        .ok_or_else(|| MissionStoreError::NotFound {
+            what: "upload",
+            id: upload_id.to_string(),
+        })?;
     if let Some(existing) = committed {
         let row = tx
             .query_row(
@@ -318,12 +326,33 @@ pub fn expire_display_body(conn: &mut Connection, upload_id: &Id) -> MissionStor
     Ok(())
 }
 
-/// Drop an upload row after its temp file was removed.
-pub fn drop_upload(conn: &mut Connection, id: &Id) -> MissionStoreResult<()> {
-    conn.execute(
-        "DELETE FROM orch_uploads WHERE id = ?1",
-        params![id.as_str()],
+/// A commit may have won since the sweep read the list. Keep the row
+/// discoverable by the next sweep if unlinking fails or the daemon exits.
+fn claim_expired_upload(conn: &mut Connection, id: &Id) -> MissionStoreResult<()> {
+    let claimed = conn.execute(
+        "UPDATE orch_uploads SET client_id = ?2
+         WHERE id = ?1 AND committed_artifact_id IS NULL AND expires_at < ?3
+         AND NOT EXISTS (SELECT 1 FROM orch_artifacts WHERE id = ?1)",
+        params![id.as_str(), CLEANUP_CLIENT, crate::time::now_iso8601()],
     )?;
+    if claimed != 1 {
+        return Err(MissionStoreError::InvalidState(format!(
+            "upload {id} is not available for cleanup"
+        )));
+    }
+    Ok(())
+}
+
+pub fn drop_upload(conn: &mut Connection, id: &Id) -> MissionStoreResult<()> {
+    let deleted = conn.execute(
+        "DELETE FROM orch_uploads WHERE id = ?1 AND client_id = ?2 AND committed_artifact_id IS NULL",
+        params![id.as_str(), CLEANUP_CLIENT],
+    )?;
+    if deleted != 1 {
+        return Err(MissionStoreError::InvalidState(format!(
+            "upload {id} is no longer pending"
+        )));
+    }
     Ok(())
 }
 
@@ -335,6 +364,7 @@ pub enum UploadOp {
         from_offset: i64,
         to_offset: i64,
     },
+    ClaimExpired(Id),
     Drop(Id),
     /// [`expire_display_body`].
     ExpireDisplay(Id),
@@ -348,6 +378,7 @@ pub fn apply_upload_op(conn: &mut Connection, op: &UploadOp) -> MissionStoreResu
             from_offset,
             to_offset,
         } => advance_upload(conn, id, *from_offset, *to_offset),
+        UploadOp::ClaimExpired(id) => claim_expired_upload(conn, id),
         UploadOp::Drop(id) => drop_upload(conn, id),
         UploadOp::ExpireDisplay(id) => expire_display_body(conn, id),
     }

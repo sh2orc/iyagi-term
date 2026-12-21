@@ -2,10 +2,11 @@
  * mission 화면 공용 소형 도구(O16) — artifact 본문 비동기 훅과 시각 포맷.
  */
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { cachedArtifactText, readArtifactText } from "./bodyCache";
+import { useMissionConnectionStore } from "./missionConnection";
 
 export { isInternalIntegration, isDeterministicIntegration } from "./executionKind";
 export { newRequestId } from "./requestId";
@@ -33,41 +34,53 @@ export interface ArtifactTextState {
  * artifact 본문을 화면 수명 캐시(bodyCache)로 읽는다. 같은 본문을 읽다가
  * 실패하면 호출부에서 retryKey를 바꿔 다시 요청할 수 있다.
  */
-export function useArtifactText(ref: ArtifactRef | null, retryKey = 0): ArtifactTextState {
+export function useArtifactText(ref: ArtifactRef | null, retryKey = 0, active = true): ArtifactTextState {
   const artifactId = ref?.id ?? null;
   const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
+  const connection = useMissionConnectionStore(s => artifactId === null ? null : s);
+  const offline = connection?.status === "disconnected";
+  const reconnects = connection?.reconnects ?? 0;
   // 대화를 다시 열면 캐시된 본문은 로딩 상태를 거치지 않고 첫 렌더에서 표시한다.
   const cached = useMemo(
     () => client && artifactId !== null ? cachedArtifactText(client, artifactId, "peek") : undefined,
     [client, artifactId, retryKey],
   );
-  const [result, setResult] = useState<{ id: string; client: NonNullable<typeof client>; value: ArtifactTextState } | null>(null);
+  const [result, setResult] = useState<{
+    id: string; client: NonNullable<typeof client>; retryKey: number; reconnects: number; value: ArtifactTextState;
+  } | null>(null);
+  const current = result && result.id === artifactId && result.client === client && result.retryKey === retryKey
+    && (!result.value.error || result.reconnects === reconnects) ? result.value : null;
+  const loaded = current !== null && !current.error;
 
+  // 탭을 숨겨도 진행 중인 조회는 유지한다. 재연결 시 완료된 본문은 보존하고 이전 요청만 분리한다.
+  const request = useRef<symbol | null>(null);
   useEffect(() => {
     setResult(null);
-    if (artifactId === null || !client) return;
+  }, [artifactId, client, retryKey]);
+  useEffect(() => () => { request.current = null; }, [artifactId, client, retryKey, reconnects]);
+
+  useEffect(() => {
+    if (!active || offline || loaded || artifactId === null || !client || request.current) return;
     if (cached !== undefined) {
       cachedArtifactText(client, artifactId, "touch");
       return;
     }
-    let alive = true;
     const byteLength = Number(ref?.bytes ?? 0);
+    const token = Symbol();
+    request.current = token;
     readArtifactText(client, artifactId, byteLength)
       .then((text) => {
-        if (alive) setResult({ id: artifactId, client, value: { text, error: false } });
+        if (request.current === token) setResult({ id: artifactId, client, retryKey, reconnects, value: { text, error: false } });
       })
       .catch(() => {
-        if (alive) setResult({ id: artifactId, client, value: { text: null, error: true } });
+        if (request.current === token) setResult({ id: artifactId, client, retryKey, reconnects, value: { text: null, error: true } });
       });
-    return () => {
-      alive = false;
-    };
     // bytes는 같은 artifact에서 변하지 않는다. 다른 client의 같은 ID는 별도 본문이다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifactId, client, retryKey, cached]);
+  }, [artifactId, client, retryKey, reconnects, cached, active, offline, loaded]);
 
   if (cached !== undefined) return { text: cached, error: false };
-  if (result && result.id === artifactId && result.client === client) return result.value;
+  if (current) return current;
   return { text: artifactId === null ? "" : null, error: artifactId !== null && client === null };
 }
 

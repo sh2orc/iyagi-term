@@ -35,6 +35,10 @@ export type FleetInbox = {
   replacements: Map<string, Message>;
 };
 
+export function deliveryReviewLabel(t: LabelTranslate, showOutput: boolean, count: number) {
+  return t(showOutput ? "missions.talk.reviewDelivery" : "missions.office.reviewHidden", { count });
+}
+
 export function instructionReceipt(t: LabelTranslate, last: Pick<Message, "created_at" | "delivery">, queued: number) {
   const latest = t("missions.talk.lastInstruction", {
     time: formatClock(last.created_at), status: t(deliveryLabelKey(last.delivery)),

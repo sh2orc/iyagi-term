@@ -15,6 +15,7 @@ import {
   CAPS_SECTION_LABEL,
   CAPS_SECTION_NOTE,
   ENFORCEMENT_OPTIONS,
+  LIMIT_LABELS,
   limitRealities,
 } from "./capabilityUi";
 import { MIN_RESERVATION_GIB, draftToNumericPolicy, type PolicyDraft } from "./policyDraft";
@@ -25,6 +26,20 @@ export interface PolicyEditorProps {
   onChange: (patch: Partial<PolicyDraft>) => void;
   capabilities: Capabilities | null;
   idPrefix: string;
+}
+
+/** 메모리 상한의 바닥·끝(GiB). 끝은 바이트로 바꿨을 때 u64를 넘지 않는 가장 큰 값이다. */
+const MEMORY_CAP_MIN_GIB = 0.01;
+const MEMORY_CAP_MAX_GIB = 2 ** 34 - 1;
+
+/**
+ * 메모리 상한의 −/+ 단추와 화살표 키 한 칸 — 칸이 보이는 정밀도(소수 둘째 자리)의 0.01 GiB. 어떤 값이든 입력할 수 있게
+ * 눈금은 `step="any"`로 두었기에 브라우저는 1 GiB씩 움직인다. 그래서 화살표 키는 여기서 바꾸고, 같은 자리의 네이티브 ▲▼은
+ * profiles.css가 가린다. 바닥·끝을 넘지 않는다.
+ */
+export function stepMemoryCap(current: number | null, direction: 1 | -1): number {
+  const ticks = Math.round((current ?? 0) * 100) + direction;
+  return Math.min(Math.round(MEMORY_CAP_MAX_GIB * 100), Math.max(1, ticks)) / 100;
 }
 
 export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps): JSX.Element {
@@ -127,22 +142,51 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
       <fieldset className="caps-editor">
         <legend>{t(CAPS_SECTION_LABEL)}</legend>
         <p className="muted">{t(CAPS_SECTION_NOTE)}</p>
-        <label>
+        {/* for 없이 감싸면 첫 단추("−")가 라벨 대상이 되어, 라벨 글자만 눌러도 값이 줄어든다(예약 칸과 같다). */}
+        <label htmlFor={`${idPrefix}-memory-max`}>
           {t("policy.memoryMax")}
-          <input
-            type="number"
-            min={0.25}
-            step={0.25}
-            value={draft.memoryMaxGiB ?? ""}
-            placeholder={t("policy.unsetPlaceholder")}
-            onChange={(e) => onChange({ memoryMaxGiB: e.target.value === "" ? null : Number(e.target.value) })}
-          />
+          <span className="stepper">
+            <button
+              type="button"
+              aria-label={`${LIMIT_LABELS.memory_max_bytes} −`}
+              onClick={() => onChange({ memoryMaxGiB: stepMemoryCap(draft.memoryMaxGiB, -1) })}
+            >
+              −
+            </button>
+            <input
+              id={`${idPrefix}-memory-max`}
+              aria-label={t("policy.memoryMax")}
+              type="number"
+              // 데몬은 0만 거절한다(launch.rs LaunchPolicy::validate). 바닥은 이 칸이 소수 둘째 자리까지 보여 그 아래가 0으로
+              // 되돌아오는 값이자 Linux가 적용하는 한 페이지(4–64 KiB)보다 큰 값이다. 눈금은 없다 — 0.25 간격이면 0.3·1.2 GiB를
+              // 브라우저가 막았다. 눈금이 없으면 브라우저는 1 GiB씩 움직이므로 화살표 키와 −/+ 단추는 stepMemoryCap으로 0.01씩 움직인다.
+              min={MEMORY_CAP_MIN_GIB}
+              step="any"
+              max={MEMORY_CAP_MAX_GIB}
+              value={draft.memoryMaxGiB ?? ""}
+              placeholder={t("policy.unsetPlaceholder")}
+              onChange={(e) => onChange({ memoryMaxGiB: e.target.value === "" ? null : Number(e.target.value) })}
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                event.preventDefault();
+                onChange({ memoryMaxGiB: stepMemoryCap(draft.memoryMaxGiB, event.key === "ArrowUp" ? 1 : -1) });
+              }}
+            />
+            <button
+              type="button"
+              aria-label={`${LIMIT_LABELS.memory_max_bytes} +`}
+              onClick={() => onChange({ memoryMaxGiB: stepMemoryCap(draft.memoryMaxGiB, 1) })}
+            >
+              +
+            </button>
+          </span>
         </label>
         <label>
           {t("policy.cpuMax")}
           <input
             type="number"
-            min={0.1}
+            // 바닥 0.01은 Linux cgroup의 최소 할당량(100 ms 주기에 1 ms)이다 — 데몬은 0만 거절한다.
+            min={0.01}
             max={1024}
             // 단계는 min부터 센다 — step 0.5면 0.1·0.6·1.1…만 맞는 값이라 2코어를 넣으면 브라우저가 저장·실행을 막았다.
             // 데몬은 (0, 1024]의 어떤 값이든 받는다. 화살표 키는 1코어씩 움직인다.

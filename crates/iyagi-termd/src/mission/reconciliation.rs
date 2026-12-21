@@ -326,15 +326,29 @@ impl MissionService {
         &self,
         snapshot: &MissionEntities,
         decision: &Decision,
+        binding_revision: Option<u64>,
     ) -> Result<Task, MissionRpcError> {
         let task = self.reconciled_decision_task(snapshot, decision)?;
+        if let Some(revision) = binding_revision {
+            // Internal integration restarts rebuild the workspace, not the old worker.
+            let id = task
+                .execution_binding_id()
+                .filter(|_| !task.is_internal_integration() && task.kind != TaskKind::Verify)
+                .ok_or_else(|| {
+                    MissionRpcError::new(
+                        MissionErrorCode::InvalidArgument,
+                        "this recovery does not resume a model binding",
+                    )
+                })?;
+            return self.prepare_explicit_retry(snapshot, task, Some((id, Some(revision))));
+        }
         if task.is_internal_integration() {
             let run = self
                 .reconciled_task_run(snapshot, task)
                 .expect("validated termination evidence");
             self.prepare_integration_restart(snapshot, task, run)
         } else {
-            self.prepare_task_retry(snapshot, task, None)
+            self.prepare_explicit_retry(snapshot, task, None)
         }
     }
 

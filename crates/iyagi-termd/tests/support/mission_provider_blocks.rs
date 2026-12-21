@@ -167,6 +167,129 @@ fn blocked_result_opens_one_linked_decision_and_retry_delivers_the_instruction()
 }
 
 #[test]
+fn provider_retry_requires_reselection_after_a_launch_setting_changes() {
+    let (rig, mut actor, _, decision, task) = blocked_rig();
+    let mission = rig.snapshot().mission;
+    let mut binding = fake_binding();
+    binding.model_id = "reviewed-model".into();
+    let save = |target: &Binding, expected: u64| -> Binding {
+        let saved = rpc(
+            &rig.service,
+            &rig.conn,
+            "binding.save",
+            json!({"request_id":Id::generate(),"expected_revision":expected.to_string(),"binding":target}),
+        );
+        serde_json::from_value(saved["binding"].clone()).unwrap()
+    };
+    binding = save(&binding, 0);
+    let mut policy = mission.policy;
+    policy.allowed_binding_ids.push(binding.id.clone());
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":mission.revision,
+            "policy":policy,"role_bindings":mission.role_bindings}),
+    );
+    let select = |target: &Binding| {
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.task.control",
+            json!({"request_id":Id::generate(),"mission_id":rig.id,
+                "expected_revision":rig.snapshot().mission.revision,"task_id":task.id,
+                "action":"reassign","binding_id":target.id,"expected_binding_revision":target.revision}),
+        );
+    };
+    select(&binding);
+    binding.model_id = "edited-model".into();
+    binding = save(&binding, binding.revision.get());
+    let before = rig.snapshot();
+    for option in ["change_model", "retry_with_instruction"] {
+        let error = rig
+            .service
+            .handle(
+                &rig.conn,
+                "mission.decision.answer",
+                &answer(&rig, &decision, Some(option), Some("Use the mirror.")),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.code, MissionErrorCode::ModelUnavailable);
+        assert_eq!(
+            error.details.reason_code.as_deref(),
+            Some("reassigned_binding_changed")
+        );
+        let after = rig.snapshot();
+        assert_eq!(after.mission.revision, before.mission.revision);
+        assert_eq!(after.tasks, before.tasks);
+        assert_eq!(after.decisions, before.decisions);
+        assert_eq!(after.runs, before.runs);
+    }
+
+    select(&binding);
+    binding.label = "Display change only".into();
+    save(&binding, binding.revision.get());
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        answer(&rig, &decision, Some("change_model"), None),
+    );
+    assert!(rig.snapshot().tasks.iter().any(|t| {
+        t.id == task.id && t.state == TaskState::Ready && t.binding_id.as_ref() == Some(&binding.id)
+    }));
+    actor.shutdown();
+}
+
+#[test]
+fn workspace_collision_keeps_provider_recovery_open_until_restored() {
+    let (rig, mut actor, _, decision, task) = blocked_rig();
+    let directory = rig.dir.path().join("missions").join(rig.id.as_str());
+    let workspaces = directory.join("workspaces");
+    let saved = directory.join("saved-workspaces");
+    std::fs::rename(&workspaces, &saved).unwrap();
+    std::fs::write(&workspaces, b"keep").unwrap();
+    let retry = || {
+        answer(
+            &rig,
+            &decision,
+            Some("retry_with_instruction"),
+            Some("Use the public mirror."),
+        )
+    };
+    let before = rig.snapshot();
+    let error = rig
+        .service
+        .handle(&rig.conn, "mission.decision.answer", &retry())
+        .err()
+        .unwrap();
+    assert_eq!(error.code, MissionErrorCode::InvalidState);
+    assert_eq!(
+        error.details.reason_code.as_deref(),
+        Some("workspace_directory_collision")
+    );
+    let blocked = rig.snapshot();
+    assert_eq!(blocked.mission.revision, before.mission.revision);
+    assert_eq!(blocked.runs.len(), before.runs.len());
+    assert!(blocked
+        .decisions
+        .iter()
+        .any(|d| d.id == decision.id && is_blocked_decision(d)));
+    assert_eq!(std::fs::read(&workspaces).unwrap(), b"keep");
+
+    std::fs::rename(&workspaces, directory.join("saved-file")).unwrap();
+    std::fs::rename(&saved, &workspaces).unwrap();
+    rpc(&rig.service, &rig.conn, "mission.decision.answer", retry());
+    let after = rig.snapshot();
+    assert!(after
+        .tasks
+        .iter()
+        .any(|t| t.id == task.id && t.state == TaskState::Ready));
+    actor.shutdown();
+}
+
+#[test]
 fn blocked_task_answers_validate_choices_and_replan_hands_the_report_to_the_lead() {
     let (rig, mut actor, _contexts, decision, task) = blocked_rig();
     let missing = rig

@@ -347,37 +347,80 @@ pub fn mission_progress(
     ids: &[Id],
 ) -> MissionStoreResult<Vec<term_contracts::mission::rpc::MissionProgress>> {
     let ids = serde_json::to_string(ids).map_err(|e| corrupt("progress ids", e))?;
+    // A run can hold a slot while awaiting approval. Match only its current
+    // requests, once per task, even when several approvals are outstanding.
     let mut query = conn.prepare_cached(
-        "SELECT m.id, CAST(m.revision AS TEXT), COUNT(t.id),
+        "WITH activity AS (
+           SELECT t.id, t.mission_id, t.ordinal, CASE
+             WHEN r.state IN ('prepared', 'starting', 'stopping') THEN r.state
+             WHEN t.state = 'awaiting_input' OR r.state = 'awaiting_input' THEN 'awaiting_input'
+             WHEN r.state = 'running' AND EXISTS (
+                 SELECT 1 FROM orch_entities d
+                 WHERE d.mission_id = t.mission_id AND d.kind = 'decision'
+                   AND json_extract(d.document_json, '$.state') = 'open'
+                   AND json_extract(d.document_json, '$.kind') IN ('approval', 'product')
+                   AND json_extract(d.document_json, '$.requesting_run_id') = r.id
+                   AND t.id IN (SELECT value FROM json_each(d.document_json, '$.affected_task_ids'))
+             ) THEN 'awaiting_input'
+             ELSE COALESCE(r.state, t.state) END AS state
+           FROM orch_tasks t LEFT JOIN orch_runs r ON r.mission_id = t.mission_id
+             AND r.task_id = t.id AND r.id = json_extract(t.document_json, '$.active_run_id')
+           WHERE t.mission_id IN (SELECT value FROM json_each(?1))
+             AND t.state IN ('running', 'awaiting_input')
+         )
+         SELECT m.id, CAST(m.revision AS TEXT), COUNT(t.id),
                 COUNT(*) FILTER (WHERE t.state = 'succeeded'),
-                COUNT(*) FILTER (WHERE t.state = 'running'),
-                (SELECT substr(json_extract(a.document_json, '$.title'), 1, 160)
-                 FROM orch_tasks a WHERE a.mission_id = m.id AND a.state = 'running'
+                COUNT(*) FILTER (WHERE live.state = 'running'),
+                (SELECT substr(json_extract(task.document_json, '$.title'), 1, 160)
+                 FROM activity a JOIN orch_tasks task ON task.id = a.id
+                 WHERE a.mission_id = m.id AND a.state = 'running'
                  ORDER BY a.ordinal LIMIT 1),
                 COUNT(*) FILTER (WHERE t.state = 'blocked'
                   AND json_extract(t.document_json, '$.active_run_id') IS NULL
                   AND json_extract(t.document_json, '$.blocked_code') IN
                       ('provider_rate_limited', 'transient_retry', 'plan_format_repair')),
                 GROUP_CONCAT(DISTINCT json_extract(t.document_json, '$.binding_id'))
-                    FILTER (WHERE t.state = 'running')
+                    FILTER (WHERE live.state = 'running'),
+                MAX(json_extract(t.document_json, '$.repair_cycle')) FILTER (
+                  WHERE m.state IN ('running', 'paused', 'pausing')
+                    AND t.state NOT IN ('failed', 'succeeded')
+                    AND json_array_length(t.document_json, '$.failure_repair_run_ids') > 0),
+                COUNT(*) FILTER (
+                  WHERE m.state IN ('running', 'paused', 'pausing')
+                    AND t.state = 'succeeded'
+                    AND json_array_length(t.document_json, '$.failure_repair_run_ids') > 0
+                    AND EXISTS (
+                      SELECT 1 FROM orch_entities d
+                      WHERE d.mission_id = m.id AND d.kind = 'decision'
+                        AND json_extract(d.document_json, '$.state') = 'open'
+                        AND json_extract(d.document_json, '$.kind') = 'plan'
+                        AND t.id IN (SELECT value FROM json_each(d.document_json, '$.affected_task_ids')))),
+                COUNT(*) FILTER (WHERE live.state = 'awaiting_input')
          FROM orch_missions m LEFT JOIN orch_tasks t
            ON t.mission_id = m.id AND t.state NOT IN ('cancelled', 'superseded')
+         LEFT JOIN activity live ON live.id = t.id
          WHERE m.id IN (SELECT value FROM json_each(?1)) AND m.archived_at IS NULL
          GROUP BY m.id",
     )?;
     let rows = query.query_map([ids], |row| {
+        // A Lead finishes producing the proposal before the user applies it.
+        // An earlier proposal that was revised must not discount its successor.
+        let pending: u32 = row.get(9)?;
         Ok(term_contracts::mission::rpc::MissionProgress {
             mission_id: row.get(0)?,
             revision: row.get(1)?,
             total: row.get(2)?,
-            done: row.get(3)?,
+            done: row.get::<_, u32>(3)? - pending,
             running: row.get(4)?,
+            awaiting_input: row.get(10)?,
             current_task: row.get(5)?,
             automatic_wait: row.get(6)?,
             running_binding_ids: row
                 .get::<_, Option<String>>(7)?
                 .map(|ids| ids.split(',').map(String::from).collect())
                 .unwrap_or_default(),
+            repair_cycle: row.get(8)?,
+            repair_pending: pending > 0,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)

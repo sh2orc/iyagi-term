@@ -1,7 +1,9 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type TouchEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type TouchEvent } from "react";
 import { useI18n } from "../../i18n";
+import { matchesModelTerm, matchesTaskWords } from "../../features/missions/labels";
 import type { VisibleNoteSender } from "../../features/missions/FleetAgentChat";
-import { Desk, type Seat, terminalWorkstation, workstation } from "./Desk";
+import { withoutStatusGlyph } from "../../features/terminal/osc";
+import { Desk, seatTitle, type Seat, terminalWorkstation, workstation } from "./Desk";
 
 const MIN_ZOOM = 80;
 const MAX_ZOOM = 160;
@@ -19,15 +21,19 @@ function touchPair({ touches, currentTarget }: TouchEvent<HTMLDivElement>) {
   };
 }
 
-export function Floor({ seats, current, select, mission = false, following, conversation, openNotes, noteSender,
-  nextNote, notePreview, previewRecipient }: {
+export function Floor({ seats, current, select, mission = false, following, conversation, prepareInstruction, chooseModel, request, openNotes, noteSender,
+  nextNote, notePreview, previewRecipient, nextDraft }: {
   seats: Seat[]; current: string; select: (id: string) => void; mission?: boolean; following?: boolean;
   openNotes?: (taskId: string, runId: string) => void;
   noteSender?: VisibleNoteSender | null;
   nextNote?: { id: string; name: string; count: number; open: () => void };
+  nextDraft?: { count: number; name: string; label: string; open: () => void };
   notePreview?: ReactNode;
   previewRecipient?: string;
-  conversation?: { runId: string; open: () => void; active: boolean };
+  conversation?: { runId: string; open: () => void; active: boolean; fromRecord?: boolean };
+  prepareInstruction?: () => void;
+  chooseModel?: () => void;
+  request?: { id: string; label: string; expanded: boolean; open: () => void };
 }) {
   const { t } = useI18n();
   const viewport = useRef<HTMLDivElement>(null);
@@ -35,6 +41,8 @@ export function Floor({ seats, current, select, mission = false, following, conv
   const helpId = useId();
   const [compact, setCompact] = useState(false);
   const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const focusedMatch = useRef<HTMLButtonElement | null>(null);
   const focusLinkedDesk = useRef(false);
   const focusedDesk = useRef<HTMLElement | null>(null);
   const focusedRunControl = useRef<HTMLElement | null>(null);
@@ -69,14 +77,23 @@ export function Floor({ seats, current, select, mission = false, following, conv
     anchor.current = { x: pair.x, y: pair.y, u: start.u, v: start.v };
     setZoom(next);
   }
+  // 지도가 실제로 넘칠 때만 스크롤 전달을 막는다. 넘치지 않으면 지도 위 스와이프가 대화상자를 스크롤해야 한다.
+  const [pannable, setPannable] = useState(true);
   useLayoutEffect(() => {
     const node = viewport.current!;
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      setBounds({ width, height });
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target !== node) continue;
+        const { width, height } = entry.contentRect;
+        setBounds({ width, height });
+      }
+      setPannable(node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight);
     });
     observer.observe(node);
+    // 배율·좌석 수가 바뀌면 지도 상자는 그대로이고 안쪽 상자만 커진다.
+    const world = node.querySelector(":scope > .office-world");
+    if (world) observer.observe(world);
     return () => observer.disconnect();
   }, []);
   const index = seats.findIndex(s => s.id === current);
@@ -165,10 +182,27 @@ export function Floor({ seats, current, select, mission = false, following, conv
   }, [current, index, size, height, columns, focus, compact, width, bounds.height]);
 
   const seat = seats[index];
+  const modelAction = t(seat.tone === "waiting" ? "missions.cost.changeModel" : "missions.board.chooseModel");
+  const chatAction = t(conversation?.active ? "missions.office.goToChat"
+    : conversation?.fromRecord ? "missions.office.chatWithCurrent" : "missions.talk.direct");
+  // 따라가는 좌석의 상태가 바뀌면 한 번 알린다. 좌석을 옮기면 초점 이동으로 읽히므로 알림을 비우고,
+  // 제목만 바뀐 것(스피너 프레임 포함)은 알리지 않는다.
+  const [stateNotice, setStateNotice] = useState("");
+  const noticedState = useRef({ id: seat.id, state: seat.tone + " " + seat.status });
+  useEffect(() => {
+    const state = seat.tone + " " + seat.status;
+    const before = noticedState.current;
+    if (before.id === seat.id && before.state === state) return;
+    noticedState.current = { id: seat.id, state };
+    setStateNotice(before.id === seat.id ? `${withoutStatusGlyph(seat.title).trim() || seat.title} · ${seat.status}` : "");
+  }, [seat.id, seat.tone, seat.status]);
   const parents = new Set(seat.parents);
   const waitingFor = new Set(seat.waitingFor);
   const incoming: number[] = [], outgoing: number[] = [], waiting: number[] = [];
+  const repairPlan: number[] = [], failedSources: number[] = [];
   seats.forEach((other, i) => {
+    if (other.id === seat.repairPlan) repairPlan.push(i);
+    if (other.repairPlan === current) failedSources.push(i);
     if (waitingFor.has(other.id)) waiting.push(i);
     else if (parents.has(other.id)) incoming.push(i);
     if (other.parents?.includes(current)) outgoing.push(i);
@@ -178,16 +212,41 @@ export function Floor({ seats, current, select, mission = false, following, conv
     setFocus(n => n + 1);
   }
   const needle = query.trim().normalize().toLowerCase();
-  const results = needle ? seats.flatMap((s, i) =>
-    [s.title, s.subtitle, s.status, s.context, s.reason, s.instruction?.label, s.instruction?.detail, s.notes?.label].some(field =>
-      field?.normalize().toLowerCase().includes(needle)) ? [i] : []) : [];
+  const seatNumber = needle && seat.task ? ` · #${seat.task.ordinal + 1}` : "";
+  const searchLabel = t(mission ? "missions.office.taskSearch" : "missions.office.search");
+  const words = needle.split(/\s+/);
+  const results = needle ? seats.flatMap((s, i) => {
+    const fields = [s.title, s.subtitle, s.status, s.context, s.reason, s.draftLabel, s.instruction?.label, s.instruction?.detail, s.notes?.label];
+    const matches = !s.task
+      ? fields.some(field => field?.normalize().toLowerCase().includes(needle))
+      : matchesTaskWords(s.task.ordinal, words, [...fields, s.role].join(" ").normalize().toLowerCase());
+    return matches ? [i] : [];
+  }) : [];
+  const matchIndex = results.indexOf(index);
+  const pageSize = width < 420 ? 1 : width < 640 ? 2 : 3;
+  const pageStart = Math.floor(Math.max(0, matchIndex) / pageSize) * pageSize;
+  // A status or model update can remove a result while the user is tabbing through it.
+  useLayoutEffect(() => {
+    if (focusedMatch.current && !focusedMatch.current.isConnected) {
+      focusedMatch.current = null;
+      if (document.activeElement === document.body) search.current?.focus({ preventScroll: true });
+    }
+  });
   function find(backward: boolean) {
     if (!results.length) return;
-    const ordered = backward ? [...results].reverse() : results;
-    jump(ordered.find(i => backward ? i < index : i > index) ?? ordered[0]);
+    const next = backward ? (matchIndex <= 0 ? results.length - 1 : matchIndex - 1) : (matchIndex + 1) % results.length;
+    jump(results[next]);
+  }
+  function clearSearch(event: KeyboardEvent<HTMLDivElement>) {
+    if (!query || event.key !== "Escape" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setQuery("");
+    search.current?.focus();
   }
   function navigate(event: KeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") return clearSearch(event);
     const target = event.target;
     if (!(target instanceof HTMLButtonElement)) return;
     const i = Array.from(event.currentTarget.querySelectorAll("button")).indexOf(target);
@@ -221,7 +280,8 @@ export function Floor({ seats, current, select, mission = false, following, conv
   const destination = previewRecipient ? seats.findIndex(s => s.id === previewRecipient) : index;
   const sender = noteSender && destination >= 0 && noteSender.taskId !== seats[destination].id
     ? seats.findIndex(s => s.id === noteSender.taskId) : -1;
-  function wire(from: number, to: number, note = false) {
+  function wire(from: number, to: number, kind?: "note" | "repair") {
+    const note = kind === "note";
     const x = (i: number) => (i % columns + .5) * size;
     const y = (i: number) => Math.floor(i / columns) * height + height * (note ? .31 : .38);
     const dx = Math.sign(x(to) - x(from)) || (to % columns === 0 ? -1 : 1);
@@ -240,8 +300,13 @@ export function Floor({ seats, current, select, mission = false, following, conv
     }
     if (note) return <path key="note" d={path} data-note-from={seats[from].id} data-note-to={seats[to].id}
       markerEnd="url(#office-note-arrow)" />;
+    if (kind === "repair") return <path key={"repair-" + from} d={path} data-repair-from={seats[from].id}
+      data-repair-to={seats[to].id} markerEnd="url(#office-repair-arrow)" />;
     const unresolved = seats[to].waitingFor?.includes(seats[from].id);
-    return <path key={from + "-" + to} d={path} data-waiting={unresolved || undefined} markerEnd="url(#office-arrow)" />;
+    // 양 끝이 모두 실행 중이 아니면(끝났거나 멈춘 미션) 흐름 표시를 멈춰 매 프레임 다시 그리지 않는다.
+    const idle = !seats[from].typing && !seats[to].typing;
+    return <path key={from + "-" + to} d={path} data-waiting={unresolved || undefined} data-idle={idle || undefined}
+      markerEnd="url(#office-arrow)" />;
   }
   const done = seats.filter(s => s.done).length;
   const running = mission ? seats.flatMap((s, i) => s.tone === "running" ? [i] : []) : [];
@@ -265,7 +330,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
       viewport.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
     }
     if (previous !== document.activeElement) focusedRunControl.current = null;
-  }, [running.length, conversation?.runId, reviews.length, inboxes.length, sender, nextNote?.id]);
+  });
   const groups = mission ? ["attention", "running", "waiting", "finished"] : ["attention", "live", "waiting", "offline"];
   return <section className="office-map" aria-label={t("missions.office.title")}>
     {mission ? workstation : terminalWorkstation}
@@ -281,6 +346,17 @@ export function Floor({ seats, current, select, mission = false, following, conv
           title={t("missions.office.next", { status: label })}
           onClick={() => { if (matches.length) jump(matches.find(i => i > index) ?? matches[0]); }}>{label} <b>{matches.length}</b></button>;
       })}
+      {nextDraft && <button type="button" className="office-draft-seats"
+        title={nextDraft.label + " · " + nextDraft.name}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={event => {
+          if (event.detail > 1) return;
+          nextDraft.open();
+          setFocus(n => n + 1);
+        }}>
+        {t("missions.talk.draftCount", { count: nextDraft.count })} → {nextDraft.label} <bdi>{nextDraft.name}</bdi>
+      </button>}
       {nextReview !== undefined && <button className="office-delivery-seats" type="button"
         title={t("missions.office.nextDelivery", { name: seats[nextReview].title })}
         onFocus={event => { focusedRunControl.current = event.currentTarget; }}
@@ -288,7 +364,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
         onClick={() => jump(nextReview)}>
         {t("missions.office.deliverySeats", { count: reviews.length })} →
       </button>}
-      {openNotes && recipient?.notes && <button className="office-note-seats" type="button"
+      {openNotes && recipient?.notes && <button key={"notes-" + recipient.notes.runId} className="office-note-seats" type="button"
         title={t("missions.office.nextInbox", { name: recipient.title }) + " · " + recipient.notes.label}
         aria-description={t("missions.office.nextInbox", { name: recipient.title })}
         onFocus={event => { focusedRunControl.current = event.currentTarget; }}
@@ -300,50 +376,73 @@ export function Floor({ seats, current, select, mission = false, following, conv
         {t("missions.office.noteSeats", { count: inboxes.length })} →
       </button>}
     </div>
-    {live && <div className="office-running"
-      onFocusCapture={event => { focusedRunControl.current = event.target; }}
-      onBlurCapture={event => { if (event.relatedTarget) focusedRunControl.current = null; }}>
-      <button type="button" className="office-running-seat"
-        title={[live.title, live.subtitle, live.context].filter(Boolean).join(" · ")}
-        onClick={() => {
-          focusLinkedDesk.current = true;
-          jump(running[preview]);
-        }}>
-        <b>{t("missions.board.running")} {preview + 1}/{running.length}</b>
-        <strong aria-live="polite">{live.title}</strong>
-        <span>{[live.subtitle, live.context].filter(Boolean).join(" · ")}</span>
-      </button>
-      {running.length > 1 && <button type="button" aria-label={t("missions.office.nextRun")}
-        onClick={() => jump(running[(preview + 1) % running.length])}>→</button>}
-    </div>}
-    <div className="office-finder">
-      <input type="search" value={query} aria-label={t("missions.office.search")}
-        placeholder={t("missions.office.search")} onChange={event => setQuery(event.target.value)}
+    <div className="office-finder" onKeyDown={clearSearch}>
+      <input ref={search} type="search" value={query} aria-label={searchLabel}
+        placeholder={searchLabel} onChange={event => setQuery(event.target.value)}
         onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           if (event.key === "Enter") {
             event.preventDefault();
             find(event.shiftKey);
           }
-          if (event.key === "Escape" && query) {
-            event.preventDefault();
-            event.stopPropagation();
-            setQuery("");
-          }
         }} />
       {needle && <>
-        <output aria-live="polite">{results.includes(index)
-          ? `${results.indexOf(index) + 1}/${results.length}`
+        <output aria-live="polite">{matchIndex >= 0
+          ? `${matchIndex + 1}/${results.length}`
           : t("missions.office.matches", { count: results.length })}</output>
-        <button type="button" aria-label={t("missions.office.previousResult")} disabled={!results.length}
+        <button type="button" aria-label={t("missions.office.previousResult")} aria-disabled={!results.length}
           onClick={() => find(true)}>↑</button>
-        <button type="button" aria-label={t("missions.office.nextResult")} disabled={!results.length}
+        <button type="button" aria-label={t("missions.office.nextResult")} aria-disabled={!results.length}
           onClick={() => find(false)}>↓</button>
       </>}
       <button type="button" aria-pressed={compact} onClick={() => setCompact(value => !value)}>
         {t("missions.office.list")}
       </button>
     </div>
+    {!needle && live && <div className="office-running" aria-live="polite"
+      onFocusCapture={event => { focusedRunControl.current = event.target; }}
+      onBlurCapture={event => { if (event.relatedTarget) focusedRunControl.current = null; }}>
+      <button type="button" key={live.id} className="office-running-seat"
+        title={[seatTitle(live), live.subtitle, live.context].filter(Boolean).join(" · ")}
+        onClick={() => {
+          focusLinkedDesk.current = true;
+          jump(running[preview]);
+        }}>
+        <b>{t("missions.board.running")} {preview + 1}/{running.length}</b>
+        <strong>{seatTitle(live)}</strong>
+        <span>{[live.subtitle, live.context].filter(Boolean).join(" · ")}</span>
+      </button>
+      {running.length > 1 && <button type="button" aria-label={t("missions.office.nextRun")}
+        onClick={() => jump(running[(preview + 1) % running.length])}>→</button>}
+    </div>}
+    {needle && <div className="office-search-results" role="group"
+      aria-label={t("missions.office.matches", { count: results.length })} onKeyDown={clearSearch}>
+      {results.length === 0 && <span>{t("missions.office.noMatches")}</span>}
+      {results.slice(pageStart, pageStart + pageSize).map(i => {
+        const result = seats[i];
+        const name = seatTitle(result);
+        // 검색에 쓰인 전달 상태와 메모 건수를 모델명 앞에 보여 준다.
+        const hints = [result.reason, result.instruction?.label, result.instruction?.detail, result.notes?.label]
+          .flatMap(field => field?.split(" · ") ?? [])
+          .filter(part => {
+            const text = part.normalize().toLowerCase();
+            return words.some(word => matchesModelTerm(text, word));
+          });
+        const detail = [...new Set(hints), result.draftLabel, result.subtitle, result.context].filter(Boolean).join(" · ");
+        return <button type="button" key={result.id} data-tone={result.tone} aria-pressed={i === index}
+          title={[name, result.status, detail].join(" · ")}
+          onFocus={event => { focusedMatch.current = event.currentTarget; }}
+          onBlur={event => { if (event.relatedTarget) focusedMatch.current = null; }}
+          onClick={() => {
+            focusLinkedDesk.current = true;
+            jump(i);
+          }}>
+          <strong><bdi>{name}</bdi></strong>
+          <b>{result.status}</b>
+          <span>{detail}</span>
+        </button>;
+      })}
+    </div>}
     {nextNote && <button type="button" key={nextNote.id} className="office-next-note"
       title={t("missions.talk.openArrival", { name: nextNote.name })}
       onFocus={event => { focusedRunControl.current = event.currentTarget; }}
@@ -353,7 +452,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
       <bdi>{t("missions.fleet.nextNote", { name: nextNote.name })}</bdi>
     </button>}
     {notePreview}
-    <div ref={viewport} className="office-viewport" data-compact={compact || undefined}
+    <div ref={viewport} className="office-viewport" data-compact={compact || undefined} data-pannable={pannable || undefined}
       onScroll={rememberPan}
       onTouchStart={startPinch} onTouchMove={movePinch} onTouchEnd={endPinch} onTouchCancel={endPinch}>
       <div className="office-world" style={compact ? undefined : { minWidth: columns * size + 16 }}>
@@ -368,6 +467,9 @@ export function Floor({ seats, current, select, mission = false, following, conv
               <marker id="office-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
                 <path d="M0 0L10 5L0 10Z" fill="#9bf4ff" />
               </marker>
+              <marker id="office-repair-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path d="M0 0L10 5L0 10Z" fill="#88e6ba" />
+              </marker>
               <marker id="office-note-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
                 <path d="M0 0L10 5L0 10Z" fill="#e2acff" />
               </marker>
@@ -375,13 +477,16 @@ export function Floor({ seats, current, select, mission = false, following, conv
             {waiting.map(i => wire(i, index))}
             {incoming.map(i => wire(i, index))}
             {outgoing.map(i => wire(index, i))}
-            {sender >= 0 && wire(sender, destination, true)}
+            {repairPlan.map(i => wire(index, i, "repair"))}
+            {failedSources.map(i => wire(i, index, "repair"))}
+            {sender >= 0 && wire(sender, destination, "note")}
           </svg>}
           {deskButtons}
         </div>
       </div>
     </div>
     <span className="office-key-help" id={helpId}>{t("missions.office.keys")}</span>
+    <span className="office-state-notice" role="status">{stateNotice}</span>
     <div className="office-camera">
       {!compact && <>
       <button type="button" aria-label={t("missions.office.out")} aria-disabled={zoom <= MIN_ZOOM}
@@ -394,8 +499,24 @@ export function Floor({ seats, current, select, mission = false, following, conv
       {mission && <button type="button" aria-pressed={following} onClick={() => select(following ? current : "")}>
         {t("missions.office.follow")}
       </button>}
+      {request && <button type="button" key={"request-" + request.id} className="office-seat-request"
+        aria-label={request.label + " · " + seatTitle(seat)} aria-expanded={request.expanded}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={request.open}>{request.label}{seatNumber} →</button>}
+      {chooseModel && <button type="button" key={"model-" + current} className="office-seat-model" data-tone={seat.tone}
+        aria-label={modelAction + " · " + seatTitle(seat)}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={chooseModel}>{modelAction}{seatNumber} →</button>}
+      {prepareInstruction && <button type="button" key={"queue-" + current} className="office-seat-queue"
+        title={t("missions.talk.next")}
+        aria-label={t("missions.office.queueInstruction") + " · " + seatTitle(seat)}
+        onFocus={event => { focusedRunControl.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
+        onClick={prepareInstruction}>{t("missions.office.queueInstruction")}{seatNumber}</button>}
       {conversation && <button type="button" key={conversation.runId} className="office-seat-chat"
-        aria-label={t(conversation.active ? "missions.office.goToChat" : "missions.talk.direct") + " · " + seat.title}
+        aria-label={chatAction + " · " + seatTitle(seat)}
         onFocus={event => { focusedRunControl.current = event.currentTarget; }}
         onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}
         onClick={event => {
@@ -406,25 +527,28 @@ export function Floor({ seats, current, select, mission = false, following, conv
           target?.focus({ preventScroll: true });
           target?.scrollIntoView?.({ block: "center" });
         }}>
-        {t(conversation.active ? "missions.office.goToChat" : "missions.talk.direct")}
+        {chatAction}{seatNumber}
       </button>}
       <button type="button" className="office-jump-detail" onClick={() => {
         const title = viewport.current?.closest(".office-room")
-          ?.querySelector<HTMLElement>(".mission-detail-title, .office-terminal h3");
+          ?.querySelector<HTMLElement>(".office-request .mission-decision-situation, .mission-detail-title, .office-terminal h3");
         title?.focus({ preventScroll: true });
         title?.scrollIntoView?.({ block: "center" });
       }}>{t("missions.office.showDetail")} ↓</button>
       <button type="button" onClick={() => { setFocus(n => n + 1); viewport.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus(); }}>◎ {t("missions.office.locate")}</button>
     </div>
-    {(sender >= 0 || waiting.length > 0 || incoming.length > 0 || outgoing.length > 0) && <div className="office-flow">
+    {(sender >= 0 || waiting.length > 0 || incoming.length > 0 || outgoing.length > 0 ||
+      repairPlan.length > 0 || failedSources.length > 0) && <div className="office-flow"
+      onFocusCapture={event => { focusedRunControl.current = event.target; }}
+      onBlurCapture={event => { if (event.relatedTarget) focusedRunControl.current = null; }}>
       {sender >= 0 && noteSender && <div className="office-links office-note-sender">
         <strong>{t("missions.office.noteSender")}</strong>
-        <button type="button" key={seats[sender].id} onClick={noteSender.reply}
-          onFocus={event => { focusedRunControl.current = event.currentTarget; }}
-          onBlur={event => { if (event.relatedTarget) focusedRunControl.current = null; }}>
+        <button type="button" key={seats[sender].id} onClick={noteSender.reply}>
           {t("missions.talk.replyTo", { name: seats[sender].title })} →
         </button>
       </div>}
+      {links(repairPlan, "missions.requiredRepair.view")}
+      {links(failedSources, "missions.requiredRepair.source")}
       {links(waiting, "missions.office.waitingFor")}
       {links(incoming, "missions.board.requires")}
       {links(outgoing, "missions.board.next")}

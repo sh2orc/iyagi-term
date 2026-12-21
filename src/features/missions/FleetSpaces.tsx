@@ -149,7 +149,8 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
       const pinned = pins?.has(m.id) && t("missions.fleet.pinned");
       const { attention, state, phase, row, check, note, auto, fraction, cli, activity, path, repoLabel } = status(m);
       const progress = phase && attention ? `${state} · ${phase}` : phase ?? state;
-      const title = [pinned, path, progress, cli, activity?.label, fraction, note, assignments, m.id].filter(Boolean).join("\n");
+      // title은 설명으로도 읽힌다. 전체 ID는 제목이 겹칠 때만 둔다(작업별 칸·상세와 같다).
+      const title = [pinned, path, progress, cli, activity?.label, fraction, note, assignments, titleId && m.id].filter(Boolean).join("\n");
       const description = titleId ? `${path} · ${m.id}` : undefined;
       const content = <>
         {pinned && <span className="mission-list-result-count">{pinned}</span>}
@@ -201,7 +202,10 @@ export default function FleetSpaces({ missions, pins, groupNames, roomOrder, cli
     // Regrouping can remount the same room. If it disappeared, keep its place in display order.
     const id = roomMissionId(button);
     const moved = indexOf(id ?? moreOrigin.current);
-    (buttonAt(moved ?? Math.min(before(id) ?? last, last))
+    const room = buttonAt(moved ?? Math.min(before(id) ?? last, last));
+    // 같은 방이 남았으면 사무실 입장 버튼에 있던 초점은 새 사무실 버튼으로 돌려준다.
+    const office = moved !== undefined && button.dataset.officeId !== undefined ? room?.nextElementSibling : null;
+    ((office instanceof HTMLButtonElement ? office : room)
       ?? grid.closest(".mission-list-dialog")?.querySelector<HTMLInputElement>(".mission-list-search"))?.focus();
   }, [indexOf, buttonAt, last, next]);
   return <div className="fleet-spaces" ref={root} onFocusCapture={event => {

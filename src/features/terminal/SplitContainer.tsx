@@ -52,6 +52,8 @@ export const SplitContainer = memo(function SplitContainer(props: { tabId: strin
   const onlyLeafId = maximizedLeaf?.id ?? null;
   const visibleSessions = useWorkbenchStore(useShallow((state) => {
     if (!root) return [];
+    // 대화상자가 워크벤치를 덮고 있는 동안은 터미널을 보는 사람이 없다 — 통합 관제의 카드가 그 출력을 '새 출력'으로 본다.
+    if (state.modal) return [];
     return listLeaves(root)
       .filter(leaf => onlyLeafId === null || leaf.id === onlyLeafId)
       .map(leaf => {

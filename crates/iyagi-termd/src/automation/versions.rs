@@ -444,6 +444,34 @@ fn publish(
     {
         let mut lock = engine();
         let e = lock.as_mut().ok_or_else(conflict)?;
+        // 정의를 바꾸면 살아 있는 규칙 전체가 목록 한 프레임에 들어가야 한다 — 넘치는 정의를
+        // 저장하면 목록 조회가 통째로 실패해 다른 규칙까지 멈춘다.
+        let mono = state.now_ms();
+        let context = draft_context_times();
+        let candidate = match e.rules.iter().find(|rt| rt.rule.rule_id == rule.rule_id) {
+            Some(rt) => {
+                let mut snapshot = snapshot_with_context(rt, mono, now, &context);
+                snapshot.spec = rule.spec.clone();
+                snapshot.status = rule.status;
+                snapshot
+            }
+            None => {
+                let mut trial = RuleRt {
+                    rule: rule.clone(),
+                    targets: vec![],
+                    parked: vec![],
+                };
+                sync_targets(&mut trial, live, mono, &mut Outbox::default());
+                snapshot_with_context(&trial, mono, now, &context)
+            }
+        };
+        if change_overflows_list_frame(e, mono, now, &context, (&rule.rule_id, candidate)) {
+            return Err(rejected(
+                ErrorCode::InvalidState,
+                "the automation rules would not fit one list frame",
+                "automation_rules_too_large",
+            ));
+        }
         if let Some(old) = &before {
             let rt = e
                 .rules
@@ -522,10 +550,17 @@ fn publish(
             return Err(unavailable(error));
         }
         rollout::install(e, &rule.rule_id, book, action);
-        // A context approval may never cross a publication or cohort change.
-        if rule.spec.trigger == AutomationTrigger::ManualContext {
-            e.rule_revisions
-                .insert(rule.rule_id.clone(), uuid::Uuid::new_v4().to_string());
+        // A context approval may never cross a publication or cohort change — 그 규칙만 새
+        // 리비전으로 돌린다. 나머지 writer 규칙은 `create`처럼 `0`을 받는다: 리비전이 없으면
+        // `request_id` 실행·검토 전환·초안 적용이 모두 거절되고, `0`이면 버전을 생략한 기존
+        // 클라이언트의 `fire_now`가 그대로 통과한다.
+        if rule.spec.writer.is_some() {
+            let revision = if rule.spec.trigger == AutomationTrigger::ManualContext {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                "0".to_string()
+            };
+            e.rule_revisions.insert(rule.rule_id.clone(), revision);
         }
         let change = if action != Action::Publish {
             // A cohort change must not reset terminal progress or arm another send.
@@ -568,8 +603,20 @@ fn publish(
         };
         out.event(&rule, change, None, Some(reason), None);
         e.commit(&mut out);
+        prune_memory(e);
     }
     drop(writer);
+    // 버전 관리 경로로 만든 규칙도 같은 상한을 지킨다 — `create`만 정리하면 이 경로에서 끝난
+    // 규칙이 끝없이 쌓인다.
+    if state
+        .storage
+        .prune_ended_automation_rules(limits::KEEP_ENDED_RULES)
+        .is_err()
+    {
+        state
+            .automation_monitor
+            .storage_error(state.now_ms(), "prune");
+    }
     out.flush(state);
     Ok(rule)
 }

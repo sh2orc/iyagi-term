@@ -38,6 +38,8 @@ export function scheduleReasonText(
     case "unsent-input":
     // 명령은 입력했지만 Enter를 보내지 못했다(그새 직접 입력했거나 쓰기가 막혔다).
     case "left-unsent":
+    // 명령은 썼지만 2초 동안 화면 응답을 확인하지 못해 Enter를 보내지 않았다.
+    case "submit-timeout":
       return t(`automation.reason.${reason}`);
     default:
       return reason;

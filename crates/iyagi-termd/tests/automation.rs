@@ -2128,6 +2128,83 @@ fn full_access_recomposes_after_input_and_submits_exactly_one_fresh_line() {
     assert_eq!(ai.requests.lock().unwrap().len(), 2);
 }
 
+/// 답이 올 때마다 입력줄이 바뀌어 받은 답을 연달아 버리면, 두 번째 폐기부터 실패와 같은
+/// 쉬는 시간(30초부터)을 둔다 — 1.5초마다 유료 호출을 되풀이하지 않는다.
+#[cfg(unix)]
+#[test]
+fn full_access_waits_before_asking_again_after_two_dropped_replies() {
+    let (started, writing) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel::<()>();
+    let mut calls = 0;
+    let ai = fake_ai_with(move || {
+        calls += 1;
+        if calls <= 2 {
+            started.send(()).unwrap();
+            response.recv_timeout(SETTLE).unwrap();
+            format!("obsolete-{calls}")
+        } else {
+            "fresh-instruction".into()
+        }
+    });
+    let daemon = spawn("automation-full-access-dropped");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_line_shell(&mut control);
+    let (view, epoch) = attach_writer(&mut control, &session);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    // 수동 실행(지금 보내기)은 backoff를 받지 않는다 — 자동 차례(10초마다)로 부른다.
+    create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 10_000 },
+            "text": "", "writer": { "goal": "Continue" },
+            "full_access": true, "protected": true, "submit": false
+        }),
+    )
+    .unwrap();
+    for edit in ["edit-1", "edit-2"] {
+        writing.recv_timeout(SETTLE).unwrap();
+        send_input(&mut control, &session, &epoch, &view, &format!("{edit}\r"));
+        wait_journal(&mut control, &session, &format!("LINE[{edit}]"));
+        release.send(()).unwrap();
+    }
+    // 두 번째 폐기 뒤의 다음 부름은 OUTPUT_SETTLE(1.5초)이 아니라 backoff 뒤로 잡힌다.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wait_ms = loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let target = &list["rules"][0]["targets"][0];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let wait = target["next_fire_at_ms"]
+            .as_u64()
+            .map(|at| at.saturating_sub(now));
+        if target["reason_code"] == "retry-wait" && wait.is_some_and(|ms| ms >= 20_000) {
+            break wait.unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no backoff after two dropped replies ({} AI requests): {target}",
+            ai.requests.lock().unwrap().len()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(wait_ms <= 31_000, "backoff longer than the first step: {wait_ms} ms");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        ai.requests.lock().unwrap().len(),
+        2,
+        "asked the AI again during the backoff"
+    );
+    assert_eq!(records(&mut control, &session, "obsolete-"), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn full_access_submits_once_to_the_original_terminal_after_switching_tabs() {
@@ -2786,11 +2863,7 @@ fn a_half_typed_line_is_never_erased_into_the_shell_when_the_cli_exits() {
     launch["program"] = json!("/bin/sh");
     launch["argv"] = json!([
         "-c",
-        format!(
-            "'{}' 600; exec '{}' echo",
-            claude.display(),
-            common::fixture_bin()
-        )
+        format!("'{}' 600; {}", claude.display(), LINE_SHELL)
     ]);
     let launched = control.request("workload.launch", launch).unwrap();
     let session = launched["session_id"].as_str().unwrap().to_string();
@@ -2860,15 +2933,23 @@ fn a_half_typed_line_is_never_erased_into_the_shell_when_the_cli_exits() {
             .unwrap()
             .len()
     };
-    while records(&mut control, "-done") < 2 {
-        assert!(Instant::now() < deadline, "the shell never read the line");
+    // 셸이 읽은 줄만 LINE[…]으로 찍힌다 — 터미널 에코와 같은 레코드로 합쳐져도 구분된다.
+    // (에코와 셸 출력이 한 레코드에 들어가면 `-done`은 한 건으로만 세진다 — 예전 대기
+    //  조건은 셸이 줄을 읽었는데도 시간 초과로 끝났다.)
+    while records(&mut control, "LINE[") == 0 {
+        assert!(Instant::now() < deadline, "the shell never read a line");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // echo 셸이 읽은 한 줄이 사람이 친 그대로다 — 지우는 키도 규칙의 글도 끼지 않았다.
+    // 셸이 읽은 한 줄이 사람이 친 그대로다 — 지우는 키도 규칙의 글도 끼지 않았다.
     assert_eq!(
-        records(&mut control, "draft-in-cli-done"),
+        records(&mut control, "LINE[draft-in-cli-done]"),
         1,
         "the person's line was erased or mixed"
+    );
+    assert_eq!(
+        records(&mut control, "LINE["),
+        1,
+        "the shell read another line"
     );
     assert_eq!(records(&mut control, "bare-shell-command"), 0);
     let list = control.request("automation.list", json!({})).unwrap();

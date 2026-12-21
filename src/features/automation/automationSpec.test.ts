@@ -26,6 +26,7 @@ import {
   outgoingPreview,
   paneAutomationSummary,
   paneReviewTarget,
+  reviewTextIssue,
   ruleTitle,
   scheduledQuotaRetryAt,
   splitDuration,
@@ -351,6 +352,16 @@ describe("표시 문구", () => {
     expect(automationReasonText(null, t)).toBeNull();
   });
 
+  it("취소된 AI 작성과 검토용 초안 작성도 원문 코드 대신 문장으로 알린다", () => {
+    // 데몬은 멈춘 규칙의 AI 차례가 취소되면 `ai-cancelled`(mod.rs), 검토 전용으로 초안을 쓰는 중이면
+    // `ai-review-writing`을 대상의 reason_code로 보낸다. 대상 행은 입력 권한이 바뀐 경우에도 사유 문구를
+    // 함께 보여 주므로(AutomationPage `targetReason`), 문구가 없으면 코드 원문이 화면에 남는다.
+    expect(automationReasonText("ai-cancelled", t)).toBe(t("automation.target.cancelled"));
+    expect(automationReasonText("ai-review-writing", t)).toBe(t("automation.target.reviewWriting"));
+    expect(translate("ko", "automation.target.cancelled")).not.toBe("automation.target.cancelled");
+    expect(translate("en", "automation.target.reviewWriting")).not.toBe("automation.target.reviewWriting");
+  });
+
   it("제어 문자가 든 입력 거절은 원문 코드 대신 한국어·영어 문장으로 알린다", () => {
     // 데몬(inject.rs `checked_text_bytes`)은 탭·Ctrl 조합 같은 터미널 제어 문자가 든 텍스트를
     // 한 바이트도 치지 않고 `invalid-control-character`로 거절한다. 문구가 없으면 화면에
@@ -379,6 +390,26 @@ describe("표시 문구", () => {
     expect(ko).not.toBe(en);
     expect(ko).toContain("입력 줄");
     expect(en).toContain("input line");
+  });
+
+  it("FULL ACCESS 자동 응답과 우선순위 변경 기록도 원문 코드 대신 한국어·영어 문장으로 알린다", () => {
+    // 데몬은 FULL ACCESS가 터미널의 승인 메뉴에 대신 답하면 `full-access-approve`(mod.rs), 같은
+    // 터미널을 쓰는 다른 규칙의 우선순위가 바뀌어 대기하던 실행을 다시 준비하면 `priority-changed`를
+    // `updated` 기록의 reason_code로 남긴다. 기록 행은 이 코드를 `automationReasonText`로 풀어 쓰므로,
+    // 문구가 없으면 코드 원문이 그대로 화면에 보인다.
+    for (const code of ["full-access-approve", "priority-changed"]) {
+      const key = `automation.reason.${code}`;
+      expect(automationReasonText(code, t)).toBe(t(key));
+      const ko = translate("ko", key);
+      const en = translate("en", key);
+      expect(ko).not.toBe(key);
+      expect(en).not.toBe(key);
+      expect(ko).not.toBe(en);
+    }
+    expect(translate("ko", "automation.reason.full-access-approve")).toContain("승인");
+    expect(translate("en", "automation.reason.full-access-approve")).toContain("approval");
+    expect(translate("ko", "automation.reason.priority-changed")).toContain("우선순위");
+    expect(translate("en", "automation.reason.priority-changed")).toContain("priority");
   });
 
   it("일반 요청 거절과 max_tokens 거절을 구분하고, 예산 소진은 직접 재개만 한국어·영어로 알린다", () => {
@@ -554,6 +585,54 @@ describe("paneAutomationSummary", () => {
         review_status: "partial", pending_text: "make" }],
     });
     expect(paneReviewTarget([partial], "s-1")).toBeNull();
+  });
+
+  it("본문이 목록 응답에 실리지 않은 검토는 열 수 없고 사유로 알린다", () => {
+    // 데몬(fit_review_text)은 한 프레임에 들지 않는 검토 본문·초안을 응답 사본에서만 빼고
+    // 사유를 `ai-body-not-listed`로 바꾼다. 그대로 `ai-approval`로 두면 화면이 열 수 없는
+    // 검토를 "검토 대기"로 세고, 저장 응답은 "검토 대기인데 검토가 없다"는 모순 때문에 통째로 버린다.
+    const unlisted = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-body-not-listed" }],
+    });
+    expect(paneReviewTarget([unlisted], "s-1")).toBeNull();
+    expect(paneAutomationSummary([unlisted], "s-1")).toEqual({ ...idle, count: 1, heldReason: "ai-body-not-listed" });
+    // 열 수 없는 검토를 "검토 대기"로 세지 않는다 — 사람에게 남은 일(주의)로는 센다.
+    expect(globalAutomationSummary([unlisted])).toMatchObject({ kind: "held", review: 0, attention: 1 });
+    const key = "automation.reason.ai-body-not-listed";
+    expect(automationReasonText("ai-body-not-listed", t)).toBe(t(key));
+    expect(translate("ko", key)).not.toBe(key);
+    expect(translate("en", key)).not.toBe(key);
+  });
+
+  it("민감·정책 차단으로 멈춘 대상은 확인이 필요한 일로 센다", () => {
+    for (const reason of ["ai-sensitive", "ai-policy-blocked"]) {
+      const blocked = rule({
+        targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: reason }],
+      });
+      expect(paneAutomationSummary([blocked], "s-1")).toMatchObject({ heldReason: reason });
+      expect(globalAutomationSummary([blocked])).toMatchObject({ kind: "held", attention: 1 });
+      const key = `automation.reason.${reason}`;
+      expect(automationReasonText(reason, t)).toBe(t(key));
+      expect(translate("ko", key)).not.toBe(key);
+      expect(translate("en", key)).not.toBe(key);
+    }
+  });
+
+  it("초안 적용 사유도 문구로 보인다", () => {
+    for (const reason of ["ai-draft-applying", "ai-draft-applied", "ai-draft-undo-sent", "ai-draft-discarded", "ai-draft-unknown"]) {
+      const key = `automation.reason.${reason}`;
+      expect(automationReasonText(reason, t)).toBe(t(key));
+      expect(translate("ko", key)).not.toBe(key);
+      expect(translate("en", key)).not.toBe(key);
+    }
+  });
+
+  it("검토 본문은 규칙 텍스트 상한이 아니라 검토 전송 상한으로 본다", () => {
+    // 4,002바이트는 규칙 텍스트 상한을 넘지만 데몬은 정상 저장한다 — 응답을 버리면 안 된다.
+    expect(reviewTextIssue("가".repeat(1334))).toBeNull();
+    // 32,771 와이어 바이트(32KiB 초과)는 데몬과 같은 기준으로 거절한다.
+    expect(reviewTextIssue("가".repeat(10923))).toBe("tooLong");
+    expect(reviewTextIssue("빌드\0확인")).toBe("hasNul");
   });
 });
 

@@ -191,6 +191,29 @@ describe("env allowlist 검증", () => {
   });
 });
 
+describe("데몬 경로 규칙 미러 (launch.rs LaunchRequest::validate)", () => {
+  it("실행 파일 경로의 상위 폴더 이동(..)은 거부한다", () => {
+    // 데몬: program.components()에 ParentDir가 있으면 "program must not contain traversal segments".
+    expect(validateProgram({ program: "/usr/local/bin/../bin/claude", platform: "other", interpreter: null }).ok).toBe(false);
+    expect(validateProgram({ program: "C:\\Tools\\..\\agent.exe", platform: "windows", interpreter: null }).ok).toBe(false);
+    // interpreter 실행 파일이 program으로 실리므로 같은 규칙이 적용된다.
+    expect(validateProgram({
+      program: "C:\\npm\\claude.cmd",
+      platform: "windows",
+      interpreter: interp("C:\\Program Files\\..\\nodejs\\node.exe"),
+    }).ok).toBe(false);
+    // 이름의 일부로 들어간 점은 상위 폴더 이동이 아니다.
+    expect(validateProgram({ program: "/usr/bin/a..b", platform: "other", interpreter: null })).toEqual({ ok: true });
+  });
+
+  it("작업 디렉터리의 제어 문자는 거부한다", () => {
+    // 데몬: "cwd must be a non-empty control-free path".
+    expect(validateCwd("/home/u/work", "other")).toEqual({ ok: true });
+    expect(validateCwd("/home/u\twork", "other").ok).toBe(false);
+    expect(validateCwd("D:\\work\u0007", "windows").ok).toBe(false);
+  });
+});
+
 describe("cwd 형식 검증(존재 확인은 daemon — CWD_UNAVAILABLE)", () => {
   it("절대 경로만 허용", () => {
     expect(validateCwd("D:\\work", "windows")).toEqual({ ok: true });

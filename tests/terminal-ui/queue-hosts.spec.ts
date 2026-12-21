@@ -104,13 +104,14 @@ test("호스트별로 순번과 이름이 같은 대기 작업을 행과 취소 
   await expect(entries.locator(".queue-title")).toHaveText(["build", "build"]);
   await expect(entries.first()).toContainText("이 컴퓨터");
   await expect(entries.last()).toContainText("빌드 서버");
-  await expect(entries.first().getByRole("button")).toHaveAccessibleName(/이 컴퓨터.*취소/);
-  await expect(entries.last().getByRole("button")).toHaveAccessibleName(/빌드 서버.*취소/);
+  // 관측만 작업의 행에는 취소 뒤에 자원 변경 단추도 있다 — 취소 단추만 가리킨다.
+  await expect(entries.first().getByRole("button", { name: /취소/ })).toHaveAccessibleName(/이 컴퓨터.*취소/);
+  await expect(entries.last().getByRole("button", { name: /취소/ })).toHaveAccessibleName(/빌드 서버.*취소/);
 
   // 서랍을 열어 둔 채 이름과 주소가 같은 호스트가 추가돼도 취소 대상을 식별할 수 있다.
   await page.evaluate(() => window.__mockHosts!.add("b".repeat(64), "빌드 서버"));
   await expect(entries.last()).toContainText(remoteId);
-  await expect(entries.last().getByRole("button")).toHaveAccessibleName(new RegExp(remoteId));
+  await expect(entries.last().getByRole("button", { name: /취소/ })).toHaveAccessibleName(new RegExp(remoteId));
   expect(await entries.last().evaluate(row => row.scrollWidth <= row.clientWidth + 1)).toBe(true);
 });
 
@@ -144,7 +145,7 @@ test("대기 취소 실패 후 같은 버튼에서 다시 시도하고 행이 �
   await page.locator(".strip-managed").click();
   const drawer = page.locator(".queue-drawer");
   const rows = drawer.locator(".queue-list .queue-entry");
-  const cancel = rows.first().getByRole("button");
+  const cancel = rows.first().getByRole("button", { name: /취소/ });
   await expect(rows.locator(".queue-title")).toHaveText(["alpha", "beta"]);
   await cancel.focus();
   for (const attempt of [1, 2]) {

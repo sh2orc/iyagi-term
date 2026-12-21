@@ -242,6 +242,155 @@ fn dispatches_multiple_tasks_with_fresh_revisions_and_complete_model_snapshots()
 }
 
 #[test]
+fn team_update_moves_only_selected_unstarted_tasks_in_one_revision() {
+    use term_contracts::ids::ConnectionId;
+
+    let rig = Rig::new();
+    let conn = ConnectionId::generate();
+    let id = rig.seed(MissionState::Running, 5, 64);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
+    let before = workflow::load_entities(&rig.storage, &id).unwrap();
+    let waiting: Vec<_> = before.tasks.iter().filter(|t| t.attempt_count == 0).collect();
+    assert_eq!(waiting.len(), 3);
+    let mut new = rig.binding.clone();
+    new.id = Id::generate();
+    new.model_id = "replacement".into();
+    rig.storage
+        .save_mission_binding(
+            Id::generate(),
+            "binding.save",
+            &"c".repeat(64),
+            0,
+            serde_json::to_value(&new).unwrap(),
+            "2026-09-15T00:00:00Z".into(),
+        )
+        .unwrap();
+    let mut policy = before.mission.policy.clone();
+    policy.allowed_roles = vec![Role::Lead, Role::Builder, Role::Reviewer];
+    policy.allowed_binding_ids.push(new.id.clone());
+    let assignment = |task_id: &Id| {
+        json!({"task_id": task_id, "previous_binding_id": rig.binding.id,
+            "binding_id": new.id, "expected_binding_revision": "1"})
+    };
+    let request = json!({
+        "request_id": Id::generate(), "mission_id": id, "expected_revision": before.mission.revision,
+        "policy": policy,
+        "role_bindings": [
+            {"role":"lead", "primary_binding_id":rig.binding.id, "fallback_binding_ids":[]},
+            {"role":"reviewer", "primary_binding_id":rig.binding.id, "fallback_binding_ids":[]},
+            {"role":"builder", "primary_binding_id":new.id, "fallback_binding_ids":[]}
+        ],
+        "unstarted_assignments": [assignment(&waiting[0].id), assignment(&waiting[1].id)]
+    });
+    let update =
+        |params: &serde_json::Value| rig.service.handle(&conn, "mission.policy.update", params);
+    for invalid in [
+        assignment(&before.runs[0].task_id),
+        assignment(&waiting[0].id),
+        {
+            let mut stale = assignment(&waiting[1].id);
+            stale["expected_binding_revision"] = json!("2");
+            stale
+        },
+    ] {
+        let mut attempted = request.clone();
+        attempted["request_id"] = json!(Id::generate());
+        attempted["unstarted_assignments"][1] = invalid;
+        assert!(update(&attempted).is_err());
+        let unchanged = workflow::load_entities(&rig.storage, &id).unwrap();
+        assert_eq!(unchanged.mission.revision, before.mission.revision);
+        assert_eq!(unchanged.tasks, before.tasks);
+    }
+    let result = update(&request).unwrap().result;
+    assert_eq!(update(&request).unwrap().result, result);
+    let after = workflow::load_entities(&rig.storage, &id).unwrap();
+    assert_eq!(after.mission.revision.get(), before.mission.revision.get() + 1);
+    assert_eq!(after.runs, before.runs);
+    for task in &after.tasks {
+        if task.id == waiting[0].id || task.id == waiting[1].id {
+            assert_eq!(task.binding_id.as_ref(), Some(&new.id));
+            assert!(task.pending_binding_fingerprint.is_some());
+            assert_eq!(task.attempt_count, 0);
+        } else {
+            assert_eq!(task, before.tasks.iter().find(|t| t.id == task.id).unwrap());
+        }
+    }
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
+    let launched = workflow::load_entities(&rig.storage, &id).unwrap();
+    for selected in &waiting[..2] {
+        let run = launched
+            .runs
+            .iter()
+            .find(|r| r.task_id == selected.id)
+            .unwrap();
+        assert_eq!(run.binding_snapshot.as_ref().unwrap().id, new.id);
+    }
+}
+
+#[test]
+fn team_confirms_only_the_selected_changed_connection_before_dispatch() {
+    let rig = Rig::new();
+    let id = rig.seed(MissionState::Running, 2, 64);
+    let before = workflow::load_entities(&rig.storage, &id).unwrap();
+    let stale = "0".repeat(64);
+    let tasks = before
+        .tasks
+        .into_iter()
+        .map(|mut task| {
+            task.pending_binding_fingerprint = Some(stale.clone());
+            Entity::Task(Box::new(task))
+        })
+        .collect();
+    workflow::commit_upserts(
+        &rig.service,
+        before.mission,
+        "fixture",
+        "edited binding",
+        MissionEventType::Changed,
+        tasks,
+    )
+    .unwrap();
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
+    let held = workflow::load_entities(&rig.storage, &id).unwrap();
+    assert!(held.tasks.iter().all(|task| {
+        task.blocked_code.as_deref() == Some("binding_changed") && task.attempt_count == 0
+    }));
+    let mut policy = held.mission.policy.clone();
+    policy.allowed_roles = vec![Role::Lead, Role::Builder, Role::Reviewer];
+    let mut request = json!({
+        "request_id": Id::generate(), "mission_id": id, "expected_revision": held.mission.revision,
+        "policy": policy,
+        "role_bindings": [
+            {"role":"lead", "primary_binding_id":rig.binding.id, "fallback_binding_ids":[]},
+            {"role":"reviewer", "primary_binding_id":rig.binding.id, "fallback_binding_ids":[]},
+            {"role":"builder", "primary_binding_id":rig.binding.id, "fallback_binding_ids":[]}
+        ],
+        "unstarted_assignments": [{
+            "task_id": held.tasks[0].id, "previous_binding_id": rig.binding.id,
+            "binding_id": rig.binding.id, "expected_binding_revision": "1"
+        }]
+    });
+    let conn = term_contracts::ids::ConnectionId::generate();
+    let update =
+        |params: &serde_json::Value| rig.service.handle(&conn, "mission.policy.update", params);
+    update(&request).unwrap();
+    let after = workflow::load_entities(&rig.storage, &id).unwrap();
+    let ready = after.tasks.iter().find(|t| t.id == held.tasks[0].id).unwrap();
+    assert_eq!(ready.state, TaskState::Ready);
+    assert!(ready.blocked_code.is_none());
+    assert!(ready.pending_binding_fingerprint.as_ref().is_some_and(|fp| fp != &stale));
+    assert!(after.tasks.contains(&held.tasks[1]));
+    // A fresh request cannot silently overwrite a healthy assignment.
+    request["request_id"] = json!(Id::generate());
+    request["expected_revision"] = json!(after.mission.revision);
+    assert!(update(&request).is_err());
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+    let launched = workflow::load_entities(&rig.storage, &id).unwrap();
+    assert_eq!(launched.runs[0].task_id, held.tasks[0].id);
+    assert!(launched.tasks.contains(&held.tasks[1]));
+}
+
+#[test]
 fn pausing_missions_still_consume_shared_binding_slots() {
     let rig = Rig::new();
     let a = rig.seed(MissionState::Running, 2, 64);

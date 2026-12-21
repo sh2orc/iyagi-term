@@ -29,6 +29,9 @@ To set every value yourself, open **Manual entry (advanced)** under **Settings �
 2. Under **Settings → AI missions → Model connections → Manual entry (advanced)**, enter a label, runtime, full executable path, provider ID, model ID, and authentication route. The **Model ID** field offers the candidates the installed CLI actually advertises; they are a hint, so an id the list does not carry can still be typed in. When the chosen model advertises reasoning efforts, a **Reasoning effort** field appears next to it; leaving it blank uses the CLI's own default. When you can estimate a run's cost, enter a positive USD amount in **Estimated cost per run**; a blank value means unknown. Save the model.
 3. Save the model before using **Check installation** (labeled **Check now**); save any edits first. The check time, version, and entrypoint file fingerprint are stored; a failed check clears the previous evidence. Notices distinguish a missing executable, execution failure, the three-second timeout, excessive output, and an unrecognized version. Your enabled setting is preserved. This checks the configured file, runs local `--version`, and then runs a local, no-inference self-check of the protocol and sandbox boundary on this machine (no model calls or auth tokens; it still does not check login, authentication permissions, or paid inference). A successful check also collects the candidate models for that connection's provider and offers them in the **Model ID** field; that list is a picker hint which never changes the compatibility grade or the roles a connection may take, and a listing that fails leaves the check itself unaffected.
 4. Save a **Team template** with explicit Lead, Builder, Reviewer, and Integrator models. Integrator resolves conflicts and defaults to the Builder model. Saved templates display each assignment. Replace older three-role templates with a saved four-role template before creating a new mission. One model can fill several roles; its runs and workspaces remain separate. **Same model for all roles** fills all four roles at once.
+
+   If the model supports **Reasoning effort**, choose a level for the team. Open **Model and effort by role** to adjust individual roles, then collapse the section to review the differences. Saving the team reuses or creates connections for the selected levels and preserves the effort on existing connections.
+
 5. To run automated checks, inspect the repository under **Repository verification commands** and save a command. Enter the executable separately from its arguments. Arguments can be space-separated (quotes group a single argument) or a JSON array, for example `npm` with `test -- --run` or `["test", "--", "--run"]`. A blank working directory means the repository root.
 
 Connections saved by older development builds without a daemon observation or file fingerprint appear unverified. Run **Check installation** again for that connection. Editing capability flags in settings does not establish compatibility.
@@ -129,11 +132,17 @@ The **task list** shows models, states, dependencies, and attempts. Each task's 
 
 Answer requests in **Decision needed**. Applying a plan and creating its tasks are one transaction. An execution approval is delivered to its exact provider request.
 
+If a run ends with a question, use **Change next run’s model** to choose which model receives your reply. If needed, click **Allow for this mission**, then select the model. Permission applies to the entire mission. The assignment applies only to this task. Compare the model and Effort under **Asked by** and **After your reply**. Your draft stays unsent until you review or edit it and send it.
+
+Team and Lead conversations show **Your answer** with the recipient task. **Queued for the next run** means no run has been assigned yet. Once assigned, the receipt shows that run’s model and configured Effort. **Delivered** confirms receipt. To check progress, open the attempt number in team chat or the activity link in the Lead conversation. You can also open earlier logs from **Attempt history**. Select **View current task** to return to the latest run and send instructions.
+
 ### Retry a failed task
 
-When a plan or task run fails, open **Decision needed** to inspect the failure. Fix authentication, model settings, or input errors, then choose **Retry after fixing the cause**. To use another model, choose **Retry with a different model** in the failed task's details. Only enabled models allowed by the mission policy are available; the model selection and retry are saved together. A retry creates a new run for the same task and preserves previous failures and attempt counts. To stop recovery, choose **Stop mission (record as failed)**. The final failure state waits for other owned executions to finish cleanup. Dependent tasks wait while unrelated tasks continue. A retry never resends messages whose delivery is unconfirmed.
+When a plan or task run fails, open **Decision needed** to inspect the failure. Fix authentication, model settings, or input errors, then choose **Retry after fixing the cause**. Choose **Retry with a different model** in the failure decision or task details. Select an allowed model to compare settings. Choose **Retry with this model** to save the model change and retry together. A retry creates a new run for the same task and preserves previous failures and attempt counts. To stop recovery, choose **Stop mission (record as failed)**. The final failure state waits for other owned executions to finish cleanup. Dependent tasks wait while unrelated tasks continue. A retry never resends messages whose delivery is unconfirmed.
 
 When an agent reports that it cannot proceed (`provider_blocked`), the decision panel shows the agent report and reported code. Choose **Retry with instructions**, **Change model**, **Request a replacement plan**, or **Stop mission**.
+
+Under **Change model**, check the saved model and Effort in the additional list and choose **Allow for this mission** if needed. This keeps team defaults unchanged and leaves your instructions unsent. Select the allowed model to retry just the blocked task with your instructions. For tasks waiting to start or held by a rate limit, selecting a model updates the assignment. The task starts when eligible.
 
 ### Stop a task's run
 
@@ -191,7 +200,22 @@ The header’s **Active time** counts intervals with at least one active run. Ov
 
 **Limits for this mission…** in the mission controls edits repair cycles, parallel runs, cost cap, and unknown-cost policy next to current usage. Out-of-range values are adjusted to the allowed range. Limits can change only while the mission is running or paused, and new limits apply from the next scheduling check.
 
-**Change the team…** in the same menu swaps the model behind each role. Lead and Builder — and Reviewer while independent review is on — cannot be left empty; optional roles such as Integrator can be set to **Nobody**. A connection that cannot run that role is shown with its reason and cannot be picked. The team can change while the mission is a draft, running, or paused; work already sent finishes on its original model and the next assignment uses the new team.
+If a model change or missing capability blocks a task, select **Choose model**. Opening the list or dismissing it with Esc leaves the assignment unchanged.
+
+- In the fleet dashboard, select a mission and click **Choose model** in its details to open the task’s model list in the team view. You can also open it from the agent or beside a prerequisite in review or team chat. Check the task number, model and Effort, then select a model to reassign only that task.
+- In **AI Office**, use **Choose model** in the attention list or at the selected desk. Select a model and click **Assign model** to confirm. Switching desks before confirmation clears your selection.
+
+For a draft, running or paused mission, open **Mission controls → Change the team…**. Choose a saved model and Effort under **Team model**, then select **Save team**. This sets the default for required roles and any other roles already assigned. Empty optional roles stay empty. Choosing a team model clears existing backups, so tasks wait if the model reaches its limit.
+
+Select **Effort** under the team model to open the connection settings and choose a reasoning level when supported. Saving the connection also affects other teams that use it.
+
+Expand **Models and backups by role** to mix models. Lead and Builder are required, as is Reviewer when independent review is on. Set optional roles to **Nobody** to remove them. Unsupported choices are disabled. **Discard changes** restores the saved assignments and backup order.
+
+Team defaults apply to new tasks. To move existing assignments too, select **Also update all unstarted tasks**. For a subset, expand **Tasks assigned to other models** and check individual tasks. Select a title to open its details without saving. You can also move tasks after saving the team model.
+
+If a task stops because the model or Effort changed on the same connection, open **Review model assignments**. Check **Reassign with current settings** for each task you want to resume and save. Bulk selection skips these confirmations. If the previous model lacks a required capability, choose a compatible model for the role and select the tasks to move.
+
+Tasks with previous runs, open decisions and automatic verification tasks are excluded. The team and selected assignments are saved together. If a selection becomes stale, clear it and review the list again. Dependencies and execution limits still apply.
 
 ## Waiting for an automatic retry
 

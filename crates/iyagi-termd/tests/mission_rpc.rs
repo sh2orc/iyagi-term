@@ -171,6 +171,10 @@ fn repository_inspection_and_draft_ignore_inherited_git_paths() {
     // even though a valid repository is still reachable at the same path.
     std::fs::rename(selected.join(".git"), selected.join("saved-git")).unwrap();
     std::fs::write(selected.join(".git"), format!("gitdir: {dir}\n")).unwrap();
+    let inspection_error = client
+        .request("repository.inspect", json!({"path":subdirectory}))
+        .unwrap_err();
+    assert_eq!(inspection_error["details"]["reason_code"], "repository_changed");
     let changed = client
         .request(
             "mission.control",
@@ -179,6 +183,7 @@ fn repository_inspection_and_draft_ignore_inherited_git_paths() {
         )
         .unwrap_err();
     assert_eq!(changed["code"], "INVALID_STATE");
+    assert_eq!(changed["details"]["reason_code"], "repository_changed");
     assert!(changed["message"]
         .as_str()
         .unwrap()

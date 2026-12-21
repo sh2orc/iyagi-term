@@ -8947,7 +8947,7 @@ describe("AutomationPage", () => {
           ...(field.startsWith("missing") ? {} : { review_id: "review-a" }),
           ...(pending ? { pending_submit: false } : {}),
           pending_text: field === "nulPartialText" ? "빌드\0확인" :
-            field === "oversizedPartialText" ? "가".repeat(1333) + "ab" : "빌드 확인",
+            field === "oversizedPartialText" ? "가".repeat(10923) : "빌드 확인",
         }]);
       }
       if (field === "invalidReviewStatus") Reflect.set(saved, "targets", [{
@@ -8972,7 +8972,7 @@ describe("AutomationPage", () => {
             field === "invisiblePendingText" ? " \u200b \u200d " :
             field === "unicodeBlankPendingText" ? "\u0085" :
             field === "nulPendingText" ? "빌드\0확인" :
-            field === "oversizedPendingText" ? "가".repeat(1334) :
+            field === "oversizedPendingText" ? "가".repeat(10923) :
             field === "invalidPendingText" ? { text: "잘못된 형식" } : undefined,
         }]);
       }
@@ -14539,7 +14539,7 @@ describe("보호 모드 검토", () => {
     expect(document.activeElement).toBe(apply);
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
-  it("한글과 줄 구분자를 포함해 UTF-8 바이트 수가 맞는 검토본만 적용할 수 있다", async () => {
+  it("한글과 줄 구분자를 포함해 전송 바이트 수가 맞는 검토본만 적용할 수 있다", async () => {
     const client = fieldClient();
     const el = await render(client);
     await click(buttonByText(el, t("automation.fields.open")));
@@ -14548,7 +14548,8 @@ describe("보호 모드 검토", () => {
     setValue(fields.querySelector("textarea"), "검토");
     await click(buttonByText(fields, t("automation.fields.preview")));
     expect(fields.querySelector("pre")?.textContent).toBe("검토\nsecond");
-    expect(fields.textContent).toContain(t("automation.fields.result", { bytes: 13, limit: 4000 }));
+    // 전송 크기는 JSON 인코딩 기준 — 따옴표 2개와 줄바꿈 2바이트가 붙어 16바이트다.
+    expect(fields.textContent).toContain(t("automation.fields.result", { bytes: 16 }));
     expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(false);
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
@@ -14607,7 +14608,7 @@ describe("보호 모드 검토", () => {
     expect(apply.disabled).toBe(false);
   });
 
-  it("미리보기가 과도한 한도로 성공해도 4001바이트 편집본의 적용을 막고 수정 후 재검증한다", async () => {
+  it("검토 전송 상한(32KiB) 안의 4001바이트 편집본도 그대로 적용할 수 있다", async () => {
     const client = fieldClient("first\n!");
     const el = await render(client);
     await click(buttonByText(el, t("automation.fields.open")));
@@ -14616,26 +14617,25 @@ describe("보호 모드 검토", () => {
     const input = fields.querySelector("textarea")!;
     const edit = "가".repeat(1333);
     setValue(input, edit);
-    client.automationFields.mockImplementationOnce(async request => {
-      const source = useAutomationStore.getState().rules[0];
-      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
-      return { ...report, limit: 8000, issue: null, text: edit + "\n!" };
-    });
     const preview = buttonByText(fields, t("automation.fields.preview"))!;
     const apply = buttonByText(fields, t("automation.fields.apply"))!;
     await click(preview);
-    expect(apply.disabled).toBe(true);
-    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.mismatch"));
-    expect(input.value).toBe(edit);
-    setValue(input, edit.slice(1) + "ab");
-    await click(preview);
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
     expect(apply.disabled).toBe(false);
-    expect(client.automationFields.mock.calls.map(([request]) => request.action)).toEqual(["preview", "preview", "preview"]);
-    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(input.value).toBe(edit);
+    expect(fields.querySelector("pre")?.textContent).toBe(edit + "\n!");
   });
 
   it("합계 한도를 처음 넘긴 원안으로 이동하고 제외한 줄을 빼고 정확히 4000바이트면 적용을 허용한다", async () => {
     const client = fieldClient("first\nomit\nlast\n!");
+    // 길이 상한을 두던 예전 데몬을 흉내 낸다 — 새 데몬의 검토 전송 상한은 32KiB라 이 합계는 그대로 통과한다.
+    client.automationFields.mockImplementation(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      return report.bytes > 4000
+        ? { ...report, limit: 4000, issue: "length" as const, text: null }
+        : { ...report, limit: 4000 };
+    });
     const el = await render(client);
     await click(buttonByText(el, t("automation.fields.open")));
     const fields = el.querySelector<HTMLElement>(".automation-fields")!;
@@ -14647,7 +14647,7 @@ describe("보호 모드 검토", () => {
     const apply = buttonByText(fields, t("automation.fields.apply"))!;
     setValue(edit, "가".repeat(1332));
     await click(preview);
-    const message = t("automation.fields.totalLength", { n: 3, bytes: 4003, limit: 4000, excess: 3 });
+    const message = t("automation.fields.totalLength", { n: 3, bytes: 4007, limit: 4000, excess: 7 });
     expect(fields.querySelector('[role="alert"]')?.textContent).toBe(message);
     expect(document.getElementById(third.getAttribute("aria-errormessage")!)?.textContent).toBe(message);
     expect([...fields.querySelectorAll('[aria-invalid="true"]')]).toEqual([third]);
@@ -14656,12 +14656,13 @@ describe("보호 모드 검토", () => {
     expect(document.activeElement).toBe(third);
     expect(second.value).toBe("reject");
     expect(fourth.value).toBe("accept");
-    setValue(edit, "가".repeat(1331));
+    // 전송 크기(JSON 인코딩)가 정확히 4000바이트가 되도록 원문 3,989바이트로 줄인다.
+    setValue(edit, "가".repeat(1329) + "ab");
     expect(third.hasAttribute("aria-errormessage")).toBe(false);
     expect(fields.querySelector('[role="alert"]')).toBeNull();
     expect(apply.disabled).toBe(true);
     await click(preview);
-    expect(fields.textContent).toContain(t("automation.fields.result", { bytes: 4000, limit: 4000 }));
+    expect(fields.textContent).toContain(t("automation.fields.result", { bytes: 4000 }));
     expect(apply.disabled).toBe(false);
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });

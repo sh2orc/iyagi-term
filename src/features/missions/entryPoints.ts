@@ -15,6 +15,7 @@ import type { FleetChatPosition, NoteVisit } from "./fleetInbox";
 import type { MissionMapView } from "./MissionMap";
 import { missionEntryState, PRODUCTION_BUILD, type MissionEntryState } from "./capability";
 import { focusedRepositoryHint, openMissionCreate } from "./entry";
+import { officeDetailTab, useMissionUiStore } from "./uiStore";
 
 export { missionEntryState, type MissionEntryState } from "./capability";
 
@@ -40,6 +41,18 @@ type ListReturn = {
   fleetView?: { view: MissionMapView; manage: boolean; moreFilters: boolean; pinnedOnly: boolean };
 };
 const listReturns = new WeakMap<TabState | ModalState, ListReturn>();
+
+// A prior tab's search or fleet view can hide the mission that just left settings.
+export function openMissionRecoveryList(archivedId?: string): void {
+  const store = useWorkbenchStore.getState();
+  const modal = { kind: "mission-list" } as const;
+  listReturns.set(modal, {
+    query: "", filter: archivedId ? "archived" : "all", source: store.activeTabId,
+    sort: "updated", focusMissionId: archivedId,
+  });
+  store.openModal(modal);
+}
+
 // 목록 버튼은 마지막 조건을 쓰지만, 같은 탭을 여러 번 방문한 뒤 뒤로 갈 때는 각 출발점의 조건이 필요하다.
 const listVisits = new WeakMap<TabState, Map<number, ListReturn>>();
 
@@ -58,6 +71,17 @@ export function openFleetOffice(missionId: string, scope: Pick<ListReturn,
   const modal = { kind: "ai-office", missionId } as const;
   listReturns.set(modal, { ...scope, source: store.activeTabId, inspectedId: missionId });
   store.openModal(modal);
+}
+
+// 상단 버튼은 현재 화면에서 직접 선택한 좌석만 이어받는다. 목록으로 돌아갈 위치는 복사하지 않는다.
+export function openWorkspaceOffice(missionId?: string) {
+  const ui = missionId ? useMissionUiStore.getState().getUi(missionId) : undefined;
+  const seat = ui?.rightPane === "detail" && ui.selectedByUser && ui.selectedTaskId
+    ? { taskId: ui.selectedTaskId, recordId: ui.selectedRunId ?? undefined,
+      detailTab: ui.selectedRunId ? undefined : officeDetailTab(ui.detailTab) } : undefined;
+  useWorkbenchStore.getState().openModal({
+    kind: "ai-office", missionId, seat, fromBoard: ui?.rightPane === "board",
+  });
 }
 
 // Returning through the board must keep the original room, search and pinned log.

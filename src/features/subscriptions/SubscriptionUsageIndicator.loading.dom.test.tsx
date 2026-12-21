@@ -149,6 +149,20 @@ it("공급자 연결 오류를 이름과 함께 알리고 재시도 중에는 �
   expect(document.activeElement).toBe(refreshButton());
 });
 
+it("Claude 사용량 캐시 파일이 깨졌으면 일반 '확인할 수 없음' 대신 원인을 알린다", async () => {
+  const trigger = await mount();
+  act(() => trigger.click());
+  const panel = host.querySelector('[role="dialog"]')!;
+  const provider = { provider: "claude", displayName: "Claude", plan: null, detail: null, observedAt: null } as const;
+  // 데몬은 캐시 파일이 JSON이 아니면 cache_invalid로 알린다(subscriptions.rs read_claude_cache).
+  await act(async () => finish[0]([{ ...provider, status: "error", reasonCode: "cache_invalid", windows: [] }]));
+  const reason = t("monitor.quota.reason.cache_invalid");
+  expect(reason).not.toBe("monitor.quota.reason.cache_invalid");
+  const alert = panel.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain(reason);
+  expect(alert?.textContent).not.toContain(t("monitor.quota.reason.unavailable"));
+});
+
 it("잔여량이 없는 공급자는 짧은 기호로 표시하고 툴팁과 접근성 이름에 상태를 남긴다", async () => {
   const trigger = await mount();
   const empty = { plan: null, detail: null, observedAt: null, windows: [] };

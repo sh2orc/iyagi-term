@@ -13,6 +13,8 @@ import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
+import { waitingForQuota } from "./executionKind";
+import { automaticWaitKey } from "./orchestrationLanes";
 import type { Verification } from "../../generated/Verification";
 import type { MissionStoreState } from "./store";
 
@@ -34,7 +36,7 @@ export function selectMissionTitle(state: MissionStoreState, missionId: string):
 const tasksBySnapshot = new WeakMap<MissionStoreState["tasks"], Map<string, readonly Task[]>>();
 
 /** plan ordinal 순서의 task 목록(05 §5: 새 task는 ordinal 위치에, 재정렬 금지). */
-export function selectTaskList(state: MissionStoreState, missionId: string): readonly Task[] {
+export function selectTaskList(state: Pick<MissionStoreState, "tasks">, missionId: string): readonly Task[] {
   let plans = tasksBySnapshot.get(state.tasks);
   if (!plans) {
     plans = new Map();
@@ -98,6 +100,11 @@ export function selectFirstMission(state: MissionStoreState): Mission | null {
 // 메시지 목록이 교체될 때까지 열어 본 대화의 필터링·정렬 결과를 재사용한다.
 const messagesBySnapshot = new WeakMap<MissionStoreState["messages"], Map<string, readonly Message[]>>();
 
+export function messageOrder(a: Message, b: Message): number {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+}
+
 /** Lead 대화 메시지(생성 순). ISO-8601 UTC는 문자열 비교가 시각 순서와 같다. */
 export function selectMissionMessages(state: MissionStoreState, missionId: string): readonly Message[] {
   let conversations = messagesBySnapshot.get(state.messages);
@@ -109,7 +116,7 @@ export function selectMissionMessages(state: MissionStoreState, missionId: strin
   if (cached) return cached;
   const messages = Object.values(state.messages)
     .filter((message) => message.mission_id === missionId)
-    .sort((a, b) => (a.created_at !== b.created_at ? (a.created_at < b.created_at ? -1 : 1) : a.id < b.id ? -1 : 1));
+    .sort(messageOrder);
   conversations.set(missionId, messages);
   return messages;
 }
@@ -170,6 +177,112 @@ export function selectPrimaryRun(state: Pick<MissionStoreState, "runs">, task: T
   return history ? history[history.length - 1] : null;
 }
 
+const repairCache = new WeakMap<readonly Task[], {
+  runs: MissionStoreState["runs"] | null;
+  owners: ReadonlyMap<string, Task>;
+}>();
+
+// A repair belongs to specific failed attempts. Never attach a plan to a
+// different worker with the same role, or to a later failure of the same task.
+export function selectRepairOwners(state: Pick<MissionStoreState, "tasks" | "runs">, missionId: string): ReadonlyMap<string, Task> {
+  const tasks = selectTaskList(state, missionId);
+  const cached = repairCache.get(tasks);
+  if (cached && (!cached.runs || cached.runs === state.runs)) return cached.owners;
+  const owners = new Map<string, Task>();
+  let hasSources = false;
+  for (const plan of tasks) {
+    if (plan.kind !== "plan" || plan.role !== "lead") continue;
+    for (const id of plan.failure_repair_run_ids ?? []) {
+      hasSources = true;
+      const run = state.runs[id];
+      if (run?.mission_id !== missionId || run.state !== "failed") continue;
+      const task = state.tasks[run.task_id];
+      if (!task?.required || task.mission_id !== missionId || task.state !== "failed" || task.kind === "plan" ||
+          task.attempt_count !== run.attempt || selectPrimaryRun(state, task)?.id !== id) continue;
+      // Revisions copy the source IDs and get a higher ordinal. A cancelled
+      // revision must not revive the earlier, unapplied proposal.
+      if (plan.state === "cancelled" || plan.state === "superseded") owners.delete(task.id);
+      else owners.set(task.id, plan);
+    }
+  }
+  repairCache.set(tasks, { runs: hasSources ? state.runs : null, owners });
+  return owners;
+}
+
+// A task update can arrive before the matching run. The history fallback is
+// still useful for control guards, but cannot identify the new worker.
+export function displayRun(task: Task, run: Run | null): Run | null {
+  if (!run || run.task_id !== task.id || run.mission_id !== task.mission_id) return null;
+  // Failure and automatic waits clear active_run_id. Either update can arrive first.
+  if (run.attempt !== task.attempt_count && (task.state === "failed" || automaticWaitKey(task))) return null;
+  return task.active_run_id && run.id !== task.active_run_id ? null : run;
+}
+
+// 시도 횟수만으로 같은 오류의 반복을 추정하지 않는다. 직전 실행 기록이 있어야 한다.
+export function hasRepeatedInternalFailure(state: Pick<MissionStoreState, "runs">, task: Task, run: Run | null): boolean {
+  return selectPreviousInternalFailure(state, task, run) !== null;
+}
+
+export function selectPreviousInternalFailure(state: Pick<MissionStoreState, "runs">, task: Task, run: Run | null): Run | null {
+  if (task.state !== "failed" || run?.state !== "failed" || run.failure_code !== "INTERNAL" ||
+    run.attempt < 2 || run.attempt !== task.attempt_count || run.task_id !== task.id || run.mission_id !== task.mission_id) return null;
+  return historiesByTask(state.runs).get(task.id)?.find(previous =>
+    previous.mission_id === task.mission_id && previous.attempt === run.attempt - 1 &&
+    previous.state === "failed" && previous.failure_code === "INTERNAL") ?? null;
+}
+
+export function planningSetupFailureKey(task: Task, run: Run | null) {
+  if (task.state !== "failed" || run?.state !== "failed"
+    || run.dispatch_state !== "unsent" || run.attempt !== task.attempt_count
+    || run.task_id !== task.id || run.mission_id !== task.mission_id) return null;
+  if (run.failure_code === "INTERNAL" && run.workspace_id != null && task.blocked_code === "workspace_directory_collision") {
+    return "missions.detail.workspaceDirectoryCollision";
+  }
+  // WorkspaceBusy also covers worktree inspection and ownership checks before dispatch.
+  if (run.failure_code === "WORKSPACE_BUSY" && run.workspace_id != null) {
+    return "missions.detail.workspaceSetupFailed";
+  }
+  if (task.kind === "plan" && run.failure_code === "INVALID_STATE" && task.blocked_code === "planning_base_unavailable") {
+    return "missions.detail.planBaseUnavailable";
+  }
+  if (run.failure_code !== "INTERNAL") return null;
+  if (run.workspace_id != null && task.blocked_code === "git_worktrees_directory_collision") {
+    return "missions.error.reason.gitWorktreesCollision";
+  }
+  if (run.workspace_id != null && task.blocked_code === "git_worktree_creation_failed") {
+    return "missions.detail.worktreeCreationFailed";
+  }
+  if (task.kind === "plan" && run.workspace_id != null) return "missions.detail.planSetupFailed";
+  // 검증 등 CLI 연결이 없는 작업에는 모델 관련 안내를 표시하지 않는다.
+  return run.binding_snapshot ? "missions.detail.beforeDispatchFailure" : null;
+}
+
+// A successful CLI exit can leave the work unfinished. Preserve the agent's
+// report in history even after a later attempt changes the task state.
+const reportsByRun = new WeakMap<MissionStoreState["decisions"], Map<string, Decision>>();
+export function runReportLabelKey(decisions: MissionStoreState["decisions"], task: Task, run: Run) {
+  if (run.state !== "succeeded" || run.mission_id !== task.mission_id || run.task_id !== task.id) return null;
+  if (run.attempt === task.attempt_count) {
+    if (task.state === "blocked" && task.blocked_code?.startsWith("provider_blocked:")) return "missions.blocked.providerBlocked";
+    if (task.state === "awaiting_input") return "missions.detail.questionReturned";
+  }
+  let reports = reportsByRun.get(decisions);
+  if (!reports) {
+    reports = new Map();
+    for (const d of Object.values(decisions)) {
+      if (!d.requesting_run_id || d.affected_task_ids.length !== 1) continue;
+      // Match provider_blocks::is_provider_block_decision, including older stop-only reports.
+      const blocked = d.kind === "recovery" && d.options.some(o => o.id === "stop_mission") &&
+        d.options.every(o => ["retry_with_instruction", "change_model", "replan", "stop_mission"].includes(o.id));
+      if (d.kind === "product" || blocked) reports.set(d.requesting_run_id, d);
+    }
+    reportsByRun.set(decisions, reports);
+  }
+  const report = reports.get(run.id);
+  if (!report || report.mission_id !== run.mission_id || report.affected_task_ids[0] !== run.task_id) return null;
+  return report.kind === "product" ? "missions.detail.questionReturned" : "missions.blocked.providerBlocked";
+}
+
 // Only a question returned by the last completed attempt can resume on a new binding.
 export function isReturnedQuestion(decision: Decision, task: Task, run: Run): boolean {
   return decision.kind === "product" && decision.requesting_run_id === run.id &&
@@ -177,6 +290,22 @@ export function isReturnedQuestion(decision: Decision, task: Task, run: Run): bo
     task.state === "awaiting_input" && !task.active_run_id && run.state === "succeeded" &&
     run.task_id === task.id && run.mission_id === task.mission_id && task.mission_id === decision.mission_id &&
     run.attempt === task.attempt_count;
+}
+
+export function isReconciledDecision(decision: Decision | null | undefined): boolean {
+  return decision?.kind === "recovery" && decision.options.some(option => option.id === "stop_reconciled_mission");
+}
+
+export function isTaskFailureDecision(decision: Decision | null | undefined): boolean {
+  return decision?.kind === "recovery" && decision.options.some(option => option.id === "stop_failed_mission");
+}
+
+export function matchesFailureDecision(decision: Decision | undefined, mission: Mission, task: Task, runId: string | null) {
+  return !!runId && decision?.state === "open" && isTaskFailureDecision(decision) &&
+    decision.mission_id === mission.id && decision.plan_revision === mission.plan_revision &&
+    decision.candidate_id === mission.candidate_id && decision.requesting_run_id === runId &&
+    decision.affected_task_ids.length === 1 && decision.affected_task_ids[0] === task.id &&
+    decision.options.some(option => option.id === "retry_failed_task");
 }
 
 /** 승인은 요청한 실행에만 유효하다. 질문을 반환하고 종료한 실행은 active_run_id가 비워진다. */
@@ -234,6 +363,16 @@ export function requestOrder(a: Decision, b: Decision): number {
 export function taskInputs(task: Task, decisions: readonly Decision[], runId?: string): Decision[] {
   return decisions.filter(d => (runId === undefined || d.requesting_run_id === runId) &&
     matchesTaskInput(task, d)).sort(requestOrder);
+}
+
+/** 실행이 끝나면 그 시도에서 반환된 질문만 남고, 승인은 실행 중에만 유효하다. */
+export function runInputs(task: Task, run: Run | null | undefined, decisions: readonly Decision[]): Decision[] {
+  if (!run || run.mission_id !== task.mission_id || run.task_id !== task.id) return [];
+  const live = run.id === task.active_run_id && (run.state === "awaiting_input" || run.state === "running");
+  if (!live && (task.active_run_id || task.state !== "awaiting_input" ||
+    run.state !== "succeeded" || run.attempt !== task.attempt_count)) return [];
+  const inputs = taskInputs(task, decisions, run.id);
+  return live ? inputs : inputs.filter(input => input.kind === "product");
 }
 
 // 배너와 작업 목록, 상세 패널이 같은 결정을 읽을 때 실행 로그마다 정렬하지 않는다.
@@ -364,8 +503,13 @@ export interface TaskActionGuard {
   bindingId: string | null;
   activeRunId: string | null;
   attemptCount: number;
+  /** 실패한 실행은 슬롯을 반납한 뒤에도 재시도의 대상이다. */
+  failedRunId: string | null;
+  /** 복구 결정에서 시작한 재시도는 그 결정이 열려 있는 동안에만 유효하다. */
+  failureDecisionId?: string;
   /** 할 일을 붙잡고 있는 실행 id(없으면 null). */
   holdingRunId: string | null;
+  quotaReset?: Task["dispatch_after_unix_ms"];
 }
 
 export function selectTaskActionGuard(state: MissionStoreState, task: Task): TaskActionGuard {
@@ -376,7 +520,9 @@ export function selectTaskActionGuard(state: MissionStoreState, task: Task): Tas
     bindingId: task.binding_id,
     activeRunId: task.active_run_id,
     attemptCount: task.attempt_count,
+    failedRunId: task.state === "failed" && primary?.state === "failed" ? primary.id : null,
     holdingRunId: primary !== null && runHoldsTask(primary) ? primary.id : null,
+    ...(waitingForQuota(task) && { quotaReset: task.dispatch_after_unix_ms }),
   };
 }
 
@@ -384,11 +530,18 @@ export function selectTaskActionGuard(state: MissionStoreState, task: Task): Tas
 export function taskActionGuardHolds(state: MissionStoreState, guard: TaskActionGuard): boolean {
   const task = state.tasks[guard.taskId];
   if (!task) return false;
+  if (guard.failureDecisionId) {
+    const decision = state.decisions[guard.failureDecisionId];
+    const mission = state.missions[task.mission_id];
+    if (!mission || !matchesFailureDecision(decision, mission, task, guard.failedRunId)) return false;
+  }
   const now = selectTaskActionGuard(state, task);
   return now.state === guard.state
     && now.bindingId === guard.bindingId
     && now.activeRunId === guard.activeRunId
     && now.attemptCount === guard.attemptCount
+    && now.quotaReset === guard.quotaReset
+    && now.failedRunId === guard.failedRunId
     && now.holdingRunId === guard.holdingRunId;
 }
 
@@ -406,6 +559,44 @@ export function selectAutoSelectTaskId(state: MissionStoreState, missionId: stri
 
 // 결정 목록이 교체될 때만 색인을 다시 만들고 모든 시스템 메시지가 공유한다.
 const answersBySnapshot = new WeakMap<MissionStoreState["decisions"], Map<string, Map<string, Decision>>>();
+
+// Other decisions can leave a system record with no delivery intent.
+export function isTaskReply(message: Message, decision: Decision | null): decision is Decision {
+  return message.role === "system" && !!message.target_task_id &&
+    (decision?.kind === "product" || decision?.kind === "approval") &&
+    decision.state === "answered" && decision.mission_id === message.mission_id &&
+    decision.answer_message_id === message.id && decision.affected_task_ids.length === 1 &&
+    decision.affected_task_ids[0] === message.target_task_id;
+}
+
+export function isTaskAnswer(message: Message, decision: Decision | null): decision is Decision {
+  return decision?.kind === "product" && isTaskReply(message, decision);
+}
+
+type ReplyState = Pick<MissionStoreState, "runs" | "messages" | "decisions" | "tasks">;
+
+// Recheck the link on click. The task may have started a later attempt since the receipt arrived.
+export function replyRecipientRun(state: ReplyState, message: Message, decision: Decision) {
+  const latest = state.messages[message.id];
+  const linked = state.decisions[decision.id] ?? null;
+  if (!latest || !isTaskReply(latest, linked) || !latest.run_id || latest.run_id !== message.run_id ||
+      latest.target_task_id !== message.target_task_id || latest.mission_id !== message.mission_id ||
+      latest.delivery !== message.delivery || linked.kind !== decision.kind ||
+      linked.requesting_run_id !== decision.requesting_run_id) return null;
+  const run = state.runs[latest.run_id];
+  if (!run || run.mission_id !== latest.mission_id || run.task_id !== latest.target_task_id ||
+      state.tasks[run.task_id]?.mission_id !== latest.mission_id) return null;
+  // Approval goes to the requester. A product answer is input to a subsequent attempt.
+  if (linked.kind === "approval") return run.id === linked.requesting_run_id ? run : null;
+  const asking = linked.requesting_run_id ? state.runs[linked.requesting_run_id] : undefined;
+  if (run.id === linked.requesting_run_id || (asking && (asking.mission_id !== run.mission_id ||
+      asking.task_id !== run.task_id || run.attempt <= asking.attempt))) return null;
+  return run;
+}
+
+export function answerRecipientRun(state: ReplyState, message: Message, decision: Decision) {
+  return decision.kind === "product" ? replyRecipientRun(state, message, decision) : null;
+}
 
 /** 이 메시지를 답변 기록으로 남긴 결정(시스템 메시지 → 결정 카드). */
 export function selectDecisionByAnswerMessage(

@@ -211,6 +211,10 @@ decision.answer는 ID/state/plan_revision/candidate binding을 확인한다. 선
 
 answer_ref 본문은 다음 실행 문맥에 실제로 들어간다. product 답변은 대상 작업 다음 Run의 queued 메시지, plan `revise`는 새 plan task objective(`plan_revision_request`: 사용자 요청+거절된 제안), provider 차단 작업의 `retry_with_instruction`/`change_model`은 route intent가 붙은 queued 메시지, `replan`은 Lead objective(`provider_blocked_replan`)다. 선택지와 함께 embed되는 답변은 UTF-8 64 KiB 이하만 받는다. 기록 메시지 형식은 01 §8이다.
 
+실행 프롬프트의 `execution_assignment`에는 이번 시도의 역할, 연결 ID, CLI, 모델과 지정된 Effort가 들어간다. 계획 단계만 팀의 역할별 연결, 허용된 연결 목록과 각 작업의 연결 ID를 받는다. 나머지 단계에는 협업에 필요한 작업 ID, 역할, 의존 관계와 실행 한도를 유지한다. 이 구분은 프롬프트에만 적용하며 저장된 팀 설정과 실행 정책 검사는 그대로 유지한다.
+
+단일 작업에 대한 product 답변에는 원래 질문을 읽을 수 있을 때 `in_reply_to`를 덧붙인다. `option_selected`는 저장된 선택 여부를 나타낸다. 선택지만 누른 경우 `body`에 선택한 ID와 문구가 있으므로 다른 선택지를 다시 인용하지 않는다. 직접 작성한 답변에는 원래 선택지를 순서대로 첨부할 수 있다. 문맥 한도를 초과하면 선택지 목록 전체를 먼저 빼고 `options_omitted`를 표시한다. 질문 인용을 생략하더라도 답변 본문은 유지한다.
+
 provider가 `blocked` 결과를 내면 Run은 succeeded, Task는 `blocked:provider_blocked:<code>`다. 엔진은 실패 결정과 같은 reconcile 흐름에서 그 Run에 묶인 non-blocking Recovery 결정(`retry_with_instruction`·`change_model`·`replan`·`stop_mission`)을 연다. 연결 Exec 종료를 확인한 뒤에만 열고, 재시도 선택지는 시도 한도 안에서만 제시한다. 답변 시 시도·시작·시간 예산, binding 허용/활성, capability를 다시 검사한다. `change_model`은 사용자가 먼저 task.control reassign으로 고른 다른 연결만 사용하며 엔진이 모델을 대체하지 않는다. `replan`은 차단 보고서와 사용자 지시를 담은 Lead plan task를 만들고, 차단 작업은 그 계획이 retire/대체할 때까지 유지한다. 계획이 끝났는데도 같은 Run으로 차단돼 있으면 결정을 다시 연다. running/pausing/paused 미션의 provider 차단 작업은 결정 없이 조용히 멈추지 않는다.
 
 다른 사용자의 응답 race는 expected_revision으로 한 명만 성공한다. 이미 obsolete인 질문은 STALE_DECISION. 동일한 질문 텍스트라는 이유만으로 approval을 병합하지 않는다.

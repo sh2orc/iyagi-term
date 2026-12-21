@@ -13,7 +13,7 @@
 import { resolveLanguage, useI18nStore, type MessageParams } from "../../i18n";
 import { endTimeText } from "../automation/automationSpec";
 
-export type MissionErrorAction = "resync" | "open_settings" | "retry" | "login" | "change_model" | "open_list";
+export type MissionErrorAction = "resync" | "open_settings" | "open_daemon_settings" | "retry" | "login" | "change_model" | "open_list";
 
 export interface MissionUiError {
   code: string | null;
@@ -21,6 +21,20 @@ export interface MissionUiError {
   message: string;
   detail: string | null;
   action: MissionErrorAction | null;
+}
+
+// Both paths block the task across model changes. Only the mission directory
+// collision has instructions to move a file.
+export function retryPathError(error: MissionUiError | null | undefined): MissionUiError | undefined {
+  return error && retryPathConflict(error) ? error : undefined;
+}
+
+// The latest retry can reveal a different conflict from the one recorded on the run.
+export function retryPathConflict(error: MissionUiError | null | undefined, setup?: string | false | null): "git" | "workspace" | undefined {
+  if (error?.reasonCode === "git_worktrees_directory_collision") return "git";
+  if (error?.reasonCode === "workspace_directory_collision") return "workspace";
+  if (setup === "missions.error.reason.gitWorktreesCollision") return "git";
+  if (setup === "missions.detail.workspaceDirectoryCollision") return "workspace";
 }
 
 /** useI18n().t 와 전역 t 둘 다 받는다. */
@@ -62,6 +76,9 @@ const REASONS: Record<string, Mapping> = {
   // 우발적 base 스냅샷(include_uncommitted): 병합·리베이스 진행 중이거나 변경이 너무 많다.
   unmerged_paths: { key: "missions.error.reason.unmergedPaths", action: "retry" },
   path_not_accessible: { key: "missions.error.reason.pathNotAccessible", action: null },
+  workspace_directory_collision: { key: "missions.error.reason.workspaceDirectoryCollision", action: null },
+  git_worktrees_directory_collision: { key: "missions.error.reason.gitWorktreesCollision", action: null },
+  planning_base_unavailable: { key: "missions.error.reason.planningBaseUnavailable", action: null },
   repository_changed: { key: "missions.error.reason.repositoryChanged", action: null },
   base_changed: { key: "missions.error.reason.baseChanged", action: null },
   snapshot_too_large: { key: "missions.error.reason.snapshotTooLarge", action: null },
@@ -118,6 +135,7 @@ const REASONS: Record<string, Mapping> = {
   answer_not_text: { key: "missions.error.reason.answerNotText", action: null },
   answer_too_large: { key: "missions.error.reason.answerTooLarge", action: null },
   model_not_changed: { key: "missions.error.reason.modelNotChanged", action: "change_model" },
+  reassigned_binding_changed: { key: "missions.error.reason.reassignedBindingChanged", action: "change_model" },
   lead_plan_in_progress: { key: "missions.error.reason.leadPlanInProgress", action: null },
   plan_limit: { key: "missions.error.reason.planLimit", action: null },
   mission_not_active: { key: "missions.error.reason.missionNotActive", action: "resync" },
@@ -214,8 +232,18 @@ function looksLikeTimeout(message: string): boolean {
  * 오류 원인을 사람 문장과 기본 행동으로 바꾼다. 반환값의 message는 항상
  * 번역된 문장이고, 원문은 detail에만 담긴다.
  */
-export function missionError(t: MissionTranslate, cause: unknown): MissionUiError {
-  return prepareMissionError(cause)(t);
+export function missionError(t: MissionTranslate, cause: unknown, missionId?: string): MissionUiError {
+  const error = prepareMissionError(cause)(t);
+  if (missionId && error.reasonCode === "workspace_directory_collision") {
+    return { ...error, message: t("missions.detail.workspaceDirectoryCollision", { missionId }) };
+  }
+  return error;
+}
+
+// 종료된 미션의 내부 오류는 요청 재전송보다 실행 기록 확인을 먼저 안내한다.
+export function missionFailureSummary(t: MissionTranslate, code: string): MissionUiError {
+  const error = missionError(t, { code, message: "" });
+  return code === "INTERNAL" ? { ...error, message: t("missions.detail.internalFailure"), action: null } : error;
 }
 
 /** 화면에 남는 오류는 언어가 바뀌어도 수신 시점의 한도 해제 시각을 유지한다. */
@@ -234,11 +262,28 @@ function formatMissionError(t: MissionTranslate, facts: ErrorFacts | null, retry
   if (raw.trim()) detailParts.push(raw);
   if (facts.reasonCode) detailParts.push(`reason_code: ${facts.reasonCode}`);
   const detail = detailParts.length > 0 ? detailParts.join("\n") : null;
+  if (facts.code === "INVALID_ARGUMENT" && !facts.reasonCode &&
+      /^params mismatch: unknown field `unstarted_assignments`(?:,|$)/.test(facts.message)) {
+    return { code: facts.code, reasonCode: "unsupported_unstarted_assignments",
+      message: t("missions.team.legacyMoves"), detail, action: "open_daemon_settings" };
+  }
+  // Older task-control and decision parsers reject the binding guard before dispatch.
+  if (facts.code === "INVALID_ARGUMENT" && !facts.reasonCode &&
+      /^params mismatch: unknown field `expected_binding_revision`(?:,|$)/.test(facts.message)) {
+    return { code: facts.code, reasonCode: "unsupported_binding_revision",
+      message: t("missions.error.legacyBindingRevision"), detail, action: "open_daemon_settings" };
+  }
 
-  // Older daemons only sent the policy message. Other POLICY_DENIED errors need their own guidance.
+  // Older daemons checked mission-wide limits before accepting a replacement binding.
+  // Providers also use BUDGET_EXCEEDED, so only recognize the daemon's exact messages.
+  if (facts.code === "BUDGET_EXCEEDED" && !facts.reasonCode &&
+      (facts.message === "mission execution budget is exhausted; adjust the policy before retrying" ||
+       facts.message === "task execution deadline exhausted")) {
+    return { code: facts.code, reasonCode: null, message: t("missions.error.legacyExecutionLimit"), detail, action: "open_daemon_settings" };
+  }
   if (facts.code === "POLICY_DENIED" && (facts.reasonCode === "attempt_limit" ||
       (!facts.reasonCode && /^attempt budget exhausted(?:; adjust the policy before retrying)?$/.test(facts.message)))) {
-    return { code: facts.code, reasonCode: "attempt_limit", message: t("missions.attempts.denied"), detail, action: "resync" };
+    return { code: facts.code, reasonCode: "attempt_limit", message: t("missions.attempts.denied"), detail, action: "open_daemon_settings" };
   }
   const byReason = reasonMapping(facts.reasonCode);
   if (byReason) {
@@ -275,10 +320,10 @@ function formatMissionError(t: MissionTranslate, facts: ErrorFacts | null, retry
 
 /**
  * 호스트 화면이 수행할 수 없는 행동은 버튼을 만들지 않도록 action을 비운다.
- * login은 안내 문구만 펼치므로 항상 유지한다.
+ * 로그인 안내와 데몬 설정 이동은 MissionErrorNotice에서 직접 처리한다.
  */
 export function withSupportedActions(error: MissionUiError, supported: readonly MissionErrorAction[]): MissionUiError {
-  if (error.action === null || error.action === "login" || supported.includes(error.action)) return error;
+  if (error.action === null || error.action === "login" || error.action === "open_daemon_settings" || supported.includes(error.action)) return error;
   return { ...error, action: null };
 }
 

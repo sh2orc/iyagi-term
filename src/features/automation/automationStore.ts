@@ -116,7 +116,7 @@ export function reviewRequestFor(state: AutomationState, ruleId: string, session
 /** 화면이 바뀌어도 같은 검토본의 결정은 결과 조회까지 하나만 허용한다. 원문과 오류는 저장하지 않는다. */
 export async function submitReview(client: AutomationPauseClient & AutomationListClient, request: ReviewCommand,
   displayed?: AutomationRuleSnapshot):
-  Promise<"confirmed" | "changed" | "superseded" | "unconfirmed" | "busy" | "conflict"> {
+  Promise<"confirmed" | "changed" | "superseded" | "unconfirmed" | "busy" | "conflict" | "retry"> {
   const { rule_id, session_id, review_id, action } = request;
   const state = useAutomationStore.getState();
   if (client !== refreshClient || state.reviewSyncRequired) return "superseded";
@@ -172,7 +172,19 @@ export async function submitReview(client: AutomationPauseClient & AutomationLis
   if (!received.reviewRequests.includes(entry)) return "superseded";
   const edited = changedPlan(received.rules);
   const rejection = failure?.error instanceof RpcClientError ? failure.error.details?.reason_code : undefined;
-  const rejectedEdit = plan && ["automation_rule_changed", "automation_review_changed",
+  // 필드 적용이 진행 중이라 거절된 BUSY는 접수되지 않은 일시적 상태다(`retryReplyUnconfirmed`와
+  // 같은 판정) — 실행 충돌로 잠그면 같은 검토본의 승인과 거절이 재연결 전까지 막힌다.
+  const transient = failure?.error instanceof RpcClientError && failure.error.code === "BUSY" &&
+    rejection === "automation_review_changed";
+  if (transient && !edited) {
+    // 아무것도 접수되지 않았다 — 최신 상태만 읽고 잠그지 않은 채 다시 시도할 수 있게 한다.
+    await refreshReviewIfCurrent(client);
+    const after = useAutomationStore.getState();
+    if (!after.reviewRequests.includes(entry)) return "superseded";
+    useAutomationStore.setState({ reviewRequests: after.reviewRequests.filter(item => item !== entry) });
+    return "retry";
+  }
+  const rejectedEdit = plan && !transient && ["automation_rule_changed", "automation_review_changed",
     "automation_execution_changed"].includes(rejection ?? "");
   const result = edited || rejectedEdit || (plan && updated && updated.rule_revision !== revision)
     ? "conflict" : updated ? confirmReview(request, before, updated, rule) : "unconfirmed";
@@ -198,7 +210,7 @@ export async function submitReview(client: AutomationPauseClient & AutomationLis
     // 실행 충돌 뒤 첫 목록이 편집 전과 같으면 같은 승인을 다시 열지 않는다.
     // 이미 새 검토본으로 교체된 경우에는 그 검토본을 잠그지 않는다.
     if (hasReview(current.rules, entry)) {
-      const blockedExecution = (rejection === "automation_execution_changed" || rejection === "automation_review_changed") &&
+      const blockedExecution = !transient && (rejection === "automation_execution_changed" || rejection === "automation_review_changed") &&
         currentRule?.execution_revision === rule.execution_revision ? rule.execution_revision : undefined;
       remaining.push({ ...entry, phase: "conflict", blockedExecution });
     }
@@ -832,6 +844,12 @@ export async function refreshReviewIfCurrent(client: AutomationListClient): Prom
   }
 }
 
+/** 지연된 갱신이 조회 연결을 이전 데몬으로 되돌리지 않게 한다. */
+export async function refreshIfCurrent(client: AutomationListClient): Promise<void> {
+  if (client !== refreshClient) return;
+  await useAutomationStore.getState().refresh(client);
+}
+
 /** 복구 직후 캐시가 비어 있어도, 같은 연결에서 조회가 성공해야 새 규칙을 만든다. */
 export async function rulesBeforeCreate(client: AutomationListClient, signal: AbortSignal): Promise<AutomationRule[] | null> {
   if (client !== refreshClient) return null;
@@ -1122,6 +1140,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
       at: new Date(payload.at_ms).toISOString(),
       sessionId: payload.reason_code === "ai-session-ended" ? null : payload.session_id ?? null,
       automationRuleId: payload.rule_id,
+      automationChange: payload.change,
       draftText: payload.reason_code === "cli-draft" && payload.text && payload.text !== "[redacted]" ? payload.text : undefined,
       acknowledged: false,
     });
@@ -1293,6 +1312,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
       at: new Date(payload.at_ms).toISOString(),
       sessionId: payload.reason_code === "ai-session-ended" ? null : payload.session_id ?? null,
       automationRuleId: payload.rule_id,
+      automationChange: payload.change,
       // 이유·Enter 안내를 뺀 글 — 상세 내용에서 이것만 골라 복사하기는 번거롭다.
       draftText: payload.reason_code === "cli-draft" && payload.text && payload.text !== "[redacted]" ? payload.text : undefined,
       acknowledged: false,

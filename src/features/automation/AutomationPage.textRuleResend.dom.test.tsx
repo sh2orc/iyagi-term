@@ -70,7 +70,7 @@ function fakeDaemon(options: { protectedRule?: boolean; steps?: string[]; third?
     /** 이전 데몬: `fire_unreceived`를 모른다. */
     legacy: false,
     /** `fire_unreceived`를 이 사유로 거절하게 한다(예: 누르기 전에 그 터미널이 받았다). */
-    refuse: null as "automation_target_received" | "automation_target_not_ready" | null,
+    refuse: null as "automation_target_received" | "automation_target_not_ready" | "automation_rule_not_text" | null,
     isArmed: (id: string) => armed.has(id),
     hold: (reason: string) => Object.assign(target("sess-b"), { phase: "held", reason_code: reason }),
     typing: () => Object.assign(target("sess-b"), { in_flight: true }),
@@ -329,6 +329,19 @@ describe("한 글 텍스트 규칙의 전체 실행", () => {
     expect(toast()).toBe(t("automation.error.rejected.automation_target_received"));
     expect(h.label()).toBe(fireUnreceived());
     expect(h.fire().disabled).toBe(false);
+  });
+
+  it("누르기 전에 다른 곳에서 AI 규칙으로 바뀌었으면 데몬의 영어 원문 대신 번역된 거절 이유를 보인다", async () => {
+    const daemon = fakeDaemon();
+    daemon.refuse = "automation_rule_not_text";
+    const h = await open(daemon);
+
+    await h.click();
+    expect(h.requests()).toEqual(["fire_unreceived:sess-b"]);
+    const shown = t("automation.error.rejected.automation_rule_not_text");
+    expect(shown).not.toBe("automation.error.rejected.automation_rule_not_text");
+    expect(toast()).toBe(shown);
+    expect(h.label()).toBe(fireUnreceived());
   });
 
   it("이 액션을 모르는 이전 데몬이면 전체 실행 확인으로 돌아간다 — 한 번 더 눌러야 전체를 보낸다", async () => {

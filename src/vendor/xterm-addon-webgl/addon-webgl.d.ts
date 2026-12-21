@@ -23,6 +23,11 @@ export class WebglAddon implements ITerminalAddon {
   public dispose(): void;
   /** Clears the terminal's texture atlas and triggers a redraw. */
   public clearTextureAtlas(): void;
+  /**
+   * Rebuilds this terminal's model and atlas textures and redraws, keeping the atlas glyphs shared
+   * with other terminals (vendor addition).
+   */
+  public refreshGpuState(): void;
   /** Whether the WebGL context is currently lost, ie. nothing can be drawn (vendor addition). */
   public readonly isContextLost: boolean;
 }

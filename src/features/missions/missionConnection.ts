@@ -18,6 +18,7 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import { RpcClientError } from "../daemon/client";
 import { lastTransportStatus, subscribeTransportStatus, type TransportObservation } from "../daemon/transportFeed";
+import { invalidatePendingArtifactReads } from "./bodyCache";
 import { getMissionClient, getMissionClientVersion } from "./clientAccess";
 
 export type MissionConnectionStatus = "unknown" | "connected" | "disconnected";
@@ -96,6 +97,11 @@ export function applyConnection(status: MissionConnectionStatus, generation: num
     status === "connected" && generation !== null && previous.generation !== null && generation !== previous.generation;
   const reconnects = previous.reconnects + (recovered || generationChanged ? 1 : 0);
   if (previous.status === status && previous.generation === nextGeneration && previous.reconnects === reconnects) return;
+  // 구독자가 새 요청을 시작하기 전에 이전 연결의 진행 중인 조회만 분리한다.
+  if (status === "disconnected" || reconnects !== previous.reconnects) {
+    const client = getMissionClient();
+    if (client) invalidatePendingArtifactReads(client);
+  }
   useMissionConnectionStore.setState({ status, generation: nextGeneration, reconnects });
 }
 

@@ -145,6 +145,7 @@ export const ko = {
   "launch.reservationMin": "예약 메모리는 최소 256 MiB({minBytes}바이트)여야 합니다.",
   "launch.cpuSlotsMin": "cpu_slots는 1 이상의 정수여야 합니다.",
   "launch.claudeProviderEnvConflict": "프로필 환경 변수 {keys}은(는) 제공자 라우팅과 충돌합니다 — 항목을 지우거나 설정 → 연동에서 라우팅을 끄세요.",
+  "launch.requestBytes": "실행 요청 크기(실행 파일·인수·환경 변수 합계)가 상한을 넘습니다: {bytes}바이트(상한 {maxBytes}바이트).",
   "queue.finished.section": "최근 종료",
   "queue.finished.hint": "‘터미널 연결’을 누르면 이어갈 수 있는 에이전트 대화를 엽니다. 그런 대화가 없으면 새 셸을 엽니다.",
 
@@ -292,6 +293,7 @@ export const en: Record<keyof typeof ko, string> = {
   "launch.reservationMin": "Reserved memory must be at least 256 MiB ({minBytes} bytes).",
   "launch.cpuSlotsMin": "cpu_slots must be an integer of 1 or greater.",
   "launch.claudeProviderEnvConflict": "Profile environment variable(s) {keys} conflict with provider routing — remove them or turn routing off under Settings → Integrations.",
+  "launch.requestBytes": "The launch request (program, arguments and environment variables together) exceeds the limit: {bytes} bytes (limit {maxBytes} bytes).",
   "queue.finished.section": "Recently finished",
   "queue.finished.hint": "Select “Attach terminal” to continue an agent conversation. If none is available, a new shell opens.",
 

@@ -528,9 +528,13 @@ export interface MissionProgress {
   total: number;
   done: number;
   running: number;
+  /** Older daemons include live approval waits in running. */
+  awaiting_input?: number;
   current_task: string | null;
   automatic_wait: number;
   running_binding_ids: string[];
+  repair_cycle?: number | null;
+  repair_pending?: boolean;
 }
 
 export interface DaemonClient {

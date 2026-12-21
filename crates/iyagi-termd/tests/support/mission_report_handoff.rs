@@ -60,14 +60,21 @@ fn completed_handoff(with_explicit_input: bool, with_note: bool) -> (Value, Id) 
             "consult" => {
                 let mut report_text = String::from("Use tabs, never spaces.");
                 if with_note {
-                    let peer = ctx["tasks"].as_array().unwrap().iter()
-                        .find(|t| t["title"] == "api").unwrap();
+                    let peer = ctx["tasks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["title"] == "api")
+                        .unwrap();
                     let id = peer["id"].as_str().unwrap();
                     report_text.push_str(&format!(
                         "\nTEAM_NOTE {id} Field delimiter is a tab.\r\nKeep 헤더.\nTEAM_NOTE syntax example."
                     ));
                 }
-                ProviderResult::Report { report_text, knowledge: vec![] }
+                ProviderResult::Report {
+                    report_text,
+                    knowledge: vec![],
+                }
             }
             "implement" => {
                 *seen.lock().unwrap() = Some(ctx);
@@ -115,11 +122,18 @@ fn a_worker_receives_the_addressed_note_in_its_initial_context() {
         context["dependency_results"][0]["report_text"],
         "Use tabs, never spaces.\nKeep 헤더.\nTEAM_NOTE syntax example."
     );
-    let notes: Vec<_> = context["messages"].as_array().unwrap().iter()
-        .filter(|message| message["role"] == "agent").collect();
+    let notes: Vec<_> = context["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "agent")
+        .collect();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["delivery"], "queued");
-    assert!(notes[0]["body"].as_str().unwrap().ends_with("Field delimiter is a tab."));
+    assert!(notes[0]["body"]
+        .as_str()
+        .unwrap()
+        .ends_with("Field delimiter is a tab."));
 }
 
 #[test]

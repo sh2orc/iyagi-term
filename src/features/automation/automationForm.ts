@@ -382,6 +382,15 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   return form.trigger === "manual_context" ? spec : withFullAccess(spec, form.fullAccess);
 }
 
+/** PTY 쓰기(inject.rs)가 거절하는 문자 — CR/LF을 제외한 ASCII 제어 문자(탭·Ctrl 조합·DEL). */
+function hasTerminalControl(text: string): boolean {
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    if ((code < 0x20 && char !== "\r" && char !== "\n") || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /** 규칙 폼의 첫 문제(i18n 키). */
 export function ruleFormError(form: AutomationFormState, nowMs: number = Date.now()): string | null {
   const priority = form.priority.trim();
@@ -390,6 +399,9 @@ export function ruleFormError(form: AutomationFormState, nowMs: number = Date.no
   const spec = specFromForm(form);
   const error = automationSpecError(spec);
   if (error) return error;
+  // 저장 검사(길이·NUL)는 통과하지만 데몬은 보내는 때에만 이 문자들을 거절한다 — 그대로 저장하면 규칙이 매회 실패한다.
+  // shortcut: 문구는 예약용 키("예약할 텍스트")를 그대로 쓴다, 규칙용 문구 키를 넣을 수 있으면 바꾼다.
+  if (hasTerminalControl(spec.text) || spec.steps?.some(hasTerminalControl)) return "automation.error.onceControl";
   if (spec.end_at_ms != null && spec.end_at_ms <= nowMs) return "automation.error.endPast";
   return null;
 }
@@ -449,12 +461,7 @@ export function oncePlan(
   }
   // 예약 실행의 PTY 쓰기(inject.rs)는 CR/LF를 제외한 ASCII 제어 문자를 거절한다.
   // 저장 뒤 실행 시각에 실패하는 대신 사용자가 예약하기 전에 고칠 수 있게 한다.
-  for (const char of form.text) {
-    const code = char.charCodeAt(0);
-    if ((code < 0x20 && char !== "\r" && char !== "\n") || code === 0x7f) {
-      return { error: "automation.error.onceControl" };
-    }
-  }
+  if (hasTerminalControl(form.text)) return { error: "automation.error.onceControl" };
   const fireAtMs = onceFireTime(form);
   if (!Number.isFinite(fireAtMs) || fireAtMs <= nowMs) return { error: "automation.error.past" };
   if (fireAtMs - nowMs > MAX_HORIZON_MS) return { error: "schedule.error.tooFar" };

@@ -17,7 +17,8 @@ test.describe("좁은 화면의 실행 프로필", () => {
 
   test("320px에서 메모리 예약 증가 버튼 전체가 보이고 터치로 값을 변경한다", async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
-    const stepper = page.locator(".profile-form .stepper");
+    // 메모리 상한 칸에도 −/+ 단추가 있어 예약 칸을 분간한다.
+    const stepper = page.locator(".profile-form .policy-numbers .stepper");
     const input = stepper.locator("input");
     const increase = stepper.getByRole("button").last();
     expect(await stepper.evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(320);

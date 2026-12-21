@@ -4,7 +4,7 @@ use super::{
     workflow,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use term_contracts::{
     ids::U64String,
     mission::{
@@ -114,13 +114,111 @@ impl MissionService {
         )
     }
 
+    // Prepare all selected tasks from the same snapshot and binding catalog as
+    // the team change. The caller commits them together in one mission CAS.
+    fn unstarted_assignments(
+        &self,
+        snapshot: &workflow::MissionEntities,
+        params: &MissionPolicyUpdateParams,
+        bindings: &[Binding],
+        upserts: &mut Vec<Entity>,
+    ) -> Result<HashSet<Id>, MissionRpcError> {
+        let mut selected = HashSet::new();
+        let Some(items) = &params.unstarted_assignments else {
+            return Ok(selected);
+        };
+        let mission = &snapshot.mission;
+        if items.is_empty()
+            || items.len() > snapshot.tasks.len()
+            || !matches!(mission.state, MissionState::Running | MissionState::Paused)
+            || mission.archived_at.is_some()
+        {
+            return Err(invalid("select unstarted tasks in an active mission"));
+        }
+        let tasks: HashMap<_, _> = snapshot.tasks.iter().map(|t| (&t.id, t)).collect();
+        let started: HashSet<_> = snapshot.runs.iter().map(|r| &r.task_id).collect();
+        let pending: HashSet<_> = snapshot
+            .decisions
+            .iter()
+            .filter(|d| d.state == DecisionState::Open)
+            .flat_map(|d| &d.affected_task_ids)
+            .collect();
+        let now = term_storage::time::now_iso8601();
+        for item in items {
+            let task = tasks
+                .get(&item.task_id)
+                .copied()
+                .ok_or_else(|| invalid("unknown assignment task"))?;
+            let binding_hold = Self::blocked_by_binding(task);
+            let eligible = matches!(task.state, TaskState::Planned | TaskState::Ready)
+                || binding_hold
+                || (task.state == TaskState::Blocked
+                    && matches!(
+                        task.blocked_code.as_deref(),
+                        Some("awaiting_dependency" | "provider_rate_limited")
+                    ));
+            if !eligible
+                || !selected.insert(task.id.clone())
+                || task.attempt_count != 0
+                || task.active_run_id.is_some()
+                || started.contains(&task.id)
+                || pending.contains(&task.id)
+                || task.kind == TaskKind::Verify
+                || task.is_deterministic_integration()
+                || (task.kind == TaskKind::Review
+                    && mission.policy.require_independent_review
+                    && !params.policy.require_independent_review)
+                || task.binding_id.as_ref() != Some(&item.previous_binding_id)
+                // An explicit confirmation can renew a blocked assignment after
+                // a model or Effort edit, even when the connection ID is stable.
+                || (item.previous_binding_id == item.binding_id && !binding_hold)
+                || !params.role_bindings.iter().any(|r| {
+                    Some(r.role) == task.role && r.primary_binding_id == item.binding_id
+                })
+            {
+                return Err(invalid("unstarted assignment is no longer applicable"));
+            }
+            // The role and its primary were checked against the new policy.
+            // Check the actual task kind too, as in mission.task.control.
+            let target = bindings
+                .iter()
+                .find(|b| b.id == item.binding_id && b.enabled)
+                .ok_or_else(|| invalid("assignment requires an enabled binding"))?;
+            self.require_assignment_support(target, task.kind)?;
+            let mut next = task.clone();
+            next.pending_binding_fingerprint = Some(Self::checked_launch_fingerprint(
+                target,
+                Some(item.expected_binding_revision.get()),
+            )?);
+            next.binding_id = Some(target.id.clone());
+            next.updated_at = now.clone();
+            if binding_hold {
+                next.state = TaskState::Ready;
+                next.blocked_code = None;
+                next.dispatch_after_unix_ms = None;
+            }
+            // Dependency and rate-limit holds are re-evaluated by the scheduler.
+            upserts.push(Entity::Task(Box::new(next)));
+        }
+        Ok(selected)
+    }
+
     pub(super) fn policy_update(&self, params: &Value) -> Result<Handled, MissionRpcError> {
         let params: MissionPolicyUpdateParams = Self::parse(params)?;
         if let Some(target) = &params.repository_change {
+            if params.unstarted_assignments.is_some() {
+                return Err(invalid("a repository change must be standalone"));
+            }
             return self.change_draft_repository(&params, target);
         }
         let snapshot = workflow::load_entities(&self.storage, &params.mission_id)?;
-        let mut mission = snapshot.mission;
+        let mut mission = snapshot.mission.clone();
+        if params.unstarted_assignments.is_some() && mission.revision != params.expected_revision {
+            return Err(Self::store_error(MissionStoreError::RevisionConflict {
+                expected_revision: params.expected_revision.get(),
+                current_revision: mission.revision.get(),
+            }));
+        }
         if !matches!(
             mission.state,
             MissionState::Draft | MissionState::Running | MissionState::Paused
@@ -229,6 +327,8 @@ impl MissionService {
             return Err(invalid("the reduced policy conflicts with an owned run; pause and drain or cancel it first"));
         }
         let mut upserts = Vec::new();
+        let reassigned =
+            self.unstarted_assignments(&snapshot, &params, &bindings, &mut upserts)?;
         // Turning independent review off retires review work that never
         // started (no Run), like a plan retirement: the acceptance gate still
         // requires every required task to be succeeded or superseded, and no
@@ -275,6 +375,7 @@ impl MissionService {
             t.state == TaskState::Blocked
                 && t.active_run_id.is_none()
                 && !retired_reviews.contains(&t.id)
+                && !reassigned.contains(&t.id)
         });
         for mut task in held {
             let released = match task.blocked_code.as_deref() {

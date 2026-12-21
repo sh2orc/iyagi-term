@@ -47,8 +47,9 @@ export function auxiliaryInput(key: MobileAuxKey, ctrl: boolean, alt: boolean, a
   return alt ? `\x1b${input}` : input;
 }
 
-/** A phone notices a lost host within 15 s of silence (`DEVICE_IDLE_TIMEOUT`),
- * so after a shorter absence the connection status can be trusted. */
+/** A phone notices a lost host within 12 s of silence (`DEVICE_IDLE_TIMEOUT`,
+ * term-client/src/transport.rs), so after a shorter absence the connection
+ * status can be trusted. */
 export const BRIEF_ABSENCE_MS = 10_000;
 
 /** Calls `returned` each time the app comes back to the front, with how long it was away. */

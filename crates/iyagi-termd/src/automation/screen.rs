@@ -402,6 +402,10 @@ pub(crate) struct SessionWatch {
     carry: String,
     /// 화면을 바꾼 마지막 출력.
     pub last_output_ms: Option<u64>,
+    /// 화면에 보인 글자가 나온 마지막 시각 — 크기 변경 뒤의 다시 그리기도 포함한다.
+    /// `last_output_ms`는 가라앉기 중의 다시 그리기를 출력으로 세지 않으므로, 대신 입력한
+    /// 글자의 에코를 기다리는 쪽(`inject`)이 그 때문에 눈먼 채 상한에 닿지 않게 따로 둔다.
+    pub last_drawn_ms: Option<u64>,
     /// 지금 크기(세션의 첫 기록이 처음 크기다).
     size: Option<(u16, u16)>,
     /// 크기가 실제로 바뀐 마지막 시각.
@@ -558,6 +562,7 @@ impl SessionWatch {
             pending_layout: String::new(),
             carry: String::new(),
             last_output_ms: None,
+            last_drawn_ms: None,
             size: None,
             last_resize_ms: None,
             last_user_input_ms: None,
@@ -633,6 +638,11 @@ impl SessionWatch {
             quota.observe(text);
         }
         self.block_cache = None;
+        if feed.visible {
+            // 크기 변경 뒤의 다시 그리기도 "앱이 화면에 뭔가 그렸다"는 사실이다. 문구 매칭과
+            // idle 판정은 아래에서 그대로 출력으로 세지 않지만, 에코 대기는 이것을 본다.
+            self.last_drawn_ms = Some(now_ms);
+        }
         let settling = self
             .last_resize_ms
             .is_some_and(|at| now_ms.saturating_sub(at) < RESIZE_SETTLE.as_millis() as u64);
@@ -1317,6 +1327,11 @@ mod tests {
             Some(1_000),
             "다시 그리기는 출력이 아니다"
         );
+        assert_eq!(
+            watch.last_drawn_ms,
+            Some(5_200),
+            "그래도 화면에 그린 것은 아니다 — 에코 대기는 이것을 본다"
+        );
         let facts = watch.take_facts(true);
         assert!(facts.scan_text.contains("hello"));
         assert!(!facts.scan_text.contains("again"));
@@ -1324,6 +1339,7 @@ mod tests {
         assert!(watch.screen.contains("again"));
         watch.on_output(7_000, b"later");
         assert_eq!(watch.last_output_ms, Some(7_000));
+        assert_eq!(watch.last_drawn_ms, Some(7_000));
     }
 
     #[test]

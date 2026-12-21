@@ -117,9 +117,42 @@ it.each(["ko", "en"] as const)("터미널 입력 실패를 대상별로 표시�
     expect(row.textContent).toContain(language === "ko" ? "터미널 입력 실패" : "Terminal input failed");
     expect(row.textContent).toContain(t(`automation.reason.${reasons[index]}`));
     expect(row.textContent).toContain(`build · s${index}`);
+    expect(row.textContent).not.toContain(language === "ko" ? "다음 시도 예상" : "Estimated retry");
     act(() => row.querySelector("button")!.click());
     expect(locate).toHaveBeenLastCalledWith("build", `s${index}`, true);
   });
+  // 데몬은 쓰지 못한 보냄을 간격을 두고 스스로 다시 한다. 그 예상 시각이 없으면 멈춘 실패처럼 읽힌다.
+  const retryAt = Date.parse("2026-12-21T12:00:00+09:00");
+  render({ ...rule, targets: rule.targets.map(target => ({ ...target, next_fire_at_ms: retryAt })) });
+  const estimate = `${language === "ko" ? "다음 시도 예상" : "Estimated retry"} ${new Date(retryAt).toLocaleTimeString(language)}`;
+  host.querySelectorAll(".automation-recovery-row").forEach(row => expect(row.textContent).toContain(estimate));
+
+  // 시각이 없으면 규칙 종류가 정한 실제 조건만 보인다(decide.rs `due`). 수동 문맥은 시각이 와도 다시 보내지 않는다.
+  // 조건이 생겨도 데몬은 재시도 간격(30초부터 두 배씩, 최대 30분)과 안전 확인을 기다린다 — 곧바로 보낸다고 읽히면 안 된다.
+  const copy = language === "ko"
+    ? { manual: "자동으로 다시 보내지 않습니다.", turn: "AI CLI가 다음 응답을 마친 뒤 재시도 간격과 안전 확인을 거쳐 다시 시도합니다.", phrase: "지정한 출력 문구가 새로 나온 뒤 재시도 간격과 안전 확인을 거쳐 다시 시도합니다." }
+    : { manual: "Won't resend automatically.", turn: "Retries after the AI CLI finishes its next reply, once the retry interval and safety checks allow.", phrase: "Retries after the trigger phrase appears again, once the retry interval and safety checks allow." };
+  const note = (trigger: AutomationRule["spec"]["trigger"], phase: AutomationTargetState["phase"], next_fire_at_ms?: number) => {
+    render({ ...rule, spec: { ...rule.spec, trigger }, targets: [{ ...rule.targets[1], phase, next_fire_at_ms }] });
+    expect(host.querySelector(".automation-recovery-row")?.textContent).toContain(t("automation.reason.write-failed"));
+    return host.querySelector(".automation-recovery-next")?.textContent ?? null;
+  };
+  expect(note({ kind: "manual_context" }, "watching")).toBe(copy.manual);
+  expect(note({ kind: "manual_context" }, "watching", retryAt)).toBe(copy.manual);
+  expect(note({ kind: "manual_context" }, "paused")).toBe(copy.manual);
+  expect(note({ kind: "agent_done" }, "watching")).toBe(copy.turn);
+  expect(note({ kind: "agent_done" }, "watching", retryAt)).toBe(estimate);
+  expect(note({ kind: "output", phrase: "private phrase" }, "watching")).toBe(copy.phrase);
+  expect(host.textContent).not.toContain("private phrase");
+  for (const condition of [copy.turn, copy.phrase]) {
+    expect(condition).not.toMatch(language === "ko" ? /(마치면|나오면) 다시 보냅니다/ : /^Resends/);
+  }
+  // 구분할 수 없거나 다시 보낸다고 보장할 수 없으면 실패 사유만 두고 재시도를 암시하지 않는다.
+  expect(note({ kind: "agent_done" }, "paused")).toBeNull();
+  expect(note({ kind: "output", phrase: "private phrase" }, "paused", retryAt)).toBeNull();
+  expect(note({ kind: "idle", quiet_ms: 300_000 }, "watching")).toBeNull();
+  expect(note({ kind: "every", interval_ms: 60_000 }, "watching")).toBeNull();
+  expect(note({ kind: "future" } as unknown as AutomationRule["spec"]["trigger"], "watching")).toBeNull();
   render({ ...rule, targets: rule.targets.map(target => ({ ...target, in_flight: true })) });
   expect(host.querySelectorAll(".automation-recovery-row")).toHaveLength(0);
   render({ ...rule, status: "paused" });

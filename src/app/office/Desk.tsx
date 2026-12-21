@@ -144,11 +144,14 @@ const gear: Record<Role, string> = {
 
 export interface Seat {
   id: string;
+  task?: { ordinal: number; title: string };
+  draftLabel?: string;
   title: string;
   subtitle: string;
   status: string;
   tone: "running" | "attention" | "waiting" | "finished" | "live" | "offline";
   parents?: string[];
+  repairPlan?: string;
   waitingFor?: string[];
   done?: boolean;
   typing?: boolean;
@@ -161,15 +164,20 @@ export interface Seat {
   output?: boolean;
 }
 
+export function seatTitle(seat: Seat) {
+  return seat.task ? `#${seat.task.ordinal + 1} · ${seat.task.title}` : seat.title;
+}
+
 export function Desk({ seat, selected, onSelect, compact }: {
   seat: Seat; selected: boolean; onSelect: () => void; compact: boolean;
 }) {
-  const { id, title, subtitle, status, tone } = seat;
+  const { id, subtitle, status, tone } = seat;
+  const title = seatTitle(seat);
   let hash = 0;
   for (const c of seat.identity || id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
   return <button type="button" className="office-desk" data-tone={tone} data-typing={seat.typing || undefined}
     tabIndex={selected ? 0 : -1}
-    title={[title, subtitle, seat.context, status, seat.reason, seat.instruction?.detail, seat.notes?.label].filter(Boolean).join(" · ")}
+    title={[title, subtitle, seat.context, status, seat.reason, seat.draftLabel, seat.instruction?.detail, seat.notes?.label].filter(Boolean).join(" · ")}
     aria-pressed={selected} aria-description={seat.instruction?.detail} onClick={onSelect}
     draggable={selected && !!seat.parents} onDragStart={event => {
       if (!selected || !seat.parents) return;
@@ -179,6 +187,7 @@ export function Desk({ seat, selected, onSelect, compact }: {
     <DeskFigure prefix="office-" role={seat.role} compact={compact} output={seat.output} bot={hash % 6} />
     <span className="office-name">
       <strong className="office-seat-title"><bdi>{title}</bdi>
+        {seat.draftLabel && <span className="office-seat-draft">{seat.draftLabel}</span>}
         {seat.notes && <span className="office-note-count" data-fresh={!!seat.notes.pending || undefined}
           role="img" aria-label={seat.notes.label}>✉ {seat.notes.pending ? "+" + seat.notes.pending : seat.notes.count}</span>}
       </strong>

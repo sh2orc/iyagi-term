@@ -70,6 +70,74 @@ it("CPU 상한은 2코어·1.5코어 같은 값을 브라우저 검증이 막지
     return Math.abs(steps - Math.round(steps)) < 1e-9;
   };
   expect(["1", "1.5", "2", "4", "0.25"].filter((value) => !allowed(Number(value)))).toEqual([]);
-  // 하한은 그대로다(데몬은 0을 거절한다).
-  expect(min).toBe(0.1);
+  // 하한은 0보다 크다(데몬은 0을 거절한다) — Linux cgroup이 적용하는 최소 할당량 0.01코어.
+  expect(min).toBe(0.01);
+});
+
+it.each([
+  [null, "ArrowUp", 0.01],
+  [null, "ArrowDown", 0.01],
+  [0.3, "ArrowUp", 0.31],
+  [0.3, "ArrowDown", 0.29],
+  // 바닥·끝을 넘지 않고, 눈금에 없는 값(0.125)에서는 보이는 자리(0.13)에서 출발한다.
+  [0.01, "ArrowDown", 0.01],
+  [0.125, "ArrowUp", 0.14],
+  [0.125, "ArrowDown", 0.12],
+  [2 ** 34 - 1, "ArrowUp", 2 ** 34 - 1],
+  [2 ** 34 - 1, "ArrowDown", 17179869182.99],
+  [2 ** 34, "ArrowUp", 2 ** 34 - 1],
+] as const)("메모리 상한 화살표 키: %s GiB에서 %s → %s", async (memoryMaxGiB, key, expected) => {
+  await act(async () => root.render(
+    <PolicyEditor draft={{ ...defaultPolicyDraft(), memoryMaxGiB }} onChange={onChange} capabilities={null} idPrefix="test" />,
+  ));
+  const memory = host.querySelector<HTMLInputElement>(".caps-editor label:nth-of-type(1) input")!;
+  // 눈금은 없다 — 어떤 값이든 입력할 수 있다. 그래서 브라우저 기본 동작은 1 GiB씩이고, 그것을 막고 0.01씩 움직인다.
+  expect(memory.step).toBe("any");
+  let allowed = true;
+  await act(async () => {
+    allowed = memory.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+  expect(allowed, "브라우저 기본 동작(1 GiB)은 막는다").toBe(false);
+  expect(onChange).toHaveBeenLastCalledWith({ memoryMaxGiB: expected });
+});
+
+it("메모리 상한의 다른 키는 그대로 둔다", async () => {
+  const memory = host.querySelector<HTMLInputElement>(".caps-editor label:nth-of-type(1) input")!;
+  let allowed = true;
+  await act(async () => {
+    allowed = memory.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+  });
+  expect(allowed).toBe(true);
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+// 마우스·터치용 증감 단추. 칸의 네이티브 ▲▼은 눈금(step="any")대로 1 GiB씩 움직여 profiles.css가 가린다.
+it.each([
+  ["−", null, 0.01],
+  ["+", null, 0.01],
+  ["−", 0.3, 0.29],
+  ["+", 0.3, 0.31],
+  ["−", 0.01, 0.01],
+  ["+", 2 ** 34 - 1, 2 ** 34 - 1],
+  ["−", 0.125, 0.12],
+] as const)("메모리 상한 %s 단추: %s GiB에서 누르면 %s", async (button, memoryMaxGiB, expected) => {
+  await act(async () => root.render(
+    <PolicyEditor draft={{ ...defaultPolicyDraft(), memoryMaxGiB }} onChange={onChange} capabilities={null} idPrefix="test" />,
+  ));
+  const steppers = host.querySelectorAll(".caps-editor .stepper");
+  expect(steppers, "단추는 메모리 상한 칸에만 있다").toHaveLength(1);
+  const target = [...steppers[0].querySelectorAll("button")].find((node) => node.textContent?.trim() === button)!;
+  expect(target.getAttribute("aria-label")).toBe(`메모리 상한 ${button}`);
+  await act(async () => target.click());
+  expect(onChange).toHaveBeenLastCalledWith({ memoryMaxGiB: expected });
+});
+
+it("메모리 상한 라벨 글자를 눌러도 값이 바뀌지 않는다 — 라벨의 대상은 입력 칸이다", async () => {
+  const label = host.querySelector<HTMLLabelElement>(".caps-editor label")!;
+  const input = label.querySelector<HTMLInputElement>("input")!;
+  expect(label.control).toBe(input);
+  // 라벨 안에 단추가 들어와도 입력 칸의 이름은 그대로다.
+  expect(input.getAttribute("aria-label")).toBe("메모리 상한 (GiB, 비움 = 미설정)");
+  await act(async () => label.click());
+  expect(onChange).not.toHaveBeenCalled();
 });

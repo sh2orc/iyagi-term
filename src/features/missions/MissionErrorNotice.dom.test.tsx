@@ -23,8 +23,9 @@ it("로그인이 필요하면 로그인 방법 안내를 펼쳐 보여 준다", 
   expect(ui.container.querySelector("[data-testid=mission-error-login]")).toBeNull();
   click(button);
   expect(button.getAttribute("aria-expanded")).toBe("true");
-  expect(ui.container.querySelector("[data-testid=mission-error-login]")?.textContent).toContain("codex login");
-  expect(ui.container.querySelector("[data-testid=mission-error-login]")?.textContent).toContain("/login");
+  const help = ui.container.querySelector("[data-testid=mission-error-login]")?.textContent;
+  expect(help).toBe(t("missions.error.loginHelp"));
+  expect(help).not.toMatch(/codex login|claude|\/login/i);
   expect(onAction).toHaveBeenCalledWith("login");
   expect(ui.container.querySelector("details")?.textContent).toContain("AUTH_REQUIRED: provider says 401");
   ui.unmount();

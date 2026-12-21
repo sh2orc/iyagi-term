@@ -2,6 +2,7 @@ import type { RendererFactory } from "./registry";
 // 패치된 WebGL 애드온(vendor/xterm-addon-webgl — 아틀라스 병합·공유 시 글리프 깨짐 수정). 업스트림 0.19.0은
 // 페이지 병합이 그리기 도중 일어나면 그 프레임을 낡은 좌표로 그려 일부 글자가 다른 글리프 조각으로 보인다.
 import { WebglAddon } from "../../vendor/xterm-addon-webgl/addon-webgl";
+import { noticeGpuFallback } from "./gpuFallbackNotice";
 
 /**
  * WebGL 렌더러(xterm 6.0.0의 짝 애드온 0.19.0을 vendor/xterm-addon-webgl에서 패치해
@@ -58,6 +59,10 @@ export const createWebglRenderer: RendererFactory = (terminal, hooks) => {
     // Rebuild glyph coordinates and atlas pixels together; refreshing rows alone
     // reuses cached GPU cells. The addon also requests a full viewport redraw.
     refresh: () => addon?.clearTextureAtlas(),
+    // A reattached pane only needs its own model and textures: clearing the atlas
+    // it shares would make every other visible pane rebuild too.
+    reattach: () => addon?.refreshGpuState(),
     isLost: () => addon?.isContextLost ?? false,
   };
 };
+createWebglRenderer.onFallback = noticeGpuFallback;

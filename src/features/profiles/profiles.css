@@ -111,6 +111,20 @@
   min-width: 0;
 }
 
+/* 메모리 상한 칸: 증감은 0.01 GiB씩 움직이는 −/+ 단추가 맡는다. 네이티브 ▲▼은 눈금(step="any")대로 1 GiB씩 움직여
+   두 번째 증감 UI가 되므로 가린다. */
+.caps-editor .stepper input[type="number"]::-webkit-inner-spin-button,
+.caps-editor .stepper input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* 상한 세 칸의 폭 — 엔진마다 달랐다(Chromium 150px, WebKit 246px). 150px로 맞추면 메모리 상한의 −/+ 단추까지 더해도
+   좁은 화면(320px)에서 필드셋 안에 들어온다. WebKit의 246px이면 단추와 함께 335px이 되어 화면을 넘쳤다. */
+.caps-editor input[type="number"] {
+  width: 150px;
+}
+
 .env-row {
   margin: 4px 0;
 }

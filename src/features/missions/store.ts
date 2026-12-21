@@ -28,6 +28,7 @@ import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionsAvailable } from "./capability";
 import { useMissionConnectionStore } from "./missionConnection";
+import { getMissionClientVersion } from "./clientAccess";
 import { newerMission } from "./missionStatus";
 import { startMissionNotifications } from "../notifications/missionNotifications";
 
@@ -41,6 +42,8 @@ export interface MissionSyncClient {
 export interface MissionSyncStatus {
   /** 실제 상세 조회 전에는 미정, 첫 스냅샷을 적용한 뒤에는 갱신 중에도 true. */
   hasSnapshot?: boolean;
+  /** 완료된 상세 조회를 시작한 연결. 응답 도착 시점의 연결과 다를 수 있다. */
+  snapshotConnection?: { clientVersion: number; reconnects: number };
   /** 적용 완료된 snapshot의 watermark(U64 wire string). */
   atSeq: string;
   revision: string;
@@ -226,6 +229,10 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
     }
     let valid = true;
     const client = syncClient;
+    const snapshotConnection = {
+      clientVersion: getMissionClientVersion(),
+      reconnects: useMissionConnectionStore.getState().reconnects,
+    };
     const resetAtStart = snapshotReset;
     const current = () => valid && syncGeneration === generation && syncClient === client && snapshotReset === resetAtStart;
     const hintAtStart = get().sync[missionId]?.hintSeq ?? null;
@@ -241,6 +248,7 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
             atSeq: s.sync[missionId]?.atSeq ?? "0",
             revision: s.sync[missionId]?.revision ?? "0",
             hasSnapshot: s.sync[missionId]?.hasSnapshot ?? false,
+            snapshotConnection: s.sync[missionId]?.snapshotConnection,
             loading: true,
             error: null,
             dirty: s.sync[missionId]?.dirty ?? false,
@@ -255,7 +263,7 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
           if (!current()) return;
           const latest = get().missions[missionId];
           if (latest && BigInt(pages[0].revision) < BigInt(latest.revision)) continue;
-          applySnapshotPages(set, get, missionId, pages);
+          applySnapshotPages(set, get, missionId, pages, snapshotConnection);
           return;
         }
         throw new Error(t("missions.error.code.snapshotExpired"));
@@ -413,6 +421,7 @@ function syncErrorStatus(previous: MissionSyncStatus | undefined, message: strin
     atSeq: previous?.atSeq ?? "0",
     revision: previous?.revision ?? "0",
     hasSnapshot: previous?.hasSnapshot,
+    snapshotConnection: previous?.snapshotConnection,
     loading: false,
     error: message,
     dirty: previous?.dirty ?? false,
@@ -489,6 +498,7 @@ function applySnapshotPages(
   get: () => MissionStoreState,
   missionId: string,
   pages: SnapshotPage[],
+  snapshotConnection: NonNullable<MissionSyncStatus["snapshotConnection"]>,
 ): void {
   const state = get();
   let mission: Mission | undefined;
@@ -566,6 +576,7 @@ function applySnapshotPages(
         atSeq: last.at_seq,
         revision: last.revision,
         hasSnapshot: true,
+        snapshotConnection,
         loading: false,
         error: null,
         dirty: hintSeq > at,

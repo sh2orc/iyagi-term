@@ -4,7 +4,7 @@ import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQu
 import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
 import { useI18n } from "../../i18n";
 import type { AutomationPageClient } from "./AutomationPage";
-import { useAutomationStore } from "./automationStore";
+import { refreshIfCurrent } from "./automationStore";
 import { collectAudit, serializeAudit } from "./auditPages";
 
 type Confirmation = {
@@ -119,7 +119,7 @@ export function AuditTools({ client, filter, page, reload }: {
     } finally {
       if (saving.current === confirmation && dialog.current) {
         reload();
-        await useAutomationStore.getState().refresh(client);
+        await refreshIfCurrent(client);
       }
       if (saving.current === confirmation) {
         saving.current = undefined;

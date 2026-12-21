@@ -244,7 +244,7 @@ export function ModalHost(props: { platform: Platform; restoring?: boolean; onRe
             modal.kind === "close-panes" || modal.kind === "quit" || modal.kind === "projects" || modal.kind === "handoff" ||
             modal.kind === "shell-select" || modal.kind === "move-pane" || modal.kind === "merge-tab" ||
             modal.kind === "regroup" || modal.kind === "resume-agents" || modal.kind === "palette" || modal.kind === "mission-list" ||
-            modal.kind === "terminal-overview" || modal.kind === "ai-office";
+            modal.kind === "terminal-overview" || modal.kind === "ai-office" || modal.kind === "notice";
           keepTabInModal(event, event.currentTarget, pointedRef.current, cycleAll);
           // 내부에서 발생한 Esc만 QuitDialog가 직접 처리한다.
           if (modal.kind === "quit" && event.target !== event.currentTarget) return;

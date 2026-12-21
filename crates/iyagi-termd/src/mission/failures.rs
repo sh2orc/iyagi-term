@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
 
 use super::{
+    execution::workspace_directory_collision,
     service::MissionService,
     workflow::{self, MissionEntities},
 };
@@ -149,7 +150,7 @@ impl MissionService {
         &self,
         snapshot: &MissionEntities,
         task: &Task,
-        binding_id: Option<&Id>,
+        selection: Option<(&Id, Option<u64>)>,
     ) -> Result<Task, MissionRpcError> {
         if !matches!(
             snapshot.mission.state,
@@ -160,13 +161,16 @@ impl MissionService {
             return Err(MissionRpcError::new(MissionErrorCode::InvalidState,
                 "retry requires confirmed cancellation in the current phase; otherwise request a replacement plan"));
         }
-        self.prepare_task_retry(snapshot, task, binding_id)
+        self.prepare_explicit_retry(snapshot, task, selection)
     }
 
     /// Reconcile before routing queued instructions and after terminal events.
     /// Durable projections also cover a crash between recording failure and
     /// creating its decision. Repeated passes make no no-op revisions.
-    pub(super) fn reconcile_task_failures(&self) -> Result<(), MissionRpcError> {
+    pub(super) fn reconcile_task_failures(
+        &self,
+        deferred_questions: &mut HashSet<Id>,
+    ) -> Result<(), MissionRpcError> {
         let mut cursor = None;
         loop {
             let (missions, next) = self
@@ -175,7 +179,7 @@ impl MissionService {
                 .map_err(Self::store_error)?;
             for mission in missions {
                 let snapshot = workflow::load_entities(&self.storage, &mission.id)?;
-                let result = self.reconcile_failure_snapshot(&snapshot);
+                let result = self.reconcile_failure_snapshot(&snapshot, deferred_questions);
                 if let Err(error) = result {
                     if error.code != MissionErrorCode::RevisionConflict {
                         return Err(error);
@@ -256,6 +260,7 @@ impl MissionService {
     fn reconcile_failure_snapshot(
         &self,
         snapshot: &MissionEntities,
+        deferred_questions: &mut HashSet<Id>,
     ) -> Result<(), MissionRpcError> {
         if self.release_legacy_holds(snapshot)?
             || self.delegate_conflict(snapshot)?
@@ -313,19 +318,34 @@ impl MissionService {
                 // A completed deterministic verification already drives the
                 // bounded repair-plan path. Preparation/runner errors do not.
                 if retained.contains(&task.id)
+                    || deferred_questions.contains(&run.id)
                     || super::failure_repair::has_repair_owner(snapshot, &run.id)
                     || (task.kind == TaskKind::Verify
                         && snapshot.verifications.iter().any(|v| v.run_id == run.id))
                 {
                     continue;
                 }
-                let guidance = "Review the retained result before retrying. A retry creates a new Run and does not replay unknown messages.";
-                let question = workflow::store_artifact(
+                let guidance = if run.result_ref.is_some() {
+                    "Review the retained result before retrying."
+                } else {
+                    "No result was saved. Check the failure code before retrying."
+                };
+                let question = match workflow::store_artifact(
                     &self.artifacts,
                     &mission.id,
                     "text/plain",
-                    format!("Task '{}' failed ({:?}). The previous execution has ended. {guidance} Independent tasks can continue.", task.title, run.failure_code).as_bytes(),
-                )?;
+                    format!("Task '{}' failed ({:?}). The previous execution has ended. {guidance} A retry creates a new Run and does not replay unknown messages. Independent tasks can continue.", task.title, run.failure_code).as_bytes(),
+                ) {
+                    Ok(reference) => reference,
+                    Err(error) if error.code == MissionErrorCode::StorageUnavailable => {
+                        // This nonblocking choice can wait. Keep propagating
+                        // dependency failures and servicing live runs and cancels.
+                        deferred_questions.insert(run.id.clone());
+                        tracing::warn!(run_id = %run.id, "recovery question storage deferred");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let options = vec![
                     DecisionOption {
                         id: RETRY_FAILED_TASK.into(),
@@ -439,10 +459,10 @@ impl MissionService {
         &self,
         snapshot: &MissionEntities,
         task: &Task,
-        binding_id: Option<&Id>,
+        selection: Option<(&Id, Option<u64>)>,
     ) -> Result<Task, MissionRpcError> {
         if task.state == TaskState::Cancelled {
-            return self.retry_cancelled_task(snapshot, task, binding_id);
+            return self.retry_cancelled_task(snapshot, task, selection);
         }
         if !matches!(
             snapshot.mission.state,
@@ -467,7 +487,96 @@ impl MissionService {
                 "the Lead repair plan owns recovery; resolve or cancel that plan before retrying this task",
             ));
         }
-        self.prepare_task_retry(snapshot, task, binding_id)
+        self.prepare_explicit_retry(snapshot, task, selection)
+    }
+
+    pub(super) fn prepare_explicit_retry(
+        &self,
+        snapshot: &MissionEntities,
+        task: &Task,
+        selection: Option<(&Id, Option<u64>)>,
+    ) -> Result<Task, MissionRpcError> {
+        // A model change cannot fix a file occupying the mission's workspace
+        // directory. Check the current path before queuing another attempt.
+        // The path may have changed since an unrelated CLI failure. Verification
+        // and integration have their own workspace preparation paths.
+        let needs_worktree = !matches!(task.kind, TaskKind::Verify | TaskKind::Integrate);
+        if (needs_worktree
+            || task.blocked_code.as_deref() == Some("workspace_directory_collision"))
+            && workspace_directory_collision(&self.artifacts.workspaces_dir(&snapshot.mission.id))
+        {
+            return Err(Self::with_reason(
+                MissionRpcError::new(
+                    MissionErrorCode::InvalidState,
+                    "a file occupies the workspaces directory",
+                ),
+                "workspace_directory_collision",
+            ));
+        }
+        self.check_repository_preconditions(snapshot, task, needs_worktree)?;
+        self.prepare_task_retry(snapshot, task, selection)
+    }
+
+    pub(super) fn check_repository_preconditions(
+        &self,
+        snapshot: &MissionEntities,
+        task: &Task,
+        check_worktrees: bool,
+    ) -> Result<(), MissionRpcError> {
+        let retry_worktree = check_worktrees
+            || matches!(
+                task.blocked_code.as_deref(),
+                Some("git_worktree_creation_failed" | "git_worktrees_directory_collision")
+            );
+        if task.kind != TaskKind::Plan && !retry_worktree {
+            return Ok(());
+        }
+        let repo = std::path::Path::new(&snapshot.mission.repository_path);
+        let identity = crate::workspace::repository_identity(repo).ok();
+        if task.kind == TaskKind::Plan {
+            // A redirected .git can still resolve the pinned commit. Check the
+            // original registration without registering a replacement on retry.
+            let repositories = self
+                .storage
+                .mission_configs("repository")
+                .map_err(Self::store_error)?;
+            let original = identity.as_ref().is_some_and(|identity| {
+                let Some(common) = identity.common_dir.to_str() else {
+                    return false;
+                };
+                identity.canonical_path == repo
+                    && repositories.iter().any(|entry| {
+                        entry["id"].as_str() == Some(snapshot.mission.repository_id.as_str())
+                            && entry["common_dir"].as_str() == Some(common)
+                            && entry["object_format"] == identity.object_format
+                    })
+            });
+            if !original
+                || crate::workspace::git::commit_tree_oid(repo, &snapshot.mission.base_oid).is_err()
+            {
+                return Err(Self::with_reason(
+                    MissionRpcError::new(
+                        MissionErrorCode::InvalidState,
+                        "cannot confirm the original planning repository or its pinned commit",
+                    ),
+                    "planning_base_unavailable",
+                ));
+            }
+        }
+        // Linked checkouts can share a Git directory outside the checkout.
+        // A missing worktrees directory is normal: Git creates it on demand.
+        if retry_worktree && identity.is_some_and(|repo| {
+            workspace_directory_collision(&repo.common_dir.join("worktrees"))
+        }) {
+            return Err(Self::with_reason(
+                MissionRpcError::new(
+                    MissionErrorCode::InvalidState,
+                    "Git cannot create its worktrees directory",
+                ),
+                "git_worktrees_directory_collision",
+            ));
+        }
+        Ok(())
     }
 
     /// Caller must first validate the exact failed Run or its termination proof.
@@ -475,7 +584,7 @@ impl MissionService {
         &self,
         snapshot: &MissionEntities,
         task: &Task,
-        binding_id: Option<&Id>,
+        selection: Option<(&Id, Option<u64>)>,
     ) -> Result<Task, MissionRpcError> {
         let mut next = task.clone();
         // A rejected continuation returns to the integrator for inspection;
@@ -499,11 +608,25 @@ impl MissionService {
                 };
             }
         }
-        if let Some(binding) = binding_id {
-            self.validate_task_binding(&snapshot.mission, &next, binding)?;
+        // Rechecking an automatic wait does not confirm edits to a shared binding.
+        // Keep the queued target (including an explicit reassignment) for dispatch.
+        if task.state != TaskState::Blocked
+            || !matches!(
+                task.blocked_code.as_deref(),
+                Some(super::transient_retry::RETRY_WAIT | super::plan_repair::REPAIR_WAIT)
+            )
+        {
+            next.pending_binding_fingerprint = None;
+        }
+        if let Some((binding, expected_revision)) = selection {
+            let target = self.validate_task_binding(&snapshot.mission, &next, binding)?;
+            next.pending_binding_fingerprint =
+                Some(Self::checked_launch_fingerprint(&target, expected_revision)?);
             next.binding_id = Some(binding.clone());
         } else if let Some(binding) = next.execution_binding_id() {
-            self.validate_task_binding(&snapshot.mission, &next, binding)?;
+            let target = self.validate_task_binding(&snapshot.mission, &next, binding)?;
+            next.pending_binding_fingerprint
+                .get_or_insert_with(|| Self::launch_fingerprint(&target));
         } else if next.kind != TaskKind::Verify && !next.is_deterministic_integration() {
             return Err(MissionRpcError::new(
                 MissionErrorCode::ModelUnavailable,
@@ -518,12 +641,54 @@ impl MissionService {
         Ok(next)
     }
 
+    // Check the exact document being pinned, without a second catalog read.
+    pub(super) fn checked_launch_fingerprint(
+        binding: &Binding,
+        expected_revision: Option<u64>,
+    ) -> Result<String, MissionRpcError> {
+        if expected_revision.is_some_and(|expected| expected != binding.revision.get()) {
+            return Err(Self::with_reason(
+                MissionRpcError::new(
+                    MissionErrorCode::ModelUnavailable,
+                    "the selected connection changed; refresh the model list",
+                ),
+                "binding_revision_changed",
+            ));
+        }
+        Ok(Self::launch_fingerprint(binding))
+    }
+
+    // Admission rechecks capabilities and resource limits separately. Probe and
+    // run counters can advance the revision without changing the launch target.
+    pub(super) fn launch_fingerprint(binding: &Binding) -> String {
+        Self::fingerprint(
+            "mission.launch_target.v1",
+            &serde_json::json!([
+                binding.id,
+                binding.runtime,
+                binding.program,
+                binding.provider_id,
+                binding.model_id,
+                binding.effort,
+                binding.auth_route,
+                binding.credential_ref,
+                binding.endpoint_ref,
+            ]),
+        )
+    }
+
+    pub(super) fn queued_binding_changed(task: &Task, binding: &Binding) -> bool {
+        task.pending_binding_fingerprint
+            .as_ref()
+            .is_some_and(|expected| *expected != Self::launch_fingerprint(binding))
+    }
+
     pub(super) fn validate_task_binding(
         &self,
         mission: &Mission,
         task: &Task,
         id: &Id,
-    ) -> Result<(), MissionRpcError> {
+    ) -> Result<Binding, MissionRpcError> {
         if task.kind == TaskKind::Verify
             || (task.is_deterministic_integration() && task.integration.is_none())
             || !mission.policy.allowed_binding_ids.contains(id)
@@ -540,15 +705,16 @@ impl MissionService {
             .iter()
             .map(|value| self.observed_binding(value))
             .collect::<Result<_, _>>()?;
-        if let Some(binding) = bindings.iter().find(|binding| &binding.id == id) {
-            self.require_binding_capability(binding, task.kind)?;
-        }
-        if !bindings.iter().any(|b| &b.id == id && b.enabled) {
-            return Err(MissionRpcError::new(
-                MissionErrorCode::ModelUnavailable,
-                "select an enabled, configured binding",
-            ));
-        }
-        Ok(())
+        let binding = bindings
+            .into_iter()
+            .find(|b| &b.id == id && b.enabled)
+            .ok_or_else(|| {
+                MissionRpcError::new(
+                    MissionErrorCode::ModelUnavailable,
+                    "select an enabled, configured binding",
+                )
+            })?;
+        self.require_assignment_support(&binding, task.kind)?;
+        Ok(binding)
     }
 }

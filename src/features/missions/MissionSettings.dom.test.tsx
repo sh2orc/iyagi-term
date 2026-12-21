@@ -7,10 +7,16 @@ import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
 import { RpcClientError } from "../daemon/client";
 import type { MockDaemonClient } from "../daemon/mockClient";
+import { ModelReassignPicker } from "./ModelReassignPicker";
+import { RunDetail } from "./RunDetail";
 import { MissionSettings } from "./MissionSettings";
-import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
+import { subscribeBindingEdits } from "./usePendingBinding";
+import { useMissionStore } from "./store";
+import { useMissionUiStore } from "./uiStore";
+import { selectTaskActionGuard } from "./selectors";
+import { CUSTOM_MODEL_OPTION, defaultResourcePolicy, missionPolicy, newBinding } from "./configuration";
 import { t, useI18nStore } from "../../i18n";
-import { click, compatibleBinding, fakeMission, seedStore, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
+import { click, compatibleBinding, fakeDecision, fakeMission, fakeRun, fakeTask, seedStore, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -155,7 +161,1244 @@ it("CLI 경로를 편집하면 이전 설치 확인 결과를 숨기고 원래 �
   } finally {handle.unmount();}
 });
 
-it("모델 저장 충돌 뒤 초안을 유지한 채 최신 revision으로 다시 저장한다", async () => {
+it.each(["빠른 설정", "직접 저장"])("%s에서 새 연결을 확인하면 열린 재시도 목록에 자동 실행 없이 반영한다", async mode => {
+  const model = "gpt-5.6-luna";
+  const client = stubDetect(installMockClient(), mode === "빠른 설정" ? [{
+    ...detectedRuntime("codex", []), version: "0.154.0", proven_model_id: model,
+    grade: "verified", verified_roles: [...teamRoles],
+  }] : []);
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed", { active_run_id: null });
+  seedStore({ missions: [mission], tasks: [task] });
+  const control = vi.spyOn(client, "missionTaskControl");
+  const policy = vi.spyOn(client, "missionPolicyUpdate");
+  const edited = vi.fn();
+  const unsubscribe = subscribeBindingEdits(edited);
+  const settings = renderUi(<MissionSettings client={client} />);
+  const picker = renderUi(<ModelReassignPicker mission={mission} task={task} action="retry" office onClose={vi.fn()} />);
+  try {
+    await flushAsync();
+    expect(picker.container.textContent).not.toContain(model);
+    if (mode === "빠른 설정") {
+      click(buttonIn(settings.container.querySelector("[data-testid=mission-quick-setup]")!, "missions.quickSetup.create"));
+    } else {
+      const form = settings.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+      form.open = true;
+      setValue(fieldIn(form, "missions.settings.label"), "Replacement");
+      setValue(fieldIn(form, "missions.settings.program"), "/fixture/codex");
+      setValue(manualModelIn(form)!, model);
+      click(buttonIn(form, "missions.settings.saveModel"));
+      await flushAsync();
+      expect(picker.container.querySelector("[data-testid=unavailable-bindings]")?.textContent).toContain(model);
+      click(buttonIn(form, "missions.settings.probeNow"));
+    }
+    await flushAsync(8);
+    const allow = [...picker.container.querySelectorAll("button")].find(button => button.textContent?.includes(model));
+    expect(allow?.textContent).toContain(t("missions.detail.allowBinding"));
+    expect(allow?.disabled).toBe(false);
+    expect(picker.container.querySelector("button.primary")).toBeNull();
+    expect(edited).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+    expect(policy).not.toHaveBeenCalled();
+  } finally {
+    unsubscribe();
+    picker.unmount();
+    settings.unmount();
+    client.dispose();
+  }
+});
+
+it.each([true,false])("설정 중 원래 미션이 사라지면 설정을 유지한 채 목록을 연다 (보관 %s)", async archived=>{
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const binding={...compatibleBinding(),revision:"1",label:"Current"};
+  const task=fakeTask(mission.id,"failed",{binding_id:binding.id});
+  seedStore({missions:[mission],tasks:[task]});
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[binding]});
+  const save=vi.spyOn(client,"bindingSave");
+  const control=vi.spyOn(client,"missionTaskControl");
+  useWorkbenchStore.setState({missionProtocol:1,profileDirty:false,missionCreate:null});
+  useWorkbenchStore.getState().openSettings("missions",binding.id,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    expect(ui.container.querySelector("[data-testid=binding-return-task]")).not.toBeNull();
+    const label=fieldIn(ui.container.querySelector("[data-testid=mission-model-advanced]")!,"missions.settings.label");
+    if (!archived) setValue(label,"Draft");
+    if (archived) act(()=>seedStore({missions:[{...mission,archived_at:"2026-09-17T00:00:00Z"}]}));
+    else act(()=>useMissionStore.setState({missions:{}}));
+    expect(ui.container.querySelector("[data-testid=binding-return-task], [data-testid=retry-back-to-task]")).toBeNull();
+    const list=ui.container.querySelector("[data-testid=settings-open-mission-list]");
+    expect(list?.textContent).toBe(t(archived ? "missions.list.showArchived" : "missions.error.action.openList"));
+    click(list);
+    const state=useWorkbenchStore.getState();
+    expect(state).toMatchObject({page:"settings",modal:{kind:"mission-list"}});
+    expect(missionListReturn(state)).toMatchObject({filter:archived ? "archived" : "all",query:""});
+    expect(missionListReturn(state)?.focusMissionId).toBe(archived ? mission.id : undefined);
+    act(()=>state.closeModal());
+    expect(label.value).toBe(archived ? "Current" : "Draft");
+    expect(save).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([false,true])("설정 중 원래 할 일이 사라지면 해당 선택만 정리하고 관제로 돌아간다 (편집 %s)", async edited=>{
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  const other=fakeTask(mission.id,"running");
+  seedStore({missions:[mission],tasks:[task,other]});
+  const store=useMissionUiStore.getState();
+  store.openTaskDetail(mission.id,task.id,"old-run",{
+    id:"old-binding",revision:"1",guard:selectTaskActionGuard(useMissionStore.getState(),task),
+  });
+  store.patchUi(mission.id,{boardOrigin:{taskId:task.id},boardJump:{taskId:task.id,showAll:true},
+    officeReturn:{taskId:other.id},boardQuery:"keep"});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const save=vi.spyOn(client,"bindingSave");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    if (edited) {
+      const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+      form.open=true;
+      setValue(fieldIn(form,"missions.settings.label"),"Draft");
+    }
+    act(()=>useMissionStore.setState({tasks:{[other.id]:other},syncMission:vi.fn(async()=>undefined)}));
+    const back=ui.container.querySelector("[data-testid=retry-back-to-task]");
+    expect(back?.textContent).toBe(t(edited ? "missions.settings.discardAndBackToBoard" : "missions.flow.back"));
+    click(back);
+    expect(store.getUi(mission.id)).toMatchObject({
+      rightPane:"board",sheetOpen:false,selectedTaskId:null,selectedRunId:null,selectedByUser:false,
+      retryBindingHint:undefined,boardOrigin:undefined,boardJump:undefined,officeReturn:{taskId:other.id},boardQuery:"keep",
+    });
+    store.autoSelectTask(mission.id,other.id);
+    expect(store.getUi(mission.id).selectedTaskId).toBe(other.id);
+    expect(control).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each(["진입 직후","목록 조회 실패","예상 비용만 입력"])("연결 추가를 중단해도 저장·재시도 없이 원래 할 일로 돌아간다 · %s", async mode=>{
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  seedStore({missions:[mission],tasks:[task]});
+  if (mode==="목록 조회 실패") vi.spyOn(client,"bindingList").mockRejectedValue(new Error("offline"));
+  const save=vi.spyOn(client,"bindingSave");
+  const control=vi.spyOn(client,"missionTaskControl");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    if (mode==="목록 조회 실패") expect(ui.container.querySelector("[data-testid=settings-binding-load-error]")).not.toBeNull();
+    if (mode==="예상 비용만 입력") {
+      const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+      form.open=true;
+      setValue(fieldIn(form,"missions.settings.estimatedCost"),"0.25");
+    }
+    expect(ui.container.querySelector("[data-testid=binding-return-task]")).toBeNull();
+    const back=ui.container.querySelector("[data-testid=retry-back-to-task]");
+    expect(back?.textContent).toBe(t(mode==="예상 비용만 입력" ? "missions.settings.retryDiscardAndBack" : "missions.settings.retryBack"));
+    useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+    click(back);
+    const detail=useMissionUiStore.getState().getUi(mission.id);
+    expect(detail).toMatchObject({selectedTaskId:task.id,rightPane:"detail",sheetOpen:true});
+    expect(detail.retryBindingHint).toBeUndefined();
+    expect(save).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([
+  ["빠른 설정",false,false], ["빠른 설정",true,false], ["직접 저장",false,false], ["직접 저장",true,false],
+  ["빠른 설정",false,true], ["직접 저장",false,true], ["빠른 설정",true,true],
+] as const)("특정 연결 없이 %s 후 같은 시도에만 모델을 추천한다 (새 시도 %s, 재시도 확인 중 %s)", async (mode,changed,review) => {
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const sync=vi.fn(async()=>undefined);
+  const client=stubDetect(installMockClient(),mode==="빠른 설정" ? [{
+    ...detectedRuntime("codex",[]),version:"0.154.0",proven_model_id:"gpt-5.6-luna",
+    grade:"verified",verified_roles:[...teamRoles],
+  }] : []);
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  seedStore({missions:[mission],tasks:[task]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id,
+    ...(review && {retryGuard:selectTaskActionGuard(useMissionStore.getState(),task)})});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const back=()=>ui.container.querySelector("[data-testid=binding-return-task]");
+    expect(back()).toBeNull();
+    expect(useWorkbenchStore.getState().settingsBindingOrigin).toBeNull();
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    if (mode==="빠른 설정") {
+      click(buttonIn(ui.container.querySelector("[data-testid=mission-quick-setup]")!,"missions.quickSetup.create"));
+    } else {
+      form.open=true;
+      setValue(fieldIn(form,"missions.settings.label"),"Replacement");
+      setValue(fieldIn(form,"missions.settings.program"),"/fixture/codex");
+      setValue(manualModelIn(form)!,"gpt-5.6-luna");
+      expect(back()).toBeNull();
+      const probe=client.bindingProbe.bind(client);
+      const check=vi.spyOn(client,"bindingProbe")
+        .mockImplementationOnce(async params=>({...await probe(params),installation:"not_found" as const}))
+        .mockImplementationOnce(async params=>{
+          const result=await probe(params);
+          const capabilities={...result.binding.capabilities,scoped_write:{supported:false,reason_code:"read_only"}};
+          return {...result,binding:{...result.binding,capabilities}};
+        });
+      click(buttonIn(form,"missions.settings.saveModel"));
+      await flushAsync();
+      expect(check).not.toHaveBeenCalled();
+      expect(back()).toBeNull();
+      const hint=t("missions.settings.checkBeforeReturn",{action:t("missions.settings.probeNow")});
+      expect(form.textContent).toContain(hint);
+      const verify=buttonIn(form,"missions.settings.probeNow");
+      click(verify);
+      await flushAsync();
+      expect(back()).toBeNull();
+      expect(form.textContent).not.toContain(hint);
+      expect(ui.container.textContent).toContain(t("missions.settings.probeStatus.not_found"));
+      click(verify);
+      await flushAsync();
+      expect(back()).toBeNull();
+      expect(form.textContent).toContain(t("missions.settings.taskConnectionNeeded",{task:task.title}));
+      click(verify);
+    }
+    await flushAsync();
+    expect(back()?.textContent).toContain(task.title);
+    if (mode==="직접 저장") {
+      setValue(fieldIn(form,"missions.settings.label"),"Unsaved edit");
+      expect(back()).toBeNull();
+      setValue(fieldIn(form,"missions.settings.label"),"Replacement");
+    }
+    expect(back()?.hasAttribute("aria-describedby")).toBe(true);
+    if (changed) {
+      act(()=>seedStore({tasks:[{...task,attempt_count:task.attempt_count+1}]}));
+      expect(back()?.hasAttribute("aria-describedby")).toBe(review);
+      if (review) expect(ui.container.textContent).toContain(t("missions.settings.retryStale"));
+    }
+    useMissionStore.setState({syncMission:sync});
+    click(back());
+    expect(sync).toHaveBeenCalledWith(mission.id);
+    expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
+      selectedTaskId:task.id,rightPane:"detail",sheetOpen:true,
+    });
+    const hint=useMissionUiStore.getState().getUi(mission.id).retryBindingHint;
+    if (changed) expect(hint).toBeUndefined();
+    else expect(hint?.openPicker).toBe(review);
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each(["유지","시도 변경","결정 유지","결정 종료"])("재시도 연결 설정에서 원래 실패가 유지될 때만 선택 모델을 다시 확인한다 (%s)", async mode=>{
+  const changed=mode==="시도 변경" || mode==="결정 종료";
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const target={...compatibleBinding(),revision:"2"};
+  const task=fakeTask(mission.id,"failed",{binding_id:compatibleBinding().id,active_run_id:null});
+  mission.policy.allowed_binding_ids=[target.id];
+  const run=fakeRun(mission.id,task,"failed");
+  task.active_run_id=null;
+  const decision=fakeDecision(mission.id,{kind:"recovery",affected_task_ids:[task.id],requesting_run_id:run.id,
+    options:[{id:"retry_failed_task",label:"Retry"},{id:"stop_failed_mission",label:"Stop"}]});
+  const fromDecision=mode==="결정 유지" || mode==="결정 종료";
+  seedStore({missions:[mission],tasks:[task],runs:[run],decisions:fromDecision?[decision]:[]});
+  const guard=selectTaskActionGuard(useMissionStore.getState(),task);
+  if (fromDecision) guard.failureDecisionId=decision.id;
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[target]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const policy=vi.spyOn(client,"missionPolicyUpdate");
+  useWorkbenchStore.getState().openSettings("missions",target.id,{missionId:mission.id,taskId:task.id,retryGuard:guard});
+  if (mode==="시도 변경") seedStore({tasks:[{...task,attempt_count:task.attempt_count+1}]});
+  if (mode==="결정 종료") seedStore({decisions:[{...decision,state:"obsolete"}]});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const back=ui.container.querySelector("[data-testid=binding-return-task]")!;
+    const hint=document.getElementById(back.getAttribute("aria-describedby")!)!;
+    expect(hint.textContent?.includes(t("missions.settings.retryStale"))).toBe(changed);
+    useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+    click(back);
+    const detail=useMissionUiStore.getState().getUi(mission.id);
+    expect(detail.selectedTaskId).toBe(task.id);
+    if (changed) expect(detail.retryBindingHint).toBeUndefined();
+    else expect(detail.retryBindingHint).toMatchObject({id:target.id,revision:target.revision,guard,openPicker:true});
+    expect(control).not.toHaveBeenCalled();
+    expect(policy).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([
+  [true,true], [true,false], [false,true], [false,false],
+] as const)("대체 연결의 허용 여부를 안내하고 원래 할 일로 돌아간다 (기존 연결 누락 %s, 허용 %s)", async (missing,allowed) => {
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const original={...compatibleBinding(),label:"Original",revision:"1",runtime_version:null};
+  const task=fakeTask(mission.id,"failed",{binding_id:original.id});
+  const other={...compatibleBinding(),label:"Replacement",revision:"1"};
+  mission.policy.allowed_binding_ids=allowed ? [original.id,other.id] : [original.id];
+  seedStore({missions:[mission],tasks:[task]});
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:missing ? [other] : [original,other]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const update=vi.spyOn(client,"missionPolicyUpdate");
+  useWorkbenchStore.getState().openSettings("missions",original.id,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    const select=fieldIn(form,"missions.settings.savedModels");
+    const back=()=>form.querySelector("[data-testid=binding-return-task]");
+    expect(form.open).toBe(true);
+    expect(document.activeElement).toBe(select);
+    expect(select.value).toBe(missing ? "" : original.id);
+    if (missing) {
+      expect(document.getElementById(select.getAttribute("aria-describedby")!)?.textContent).toContain(t("missions.settings.bindingGone"));
+    } else {
+      expect(form.textContent).toContain(t("missions.settings.checkBeforeReturn",{action:t("missions.settings.probeNow")}));
+    }
+    expect(back()).toBeNull();
+    setValue(select,other.id);
+    expect(select.hasAttribute("aria-describedby")).toBe(false);
+    expect(ui.container.textContent).not.toContain(t("missions.settings.bindingGone"));
+    expect(back()?.textContent).toContain(task.title);
+    const hint=document.getElementById(back()!.getAttribute("aria-describedby")!)?.textContent;
+    expect(hint).toContain(other.label);
+    expect(hint).toContain(t("missions.detail.actionReassign"));
+    expect(hint?.includes(t("missions.detail.allowBinding"))).toBe(!allowed);
+    if (!missing) {
+      const label=fieldIn(form,"missions.settings.label");
+      setValue(label,"Unsaved");
+      expect(back()).toBeNull();
+      expect(ui.container.querySelector("[data-testid=retry-back-to-task]")?.textContent)
+        .toContain(t("missions.settings.retryDiscardAndBack"));
+      setValue(label,other.label);
+      expect(back()?.textContent).toContain(task.title);
+      expect(ui.container.querySelector("[data-testid=retry-back-to-task]")).toBeNull();
+      setValue(select,original.id);
+      expect(back()).toBeNull();
+      setValue(select,other.id);
+    }
+    useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+    click(back());
+    expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
+      selectedTaskId:task.id,rightPane:"detail",sheetOpen:true,
+    });
+    expect(control).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each(["설치 재확인","작업 복귀","목록 실패","설정 변경","연결 삭제"] as const)(
+  "재시도 연결을 확인하지 못하면 예전 확인 기록을 사용하지 않고 원래 작업으로 돌아갈 수 있다 · %s", async mode=>{
+    const previous=useWorkbenchStore.getState();
+    const previousSync=useMissionStore.getState().syncMission;
+    const client=stubDetect(installMockClient());
+    const original={...compatibleBinding(),revision:"1",model_id:"gpt-5.6-luna",effort:"medium"};
+    const mission=fakeMission();
+    const task=fakeTask(mission.id,"failed",{binding_id:original.id});
+    seedStore({missions:[mission],tasks:[task]});
+    const list=vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[original]});
+    if (mode==="목록 실패") list.mockRejectedValue(new Error("offline"));
+    if (mode==="연결 삭제") list.mockResolvedValue({bindings:[{...original,id:crypto.randomUUID()}]});
+    const templates=vi.spyOn(client,"templateList");
+    const probe=vi.spyOn(client,"bindingProbe").mockResolvedValue({
+      binding:{...original,revision:"2",effort:mode==="설정 변경" ? "high" : original.effort},
+      models:[],installation:"verified",
+    });
+    if (mode!=="설정 변경") probe.mockRejectedValueOnce(new Error("offline"));
+    const save=vi.spyOn(client,"bindingSave");
+    const control=vi.spyOn(client,"missionTaskControl");
+    const policy=vi.spyOn(client,"missionPolicyUpdate");
+    useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+    useWorkbenchStore.getState().openSettings("missions",original.id,{
+      missionId:mission.id,taskId:task.id,retryAttempt:task.attempt_count,
+    });
+    const ui=renderUi(<MissionSettings client={client}/>);
+    try {
+      await flushAsync();
+      const extra=ui.container.querySelector<HTMLDetailsElement>("[data-testid=retry-other-settings]")!;
+      expect(extra.open).toBe(false);
+      expect(templates).not.toHaveBeenCalled();
+      const form=ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+      if (mode==="목록 실패") {
+        expect(ui.container.querySelector("[data-testid=settings-binding-load-error]")).not.toBeNull();
+        expect(probe).not.toHaveBeenCalled();
+      } else if (mode==="연결 삭제") {
+        expect(form.textContent).toContain(t("missions.settings.bindingGone"));
+        expect(fieldIn(form,"missions.settings.savedModels").value).toBe("");
+        expect(buttonIn(form,"missions.settings.newModel").disabled).toBe(false);
+      } else {
+        expect(form.querySelector("[data-testid=binding-return-task]")).not.toBeNull();
+        click(buttonIn(form,"missions.settings.probeNow"));
+        await flushAsync();
+        expect(ui.container.textContent).toContain(mode==="설정 변경" ? t("missions.detail.bindingChanged")
+          : t("missions.settings.retryCheckFailed",{action:t("missions.settings.probeNow")}));
+      }
+      expect(form.querySelector("[data-testid=binding-return-task]")).toBeNull();
+      const back=ui.container.querySelector("[data-testid=retry-back-to-task]");
+      expect(back).not.toBeNull();
+      if (mode==="연결 삭제") {
+        const select=fieldIn(form,"missions.settings.savedModels") as HTMLSelectElement;
+        setValue(select,select.options[1].value);
+        expect(form.querySelector("[data-testid=binding-return-task]")).not.toBeNull();
+        expect(probe).not.toHaveBeenCalled();
+      } else if (mode==="설치 재확인") {
+        click(buttonIn(form,"missions.settings.probeNow"));
+        await flushAsync();
+        expect(probe).toHaveBeenCalledTimes(2);
+        expect(form.querySelector("[data-testid=binding-return-task]")).not.toBeNull();
+        expect(ui.container.querySelector("[data-testid=retry-back-to-task]")).toBeNull();
+      } else {
+        click(back);
+        await flushAsync();
+        const detail=useMissionUiStore.getState().getUi(mission.id);
+        expect(detail).toMatchObject({selectedTaskId:task.id,rightPane:"detail",sheetOpen:true});
+        expect(detail.retryBindingHint).toBeUndefined();
+      }
+      expect(save).not.toHaveBeenCalled();
+      expect(control).not.toHaveBeenCalled();
+      expect(policy).not.toHaveBeenCalled();
+    } finally {
+      ui.unmount();
+      useMissionStore.setState({syncMission:previousSync});
+      useWorkbenchStore.setState(previous);
+      client.dispose();
+    }
+  });
+
+it("재시도 설정에서 같은 인증을 쓰는 새 모델과 다른 인증을 쓰는 연결을 구별한다",async()=>{
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient());
+  const original={...compatibleBinding(),revision:"1",model_id:"first",credential_ref:"private-original"};
+  const shared={...original,id:crypto.randomUUID(),model_id:"next",effort:"high"};
+  const other={...original,id:crypto.randomUUID(),credential_ref:"private-other"};
+  const mission=fakeMission();
+  mission.policy.allowed_binding_ids=[original.id,shared.id,other.id];
+  const task=fakeTask(mission.id,"failed",{binding_id:original.id});
+  const run=fakeRun(mission.id,task,"failed",{failure_code:"AUTH_REQUIRED",binding_snapshot:original});
+  task.active_run_id=null;
+  seedStore({missions:[mission],tasks:[task],runs:[run]});
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[original,shared,other]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const save=vi.spyOn(client,"bindingSave");
+  useWorkbenchStore.getState().openSettings("missions",original.id,{
+    missionId:mission.id,taskId:task.id,retryAttempt:task.attempt_count,
+  });
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+    const models=fieldIn(form,"missions.settings.savedModels") as HTMLSelectElement;
+    const message=()=>form.querySelector("[data-testid=retry-settings-shared-auth]");
+    // happy-dom이 selectedOptions를 캐시해 선택이 바뀐 뒤에도 옛 옵션을 돌려주므로 selectedIndex로 읽는다.
+    const selected=()=>models.options[models.selectedIndex].textContent;
+    expect(selected()).toContain("Effort "+t("missions.settings.effortDefault"));
+    setValue(models,shared.id);
+    expect(message()?.textContent).toBe(t("missions.error.sharedAuthSettings",{runtime:"Codex"}));
+    expect(selected()).not.toContain(t("missions.settings.differentAuth"));
+    setValue(models,other.id);
+    expect(selected()).toContain(t("missions.settings.differentAuth"));
+    expect(message()).toBeNull();
+    expect(form.innerHTML).not.toMatch(/private-original|private-other/);
+    expect(save).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+  } finally { ui.unmount(); useWorkbenchStore.setState(previous); client.dispose(); }
+});
+
+it.each(["별도 저장","저장 후 설치 실패","기존 연결","확인된 연결 우선","다른 계정","원본 변경","시도 변경","자원 복구","복구된 연결 재사용"] as const)(
+  "재시도 설정에서 Effort만 바꿔도 공용 연결을 유지하고 자동 실행하지 않는다 · %s", async mode=>{
+    const previous=useWorkbenchStore.getState();
+    const previousSync=useMissionStore.getState().syncMission;
+    const model="gpt-5.6-luna";
+    const client=stubDetect(installMockClient(),[detectedRuntime("codex",[{id:model,efforts:["medium","high"]}])]);
+    const repair=mode==="자원 복구" || mode==="복구된 연결 재사용";
+    const reuse=mode==="기존 연결" || mode==="복구된 연결 재사용" || mode==="확인된 연결 우선";
+    const resources={...defaultResourcePolicy(),cpu_slots:repair ? 0 : 2};
+    const expectedResources=repair ? defaultResourcePolicy() : {...resources};
+    const original={...compatibleBinding(),label:"Builder",program:"/fixture/codex",revision:"1",
+      model_id:model,effort:"medium",experimental_version:"1.0.0",resource_policy:resources};
+    const {cpu_slots,...limits}=expectedResources;
+    const other={...original,id:crypto.randomUUID(),effort:"high",experimental_version:null,
+      resource_policy:{cpu_slots,...limits},
+      auth_route:mode==="다른 계정" ? "api_key" as const : original.auth_route};
+    const mission=fakeMission();
+    mission.policy.allowed_binding_ids=[original.id,other.id];
+    const task=fakeTask(mission.id,"failed",{binding_id:original.id});
+    const known=[original,...(reuse || mode==="다른 계정" ? [other] : [])];
+    if (mode==="확인된 연결 우선") {
+      const unchecked={...other,id:crypto.randomUUID(),checked_at:null};
+      mission.policy.allowed_binding_ids.unshift(unchecked.id);
+      known.unshift(unchecked);
+    }
+    seedStore({missions:[mission],tasks:[task]});
+    const list=vi.spyOn(client,"bindingList").mockResolvedValue({bindings:known});
+    const save=vi.spyOn(client,"bindingSave").mockImplementation(async ({binding})=>({binding:{...binding,revision:"1"}}));
+    const probe=vi.spyOn(client,"bindingProbe").mockImplementation(async ({binding_id})=>{
+      const checked={...original,id:binding_id,effort:"high",experimental_version:null,revision:"2",resource_policy:expectedResources};
+      list.mockResolvedValue({bindings:[...known,checked]});
+      return {binding:checked,models:[],installation:"verified" as const};
+    });
+    if (mode==="저장 후 설치 실패") probe.mockRejectedValueOnce(new Error("offline"));
+    const control=vi.spyOn(client,"missionTaskControl");
+    const policy=vi.spyOn(client,"missionPolicyUpdate");
+    useWorkbenchStore.getState().openSettings("missions",original.id,{
+      missionId:mission.id,taskId:task.id,retryAttempt:task.attempt_count,
+    });
+    const ui=renderUi(<MissionSettings client={client}/>);
+    try {
+      await flushAsync();
+      const form=ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+      expect(form.textContent).toContain(task.title);
+      expect(form.textContent).not.toContain(t("missions.settings.saveModel"));
+      expect((fieldIn(form,"missions.settings.savedModels") as HTMLSelectElement).selectedOptions[0].textContent).toContain("Codex");
+      expect(effortSelectIn(form)?.value).toBe("medium");
+      setValue(effortSelectIn(form)!,"high");
+      const prepare=form.querySelector<HTMLButtonElement>("[data-testid=prepare-retry-model]")!;
+      const resourceHint=t("missions.settings.retryResourceHint");
+      expect(form.textContent?.includes(resourceHint)).toBe(repair);
+      if (repair) expect(document.getElementById(prepare.getAttribute("aria-describedby")!)?.textContent).toBe(resourceHint);
+      if (mode==="원본 변경") list.mockResolvedValue({bindings:[{...original,revision:"3",model_id:"new-model"}]});
+      if (mode==="시도 변경") {
+        act(()=>seedStore({tasks:[{...task,attempt_count:2}]}));
+        expect(form.querySelector("[data-testid=prepare-retry-model]")).toBeNull();
+        expect(ui.container.querySelector("[data-testid=retry-back-to-task]")).not.toBeNull();
+      } else click(prepare);
+      await flushAsync(10);
+      expect(control).not.toHaveBeenCalled();
+      expect(policy).not.toHaveBeenCalled();
+      if (mode==="원본 변경" || mode==="시도 변경") {
+        expect(save).not.toHaveBeenCalled();
+        expect(probe).not.toHaveBeenCalled();
+        expect(ui.container.textContent).toContain(t(mode==="원본 변경" ? "missions.detail.bindingChanged" : "missions.settings.retryStale"));
+        return;
+      }
+      expect(original.resource_policy.cpu_slots).toBe(repair ? 0 : 2);
+      expect(form.textContent).not.toContain(resourceHint);
+      if (mode==="저장 후 설치 실패") {
+        expect(form.querySelector("[data-testid=binding-return-task]")).toBeNull();
+        expect(ui.container.querySelector("[data-testid=retry-back-to-task]")).not.toBeNull();
+        expect(effortSelectIn(form)?.value).toBe("high");
+        click(buttonIn(form,"missions.settings.probeNow"));
+        await flushAsync();
+        expect(probe.mock.calls[1][0].binding_id).toBe(save.mock.calls[0][0].binding.id);
+      }
+      expect(save).toHaveBeenCalledTimes(reuse ? 0 : 1);
+      expect(probe).toHaveBeenCalledTimes(reuse ? 0 : mode==="저장 후 설치 실패" ? 2 : 1);
+      const target=reuse ? other.id : save.mock.calls[0][0].binding.id;
+      expect(target).not.toBe(original.id);
+      if (!reuse) {
+        expect(target).not.toBe(other.id);
+        expect(save.mock.calls[0][0]).toMatchObject({expected_revision:"0",binding:{
+          model_id:model,effort:"high",auth_route:"subscription",experimental_version:null,
+          runtime_version:null,checked_at:null,local_evidence:null,resource_policy:expectedResources,
+        }});
+      }
+      expect(fieldIn(form,"missions.settings.savedModels").value).toBe(target);
+      expect(original.effort).toBe("medium");
+      useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+      click(form.querySelector("[data-testid=binding-return-task]"));
+      ui.rerender(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={vi.fn()}/>);
+      await flushAsync(10);
+      const option=ui.container.querySelector("[data-testid=reassign-picker] [data-from-settings]");
+      expect(ui.container.querySelectorAll("[data-testid=reassign-picker] [data-model-option]")).toHaveLength(1);
+      expect(option?.getAttribute("data-model-option")).toBe(target);
+      const comparison=ui.container.querySelector("[data-testid=retry-comparison]")!;
+      expect(option?.getAttribute("aria-describedby")).toBe(comparison.id);
+      expect(comparison.textContent).toContain(t("missions.detail.reviewAssigned"));
+      expect(comparison.textContent).toContain("Effort medium");
+      expect(comparison.textContent).toContain("Effort high");
+      expect(option?.textContent).toBe(t(reuse ? "missions.detail.retryWithSelected" : "missions.detail.allowBinding"));
+      expect(ui.container.querySelector("[data-testid=task-retry]")).toBeNull();
+      if (reuse) {
+        click(ui.container.querySelector("[data-testid=retry-edit-selection]"));
+        expect(useWorkbenchStore.getState().settingsBindingId).toBe(target);
+        ui.rerender(<MissionSettings client={client}/>);
+        await flushAsync();
+        const reopened=ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+        expect(fieldIn(reopened,"missions.settings.savedModels").value).toBe(target);
+        expect(effortSelectIn(reopened)?.value).toBe("high");
+        expect(reopened.querySelector("[data-testid=binding-return-task]")).not.toBeNull();
+        act(()=>seedStore({tasks:[{...task,binding_id:target}]}));
+        expect(reopened.textContent).toContain(t("missions.settings.retryStale"));
+        expect(reopened.querySelector("[data-testid=binding-return-task]")).toBeNull();
+        expect(control).not.toHaveBeenCalled();
+        expect(policy).not.toHaveBeenCalled();
+        return;
+      }
+      click(buttonIn(ui.container.querySelector("[data-testid=reassign-picker]")!,"missions.common.cancel"));
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=reassign-picker]")).toBeNull();
+      expect(ui.container.querySelector("[data-testid=task-retry-model]")?.textContent).toContain("Effort medium");
+      expect(control).not.toHaveBeenCalled();
+      expect(policy).not.toHaveBeenCalled();
+    } finally {
+      ui.unmount();
+      useMissionStore.setState({syncMission:previousSync});
+      useWorkbenchStore.setState(previous);
+      client.dispose();
+    }
+  });
+
+it.each(["허용됨","허용 필요","연결 변경","새 시도","복귀 전 새 시도"] as const)(
+  "설정에서 돌아오면 같은 시도와 연결 버전에서만 대체 모델을 표시하고 자동 실행하지 않는다 · %s", async mode=>{
+    const previous=useWorkbenchStore.getState();
+    const previousSync=useMissionStore.getState().syncMission;
+    const client=stubDetect(installMockClient());
+    const mission=fakeMission();
+    const task=fakeTask(mission.id,"failed");
+    const existing={...compatibleBinding(),label:"Existing",revision:"1"};
+    const replacement={...compatibleBinding(),label:"Replacement",revision:"1"};
+    mission.policy.allowed_binding_ids=mode==="허용됨" ? [existing.id,replacement.id] : [existing.id];
+    seedStore({missions:[mission],tasks:[task]});
+    const list=vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[existing,replacement]});
+    const control=vi.spyOn(client,"missionTaskControl");
+    const policy=vi.spyOn(client,"missionPolicyUpdate");
+    useWorkbenchStore.getState().openSettings("missions",replacement.id,{missionId:mission.id,taskId:task.id});
+    const ui=renderUi(<MissionSettings client={client}/>);
+    try {
+      await flushAsync();
+      useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+      const current=mode==="새 시도" || mode==="복귀 전 새 시도" ? {...task,attempt_count:task.attempt_count+1} : task;
+      if (mode==="복귀 전 새 시도") act(()=>seedStore({tasks:[current]}));
+      click(ui.container.querySelector("[data-testid=binding-return-task]"));
+      if (mode==="연결 변경") list.mockResolvedValue({bindings:[existing,{...replacement,revision:"2"}]});
+      act(()=>seedStore({tasks:[current]}));
+      ui.rerender(<ModelReassignPicker mission={mission} task={current} action="retry" office onClose={vi.fn()}/>);
+      await flushAsync();
+      const marker=t("missions.detail.fromSettings");
+      const marked=[...ui.container.querySelectorAll("button")].filter(button=>button.textContent?.includes(marker));
+      if (mode==="허용됨" || mode==="허용 필요") {
+        expect(marked).toHaveLength(1);
+        expect(marked[0].textContent).toContain(replacement.label);
+        expect(marked[0].textContent?.includes(t("missions.detail.allowBinding"))).toBe(mode==="허용 필요");
+      } else {
+        expect(marked).toHaveLength(0);
+        expect(ui.container.querySelector("button[aria-expanded=false]")).not.toBeNull();
+      }
+      expect(ui.container.querySelector("button.primary, button[aria-pressed=true]")).toBeNull();
+      expect(policy).not.toHaveBeenCalled();
+      expect(control).not.toHaveBeenCalled();
+    } finally {
+      ui.unmount();
+      useMissionStore.setState({syncMission:previousSync});
+      useWorkbenchStore.setState(previous);
+      client.dispose();
+    }
+  },
+);
+
+it.each(["재확인","새 시도","미션 종료"])("설치 실패 후 같은 작업에만 연결 재확인을 안내한다 · %s", async mode => {
+  const previousSync=useMissionStore.getState().syncMission;
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  seedStore({missions:[mission],tasks:[task]});
+  const first={...compatibleBinding(),label:"First",revision:"1"};
+  const other={...compatibleBinding(),label:"Other",revision:"1"};
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[first,other]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const probe=vi.spyOn(client,"bindingProbe")
+    .mockResolvedValueOnce({binding:{...first,revision:"2"},models:[],installation:"timed_out"})
+    .mockResolvedValueOnce({binding:{...first,revision:"3"},models:[],installation:"verified"});
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open=true;
+    const select=fieldIn(form,"missions.settings.savedModels");
+    const back=()=>form.querySelector("[data-testid=binding-return-task]");
+    setValue(select,first.id);
+    click(buttonIn(form,"missions.settings.probeNow"));
+    await flushAsync();
+    expect(back()).toBeNull();
+    setValue(select,other.id);
+    expect(back()?.textContent).toContain(task.title);
+    setValue(select,first.id);
+    expect(back()).toBeNull();
+    const hint=t("missions.settings.checkBeforeReturn",{action:t("missions.settings.probeNow")});
+    expect(form.textContent).toContain(hint);
+    if (mode!=="재확인") {
+      if (mode==="새 시도") act(()=>seedStore({tasks:[{...task,attempt_count:task.attempt_count+1}]}));
+      else act(()=>seedStore({missions:[{...mission,state:"cancelled"}]}));
+      expect(form.textContent).not.toContain(hint);
+      expect(form.textContent).toContain(t("missions.settings.retryStale"));
+      expect(back()).toBeNull();
+      useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+      click(ui.container.querySelector("[data-testid=retry-back-to-task]"));
+      const detail=useMissionUiStore.getState().getUi(mission.id);
+      expect(detail.selectedTaskId).toBe(task.id);
+      expect(detail.retryBindingHint).toBeUndefined();
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(control).not.toHaveBeenCalled();
+      return;
+    }
+    const label=fieldIn(form,"missions.settings.label");
+    setValue(label,"Edited");
+    setValue(label,first.label);
+    expect(back()).toBeNull();
+    expect(probe).toHaveBeenCalledTimes(1);
+    click(buttonIn(form,"missions.settings.probeNow"));
+    await flushAsync();
+    expect(probe).toHaveBeenLastCalledWith({binding_id:first.id});
+    expect(back()?.textContent).toContain(task.title);
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([false,true])("저장한 팀에서 구현 가능한 연결이 하나일 때만 복귀 시 추천한다 (추가 후보 %s)", async multiple => {
+  const previousSync=useMissionStore.getState().syncMission;
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient());
+  const reader={...compatibleBinding(),label:"Reader",model_id:"read-only"};
+  reader.capabilities.scoped_write={supported:false,reason_code:"read_only"};
+  const writer={...compatibleBinding(),label:"Writer",model_id:"writer"};
+  const alternate={...compatibleBinding(),label:"Alternate",model_id:"alternate"};
+  client.bindingList=vi.fn(async()=>({bindings:[reader,writer,alternate]}));
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed",{kind:"implement",role:"builder"});
+  seedStore({missions:[mission],tasks:[task]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const policy=vi.spyOn(client,"missionPolicyUpdate");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const teams=ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    const back=()=>teams.querySelector("[data-testid=binding-return-task]");
+    const hint=t("missions.settings.taskConnectionNeeded",{task:task.title});
+    setValue(fieldIn(teams,"missions.settings.allRoles"),reader.id);
+    setValue(fieldIn(teams,"missions.settings.teamName"),"Readers");
+    click(buttonIn(teams,"missions.settings.saveTeam"));
+    await flushAsync();
+    expect(back()).toBeNull();
+    expect(teams.textContent).toContain(hint);
+    setValue(teams.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.role.builder")}"]`)!,writer.id);
+    if (multiple) setValue(teams.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.role.lead")}"]`)!,alternate.id);
+    setValue(fieldIn(teams,"missions.settings.teamName"),"Mixed team");
+    expect(back()).toBeNull();
+    click(buttonIn(teams,"missions.settings.saveTeam"));
+    await flushAsync();
+    expect(teams.textContent).not.toContain(hint);
+    expect(back()?.textContent).toContain(task.title);
+    expect(back()?.hasAttribute("aria-describedby")).toBe(!multiple);
+    useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+    click(back());
+    const detail=useMissionUiStore.getState().getUi(mission.id);
+    expect(detail.selectedTaskId).toBe(task.id);
+    if (multiple) expect(detail.retryBindingHint).toBeUndefined();
+    else expect(detail.retryBindingHint).toMatchObject({id:writer.id,revision:writer.revision,openPicker:false});
+    expect(policy).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it("빠른 설정 성공 후 모델을 바꾸면 새 연결이 확인되기 전까지 이전 복귀 안내를 숨긴다", async () => {
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient(),[{
+    ...detectedRuntime("codex",[{id:"another-model",efforts:[]}]),version:"0.154.0",
+    proven_model_id:"gpt-5.6-luna",grade:"verified",verified_roles:[...teamRoles],
+  }]);
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  seedStore({missions:[mission],tasks:[task]});
+  const control=vi.spyOn(client,"missionTaskControl");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const quick=ui.container.querySelector("[data-testid=mission-quick-setup]")!;
+    const back=()=>ui.container.querySelector("[data-testid=binding-return-task]");
+    const model=quick.querySelector<HTMLSelectElement>("[data-testid=quick-setup-model]")!;
+    const create=buttonIn(quick,"missions.quickSetup.create");
+    setValue(model,"gpt-5.6-luna");
+    click(create);
+    await flushAsync();
+    expect(back()?.textContent).toContain(task.title);
+    setValue(model,"another-model");
+    expect(back()).toBeNull();
+    vi.spyOn(client,"bindingProbe").mockRejectedValueOnce(new Error("offline"));
+    click(create);
+    await flushAsync();
+    expect(quick.querySelector("[role=alert]")).not.toBeNull();
+    expect(back()).toBeNull();
+    setValue(model,"gpt-5.6-luna");
+    click(create);
+    await flushAsync();
+    expect(back()?.textContent).toContain(task.title);
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it("빠른 설정에서 설치 확인에 실패한 연결만으로는 팀 저장 후 복귀를 안내하지 않는다", async () => {
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient(),[{
+    ...detectedRuntime("codex",[]),version:"0.154.0",proven_model_id:"gpt-5.6-luna",
+    grade:"verified",verified_roles:[...teamRoles],
+  }]);
+  const other=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...compatibleBinding(),label:"Other",program:"/fixture/codex",model_id:"other-model"}})).binding;
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed",{kind:"implement",role:"builder"});
+  seedStore({missions:[mission],tasks:[task]});
+  const probe=client.bindingProbe.bind(client);
+  const check=vi.spyOn(client,"bindingProbe").mockImplementationOnce(async params=>({
+    ...await probe(params),installation:"timed_out" as const,
+  }));
+  const control=vi.spyOn(client,"missionTaskControl");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const quick=ui.container.querySelector("[data-testid=mission-quick-setup]")!;
+    click(buttonIn(quick,"missions.quickSetup.create"));
+    await flushAsync();
+    expect(quick.querySelector("[role=alert]")).not.toBeNull();
+    const teams=ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    const back=()=>teams.querySelector("[data-testid=binding-return-task]");
+    const hint=t("missions.settings.taskConnectionNeeded",{task:task.title});
+    setValue(fieldIn(teams,"missions.settings.allRoles"),check.mock.calls[0][0].binding_id);
+    setValue(fieldIn(teams,"missions.settings.teamName"),"Timed out");
+    click(buttonIn(teams,"missions.settings.saveTeam"));
+    await flushAsync();
+    expect(back()).toBeNull();
+    expect(teams.textContent).toContain(hint);
+    setValue(fieldIn(teams,"missions.role.builder"),other.id);
+    setValue(fieldIn(teams,"missions.settings.teamName"),"With alternative");
+    click(buttonIn(teams,"missions.settings.saveTeam"));
+    await flushAsync();
+    expect(teams.textContent).not.toContain(hint);
+    expect(back()?.textContent).toContain(task.title);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each(["plan","implement","unverified","after-manual"] as const)("팀 생성이 중단돼도 확인된 연결이 원래 할 일을 지원할 때만 복귀를 안내한다 (%s)", async mode => {
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient(),[{
+    ...detectedRuntime("codex",[]),version:"0.154.0",proven_model_id:"gpt-5.6-luna",
+    grade:"verified",verified_roles:[...teamRoles],
+  }]);
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed",mode==="implement" ? {} : {kind:"plan",role:"lead"});
+  seedStore({missions:[mission],tasks:[task]});
+  const probe=client.bindingProbe.bind(client);
+  vi.spyOn(client,"bindingProbe").mockImplementation(async params=>{
+    const result=await probe(params);
+    const capabilities={...compatibleBinding().capabilities,scoped_write:{supported:false,reason_code:"read_only"}};
+    return {...result,installation:mode==="unverified" ? "not_found" as const : "verified" as const,
+      binding:{...result.binding,capabilities}};
+  });
+  const manual=mode==="after-manual" ? (await client.bindingSave({
+    request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...compatibleBinding(),label:"Previous",program:"/fixture/codex",model_id:"previous-model"},
+  })).binding : null;
+  const team=vi.spyOn(client,"templateSave");
+  const control=vi.spyOn(client,"missionTaskControl");
+  useWorkbenchStore.getState().openSettings("missions",undefined,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const quick=ui.container.querySelector("[data-testid=mission-quick-setup]")!;
+    const teams=ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    if (manual) {
+      setValue(teams.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.settings.allRoles")}"]`)!,manual.id);
+      setValue(teams.querySelector("input")!,"Previous team");
+      click(buttonIn(teams,"missions.settings.saveTeam"));
+      await flushAsync();
+      expect(teams.querySelector("[data-testid=binding-return-task]")?.textContent).toContain(task.title);
+      team.mockClear();
+    }
+    click(buttonIn(quick,"missions.quickSetup.create"));
+    expect(ui.container.querySelector("[data-testid=binding-return-task]")).toBeNull();
+    await flushAsync();
+    expect(client.bindingProbe).toHaveBeenCalledTimes(1);
+    expect(team).not.toHaveBeenCalled();
+    expect(quick.querySelector("[role=alert]")).not.toBeNull();
+    const back=quick.querySelector("[data-testid=binding-return-task]");
+    if (mode==="plan" || manual) expect(back?.textContent).toContain(task.title);
+    else expect(back).toBeNull();
+    if (manual) {
+      expect(teams.textContent).toContain("Previous team");
+      expect(teams.querySelector("[data-testid=binding-return-task]")).toBeNull();
+    }
+    expect(control).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([false,true])("연결 목록 재조회 후 복구 대상과 복귀 경로를 열되 편집한 초안을 덮지 않는다 (편집 %s)", async edited => {
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  const target={...compatibleBinding(),label:"Target",revision:"2"};
+  const origin={missionId:mission.id,taskId:task.id};
+  seedStore({missions:[mission],tasks:[task]});
+  const bindings=vi.spyOn(client,"bindingList").mockRejectedValue(new Error("offline"));
+  const teams=vi.spyOn(client,"templateList");
+  const save=vi.spyOn(client,"bindingSave");
+  useWorkbenchStore.getState().openSettings("missions",target.id,origin);
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    const error=ui.container.querySelector("[data-testid=settings-binding-load-error]")!;
+    expect(error.textContent).toContain(t("missions.detail.reassignLoadFailed"));
+    const plainBack=()=>ui.container.querySelector("[data-testid=retry-back-to-task]");
+    expect(plainBack()?.textContent).toContain(t("missions.settings.retryBack"));
+    expect(useWorkbenchStore.getState()).toMatchObject({settingsBindingId:target.id,settingsBindingOrigin:origin});
+    bindings.mockClear().mockResolvedValue({bindings:[{...target,id:"other"},target]});
+    teams.mockClear();
+    vi.mocked(client.runtimeDetect).mockClear();
+    if (edited) {
+      form.open=true;
+      setValue(fieldIn(form,"missions.settings.label"),"New draft");
+    }
+    click(buttonIn(error,"missions.error.action.retry"));
+    await flushAsync();
+    expect(bindings).toHaveBeenCalledTimes(1);
+    expect(teams).not.toHaveBeenCalled();
+    expect(client.runtimeDetect).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(ui.container.querySelector("[data-testid=settings-binding-load-error]")).toBeNull();
+    expect(useWorkbenchStore.getState()).toMatchObject({settingsBindingId:null,settingsBindingOrigin:null});
+    expect(form.open).toBe(true);
+    const select=fieldIn(form,"missions.settings.savedModels");
+    expect(select.value).toBe(edited?"":target.id);
+    expect(fieldIn(form,"missions.settings.label").value).toBe(edited?"New draft":target.label);
+    const back=form.querySelector("[data-testid=binding-return-task]");
+    if (edited) {
+      expect(back).toBeNull();
+      expect(plainBack()?.textContent).toContain(t("missions.settings.retryDiscardAndBack"));
+      useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+      click(plainBack());
+      const detail=useMissionUiStore.getState().getUi(mission.id);
+      expect(detail).toMatchObject({selectedTaskId:task.id,rightPane:"detail",sheetOpen:true});
+      expect(detail.retryBindingHint).toBeUndefined();
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      expect(plainBack()).toBeNull();
+      expect(document.activeElement).toBe(select);
+      expect(back?.textContent).toContain(task.title);
+    }
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it("팀 조회 지연·실패 중에도 복구 연결을 열고 팀만 다시 조회해 편집과 복귀 경로를 유지한다", async () => {
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient());
+  const mission=fakeMission();
+  const task=fakeTask(mission.id,"failed");
+  const target={...compatibleBinding(),label:"Target",revision:"2"};
+  seedStore({missions:[mission],tasks:[task]});
+  const bindings=vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[target]});
+  let fail!: (error: Error) => void;
+  const teams=vi.spyOn(client,"templateList")
+    .mockReturnValueOnce(new Promise((_,reject)=>{fail=reject;}))
+    .mockResolvedValue({templates:[]});
+  useWorkbenchStore.getState().openSettings("missions",target.id,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    expect(form.open).toBe(true);
+    expect(fieldIn(form,"missions.settings.savedModels").value).toBe(target.id);
+    const back=()=>form.querySelector("[data-testid=binding-return-task]");
+    expect(back()?.textContent).toContain(task.title);
+    await act(async()=>fail(new Error("offline")));
+    const error=ui.container.querySelector("[data-testid=settings-team-load-error]")!;
+    expect(error.textContent).toContain(t("missions.create.teamLoadError"));
+    expect(ui.container.textContent).not.toContain(t("missions.settings.teamsEmpty"));
+    const label=fieldIn(form,"missions.settings.label");
+    setValue(label,"Edited target");
+    bindings.mockClear();
+    click(buttonIn(error,"missions.error.action.retry"));
+    await flushAsync();
+    expect(teams).toHaveBeenCalledTimes(2);
+    expect(bindings).not.toHaveBeenCalled();
+    expect(ui.container.querySelector("[data-testid=settings-team-load-error]")).toBeNull();
+    expect(label.value).toBe("Edited target");
+    expect(back()).toBeNull();
+    setValue(label,target.label);
+    expect(back()?.textContent).toContain(task.title);
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it.each(["누락","이전 버전","최신 버전"])("연결 목록이 저장보다 늦게 도착하면 같은 ID의 최신 설정을 한 번만 표시한다 · %s", async response => {
+  const client=stubDetect(installMockClient());
+  let finish!: (value: Awaited<ReturnType<typeof client.bindingList>>) => void;
+  vi.spyOn(client,"bindingList").mockReturnValue(new Promise(resolve=>{finish=resolve;}));
+  const save=vi.spyOn(client,"bindingSave");
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open=true;
+    const label=fieldIn(form,"missions.settings.label");
+    setValue(label,"First");
+    setValue(fieldIn(form,"missions.settings.program"),"/fixture/codex");
+    setValue(manualModelIn(form)!,"example-model");
+    click(buttonIn(form,"missions.settings.saveModel"));
+    await flushAsync();
+    const models=fieldIn(form,"missions.settings.savedModels") as HTMLSelectElement;
+    const id=models.value;
+    expect(id).not.toBe("");
+    setValue(label,"Second");
+    click(buttonIn(form,"missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    const first=save.mock.calls[0][0].binding;
+    const other={...compatibleBinding(),label:"Other",revision:"1"};
+    const listed=response==="누락" ? [] : [{...first,revision:response==="이전 버전"?"1":"3",label:"Listed"}];
+    await act(async()=>finish({bindings:[other,...listed]}));
+    await flushAsync();
+    expect(models.value).toBe(id);
+    const matches=[...models.options].filter(option=>option.value===id);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].textContent).toContain(response==="최신 버전"?"Listed":"Second");
+    expect(label.value).toBe("Second");
+    setValue(models,other.id);
+    expect(label.value).toBe("Other");
+    setValue(models,id);
+    expect(label.value).toBe(response==="최신 버전"?"Listed":"Second");
+    expect(save).toHaveBeenCalledTimes(2);
+  } finally { ui.unmount(); }
+});
+
+it("복구 대상 목록이 늦게 도착해도 그동안 편집한 연결과 초점을 유지한다", async () => {
+  const previous=useWorkbenchStore.getState();
+  const client=stubDetect(installMockClient());
+  const target={...newBinding(),label:"Disabled",enabled:false,revision:"2"};
+  let finish!: (value: Awaited<ReturnType<typeof client.bindingList>>) => void;
+  vi.spyOn(client,"bindingList").mockReturnValue(new Promise(resolve=>{finish=resolve;}));
+  useWorkbenchStore.getState().openSettings("missions",target.id);
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open=true;
+    const label=fieldIn(form,"missions.settings.label");
+    label.focus();
+    setValue(label,"New draft");
+    await act(async()=>finish({bindings:[target]}));
+    await flushAsync();
+    expect(label.value).toBe("New draft");
+    expect(document.activeElement).toBe(label);
+    expect(fieldIn(form,"missions.settings.savedModels").value).toBe("");
+    expect(useWorkbenchStore.getState().settingsBindingId).toBeNull();
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
+it.each(["유지","조회 중 변경","저장 후 변경","연결 버전 변경","읽기 전용 예비 연결","읽기 전용 · 새 시도","읽기 전용 · 작업 완료","읽기 전용 · 미션 종료"])("연결을 복구하면 같은 실패 시도에 배정 가능한 경우에만 재시도 선택기를 연다 (%s)", async mode=>{
+  const previous=useWorkbenchStore.getState();
+  const previousSync=useMissionStore.getState().syncMission;
+  const client=stubDetect(installMockClient());
+  const disabled={...compatibleBinding(),label:"Recovered",program:"/fixture/cli",model_id:"restored-model",enabled:false,revision:"3"};
+  const readOnly=mode.startsWith("읽기 전용");
+  if (readOnly) disabled.capabilities.scoped_write={supported:false,reason_code:"read_only"};
+  const saved={...disabled,enabled:true,revision:"4"};
+  const other={...compatibleBinding(),model_id:"other-model"};
+  const mission=fakeMission();
+  mission.policy.allowed_binding_ids=[other.id,disabled.id];
+  if (readOnly) mission.role_bindings=[{role:"lead",primary_binding_id:other.id,fallback_binding_ids:[disabled.id]}];
+  const task=fakeTask(mission.id,"failed",{binding_id:readOnly ? other.id : disabled.id});
+  seedStore({missions:[mission],tasks:[task]});
+  const list=vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[other,disabled]});
+  vi.spyOn(client,"bindingSave").mockResolvedValue({binding:saved});
+  const control=vi.spyOn(client,"missionTaskControl");
+  const policy=vi.spyOn(client,"missionPolicyUpdate");
+  useWorkbenchStore.getState().openSettings("missions",disabled.id,{missionId:mission.id,taskId:task.id});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    const changed=mode==="조회 중 변경" || mode==="저장 후 변경";
+    const revised=mode==="연결 버전 변경";
+    const current=changed ? {...task,attempt_count:task.attempt_count+1} : task;
+    if (mode==="조회 중 변경") act(()=>seedStore({tasks:[current]}));
+    await flushAsync();
+    const form=ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+    click(form.querySelector("[data-testid=mission-enable-binding]"));
+    expect(form.querySelector("[data-testid=binding-return-task]")).toBeNull();
+    click(buttonIn(form,"missions.settings.saveModel"));
+    await flushAsync();
+    const extra={...compatibleBinding(),model_id:"requires-approval"};
+    list.mockResolvedValue({bindings:[other,revised ? {...saved,revision:"5",model_id:"changed-model"} : saved,extra]});
+    if (mode==="저장 후 변경") act(()=>seedStore({tasks:[current]}));
+    useMissionStore.setState({syncMission:vi.fn(async()=>undefined)});
+    if (readOnly) {
+      const needed=t("missions.settings.taskConnectionNeeded",{task:task.title});
+      expect(form.textContent).toContain(needed);
+      if (mode==="읽기 전용 · 새 시도") act(()=>seedStore({tasks:[{...task,attempt_count:task.attempt_count+1}]}));
+      if (mode==="읽기 전용 · 작업 완료") act(()=>seedStore({tasks:[{...task,state:"succeeded"}]}));
+      if (mode==="읽기 전용 · 미션 종료") act(()=>seedStore({missions:[{...mission,state:"cancelled"}]}));
+      const stale=mode!=="읽기 전용 예비 연결";
+      expect(form.textContent?.includes(needed)).toBe(!stale);
+      expect(form.textContent?.includes(t("missions.settings.retryStale"))).toBe(stale);
+      expect(form.querySelector("[data-testid=binding-return-task]")).toBeNull();
+      const back=ui.container.querySelector("[data-testid=retry-back-to-task]")!;
+      expect(back.textContent).toContain(t("missions.settings.retryBack"));
+      click(back);
+      const detail=useMissionUiStore.getState().getUi(mission.id);
+      expect(detail).toMatchObject({selectedTaskId:task.id,rightPane:"detail",sheetOpen:true});
+      expect(detail.retryBindingHint).toBeUndefined();
+      expect(control).not.toHaveBeenCalled();
+      expect(policy).not.toHaveBeenCalled();
+      return;
+    }
+    expect(ui.container.querySelector("[data-testid=retry-back-to-task]")).toBeNull();
+    const back=form.querySelector("[data-testid=binding-return-task]")!;
+    // 상태가 바뀐 시도는 복귀 단추에 `상태가 바뀌었습니다` 안내를 연결하고, 그대로면 추천 모델 안내를 연결한다.
+    const hint=document.getElementById(back.getAttribute("aria-describedby")!)!;
+    expect(hint.textContent?.includes(t("missions.settings.retryStale"))).toBe(changed);
+    click(back);
+    ui.rerender(<RunDetail mission={mission} task={current} detailTab="changes" onDetailTabChange={vi.fn()}/>);
+    await flushAsync();
+    const options=ui.container.querySelectorAll("[data-testid=reassign-picker] [data-model-option]");
+    expect(options).toHaveLength(changed || revised ? 0 : 1);
+    if (!changed) {
+      const picker=ui.container.querySelector("[data-testid=reassign-picker]")!;
+      if (revised) expect(picker.textContent).toContain(t("missions.detail.reviewBindingUnavailable"));
+      else expect(options[0].getAttribute("data-model-option")).toBe(saved.id);
+      click(buttonIn(picker,"missions.detail.showAllBindings"));
+      expect(document.activeElement).toBe(picker);
+      expect(picker.querySelector(`[data-model-option="${other.id}"]`)).not.toBeNull();
+      expect(picker.querySelector(`[data-model-option="${extra.id}"]`)?.textContent).toContain(t("missions.detail.allowNeeded"));
+      expect(picker.querySelectorAll("[data-from-settings]")).toHaveLength(revised ? 0 : 1);
+      expect(picker.textContent).not.toContain(t("missions.detail.reviewBindingUnavailable"));
+      expect(picker.textContent).not.toContain(t("missions.detail.retryOnPick"));
+      click(picker.querySelector(`[data-model-option="${extra.id}"]`));
+      expect(picker.querySelector("[data-testid=retry-comparison]")?.textContent).toContain(extra.model_id);
+      expect(picker.querySelector("[data-model-option]")?.textContent).toBe(t("missions.detail.allowBinding"));
+      click(buttonIn(picker,"missions.detail.showAllBindings"));
+      click(picker.querySelector(`[data-model-option="${other.id}"]`));
+      expect(picker.querySelector("[data-testid=retry-comparison]")?.textContent).toContain(other.model_id);
+      expect(picker.querySelector("[data-model-option]")?.textContent).toBe(t("missions.detail.retryWithSelected"));
+      await flushAsync();
+    }
+    expect(control).not.toHaveBeenCalled();
+    expect(policy).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    useMissionStore.setState({syncMission:previousSync});
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each(["ko","en"] as const)("%s 비활성 연결을 선택한 뒤 체크하고 저장해야 같은 연결이 활성화된다", async language => {
+  useI18nStore.setState({language});
+  const client=stubDetect(installMockClient());
+  const saved=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...newBinding(),label:"Existing",program:"/fixture/cli",model_id:"model",enabled:false}})).binding;
+  const save=vi.spyOn(client,"bindingSave");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=handle.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    const summary=form.querySelector("summary")!;
+    expect(summary.textContent).toContain(t("missions.settings.disabledCount",{count:1}));
+    form.open=true;
+    const models=fieldIn(form,"missions.settings.savedModels") as HTMLSelectElement;
+    const option=()=>[...models.options].find(item=>item.value===saved.id)!;
+    expect(option().textContent).toBe(t("missions.settings.disabledModel",{model:"Existing · model"}));
+    setValue(models,saved.id);
+    await flushAsync();
+    const toggle=form.querySelector<HTMLInputElement>("[data-testid=mission-enable-binding]")!;
+    expect(toggle.checked).toBe(false);
+    click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    expect(buttonIn(form,"missions.settings.probeNow").disabled).toBe(true);
+    click(buttonIn(form,"missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0]).toMatchObject({expected_revision:saved.revision,
+      binding:{id:saved.id,enabled:true,program:saved.program,model_id:saved.model_id}});
+    expect(form.querySelector("[data-testid=mission-enable-binding]")).toBeNull();
+    expect(option().textContent).toBe("Existing · model");
+    expect(summary.textContent).not.toContain(t("missions.settings.disabledCount",{count:1}));
+  } finally {handle.unmount();}
+});
+
+it.each([
+  {cost:null,expected:"2500000"},
+  {cost:"1.25",expected:"1250000"},
+])("모델 저장 충돌 뒤 초안과 최신 비활성 상태·리소스 정책을 유지한다 (비용 입력 $cost)", async ({cost,expected}) => {
   const client=stubDetect(installMockClient());
   const saved=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
     binding:{...newBinding(),label:"Original",program:"/fixture/cli",model_id:"model",enabled:true}})).binding;
@@ -165,15 +1408,18 @@ it("모델 저장 충돌 뒤 초안을 유지한 채 최신 revision으로 다�
     setValue(fieldIn(handle.container,"missions.settings.savedModels"),saved.id);
     await flushAsync();
     setValue(fieldIn(handle.container,"missions.settings.label"),"Draft label");
+    if (cost!==null) setValue(fieldIn(handle.container,"missions.settings.estimatedCost"),cost);
+    const policy={...saved.resource_policy,cpu_slots:2,reservation_bytes:"4294967296"};
     const external=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:saved.revision,
-      binding:{...saved,label:"External"}})).binding;
+      binding:{...saved,label:"External",enabled:false,resource_policy:policy,estimated_run_cost_usd_micros:"2500000"}})).binding;
     const save=vi.spyOn(client,"bindingSave").mockRejectedValueOnce(new RpcClientError("REVISION_CONFLICT","stale"));
     click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
     expect(save.mock.calls[0][0].expected_revision).toBe(saved.revision);
     expect(fieldIn(handle.container,"missions.settings.label")).toHaveProperty("value","Draft label");
 
     click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
-    expect(save.mock.calls[1][0]).toMatchObject({expected_revision:external.revision,binding:{label:"Draft label"}});
+    expect(save.mock.calls[1][0]).toMatchObject({expected_revision:external.revision,
+      binding:{label:"Draft label",enabled:false,resource_policy:policy,estimated_run_cost_usd_micros:expected}});
     expect(handle.container.querySelector("[data-testid=mission-settings-notice]")?.textContent).toBe(t("missions.settings.saved"));
   } finally {handle.unmount();}
 });
@@ -207,6 +1453,22 @@ it.each(["ko", "en"] as const)("%s 연결 확인이 돌려준 모델 목록으�
     expect(manual.value).toBe("a-typed-model-not-in-the-list");
     expect(modelSelect.value).toBe(CUSTOM_MODEL_OPTION);
   } finally {handle.unmount();}
+});
+
+it("저장된 모델에서 짧은 이름이 겹치면 CLI와 필요한 경우에만 연결 ID를 표시한다", async () => {
+  const client = stubDetect(installMockClient());
+  const bindings = (["codex", "codex", "claude"] as const).map(runtime =>
+    ({ ...newBinding(runtime), label: "Shared", model_id: "alpha", effort: "high" }));
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings });
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const models = fieldIn(ui.container, "missions.settings.savedModels") as HTMLSelectElement;
+    const names = bindings.map(binding => [...models.options].find(option => option.value === binding.id)?.textContent);
+    expect(names[0]).toBe("Codex · Shared · alpha · Effort high · " + bindings[0].id.slice(-6));
+    expect(names[1]).toBe("Codex · Shared · alpha · Effort high · " + bindings[1].id.slice(-6));
+    expect(names[2]).toBe("Claude Code · Shared · alpha · Effort high");
+  } finally { ui.unmount(); client.dispose(); }
 });
 
 it("저장된 팀 100개의 역할마다 모델 목록을 다시 순회하지 않는다", async () => {
@@ -249,7 +1511,7 @@ it.each(["ko", "en"] as const)("%s 저장된 팀의 역할은 slug·키 원문�
   const handle = renderUi(<MissionSettings client={client} />);
   await flushAsync();
   const card = handle.container.querySelector("[data-setting-id=missionTeams]")!;
-  expect(card.textContent).toContain(`${t("missions.role.testAuthor")}: Writer model`);
+  expect(card.textContent).toContain(`${t("missions.role.testAuthor")} · Writer model · writer-id`);
   expect(card.textContent).not.toContain("missions.role.");
   expect(card.textContent).not.toContain("test_author");
   handle.unmount();
@@ -276,7 +1538,7 @@ it.each(["ko", "en"] as const)("%s 팀의 Integrator 기본 배정과 명시적 
   setValue(field("integrator"), integrator.id);
   click(card.querySelector("button")!); await flushAsync();
   expect(save.mock.calls[1][0].template.role_bindings).toContainEqual({ role: "integrator", primary_binding_id: integrator.id, fallback_binding_ids: [] });
-  expect(card.textContent).toContain(`${t("missions.role.integrator")}: Conflict model`);
+  expect(card.textContent).toContain(`${t("missions.role.integrator")} · Conflict model · integrator-id`);
   handle.unmount();
 });
 
@@ -412,8 +1674,9 @@ it("rejects a raw key before RPC, then saves only the connection references", as
     setValue(field("CLI 종류"),"opencode");
     setValue(field("표시 이름"),"Z.ai Coding");
     setValue(field("CLI 실행 파일의 전체 경로"),"/fixture/opencode");
-    setValue(field("모델 ID"),"glm-5.3");
+    // 제공자를 바꾸면 모델과 인증 참조를 비우므로 제공자를 먼저 고른다.
     setValue(field("제공자 ID"),"zai-coding-plan");
+    setValue(field("모델 ID"),"glm-5.3");
     setValue(field("인증 방식"),"subscription");
     setValue(field("저장된 인증 참조"),"fake-key-accidentally-pasted");
     const button=[...handle.container.querySelectorAll("button")].find(button=>button.textContent==="모델 저장")!;
@@ -432,6 +1695,10 @@ it("rejects a raw key before RPC, then saves only the connection references", as
 
 it("saves Codex API references and clears them when switching to managed subscription", async () => {
   const client=stubDetect(installMockClient());
+  // 새 연결 양식의 제공자 선택은 Codex에서 openai뿐이다. 지원하지 않는 제공자는 예전에 저장된 연결로만 남는다.
+  const legacyId="22222222-2222-4222-8222-222222222222";
+  const legacy=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",binding:{...newBinding("codex"),label:"Legacy",
+    program:"/fixture/codex",model_id:"exact-model-id",provider_id:"anthropic",auth_route:"api_key",credential_ref:`keyring:${legacyId}`,endpoint_ref:legacyId}})).binding;
   const save=vi.spyOn(client,"bindingSave");
   const handle=renderUi(<MissionSettings client={client}/>);
   const field=(label:string)=>{
@@ -443,17 +1710,18 @@ it("saves Codex API references and clears them when switching to managed subscri
   try {
     await flushAsync();
     expect(handle.container.textContent).toContain("CODEX_HOME");
+    setValue(fieldIn(handle.container,"missions.settings.savedModels"),legacy.id);
+    click(buttonIn(handle.container, "missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).not.toHaveBeenCalled();
+    expect(handle.container.textContent).toContain(t("missions.settings.providerRequired", { providers: "openai" }));
+    setValue(fieldIn(handle.container,"missions.settings.savedModels"),"");
     setValue(field("표시 이름"),"Codex API");
     setValue(field("CLI 실행 파일의 전체 경로"),"/fixture/codex");
     setValue(field("모델 ID"),"exact-model-id");
     setValue(field("인증 방식"),"api_key");
     expect(handle.container.textContent).toContain("--preset codex-api");
-    setValue(field("제공자 ID"),"anthropic");
-    click(buttonIn(handle.container, "missions.settings.saveModel"));
-    await flushAsync();
-    expect(save).not.toHaveBeenCalled();
-    expect(handle.container.textContent).toContain(t("missions.settings.providerRequired", { providers: "openai" }));
-    setValue(field("제공자 ID"),"openai");
+    expect(field("제공자 ID").value).toBe("openai");
     const id="11111111-1111-4111-8111-111111111111";
     setValue(field("저장된 인증 참조"),`keyring:${id}`);
     setValue(field("저장된 엔드포인트 ID"),id);
@@ -936,6 +2204,50 @@ it("Gemini CLI 직접 입력은 감지한 경로와 Google 로그인 연결을 �
   } finally { ui.unmount(); client.dispose(); }
 });
 
+it.each(["codex", "claude"] as const)("%s 직접 입력은 종류를 고르면 감지한 실행 경로를 채우고 모델은 비워 둔다", async runtime => {
+  const cli = { ...detectedRuntime(runtime, []), program: `/opt/AI Tools/bin/${runtime}` };
+  const client = stubDetect(installMockClient(), [cli]);
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open = true;
+    const kind = fieldIn(form, "missions.settings.runtime");
+    const program = fieldIn(form, "missions.settings.program");
+    // 새 연결은 Codex로 시작하므로 다른 종류를 거쳐야 그 종류를 고르는 일이 생긴다.
+    setValue(kind, runtime === "codex" ? "claude" : "codex");
+    expect(program.value).toBe("");
+    setValue(kind, runtime);
+    expect(program.value).toBe(cli.program);
+    expect(manualModelIn(form)?.value).toBe("");
+    setValue(fieldIn(form, "missions.settings.label"), "Custom");
+    setValue(fieldIn(form, "missions.settings.model"), "fixture-model");
+    click(buttonIn(form, "missions.settings.saveModel"));
+    await flushAsync();
+    expect(save.mock.calls[0][0].binding).toMatchObject({ runtime, program: cli.program, model_id: "fixture-model" });
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("직접 쓴 실행 경로는 그 뒤에 도착한 탐지 결과로 바뀌지 않는다", async () => {
+  let detect!: (result: RuntimeDetectResult) => void;
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  client.runtimeDetect = vi.fn(() => new Promise<RuntimeDetectResult>(resolve => { detect = resolve; }));
+  const ui = renderUi(<MissionSettings client={client} />);
+  try {
+    await flushAsync();
+    const form = ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open = true;
+    setValue(fieldIn(form, "missions.settings.runtime"), "claude");
+    const program = fieldIn(form, "missions.settings.program");
+    expect(program.value).toBe("");
+    setValue(program, "/custom/claude");
+    detect({ runtimes: [detectedRuntime("claude", [])] });
+    await flushAsync();
+    expect(program.value).toBe("/custom/claude");
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it("shows the connection and team created by quick setup in the sections below", async () => {
   // The mock probe verifies this Codex subscription + gpt-5.6-luna combination like the daemon registry.
   const client=stubDetect(installMockClient(),[{runtime:"codex",program:"/usr/local/bin/codex",version:"0.154.0",installation:"verified",login:"found",
@@ -949,11 +2261,11 @@ it("shows the connection and team created by quick setup in the sections below",
     click(buttonIn(quick,"missions.quickSetup.create"));await flushAsync();
     expect(quick.querySelector("[role=status]")?.textContent).toBe(t("missions.quickSetup.done",{label:"Codex · gpt-5.6-luna"}));
     expect(teams.querySelector("ul")?.textContent).toContain("Codex · gpt-5.6-luna");
-    expect(teams.textContent).toContain(`${t("missions.role.integrator")}: Codex · gpt-5.6-luna`);
+    expect(teams.textContent).toContain(`${t("missions.role.integrator")} · Codex · gpt-5.6-luna`);
     const lead=teams.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.role.lead")}"]`)!;
-    expect([...lead.options].map(option=>option.textContent)).toContain("Codex · gpt-5.6-luna · gpt-5.6-luna");
+    expect([...lead.options].map(option=>option.textContent)).toContain("Codex · gpt-5.6-luna");
     const saved=handle.container.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.settings.savedModels")}"]`)!;
-    expect([...saved.options].map(option=>option.textContent)).toContain("Codex · gpt-5.6-luna · gpt-5.6-luna");
+    expect([...saved.options].map(option=>option.textContent)).toContain("Codex · gpt-5.6-luna");
   } finally { handle.unmount(); }
 });
 
@@ -981,7 +2293,7 @@ it("lists the connection quick setup saved even when setup stops before creating
     // Only quick setup's own lookup ran — the sections below were updated from its callback, not a reload.
     expect(list).toHaveBeenCalledTimes(1);
     const saved=handle.container.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.settings.savedModels")}"]`)!;
-    const option=[...saved.options].find(candidate=>candidate.textContent==="Codex · other-model · other-model");
+    const option=[...saved.options].find(candidate=>candidate.textContent==="Codex · other-model");
     expect(option).toBeDefined();
     // The listed copy is the probed revision: selecting and saving it does not hit a revision conflict.
     setValue(saved,option!.value);
@@ -1178,7 +2490,7 @@ it.each(["ko", "en"] as const)("%s 역할 선택에 감지된 모델이 런타�
     // The picks now name the saved connection.
     expect(lead.value).toBe(id);
     expect(roleGroups(lead)).toEqual([
-      [t("missions.settings.savedConnections"),["Claude Code · opus · opus"]],
+      [t("missions.settings.savedConnections"),["Claude Code · opus"]],
       ["Codex",["gpt-5.6-luna","gpt-6-astra"]],
       ["Claude Code",["claude-opus-5","opus"]],
       ["Claude Code · Z.ai Coding Plan",["glm-5.3[1m]","glm-5.3-flash[1m]","glm-5.4[1m]","glm-5.3"]],
@@ -1231,6 +2543,76 @@ it("공급자와 모델 변경 후 연결 확인이 실패해도 팀 저장 재�
   } finally { handle.unmount(); }
 });
 
+it.each(["saved","detected"] as const)("팀에서 같은 모델에 두 강도를 지정하고 각 조합을 한 번만 준비한다 · %s", async mode => {
+  const model="example";
+  const client=stubDetect(installMockClient(),[
+    {...detectedRuntime("codex",[{id:model,efforts:["low","high"]}]),grade:"verified",verified_roles:[...teamRoles]},
+  ]);
+  const saved=mode==="saved" ? (await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+    binding:{...compatibleBinding(),model_id:model,program:"/fixture/codex",effort:"low"}})).binding : null;
+  const save=vi.spyOn(client,"bindingSave");
+  const probe=vi.spyOn(client,"bindingProbe");
+  const template=vi.spyOn(client,"templateSave");
+  const ui=renderUi(<MissionSettings client={client}/>);
+  const card=()=>ui.container.querySelector("[data-setting-id=missionTeams]")!;
+  const effort=(role:string)=>card().querySelector<HTMLSelectElement>(`[data-team-effort="${role}"]`)!;
+  try {
+    await flushAsync();
+    const all=fieldIn(card(),"missions.settings.allRoles") as HTMLSelectElement;
+    setValue(all,saved?.id ?? [...all.options].find(item=>item.textContent===model)!.value);
+    if (!saved) setValue(effort("all"),"low");
+    setValue(effort("builder"),"high");
+    expect(effort("all").selectedOptions[0].textContent).toBe(t("missions.teamPicker.mixedEffort"));
+    expect(effort("lead").value).toBe("low");
+    setValue(effort("all"),"low");
+    expect(effort("builder").value).toBe("low");
+    setValue(effort("builder"),"high");
+    setValue(effort("reviewer"),"high");
+    setValue(fieldIn(card(),"missions.settings.teamName"),"Effort team");
+    ui.rerender(<div/>);
+    ui.rerender(<MissionSettings client={client}/>);
+    await flushAsync(8);
+    expect(teamRoles.map(role=>effort(role).value)).toEqual(["low","high","high","low"]);
+    expect(save).not.toHaveBeenCalled();
+    click(buttonIn(card(),"missions.settings.saveTeam"));
+    await flushAsync(10);
+    expect(save).toHaveBeenCalledTimes(saved ? 1 : 2);
+    expect(probe).toHaveBeenCalledTimes(saved ? 1 : 2);
+    const {bindings}=await client.bindingList();
+    const low=bindings.find(item=>item.effort==="low")!;
+    const high=bindings.find(item=>item.effort==="high")!;
+    if (saved) expect(low.id).toBe(saved.id);
+    expect(high.id).not.toBe(low.id);
+    expect(template.mock.calls[0][0].template.role_bindings.map(item=>item.primary_binding_id))
+      .toEqual([low.id,high.id,high.id,low.id]);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("연결 확인에서 선택과 다른 강도가 반환되면 팀을 저장하지 않는다", async()=>{
+  const client=stubDetect(installMockClient(),[
+    {...detectedRuntime("codex",[{id:"example",efforts:["high"]}]),grade:"verified",verified_roles:[...teamRoles]},
+  ]);
+  const probe=client.bindingProbe.bind(client);
+  vi.spyOn(client,"bindingProbe").mockImplementation(async params=>{
+    const result=await probe(params);
+    return {...result,binding:{...result.binding,effort:"low"}};
+  });
+  const save=vi.spyOn(client,"templateSave");
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const card=ui.container.querySelector("[data-setting-id=missionTeams]")!;
+    const all=fieldIn(card,"missions.settings.allRoles") as HTMLSelectElement;
+    setValue(all,[...all.options].find(item=>item.textContent==="example")!.value);
+    setValue(card.querySelector<HTMLSelectElement>("[data-team-effort=all]")!,"high");
+    setValue(fieldIn(card,"missions.settings.teamName"),"High");
+    click(buttonIn(card,"missions.settings.saveTeam"));
+    await flushAsync(8);
+    expect(save).not.toHaveBeenCalled();
+    expect(ui.container.textContent).toContain(t("missions.teamPicker.probeChanged"));
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it("새 연결의 추론 강도를 저장하고, 같은 모델을 다시 저장하면 연결을 재사용한다", async () => {
   const client=stubDetect(installMockClient(),[
     {...detectedRuntime("codex",[{id:"gpt-6-astra",efforts:["low","high"]}]),version:"0.154.0"},
@@ -1265,6 +2647,16 @@ it("새 연결의 추론 강도를 저장하고, 같은 모델을 다시 저장�
     expect(save).toHaveBeenCalledTimes(1);
     expect(probeSpy).toHaveBeenLastCalledWith({binding_id:savedId});
     expect(templateSave).toHaveBeenCalledTimes(2);
+    setValue(all,astra);
+    setValue(card.querySelector<HTMLSelectElement>('select[aria-label^="Codex · gpt-6-astra"]')!,"low");
+    const consent=card.querySelector<HTMLInputElement>("[data-testid=team-experimental-consent]")!;
+    if (!consent.checked) click(consent);
+    setValue(card.querySelector("input")!,"Low effort team");
+    click(buttonIn(card,"missions.settings.saveTeam"));await flushAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[1][0].binding.id).not.toBe(savedId);
+    expect(save.mock.calls[1][0].binding.effort).toBe("low");
+    expect((await client.bindingList()).bindings.find(binding=>binding.id===savedId)?.effort).toBe("high");
   } finally { handle.unmount(); }
 });
 
@@ -1331,6 +2723,84 @@ it.each(["ko", "en"] as const)("%s 팀 저장이 기존 연결에 동의를 적�
   } finally { handle.unmount(); }
 });
 
+it.each(["자동", "수동"])("OpenCode의 오래된 %s 확인 응답이 최신 모델 목록과 저장 버전을 덮어쓰지 않는다", async older => {
+  const client=stubDetect(installMockClient(),[detectedRuntime("opencode",[])]);
+  const source={...newBinding("opencode"),label:"Saved",program:"/fixture/opencode",revision:"1",
+    provider_id:"provider",model_id:"base",enabled:true,
+    credential_ref:"keyring:11111111-1111-4111-8111-111111111111",endpoint_ref:"11111111-1111-4111-8111-111111111111"};
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[source]});
+  type Result=Awaited<ReturnType<typeof client.bindingProbe>>;
+  const replies: Array<(value:Result)=>void>=[];
+  const probe=vi.spyOn(client,"bindingProbe").mockImplementation(()=>new Promise<Result>(resolve=>replies.push(resolve)));
+  const save=vi.spyOn(client,"bindingSave").mockResolvedValue({binding:{...source,revision:"4"}});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    expect(probe).toHaveBeenCalledTimes(1);
+    const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+    form.open=true;
+    setValue(fieldIn(form,"missions.settings.savedModels"),source.id);
+    const check=buttonIn(form,"missions.settings.probeNow");
+    click(check);
+    expect(probe).toHaveBeenCalledTimes(2);
+    const stale=older==="자동"?0:1;
+    await act(async()=>{
+      replies[1-stale]({binding:{...source,revision:"3"},models:[{id:"latest",efforts:[]}],installation:"verified"});
+      replies[stale]({binding:{...source,revision:"2"},models:[{id:"stale",efforts:[]}],installation:"timed_out"});
+    });
+    await flushAsync();
+    expect(modelChoicesIn(form)).toEqual(["base","latest"]);
+    expect(ui.container.textContent).not.toContain(t("missions.settings.probeStatus.timed_out"));
+    expect(check.disabled).toBe(false);
+    setValue(fieldIn(form,"missions.settings.label"),"Edited");
+    click(buttonIn(form,"missions.settings.saveModel"));
+    await flushAsync();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({expected_revision:"3"}));
+  } finally {ui.unmount();}
+});
+
+it.each(["provider","program","auth","credentialRef","endpointRef","label"] as const)(
+  "OpenCode 연결의 %s 수정 시 조회 대상이 바뀐 경우에만 저장 후 모델 목록을 갱신한다", async field => {
+    const client=stubDetect(installMockClient(),[detectedRuntime("opencode",[])]);
+    const id="11111111-1111-4111-8111-111111111111";
+    const source=(await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",
+      binding:{...newBinding("opencode"),label:"Saved",program:"/fixture/opencode",provider_id:"provider",
+        model_id:"base",credential_ref:"keyring:"+id,endpoint_ref:id,enabled:true}})).binding;
+    const original=client.bindingProbe.bind(client);
+    let calls=0;
+    const probe=vi.spyOn(client,"bindingProbe").mockImplementation(async params=>({
+      ...await original(params),models:[{id:++calls===1?"old-choice":"new-choice",efforts:[]}],
+    }));
+    const ui=renderUi(<MissionSettings client={client}/>);
+    try {
+      await flushAsync();
+      const form=ui.container.querySelector<HTMLDetailsElement>("[data-testid=mission-model-advanced]")!;
+      form.open=true;
+      const input=(name:string)=>fieldIn(form,"missions.settings."+name);
+      setValue(input("savedModels"),source.id);
+      expect(modelChoicesIn(form)).toEqual(["base","old-choice"]);
+      const replacement="22222222-2222-4222-8222-222222222222";
+      const values={provider:"other",program:"/other/opencode",auth:"subscription",
+        credentialRef:"keyring:"+replacement,endpointRef:replacement,label:"Renamed"};
+      setValue(input(field),values[field]);
+      if (field==="provider") {
+        setValue(input("credentialRef"),"keyring:"+id);
+        setValue(input("endpointRef"),id);
+        setValue(manualModelIn(form)!,"base");
+      }
+      expect(modelChoicesIn(form).includes("old-choice")).toBe(field==="label");
+      expect(probe).toHaveBeenCalledTimes(1);
+      click(buttonIn(form,"missions.settings.saveModel"));
+      await flushAsync();
+      expect(input("savedModels").value).toBe(source.id);
+      expect(probe).toHaveBeenCalledTimes(field==="label"?1:2);
+      const expected=field==="label"?"old-choice":"new-choice";
+      expect(modelChoicesIn(form)).toEqual(["base",expected]);
+      const lead=ui.container.querySelector<HTMLSelectElement>(`[data-setting-id=missionTeams] select[aria-label="${t("missions.role.lead")}"]`)!;
+      expect(roleGroups(lead).find(([name])=>name==="OpenCode")?.[1]).toEqual([expected]);
+    } finally {ui.unmount();}
+  });
+
 it("offers an OpenCode connection's other models and clones its credentials for the pick", async () => {
   const client=stubDetect(installMockClient(),[{...detectedRuntime("opencode",[]),version:"1.18.30",suggested_provider_id:"zai-coding-plan"}]);
   const refs={credential_ref:"keyring:11111111-1111-4111-8111-111111111111",endpoint_ref:"11111111-1111-4111-8111-111111111111"};
@@ -1367,6 +2837,44 @@ it("offers an OpenCode connection's other models and clones its credentials for 
     const id=save.mock.calls[0][0].binding.id;
     expect(templateSave.mock.calls[0][0].template.role_bindings.map(entry=>entry.primary_binding_id)).toEqual([id,id,id,id]);
     expect(lead.value).toBe(id);
+  } finally { handle.unmount(); }
+});
+
+it("같은 OpenCode 모델을 제공하는 연결 중 선택한 계정의 접속 정보를 팀에 저장한다", async () => {
+  const client=stubDetect(installMockClient(),[{...detectedRuntime("opencode",[{id:"glm-5-turbo",efforts:[]}]),
+    version:"1.18.30",suggested_provider_id:"zai-coding-plan"}]);
+  const accounts=["Account A","Account B"].map(label=>({
+    label,credential_ref:`keyring:${crypto.randomUUID()}`,endpoint_ref:crypto.randomUUID(),
+  }));
+  for (const account of accounts) {
+    await client.bindingSave({request_id:crypto.randomUUID(),expected_revision:"0",binding:{
+      ...newBinding("opencode"),...account,program:"/fixture/opencode",provider_id:"zai-coding-plan",
+      model_id:"glm-5.3",auth_route:"subscription",enabled:true,
+    }});
+  }
+  const save=vi.spyOn(client,"bindingSave");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync(2);
+    const card=handle.container.querySelector("[data-setting-id=missionTeams]")!;
+    const all=card.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.settings.allRoles")}"]`)!;
+    const choices=[...all.options].filter(option=>option.textContent?.startsWith("glm-5-turbo"));
+    expect(choices.map(option=>option.textContent).sort()).toEqual(["glm-5-turbo · Account A","glm-5-turbo · Account B"]);
+    for (const account of accounts) {
+      expect(all.outerHTML).not.toContain(account.credential_ref);
+      expect(all.outerHTML).not.toContain(account.endpoint_ref);
+    }
+    setValue(all,choices.find(option=>option.textContent==="glm-5-turbo · Account B")!.value);
+    click(card.querySelector("[data-testid=team-experimental-consent]")!);
+    setValue(card.querySelector("input")!,"Account B team");
+    click(buttonIn(card,"missions.settings.saveTeam"));await flushAsync();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].binding).toMatchObject({label:"Account B",model_id:"glm-5-turbo",
+      credential_ref:accounts[1].credential_ref,endpoint_ref:accounts[1].endpoint_ref});
+    expect(all.selectedOptions[0].textContent).toBe("Account B · glm-5-turbo");
+    const savedRoles=card.querySelectorAll(".mission-settings-roles > li");
+    expect(savedRoles).toHaveLength(4);
+    for (const role of savedRoles) expect(role.textContent).toContain("Account B · glm-5-turbo");
   } finally { handle.unmount(); }
 });
 
@@ -1409,6 +2917,24 @@ it("merges probe and detect candidates, listing a shared model id once", async (
     // After the stored id, what this connection answered comes first; the detected list fills in the rest without repeating an id.
     expect(modelChoicesIn(handle.container)).toEqual(["model","probe-only","gpt-6-astra","detect-only"]);
   } finally { handle.unmount(); }
+});
+
+it("연결 확인이 모델 이름만 반환해도 감지된 Effort 선택지는 유지한다", async () => {
+  const id="gpt-6-astra";
+  const client=stubDetect(installMockClient(),[detectedRuntime("codex",[{id,efforts:["low","high"]}])]);
+  const saved={...compatibleBinding(),label:"Builder",revision:"1",model_id:id,program:"/fixture/codex"};
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings:[saved]});
+  vi.spyOn(client,"bindingProbe").mockResolvedValue({binding:{...saved,revision:"2"},
+    models:[{id,efforts:[]}],installation:"verified"});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=ui.container.querySelector("[data-testid=mission-model-advanced]")!;
+    setValue(fieldIn(form,"missions.settings.savedModels"),saved.id);
+    click(buttonIn(form,"missions.settings.probeNow"));
+    await flushAsync();
+    expect([...effortSelectIn(form)!.options].map(option=>option.value)).toEqual(["","low","high"]);
+  } finally { ui.unmount(); client.dispose(); }
 });
 
 it("keeps the connection form working when runtime detection fails", async () => {
@@ -1467,6 +2993,32 @@ it.each(["ko", "en"] as const)("%s 모델이 광고한 추론 강도를 고르�
   } finally { handle.unmount(); }
 });
 
+it("고급 설정에서 제공자를 바꾸면 해당 모델만 표시하고 이전 모델의 강도를 제거한다", async () => {
+  const client=stubDetect(installMockClient(),[
+    { ...detectedRuntime("claude", [{ id: "opus", efforts: ["high"] }]), configured_model_id: "opus",
+      alt_models: [{ provider_id: "zai-coding-plan", models: [{ id: "glm-5.3", efforts: ["low"] }] }] },
+  ]);
+  const save=vi.spyOn(client,"bindingSave");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const form=handle.container.querySelector("[data-testid=mission-model-advanced]")!;
+    setValue(fieldIn(form,"missions.settings.runtime"),"claude");
+    setValue(fieldIn(form,"missions.settings.model"),"opus");
+    setValue(effortSelectIn(form)!,"high");
+    const provider=fieldIn(form,"missions.settings.provider");
+    expect(provider.tagName).toBe("SELECT");
+    setValue(provider,"zai-coding-plan");
+    expect(modelChoicesIn(form)).toEqual(["glm-5.3"]);
+    expect(fieldIn(form,"missions.settings.model").value).toBe("");
+    expect(effortSelectIn(form)).toBeNull();
+    setValue(fieldIn(form,"missions.settings.model"),"glm-5.3");
+    expect([...effortSelectIn(form)!.options].map(option=>option.value)).toEqual(["","low"]);
+    expect(effortSelectIn(form)!.value).toBe("");
+    expect(save).not.toHaveBeenCalled();
+  } finally { handle.unmount(); client.dispose(); }
+});
+
 it("hides the effort select when neither the model nor the connection has an effort", async () => {
   const client=stubDetect(installMockClient(),[detectedRuntime("codex",[{id:"gpt-6-astra",efforts:[]}])]);
   const handle=renderUi(<MissionSettings client={client}/>);
@@ -1498,6 +3050,10 @@ it("keeps a stored effort the runtime no longer advertises and saves it unchange
     expect(effort.value).toBe("xhigh");
     click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
     expect(save.mock.calls[0][0].binding).toMatchObject({id:saved.id,effort:"xhigh"});
+    setValue(fieldIn(handle.container,"missions.settings.model"),CUSTOM_MODEL_OPTION);
+    setValue(manualModelIn(handle.container)!,"new-model");
+    expect(effortSelectIn(handle.container)).toBeNull();
+    expect(save).toHaveBeenCalledTimes(1);
   } finally { handle.unmount(); }
 });
 
@@ -1663,6 +3219,51 @@ it("설정 재진입 시 저장된 연결을 확인하는 동안 팀 생성을 �
     expect(create.disabled).toBe(false);
     click(create);
     expect(useWorkbenchStore.getState().missionCreate?.templateId).toBe(team.id);
+  } finally {
+    ui.unmount();
+    useWorkbenchStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it.each([true,false])("시작 안내에서 설치 확인에 실패한 팀을 제외하고 정상 팀으로 작성한다 (대체 팀 %s)", async hasAlternative=>{
+  const previous=useWorkbenchStore.getState();
+  useWorkbenchStore.setState({page:"settings",settingsGroup:"missions",missionProtocol:1,modal:null,missionCreate:null});
+  const client=stubDetect(installMockClient());
+  const primary={...compatibleBinding(),label:"First",revision:"1"};
+  const other={...compatibleBinding(),label:"Other",revision:"1"};
+  const bindings=hasAlternative ? [primary,other] : [primary];
+  const templates=bindings.map(binding=>({
+    id:"team-"+binding.id,revision:"1",label:binding.label,repository_id:null,policy:missionPolicy([binding.id]),
+    role_bindings:teamRoles.map(role=>({role,primary_binding_id:binding.id,fallback_binding_ids:[]})),
+  }));
+  vi.spyOn(client,"bindingList").mockResolvedValue({bindings});
+  vi.spyOn(client,"templateList").mockResolvedValue({templates});
+  const check=vi.spyOn(client,"bindingProbe")
+    .mockResolvedValueOnce({binding:{...primary,revision:"2"},models:[],installation:"timed_out"})
+    .mockResolvedValueOnce({binding:{...primary,revision:"3"},models:[],installation:"verified"});
+  const ui=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const guide=ui.container.querySelector(".mission-start")!;
+    const first=t("missions.start.team",{team:primary.label});
+    expect(guide.textContent).toContain(first);
+    setValue(fieldIn(ui.container,"missions.settings.savedModels"),primary.id);
+    const probe=buttonIn(ui.container,"missions.settings.probeNow");
+    click(probe);
+    await flushAsync();
+    expect(guide.textContent).not.toContain(first);
+    if (hasAlternative) {
+      expect(guide.textContent).toContain(t("missions.start.team",{team:other.label}));
+    } else {
+      expect(guide.querySelector('[aria-current="step"]')?.textContent).toContain(t("missions.start.setup"));
+      click(probe);
+      await flushAsync();
+      expect(guide.textContent).toContain(first);
+    }
+    expect(check).toHaveBeenCalledTimes(hasAlternative ? 1 : 2);
+    click(buttonIn(guide,"app.empty.missionNew"));
+    expect(useWorkbenchStore.getState().missionCreate?.templateId).toBe(templates[hasAlternative ? 1 : 0].id);
   } finally {
     ui.unmount();
     useWorkbenchStore.setState(previous);

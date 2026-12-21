@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createStore, type StoreApi } from "zustand";
 import { shallow } from "zustand/shallow";
 import type { AutomationProviderMetrics as Metrics } from "../../generated/AutomationProviderMetrics";
 import type { AutomationProviderOutcome as Outcome } from "../../generated/AutomationProviderOutcome";
@@ -7,6 +8,7 @@ import type { AutomationProviderRequest as Request } from "../../generated/Autom
 import { useI18n } from "../../i18n";
 import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { auditText } from "./auditMask";
+import { automationConnectionGuard, type AutomationListClient } from "./automationStore";
 
 const outcomes: Outcome[] = ["started", "success", "timeout", "unavailable", "rate_limit", "authentication",
   "rejected", "invalid_response", "circuit_open", "cancelled", "paused", "resumed"];
@@ -45,9 +47,31 @@ function Provider({ row }: { row: Metrics }) {
   </article>;
 }
 
+// 화면을 닫은 뒤 실패한 일시정지·재개는 연결별로 마지막 하나만 메모리에 둔다.
+// 이미 다시 열린 패널이든 다음에 여는 패널이든, 열려 있는 패널이 넘겨받아 알린다.
+type MissedFailure = { client: object; action: "pause" | "resume"; conflict: boolean };
+const missedFailures = new WeakMap<object, StoreApi<MissedFailure | null>>();
+function missedFailureFor(client: object) {
+  let store = missedFailures.get(client);
+  if (!store) missedFailures.set(client, store = createStore<MissedFailure | null>(() => null));
+  return store;
+}
+
 export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string) => void; client: Pick<DaemonClient, "automationProviders">; onPause: (paused: boolean, revision: number) => void }) {
   const { t, language } = useI18n();
   const [view, setView] = useState<{ client: typeof client; report?: Report; error?: boolean; conflict?: boolean }>();
+  const [missed, setMissed] = useState<MissedFailure>();
+  useEffect(() => {
+    const store = missedFailureFor(client);
+    const take = () => {
+      const failure = store.getState();
+      if (!failure) return;
+      store.setState(null, true);
+      setMissed(failure);
+    };
+    take();
+    return store.subscribe(take);
+  }, [client]);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const sequence = useRef(0);
@@ -55,6 +79,8 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
   const load = useCallback(async (request: Request) => {
     if (pending.current || !client.automationProviders) return;
     const id = ++sequence.current;
+    const sameConnection = automationConnectionGuard(client as AutomationListClient);
+    if (request.action !== "read") setMissed(undefined);
     pending.current = true;
     setBusy(true);
     try {
@@ -70,6 +96,9 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
           return { client, report };
         });
         onPause(report.paused, report.revision);
+      } else if (request.action !== "read" && sameConnection()) {
+        // 응답 전에 화면을 닫아도 데몬이 받아들인 일시정지·재개는 상단 막대의 전체 상태에 남긴다.
+        onPause(report.paused, report.revision);
       }
     } catch (cause) {
       const conflict = cause instanceof RpcClientError && cause.details?.reason_code === "provider_conflict";
@@ -77,6 +106,9 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
         client, error: true, conflict,
         report: request.action === "read" && previous?.client === client ? previous.report : undefined,
       }));
+      else if (request.action !== "read" && sameConnection()) {
+        missedFailureFor(client).setState({ client, action: request.action, conflict }, true);
+      }
     } finally {
       if (sequence.current === id) {
         pending.current = false;
@@ -134,7 +166,11 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
     </div>
     <p id="provider-control-hint">{t(report?.paused ? "automation.provider.resumeHint" : "automation.provider.hint")}</p>
     {current?.error && <p id="provider-status-error" role="alert">{t(current.conflict ? "automation.provider.conflict" : "automation.provider.error")}</p>}
-    <button type="button" aria-disabled={busy} aria-describedby={current?.error ? "provider-status-error" : undefined}
+    {missed?.client === client && <p id="provider-missed-error" role="alert">
+      {t("automation.provider." + missed.action)} · {t(missed.conflict ? "automation.provider.conflict" : "automation.provider.error")}
+    </p>}
+    <button type="button" aria-disabled={busy}
+      aria-describedby={[current?.error && "provider-status-error", missed?.client === client && "provider-missed-error"].filter(Boolean).join(" ") || undefined}
       onClick={() => void load({ action: "read" })}>
       {t("automation.provider.refresh")}
     </button>

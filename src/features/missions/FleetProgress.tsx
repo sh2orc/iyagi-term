@@ -50,22 +50,27 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
     // 연결이 끊기면 마지막 완료 수만 남기고 실행 작업·CLI·자동 재시도는 새 응답을 기다린다.
     const liveRow = disconnected ? undefined : row;
     const check = updates.retryState(m);
-    const waiting = !attention && m.state === "running" ? liveRow?.automatic_wait ?? 0 : 0;
+    const awaitingOnly = m.state === "running" && liveRow?.running === 0 && (liveRow.awaiting_input ?? 0) > 0;
+    const waiting = !attention && !awaitingOnly && m.state === "running" ? liveRow?.automatic_wait ?? 0 : 0;
     const stateLabel = attention === "decision" ? t("missions.team.decisionCount", { count: m.open_decision_count })
-      : attention === "acceptance" ? t("missions.map.review") : t(missionStateLabelKey(m.state));
+      : attention === "acceptance" ? t("missions.map.review")
+      : awaitingOnly ? t("missions.taskStatus.awaitingInput") : t(missionStateLabelKey(m.state));
     const state = disconnected ? t("missions.fleet.lastKnownState", { state: stateLabel }) : stateLabel;
-    const phaseKey = !disconnected && attention !== "acceptance" ? activePhaseLabelKey(m) : null;
+    const phaseKey = !disconnected && !awaitingOnly && attention !== "acceptance" ? activePhaseLabelKey(m) : null;
     const phase = phaseKey ? t(phaseKey) : null;
     const note = check === "unavailable" || (check === "retrying" && disconnected) ? t("missions.fleet.progressMissing")
       : check === "retrying" ? t("missions.fleet.progressRetrying")
+      : liveRow?.repair_pending ? t("missions.requiredRepair.applyPending")
+      : awaitingOnly ? ""
       : waiting ? t("missions.fleet.recovering", { count: waiting })
+      : liveRow?.repair_cycle ? t("missions.flow.replanning", { count: liveRow.repair_cycle })
       : (deadlines.get(m) ?? Infinity) <= quietThrough ? t("missions.fleet.quiet") : "";
     const fraction = row?.total ? t("missions.fleet.fraction", { done: row.done, total: row.total }) : "";
     const cli = fleetCliLabel(t, m, liveRow, cliByBinding);
     const activity = m.state === "running" ? fleetActivity(t, liveRow) : null;
     const { repository, path } = repositoryInfo(m);
     const repoLabel = ambiguous.has(repository) ? path : repository;
-    return { attention, state, phase, row, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
+    return { attention, state, phase, awaitingOnly, row, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
   }, [updates, t, disconnected, deadlines, quietThrough, cliByBinding, ambiguous]);
   return { failed, retrying, recovered, retry, status };
 }
@@ -184,13 +189,18 @@ export function ProgressNotice({ failed, retrying, recovered, retry, cursor }: {
 // The progress response names only the first running task. Keep the total
 // outside its truncated title and use the same text for the button hint.
 export function fleetActivity(t: LabelTranslate, row: MissionProgress | undefined) {
-  if (!row || row.running <= 0) return null;
-  const task = row.current_task?.trim();
-  const count = row.running > 1 || !task ? t("missions.fleet.runningTasks", { count: row.running }) : "";
+  if (!row) return null;
+  const waiting = row.awaiting_input ?? 0;
+  if (row.running <= 0 && !waiting) return null;
+  const task = row.running > 0 ? row.current_task?.trim() : undefined;
+  const count = waiting ? (row.running > 0 ? t("missions.flow.runningTasks", { count: row.running }) : "")
+    : row.running > 1 || !task ? t("missions.fleet.runningTasks", { count: row.running }) : "";
+  const input = waiting ? t("missions.flow.waitingTasks", { count: waiting }) : "";
   return {
-    label: [count, task].filter(Boolean).join(" · "),
+    label: [count, input, task].filter(Boolean).join(" · "),
     content: <span className="fleet-now">
       {count && <b>{count}</b>}
+      {input && <b data-waiting>{input}</b>}
       {task && <bdi>{task}</bdi>}
     </span>,
   };

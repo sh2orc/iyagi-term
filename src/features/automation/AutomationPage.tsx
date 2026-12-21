@@ -80,6 +80,7 @@ import {
   automationDraftNeedsReview,
   automationReasonText,
   automationTextIssue,
+  reviewTextIssue,
   hasGoalText,
   canFireTargetNow,
   contextFailureText,
@@ -600,10 +601,14 @@ const RULE_REJECTIONS = new Set([
   "automation_undo_failed",
   // 규칙 저장소를 읽지 못해 어떤 동작도 시작하지 못한 경우 — "잠시 후 다시 시도"가 아니라 저장소 확인이 필요하다.
   "automation_restore_failed",
+  // 저장하면 살아 있는 규칙 전체가 목록 응답 한 프레임에 들어가지 않는 경우.
+  "automation_rules_too_large",
   // 전체 자동 입력이 멈춰 있어 지금 실행·재생성·승인을 받지 않는 경우 — 먼저 다시 시작해야 한다.
   "automation_paused",
   // AI가 쓰는 규칙이 아니어서 초안을 다시 만들 수 없는 경우.
   "automation_not_ai_writer",
+  // 받지 않은 터미널만 보내기를 누르기 전에 다른 곳에서 규칙이 AI 작성으로 바뀐 경우(데몬 원문은 영어다).
+  "automation_rule_not_text",
 ]);
 
 // 실행 횟수와 상태만 달라져도 updated_at_ms가 바뀐다. 편집 대상인 설정만 비교한다.
@@ -1998,6 +2003,21 @@ export function AutomationPage({ client, handoffController }: {
       // trim()으로 남는 폭 없는 문자만으로는 규칙이나 검토 대상을 식별할 수 없다.
       const hasResponseText = (value: unknown) =>
         typeof value === "string" && /[^\p{White_Space}\p{Default_Ignorable_Code_Point}]/u.test(value);
+      // 데몬은 민감한 규칙 이름·목표를 "[redacted]"로 가려 돌려준다(mask_metadata). 가려진
+      // 자리만 다르면 같은 규칙이므로 저장 응답을 버리지 않는다.
+      const sameCreation = (saved: AutomationSpec) => {
+        const actual = ruleCreationKey(saved);
+        if (actual === (creationKey ?? ruleCreationKey(spec))) return true;
+        if (saved.name !== "[redacted]" && saved.writer?.goal !== "[redacted]") return false;
+        const masked: AutomationSpec = {
+          ...spec,
+          name: saved.name === "[redacted]" ? "[redacted]" : spec.name,
+          writer: spec.writer && saved.writer
+            ? { ...spec.writer, goal: saved.writer.goal === "[redacted]" ? "[redacted]" : spec.writer.goal }
+            : spec.writer,
+        };
+        return ruleCreationKey(masked) === actual;
+      };
       // 편집 전 확인에서 중단한 경우와 데몬이 빈 응답을 보낸 경우를 구분한다.
       const validateSaved = (result: AutomationRule) => {
         const selected = spec.target.kind === "sessions" ? new Set(spec.target.session_ids) : null;
@@ -2031,7 +2051,7 @@ export function AutomationPage({ client, handoffController }: {
             || (target.review_id != null && !hasResponseText(target.review_id))
             || (target.review_status != null && !["pending", "approved", "rejected", "partial", "undone"].includes(target.review_status))
             || ((target.review_status === "pending" || target.review_status === "partial")
-              && (!target.review_id || !target.pending_text || automationTextIssue(target.pending_text) !== null
+              && (!target.review_id || !target.pending_text || reviewTextIssue(target.pending_text) !== null
                 || (target.review_status === "pending" && !hasResponseText(target.pending_text))))
             || !Number.isInteger(target.fires) || target.fires < 0 || target.fires > 0xffff_ffff)
           || new Set(result.targets.map(target => target.session_id)).size !== result.targets.length
@@ -2044,7 +2064,7 @@ export function AutomationPage({ client, handoffController }: {
           || (delegated === true && (!specFullAccess(result.spec) || !specCommitsEnabled(result.spec)))
           || (result.spec.target.kind === "sessions" && !Array.isArray(result.spec.target.session_ids))
           || (result.spec.agents != null && !Array.isArray(result.spec.agents))
-          || ruleCreationKey(result.spec) !== (creationKey ?? ruleCreationKey(spec)))) {
+          || !sameCreation(result.spec))) {
           throw new Error(t("automation.provider.invalid_response"));
         }
         return result;
@@ -2461,6 +2481,7 @@ export function AutomationPage({ client, handoffController }: {
       });
       // 검토 결과는 스토어에 반영하되, 떠난 화면의 응답으로 현재 안내를 덮지 않는다.
       if (!headingRef.current || result === "superseded" || result === "busy") return;
+      if (result === "retry") return t("automation.review.retry");
       if (result === "conflict") {
         if (reviewRequestFor(useAutomationStore.getState(), ruleId, sessionId, reviewId)?.phase === "conflict") return;
         return t("automation.review.planChanged");
@@ -2494,6 +2515,7 @@ export function AutomationPage({ client, handoffController }: {
     void run(ruleErrorKey(ruleId), async (c) => {
       const result = await submitReview(c, { rule_id: ruleId, action: "undo", session_id: sessionId, review_id: reviewId });
       if (result === "superseded" || result === "busy") return;
+      if (result === "retry") return t("automation.review.retry");
       if (result === "changed") return t("automation.error.rejected.automation_undo_changed");
       if (result === "unconfirmed") return t("automation.review.unconfirmed");
       flashToast(t("automation.recovery.undoneToast"));
@@ -5046,7 +5068,8 @@ const AiConnectionPanel = memo(function AiConnectionPanel(props: {
               void clear();
             }}
             onKeyDown={event => {
-              if (event.repeat) event.preventDefault();
+              // 막는 것은 단추를 누르는 키의 반복만이다 — 방향키·Page 키의 반복으로 스크롤하는 것은 그대로 둔다.
+              if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
             }}
           >
             {confirmClear ? t("automation.ai.clearConfirm") : t("automation.ai.clear")}
@@ -5927,7 +5950,11 @@ const RuleCard = memo(function RuleCard(props: {
           {revision && rule.status === "active" && spec.writer && !specFullAccess(spec) && !draftsOnly(rule)
             && rule.targets.some(target => target.in_flight && target.reason_code === "ai-writing") ? (
             <button type="button" disabled={props.busy || props.verifying} aria-label={actionLabel(t("automation.list.pauseForReview"))}
-              onClick={() => props.onPauseForReview(rule.rule_id, revision)}>
+              onClick={() => {
+                // 요청이 받아들여지면 규칙이 멈추며 이 단추가 사라진다 — 멈춤처럼 남는 상태 표시로 초점을 먼저 옮긴다.
+                statusRef.current?.focus({ preventScroll: true });
+                props.onPauseForReview(rule.rule_id, revision);
+              }}>
               {t("automation.list.pauseForReview")}
             </button>
           ) : null}
@@ -5964,7 +5991,8 @@ const RuleCard = memo(function RuleCard(props: {
               props.onDelete(rule);
             }}
             onKeyDown={event => {
-              if (event.repeat) event.preventDefault();
+              // 막는 것은 단추를 누르는 키의 반복만이다 — 방향키·Page 키의 반복으로 스크롤하는 것은 그대로 둔다.
+              if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
             }}
             aria-label={actionLabel(props.confirmingDelete ? t("automation.list.deleteConfirm") : t("automation.list.delete"))}
           >

@@ -47,13 +47,15 @@ import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import { WorkspaceCleanup, useWorkspaceUsage } from "./WorkspaceCleanup";
 import { formatStorageSize } from "./workspaceUsage";
 import { FLEET_PAGE_SIZE, MissionFleet } from "./MissionFleet";
-import { type DashboardDraft, type DashboardReader, FleetOutputToggle, FleetToday, MissionDashboard, retainCardSelection } from "./MissionDashboard";
+import { type DashboardDraft, type DashboardReader, FleetToday, MissionDashboard, retainCardSelection } from "./MissionDashboard";
+import { FleetOutputToggle } from "./FleetOutputToggle";
 import { FleetBatchButton } from "./FleetBatchButton";
 import { useFleetPins } from "./useFleetPins";
 import type { MissionMapView } from "./MissionMap";
 import { useMissionGroups } from "./groupStorage";
 import { MissionBatch, retainBatchSelection, type BatchPickerReturn, type BatchPosition } from "./MissionBatch";
 import { showMissionBoard, useMissionUiStore } from "./uiStore";
+import type { ModelChoiceTarget } from "./orchestrationLanes";
 import "./missionList.css";
 
 const SORT_OPTIONS = ["updated", "newest", "oldest", "title"] as const;
@@ -990,7 +992,8 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     target?.focus();
   }, [grouped, fleet, fleetRefreshKey, activeReady, loading.active, loadErrors.active, rowStates]);
 
-  const openMission = useCallback((mission: Mission, fromBatch = false, decisionId?: string): void => {
+  const openMission = useCallback((mission: Mission, fromBatch = false, decisionId?: string, focusTaskId?: string,
+    modelChoice?: ModelChoiceTarget): void => {
     const { fleetPage, fleetView, inspectedId } = fleetScope.current;
     const source = useWorkbenchStore.getState().activeTabId;
     const scrollTop = searchRef.current?.closest('[role="dialog"]')?.scrollTop;
@@ -1008,12 +1011,13 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     if (fleetPage !== undefined) {
       const inspector = dashboardPosition?.inspector;
       showMissionBoard(mission, {
-        expandCurrentStage: fleetView.view === "spaces",
-        chat: !fromBatch && !decisionId && inspectedId === mission.id && inspector?.missionId === mission.id
+        expandCurrentStage: !focusTaskId && fleetView.view === "spaces",
+        focusTaskId, modelChoice,
+        chat: !fromBatch && !decisionId && !focusTaskId && inspectedId === mission.id && inspector?.missionId === mission.id
           ? inspector.chat : undefined,
       });
     }
-    if (decisionId) useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: decisionId });
+    if (decisionId || focusTaskId) useMissionUiStore.getState().patchUi(mission.id, { decisionPanelId: decisionId ?? null });
     const workbench = useWorkbenchStore.getState();
     if (workbench.missionCreate) workbench.closeMissionCreate();
     rememberMissionList(tabId, {
@@ -1029,6 +1033,13 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
 
   const openDashboardDecision = useCallback((mission: Mission, decisionId: string) => {
     openMission(mission, false, decisionId);
+  }, [openMission]);
+
+  const openDashboardTask = useCallback((mission: Mission, taskId?: string) => {
+    openMission(mission, false, undefined, taskId);
+  }, [openMission]);
+  const openDashboardModel = useCallback((mission: Mission, target: ModelChoiceTarget) => {
+    openMission(mission, false, undefined, target.id, target);
   }, [openMission]);
 
   const archivedRows = useCallback(() => Array.from(searchRef.current?.closest(".mission-list-dialog")
@@ -1629,7 +1640,8 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
       </div>
     );
   } else if (fleetPage !== undefined) {
-    body = resultCount && !inspected && showManagement ? <MissionFleet key={fleetRefreshKey} page={visibleFleetPage} onPage={setFleetPage} onOpen={openMission}
+    body = resultCount && !inspected && showManagement ? <MissionFleet key={fleetRefreshKey} page={visibleFleetPage} onPage={setFleetPage}
+      onOpen={openDashboardTask}
       cliByBinding={cliByBinding} showOutput={showFleetOutput && fleetMissions.length === 1}
       missions={fleetMissions} /> : null;
   } else if (resultCount === null && filter !== "archived") {
@@ -1876,7 +1888,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
         }
         focusedResult.current = (button as EventTarget) === pinFilter.current || button.matches(
           ".fleet-retry-pins, .fleet-retry-cli, .fleet-progress-notice button, .mission-list-reset, [data-map-id], " +
-          ".mission-list-row .mission-list-open, .mission-list-row .mission-list-toggle, " +
+          ".mission-list-row .mission-list-open, .mission-list-row .mission-list-toggle, .mission-list-row .mission-list-unarchive, " +
           ".mission-list-row [data-action=retry], .mission-list-row [data-action=resync], .mission-list-row [data-action=login], " +
           "[data-fleet-retry], [data-fleet-retry-batch], [data-fleet-inspect-error], [data-fleet-next-kind], " +
           "[data-fleet-show-errors], [data-fleet-jump-errors], [data-fleet-jump-kind], " +
@@ -2225,6 +2237,8 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
           <MissionDashboard missions={fleetMissions} listedMissions={listedMissions} cliByBinding={cliByBinding}
             groups={groups} groupNames={groupNames} onOpen={openMission}
             onDecision={openDashboardDecision}
+            onRepair={openDashboardTask}
+            onModelChoice={openDashboardModel}
             view={view} onViewChange={setView} detailId={detailId} inspectorOnly={compactFleet && manage}
             initialDraft={fleetDraft?.dashboard} readDashboard={readDashboard} pendingInspectionId={inspectedId}
             saveViewDraft={saveViewDraft} cancelCardStep={cancelCardStep}

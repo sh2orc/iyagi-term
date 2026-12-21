@@ -469,7 +469,19 @@ impl MissionService {
                         ));
                     }
                 }
-                let next = self.prepare_task_retry(snapshot, task, None)?;
+                // Check the workspace before consuming the open recovery decision.
+                let next = self.prepare_explicit_retry(snapshot, task, None)?;
+                // Reassignment and answering are separate RPCs. Compare the exact
+                // launch target prepared above, without another catalog read.
+                if task.pending_binding_fingerprint.is_some()
+                    && task.pending_binding_fingerprint != next.pending_binding_fingerprint
+                {
+                    return Err(reason(
+                        MissionErrorCode::ModelUnavailable,
+                        "reassigned_binding_changed",
+                        "the reassigned connection changed; select a model again",
+                    ));
+                }
                 Ok(ProviderBlockAnswer::Retry(Box::new(next)))
             }
             REPLAN if task.kind != TaskKind::Plan => {

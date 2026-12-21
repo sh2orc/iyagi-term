@@ -26,7 +26,6 @@ import {
 } from "./testSupport";
 import { MissionMessageParams } from "../../generated/MissionMessageParams";
 import { t } from "../../i18n";
-import { missionError } from "./errors";
 import { getMessageJournal } from "./messageJournal";
 import { decisionOptionLabel } from "./labels";
 import { useMissionStore } from "./store";
@@ -226,6 +225,38 @@ describe("LeadConversation 수신자와 draft(05 §4)", () => {
     handle.unmount();
   });
 
+  it("할 일에 보낸 JSON 답변을 선택지로 오인하지 않고 수신 작업의 실행만 연결한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running", { title: "문의 경로" });
+    const other = fakeTask(mission.id, "running");
+    const receiver = fakeRun(mission.id, task, "running", { requested_model: "next-codex" });
+    const wrong = fakeRun(mission.id, other, "running", { requested_model: "unrelated-model" });
+    const text = JSON.stringify({ decision_id: "example", option_id: "keep" });
+    const body = await uploadMockText(client, text);
+    const message = fakeMessage(mission.id, "system", { target_task_id: task.id, run_id: receiver.id, body_ref: body });
+    const decision = fakeDecision(mission.id, { state: "answered", answer_ref: body,
+      affected_task_ids: [task.id], answer_message_id: message.id });
+    seedStore({ missions: [mission], tasks: [task, other], runs: [receiver, wrong], decisions: [decision], messages: [message] });
+    const open = vi.fn();
+    const ui = renderUi(<LeadConversation mission={mission} onOpenRun={open} onStartFollowUp={vi.fn()} />);
+    try {
+      await flushAsync();
+      const row = ui.container.querySelector(".mission-msg-system")!;
+      expect(row.textContent).toContain(t("missions.talk.yourAnswer"));
+      expect(row.textContent).toContain(task.title);
+      expect(row.textContent).toContain(text);
+      expect(row.textContent).toContain("next-codex");
+      expect(row.querySelector(".mission-msg-delivery")?.textContent).toBe(t("missions.delivery.delivered"));
+      click(row.querySelector("[data-testid=msg-run-link]"));
+      expect(open).toHaveBeenCalledWith(receiver);
+      act(() => seedStore({ messages: [{ ...message, run_id: wrong.id, delivery: "unknown" }] }));
+      expect(row.textContent).not.toContain("unrelated-model");
+      expect(row.querySelector(".mission-msg-delivery")?.textContent).toBe(t("missions.delivery.unknown"));
+      expect(row.querySelector<HTMLButtonElement>("[data-testid=msg-run-link]")?.disabled).toBe(true);
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
   it("메시지의 전달 상태를 정직하게 표시한다(queued ≠ delivered)", () => {
     const mission = fakeMission();
     const queued = fakeMessage(mission.id, "user", { delivery: "queued" });
@@ -287,8 +318,11 @@ describe("LeadConversation 실패·취소 요약 카드", () => {
     }
   });
 
-  it("실패 원인 코드를 문장으로 보이고 설정 열기·같은 목표로 새 작업을 제공한다", () => {
-    const mission = fakeMission({ state: "failed", failure_code: "AUTH_REQUIRED" });
+  it.each([
+    ["AUTH_REQUIRED", "missions.error.code.authRequired"],
+    ["INTERNAL", "missions.detail.internalFailure"],
+  ] as const)("실패 원인별 안내와 설정 열기·같은 목표로 새 작업을 제공한다 (%s)", (code, message) => {
+    const mission = fakeMission({ state: "failed", failure_code: code });
     seedStore({ missions: [mission] });
     const openSettings = vi.fn();
     const sameGoal = vi.fn();
@@ -306,7 +340,7 @@ describe("LeadConversation 실패·취소 요약 카드", () => {
     // 대화 맨 위에 놓인다.
     expect(scroll.firstElementChild).toBe(card);
     expect(card.querySelector("[data-testid='mission-outcome-message']")?.textContent).toBe(
-      missionError(t, { code: "AUTH_REQUIRED", message: "" }).message,
+      t(message),
     );
     expect(card.getAttribute("role")).toBeNull();
     click(card.querySelector("[data-testid='outcome-open-settings']")!);

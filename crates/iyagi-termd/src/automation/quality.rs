@@ -23,6 +23,12 @@ fn comparable(text: &str) -> bool {
         && !history::sensitive(text)
 }
 
+/// 새 후보는 잘린 기록이 아니다 — `…`로 끝나도 비교할 수 있다. 잘림 표식은 기록 쪽에만
+/// 쓴다(후보에까지 쓰면 `…`로 끝나는 긴 지시문 전체가 중복 판정에서 빠진다).
+fn comparable_candidate(text: &str) -> bool {
+    !text.is_empty() && !text.contains("[redacted") && !history::sensitive(text)
+}
+
 // Only committed review events are evidence. An automatic send, an expired
 // review token or a transport retry tells us nothing about user adoption.
 pub(super) fn observe_review(
@@ -67,7 +73,7 @@ pub(super) fn hold_ms(
     now: u64,
 ) -> Option<u64> {
     // Only inspect the proposal when there is a decision to compare it with.
-    let comparable_text = std::cell::LazyCell::new(|| comparable(text));
+    let comparable_text = std::cell::LazyCell::new(|| comparable_candidate(text));
     let prose = std::cell::LazyCell::new(|| writer::review_key(text));
     // The latest matching decision wins. A deliberate approval supersedes
     // an earlier rejection. Preserve case and whitespace in terminal commands.
@@ -89,7 +95,7 @@ pub(super) fn hold_ms(
         if !*comparable_text {
             return None;
         }
-        if prior != text
+        if !history::same_text(prior, text)
             && !prose.as_ref().is_some_and(|key| {
                 writer::review_key(prior).as_ref() == Some(key) && comparable(prior)
             })
@@ -361,5 +367,42 @@ mod tests {
             (None, None, None)
         );
         assert!(json_len(&rows) < LIST_FRAME_BUDGET);
+    }
+
+    #[test]
+    fn a_rejected_long_proposal_still_holds_when_its_event_text_was_clipped() {
+        let id = AutomationId::generate();
+        let session = SessionId::generate();
+        let long = "가".repeat(2_000); // 6,000 bytes — 이벤트에는 잘려 남는다
+        let mut rejected = event(&id, "a", "rejected");
+        rejected.session_id = Some(session.clone());
+        rejected.text = Some(clip_for_event(&long));
+        let events = VecDeque::from([rejected]);
+        let job = FireJob {
+            config_version: None,
+            correlation_id: uuid::Uuid::new_v4(),
+            started: std::time::Instant::now(),
+            audit: None,
+            rule_id: id,
+            generation: 1,
+            decided_at: 0,
+            session_id: session,
+            workload_id: WorkloadId::generate(),
+            text: long.clone(),
+            submit: true,
+            probe: None,
+            writer: None,
+            agent_pid: None,
+            agent_identity: None,
+            protected: true,
+            approved: true,
+            full_access: false,
+            approve_only: false,
+        };
+        assert!(
+            repeated(&events, &job, &long, 2),
+            "잘린 기록으로도 거절한 긴 글은 다시 보내지 않는다"
+        );
+        assert!(!repeated(&events, &job, "git status", 2));
     }
 }

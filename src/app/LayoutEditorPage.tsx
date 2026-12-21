@@ -28,6 +28,7 @@ import { useController } from "./controllerContext";
 import { useLayoutGroupHistory } from "./layoutGroupHistory";
 import { startLayoutDrag } from "./layoutDragSession";
 import { isPosixPath, tailPath } from "./layoutPath";
+import { keepTabStops } from "./plainTabStops";
 import { useLayoutBoardScroll, useLayoutRosterFilter } from "./workbenchHistory";
 import { flushWorkspaceSave, getWorkspaceSaveIssue, subscribeWorkspaceSaveIssue } from "../store/workspaceStorage";
 import type { TerminalProjects } from "../store/terminalProjects";
@@ -65,12 +66,14 @@ export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Elem
   const endRename = useCallback(() => setRenamingGroupId(null), []);
   const boardRef = useLayoutBoardScroll();
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const pageRef = useRef<HTMLElement>(null);
   const hint = shortcutHint("layout-editor", platform, overrides);
   // 화면을 열면 제목에 초점을 둔다 — 어느 화면인지 읽히고, 숨은 터미널에 입력이 가지 않는다.
   useEffect(() => headingRef.current?.focus(), []);
+  useEffect(() => keepTabStops(pageRef.current), []);
 
   return (
-    <main className="layout-editor-page" aria-labelledby="layout-editor-title">
+    <main ref={pageRef} className="layout-editor-page" aria-labelledby="layout-editor-title">
       <header className="layout-editor-header">
         <div>
           <h1 id="layout-editor-title" ref={headingRef} tabIndex={-1}>

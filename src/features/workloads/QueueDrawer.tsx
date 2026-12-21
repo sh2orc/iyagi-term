@@ -1,6 +1,6 @@
 /**
  * QueueDrawer (04-ui.md §1·§7): 우측 drawer, 기본 닫힘.
- * - 대기열: wait_reason 문구(§7 그대로), effective priority, 순서.
+ * - 대기열: wait_reason 문구(§7 그대로), effective priority, 순서, 자원 변경(QueuedPolicyEditor).
  * - 관리 작업 목록: 상태, usage(cpu_cores, resident/accounted/committed을
  *   서로 다른 라벨로), root_exited badge, cancel(workload.cancel).
  * - "터미널 연결": 살아 있는 PTY는 attach, 종료된 Codex·Claude는 기록으로 재개.
@@ -29,6 +29,7 @@ import {
 } from "../monitor/statusStrings";
 import { displayMetric, formatCores, formatGiB, parseU64 } from "../monitor/format";
 import { queueRows } from "../monitor/queueContext";
+import { QueuedPolicyEditor } from "./QueuedPolicyEditor";
 
 const ATTACH_ALL_CONCURRENCY = 3;
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
@@ -261,6 +262,7 @@ function QueueDrawerContent(): JSX.Element {
                 <div className="queue-entry-actions">
                   <QueueCancelButton hostId={hostId} workloadId={entry.workload_id}
                     title={hostLabel ? `${hostLabel} · ${title}` : title} />
+                  <QueuedPolicyEditor workload={workload} title={title} hostLabel={hostLabel} />
                 </div>
               </li>
             );

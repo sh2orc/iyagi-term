@@ -257,6 +257,68 @@ fn automatic_repair_keeps_the_task_assignment_even_if_the_plan_names_another_all
 }
 
 #[test]
+fn automatic_replacement_waits_for_confirmation_if_the_failed_connection_was_edited() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    policy(&rig, 1, 3);
+    let mut actor = rig.actor(repairing(false, Arc::new(Mutex::new(vec![]))));
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|t| !t.failure_repair_run_ids.is_empty())
+    });
+    let original = failed_source(&rig);
+    let mut binding: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    assert_eq!(original.binding_snapshot.as_ref().unwrap().id, binding.id);
+    binding.model_id = "edited-during-lead-repair".into();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":binding.revision,"binding":binding}),
+    );
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|t| {
+            t.replacement_of.as_ref() == Some(&original.task_id)
+                && (t.state == TaskState::Blocked || t.attempt_count > 0)
+        })
+    });
+    let held = rig.snapshot();
+    let replacement = held
+        .tasks
+        .iter()
+        .find(|t| t.replacement_of.as_ref() == Some(&original.task_id))
+        .unwrap();
+    assert_eq!(replacement.blocked_code.as_deref(), Some("binding_changed"));
+    assert_eq!(replacement.binding_id.as_ref(), Some(&binding.id));
+    assert!(replacement.pending_binding_fingerprint.is_some());
+    assert_eq!(replacement.attempt_count, 0);
+    assert!(!held.runs.iter().any(|r| r.task_id == replacement.id));
+    assert_eq!(
+        held.runs.iter().find(|r| r.id == original.id),
+        Some(&original)
+    );
+
+    // The same ID can be confirmed with its current settings. No new plan is needed.
+    let confirmed: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":held.mission.revision,
+            "task_id":replacement.id,"action":"reassign","binding_id":confirmed.id,
+            "expected_binding_revision":confirmed.revision}),
+    );
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let after = rig.snapshot();
+    let mut runs = after.runs.iter().filter(|r| r.task_id == replacement.id);
+    let launch = runs.next().unwrap().binding_snapshot.as_ref().unwrap();
+    assert_eq!(launch.model_id, confirmed.model_id);
+    assert_eq!(launch.id, confirmed.id);
+    assert!(runs.next().is_none());
+    actor.shutdown();
+}
+
+#[test]
 fn first_technical_failure_gets_one_lead_plan_with_diagnostic_and_a_verified_replacement() {
     let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
     policy(&rig, 12, 3);
@@ -986,6 +1048,20 @@ fn required_replacement_waits_for_manual_plan_adoption() {
         let before = rig.snapshot();
         assert_eq!(before.mission.plan_revision, revision);
         assert!(!before.tasks.iter().any(|t| t.replacement_of.is_some()));
+        let progress = rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.progress",
+            json!({"mission_ids": [rig.id]}),
+        );
+        let row = &progress["items"][0];
+        assert_eq!(row["repair_pending"], revision == 1);
+        let succeeded = before
+            .tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Succeeded)
+            .count();
+        assert_eq!(row["done"], succeeded - usize::from(revision == 1));
         if revision == 1 {
             assert!(before
                 .tasks
@@ -1016,6 +1092,22 @@ fn required_replacement_waits_for_manual_plan_adoption() {
                 "expected_revision": rig.snapshot().mission.revision, "proposal_ref": proposal
             }),
         );
+        let applied = rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.progress",
+            json!({"mission_ids": [rig.id]}),
+        );
+        let row = &applied["items"][0];
+        assert_eq!(row["repair_pending"], false);
+        assert!(row["repair_cycle"].is_null());
+        let finished = rig
+            .snapshot()
+            .tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Succeeded)
+            .count();
+        assert_eq!(row["done"], finished);
     }
     rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
     assert_eq!(

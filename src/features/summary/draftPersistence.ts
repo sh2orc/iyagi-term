@@ -8,6 +8,8 @@ export interface DraftOrigin {
 export interface DraftEntry {
   text: string;
   origin?: DraftOrigin;
+  /** Optional assignment captured with a mission instruction, inside the encrypted entry. */
+  recipient?: string;
 }
 
 export interface DraftLoad {
@@ -83,7 +85,7 @@ function isOrigin(value: unknown): value is DraftOrigin {
 /** The non-extractable key and AES-GCM ciphertext remain in this webview's private database. */
 export function encryptedDraftPersistence(name = DB_NAME): DraftPersistence & {
   reserveRevision(): Promise<number>;
-  loadOne(key: string): Promise<{ text: string; revision: number } | null>;
+  loadOne(key: string): Promise<{ text: string; revision: number; recipient?: string } | null>;
 } {
   let database: Promise<IDBDatabase> | undefined;
   let keyPromise: Promise<CryptoKey> | undefined;
@@ -144,7 +146,8 @@ export function encryptedDraftPersistence(name = DB_NAME): DraftPersistence & {
       const record = request.result as DraftRecord | undefined;
       if (!record || "deleted" in record || record.revision === undefined || !Number.isSafeInteger(record.revision)) return null;
       const entry = await decrypt(record) as DraftEntry | null;
-      return typeof entry?.text === "string" ? { text: entry.text, revision: record.revision } : null;
+      return typeof entry?.text === "string" ? { text: entry.text, revision: record.revision,
+        ...(typeof entry.recipient === "string" && { recipient: entry.recipient }) } : null;
     },
     async load() {
       const database = await db();

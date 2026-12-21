@@ -52,6 +52,49 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("TeamList 상태 렌더링", () => {
+  it("복구 담당과 후속 대기를 구분하고 적용 전 계획은 완료 수와 완료 목록에서 제외한다", () => {
+    const mission = fakeMission();
+    const source = fakeTask(mission.id, "failed", { title: "Auth UI" });
+    const run = fakeRun(mission.id, source, "failed");
+    source.active_run_id = null;
+    const dependent = fakeTask(mission.id, "blocked", { blocked_code: "dependency_failed", depends_on: [source.id] });
+    const plan = fakeTask(mission.id, "succeeded", { role: "lead", kind: "plan", repair_cycle: 1,
+      failure_repair_run_ids: [run.id] });
+    const review = fakeDecision(mission.id, { kind: "plan", blocking: true, affected_task_ids: [plan.id] });
+    const success = fakeTask(mission.id, "succeeded");
+    const unrelated = fakeTask(mission.id, "failed");
+    seedStore({ missions: [mission], tasks: [source, dependent, plan, success, unrelated,
+      fakeTask(mission.id, "cancelled"), fakeTask(mission.id, "superseded")], runs: [run], decisions: [review] });
+    const select = vi.fn();
+    const decide = vi.fn();
+    const view = (filter: TeamListProps["filter"]) => <TeamList missionId={mission.id} selectedTaskId={null}
+      filter={filter} search="" onSelectTask={select} onOpenDecision={decide} onFilterChange={vi.fn()} onSearchChange={vi.fn()} />;
+    const ui = renderUi(view("waiting"));
+    const ids = () => Array.from(ui.container.querySelectorAll<HTMLElement>("[data-task-id]"), row => row.dataset.taskId);
+    try {
+      expect(ids()).toEqual([source.id, dependent.id]);
+      expect(ui.container.textContent).toContain(t("missions.requiredRepair.assigned"));
+      expect(ui.container.textContent).toContain(t("missions.blocked.awaitingDependency"));
+      click(ui.container.querySelector("[data-team-repair]"));
+      expect(select).toHaveBeenCalledWith(plan.id);
+      ui.rerender(view("awaiting"));
+      expect(ids()).toEqual([plan.id]);
+      expect(ui.container.textContent).toContain(t("missions.requiredRepair.applyPending"));
+      click(ui.container.querySelector(".mission-team-request"));
+      expect(decide).toHaveBeenCalledWith(review.id);
+      ui.rerender(view("done"));
+      expect(ids()).toEqual([success.id]);
+      expect(ui.container.querySelector(".counter-done")?.textContent).toBe(t("missions.team.doneCount", { count: 1 }));
+      ui.rerender(view("all"));
+      expect(ids()).toContain(unrelated.id);
+      const separate = fakeDecision(mission.id, { kind: "recovery", affected_task_ids: [source.id] });
+      act(() => seedStore({ decisions: [separate] }));
+      expect(ui.container.querySelector("[data-team-repair]")).toBeNull();
+      ui.rerender(view("awaiting"));
+      expect(ids()).toEqual([source.id, plan.id]);
+    } finally { ui.unmount(); }
+  });
+
   it("05 §5 표의 상태 문구를 아이콘+텍스트로 표시한다", () => {
     seedTeam();
     const handle = renderUi(
@@ -167,6 +210,58 @@ describe("TeamList 필터와 검색", () => {
     }
   });
 
+  it("재시도 대기 중에는 새 배정으로 검색하고 이전 모델은 시도 이력에서 확인한다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    const next = { ...compatibleBinding(), model_id: "current-model", effort: "high" };
+    const task = fakeTask(MISSION_ID, "ready", { binding_id: next.id, ordinal: 2 });
+    const previous = fakeRun(MISSION_ID, task, "failed", {
+      binding_snapshot: { ...next, model_id: "previous-model", effort: "low" }, requested_model: "previous-model",
+    });
+    task.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [task], runs: [previous] });
+    const view = (search: string, effort = next.effort) => <TeamList missionId={MISSION_ID} models={new Map([[next.id, { ...next, effort }]])}
+      selectedTaskId={null} filter="all" search={search} onSelectTask={vi.fn()} onFilterChange={vi.fn()} onSearchChange={vi.fn()} />;
+    const ui = renderUi(view("previous-model"));
+    try {
+      expect(ui.container.querySelector("[data-task-id]")).toBeNull();
+      ui.rerender(view("codex high #03"));
+      const row = ui.container.querySelector("[data-task-id]")!;
+      expect(row.textContent).toContain("current-model");
+      expect(row.textContent).not.toContain("previous-model");
+      click(ui.container.querySelector("[data-testid=attempt-toggle]"));
+      const history = ui.container.querySelector("[data-testid=attempt-list]")!;
+      expect(history.textContent).toContain("previous-model");
+      expect(history.textContent).toContain("Effort low");
+      ui.rerender(view("high", "xhigh"));
+      expect(ui.container.querySelector("[data-task-id]")).toBeNull();
+      ui.rerender(view("#30"));
+      expect(ui.container.querySelector("[data-task-id]")).toBeNull();
+    } finally { ui.unmount(); }
+  });
+
+  it("진행 불가를 보고한 실행은 다음 시도가 성공해도 성공 체크로 바뀌지 않는다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    const task = fakeTask(MISSION_ID, "succeeded", { attempt_count: 2 });
+    const blocked = fakeRun(MISSION_ID, task, "succeeded", { attempt: 1 });
+    const completed = fakeRun(MISSION_ID, task, "succeeded", { attempt: 2 });
+    task.active_run_id = null;
+    const decision = fakeDecision(MISSION_ID, {
+      kind: "recovery", state: "answered", affected_task_ids: [task.id], requesting_run_id: blocked.id,
+      options: [{ id: "change_model", label: "Change" }, { id: "stop_mission", label: "Stop" }],
+    });
+    seedStore({ missions: [mission], tasks: [task], runs: [blocked, completed], decisions: [decision] });
+    const handle = renderTeam({ search: "" });
+    try {
+      click(handle.container.querySelector("[data-testid=attempt-toggle]"));
+      const rows = handle.container.querySelectorAll("[data-testid=attempt-list] li");
+      expect(rows[0].textContent).toContain(t("missions.blocked.providerBlocked"));
+      expect(rows[0].textContent).not.toContain("✓");
+      expect(rows[1].textContent).toContain("✓");
+      act(() => seedStore({ decisions: [{ ...decision, affected_task_ids: ["different-task"] }] }));
+      expect(rows[0].textContent).not.toContain(t("missions.blocked.providerBlocked"));
+    } finally { handle.unmount(); }
+  });
+
   it("새 시도가 도착하거나 사라지면 모델 검색 결과와 시도 이력을 갱신한다", () => {
     const mission = fakeMission({ id: MISSION_ID });
     const task = fakeTask(MISSION_ID, "failed");
@@ -177,12 +272,16 @@ describe("TeamList 필터와 검색", () => {
     const row = () => handle.container.querySelector("[data-testid='team-row']");
     try {
       expect(row()).toBeNull();
-      act(() => seedStore({ runs: [retry] }));
+      // 새 시도는 할 일의 시도 횟수와 함께 도착한다 — 어긋난 실행은 실패한 할 일의 현재 모델이 아니다.
+      act(() => seedStore({ tasks: [{ ...task, active_run_id: null, attempt_count: 2 }], runs: [retry] }));
       expect(row()?.textContent).toContain("retry-model");
       click(handle.container.querySelector("[data-testid='attempt-toggle']")!);
       const history = [...handle.container.querySelectorAll("[data-testid='attempt-list'] li")];
       expect(history.map(entry => entry.className)).toEqual(["run-state-failed", "run-state-succeeded"]);
-      act(() => useMissionStore.setState({ runs: { [first.id]: first } }));
+      act(() => {
+        seedStore({ tasks: [{ ...task, active_run_id: null }] });
+        useMissionStore.setState({ runs: { [first.id]: first } });
+      });
       expect(row()).toBeNull();
     } finally {
       handle.unmount();

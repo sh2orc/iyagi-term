@@ -2,10 +2,12 @@ import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
-import { blockedReasonLabel } from "./labels";
+import { compactBlockedReason } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
 import type { CrewTask } from "./MissionCrew";
 import { isFinishedMissionState } from "./missionStatus";
+import { canOpenModelChoice, modelChoiceTarget, type ModelChoiceTarget } from "./orchestrationLanes";
+import { waitingForQuota } from "./executionKind";
 import { matchesTaskInput, taskInputs } from "./selectors";
 
 export const parentPreviewCount = 2;
@@ -23,16 +25,32 @@ export function unfinishedParents(task: Task, work: ReadonlyMap<string, CrewTask
     .sort((a, b) => prerequisiteOrder(a.parent) - prerequisiteOrder(b.parent));
 }
 
+export type ManageTask = (id: string, trigger: HTMLButtonElement, choice?: ModelChoiceTarget) => void;
+
 type Actions = {
   mission: Mission;
   decisions?: readonly Decision[];
   disconnected: boolean;
   openDecision?: (id: string) => void;
   openChat: (id: string) => void;
+  manage?: ManageTask;
 };
 
-export function TaskContact({ item, prerequisite, mission, decisions, disconnected, openDecision, openChat }: Actions & {
-  item: CrewTask; prerequisite?: boolean;
+export function TaskModelAction({ mission, item, disconnected, manage }: Pick<Actions, "mission" | "disconnected" | "manage"> & {
+  item?: CrewTask;
+}) {
+  const { t } = useI18n();
+  if (!manage || !item || !canOpenModelChoice(mission, item)) return null;
+  const { task } = item;
+  const optional = waitingForQuota(task);
+  const action = t(optional ? "missions.cost.changeModel" : "missions.board.chooseModel");
+  return <button type="button" className={optional ? "task-model-change" : "task-contact-request"} data-model-choice={task.id}
+    aria-label={action + " · " + (task.ordinal + 1) + " · " + task.title} disabled={disconnected}
+    onClick={event => manage(task.id, event.currentTarget, modelChoiceTarget(task))}>{action} →</button>;
+}
+
+export function TaskContact({ item, source = "flow", mission, decisions, disconnected, openDecision, openChat }: Actions & {
+  item: CrewTask; source?: "flow" | "prerequisite" | "crew";
 }) {
   const { t } = useI18n();
   const { task, decision } = item;
@@ -44,7 +62,8 @@ export function TaskContact({ item, prerequisite, mission, decisions, disconnect
     : input.kind === "approval" ? "missions.talk.reviewApproval" : "missions.talk.answer");
   return <button type="button" key={input?.id ?? "chat"}
     className={input ? "task-contact-request" : "task-contact-chat"}
-    data-flow-request={!prerequisite ? input?.id : undefined} data-flow-chat={!prerequisite && !input ? task.id : undefined}
+    data-flow-request={source === "flow" ? input?.id : undefined} data-flow-chat={source === "flow" && !input ? task.id : undefined}
+    data-crew-contact={source === "crew" ? task.id : undefined}
     disabled={!!input && disconnected} aria-label={action + " · " + (task.ordinal + 1) + " · " + task.title}
     onClick={() => input ? openDecision?.(input.id) : openChat(task.id)}>{action} →</button>;
 }
@@ -60,7 +79,7 @@ export function TaskPrerequisites({ task, parents, source, locate, ...actions }:
   const links = parents.map(({ id, parent }) => {
     if (!parent) return <small key={id}>{t("missions.board.missing")}</small>;
     const label = `#${parent.task.ordinal + 1} ${parent.task.title}`;
-    const state = parent.task.state === "blocked" ? blockedReasonLabel(t, parent.task.blocked_code) : t(parent.status);
+    const state = parent.task.state === "blocked" && !parent.repairOwner ? compactBlockedReason(t, parent.task.blocked_code) : t(parent.status);
     const anchor = source === "flow" ? task.id : `parent:${task.id}:${id}`;
     return <div key={id} className="task-prerequisite" data-attention={parent.lane === "attention" || undefined}>
       <button type="button" data-flow-parent={source === "flow" ? id : undefined}
@@ -69,7 +88,8 @@ export function TaskPrerequisites({ task, parents, source, locate, ...actions }:
         onClick={() => locate(id, anchor)}>
         <bdi>{label}</bdi> <b>{state}</b> ↗
       </button>
-      <TaskContact {...actions} item={parent} prerequisite />
+      <TaskModelAction {...actions} item={parent} />
+      <TaskContact {...actions} item={parent} source="prerequisite" />
     </div>;
   });
   return <div className="mission-flow-parents" role="group"

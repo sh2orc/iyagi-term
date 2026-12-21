@@ -1,6 +1,6 @@
 //! The daemon's mission pump. Adapters are polled independently; a quiet
 //! provider never prevents another mission from making progress.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -443,7 +443,10 @@ impl MissionActor {
             }
         }
         self.service.reconcile_unknown_runs()?;
-        self.service.reconcile_task_failures()?;
+        // Reconcile twice around provider events, but retry a failed question
+        // write only on the next tick.
+        let mut deferred_questions = HashSet::new();
+        self.service.reconcile_task_failures(&mut deferred_questions)?;
         self.service.route_messages()?;
         self.dispatch_deliveries()?;
         // Consume a bounded number per actor pass. Pending events stay in
@@ -772,7 +775,7 @@ impl MissionActor {
             }
         }
         self.settle_controls()?;
-        self.service.reconcile_task_failures()?;
+        self.service.reconcile_task_failures(&mut deferred_questions)?;
         self.service.route_messages()?;
         if !self.dispatch_permitted {
             return Ok(());
@@ -1042,15 +1045,31 @@ impl MissionActor {
         run.state = RunState::Failed;
         run.failure_code = Some(error.code);
         run.ended_at = Some(term_storage::time::now_iso8601());
-        run.result_ref = Some(workflow::store_artifact(
+        // A diagnostic write failure must not leave an unsent run queued for
+        // preparation again. The state and lease transition still has to commit.
+        run.result_ref = match workflow::store_artifact(
             &self.service.artifacts,
             &intent.mission_id,
             "text/plain",
             error.message.as_bytes(),
-        )?);
+        ) {
+            Ok(reference) => Some(reference),
+            Err(cause) if cause.code == MissionErrorCode::StorageUnavailable => {
+                tracing::warn!(run_id = %run.id, failure_code = ?error.code,
+                    "could not store unsent run diagnostic");
+                None
+            }
+            Err(cause) => return Err(cause),
+        };
         task.state = TaskState::Failed;
         task.active_run_id = None;
-        task.blocked_code = Some(format!("{:?}", error.code));
+        task.blocked_code = Some(match error.details.reason_code.as_deref() {
+            Some("planning_base_unavailable") => "planning_base_unavailable".into(),
+            Some("workspace_directory_collision") => "workspace_directory_collision".into(),
+            Some("git_worktrees_directory_collision") => "git_worktrees_directory_collision".into(),
+            Some("git_worktree_creation_failed") => "git_worktree_creation_failed".into(),
+            _ => format!("{:?}", error.code),
+        });
         let mut entities = Vec::new();
         // Nothing was launched, so the lease is released without exit evidence;
         // otherwise cleanup reports the workspace busy forever (04 §2, §8).

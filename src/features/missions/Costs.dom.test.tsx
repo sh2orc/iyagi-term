@@ -100,7 +100,9 @@ it.each(["cost_limit", "provider_rate_limited"])("%s 대기 작업의 모델 변
   const save=vi.spyOn(client,"missionTaskControl").mockResolvedValue({mission_id:mission.id,revision:"6",event_seq:"6",entity_ids:[task.id]});
   const ui=renderUi(<RunDetail mission={mission} task={task} detailTab="exec" onDetailTabChange={()=>{}}/>);
   expect(ui.container.querySelector("[data-testid=task-retry]")).toBeNull();
-  click(ui.container.querySelector("[data-testid=task-reassign]")!);await flushAsync();
+  const trigger = blockedCode === "provider_rate_limited" ? "rate-limit-change-model" : "task-reassign";
+  expect(ui.container.querySelectorAll("[data-testid=rate-limit-change-model], [data-testid=task-reassign]")).toHaveLength(1);
+  click(ui.container.querySelector(`[data-testid=${trigger}]`)!);await flushAsync();
   click(ui.container.querySelector("[data-testid=reassign-picker] button")!);await flushAsync();
   expect(save.mock.calls[0][0]).toMatchObject({action:"reassign",binding_id:binding.id,task_id:task.id});
   ui.unmount();

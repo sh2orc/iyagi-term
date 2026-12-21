@@ -3,13 +3,54 @@
  * 예전에는 패널이 다시 그려질 때마다 친 글이 사라졌다.
  */
 
+import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
+import { ChatRequests } from "./ChatRequests";
+import { updateAnswer } from "./decisionAnswers";
 import { DecisionPanel } from "./DecisionPanel";
 import { RpcClientError } from "../daemon/client";
 import { click, fakeDecision, fakeMission, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 afterEach(() => vi.restoreAllMocks());
+
+it("접힌 질문의 초안은 해당 미션에만 표시하고 우선순위와 답변 내용을 보호한다", () => {
+  const mission = fakeMission();
+  const blocking = fakeDecision(mission.id, { kind: "approval", blocking: true });
+  const pending = fakeDecision(mission.id);
+  const other = { ...pending, mission_id: fakeMission().id };
+  const open = vi.fn();
+  const ui = renderUi(<>
+    <section><ChatRequests requests={[blocking, pending]} open={open} showOutput={false} /></section>
+    <aside><ChatRequests requests={[other]} open={open} showOutput={false} /></aside>
+  </>);
+  try {
+    const count = t("missions.decision.draftCount", { count: 1 });
+    const list = ui.container.querySelector<HTMLDetailsElement>(".chat-requests")!;
+    act(() => updateAnswer(pending, { text: "   " }));
+    expect(list.textContent).not.toContain(count);
+    act(() => updateAnswer(pending, { text: "검토 중인 답변" }));
+    expect(list.textContent).toContain(count);
+    expect(ui.container.querySelector("aside")?.textContent).not.toContain(t("missions.decision.resumeDraft"));
+    expect(ui.container.querySelector(".chat-request-first")?.textContent).toContain(t("missions.talk.reviewApproval"));
+    act(() => {
+      list.open = true;
+      list.dispatchEvent(new Event("toggle"));
+    });
+    expect(list.querySelector("button")?.textContent).toContain(t("missions.decision.resumeDraft"));
+    expect(ui.container.textContent).not.toContain("검토 중인 답변");
+    click(list.querySelector("button"));
+    expect(open).toHaveBeenCalledWith(pending.id);
+    act(() => updateAnswer(pending, { busy: true }));
+    expect(list.textContent).not.toContain(count);
+    act(() => updateAnswer(pending, { busy: false }));
+    expect(list.textContent).toContain(count);
+  } finally {
+    ui.unmount();
+    updateAnswer(pending, { text: "", busy: false });
+  }
+});
 
 it("결정 답변 칸에 친 글은 패널을 다시 열어도 남고, 보낸 뒤에는 비워진다", async () => {
   const client = installMockClient();

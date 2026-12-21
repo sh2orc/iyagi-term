@@ -4,5 +4,6 @@ import type { Id } from "./Id";
 import type { Policy } from "./Policy";
 import type { RoleBinding } from "./RoleBinding";
 import type { U64String } from "./U64String";
+import type { UnstartedAssignment } from "./UnstartedAssignment";
 
-export type MissionPolicyUpdateParams = { request_id: Id, mission_id: Id, expected_revision: U64String, policy: Policy, role_bindings: Array<RoleBinding>, repository_change?: DraftRepositoryChange, };
+export type MissionPolicyUpdateParams = { request_id: Id, mission_id: Id, expected_revision: U64String, policy: Policy, role_bindings: Array<RoleBinding>, repository_change?: DraftRepositoryChange, unstarted_assignments?: Array<UnstartedAssignment>, };

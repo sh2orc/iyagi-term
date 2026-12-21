@@ -3,16 +3,20 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
 import type { SessionController } from "../terminal/sessionController";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import { createFleetTalkSession, FleetTalk } from "./FleetTalk";
 import { TeamConversation } from "./TeamConversation";
+import { MessageComposer } from "./MessageComposer";
+import { readdressDraft, submitMessage } from "./messageSubmission";
 import { OrchestrationBoard } from "./OrchestrationBoard";
 import { useMissionUiStore } from "./uiStore";
+import { useMissionStore } from "./store";
 import { newBinding } from "./configuration";
 import { teamLogText } from "./activityDisplay";
 import { setMissionClient } from "./clientAccess";
 import { applyConnection, resetMissionConnectionForTests } from "./missionConnection";
-import { click, fakeDecision, fakeMessage, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient,
+import { click, fakeDecision, fakeMessage, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, pressKey,
   renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
 
 const original = useWorkbenchStore.getState();
@@ -33,10 +37,173 @@ afterEach(() => {
   resetAllMissionState();
 });
 
+it("질문 답변은 실제 수신 실행의 모델과 전달 상태로 표시하고, 접힌 상태에서는 본문을 읽지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "ready", { title: "첫 화면" });
+  const peer = fakeTask(mission.id, "ready", { title: task.title });
+  const asking = fakeRun(mission.id, task, "succeeded", { requested_model: "old-claude" });
+  task.active_run_id = null;
+  const text = await uploadMockText(client, "모바일부터 진행하세요.");
+  const answer = fakeMessage(mission.id, "system", { target_task_id: task.id, delivery: "queued" });
+  const decision = fakeDecision(mission.id, {
+    state: "answered", affected_task_ids: [task.id], requesting_run_id: asking.id,
+    answer_message_id: answer.id, answer_ref: text, selected_option_id: "stop_mission",
+    options: [{ id: "stop_mission", label: "모바일 우선" }],
+  });
+  const plan = fakeMessage(mission.id, "system", { target_task_id: task.id, delivery: "queued" });
+  const other = fakeMessage(mission.id, "system", { target_task_id: peer.id, delivery: "queued" });
+  seedStore({ missions: [mission], tasks: [task, peer], messages: [answer, plan, other], runs: [asking],
+    decisions: [decision, fakeDecision(mission.id, { kind: "plan", state: "answered", affected_task_ids: [task.id], answer_message_id: plan.id }),
+      fakeDecision(mission.id, { state: "answered", affected_task_ids: [task.id], answer_message_id: other.id })] });
+  const read = vi.spyOn(client, "artifactRead");
+  const focusTask = vi.fn();
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task, peer]} disconnected={false} focusTask={focusTask} />);
+  const note = () => ui.container.querySelector(".team-note")!;
+  try {
+    await flushAsync();
+    expect(ui.container.querySelectorAll(".team-note")).toHaveLength(1);
+    expect(note().textContent).toContain(t("missions.talk.yourAnswer"));
+    expect(note().textContent).toContain(t("missions.talk.answerQueued"));
+    expect(note().textContent).not.toContain("old-claude");
+    expect(note().querySelector("p")).toBeNull();
+    expect(read.mock.calls.some(([p]) => p.artifact_id === text.id)).toBe(false);
+    click(note().querySelector("[data-chat-locate]"));
+    expect(focusTask).toHaveBeenCalledWith(task.id, answer.id + "-to");
+    click(ui.container.querySelector(".team-talk > header button"));
+    await flushAsync();
+    expect(note().textContent).toContain("모바일 우선");
+    expect(note().textContent).toContain("모바일부터 진행하세요.");
+    expect(read.mock.calls.some(([p]) => p.artifact_id === answer.body_ref.id)).toBe(false);
+    const receiving = fakeRun(mission.id, { ...task }, "succeeded", {
+      attempt: 2, observed_model: "actual-codex", binding_snapshot: { ...newBinding("codex"), effort: "high" },
+    });
+    const later = fakeRun(mission.id, { ...task }, "running", { attempt: 3, requested_model: "later-model" });
+    act(() => seedStore({ runs: [receiving, later], messages: [{ ...answer, run_id: receiving.id, delivery: "delivered" }] }));
+    expect(note().textContent).toContain(t("missions.delivery.delivered"));
+    expect(note().textContent).toContain("Codex · actual-codex · Effort high");
+    expect(note().textContent).toContain(t("missions.team.attempt", { n: 2 }));
+    expect(note().textContent).not.toContain("later-model");
+    click(note().querySelector(".mission-answer-receipt button"));
+    expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
+      selectedTaskId: task.id, selectedRunId: receiving.id, boardOrigin: { taskId: task.id },
+    });
+    act(() => seedStore({ messages: [{ ...answer, delivery: "unknown", run_id: asking.id }] }));
+    expect(note().textContent).toContain(t("missions.delivery.unknown"));
+    expect(note().textContent).not.toContain("old-claude");
+    expect(ui.container.querySelector(".team-review-toggle")).toBeNull();
+    const panel = ui.container.querySelector<HTMLDetailsElement>(".reply-issues")!;
+    act(() => {
+      panel.open = true;
+      panel.dispatchEvent(new Event("toggle"));
+    });
+    expect(panel.querySelector(".reply-record")).toBeNull();
+    expect(panel.textContent).toContain(t("missions.office.replyRunMissing"));
+    act(() => seedStore({ messages: [{ ...answer, delivery: "rejected", run_id: receiving.id }] }));
+    expect(panel.querySelector(".reply-record")?.textContent).toContain("actual-codex");
+    expect(panel.textContent).not.toContain("later-model");
+    act(() => seedStore({ messages: [{ ...answer, delivery: "delivered", run_id: receiving.id }] }));
+    expect(ui.container.querySelector(".reply-issues")).toBeNull();
+    act(() => seedStore({ messages: [{ ...answer, delivery: "unknown", run_id: receiving.id }] }));
+    expect(ui.container.querySelector<HTMLDetailsElement>(".reply-issues")?.open).toBe(false);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("재시도 후에도 승인 전달 문제에서 원래 요청의 기록을 열고 같은 항목으로 돌아온다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { attempt_count: 2 });
+  const asking = fakeRun(mission.id, { ...task }, "failed", {
+    attempt: 1, observed_model: "first-model", binding_snapshot: { ...newBinding("codex"), effort: "high" },
+  });
+  const active = fakeRun(mission.id, task, "running", { observed_model: "new-model" });
+  const reply = fakeMessage(mission.id, "system", { target_task_id: task.id, delivery: "unknown", run_id: asking.id });
+  const approval = fakeDecision(mission.id, {
+    state: "answered", kind: "approval", affected_task_ids: [task.id], requesting_run_id: asking.id,
+    answer_message_id: reply.id, selected_option_id: "decline",
+  });
+  seedStore({ missions: [mission], tasks: [task], runs: [asking, active], messages: [reply], decisions: [approval] });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const read = vi.spyOn(client, "artifactRead");
+  const send = vi.spyOn(client, "missionMessage");
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  const panel = () => ui.container.querySelector<HTMLDetailsElement>(".reply-issues")!;
+  const record = () => panel().querySelector<HTMLButtonElement>(".reply-record");
+  try {
+    expect(record()).toBeNull();
+    act(() => {
+      panel().open = true;
+      panel().dispatchEvent(new Event("toggle"));
+    });
+    expect(panel().textContent).toContain(t("missions.office.denySaved"));
+    expect(record()?.textContent).toContain("Codex · first-model · Effort high");
+    expect(panel().textContent).not.toContain("new-model");
+    act(() => seedStore({ messages: [{ ...reply, run_id: active.id }] }));
+    expect(record()).toBeNull();
+    act(() => seedStore({ messages: [reply] }));
+    click(record());
+    const state = useMissionUiStore.getState().getUi(mission.id);
+    expect(state).toMatchObject({ selectedRunId: asking.id, selectedTaskId: task.id, detailTab: "activity",
+      boardOrigin: { taskId: task.id, replyMessageId: reply.id }, officeReturn: { taskId: task.id } });
+    ui.rerender(<div />);
+    ui.rerender(<TeamConversation mission={mission} tasks={[task]} disconnected={false}
+      returnReplyId={state.boardOrigin?.replyMessageId} />);
+    expect(panel().open).toBe(true);
+    expect(document.activeElement).toBe(record());
+    pressKey(record()!, "Escape", { isComposing: true });
+    expect(panel().open).toBe(true);
+    pressKey(record()!, "Escape");
+    expect(panel().open).toBe(false);
+    expect(document.activeElement).toBe(panel().querySelector("summary"));
+    act(() => seedStore({ messages: [{ ...reply, delivery: "delivered" }] }));
+    expect(panel()).toBeNull();
+    expect(document.activeElement).toBe(ui.container.querySelector(".team-talk > header button"));
+    await flushAsync();
+    expect(read).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it("shows a question as speech without inventing text for a partial result", () => {
   const raw = JSON.stringify({ result: { kind: "question", question_text: "Which page?" } });
   expect(teamLogText(raw)).toBe("Which page?");
   expect(teamLogText(raw.slice(0, -2))).toBe(raw.slice(0, -2));
+});
+
+it("팀 로그가 연속 만료되면 대화를 열지 않고 해당 실행만 마지막 위치부터 다시 읽는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const first = await uploadMockText(client, "검사");
+  const next = await uploadMockText(client, " 완료");
+  const activity = vi.spyOn(client, "missionActivity")
+    .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+    .mockResolvedValue({ body_ref: next, next_offset: String(Number(first.bytes) + Number(next.bytes)), complete: false });
+  vi.useFakeTimers();
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  const tick = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+  try {
+    await tick();
+    const expired = new RpcClientError("CONTENT_EXPIRED", "expired");
+    vi.spyOn(client, "artifactRead").mockRejectedValueOnce(expired).mockRejectedValueOnce(expired);
+    await tick(6000);
+    const speaker = ui.container.querySelector<HTMLButtonElement>(".team-speaker")!;
+    expect(speaker.textContent).toContain(t("missions.detail.activityBodyMissing"));
+    expect(speaker.querySelector("button")).toBeNull();
+    expect(activity).toHaveBeenCalledTimes(3);
+    const refresh = [...speaker.parentElement!.querySelectorAll("button")]
+      .find(button => button.textContent === t("missions.detail.activityRefresh"))!;
+    refresh.focus();
+    click(refresh);
+    await tick();
+    expect(document.activeElement).toBe(speaker);
+    expect(speaker.getAttribute("aria-pressed")).toBe("false");
+    expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, first.bytes, first.bytes]);
+    expect(speaker.querySelector(".mission-fleet-output")?.textContent).toBe("검사 완료");
+    expect(refresh.isConnected).toBe(false);
+  } finally { ui.unmount(); vi.useRealTimers(); client.dispose(); }
 });
 
 it.each([0, 1200])("shows a bare result with %i extra emoji only after its final page and keeps the preceding failure", async size => {
@@ -185,6 +352,76 @@ it.each(["generation change", "disconnect and recovery", "same client re-registr
   },
 );
 
+it("지시를 읽는 중에 배정과 전달 상태가 갱신돼도 보고 있던 지시만 표시하고 선택한 건만 복구한다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const target = { target_task_id: task.id, run_id: run.id };
+  const queued = fakeMessage(mission.id, "user", { target_task_id: task.id, delivery: "queued",
+    body_ref: await uploadMockText(client, "Check pagination") });
+  const latest = fakeMessage(mission.id, "user", { ...target, created_at: "2026-09-13T02:00:00Z",
+    body_ref: await uploadMockText(client, "Check colors") });
+  const answer = fakeMessage(mission.id, "user", { ...target, delivery: "queued" });
+  const ignored = [
+    answer, fakeMessage(mission.id, "user", { ...target, run_id: "old", delivery: "queued" }),
+    fakeMessage(mission.id, "agent", { ...target, delivery: "queued" }),
+    fakeMessage(mission.id, "user", { delivery: "queued" }),
+  ];
+  const reads = vi.spyOn(client, "artifactRead");
+  const send = vi.spyOn(client, "missionMessage");
+  seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [queued, latest, ...ignored],
+    decisions: [fakeDecision(mission.id, { state: "answered", answer_message_id: answer.id })] });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  const toggle = ui.container.querySelector<HTMLButtonElement>(".team-speaker-slot .receipt-toggle")!;
+  const panel = () => ui.container.querySelector<HTMLElement>(".receipt-history")!;
+  try {
+    click(toggle);
+    expect(panel().querySelector(".receipt-nav")?.textContent).toContain("2/2");
+    click(panel().querySelector(".receipt-queued"));
+    expect(panel().textContent).toContain(t("missions.talk.waitingAssignment"));
+    expect(panel().querySelector(".receipt-review")).toBeNull();
+    await flushAsync();
+    expect(reads).not.toHaveBeenCalled();
+    click(panel().querySelector(".receipt-reveal"));
+    await flushAsync(15);
+    expect(panel().querySelector(".receipt-text")?.textContent).toBe("Check pagination");
+    const assigned = { ...queued, run_id: run.id };
+    const newer = fakeMessage(mission.id, "user", { ...target, created_at: "2026-09-13T03:00:00Z" });
+    act(() => seedStore({ messages: [assigned, newer] }));
+    expect(panel().textContent).toContain(t("missions.talk.waitingAcceptance"));
+    expect(panel().querySelector(".receipt-text")?.textContent).toBe("Check pagination");
+    expect(reads.mock.calls.map(([params]) => params.artifact_id)).toEqual([queued.body_ref.id]);
+    act(() => seedStore({ messages: [{ ...assigned, delivery: "rejected" }] }));
+    click(panel().querySelector(".receipt-review"));
+    await flushAsync(15);
+    expect(ui.container.querySelector(".team-original")?.textContent).toBe("Check pagination");
+    click(ui.container.querySelector(".team-review-toggle"));
+    expect(document.activeElement).toBe(toggle);
+    click(toggle);
+    pressKey(panel(), "Escape", { isComposing: true });
+    expect(panel()).not.toBeNull();
+    click(panel().querySelector(".receipt-nav button"));
+    expect(panel().querySelector(".receipt-text")).toBeNull();
+    expect(panel().querySelector(".receipt-reveal")).not.toBeNull();
+    click(panel().querySelector(".receipt-nav button"));
+    expect(panel().querySelector(".receipt-review")).not.toBeNull();
+    const replacement = fakeMessage(mission.id, "user", { ...target, supersedes_message_id: queued.id,
+      created_at: "2026-09-13T04:00:00Z" });
+    act(() => seedStore({ messages: [replacement] }));
+    expect(panel().textContent).toContain(t("missions.talk.replaced"));
+    expect(panel().querySelector(".receipt-review")).toBeNull();
+    expect(panel().querySelector(".receipt-reveal")).toBeNull();
+    click(panel().querySelector(".receipt-latest"));
+    expect(panel().querySelector(".receipt-reveal")).not.toBeNull();
+    pressKey(panel(), "Escape");
+    expect(panel()).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it("로봇별 현재 실행의 전달 결과를 열어도 다른 담당자의 초안과 받는 사람이 유지된다", async () => {
   const client = installMockClient({ resourceIntervalMs: 0 });
   const mission = fakeMission();
@@ -214,7 +451,7 @@ it("로봇별 현재 실행의 전달 결과를 열어도 다른 담당자의 �
     const receipt = first.parentElement!.querySelector(".team-speaker-receipt")!;
     expect(receipt.textContent).toContain(t("missions.delivery.delivered"));
     expect(receipt.textContent).toContain(t("missions.talk.queuedInstructions", { count: 1 }));
-    expect(review.textContent).toBe(t("missions.talk.reviewDelivery", { count: 1 }));
+    expect(review.textContent).toBe(t("missions.office.reviewHidden", { count: 1 }));
     expect(second.parentElement!.querySelector(".team-speaker-receipt")).toBeNull();
     await flushAsync();
     expect(reads).not.toHaveBeenCalled();
@@ -226,6 +463,15 @@ it("로봇별 현재 실행의 전달 결과를 열어도 다른 담당자의 �
     expect(ui.container.querySelector(".team-last-instruction")).toBeNull();
     const draft = ui.container.querySelector<HTMLTextAreaElement>(".team-talk textarea")!;
     setValue(draft, "Check mobile");
+    reads.mockClear();
+    click(first.parentElement!.querySelector(".receipt-toggle"));
+    click(first.parentElement!.querySelector(".receipt-queued"));
+    expect(first.parentElement!.querySelector(".receipt-nav")?.textContent).toContain("1/3");
+    click(first.parentElement!.querySelector(".receipt-latest"));
+    expect(first.parentElement!.querySelector(".receipt-nav")?.textContent).toContain("3/3");
+    expect(reads).not.toHaveBeenCalled();
+    expect(draft.value).toBe("Check mobile");
+    click(first.parentElement!.querySelector(".receipt-toggle"));
     click(review);
     await flushAsync(15);
     const select = ui.container.querySelector<HTMLSelectElement>(".team-delivery-review select")!;
@@ -297,7 +543,17 @@ it("collects only actionable delivery problems from older pages and keeps the or
     act(() => seedStore({ messages: [followUp] }));
     expect(editor()).toBeNull();
     expect(ui.container.querySelector(".team-delivery-review [role=status]")?.textContent).toContain(t("missions.delivery.queued"));
-    click(review());
+    const next = ui.container.querySelector(".team-delivery-review .review-next")!;
+    expect(next.textContent).toContain(t("missions.talk.reviewNext"));
+    click(next);
+    await flushAsync();
+    expect(ui.container.querySelector(".team-original")?.textContent).toBe("Review scope");
+    open();
+    pressKey(editor(), "Escape", { isComposing: true });
+    expect(editor().value).toBe("Review scope");
+    pressKey(editor(), "Escape");
+    expect(editor()).toBeNull();
+    expect(document.activeElement).toBe(review());
     expect(review()?.textContent).toBe(t("missions.talk.reviewDelivery", { count: 1 }));
     click(ui.container.querySelector(".team-talk header button"));
     const last = () => ui.container.querySelector(".team-last-instruction");
@@ -312,6 +568,95 @@ it("collects only actionable delivery problems from older pages and keeps the or
     expect(send).not.toHaveBeenCalled();
     await flushAsync();
   } finally { ui.unmount(); client.dispose(); }
+});
+
+it("연달아 다시 보낸 지시는 마지막 상태를 안내하고 직접 열기 전에는 다음 원문을 읽지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const target = { target_task_id: task.id, run_id: run.id };
+  const first = fakeMessage(mission.id, "user", { ...target, delivery: "unknown",
+    body_ref: await uploadMockText(client, "범위 확인") });
+  const second = fakeMessage(mission.id, "user", { ...target, delivery: "rejected", supersedes_message_id: first.id });
+  const last = fakeMessage(mission.id, "user", { ...target, delivery: "unknown", supersedes_message_id: second.id,
+    body_ref: await uploadMockText(client, "모바일 범위 확인") });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [first] });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const read = vi.spyOn(client, "artifactRead");
+  const send = vi.spyOn(client, "missionMessage");
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  try {
+    click(ui.container.querySelector(".team-speaker-review"));
+    await flushAsync(15);
+    act(() => seedStore({ messages: [last, second] }));
+    await flushAsync();
+    const review = ui.container.querySelector(".team-delivery-review")!;
+    expect(review.querySelector("[role=status]")?.textContent).toContain(t("missions.delivery.unknown"));
+    expect(review.querySelector(".team-original")).toBeNull();
+    expect(read.mock.calls.map(([p]) => p.artifact_id)).toEqual([first.body_ref.id]);
+    const next = review.querySelector(".review-next")!;
+    expect(next.textContent).toContain(t("missions.talk.reviewFollowUp"));
+    click(next);
+    await flushAsync(15);
+    expect(review.querySelector(".team-original")?.textContent).toBe("모바일 범위 확인");
+    expect(read.mock.calls.map(([p]) => p.artifact_id)).toEqual([first.body_ref.id, last.body_ref.id]);
+    act(() => seedStore({ messages: [{ ...last, delivery: "delivered" }] }));
+    expect(review.querySelector(".review-next")).toBeNull();
+    expect(review.querySelector("[role=status]")?.textContent).toContain(t("missions.delivery.delivered"));
+    pressKey(review, "Escape");
+    expect(document.activeElement).toBe(ui.container.querySelector(".team-talk header button"));
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("병렬 작업별 모델과 전달 시점을 표시하고 시도 번호가 어긋나면 초안을 유지한다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const first = fakeTask(mission.id, "running", { title: "API", ordinal: 0 });
+  const second = fakeTask(mission.id, "running", { title: "API", ordinal: 1 });
+  const live = { ...newBinding("codex"), effort: "high" };
+  live.capabilities.steer = { supported: true, reason_code: null };
+  const a = fakeRun(mission.id, first, "running", { binding_snapshot: live, observed_model: "current-api" });
+  const b = fakeRun(mission.id, second, "running", { binding_snapshot: newBinding("claude"), requested_model: "other-api" });
+  seedStore({ missions: [mission], tasks: [first, second], runs: [a, b] });
+  const previousSync = useMissionStore.getState().syncMission;
+  const sync = vi.fn(async () => { seedStore({ runs: [a] }); });
+  useMissionStore.setState({ syncMission: sync });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const activity = vi.spyOn(client, "missionActivity");
+  const send = vi.spyOn(client, "missionMessage");
+  const view = (offline = false) => <TeamConversation mission={mission} tasks={[first, second]} disconnected={offline} />;
+  const ui = renderUi(view());
+  const card = (id: string) => ui.container.querySelector(`[data-speaker-task="${id}"] .team-speaker`)!;
+  const button = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+  try {
+    expect(card(first.id).textContent).toContain(t("missions.talk.liveInput"));
+    expect(card(first.id).textContent).toContain("Codex · current-api · Effort high");
+    expect(card(second.id).textContent).toContain(t("missions.talk.queuedInput"));
+    expect(card(second.id).textContent).toContain("Claude Code · other-api");
+    expect(card(second.id).textContent).not.toContain("current-api");
+    ui.rerender(view(true));
+    expect(card(first.id).textContent).not.toContain(t("missions.talk.liveInput"));
+    ui.rerender(view());
+    click(card(first.id));
+    await flushAsync();
+    const field = ui.container.querySelector("textarea")!;
+    setValue(field, "확인할 내용");
+    expect(button().disabled).toBe(false);
+    act(() => seedStore({ runs: [{ ...a, attempt: a.attempt + 1 }] }));
+    expect(card(first.id).textContent).toContain(t("missions.office.runUnconfirmed"));
+    expect(card(first.id).textContent).not.toContain("current-api");
+    expect(button().disabled).toBe(true);
+    expect(field.value).toBe("확인할 내용");
+    click(ui.container.querySelector(".team-check-run button"));
+    expect(sync).toHaveBeenCalledWith(mission.id);
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe("확인할 내용");
+    expect(button().disabled).toBe(false);
+    expect(activity).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); useMissionStore.setState({ syncMission: previousSync }); client.dispose(); }
 });
 
 it("keeps the originating task separate from the receiving run and targets the selected speaker", async () => {
@@ -356,6 +701,10 @@ it("keeps the originating task separate from the receiving run and targets the s
     setValue(field(), "Review the schema");
     expect(send().disabled).toBe(false);
     click(ui.container.querySelector(".team-talk header button"));
+    click(ui.container.querySelector(".team-next-draft"));
+    expect(ui.container.querySelector(".team-note-return")?.textContent).toContain("Client");
+    expect(field().value).toBe("Review the schema");
+    click(ui.container.querySelector(".team-talk header button"));
     const retry = { ...sender, attempt_count: sender.attempt_count + 1 };
     const replacement = fakeRun(mission.id, retry, "running");
     act(() => seedStore({ tasks: [retry], runs: [replacement] }));
@@ -373,6 +722,170 @@ it("keeps the originating task separate from the receiving run and targets the s
     ui.rerender(<TeamConversation mission={mission} tasks={[{ ...sender, state: "succeeded" }, recipient]} disconnected={false} />);
     expect(ui.container.querySelector(".team-note button")).toBeNull();
     expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")?.disabled).toBe(true);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("다른 담당자를 보는 동안 실행이 바뀌어도 기존 초안은 직접 새 담당자를 고를 때까지 전송하지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const send = vi.spyOn(client, "missionMessage");
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { title: "API" });
+  const peer = fakeTask(mission.id, "running", { title: "API" });
+  const first = fakeRun(mission.id, task, "running", {
+    observed_model: "original-builder", binding_snapshot: { ...newBinding("claude"), effort: "low" },
+  });
+  seedStore({ missions: [mission], tasks: [task, peer], runs: [first, fakeRun(mission.id, peer, "running")] });
+  const board = (worker: typeof task) => <TeamConversation mission={mission} tasks={[worker, peer]} disconnected={false} />;
+  const ui = renderUi(board(task));
+  const field = () => ui.container.querySelector("textarea")!;
+  const button = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+  try {
+    click(ui.container.querySelector(".team-speaker"));
+    await flushAsync();
+    setValue(field(), "첫 실행의 요청");
+    const select = ui.container.querySelector("select")!;
+    setValue(select, peer.id);
+    await flushAsync();
+    setValue(field(), "두 번째 담당자에게");
+    const retry = { ...task, attempt_count: 2 };
+    const next = fakeRun(mission.id, retry, "running", {
+      observed_model: "codex-retry", binding_snapshot: { ...newBinding("codex"), effort: "high" },
+    });
+    act(() => seedStore({ tasks: [retry], runs: [{ ...first, state: "failed" }, next] }));
+    ui.rerender(board(retry));
+    click(ui.container.querySelector(".team-next-draft"));
+    expect(select.value).toBe(task.id);
+    expect(field().value).toBe("첫 실행의 요청");
+    expect(button().disabled).toBe(true);
+    const notice = ui.container.querySelector(".team-recipient-change")!;
+    expect(notice.textContent).toContain("Claude Code · original-builder · Effort low");
+    expect(notice.textContent).toContain("→ " + t("missions.composer.currentAgent"));
+    expect(notice.textContent).toContain("codex-retry");
+    expect(notice.textContent).toContain("Effort high");
+    expect(ui.container.querySelector("[data-testid=draft-recipient]")).toBeNull();
+    click(ui.container.querySelector(".team-speaker"));
+    const choose = ui.container.querySelector(".team-recipient-change button")!;
+    expect(document.activeElement).toBe(choose);
+    expect(button().disabled).toBe(true);
+    click(choose);
+    expect(document.activeElement).toBe(field());
+    expect(button().disabled).toBe(false);
+    expect(useMissionUiStore.getState().getUi(mission.id).teamChat?.replyRunId).toBe(next.id);
+    setValue(select, peer.id);
+    expect(field().value).toBe("두 번째 담당자에게");
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("끝난 대화에서 새로 작성한 지시는 다른 화면에서도 현재 담당자를 직접 선택해야 한다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running", { attempt_count: 2 });
+  const old = fakeRun(mission.id, task, "failed", { attempt: 1, observed_model: "previous-worker" });
+  const active = fakeRun(mission.id, task, "running", { observed_model: "new-worker" });
+  seedStore({ missions: [mission], tasks: [task], runs: [old, active] });
+  useMissionUiStore.getState().patchUi(mission.id, {
+    teamChat: { expanded: true, target: task.id, replyRunId: old.id, lastPeer: null },
+  });
+  const send = vi.spyOn(client, "missionMessage");
+  const ui = renderUi(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+  try {
+    await flushAsync();
+    setValue(ui.container.querySelector("textarea")!, "다시 확인할 지시");
+    expect(ui.container.querySelector(".team-recipient-change")).not.toBeNull();
+    ui.rerender(<MessageComposer mission={mission} task={task} recipient={task.title} placeholder="" />);
+    await flushAsync();
+    const field = ui.container.querySelector("textarea")!;
+    const submit = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+    expect(field.value).toBe("다시 확인할 지시");
+    expect(submit.disabled).toBe(true);
+    expect(ui.container.querySelector(".mission-draft-recipient")?.textContent).toMatch(/previous-worker.*→.*new-worker/);
+    const upload = vi.spyOn(client, "artifactBegin");
+    await act(async () => { await submitMessage(mission, task); });
+    expect(upload).not.toHaveBeenCalled();
+    click(ui.container.querySelector("[data-testid=draft-recipient]"));
+    expect(submit.disabled).toBe(false);
+    expect(document.activeElement).toBe(field);
+    ui.rerender(<TeamConversation mission={mission} tasks={[task]} disconnected={false} />);
+    await flushAsync();
+    setValue(ui.container.querySelector("textarea")!, "이전 대화에서 다시 수정");
+    ui.rerender(<MessageComposer mission={mission} task={task} recipient={task.title} placeholder="" />);
+    await flushAsync();
+    expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")?.disabled).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("이전 대화에서 꺼진 연결을 다음 실행으로 선택할 수 없고 다시 켜도 지시를 자동으로 보내지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const binding = { ...newBinding("codex"), model_id: "next-worker", effort: "high", enabled: false };
+  const task = fakeTask(mission.id, "ready", { binding_id: binding.id });
+  const old = fakeRun(mission.id, task, "failed", { observed_model: "old-worker" });
+  task.active_run_id = null;
+  seedStore({ missions: [mission], tasks: [task], runs: [old] });
+  useMissionUiStore.getState().patchUi(mission.id, {
+    teamChat: { expanded: true, target: task.id, replyRunId: old.id, lastPeer: null },
+  });
+  const view = (enabled: boolean) => <TeamConversation mission={mission} tasks={[task]} disconnected={false}
+    boardModels={new Map([[binding.id, { ...binding, enabled }]])} />;
+  const send = vi.spyOn(client, "missionMessage");
+  const ui = renderUi(view(false));
+  try {
+    await flushAsync();
+    const field = ui.container.querySelector("textarea")!;
+    setValue(field, "검토 부탁합니다");
+    const notice = ui.container.querySelector(".team-recipient-change")!;
+    const submit = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+    expect(notice.querySelector("[data-testid=disabled-connection]")?.textContent).toContain("next-worker · Effort high");
+    expect(notice.textContent).not.toContain(t("missions.messageRecovery.selectNext"));
+    expect(readdressDraft(mission, task, binding)).toBe(false);
+    expect(submit.disabled).toBe(true);
+    ui.rerender(view(true));
+    expect(notice.textContent).toMatch(/old-worker.*→.*next-worker/);
+    expect(submit.disabled).toBe(true);
+    click(notice.querySelector("button"));
+    expect(submit.disabled).toBe(false);
+    expect(field.value).toBe("검토 부탁합니다");
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("실행 종료 후 남은 질문에 답하거나 다음 실행을 직접 선택할 수 있고, 연결이 끊기면 전송을 막는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const send = vi.spyOn(client, "missionMessage");
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const waiting = { ...task, state: "awaiting_input" as const, active_run_id: null };
+  const question = fakeDecision(mission.id, { requesting_run_id: run.id, affected_task_ids: [task.id] });
+  const openDecision = vi.fn();
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const board = (returned: boolean, disconnected = false) => <TeamConversation mission={mission}
+    tasks={[returned ? waiting : task]} decisions={returned ? [question] : []} openDecision={openDecision} disconnected={disconnected} />;
+  const ui = renderUi(board(false));
+  try {
+    click(ui.container.querySelector(".team-speaker"));
+    await flushAsync();
+    const field = ui.container.querySelector("textarea")!;
+    setValue(field, "다음 실행의 추가 지시");
+    const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+    act(() => seedStore({ tasks: [waiting], runs: [{ ...run, state: "succeeded" }], decisions: [question] }));
+    ui.rerender(board(true, true));
+    expect(button.disabled).toBe(true);
+    expect(ui.container.querySelector(".team-recipient-change .chat-request-first")).toBeNull();
+    expect(ui.container.querySelector<HTMLButtonElement>(".team-recipient-change button")?.disabled).toBe(true);
+    ui.rerender(board(true));
+    click(ui.container.querySelector(".team-recipient-change .chat-request-first"));
+    expect(openDecision).toHaveBeenCalledWith(question.id);
+    expect(button.disabled).toBe(true);
+    const next = ui.container.querySelector(".team-recipient-change button:last-child");
+    expect(next?.textContent).toBe(t("missions.messageRecovery.selectNext"));
+    click(next);
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe("다음 실행의 추가 지시");
+    expect(button.disabled).toBe(false);
+    expect(send).not.toHaveBeenCalled();
   } finally { ui.unmount(); client.dispose(); }
 });
 
@@ -678,6 +1191,8 @@ it("같은 질문을 한 두 로봇 중 인증 실패 기록이 있는 담당자
   const next = newBinding("codex");
   const tasks = ["API", "UI"].map(title =>
     fakeTask(mission.id, "awaiting_input", { title, binding_id: next.id, attempt_count: 2 }));
+  // 답변을 받을 모델이 확인돼야 이전 CLI와 비교한다.
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [next] });
   const failed = fakeRun(mission.id, tasks[0], "failed", {
     binding_snapshot: newBinding("claude"), failure_code: "AUTH_REQUIRED", attempt: 1,
   });
@@ -702,13 +1217,40 @@ it("같은 질문을 한 두 로봇 중 인증 실패 기록이 있는 담당자
   } finally { ui.unmount(); client.dispose(); }
 });
 
+it("연결을 끄거나 다시 켜도 같은 질문을 열 수 있고 기본 Effort가 보인다", () => {
+  const mission = fakeMission();
+  const saved = { ...newBinding("codex"), model_id: "api" };
+  const task = fakeTask(mission.id, "awaiting_input", { binding_id: saved.id });
+  const run = fakeRun(mission.id, task, "succeeded", { binding_snapshot: saved });
+  task.active_run_id = null;
+  const question = fakeDecision(mission.id, { affected_task_ids: [task.id], requesting_run_id: run.id });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [question] });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const openDecision = vi.fn();
+  const view = (enabled: boolean) => <TeamConversation mission={mission} tasks={[task]} disconnected={false}
+    boardModels={new Map([[saved.id, { ...saved, enabled }]])} decisions={[question]} openDecision={openDecision} />;
+  const ui = renderUi(view(false));
+  try {
+    const stamp = () => ui.container.querySelector(".team-request-stamp")!;
+    expect(stamp().querySelector(".reply-connection-off")?.textContent).toContain("Codex · api");
+    click(ui.container.querySelector(".team-speaker"));
+    expect(openDecision).toHaveBeenCalledWith(question.id);
+    ui.rerender(view(true));
+    expect(stamp().querySelector(".reply-connection-off")).toBeNull();
+    expect(stamp().textContent).toContain("api · Effort " + t("missions.settings.effortDefault"));
+    expect(openDecision).toHaveBeenCalledTimes(1);
+  } finally { ui.unmount(); }
+});
+
 it("shows the CLI that asked the question even after the next assignment changes", async () => {
   const client = installMockClient({ resourceIntervalMs: 0 });
   const mission = fakeMission();
   const next = { ...newBinding("codex"), model_id: "next-codex" };
   client.bindingList = vi.fn(async () => ({ bindings: [next] }));
   const task = fakeTask(mission.id, "awaiting_input", { binding_id: next.id });
-  const run = fakeRun(mission.id, task, "succeeded", { binding_snapshot: newBinding("claude") });
+  const run = fakeRun(mission.id, task, "succeeded", {
+    binding_snapshot: { ...newBinding("claude"), effort: "low" }, observed_model: "previous-claude",
+  });
   task.active_run_id = null;
   const question = fakeDecision(mission.id, { affected_task_ids: [task.id], requesting_run_id: run.id });
   question.question_ref.bytes = "65537";
@@ -719,12 +1261,156 @@ it("shows the CLI that asked the question even after the next assignment changes
     decisions={[question]} openDecision={openDecision} />);
   try {
     await flushAsync();
-    expect(ui.container.querySelector(".team-request-stamp")?.textContent).toMatch(/Claude.*Codex.*next-codex/);
+    expect(ui.container.querySelector(".team-request-stamp")?.textContent)
+      .toMatch(/Claude Code · previous-claude · Effort low.*Codex.*next-codex/);
     expect(client.bindingList).toHaveBeenCalledTimes(1);
     expect(ui.container.querySelector("time")?.dateTime).toBe(question.created_at);
     expect(read).not.toHaveBeenCalled();
     click(ui.container.querySelector(".team-speaker"));
     expect(openDecision).toHaveBeenCalledWith(question.id);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("접은 에이전트의 로그 조회를 멈추고 같은 실행을 펼치면 읽던 위치에서 이어 간다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  mission.policy.max_parallel_runs = 5;
+  const tasks = Array.from({ length: 5 }, (_, ordinal) => fakeTask(mission.id, "running", { ordinal }));
+  const runs = tasks.map(task => fakeRun(mission.id, task, "running"));
+  seedStore({ missions: [mission], tasks, runs });
+  const body = await uploadMockText(client, "progress\n");
+  const activity = vi.spyOn(client, "missionActivity").mockImplementation(async ({ after_offset }) => ({
+    body_ref: after_offset === "0" ? body : null, next_offset: body.bytes, complete: false,
+  }));
+  vi.useFakeTimers();
+  const ui = renderUi(<TeamConversation mission={mission} tasks={tasks} disconnected={false} />);
+  const tick = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+  const offsets = () => activity.mock.calls.filter(([request]) => request.run_id === runs[4].id)
+    .map(([request]) => request.after_offset);
+  try {
+    await tick();
+    const toggle = ui.container.querySelector<HTMLButtonElement>(".team-roster-toggle")!;
+    expect(offsets()).toEqual([]);
+    click(toggle);
+    await tick();
+    expect(offsets()).toEqual(["0"]);
+    click(toggle);
+    await tick(1500);
+    expect(offsets()).toEqual(["0"]);
+    click(toggle);
+    await tick();
+    expect(offsets()).toEqual(["0", body.bytes]);
+    expect(ui.container.querySelector(`[data-speaker-task="${tasks[4].id}"] .mission-fleet-output`)?.textContent).toContain("progress");
+    act(() => useMissionUiStore.setState({ showFleetOutput: false }));
+    expect(ui.container.querySelector(".team-bubble")).toBeNull();
+    act(() => useMissionUiStore.setState({ showFleetOutput: true }));
+    await tick();
+    expect(offsets()).toEqual(["0", body.bytes, "0"]);
+  } finally { ui.unmount(); vi.useRealTimers(); client.dispose(); }
+});
+
+it("팀 대화를 접어도 요청, 전송 문제, 새 메모가 있는 담당자를 표시하고 같은 결정은 한 번만 센다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  mission.policy.max_parallel_runs = 8;
+  const tasks = Array.from({ length: 8 }, (_, ordinal) =>
+    fakeTask(mission.id, ordinal === 3 || ordinal === 4 ? "awaiting_input" : "running", { ordinal }));
+  const runs = tasks.map(task => fakeRun(mission.id, task, task.state === "awaiting_input" ? "awaiting_input" : "running"));
+  const shared = fakeDecision(mission.id, { affected_task_ids: [tasks[3].id, tasks[4].id] });
+  const approval = fakeDecision(mission.id, { kind: "approval", blocking: true,
+    affected_task_ids: [tasks[5].id], requesting_run_id: runs[5].id });
+  const stale = fakeDecision(mission.id, { kind: "approval", affected_task_ids: [tasks[2].id], requesting_run_id: "previous" });
+  const issue = fakeMessage(mission.id, "user", { target_task_id: tasks[6].id, run_id: runs[6].id, delivery: "unknown" });
+  const sent = fakeMessage(mission.id, "user", { target_task_id: tasks[2].id, run_id: runs[2].id });
+  const decisions = [shared, approval, stale];
+  seedStore({ missions: [mission], tasks, runs, decisions, messages: [issue, sent] });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const open = vi.fn();
+  const read = vi.spyOn(client, "artifactRead");
+  const send = vi.spyOn(client, "missionMessage");
+  const ui = renderUi(<TeamConversation mission={mission} tasks={tasks} disconnected={false} decisions={decisions} openDecision={open} />);
+  const cards = () => [...ui.container.querySelectorAll<HTMLElement>("[data-speaker-task]")];
+  try {
+    expect(cards().map(card => card.dataset.speakerTask)).toEqual([5, 3, 4, 6].map(i => tasks[i].id));
+    expect(ui.container.querySelector(".team-request-count")?.textContent).toBe(t("missions.talk.requestCount", { count: 2 }));
+    const shortcut = ui.container.querySelector<HTMLButtonElement>(".team-next-request")!;
+    expect(shortcut.textContent).toContain(t("missions.talk.reviewApproval"));
+    click(shortcut);
+    expect(open).toHaveBeenCalledWith(approval.id);
+    open.mockClear();
+    expect(cards()[3].querySelector(".team-speaker-review")).not.toBeNull();
+    click(cards()[0].querySelector(".team-speaker"));
+    expect(open).toHaveBeenCalledWith(approval.id);
+    const note = fakeMessage(mission.id, "agent", { target_task_id: tasks[7].id, run_id: runs[7].id });
+    act(() => seedStore({ messages: [note] }));
+    expect(cards()).toHaveLength(5);
+    expect(cards()[4].querySelector(".team-inbox")?.getAttribute("data-fresh")).toBe("true");
+    const toggle = ui.container.querySelector<HTMLButtonElement>(".team-roster-toggle")!;
+    expect(toggle.textContent).toBe(t("missions.talk.moreSpeakers", { count: 3 }));
+    click(toggle);
+    expect(cards()).toHaveLength(8);
+    const history = () => ui.container.querySelector(`[data-speaker-task="${tasks[2].id}"] .receipt-history`);
+    click(ui.container.querySelector(`[data-speaker-task="${tasks[2].id}"] .receipt-toggle`));
+    click(toggle);
+    expect(cards()).toHaveLength(6);
+    expect(history()?.querySelector(".receipt-reveal")).not.toBeNull();
+    pressKey(history()!, "Escape");
+    expect(cards()).toHaveLength(5);
+    ui.rerender(<TeamConversation mission={mission} tasks={tasks} disconnected decisions={[shared]} openDecision={open} />);
+    expect(ui.container.querySelector<HTMLButtonElement>(".team-next-request")?.disabled).toBe(true);
+    ui.rerender(<TeamConversation mission={mission} tasks={tasks} disconnected={false} decisions={[shared]} openDecision={open} />);
+    expect(ui.container.querySelector(".team-request-count")?.textContent).toBe(t("missions.talk.requestCount", { count: 1 }));
+    click(ui.container.querySelector(".team-next-request"));
+    expect(open).toHaveBeenLastCalledWith(shared.id);
+    expect(ui.container.querySelector("textarea")).toBeNull();
+    await flushAsync();
+    expect(read).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("다른 에이전트를 펼쳐 작성한 초안을 접은 목록에서도 원래 받는 사람에게 이어 쓴다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  mission.policy.max_parallel_runs = 6;
+  const tasks = Array.from({ length: 6 }, (_, ordinal) => fakeTask(mission.id, "running", { ordinal, title: "API" }));
+  const runs = tasks.map(task => fakeRun(mission.id, task, "running"));
+  seedStore({ missions: [mission], tasks, runs });
+  useMissionUiStore.setState({ showFleetOutput: false });
+  const open = vi.fn();
+  const send = vi.spyOn(client, "missionMessage");
+  const view = (decisions: ReturnType<typeof fakeDecision>[] = []) =>
+    <TeamConversation mission={mission} tasks={tasks} disconnected={false} decisions={decisions} openDecision={open} />;
+  const ui = renderUi(view());
+  const card = (i: number) => ui.container.querySelector(`[data-speaker-task="${tasks[i].id}"]`);
+  const field = () => ui.container.querySelector<HTMLTextAreaElement>("textarea")!;
+  try {
+    const toggle = ui.container.querySelector<HTMLButtonElement>(".team-roster-toggle")!;
+    expect(card(5)).toBeNull();
+    click(toggle);
+    click(card(5)!.querySelector(".team-speaker"));
+    await flushAsync();
+    setValue(field(), "API 초안");
+    click(toggle);
+    expect(card(5)!.querySelector(".team-speaker")?.getAttribute("aria-pressed")).toBe("true");
+    click(card(0)!.querySelector(".team-speaker"));
+    await flushAsync();
+    setValue(field(), "별도 지시");
+    expect(card(5)!.textContent).toContain(t("missions.talk.resumeDraft"));
+    expect(card(5)!.textContent).not.toContain("API 초안");
+    const question = fakeDecision(mission.id, { requesting_run_id: runs[5].id, affected_task_ids: [tasks[5].id] });
+    ui.rerender(view([question]));
+    click(card(5)!.querySelector(".team-speaker"));
+    expect(open).toHaveBeenCalledWith(question.id);
+    expect(field().value).toBe("별도 지시");
+    const resume = card(5)!.querySelector(".link")!;
+    expect(resume.textContent).toBe(t("missions.talk.resumeDraft"));
+    click(resume);
+    await flushAsync();
+    expect(field().value).toBe("API 초안");
+    expect(ui.container.querySelector<HTMLSelectElement>("select")?.value).toBe(tasks[5].id);
+    expect(document.activeElement).toBe(field());
+    expect(send).not.toHaveBeenCalled();
   } finally { ui.unmount(); client.dispose(); }
 });
 
@@ -869,18 +1555,31 @@ it.each(["before", "after"])("keeps a task draft available for copying when it f
     expect(option(task.id).textContent).toContain(t("missions.talk.readOnlyDraft"));
     expect(option(task.id).textContent).toContain("#" + (task.ordinal + 1));
     expect(option(other.id).textContent).not.toContain(t("missions.talk.draft"));
-    expect(toggle.textContent).toContain(t("missions.talk.draftCount", { count: 2 }));
-    setValue(select, task.id);
+    const shortcut = () => ui.container.querySelector<HTMLButtonElement>(".team-next-draft")!;
+    expect(shortcut().textContent).toContain(t("missions.talk.draftCount", { count: 2 }));
+    expect(shortcut().textContent).toContain(t("missions.talk.readOnly"));
+    expect(shortcut().textContent).toContain("#" + (task.ordinal + 1));
+    expect(shortcut().textContent).not.toContain("Check the API response");
+    click(shortcut());
+    expect(select.value).toBe(task.id);
     const input = textarea();
+    expect(document.activeElement).toBe(input);
     expect(input.readOnly).toBe(true);
     expect(input.disabled).toBe(false);
     input.select();
     expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe("Check the API response");
     expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")?.disabled).toBe(true);
-    setValue(select, "");
+    click(shortcut());
+    expect(select.value).toBe("");
     expect(textarea().value).toBe("Lead draft");
     setValue(textarea(), "");
-    expect(toggle.textContent).toContain(t("missions.talk.draftCount", { count: 1 }));
+    expect(shortcut().textContent).toContain(t("missions.talk.draftCount", { count: 1 }));
+    click(toggle);
+    expect(ui.container.querySelector("textarea")).toBeNull();
+    click(shortcut());
+    expect(textarea().value).toBe("Check the API response");
+    expect(textarea().readOnly).toBe(true);
+    expect(ui.container.querySelector(".team-next-draft")).toBeNull();
     expect(send).not.toHaveBeenCalled();
   } finally { ui.unmount(); client.dispose(); }
 });

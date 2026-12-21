@@ -1,11 +1,12 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
-import { roleLabel, runStateLabel, runtimeNames } from "./labels";
+import { roleLabel, runModelText, runStateLabel, runtimeNames } from "./labels";
+import { officeAssignment } from "./officeAssignment";
 import { runHoldsExecutionSlot, runUserAttested } from "./runReconciliation";
-import { selectMissionRuns, selectPrimaryRun } from "./selectors";
+import { LIVE_RUN_STATES, runReportLabelKey, selectMissionRuns, selectPrimaryRun } from "./selectors";
 import { useMissionStore, type MissionStoreState } from "./store";
 
 // A PID can be reused. Only display evidence attached to this exact attempt.
@@ -28,17 +29,27 @@ export function ProcessStatus({ run, disconnected }: { run: Run; disconnected: b
   </span>;
 }
 
-export function CliProcesses({ missionId, tasks, active, disconnected, manage, open }: {
+export function CliProcesses({ missionId, tasks, active, disconnected, manage, open, openRecord, returnRunId }: {
   missionId: string;
   tasks: ReadonlyMap<string, Task>;
   active: boolean;
   disconnected: boolean;
   manage: (taskId: string, trigger: HTMLButtonElement) => void;
   open: (taskId: string, instruct: boolean) => void;
+  openRecord: (run: Run) => void;
+  returnRunId?: string;
 }) {
   const { t } = useI18n();
   const id = useId();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(!!returnRunId);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const returnLink = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!returnRunId) return;
+    if (!expanded) setExpanded(true);
+    else (returnLink.current ?? toggle.current)?.focus();
+  }, [returnRunId, expanded]);
+  const decisions = useMissionStore(s => expanded ? s.decisions : null);
   const runs = useMissionStore(s => selectMissionRuns(s, missionId));
   const execs = useMissionStore(s => s.execs);
   const rows = useMemo(() => {
@@ -54,7 +65,7 @@ export function CliProcesses({ missionId, tasks, active, disconnected, manage, o
     const ids = new Set<string>();
     if (!expanded) return ids;
     for (const task of tasks.values()) {
-      const selected = selectPrimaryRun(s, task);
+      const selected = officeAssignment(task, selectPrimaryRun(s, task)).run;
       if (selected) ids.add(selected.id);
     }
     return ids;
@@ -64,7 +75,7 @@ export function CliProcesses({ missionId, tasks, active, disconnected, manage, o
   const stopping = rows.filter(row => row.exec?.state === "stopping").length;
   const unknown = rows.filter(row => row.exec?.state === "unknown").length;
   return <section className="mission-processes">
-    <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
+    <button type="button" ref={toggle} aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
       {t("missions.process.title")} · {disconnected ? t("missions.disconnected")
         : t("missions.process.summary", { spawned, stopping, total: rows.length })}
       {!disconnected && unknown > 0 && ` · ${t("missions.process.unknown")} ${unknown}`}
@@ -75,19 +86,26 @@ export function CliProcesses({ missionId, tasks, active, disconnected, manage, o
         const cli = runtimeNames[binding.runtime];
         const title = task?.title || run.task_id;
         const attempt = t("missions.team.attempt", { n: run.attempt });
+        const report = task && decisions && runReportLabelKey(decisions, task, run);
         return <li key={run.id} data-process-run={run.id}>
           <div>
-            <strong>{title}</strong> · {cli} · {run.observed_model ?? run.requested_model ?? binding.model_id}
-            <div>{task && `${roleLabel(t, task.role)} · `}{attempt} · {runStateLabel(t, run.state)}</div>
+            <strong>{title}</strong> · {runModelText(run)}
+            <div>{task && `${roleLabel(t, task.role)} · `}{attempt} · {report ? t(report) : runStateLabel(t, run.state)}</div>
             <ProcessStatus run={run} disconnected={disconnected} />
             <div className="muted">{binding.program}</div>
           </div>
-          {current && task && <div className="orchestration-controls">
-            {active && task.state !== "succeeded" && task.state !== "superseded" &&
+          {task && task.mission_id === missionId && <div className="orchestration-controls">
+            {current && active && task.state !== "succeeded" && task.state !== "superseded" &&
               <button type="button" disabled={disconnected}
                 aria-label={[t("missions.board.manage"), title, cli, attempt].join(" · ")}
                 onClick={event => manage(task.id, event.currentTarget)}>{t("missions.board.manage")}</button>}
-            <button type="button" onClick={() => open(task.id, false)}
+            <button type="button" ref={returnRunId === run.id ? returnLink : undefined} onClick={() => {
+              const state = useMissionStore.getState();
+              const latest = state.tasks[task.id], selected = state.runs[run.id];
+              if (latest?.mission_id !== missionId || selected?.mission_id !== missionId || selected.task_id !== task.id) return;
+              if (latest.active_run_id === run.id && LIVE_RUN_STATES.includes(selected.state)) open(task.id, false);
+              else openRecord(selected);
+            }}
               aria-label={[t("missions.detail.tab.activity"), title, cli, attempt].join(" · ")}>
               {t("missions.detail.tab.activity")}
             </button>

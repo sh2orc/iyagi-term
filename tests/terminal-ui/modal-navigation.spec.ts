@@ -233,6 +233,29 @@ test("Tab and Shift+Tab stay inside a simple notice until Escape dismisses it", 
   await expect(dialog).toHaveCount(0);
 });
 
+// 복사 실패 안내처럼 직접 복사할 글이 함께 뜨는 알림. macOS WebKit의 기본 Tab은 단추를 건너뛰어
+// 글 칸에서 Tab을 누르면 확인 단추 대신 대화상자 밖으로 나갔다.
+test("직접 복사할 글이 있는 알림에서 Tab과 Shift+Tab은 글 칸과 확인 단추를 오간다", async ({ page }) => {
+  await prepare(page);
+  await page.evaluate(async () => {
+    const { useWorkbenchStore }: typeof import("../../src/store/workbenchStore") = await import("/src/store/workbenchStore.ts");
+    useWorkbenchStore.getState().openModal({ kind: "notice", message: "Copy failed", detail: "copy me" });
+  });
+
+  const dialog = page.getByRole("dialog");
+  const detail = dialog.getByRole("textbox", { name: "Copy failed" });
+  const confirm = dialog.getByRole("button", { name: "확인" });
+  await expect(detail).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(detail).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(detail).toBeFocused();
+});
+
 test("물음표 도움말은 숨은 컨트롤을 건너뛰고 닫을 때 호출한 버튼으로 돌아온다", async ({ page }) => {
   await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();

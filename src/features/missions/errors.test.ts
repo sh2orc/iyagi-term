@@ -82,6 +82,37 @@ describe("missionError 매핑", () => {
     expect(seen.size).toBeGreaterThan(30);
   });
 
+  it.each(["ko", "en"] as const)("작업 공간 충돌은 해당 미션의 실제 경로를 안내하고 즉시 재시도를 제안하지 않는다 (%s)", language => {
+    useI18nStore.setState({ language });
+    const cause = new RpcClientError("INVALID_STATE", "collision", false, {
+      reason_code: "workspace_directory_collision",
+    });
+    const fallback = missionError(t, cause);
+    expect(fallback.message).toBe(t("missions.error.reason.workspaceDirectoryCollision"));
+    expect(fallback.message).not.toContain("{missionId}");
+    const linkAdvice = language === "ko" ? "링크 자체만" : "only the link itself";
+    expect(fallback.message).toContain(linkAdvice);
+    expect(t("missions.detail.retryOnPickAfterMove")).toContain(linkAdvice);
+    for (const id of ["mission-a", "mission-b"]) {
+      const error = missionError(t, cause, id);
+      expect(error.message).toContain(`missions/${id}/workspaces`);
+      expect(error.message).toContain(linkAdvice);
+      expect(error.message).toContain(language === "ko" ? "같은 모델" : "same model");
+      expect(error.action).toBeNull();
+    }
+  });
+
+  it.each(["ko", "en"] as const)("Git 공용 경로 충돌을 미션 작업 공간 충돌과 구분한다 (%s)", language => {
+    useI18nStore.setState({ language });
+    const error = missionError(t, new RpcClientError("INVALID_STATE", "collision", false, {
+      reason_code: "git_worktrees_directory_collision",
+    }), "mission-a");
+    expect(error.message).toContain("git rev-parse --git-common-dir");
+    expect(error.message).toContain("worktrees");
+    expect(error.message).not.toContain("missions/mission-a/workspaces");
+    expect(error.action).toBeNull();
+  });
+
   it("추정 이름 별칭은 실제 slug와 같은 문장·행동으로 읽는다", () => {
     for (const [alias, actual] of ALIASES) {
       const fromAlias = missionError(t, new RpcClientError("INVALID_STATE", "x", false, { reason_code: alias }));
@@ -233,9 +264,48 @@ it("시도 한도 거절과 다른 정책 거절을 구별하고 이전 데몬�
   const legacy = new RpcClientError("POLICY_DENIED", "attempt budget exhausted; adjust the policy before retrying");
   for (const cause of [reason, legacy]) {
     expect(missionError(t, cause)).toMatchObject({
-      message: t("missions.attempts.denied"), action: "resync", reasonCode: "attempt_limit",
+      message: t("missions.attempts.denied"), action: "open_daemon_settings", reasonCode: "attempt_limit",
     });
   }
   expect(missionError(t, new RpcClientError("POLICY_DENIED", "other policy")).message)
     .toBe(t("missions.error.code.policyDenied"));
+});
+
+it("팀과 시작 전 작업의 일괄 변경을 모르는 데몬에서는 저장되지 않았음을 알린다", () => {
+  const message = "params mismatch: unknown field `unstarted_assignments`, expected one of `policy`, `role_bindings`";
+  expect(missionError(t, new RpcClientError("INVALID_ARGUMENT", message))).toMatchObject({
+    message: t("missions.team.legacyMoves"), action: "open_daemon_settings",
+  });
+});
+
+it("연결 버전 필드를 모르는 데몬만 일반 설정으로 안내한다", () => {
+  const message = "params mismatch: unknown field `expected_binding_revision`, expected one of `task_id`, `binding_id`";
+  expect(missionError(t, new RpcClientError("INVALID_ARGUMENT", message))).toMatchObject({
+    message: t("missions.error.legacyBindingRevision"), action: "open_daemon_settings", detail: "INVALID_ARGUMENT: " + message,
+  });
+  for (const other of [
+    "params mismatch: unknown field `binding_id`, expected `expected_binding_revision`",
+    "params mismatch: invalid type for `expected_binding_revision`",
+  ]) {
+    expect(missionError(t, new RpcClientError("INVALID_ARGUMENT", other))).toMatchObject({
+      message: t("missions.error.code.invalidArgument"), action: null,
+    });
+  }
+});
+
+it("이전 데몬의 실행 제한만 일반 설정으로 안내하고 모델 세션·비용 한도와 구별한다", () => {
+  for (const message of [
+    "mission execution budget is exhausted; adjust the policy before retrying",
+    "task execution deadline exhausted",
+  ]) {
+    const error = missionError(t, new RpcClientError("BUDGET_EXCEEDED", message));
+    expect(withSupportedActions(error, [])).toMatchObject({
+      message: t("missions.error.legacyExecutionLimit"), action: "open_daemon_settings", detail: `BUDGET_EXCEEDED: ${message}`,
+    });
+  }
+  for (const message of ["sessionBudgetExceeded", "error_max_budget_usd", ""]) {
+    expect(missionError(t, new RpcClientError("BUDGET_EXCEEDED", message))).toMatchObject({
+      message: t("missions.error.code.budgetExceeded"), action: null,
+    });
+  }
 });

@@ -17,15 +17,24 @@ fn parts(text: &str) -> Vec<&str> {
     }
 }
 
+/// 검토 본문의 전송 크기. 프레임 상한은 JSON으로 인코딩한 바이트 기준이라 `"`·`\`·`\n`은
+/// 2바이트가 된다 — 원문 바이트 수로만 재면 상한 안인 글도 한 프레임을 넘을 수 있다.
+fn wire_bytes(text: &str) -> usize {
+    super::json_len(text)
+}
+
+/// 길이 상한은 두지 않는다 — AI 원안도, 사람이 고친 줄도 그대로 통과한다(전부 입력).
+/// 다만 검토 본문은 목록·검토 응답 한 프레임에 실려야 하므로, 그 전송 상한을 넘는 글만
+/// 길이 오류로 알린다(검토 없이 바로 치는 자동 입력 경로에는 상한이 없다).
 fn check(text: &str, edit: bool, avoid: &[String]) -> Option<Issue> {
-    if text.len() > limits::TEXT_MAX_BYTES {
+    if wire_bytes(text) > limits::REVIEW_TEXT_MAX_BYTES {
         Some(Issue::Length)
     } else if text.chars().any(|c| {
         c.is_control() && (edit || c != '\n')
             || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }) {
         Some(Issue::Format)
-    } else if edit && text.trim().is_empty() {
+    } else if edit && !super::writer::has_visible_text(text) {
         Some(Issue::Empty)
     } else if safety::risk(text) == AutomationFieldRisk::Sensitive {
         Some(Issue::Sensitive)
@@ -58,8 +67,14 @@ fn calibrate(events: &VecDeque<AutomationChangedPayload>, job: &FireJob, rows: &
                 let Some((approved, fields)) = verdicts.remove(id) else {
                     continue;
                 };
-                let Some(text) = event.text.as_deref() else {
+                let Some(stored) = event.text.as_deref() else {
                     continue;
+                };
+                // 긴 제안은 이벤트에 잘린 채로 남는다 — 같은 원문이면 잘리기 전 줄로 맞춘다.
+                let text = if history::same_text(stored, &job.text) {
+                    job.text.as_str()
+                } else {
+                    stored
                 };
                 for (i, value) in parts(text).into_iter().enumerate() {
                     if lines.get(i) != Some(&value) {
@@ -104,7 +119,7 @@ fn validate(
             retained.push(value);
         }
         rows.push(Row {
-            bytes: value.len() as u32,
+            bytes: wire_bytes(value) as u32,
             issue: check(value, decision == Decision::Edited, avoid),
             accepted: 0,
             misses: 0,
@@ -117,13 +132,16 @@ fn validate(
         .iter()
         .find_map(|r| r.issue)
         .or_else(|| check(&text, false, avoid))
-        .or_else(|| text.trim().is_empty().then_some(Issue::Empty))
+        // 보이지 않는 글자만 남은 본문도 빈 것으로 본다 — Accept 경로도 데몬이 먼저 빈
+        // 편집으로 본다.
+        .or_else(|| (!super::writer::has_visible_text(&text)).then_some(Issue::Empty))
         .or_else(|| (submit && !allowed).then_some(Issue::Submit));
     Ok((
         Report {
             rows,
-            bytes: text.len() as u32,
-            limit: limits::TEXT_MAX_BYTES as u32,
+            bytes: wire_bytes(&text) as u32,
+            // 검토 본문의 전송 상한 — 화면은 이보다 큰 글만 길이 오류로 거절한다.
+            limit: limits::REVIEW_TEXT_MAX_BYTES as u32,
             text: issue.is_none().then_some(text),
             submit,
             issue,
@@ -151,8 +169,8 @@ fn prepare(
     } else {
         vec![]
     };
-    // Only offer reversible changes. In particular, a legacy draft with
-    // non-printing direction controls cannot be restored through this API.
+    // 되돌리기는 원문을 그대로 복원할 수 있을 때만 성공한다 — 방향·서식 제어 문자가 든 옛
+    // 초안은 이 API로 복원할 수 없어 되돌리기가 형식 오류로 끝난다.
     let (mut report, decisions) = validate(
         &source.text,
         if undo { &choices } else { &req.choices },
@@ -160,12 +178,9 @@ fn prepare(
         source.submit,
         source.writer.as_ref().map_or(&[], |w| w.avoid.as_slice()),
     )?;
-    if !undo && report.issue.is_none() {
-        if let Some(issue) = check(&source.text, false, &[]) {
-            report.issue = Some(issue);
-            report.text = None;
-        }
-    }
+    // 적용할 때는 원문을 다시 검사하지 않는다. 전송될 본문은 이미 `validate`가 줄별·합친
+    // 글 모두로 검사했고, 원문을 한 번 더 보면 사람이 고쳐 넣은 글이 원문의 문제(방향
+    // 제어 문자·줄에 걸쳐 나뉜 비밀 값) 때문에 영영 적용되지 못한다.
     calibrate(events, source, &mut report.rows);
     let Some(text) = report.text.as_ref() else {
         return Ok((report, None));
@@ -417,10 +432,13 @@ mod tests {
             assert_eq!(report.rows[0].issue, Some(issue));
             assert!(report.text.is_none());
         }
+        // 길이 상한은 없다 — 긴 줄도 그대로 통과한다.
         let long = "가".repeat(1333);
         let check = |c: &[Choice]| validate("one\ntwo", c, true, true, &[]).unwrap().0;
-        assert_eq!(check(&[edit(&long), edit("x")]).issue, Some(Issue::Length));
-        assert_eq!(check(&[edit(&long), Choice::Reject {}]).bytes, 3999);
+        assert_eq!(check(&[edit(&long), edit("x")]).issue, None);
+        // bytes는 전송 크기(JSON 인코딩)다 — 줄바꿈 하나가 2바이트가 되고 따옴표가 붙는다.
+        assert_eq!(check(&[edit(&long), edit("x")]).bytes, 4_004);
+        assert_eq!(check(&[edit(&long), Choice::Reject {}]).bytes, 4_001);
         assert_eq!(
             check(&[Choice::Reject {}, Choice::Reject {}]).issue,
             Some(Issue::Empty)
@@ -466,5 +484,98 @@ mod tests {
         .0;
         assert_eq!(result.issue, Some(Issue::Sensitive));
         assert!(result.text.is_none());
+    }
+
+    #[test]
+    fn a_long_proposal_still_calibrates_from_its_clipped_event_text() {
+        let long = "가".repeat(2_000); // 6,000 bytes — 이벤트에는 잘려 남는다
+        let job = FireJob {
+            config_version: None,
+            correlation_id: uuid::Uuid::new_v4(),
+            started: std::time::Instant::now(),
+            audit: Some(AutomationAudit {
+                fields: None,
+                safety: None,
+                proposal_id: "proposal".into(),
+                submit: false,
+                trigger: "manual".into(),
+                feedback: None,
+                duplicate: None,
+            }),
+            rule_id: AutomationId::generate(),
+            generation: 1,
+            decided_at: 0,
+            session_id: SessionId::generate(),
+            workload_id: WorkloadId::generate(),
+            text: long.clone(),
+            submit: false,
+            probe: None,
+            writer: None,
+            agent_pid: None,
+            agent_identity: None,
+            protected: true,
+            approved: true,
+            full_access: false,
+            approve_only: false,
+        };
+        let make = |change, reason: Option<&str>| AutomationChangedPayload {
+            config_version: None,
+            event_id: None,
+            audit: job.audit.clone(),
+            rule_id: job.rule_id.clone(),
+            change,
+            session_id: Some(job.session_id.clone()),
+            reason_code: reason.map(str::to_owned),
+            name: None,
+            text: Some(clip_for_event(&long)),
+            detail: None,
+            at_ms: 1,
+        };
+        // 기록은 최신이 앞 — 검토 대기(오래된 것) 뒤에 승인 결정이 온다.
+        let events = VecDeque::from([
+            make(AutomationChange::Updated, Some("approved")),
+            make(AutomationChange::Paused, Some(AI_APPROVAL)),
+        ]);
+        let mut rows = vec![Row {
+            bytes: long.len() as u32,
+            issue: None,
+            accepted: 0,
+            misses: 0,
+            confidence: 50,
+        }];
+        calibrate(&events, &job, &mut rows);
+        assert_eq!((rows[0].accepted, rows[0].misses), (1, 0));
+    }
+
+    #[test]
+    fn a_review_text_beyond_the_transport_ceiling_is_refused() {
+        // 검토 본문은 한 프레임에 실려야 한다 — 전송 상한을 넘는 글만 길이 오류가 된다.
+        let over = "가".repeat(11_000); // 33,000 bytes
+        let (report, _) = validate("one", &[edit(&over)], false, true, &[]).unwrap();
+        assert_eq!(report.issue, Some(Issue::Length));
+        assert_eq!(report.rows[0].issue, Some(Issue::Length));
+        assert!(report.text.is_none());
+        let fits = "가".repeat(10_000); // 30,000 bytes
+        let (report, _) = validate("one", &[edit(&fits)], false, true, &[]).unwrap();
+        assert_eq!(report.issue, None);
+        assert_eq!(report.limit, limits::REVIEW_TEXT_MAX_BYTES as u32);
+    }
+
+    #[test]
+    fn the_ceiling_counts_encoded_bytes_so_a_quote_dense_body_cannot_overflow_a_frame() {
+        // 프레임 상한은 JSON으로 인코딩한 바이트 기준이다. 따옴표는 2바이트가 되므로 원문
+        // 16,384바이트짜리 글도 전송 크기는 상한을 넘는다 — 원문 바이트 수로 재면 이 글이
+        // 검토 창에 실리다 응답 한 프레임을 넘겨, 저장은 됐는데 화면은 오류를 받는다.
+        let over = "\"".repeat(16_384);
+        let (report, _) = validate("one", &[edit(&over)], false, true, &[]).unwrap();
+        assert_eq!(report.issue, Some(Issue::Length));
+        assert_eq!(report.rows[0].issue, Some(Issue::Length));
+        assert_eq!(report.rows[0].bytes, 32_770);
+        assert!(report.text.is_none());
+        // 바로 앞 한 글자는 상한 안이다(따옴표 2개 포함 32,768바이트).
+        let fits = "\"".repeat(16_383);
+        let (report, _) = validate("one", &[edit(&fits)], false, true, &[]).unwrap();
+        assert_eq!(report.issue, None);
+        assert_eq!(report.bytes, 32_768);
     }
 }

@@ -14,6 +14,51 @@ use term_storage::mission::types::ApplyMode;
 use super::service::{ApplyPlan, Handled, MissionService};
 use super::workflow::{load_entities, store_artifact, MissionEntities};
 
+#[derive(Clone, Copy)]
+pub(super) enum PlanAdoption {
+    Automatic,
+    Reviewed,
+}
+
+fn replaced_failure<'a>(
+    snapshot: &'a MissionEntities,
+    retire: &[Id],
+    previous: Option<&Id>,
+    kind: TaskKind,
+    role: Option<Role>,
+) -> Option<&'a Task> {
+    let id = previous.filter(|id| retire.contains(id))?;
+    snapshot.tasks.iter().find(|old| {
+        &old.id == id
+            && old.mission_id == snapshot.mission.id
+            && old.state == TaskState::Failed
+            && old.kind == kind
+            && old.role == role
+    })
+}
+
+// An edit to a shared connection can land while the Lead is still planning.
+// Pin the launch settings recorded by the failed attempt.
+fn inherited_launch(snapshot: &MissionEntities, retire: &[Id], task: &Task) -> Option<String> {
+    let id = task.execution_binding_id()?;
+    let old = replaced_failure(
+        snapshot,
+        retire,
+        task.replacement_of.as_ref(),
+        task.kind,
+        task.role,
+    )?;
+    if old.execution_binding_id() != Some(id) {
+        return None;
+    }
+    let run = super::failures::ended_failure(snapshot, old)?;
+    let launch = run.binding_snapshot.as_ref()?;
+    if run.mission_id != task.mission_id || run.attempt != old.attempt_count || &launch.id != id {
+        return None;
+    }
+    Some(MissionService::launch_fingerprint(launch))
+}
+
 fn invalid(message: impl Into<String>) -> MissionRpcError {
     MissionRpcError::new(MissionErrorCode::ResultInvalid, message)
 }
@@ -78,16 +123,13 @@ impl MissionService {
                     .iter()
                     .find(|binding| Some(binding.role) == spec.role)
                     .map(|binding| &binding.primary_binding_id);
-                let predecessor = spec.replacement_of.as_ref().and_then(|id| {
-                    snapshot.tasks.iter().find(|old| {
-                        &old.id == id
-                            && old.mission_id == snapshot.mission.id
-                            && old.state == TaskState::Failed
-                            && old.kind == spec.kind
-                            && old.role == spec.role
-                            && retire.contains(id)
-                    })
-                });
+                let predecessor = replaced_failure(
+                    snapshot,
+                    retire,
+                    spec.replacement_of.as_ref(),
+                    spec.kind,
+                    spec.role,
+                );
                 // Repair plans can echo a previous connection even after both the
                 // task and the team default changed. Only a reviewed plan may
                 // explicitly change the assignment of a like-for-like replacement.
@@ -313,6 +355,7 @@ impl MissionService {
         &self,
         snapshot: &MissionEntities,
         proposal: &PlanProposal,
+        adoption: PlanAdoption,
     ) -> Result<(Mission, Vec<Entity>), MissionRpcError> {
         if !matches!(
             snapshot.mission.state,
@@ -338,6 +381,10 @@ impl MissionService {
                 task.created_at = now.clone();
                 task.updated_at = now.clone();
                 task.repair_cycle = repair_cycle;
+                if matches!(adoption, PlanAdoption::Automatic) {
+                    task.pending_binding_fingerprint =
+                        inherited_launch(snapshot, &proposal.retire_task_ids, &task);
+                }
                 Entity::Task(Box::new(task))
             })
             .collect();
@@ -382,7 +429,8 @@ impl MissionService {
             .map_err(|(code, message)| MissionRpcError::new(code, message))?;
         let proposal: PlanProposal = serde_json::from_slice(&bytes)
             .map_err(|e| invalid(format!("invalid proposal: {e}")))?;
-        let (mut mission, mut upserts) = self.plan_entities(&snapshot, &proposal)?;
+        let (mut mission, mut upserts) =
+            self.plan_entities(&snapshot, &proposal, PlanAdoption::Reviewed)?;
         mission.revision = term_contracts::ids::U64String::new(params.expected_revision.get() + 1)
             .expect("revision bound");
         mission.updated_at = term_storage::time::now_iso8601();

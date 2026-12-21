@@ -74,6 +74,8 @@
   white-space: nowrap;
 }
 
+.mission-state.state-waiting { color: var(--warn); }
+
 .mission-header-actions {
   position: relative;
   display: flex;
@@ -410,6 +412,12 @@
   font-weight: 600;
 }
 
+.mission-answer-receipt,
+.mission-msg-role {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .mission-msg-delivery {
   border: 1px solid var(--border);
   border-radius: 3px;
@@ -638,9 +646,26 @@
 .mission-task-meta {
   display: inline-flex;
   gap: 6px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 11px;
   color: var(--fg-muted);
+}
+
+.mission-catalog-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  color: var(--warn);
+  font-size: 13px;
+}
+
+.mission-task-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mission-task-state-label {
@@ -681,7 +706,23 @@
   padding: 0;
 }
 
+.mission-repair-history > summary {
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-size: 12px;
+  padding-block: 4px;
+}
+
+.mission-status-notice-body [data-view-failure] {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 .mission-attempt-list {
+  overflow-wrap: anywhere;
   list-style: none;
   margin: 0 0 2px;
   padding: 2px 8px 2px 28px;
@@ -721,6 +762,17 @@
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
 }
+
+.mission-detail-request {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.mission-detail-request > .fleet-question-history { color: var(--warn); }
+.mission-detail-request > .chat-requests[open] { flex-basis: 100%; }
+.mission-agent-view .mission-detail-header { max-height: 60%; overflow-y: auto; }
 
 .mission-detail-title-row {
   display: flex;
@@ -1192,6 +1244,9 @@
 }
 
 .mission-settings > .mission-guide { margin: 0; padding: 14px 18px; border-radius: 10px; }
+.mission-settings-more > summary { padding: 10px 0; cursor: pointer; color: var(--fg-muted); }
+.mission-settings-more[open] > summary { margin-bottom: 10px; }
+.mission-settings-advanced > summary { overflow-wrap: anywhere; }
 
 /* 비활성 단추(동의 전 Z.ai 팀 만들기, 확인 전 저장소 확인 등)가 활성과 똑같아 눌러도 반응 없는 것처럼 보였다. */
 .mission-settings button:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -1263,6 +1318,26 @@
 }
 
 .mission-field-grid > .mission-field.is-wide { grid-column: 1 / -1; }
+.mission-settings-model-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  min-width: 0;
+}
+.mission-settings-model-row > .mission-field { flex: 2 1 16em; }
+.mission-settings-model-row > .mission-field + .mission-field { flex: 1 1 12em; }
+.mission-team-role-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 6px 14px;
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--fg-muted);
+}
+.mission-team-role-summary b { color: var(--fg); margin-inline-start: 5px; }
+.mission-team-roles[open] .mission-team-role-summary { display: none; }
 .mission-field.is-short input, .mission-field.is-short select { max-width: 280px; }
 
 /* 입력과 바로 옆의 동작 버튼(저장소 확인) — 버튼은 입력 아랫변에 맞춘다. */

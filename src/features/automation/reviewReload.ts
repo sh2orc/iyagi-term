@@ -160,7 +160,8 @@ export function restoreReviewDraft(entry: Reload, rules: AutomationRuleSnapshot[
   }
   if (!found || !entry.draft) return null;
   const sessionIds = entry.draft.sessionIds.filter(id => !removed.has(id));
-  if (removed.size && !sessionIds.length) return false;
+  // 목록은 이미 현재 상태다(false면 첫 목록이 끝없이 보류된다). 고른 터미널이 모두 사라진 초안만 버린다.
+  if (removed.size && !sessionIds.length && entry.draft.targetKind === "sessions") return null;
   const form = removed.size ? { ...entry.draft, sessionIds } : entry.draft;
   if (!form.editingRuleId) return form;
   const edited = byId.get(form.editingRuleId);

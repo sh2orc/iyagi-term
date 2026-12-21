@@ -7,22 +7,27 @@ import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionError } from "./errors";
-import { blockedReasonLabel, missionStateLabelKey, roleLabel, runStateLabel, runtimeNames, taskStatusDisplay, type TaskStatusDisplay } from "./labels";
+import { attemptInternalLabel, blockedReasonLabel, matchesTaskWords, missionStateLabelKey, modelText, normalizeDebugCode, roleLabel, runStateLabel, runtimeNames, taskStatusDisplay, type TaskStatusDisplay } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
 import { matchesQueuedDraft, useMissionBatch } from "./missionBatchStore";
-import { RunningActivity } from "./TeamList";
+import { RunningActivity, useMissionModelIndex } from "./TeamList";
+import { hasPendingAssignment, pendingModelLabel, runModelDisplay, teamBindingId, type OfficeBinding } from "./officeAssignment";
 import { BoardTaskActions } from "./RunDetail";
+import { AutomaticWaitText } from "./RateLimitNotice";
 import { CliProcesses, ProcessStatus } from "./CliProcesses";
-import { LIVE_RUN_STATES, selectLiveRunCount, selectPrimaryRun, selectTaskList, taskDecisions } from "./selectors";
+import { displayRun, LIVE_RUN_STATES, matchesTaskInput, planningSetupFailureKey, runReportLabelKey, selectLiveRunCount, selectPreviousInternalFailure, selectPrimaryRun, selectTaskList, taskDecisions } from "./selectors";
+import { repairDisplay, useRepairLinks } from "./useRepairLinks";
 import { useMissionStore, type MissionStoreState } from "./store";
-import { MissionCrew, useCrewWork, type CrewTask } from "./MissionCrew";
+import { MissionCrew, useCrewWork, type CrewTask, type FocusCrewTask } from "./MissionCrew";
+import { useBindingCatalog } from "./usePendingBinding";
 import { MissionFlow } from "./MissionFlow";
 import { TeamConversation, type AddressTeamTask } from "./TeamConversation";
 import type { FlowResultTarget } from "./flowEvidence";
-import { laneFor, lanes, waitsForDependency, type Lane } from "./orchestrationLanes";
+import { automaticWaitKey, canOpenModelChoice, laneFor, lanes, modelChoiceTarget, needsModelChoice, sameModelHold, waitsForDependency,
+  type Lane, type ModelChoiceTarget } from "./orchestrationLanes";
 import { fleetReturnsToSpaces, openBoardOffice, openMissionFleet } from "./entryPoints";
 import { openNewMissionFrom } from "./followUp";
-import { useMissionUiStore, type BoardFilter, type BoardJumpSource, type MissionUiState } from "./uiStore";
+import { rememberBoardSeat, useMissionUiStore, type BoardFilter, type BoardJumpSource, type MissionUiState } from "./uiStore";
 import { RunResult, taskActionLabel } from "./RunResult";
 import "./orchestrationBoard.css";
 
@@ -43,12 +48,17 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   const id = useId();
   const board = useRef<HTMLElement>(null);
   const addressTask = useRef<AddressTeamTask | null>(null);
+  const focusCrew = useRef<FocusCrewTask | null>(null);
   const links = useRef(new Map<string, HTMLButtonElement>());
-  const restoreTitle = useRef<string | null>(null);
+  const restoreCardFocus = useRef<{ taskId: string; activity: boolean } | null>(null);
   const registerTitle = useCallback((taskId: string, element: HTMLButtonElement | null) => {
     if (element) links.current.set(taskId, element);
     else {
-      if (links.current.get(taskId) === document.activeElement) restoreTitle.current = taskId;
+      const focused = document.activeElement;
+      const title = links.current.get(taskId);
+      const activity = focused?.hasAttribute("data-board-activity") === true &&
+        focused.closest("[data-board-task]") === title?.closest("[data-board-task]");
+      if (activity || title === focused) restoreCardFocus.current = { taskId, activity };
       links.current.delete(taskId);
     }
   }, []);
@@ -68,8 +78,17 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   const applyFilters = (boardFilter: BoardFilter, boardQuery: string) =>
     patchUi(mission.id, { boardFilter, boardQuery, boardJump: undefined });
   const returnFromJump = () => {
-    flushSync(() => patchUi(mission.id, { boardJump: undefined }));
     const source = jump?.source;
+    const returnSeat = jump?.returnSeat;
+    flushSync(() => {
+      patchUi(mission.id, { boardJump: undefined });
+      if (source?.kind === "card") {
+        if (dependencies.byId.has(source.taskId)) rememberBoardSeat(mission.id, source.taskId);
+      } else if (returnSeat && officeReturn?.taskId === jump?.taskId &&
+        !officeReturn?.source && !officeReturn?.chat && dependencies.byId.has(returnSeat.taskId)) {
+        patchUi(mission.id, { officeReturn: returnSeat });
+      }
+    });
     if (source?.kind === "flow") {
       const flow = board.current?.querySelector(".mission-flow");
       const buttons = flow?.querySelectorAll<HTMLButtonElement>("[data-flow-locate]");
@@ -82,6 +101,8 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
       if (overflow) overflow.open = true;
       (parent ?? link ?? flow?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
         ?? flow?.querySelector<HTMLButtonElement>('[aria-current="step"]') ?? search.current)?.focus();
+    } else if (source?.kind === "crew") {
+      if (!focusCrew.current?.(source.taskId)) search.current?.focus();
     } else if (source?.kind === "chat") {
       const chat = board.current?.querySelector(".team-talk");
       const link = [...chat?.querySelectorAll<HTMLButtonElement>("[data-chat-locate]") ?? []]
@@ -97,28 +118,45 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
   };
   const needle = query.trim().normalize("NFC").toLowerCase();
   const focusTask = (taskId: string, origin?: BoardJumpSource) => {
+    rememberBoardSeat(mission.id, taskId);
     const showAll = !!jump?.showAll || (!links.current.has(taskId) && (filter !== "all" || !!needle));
-    const fromSection = origin?.kind === "flow" || origin?.kind === "chat";
+    const fromSection = !!origin && origin.kind !== "card";
     if (showAll || fromSection || jump) {
       // 여러 선행·후속 카드를 거쳐도 처음 출발한 위치로 돌아간다.
       const source = jump && !fromSection ? jump.source : origin;
-      flushSync(() => patchUi(mission.id, { boardJump: { taskId, showAll, source } }));
+      const recipient = origin?.kind === "chat" && useMissionUiStore.getState().getUi(mission.id).teamChat?.target;
+      const returnSeat = recipient ? { taskId: recipient, chat: officeReturn?.taskId === recipient ? officeReturn.chat : undefined }
+        : !fromSection ? jump?.returnSeat : undefined;
+      flushSync(() => patchUi(mission.id, { boardJump: { taskId, showAll, source, returnSeat } }));
     }
     links.current.get(taskId)?.focus();
   };
-  const [managedId, setManagedId] = useState<string | null>(null);
+  // Pin a shortcut to the blocked assignment it was opened for, including the attempt.
+  const [panel, setPanel] = useState<{ id: string; picker: ModelChoiceTarget | "manual" | null } | null>(null);
+  const managedId = panel?.id;
+  const actions = useRef<HTMLFieldSetElement>(null);
   const manageButton = useRef<HTMLButtonElement>(null);
   const processTrigger = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const active = ["running", "paused", "pausing"].includes(mission.state) && !mission.archived_at;
   const tasks = useMissionStore(s => selectTaskList(s, mission.id));
+  // The roster and chat refer to the same assignments, even before the first run.
+  const bindingIds = useMemo(() => disconnected ? [] : [
+    ...mission.role_bindings.map(entry => entry.primary_binding_id),
+    ...tasks.flatMap(task => task.binding_id ? [task.binding_id] : []),
+  ], [disconnected, mission.role_bindings, tasks]);
+  const catalog = useBindingCatalog(bindingIds, 0, tasks);
+  const { models, failed: catalogFailed, retry: retryCatalog } = catalog;
+  const modelIndex = useMissionModelIndex(tasks, mission.role_bindings, models, !!needle, boardModelText);
+  const assignmentFor = (task: Task) => models?.get(teamBindingId(task, mission.role_bindings) ?? "");
   const selectStatuses = useMemo(() => {
     // 동기화 알림만 바뀌면 작업 목록과 실행 정보가 같으므로 필터용 상태를 재사용한다.
     let cached: { runs: MissionStoreState["runs"]; labels: TaskStatusDisplay["labelKey"][] } | undefined;
     return (s: MissionStoreState) => {
       if (cached?.runs === s.runs) return cached.labels;
       const labels = tasks.map(task => {
-        const state = task.state === "running" || task.state === "cancelled" ? selectPrimaryRun(s, task)?.state : null;
+        const state = task.state === "running" || task.state === "cancelled"
+          ? displayRun(task, selectPrimaryRun(s, task))?.state : null;
         return taskStatusDisplay(task, state && LIVE_RUN_STATES.includes(state) ? state : null).labelKey;
       });
       cached = { runs: s.runs, labels };
@@ -144,48 +182,82 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
     }
     return { byId, children };
   }, [tasks]);
+  const pending = useMemo(() => taskDecisions(dependencies.byId, decisions), [dependencies, decisions]);
+  const repairs = useRepairLinks(mission.id, pending);
   // Search narrows the card lanes. Crew status and outstanding requests cover the whole mission.
   const overview = useMemo(() => {
-    const pending = taskDecisions(dependencies.byId, decisions);
+    const { waitingForPlan, sources } = repairs;
     const work: CrewTask[] = [];
+    const filters = new Set<BoardFilter>();
     const counts = { waiting: 0, done: 0, failed: 0, blocked: 0 };
     for (const [index, task] of tasks.entries()) {
       const decision = pending.get(task.id);
-      const status = decision?.kind === "approval" && statuses[index] === "missions.taskStatus.running"
+      const repairOwner = waitingForPlan.get(task.id);
+      if (repairOwner) {
+        const status = repairDisplay(task).labelKey;
+        filters.add(status);
+        work.push({ task, repairOwner, lane: "waiting", status });
+        counts.waiting++;
+        continue;
+      }
+      const applying = repairs.applying.has(task.id);
+      const status = applying ? repairDisplay(task).labelKey
+        : decision && matchesTaskInput(task, decision) && statuses[index] === "missions.taskStatus.running"
         ? "missions.taskStatus.awaitingInput" : statuses[index];
-      const lane = status === "missions.taskStatus.awaitingInput" ? "attention"
+      const lane = applying && !decision ? "waiting"
+        : status === "missions.taskStatus.awaitingInput" ? "attention"
         : status === "missions.runState.stopping" && !decision
           ? "running" : laneFor(task, pending.has(task.id));
-      work.push({ task, lane, status, decision });
+      filters.add(status);
+      work.push({ task, lane, status, decision, repairSources: sources.get(task.id) });
       if (lane === "waiting") counts.waiting++;
-      if (task.state === "succeeded") counts.done++;
+      if (task.state === "succeeded" && !applying) counts.done++;
       if (task.state === "failed") counts.failed++;
-      if (task.state === "blocked" && !waitsForDependency(task)) counts.blocked++;
+      if (task.state === "blocked" && lane === "attention") counts.blocked++;
     }
-    return { pending, counts, work };
-  }, [tasks, decisions, statuses, dependencies]);
+    return { pending, counts, work, filters };
+  }, [tasks, statuses, pending, repairs]);
   const crewWork = useCrewWork(mission.state, overview.work);
   const workById = useMemo(() => new Map(crewWork.map(item => [item.task.id, item])), [crewWork]);
   const graph = useMemo(() => {
-    const matches = (text: string) => text.normalize("NFC").toLowerCase().includes(needle);
-    const missionMatches = !needle || matches(mission.title) || matches(mission.repository_path);
+    const words = needle.split(/\s+/);
+    const missionText = [mission.title, mission.repository_path].join(" ").normalize("NFC").toLowerCase();
+    const taskWords = words.filter(word => word.startsWith("#") || !missionText.includes(word));
     const groups: Record<Lane, Task[]> = { attention: [], running: [], waiting: [], finished: [] };
+    let firstHiddenFailure: Task | undefined;
+    let hiddenFailures = 0;
     for (const { task, lane, status } of overview.work) {
       const visible = filter === "missions.board.hideCompleted"
-        ? task.state !== "succeeded"
+        ? task.state !== "succeeded" || status === "missions.requiredRepair.applyPending"
         : filter === "all" || status === filter;
-      if (visible && (missionMatches || matches(task.title))) {
+      if (visible && (!taskWords.length || matchesTaskWords(task.ordinal, taskWords,
+        [task.title, task.role, roleLabel(t, task.role), modelIndex[task.id]].join(" ").normalize("NFC").toLowerCase()))) {
         groups[lane].push(task);
+      } else if (task.state === "failed") {
+        firstHiddenFailure ??= task;
+        hiddenFailures++;
       }
     }
-    return { ...dependencies, ...overview, groups };
-  }, [dependencies, overview, filter, needle, mission.title, mission.repository_path]);
+    return { ...dependencies, ...overview, groups, firstHiddenFailure, hiddenFailures };
+  }, [dependencies, overview, filter, needle, mission.title, mission.repository_path, modelIndex, t]);
+  const { firstHiddenFailure } = graph;
   // 상세를 보는 사이 상태가 바뀌어 카드가 필터 밖으로 이동할 수 있다.
   const pendingReturn = useRef<string | undefined>(undefined);
   // The office can close over an already mounted board. Honor that selection
   // once, even if revealing its card requires temporarily lifting a filter.
   useLayoutEffect(() => {
-    if (!returnTo || returnTo.crewRole) return;
+    if (!returnTo || returnTo.crewRole || returnTo.processRunId) return;
+    if (returnTo.replyMessageId && board.current?.querySelector(".reply-issues")) return;
+    if (returnTo.modelChoice) {
+      processTrigger.current = null;
+      pendingReturn.current = undefined;
+      const item = workById.get(returnTo.taskId);
+      const current = canOpenModelChoice(mission, item) && sameModelHold(returnTo.modelChoice, item?.task);
+      if (!current) useWorkbenchStore.getState().setToast(t("missions.board.choiceChanged"));
+      setPanel(item ? { id: returnTo.taskId, picker: current && !disconnected ? returnTo.modelChoice : null } : null);
+      if (!item) search.current?.focus();
+      return;
+    }
     const chatting = returnTo.chatRunId && addressTask.current?.(returnTo.taskId, returnTo.chatRunId);
     pendingReturn.current = chatting ? undefined : returnTo.taskId;
   }, [returnTo]);
@@ -199,60 +271,144 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
     }
     if (taskId) {
       pendingReturn.current = undefined;
+      // 필터를 잠시 푼 뒤 다른 카드의 상세에서 돌아오면 복원 버튼도 그 카드로 옮긴다.
+      if (jump?.showAll && (!jump.source || jump.source.kind === "card") &&
+          jump.taskId !== taskId && links.current.has(taskId)) {
+        patchUi(mission.id, { boardJump: { ...jump, taskId } });
+      }
       (links.current.get(taskId) ?? search.current)?.focus();
-    } else if (restoreTitle.current && document.activeElement === document.body) {
-      links.current.get(restoreTitle.current)?.focus();
+    } else if (restoreCardFocus.current && document.activeElement === document.body) {
+      // 열이 바뀌면 같은 동작으로, 필터 밖으로 사라지면 검색창으로 돌아간다.
+      const { taskId, activity } = restoreCardFocus.current;
+      const title = links.current.get(taskId);
+      const record = activity ? title?.closest("[data-board-task]")?.querySelector<HTMLButtonElement>("[data-board-activity]") : null;
+      (record ?? title ?? search.current)?.focus();
     }
-    restoreTitle.current = null;
+    restoreCardFocus.current = null;
     if (jump && !graph.byId.has(jump.taskId)) patchUi(mission.id, { boardJump: undefined });
   });
-  const visibleLanes = lanes.filter(lane => (filter === "all" && !needle) || graph.groups[lane].length > 0);
+  const visibleLanes = lanes.filter(lane => graph.groups[lane].length > 0);
   // 마지막 카드의 상태가 바뀌어도 선택한 필터와 빈 결과 안내를 유지한다.
-  const options = [...new Set<BoardFilter>(["all", "missions.board.hideCompleted", ...statuses, filter])];
+  const options = [...new Set<BoardFilter>(["all", "missions.board.hideCompleted", ...overview.filters, filter])];
   // 상태 변경으로 카드가 다른 열로 이동해도 조작 중인 대상과 요청 상태를 유지한다.
   const managed = active && managedId ? graph.byId.get(managedId) : undefined;
   const officeTask = officeReturn?.taskId ? dependencies.byId.get(officeReturn.taskId) : undefined;
   const resumeChat = officeReturn?.chat && officeTask?.active_run_id === officeReturn.chat.runId;
-  const managedRunState = useMissionStore(s => managed && selectPrimaryRun(s, managed)?.state);
+  const managedRunState = useMissionStore(s => managed && displayRun(managed, selectPrimaryRun(s, managed))?.state);
   const currentId = managed?.id;
+  const modelHold = !!managed && canOpenModelChoice(mission, workById.get(managed.id));
+  const held = panel?.picker && panel.picker !== "manual" ? panel.picker : null;
+  const stalePicker = !!held && (!modelHold || !sameModelHold(held, managed));
   useLayoutEffect(() => {
-    if (managedId && !currentId) setManagedId(null);
-    else if (managedId) heading.current?.focus();
-  }, [managedId, currentId]);
+    if (!panel) return;
+    if (!currentId) setPanel(null);
+    else if (stalePicker) {
+      // A different window may have already resolved this hold.
+      setPanel({ id: currentId, picker: null });
+      if (document.activeElement === document.body) heading.current?.focus();
+    } else if (held) {
+      (actions.current?.querySelector<HTMLElement>(".mission-reassign-picker") ?? heading.current)?.focus();
+    }
+  }, [panel, currentId, stalePicker, held]);
+  useLayoutEffect(() => {
+    if (currentId && !actions.current?.contains(document.activeElement)) heading.current?.focus();
+  }, [currentId]);
 
-  const manage = (taskId: string, trigger: HTMLButtonElement) => {
+  const manage = (taskId: string, trigger: HTMLButtonElement, choice?: ModelChoiceTarget) => {
+    rememberBoardSeat(mission.id, taskId);
     processTrigger.current = trigger;
-    if (managedId === taskId) heading.current?.focus();
-    else setManagedId(taskId);
+    const item = workById.get(taskId);
+    if (choice && !disconnected && canOpenModelChoice(mission, item) && sameModelHold(choice, item?.task)) {
+      setPanel({ id: taskId, picker: choice });
+    } else if (!choice && !disconnected && item && needsModelChoice(mission, item)) {
+      setPanel({ id: taskId, picker: modelChoiceTarget(item.task) });
+    } else if (managedId === taskId) heading.current?.focus();
+    else setPanel({ id: taskId, picker: null });
   };
 
   return <section ref={board} className="orchestration-board" aria-label={t("missions.workspace.board")}>
-    <MissionFlow key={mission.id} mission={mission} work={crewWork} workById={workById} byId={dependencies.byId}
+    <MissionFlow key={mission.id} mission={mission} work={crewWork} workById={workById} byId={dependencies.byId} manage={manage}
       decisions={decisions} disconnected={disconnected}
       focusTask={(taskId, anchor, parentId) => focusTask(taskId, { kind: "flow", anchor, parentId })}
       openResult={openResult} openDecision={openDecision} openChat={id => addressTask.current?.(id)} />
+    {managed && <section className="orchestration-card" aria-labelledby={id + "-task"}>
+      <div className="orchestration-summary">
+        <h3 ref={heading} id={id + "-task"} tabIndex={-1}>
+          {held && !stalePicker ? t("missions.board.chooseModel") + " · #" + (managed.ordinal + 1) : t("missions.board.manage")} · {managed.title}
+        </h3>
+        <button type="button" onClick={() => {
+          setPanel(null);
+          const trigger = processTrigger.current;
+          processTrigger.current = null;
+          if (trigger?.isConnected && !trigger.disabled) trigger.focus();
+          else if (manageButton.current && !manageButton.current.disabled) manageButton.current.focus();
+          else focusTask(managed.id);
+        }}>{t("missions.common.close")}</button>
+      </div>
+      <Execution task={managed} assigned={assignmentFor(managed)} path={mission.repository_path} base={mission.base_oid}
+        inRepair={!!workById.get(managed.id)?.repairOwner || workById.get(managed.id)?.status === "missions.requiredRepair.applyPending"}
+        disconnected={disconnected} inputPending={workById.get(managed.id)?.status === "missions.taskStatus.awaitingInput"} />
+      <fieldset ref={actions} className="mission-action-guard" disabled={disconnected}>
+        <BoardTaskActions key={managed.id} task={managed} catalog={catalog} mission={mission} onOpenLead={openLead}
+          pickerMode={held && !stalePicker ? "model" : panel?.picker === "manual" ? "manual" : null}
+          onPickerOpenChange={open => {
+            // The fleet dialog that opened this picker is no longer mounted.
+            if (!open && held && !processTrigger.current?.isConnected && actions.current?.contains(document.activeElement)) {
+              heading.current?.focus();
+            }
+            setPanel(current => current?.id === managed.id
+              ? { id: managed.id, picker: open ? "manual" : null } : current);
+          }}
+          onFocusTask={() => heading.current?.focus()} />
+      </fieldset>
+      {managed.state === "failed" && managedRunState === "failed" &&
+        <button type="button" onClick={() => open(managed.id, false)}
+          {...taskActionLabel(managed, t("missions.detail.tab.activity"))} />}
+      {managedRunState && LIVE_RUN_STATES.includes(managedRunState) &&
+        <button type="button" onClick={() => open(managed.id, false)}
+          {...taskActionLabel(managed, t("missions.board.openActivity"))} />}
+    </section>}
+
+    {catalogFailed && <div className="mission-catalog-error" role="alert">
+      {t("missions.office.catalogError")}
+      <button type="button" onClick={() => { search.current?.focus({ preventScroll: true }); retryCatalog(); }}>
+        {t("missions.detail.refreshBindings")}
+      </button>
+    </div>}
     <TeamConversation key={"team-" + mission.id} addressRef={addressTask} mission={mission} tasks={tasks} disconnected={disconnected}
+      returnReplyId={returnTo?.replyMessageId}
+      boardModels={models ?? null} refreshBoardModels={retryCatalog} showCrewTask={id => focusCrew.current?.(id)} manage={manage}
       workById={workById} decisions={decisions} openDecision={openDecision} incomingNote={returnTo?.chatNote}
       focusTask={(taskId, anchor) => focusTask(taskId, { kind: "chat", anchor: anchor ?? "parent" })} />
-    <MissionCrew mission={mission} work={crewWork} decisions={decisions} disconnected={disconnected}
+    <MissionCrew mission={mission} work={crewWork} decisions={decisions} models={models} disconnected={disconnected}
       returnTo={returnTo?.crewRole ? { taskId: returnTo.taskId, role: returnTo.crewRole } : undefined}
-      manage={active ? manage : undefined} done={graph.counts.done} focusTask={focusTask} openDecision={openDecision} open={open} successors={graph.children} />
+      manage={active ? manage : undefined} done={graph.counts.done}
+      focusRef={focusCrew} focusTask={id => focusTask(id, { kind: "crew", taskId: id })}
+      openChat={id => addressTask.current?.(id)} openDecision={openDecision} open={open} successors={graph.children} />
     <div className="orchestration-summary" role="status" aria-atomic="true">
       <button type="button" onClick={openMissionFleet}>
         {backToSpaces ? <>← {t("missions.fleet.backToSpaces")}</> : t("missions.fleet.title")}
       </button>
       {!officeReturn?.source && <button type="button" data-testid="board-open-office"
-        title={officeTask?.title}
+        title={officeTask && `#${officeTask.ordinal + 1} · ${officeTask.title}`}
         onClick={() => openBoardOffice(mission.id)}>
-        {t(resumeChat ? "missions.office.continueInOffice" : officeTask ? "missions.office.showSeat" : "missions.office.title")}
+        {t(resumeChat ? "missions.office.continueInOffice"
+          : officeReturn?.taskId && (officeReturn.recordId || officeReturn.trackedRunId) ? "missions.office.backToRecord"
+          : officeTask ? "missions.office.showSeat" : "missions.office.title")}
+        {officeTask && ` · #${officeTask.ordinal + 1}`}
       </button>}
+      {mission.state === "failed" && firstHiddenFailure && (
+        <button type="button" onClick={() => focusTask(firstHiddenFailure.id)}>
+          {t("missions.board.showHiddenFailures", { count: graph.hiddenFailures })}
+        </button>
+      )}
       {mission.state === "failed" && (
         <button type="button" disabled={disconnected} onClick={() => void openNewMissionFrom(mission, "same-goal")}>
           {t("missions.outcome.sameGoal")}
         </button>
       )}
       <input ref={search} type="search" value={query} onChange={event => applyFilters(filter, event.currentTarget.value)}
-        aria-label={t("missions.list.search")} placeholder={t("missions.list.search")} />
+        aria-label={t("missions.board.search")} placeholder={t("missions.board.search")} />
       <select aria-label={t("missions.list.filterAria")} value={filter} onChange={event => {
         const selected = options.find(key => key === event.currentTarget.value);
         if (selected !== undefined) applyFilters(selected, query);
@@ -267,38 +423,22 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
           search.current?.focus();
         }}>{t("missions.board.keepAll")}</button>
       </div>}
-      <span>{t("missions.board.waitingCount", { count: graph.counts.waiting })}</span>
-      <strong>{t("missions.team.liveCount", { count: live })}</strong>
-      <span>{t("missions.team.doneCount", { count: graph.counts.done })}</span>
-      <span>{t("missions.board.failedCount", { count: graph.counts.failed })}</span>
-      <span>{t("missions.taskStatus.blocked")} {graph.counts.blocked}</span>
-      <span>{t("missions.create.parallel")} · {mission.policy.max_parallel_runs}</span>
-      <span>{t("missions.team.decisionCount", { count: decisions.length })}</span>
+      <details className="board-counts">
+        <summary>{t("missions.board.summary")}</summary>
+        <span>{t("missions.board.waitingCount", { count: graph.counts.waiting })}</span>
+        <strong>{t("missions.team.liveCount", { count: live })}</strong>
+        <span>{t("missions.team.doneCount", { count: graph.counts.done })}</span>
+        <span>{t("missions.board.failedCount", { count: graph.counts.failed })}</span>
+        <span>{t("missions.taskStatus.blocked")} {graph.counts.blocked}</span>
+        <span>{t("missions.create.parallel")} · {mission.policy.max_parallel_runs}</span>
+        <span>{t("missions.team.decisionCount", { count: decisions.length })}</span>
+      </details>
     </div>
     <SequentialQueue key={mission.id} missionId={mission.id} search={search} />
     <CliProcesses missionId={mission.id} tasks={graph.byId} active={active} disconnected={disconnected}
-      open={open} manage={manage} />
-    {managed && <section className="orchestration-card" aria-labelledby={id + "-task"}>
-      <div className="orchestration-summary">
-        <h3 ref={heading} id={id + "-task"} tabIndex={-1}>{t("missions.board.manage")} · {managed.title}</h3>
-        <button type="button" onClick={() => {
-          setManagedId(null);
-          const trigger = processTrigger.current;
-          processTrigger.current = null;
-          if (trigger?.isConnected && !trigger.disabled) trigger.focus();
-          else if (manageButton.current && !manageButton.current.disabled) manageButton.current.focus();
-          else focusTask(managed.id);
-        }}>{t("missions.common.close")}</button>
-      </div>
-      <Execution task={managed} disconnected={disconnected} approvalPending={graph.pending.get(managed.id)?.kind === "approval"} />
-      <fieldset className="mission-action-guard" disabled={disconnected}>
-        <BoardTaskActions key={managed.id} task={managed} mission={mission} onOpenLead={openLead}
-          onFocusTask={() => heading.current?.focus()} />
-      </fieldset>
-      {managedRunState && LIVE_RUN_STATES.includes(managedRunState) &&
-        <button type="button" onClick={() => open(managed.id, false)}
-          {...taskActionLabel(managed, t("missions.board.openActivity"))} />}
-    </section>}
+      open={open} manage={manage} returnRunId={returnTo?.processRunId}
+      openRecord={run => useMissionUiStore.getState().selectTask(mission.id, run.task_id,
+        { from: "board", runId: run.id, process: true })} />
     {!tasks.length ? <p>{mission.state === "draft"
       ? t("missions.draft.empty", { start: t("missions.draft.start") })
       : t("missions.detail.noTasks", { lead: t("missions.workspace.lead") })}</p> :
@@ -314,6 +454,8 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
           <h3 id={id + lane}>{t("missions.board." + lane)} · {graph.groups[lane].length}</h3>
           {graph.groups[lane].map(task => {
             const decision = graph.pending.get(task.id);
+            const chooseModel = needsModelChoice(mission, workById.get(task.id));
+            const { repairOwner, repairSources, status } = workById.get(task.id) ?? {};
             const children = graph.children.get(task.id);
             const parentTitles = task.depends_on.length > 1 ? new Map<string, number>() : null;
             if (parentTitles) {
@@ -323,10 +465,14 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
               }
             }
             return <article key={task.id} className="orchestration-card" data-board-task={task.id} aria-label={task.title}>
-              <Execution task={task} open={open} registerTitle={registerTitle} disconnected={disconnected}
-                waiting={lane === "waiting"} approvalPending={decision?.kind === "approval"} />
+              <Execution task={task} assigned={assignmentFor(task)} path={mission.repository_path} base={mission.base_oid}
+                managingFailure={managed?.id === task.id && task.state === "failed"}
+                open={open} registerTitle={registerTitle} disconnected={disconnected}
+                inRepair={!!repairOwner || (!!repairSources && task.state === "succeeded")}
+                waiting={lane === "waiting" && !repairOwner && !repairSources} inputPending={status === "missions.taskStatus.awaitingInput"} />
               {jump?.taskId === task.id && <button type="button" className="orchestration-restore" onClick={returnFromJump}>
                 ← {t(jump.source?.kind === "flow" ? "missions.flow.title"
+                  : jump.source?.kind === "crew" ? "missions.crew.title"
                   : jump.source?.kind === "chat" ? "missions.talk.team" : "missions.board.restoreFilters")}
               </button>}
               {task.depends_on.length > 0 && <div className="orchestration-deps">
@@ -335,7 +481,7 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
                   const parent = graph.byId.get(parentId);
                   if (!parent) return <span key={parentId}>{t("missions.board.missing")}</span>;
                   return <button type="button" key={parentId} onClick={() => focusTask(parentId, { kind: "card", taskId: task.id })}>
-                    <DependencyLabel task={parent} />
+                    <DependencyLabel task={parent} repairOwner={workById.get(parent.id)?.repairOwner} />
                     {(parentTitles?.get(parent.title) ?? 0) > 1 &&
                       ` · ${t("missions.board.planOrder", { position: parent.ordinal + 1 })}`}
                   </button>;
@@ -350,20 +496,28 @@ export function OrchestrationBoard({ mission, decisions, disconnected, open, ret
                     ` · ${t("missions.board.planOrder", { position: child.ordinal + 1 })}`}
                 </button>)}
               </details>}
+              {repairSources && <details>
+                <summary>{t("missions.requiredRepair.source")} · {repairSources.length}</summary>
+                {repairSources.map(source => <button type="button" key={source.id} data-board-source={source.id}
+                  onClick={() => focusTask(source.id, { kind: "card", taskId: task.id })}>
+                  #{source.ordinal + 1} · {source.title}
+                </button>)}
+              </details>}
               <div className="orchestration-controls">
+                {repairOwner && <button type="button" data-board-repair={repairOwner.id}
+                  onClick={() => focusTask(repairOwner.id, { kind: "card", taskId: task.id })}
+                  {...taskActionLabel(task, t("missions.requiredRepair.view"))} />}
                 {active && task.state !== "succeeded" && task.state !== "superseded" &&
                   <button type="button" disabled={disconnected} aria-expanded={managedId === task.id}
                     ref={managedId === task.id ? manageButton : null}
-                    onClick={() => {
-                      processTrigger.current = null;
-                      if (managedId === task.id) heading.current?.focus();
-                      else setManagedId(task.id);
-                    }}
-                    {...taskActionLabel(task, t(task.state === "failed" ? "missions.board.recoveryOptions" : "missions.board.manage"))} />}
+                    onClick={event => manage(task.id, event.currentTarget)}
+                    {...taskActionLabel(task, t(chooseModel ? "missions.board.chooseModel"
+                      : task.state === "failed" && !repairOwner ? "missions.board.recoveryOptions" : "missions.board.manage"))} />}
                 {decision && <button type="button" className="primary" disabled={disconnected}
                   onClick={() => openDecision(decision.id)} {...taskActionLabel(task,
-                    t(decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide"))} />}
-                {!decision && task.state === "blocked" && <button type="button"
+                    t(decision.kind === "plan" && repairSources ? "missions.requiredRepair.review"
+                      : decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide"))} />}
+                {!decision && !repairOwner && task.state === "blocked" && <button type="button"
                   onClick={() => open(task.id, false)} {...taskActionLabel(task, t("missions.board.blockedDetails"))} />}
                 {messageTargetAcceptsInput(mission, task) && <button type="button" disabled={disconnected}
                   onClick={() => open(task.id, true)} {...taskActionLabel(task, t("missions.detail.instruct"))} />}
@@ -455,15 +609,26 @@ const SequentialQueue = memo(function SequentialQueue({ missionId, search }: {
   </section>;
 });
 
-const DependencyLabel = memo(function DependencyLabel({ task }: { task: Task }) {
+const DependencyLabel = memo(function DependencyLabel({ task, repairOwner }: { task: Task; repairOwner?: Task }) {
   const { t } = useI18n();
-  const state = useMissionStore(s => selectPrimaryRun(s, task)?.state);
-  const status = taskStatusDisplay(task, state && LIVE_RUN_STATES.includes(state) ? state : null);
+  const state = useMissionStore(s => displayRun(task, selectPrimaryRun(s, task))?.state);
+  const status = repairOwner ? repairDisplay(task) : taskStatusDisplay(task, state && LIVE_RUN_STATES.includes(state) ? state : null);
   return <>{status.glyph} {task.title} · {t(status.labelKey)}</>;
 });
 
-const Execution = memo(function Execution({ task, registerTitle, open, disconnected, waiting, approvalPending }: {
-  approvalPending?: boolean;
+// 대기 배정과 실행 기록 모두 카드에 보이는 CLI·제공자·모델로 검색한다.
+function boardModelText(binding?: OfficeBinding | null, model: string | null | undefined = binding?.model_id) {
+  return [binding && runtimeNames[binding.runtime], binding?.provider_id, model,
+    binding?.effort && "Effort " + binding.effort].filter(Boolean).join(" · ");
+}
+
+const Execution = memo(function Execution({ task, assigned, path, base, registerTitle, open, disconnected, waiting, inputPending, managingFailure, inRepair }: {
+  inRepair?: boolean;
+  assigned?: OfficeBinding;
+  managingFailure?: boolean;
+  path: string;
+  base: string;
+  inputPending?: boolean;
   task: Task;
   waiting?: boolean;
   disconnected: boolean;
@@ -475,39 +640,76 @@ const Execution = memo(function Execution({ task, registerTitle, open, disconnec
   const { t } = useI18n();
   const statusId = useId();
   const [titleFocused, setTitleFocused] = useState(false);
-  const run = useMissionStore(s => selectPrimaryRun(s, task));
+  const run = useMissionStore(s => displayRun(task, selectPrimaryRun(s, task)));
   const binding = run?.binding_snapshot;
-  const model = run?.observed_model ?? run?.requested_model ?? binding?.model_id;
+  const { model, labelKey } = runModelDisplay(run);
+  const modelLabel = model && t(labelKey);
   const live = run && LIVE_RUN_STATES.includes(run.state);
+  const pending = hasPendingAssignment(task, run, assigned);
+  const process = !managingFailure && run && binding && binding.runtime !== "fake" && run.exec_id
+    ? <ProcessStatus run={run} disconnected={disconnected} /> : null;
   const failed = task.state === "failed" && run?.state === "failed";
   const succeeded = task.state === "succeeded" && run?.state === "succeeded";
   const cancelled = task.state === "cancelled" && run?.state === "cancelled";
   const supersededWithHistory = task.state === "superseded" && !!run;
   const failureCode = failed ? run.failure_code : null;
-  const status = taskStatusDisplay(task, live ? run.state : null, approvalPending);
+  const planSetupFailure = planningSetupFailureKey(task, run);
+  // 실패한 행만 구독 안에서 작업 상태를 읽는다 — 동기화 알림마다 300개 행이 다시 읽지 않게.
+  const previousFailure = useMissionStore(s => failed ? selectPreviousInternalFailure(s, task, run) : null);
+  const showHistory = pending || (inRepair && failed);
+  const report = useMissionStore(s => showHistory && run && runReportLabelKey(s.decisions, task, run));
+  const status = inRepair ? repairDisplay(task)
+    : taskStatusDisplay(task, live ? run.state : null, inputPending);
+  const automatic = automaticWaitKey(task);
   const recovery = task.state === "blocked" && task.blocked_code === "outcome_unknown" &&
     (run?.state === "unknown" || run?.state === "interrupted") ? run : null;
   return <>
     {registerTitle && <button type="button" className="orchestration-title" aria-describedby={waiting ? `${statusId} ${statusId}-order` : statusId}
       ref={titleRef} onFocus={() => setTitleFocused(true)} onBlur={() => setTitleFocused(false)}
-      onClick={onOpenActivity}>{task.title}</button>}
+      title={`#${task.ordinal + 1} · ${task.title}`} onClick={onOpenActivity}>{task.title}</button>}
     <div>{status.glyph} <span id={statusId} aria-live={titleFocused ? "polite" : undefined}>
-      {t(status.labelKey)}{recovery && !recovery.reconciliation_ref && ` · ${runStateLabel(t, recovery.state)}`}
+      {automatic && !disconnected ? <AutomaticWaitText task={task} /> : t(status.labelKey)}
+      {recovery && !recovery.reconciliation_ref && ` · ${runStateLabel(t, recovery.state)}`}
     </span> · {roleLabel(t, task.role)}</div>
-    {run && <small className="muted">{[!live && t("missions.board.lastRun"),
-      binding && runtimeNames[binding.runtime], binding?.provider_id, model,
-      t("missions.team.attempt", { n: run.attempt })].filter(Boolean).join(" · ")}</small>}
-    {run && binding && binding.runtime !== "fake" && run.exec_id && <ProcessStatus run={run} disconnected={disconnected} />}
-    {task.state === "running" && run && (run.state === "prepared" || run.state === "starting" || (run.state === "running" && !approvalPending)) &&
+    {pending && (assigned || task.binding_id) && <small className="board-assignment">
+      {t(pendingModelLabel(task))} · {boardModelText(assigned) || t("missions.office.modelUnknown")}
+    </small>}
+    {!managingFailure && run && (showHistory ? <details className="board-previous-run" key={run.id}>
+      <summary>{t("missions.board.lastRun")} · {t("missions.team.attempt", { n: run.attempt })}</summary>
+      <small>{[modelLabel, modelText(binding, model), report ? t(report) : runStateLabel(t, run.state)].filter(Boolean).join(" · ")}</small>
+      {inRepair && failed && <small>{failureCode === "INTERNAL" ? attemptInternalLabel(t, run)
+        : failureCode ? missionError(t, { code: failureCode, message: "" }).message
+        : t("missions.outcome.failedNoCode")}</small>}
+      {process}
+    </details> : <small className="muted">{[!live && t("missions.board.lastRun"), modelLabel,
+      boardModelText(binding, model), t("missions.team.attempt", { n: run.attempt })].filter(Boolean).join(" · ")}</small>)}
+    {!showHistory && process}
+    {task.state === "running" && run && (run.state === "prepared" || run.state === "starting" || (run.state === "running" && !inputPending)) &&
       <RunningActivity run={run} />}
-    {failureCode && <small>{missionError(t, { code: failureCode, message: "" }).message}</small>}
-    {!waitsForDependency(task) && task.state !== "cancelled" && !recovery?.reconciliation_ref && task.blocked_code && task.blocked_code !== failureCode &&
+    {!inRepair && !managingFailure && failureCode && <small>{planSetupFailure
+      ? t(planSetupFailure, { missionId: task.mission_id, path, commit: base.slice(0, 12) })
+      : previousFailure ? t("missions.detail.repeatedInternal")
+      : failureCode === "INTERNAL" ? t("missions.detail.internalFailure")
+      : missionError(t, { code: failureCode, message: "" }).message}</small>}
+    {!inRepair && !managingFailure && !planSetupFailure && !automatic && !waitsForDependency(task) && task.state !== "cancelled" && !recovery?.reconciliation_ref && task.blocked_code && normalizeDebugCode(task.blocked_code) !== failureCode &&
       <small>{blockedReasonLabel(t, task.blocked_code)}</small>}
-    {failed && !failureCode && !task.blocked_code && <small>{t("missions.outcome.failedNoCode")}</small>}
+    {!inRepair && !managingFailure && failed && !failureCode && !task.blocked_code && <small>{t("missions.outcome.failedNoCode")}</small>}
     {(live || failed || succeeded || cancelled || supersededWithHistory) && onOpenActivity && <button type="button" onClick={onOpenActivity}
+      data-board-activity=""
       {...taskActionLabel(task, t(live ? "missions.board.openActivity" : "missions.detail.tab.activity"))} />}
     {onOpenActivity && (failed || succeeded) && run?.result_ref &&
       <RunResult key={run.id} task={task} artifact={run.result_ref} />}
+    {/* 실행 관리에서 최신 시도가 직전 시도로 이동해도 열어 둔 원문과 초점은 해당 실행에 남긴다. */}
+    {!open && failed && [run, previousFailure].map(item => {
+      if (!item) return null;
+      const previous = item.id !== run.id ? runModelDisplay(item) : null;
+      if (!previous && !item.result_ref) return null;
+      return <div key={item.id} className={previous ? "board-previous-run" : undefined}>
+        {previous && <small>{[t("missions.talk.previousRun"), t("missions.team.attempt", { n: item.attempt }),
+          previous.model && t(previous.labelKey), boardModelText(previous.binding, previous.model)].filter(Boolean).join(" · ")}</small>}
+        {item.result_ref && <RunResult task={task} artifact={item.result_ref} attempt={previous ? item.attempt : undefined} />}
+      </div>;
+    })}
     {waiting && <small className="muted" id={statusId + "-order"} aria-live={titleFocused ? "polite" : undefined}>
       {t("missions.board.planOrder", { position: task.ordinal + 1 })}
     </small>}

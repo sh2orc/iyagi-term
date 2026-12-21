@@ -158,6 +158,29 @@ describe("TerminalRegistry 렌더러 유지(LRU)", () => {
     registry.disposeAll();
   });
 
+  it("재부착은 그 렌더러만 다시 그리고, 다른 pane과 함께 쓰는 아틀라스는 복구 때만 비운다", () => {
+    const refresh = vi.fn();
+    const reattach = vi.fn();
+    const registry = new TerminalRegistry({
+      createTerminal: fakeTerminal,
+      createDom: makeDom,
+      createRenderer: () => ({ dispose: vi.fn(), refresh, reattach }),
+    });
+    const entry = registry.acquire("v1");
+    entry.mount(makeParent());
+    entry.unmount();
+    entry.mount(makeParent());
+    // 분할처럼 cleanup 없이 다른 host로 옮기는 재부착도 같다.
+    entry.mount(makeParent());
+    expect(reattach).toHaveBeenCalledTimes(2);
+    expect(refresh).not.toHaveBeenCalled();
+
+    registry.refreshRenderers();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(reattach).toHaveBeenCalledTimes(2);
+    registry.disposeAll();
+  });
+
   it("숨겨도 렌더러를 폐기하지 않고, 재부착 때 재생성하지 않는다", () => {
     const renderers = trackingRenderers();
     const registry = new TerminalRegistry({
@@ -250,6 +273,8 @@ describe("TerminalRegistry 렌더러 컨텍스트 상실(WebGL onDead)", () => {
       created += 1;
       return { dispose: () => disposedIds.push(id) };
     };
+    const onFallback = vi.fn();
+    factory.onFallback = onFallback;
     const registry = new TerminalRegistry({
       createTerminal: fakeTerminal,
       createDom: makeDom,
@@ -258,6 +283,7 @@ describe("TerminalRegistry 렌더러 컨텍스트 상실(WebGL onDead)", () => {
     return {
       registry,
       disposedIds,
+      onFallback,
       createdCount: () => created,
       /** 애드온이 onContextLoss에서 dispose+onDead를 치는 순간을 흉내 낸다. */
       loseContext: () => hooks!.onDead?.(),
@@ -292,6 +318,17 @@ describe("TerminalRegistry 렌더러 컨텍스트 상실(WebGL onDead)", () => {
     expect(h.registry.liveRendererCount).toBe(1);
   });
 
+  it("보이는 pane에 렌더러를 만들지 못하면 DOM 대체를 알린다", () => {
+    const onFallback = vi.fn();
+    const registry = new TerminalRegistry({
+      createTerminal: fakeTerminal,
+      createDom: makeDom,
+      createRenderer: Object.assign(() => null, { onFallback }),
+    });
+    registry.acquire("v1").mount(makeParent());
+    expect(onFallback).toHaveBeenCalledTimes(1);
+  });
+
   describe("재시도 예산(2s → 8s → 30s)", () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
@@ -320,6 +357,24 @@ describe("TerminalRegistry 렌더러 컨텍스트 상실(WebGL onDead)", () => {
       entry.unmount();
       entry.mount(makeParent());
       expect(h.createdCount()).toBe(5);
+    });
+
+    it("재시도를 다 써 DOM 렌더러에 머물 때만 대체를 알리고, 숨은 pane은 알리지 않는다", () => {
+      const h = contextLossHarness();
+      const entry = h.registry.acquire("v1");
+      entry.mount(makeParent());
+      exhaust(h);
+      expect(h.onFallback).not.toHaveBeenCalled();
+
+      h.loseContext();
+      expect(h.onFallback).toHaveBeenCalledTimes(1);
+
+      // 다시 보이면 새로 만든다 — 숨은 채 잃은 것은 다음 mount가 되살리므로 알리지 않는다.
+      entry.unmount();
+      entry.mount(makeParent());
+      entry.unmount();
+      h.loseContext();
+      expect(h.onFallback).toHaveBeenCalledTimes(1);
     });
 
     it("충분히(60초) 버틴 렌더러를 잃으면 새 사고로 보고 예산을 되돌린다", () => {

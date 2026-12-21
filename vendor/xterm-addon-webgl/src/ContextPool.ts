@@ -43,19 +43,21 @@ export function takeContext(document: Document, preserveDrawingBuffer: boolean):
 
 /**
  * Must only be called once every resource of the previous owner has been deleted and its listeners
- * have been removed.
+ * have been removed. A context that is not `reusable` is only shrunk, like one that is lost or finds the
+ * pool full.
  */
-export function returnContext(context: IPooledContext, document: Document, preserveDrawingBuffer: boolean): void {
+export function returnContext(context: IPooledContext, document: Document, preserveDrawingBuffer: boolean, reusable: boolean = true): void {
   const { canvas, gl } = context;
-  if (gl.isContextLost() || pool.length >= Constants.MAX_POOLED) {
+  // Frees the drawing buffer now, also of a context that is dropped: that one would keep a buffer as
+  // large as its terminal until garbage collection. The next owner sizes the canvas anyway.
+  canvas.width = 1;
+  canvas.height = 1;
+  if (!reusable || gl.isContextLost() || pool.length >= Constants.MAX_POOLED) {
     return;
   }
   gl.bindVertexArray(null);
   gl.useProgram(null);
-  // Frees the drawing buffer; the next owner sizes the canvas anyway. Resizing to the size it
-  // already has would not clear the previous terminal's pixels, so clear them explicitly.
-  canvas.width = 1;
-  canvas.height = 1;
+  // Resizing to the size it already has would not clear the previous terminal's pixels, so clear them explicitly.
   gl.clearColor(0, 0, 0, 0);
   const entry = { canvas, gl, document, preserveDrawingBuffer };
   pool.push(entry);

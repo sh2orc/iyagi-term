@@ -13,16 +13,17 @@ import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
 import { submitReview, useAutomationStore } from "./automationStore";
+import { wireBytes } from "./fieldReport";
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 
 function fieldReport(text: string) {
-  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  // 데몬과 같은 전송 크기(JSON 인코딩)여야 reportError가 응답을 모순으로 보지 않는다.
   const rows = text.split("\n").map(line => ({
-    bytes: bytes(line), issue: null, confidence: 50, accepted: 0, misses: 0,
+    bytes: wireBytes(line), issue: null, confidence: 50, accepted: 0, misses: 0,
   }));
-  return { rows, text, bytes: bytes(text), limit: 4000, submit: true, issue: null, confirmation: false };
+  return { rows, text, bytes: wireBytes(text), limit: 4000, submit: true, issue: null, confirmation: false };
 }
 
 afterEach(() => {
@@ -1054,6 +1055,30 @@ it("거절된 요청과 확인하지 못한 요청을 낭독 영역에 다르게
   } finally {
     restore();
   }
+});
+
+it("데몬이 사유 코드로 거절하면 pane 검토 창에 원문 코드 대신 풀어 쓴 문구를 보여 준다", async () => {
+  const { button, fields, update } = await openEditableReview();
+  const status = () => host!.querySelector<HTMLElement>("dialog [role=status]")!;
+
+  // 위험 확인 없이 승인 — 데몬이 사유 코드로 거절한다.
+  update.mockRejectedValueOnce(new RpcClientError("INVALID_STATE", "risk acknowledgement required", false, { reason_code: "version_risk" }));
+  await click(button("승인"));
+  expect(status().getAttribute("data-outcome")).toBe("refused");
+  expect(status().textContent).toContain(t("automation.error.rejected.version_risk"));
+  expect(status().textContent).not.toContain("version_risk");
+
+  // 검증 요청이 "검토본이 바뀌었다"는 사유로 거절된다.
+  fields.mockRejectedValueOnce(new RpcClientError("INVALID_STATE", "refresh pending review", false, { reason_code: "automation_review_changed" }));
+  await click(button("검증"));
+  expect(status().getAttribute("data-outcome")).toBe("refused");
+  expect(status().textContent).toContain(t("automation.error.rejected.automation_review_changed"));
+  expect(status().textContent).not.toContain("automation_review_changed");
+
+  // 풀어 쓸 문구가 없는 거절은 지금처럼 원문 코드를 함께 보여 준다.
+  update.mockRejectedValueOnce(new RpcClientError("INVALID_STATE", "not pending", false, { reason_code: "automation_not_pending" }));
+  await click(button("승인"));
+  expect(status().textContent).toContain("automation_not_pending");
 });
 
 it("검토 창은 열리면 창에 포커스가 있고 닫히면 트리거로 돌아온다", async () => {

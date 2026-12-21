@@ -2,9 +2,11 @@ import { act } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { MessageComposer } from "./MessageComposer";
 import { MessageRecovery } from "./MessageRecovery";
+import { TeamDeliveryReview } from "./TeamDelivery";
 import { PendingMessages } from "./PendingMessages";
 import { getMessageJournal, messageScope, readPendingMessageBody, setMessageJournalForTests } from "./messageJournal";
 import { resetMessageDraftsForTests } from "./messageSubmission";
+import { startMissionSync, useMissionStore } from "./store";
 import { uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
@@ -38,6 +40,88 @@ async function setup(replacement = false) {
   const snapshot = () => client.missionSnapshot({ mission_id: mission.id, snapshot_id: null, cursor: null });
   return { client, mission, source, scope, render, mount, input, button, snapshot };
 }
+
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+  "저장 후 기록 조회에 실패하면 지시를 다시 보내지 않고 기록만 갱신한다 (재전송 %s, 기존 조회 %s)", async (replacement, loaded) => {
+  const s = await setup(replacement);
+  const before = await s.snapshot();
+  const read = vi.fn(s.snapshot);
+  const stop = startMissionSync({
+    events: { subscribe: () => ({ dispose() {} }) },
+    missionList: params => s.client.missionList(params),
+    missionSnapshot: read,
+  });
+  const send = vi.spyOn(s.client, "missionMessage");
+  const upload = vi.spyOn(s.client, "artifactBegin");
+  if (loaded) await useMissionStore.getState().syncMission(s.mission.id);
+  const ui = await s.mount();
+  try {
+    read.mockRejectedValueOnce(new Error("snapshot unavailable"));
+    setValue(s.input(ui), "메뉴를 확인하세요.");
+    click(s.button(ui));
+    await flushAsync(12);
+    const notice = () => ui.container.querySelector('[data-testid="message-sync-notice"]');
+    expect(notice()?.textContent).toContain(t("missions.messageRecovery.syncDelayed"));
+    expect(await getMessageJournal().load(s.scope)).toBeNull();
+    expect(read).toHaveBeenCalledTimes(loaded ? 2 : 1);
+    const refresh = notice()!.querySelector("button")!;
+    expect(refresh.textContent).toBe(t("missions.sync.retry"));
+    const focusTarget = replacement ? ui.container.querySelector('[data-testid="message-replacement-saved"]') : s.input(ui);
+    expect(focusTarget).not.toBeNull();
+    if (!loaded) read.mockResolvedValueOnce(before);
+    refresh.focus();
+    click(refresh);
+    expect(notice()?.textContent).toContain(t("missions.sync.loading"));
+    expect(refresh.disabled).toBe(true);
+    expect(document.activeElement).toBe(focusTarget);
+    if (!loaded) {
+      await flushAsync();
+      expect(notice()?.textContent).toContain(t("missions.messageRecovery.syncDelayed"));
+      expect(refresh.disabled).toBe(false);
+      click(refresh);
+    }
+    await flushAsync(12);
+    expect(notice()).toBeNull();
+    expect(document.activeElement).toBe(focusTarget);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledOnce();
+    expect(upload).toHaveBeenCalledOnce();
+    expect(Object.values(useMissionStore.getState().messages).some(message =>
+      message.body_ref.id === send.mock.calls[0][0].body_ref.id)).toBe(true);
+  } finally { ui.unmount(); stop(); s.client.dispose(); }
+});
+
+it.each([false, true])("변경 알림 없이 전송해도 먼저 시작된 조회에 지시가 빠졌을 때만 다시 읽는다 (최신 응답 %s)", async current => {
+  const s = await setup();
+  const before = await s.snapshot();
+  let finish!: (page: typeof before) => void;
+  const pending = new Promise<typeof before>(resolve => { finish = resolve; });
+  const read = vi.fn(s.snapshot).mockReturnValueOnce(pending);
+  const stop = startMissionSync({
+    events: { subscribe: () => ({ dispose() {} }) },
+    missionList: params => s.client.missionList(params),
+    missionSnapshot: read,
+  });
+  const send = vi.spyOn(s.client, "missionMessage");
+  const ui = await s.mount();
+  try {
+    act(() => { void useMissionStore.getState().syncMission(s.mission.id); });
+    setValue(s.input(ui), "메뉴 흐름을 확인하세요.");
+    click(s.button(ui));
+    await flushAsync(12);
+    expect(send).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    const after = await s.snapshot();
+    expect(useMissionStore.getState().sync[s.mission.id]?.hintSeq).toBe(after.at_seq);
+    finish(current ? after : before);
+    await flushAsync(12);
+    expect(read).toHaveBeenCalledTimes(current ? 1 : 2);
+    const state = useMissionStore.getState();
+    expect(state.sync[s.mission.id]).toMatchObject({ atSeq: after.at_seq, dirty: false, hintSeq: null });
+    expect(Object.values(state.messages).filter(message => message.mission_id === s.mission.id)).toHaveLength(1);
+    expect(send).toHaveBeenCalledOnce();
+  } finally { ui.unmount(); stop(); s.client.dispose(); }
+});
 
 it.each([false, true])("재시작 복원은 원문 대신 요청 참조를 읽고 같은 요청만 확인한다: replacement=%s", async replacement => {
   const s = await setup(replacement), journal = getMessageJournal();
@@ -170,6 +254,48 @@ it("서버 거절 뒤 기록 삭제가 실패하면 원래 요청을 유지하�
   ui.unmount();
 });
 
+it.each(["이 창의 수정본", "다른 창의 수정본", "  다른 창의 수정본  "])(
+  "다른 창의 재전송을 확인한 뒤 내용이 다른 초안만 복사할 수 있다 · %s", async localText => {
+  const s = await setup(true);
+  const ui = await s.mount();
+  try {
+    const ref = await uploadTextArtifact(s.client, "다른 창의 수정본", { missionId: s.mission.id });
+    const other = { request_id: crypto.randomUUID(), mission_id: s.mission.id, expected_revision: s.mission.revision,
+      target_task_id: null, body_ref: ref, supersedes_message_id: s.source.id };
+    await getMessageJournal().save(other);
+    const send = vi.spyOn(s.client, "missionMessage");
+    setValue(s.input(ui), localText);
+    click(s.button(ui));
+    await flushAsync(12);
+    expect(send).not.toHaveBeenCalled();
+    expect(s.input(ui).value).toBe("다른 창의 수정본");
+    click(s.button(ui));
+    await flushAsync(12);
+    expect(send).toHaveBeenCalledWith(other);
+    expect(ui.container.querySelector('[data-testid="message-replacement-saved"]')).not.toBeNull();
+    const checkDraft = () => {
+      expect(s.button(ui)).toBeNull();
+      expect(send).toHaveBeenCalledOnce();
+      const field = ui.container.querySelector<HTMLTextAreaElement>('[data-testid="unsent-replacement-draft"]');
+      if (localText.trim() === "다른 창의 수정본") {
+        expect(field).toBeNull();
+        expect(ui.container.textContent).not.toContain(t("missions.messageRecovery.unsentDraft"));
+        return;
+      }
+      expect(field?.value).toBe(localText);
+      expect(field?.readOnly).toBe(true);
+      expect(field?.disabled).toBe(false);
+      expect(field?.labels?.[0].textContent).toContain(t("missions.messageRecovery.unsentDraft"));
+    };
+    checkDraft();
+    const replacement = fakeMessage(s.mission.id, "user", { supersedes_message_id: s.source.id, body_ref: ref });
+    ui.rerender(<TeamDeliveryReview mission={s.mission} names={new Map()} issues={[]} id={s.source.id}
+      replacements={new Map([[s.source.id, replacement]])} select={vi.fn()} />);
+    await flushAsync();
+    checkDraft();
+  } finally { ui.unmount(); s.client.dispose(); }
+});
+
 it("다른 창의 미확인 요청을 덮어쓰지 않고 복원하며 이 창의 초안은 뒤에 유지한다", async () => {
   const s = await setup(), journal = getMessageJournal();
   const ui = await s.mount();
@@ -205,7 +331,7 @@ it("다른 창의 본문을 읽지 못해도 이 창의 초안을 보이고 요�
   ui.unmount();
 });
 
-it("본문을 읽지 못한 다른 창의 요청이 거절되면 새 전송에는 화면에 보이는 이 창의 초안만 사용한다", async () => {
+it.each([true, false])("다른 창의 요청이 거절되면 새 전송에는 이 창의 초안만 사용한다 (본문 읽기 성공 %s)", async readable => {
   const s = await setup(), journal = getMessageJournal();
   const ui = await s.mount();
   try {
@@ -214,11 +340,12 @@ it("본문을 읽지 못한 다른 창의 요청이 거절되면 새 전송에�
     const other = { request_id: crypto.randomUUID(), mission_id: s.mission.id, expected_revision: s.mission.revision,
       target_task_id: null, body_ref: await uploadTextArtifact(s.client, "다른 창의 지시", { missionId: s.mission.id }) };
     await journal.save(other);
-    vi.spyOn(s.client, "artifactRead").mockRejectedValueOnce(new Error("connection lost"));
+    if (!readable) vi.spyOn(s.client, "artifactRead").mockRejectedValueOnce(new Error("connection lost"));
     const send = vi.spyOn(s.client, "missionMessage");
     click(s.button(ui)); await flushAsync(12);
     expect(send).not.toHaveBeenCalled();
-    expect(ui.container.textContent).toContain(t("missions.composer.bodyUnavailable"));
+    if (readable) expect(s.input(ui).value).toBe("다른 창의 지시");
+    else expect(ui.container.textContent).toContain(t("missions.composer.bodyUnavailable"));
     expect(s.input(ui).disabled).toBe(true);
     expect(s.button(ui).textContent).toBe(t("missions.messageRecovery.checkReceipt"));
 

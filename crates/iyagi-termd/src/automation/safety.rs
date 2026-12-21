@@ -80,6 +80,8 @@ pub(super) fn gate(job: &FireJob, text: &str) -> bool {
 
 // Match both sides of a successful manual review. Expired or cleared approvals,
 // a different target/version and auto-deliveries cannot bootstrap trust.
+// Only the exact text counts: a long proposal is stored clipped, so matching its
+// prefix would hand automatic delivery to text nobody reviewed.
 fn evidence(events: &VecDeque<AutomationChangedPayload>, job: &FireJob, text: &str) -> (u32, u32) {
     let mut approved = HashSet::new();
     let mut sent = HashSet::new();
@@ -303,5 +305,49 @@ mod tests {
         let allowed = assess(&events, &open, "password=hidden", false).expect("decision");
         assert_eq!(allowed.risk, Risk::Sensitive);
         assert_eq!(allowed.action, Action::Auto);
+    }
+
+    #[test]
+    fn evidence_counts_only_the_exact_reviewed_text() {
+        let long = "가".repeat(2_000); // 6,000 bytes — 이벤트에는 잘려 남는다
+        let job = unprotected_job(&long);
+        let audit = AutomationAudit {
+            fields: None,
+            safety: None,
+            proposal_id: "p".into(),
+            submit: job.submit,
+            trigger: "every".into(),
+            feedback: None,
+            duplicate: None,
+        };
+        let make = |change, reason: Option<&str>, text: &str| AutomationChangedPayload {
+            config_version: None,
+            event_id: None,
+            audit: Some(audit.clone()),
+            rule_id: job.rule_id.clone(),
+            change,
+            session_id: Some(job.session_id.clone()),
+            reason_code: reason.map(str::to_owned),
+            name: None,
+            text: Some(text.into()),
+            detail: None,
+            at_ms: 1,
+        };
+        // 기록은 최신이 앞 — 승인(오래된 것) 뒤에 전송이 온다.
+        let clipped = clip_for_event(&long);
+        let events = VecDeque::from([
+            make(AutomationChange::Fired, None, &clipped),
+            make(AutomationChange::Updated, Some("approved"), &clipped),
+        ]);
+        // 긴 글은 기록에 잘려 남는다 — 앞 4,000바이트만 같은 다른 글이 검토 없이 자동 전송
+        // 신뢰를 얻으면 안 되므로, 정확히 같은 글만 센다.
+        assert_eq!(evidence(&events, &job, &long), (0, 0));
+        assert_eq!(evidence(&events, &job, "git status"), (0, 0));
+        // 잘리지 않는 짧은 글은 그대로 실리므로 정확히 같은 글이면 센다.
+        let short = VecDeque::from([
+            make(AutomationChange::Fired, None, "git status"),
+            make(AutomationChange::Updated, Some("approved"), "git status"),
+        ]);
+        assert_eq!(evidence(&short, &job, "git status"), (1, 0));
     }
 }

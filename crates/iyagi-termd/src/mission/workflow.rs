@@ -828,6 +828,7 @@ pub fn mint_verify_task(
         attempt_count: 1,
         repair_cycle: 0,
         failure_repair_run_ids: vec![],
+        pending_binding_fingerprint: None,
         integration: None,
         replacement_of: None,
         blocked_code: None,

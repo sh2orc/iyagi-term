@@ -13,6 +13,7 @@ export interface StatusNoticeProps {
   testId: string;
   line: ReactNode;
   details?: ReactNode;
+  detailsLabel?: string;
   actions?: ReactNode;
 }
 
@@ -40,7 +41,7 @@ export function StatusNotice(props: StatusNoticeProps): JSX.Element {
             }
           }}
         >
-          <summary id={detailsId} aria-labelledby={`${lineId} ${detailsId}`}>{t("missions.common.details")}</summary>
+          <summary id={detailsId} aria-labelledby={`${lineId} ${detailsId}`}>{props.detailsLabel ?? t("missions.common.details")}</summary>
           <div className="mission-status-notice-body">{props.details}</div>
         </details>
       ) : null}

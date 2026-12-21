@@ -13,7 +13,7 @@ const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayou
 
 type Props =
   | { location: "empty"; cliMissing: boolean }
-  | { location: "settings"; onOpenSetup: () => void; team?: Pick<TeamTemplate, "id" | "label">; checkingTeam: boolean; preparedTeamId: string | null };
+  | { location: "settings"; onOpenSetup: () => void; team?: Pick<TeamTemplate, "id" | "label">; checkingTeam: boolean; teamLoadFailed?: boolean; preparedTeamId: string | null };
 
 /** 기존 탐지·저장 결과만 사용한다. CLI가 보인다고 로그인이나 역할 연결이 끝난 것은 아니다. */
 export function MissionStartSteps(props: Props) {
@@ -68,7 +68,8 @@ export function MissionStartSteps(props: Props) {
   if (entry.hidden) return null;
   const reason = entry.reasonKey ? t(entry.reasonKey) : dirty ? t("profile.closeUnsaved") : null;
   const blocked = !entry.enabled || dirty;
-  const failed = props.location === "empty" && !blocked && savedTeam === "failed";
+  const failed = !blocked && (props.location === "empty" ? savedTeam === "failed"
+    : props.teamLoadFailed && !props.team && !props.checkingTeam);
   const team = props.location === "settings" ? props.team : savedTeam === "failed" ? undefined : savedTeam;
   const checking = props.location === "settings"
     ? props.checkingTeam && !team

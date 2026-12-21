@@ -27,7 +27,10 @@ import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
 import { copyText } from "../copyText";
 import { useMissionStore } from "./store";
+import { AnswerReceipt } from "./AnswerReceipt";
 import {
+  answerRecipientRun,
+  isTaskAnswer,
   isUserFacingTask,
   selectDecisionByAnswerMessage,
   selectMissionMessages,
@@ -38,7 +41,7 @@ import { MessageComposer } from "./MessageComposer";
 import { useTeamNote } from "./teamNote";
 import { MessageRecovery } from "./MessageRecovery";
 import { decisionOptionLabel, deliveryLabelKey } from "./labels";
-import { missionError } from "./errors";
+import { missionFailureSummary } from "./errors";
 import { useMissionUiStore } from "./uiStore";
 import { formatClock, formatElapsedTime, useArtifactText } from "./viewUtils";
 
@@ -314,7 +317,7 @@ function OutcomeCard(props: {
   const failed = mission.state === "failed";
   // 요약 카드는 끝난 사실의 기록이다 — 오류 알림(role=alert)으로 낭독하지 않는다.
   const explanation = failed && mission.failure_code !== null
-    ? missionError(t, { code: mission.failure_code, message: "" })
+    ? missionFailureSummary(t, mission.failure_code)
     : null;
   return (
     <section className="mission-card mission-outcome-card" data-testid="mission-outcome-card" data-state={mission.state}>
@@ -495,14 +498,18 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
   const body = useArtifactText(message.body_ref, bodyAttempt);
   const retryBody = body.error ? () => setBodyAttempt(attempt => attempt + 1) : undefined;
   const note = useTeamNote(message, body.text);
-  const author = note.sender ? `${note.from} → ${note.to}` : note.from;
-  // 실행 정보가 바뀌어도 링크의 활성 여부가 같으면 과거 메시지를 다시 그리지 않는다.
-  const runId = message.run_id;
-  const hasRun = useMissionStore((s) => !!runId && !!s.runs[runId]);
   const linkedDecision = useMissionStore((s) =>
     message.role === "system" ? selectDecisionByAnswerMessage(s, message.mission_id, message.id) : null,
   );
-  const parsedAnswer = message.role === "system" ? parseDecisionAnswer(body.text) : null;
+  const taskAnswer = isTaskAnswer(message, linkedDecision) ? linkedDecision : null;
+  const author = taskAnswer ? `${t("missions.talk.yourAnswer")} → ${note.to}`
+    : note.sender ? `${note.from} → ${note.to}` : note.from;
+  const runId = message.run_id;
+  const hasRun = useMissionStore(s => taskAnswer
+    ? !!answerRecipientRun(s, message, taskAnswer) : !!runId && !!s.runs[runId]);
+  // A free-form reply can itself be JSON. Only parse a separate envelope.
+  const parsedAnswer = message.role === "system" && linkedDecision?.answer_ref?.id !== message.body_ref.id
+    ? parseDecisionAnswer(body.text) : null;
   const parsedDecisionId = parsedAnswer?.decisionId ?? null;
   const bodyDecision = useMissionStore((s) => (parsedDecisionId !== null ? s.decisions[parsedDecisionId] ?? null : null));
   const decision = linkedDecision ?? bodyDecision;
@@ -515,8 +522,8 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
         {!isDecisionAnswer && !body.error && body.text ? (
           <MessageCopy key={message.body_ref.id} text={note.text ?? body.text} author={author} />
         ) : null}
-        {/* 결정 답변은 승인 응답만 전달 상태가 갱신되고 나머지는 queued로 남는다 — 실패만 보인다. */}
-        {message.role === "user" || note.sender || (isDecisionAnswer && message.delivery === "rejected") ? (
+        {taskAnswer ? <AnswerReceipt message={message} decision={taskAnswer} />
+          : message.role === "user" || note.sender || (isDecisionAnswer && message.delivery === "rejected") ? (
           <span className={`mission-msg-delivery delivery-${message.delivery}`}>
             {t(deliveryLabelKey(message.delivery))}
           </span>
@@ -528,7 +535,8 @@ const LeadMessage = memo(function LeadMessage(props: { message: Message; recover
             title={t("missions.lead.runLink")}
             disabled={!hasRun}
             onClick={() => {
-              const run = useMissionStore.getState().runs[runId];
+              const store = useMissionStore.getState();
+              const run = taskAnswer ? answerRecipientRun(store, message, taskAnswer) : store.runs[runId];
               if (run) props.onOpenRun(run);
             }}
             data-testid="msg-run-link"

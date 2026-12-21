@@ -391,6 +391,38 @@ it("빈 명령을 제출하면 입력에 초점과 오류를 연결하고 유효
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ command: "deploy", session_id: "sess-1" }));
 });
 
+it("실행 때 데몬이 거절할 터미널 제어 문자가 든 명령은 예약하지 않고 고칠 칸을 알려 준다", async () => {
+  useWorkbenchStore.setState({ panes: {
+    leaf: { leafId: "leaf", viewId: "view", sessionId: "sess-1", workloadId: "workload-1", title: "shell", cwd: "/repo", phase: "live", error: null, usage: null, flowBlocked: false },
+  }, focusedLeafId: "leaf" });
+  const create = vi.fn().mockResolvedValue({ schedule_id: "sch-1" });
+  const ui = await render({ scheduleCreate: create, scheduleList: vi.fn().mockResolvedValue([]), scheduleCancel: vi.fn() });
+  const command = ui.querySelector<HTMLInputElement>("input.palette-input")!;
+  const submit = [...ui.querySelectorAll("button")].find(button => button.textContent === t("schedule.submit"))!;
+  const edit = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(command, value);
+    command.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  // 예약 실행의 PTY 쓰기는 CR/LF를 제외한 ASCII 제어 문자를 한 바이트도 쓰기 전에 거절한다
+  // (inject.rs checked_text_bytes) — 예약은 만들어 두고 실행 시각에 건너뛰는 대신 여기서 막는다.
+  for (const control of ["\t", "\u0003", "\u001b", "\u007f"]) {
+    const text = `echo a${control}b`;
+    edit(text);
+    expect(command.value).toBe(text);
+    act(() => { submit.click(); });
+    expect(create).not.toHaveBeenCalled();
+    expect(ui.querySelector('[role="alert"]')?.textContent).toBe(t("schedule.error.control"));
+    expect(document.activeElement === command).toBe(true);
+    expect(command.getAttribute("aria-invalid")).toBe("true");
+  }
+  edit("echo ab");
+  expect(ui.querySelector('[role="alert"]')).toBeNull();
+  expect(command.hasAttribute("aria-invalid")).toBe(false);
+  await act(async () => { command.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ command: "echo ab", session_id: "sess-1" }));
+});
+
 it("과거 시각으로 예약하면 시각 입력에 오류와 초점을 연결하고 명령을 유지한 채 수정할 수 있다", async () => {
   useWorkbenchStore.setState({ panes: {
     leaf: { leafId: "leaf", viewId: "view", sessionId: "sess-1", workloadId: "workload-1", title: "shell", cwd: "/repo", phase: "live", error: null, usage: null, flowBlocked: false },

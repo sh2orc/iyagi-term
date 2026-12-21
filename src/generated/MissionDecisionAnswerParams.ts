@@ -3,4 +3,4 @@ import type { ArtifactRef } from "./ArtifactRef";
 import type { Id } from "./Id";
 import type { U64String } from "./U64String";
 
-export type MissionDecisionAnswerParams = { request_id: Id, mission_id: Id, expected_revision: U64String, decision_id: Id, option_id: string | null, answer_ref: ArtifactRef | null, };
+export type MissionDecisionAnswerParams = { request_id: Id, mission_id: Id, expected_revision: U64String, decision_id: Id, option_id: string | null, answer_ref: ArtifactRef | null, expected_binding_revision?: U64String | null, };

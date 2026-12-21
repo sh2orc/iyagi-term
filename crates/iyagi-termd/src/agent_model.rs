@@ -1123,6 +1123,15 @@ pub fn launch_model(agent: &str, argv: &[String]) -> LaunchModel {
                     1
                 }
             }
+            "gemini" => {
+                // `--model <model>` — 미션 실행 계획(gemini.rs)이 쓰는 같은 플래그.
+                if let Some((value, step)) = flag_value(argv, i, &["--model"]) {
+                    out.observation.model = clean_label(value);
+                    step
+                } else {
+                    1
+                }
+            }
             _ => break,
         };
         i += step;
@@ -1581,6 +1590,19 @@ model = "not-a-codex-model"
         );
         assert_eq!(
             launch_model("other", &args(&["other", "--model", "x"])),
+            LaunchModel::default()
+        );
+    }
+
+    #[test]
+    fn gemini_launch_argument_pins_the_model() {
+        let gemini = launch_model(
+            "gemini",
+            &args(&["gemini", "--model=gemini-test", "--prompt", "hello"]),
+        );
+        assert_eq!(gemini.observation.model.as_deref(), Some("gemini-test"));
+        assert_eq!(
+            launch_model("gemini", &args(&["gemini", "--", "--model", "ignored"])),
             LaunchModel::default()
         );
     }

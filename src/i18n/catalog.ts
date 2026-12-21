@@ -76,7 +76,7 @@ export function packCatalog(scope: "base" | "missionResult" | "startup" | "workb
             && !key.includes("FullAutonomy.") && !key.includes(".launch."))
             || /^missions\.(trust|provider)\./.test(key)
             || (key.startsWith("missions.settings.")
-              && !/^missions\.settings\.(manage|advanced|saveTeam|savedConnections|selectModel|teamExperimentalRisk|teamName)$/.test(key)
+              && !/^missions\.settings\.(manage|advanced|saveTeam|savedConnections|selectModel|teamExperimentalRisk|teamName|effortDefault)$/.test(key)
               && !key.startsWith("missions.settings.probeStatus."));
           if (settingsOnly !== (scope === "settingsPage")) continue;
         }

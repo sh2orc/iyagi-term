@@ -20,6 +20,7 @@ import { useI18n } from "../../i18n";
 import { getMissionClient } from "./clientAccess";
 import { MissionErrorNotice, missionError, withSupportedActions, type MissionUiError } from "./errors";
 import { mutateWithResync } from "./mutation";
+import { runtimeNames } from "./labels";
 import { PROCESS_ABSENT_ATTESTATION, execHasRecoverableGroup, runAwaitsExitAttestation, runUserAttested } from "./runReconciliation";
 import { StatusNotice } from "./StatusNotice";
 import { useMissionStore } from "./store";
@@ -27,7 +28,7 @@ import { newRequestId } from "./viewUtils";
 import "./integration.css";
 
 export function RunExitAttestation(props: { mission: Mission; run: Run | null }): JSX.Element | null {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const run = props.run;
   const runId = run?.id ?? null;
   const exec = useMissionStore((s) => (run?.exec_id ? s.execs[run.exec_id] ?? null : null));
@@ -62,6 +63,14 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
   const ownExec = exec !== null && exec.run_id === run.id && exec.mission_id === run.mission_id ? exec : null;
   const pid = ownExec?.identity?.pid ?? null;
   const group = ownExec?.group_reference ?? null;
+  // 안내문이 시작 시각과 명령을 함께 보라고 하므로 기록된 시작 시각과 CLI를 보인다. ps의 lstart와 견주는 값이라 초까지 쓴다.
+  const startedAt = ownExec?.started_at ?? null;
+  const startedDate = startedAt === null ? null : new Date(startedAt);
+  const started = startedAt !== null && startedDate && !Number.isNaN(startedDate.getTime())
+    ? { iso: startedAt, text: startedDate.toLocaleString(language) } : null;
+  const cli = run.binding_snapshot ? runtimeNames[run.binding_snapshot.runtime] : null;
+  // 라벨은 한 문장으로 번역하고 {time} 자리에만 <time>을 넣는다 — 문장 순서는 번역이 정한다.
+  const [startedLabel, startedSuffix = ""] = t("app.time.startedAt").split("{time}");
   const titleId = `run-attest-title-${run.id}`;
 
   // 데몬이 프로세스 그룹을 되찾아 감시할 수 있는 실행은 직접 확인 정리 대상이 아니다(데몬이 거절).
@@ -144,6 +153,12 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
           ) : (
             <p className="muted" data-testid="run-attest-no-pid">{t("missions.attest.noPid")}</p>
           )}
+          {started ? (
+            <p className="mission-attest-process" data-testid="run-attest-started">
+              {cli ? <><bdi>{cli}</bdi> · </> : null}
+              {startedLabel}<time dateTime={started.iso}>{started.text}</time>{startedSuffix}
+            </p>
+          ) : null}
           {group ? (
             <p className="mission-attest-process" data-testid="run-attest-group">{t("missions.attest.group", { group })}</p>
           ) : null}

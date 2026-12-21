@@ -88,6 +88,9 @@ export function draftSendFailure(error: unknown): string {
   switch (code) {
     case "INVALID_STATE":
       if (details?.reason_code === "DRAFT_HISTORY_FULL") return t("summary.sendHistoryFull");
+      // begin_input(dispatch.rs)이 가드 일시정지 중에 내는 사유 — session.input과 같은 코드다.
+      // 재개해야 다시 보낼 수 있으므로 일반 "보낼 수 없음"과 구분한다.
+      if (details?.reason_code === "GUARD_SUSPENDED") return t("summary.sendSuspended");
       return t(details?.reason_code === "OUTPUT_CHANGED" ? "summary.sendOutputChanged" : "summary.sendNotReady");
     case "NOT_INPUT_OWNER":
     case "STALE_EPOCH":

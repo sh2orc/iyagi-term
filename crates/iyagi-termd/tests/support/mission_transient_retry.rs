@@ -439,6 +439,32 @@ fn disabled_binding_stops_the_automatic_retry_and_opens_recovery() {
 }
 
 #[test]
+fn editing_the_shared_model_during_retry_wait_requires_reassignment() {
+    let (rig, time, calls, factory) = setup();
+    let mut actor = rig.actor(factory);
+    let (_, deadline) = waiting(&rig, &mut actor, 1);
+    let queued = rig.snapshot();
+    let mut binding: Binding =
+        serde_json::from_value(rig.storage.mission_bindings().unwrap().remove(0)).unwrap();
+    binding.model_id = "changed-during-wait".into();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "binding.save",
+        json!({"request_id":Id::generate(),"expected_revision":binding.revision,"binding":binding}),
+    );
+    actor.tick().unwrap();
+    assert_eq!(rig.snapshot().tasks, queued.tasks);
+    time.store(deadline, Ordering::SeqCst);
+    rig.tick_until(&mut actor, |s| {
+        s.tasks[0].blocked_code.as_deref() == Some("binding_changed")
+    });
+    assert_eq!(rig.snapshot().runs, queued.runs);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    actor.shutdown();
+}
+
+#[test]
 fn model_reassignment_preserves_the_delay_and_old_binding_snapshot() {
     let (rig, time, calls, factory) = setup();
     let mut actor = rig.actor(factory);

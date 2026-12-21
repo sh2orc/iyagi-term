@@ -19,7 +19,8 @@ import {
   specFullAccess, textPreview,
 } from "./automationSpec";
 import {
-  automationConnectionGuard, beginFieldMutation, fieldMutationFor, refreshReviewIfCurrent, reviewRequestFor, submitReview, useAutomationStore,
+  automationConnectionGuard, beginFieldMutation, fieldMutationFor, refreshIfCurrent, refreshReviewIfCurrent, reviewRequestFor, submitReview,
+  useAutomationStore,
 } from "./automationStore";
 import { watchFireReceipts } from "./fireRecovery";
 import "./automationBadge.css";
@@ -44,7 +45,8 @@ const labels = {
     useProposal: "새 제안 적용", cancel: "취소", compare: "새 제안 다시 보기",
     differentLines: "새 원문의 줄 수가 달라 기존 내용을 검증할 수 없습니다. 필요한 내용을 복사한 뒤 새 제안을 다시 확인하세요.",
     applied: "수정이 적용된 원문입니다. 승인하면 이 내용으로 전송합니다. 다시 고치려면 적용을 되돌리세요.",
-    validated: (bytes: number, limit: number) => `검증을 통과했습니다 (${bytes}/${limit}바이트). 적용할 수 있습니다.`,
+    // 길이 상한은 데몬이 두지 않는다 — 바이트 수만 알린다(상한 없음을 큰 숫자로 보여 주지 않는다).
+    validated: (bytes: number) => `검증을 통과했습니다 (${bytes}바이트). 적용할 수 있습니다.`,
     confirmRisk: "위험한 명령일 수 있음을 확인했습니다",
     confirmHint: "위험 확인 칸을 체크해야 승인할 수 있습니다.",
     inactive: "규칙이 멈춰 있어 결정할 수 없습니다. 자동 입력 화면에서 재개하세요.",
@@ -58,6 +60,7 @@ const labels = {
     mismatch: "응답을 이해하지 못해 적용하지 않았습니다. 목록을 다시 확인하세요.",
     changed: "검토본이 바뀌었거나 규칙이 멈춰 있어 처리하지 않았습니다. 목록을 다시 확인하세요.",
     conflict: "실행 충돌로 처리하지 않았습니다. 자동 입력 화면에서 다시 확인하세요.",
+    retry: "필드 적용이 끝난 뒤 다시 시도하세요. 이번 요청은 접수되지 않았습니다.",
     unconfirmed: "처리 결과를 확인하지 못했습니다. 터미널을 확인한 뒤 다시 시도하세요.",
     requestBusy: "같은 검토본을 이미 처리하고 있습니다.",
     ruleChanged: "규칙이 그 사이 바뀌어 처리하지 않았습니다. 목록을 다시 확인하세요.",
@@ -81,7 +84,7 @@ const labels = {
     useProposal: "Apply new proposal", cancel: "Cancel", compare: "Review new proposal again",
     differentLines: "The new proposal has a different number of lines. Copy any edits you need before reviewing it again.",
     applied: "This is the edited text. Approving sends exactly this. Undo the applied edits before editing again.",
-    validated: (bytes: number, limit: number) => `Validation passed (${bytes}/${limit} bytes). You can apply the edits.`,
+    validated: (bytes: number) => `Validation passed (${bytes} bytes). You can apply the edits.`,
     confirmRisk: "I understand this may be a destructive command",
     confirmHint: "Tick the risk confirmation to approve.",
     inactive: "The rule is paused, so no decision can be made here. Resume it in the auto input screen.",
@@ -95,6 +98,7 @@ const labels = {
     mismatch: "The reply could not be understood, so nothing was applied. Check the list again.",
     changed: "The review changed or the rule is paused, so nothing was done. Check the list again.",
     conflict: "An execution conflict stopped this. Check again in the auto input screen.",
+    retry: "Nothing was accepted. Try again once the field update finishes.",
     unconfirmed: "The result could not be confirmed. Check the terminal before trying again.",
     requestBusy: "This review is already being processed.",
     ruleChanged: "The rule changed, so nothing was done. Check the list again.",
@@ -123,13 +127,27 @@ function failureKind(error: unknown): { kind: "unconfirmed" | "ruleChanged" | "b
   return { kind: "refused", why };
 }
 
+/**
+ * 데몬이 `reason_code`로 알린 거절 중 이미 문구가 있는 것 — 자동 입력 화면(ruleRequestErrorText)처럼
+ * 기계 코드 대신 풀어 쓴다. 모르는 코드는 원문 그대로(데몬이 새 코드를 보내도 거짓말하지 않는다).
+ */
+const KNOWN_REJECTIONS = new Set([
+  "automation_paused", "automation_rule_missing", "automation_rule_not_running", "automation_target_missing",
+  "automation_review_missing", "automation_review_not_pending", "automation_review_changed",
+  "automation_review_stale", "automation_preview_only", "version_risk",
+]);
+
+function rejectionText(why: string, t: ReturnType<typeof useI18n>["t"]): string | null {
+  return KNOWN_REJECTIONS.has(why) ? t(`automation.error.rejected.${why}`) : null;
+}
+
 /** 검토 창의 요청 실패 문구. */
-function requestProblem(error: unknown, copy: Copy): string {
+function requestProblem(error: unknown, copy: Copy, t: ReturnType<typeof useI18n>["t"]): string {
   const { kind, why } = failureKind(error);
   return kind === "unconfirmed" ? copy.unconfirmed
     : kind === "ruleChanged" ? copy.ruleChanged
     : kind === "busy" ? copy.requestBusy
-    : copy.refused(why);
+    : rejectionText(why, t) ?? copy.refused(why);
 }
 
 const failureReasons = new Set([
@@ -323,7 +341,7 @@ function PaneReviewForm({ rule, target, client, opener, fallback, onClose, annou
     : inactive ? copy.inactive
     : !editable ? (client.automationFields ? copy.tooManyLines : copy.noFields)
     : masked ? t("automation.fields.sensitive")
-    : report ? (report.issue ? t(`automation.fields.${report.issue}`) : copy.validated(report.bytes, report.limit))
+    : report ? (report.issue ? t(`automation.fields.${report.issue}`) : copy.validated(report.bytes))
     : dirty ? copy.dirty
     : target.fields_applied ? copy.applied
     : needsConfirm && !confirmed ? copy.confirmHint
@@ -365,7 +383,7 @@ function PaneReviewForm({ rule, target, client, opener, fallback, onClose, annou
   /** 요청 실패를 문구와 종류로 함께 남긴다 — 종류는 낭독 영역(data-outcome)에 그대로 노출된다. */
   function reportFailure(error: unknown) {
     setOutcome(failureKind(error).kind === "unconfirmed" ? "unconfirmed" : "refused");
-    setProblem(requestProblem(error, copy));
+    setProblem(requestProblem(error, copy, t));
   }
 
   function edit(next: string[]) {
@@ -509,6 +527,7 @@ function PaneReviewForm({ rule, target, client, opener, fallback, onClose, annou
       }
       if (result === "changed") { setOutcome("refused"); setProblem(copy.changed); }
       else if (result === "conflict") { setOutcome("refused"); setProblem(copy.conflict); }
+      else if (result === "retry") { setOutcome("refused"); setProblem(copy.retry); }
       else if (result === "unconfirmed") { setOutcome("unconfirmed"); setProblem(copy.unconfirmed); }
       // busy: 같은 검토본의 요청이 이미 처리 중이다 — 거절이 아니라 스토어에서 읽은 처리 중 문구가 그대로 맡는다.
       // superseded: 검토본이 교체됐다 — 화면이 새 상태를 보여 준다.
@@ -621,7 +640,7 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
     const stop = watchFireReceipts(id => {
       if (!useAutomationStore.getState().rules.some(rule => rule.rule_id === id && rule.spec.writer)) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => { void useAutomationStore.getState().refresh(client); }, 600);
+      timer = window.setTimeout(() => { void refreshIfCurrent(client); }, 600);
     });
     return () => { stop(); window.clearTimeout(timer); };
   }, [client, focused]);
@@ -708,9 +727,9 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
       flashToast(kind === "unconfirmed" ? copy.switchUnreachable
         : kind === "ruleChanged" ? copy.switchRuleChanged
         : kind === "busy" ? copy.switchBusy
-        : copy.switchRefused(why));
+        : rejectionText(why, t) ?? copy.switchRefused(why));
     } finally {
-      if (manage.current) await useAutomationStore.getState().refresh(client);
+      if (manage.current) await refreshIfCurrent(client);
       request.current = false;
       setPending(false);
     }

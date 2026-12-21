@@ -812,8 +812,9 @@ impl MissionService {
             let old_path = value["canonical_path"].as_str().unwrap_or("");
             let old_common = value["common_dir"].as_str();
             if old_path == canonical && old_common.is_some() && common != old_common {
-                return Err(invalid(
-                    "repository Git identity changed at its registered path",
+                return Err(Self::with_reason(
+                    invalid("repository Git identity changed at its registered path"),
+                    "repository_changed",
                 ));
             }
             let same = if let Some(common) = common {
@@ -1386,6 +1387,7 @@ impl MissionService {
                 attempt_count: 0,
                 repair_cycle: 0,
                 failure_repair_run_ids: vec![],
+                pending_binding_fingerprint: None,
                 integration: None,
                 replacement_of: None,
                 blocked_code: None,

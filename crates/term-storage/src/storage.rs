@@ -1058,12 +1058,21 @@ impl Storage {
             .map_err(|_| MissionStoreError::WriterClosed)?
     }
 
-    /// Drop an upload row (post-sweep).
+    /// Prevent a late commit while retaining the expired upload for cleanup retries.
+    pub fn mission_upload_claim_expired(&self, id: MissionId) -> MissionStoreResult<()> {
+        self.upload_cleanup_op(crate::mission::artifacts::UploadOp::ClaimExpired(id))
+    }
+
+    /// Drop a claimed upload after its files are gone.
     pub fn mission_upload_drop(&self, id: MissionId) -> MissionStoreResult<()> {
+        self.upload_cleanup_op(crate::mission::artifacts::UploadOp::Drop(id))
+    }
+
+    fn upload_cleanup_op(&self, op: crate::mission::artifacts::UploadOp) -> MissionStoreResult<()> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.commands
             .send(WriterCommand::MissionArtifactUpload {
-                op: crate::mission::artifacts::UploadOp::Drop(id),
+                op,
                 reply: reply_tx,
             })
             .map_err(|_| MissionStoreError::WriterClosed)?;

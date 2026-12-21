@@ -170,6 +170,16 @@ describe("AI 연결 지우기 확인", () => {
     expect(h.cleared()).toBe(1);
   });
 
+  it("막는 것은 단추를 누르는 키의 반복만이다 — 방향키의 반복은 그대로 둔다", async () => {
+    const h = await open();
+    let allowed = true;
+    act(() => {
+      allowed = h.clearButton().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", bubbles: true, cancelable: true, repeat: true }));
+    });
+    expect(allowed, "길게 누른 ArrowDown의 기본 동작(스크롤)은 막지 않는다").toBe(true);
+    expect(h.cleared()).toBe(0);
+  });
+
   it("대조: 문구를 보고 다시 누르면 한 번만 지운다", async () => {
     const h = await open();
 

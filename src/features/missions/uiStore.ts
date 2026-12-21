@@ -8,18 +8,32 @@
 import { create } from "zustand";
 import type { Role } from "../../generated/Role";
 import type { Mission } from "../../generated/Mission";
+import type { UnstartedAssignment } from "../../generated/UnstartedAssignment";
 import type { UnknownCostPolicy } from "../../generated/UnknownCostPolicy";
+import type { TaskActionGuard } from "./selectors";
 import type { MissionUiError } from "./errors";
 import type { FleetChatPosition, NoteOrigin } from "./fleetInbox";
 import type { TaskStatusDisplay } from "./labels";
 import type { Phase } from "../../generated/Phase";
+import type { ModelChoiceTarget } from "./orchestrationLanes";
 
 export type TeamFilter = "all" | "running" | "awaiting" | "waiting" | "done";
 export type BoardFilter = "all" | "missions.board.hideCompleted" | TaskStatusDisplay["labelKey"];
 export type BoardJumpSource = { kind: "card"; taskId: string }
+  | { kind: "crew"; taskId: string }
   | { kind: "flow"; anchor: string; parentId?: string }
   | { kind: "chat"; anchor: string };
 export type DetailTab = "activity" | "exec" | "changes" | "verification";
+// A pinned attempt is read-only. A live terminal always needs an explicit selection.
+export type OfficeSeat = {
+  taskId: string;
+  recordId?: string;
+  trackedRunId?: string;
+  detailTab?: "changes" | "verification";
+};
+export function officeDetailTab(tab: DetailTab): OfficeSeat["detailTab"] {
+  return tab === "changes" || tab === "verification" ? tab : undefined;
+}
 /** <760px 단일 영역 탐색(05 §7): 현재 보여 주는 영역. */
 export type NarrowView = "lead" | "team" | "result";
 export type RightPane = "lead" | "detail" | "result" | "board";
@@ -41,15 +55,21 @@ export interface MissionUiState {
   repositoryDraft?: { base: string; path: string };
   /** 편집기를 닫거나 다른 미션으로 이동해도 저장 전 배정을 메모리에 보관한다. */
   teamEdits?: TeamEdits;
+  teamMoves?: UnstartedAssignment[];
   /** 편집기를 다시 열어도 같은 배정을 중복 전송하지 않고 저장 결과를 이어받는다. */
   teamSave?: {
-    status: "editing" | "pending" | "saved" | "failed";
+    status: "editing" | "pending" | "saved" | "failed" | "unconfirmed" | "matched";
+    expectedTeam?: Pick<Mission, "revision" | "role_bindings">;
+    changedBackupIds?: string[];
+    reassigned?: string[];
     confirmed?: Pick<Mission, "id" | "revision" | "policy" | "role_bindings">;
     error?: MissionUiError;
   };
   /** Consumed once by the mounted mission header after creation. */
   startRequested: boolean;
   selectedTaskId: string | null;
+  /** 설정에서 확인한 대체 연결을 표시할 때만 사용한다. 선택·허용은 사용자가 직접 한다. */
+  retryBindingHint?: { id: string; revision: string; guard: TaskActionGuard; openPicker?: boolean };
   selectedRunId: string | null;
   decisionPanelId: string | null;
   /**
@@ -67,20 +87,23 @@ export interface MissionUiState {
   /** 팀 관제에서 다른 화면을 다녀와도 같은 입력 대상을 유지한다. */
   teamChat?: {
     expanded: boolean; target: string; lastPeer: string | null; replyRunId?: string;
+    /** 다른 수신자를 보는 동안에도 작성 중이던 실행을 기억한다. */
+    draftRuns?: ReadonlyMap<string, string>;
     returnNote?: NoteOrigin;
     /** 다른 담당자의 받은 메모를 보느라 가려진 새 메모 ID. */
     pendingPeers?: readonly string[];
   };
   /** 복귀 시 한 번 찾아갈 카드나 대화. 대화는 열었던 실행에서만 이어 간다. */
-  boardOrigin?: { taskId: string; crewRole?: string; chatRunId?: string; chatNote?: NoteOrigin };
+  boardOrigin?: { taskId: string; crewRole?: string; chatRunId?: string; chatNote?: NoteOrigin; modelChoice?: ModelChoiceTarget; processRunId?: string; replyMessageId?: string };
   /** One-shot board focus can be consumed while the office still needs its original seat. */
-  officeReturn?: { taskId: string; chat?: FleetChatPosition; source?: "decision" | "stage" }
-    | { source: "stage"; taskId?: never; chat?: never };
+  officeReturn?: (OfficeSeat & { chat?: FleetChatPosition; source?: "decision" | "stage" })
+    | { source: "stage" | "decision"; taskId?: never; chat?: never };
   /** 필터 밖의 작업을 잠시 열어도 저장된 검색 조건은 유지한다. */
   boardJump?: {
     taskId: string;
     showAll: boolean;
     source?: BoardJumpSource;
+    returnSeat?: { taskId: string; chat?: FleetChatPosition };
   };
   boardCompact: boolean;
   /** current는 현재 단계를 따라가고, 단계 이름은 사용자가 펼쳐 둔 기록을 유지한다. */
@@ -134,14 +157,14 @@ export interface MissionUiStoreState {
   getUi(missionId: string): MissionUiState;
   patchUi(missionId: string, patch: Partial<MissionUiState>): void;
   /** 사용자의 task 선택(같은 행 재클릭은 유지 — 목록 흔들기 없음). */
-  selectTask(missionId: string, taskId: string | null, origin?: { from: "board"; crewRole?: string }): void;
+  selectTask(missionId: string, taskId: string | null, origin?: { from: "board"; crewRole?: string; runId?: string; process?: boolean; replyMessageId?: string }): void;
   /**
    * 자동 선택 — 선택이 비어 있을 때만 채운다. side sheet는 열지 않는다(중간 폭에서
    * 사용자가 고르기 전에는 상세가 목록을 가리지 않는다 — 05 §7).
    */
   autoSelectTask(missionId: string, taskId: string): void;
   /** 할 일 하나를 골라 상세를 연다(결정·링크에서 이동). */
-  openTaskDetail(missionId: string, taskId: string): void;
+  openTaskDetail(missionId: string, taskId: string, runId?: string, retryBindingHint?: MissionUiState["retryBindingHint"]): void;
   /** 사용자가 오른쪽 아래 영역을 직접 고른다. */
   chooseRightPane(missionId: string, pane: RightPane): void;
   /** 확정 대기로 바뀌면 팀 관제와 관제에서 연 실행 상세는 유지하고 그 외에는 결과 화면으로 전환한다. */
@@ -176,6 +199,8 @@ export function defaultMissionUi(): MissionUiState {
 
 const boardFilters: readonly BoardFilter[] = [
   "all", "missions.board.hideCompleted", "missions.runState.stopping", "missions.blocked.awaitingDependency",
+  "missions.blocked.providerRateLimited", "missions.blocked.transientRetry", "missions.blocked.planFormatRepair",
+  "missions.requiredRepair.assigned", "missions.requiredRepair.applyPending",
   "missions.taskStatus.planned", "missions.taskStatus.ready", "missions.taskStatus.starting",
   "missions.taskStatus.running", "missions.taskStatus.awaitingInput", "missions.taskStatus.awaitingReview",
   "missions.taskStatus.blocked", "missions.taskStatus.succeeded", "missions.taskStatus.failed",
@@ -236,7 +261,8 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
     const current = get().getUi(missionId);
     // 이미 같은 task가 선택돼 있으면 상태를 그대로 둔다(불필요한 리렌더·
     // 스크럽 방지). 다른 작업을 고르면 실행 기록부터 보여 준다.
-    if (current.selectedTaskId === taskId && current.selectedByUser && current.rightPane === "detail") {
+    if (current.selectedTaskId === taskId && current.selectedByUser && current.rightPane === "detail" &&
+        !current.selectedRunId && !origin?.runId) {
       // 좁은 화면에서 목록을 거쳐 같은 작업으로 돌아오면 보던 상세 탭을 유지한다.
       if (!current.sheetOpen) get().patchUi(missionId, { sheetOpen: true });
       return;
@@ -247,8 +273,11 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
         [missionId]: {
           ...current,
           selectedTaskId: taskId,
-          boardOrigin: taskId && origin ? { taskId, crewRole: origin.crewRole } : undefined,
-          selectedRunId: null,
+          retryBindingHint: undefined,
+          boardOrigin: taskId && origin ? { taskId, crewRole: origin.crewRole,
+            ...(origin.replyMessageId && { replyMessageId: origin.replyMessageId }),
+            ...(origin.process && { processRunId: origin.runId }) } : undefined,
+          selectedRunId: origin?.runId ?? null,
           rightPane: "detail",
           detailTab: "activity",
           narrowView: "team",
@@ -270,7 +299,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
     });
   },
 
-  openTaskDetail: (missionId, taskId) => {
+  openTaskDetail: (missionId, taskId, runId, retryBindingHint) => {
     const current = get().getUi(missionId);
     set({
       perMission: {
@@ -279,7 +308,8 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
           ...current,
           selectedTaskId: taskId,
           boardOrigin: undefined,
-          selectedRunId: current.selectedTaskId === taskId ? current.selectedRunId : null,
+          selectedRunId: runId ?? null,
+          retryBindingHint,
           selectedByUser: true,
           sheetOpen: true,
           rightPane: "detail",
@@ -295,6 +325,7 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
     if (current.rightPane === pane) return;
     get().patchUi(missionId, {
       rightPane: pane,
+      selectedRunId: null,
       boardOrigin: pane === "board" ? current.boardOrigin : undefined,
     });
   },
@@ -315,27 +346,36 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
   closeSheet: (missionId) => {
     const current = get().perMission[missionId];
     if (!current || !current.sheetOpen) return;
-    get().patchUi(missionId, { sheetOpen: false, boardOrigin: undefined });
+    get().patchUi(missionId, { sheetOpen: false, boardOrigin: undefined, selectedRunId: null });
   },
 }));
 
 // 확정 대기 중인 작업도 외부에서 팀 관제를 명시적으로 열면 결과 탭으로 전환하지 않는다.
-export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false, stage, focusTaskId, chat, officeReturn }: {
+export function showMissionBoard(mission: Pick<Mission, "id" | "phase">, { expandCurrentStage = false, stage, focusTaskId, chat, officeReturn, modelChoice }: {
   expandCurrentStage?: boolean; stage?: Exclude<Phase, "done">; focusTaskId?: string; chat?: FleetChatPosition;
   officeReturn?: MissionUiState["officeReturn"];
+  modelChoice?: ModelChoiceTarget;
 } = {}) {
   // 답장을 작성하는 좌석과 원문을 받은 좌석은 다를 수 있다. 본문과 열람 설정은 넘기지 않는다.
   const chatNote = chat?.returnNote ?? (chat?.noteCursor && {
     taskId: chat.taskId, runId: chat.runId, cursor: chat.noteCursor,
   });
   useMissionUiStore.getState().patchUi(mission.id, {
-    rightPane: "board", sheetOpen: false,
+    rightPane: "board", sheetOpen: false, selectedRunId: null,
     officeReturn: officeReturn ?? (chat ? { taskId: chat.taskId, chat } : focusTaskId ? { taskId: focusTaskId } : undefined),
     boardOrigin: chat ? { taskId: chat.taskId, chatRunId: chat.runId, ...(chatNote && { chatNote }) }
-      : focusTaskId ? { taskId: focusTaskId } : undefined,
+      : focusTaskId ? { taskId: focusTaskId, ...(modelChoice && { modelChoice }) } : undefined,
     boardJump: undefined, observedPhase: mission.phase, focusBoardStage: stage,
     ...(stage ? { boardStage: stage, decisionPanelId: null } : expandCurrentStage ? { boardStage: "current" as const } : {}),
   });
+}
+
+// 좌석 탐색으로 대화 수신자나 작성 중인 답장을 바꾸지 않는다.
+export function rememberBoardSeat(missionId: string, taskId: string) {
+  const ui = useMissionUiStore.getState();
+  const saved = ui.getUi(missionId).officeReturn;
+  if (saved?.source || saved?.taskId === taskId) return;
+  ui.patchUi(missionId, { officeReturn: { taskId } });
 }
 
 /** 시험 전용 초기화. */

@@ -705,7 +705,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 scripts/selfdev.sh check                               # 데몬·픽스처를 target/selfdev에 빌드하고 바이너리 스모크
 scripts/selfdev.sh check -p iyagi-termd --test swarm   # 위에 더해 지정한 cargo 테스트 실행
 scripts/selfdev.sh daemon                              # 그 빌드를 .data/selfdev에서 실행(포그라운드)
-scripts/selfdev.sh app                                 # 별도 데이터 디렉터리의 데스크톱 앱과 데몬
+scripts/selfdev.sh app                                 # 별도 데이터 디렉터리·개발 포트의 데스크톱 앱과 데몬
 ```
 
 이 스크립트는 앱 안의 터미널이 물려받는 `IYAGI_*`, `TS_RS_*`, `CARGO_*` 변수를 지웁니다. 이 변수가
@@ -714,7 +714,10 @@ scripts/selfdev.sh app                                 # 별도 데이터 디렉
 시작해 이 워크스페이스만 컴파일합니다. 설치된 앱은 릴리스된 데몬을 계속 쓰며, 변경은 다음 앱 빌드에
 반영됩니다.
 
-`app`은 `XDG_DATA_HOME`으로 데이터 디렉터리를 고르고, 그 터미널도 이 변수를 물려받습니다. 로그인
+`app`은 `target/selfdev`에서 `tauri dev`를 돌리고 개발 서버는 포트 1431(`IYAGI_SELFDEV_PORT`)을 쓰므로,
+설치된 앱과도, `npm run tauri dev`로 띄운 개발 앱과도 나란히 뜹니다. 다른 개발 실행과 마찬가지로
+`src-tauri/binaries/iyagi-termd-<triple>`을 디버그 데몬으로 다시 채웁니다. 데이터 디렉터리는
+`XDG_DATA_HOME`으로 고르고, 그 터미널도 이 변수를 물려받습니다. 로그인
 정보를 XDG 데이터 디렉터리에 두는 도구(OpenCode)는 거기서 로그아웃 상태로 시작합니다. `daemon`의
 터미널은 원래 환경을 그대로 씁니다. CLI 설정에 등록된 hook은 `IYAGI_DATA_DIR`로 자기 터미널을 띄운
 데몬을 찾으므로, 자가 개발 터미널의 에이전트는 설치된 데몬이 아니라 그 데몬에 보고합니다.

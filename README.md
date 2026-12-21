@@ -751,7 +751,7 @@ daemon it runs in. `scripts/selfdev.sh` gives it a separate build and data direc
 scripts/selfdev.sh check                               # build daemon + fixture into target/selfdev, smoke the binary
 scripts/selfdev.sh check -p iyagi-termd --test swarm   # the same, plus the cargo tests you name
 scripts/selfdev.sh daemon                              # run that build on .data/selfdev (foreground)
-scripts/selfdev.sh app                                 # desktop app + daemon on their own data directory
+scripts/selfdev.sh app                                 # desktop app + daemon on their own data directory and dev port
 ```
 
 The script drops the `IYAGI_*`, `TS_RS_*` and `CARGO_*` variables a terminal inside the app inherits.
@@ -760,7 +760,10 @@ to build with less than 8 GiB of free disk, and on macOS the first run starts fr
 clone of `target/debug`, so only this workspace compiles. The installed app keeps running the released
 daemon; a change reaches it with the next app build.
 
-`app` selects its data directory with `XDG_DATA_HOME`, and its terminals inherit that variable: a tool
+`app` runs `tauri dev` from `target/selfdev` with its dev server on port 1431 (`IYAGI_SELFDEV_PORT`), so
+it starts next to the installed app and next to a dev app started with `npm run tauri dev`. Like every
+dev run it restages `src-tauri/binaries/iyagi-termd-<triple>` with the debug daemon. It
+selects its data directory with `XDG_DATA_HOME`, and its terminals inherit that variable: a tool
 that keeps its login under the XDG data directory (OpenCode) starts logged out there. Terminals of
 `daemon` keep your own environment. Hooks registered in your CLI configs find the daemon that owns
 their terminal through `IYAGI_DATA_DIR`, so an agent in a self-development terminal reports to that

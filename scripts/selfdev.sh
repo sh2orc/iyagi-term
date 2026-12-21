@@ -73,9 +73,14 @@ case "${1:-check}" in
     ;;
   app)
     require_disk
+    seed_target
     mkdir -p "$DATA/xdg"
-    # tauri dev builds and stages the daemon through the shared target/debug, as always.
-    XDG_DATA_HOME="$DATA/xdg" exec npm run tauri dev
+    PORT="${IYAGI_SELFDEV_PORT:-1431}"
+    # Own build output and dev-server port: it runs next to a dev app started the usual way
+    # (shared target/debug, port 1420). The staged sidecar in src-tauri/binaries/ is shared.
+    export CARGO_TARGET_DIR="$TARGET" CARGO_INCREMENTAL=0 HISTFILE=/dev/null
+    XDG_DATA_HOME="$DATA/xdg" exec npm run tauri dev -- --config \
+      "{\"build\":{\"devUrl\":\"http://localhost:$PORT\",\"beforeDevCommand\":\"npm run dev:stage-daemon && npm run dev:frontend -- --config scripts/vite.webgl.config.mjs --port $PORT\"}}"
     ;;
   env)
     echo "target=$TARGET"

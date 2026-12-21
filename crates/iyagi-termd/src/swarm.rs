@@ -44,6 +44,9 @@ pub fn is_method(method: &str) -> bool {
 
 /// 이보다 오래전에 만진 파일은 "작업 중"으로 보지 않는다.
 const TOUCH_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+/// 처음 건드리는 파일에 다른 에이전트가 방금 고쳤다고 알리는 기간. 접촉 기록(2시간)보다 짧다:
+/// 오래전 편집까지 아직 고치는 중일 수 있다고 하면 받는 쪽이 쓸데없이 멈춘다.
+const BUSY_WINDOW: Duration = Duration::from_secs(15 * 60);
 const FILES_MAX: usize = 4096;
 /// 터미널 하나의 읽지 않은 알림 수. 넘으면 가장 오래된 것부터 버린다.
 const INBOX_MAX: usize = 20;
@@ -191,7 +194,10 @@ impl Board {
             let editors: Vec<String> = touches
                 .iter()
                 .filter(|(peer, touch)| {
-                    *peer != who && touch.edited && fresh(touch, now) && alive(peer)
+                    *peer != who
+                        && touch.edited
+                        && now.duration_since(touch.at) <= BUSY_WINDOW
+                        && alive(peer)
                 })
                 .filter_map(|(peer, _)| label_of(peer))
                 .collect();
@@ -995,6 +1001,29 @@ mod tests {
         board.touch(&b, "b", "/r/y.rs", false, now, &everyone, &named);
         assert!(board.drain(&b, usize::MAX).is_empty());
         assert!(board.drain(&a, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn an_edit_older_than_the_busy_window_does_not_warn_a_newcomer() {
+        let board = Board::default();
+        let (a, b, c) = (
+            SessionId::generate(),
+            SessionId::generate(),
+            SessionId::generate(),
+        );
+        let now = Instant::now();
+        board.touch(&a, "a", "/r/y.rs", true, now, &everyone, &named);
+        // 기간의 끝에서는 아직 알린다.
+        let edge = now + BUSY_WINDOW;
+        board.touch(&b, "b", "/r/y.rs", false, edge, &everyone, &named);
+        assert_eq!(board.drain(&b, usize::MAX).len(), 1);
+        // 그 뒤에 처음 온 터미널에게는 조용하다 — A의 편집은 오래전 일이다.
+        let later = now + BUSY_WINDOW + Duration::from_secs(1);
+        board.touch(&c, "c", "/r/y.rs", false, later, &everyone, &named);
+        assert!(board.drain(&c, usize::MAX).is_empty());
+        // 접촉 기록은 남아 있다: C가 그 파일을 고치면 먼저 건드린 A와 B는 여전히 듣는다.
+        let told = board.touch(&c, "c", "/r/y.rs", true, later, &everyone, &named);
+        assert!(told.contains(&a) && told.contains(&b), "{told:?}");
     }
 
     #[test]

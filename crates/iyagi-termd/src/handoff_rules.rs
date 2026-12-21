@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use term_contracts::{
@@ -647,6 +647,23 @@ fn directory_id(path: &str) -> Option<String> {
     }
 }
 
+/// 무장한 규칙의 체크포인트 fsync 주기(소유자 결정 2026-12-22). 그 아래에서는
+/// 지난 체크포인트를 그대로 돌려준다 — 저널 fsync와 규칙 파일 재기록이
+/// 출력 경로를 세우는 폭이 이 창마다 한 번으로 줄고, 크래시 복구 지점은
+/// 최대 이만큼 늦아진다.
+const CHECKPOINT_SYNC_EVERY: Duration = Duration::from_secs(10);
+
+/// 세션별 마지막 체크포인트 동기화 시각(프로세스 수명 동안).
+fn checkpoint_syncs() -> &'static Mutex<HashMap<SessionId, Instant>> {
+    static SYNCS: OnceLock<Mutex<HashMap<SessionId, Instant>>> = OnceLock::new();
+    SYNCS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 순수 판정: 마지막 동기화가 없거나 창을 넘었으면 지금이 동기화 차례다.
+fn checkpoint_sync_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= CHECKPOINT_SYNC_EVERY)
+}
+
 fn observe_source(state: &DaemonState, rule: &Rule) -> Result<Option<Checkpoint>, RpcError> {
     let r = &rule.reservation;
     let Some(session) = state.session(&r.source_id) else {
@@ -717,6 +734,22 @@ fn observe_source(state: &DaemonState, rule: &Rule) -> Result<Option<Checkpoint>
         .as_ref()
         .is_none_or(|old| old.through < through)
     {
+        // 체크포인트가 없는 첫 관찰(무장)은 언제나 곧바로 동기화한다 — 돌려줄
+        // 지난 지점이 없기 때문이다. 그 뒤로만 창 스로틀이 붙는다.
+        if rule.checkpoint.is_some() {
+            let now = Instant::now();
+            let mut syncs = checkpoint_syncs()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !checkpoint_sync_due(syncs.get(&r.source_id).copied(), now) {
+                // 창 안이면 마지막 체크포인트가 아직 정확하다 — fsync도 규칙 파일
+                // 재기록도 생략하고 그대로 돌려준다(관찰 기록도 바뀌지 않는다).
+                drop(syncs);
+                return Ok(rule.checkpoint.clone());
+            }
+            syncs.insert(r.source_id.clone(), now);
+            drop(syncs);
+        }
         let writer = session
             .journal_inner
             .lock()
@@ -928,9 +961,17 @@ fn commit_transition(
     {
         return Ok(false);
     }
+    let leaves_armed = !matches!(next, Status::Armed);
     rule.attempt_id = attempt;
     rule.state = next;
     store.save(rules)?;
+    // 무장 상태를 벗어났으면 동기화 시각 기록도 버린다.
+    if leaves_armed {
+        checkpoint_syncs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&old.reservation.source_id);
+    }
     Ok(true)
 }
 
@@ -1289,6 +1330,15 @@ pub(crate) fn run(state: Arc<DaemonState>) {
 mod tests {
     use super::*;
     use term_contracts::snapshot::AgentUsageLimitWindow;
+
+    #[test]
+    fn checkpoint_sync_opens_only_outside_the_window() {
+        let t0 = Instant::now();
+        // 첫 관찰은 곧바로, 창 안의 재쓰기는 기다리고, 창이 지나면 다시.
+        assert!(checkpoint_sync_due(None, t0));
+        assert!(!checkpoint_sync_due(Some(t0), t0 + Duration::from_secs(5)));
+        assert!(checkpoint_sync_due(Some(t0), t0 + CHECKPOINT_SYNC_EVERY));
+    }
 
     fn limit(observed_at: u64, reset: Option<u64>) -> AgentUsageLimits {
         AgentUsageLimits {

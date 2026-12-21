@@ -17,6 +17,13 @@ div.empty-project {
   min-height: 100%;
 }
 
+/* 가장 낮은 창(640×400)에서도 첫 CLI의 권한 경고까지 스크롤 없이 보인다 — 설명이 두 줄이 되는 글꼴이 있다. */
+@media (max-height: 480px) {
+  div.empty-project > h2 { margin-block: 10px 0; }
+  div.empty-project > p { margin-block: 0; }
+  div.empty-project > .empty-quickstart { margin-top: 8px; }
+}
+
 /* 검색 성공 시 화면에 보이는 카드 이름을 같은 라이브 영역에서도 알린다. */
 .empty-cli-announcement {
   position: absolute;

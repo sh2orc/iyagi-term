@@ -404,7 +404,15 @@ impl MissionService {
                 );
             }
         }
-        if !transition.method.starts_with("fixture.") {
+        // A commit built on an older revision (a result that raced a cancel) never
+        // lands: the storage CAS below refuses it, so its edges say nothing.
+        let stale = match (transition.mode, old_mission) {
+            (ApplyMode::Mutate { expected_revision }, Some(old)) => {
+                expected_revision != old.revision.get()
+            }
+            _ => false,
+        };
+        if !stale && !transition.method.starts_with("fixture.") {
             let unlisted = unlisted_transitions(&current, &transition.upserts);
             if !unlisted.is_empty() {
                 let message = format!(

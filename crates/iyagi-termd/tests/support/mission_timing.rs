@@ -435,7 +435,7 @@ fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
     task.state = term_contracts::mission::types::TaskState::Succeeded;
     workflow::commit_upserts(
         &rig.service,
-        snapshot.mission,
+        snapshot.mission.clone(),
         "fixture.state",
         "seed",
         MissionEventType::Changed,
@@ -443,6 +443,16 @@ fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
     )
     .unwrap();
     task.state = term_contracts::mission::types::TaskState::Ready;
+    // The same edge on an older revision only lost a race: a conflict, not a panic.
+    let late = workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "engine.reopen",
+        "late",
+        MissionEventType::Changed,
+        vec![Entity::Task(Box::new(task.clone()))],
+    );
+    assert_eq!(late.unwrap_err().code, MissionErrorCode::RevisionConflict);
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         workflow::commit_upserts(
             &rig.service,

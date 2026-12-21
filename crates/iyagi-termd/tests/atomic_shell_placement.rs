@@ -14,7 +14,7 @@ const DEFAULT_CONCURRENCY: u64 = 2;
 /// The daemon's CPU slot capacity: half the CPUs it may use. It runs as this
 /// test's child, so it sees the same CPUs (affinity, cgroup quota).
 fn slot_capacity() -> u64 {
-    (std::thread::available_parallelism().map_or(1, |n| n.get()) as u64 / 2).max(1)
+    u64::from(common::fixture_logical_cpus() / 2)
 }
 
 fn assert_relaxed_placement(info: &Value, host: &Value, bytes: u64, slots: u64, active: u64) {
@@ -1529,14 +1529,16 @@ fn simultaneous_clients_cannot_both_reserve_the_last_slot() {
 
 #[test]
 fn required_atomic_shell_cannot_start_when_managed_slot_is_reserved() {
-    let daemon = DaemonProc::spawn_placement_fixture(
+    let daemon = DaemonProc::spawn(
         "atomic-shell-placement",
         Some(common::relaxed_admission(json!({
             "limits": {"managed_concurrency": 1}
         }))),
     );
     let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
-    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(15));
+    // Only the real daemon can start a managed workload, so the CPU reading is
+    // the host's: on a 3-core runner it stays busy until the other tests end.
+    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(120));
     let managed = client
         .request(
             "workload.launch",

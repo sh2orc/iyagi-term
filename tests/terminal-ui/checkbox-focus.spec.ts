@@ -47,6 +47,8 @@ const SCREENS: Screen[] = [
     open: async (page) => {
       await page.getByRole("button", { name: "설정", exact: true }).click();
       await page.locator(".settings-nav button").filter({ hasText: /^AI 작업/ }).click();
+      // 동의가 필요한 카드는 그 공급자를 고를 때만 보인다.
+      await page.locator(".mission-settings").getByRole("tab", { name: "Z.ai Coding Plan" }).click();
     },
     box: ".mission-settings [data-testid=quick-setup-experimental-consent]",
     offset: "2px",
@@ -54,7 +56,12 @@ const SCREENS: Screen[] = [
   {
     // 팀이 아직 없으면 새 작업 대화상자에 빠른 설정 카드(흰 바탕)가 나온다 — 설정 › AI 작업의 같은 카드와 같은 모양.
     name: "새 AI 작업 대화상자 › 빠른 설정 동의",
-    open: async (page) => { await page.getByTestId("new-mission-button").click(); },
+    open: async (page) => {
+      await page.getByTestId("new-mission-button").click();
+      const create = page.getByTestId("mission-create");
+      await create.locator("summary").filter({ hasText: "설치 안내 및 연결 설정" }).click();
+      await create.getByRole("tab", { name: "Z.ai Coding Plan" }).click();
+    },
     box: "[data-testid=mission-create] [data-testid=quick-setup-experimental-consent]",
     offset: "2px",
   },

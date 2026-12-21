@@ -581,17 +581,18 @@ test("좁은 화면에서 합계 한도를 넘긴 수정 칸으로 돌아가 다
   const form = await openFields(page, true);
   const preview = form.getByRole("button", { name: "선택 검증" });
   const apply = form.getByRole("button", { name: /^선택 적용(?: ·|$)/ });
-  const first = "가".repeat(1000);
+  // 검토 창에 실을 수 있는 32KiB는 JSON으로 인코딩한 크기다(줄마다 따옴표 2바이트).
+  const first = "가".repeat(10_000);
   await form.getByLabel("1번 입력 처리").selectOption("edit");
   await form.getByLabel("1번 입력 수정").fill(first);
   await form.getByLabel("2번 입력 처리").selectOption("reject");
   await form.getByLabel("3번 입력 처리").selectOption("edit");
   const edit = form.getByLabel("3번 입력 수정");
-  await edit.fill("나".repeat(334));
+  await edit.fill("나".repeat(922));
   await preview.press("Enter");
   const jump = form.getByRole("button", { name: "3번 입력으로 이동" });
-  await expect(form.getByRole("alert")).toContainText("4003/4000바이트");
-  await expect(jump).toHaveAccessibleDescription(/3바이트 이상 줄이세요/);
+  await expect(form.getByRole("alert")).toContainText("32770/32768바이트");
+  await expect(jump).toHaveAccessibleDescription(/2바이트 이상 줄이세요/);
   await expect(apply).toBeDisabled();
   await jump.press("Enter");
   await expect(edit).toBeFocused();
@@ -600,14 +601,14 @@ test("좁은 화면에서 합계 한도를 넘긴 수정 칸으로 돌아가 다
   await expect(header).toBeInViewport({ ratio: 1 });
   expect(await edit.evaluate(el => el.getBoundingClientRect().top))
     .toBeGreaterThanOrEqual(await header.evaluate(el => el.getBoundingClientRect().bottom));
-  await expect(edit).toHaveAccessibleDescription(/4003\/4000바이트/);
+  await expect(edit).toHaveAccessibleDescription(/32770\/32768바이트/);
   await expect(edit).toHaveAttribute("aria-invalid", "true");
-  await edit.fill("나".repeat(333));
+  await edit.fill("나".repeat(921));
   await expect(jump).toHaveCount(0);
   await expect(edit).toHaveAttribute("aria-invalid", "false");
   await expect(apply).toBeDisabled();
   await preview.press("Enter");
-  await expect(form.locator("pre")).toHaveText(first + "\n" + "나".repeat(333));
+  await expect(form.locator("pre")).toHaveText(first + "\n" + "나".repeat(921));
   await expect(apply).toBeEnabled();
   await expect(page.locator(".automation-review-text")).toHaveText("첫 지시\n빼야 할 지시\n수정할 지시");
 });
@@ -635,7 +636,7 @@ test("민감값은 숨기고 형식·교차 규칙 오류는 검증 후 수정�
   await expect(reset).toHaveAccessibleDescription(/민감한 값/);
   await reset.press("Enter");
   await expect(input).toBeFocused();
-  for (const [text, hint] of [["a\nb", "줄바꿈"], ["finished", "중지 문구"], ["가".repeat(1334), "4,000바이트"]]) {
+  for (const [text, hint] of [["a\nb", "줄바꿈"], ["finished", "중지 문구"], ["가".repeat(10_923), "32KiB"]]) {
     await input.fill(text);
     await validate.press("Enter");
     await expect(form.getByRole("alert")).toContainText(hint);

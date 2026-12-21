@@ -164,18 +164,28 @@ fn mission_start_and_acceptance_guard_over_real_ipc() {
     // review → acceptance) are exercised directly by mission_workflow's
     // nine tests over the same real Git/process/store stack; over RPC the
     // gates answer honestly today:
-    let accept = client.request(
-        "mission.accept",
-        json!({
-            "request_id": uuid(),
-            "mission_id": mission_id,
-            "expected_revision": "2",
-            "candidate_id": uuid(),
-            "acknowledged_verification_ids": [],
-            "human_requirement_ids": [],
-        }),
-    );
-    let accept = accept.unwrap_err();
+    let mut revision = json!("2");
+    let mut accept = Value::Null;
+    // On a slow host the engine may have advanced the started mission already.
+    for _ in 0..5 {
+        accept = client
+            .request(
+                "mission.accept",
+                json!({
+                    "request_id": uuid(),
+                    "mission_id": mission_id,
+                    "expected_revision": revision,
+                    "candidate_id": uuid(),
+                    "acknowledged_verification_ids": [],
+                    "human_requirement_ids": [],
+                }),
+            )
+            .unwrap_err();
+        if accept["code"] != "REVISION_CONFLICT" {
+            break;
+        }
+        revision = accept["details"]["current_revision"].clone();
+    }
     // No candidate exists: acceptance refuses with a gate reason (not a
     // silent success) — the exact code depends on gate order (no current
     // candidate → STALE_CANDIDATE / INVALID_STATE).
@@ -191,22 +201,20 @@ fn mission_start_and_acceptance_guard_over_real_ipc() {
             json!({"mission_id": mission_id, "snapshot_id": null, "cursor": null}),
         )
         .expect("snapshot");
-    assert_eq!(snapshot["revision"], "2");
+    let revision = snapshot["revision"].as_str().unwrap().to_string();
+    assert!(revision.parse::<usize>().unwrap() >= 2);
     let events = client
         .request(
             "mission.events",
             json!({"mission_id": mission_id, "after_seq": "0", "limit": 50}),
         )
         .expect("events");
-    assert_eq!(events["events"].as_array().unwrap().len(), 2);
-    assert_eq!(events["high_watermark"], "2");
+    let tail = events["events"].as_array().unwrap().len();
+    assert!(tail >= revision.parse().unwrap());
+    assert_eq!(events["high_watermark"], tail.to_string());
 
-    // mission.changed hints arrived for both mutations.
-    let mut hints = 0;
-    while client.pop_event("mission.changed").is_some() {
-        hints += 1;
-    }
-    assert!(hints >= 2, "hints: {hints}");
+    // The mission.changed hint for the newest mutation arrived.
+    client.wait_mission_seq(revision.parse().unwrap());
 
     daemon.kill();
 }

@@ -480,6 +480,10 @@ test("터미널 관제에서 키보드로 검색을 초기화하면 검색창에
   await page.keyboard.type("zsh");
   await expect(search).toHaveValue("zsh");
   await expect(search).toBeFocused();
+  // 검색어가 있으면 첫 Escape는 검색어만 지운다.
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(opener).toBeFocused();
   expect(await received(page)).toEqual([]);

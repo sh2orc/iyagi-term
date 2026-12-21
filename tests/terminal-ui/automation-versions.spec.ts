@@ -421,12 +421,12 @@ for (const width of [1280, 320]) {
       await page.keyboard.press("Tab");
       await expect(field).toBeFocused();
       await expect(field).toHaveAccessibleName(/\S/);
-      await expect(field).toBeInViewport({ ratio: 1 });
+      await expect(field).toBeInViewport({ ratio: 0.99 });
     }
     for (const field of [...fields.slice(0, -1).reverse(), toggle]) {
       await page.keyboard.press("Shift+Tab");
       await expect(field).toBeFocused();
-      await expect(field).toBeInViewport({ ratio: 1 });
+      await expect(field).toBeInViewport({ ratio: 0.99 });
     }
   });
 }

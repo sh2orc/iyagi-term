@@ -151,7 +151,8 @@ for (const width of [1200, 320]) {
     await expect(page.getByText("아직 규칙이 없습니다.", { exact: true })).toBeVisible();
     await expect(rules).toHaveCount(0);
     await expect(schedules).toHaveCount(1);
-    expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1);
+    // 자리 표시 높이는 macOS 글꼴 기준이라 다른 글꼴에서는 몇 픽셀 다르다. 막으려는 것은 목록 높이(149px)만큼의 이동이다.
+    expect(Math.abs(await top() - before)).toBeLessThanOrEqual(process.platform === "darwin" ? 1 : 8);
     await page.evaluate(() => window.dispatchEvent(new Event("release-schedules")));
     const emptySchedules = status.filter({ hasText: "대기 중인 예약이 없습니다." });
     await expect(emptySchedules).toBeVisible();

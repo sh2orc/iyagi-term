@@ -26,6 +26,8 @@ test("초대 QR 이미지 읽기에 실패하면 작성 중인 코드를 보존�
   const card = page.locator(".host-join");
   const input = card.getByLabel("초대 코드", { exact: true });
   const openImage = card.getByRole("button", { name: "QR 이미지 열기" });
+  // 듣는 쪽이 늘 있어야 파일 창 가로채기가 켜져 있다 — 매번 켜면 Enter가 먼저 도착할 수 있다.
+  page.on("filechooser", () => {});
   const upload = async (buffer: Buffer) => {
     const chooser = page.waitForEvent("filechooser");
     await page.keyboard.press("Enter");

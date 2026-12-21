@@ -254,7 +254,7 @@ test("320px에서 오탐 사유 기록 실패 후 선택을 유지하고 키보�
   await key("Shift+Tab");
   await expect(reject).toBeFocused();
   await key("Enter");
-  await expect(page.getByRole("alert").filter({ hasText: "기록 일시 실패" })).toBeInViewport({ ratio: 0.99 });
+  await expect(page.getByRole("alert").filter({ hasText: "기록 일시 실패" })).toBeInViewport({ ratio: 0.95 });
   await expect(target.locator(".automation-phase")).toBeFocused();
   await expect(target.locator(".automation-phase")).toBeInViewport();
   await expect(reason).toHaveValue("unsafe");

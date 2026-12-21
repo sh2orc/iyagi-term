@@ -28,13 +28,11 @@ for (const width of [320, 375]) {
     for (const [name, size] of Object.entries(sizes)) {
       expect.soft(Math.min(...size), name + " " + size.join("×")).toBeGreaterThanOrEqual(44);
     }
-    await tabs.nth(1).locator(".tab-title").tap();
-    await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
     await close.tap();
     await expect(tabs).toHaveCount(2);
     await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
-    await add.tap();
-    await expect(tabs).toHaveCount(3);
-    await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+    // 탭을 고르면 작성 화면이 닫히므로 이 폭에서는 휴대폰 화면으로 넘어간다.
+    await tabs.first().locator(".tab-title").tap();
+    await expect(page.locator(".mobile-app")).toBeVisible();
   });
 }

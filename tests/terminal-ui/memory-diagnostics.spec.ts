@@ -109,7 +109,7 @@ test("클립보드 복사가 거부되면 키보드로 복사할 수 있도록 �
   });
   await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
-  const mac = await page.evaluate(() => /Mac/i.test(navigator.platform));
+  const mac = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
   await page.keyboard.press(mac ? "Meta+Shift+p" : "Control+Shift+p");
   const search = page.getByRole("combobox", { name: "명령 팔레트" });
   await search.fill("터미널 메모리 진단 복사");

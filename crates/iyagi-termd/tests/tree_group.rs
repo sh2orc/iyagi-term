@@ -213,7 +213,7 @@ fn b09_cancel_kills_only_the_owned_group() {
     let bystander = client
         .request(
             "workload.launch",
-            launch_request("managed", &["echo"], "1048576"),
+            launch_request(common::bystander_mode(), &["echo"], "1048576"),
         )
         .expect("launch echo");
     common::ensure_running(&mut client, &victim, Duration::from_secs(15));
@@ -351,8 +351,10 @@ fn force_cancel_skips_grace_and_preserves_other_workloads() {
     let victim = client
         .request("workload.launch", tree_request("2", "1", "60000", "60000"))
         .expect("launch victim");
+    let mut bystander = tree_request("0", "1", "60000", "60000");
+    bystander["mode"] = json!(common::bystander_mode());
     let bystander = client
-        .request("workload.launch", tree_request("0", "1", "60000", "60000"))
+        .request("workload.launch", bystander)
         .expect("launch bystander");
     common::ensure_running(&mut client, &victim, Duration::from_secs(15));
     common::ensure_running(&mut client, &bystander, Duration::from_secs(15));

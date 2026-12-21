@@ -84,7 +84,8 @@ test("켜면 마우스로 고른 글을 뗄 때 복사하고, 찾기·오른쪽 
   const input = page.locator(".search-dialog .palette-input");
   await input.fill("gamma");
   await input.press("Enter");
-  await expect(page.locator('.search-dialog [role="status"]')).toHaveText(/^1개 중 1번째$/);
+  // Linux의 Chromium은 위의 가운데 버튼 클릭으로 고른 글을 붙여넣어 하나 더 있다.
+  await expect(page.locator('.search-dialog [role="status"]')).toHaveText(/^(1개 중 1|2개 중 2)번째$/);
   await page.keyboard.press("Escape");
   await page.mouse.click(firstCell.x, firstCell.y, { button: "right" });
   await expect(page.getByRole("menu")).toBeVisible();

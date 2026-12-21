@@ -318,11 +318,12 @@ for (const width of [320, 375]) {
       await expect(add).toBeInViewport({ ratio: 0.99 });
     }
     expect(await bar.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
     await page.keyboard.press("ArrowLeft");
     await expect(tabs.nth(4)).toBeFocused();
+    // 탭을 고르면 작성 화면이 닫히므로 이 폭에서는 휴대폰 화면으로 넘어간다.
     await page.keyboard.press("Enter");
-    await expect(tabs.nth(4)).toHaveAttribute("aria-selected", "true");
-    await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+    await expect(page.locator(".mobile-app")).toBeVisible();
   });
 }
 

@@ -12,7 +12,7 @@ test("비보호 규칙은 전송 중 편집 충돌을 확인하고 최신 버전
     const client = window.__mockDaemon!.client as MockDaemonClient;
     await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
     const created = await client.automationCreate({ spec: {
-      name: "검토", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      name: "검토", target: { kind: "all" }, agents: [], trigger: { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "최초 목표" }, submit: true, pause_on_user_input: true,
     } });
     // 이미 한 번 저장한 비초기 버전이어야 누락된 토큰도 구별할 수 있다.

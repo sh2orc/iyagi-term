@@ -230,6 +230,16 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
     let _ = std::fs::remove_file(forbidden);
 }
 
+/// Overlapping probes need a CPU slot each; a 3-core CI runner has only one.
+fn start_with_slots(dir: &std::path::Path, runtime: &tokio::runtime::Runtime) -> Daemon {
+    Daemon::start_with_setup(dir.to_path_buf(), runtime.handle().clone(), |state| {
+        let mut config = *state.ledger.config();
+        config.logical_cpus = config.logical_cpus.max(12);
+        state.ledger.set_config(config);
+    })
+    .unwrap()
+}
+
 fn configure_probe(
     state: &Arc<iyagi_termd_lib::state::DaemonState>,
     listener: &std::net::TcpListener,
@@ -304,7 +314,7 @@ fn overlapping_ai_probes_release_separate_slots_on_disconnect_and_success() {
         .build()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let daemon = Daemon::start(dir.path().to_path_buf(), runtime.handle().clone()).unwrap();
+    let daemon = start_with_slots(dir.path(), &runtime);
     let state = daemon.state.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -441,7 +451,7 @@ fn profile_history_replay_captured_calls() {
         .build()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let daemon = Daemon::start(dir.path().to_path_buf(), runtime.handle().clone()).unwrap();
+    let daemon = start_with_slots(dir.path(), &runtime);
     let state = &daemon.state;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

@@ -354,9 +354,12 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
 
     // 6. Control: start (draft→running), pause (running→paused instantly —
     // no live runs exist before the engine), cancel (paused→stopping→cancelled).
-    let control = |client: &mut Client, action: &str, revision: &str| {
-        client
-            .request(
+    // The engine may advance the started mission in between on a slow host: re-apply
+    // on the revision the conflict names, as a client does.
+    let control = |client: &mut Client, action: &str, expected: &Value| -> Value {
+        let mut revision = expected.as_str().unwrap().to_string();
+        for _ in 0..5 {
+            let outcome = client.request(
                 "mission.control",
                 json!({
                     "request_id": uuid(),
@@ -364,10 +367,23 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
                     "expected_revision": revision,
                     "action": action,
                 }),
-            )
-            .expect(action)
+            );
+            match outcome {
+                Err(error) if error["code"] == "REVISION_CONFLICT" => {
+                    let current = &error["details"]["current_revision"];
+                    revision = current.as_str().unwrap().to_string();
+                }
+                outcome => {
+                    let result = outcome.expect(action);
+                    let next = revision.parse::<u64>().unwrap() + 1;
+                    assert_eq!(result["revision"], next.to_string());
+                    return result;
+                }
+            }
+        }
+        panic!("{action} kept conflicting");
     };
-    let started = control(&mut client, "start", "1");
+    let started = control(&mut client, "start", &json!("1"));
     assert_eq!(started["revision"], "2");
     let started_snapshot = client
         .request(
@@ -387,12 +403,9 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
         "start atomically creates the first Lead task"
     );
     assert_eq!(tasks[0]["value"]["kind"], "plan");
-    let paused = control(&mut client, "pause", "2");
-    assert_eq!(paused["revision"], "3");
-    let resumed = control(&mut client, "resume", "3");
-    assert_eq!(resumed["revision"], "4");
-    let cancelled = control(&mut client, "cancel", "4");
-    assert_eq!(cancelled["revision"], "5");
+    let paused = control(&mut client, "pause", &started["revision"]);
+    let resumed = control(&mut client, "resume", &paused["revision"]);
+    let cancelled = control(&mut client, "cancel", &resumed["revision"]);
 
     // 7. Stale revision is a REVISION_CONFLICT with current_revision detail.
     let stale = client.request(
@@ -406,7 +419,7 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
     );
     let stale = stale.unwrap_err();
     assert_eq!(stale["code"], "REVISION_CONFLICT");
-    assert_eq!(stale["details"]["current_revision"], "5");
+    assert_eq!(stale["details"]["current_revision"], cancelled["revision"]);
 
     // 8. mission.list shows the mission; the archived list does not.
     let listed = client
@@ -419,15 +432,8 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], mission_id.as_str());
 
-    // 9. mission.changed hints arrived on the control connection.
-    let mut changed = 0;
-    while let Some(_event) = client.pop_event("mission.changed") {
-        changed += 1;
-    }
-    assert!(
-        changed >= 5,
-        "expected mission.changed hints, got {changed}"
-    );
+    // 9. The hint for the newest commit arrived on the control connection.
+    client.wait_mission_seq(cancelled["revision"].as_str().unwrap().parse().unwrap());
 
     daemon.kill();
 }

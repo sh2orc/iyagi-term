@@ -19,7 +19,7 @@ test("작성 중 다른 탭에서 AI 규칙을 바꾸면 이전 목표와 대상
     const client = window.__mockDaemon!.client as MockDaemonClient;
     await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
     const rule = await client.automationCreate({ spec: {
-      name: "검토", target: { kind: "sessions", session_ids: [a, b] }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      name: "검토", target: { kind: "sessions", session_ids: [a, b] }, agents: [], trigger: { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
     } });
     const calls: string[] = [];

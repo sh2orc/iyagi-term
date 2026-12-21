@@ -14,7 +14,7 @@ for (const delay of ["저장 응답", "탭 알림"]) {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
       await client.automationCreate({ spec: {
-        name: "검토", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+        name: "검토", target: { kind: "all" }, agents: [], trigger: { kind: "idle", quiet_ms: 300_000 },
         text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
       } });
       const update = client.automationUpdate.bind(client);

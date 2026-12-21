@@ -339,7 +339,7 @@ test("좁은 창에서 작업 작성 사이드바를 Tab으로 이동하면 하�
 test("키보드로 상단 도구를 열면 화면 제목의 초점 표시가 보인다", async ({ page, browserName }) => {
   await open(page, 601, "ko");
   await expect(page.locator('.pane-body[data-phase="live"]').first()).toBeVisible();
-  const mac = await page.evaluate(() => /mac/i.test(navigator.platform));
+  const mac = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
   await page.keyboard.press(mac ? "Meta+t" : "Control+Shift+t");
   for (const [button, title] of [
     [".layout-editor-button", "#layout-editor-title"],

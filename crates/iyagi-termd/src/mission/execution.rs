@@ -1447,17 +1447,24 @@ impl MissionService {
             }
             // A provider can explicitly report an unknown outcome even when
             // transport stayed connected. Keep ownership until reconciliation.
-            AdapterEvent::Disconnected { .. }
-            | AdapterEvent::Failed {
+            // While the task is being cancelled a stop is the expected outcome, so a
+            // reported OutcomeUnknown falls through to the Failed arm (run Cancelled).
+            AdapterEvent::Failed {
                 code: MissionErrorCode::OutcomeUnknown,
+                message,
                 ..
-            } => {
+            } if task.state != TaskState::Cancelled && mission.state != MissionState::Stopping => {
                 terminal = true;
                 run.state = RunState::Unknown;
                 run.failure_code = Some(MissionErrorCode::OutcomeUnknown);
-                if let AdapterEvent::Failed { message, .. } = event {
-                    run.result_ref = Some(save(message)?);
-                }
+                run.result_ref = Some(save(message)?);
+                task.state = TaskState::Blocked;
+                task.blocked_code = Some("outcome_unknown".into());
+            }
+            AdapterEvent::Disconnected { .. } => {
+                terminal = true;
+                run.state = RunState::Unknown;
+                run.failure_code = Some(MissionErrorCode::OutcomeUnknown);
                 // The run still needs reconciling; a cancelled task stays cancelled.
                 if task.state != TaskState::Cancelled {
                     task.state = TaskState::Blocked;

@@ -1119,6 +1119,11 @@ GPU 8.6 %, 웹 뷰 10 %, 셸 4.5 %, 데몬 5 %였다.
 - CI(`ci.yml`): macOS·Windows 작업 다섯 개에 Linux와 같은 per-ref 캐시를
   넣었고, 번들 아티팩트를 `target/release/` 전체에서 실행 파일 두 개로
   좁혔다.
+- CI(`webview-resource-e2e.yml`, 2026-12-22): 쓰이지 않는 rustfmt·clippy
+  설치를 지우고 데몬 그래프에 per-ref 캐시를 넣었다 — 이 작업은 PR마다
+  컨테이너에서 전체 그래프를 다시 컴파일했다(Dependabot PR 포함).
+  `release.yml`의 이중 빌드는 12-21 재구성에서 이미 사라졌고 캐시 없음은
+  서명 작업 분리 설계라 그대로 둔다.
 
 **미션 엔진**(다른 세션 편집 중인 파일 — 소유자 허락, 최소 hunk)
 - 시간 기록 커밋(`persist_time`): 엔터티 전체를 먼저 읽지 않고 저장된

@@ -93,7 +93,7 @@ import { microsToDollars } from "./costs";
 import { isTauri } from "../bridge/ipc";
 import { bindFolderDrop } from "../app/fileDrop";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
-import { distinctBindingNames, missionTitleIds, primaryCliNames, roleLabel, runtimeNames } from "./labels";
+import { distinctBindingNames, llmName, missionTitleIds, primaryCliNames, roleLabel } from "./labels";
 import { newRequestId } from "./viewUtils";
 import {
   hasMissionDraftContent,
@@ -801,7 +801,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     [selectedTemplate, configuredBindings, requireReview]);
   const connectionName = useMemo(() => distinctBindingNames(configuredBindings ?? []), [configuredBindings]);
   const cliByBinding = useMemo(() => configuredBindings
-    ? new Map(configuredBindings.filter(binding => binding.enabled).map(binding => [binding.id, runtimeNames[binding.runtime]]))
+    ? new Map(configuredBindings.filter(binding => binding.enabled).map(binding => [binding.id, llmName(binding)]))
     : null, [configuredBindings]);
   const missingRoles = roleCheck.missing;
   const invalidConnection = missingRoles.length ? configuredBindings?.find(binding =>
@@ -1531,7 +1531,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       const review = reviewChoice ?? teamRequiresReview(team);
       const roles = missionRoleBindings(team.role_bindings, review);
       const cli = primaryCliNames({ role_bindings: roles }, cliByBinding);
-      return { id: team.id, review, title: cli ? `${team.label} · ${cli}` : team.label };
+      // A team named after its one model ("Codex · gpt-6") already says which LLM it runs.
+      return { id: team.id, review, title: cli && !team.label.startsWith(cli + " · ") ? `${team.label} · ${cli}` : team.label };
     });
     const suffixes = missionTitleIds(teams.map(team => ({ id: team.id, title: team.label })), "");
     const repeated = missionTitleIds(saved, "");

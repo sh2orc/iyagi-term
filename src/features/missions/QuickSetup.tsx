@@ -182,7 +182,7 @@ export function modelChoices(detected: DetectedRuntime): string[] {
  * transcript shows answering belongs to another route — Z.ai Coding Plan in practice. Pickers that
  * build an Anthropic-route binding filter the observed list through this; the team template splits
  * the same list the other way to fill its Z.ai group. */
-export const ANTHROPIC_ALIAS_MODELS=["opus","sonnet","haiku"];
+export const ANTHROPIC_ALIAS_MODELS=["fable","opus","sonnet","haiku"];
 /** Claude Code's context-window suffix (`opus[1m]`, `claude-fable-5-1[1m]`): the same model at a
  * larger context, never a different one — and `~/.claude/settings.json` stores it that way, so it
  * arrives as `configured_model_id`. Dropped before the alias compare, or a suffixed alias reads as

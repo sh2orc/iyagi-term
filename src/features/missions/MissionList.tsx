@@ -34,7 +34,7 @@ import { focusedRepositoryHint, openMissionCreate } from "./entry";
 import { openNewMissionFrom } from "./followUp";
 import { missionListReturn, openFleetOffice, openMissionFromFleet, rememberMissionList, useMissionEntryState } from "./entryPoints";
 import { MissionErrorNotice, prepareMissionError, type MissionTranslate, type MissionUiError } from "./errors";
-import { missionStateLabelKey, phaseLabelKey, primaryCliNames, runtimeNames } from "./labels";
+import { llmName, missionStateLabelKey, phaseLabelKey, primaryCliNames } from "./labels";
 import {
   isFinishedMissionState,
   fleetAttention,
@@ -813,11 +813,11 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
         setCliLookup(previous => {
           const prior = previous?.key === connectionKey ? previous.names : null;
           // 이름이 같으면 검색 색인과 이미 좁힌 결과를 그대로 쓴다.
-          if (prior && prior.size === bindings.length && bindings.every(b => prior.get(b.id) === runtimeNames[b.runtime])) {
+          if (prior && prior.size === bindings.length && bindings.every(b => prior.get(b.id) === llmName(b))) {
             return previous?.resolvedScope === bindingScope && !previous.failedAt
               ? previous : { key: connectionKey, names: prior, resolvedScope: bindingScope };
           }
-          return { key: connectionKey, names: new Map(bindings.map(b => [b.id, runtimeNames[b.runtime]])), resolvedScope: bindingScope };
+          return { key: connectionKey, names: new Map(bindings.map(b => [b.id, llmName(b)])), resolvedScope: bindingScope };
         });
       } catch (error) {
         if (!valid()) return;

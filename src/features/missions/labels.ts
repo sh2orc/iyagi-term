@@ -25,6 +25,7 @@ import type { MessageParams } from "../../i18n";
 import { LIVE_RUN_STATES } from "./selectors";
 import type { TeamFilter } from "./uiStore";
 import type { OfficeBinding } from "./officeAssignment";
+import { OTHER_LLMS } from "./llmNames";
 
 export const runtimeNames: Record<RuntimeKind, string> = {
   codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", kimi: "Kimi", fake: "Fake",
@@ -63,8 +64,13 @@ export function taskDisplayNames(tasks: readonly Task[], format: (task: Task) =>
   return labels;
 }
 
+/** The LLM a connection runs, as people name it: GLM and MiniMax, not the Claude Code that launches them. */
+export function llmName(binding: Pick<OfficeBinding, "runtime" | "provider_id">): string {
+  return OTHER_LLMS[binding.provider_id ?? ""] ?? runtimeNames[binding.runtime];
+}
+
 export function modelText(binding?: OfficeBinding | null, model: string | null | undefined = binding?.model_id) {
-  return [binding && runtimeNames[binding.runtime], model, binding?.effort && "Effort " + binding.effort]
+  return [binding && llmName(binding), model, binding?.effort && "Effort " + binding.effort]
     .filter(Boolean).join(" · ");
 }
 
@@ -147,7 +153,7 @@ export function runCliNames(runs: readonly Run[], liveCount: number): string {
   const names = new Set<string>();
   for (const run of runs) {
     if (liveCount && !LIVE_RUN_STATES.includes(run.state)) continue;
-    if (run.binding_snapshot) names.add(runtimeNames[run.binding_snapshot.runtime]);
+    if (run.binding_snapshot) names.add(llmName(run.binding_snapshot));
   }
   return [...names].join(", ");
 }

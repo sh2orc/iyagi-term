@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { Binding } from "../../generated/Binding";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import { newBinding } from "./configuration";
+import { llmName, modelText, primaryCliNames } from "./labels";
 import { llmMix, llmOf, llmShortcuts, menuOptions, modelLabel } from "./llmChoices";
-import type { SetupRoute, TeamOption } from "./QuickSetup";
+import { anthropicModelId, type SetupRoute, type TeamOption } from "./QuickSetup";
 
 const cli = (runtime: Binding["runtime"], login: DetectedRuntime["login"] = "found") =>
   ({ runtime, program: "/bin/" + runtime, login, installation: "verified" }) as DetectedRuntime;
@@ -86,5 +87,20 @@ describe("LLM units", () => {
       { key: "codex", name: "Codex", runtime: "codex", count: 2 },
       { key: "zai-coding-plan", name: "GLM", runtime: "claude", count: 1 },
     ]);
+  });
+
+  it("names a saved connection by its LLM wherever a team or a run is listed", () => {
+    const glm = { id: "g", runtime: "claude" as const, provider_id: "zai-coding-plan", model_id: "glm-5.4[1m]" };
+    const claude = { id: "c", runtime: "claude" as const, provider_id: "claude", model_id: "claude-opus-5-5" };
+    expect([glm, claude].map(llmName)).toEqual(["GLM", "Claude Code"]);
+    expect(modelText(glm)).toBe("GLM · glm-5.4[1m]");
+    const names = new Map([glm, claude].map(binding => [binding.id, llmName(binding)]));
+    const team = { role_bindings: [{ primary_binding_id: "g" }, { primary_binding_id: "c" }, { primary_binding_id: "g" }] };
+    expect(primaryCliNames(team as never, names)).toBe("GLM, Claude Code");
+  });
+
+  it("keeps Claude Code's own `fable` alias with Claude Code, not with the GLM plan", () => {
+    expect(["fable", "fable[1m]", "opus", "claude-fable-5-2"].every(anthropicModelId)).toBe(true);
+    expect(anthropicModelId("glm-5.3[1m]")).toBe(false);
   });
 });

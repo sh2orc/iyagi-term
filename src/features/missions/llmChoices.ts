@@ -1,11 +1,7 @@
 import { runtimeNames } from "./labels";
+import { OTHER_LLMS } from "./llmNames";
 import type { SetupRoute, TeamOption } from "./QuickSetup";
 
-/**
- * A model is what an AI coding CLI runs. Claude Code also launches GLM and MiniMax, and to the
- * person choosing a model those are LLMs of their own, not Claude.
- */
-const OTHER_LLMS: Record<string, string> = { "zai-coding-plan": "GLM", "minimax-m-plan": "MiniMax" };
 
 function launchOf(option: TeamOption) {
   const source = option.source;

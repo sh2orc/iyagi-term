@@ -1,7 +1,7 @@
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
-import { runModelText, runtimeNames } from "./labels";
+import { runModelText, llmName } from "./labels";
 import { teamAssignment, type OfficeBinding } from "./officeAssignment";
 import { useMissionStore } from "./store";
 
@@ -31,7 +31,7 @@ export function InstructionRecipient({ mission, task, assigned, showDefaultEffor
       {" → "}<strong>{t(task.active_run_id ? "missions.composer.currentAgent" : "missions.composer.nextModel")}</strong>
     </>}
     {run && " · " + t("missions.team.attempt", { n: run.attempt })}
-    {binding && " · " + runtimeNames[binding.runtime]}
+    {binding && " · " + llmName(binding)}
     {showProvider && binding?.provider_id && " · " + binding.provider_id}
     {model && " · " + t(labelKey) + " " + model}
     {(binding?.effort || (binding && showDefaultEffort)) && " · Effort " + (binding?.effort ?? t("missions.settings.effortDefault"))}

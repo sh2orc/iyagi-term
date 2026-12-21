@@ -7,7 +7,7 @@ import type { Task } from "../../generated/Task";
 import type { Message } from "../../generated/Message";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { useI18n } from "../../i18n";
-import { compactBlockedReason, deliveryLabelKey, instructionDeliveryKey, instructionTimingKey, roleLabel, runModelText, runtimeNames, taskDisplayNames, taskStatusDisplay } from "./labels";
+import { llmName, compactBlockedReason, deliveryLabelKey, instructionDeliveryKey, instructionTimingKey, roleLabel, runModelText, runtimeNames, taskDisplayNames, taskStatusDisplay } from "./labels";
 import { ResumeAgentChat } from "./FleetAgentChat";
 import type { CrewTask } from "./MissionCrew";
 import { laneFor } from "./orchestrationLanes";
@@ -284,7 +284,7 @@ function DeliveryHint({ mission, tasks, workById, selected, assigned, decisions,
   const decision = related ?? (waiting && !shownOnParent ? blocked : undefined);
   const status = t(instructionDeliveryKey(mission, run, question?.kind, waiting));
   return <div className="team-delivery">
-    <small>{binding && runtimeNames[binding.runtime] + " · "}{model && t(labelKey) + " " + model + " · "}
+    <small>{binding && llmName(binding) + " · "}{model && t(labelKey) + " " + model + " · "}
       {binding?.effort && "Effort " + binding.effort + " · "}{status}</small>
     {question && openDecision ? <ChatRequests requests={requests} showOutput={showOutput} open={openDecision} />
       : decision && openDecision && <button key={decision.id} type="button" disabled={disconnected} onClick={() => openDecision(decision.id)}>

@@ -28,7 +28,7 @@ import {
   deliveryReviewLabel, fleetChatPosition, fleetInboxes, instructionReceipt, newerNote, pendingNotes, rememberNote,
   type FleetChatPosition, type NoteCursor, type NoteStamp, type NoteVisit,
 } from "./fleetInbox";
-import { compactBlockedReason, deliveryLabelKey, instructionTimingKey, missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, roleLabel, runCliNames, runStateLabel, runtimeNames, taskStatusDisplay } from "./labels";
+import { llmName, compactBlockedReason, deliveryLabelKey, instructionTimingKey, missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, roleLabel, runCliNames, runStateLabel, runtimeNames, taskStatusDisplay } from "./labels";
 import { assignmentKey, officeExecution } from "./officeAssignment";
 import { repairLinks } from "./useRepairLinks";
 import { missionReadGuard, syncRetryDelayMs, useMissionConnectionStore } from "./missionConnection";
@@ -266,7 +266,7 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
         id: run.id, state: run.state, title: task?.title ?? "", waitingForInput: waitingRuns.has(run.id),
         task, task_id: run.task_id, mission_id: run.mission_id, attempt: run.attempt,
         timing: inspector && !input && task?.state === "running" ? instructionTimingKey(mission, run) : undefined,
-        cli: run.binding_snapshot && runtimeNames[run.binding_snapshot.runtime],
+        cli: run.binding_snapshot && llmName(run.binding_snapshot),
         observedModel: run.observed_model?.trim(), requestedModel: run.requested_model?.trim(),
         assignedModel: run.binding_snapshot?.model_id?.trim(), effort: run.binding_snapshot?.effort,
         last: inbox?.last && { created_at: inbox.last.created_at, delivery: inbox.last.delivery, queued: inbox.queued },
@@ -1201,7 +1201,7 @@ function ExecutionCounts({
   const decisionButton = (item: FleetRequest) => {
     const author = [item.role && roleLabel(t, item.role), item.task].filter(Boolean).join(" · ");
     const next = item.nextBindingId ? assignments?.get(item.nextBindingId) : null;
-    const recipientCli = item.nextBindingId ? next && runtimeNames[next.runtime] : item.cli;
+    const recipientCli = item.nextBindingId ? next && llmName(next) : item.cli;
     // 대용량 변경 요청은 전체 결정을 열었을 때 읽는다.
     const preview = showOutput && (item === request || moreOpen) ? item.question : null;
     const resume = item === request && item.kind === "product" && replyDrafts.has(item.id);

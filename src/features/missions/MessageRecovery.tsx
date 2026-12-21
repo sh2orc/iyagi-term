@@ -7,7 +7,7 @@ import { useMissionConnectionStore } from "./missionConnection";
 import { selectDecisionByAnswerMessage } from "./selectors";
 import { canReplaceInstruction, useDraftRecipientChange, instructionRecipient, messageExcessBytes, previousInstructionRun, readdressDraft,
   restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft, useUnsentReplacementText } from "./messageSubmission";
-import { runtimeNames } from "./labels";
+import { llmName } from "./labels";
 import { InstructionRecipient } from "./InstructionRecipient";
 import { DisabledConnection } from "./DisabledConnection";
 import { MessageSyncNotice } from "./MessageComposer";
@@ -131,7 +131,7 @@ export function MessageRecovery(props: Props): JSX.Element | null {
     {(open && eligible && !saved) || unresolved ? <div className="mission-message-recovery-form">
       <p className="muted">{t(message.delivery === "unknown" ? "missions.messageRecovery.unknown" : "missions.messageRecovery.rejected")}</p>
       {!unresolved && prior && <p className="muted">{t("missions.talk.previousRun")} · {t("missions.team.attempt", { n: prior.attempt })}
-        {prior.binding_snapshot && " · " + runtimeNames[prior.binding_snapshot.runtime]}
+        {prior.binding_snapshot && " · " + llmName(prior.binding_snapshot)}
         {prior.observed_model ? " · " + t("missions.office.observedModel") + " " + prior.observed_model
           : prior.requested_model && " · " + t("missions.office.requestedModel") + " " + prior.requested_model}
         {prior.binding_snapshot?.effort && " · Effort " + prior.binding_snapshot.effort}

@@ -6,6 +6,7 @@
 #   scripts/selfdev.sh check [cargo test args…]  build daemon + fixture, run the given tests, smoke the binary
 #   scripts/selfdev.sh daemon                     run the built daemon on its own data dir (foreground)
 #   scripts/selfdev.sh app                        desktop app + daemon on their own data dir (tauri dev)
+#   scripts/selfdev.sh lint [host|windows|linux]  CI's clippy gate, cross-checked for Windows and Linux
 #   scripts/selfdev.sh env                        print the isolated paths
 #
 # What it isolates, and why:
@@ -82,12 +83,63 @@ case "${1:-check}" in
     XDG_DATA_HOME="$DATA/xdg" exec npm run tauri dev -- --config \
       "{\"build\":{\"devUrl\":\"http://localhost:$PORT\",\"beforeDevCommand\":\"npm run dev:stage-daemon && npm run dev:frontend -- --config scripts/vite.webgl.config.mjs --port $PORT\"}}"
     ;;
+  lint)
+    [ $# -gt 0 ] && shift
+    require_disk
+    # CI's clippy gate with CI's toolchain, for this host and, as cross checks, for Windows and
+    # Linux: a `cfg(windows)` mistake otherwise shows up only after a push, one crate per push.
+    TOOLCHAIN="$(sed -n 's/.*rustup toolchain install \([0-9.]*\) .*clippy.*/\1/p' .github/workflows/ci.yml | head -n 1)"
+    LINT="$TARGET/lint"
+    # Own rustup home: the cross targets are not added to your toolchains.
+    export RUSTUP_HOME="$LINT/rustup" RUSTUP_TOOLCHAIN="$TOOLCHAIN" CARGO_TARGET_DIR="$LINT" CARGO_INCREMENTAL=0
+    rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --no-self-update \
+      --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu >&2
+    # clippy never links, so a C toolchain that only creates the files it is asked for is enough.
+    mkdir -p "$LINT/stub"
+    # Not named `cc`: the stub directory is first on PATH and rustc links host build scripts with `cc`.
+    cat > "$LINT/stub/stub" <<'STUB'
+#!/bin/sh
+prev=
+for a in "$@"; do
+  case "$a" in
+    -E) echo clang; echo msvc ;;
+    -V|'/?') echo "OVERVIEW: LLVM Resource Converter" ;;
+    -Fo*|/Fo*) : > "${a#???}" ;;
+    -OUT:*|-out:*|/OUT:*|/out:*) : > "${a#?????}" ;;
+  esac
+  case "$prev" in -o|/fo|/FO) : > "$a" ;; esac
+  prev=$a
+done
+STUB
+    chmod +x "$LINT/stub/stub"
+    for tool in clang-cl cl.exe llvm-lib lib.exe llvm-rc rc.exe ml64.exe nasm; do ln -sf stub "$LINT/stub/$tool"; done
+    failed=""
+    for os in ${*:-host windows linux}; do
+      case "$os" in
+        # The Tauri build script needs the staged sidecar; any dev run of the app leaves one.
+        host) cargo clippy --workspace --all-targets --locked -- -D warnings || failed="$failed host" ;;
+        windows | linux)
+          triple=x86_64-unknown-linux-gnu
+          [ "$os" = windows ] && triple=x86_64-pc-windows-msvc
+          # shortcut: iyagi-app is left out of the cross checks (WebKitGTK needs pkg-config, Windows
+          # needs a staged .exe sidecar); add it when a platform-only mistake lands in src-tauri.
+          env PATH="$LINT/stub:$PATH" "CC_${triple//-/_}=$LINT/stub/clang-cl" \
+            "CXX_${triple//-/_}=$LINT/stub/clang-cl" "AR_${triple//-/_}=$LINT/stub/llvm-lib" \
+            cargo clippy --workspace --exclude iyagi-app --all-targets --locked --target "$triple" \
+            -- -D warnings || failed="$failed $os"
+          ;;
+        *) echo "selfdev: lint takes host, windows, linux" >&2; exit 2 ;;
+      esac
+    done
+    [ -z "$failed" ] || { echo "selfdev: clippy failed for:$failed" >&2; exit 1; }
+    echo "selfdev: clippy $TOOLCHAIN clean (${*:-host windows linux})"
+    ;;
   env)
     echo "target=$TARGET"
     echo "data=$DATA"
     ;;
   *)
-    sed -n '2,10p' "${BASH_SOURCE[0]}" >&2
+    sed -n '2,11p' "${BASH_SOURCE[0]}" >&2
     exit 2
     ;;
 esac

@@ -752,7 +752,13 @@ scripts/selfdev.sh check                               # build daemon + fixture 
 scripts/selfdev.sh check -p iyagi-termd --test swarm   # the same, plus the cargo tests you name
 scripts/selfdev.sh daemon                              # run that build on .data/selfdev (foreground)
 scripts/selfdev.sh app                                 # desktop app + daemon on their own data directory and dev port
+scripts/selfdev.sh lint [host|windows|linux]           # CI's clippy gate before a push, also for the other two platforms
 ```
+
+`lint` runs CI's `cargo clippy … -D warnings` with the toolchain CI pins, for this machine and as a cross
+check for Windows and Linux (without the desktop app crate), so a mistake that only another platform
+compiles is found before the push. The toolchain and its targets go to `target/selfdev/lint`, not into
+your rustup.
 
 The script drops the `IYAGI_*`, `TS_RS_*` and `CARGO_*` variables a terminal inside the app inherits.
 With them set, a test run writes into the live data directory or rewrites `src/generated`. It refuses

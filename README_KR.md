@@ -706,7 +706,12 @@ scripts/selfdev.sh check                               # 데몬·픽스처를 ta
 scripts/selfdev.sh check -p iyagi-termd --test swarm   # 위에 더해 지정한 cargo 테스트 실행
 scripts/selfdev.sh daemon                              # 그 빌드를 .data/selfdev에서 실행(포그라운드)
 scripts/selfdev.sh app                                 # 별도 데이터 디렉터리·개발 포트의 데스크톱 앱과 데몬
+scripts/selfdev.sh lint [host|windows|linux]           # push 전에 CI의 clippy 관문을 다른 두 플랫폼까지 확인
 ```
+
+`lint`는 CI가 고정한 툴체인으로 CI의 `cargo clippy … -D warnings`를 이 기계용으로, 그리고 Windows와
+Linux용 교차 검사로(데스크톱 앱 크레이트 제외) 돌립니다. 다른 플랫폼에서만 컴파일되는 실수를 push 전에
+찾습니다. 툴체인과 타깃은 사용자의 rustup이 아니라 `target/selfdev/lint`에 설치됩니다.
 
 이 스크립트는 앱 안의 터미널이 물려받는 `IYAGI_*`, `TS_RS_*`, `CARGO_*` 변수를 지웁니다. 이 변수가
 남아 있으면 테스트가 실사용 데이터 디렉터리에 쓰거나 `src/generated`를 다시 만듭니다. 디스크 여유가

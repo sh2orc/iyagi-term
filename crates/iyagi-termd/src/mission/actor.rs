@@ -1301,6 +1301,10 @@ pub fn cli_adapter_factory(
                 shared_exec.clone(),
                 runtime.clone(),
             )),
+            RuntimeKind::Kimi => Ok(crate::agent_runtime::claude::ClaudePrintAdapter::kimi(
+                shared_exec.clone(),
+                runtime.clone(),
+            )),
             RuntimeKind::Codex => Ok(crate::agent_runtime::codex::CodexAdapter::authenticated(
                 shared_exec.clone(),
                 runtime.clone(),

@@ -92,6 +92,10 @@ Uncommitted changes are included by default. Clearing that option uses the curre
 
 For OpenCode, select **Manual entry (advanced)** on its **Quick setup** card to configure and save the connection. Follow [Manual configuration](USER_GUIDE_DETAILS.md#manual-configuration) and [Saved OpenCode connections](USER_GUIDE_DETAILS.md#saved-opencode-connections).
 
+The model list is grouped by LLM: Codex, Claude Code, GLM, MiniMax and Kimi. An LLM button on a role line assigns that LLM's first model. The app saves a model you used as a connection, but lists it only once. A connection that you named or that holds a key is listed separately.
+
+Kimi is listed after you install the Kimi Code CLI and sign in with `kimi login`. Model names are the ones in the Kimi CLI's config (`~/.kimi-code/config.toml`). It has no verification record yet, so you must agree to **Use experimentally**. The app runs Kimi in its manual approval mode: it rejects file changes in planning and review tasks and every shell command, and approves only file edits inside the workspace in building tasks. Kimi runs some tools, such as a web fetch, without asking. So the app stops the run as soon as Kimi starts a tool other than file reading, search, editing and its to-do list (web fetch, sub-agents, MCP, scheduling and so on). Web fetch and web search pass only when the mission allows network access. The app cannot stop Kimi from reading files outside the workspace. You cannot choose a reasoning effort.
+
 ## Parallel work and orchestration
 
 In **Mission overview**, select a card or a 3D room to see each active agent’s model and configured Effort, when available. Once the Lead takes over a failure, the failed task and any tasks waiting solely on that repair appear under **Waiting**. Select **View Lead repair plan** to open the task. When approval is needed, **Review repair plan** opens the proposal without applying it.

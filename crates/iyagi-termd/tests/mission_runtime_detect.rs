@@ -77,7 +77,7 @@ fn stub_models(runtime: RuntimeKind, program: &str, provider: Option<&str>) -> V
                 efforts: vec![],
             }]
         }
-        RuntimeKind::Gemini | RuntimeKind::Fake => Vec::new(),
+        RuntimeKind::Gemini | RuntimeKind::Kimi | RuntimeKind::Fake => Vec::new(),
     }
 }
 
@@ -96,7 +96,9 @@ fn panic_for_codex(runtime: RuntimeKind, program: &str, provider: Option<&str>) 
             id: "opus".into(),
             efforts: vec!["high".into()],
         }],
-        RuntimeKind::Opencode | RuntimeKind::Gemini | RuntimeKind::Fake => Vec::new(),
+        RuntimeKind::Opencode | RuntimeKind::Gemini | RuntimeKind::Kimi | RuntimeKind::Fake => {
+            Vec::new()
+        }
     }
 }
 
@@ -219,7 +221,7 @@ fn detection_reports_installed_clis_and_start_gate_roles_without_storing_anythin
 
     let result = call(&service, "runtime.detect", json!({}));
     let typed: RuntimeDetectResult = serde_json::from_value(result.clone()).unwrap();
-    assert_eq!(typed.runtimes.len(), 4);
+    assert_eq!(typed.runtimes.len(), 5);
     let proven = if codex_model == "gpt-configured" {
         Value::Null
     } else {
@@ -303,6 +305,12 @@ fn detection_reports_installed_clis_and_start_gate_roles_without_storing_anythin
                 "login":"unknown","configured_model_id":null,"suggested_provider_id":"google",
                 "proven_model_id":null,"models":[],"verified_roles":[],"grade":"not_installed",
                 "experimental_roles":[]
+            },
+            {
+                "runtime":"kimi","program":"","version":null,"installation":"not_found",
+                "login":"unknown","configured_model_id":null,"suggested_provider_id":"kimi",
+                "proven_model_id":null,"models":[],"verified_roles":[],"grade":"not_installed",
+                "experimental_roles":[]
             }
         ]})
     );
@@ -362,6 +370,18 @@ fn detection_offers_experimental_roles_from_the_production_registry_for_the_exac
         r#"{"model":{"name":"gemini-test"}}"#,
     );
     program(&bin.join("opencode"), "printf '9.9.9\\n'");
+    program(
+        &bin.join("kimi"),
+        r#"case "$1" in
+            --version) echo 2.10.1 ;;
+            --help) echo '  acp [options]  Run kimi-code as an ACP server over stdio.' ;;
+            *) exit 1 ;;
+        esac"#,
+    );
+    write(
+        &home.join(".kimi-code/config.toml"),
+        "default_model = \"kimi-code/k3\"\n[models.\"kimi-code/k3\"]\nmodel = \"k3\"\n",
+    );
     write(
         &home.join(".codex").join("config.toml"),
         "model = \"gpt-configured\"\n",
@@ -423,6 +443,15 @@ fn detection_offers_experimental_roles_from_the_production_registry_for_the_exac
     assert_eq!(gemini["suggested_provider_id"], "google");
     assert_eq!(gemini["experimental_roles"], all);
     assert_eq!(gemini["verified_roles"], json!([]));
+    let kimi = &result["runtimes"][4];
+    assert_eq!(kimi["runtime"], "kimi");
+    assert_eq!(kimi["program"], bin.join("kimi").to_str().unwrap());
+    assert_eq!(kimi["version"], "2.10.1");
+    assert_eq!(kimi["configured_model_id"], "kimi-code/k3");
+    assert_eq!(kimi["suggested_provider_id"], "kimi");
+    assert_eq!(kimi["experimental_roles"], all);
+    assert_eq!(kimi["verified_roles"], json!([]));
+    assert_eq!(kimi["grade"], "unverified");
     // An installed OpenCode is still not asked: `stub_models` answers that
     // runtime with a marker id, so an empty row is proof it never ran.
     assert_eq!(result["runtimes"][2]["models"], json!([]));
@@ -487,7 +516,7 @@ fn a_panicking_model_listing_empties_only_its_own_row() {
         .expect("a panicking listing is not an error for the call that asked")
         .result;
     let typed: RuntimeDetectResult = serde_json::from_value(result.clone()).unwrap();
-    assert_eq!(typed.runtimes.len(), 4, "every row is still reported");
+    assert_eq!(typed.runtimes.len(), 5, "every row is still reported");
 
     assert_eq!(result["runtimes"][0]["runtime"], json!("codex"));
     assert_eq!(

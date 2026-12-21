@@ -107,6 +107,14 @@ pub(super) fn list_models(
         RuntimeKind::Claude => {
             model_catalog::claude_models(request.env.claude_dir().as_deref(), request.provider_id)
         }
+        // Kimi's thinking levels differ per model, so no effort is offered.
+        RuntimeKind::Kimi => crate::agent_runtime::detection::kimi_models(request.env)
+            .into_iter()
+            .map(|id| term_contracts::mission::rpc::ProbeModel {
+                id,
+                efforts: Vec::new(),
+            })
+            .collect(),
         RuntimeKind::Gemini | RuntimeKind::Fake => Vec::new(),
     }
 }

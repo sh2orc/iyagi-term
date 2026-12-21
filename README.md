@@ -608,8 +608,8 @@ level, where the work actually runs:
 
 - Hand a goal to an AI team: a Lead conversation, task list, run details, a single decisions
   panel and result acceptance. Underneath is a daemon engine with plan validation, DAG
-  scheduling, isolated Git worktrees, budget gates and recovery, plus Codex, Claude Code and
-  OpenCode adapters
+  scheduling, isolated Git worktrees, budget gates and recovery, plus Codex, Claude Code,
+  OpenCode and Kimi Code adapters
 - In **New AI mission**, enter a goal and choose or create a group. If you have no saved team, **Autonomous** mode suggests signed-in CLIs for the roles they support. You can edit the assignments before starting.
 - Open **Mission overview → Mission map → Groups** to monitor missions across repositories. Groups are saved locally per project. Deleting a group leaves its missions running.
 - In **Team monitor**, select a role to see its tasks and their dependencies. Open **Check first** for decisions and requests for input.

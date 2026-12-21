@@ -54,6 +54,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub mod auth;
 mod authenticated;
+mod kimi;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -908,13 +909,16 @@ fn probe_version_via_cli(program: &str) -> Option<String> {
         .map(|version| format!("{version} (Claude Code)"))
 }
 
-fn spawn_exec_child(
+/// The supervised child behind a stream source. `interactive` keeps stdin open
+/// for a protocol that writes more than one frame.
+fn spawn_child(
     run: &RunStart,
     plan: &LaunchPlan,
     supervisor: &Arc<ExecSupervisor>,
     runtime: &tokio::runtime::Handle,
     cancel: Arc<AtomicBool>,
-) -> std::io::Result<PrintProcess> {
+    interactive: bool,
+) -> std::io::Result<ExecChildSource> {
     let (raw_sink, lines) = crate::exec::output::bounded_stdout_inbox();
     let private = plan.private.clone();
     let sink = Arc::new(move |kind, line: &[u8]| {
@@ -931,7 +935,7 @@ fn spawn_exec_child(
         cwd: plan.cwd.clone(),
         env_overrides: plan.env.clone(),
         env_clear: plan.env_clear,
-        stdin: if plan.auth_scope.is_some() {
+        stdin: if interactive {
             None
         } else {
             Some(plan.stdin.clone())
@@ -945,18 +949,36 @@ fn spawn_exec_child(
         sink,
         validate_path: None,
     };
-    let handle = if plan.auth_scope.is_some() {
+    let handle = if interactive {
         supervisor.spawn_interactive_on(request, runtime)
     } else {
         supervisor.spawn_on(request, runtime)
     }
     .map_err(|e| super::retry::launch_error(&e, "CLI process launch failed"))?;
-    let inner = ExecChildSource {
-        handle: handle.clone(),
+    Ok(ExecChildSource {
+        handle,
         lines,
         overflow_reported: false,
         cancel,
-    };
+    })
+}
+
+fn spawn_exec_child(
+    run: &RunStart,
+    plan: &LaunchPlan,
+    supervisor: &Arc<ExecSupervisor>,
+    runtime: &tokio::runtime::Handle,
+    cancel: Arc<AtomicBool>,
+) -> std::io::Result<PrintProcess> {
+    let inner = spawn_child(
+        run,
+        plan,
+        supervisor,
+        runtime,
+        cancel,
+        plan.auth_scope.is_some(),
+    )?;
+    let handle = inner.handle.clone();
     let source: Box<dyn PrintStreamSource> = if let Some(scope) = &plan.auth_scope {
         Box::new(authenticated::AuthenticatedSource {
             inner,
@@ -1053,6 +1075,7 @@ enum PrintProtocol {
     Claude,
     ClaudeFixture,
     Gemini,
+    Kimi,
 }
 
 struct Inner {
@@ -1140,6 +1163,21 @@ impl ClaudePrintAdapter {
                 version_probe: Arc::new(probe_version_via_cli),
             },
             PrintProtocol::Gemini,
+            None,
+        )
+    }
+    /// Kimi speaks ACP on the same supervised process, fencing and cancellation.
+    pub fn kimi(supervisor: Arc<ExecSupervisor>, runtime: tokio::runtime::Handle) -> Arc<Self> {
+        Self::with_auth_config(
+            ClaudeAdapterConfig {
+                config_root: PathBuf::new(),
+                secrets_root: None,
+                source_factory: Arc::new(move |run, plan, cancel| {
+                    kimi::spawn(run, plan, &supervisor, &runtime, cancel)
+                }),
+                version_probe: Arc::new(probe_version_via_cli),
+            },
+            PrintProtocol::Kimi,
             None,
         )
     }
@@ -1257,6 +1295,8 @@ impl ClaudePrintAdapter {
         let gemini = self.inner.protocol == PrintProtocol::Gemini;
         let plan = if gemini {
             super::gemini::launch_plan(&run)?
+        } else if self.inner.protocol == PrintProtocol::Kimi {
+            kimi::launch_plan(&run)?
         } else {
             let mut plan = build_launch_plan(&run, resume_session, &self.inner.config.config_root)?;
             if self.inner.protocol == PrintProtocol::Claude {
@@ -1489,6 +1529,7 @@ impl AgentAdapter for ClaudePrintAdapter {
     fn name(&self) -> &'static str {
         match self.inner.protocol {
             PrintProtocol::Gemini => "gemini",
+            PrintProtocol::Kimi => "kimi",
             _ => "claude-print",
         }
     }

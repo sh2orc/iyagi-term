@@ -27,7 +27,7 @@ import type { TeamFilter } from "./uiStore";
 import type { OfficeBinding } from "./officeAssignment";
 
 export const runtimeNames: Record<RuntimeKind, string> = {
-  codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", fake: "Fake",
+  codex: "Codex", claude: "Claude Code", opencode: "OpenCode", gemini: "Gemini CLI", kimi: "Kimi", fake: "Fake",
 };
 
 // 검색어와 표시 문자열은 호출부에서 정규화한다. high로 xhigh 연결을 선택하지 않는다.

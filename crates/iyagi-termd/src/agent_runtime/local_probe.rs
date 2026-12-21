@@ -138,6 +138,7 @@ pub fn run(
         RuntimeKind::Claude => claude_probe(program, deadline),
         RuntimeKind::Opencode => opencode_probe(binding, program, version, env, deadline),
         RuntimeKind::Gemini => gemini_probe(program, deadline),
+        RuntimeKind::Kimi => kimi_probe(program, deadline),
         RuntimeKind::Fake => empty_report(),
     }
 }
@@ -157,7 +158,9 @@ pub fn run_cheap(
         RuntimeKind::Codex => Some(codex_probe(program, model_id, env, deadline, false)),
         RuntimeKind::Claude => Some(claude_probe(program, deadline)),
         RuntimeKind::Gemini => Some(gemini_probe(program, deadline)),
-        RuntimeKind::Opencode | RuntimeKind::Fake => None,
+        // Kimi's `--help` takes as long as the whole detection budget: asked when a
+        // connection is checked (`run`), not each time the model list opens.
+        RuntimeKind::Kimi | RuntimeKind::Opencode | RuntimeKind::Fake => None,
     }
 }
 
@@ -243,7 +246,7 @@ pub fn capabilities(runtime: RuntimeKind, report: &LocalProbeReport) -> RuntimeC
                 capabilities.model_listing = proven();
             }
         }
-        RuntimeKind::Gemini => {
+        RuntimeKind::Gemini | RuntimeKind::Kimi => {
             // Help proves only that the switches exist. An incompatible CLI
             // must not become launchable even with experimental consent.
             if report.failures.iter().any(|s| s.starts_with(FLAG_MISSING)) {
@@ -348,6 +351,24 @@ const GEMINI_FLAGS: [&str; 4] = ["--prompt", "--model", "--output-format", "--ap
 fn gemini_probe(program: &str, deadline: Instant) -> LocalProbeReport {
     match installation::capture_stdout(program, &["--help"], HELP_LIMIT, step_timeout(deadline)) {
         Ok(help) => help_report(&help, &GEMINI_FLAGS),
+        Err(_) => failed_report(FAIL_HELP_UNAVAILABLE),
+    }
+}
+
+/// The adapter needs the ACP server and nothing else from the command line.
+const KIMI_FLAGS: [&str; 1] = ["acp"];
+
+fn kimi_probe(program: &str, deadline: Instant) -> LocalProbeReport {
+    let help = super::installation_identity::ExecutableIdentity::capture(program, deadline)
+        .and_then(|file| {
+            installation::kept_output(&file.sha256, "--help", || {
+                // Measured at 5.5 s on a busy Mac, past the usual step limit.
+                let wait = remaining(deadline);
+                installation::capture_stdout(program, &["--help"], HELP_LIMIT, wait)
+            })
+        });
+    match help {
+        Ok(help) => help_report(&help, &KIMI_FLAGS),
         Err(_) => failed_report(FAIL_HELP_UNAVAILABLE),
     }
 }
@@ -1153,6 +1174,17 @@ mod tests {
         assert_eq!(
             capabilities(RuntimeKind::Gemini, &incompatible)
                 .events
+                .reason_code
+                .as_deref(),
+            Some(LOCAL_PROBE_FAILED)
+        );
+        // Kimi: the adapter needs the `acp` command, named as a whole word.
+        assert!(help_report("  acp [options]  Run as an ACP server", &KIMI_FLAGS).protocol_ok);
+        let without = help_report("  web  Run the local server\n  --acpx", &KIMI_FLAGS);
+        assert!(!without.protocol_ok);
+        assert_eq!(
+            capabilities(RuntimeKind::Kimi, &without)
+                .structured_result
                 .reason_code
                 .as_deref(),
             Some(LOCAL_PROBE_FAILED)

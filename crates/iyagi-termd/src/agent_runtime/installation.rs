@@ -10,6 +10,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 const OUTPUT_LIMIT: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// Kimi Code 2.10.1 needs 1.3–1.8 s for `--version` on an idle Mac and 6 s on a busy one.
+/// Its answer is kept afterwards (`kept_output`), so this wait happens once per binary.
+const SLOW_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeFailure {
@@ -50,7 +53,12 @@ pub fn observe_expected(
     runtime: RuntimeKind,
     expected: Option<&ExecutableIdentity>,
 ) -> Result<Installation, ProbeFailure> {
-    let deadline = std::time::Instant::now() + TIMEOUT;
+    let limit = if runtime == RuntimeKind::Kimi {
+        SLOW_TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    let deadline = std::time::Instant::now() + limit;
     let before = ExecutableIdentity::capture(program, deadline)?;
     if expected.is_some_and(|expected| expected != &before) {
         return Err(ProbeFailure::Changed);
@@ -58,7 +66,13 @@ pub fn observe_expected(
     let remaining = deadline
         .checked_duration_since(std::time::Instant::now())
         .ok_or(ProbeFailure::TimedOut)?;
-    let version = inspect(program, runtime, remaining)?;
+    let version = if runtime == RuntimeKind::Kimi {
+        kept_output(&before.sha256, "--version", || {
+            inspect(program, runtime, remaining)
+        })?
+    } else {
+        inspect(program, runtime, remaining)?
+    };
     let after = ExecutableIdentity::capture(program, deadline)?;
     if before != after {
         return Err(ProbeFailure::Changed);
@@ -67,6 +81,36 @@ pub fn observe_expected(
         version,
         executable: Some(after),
     })
+}
+
+/// Kimi Code 2.10.1, one 190 MB binary, takes over a second to answer `--version` and
+/// again for `--help`, and detection asks each time the model list opens. Both answers
+/// depend only on the file, so a good one is kept while the content hash is the same,
+/// for ten minutes: a launcher script keeps its bytes when the CLI behind it is updated.
+pub(super) fn kept_output(
+    sha256: &str,
+    arg: &'static str,
+    run: impl FnOnce() -> Result<String, ProbeFailure>,
+) -> Result<String, ProbeFailure> {
+    type Kept = (String, &'static str, String, std::time::Instant);
+    static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+    let kept = || KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, _, output, _)) = kept().iter().find(|(hash, kind, _, at)| {
+        hash == sha256 && *kind == arg && at.elapsed() < Duration::from_secs(600)
+    }) {
+        return Ok(output.clone());
+    }
+    let output = run()?;
+    let mut kept = kept();
+    // One binary at a time: an update replaces the old answer.
+    kept.retain(|(_, kind, _, _)| *kind != arg);
+    kept.push((
+        sha256.to_owned(),
+        arg,
+        output.clone(),
+        std::time::Instant::now(),
+    ));
+    Ok(output)
 }
 
 pub fn version(program: &str, runtime: RuntimeKind) -> Result<String, ProbeFailure> {
@@ -172,6 +216,8 @@ pub fn parse_version(runtime: RuntimeKind, text: &str) -> Option<String> {
         RuntimeKind::Codex => line.strip_prefix("codex-cli ")?,
         RuntimeKind::Claude => line.strip_suffix(" (Claude Code)")?,
         RuntimeKind::Gemini => line.strip_prefix("gemini ").unwrap_or(line),
+        // `kimi --version` prints the bare number (2.10.1).
+        RuntimeKind::Kimi => line,
         RuntimeKind::Opencode => line.strip_prefix("opencode ").unwrap_or(line),
         RuntimeKind::Fake => return None,
     };
@@ -318,6 +364,10 @@ mod tests {
             parse_version(RuntimeKind::Opencode, "1.18.30"),
             Some("1.18.30".into())
         );
+        assert_eq!(
+            parse_version(RuntimeKind::Kimi, "2.10.1\n"),
+            Some("2.10.1".into())
+        );
         for text in [
             "0.154.0",
             "codex-cli bad",
@@ -420,6 +470,22 @@ mod tests {
             observe(&path, RuntimeKind::Codex),
             Err(ProbeFailure::Changed)
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kimi_is_asked_for_its_version_once_per_file_content() {
+        let (_dir, path) = script("echo run >> \"$0.runs\"; echo 2.10.1");
+        for _ in 0..2 {
+            let found = observe(&path, RuntimeKind::Kimi).unwrap();
+            assert_eq!(found.version, "2.10.1");
+        }
+        let runs = || std::fs::read_to_string(format!("{path}.runs")).unwrap();
+        assert_eq!(runs().lines().count(), 1);
+        // An updated binary is asked again.
+        std::fs::write(&path, "#!/bin/sh\necho run >> \"$0.runs\"; echo 2.10.2\n").unwrap();
+        assert_eq!(observe(&path, RuntimeKind::Kimi).unwrap().version, "2.10.2");
+        assert_eq!(runs().lines().count(), 2);
     }
 
     #[test]

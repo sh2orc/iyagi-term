@@ -136,6 +136,7 @@
 .saved-team-model[data-cli="codex"] { --cli-color: #5999ed; }
 .saved-team-model[data-cli="claude"] { --cli-color: #e4865e; }
 .saved-team-model[data-cli="gemini"] { --cli-color: #9f88ed; }
+.saved-team-model[data-cli="kimi"] { --cli-color: #10c8e6; }
 .saved-team-model[data-cli="opencode"] { --cli-color: #45baa0; }
 .saved-team-model::before {
   content: "";

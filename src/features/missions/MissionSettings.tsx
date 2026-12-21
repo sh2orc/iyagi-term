@@ -499,9 +499,9 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const perform=async(action:()=>Promise<void>)=>{busyFocus.current=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null;setBusy(true);setError(null);setNotice(null);try{await action();}catch(e){setError(errorText(e));}finally{setBusy(false);}};
   // Keep the manual form aligned with adapter_supports_route, including saved legacy routes.
   const minimax = binding.runtime==="claude" && binding.provider_id===MINIMAX_PROVIDER_ID;
-  const authRoutes = binding.runtime==="gemini" || minimax ? ["subscription"] : ["subscription","api_key"];
+  const authRoutes = binding.runtime==="gemini" || binding.runtime==="kimi" || minimax ? ["subscription"] : ["subscription","api_key"];
   const providers = binding.runtime==="claude" ? ["anthropic","zai-coding-plan",MINIMAX_PROVIDER_ID]
-    : binding.runtime==="codex" ? ["openai"] : binding.runtime==="gemini" ? ["google"] : null;
+    : binding.runtime==="codex" ? ["openai"] : binding.runtime==="gemini" ? ["google"] : binding.runtime==="kimi" ? ["kimi"] : null;
   const needsRefs = binding.runtime==="opencode" || binding.auth_route==="api_key";
   const acceptsRefs = needsRefs || (binding.runtime==="claude" && !minimax);
   const saveBinding=()=>perform(async()=>{
@@ -744,9 +744,9 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     return provider===suggested ? runtimeNames[runtime] : `${runtimeNames[runtime]} · ${providerName(provider)}`;
   };
   const groups: ProviderGroup[]=[];
-  for (const runtime of ["codex","claude","gemini"] as RuntimeKind[]) {
+  for (const runtime of ["codex","claude","gemini","kimi"] as RuntimeKind[]) {
     const detectedRuntime=detectedRuntimes[runtime];
-    const provider=detectedRuntime?.suggested_provider_id ?? (runtime==="claude" ? "anthropic" : runtime==="gemini" ? "google" : "openai");
+    const provider=detectedRuntime?.suggested_provider_id ?? (runtime==="claude" ? "anthropic" : runtime==="gemini" ? "google" : runtime==="kimi" ? "kimi" : "openai");
     if (!(detectedRuntime && detectedRuntime.installation==="verified" && detectedRuntime.program)) continue;
     const listed=modelChoices(detectedRuntime);
     if (runtime==="claude") {
@@ -1235,7 +1235,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
                 setModelManual(false);
                 setBinding({...next,label:binding.label});
               }}>
-                <option value="codex">Codex</option><option value="claude">Claude Code</option><option value="opencode">OpenCode</option><option value="gemini">Gemini CLI</option>
+                <option value="codex">Codex</option><option value="claude">Claude Code</option><option value="opencode">OpenCode</option><option value="gemini">Gemini CLI</option><option value="kimi">Kimi</option>
               </select>
             </Field>
             <Field label={t("missions.settings.program")} span>

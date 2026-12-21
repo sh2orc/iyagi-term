@@ -100,6 +100,7 @@ pub fn evidence_provider_id(runtime: RuntimeKind) -> Option<&'static str> {
         RuntimeKind::Codex => Some("openai"),
         RuntimeKind::Claude => Some("anthropic"),
         RuntimeKind::Gemini => Some("google"),
+        RuntimeKind::Kimi => Some("kimi"),
         RuntimeKind::Opencode => Some("zai-coding-plan"),
         RuntimeKind::Fake => None,
     }
@@ -252,7 +253,7 @@ fn run_capabilities(runs: &LocalRunEvidence) -> RuntimeCapabilities {
 /// fixture nor its version line, because nobody ran that route live.
 fn shipped_route_matches(binding: &Binding) -> bool {
     let references_match = match binding.runtime {
-        RuntimeKind::Codex | RuntimeKind::Claude | RuntimeKind::Gemini => {
+        RuntimeKind::Codex | RuntimeKind::Claude | RuntimeKind::Gemini | RuntimeKind::Kimi => {
             binding.credential_ref.is_none() && binding.endpoint_ref.is_none()
         }
         RuntimeKind::Opencode => binding.credential_ref.is_some() && binding.endpoint_ref.is_some(),
@@ -314,6 +315,12 @@ pub fn adapter_supports_route(binding: &Binding) -> bool {
         }
         RuntimeKind::Gemini => {
             binding.provider_id == "google"
+                && binding.auth_route == AuthRoute::Subscription
+                && refs == (false, false)
+        }
+        // The CLI's own sign-in only: its config names the provider behind each model.
+        RuntimeKind::Kimi => {
+            binding.provider_id == "kimi"
                 && binding.auth_route == AuthRoute::Subscription
                 && refs == (false, false)
         }
@@ -394,6 +401,22 @@ pub fn adapter_capabilities(runtime: RuntimeKind) -> RuntimeCapabilities {
             read_only: yes(),
             scoped_write: yes(),
             usage: yes(),
+            resume: missing(),
+            steer: missing(),
+            approval_reply: missing(),
+            model_listing: missing(),
+            native_terminal_attach: missing(),
+        },
+        // ACP server: session updates, an answer to every permission request (edits inside
+        // the workspace for writers, nothing else), owned process close. It reports
+        // context size, not token usage. Only enabled by explicit experimental consent.
+        RuntimeKind::Kimi => RuntimeCapabilities {
+            structured_result: yes(),
+            events: yes(),
+            cancel: yes(),
+            read_only: yes(),
+            scoped_write: yes(),
+            usage: missing(),
             resume: missing(),
             steer: missing(),
             approval_reply: missing(),

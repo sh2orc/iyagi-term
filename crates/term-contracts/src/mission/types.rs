@@ -166,6 +166,7 @@ pub enum RuntimeKind {
     Claude,
     Opencode,
     Gemini,
+    Kimi,
     Fake,
 }
 

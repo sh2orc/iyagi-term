@@ -22,6 +22,7 @@ import { SUBSCRIPTION_REFRESH_EVENT, getMinimaxKeyStatus, getZaiKeyStatus } from
 import { canAssignRole, sameBindingSelection, validResourcePolicy } from "./bindingSupport";
 import { missionError } from "./errors";
 import { ProviderTabs, shownRoute, usePickedProvider } from "./ProviderTabs";
+import { llmMix, llmOf, llmShortcuts, menuOptions, modelLabel } from "./llmChoices";
 import { focusRoleModel, RoleShortcuts } from "./RoleShortcuts";
 import { SavedTeamChooser } from "./SavedTeamChooser";
 import { CUSTOM_MODEL_OPTION, bindingForSave, missionPolicy, newBinding, REVIEWED_TEAM_ROLES, suggestedTeamName } from "./configuration";
@@ -35,6 +36,7 @@ const installGuides = [
   ["codex", "https://developers.openai.com/codex/cli/"],
   ["claude", "https://code.claude.com/docs/en/quickstart"],
   ["gemini", "https://geminicli.com/docs/get-started/installation/"],
+  ["kimi", "https://moonshotai.github.io/kimi-code/"],
   ["opencode", "https://opencode.ai/docs/"],
 ] as const;
 
@@ -81,7 +83,7 @@ export interface SetupRoute {
  */
 export function setupRoutes(runtimes: DetectedRuntime[]): SetupRoute[] {
   return runtimes.flatMap(detected=>{
-    const fallback=detected.runtime==="claude" ? "anthropic" : detected.runtime==="codex" ? "openai" : detected.runtime==="gemini" ? "google" : "";
+    const fallback=detected.runtime==="claude" ? "anthropic" : detected.runtime==="codex" ? "openai" : detected.runtime==="gemini" ? "google" : detected.runtime==="kimi" ? "kimi" : "";
     const own: SetupRoute={key:detected.runtime,label:runtimeNames[detected.runtime],detected,
       provider:detected.suggested_provider_id || fallback,keyStore:null};
     if (detected.runtime!=="claude" || detected.installation!=="verified" || !detected.program) return [own];
@@ -684,7 +686,7 @@ export function QuickSetup({client, missionTeam, compact=false, settingId, headi
   </section>;
 }
 
-type TeamOption = {
+export type TeamOption = {
   id: string;
   levels: string[];
   runtime: Binding["runtime"];
@@ -762,7 +764,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
     for (const model of routeModelChoices(route)) {
       choices.push({
         id: JSON.stringify([route.key, cli.program, route.provider, model]), runtime: cli.runtime, roles,
-        label: `${route.label} · ${model}`, automatic: roles.length > 0 && !route.keyStore && cli.login !== "not_found",
+        label: modelLabel(route, model), automatic: roles.length > 0 && !route.keyStore && cli.login !== "not_found",
         levels: effortLevels(route, model), source: { route, model, consent: experimental ? cli.version : null },
       });
     }
@@ -773,7 +775,8 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
       item.detected.program === binding.program);
     if (roles.length) choices.push({
       id: binding.id, runtime: binding.runtime, roles, automatic: false,
-      label: bindingLabel({ ...binding, effort: null }),
+      label: route && binding.label === `${route.label} · ${binding.model_id}` ? modelLabel(route, binding.model_id)
+        : bindingLabel({ ...binding, effort: null }),
       levels: route ? effortLevels(route, binding.model_id) : modelEfforts(binding.runtime, binding.provider_id, binding.model_id),
       source: { saved: binding },
     });
@@ -1069,6 +1072,8 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
           { command: runtime === "codex" ? "codex login" : "claude" }));
       } else if (runtime === "gemini") {
         loginHelp.add(t("missions.quickSetup.login.gemini", { command: "gemini" }));
+      } else if (runtime === "kimi") {
+        loginHelp.add(t("missions.quickSetup.login.kimi", { command: "kimi login" }));
       }
     }
   }
@@ -1152,7 +1157,7 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
 
   const locked = disabled || loading;
   const suggestedName = complete ? suggestedTeamName(launches.map(({ choice, effort }) =>
-    launches.length === 1 ? choice.label + (effort ? " · " + effort : "") : runtimeNames[choice.runtime]
+    launches.length === 1 ? choice.label + (effort ? " · " + effort : "") : llmOf(choice).name
   ), templates ?? []) : "";
   const saveName = teamName.trim() || suggestedName;
   const save = async (saveOnly = false) => {
@@ -1242,10 +1247,10 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
           if (choice) applyToTeam(choice);
         }}>
         <option value="" disabled>{t(complete ? "missions.teamPicker.mixed" : "missions.settings.selectModel")}</option>
-        {shared.filter(choice => "route" in choice.source).map(choice =>
+        {menuOptions(shared, selected.map(option => option.id)).filter(choice => "route" in choice.source).map(choice =>
           <option key={choice.id} value={choice.id}>{optionLabel(choice)}</option>)}
-        {shared.some(choice => "saved" in choice.source) && <optgroup label={t("missions.settings.savedConnections")}>
-          {shared.filter(choice => "saved" in choice.source).map(choice =>
+        {menuOptions(shared, selected.map(option => option.id)).some(choice => "saved" in choice.source) && <optgroup label={t("missions.settings.savedConnections")}>
+          {menuOptions(shared, selected.map(option => option.id)).filter(choice => "saved" in choice.source).map(choice =>
             <option key={choice.id} value={choice.id}>{optionLabel(choice)}</option>)}
         </optgroup>}
       </select>
@@ -1305,8 +1310,8 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
         {t("missions.teamPicker.copy", { team: template.label })}
       </button>}
     {!compactTeam && (hasPicks || previous) && <div className="mission-role-mix">
-      {[...distribution].map(([runtime, count]) =>
-        <span key={runtime} data-cli={runtime}>{runtimeNames[runtime]} <b>× {count}</b></span>)}
+      {llmMix(assignments.map(item => item.choice)).map(({ key, name, runtime, count }) =>
+        <span key={key} data-cli={runtime}>{name} <b>× {count}</b></span>)}
       {hasPicks && <button type="button" className="link" disabled={locked}
         onClick={() => editDraft({ picks: {}, efforts: {}, roleEfforts: {}, compact: false })}>
         {t("missions.teamPicker.clear")}
@@ -1317,19 +1322,19 @@ function MissionTeamPicker({ client, routes, keys, runtimes, template, templates
     </div>}
     {(showRoles || activeSeat) && assignments.map(({ role, choice: current, effort }) => {
       if (activeSeat && role !== activeSeat) return null;
-      const options = available(role);
-      const shortcuts = defaults.get(role) ?? [];
+      const options = menuOptions(available(role), selected.map(option => option.id));
+      const shortcuts = llmShortcuts(available(role));
       return <div className="mission-role-line" key={role} id={deskPrefix + role}
         data-inline={activeSeat ? true : undefined} data-role={role} data-cli={current?.runtime}>
         <span>{roleLabel(t, role)}</span>
         {shortcuts.length > 1 && <div className="mission-role-shortcuts" role="group" aria-label={roleLabel(t, role)}>
           {shortcuts.map(option => {
-            const { runtime } = option;
-            const active = current?.runtime === runtime;
-            return <button type="button" key={runtime} disabled={locked} data-cli={runtime}
+            const { runtime } = option, llm = llmOf(option);
+            const active = !!current && llmOf(current).key === llm.key;
+            return <button type="button" key={llm.key} disabled={locked} data-cli={runtime}
               aria-pressed={active} title={optionLabel(active && current ? current : option, role)}
               onClick={() => { if (!active) update({ ...picks, [role]: option.id }); }}>
-              {runtimeNames[runtime]}
+              {llm.name}
             </button>;
           })}
         </div>}
@@ -1452,6 +1457,7 @@ function RuntimeCard({route, compact, storedKey, model, onModel, effort, onEffor
   // is the stored key, so that is what the card reports in the same place.
   const login=route.keyStore ? t(`missions.quickSetup.${route.keyStore}Key.${storedKey===null ? "unknown" : storedKey ? "found" : "missing"}`)
     : detected.runtime==="gemini" ? withCommand("missions.quickSetup.login.gemini","gemini")
+    : detected.runtime==="kimi" ? withCommand("missions.quickSetup.login.kimi","kimi login")
     : detected.login==="found" ? t("missions.quickSetup.login.found")
     : detected.login==="unknown" ? <>
         {t("missions.quickSetup.login.unknown")}

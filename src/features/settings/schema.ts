@@ -90,7 +90,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "미션",
   ]),
   item("missionGuide", "missions", ["guide", "help", "사용법", "도움말", "how to", "AI 작업", "mission", "미션"]),
-  item("missionModels", "missions", ["orchestration", "오케스트레이션", "모델", "model", "codex", "claude", "opencode", "gemini", "z.ai", "zai", "glm"]),
+  item("missionModels", "missions", ["orchestration", "오케스트레이션", "모델", "model", "codex", "claude", "opencode", "gemini", "kimi", "z.ai", "zai", "glm"]),
   item("missionTeams", "missions", [
     "team",
     "팀",

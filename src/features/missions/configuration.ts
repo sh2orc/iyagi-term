@@ -99,7 +99,7 @@ export function defaultResourcePolicy(): Binding["resource_policy"] {
 export function newBinding(runtime: RuntimeKind = "codex"): Binding {
   const unknown = { supported: false, reason_code: "not_checked" };
   return { id: newRequestId(), revision: "0", label: "", runtime, program: "", runtime_version: null, experimental_version: null, local_evidence: null,
-    provider_id: runtime === "claude" ? "anthropic" : runtime === "gemini" ? "google" : "openai", model_id: "", effort: null, auth_route: runtime === "opencode" ? "api_key" : "subscription",
+    provider_id: runtime === "claude" ? "anthropic" : runtime === "gemini" ? "google" : runtime === "kimi" ? "kimi" : "openai", model_id: "", effort: null, auth_route: runtime === "opencode" ? "api_key" : "subscription",
     credential_ref: null, endpoint_ref: null, checked_at: null, enabled: true, estimated_run_cost_usd_micros: null,
     resource_policy: defaultResourcePolicy(),
     capabilities: { structured_result: unknown, events: unknown, cancel: unknown, resume: unknown, steer: unknown, approval_reply: unknown,

@@ -1620,12 +1620,12 @@ it("직접 입력에는 실제 미션 어댑터와 실행 가능한 인증 방�
     await flushAsync();
     const form = ui.container.querySelector("[data-testid=mission-model-advanced]")!;
     const runtime = fieldIn(form, "missions.settings.runtime") as HTMLSelectElement;
-    expect([...runtime.options].map(option => option.value)).toEqual(["codex", "claude", "opencode", "gemini"]);
-    for (const kind of ["codex", "claude", "opencode", "gemini"]) {
+    expect([...runtime.options].map(option => option.value)).toEqual(["codex", "claude", "opencode", "gemini", "kimi"]);
+    for (const kind of ["codex", "claude", "opencode", "gemini", "kimi"]) {
       setValue(runtime, kind);
       const auth = fieldIn(form, "missions.settings.auth") as HTMLSelectElement;
       expect([...auth.options].filter(option => !option.disabled).map(option => option.value), kind)
-        .toEqual(kind === "gemini" ? ["subscription"] : ["subscription", "api_key"]);
+        .toEqual(kind === "gemini" || kind === "kimi" ? ["subscription"] : ["subscription", "api_key"]);
     }
     setValue(runtime, "claude");
     setValue(fieldIn(form, "missions.settings.provider"), "minimax-m-plan");

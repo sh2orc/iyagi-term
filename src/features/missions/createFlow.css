@@ -784,6 +784,7 @@ p.mission-experimental-badge {
 .mission-role-picker [data-cli="codex"] { --cli-color: #5999ed; }
 .mission-role-picker [data-cli="claude"] { --cli-color: #e4865e; }
 .mission-role-picker [data-cli="gemini"] { --cli-color: #9f88ed; }
+.mission-role-picker [data-cli="kimi"] { --cli-color: #10c8e6; }
 .mission-role-picker [data-cli="opencode"] { --cli-color: #45baa0; }
 .mission-role-picker .mission-role-line { border-color: var(--cli-color, var(--border)); }
 .mission-role-copy { overflow-wrap: anywhere; white-space: normal; min-height: 30px; }

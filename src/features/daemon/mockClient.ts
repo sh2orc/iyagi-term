@@ -240,10 +240,11 @@ const MOCK_CODEX_SANDBOX_CASES = 12;
 /** workspace.usage mock: 디스크에 남은 작업 공간 하나를 1 MiB로 센다. */
 const MOCK_WORKSPACE_BYTES = 1_048_576;
 /** 데몬 capability_evidence::adapter_capabilities(03 §6 표)의 사본. */
-const MOCK_ADAPTER_IMPLEMENTED: Record<"codex" | "claude" | "opencode" | "gemini", ReadonlyArray<keyof Binding["capabilities"]>> = {
+const MOCK_ADAPTER_IMPLEMENTED: Record<"codex" | "claude" | "opencode" | "gemini" | "kimi", ReadonlyArray<keyof Binding["capabilities"]>> = {
   codex: ["structured_result", "events", "cancel", "steer", "approval_reply", "read_only", "scoped_write", "model_listing", "usage"],
   claude: ["structured_result", "events", "cancel", "read_only", "scoped_write", "usage"],
   gemini: ["structured_result", "events", "cancel", "read_only", "scoped_write", "usage"],
+  kimi: ["structured_result", "events", "cancel", "read_only", "scoped_write"],
   opencode: ["structured_result", "events", "cancel", "approval_reply", "read_only", "scoped_write", "usage"],
 };
 /** O1 §4: 미션당 캐시 스냅샷 2개, 60초 만료. */
@@ -3901,6 +3902,8 @@ function mockAdapterSupportsRoute(binding: Binding): boolean {
           && (binding.auth_route === "api_key" || binding.auth_route === "subscription") && refs);
     case "gemini":
       return binding.provider_id === "google" && binding.auth_route === "subscription" && noRefs;
+    case "kimi":
+      return binding.provider_id === "kimi" && binding.auth_route === "subscription" && noRefs;
     case "opencode":
       return refs && (binding.auth_route === "api_key" || binding.auth_route === "subscription") && binding.provider_id.trim() !== "";
     default:

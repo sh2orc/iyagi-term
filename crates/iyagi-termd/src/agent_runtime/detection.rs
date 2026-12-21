@@ -20,11 +20,12 @@ use super::capability_evidence;
 use super::installation::{Installation, ProbeFailure};
 
 /// Wire order of `RuntimeDetectResult.runtimes`.
-pub const RUNTIMES: [RuntimeKind; 4] = [
+pub const RUNTIMES: [RuntimeKind; 5] = [
     RuntimeKind::Codex,
     RuntimeKind::Claude,
     RuntimeKind::Opencode,
     RuntimeKind::Gemini,
+    RuntimeKind::Kimi,
 ];
 
 /// Roles the one-click team setup assigns, in display order.
@@ -214,6 +215,7 @@ fn program_name(runtime: RuntimeKind) -> Option<&'static str> {
         RuntimeKind::Codex => "codex",
         RuntimeKind::Claude => "claude",
         RuntimeKind::Gemini => "gemini",
+        RuntimeKind::Kimi => "kimi",
         RuntimeKind::Opencode => "opencode",
         RuntimeKind::Fake => return None,
     })
@@ -239,6 +241,7 @@ pub fn search_dirs(runtime: RuntimeKind, env: &DetectionEnv) -> Vec<PathBuf> {
         match runtime {
             RuntimeKind::Claude => dirs.push(under(home, &[".claude", "local"])),
             RuntimeKind::Opencode => dirs.push(under(home, &[".opencode", "bin"])),
+            RuntimeKind::Kimi => dirs.push(under(home, &[".kimi-code", "bin"])),
             RuntimeKind::Codex | RuntimeKind::Gemini | RuntimeKind::Fake => {}
         }
         // Match the terminal CLI scan when a GUI launch omits Node tools from PATH.
@@ -392,7 +395,10 @@ pub fn login_hint(runtime: RuntimeKind, env: &DetectionEnv) -> LoginHint {
             .claude_global_config()
             .map_or(LoginHint::Unknown, |path| claude_login(&path)),
         // OpenCode uses stored connection references; presence proves nothing.
-        RuntimeKind::Gemini | RuntimeKind::Opencode | RuntimeKind::Fake => LoginHint::Unknown,
+        // Kimi: a signed-in home was seen, a signed-out one never, so nothing is inferred.
+        RuntimeKind::Gemini | RuntimeKind::Kimi | RuntimeKind::Opencode | RuntimeKind::Fake => {
+            LoginHint::Unknown
+        }
     }
 }
 
@@ -435,8 +441,45 @@ pub fn configured_model_id(runtime: RuntimeKind, env: &DetectionEnv) -> Option<S
             clean_model_id(settings.pointer("/model/name")?.as_str()?)
                 .filter(|id| !id.starts_with('-'))
         }
+        RuntimeKind::Kimi => kimi_config(env)?
+            .get("default_model")?
+            .as_str()
+            .and_then(clean_model_id),
         RuntimeKind::Opencode | RuntimeKind::Fake => None,
     }
+}
+
+// shortcut: `$KIMI_CODE_HOME` is not read here; add a `DetectionEnv` field when a relocated
+// Kimi home has to be detected.
+fn kimi_config(env: &DetectionEnv) -> Option<toml::Table> {
+    let path = env.home_dir()?.join(".kimi-code/config.toml");
+    let bytes = read_regular_file(&path, SETTINGS_READ_LIMIT)?;
+    String::from_utf8(bytes).ok()?.parse().ok()
+}
+
+/// The model aliases Kimi's own config defines (`[models."kimi-code/k3"]`): what
+/// its `--model` and its ACP model option accept. The configured default comes first.
+pub fn kimi_models(env: &DetectionEnv) -> Vec<String> {
+    let Some(config) = kimi_config(env) else {
+        return Vec::new();
+    };
+    let default = config.get("default_model").and_then(|value| value.as_str());
+    let aliases = config
+        .get("models")
+        .and_then(|models| models.as_table())
+        .into_iter()
+        .flat_map(|models| models.keys().map(String::as_str));
+    let mut ids: Vec<String> = Vec::new();
+    for id in default
+        .into_iter()
+        .chain(aliases)
+        .filter_map(clean_model_id)
+    {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 // ---- candidate binding --------------------------------------------------------
@@ -841,5 +884,37 @@ mod tests {
         assert!(binding.enabled);
         assert_eq!(binding.runtime_version.as_deref(), Some("0.154.0"));
         assert_eq!(binding.capabilities, capability_evidence::unclaimed());
+    }
+
+    #[test]
+    fn kimi_models_are_the_aliases_of_its_own_config_with_the_default_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        assert!(kimi_models(&env).is_empty(), "no config, nothing to offer");
+        assert_eq!(configured_model_id(RuntimeKind::Kimi, &env), None);
+        // The layout of Kimi Code 2.10.1's config.toml (2026-12-21).
+        write(
+            &dir.path().join("home/.kimi-code/config.toml"),
+            r#"default_model = "kimi-code/k3.1-pro"
+[providers."managed:kimi-code"]
+type = "kimi"
+[models."kimi-code/k3"]
+provider = "managed:kimi-code"
+model = "k3"
+[models."kimi-code/k3.1-pro"]
+provider = "managed:kimi-code"
+model = "k3.1-pro"
+"#,
+        );
+        assert_eq!(kimi_models(&env), ["kimi-code/k3.1-pro", "kimi-code/k3"]);
+        assert_eq!(
+            configured_model_id(RuntimeKind::Kimi, &env).as_deref(),
+            Some("kimi-code/k3.1-pro")
+        );
+        write(
+            &dir.path().join("home/.kimi-code/config.toml"),
+            "not = [toml",
+        );
+        assert!(kimi_models(&env).is_empty());
     }
 }

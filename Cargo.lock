@@ -6586,6 +6586,7 @@ version = "0.1.49"
 dependencies = [
  "anyhow",
  "crc32fast",
+ "flate2",
  "libc",
  "portable-pty",
  "serde",

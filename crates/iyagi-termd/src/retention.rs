@@ -144,6 +144,8 @@ fn sweep(state: &Arc<DaemonState>) {
         Err(error) => tracing::warn!(%error, "agent_sessions prune failed"),
     }
     prune_orchestration(state);
+    // 쉬고 있는 세션의 닫힌 세그먼트를 gzip으로 바꾼다(디스크 ~6배).
+    compress_idle_segments(state);
     // 미션 진행 화면이 남긴 표시용 사본(`mission.activity` 창)도 지운다.
     if let Some(missions) = &state.missions {
         match missions.sweep_display_bodies() {
@@ -850,6 +852,135 @@ fn skip_live_session(live: Option<(bool, bool)>) -> bool {
     match live {
         None => false,
         Some((actor_finalized, has_views)) => !actor_finalized || has_views,
+    }
+}
+
+/// 닫힌 세그먼트를 gzip으로 바꾸는 기준: 마지막 쓰기 후 이 시간이 지났고
+/// 세션에 writer도 뷰도 없어야 한다(2026-12-22 실측: 저널 디렉터리의 세그먼트는
+/// gzip -6으로 4.7–24배, 전체로는 약 6배로 줄어든다).
+const COMPRESS_IDLE: Duration = Duration::from_secs(60 * 60);
+/// 한 번의 스윕에서 압축에 들이는 원본 바이트 상한. 나머지는 다음 스윕이
+/// 이어서 한다 — 스윕 스레드를 시간 단위로 오래 붙잡지 않기 위해서다.
+const COMPRESS_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 세션별 닫힌 세그먼트 모음: 인덱스 → (원본 경로, gz 경로).
+type CompressibleRun = std::collections::BTreeMap<u64, (Option<PathBuf>, Option<PathBuf>)>;
+
+/// writer도 뷰도 없는 세션의 닫힌 세그먼트를 gzip으로 바꾸고, 줄어든 만큼
+/// 저널 예산을 방출한다(예산은 논리 바이트, 디스크는 gz 크기 — 방출 합계는
+/// writer가 예약한 바이트와 정확히 같아진다). 활성 파일은 건드리지 않는다.
+/// 압축 도중 남은 `<seg>.gz.tmp`는 목록에 보이지 않으므로 여기서 치운다.
+fn compress_idle_segments(state: &DaemonState) {
+    let dir = state.paths.journals_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    // 세션별로 닫힌 세그먼트를 인덱스 → (원본, gz) 쌍으로 모은다. 활성
+    // 파일(`<id>.mtj`)과 우리 모양이 아닌 이름은 건드리지 않는다.
+    let mut runs: std::collections::BTreeMap<String, CompressibleRun> =
+        std::collections::BTreeMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".gz.tmp") {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let mut suffix = name;
+        let compressed = suffix.ends_with(".gz");
+        if compressed {
+            suffix = suffix.strip_suffix(".gz").unwrap_or(suffix);
+        }
+        let Some((id, index)) = suffix.split_once(".mtj.") else {
+            continue;
+        };
+        let Ok(index) = index.parse::<u64>() else {
+            continue;
+        };
+        // `run_session_id`와 같은 정규형 UUID 판정(접미사에 `.gz`가 붙어
+        // 그 함수에 그대로 넘길 수는 없다).
+        if !term_contracts::ids::SessionId::parse(id).is_ok_and(|c| c.as_str() == id)
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let slot = runs
+            .entry(id.to_string())
+            .or_default()
+            .entry(index)
+            .or_insert((None, None));
+        if compressed {
+            slot.1 = Some(entry.path());
+        } else {
+            slot.0 = Some(entry.path());
+        }
+    }
+    let now = SystemTime::now();
+    let mut spent = 0u64;
+    let mut segments = 0usize;
+    let mut freed = 0u64;
+    for (id, files) in runs {
+        if spent >= COMPRESS_BUDGET_BYTES {
+            break;
+        }
+        let Ok(session_id) = term_contracts::ids::SessionId::parse(&id) else {
+            continue;
+        };
+        // 이 데몬이 쓰고 있거나 누군가 재생 중인 세션은 건드리지 않는다.
+        // 배달 pump는 seek로 세그먼트를 읽으므로 압축을 섞으면 안 된다.
+        let live = state.session(&session_id).map(|session| {
+            (
+                session.actor_finalized.load(Ordering::Acquire),
+                !session
+                    .views
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+            )
+        });
+        if skip_live_session(live) {
+            continue;
+        }
+        for (index, (raw, gz)) in files {
+            let Some(raw) = raw else {
+                continue; // 이미 압축돼 있다(또는 원본만 없는 이상한 상태).
+            };
+            let idle = std::fs::metadata(&raw)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age >= COMPRESS_IDLE);
+            if !idle {
+                continue;
+            }
+            if let Some(gz) = gz {
+                // 압축은 끝났는데 원본 unlink 전에 죽었다: 원본이 이기므로
+                // 남은 gz만 치운다(방출할 것도 없다).
+                if std::fs::remove_file(&gz).is_ok() {
+                    tracing::debug!(session = %id, index, "stale compressed segment removed");
+                }
+                continue;
+            }
+            if spent >= COMPRESS_BUDGET_BYTES {
+                break;
+            }
+            spent += std::fs::metadata(&raw).map(|meta| meta.len()).unwrap_or(0);
+            match term_pty::compress::compress_segment(&raw) {
+                Ok((raw_len, gz_len)) => {
+                    let saved = raw_len.saturating_sub(gz_len);
+                    release_journal_bytes(state, saved);
+                    segments += 1;
+                    freed += saved;
+                }
+                Err(error) => {
+                    tracing::warn!(path = %raw.display(), %error, "journal segment compress failed")
+                }
+            }
+        }
+    }
+    if segments > 0 {
+        tracing::info!(segments, freed_bytes = freed, "journal segments compressed");
     }
 }
 
@@ -1650,6 +1781,101 @@ mod tests {
         );
         assert!(!summary.exists());
         assert!(state.summary.list(&state, None).is_empty());
+    }
+
+    /// 종료된 세션의 닫힌 세그먼트는 스윕에서 gzip으로 바뀌고 줄어든 만큼
+    /// 예산이 방출되며, 재생은 압축 뒤에도 같은 기록을 준다. 활성 파일과
+    /// 방금 쓴 세그먼트는 그대로다.
+    #[test]
+    fn idle_closed_segments_compress_release_and_still_replay() {
+        use term_pty::journal::{GlobalJournalBudget, JournalOptions, JournalWriter};
+        use term_pty::segments::{list_closed_segments, JournalSet};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let session = SessionId::generate();
+        let base = state.paths.journal(session.as_str());
+        let mut writer = JournalWriter::open_with(
+            &base,
+            uuid::Uuid::parse_str(session.as_str()).unwrap(),
+            JournalOptions {
+                session_limit: 32 * 1024,
+                segment_cap: Some(16 * 1024 * 1024),
+            },
+            GlobalJournalBudget::shared(1 << 20),
+        )
+        .unwrap();
+        writer.append_resize(80, 24).unwrap();
+        let payload: Vec<u8> = "compression sweep payload line.\n".repeat(64).into_bytes();
+        while writer.segment_snapshot().active_index < 2 {
+            writer.append_output(&payload).unwrap();
+        }
+        writer.finalize().unwrap();
+        drop(writer);
+        let expected: Vec<u64> = JournalSet::open(&base)
+            .unwrap()
+            .replay(1, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.seq)
+            .collect();
+
+        let closed = list_closed_segments(&base).unwrap();
+        assert!(closed.len() >= 2, "several closed segments");
+        let raw_total: u64 = closed
+            .iter()
+            .map(|(_, path)| std::fs::metadata(path).unwrap().len())
+            .sum();
+        // 방금 쓴 세그먼트는 나이 기준에 못 미친다.
+        compress_idle_segments(&state);
+        assert!(
+            closed.iter().all(|(_, path)| path.is_file()),
+            "fresh segments stay raw"
+        );
+        assert!(base.is_file(), "the active file is never compressed");
+        // 한 시간 넘게 쉰 세그먼트만 바뀐다.
+        let old = SystemTime::now() - Duration::from_secs(2 * COMPRESS_IDLE.as_secs());
+        for (_, path) in &closed {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        state.journal_budget.lock().unwrap().seed_used(raw_total);
+        compress_idle_segments(&state);
+        let mut gz_total = 0u64;
+        for (_, path) in &closed {
+            assert!(!path.is_file(), "raw segment replaced: {}", path.display());
+            gz_total += std::fs::metadata(term_pty::compress::gz_variant(path))
+                .unwrap()
+                .len();
+        }
+        assert!(gz_total < raw_total, "gzip must be smaller");
+        assert_eq!(
+            state.journal_budget.lock().unwrap().used(),
+            gz_total,
+            "seeded raw bytes minus the shrunken release leave the gz size"
+        );
+        // 두 번째 패스는 이미 압축된 세그먼트를 그대로 둔다.
+        compress_idle_segments(&state);
+        assert_eq!(state.journal_budget.lock().unwrap().used(), gz_total);
+
+        let replayed: Vec<u64> = JournalSet::open(&base)
+            .unwrap()
+            .replay(1, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(replayed, expected);
     }
 
     /// 시드와 축출은 데몬이 만드는 저널 이름만 센다: 정규형 UUID v4의

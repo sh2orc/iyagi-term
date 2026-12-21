@@ -2266,7 +2266,11 @@ mod coalesce_tests {
     /// 하나의 레코드가 된다.
     #[test]
     fn first_chunk_goes_at_once_and_the_rest_of_a_redraw_is_one_record() {
-        let window = Duration::from_millis(400);
+        // 창은 넉넉해야 한다: 슈트가 병렬로 돌면 자식 셸의 30ms sleep이
+        // 늘어나도 창 안에 들어와야 하고(2026-12-22, 만원 기계에서 3레코드로
+        // 깨졌다), "첫 조각은 창을 기다리지 않는다"는 상한이 창의 3/4로
+        // 그대로 측정된다.
+        let window = Duration::from_millis(1200);
         let (handle, join, rx) = session(window);
 
         // 스트림이 창보다 오래 멈춰 reader가 다시 막힌 읽기로 돌아가게 한다.

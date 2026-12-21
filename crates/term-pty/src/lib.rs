@@ -9,6 +9,7 @@
 //! * `pty`, `actor`, `gate`, `input` — ticket I05
 
 pub mod actor;
+pub mod compress;
 pub mod flow;
 pub mod gate;
 pub mod input;

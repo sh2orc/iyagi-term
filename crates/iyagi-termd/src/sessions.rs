@@ -808,11 +808,14 @@ pub fn bounded_replay_start(
         .unwrap_or_default()
         .into_iter()
         .filter(|(index, _)| *index >= head.first_index)
-        .filter_map(|(index, path)| {
-            std::fs::metadata(&path)
-                .ok()
-                .map(|meta| (index, path, meta.len()))
+        // A gzip segment reports its logical (uncompressed) size — the
+        // budget and the checkpoint offsets are logical bytes. An unreadable
+        // entry (size 0) is dropped, as the metadata read did before.
+        .map(|(index, path)| {
+            let len = term_pty::compress::segment_logical_bytes(&path);
+            (index, path, len)
         })
+        .filter(|(_, _, len)| *len > 0)
         .collect();
     if let Ok(meta) = std::fs::metadata(base) {
         if meta.is_file() {

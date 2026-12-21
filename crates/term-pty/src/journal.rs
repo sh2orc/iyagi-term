@@ -45,6 +45,7 @@ use uuid::Uuid;
 
 use term_contracts::U64String;
 
+use crate::compress::{open_segment, ReadSeek};
 use crate::segments::{segment_path, SegmentSnapshot, SegmentTracker};
 
 /// File magic (`MTJ1`).
@@ -1320,17 +1321,21 @@ fn fill_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 /// Open a journal file, validate its 20-byte header (magic and, when given,
 /// the session UUID), and position the reader at the first record. Returns
 /// the reader, the header UUID, and the file length.
+/// Reader over one segment file — a raw file, or the in-memory decode of a
+/// gzip-compressed segment ([`crate::compress`]). Byte offsets inside it are
+/// the writer's offsets either way.
+type SegmentReader = BufReader<Box<dyn ReadSeek>>;
+
 fn open_at_first_record(
     path: &Path,
     expected_uuid: Option<Uuid>,
-) -> Result<(BufReader<File>, Uuid, u64), JournalFlowError> {
+) -> Result<(SegmentReader, Uuid, u64), JournalFlowError> {
     let io = |source: io::Error| JournalFlowError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let file = File::open(path).map_err(io)?;
-    let file_len = file.metadata().map_err(io)?.len();
-    let mut reader = BufReader::new(file);
+    let (input, file_len) = open_segment(path).map_err(io)?;
+    let mut reader = BufReader::new(input);
     let mut header = [0u8; HEADER_LEN];
     if fill_exact(&mut reader, &mut header).map_err(io)? != HEADER_LEN {
         return Err(JournalFlowError::BadHeader {
@@ -1358,7 +1363,7 @@ fn open_at_first_record(
 
 /// Streaming replay iterator produced by [`JournalReader::iterate`].
 pub struct JournalRecordIter {
-    scanner: RecordScanner<BufReader<File>>,
+    scanner: RecordScanner<SegmentReader>,
     emit_from: u64,
     emit_to: u64,
 }
@@ -1605,18 +1610,18 @@ impl JournalReader {
         max_records: usize,
         resume_seeded: bool,
     ) -> Result<Vec<(JournalRecord, u64)>, JournalFlowError> {
-        let file = std::fs::File::open(path.as_ref()).map_err(|e| JournalFlowError::Io {
+        let (mut input, _) = open_segment(path.as_ref()).map_err(|e| JournalFlowError::Io {
             path: path.as_ref().to_path_buf(),
             source: e,
         })?;
         use std::io::Seek as _;
-        let mut file = file;
-        file.seek(std::io::SeekFrom::Start(start_offset))
+        input
+            .seek(std::io::SeekFrom::Start(start_offset))
             .map_err(|e| JournalFlowError::Io {
                 path: path.as_ref().to_path_buf(),
                 source: e,
             })?;
-        let reader = std::io::BufReader::with_capacity(SCAN_BUFFER_BYTES, file);
+        let reader = std::io::BufReader::with_capacity(SCAN_BUFFER_BYTES, input);
         let mut scanner = if resume_seeded {
             RecordScanner::new_seeded(reader, path.as_ref().to_path_buf(), from_seq)
         } else {
@@ -1651,7 +1656,9 @@ impl JournalReader {
     /// Stream the records of one journal file (a legacy journal, or one
     /// segment of a rolling run) reading at most `read_cap` bytes from
     /// disk, header and buffer fills included, so the cap bounds real I/O
-    /// rather than the bytes of the records decoded (`session.search`). One
+    /// rather than the bytes of the records decoded (`session.search`). A
+    /// gzip-compressed segment decodes whole first (bounded by the segment
+    /// cap), so there the cap bounds decoded bytes. One
     /// handle serves the whole file. The magic is checked, and the first
     /// record anchors seq continuity and must be a size record, as at any
     /// segment head. See [`BoundedRecordStream`].
@@ -1664,10 +1671,9 @@ impl JournalReader {
             path: path.to_path_buf(),
             source,
         };
-        let file = File::open(path).map_err(io)?;
-        let file_len = file.metadata().map_err(io)?.len();
+        let (input, file_len) = open_segment(path).map_err(io)?;
         let capacity = read_cap.clamp(1, SCAN_BUFFER_BYTES as u64) as usize;
-        let mut reader = BufReader::with_capacity(capacity, file.take(read_cap));
+        let mut reader = BufReader::with_capacity(capacity, input.take(read_cap));
         let mut header = [0u8; HEADER_LEN];
         let filled = fill_exact(&mut reader, &mut header).map_err(io)?;
         let mut stream = BoundedRecordStream {
@@ -1699,9 +1705,10 @@ impl JournalReader {
 /// stream cut short from a finished one). Damage (bad header, CRC mismatch,
 /// seq gap) is yielded once as an error, and the stream ends there.
 pub struct BoundedRecordStream {
-    scanner: RecordScanner<BufReader<io::Take<File>>>,
+    scanner: RecordScanner<BufReader<io::Take<Box<dyn ReadSeek>>>>,
     read_cap: u64,
-    /// File size when the stream opened.
+    /// Logical file size when the stream opened (a gzip segment reports its
+    /// decompressed length — the offsets and caps are logical bytes).
     file_len: u64,
     pending: Option<JournalFlowError>,
     done: bool,
@@ -2559,5 +2566,63 @@ mod tests {
             Some(Err(JournalFlowError::BadHeader { .. }))
         ));
         assert!(stream.next().is_none());
+    }
+
+    /// A rolling run whose closed segments were gzip-compressed (retention
+    /// does this for writer-less sessions) replays, window-reads and
+    /// bounded-streams exactly the bytes the writer produced.
+    #[test]
+    fn compressed_closed_segments_read_the_same_as_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("roll.mtj");
+        let mut writer = rolling(&base, 32 * 1024, GlobalJournalBudget::shared(1 << 20));
+        writer.append_resize(80, 24).unwrap();
+        let payload: Vec<u8> = "compressed segment payload.\n".repeat(64).into_bytes();
+        let mut last_seq = 0;
+        while writer.segment_snapshot().active_index < 2 {
+            last_seq = writer.append_output(&payload).unwrap();
+        }
+        writer.append_output(b"tail").unwrap();
+        writer.flush_now().unwrap();
+        let expected: Vec<JournalRecord> = JournalSet::open(&base)
+            .unwrap()
+            .replay(1, u64::MAX)
+            .unwrap();
+        assert!(expected.len() > 3, "the run must hold several records");
+        drop(writer);
+
+        let closed = crate::segments::list_closed_segments(&base).unwrap();
+        assert!(closed.len() >= 2, "several closed segments: {:?}", closed);
+        for (_, path) in &closed {
+            crate::compress::compress_segment(path).unwrap();
+        }
+
+        let set = JournalSet::open(&base).unwrap();
+        assert_eq!(set.segments().len(), closed.len() + 1);
+        assert_eq!(set.last_seq(), last_seq + 1);
+        let replayed = set.replay(1, u64::MAX).unwrap();
+        assert_eq!(replayed.len(), expected.len());
+        assert!(replayed.iter().zip(&expected).all(|(a, b)| a.seq == b.seq));
+
+        // The delivery pump's window read crosses a `.gz` closed segment
+        // into the active file through the raw-name resolution.
+        let head = set.head();
+        let window = scan_window_segments(
+            &base,
+            &head,
+            SegmentCursor::head_of(head.first_index),
+            1,
+            u64::MAX,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(window.len(), expected.len());
+
+        // The bounded stream reads a `.gz` path directly.
+        let (_, gz) = closed.first().unwrap();
+        let mut stream = JournalReader::stream_bounded(gz, u64::MAX).unwrap();
+        let first_gz_seq = stream.next().unwrap().unwrap().seq;
+        assert_eq!(first_gz_seq, expected[0].seq);
+        assert!(!stream.cap_reached());
     }
 }

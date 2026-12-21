@@ -108,18 +108,29 @@ pub fn segment_path(base: &Path, index: u64) -> PathBuf {
 }
 
 /// Closed-first resolution of a rotation index: the closed file if it
-/// exists, otherwise the active file (`base`). See the module docs for why
-/// this ordering makes the rename race harmless.
+/// exists (raw, else its gzip variant — retention compresses closed
+/// segments of writer-less sessions), otherwise the active file (`base`).
+/// See the module docs for why this ordering makes the rename race
+/// harmless.
 pub fn resolve_segment_path(base: &Path, index: u64) -> PathBuf {
     let closed = segment_path(base, index);
     if closed.is_file() {
         closed
     } else {
-        base.to_path_buf()
+        let gz = crate::compress::gz_variant(&closed);
+        if gz.is_file() {
+            gz
+        } else {
+            base.to_path_buf()
+        }
     }
 }
 
-/// Closed segments of `base` on disk, ascending by index.
+/// Closed segments of `base` on disk, ascending by index. A gzip-compressed
+/// segment (`<base>.<index>.gz`) is listed at its index with the `.gz` path;
+/// when both the raw and the compressed file exist (a crash between the
+/// rename and the unlink), the raw one wins and the stale `.gz` is left for
+/// the retention pass to remove.
 pub fn list_closed_segments(base: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let Some(dir) = base.parent() else {
         return Ok(Vec::new());
@@ -138,9 +149,17 @@ pub fn list_closed_segments(base: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(suffix) = name.strip_prefix(&prefix) else {
+        let Some(mut suffix) = name.strip_prefix(&prefix) else {
             continue;
         };
+        // A leftover compression temp never counts (it is not a segment).
+        if suffix.ends_with(".gz.tmp") {
+            continue;
+        }
+        let compressed = suffix.ends_with(".gz");
+        if compressed {
+            suffix = suffix.strip_suffix(".gz").unwrap_or(suffix);
+        }
         // Exactly the digits of an index — `x.mtj.bak` is not a segment.
         if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
@@ -148,8 +167,15 @@ pub fn list_closed_segments(base: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
         let Ok(index) = suffix.parse::<u64>() else {
             continue;
         };
-        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            found.push((index, entry.path()));
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        match found.iter().position(|(at, _)| *at == index) {
+            // The raw segment wins over a same-index `.gz` whichever way
+            // read_dir orders them; a second `.gz` keeps the first.
+            Some(at) if !compressed => found[at].1 = entry.path(),
+            Some(_) => {}
+            None => found.push((index, entry.path())),
         }
     }
     found.sort_by_key(|(index, _)| *index);
@@ -157,8 +183,9 @@ pub fn list_closed_segments(base: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 }
 
 /// Every journal run in `dir` from a single listing: active path → closed
-/// segments (ascending). A run whose active file is missing is left out, as
-/// a caller checking `base.is_file()` would.
+/// segments (ascending; gzip-compressed segments carry their `.gz` path). A
+/// run whose active file is missing is left out, as a caller checking
+/// `base.is_file()` would. Leftover compression temps are skipped.
 pub fn list_runs(dir: &Path) -> io::Result<HashMap<PathBuf, Vec<(u64, PathBuf)>>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -166,26 +193,53 @@ pub fn list_runs(dir: &Path) -> io::Result<HashMap<PathBuf, Vec<(u64, PathBuf)>>
         Err(error) => return Err(error),
     };
     let mut runs = HashMap::new();
-    let mut closed = Vec::new();
+    let mut closed: Vec<(PathBuf, u64, PathBuf, bool)> = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".gz.tmp") {
+            continue;
+        }
         let path = entry.path();
-        match path
+        // `<base>.<digits>` closes a run; `<base>.<digits>.gz` is the same
+        // segment compressed.
+        let stripped = path.with_extension("");
+        let (inner, compressed) = if path.extension().is_some_and(|ext| ext == "gz") {
+            (stripped.as_path(), true)
+        } else {
+            (path.as_path(), false)
+        };
+        match inner
             .extension()
             .and_then(|ext| ext.to_str())
             .filter(|ext| ext.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|ext| ext.parse::<u64>().ok())
         {
-            Some(index) => closed.push((path.with_extension(""), index, path)),
-            None => {
+            Some(index) => {
+                let base = inner.with_extension("");
+                // The raw segment wins over a same-index `.gz`, whichever
+                // way read_dir orders them.
+                match closed
+                    .iter()
+                    .position(|(at, k, _, _)| *at == base && *k == index)
+                {
+                    Some(at) if !compressed => closed[at].2 = path,
+                    Some(_) => {}
+                    None => closed.push((base, index, path, compressed)),
+                }
+            }
+            None if !compressed => {
                 runs.insert(path, Vec::new());
             }
+            // Something else ending in `.gz`: not a segment we know.
+            None => {}
         }
     }
-    for (base, index, path) in closed {
+    for (base, index, path, _) in closed {
         if let Some(segments) = runs.get_mut(&base) {
             segments.push((index, path));
         }
@@ -222,10 +276,12 @@ pub fn journal_files_bytes(base: &Path) -> u64 {
 /// Total on-disk bytes of every journal file directly inside `dir`. The
 /// journals directory is flat, so this is the sum over all sessions of
 /// what [`journal_files_bytes`] reports per base: `<id>.mtj` active files
-/// and `<id>.mtj.<k>` closed segments. Names are filtered with the same
-/// digit-suffix rule [`list_closed_segments`] applies to segments, so
-/// unrelated files sharing the directory do not count. Metadata sizes
-/// only — no content reads — and a missing or unreadable directory is 0.
+/// and `<id>.mtj.<k>` closed segments (a compressed `<id>.mtj.<k>.gz`
+/// counts at its compressed size — this is disk truth, used to seed the
+/// journal budget). Names are filtered with the same digit-suffix rule
+/// [`list_closed_segments`] applies to segments, so unrelated files sharing
+/// the directory do not count. Metadata sizes only — no content reads —
+/// and a missing or unreadable directory is 0.
 pub fn journal_dir_bytes(dir: &Path) -> u64 {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -239,10 +295,14 @@ pub fn journal_dir_bytes(dir: &Path) -> u64 {
         };
         let is_base = name.len() > 4 && name.ends_with(".mtj");
         let is_segment = match name.find(".mtj.") {
-            // Only digits may follow `<base>.mtj.` — `x.mtj.bak` is not a
-            // segment (same rule as `list_closed_segments`).
+            // Only digits (with an optional trailing `.gz`) may follow
+            // `<base>.mtj.` — `x.mtj.bak` is not a segment (same rule as
+            // [`list_closed_segments`]).
             Some(at) => {
-                let suffix = &name[at + ".mtj.".len()..];
+                let mut suffix = &name[at + ".mtj.".len()..];
+                if let Some(stripped) = suffix.strip_suffix(".gz") {
+                    suffix = stripped;
+                }
                 !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
             }
             None => false,
@@ -344,9 +404,10 @@ pub fn scan_window_segments(
             break;
         }
         // This file is exhausted (possibly resumed at its exact end). A
-        // closed segment continues in the next one; the active file is
-        // simply the current end of the stream.
-        if !segment_path(base, index).is_file() {
+        // closed segment — raw or gzip-compressed — continues in the next
+        // one; the active file is simply the current end of the stream.
+        let closed = segment_path(base, index);
+        if !closed.is_file() && !crate::compress::gz_variant(&closed).is_file() {
             break;
         }
         index += 1;
@@ -632,5 +693,59 @@ mod tests {
                 });
             }
         });
+    }
+
+    fn touch(path: &Path) -> PathBuf {
+        std::fs::write(path, b"x").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn compressed_segments_list_resolve_and_count_by_their_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("run.mtj");
+        touch(&base);
+        let seg1 = touch(&segment_path(&base, 1));
+        let seg2 = touch(&segment_path(&base, 2));
+        let gz2 = touch(&crate::compress::gz_variant(&seg2));
+
+        // Raw wins over a same-index gz whichever order read_dir yields.
+        let closed = list_closed_segments(&base).unwrap();
+        assert_eq!(
+            closed,
+            vec![(1, seg1.clone()), (2, seg2.clone())],
+            "the raw segment 2 beats {gz2:?}"
+        );
+        // Resolution order: raw closed, then gz, then the active base.
+        assert_eq!(resolve_segment_path(&base, 1), seg1);
+        assert_eq!(resolve_segment_path(&base, 2), seg2);
+        assert_eq!(resolve_segment_path(&base, 3), base);
+        std::fs::remove_file(&seg2).unwrap();
+        assert_eq!(resolve_segment_path(&base, 2), gz2);
+
+        // Disk accounting counts the gz at its compressed size and ignores
+        // leftovers and unrelated names.
+        let gz_len = std::fs::metadata(&gz2).unwrap().len();
+        std::fs::write(dir.path().join("run.mtj.4.gz.tmp"), b"stale").unwrap();
+        std::fs::write(dir.path().join("run.mtj.bak"), b"not a segment").unwrap();
+        let total = journal_dir_bytes(dir.path());
+        assert_eq!(
+            total,
+            std::fs::metadata(&base).unwrap().len()
+                + std::fs::metadata(&seg1).unwrap().len()
+                + gz_len
+        );
+
+        // The run listing maps the gz to its base and drops the stale temp.
+        let runs = list_runs(dir.path()).unwrap();
+        let listed = runs.get(&base).expect("one run");
+        assert_eq!(listed, &vec![(1, seg1), (2, gz2)]);
+
+        // journal_files (what retention deletes) carries the gz path.
+        std::fs::remove_file(dir.path().join("run.mtj.4.gz.tmp")).unwrap();
+        std::fs::remove_file(dir.path().join("run.mtj.bak")).unwrap();
+        assert!(
+            journal_files(&base).contains(&crate::compress::gz_variant(&segment_path(&base, 2)))
+        );
     }
 }

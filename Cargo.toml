@@ -65,6 +65,9 @@ ts-rs = { version = "12.0.1", features = ["serde-json-impl", "uuid-impl", "no-se
 base64 = "0.22"
 sha2 = "0.10"
 crc32fast = "1"
+# gzip for closed journal segments (retention compresses, readers decompress).
+# Already in the lock via png; the default rust backend adds no C code.
+flate2 = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }

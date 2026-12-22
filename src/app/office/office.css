@@ -367,6 +367,15 @@
 .office-requests :is(.fleet-question-history, .fleet-question-preview) { order: 1; white-space: normal; }
 .office-wires > path[data-waiting] { stroke: #ffd485; stroke-dasharray: 3 5; animation: none; }
 .office-wires > path[data-repair-from] { stroke: #88e6ba; stroke-dasharray: 10 4; animation: none; }
+.office-wires > path[data-edit-from] { stroke: #ffae78; stroke-dasharray: 8 3 2 3; animation: none; }
+.office-links button[data-office-edit] {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+  height: auto;
+}
+.office-links [data-office-edit] bdi { color: #ffbf96; }
 .office-wires > path[data-note-from] { stroke: #e2acff; stroke-width: 3; stroke-dasharray: 9 3; }
 .office-map .office-note-sender strong, .office-map .office-note-sender button { color: #e2acff; }
 .office-map .office-note-sender button { white-space: normal; overflow-wrap: anywhere; height: auto; }

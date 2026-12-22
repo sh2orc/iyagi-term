@@ -70,9 +70,9 @@ export function useFleetStatus(t: LabelTranslate, visible: Mission[], refreshKey
     const activity = m.state === "running" ? fleetActivity(t, liveRow) : null;
     const { repository, path } = repositoryInfo(m);
     const repoLabel = ambiguous.has(repository) ? path : repository;
-    return { attention, state, phase, awaitingOnly, row, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
+    return { attention, state, phase, awaitingOnly, row, liveRow, check, note, auto: waiting > 0 || (check === "retrying" && !disconnected), fraction, cli, activity, path, repoLabel };
   }, [updates, t, disconnected, deadlines, quietThrough, cliByBinding, ambiguous]);
-  return { failed, retrying, recovered, retry, status };
+  return { failed, retrying, recovered, retry, status, disconnected };
 }
 
 function retryTarget(root: Element) {

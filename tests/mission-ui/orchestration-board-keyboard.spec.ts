@@ -53,11 +53,11 @@ test("같은 제목의 대기 카드를 Tab으로 구분하고 계획 순서 변
     await page.keyboard.press("Tab");
   }
   await expectVisibleFocus(current);
-  await expect(current).toHaveAccessibleDescription("선행 할 일 대기 계획 순서 · 2번째");
+  await expect(current).toHaveAccessibleDescription("실행 대기 계획 순서 · 2번째");
   await setOrder(true);
   await expect(titles.first()).toBeFocused();
   await expect(current).toBeFocused();
-  await expect(current).toHaveAccessibleDescription("선행 할 일 대기 계획 순서 · 1번째");
+  await expect(current).toHaveAccessibleDescription("실행 대기 계획 순서 · 1번째");
   await expect(page.locator('[data-lane=waiting] small[aria-live=polite]')).toHaveText("계획 순서 · 1번째");
 });
 

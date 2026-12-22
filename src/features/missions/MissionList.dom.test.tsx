@@ -106,6 +106,8 @@ function holdFleetButton(button: HTMLButtonElement, input: "Space" | "포인터"
 beforeEach(() => {
   resetAllMissionState();
   resetWorkbench();
+  // Card scenarios use the saved card view. MissionList.spaces covers first entry.
+  localStorage.setItem("iyagi.fleet.view.v1." + loadedProjectId(), "cards");
   // happy-dom의 관찰자는 알리지 않는다. 브라우저처럼 관찰 직후 '보임'을 비동기로 전달해야 카드 출력을 읽는다.
   vi.stubGlobal("IntersectionObserver", class {
     private live = true;
@@ -116,6 +118,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  localStorage.removeItem("iyagi.fleet.view.v1." + loadedProjectId());
   resetWorkbench({ modal: null });
 });
 
@@ -8894,7 +8897,7 @@ describe("미션 통합 관제", () => {
       await act(async () => { await vi.dynamicImportSettled(); });
       expect(rooms()).toHaveLength(24);
       const original = floor();
-      click(grid().querySelector(":scope > button"));
+      click(ui.container.querySelector("[data-room-rotate]"));
       const rotated = floor();
       expect(rotated).not.toBe(original);
       click(grid().querySelector(":scope > button:last-child"));
@@ -14152,7 +14155,7 @@ describe("미션 통합 관제", () => {
       view("spaces");
       await act(async () => { await vi.dynamicImportSettled(); });
       const original = floor();
-      click(ui.container.querySelector(".fleet-spaces > button"));
+      click(ui.container.querySelector("[data-room-rotate]"));
       const rotated = floor();
       expect(rotated).not.toBe(original);
       click(ui.container.querySelector(".fleet-spaces > button:last-child"));
@@ -15319,6 +15322,43 @@ describe("미션 통합 관제", () => {
       expect(description()).toContain(blocked.title);
       expect(description()).toContain(t("missions.board.decide"));
       expect(description()).not.toContain(t("missions.board.blockedDetails"));
+    } finally { ui.unmount(); }
+  });
+
+  it("관제 상세는 지난 시도의 실패를 제외하고 현재 시도와 원인을 복구 버튼에 표시한다", async () => {
+    const mission = fakeMission({ open_decision_count: 2 });
+    const task = fakeTask(mission.id, "failed", { ordinal: 1, attempt_count: 2 });
+    const old = fakeRun(mission.id, task, "failed", { attempt: 1, failure_code: "AUTH_REQUIRED" });
+    const run = fakeRun(mission.id, task, "failed", { failure_code: "PROVIDER_UNAVAILABLE" });
+    task.active_run_id = null;
+    const recovery = fakeDecision(mission.id, { kind: "recovery", requesting_run_id: run.id,
+      affected_task_ids: [task.id], options: [{ id: "stop_failed_mission", label: "Stop" }] });
+    const previous = { ...recovery, id: "previous", blocking: true, requesting_run_id: old.id };
+    installListClient([mission], [], {
+      missionProgress: async () => ({ items: [] }),
+      missionSnapshot: async () => ({ mission_id: mission.id, revision: mission.revision, next_cursor: null,
+        entities: [{ kind: "mission", value: mission }, { kind: "decision", value: previous },
+          { kind: "decision", value: recovery }, { kind: "run", value: run }, { kind: "run", value: old },
+          { kind: "task", value: task }] }),
+    });
+    openMissionFleet();
+    const ui = renderUi(<MissionList onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      click(ui.container.querySelector("[data-card-id]"));
+      await flushAsync();
+      const panel = ui.container.querySelector(".fleet-inspector")!;
+      const buttons = panel.querySelectorAll("[data-fleet-decision]");
+      expect(buttons).toHaveLength(1);
+      expect(panel.textContent).toContain(t("missions.team.decisionCount", { count: 1 }));
+      expect(buttons[0].textContent).toContain("#2");
+      expect(buttons[0].textContent).toContain(t("missions.team.attempt", { n: 2 }));
+      expect(buttons[0].textContent).toContain(t("missions.blocked.providerUnavailable"));
+      expect(buttons[0].textContent).toContain(t("missions.board.recoveryOptions"));
+      click(buttons[0]);
+      expect(useMissionUiStore.getState().getUi(mission.id)).toMatchObject({
+        rightPane: "board", decisionPanelId: recovery.id,
+      });
     } finally { ui.unmount(); }
   });
 

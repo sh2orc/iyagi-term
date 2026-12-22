@@ -1,4 +1,4 @@
-import { useCallback, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEventHandler, type Ref } from "react";
+import { useCallback, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
@@ -8,10 +8,12 @@ import type { Message } from "../../generated/Message";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { useI18n } from "../../i18n";
 import { llmName, compactBlockedReason, deliveryLabelKey, instructionDeliveryKey, instructionTimingKey, roleLabel, runModelText, runtimeNames, taskDisplayNames, taskStatusDisplay } from "./labels";
+import { FleetOutputToggle } from "./FleetOutputToggle";
 import { ResumeAgentChat } from "./FleetAgentChat";
-import type { CrewTask } from "./MissionCrew";
-import { laneFor } from "./orchestrationLanes";
-import { parentPreviewCount, TaskModelAction, TaskPrerequisites, unfinishedParents, type ManageTask } from "./TaskPrerequisites";
+import type { CrewTask, FocusCrewTask } from "./MissionCrew";
+import { editWaitText, laneFor, waitsForDependency } from "./orchestrationLanes";
+import { MoreEditPaths } from "./MoreEditPaths";
+import { BoardEditWaitLinks, contactRequest, parentPreviewCount, TaskModelAction, TaskPrerequisites, unfinishedParents, WaitingDecision, type ManageTask, type OpenBoardChat } from "./TaskPrerequisites";
 import { ChatRequests, MoreRequests, RequestModels, requestAction, RequestPreview } from "./ChatRequests";
 import { ReplyIssues } from "./ReplyIssues";
 import { useReplyDrafts } from "./decisionAnswers";
@@ -22,24 +24,25 @@ import { InstructionRecipient } from "./InstructionRecipient";
 import { DisabledConnection } from "./DisabledConnection";
 import { AutomaticWaitText } from "./RateLimitNotice";
 import { waitingForQuota } from "./executionKind";
-import { liveRecipient, messageTargetAcceptsInput, previousInstructionRun, readdressDraft, useMessageDraftRecipients } from "./messageSubmission";
+import { liveRecipient, messageTargetAcceptsInput, previousInstructionRun, readdressDraft, useMessageDraftRecipients, useRecipientRunProblem } from "./messageSubmission";
 import { TeamOutput, useTeamOutputSession } from "./MissionFleet";
 import { assignmentKey, matchesRecipientRun, officeExecution, runModelDisplay, teamAssignment, teamBindingId, type OfficeBinding } from "./officeAssignment";
 import { useBindingCatalog } from "./usePendingBinding";
-import { isCurrentRequest, isReturnedQuestion, isTaskAnswer, matchesTaskInput, requestOrder, selectDecisionByAnswerMessage,
-  selectLiveRunCount, selectMissionMessages, selectPrimaryRun, selectPriorAuthFailure, taskInputs } from "./selectors";
+import { firstBlockingDecision, isReturnedQuestion, isTaskAnswer, requestOrder, selectDecisionByAnswerMessage,
+  selectLiveRunCount, selectMissionMessages, selectOpenDecisions, selectPrimaryRun, selectPriorAuthFailure, taskInputs } from "./selectors";
 import { AnswerReceipt } from "./AnswerReceipt";
 import { useMissionStore, type MissionStoreState } from "./store";
+import { modelAssignmentPending } from "./usePendingTaskControl";
 import { useTeamNote } from "./teamNote";
 import { InstructionReceipt, TeamDeliveryReview, useTeamDelivery } from "./TeamDelivery";
-import { rememberBoardSeat, useMissionUiStore } from "./uiStore";
+import { rememberBoardSeat, useMissionUiStore, type EditChatLink } from "./uiStore";
 import { fleetShell } from "./fleetShell";
 import { deliveryReviewLabel, notePosition, selectFleetInboxes, type NoteCursor, type NoteOrigin } from "./fleetInbox";
 import { PeerNoteReader } from "./PeerNoteReader";
 import { formatClock, useArtifactText } from "./viewUtils";
 
 type Reply = (taskId: string, runId: string, message: Message) => void;
-export type AddressTeamTask = (taskId: string, runId?: string) => boolean;
+export type AddressTeamTask = (taskId: string, runId?: string, edit?: EditChatLink) => boolean;
 
 function currentAuthor(store: MissionStoreState, missionId: string, taskId: string, runId: string) {
   const mission = store.missions[missionId], task = store.tasks[taskId], run = store.runs[runId];
@@ -105,12 +108,16 @@ function Note({ message, recipients, reply, focusTask, names, replaced, preview 
 
 type Props = {
   mission: Mission; tasks: readonly Task[]; disconnected: boolean;
+  renderCrew?: (cards: ReadonlyMap<string, ReactNode>, rosterId: string) => ReactNode;
   workById?: ReadonlyMap<string, CrewTask>;
   boardModels?: ReadonlyMap<string, OfficeBinding> | null;
   refreshBoardModels?: () => void;
-  showCrewTask?: (id: string) => void;
+  showCrewTask?: FocusCrewTask;
+  restoreEditFocus?: (waitingId: string, board: NonNullable<EditChatLink["board"]>) => void;
   addressRef?: Ref<AddressTeamTask>;
   manage?: ManageTask;
+  comparingTaskId?: string;
+  closeComparison?: () => void;
   incomingNote?: NoteOrigin;
   returnReplyId?: string;
   decisions?: readonly Decision[]; openDecision?: (id: string) => void; focusTask?: (id: string, anchor?: string) => void;
@@ -230,12 +237,17 @@ function RequestStamp({ request, run, next }: {
   </small>;
 }
 
-function SpeakerStamp({ mission, task, run, disconnected }: {
+function SpeakerStamp({ mission, task, run, disconnected, inline }: {
+  inline: boolean;
   mission: Mission; task: Task; run: Run | null; disconnected: boolean;
 }) {
   const { t } = useI18n();
   const execution = officeExecution(mission.state, task, run);
   const timing = execution && instructionTimingKey(mission, run);
+  // The station already identifies the active model and execution state.
+  if (inline) return !disconnected && timing ? <small className="team-speaker-stamp">
+    <span data-live={timing === "missions.talk.liveInput" || undefined}>{t(timing)}</span>
+  </small> : null;
   const status = !disconnected && execution && t(timing ?? execution.labelKey);
   const { model, labelKey } = runModelDisplay(run);
   const description = run && runModelText(run);
@@ -247,22 +259,28 @@ function SpeakerStamp({ mission, task, run, disconnected }: {
   </small>;
 }
 
-function DeliveryHint({ mission, tasks, workById, selected, assigned, decisions, focusTask, openDecision, openChat, manage, full, disconnected }: Props & {
+function deliveryRequests(selected: Task, decisions: readonly Decision[] = []) {
+  const requests = taskInputs(selected, decisions);
+  const related = requests[0] ?? decisions.find(d => d.state === "open" && d.mission_id === selected.mission_id &&
+    d.kind !== "approval" && d.kind !== "product" && (d.affected_task_ids.includes(selected.id)
+    || (!!selected.active_run_id && d.requesting_run_id === selected.active_run_id)));
+  const waiting = !selected.active_run_id && ["ready", "planned", "blocked"].includes(selected.state);
+  return { requests, related, waiting };
+}
+
+function DeliveryHint({ mission, tasks, workById, selected, assigned, decisions, focusTask, openDecision, openChat, manage, full, disconnected, comparingTaskId,
+  delivery: { requests, related, waiting } }: Props & {
+  delivery: ReturnType<typeof deliveryRequests>;
   assigned?: OfficeBinding;
-  selected: Task; full: boolean; openChat: (id: string) => void;
+  selected: Task; full: boolean; openChat: OpenBoardChat;
 }) {
   const { t } = useI18n();
   const primary = useMissionStore(s => selectPrimaryRun(s, selected));
   const { run, binding, model, labelKey } = teamAssignment(selected, primary, assigned);
   const showOutput = useMissionUiStore(s => s.showFleetOutput);
-  const requests = taskInputs(selected, decisions ?? []);
   const question = requests[0];
-  const related = question ?? decisions?.find(d => d.state === "open" && d.mission_id === mission.id &&
-    d.kind !== "approval" && d.kind !== "product" && (d.affected_task_ids.includes(selected.id)
-    || (!!selected.active_run_id && d.requesting_run_id === selected.active_run_id)));
-  const blocked = decisions?.find(d => d.mission_id === mission.id && d.state === "open" && d.blocking &&
-    isCurrentRequest(d, id => workById ? workById.get(id)?.task : tasks.find(task => task.id === id)));
-  const waiting = !selected.active_run_id && ["ready", "planned", "blocked"].includes(selected.state);
+  const blocked = firstBlockingDecision(mission.id, decisions ?? [],
+    id => workById ? workById.get(id)?.task : tasks.find(task => task.id === id));
   const parents = useMemo(() => {
     if (!waiting || !selected.depends_on.length) return [];
     if (workById) return unfinishedParents(selected, workById);
@@ -274,31 +292,129 @@ function DeliveryHint({ mission, tasks, workById, selected, assigned, decisions,
     }
     return unfinishedParents(selected, work);
   }, [waiting, selected, workById, tasks, decisions]);
-  const ready = waiting && mission.state === "running" && !parents.length && !blocked && !selected.dispatch_after_unix_ms &&
+  const editWait = waiting ? workById?.get(selected.id)?.editWait : undefined;
+  const ready = waiting && !editWait && mission.state === "running" && !parents.length && !blocked && !selected.dispatch_after_unix_ms &&
     !selected.blocked_code && !full;
   const { queue, reason } = useHostWait(ready, mission.id, selected.id);
   if (!messageTargetAcceptsInput(mission, selected)) return null;
-  // Keep the gate shortcut when its task is folded away, but don't repeat a visible request.
-  const shownOnParent = blocked && focusTask && parents.slice(0, parentPreviewCount).some(({ parent }) =>
-    parent?.decision?.id === blocked.id && matchesTaskInput(parent.task, blocked));
-  const decision = related ?? (waiting && !shownOnParent ? blocked : undefined);
+  const quotaWait = waiting && waitingForQuota(selected);
+  const editing = !parents.length && !quotaWait && mission.state === "running" ? editWait : undefined;
+  const visibleParents = blocked && focusTask ? parents.slice(0, parentPreviewCount).map(({ parent }) =>
+    parent && contactRequest(parent, decisions)?.id) : [];
   const status = t(instructionDeliveryKey(mission, run, question?.kind, waiting));
   return <div className="team-delivery">
     <small>{binding && llmName(binding) + " · "}{model && t(labelKey) + " " + model + " · "}
       {binding?.effort && "Effort " + binding.effort + " · "}{status}</small>
     {question && openDecision ? <ChatRequests requests={requests} showOutput={showOutput} open={openDecision} />
-      : decision && openDecision && <button key={decision.id} type="button" disabled={disconnected} onClick={() => openDecision(decision.id)}>
-      {t(decision.kind === "approval" ? "missions.talk.reviewApproval" : related ? "missions.talk.answer" : "missions.talk.gate")} ↗</button>}
-    {!decision && <TaskModelAction mission={mission} item={workById?.get(selected.id)} disconnected={disconnected} manage={manage} />}
+      : related && openDecision && <button key={related.id} type="button" disabled={disconnected} onClick={() => openDecision(related.id)}>
+      {t("missions.talk.answer")} ↗</button>}
+    {waiting && blocked && openDecision && <WaitingDecision source="chat" missionId={mission.id} decisions={decisions ?? []}
+      open={openDecision} disabled={disconnected} shown={[related?.id, ...visibleParents]} owners={editing?.map(entry => entry.owner)} />}
+    {!related && !(waiting && blocked) && <TaskModelAction mission={mission} item={workById?.get(selected.id)} disconnected={disconnected}
+      comparing={selected.id === comparingTaskId} includeQueue={!parents.length && !blocked} manage={manage} />}
     {!!parents.length && focusTask && <TaskPrerequisites key={selected.id} task={selected} parents={parents} source="chat" manage={manage}
       mission={mission} decisions={decisions} disconnected={disconnected} locate={focusTask}
       openDecision={openDecision} openChat={openChat} />}
-    {waiting && !parents.length && !decision && mission.state === "running" &&
-      <small>{waitingForQuota(selected) ? <AutomaticWaitText task={selected} />
-        : selected.blocked_code ? compactBlockedReason(t, selected.blocked_code)
-        : selected.dispatch_after_unix_ms ? t("missions.talk.delayed")
-        : full ? t("missions.talk.full")
-        : queue ? t("missions.detail.queuePosition", queue) : ready && (reason ?? t("missions.team.readyReason"))}</small>}
+    {editing && <BoardEditWaitLinks source="chat" wait={editing} waitingId={selected.id} locate={focusTask}
+      decisions={decisions ?? []} disconnected={disconnected} openDecision={openDecision} openChat={openChat} />}
+    {waiting && !editing && !parents.length && !related && !blocked && mission.state === "running" &&
+      <small>{quotaWait ? <AutomaticWaitText task={selected} />
+          : selected.blocked_code ? compactBlockedReason(t, selected.blocked_code)
+          : selected.dispatch_after_unix_ms ? t("missions.talk.delayed")
+          : full ? t("missions.talk.full")
+          : queue ? t("missions.detail.queuePosition", queue) : ready && (reason ?? t("missions.team.readyReason"))}</small>}
+  </div>;
+}
+
+// The recipient is pinned until the user chooses another owner. The list itself follows live edits.
+function EditPeers({ target, item, decisions, openDecision, focusTask, openChat, showGate, shownRequest, drafts }: {
+  target: string; item?: CrewTask; openChat: OpenBoardChat;
+  showGate: boolean; shownRequest?: string; drafts: ReadonlySet<string>;
+} & Pick<Props, "decisions" | "openDecision" | "focusTask">) {
+  const { t } = useI18n();
+  const panelId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  const wait = item?.editWait;
+  const multiple = !!wait && wait.length > 1;
+  const peers = useMemo(() => wait?.filter(({ owner }) => owner.id !== target) ?? [], [wait, target]);
+  const current = wait?.find(({ owner }) => owner.id === target);
+  const showPeers = peers.length > 0 && (!multiple || expanded);
+  const task = item?.task;
+  const waiting = task && !task.active_run_id && (task.state === "ready" || task.state === "planned" || waitsForDependency(task));
+  const input = task && !waiting && openDecision ? taskInputs(task, decisions ?? [])[0] : undefined;
+  const requests = useMemo(() => {
+    if (!multiple || !openDecision || !decisions?.length) return [];
+    return peers.flatMap(peer => {
+      const { owner } = peer;
+      if (!owner.active_run_id) return [];
+      const inputs = taskInputs(owner, decisions, owner.active_run_id);
+      return inputs.length ? [{ peer, runId: owner.active_run_id, first: inputs[0], count: inputs.length }] : [];
+    }).sort((a, b) => requestOrder(a.first, b.first));
+  }, [multiple, openDecision, decisions, peers]);
+  const live = useMissionStore(useShallow(state => requests.filter(({ peer: { owner }, runId }) =>
+    currentAuthor(state, owner.mission_id, owner.id, runId))));
+  const pending = live.reduce((sum, request) => sum + request.count, 0);
+  const ordered = useMemo(() => {
+    if (!showPeers || !live.length) return peers;
+    const first = new Set(live.map(request => request.peer));
+    return [...first, ...peers.filter(peer => !first.has(peer))];
+  }, [showPeers, live, peers]);
+  useLayoutEffect(() => {
+    if (!multiple && expanded) setExpanded(false);
+    // A completed peer or a new approval can replace the focused action mid-navigation.
+    if (focused.current && !focused.current.isConnected) {
+      focused.current = null;
+      if (document.activeElement === document.body) {
+        (toggle.current ?? container.current?.parentElement?.querySelector<HTMLButtonElement>("[data-chat-back-waiting]"))
+          ?.focus({ preventScroll: true });
+      }
+    }
+  });
+  return <div ref={container} className="team-edit-peers"
+    onFocusCapture={event => { focused.current = event.target; }}
+    onBlurCapture={event => { if (event.relatedTarget) focused.current = null; }}
+    onKeyDown={event => {
+      if (event.key !== "Escape" || !expanded || event.defaultPrevented ||
+          event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      setExpanded(false);
+      toggle.current?.focus();
+    }}>
+    <span role="status" aria-atomic="true">
+      {multiple ? <button type="button" data-edit-others ref={toggle} aria-expanded={expanded} aria-controls={panelId}
+        onClick={() => setExpanded(value => !value)}>
+        {editWaitText(t, wait)}
+        {!!pending && <strong> · {t("missions.talk.requestCount", { count: pending })}</strong>}
+        <span aria-hidden="true">{expanded ? " ▴" : " ▾"}</span>
+      </button> : peers.length ? t("missions.team.editWait") : wait ? editWaitText(t, wait) : item && t(item.status)}
+      {multiple && current && <> · <bdi>{current.paths[0]}</bdi></>}
+    </span>
+    {current && current.paths.length > 1 && <MoreEditPaths paths={current.paths}
+      task={`#${current.owner.ordinal + 1} ${current.owner.title}`} />}
+    {task && waiting && showGate && openDecision && decisions?.some(d => d.blocking) &&
+      <WaitingDecision source="chat" missionId={task.mission_id} decisions={decisions} open={openDecision}
+        shown={[shownRequest]} owners={showPeers ? ordered.map(peer => peer.owner) : undefined} />}
+    {task && input && openDecision && input.id !== shownRequest &&
+      <button type="button" key={input.id} data-waiter-request={input.id}
+        aria-label={t(requestAction(input, drafts)) + " · #" + (task.ordinal + 1) + " " + task.title}
+        onClick={() => {
+          const state = useMissionStore.getState();
+          const current = state.tasks[task.id];
+          const mission = state.missions[task.mission_id];
+          if (!current || !mission || !messageTargetAcceptsInput(mission, current) || current.active_run_id !== task.active_run_id) return;
+          const requests = taskInputs(current, selectOpenDecisions(state, task.mission_id));
+          if (requests.some(d => d.id === input.id && d.requesting_run_id === input.requesting_run_id)) openDecision(input.id);
+        }}>{t(requestAction(input, drafts))} ↗</button>}
+    <div id={panelId} hidden={!showPeers}>
+      {item && showPeers &&
+        <BoardEditWaitLinks source="peer" wait={ordered} waitingId={item.task.id} locate={focusTask}
+          decisions={decisions ?? []} disconnected={false} openDecision={openDecision} openChat={openChat} />}
+    </div>
   </div>;
 }
 
@@ -310,6 +426,7 @@ export function TeamConversation(props: Props) {
   const chat = useMissionUiStore(s => s.perMission[mission.id]?.teamChat);
   const expanded = chat?.expanded ?? false;
   const target = chat?.target ?? "";
+  const comparing = !!target && props.comparingTaskId === target;
   const replyRunId = chat?.replyRunId;
   const replyChanged = useMissionStore(s => !!replyRunId && !currentAuthor(s, mission.id, target, replyRunId));
   const liveCount = useMissionStore(s => selectLiveRunCount(s, mission.id));
@@ -381,6 +498,7 @@ export function TeamConversation(props: Props) {
   const [bookmark, setBookmark] = useState<InboxPosition>();
   const canResume = useMissionStore(s => !!bookmark && availablePosition(s, mission.id, bookmark));
   const teamToggle = useRef<HTMLButtonElement>(null);
+  const editLink = chat?.editLink;
   const focusedSpeaker = useRef<{ element: HTMLElement; card: HTMLElement } | null>(null);
   const backToHistory = useRef<HTMLButtonElement>(null);
   const focusedNote = useRef<HTMLElement | null>(null);
@@ -403,7 +521,7 @@ export function TeamConversation(props: Props) {
     setReading(next && { ...next, since: newestPeer, pending: pendingPeers(), revealed: arrival && !showLogs });
     // Browsing notes does not change the draft, the recipient or the fleet's pinned chat.
     if (!expanded) useMissionUiStore.getState().patchUi(mission.id, {
-      teamChat: { expanded: true, target, replyRunId, draftRuns: chat?.draftRuns, returnNote, lastPeer: newestPeer },
+      teamChat: { expanded: true, target, replyRunId, draftRuns: chat?.draftRuns, returnNote, editLink, lastPeer: newestPeer },
     });
   };
   useLayoutEffect(() => {
@@ -430,7 +548,8 @@ export function TeamConversation(props: Props) {
   });
   const drafts = useMessageDraftRecipients(mission.id, tasks);
   const replyDrafts = useReplyDrafts(mission.id);
-  const setChat = (expanded: boolean, target: string, requestedRun?: string, origin?: NoteOrigin, readdress = false) => {
+  const setChat = (expanded: boolean, target: string, requestedRun?: string, origin?: NoteOrigin,
+    { readdress, link }: { readdress?: boolean; link?: EditChatLink } = {}) => {
     setMissedChat(undefined);
     if (!expanded) {
       setBookmark(undefined);
@@ -456,6 +575,7 @@ export function TeamConversation(props: Props) {
       officeReturn: target ? { taskId: target, chat: position } : undefined,
       teamChat: {
         expanded, target, replyRunId: pinned ?? position?.runId, draftRuns, returnNote: back, lastPeer: newestPeer,
+        editLink: link ?? (readdress && expanded && target === chat?.target ? editLink : undefined),
         pendingPeers: expanded ? undefined : pendingPeers(),
       },
     });
@@ -469,8 +589,7 @@ export function TeamConversation(props: Props) {
   const selected = target ? tasks.find(task => task.id === target) : undefined;
   const canMessageSelected = editable && !!selected && messageTargetAcceptsInput(mission, selected);
   const replacementRun = selected?.active_run_id;
-  const pendingRun = useMissionStore(s => !!selected && !!replacementRun && !matchesRecipientRun(selected, s.runs[replacementRun]));
-  const checkingRun = useMissionStore(s => pendingRun && !!s.sync[mission.id]?.loading);
+  const pendingRun = useRecipientRunProblem(selected);
   const activeInbox = replacementRun ? inboxes?.get(target) : undefined;
   const lastInstruction = replacementRun ? activeInbox?.last : latest.get(target || null);
   const queuedCount = replacementRun ? activeInbox?.queued : queued.get(target || null);
@@ -569,7 +688,8 @@ export function TeamConversation(props: Props) {
   const focusComposer = () => {
     const panel = editor.current;
     if (!panel) return;
-    const action = panel.querySelector<HTMLButtonElement>(".team-recipient-change button:not(:disabled)");
+    const action = panel.querySelector<HTMLButtonElement>("[data-confirm-recipient]:not(:disabled), [data-testid=draft-recipient]:not(:disabled)")
+      ?? panel.querySelector<HTMLButtonElement>(".team-recipient-change button:not(:disabled)");
     (action ?? panel.querySelector<HTMLTextAreaElement>("textarea:not(:disabled)")
       ?? panel.querySelector<HTMLButtonElement>(".mission-composer button:not(:disabled)")
       ?? panel.querySelector("select"))?.focus();
@@ -581,17 +701,19 @@ export function TeamConversation(props: Props) {
     if (runId ? !currentAuthor(state, mission.id, target, runId) : !!task.active_run_id) return;
     if (!selected || !readdressDraft(mission, selected, selectedModel)) return;
     focusEditor.current = true;
-    setChat(true, target, runId, undefined, true);
+    setChat(true, target, runId, undefined, { readdress: true });
   };
-  const address = (id: string, runId?: string, origin?: NoteOrigin) => {
+  const address = (id: string, runId?: string, origin?: NoteOrigin, link?: EditChatLink) => {
     setMissedChat(undefined);
     if (expanded && id === target && (!runId || runId === replyRunId || (replyChanged && drafts.has(id)))) {
-      if (origin) setChat(true, id, replyRunId ?? runId, origin);
+      if (origin || link) setChat(true, id, replyRunId ?? runId, origin, { link });
       focusComposer();
       return;
     }
     focusEditor.current = true;
-    setChat(true, id, runId, origin);
+    // Resuming the same draft from a speaker keeps the way back to the waiting task.
+    const resumeLink = !expanded && id === target && drafts.has(id) && !origin && !runId ? editLink : undefined;
+    setChat(true, id, runId, origin, { link: link ?? resumeLink });
   };
   const resume = (origin: NoteOrigin, revealed = false) => {
     setBookmark(undefined);
@@ -621,7 +743,9 @@ export function TeamConversation(props: Props) {
       useMissionUiStore.getState().patchUi(mission.id, { officeReturn: { taskId: target, chat: position } });
     }
   };
-  useImperativeHandle(props.addressRef, () => (id: string, runId?: string) => {
+  useImperativeHandle(props.addressRef, () => (id: string, runId?: string, edit?: EditChatLink) => {
+    const ownerRun = edit?.board?.runId;
+    if (ownerRun && (disconnected || !currentAuthor(useMissionStore.getState(), mission.id, id, ownerRun))) return false;
     const origin = runId ? props.incomingNote : undefined;
     if (origin) resume(origin);
     else if (runId) {
@@ -631,13 +755,13 @@ export function TeamConversation(props: Props) {
     // A fleet or office visit can outlive its run. Never redirect its draft to a retry.
     if (runId && !currentAuthor(useMissionStore.getState(), mission.id, id, runId)) {
       if (chat?.expanded && target === id && !replyRunId) {
-        useMissionUiStore.getState().patchUi(mission.id, { teamChat: { ...chat, expanded: false, replyRunId: runId } });
+        useMissionUiStore.getState().patchUi(mission.id, { teamChat: { ...chat, expanded: false, replyRunId: runId, editLink: undefined } });
       }
       setMissedChat({ taskId: id, runId });
       return false;
     }
     if (!editable || !recipients.some(task => task.id === id)) return false;
-    address(id, runId ?? (id === target ? replyRunId : undefined), origin);
+    address(id, ownerRun ?? runId ?? (id === target ? replyRunId : undefined), origin, edit);
     return true;
   });
   useLayoutEffect(() => {
@@ -650,8 +774,31 @@ export function TeamConversation(props: Props) {
       rememberBoardSeat(mission.id, taskId);
       useMissionUiStore.getState().selectTask(mission.id, taskId, { from: "board", runId, replyMessageId });
     }} />;
-  if (!editable && !notes.length && !hasDrafts && !missedChat) return replyIssues;
+  const quiet = !editable && !notes.length && !hasDrafts && !missedChat;
+  // Keep the stations mounted when an agent finishes with no chat history.
+  if (quiet && !props.renderCrew) return replyIssues;
   const options = [...recipients, ...closedDrafts];
+  const waitingTask = editLink && editLink.waitingId !== target ? byId.get(editLink.waitingId) : undefined;
+  const waitingWork = waitingTask && !disconnected ? props.workById?.get(waitingTask.id) : undefined;
+  const delivery = expanded && selected && canMessageSelected && !disconnected && !replyChanged && !pendingRun
+    ? deliveryRequests(selected, props.decisions) : undefined;
+  const canWrite = editable && !!waitingTask && messageTargetAcceptsInput(mission, waitingTask);
+  const hasWaitingDraft = !!waitingTask && drafts.has(waitingTask.id);
+  const canReturnToChat = canWrite || hasWaitingDraft;
+  const backOnEscape = canReturnToChat && editLink?.fromChat;
+  const waitingAction = !canReturnToChat ? t("missions.crew.locate")
+    : !canWrite ? t("missions.talk.readOnlyDraft")
+    : backOnEscape ? null : t(hasWaitingDraft ? "missions.talk.resumeDraft" : "missions.office.goToChat");
+  const returnToWaiter = () => {
+    if (!waitingTask || !editLink) return;
+    if (!canReturnToChat) {
+      props.focusTask?.(waitingTask.id, "parent:waiter");
+      return;
+    }
+    address(waitingTask.id, undefined, undefined, editLink.board && {
+      waitingId: waitingTask.id, board: editLink.board,
+    });
+  };
   const inboxTitle = reading && t("missions.talk.inbox", { name: names.get(reading.taskId) ?? reading.label });
   const label = (task: Task) => names.get(task.id) ?? task.title;
   const first = roster[0];
@@ -705,17 +852,95 @@ export function TeamConversation(props: Props) {
     if (!event.repeat) closeReview();
   };
   const receipt = { disabled: disconnected, showOutput: showLogs, issues, replacements, review: reviewInstruction };
-  return <section className="team-talk" aria-label={t("missions.talk.team")}>
+  const merged = !!props.renderCrew;
+  const speakerCards = new Map<string, ReactNode>();
+  speakers.forEach(({ task, requests, inbox: delivery, fresh }, index) => {
+    const question = requests[0];
+    const next = replyBindings[index];
+    const approval = question?.kind === "approval";
+    const open = props.openDecision;
+    const answer = question && open ? () => open(question.id) : undefined;
+    const resumeDraft = drafts.has(task.id) && !(expanded && target === task.id);
+    const chatAction = t(resumeDraft ? "missions.talk.resumeDraft" : "missions.detail.instruct");
+    const runId = task.active_run_id;
+    const receiptId = delivery?.last ? prefix + "receipt-" + task.id : undefined;
+    const action = answer && question ? t(requestAction(question, replyDrafts))
+      : resumeDraft ? chatAction : t("missions.talk.direct");
+    const speaker = <button key={task.id} type="button"
+      className={merged ? "team-speaker " + (answer ? "task-contact-request" : "task-contact-chat") : "team-speaker"}
+      data-crew-contact={merged ? task.id : undefined}
+      disabled={!!answer && disconnected}
+      aria-describedby={receiptId}
+      aria-pressed={answer ? undefined : expanded && target === task.id} style={fleetShell(task.binding_id ?? task.id)}
+      onClick={answer ?? (() => address(task.id))}>
+      {!merged && <DeskFigure compact role={task.role ?? undefined} prefix={prefix} />}
+      <span>{merged ? <b><span className="team-speaker-name">#{task.ordinal + 1} · {label(task)} · </span>
+        {action} →{question?.blocking && " · " + t("missions.decision.blocking")}</b> : <b>{label(task)}{question?.blocking && " · " + t("missions.decision.blocking")}
+        {(answer || task.state === "awaiting_input") && " · " +
+          t(answer && question ? requestAction(question, replyDrafts) : "missions.taskStatus.awaitingInput")}
+      </b>}{!merged && !answer && resumeDraft && <span className="team-draft-link">{chatAction}</span>}
+      {question ? <RequestStamp request={question} run={authorRuns[index]}
+        next={next ? assignments?.get(next) ?? null : undefined} />
+        : <SpeakerStamp inline={merged} mission={mission} task={task} run={authorRuns[index]} disconnected={disconnected} />}</span>
+      {showLogs && (question ? <span className="team-bubble team-question">
+        <RequestPreview kind={question.kind} question={question.question_ref} priorAuth={priorAuth[index]}
+          fallback={t(approval ? "missions.talk.waitApproval" : "missions.taskStatus.awaitingInput")} />
+      </span>
+        : authorRuns[index] && <TeamOutput output={output} runId={authorRuns[index].id} />)}
+    </button>;
+    const issue = delivery?.issues[0];
+    const reviewLabel = issue && delivery && deliveryReviewLabel(t, showLogs, delivery.issues.length);
+    const inbox = delivery?.peers;
+    const count = inbox?.length ?? 0;
+    const inboxLabel = count ? t("missions.talk.received", { count }) +
+      (fresh ? " · " + t("missions.talk.newPeers", { count: fresh }) : "") : "";
+    const selectedInbox = reading?.taskId === task.id && reading.runId === runId;
+    speakerCards.set(task.id, <div key={task.id} data-speaker-task={task.id} className={answer ? "team-speaker-request" : "team-speaker-slot"}
+      onFocusCapture={event => { focusedSpeaker.current = { element: event.target, card: event.currentTarget }; }}
+      onBlurCapture={event => { if (event.relatedTarget) focusedSpeaker.current = null; }}>
+      {speaker}
+      {delivery?.last && <InstructionReceipt {...receipt} key={"receipt-" + runId} id={receiptId} className="team-speaker-receipt"
+        runId={runId} keepVisible={keepReceiptVisible} last={delivery.last} queued={delivery.queued} recipient={label(task)} />}
+      {delivery && issue && <button type="button" key={issue.id} className="team-speaker-review"
+        disabled={disconnected} aria-label={reviewLabel + " · " + label(task)}
+        onClick={event => reviewInstruction(issue.id, event.currentTarget)}>
+        {reviewLabel}
+      </button>}
+      {requests.length > 1 && open && <MoreRequests key={"requests-" + (runId ?? "returned")} requests={requests}
+        name={label(task)} disabled={disconnected} showOutput={showLogs && !disconnected} open={open} />}
+      {answer && <button type="button" className="link" aria-label={chatAction + " · " + label(task)}
+        aria-pressed={expanded && target === task.id} onClick={() => address(task.id)}>
+        {chatAction}
+      </button>}
+      {runId && count > 0 && <button type="button" className="team-inbox" key={runId}
+        aria-label={inboxLabel + " · " + label(task)} data-fresh={!!fresh || undefined}
+        aria-pressed={selectedInbox} onClick={() => browse(selectedInbox ? undefined : {
+          taskId: task.id, runId, label: label(task),
+        })}>
+        {inboxLabel}
+      </button>}
+    </div>);
+  });
+  const collapseChat = () => {
+    setChat(false, target, replyRunId, returnNote, { link: editLink });
+    if (editLink?.board && props.restoreEditFocus) return props.restoreEditFocus(editLink.waitingId, editLink.board);
+    const team = teamToggle.current?.closest(".team-talk");
+    const buttons = team?.querySelectorAll<HTMLButtonElement>("[data-crew-contact]:not(:disabled)");
+    const contact = target && buttons && [...buttons].find(button => button.dataset.crewContact === target);
+    (contact || teamToggle.current)?.focus();
+  };
+  return <section className="team-talk" aria-label={t(quiet ? "missions.crew.title" : "missions.talk.team")}>
     {missedChat && <ResumeAgentChat task={replacement && recipients.find(item =>
       item.id === missedChat.taskId && item.active_run_id === replacement.id)}
       model={replacement && runModelText(replacement)} open={() => {
         if (!replacement || disconnected || !currentAuthor(useMissionStore.getState(), mission.id, missedChat.taskId, replacement.id)) return;
         focusEditor.current = true;
-        setChat(true, missedChat.taskId, replacement.id, undefined, true);
+        setChat(true, missedChat.taskId, replacement.id, undefined, { readdress: true });
       }} />}
-    <header onFocusCapture={event => { focusedNote.current = event.target; }}
+    {quiet ? replyIssues : <header onFocusCapture={event => { focusedNote.current = event.target; }}
       onBlurCapture={event => { if (event.relatedTarget) focusedNote.current = null; }}>
-      <button type="button" ref={teamToggle} aria-expanded={expanded} onClick={() => setChat(!expanded, target, replyRunId, returnNote)}>
+      <button type="button" ref={teamToggle} aria-expanded={expanded}
+        onClick={() => expanded && editLink?.board ? collapseChat() : setChat(!expanded, target, replyRunId, returnNote, { link: editLink })}>
         {t("missions.talk.team")} · {notes.length}
         {!expanded && !shortcut && arrivals.size > 0 && <strong className="team-note-count"> · {arrivalCount}</strong>}
         {!offerDraft && draftCount && " · " + draftCount} {expanded ? "▴" : "▾"}
@@ -724,7 +949,7 @@ export function TeamConversation(props: Props) {
         title={t(draftReadOnly ? "missions.talk.readOnlyDraft" : "missions.talk.resumeDraft") + " · " + draftName}
         onClick={event => {
           if (event.detail > 1) return;
-          if (nextDraft === target) address(target, replyRunId, returnNote);
+          if (nextDraft === target) address(target, replyRunId, returnNote, editLink);
           else address(nextDraft);
         }}>
         {draftCount} → <bdi>{draftName}</bdi>
@@ -738,10 +963,12 @@ export function TeamConversation(props: Props) {
         <span>{nextRequest.affected_task_ids.length === 1 && `#${first.task.ordinal + 1} · `}
           {t(requestAction(nextRequest, replyDrafts))} →</span>
       </button> : requestBadge}
+      {merged && <FleetOutputToggle />}
       {hiddenCount > 0 && <button type="button" className="team-roster-toggle"
         aria-controls={prefix + "speakers"} aria-expanded={showEveryone}
         onClick={() => setShowEveryone(value => !value)}>
-        {t(showEveryone ? "missions.talk.fewerSpeakers" : "missions.talk.moreSpeakers", { count: hiddenCount })}
+        {t(merged ? (showEveryone ? "missions.talk.fewerPreviews" : "missions.talk.morePreviews")
+          : showEveryone ? "missions.talk.fewerSpeakers" : "missions.talk.moreSpeakers", { count: hiddenCount })}
       </button>}
       {editable && <span>{disconnected ? t("missions.disconnected") :
         t("missions.talk.live", { count: liveCount, max: mission.policy.max_parallel_runs })}</span>}
@@ -754,75 +981,16 @@ export function TeamConversation(props: Props) {
       {replyIssues}
       {editable && !(offerDraft && nextDraft === "") && <button type="button" onClick={() => address("")}>
         {t("missions.talk.toLead")}</button>}
-    </header>
-    {reviewId && <TeamDeliveryReview mission={mission} names={names} id={reviewId}
+    </header>}
+    {!quiet && reviewId && <TeamDeliveryReview mission={mission} names={names} id={reviewId}
       issues={issues} replacements={replacements} select={setReviewId} focusTask={props.focusTask}
-      onKeyDown={reviewKeyDown} sendBlocked={disconnected} />}
-    {!!speakers.length && <div className="team-speakers" id={prefix + "speakers"}>
-      <DeskSymbols prefix={prefix} />
-      {speakers.map(({ task, requests, inbox: delivery, fresh }, index) => {
-        const question = requests[0];
-        const next = replyBindings[index];
-        const approval = question?.kind === "approval";
-        const open = props.openDecision;
-        const answer = question && open ? () => open(question.id) : undefined;
-        const resumeDraft = drafts.has(task.id) && !(expanded && target === task.id);
-        const chatAction = t(resumeDraft ? "missions.talk.resumeDraft" : "missions.detail.instruct");
-        const runId = task.active_run_id;
-        const receiptId = delivery?.last ? prefix + "receipt-" + task.id : undefined;
-        const speaker = <button key={task.id} type="button" className="team-speaker" disabled={!!answer && disconnected}
-          aria-describedby={receiptId}
-          aria-pressed={answer ? undefined : expanded && target === task.id} style={fleetShell(task.binding_id ?? task.id)}
-          onClick={answer ?? (() => address(task.id))}>
-          <DeskFigure compact role={task.role ?? undefined} prefix={prefix} />
-          <span><b>{label(task)}{question?.blocking && " · " + t("missions.decision.blocking")}
-            {(answer || task.state === "awaiting_input") && " · " +
-              t(answer && question ? requestAction(question, replyDrafts) : "missions.taskStatus.awaitingInput")}
-          </b>{!answer && resumeDraft && <span className="team-draft-link">{chatAction}</span>}
-          {question ? <RequestStamp request={question} run={authorRuns[index]}
-            next={next ? assignments?.get(next) ?? null : undefined} />
-            : <SpeakerStamp mission={mission} task={task} run={authorRuns[index]} disconnected={disconnected} />}</span>
-          {showLogs && (question ? <span className="team-bubble team-question">
-            <RequestPreview kind={question.kind} question={question.question_ref} priorAuth={priorAuth[index]}
-              fallback={t(approval ? "missions.talk.waitApproval" : "missions.taskStatus.awaitingInput")} />
-          </span>
-            : authorRuns[index] && <TeamOutput output={output} runId={authorRuns[index].id} />)}
-        </button>;
-        const issue = delivery?.issues[0];
-        const reviewLabel = issue && delivery && deliveryReviewLabel(t, showLogs, delivery.issues.length);
-        const inbox = delivery?.peers;
-        const count = inbox?.length ?? 0;
-        const inboxLabel = count ? t("missions.talk.received", { count }) +
-          (fresh ? " · " + t("missions.talk.newPeers", { count: fresh }) : "") : "";
-        const selectedInbox = reading?.taskId === task.id && reading.runId === runId;
-        return <div key={task.id} data-speaker-task={task.id} className={answer ? "team-speaker-request" : "team-speaker-slot"}
-          onFocusCapture={event => { focusedSpeaker.current = { element: event.target, card: event.currentTarget }; }}
-          onBlurCapture={event => { if (event.relatedTarget) focusedSpeaker.current = null; }}>
-          {speaker}
-          {delivery?.last && <InstructionReceipt {...receipt} key={"receipt-" + runId} id={receiptId} className="team-speaker-receipt"
-            runId={runId} keepVisible={keepReceiptVisible} last={delivery.last} queued={delivery.queued} recipient={label(task)} />}
-          {delivery && issue && <button type="button" key={issue.id} className="team-speaker-review"
-            disabled={disconnected} aria-label={reviewLabel + " · " + label(task)}
-            onClick={event => reviewInstruction(issue.id, event.currentTarget)}>
-            {reviewLabel}
-          </button>}
-          {requests.length > 1 && open && <MoreRequests key={"requests-" + (runId ?? "returned")} requests={requests}
-            name={label(task)} disabled={disconnected} showOutput={showLogs && !disconnected} open={open} />}
-          {answer && <button type="button" className="link" aria-label={chatAction + " · " + label(task)}
-            aria-pressed={expanded && target === task.id} onClick={() => address(task.id)}>
-            {chatAction}
-          </button>}
-          {runId && count > 0 && <button type="button" className="team-inbox" key={runId}
-            aria-label={inboxLabel + " · " + label(task)} data-fresh={!!fresh || undefined}
-            aria-pressed={selectedInbox} onClick={() => browse(selectedInbox ? undefined : {
-              taskId: task.id, runId, label: label(task),
-            })}>
-            {inboxLabel}
-          </button>}
-        </div>;
-      })}
-    </div>}
-    {(expanded || showLogs) && (!!notes.length || reading) && <div onFocusCapture={event => { focusedNote.current = event.target; }}
+      onKeyDown={reviewKeyDown} sendBlocked={disconnected} comparingTaskId={props.comparingTaskId} />}
+    {props.renderCrew ? props.renderCrew(speakerCards, prefix + "speakers")
+      : !!speakers.length && <div className="team-speakers" id={prefix + "speakers"}>
+        <DeskSymbols prefix={prefix} />
+        {[...speakerCards.values()]}
+      </div>}
+    {!quiet && (expanded || showLogs) && (!!notes.length || reading) && <div onFocusCapture={event => { focusedNote.current = event.target; }}
       onBlurCapture={event => { if (event.relatedTarget) focusedNote.current = null; }}>
       {reading && <div className="team-inbox-heading">
         <strong>{inboxTitle}</strong>
@@ -854,7 +1022,32 @@ export function TeamConversation(props: Props) {
           names={names} recipients={recipients} expanded={expanded} focusTask={props.focusTask}
           reply={reply} replacements={replacements} />}
     </div>}
-    {expanded && (editable || hasDrafts) && <div ref={editor}>
+    {expanded && (editable || hasDrafts) && <div ref={editor} className="team-editor" onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229 || event.target instanceof HTMLSelectElement) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (comparing && props.closeComparison) {
+        if (!modelAssignmentPending(target)) props.closeComparison();
+        return;
+      }
+      if (backOnEscape) returnToWaiter();
+      else collapseChat();
+    }}>
+      {waitingTask && (canReturnToChat || props.focusTask) && <div className="team-edit-context">
+        <button type="button" data-chat-back-waiting={waitingTask.id} data-chat-locate="parent:waiter"
+          aria-keyshortcuts={!comparing && backOnEscape ? "Escape" : undefined} onClick={returnToWaiter}>
+          {backOnEscape ? "← " + t("missions.team.returnTask", { number: waitingTask.ordinal + 1 })
+            : "#" + (waitingTask.ordinal + 1)} · <bdi>{waitingTask.title}</bdi>
+          {waitingAction && <> · {waitingAction}{!backOnEscape && " →"}</>}
+        </button>
+        <EditPeers key={JSON.stringify([waitingTask.id, target])} target={target} item={waitingWork}
+          showGate={mission.state === "running" && !delivery?.waiting} drafts={replyDrafts}
+          shownRequest={delivery?.related?.id ?? (!pendingRun && canMessageSelected ? changedRequests[0]?.id : undefined)}
+          decisions={props.decisions} openDecision={editable ? props.openDecision : undefined} focusTask={props.focusTask}
+          openChat={(id, _, runId) => address(id, runId, undefined, editLink)} />
+      </div>}
       {returnNote && canReturn && <button type="button" className="team-note-return" onClick={() => {
         if (!availablePosition(useMissionStore.getState(), mission.id, returnNote)) return;
         resume(returnNote, returnNote.runId === reading?.runId && reading?.revealed);
@@ -869,6 +1062,9 @@ export function TeamConversation(props: Props) {
         {recipients.map(task => <option key={task.id} value={task.id}>{label(task)}{draftLabel(task.id, true)}</option>)}
         {closedDrafts.map(task => <option key={task.id} value={task.id}>{label(task)}{draftLabel(task.id, false)}</option>)}
       </select></label>
+      <button type="button" className="team-collapse-chat" aria-keyshortcuts={comparing || backOnEscape ? undefined : "Escape"} onClick={collapseChat}>
+        {t("missions.talk.collapseChat")}
+      </button>
       {selected && props.showCrewTask && !replyChanged && <button type="button" className="link team-show-agent"
         aria-label={t("missions.crew.showTask") + " · " + label(selected)}
         onClick={() => props.showCrewTask?.(selected.id)}>{t("missions.crew.showTask")} ↗</button>}
@@ -882,13 +1078,6 @@ export function TeamConversation(props: Props) {
             {t("missions.detail.refreshBindings")}
           </button>
         </div>}
-      {pendingRun && canMessageSelected && !disconnected && <div className="team-delivery team-check-run">
-        <small role="status">{t(checkingRun ? "missions.sync.loading" : "missions.office.runUnconfirmed")}</small>
-        <button type="button" disabled={checkingRun} onClick={() => {
-          focusComposer();
-          void useMissionStore.getState().syncMission(mission.id);
-        }}>{t("missions.sync.retry")}</button>
-      </div>}
       {replyChanged && !pendingRun && canMessageSelected && <div className="team-delivery team-recipient-change" role="status">
         <small>{t("missions.talk.replyChanged")}
           {(canReaddress || canQueue) && !disabledNext && !unconfirmed &&
@@ -898,20 +1087,23 @@ export function TeamConversation(props: Props) {
         {props.openDecision && changedRequests.length > 0 &&
           <ChatRequests requests={changedRequests} showOutput={showLogs} open={props.openDecision} />}
         {canReaddress && replacementRun &&
-          <button type="button" disabled={disconnected} onClick={() => chooseRecipient(replacementRun)}>
+          <button type="button" data-confirm-recipient disabled={disconnected} onClick={() => chooseRecipient(replacementRun)}>
             {t("missions.talk.readdress")}</button>}
         {disabledNext ? <DisabledConnection task={selected} binding={disabledNext} busy={disconnected} />
           : canQueue && <>
             <small>{t("missions.messageRecovery.nextRun")}</small>
-            <button type="button" disabled={disconnected || unconfirmed} onClick={() => chooseRecipient()}>
+            <button type="button" data-confirm-recipient disabled={disconnected || unconfirmed} onClick={() => chooseRecipient()}>
               {t("missions.messageRecovery.selectNext")}</button>
           </>}
       </div>}
-      {editable && !disconnected && !replyChanged && !pendingRun && (selected ? <DeliveryHint key={"delivery-" + selected.id} {...props} selected={selected}
+      {editable && !disconnected && !replyChanged && !pendingRun && (selected && delivery ? <DeliveryHint key={"delivery-" + selected.id} {...props} selected={selected} delivery={delivery}
         assigned={selectedModel}
-        openChat={id => address(id)} full={liveCount >= mission.policy.max_parallel_runs} /> : !target && <small>{t("missions.talk.delivery")}</small>)}
+        openChat={(id, waitingId, runId) => {
+          address(id, runId, undefined, waitingId && runId ? { waitingId, fromChat: true, board: editLink?.board } : undefined);
+        }} full={liveCount >= mission.policy.max_parallel_runs} /> : !target && <small>{t("missions.talk.delivery")}</small>)}
       {(!target || selected) && (editable || drafts.has(target || null)) && <MessageComposer key={target || "lead"} mission={mission} task={selected}
-        sendBlocked={replyChanged || pendingRun} pinnedRunId={replyRunId} assigned={selectedModel}
+        sendBlocked={comparing || replyChanged} pinnedRunId={replyRunId} assigned={selectedModel}
+        deliveryHint={comparing ? t("missions.talk.comparing") : undefined}
         eligible={replyRunId ? () => currentAuthor(useMissionStore.getState(), mission.id, target, replyRunId)
           : selected && replacementRun ? () => matchesRecipientRun(selected, useMissionStore.getState().runs[replacementRun]) : undefined}
         recipient={selected ? label(selected) : t("missions.lead.composerLabel")} disconnected={disconnected}

@@ -814,7 +814,6 @@ ul.mission-list-rows:not(.partial):has(> li:nth-child(25):last-child) > .mission
   .fleet-draft-row button, .fleet-draft-row select { min-height: 44px; }
   .fleet-draft-row > :is(bdi, select, span) { flex-basis: 100%; }
   .fleet-draft-row > strong { flex-grow: 1; }
-  .fleet-draft-row > :is(bdi, select) { order: 1; }
 }
 .mission-list-dialog[data-fleet] .mission-list-empty {
   align-items: center;

@@ -42,20 +42,28 @@ function groupLanes(missions: Mission[], byRepo: boolean) {
   return { clusters, ordered: clusters.flatMap(group => group.items), repoLabels };
 }
 
-export function groupRooms(missions: Mission[], groupNames: ReadonlyMap<string, string>) {
+export function roomZoneKey(mission: Mission, groupNames: ReadonlyMap<string, string>) {
+  const group = groupNames.get(mission.id);
+  return group ? "group:" + group : "repo:" + mission.repository_path;
+}
+
+export function roomIndex(missions: Mission[], groupNames: ReadonlyMap<string, string>) {
   const rows = new Map<string, { label: string; items: Mission[] }>();
   for (const m of missions) {
-    const group = groupNames.get(m.id);
-    const key = group ? "group:" + group : "repo:" + m.repository_path;
-    if (!rows.has(key)) rows.set(key, { label: group || m.repository_path, items: [] });
+    const key = roomZoneKey(m, groupNames);
+    if (!rows.has(key)) rows.set(key, { label: groupNames.get(m.id) || m.repository_path, items: [] });
     rows.get(key)!.items.push(m);
   }
-  return [...rows];
+  return rows;
+}
+
+export function groupRooms(missions: Mission[], groupNames: ReadonlyMap<string, string>) {
+  return [...roomIndex(missions, groupNames)];
 }
 
 // 상세 이동과 화면에 같은 묶음 순서를 쓴다. 3D 공간은 아직 그리지 않은 방까지 탐색한다.
 export function missionMapLayout(view: MissionMapView, missions: Mission[], groups: MissionGroup[],
-  roomNames: ReadonlyMap<string, string> | null): Pick<MapProps, "groupClusters" | "laneLayout"> & {
+  zones?: ReturnType<typeof roomIndex>): Pick<MapProps, "groupClusters" | "laneLayout"> & {
     ordered: Mission[];
     roomOrder?: ReadonlyMap<string, number>;
   } {
@@ -67,10 +75,10 @@ export function missionMapLayout(view: MissionMapView, missions: Mission[], grou
     const laneLayout = groupLanes(missions, view === "repository");
     return { laneLayout, ordered: laneLayout.ordered };
   }
-  if (roomNames) {
+  if (zones) {
     const ordered: Mission[] = [];
     const roomOrder = new Map<string, number>();
-    for (const [key, row] of groupRooms(missions, roomNames)) {
+    for (const [key, row] of zones) {
       roomOrder.set(key, roomOrder.size);
       for (const mission of row.items) ordered.push(mission);
     }

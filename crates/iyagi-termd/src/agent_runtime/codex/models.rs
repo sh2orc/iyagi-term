@@ -1,7 +1,7 @@
 //! # Codex model catalog (`model/list`, ticket O08, docs/orchestration/03-adapters.md §3)
 //!
 //! The adapter's [`super::Engine::handshake`] already calls `model/list`, but
-//! only to assert that the bound model is advertised — the catalog itself is
+//! to check the selected model and effort — the catalog itself is
 //! discarded. Binding setup needs the opposite: the full list of selectable
 //! models plus the reasoning efforts each one advertises, so the UI stops
 //! offering a single hard-coded constant.
@@ -44,7 +44,7 @@ use super::{is_response_to, APP_SERVER_ARGV};
 /// still usable. An individual entry whose id or effort breaks a text cap is
 /// dropped whole — a sanitized id would no longer identify the model.
 const MAX_MODELS: usize = 128;
-const MAX_PAGES: usize = 8;
+pub(super) const MAX_PAGES: usize = 8;
 const MAX_MODEL_ID_BYTES: usize = 128;
 const MAX_EFFORTS_PER_MODEL: usize = 16;
 const MAX_EFFORT_BYTES: usize = 32;
@@ -56,8 +56,7 @@ pub fn collect(peer: &dyn ProtocolPeer) -> Result<Vec<ProbeModel>, String> {
     // record them, so they must stay a plain increasing counter).
     let mut next_id: u64 = 0;
 
-    // (1) initialize — same clientInfo and empty capabilities the adapter's
-    // handshake sends, so a server that gates on them behaves identically.
+    // (1) A catalog-only session needs no granular approval capability.
     next_id += 1;
     let response = request(
         peer,
@@ -205,7 +204,7 @@ fn notify(peer: &dyn ProtocolPeer, method: &str, params: Value) -> Result<(), St
 
 /// Map one `ModelListResponse.data` entry onto a [`ProbeModel`]. `None` when
 /// the entry is hidden, unidentifiable, or breaks a text cap.
-fn probe_model(entry: &Value) -> Option<ProbeModel> {
+pub(super) fn probe_model(entry: &Value) -> Option<ProbeModel> {
     if entry.get("hidden").and_then(Value::as_bool) == Some(true) {
         return None;
     }

@@ -350,6 +350,52 @@ fn mission_offer(
     }
 }
 
+struct HeldRun<'a> {
+    run: &'a Run,
+    task: Option<&'a Task>,
+}
+
+// Resolve the small set of held slots once per snapshot, not once per candidate.
+// A run whose task is missing still counts towards capacity.
+fn held_runs(snapshot: &super::workflow::MissionEntities) -> Vec<HeldRun<'_>> {
+    snapshot
+        .runs
+        .iter()
+        .filter(|run| run.holds_execution_slot())
+        .map(|run| HeldRun {
+            run,
+            task: snapshot.tasks.iter().find(|task| task.id == run.task_id),
+        })
+        .collect()
+}
+
+// Use the same file and directory boundaries as candidate capture. A directory
+// reserves its descendants, but "src/ui/" does not reserve "src/ui-kit/".
+fn writer_busy(held: &[HeldRun<'_>], task: &Task) -> bool {
+    use crate::workspace::capture::path_allowed;
+    use term_core::mission::capability::writes_workspace;
+    if !writes_workspace(task.kind) {
+        return false;
+    }
+    let ours = &task.contract.allowed_paths;
+    for peer in held.iter().filter_map(|slot| slot.task) {
+        if !writes_workspace(peer.kind) {
+            continue;
+        }
+        let theirs = &peer.contract.allowed_paths;
+        if ours
+            .iter()
+            .any(|p| path_allowed(p.trim_end_matches('/'), theirs))
+            || theirs
+                .iter()
+                .any(|p| path_allowed(p.trim_end_matches('/'), ours))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn phase_allows(mission: &Mission, task: &Task) -> bool {
     use term_contracts::mission::types::{Phase, TaskKind};
     if task.is_internal_integration() {
@@ -450,12 +496,14 @@ impl MissionService {
                 .filter(|d| d.state == DecisionState::Open && d.blocking)
                 .map(|d| d.id.clone())
                 .collect();
+            let held = held_runs(snapshot);
             let mut ready: Vec<&Task> = snapshot
                 .tasks
                 .iter()
                 .filter(|task| {
                     phase_allows(&snapshot.mission, task)
                         && scheduler::task_is_ready(task, &states, &blocking)
+                        && !writer_busy(&held, task)
                 })
                 .collect();
             ready.sort_by_key(|task| task.ordinal);
@@ -474,23 +522,15 @@ impl MissionService {
                 policy: &snapshot.mission.policy,
                 ready_tasks: ready,
                 runs: &snapshot.runs,
-                live_runs: snapshot
-                    .runs
-                    .iter()
-                    .filter(|run| run.holds_execution_slot())
-                    .map(|run| {
+                live_runs: held
+                    .into_iter()
+                    .map(|HeldRun { run, task }| {
                         (
                             run.id.clone(),
                             run.binding_snapshot
                                 .as_ref()
                                 .map(|b| b.id.clone())
-                                .or_else(|| {
-                                    snapshot
-                                        .tasks
-                                        .iter()
-                                        .find(|t| t.id == run.task_id)
-                                        .and_then(|t| t.execution_binding_id().cloned())
-                                }),
+                                .or_else(|| task.and_then(|t| t.execution_binding_id().cloned())),
                         )
                     })
                     .collect(),
@@ -660,22 +700,20 @@ impl MissionService {
             .filter(|d| d.state == DecisionState::Open && d.blocking)
             .map(|d| d.id.clone())
             .collect();
+        let held = held_runs(&snapshot);
         if !phase_allows(mission, task)
             || !scheduler::task_is_ready(task, &states, &blocking)
             || task.attempt_count.saturating_add(1) != choice.attempt
             || task.execution_binding_id() != choice.binding_id.as_ref()
-            || snapshot
-                .runs
-                .iter()
-                .filter(|r| r.holds_execution_slot())
-                .count()
-                >= mission.policy.max_parallel_runs as usize
-            || snapshot
-                .runs
-                .iter()
-                .any(|run| run.task_id == task.id && run.holds_execution_slot())
+            || held.len() >= mission.policy.max_parallel_runs as usize
+            || held.iter().any(|slot| slot.run.task_id == task.id)
         {
             return Ok(DispatchOutcome::RefreshMission);
+        }
+        // An earlier choice in this same pass may just have reserved a path.
+        // Defer only this task so unrelated work can use the remaining slots.
+        if writer_busy(&held, task) {
+            return Ok(DispatchOutcome::Deferred);
         }
         let binding = if let Some(binding_id) = &choice.binding_id {
             let binding = self

@@ -52,9 +52,10 @@ async function focusedPane(page: Page): Promise<{ leafId: string | null; session
 
 /** The focused pane's terminal owns the keyboard focus — nobody clicked the pane for it. */
 async function expectPaneFocused(page: Page): Promise<{ leafId: string; sessionId: string }> {
+  // A new pane gets its session when the daemon answers the launch — on a busy machine that is after the key press returns.
+  await expect.poll(async () => (await focusedPane(page)).sessionId, { timeout: 5_000 }).toBeTruthy();
   const pane = await focusedPane(page);
   expect(pane.leafId, "a pane is focused").not.toBeNull();
-  expect(pane.sessionId).toBeTruthy();
   // The first textarea is the one keys go through (xterm adds a hidden one for screen readers).
   await expect.poll(async () => page.evaluate((leafId: string | null) => {
     const terminal = document.querySelector(`[data-leaf-id="${leafId}"] .xterm-helpers textarea.xterm-helper-textarea`);

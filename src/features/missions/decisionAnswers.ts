@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { MissionUiError } from "./errors";
 import type { LabelTranslate } from "./labels";
+import type { OfficeBinding } from "./officeAssignment";
 
 type AnswerState = {
   text: string;
@@ -11,7 +12,13 @@ type AnswerState = {
   assignmentDraft?: boolean;
   busy: boolean;
   error: MissionUiError | null;
-  lastAnswer: { context?: string; optionId: string | null; withText: boolean; bindingId?: string | null } | null;
+  lastAnswer: {
+    context?: string;
+    optionId: string | null;
+    withText: boolean;
+    bindingId?: string | null;
+    rejectedSession?: { runId: string; model: OfficeBinding };
+  } | null;
 };
 type MissionAnswers = {
   entries: ReadonlyMap<string, AnswerState>;
@@ -27,6 +34,10 @@ export function useDecisionAnswer(decision: Decision) {
 
 export function answerBusy(decision: Decision) {
   return useAnswers.getState().get(decision.mission_id)?.entries.get(decision.id)?.busy;
+}
+
+export function hasReplyDraft(missionId: string, decisionId: string) {
+  return useAnswers.getState().get(missionId)?.drafts.has(decisionId) ?? false;
 }
 
 // Lists subscribe to IDs only. Typing more text in an existing draft does not redraw the office.

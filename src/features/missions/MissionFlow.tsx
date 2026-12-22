@@ -8,16 +8,18 @@ import { flowStages as stages, taskStage, taskRunsInPhase, type FlowStage as Sta
 import { activePhaseLabelKey, blockedReasonLabel, compactBlockedReason, missionStateLabelKey, modelText, roleLabel, severityLabel } from "./labels";
 import { runModelDisplay } from "./officeAssignment";
 import { missionError } from "./errors";
-import { automaticWaitKey, earlierWait, needsModelChoice, waitsForDependency } from "./orchestrationLanes";
+import { sessionFailure, sessionResult } from "./codexSession";
+import { useArtifactText } from "./viewUtils";
+import { automaticWaitKey, earlierWait, editWaitText, needsModelChoice, waitsForDependency } from "./orchestrationLanes";
 import { AutomaticWaitSummary, AutomaticWaitText } from "./RateLimitNotice";
-import type { CrewTask } from "./MissionCrew";
+import type { CrewAttentionState, CrewTask } from "./MissionCrew";
 import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { flowAcceptance, flowChecks, flowReview, type FlowResultTarget } from "./flowEvidence";
 import { blocksAcceptance } from "./acceptanceChecklist";
-import { decisionOrder, hasRepeatedInternalFailure, isCurrentRequest, isTaskFailureDecision, matchesTaskInput, planningSetupFailureKey, selectMissionRuns, selectPrimaryRun } from "./selectors";
+import { currentFailedRun, firstBlockingDecision, hasRepeatedInternalFailure, isTaskFailureDecision, matchesTaskInput, planningSetupFailureKey, selectMissionRuns, selectPrimaryRun } from "./selectors";
 import { isFinishedMissionState } from "./missionStatus";
-import { prerequisiteOrder, TaskContact, TaskModelAction, TaskPrerequisites, unfinishedParents, type ManageTask } from "./TaskPrerequisites";
+import { BoardEditWaitLinks, prerequisiteOrder, TaskContact, TaskModelAction, TaskPrerequisites, unfinishedParents, type ManageTask, type OpenBoardChat } from "./TaskPrerequisites";
 import { ReviewReport, useReviewEvidence } from "./ReviewEvidence";
 
 function findingLocation(finding: Finding) {
@@ -43,12 +45,7 @@ function activityOrder(item: CrewTask) {
 }
 
 function useFailureRecovery(task: Task | null, decisions: readonly Decision[]) {
-  const run = useMissionStore(state => {
-    if (!task) return null;
-    const primary = selectPrimaryRun(state, task);
-    return primary?.state === "failed" && primary.attempt === task.attempt_count && primary.task_id === task.id &&
-      primary.mission_id === task.mission_id ? primary : null;
-  });
+  const run = useMissionStore(state => task && currentFailedRun(task, selectPrimaryRun(state, task)));
   // Prefer a decision for this attempt over older task-wide recovery prompts.
   let recovery: Decision | undefined;
   if (task) {
@@ -71,33 +68,34 @@ function RecoveryAction({ task, decisions, manage, openDecision }: {
   const { t } = useI18n();
   const { recovery } = useFailureRecovery(task, decisions);
   const action = t("missions.board.recoveryOptions");
-  return <button type="button" className="task-contact-request" data-flow-recovery={task.id}
+  return <button key={recovery?.id ?? task.attempt_count} type="button" className="task-contact-request" data-flow-recovery={task.id}
     aria-label={action + " · " + (task.ordinal + 1) + " · " + task.title}
     onClick={event => recovery ? openDecision(recovery.id) : manage(task.id, event.currentTarget)}>
     {action} →
   </button>;
 }
 
-function waitingOn({ task, lane }: CrewTask, byId: ReadonlyMap<string, Task>) {
-  if (lane !== "waiting") return false;
+function waitingOn({ task, lane, editWait }: CrewTask, byId: ReadonlyMap<string, Task>) {
+  if (lane !== "waiting" || editWait) return false;
   return waitsForDependency(task) || ((task.state === "planned" || task.state === "ready") &&
     task.depends_on.some(id => byId.get(id)?.state !== "succeeded"));
 }
 
-export function MissionFlow({ mission, work, workById, byId, decisions, disconnected, focusTask, manage, openResult, openDecision, openChat }: {
+export function MissionFlow({ mission, work, byId, crewAttention, decisions, disconnected, focusTask, manage, openResult, openDecision, openChat }: {
   mission: Mission;
   work: readonly CrewTask[];
-  workById: ReadonlyMap<string, CrewTask>;
+  crewAttention: CrewAttentionState;
   byId: ReadonlyMap<string, Task>;
   decisions: readonly Decision[];
   disconnected: boolean;
   focusTask: (id: string, anchor: string, parentId?: string) => void;
   manage: ManageTask;
   openDecision: (id: string) => void;
-  openChat: (taskId: string) => void;
+  openChat: OpenBoardChat;
   openResult?: (target: FlowResultTarget) => void;
 }) {
   const { t } = useI18n();
+  const { byId: workById, queue, priorities } = crewAttention;
   const detailsId = useId();
   const current = mission.phase === "done" ? "awaiting_acceptance" : mission.phase;
   const selection = useMissionUiStore(s => s.perMission[mission.id]?.boardStage);
@@ -199,9 +197,10 @@ export function MissionFlow({ mission, work, workById, byId, decisions, disconne
   const stageWork = useMemo(() => {
     if (!expanded) return [];
     const items = expanded === "awaiting_acceptance" ? remaining : groups[expanded];
-    return active && items.length > 1
-      ? [...items].sort((a, b) => activityOrder(a) - activityOrder(b)) : items;
-  }, [active, expanded, groups, remaining]);
+    if (!active || items.length < 2) return items;
+    const rank = (item: CrewTask) => priorities.get(item.task.id) ?? (queue.length + activityOrder(item));
+    return [...items].sort((a, b) => rank(a) - rank(b));
+  }, [active, expanded, groups, remaining, priorities, queue.length]);
   // Cancelling a required task prevents the engine from advancing, even in another phase.
   const cancelled = useMemo(() => work.find(({ task }) => task.required && task.state === "cancelled"), [work]);
   const repairLead = groups.planning.find(item => item.repairSources?.length);
@@ -209,11 +208,21 @@ export function MissionFlow({ mission, work, workById, byId, decisions, disconne
     // A question from the active repair plan takes priority over the failure it owns.
     const needsInput = (item: CrewTask) => item.status === "missions.taskStatus.awaitingInput" && needsAttention(item);
     const lead = current === "implementing" ? groups.planning.find(needsInput) : undefined;
-    return lead ?? groups[current].find(needsInput) ?? remaining.find(needsInput)
+    // Only rank required work relevant to this phase. A downstream dependency
+    // error omitted from Check first must not hide the action on its parent.
+    const first = (items: readonly CrewTask[], matches: (item: CrewTask) => boolean) => {
+      let best: CrewTask | undefined;
+      for (const item of items) {
+        if (!matches(item)) continue;
+        if (!best || (priorities.get(item.task.id) ?? Infinity) < (priorities.get(best.task.id) ?? Infinity)) best = item;
+      }
+      return best;
+    };
+    return lead ?? first(groups[current], needsInput) ?? first(remaining, needsInput)
       ?? (repairLead && needsAttention(repairLead) ? repairLead : undefined)
-      ?? groups[current].find(needsAttention) ?? remaining.find(needsAttention)
+      ?? first(groups[current], needsAttention) ?? first(remaining, needsAttention)
       ?? cancelled;
-  }, [groups, current, remaining, cancelled, repairLead]);
+  }, [groups, current, remaining, cancelled, repairLead, priorities]);
   const checkProgress = t("missions.flow.checks", { done: checks.done, total: checks.total });
   const dependent = useMemo(() => groups[current].filter(item => waitingOn(item, byId)).length, [groups, current, byId]);
   const name = (stage: Stage) => t(`missions.flow.${stage}`);
@@ -281,43 +290,57 @@ export function MissionFlow({ mission, work, workById, byId, decisions, disconne
   };
   const attention = active && stalled;
   const allowRequests = !mission.archived_at && !isFinishedMissionState(mission.state);
-  const decision = useMemo(() => allowRequests && decisions
-    .filter(d => d.state === "open" && d.mission_id === mission.id && d.blocking &&
-      isCurrentRequest(d, id => byId.get(id)))
-    .sort(decisionOrder)[0], [allowRequests, decisions, mission.id, byId]);
+  const decision = useMemo(() => allowRequests && firstBlockingDecision(mission.id, decisions, id => byId.get(id)),
+    [allowRequests, decisions, mission.id, byId]);
   const taskAction = !decision && !review.blocking && !checks.failed && (attention || remaining[0]);
-  const failed = active && stalled?.task.state === "failed" && !review.blocking && !checks.failed &&
-    (!decision || (isTaskFailureDecision(decision) && decision.affected_task_ids.includes(stalled.task.id))) ? stalled.task : null;
+  // With parallel failures the blocking request can belong to a later task.
+  const recoveryTarget = !decision ? stalled : isTaskFailureDecision(decision)
+    ? workById.get(decision.affected_task_ids[0]) : undefined;
+  const failed = active && !review.blocking && !checks.failed && recoveryTarget && needsRecovery(recoveryTarget)
+    ? recoveryTarget.task : null;
   const { run: failedRun, recovery } = useFailureRecovery(failed, decisions);
   const question = allowRequests && taskAction && taskAction.status === "missions.taskStatus.awaitingInput" &&
     taskAction.decision && matchesTaskInput(taskAction.task, taskAction.decision) ? taskAction.decision : null;
+  const actionTask = disconnected ? null : failed ?? (decision
+    ? decision.affected_task_ids.length === 1 ? byId.get(decision.affected_task_ids[0]) : null
+    : taskAction ? taskAction.task : null);
+  const priority = actionTask ? priorities.get(actionTask.id) : undefined;
+  const entry = priority === undefined ? undefined : queue[priority];
+  const actionImpact = entry && (!decision || entry.decision?.id === decision.id) ? entry : null;
   const warning = !!decision || !!attention || review.blocking > 0 || checks.failed > 0 || pendingCount > 0
     || reviewUnconfirmed || mission.state === "failed";
   // Keep approvals, failures and review findings actionable while other agents wait.
   const scheduledTask = active && !warning && !requiredLeft && !mission.archived_at ? earliest : undefined;
   const repairDecision = decision && decision.kind === "plan" && repairLead && decision.affected_task_ids.includes(repairLead.task.id);
+  const request = !failed && !disconnected && (decision || question);
+  const requestLabel = request && t(repairDecision ? "missions.requiredRepair.review"
+    : request.kind === "approval" ? "missions.talk.reviewApproval"
+    : actionTask && matchesTaskInput(actionTask, request) ? "missions.talk.answer" : "missions.board.decide");
   const showRepair = active && !warning && !requiredLeft && !scheduledTask && repairLead;
   const progress = active && [
     executing > 1 && t("missions.flow.parallel", { count: executing }),
     executing === 1 && (stalled || scheduledTask) && t("missions.flow.stillRunning"),
-    dependent > 0 && t("missions.flow.dependencies", { count: dependent }),
+    dependent > 0 && !actionImpact?.impact && t("missions.flow.dependencies", { count: dependent }),
   ].filter(Boolean).join(" · ");
   const phaseLabel = !warning && !scheduledTask && !disconnected ? activePhaseLabelKey(mission) : null;
-  const statusText = ({ task, status, repairOwner }: CrewTask) =>
-    task.state === "blocked" && !repairOwner ? compactBlockedReason(t, task.blocked_code) : t(status);
+  const statusText = ({ task, status, repairOwner, editWait }: CrewTask) =>
+    editWait ? editWaitText(t, editWait)
+    : task.state === "blocked" && !repairOwner ? compactBlockedReason(t, task.blocked_code) : t(status);
   const planSetupFailure = failed && planningSetupFailureKey(failed, failedRun);
+  const diagnostic = useArtifactText(!disconnected && !planSetupFailure ? sessionResult(failedRun) : null);
+  const failureReason = planSetupFailure
+    ? t(planSetupFailure, { missionId: mission.id, path: mission.repository_path, commit: mission.base_oid.slice(0, 12) })
+    : sessionFailure(t, diagnostic.text, failedRun?.binding_snapshot?.effort);
   const repeatedInternal = useMissionStore(state =>
     !planSetupFailure && !!failed && hasRepeatedInternalFailure(state, failed, failedRun));
   const failedModel = runModelDisplay(failedRun);
   const message = disconnected ? t("missions.office.unconfirmed")
     : failed ? [roleLabel(t, failed.role), failedRun && t("missions.team.attempt", { n: failedRun.attempt }),
         failedModel.model && t(failedModel.labelKey), modelText(failedModel.binding, failedModel.model),
-        planSetupFailure
-          ? t(planSetupFailure, { missionId: mission.id, path: mission.repository_path, commit: mission.base_oid.slice(0, 12) })
-          : repeatedInternal ? t("missions.detail.repeatedInternal")
+        failureReason ?? (repeatedInternal ? t("missions.detail.repeatedInternal")
           : failedRun?.failure_code === "INTERNAL" ? t("missions.detail.internalFailure")
           : failedRun?.failure_code ? missionError(t, { code: failedRun.failure_code, message: "" }).message
-          : t("missions.taskStatus.failed")].filter(Boolean).join(" · ")
+          : t("missions.taskStatus.failed"))].filter(Boolean).join(" · ")
     : repairDecision ? t("missions.requiredRepair.applyPending")
     : decision ? t("missions.flow.decision")
     : !running ? t(missionStateLabelKey(mission.state))
@@ -330,7 +353,7 @@ export function MissionFlow({ mission, work, workById, byId, decisions, disconne
     : review.blocking ? t("missions.flow.blockers", { count: review.blocking })
     : checks.failed ? t("missions.flow.failedChecks", { count: checks.failed })
     : attention && needsModelChoice(mission, attention)
-      ? `#${attention.task.ordinal + 1} ${roleLabel(t, attention.task.role)} · ${statusText(attention)}`
+      ? `${roleLabel(t, attention.task.role)} · ${statusText(attention)}`
     : attention ? t("missions.flow.attention", { status: statusText(attention) })
     : requiredLeft ? requiredLeft
     : readingReview && (current === "awaiting_acceptance" || current === "reviewing") ? t("missions.flow.reviewEvidence.loading")
@@ -388,6 +411,8 @@ export function MissionFlow({ mission, work, workById, byId, decisions, disconne
             <RecoveryAction {...contact} task={task} />}
           {!autoWait && <TaskModelAction {...contact} item={item} />}
           <TaskContact {...contact} item={item} />
+          {item.editWait && <BoardEditWaitLinks {...contact} source="flow" waitingId={task.id} wait={item.editWait}
+            locate={id => focusTask(id, task.id, id)} />}
           {(failedDependency || waitingOn(item, byId)) &&
             <TaskPrerequisites {...contact} source="flow" task={task} parents={unfinishedParents(task, workById)}
               locate={(id, anchor) => focusTask(id, anchor, id)} />}
@@ -396,37 +421,44 @@ export function MissionFlow({ mission, work, workById, byId, decisions, disconne
     </div>
   );
   return <section className="mission-flow" aria-label={t("missions.flow.title")}>
-    <div className="mission-flow-header">
+    <div className="mission-flow-header"
+      onFocusCapture={event => { detailFocus.current = event.target; }}
+      onBlurCapture={event => { if (event.relatedTarget) detailFocus.current = null; }}>
       <strong>{t("missions.flow.title")}</strong>
       <span role="status" aria-atomic="true" data-warning={warning || undefined}>
-        {phaseLabel ? t(phaseLabel) : name(current)} · {progress && <>{progress} · </>}{message}
+        {phaseLabel ? t(phaseLabel) : name(current)} · {progress && <>{progress} · </>}
+        {actionTask && <><bdi className="mission-flow-task-title" title={actionTask.title}>#{actionTask.ordinal + 1} {actionTask.title}</bdi> · </>}
+        {message}
+        {actionImpact && actionImpact.impact > actionImpact.edits &&
+          " · " + t("missions.office.impact", { count: actionImpact.impact - actionImpact.edits })}
+        {actionImpact && actionImpact.edits > 0 && " · " + t("missions.crew.editImpact", { count: actionImpact.edits })}
       </span>
       {scheduledTask && <button key={scheduledTask.id} type="button" data-flow-wait={scheduledTask.id}
         aria-label={t("missions.board.manage") + " · " + scheduledTask.title}
-        onFocus={event => { detailFocus.current = event.currentTarget; }}
-        onBlur={event => { if (event.relatedTarget) detailFocus.current = null; }}
         onClick={event => manage(scheduledTask.id, event.currentTarget)}>
         {t("missions.board.manage")} →
       </button>}
-      {showRepair && <button type="button" data-flow-locate={"repair:" + showRepair.task.id}
+      {showRepair && <button key={"repair:" + showRepair.task.id} type="button" data-flow-locate={"repair:" + showRepair.task.id}
         onClick={() => focusTask(showRepair.task.id, "repair:" + showRepair.task.id)}>
         {t("missions.requiredRepair.view")} →
       </button>}
-      {failed && <button type="button" className="primary" data-flow-recovery={failed.id}
+      {failed && <button key={`recovery-${failed.id}-${failed.attempt_count}-${recovery?.id ?? ""}`}
+        type="button" className="primary" data-flow-recovery={failed.id} title={failed.title}
+        aria-label={t("missions.board.recoveryOptions") + " · #" + (failed.ordinal + 1) + " · " + failed.title}
         onClick={event => recovery ? openDecision(recovery.id) : manage(failed.id, event.currentTarget)}>
         {t("missions.board.recoveryOptions")} →
       </button>}
-      {!failed && decision && !disconnected && <button key={decision.id} type="button" onClick={() => openDecision(decision.id)}>
-        {t(repairDecision ? "missions.requiredRepair.review"
-          : decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide")} →
+      {request && <button key={request.id} type="button" onClick={() => openDecision(request.id)}
+        aria-label={actionTask ? requestLabel + " · #" + (actionTask.ordinal + 1) + " · " + actionTask.title : undefined}>
+        {requestLabel} →
       </button>}
-      {!failed && taskAction && (question ? <button key={question.id} type="button" onClick={() => openDecision(question.id)}>
-        {t(question.kind === "approval" ? "missions.talk.reviewApproval" : "missions.talk.answer")} →
-      </button> : needsModelChoice(mission, taskAction) ? <TaskModelAction {...contact} item={taskAction} />
-      : <button type="button" data-flow-locate={`attention:${taskAction.task.id}`} title={taskAction.task.title}
-        onClick={() => focusTask(taskAction.task.id, `attention:${taskAction.task.id}`)}>
-        {t("missions.crew.locate")} →
-      </button>)}
+      {!failed && !request && taskAction && (needsModelChoice(mission, taskAction)
+        ? <TaskModelAction key={taskAction.task.id} {...contact} item={taskAction} />
+        : <button key={taskAction.task.id} type="button" data-flow-locate={`attention:${taskAction.task.id}`} title={taskAction.task.title}
+          aria-label={t("missions.crew.locate") + " · #" + (taskAction.task.ordinal + 1) + " · " + taskAction.task.title}
+          onClick={() => focusTask(taskAction.task.id, `attention:${taskAction.task.id}`)}>
+          {t("missions.crew.locate")} →
+        </button>)}
       {showReviewNotice ? <button type="button" onClick={() => goToStage("reviewing")}>
         {t("missions.flow.locateReview")} →
       </button> : candidateId && openResult && (expanded || disconnected || (!decision && !taskAction && !scheduledTask && !showRepair)) && (shortcut ?

@@ -26,9 +26,16 @@ import { useI18n } from "../../i18n";
 import { createVisibleTicker } from "../visibleTicker";
 import { useMissionStore, type MissionStoreState } from "./store";
 import { useHostWaitText } from "./hostWait";
+import { useEditWaits } from "./useEditWaits";
+import { useReplyDrafts } from "./decisionAnswers";
+import { EditOwnerContact, EditWaitLinks, WaitingDecision } from "./TaskPrerequisites";
+import { TaskDeliveryLink, TeamDeliveryIssues, type OpenTaskInstructions } from "./TaskDeliveryLink";
+import { ReplyIssues } from "./ReplyIssues";
 import {
+  firstBlockingDecision,
   selectLiveRunCount,
   displayRun,
+  runHoldsTask,
   runReportLabelKey,
   selectOpenDecisions,
   selectPrimaryRun,
@@ -37,10 +44,10 @@ import {
   selectTaskRuns,
   taskDecisions,
 } from "./selectors";
-import { blockedReasonLabel, matchesTaskWords, modelText, roleLabel, runModelText, runStateLabel, taskMatchesFilter, taskStatusDisplay } from "./labels";
+import { blockedReasonLabel, matchesTaskWords, modelText, nextModelText, roleLabel, runModelText, runStateLabel, taskMatchesFilter, taskStatusDisplay } from "./labels";
 import { hasPendingAssignment, pendingModelLabel, runModelDisplay, teamBindingId, type OfficeBinding } from "./officeAssignment";
-import { automaticWaitKey, waitsForDependency } from "./orchestrationLanes";
-import { AutomaticWaitText } from "./RateLimitNotice";
+import { automaticWaitKey, waitsForDependency, type EditWait } from "./orchestrationLanes";
+import { AutomaticWaitText, automaticWaitText } from "./RateLimitNotice";
 import { repairDisplay, useRepairLinks } from "./useRepairLinks";
 import type { TeamFilter } from "./uiStore";
 import "./integration.css";
@@ -52,13 +59,21 @@ export const STALE_ACTIVITY_MS = 3 * 60_000;
 /** 경과 시간 표시 갱신 주기. */
 const subscribeActivityClock = createVisibleTicker(30_000);
 
+export type ReplyOwnerTarget = { waitingId: string; instructRunId?: string };
+
 export interface TeamListProps {
   missionId: string;
+  disconnected?: boolean;
   models?: ReadonlyMap<string, OfficeBinding>;
   selectedTaskId: string | null;
   filter: TeamFilter;
   search: string;
-  onSelectTask: (taskId: string) => void;
+  onSelectTask: (taskId: string, waitingId?: string) => void;
+  onOpenInstructions?: OpenTaskInstructions;
+  onOpenReply?: (taskId: string, runId: string | undefined, messageId: string, owner?: ReplyOwnerTarget) => void;
+  returnReplyId?: string;
+  returnInstructRunId?: string;
+  revealTaskId?: string;
   onOpenAttempt?: (run: Run) => void;
   onOpenDecision?: (id: string) => void;
   /** 상세가 목록을 대체하는 화면에서는 Enter·Space로만 선택을 확정한다. */
@@ -75,22 +90,27 @@ const fold = (text: string): string => text.normalize("NFC").toLowerCase();
 const searchTerm = (text: string): string => fold(text.trim());
 
 export function TeamList(props: TeamListProps): JSX.Element {
-  const { t } = useI18n();
+  const i18n = useI18n();
+  const { t } = i18n;
   const tasks = useMissionStore(useShallow((s) => selectTaskList(s, props.missionId)));
   const liveRuns = useMissionStore((s) => selectLiveRunCount(s, props.missionId));
   const doneTasks = useMissionStore((s) => selectSucceededTaskCount(s, props.missionId));
   const openDecisions = useMissionStore(useShallow(s => selectOpenDecisions(s, props.missionId)));
-  const missionState = useMissionStore((s) => s.missions[props.missionId]?.state ?? null);
+  const mission = useMissionStore(s => s.missions[props.missionId]);
+  const missionState = mission?.state;
   const [visible, setVisible] = useState(TEAM_LIST_PAGE);
   const listRef = useRef<HTMLUListElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const statusId = useId();
 
-  const roles = useMissionStore(s => s.missions[props.missionId]?.role_bindings);
-  const modelByTask = useMissionModelIndex(tasks, roles, props.models);
+  const modelByTask = useMissionModelIndex(tasks, mission?.role_bindings, props.models);
   const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
   const pending = useMemo(() => taskDecisions(taskById, openDecisions), [taskById, openDecisions]);
+  const drafts = useReplyDrafts(pending.size ? props.missionId : undefined);
   const repairs = useRepairLinks(props.missionId, pending);
+  const editing = useEditWaits(props.disconnected ? undefined : mission, taskById, pending, repairs);
+  const gate = missionState === "running" && !props.disconnected
+    ? firstBlockingDecision(props.missionId, openDecisions, id => taskById.get(id)) : undefined;
   const waitingRuns = useMissionStore(useShallow(s => {
     const waiting = new Set<string>();
     if (props.filter === "running") {
@@ -104,8 +124,58 @@ export function TeamList(props: TeamListProps): JSX.Element {
     return waiting;
   }));
   const missionPaused = missionState === "paused" || missionState === "pausing";
-  // 배정은 실행 중인 작업에서만 일어난다 — 그때만 호스트가 붙잡아 둔 사유를 묻는다.
-  const hostWait = useHostWaitText(missionState === "running" && tasks.some((task) => task.state === "ready"));
+  // Don't poll for host capacity when every ready task is waiting on an edit or a decision.
+  const hostWait = useHostWaitText(missionState === "running" && !props.disconnected && !gate &&
+    tasks.some(task => task.state === "ready" && !task.dispatch_after_unix_ms && !editing.has(task.id) && !pending.has(task.id)));
+  const readyReason = (task: Task) => task.state !== "ready" || gate || editing.has(task.id) ? undefined
+    : props.disconnected ? t("missions.office.unconfirmed")
+    : missionPaused ? t("missions.team.pausedReady")
+    : task.dispatch_after_unix_ms ? t("missions.talk.delayed")
+    : hostWait ?? t("missions.team.readyReason");
+  const replyWaitReason = (task: Task, disabled: boolean) => {
+    if (missionPaused) return t("missions.team.pausedReady");
+    if (editing.has(task.id)) return t("missions.team.editWait");
+    if (gate && task.state === "ready") return t("missions.error.reason.openDecisions");
+    if (disabled) return;
+    if (automaticWaitKey(task)) return automaticWaitText(task, i18n);
+    if (task.state === "blocked") return blockedReasonLabel(t, task.blocked_code);
+    if (task.state === "planned") return t("missions.taskStatus.planned");
+    return readyReason(task);
+  };
+  const describeWaitingReply = (task: Task, messageId: string, isCurrent: () => boolean) => {
+    if (props.disconnected) return <small>{t("missions.office.unconfirmed")}</small>;
+    if (task.active_run_id || !["ready", "planned", "blocked"].includes(task.state) ||
+        (!missionPaused && missionState !== "running")) return null;
+    // Only a saved task assignment is a preview. Never use the previous run or a role default.
+    const binding = task.binding_id ? props.models?.get(task.binding_id) : undefined;
+    const model = binding?.enabled === false ? t("missions.detail.connectionOff", { model: nextModelText(t, binding) })
+      : binding && t("missions.office.assignedModel") + " · " + nextModelText(t, binding);
+    const detail = [model, replyWaitReason(task, binding?.enabled === false)].filter(Boolean).join(" · ");
+    const wait = editing.get(task.id);
+    const stillEditing = (ownerId: string) => {
+      const state = useMissionStore.getState();
+      const owner = taskById.get(ownerId);
+      if (!isCurrent() || !owner || state.tasks[task.id] !== task || state.tasks[ownerId] !== owner ||
+          state.missions[props.missionId] !== mission) return false;
+      return selectTaskRuns(state, ownerId).some(run => run.mission_id === props.missionId && runHoldsTask(run));
+    };
+    return <>
+      {detail && <small>{detail}</small>}
+      {wait && <EditWaitLinks source="team" wait={wait}
+        locate={ownerId => {
+          if (stillEditing(ownerId)) props.onOpenReply?.(ownerId, undefined, messageId, { waitingId: task.id });
+        }}
+        contact={owner => props.onOpenInstructions && <EditOwnerContact
+          owner={owner} waitingId={task.id} decisions={openDecisions} showDelivery={false}
+          openDecision={props.onOpenDecision && (id => {
+            if (stillEditing(owner.id)) props.onOpenDecision?.(id);
+          })}
+          instruct={() => {
+            if (!owner.active_run_id || !stillEditing(owner.id)) return;
+            props.onOpenReply?.(owner.id, undefined, messageId, { waitingId: task.id, instructRunId: owner.active_run_id });
+          }} />} />}
+    </>;
+  };
 
   const needle = searchTerm(props.search);
   // 모델 인덱스가 교체돼도 작업과 모델이 같은 행의 검색 문자열은 재사용한다.
@@ -129,13 +199,15 @@ export function TeamList(props: TeamListProps): JSX.Element {
       if (!matches) return false;
       if (needle.length === 0) return true;
       const fields = searchText(task, modelByTask[task.id] ?? "");
-      return matchesTaskWords(task.ordinal, words, fields);
+      return matchesTaskWords(task.ordinal, words, fields, task.contract.allowed_paths, editing.get(task.id));
     });
-  }, [tasks, props.filter, needle, searchText, modelByTask, pending, waitingRuns, repairs]);
+  }, [tasks, props.filter, needle, searchText, modelByTask, pending, waitingRuns, repairs, editing]);
 
   // 선택한 할 일(자동 선택·결정·대화 링크)이 펼친 행 밖이면 그 행까지 펼친다 — "더 보기" 뒤에 숨어 선택 표시가 안 보였다.
-  const selectedIndex = props.selectedTaskId === null ? -1 : filtered.findIndex((task) => task.id === props.selectedTaskId);
-  if (selectedIndex >= visible) setVisible(selectedIndex + 1);
+  const returnIndex = props.revealTaskId ? filtered.findIndex(task => task.id === props.revealTaskId) : -1;
+  const revealIndex = returnIndex >= 0 ? returnIndex
+    : props.selectedTaskId === null ? -1 : filtered.findIndex(task => task.id === props.selectedTaskId);
+  if (revealIndex >= visible) setVisible(revealIndex + 1);
   const rows = filtered.slice(0, visible);
   const expand = () => setVisible(v => v + TEAM_LIST_PAGE);
   const resetPage = () => {
@@ -222,6 +294,18 @@ export function TeamList(props: TeamListProps): JSX.Element {
             if (searchTerm(search) !== needle) resetPage();
           }}
         />
+        {/* One shortcut for the whole queue, even if search hides every waiting task. */}
+        {gate && props.onOpenDecision && tasks.some(task => task.state === "ready" || task.state === "planned" || waitsForDependency(task)) &&
+          <WaitingDecision source="team" missionId={props.missionId} decisions={openDecisions} open={props.onOpenDecision}
+            shown={rows.map(task => pending.get(task.id)?.id)}
+            owners={props.onOpenInstructions ? rows.flatMap(task => editing.get(task.id)?.map(entry => entry.owner) ?? []) : undefined} />}
+        {!props.disconnected && props.onOpenInstructions &&
+          <TeamDeliveryIssues key={props.missionId} missionId={props.missionId} open={props.onOpenInstructions} />}
+        {props.onOpenReply && <ReplyIssues key={"replies-" + props.missionId} missionId={props.missionId}
+          waiting={{ describe: describeWaitingReply, openTask: (taskId, id) => props.onOpenReply?.(taskId, undefined, id),
+            returnOwnerId: props.returnReplyId ? props.selectedTaskId ?? undefined : undefined,
+            returnInstructRunId: props.returnInstructRunId }}
+          tasks={taskById} open={props.onOpenReply} returnMessageId={props.returnReplyId} fallbackFocus={searchRef} />}
       </header>
       <p className={rows.length === 0 ? "mission-team-empty muted" : "mission-sr-only"}>
         <span id={statusId} role="status">
@@ -256,12 +340,16 @@ export function TeamList(props: TeamListProps): JSX.Element {
               selected={task.id === props.selectedTaskId}
               model={modelByTask[task.id] ?? null}
               assigned={task.binding_id ? props.models?.get(task.binding_id) : undefined}
-              missionPaused={missionPaused}
-              hostWait={hostWait}
+              editWait={editing.get(task.id)}
+              editSearch={editing.has(task.id) ? needle : undefined}
+              ownerDecisions={editing.has(task.id) ? openDecisions : undefined}
+              onOpenInstructions={props.disconnected ? undefined : props.onOpenInstructions}
+              readyReason={readyReason(task)}
               taskById={task.state === "blocked" && task.blocked_code === "dependency_failed" ? taskById : NO_DEPENDENCIES}
               onSelect={props.onSelectTask}
               onOpenAttempt={props.onOpenAttempt}
               decision={pending.get(task.id)}
+              resumeDraft={drafts.has(pending.get(task.id)?.id ?? "")}
               onOpenDecision={props.onOpenDecision}
             />
           ))}
@@ -294,16 +382,19 @@ const TeamRow = memo(function TeamRow(props: {
   repairOwner?: Task;
   applying: boolean;
   decision?: Decision;
+  resumeDraft: boolean;
   onOpenDecision?: (id: string) => void;
   missionId: string;
   selected: boolean;
   model: string | null;
   assigned?: OfficeBinding;
-  missionPaused: boolean;
-  /** 호스트 용량 대기 사유 문구 — 호스트가 붙잡지 않았으면 null. */
-  hostWait: string | null;
+  editWait?: EditWait;
+  editSearch?: string;
+  ownerDecisions?: readonly Decision[];
+  onOpenInstructions?: OpenTaskInstructions;
+  readyReason?: string;
   taskById: ReadonlyMap<string, Task>;
-  onSelect: (taskId: string) => void;
+  onSelect: TeamListProps["onSelectTask"];
 }): JSX.Element {
   const { t } = useI18n();
   const task = props.task;
@@ -320,7 +411,8 @@ const TeamRow = memo(function TeamRow(props: {
     ? "awaiting_input" : dependencyWait || automatic || repairOwner || applying ? "planned" : task.state;
   const decision = props.decision;
   const action = decision && t(applying && decision.kind === "plan" ? "missions.requiredRepair.review"
-    : decision.kind === "approval" ? "missions.talk.reviewApproval" : "missions.board.decide");
+    : decision.kind === "approval" ? "missions.talk.reviewApproval"
+    : props.resumeDraft ? "missions.decision.resumeDraft" : "missions.board.decide");
   const [historyOpen, setHistoryOpen] = useState(false);
   const historyDecisions = useMissionStore(s => historyOpen ? s.decisions : null);
   const pending = hasPendingAssignment(task, primaryRun, props.assigned);
@@ -359,7 +451,7 @@ const TeamRow = memo(function TeamRow(props: {
           ) : null}
         </span>
         <span className={`mission-task-state-label state-${stateClass}`}>
-          {t(automatic ? "missions.flow.waiting" : display.labelKey)}
+          {t(props.editWait ? "missions.team.editWait" : automatic ? "missions.flow.waiting" : display.labelKey)}
         </span>
       </button>
       {/* 보조 정보(05 §5 상태표의 추가 정보 열) */}
@@ -373,14 +465,17 @@ const TeamRow = memo(function TeamRow(props: {
           <BlockedReason task={task} taskById={props.taskById} onSelect={props.onSelect} />
         ) : null}
         {task.failure_repair_run_ids?.length ? <span className="muted">{t("missions.requiredRepair.short", { cycle: task.repair_cycle })}</span> : null}
-        {(task.state === "planned" || dependencyWait) && task.depends_on.length > 0 ? (
+        {!props.editWait && (task.state === "planned" || dependencyWait) && task.depends_on.length > 0 ? (
           <span className="muted">{t("missions.team.dependsOn", { count: task.depends_on.length })}</span>
         ) : null}
-        {task.state === "ready" ? (
-          <span className="muted" data-testid="ready-reason">
-            {props.missionPaused ? t("missions.team.pausedReady") : props.hostWait ?? t("missions.team.readyReason")}
-          </span>
-        ) : null}
+        {props.editWait && <EditWaitLinks source="team" wait={props.editWait} search={props.editSearch} locate={id => props.onSelect(id, task.id)}
+          contact={owner => props.onOpenInstructions && props.ownerDecisions &&
+            <EditOwnerContact owner={owner} waitingId={task.id} decisions={props.ownerDecisions}
+              instruct={props.onOpenInstructions} openDecision={props.onOpenDecision} />} />}
+        {props.readyReason && !decision &&
+          <span className="muted" data-testid="ready-reason">{props.readyReason}</span>}
+        {props.onOpenInstructions && (task.active_run_id ? liveRunState : taskMatchesFilter(task.state, "waiting")) &&
+          <TaskDeliveryLink task={task} open={props.onOpenInstructions} />}
         {task.state === "running" && primaryRun && liveRunState && stateClass !== "awaiting_input" ? (
           <RunningActivity run={primaryRun} />
         ) : null}

@@ -47,6 +47,7 @@ export function useTeamDelivery(mission: Mission, notes: readonly Message[], run
 
 type ReceiptProps = {
   last: Message;
+  revealId?: string;
   runId?: string | null;
   queued: number;
   recipient: string;
@@ -69,7 +70,11 @@ export function InstructionReceipt(props: ReceiptProps) {
   const panel = useRef<HTMLDivElement>(null);
   const focused = useRef<HTMLElement | null>(null);
   const panelId = useId();
-  const [selected, select] = useState<string | null>(null);
+  const [selection, select] = useState<string | null>(null);
+  const selected = props.revealId ?? selection;
+  useLayoutEffect(() => {
+    if (props.revealId && !disabled) select(props.revealId);
+  }, [props.revealId, disabled]);
   const reading = !!selected && !disabled;
   const { runId, keepVisible } = props;
   useLayoutEffect(() => {
@@ -194,13 +199,15 @@ function latestFollowUp(original: Message | undefined, replacements: ReadonlyMap
   return item === original ? undefined : item;
 }
 
-export function TeamDeliveryReview({ mission, names, issues, replacements, id, select, focusTask, sendGuard, sendBlocked, onKeyDown }: {
+export function TeamDeliveryReview({ mission, names, issues, replacements, id, select, focusTask, sendGuard, sendBlocked, comparingTaskId, onKeyDown, teamQueue }: {
   mission: Mission; names: ReadonlyMap<string, string>; issues: readonly Message[];
   replacements: ReadonlyMap<string, Message>; id: string; select: (id: string) => void;
   focusTask?: (id: string, anchor: string) => void;
   sendGuard?: () => boolean;
   sendBlocked?: boolean;
+  comparingTaskId?: string;
   onKeyDown?: KeyboardEventHandler<HTMLElement>;
+  teamQueue?: { draftIds: ReadonlySet<string> };
 }) {
   const { t } = useI18n();
   const [retry, setRetry] = useState(0);
@@ -226,13 +233,15 @@ export function TeamDeliveryReview({ mission, names, issues, replacements, id, s
   const label = (message: Message) => {
     const previous = previousInstructionRun(message, message.target_task_id ? tasks[message.target_task_id] : undefined);
     return [recipient(message), previous && t("missions.talk.previousRun"), formatClock(message.created_at),
-      t(deliveryLabelKey(message.delivery))].filter(Boolean).join(" · ");
+      t(deliveryLabelKey(message.delivery)), teamQueue?.draftIds.has(message.id) && t("missions.talk.draft")].filter(Boolean).join(" · ");
   };
   return <section className="team-delivery-review" aria-label={t("missions.talk.reviewTitle")} ref={panel} tabIndex={-1}
     onFocusCapture={event => { focused.current = event.target; }}
     onBlurCapture={event => { if (event.relatedTarget) focused.current = null; }}
     onKeyDown={onKeyDown}>
-    {issues.length > 1 && <label>{t("missions.talk.reviewTitle")}{" "}
+    {issues.length > 1 && <label>{teamQueue
+      ? t("missions.team.deliveryIssues", { count: issues.length })
+      : t("missions.talk.reviewTitle")}{" "}
       <select disabled={sendBlocked} value={current?.id ?? ""} onChange={event => select(event.target.value)}>
         {!current && <option value="" disabled>{t("missions.talk.chooseIssue")}</option>}
         {issues.map((message, index) => <option key={message.id} value={message.id}>
@@ -250,16 +259,19 @@ export function TeamDeliveryReview({ mission, names, issues, replacements, id, s
         {t("missions.lead.bodyError")} {t("missions.result.refresh")}</button>
         : <p className="team-original" dir="auto" tabIndex={0}>{body.text ?? t("missions.list.loading")}</p>}
       <MessageRecovery key={current.id} mission={mission} message={current} text={body.text}
+        comparing={!!taskId && taskId === comparingTaskId}
         recipientLabel={recipient(current)} bodyError={body.error} sendGuard={sendGuard} sendBlocked={sendBlocked} />
     </> : <>
       <span role="status">{replacement
         ? t("missions.talk.followUp", { info: label(replacement) })
         : original?.mission_id === mission.id && original.delivery === "delivered" ? label(original)
-        : t("missions.messageRecovery.changed")}</span>
+        : t("missions.messageRecovery.changed")}
+        {teamQueue && !next && !sendBlocked && <span className="muted"> · {t("missions.team.noMoreIssues")}</span>}
+      </span>
       {replacement && original && <UnsentReplacementDraft message={original} replacement={replacements.get(original.id)} />}
       {next && <button type="button" className="link review-next" disabled={sendBlocked} key={next.id}
         onClick={() => { panel.current?.focus({ preventScroll: true }); select(next.id); }}>
-        {t(followUpIssue ? "missions.talk.reviewFollowUp" : "missions.talk.reviewNext")} · <bdi>{recipient(next)}</bdi> →
+        {t(followUpIssue ? "missions.talk.reviewFollowUp" : "missions.talk.reviewNext")} · <bdi>{teamQueue ? label(next) : recipient(next)}</bdi> →
       </button>}
     </>}
   </section>;

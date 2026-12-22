@@ -121,10 +121,16 @@ impl Rig {
         })).unwrap();
         let mut upserts = vec![Entity::Mission(Box::new(mission))];
         for ordinal in 0..count {
+            // Keep the single-task wire fixture, give parallel fixtures independent scopes.
+            let scope = if count == 1 {
+                "src/".to_owned()
+            } else {
+                format!("src/{ordinal}.rs")
+            };
             let task: Task = serde_json::from_value(json!({
                 "id": Id::generate(), "mission_id": id, "title": "writer", "kind": "implement", "role": "builder",
                 "state": "ready", "required": true, "parent_task_id": null, "depends_on": [],
-                "contract": {"objective_ref": goal, "requirement_ids": [], "input_artifact_ids": [], "allowed_paths": ["src/"], "expected_outputs": ["patch"], "verification_ids": [], "specialty": null},
+                "contract": {"objective_ref": goal, "requirement_ids": [], "input_artifact_ids": [], "allowed_paths": [scope], "expected_outputs": ["patch"], "verification_ids": [], "specialty": null},
                 "binding_id": self.binding.id, "active_run_id": null, "ordinal": ordinal, "attempt_count": 0, "repair_cycle": 0,
                 "replacement_of": null, "blocked_code": null, "workspace_id": null,
                 "created_at": "2026-09-15T00:00:00Z", "updated_at": "2026-09-15T00:00:00Z"
@@ -207,6 +213,143 @@ fn fleet_list_wire_contract() {
     }
     let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_busy_scope_defers_only_overlapping_writers_without_spending_an_attempt() {
+    for (first, second) in [
+        ("src/ui/a.rs", "src/ui/a.rs"),
+        ("src/ui/", "src/ui/a.rs"),
+        ("src/ui/a.rs", "src/ui/"),
+        ("src/ui/", "src/ui/components/"),
+    ] {
+        let rig = Rig::new();
+        let id = rig.seed(MissionState::Running, 3, 64);
+        let mut snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
+        snapshot.tasks.sort_by_key(|task| task.ordinal);
+        for (task, path) in snapshot
+            .tasks
+            .iter_mut()
+            .zip([first, second, "src/ui-kit/b.rs"])
+        {
+            task.contract.allowed_paths = vec![path.into()];
+        }
+        let owner = snapshot.tasks[0].id.clone();
+        let waiting = snapshot.tasks[1].id.clone();
+        workflow::commit_upserts(
+            &rig.service,
+            snapshot.mission,
+            "scopes",
+            "scopes",
+            MissionEventType::Changed,
+            snapshot
+                .tasks
+                .into_iter()
+                .map(|t| Entity::Task(Box::new(t)))
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
+        let snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
+        let deferred = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == waiting)
+            .unwrap();
+        assert_eq!(deferred.state, TaskState::Ready);
+        assert_eq!(deferred.attempt_count, 0);
+        assert!(snapshot.runs.iter().all(|run| run.task_id != waiting));
+
+        // Finish only the overlapping writer. A sibling in src/ui-kit/ is still live.
+        finish_writer(&rig, &id, &owner);
+        assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+        let after = workflow::load_entities(&rig.storage, &id).unwrap();
+        assert!(after
+            .runs
+            .iter()
+            .any(|run| run.task_id == waiting && run.attempt == 1));
+    }
+}
+
+#[test]
+fn a_shared_folder_waits_for_the_last_writer_and_does_not_block_other_files() {
+    let rig = Rig::new();
+    let id = rig.seed(MissionState::Running, 4, 64);
+    let mut snapshot = workflow::load_entities(&rig.storage, &id).unwrap();
+    snapshot.tasks.sort_by_key(|task| task.ordinal);
+    let paths = ["src/api/a.rs", "src/ui/b.rs", "src/", "docs/"];
+    for (task, path) in snapshot.tasks.iter_mut().zip(paths) {
+        task.contract.allowed_paths = vec![path.into()];
+    }
+    let ids: Vec<_> = snapshot.tasks.iter().map(|task| task.id.clone()).collect();
+    workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "scopes",
+        "scopes",
+        MissionEventType::Changed,
+        snapshot
+            .tasks
+            .into_iter()
+            .map(|t| Entity::Task(Box::new(t)))
+            .collect(),
+    )
+    .unwrap();
+
+    // The two binding slots start with API and UI. Releasing API makes room
+    // for docs but must not allow the whole-folder edit to start yet.
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 2);
+    finish_writer(&rig, &id, &ids[0]);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+    let mid = workflow::load_entities(&rig.storage, &id).unwrap();
+    assert!(mid.runs.iter().any(|run| run.task_id == ids[3]));
+    assert!(mid.runs.iter().all(|run| run.task_id != ids[2]));
+    assert_eq!(
+        mid.tasks
+            .iter()
+            .find(|task| task.id == ids[2])
+            .unwrap()
+            .attempt_count,
+        0
+    );
+    finish_writer(&rig, &id, &ids[1]);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 1);
+    let after = workflow::load_entities(&rig.storage, &id).unwrap();
+    assert!(after
+        .runs
+        .iter()
+        .any(|run| run.task_id == ids[2] && run.attempt == 1));
+    assert_eq!(after.mission.automatic_start_count, 4);
+}
+
+fn finish_writer(rig: &Rig, id: &Id, owner: &Id) {
+    let mut snapshot = workflow::load_entities(&rig.storage, id).unwrap();
+    let task = snapshot
+        .tasks
+        .iter_mut()
+        .find(|task| &task.id == owner)
+        .unwrap();
+    let run = snapshot
+        .runs
+        .iter_mut()
+        .find(|run| &run.task_id == owner)
+        .unwrap();
+    task.state = TaskState::Succeeded;
+    task.active_run_id = None;
+    run.state = RunState::Succeeded;
+    run.dispatch_state = RunDispatchState::Acknowledged;
+    workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "fixture.finished",
+        "fixture.finished",
+        MissionEventType::Changed,
+        vec![
+            Entity::Task(Box::new(task.clone())),
+            Entity::Run(Box::new(run.clone())),
+        ],
+    )
+    .unwrap();
 }
 
 #[test]

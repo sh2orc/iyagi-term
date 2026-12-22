@@ -864,6 +864,42 @@ fn accept_tolerates_housekeeping_commits_but_not_meaningful_changes() {
     assert_eq!(mission.semantic_revision, Some(mission.revision.clone()));
 }
 
+#[test]
+fn adapter_event_commit_survives_a_time_checkpoint_but_not_a_meaningful_change() {
+    let (rig, _) = passed_verification_rig(false);
+    let commit = |built_on: Mission, method: &str, seed: &str| {
+        commit_upserts(
+            &rig.service,
+            built_on,
+            method,
+            seed,
+            MissionEventType::Changed,
+            vec![],
+        )
+    };
+
+    // Capturing a result's files can outlast the once-a-second checkpoint.
+    let built_on = rig.mission();
+    commit(built_on.clone(), "engine.time_checkpoint", "checkpoint").unwrap();
+    commit(built_on.clone(), "engine.adapter_event", "result")
+        .expect("a time checkpoint does not reject a run's result");
+    let mission = rig.mission();
+    assert_eq!(mission.revision.get(), built_on.revision.get() + 2);
+    assert_eq!(mission.semantic_revision, Some(mission.revision.clone()));
+
+    let built_on = rig.mission();
+    commit(built_on.clone(), "fixture.touch", "touch").unwrap();
+    let stale = commit(built_on, "engine.adapter_event", "stale result")
+        .expect_err("a meaningful change still conflicts");
+    assert_eq!(stale.code, MissionErrorCode::RevisionConflict);
+
+    // Composing a dependent task's input is Git work before its claim too.
+    let built_on = rig.mission();
+    commit(built_on.clone(), "engine.time_checkpoint", "checkpoint 2").unwrap();
+    commit(built_on, "engine.prepare_workspace", "claim")
+        .expect("a time checkpoint does not reject a workspace claim");
+}
+
 // ---- W03: integration conflict → decision, not mission failure -----------------
 
 #[test]

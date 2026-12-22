@@ -11,7 +11,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { setMissionClient } from "./clientAccess";
 import { HOST_WAIT_POLL_MS, hostWaitOf, hostWaitText } from "./hostWait";
 import { TeamList } from "./TeamList";
-import { fakeMission, fakeTask, renderUi, resetAllMissionState, seedStore } from "./testSupport";
+import { click, fakeDecision, fakeMission, fakeRun, fakeTask, renderUi, resetAllMissionState, seedStore } from "./testSupport";
 import type { Mission } from "../../generated/Mission";
 
 const MISSION_ID = "mission-hostwait";
@@ -51,6 +51,66 @@ afterEach(() => {
 });
 
 describe("TeamList 호스트 용량 대기 사유", () => {
+  it("계획 단계에서도 보이는 담당자 요청을 건너뛰고 검색으로 숨긴 요청은 다시 안내한다", () => {
+    const mission = fakeMission();
+    const owner = fakeTask(mission.id, "running", { title: "담당자", ordinal: 3 });
+    const waiting = fakeTask(mission.id, "planned", { title: "대기 작업", ordinal: 4 });
+    owner.contract.allowed_paths = ["app/"];
+    waiting.contract.allowed_paths = ["app/view.ts"];
+    const run = fakeRun(mission.id, owner, "running");
+    const approval = fakeDecision(mission.id, { kind: "approval", blocking: true,
+      affected_task_ids: [owner.id], requesting_run_id: run.id });
+    const plan = fakeDecision(mission.id, { kind: "plan", blocking: true, created_at: "2026-09-15T00:00:00Z" });
+    seedStore({ missions: [mission], tasks: [owner, waiting], runs: [run], decisions: [plan, approval] });
+    const open = vi.fn();
+    const list = (search: string) => <TeamList missionId={mission.id} selectedTaskId={null} filter="all" search={search}
+      onSelectTask={vi.fn()} onFilterChange={vi.fn()} onSearchChange={vi.fn()} onOpenDecision={open} onOpenInstructions={vi.fn()} />;
+    const ui = renderUi(list(""));
+    const shortcut = () => ui.container.querySelector("[data-team-gate]");
+    try {
+      expect(shortcut()?.textContent).toContain(t("missions.banner.kind.plan"));
+      ui.rerender(list("대기 작업"));
+      expect(ui.container.querySelector("[data-owner-request]")?.getAttribute("data-owner-request")).toBe(approval.id);
+      click(shortcut());
+      expect(open).toHaveBeenLastCalledWith(plan.id);
+      ui.rerender(list("검색 결과 없음"));
+      expect(shortcut()?.textContent).toContain("#4");
+      click(shortcut());
+      expect(open).toHaveBeenLastCalledWith(approval.id);
+      act(() => seedStore({ decisions: [{ ...approval, state: "answered" }] }));
+      expect(shortcut()?.getAttribute("data-team-gate")).toBe(plan.id);
+    } finally { ui.unmount(); }
+  });
+
+  it("편집과 결정이 모두 풀린 다음에만 호스트 대기를 조회한다", async () => {
+    const hostInfo = vi.fn(async () => FULL);
+    setMissionClient(client(hostInfo));
+    const mission = fakeMission();
+    const owner = fakeTask(mission.id, "running");
+    const waiting = fakeTask(mission.id, "ready");
+    owner.contract.allowed_paths = ["src/"];
+    waiting.contract.allowed_paths = ["src/form.ts"];
+    const run = fakeRun(mission.id, owner, "running");
+    const gate = fakeDecision(mission.id, { blocking: true });
+    seedStore({ missions: [mission], tasks: [owner, waiting], runs: [run] });
+    const open = vi.fn();
+    const handle = renderUi(<TeamList missionId={mission.id} selectedTaskId={null} filter="waiting" search=""
+      onSelectTask={vi.fn()} onFilterChange={vi.fn()} onSearchChange={vi.fn()} onOpenDecision={open} />);
+    try {
+      expect(handle.container.querySelector("[data-team-owner]")?.textContent).toContain(owner.title);
+      expect(reasonOf(handle.container)).toBeUndefined();
+      expect(hostInfo).not.toHaveBeenCalled();
+      act(() => seedStore({ runs: [{ ...run, state: "succeeded" }], decisions: [gate] }));
+      expect(handle.container.querySelector("[data-team-owner]")).toBeNull();
+      click(handle.container.querySelector(".mission-team-request"));
+      expect(open).toHaveBeenCalledWith(gate.id);
+      expect(hostInfo).not.toHaveBeenCalled();
+      await act(async () => seedStore({ decisions: [{ ...gate, state: "answered" }] }));
+      expect(hostInfo).toHaveBeenCalledTimes(1);
+      expect(reasonOf(handle.container)).toBe(t("monitor.queue.concurrency", { count: 2 }));
+    } finally { handle.unmount(); }
+  });
+
   it.each(["settings", "background"])("%s 동안 조회를 멈추고 돌아오면 즉시 한 번만 갱신한다", async mode => {
     const hidden = Object.getOwnPropertyDescriptor(document, "hidden");
     const page = useWorkbenchStore.getState().page;

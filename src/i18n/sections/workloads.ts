@@ -148,6 +148,13 @@ export const ko = {
   "launch.requestBytes": "실행 요청 크기(실행 파일·인수·환경 변수 합계)가 상한을 넘습니다: {bytes}바이트(상한 {maxBytes}바이트).",
   "queue.finished.section": "최근 종료",
   "queue.finished.hint": "‘터미널 연결’을 누르면 이어갈 수 있는 에이전트 대화를 엽니다. 그런 대화가 없으면 새 셸을 엽니다.",
+  "queue.overview.title": "관리 실행 현황",
+  "queue.overview.suspended": "일시정지 {n}",
+  "queue.overview.failed": "실패·중단 {n}",
+  "queue.overview.finished": "종료 {done}/{total}",
+  "queue.overview.slots": "동시 실행 자리 {used}",
+  "queue.overview.slots.hint": "데몬이 실제로 센 동시 실행 자리입니다. 데몬의 AI 호출처럼 아래 목록에 없는 작업도 포함합니다",
+  "queue.aiRuns": "AI 작업 실행 ({n})",
 
 } satisfies Record<string, string>;
 
@@ -296,6 +303,13 @@ export const en: Record<keyof typeof ko, string> = {
   "launch.requestBytes": "The launch request (program, arguments and environment variables together) exceeds the limit: {bytes} bytes (limit {maxBytes} bytes).",
   "queue.finished.section": "Recently finished",
   "queue.finished.hint": "Select “Attach terminal” to continue an agent conversation. If none is available, a new shell opens.",
+  "queue.overview.title": "Managed runs",
+  "queue.overview.suspended": "Suspended {n}",
+  "queue.overview.failed": "Failed or interrupted {n}",
+  "queue.overview.finished": "Finished {done}/{total}",
+  "queue.overview.slots": "Slots in use {used}",
+  "queue.overview.slots.hint": "The daemon's own count of concurrency slots in use. It includes work with no row below, such as the daemon's own AI calls",
+  "queue.aiRuns": "AI mission runs ({n})",
 
 };
 

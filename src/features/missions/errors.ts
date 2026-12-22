@@ -68,6 +68,21 @@ interface Mapping {
  * service.rs · provider_blocks.rs · engine.rs)를 따른다.
  */
 const REASONS: Record<string, Mapping> = {
+  binding_revision_changed: { key: "missions.detail.bindingChanged", action: "change_model" },
+  codex_rejected: { key: "missions.codexSession.rejected", action: "open_settings" },
+  codex_initialize: { key: "missions.codexSession.initialize", action: "open_settings" },
+  codex_catalog: { key: "missions.codexSession.catalog", action: "retry" },
+  codex_auth: { key: "missions.codexSession.auth", action: "open_settings" },
+  codex_model: { key: "missions.codexSession.model", action: "change_model" },
+  codex_effort: { key: "missions.codexSession.effort", action: "change_model" },
+  codex_permissions: { key: "missions.codexSession.permissions", action: "open_settings" },
+  codex_policy: { key: "missions.codexSession.policy", action: "open_settings" },
+  codex_experimental: { key: "missions.codexSession.experimental", action: "open_settings" },
+  codex_config: { key: "missions.codexSession.config", action: "open_settings" },
+  codex_parameters: { key: "missions.codexSession.parameters", action: "open_settings" },
+  codex_rate_limit: { key: "missions.codexSession.rate_limit", action: "retry" },
+  codex_timeout: { key: "missions.codexSession.timeout", action: "retry" },
+  codex_connection: { key: "missions.codexSession.connection", action: "open_settings" },
   // 저장소 · 시작
   git_unavailable: { key: "missions.error.reason.gitUnavailable", action: "retry" },
   no_commits: { key: "missions.error.reason.noCommits", action: "retry" },
@@ -262,6 +277,10 @@ function formatMissionError(t: MissionTranslate, facts: ErrorFacts | null, retry
   if (raw.trim()) detailParts.push(raw);
   if (facts.reasonCode) detailParts.push(`reason_code: ${facts.reasonCode}`);
   const detail = detailParts.length > 0 ? detailParts.join("\n") : null;
+  if (facts.code === "INVALID_ARGUMENT" && /unknown field .session_check./.test(facts.message)) {
+    return { code: facts.code, reasonCode: "session_check_unsupported",
+      message: t("missions.codexSession.update"), detail, action: "open_daemon_settings" };
+  }
   if (facts.code === "INVALID_ARGUMENT" && !facts.reasonCode &&
       /^params mismatch: unknown field `unstarted_assignments`(?:,|$)/.test(facts.message)) {
     return { code: facts.code, reasonCode: "unsupported_unstarted_assignments",

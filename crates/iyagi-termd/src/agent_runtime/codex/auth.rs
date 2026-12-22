@@ -104,8 +104,16 @@ impl AuthLaunch {
         connections: Option<&ConnectionStore>,
         root: &Path,
     ) -> io::Result<Self> {
+        Self::for_binding(&run.binding, connections, root)
+    }
+
+    pub(super) fn for_binding(
+        binding: &term_contracts::mission::types::Binding,
+        connections: Option<&ConnectionStore>,
+        root: &Path,
+    ) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if run.binding.runtime != RuntimeKind::Codex || run.binding.provider_id != "openai" {
+        if binding.runtime != RuntimeKind::Codex || binding.provider_id != "openai" {
             return Err(invalid(
                 "Codex authentication requires the supported OpenAI provider",
             ));
@@ -127,14 +135,13 @@ impl AuthLaunch {
         }
         // Match the installation probe when a GUI launch omitted the CLI's
         // Node installation from PATH. Do not import the shell's other variables.
-        if let Some(path) = term_integrations::system::path_env_for(Path::new(&run.binding.program))
-        {
+        if let Some(path) = term_integrations::system::path_env_for(Path::new(&binding.program)) {
             environment.insert("PATH".into(), path.to_string_lossy().into_owned());
         }
         // Root flags must precede the subcommand: the isolation prefix keeps
         // this workload off the user's shared codex background daemon, so a
         // force stop can never take that daemon down with the run.
-        let mut argv = super::daemon_isolation::argv_prefix(Path::new(&run.binding.program));
+        let mut argv = super::daemon_isolation::argv_prefix(Path::new(&binding.program));
         argv.extend(
             [
                 "app-server",
@@ -181,13 +188,13 @@ impl AuthLaunch {
         // The built-in provider override is also used for managed-login model
         // requests. ChatGPT OAuth credentials must not be sent to the API-key
         // endpoint, even though account/read itself can still succeed.
-        let model_url = if run.binding.auth_route == AuthRoute::Subscription {
+        let model_url = if binding.auth_route == AuthRoute::Subscription {
             CHATGPT_MODEL_URL
         } else {
             API_URL
         };
         argv.extend(["-c".into(), format!("openai_base_url=\"{model_url}\"")]);
-        let (scope, key, redactor, private) = match run.binding.auth_route {
+        let (scope, key, redactor, private) = match binding.auth_route {
             AuthRoute::ApiKey => {
                 let resolved = connections
                     .ok_or_else(|| {
@@ -196,7 +203,7 @@ impl AuthLaunch {
                             "Codex connection store unavailable",
                         )
                     })?
-                    .resolve_codex(&run.binding)?;
+                    .resolve_codex(binding)?;
                 crate::connections::private_directory(root)?;
                 let private = tempfile::Builder::new().prefix("run-").tempdir_in(root)?;
                 let home = private.path().join("codex");
@@ -238,7 +245,7 @@ impl AuthLaunch {
                 )
             }
             AuthRoute::Subscription => {
-                if run.binding.credential_ref.is_some() || run.binding.endpoint_ref.is_some() {
+                if binding.credential_ref.is_some() || binding.endpoint_ref.is_some() {
                     return Err(invalid("Codex subscription uses its managed login; API connection references are not accepted"));
                 }
                 let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };

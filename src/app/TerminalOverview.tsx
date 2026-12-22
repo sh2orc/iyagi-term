@@ -189,7 +189,8 @@ export function TerminalOverview({ restoring, onRetryRestore, office }: {
         <input ref={search} autoFocus className="palette-input" type="search" aria-label={t("terminalOverview.search")}
           placeholder={t("terminalOverview.search")} value={query}
           onKeyDown={event => {
-            if (event.key !== "Escape" || !query || event.defaultPrevented || event.repeat ||
+            // 결과가 없을 때만 검색어를 먼저 지운다. 결과가 보이면 Escape는 전처럼 관제를 닫는다.
+            if (event.key !== "Escape" || !query || visible.length || event.defaultPrevented || event.repeat ||
                 event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             event.preventDefault();
             useWorkbenchStore.setState({ terminalOverviewFilters: { query: "", filter } });

@@ -16,7 +16,7 @@
 //! The daemon uses [`SupervisedPeer`] through a shared durable ExecSupervisor:
 //! its bounded stdin remains open for steering, interrupt, and approval replies,
 //! and protocol completion is separate from native/durable process cleanup.
-//! [`LivePeer`] remains a standalone legacy transport, outside mission dispatch.
+//! [`LivePeer`] handles bounded setup probes outside mission dispatch.
 //!
 //! Capabilities come from the recorded live-evidence registry for the exact
 //! binding and installed version. Offline transcripts never establish support.
@@ -28,6 +28,7 @@ mod daemon_isolation;
 mod models;
 mod peer;
 mod result_schema;
+pub(crate) mod session;
 mod supervised;
 
 pub(crate) use self::daemon_isolation::argv_prefix;
@@ -161,15 +162,23 @@ impl CodexBindingConfig {
                 "Codex write tasks require an existing absolute workspace directory".into(),
             );
         }
-        let mut cfg = Self::from_binding(&run.binding)?;
+        Self::for_access(&run.binding, run.workspace_access, run.allow_network)
+    }
+
+    fn for_access(
+        binding: &Binding,
+        access: WorkspaceAccess,
+        network: bool,
+    ) -> Result<Self, String> {
+        let mut cfg = Self::from_binding(binding)?;
         // Approval policy controls interaction. Even delegated writers stay
         // in the daemon's worktree, with the mission's network permission.
-        cfg.sandbox = if run.workspace_access.writable() {
+        cfg.sandbox = if access.writable() {
             "workspace-write"
         } else {
             "read-only"
         };
-        (cfg.approval_policy, cfg.approvals_reviewer) = match run.workspace_access {
+        (cfg.approval_policy, cfg.approvals_reviewer) = match access {
             WorkspaceAccess::Write => (json!("on-request"), "user"),
             WorkspaceAccess::ReadOnly => (json!("never"), "user"),
             // Send rule reviews to Codex without enabling sandbox escalation,
@@ -182,7 +191,7 @@ impl CodexBindingConfig {
                 "auto_review",
             ),
         };
-        cfg.allow_network = run.allow_network;
+        cfg.allow_network = network;
         Ok(cfg)
     }
 
@@ -1353,27 +1362,30 @@ impl Engine {
         self.shared.mark_terminal();
     }
 
-    /// Initialize, verify effective configuration, authenticate, then select
-    /// the model and start a turn. Failure emits a normalized terminal event.
-    fn handshake(&mut self) -> bool {
-        // (1) initialize — clientInfo + default capabilities only.
+    /// Stop before turn/start so the setup check can use the same handshake
+    /// without submitting a prompt or persisting a conversation.
+    fn prepare_thread(&mut self, ephemeral: bool, additional: Option<CodexBindingConfig>) -> bool {
+        // Both thread/start and turn/start carry AskForApproval::Granular
+        // for delegated runs. Codex gates that nested field on experimentalApi.
         let init_id = self.shared.next_id();
+        let capabilities = if self.cfg.approval_policy.get("granular").is_some() {
+            json!({"experimentalApi": true})
+        } else {
+            json!({})
+        };
         let params = json!({
             "clientInfo": {
                 "name": "iyagi",
                 "title": null,
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "capabilities": {},
+            "capabilities": capabilities,
         });
         let Some(response) = self.request(init_id, "initialize", params) else {
             return false;
         };
-        if response.get("error").is_some() {
-            self.fail(
-                MissionErrorCode::ProviderUnavailable,
-                "initialize was rejected",
-            );
+        if let Some(error) = response.get("error") {
+            self.reject_request("initialize", error);
             return false;
         }
         if !response.get("result").is_some_and(Value::is_object) {
@@ -1510,37 +1522,23 @@ impl Engine {
         self.authenticated = true;
 
         // (4) model/list — the binding's model must be advertised.
-        let models_id = self.shared.next_id();
-        let Some(response) = self.request(models_id, "model/list", json!({})) else {
-            return false;
-        };
-        if response.get("error").is_some() {
-            self.fail(
-                MissionErrorCode::ModelUnavailable,
-                "model/list was rejected",
-            );
-            return false;
-        }
-        let listed = response["result"]["data"]
-            .as_array()
-            .is_some_and(|entries| {
-                entries.iter().any(|entry| {
-                    entry.get("model").and_then(Value::as_str) == Some(self.cfg.model_id.as_str())
-                        || entry.get("id").and_then(Value::as_str)
-                            == Some(self.cfg.model_id.as_str())
-                })
-            });
-        if !listed {
-            self.fail(
-                MissionErrorCode::ModelUnavailable,
-                format!(
-                    "model/list does not advertise the bound model {:?}",
-                    self.cfg.model_id
-                ),
-            );
+        if !self.check_model() {
             return false;
         }
 
+        if !self.open_thread(ephemeral, thread_config.as_ref()) {
+            return false;
+        }
+        if let Some(next) = additional {
+            // A team's read and write roles can share the same authenticated
+            // probe child and catalog. Only the workspace policy changes.
+            self.cfg = next;
+            return self.open_thread(true, thread_config.as_ref());
+        }
+        true
+    }
+
+    fn open_thread(&mut self, ephemeral: bool, thread_config: Option<&Value>) -> bool {
         // (5) thread/start — model/cwd/approvalPolicy/sandbox explicit
         // (ThreadStartParams; only schema-fixed fields, nothing guessed).
         let thread_id = self.shared.next_id();
@@ -1553,16 +1551,16 @@ impl Engine {
             "modelProvider": self.cfg.provider_id,
         });
         if let Some(config) = thread_config {
-            thread_params["config"] = config;
+            thread_params["config"] = config.clone();
+        }
+        if ephemeral {
+            thread_params["ephemeral"] = json!(true);
         }
         let Some(response) = self.request(thread_id, "thread/start", thread_params) else {
             return false;
         };
-        if response.get("error").is_some() {
-            self.fail(
-                MissionErrorCode::ProviderUnavailable,
-                "thread/start was rejected",
-            );
+        if let Some(error) = response.get("error") {
+            self.reject_request("thread/start", error);
             return false;
         }
         let Some(thread) = response["result"]["thread"]["id"].as_str() else {
@@ -1655,6 +1653,23 @@ impl Engine {
             }
         }
 
+        true
+    }
+
+    fn handshake(&mut self) -> bool {
+        if !self.prepare_thread(false, None) {
+            return false;
+        }
+        let Some(thread) = self
+            .shared
+            .provider_thread_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            self.fail(MissionErrorCode::Internal, "missing prepared Codex thread");
+            return false;
+        };
         // (6) turn/start — input + the ProviderResult outputSchema; effort
         // rides the schema-pinned TurnStartParams.effort field only.
         let turn_req_id = self.shared.next_id();
@@ -1683,11 +1698,8 @@ impl Engine {
         let Some(response) = self.request(turn_req_id, "turn/start", turn_params) else {
             return false;
         };
-        if response.get("error").is_some() {
-            self.fail(
-                MissionErrorCode::ProviderUnavailable,
-                "turn/start was rejected",
-            );
+        if let Some(error) = response.get("error") {
+            self.reject_request("turn/start", error);
             return false;
         }
         let Some(turn) = response["result"]["turn"]["id"].as_str() else {

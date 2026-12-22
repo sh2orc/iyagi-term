@@ -3189,6 +3189,13 @@ export class SessionController {
           detail: t("monitor.strip.diskLowDetail", { floor: formatGiB(JOURNAL_DISK_FLOOR_BYTES), free: reason }),
         };
       // 스웜 알림의 사유는 "보낸 터미널\n내용" 두 줄이다(데몬 `swarm.rs`의 `notify`).
+      case "swarm_edit_busy": {
+        const [agent = "", path = ""] = reason.split("\n", 2);
+        return {
+          title: t("notifications.swarmEditBusy.title"),
+          detail: t("notifications.swarmEditBusy.detail", { agent, path }),
+        };
+      }
       case "swarm_file_edited": {
         const [agent = "", path = ""] = reason.split("\n", 2);
         return {

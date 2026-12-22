@@ -26,6 +26,8 @@ import {
 } from "./format";
 import { usedPhysicalMemory } from "./headroom";
 import { queueWaitContext } from "./queueContext";
+import { useLedgerUsage } from "../missions/hostWait";
+import { useLiveExecRuns } from "../missions/liveExecs";
 import { RESOURCE_STRIP_PX } from "../terminal/splitTree";
 import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIndicator";
 import { useTerminalActivity } from "../terminal/activity";
@@ -71,13 +73,18 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const agents = useWorkbenchStore(useShallow((s) => agentSummaryView(Object.values(s.panes), activeSessions)));
   // 대기 사유 상시 노출(W3-3): 그래프가 아니라 이 한 줄이 사용자가 자원
   // 관리를 체감하는 자리다 — QueueDrawer를 열지 않아도 이유가 보인다.
+  // AI 작업 실행도 같은 동시 실행 자리를 쓴다 — 그 수를 말할 때만 데몬 장부를 읽고,
+  // 장부가 답하기 전·구 데몬에서는 미션 store가 아는 실행으로 센다(작업을 새로 읽어 오지는 않는다).
+  const waitsOnSlots = useWorkbenchStore((s) => s.queue[0]?.wait_reason === "WAIT_CONCURRENCY");
+  const aiRuns = useLiveExecRuns(waitsOnSlots, false).length;
+  const ledgerActive = useLedgerUsage(waitsOnSlots)?.active ?? null;
   const waitReason = useWorkbenchStore((s) => {
     if (s.queue.length === 0) return null;
     const entry = s.queue[0];
     const reason = entry.wait_reason;
     // 실행 수와 메모리 여유를 표시할 때만 전체 작업 목록을 조회한다.
     const context = reason === "WAIT_CONCURRENCY" || reason === "WAIT_MEMORY_HEADROOM"
-      ? queueWaitContext(entry, s.workloads, s.host, s.remoteHostSamples)
+      ? queueWaitContext(entry, s.workloads, s.host, s.remoteHostSamples, aiRuns, ledgerActive)
       : { runningManaged: null, needBytes: null, safeAvailableBytes: null };
     return queueWaitText(reason, context);
   });

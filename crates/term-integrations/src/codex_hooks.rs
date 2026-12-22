@@ -11,14 +11,14 @@
 //!   `hook`이며 `--agent`가 `codex`(`--agent=codex`도 같다)인 엔트리.
 //!   `remove`는 그 엔트리만 정확히 지운다 — 사용자의 다른 hook은 절대
 //!   건드리지 않는다.
-//! - 관리 대상 이벤트는 `SessionStart`·`SessionEnd`·`Stop`이다(Codex는
+//! - 관리 대상 이벤트는 `SessionStart`·`SessionEnd`·`Stop`·`PreToolUse`·`PostToolUse`다(Codex는
 //!   Claude의 `Notification` 같은 승인 알림 훅이 없다). `Stop`은 응답이
 //!   끝났다는 신호로, 자동 입력의 "응답이 끝나면" 조건이 쓴다. 데몬은 hook이
 //!   없어도 rollout의 차례 기록(`task_started`·`task_complete`)으로 Codex의
 //!   작업 상태를 알지만(`model_watch`), Codex가 hook을 신뢰해야 도는 것과
 //!   달리 그 기록은 세션을 알아낸 뒤에만 읽을 수 있어 둘 다 둔다.
 //!   이미 있는 이벤트는 건드리지 않고 없는 이벤트만 채운다(구버전 등록은
-//!   "부분 등록"으로 보이고 적용하면 없는 것만 더한다). `PostToolUse`는 스웜이다:
+//!   "부분 등록"으로 보이고 적용하면 없는 것만 더한다). `PreToolUse`는 파일 점유를 확인하고 `PostToolUse`는
 //!   `apply_patch`가 고친 파일을 데몬에 알리고 동료 에이전트의 알림을 받아 온다
 //!   (`iyagi-termd`의 `swarm` 모듈). Codex는 새로 생긴 hook을 `/hooks`에서 신뢰해야 돌린다.
 //! - Codex 0.154 기준 `<CODEX_HOME>/hooks.json`(`CODEX_HOME` 미설정이면
@@ -42,9 +42,14 @@ pub use hooks_json::{HooksError, HooksStatus};
 /// 판정도 이 값으로 한다(Claude 등록이나 미래의 다른 주체와 섞이지 않는다).
 pub const HOOK_AGENT: &str = "codex";
 
-/// 관리 대상 이벤트. Codex에는 Claude의 `Notification`에 해당하는 승인
-/// 알림 훅이 없다 — 세션 생명주기 캡처와 응답 끝(`Stop`), 스웜(`PostToolUse`)을 등록한다.
-pub const MANAGED_EVENTS: [&str; 4] = ["SessionStart", "SessionEnd", "Stop", "PostToolUse"];
+/// 세션 기록, 응답 종료 시 점유 해제, 패치 전 점유 확인과 수정 후 알림을 관리한다.
+pub const MANAGED_EVENTS: [&str; 5] = [
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "PreToolUse",
+    "PostToolUse",
+];
 
 /// 완전히 등록됐을 때의 엔트리 수.
 pub const EXPECTED_ENTRIES: usize = MANAGED_EVENTS.len();

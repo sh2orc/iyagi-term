@@ -3,7 +3,7 @@ import type { Binding } from "../../generated/Binding";
 import type { LaunchPolicy } from "../../generated/LaunchPolicy";
 import type { Mission } from "../../generated/Mission";
 import { microsToDollars, summarizeUsage } from "./costs";
-import { selectMissionRuns } from "./selectors";
+import { selectMissionRuns, selectTaskActionGuard, taskActionGuardHolds } from "./selectors";
 import { useMissionStore } from "./store";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
@@ -67,22 +67,34 @@ export function retryBindingUnavailable(saved?: OfficeBinding) {
 }
 
 // Start from the saved connection while keeping task-specific edits separate.
-export function RetryModel({ mission, task, saved, previous, catalog, busy }: {
+export function RetryModel({ mission, task, saved, previous, catalog, busy, effortRejected, failureDecisionId }: {
   mission: Mission;
   task: Task;
   saved?: OfficeBinding;
   previous?: Binding | null;
   catalog: ReturnType<typeof useBindingCatalog>;
   busy: boolean;
+  effortRejected?: boolean;
+  failureDecisionId?: string;
 }) {
   const { t } = useI18n();
   const estimate = reviewedEstimate(saved);
   const costHint = useRetryCostHint(mission, estimate);
   const recovery = task.state === "blocked" && task.blocked_code === "outcome_unknown_ended";
-  const openRetrySettings = (bindingId: string) => useWorkbenchStore.getState().openSettings("missions", bindingId, {
-    missionId: task.mission_id, taskId: task.id,
-    ...(!recovery && { retryAttempt: task.attempt_count }),
-  });
+  const focusEffort = effortRejected && task.state === "failed" && !!saved && saved.id === task.binding_id;
+  const openRetrySettings = (bindingId: string) => {
+    const state = useMissionStore.getState();
+    const retryGuard = focusEffort && {
+      ...selectTaskActionGuard(state, task),
+      ...(failureDecisionId && { failureDecisionId, requireFailureAlternative: true }),
+    };
+    if (retryGuard && !taskActionGuardHolds(state, retryGuard)) return;
+    useWorkbenchStore.getState().openSettings("missions", bindingId, {
+      missionId: task.mission_id, taskId: task.id,
+      ...(!recovery && { retryAttempt: task.attempt_count }),
+      ...(retryGuard && { retryGuard, focusEffort: true }),
+    });
+  };
   if (!saved) {
     if (!catalog.failed && !catalog.models) return <>{t("missions.detail.reassignLoading")}</>;
     const missingId = catalog.models && (task.state === "failed" || recovery)
@@ -113,7 +125,7 @@ export function RetryModel({ mission, task, saved, previous, catalog, busy }: {
     <button type="button" className="link mission-retry-settings" disabled={busy}
       title={t("missions.detail.retrySettingsHint")} data-testid="retry-model-settings"
       onClick={() => openRetrySettings(saved.id)}>
-      {t("missions.decision.failure.savedModel", { model })} →
+      {focusEffort ? t("missions.detail.editRetryEffort") + " · " + model : t("missions.decision.failure.savedModel", { model })} →
     </button>
     {reviewedInstallationFailed(saved) ? <span role="status"> {t("missions.settings.probeFailed")}</span>
       : reviewedTaskUnsupported(saved, task.kind) && <span role="status"> {t("missions.compatibility.unsupported")}</span>}

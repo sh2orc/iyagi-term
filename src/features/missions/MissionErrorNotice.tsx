@@ -31,6 +31,7 @@ export function MissionErrorNotice(props: {
   messageId?: string;
   messageRef?: Ref<HTMLParagraphElement>;
   actionContext?: string;
+  actionText?: string;
   loginBinding?: Binding | null;
   onAction?: (action: MissionErrorAction) => void;
   onRetry?: () => void;
@@ -79,12 +80,12 @@ export function MissionErrorNotice(props: {
             type="button"
             onClick={run}
             disabled={action === "retry" && props.retryDisabled}
-            aria-label={retryLabel ?? actionLabel(action)}
+            aria-label={retryLabel ?? props.actionText ?? actionLabel(action)}
             aria-expanded={action === "login" ? loginOpen : undefined}
             data-testid="mission-error-action"
             data-action={action}
           >
-            {retryLabel ?? t(ACTION_LABEL[action])}
+            {retryLabel ?? props.actionText ?? t(ACTION_LABEL[action])}
           </button>
           {action === "login" && (props.showLoginRetry ?? !!props.onAction) && props.onRetry ? (
             <button type="button" data-action="retry" disabled={props.retryDisabled} aria-label={actionLabel("retry")} onClick={() => props.onRetry?.()}>

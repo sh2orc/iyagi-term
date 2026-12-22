@@ -357,7 +357,9 @@ export interface WorkbenchState {
   settingsGroup: SettingsGroupId | null;
   /** 관제에서 요청한 모델 연결. 설정 폼에서 한 번만 사용한다. */
   settingsBindingId: string | null;
-  settingsBindingOrigin: { missionId: string; taskId: string; retryAttempt?: number; retryGuard?: TaskActionGuard } | null;
+  settingsBindingOrigin: {
+    missionId: string; taskId: string; retryAttempt?: number; retryGuard?: TaskActionGuard; focusEffort?: boolean;
+  } | null;
   profileDirty: boolean;
   /** 같은 그룹을 다시 요청해도 검색 미리보기와 구별한다. 방문 기록에는 저장하지 않는다. */
   settingsRequestId: number;

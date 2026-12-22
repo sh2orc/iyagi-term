@@ -11,9 +11,10 @@ test("긴 작업 경로가 있는 인계 예약도 창 너비에 맞게 표시�
   await page.evaluate(async cwd => {
     const path = "/src/features/terminal/autoHandoff.ts";
     const { useHandoffRules }: typeof import("../../src/features/terminal/autoHandoff") = await import(path);
-    useHandoffRules.setState({ rules: {
-      "session-a": { source_id: "session-a", request_id: "req-a", provider: "kimi", status: "review", cwd },
-    } });
+    const rule = { source_id: "session-a", request_id: "req-a", provider: "kimi", status: "review", cwd } as const;
+    // 앱은 예약이 보이는 동안 5초마다(창 포커스 때도) 데몬 목록으로 화면을 맞춘다 — 모의 데몬에도 같은 예약을 둔다.
+    (window.__mockDaemon!.client as unknown as { handoffs: Map<string, unknown> }).handoffs.set(rule.source_id, { ...rule });
+    useHandoffRules.setState({ rules: { [rule.source_id]: rule } });
   }, cwd);
   const entry = page.locator(".queue-drawer .queue-entry").filter({ hasText: cwd });
   await expect(entry.getByRole("button")).toHaveCount(2);

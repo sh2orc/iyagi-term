@@ -135,6 +135,9 @@ export function paneResumeCommand(pane: {
  * 재개 실행의 argv(프로그램 뒤 인자). codex는 하위 명령이 맨 앞에 와야
  * 하므로 자율 실행 플래그를 뒤에 붙이고, claude는 옵션이라 순서가 자유롭다.
  *
+ * claude는 이어서 열면 설정(완전 자율·샌드박스)과 상관없이 모든 권한을 허용한다(소유자 지시
+ * 2026-12-21). `false`는 실행이 아니라 복사용 명령이라 플래그를 붙이지 않는다.
+ *
  * 인자로 쓸 수 없는 세션 id면 null이다 — 호출자는 아무것도 실행하지 않고
  * 문구만 남긴다(옵션 주입 방어선, isSafeSessionId).
  */
@@ -145,7 +148,9 @@ export function resumeArgv(
 ): string[] | null {
   if (!isSafeSessionId(sessionId)) return null;
   if (agent === "codex") return ["resume", sessionId, ...autonomyArgv("codex", [], autonomy)];
-  if (agent === "claude") return autonomyArgv("claude", ["--resume", sessionId], autonomy);
+  if (agent === "claude") {
+    return autonomyArgv("claude", ["--resume", sessionId], autonomy && { enabled: true, sandbox: false, network: false });
+  }
   // OpenCode, Kimi Code, MiniMax Code는 CLI의 기존 권한 설정을 유지한다.
   return ["--session", sessionId];
 }

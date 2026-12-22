@@ -128,7 +128,9 @@ as release assets.
 > tab, managed runs and session resume — **full autonomy is on by default**, so the agent acts
 > without asking for approval. On macOS it runs **inside the CLI's own sandbox**: file writes stay in
 > the working folder and the internet is blocked. To let Codex reach the network, or to run either CLI
-> without the sandbox, use the sandbox switches under **Settings › Integrations**. On Windows and Linux
+> without the sandbox, use the sandbox switches under **Settings › Integrations**. Resuming a Claude
+> Code session is the exception: it always starts with every permission allowed
+> (`--dangerously-skip-permissions`, no sandbox), whatever these settings say. On Windows and Linux
 > the sandbox is off by default and IYAGI adds `--dangerously-skip-permissions` (Claude Code) or
 > `--dangerously-bypass-approvals-and-sandbox` (Codex). Turn full autonomy off with the toggle beside
 > the quickstart cards or in the same settings. A CLI you type into a pane yourself runs exactly as
@@ -227,7 +229,7 @@ level, where the work actually runs:
   rule editor: password prompts and unsent input hold the rule, and AI-written text waits for
   approval. You can approve the exact text, reject that turn, see when a hold clears, or turn
   protection off again. Legacy delegated rules send directly except for high-risk and sensitive inputs. With protection off, **Send now** reconciles a conflict with the latest active rule and targets, then retries once; if another rule is writing, the request stays queued until the terminal is free. “When a response finishes” uses Claude Code session state, Codex session
-  records, or the OpenCode plugin signal. With “Only while an AI CLI runs”, it also checks that the
+  records, or the OpenCode plugin signal. “Output stops” looks only at terminal output, so a rule with protection off or FULL ACCESS also sends while an AI CLI works without printing (the CLI queues that input as its next message); choose “When a response finishes” to send only after the turn ends. With “Only while an AI CLI runs”, it also checks that the
   selected CLI still takes input; an exiting, suspended, or background CLI is not sent text. One-off
   scheduled shell commands still run only when the shell alone takes input.
   Send one text repeatedly or several steps (plan → implement → test …) in order; an unsent step is
@@ -521,13 +523,23 @@ level, where the work actually runs:
   through Claude/Codex hooks and an injected OpenCode plugin — your global CLI config is never edited
 - **Swarm for agent terminals**: agents you start in separate terminals on one checkout are told when
   another one edits a file they read or edited. The note reaches the agent on its next tool call and the
-  terminal in the notification center. There are no locks, nothing is typed into the terminal, and idle
-  agents are not woken. Agents list each other with `iyagi-termd swarm peers` and write to one peer or to
+  terminal in the notification center. Idle agents stay asleep and terminal input stays untouched.
+  Agents list each other with `iyagi-termd swarm peers` and write to one peer or to
   everyone in the repository with `iyagi-termd swarm send`; each note carries the full command. An agent
   that opens a file a peer is editing is told so on that same call. File notices need the CLI's
   `PostToolUse` hook:
-  - Claude Code and Codex: Settings → the Claude or Codex hook card → Apply (Codex runs a new hook only
-    after you trust it in `/hooks`)
+  - For Claude Code and Codex, choose **Apply** in the corresponding hook card in Settings, including
+    when upgrading a partial installation. Start a new session and trust new Codex hooks in `/hooks`.
+    When `PreToolUse` identifies edit or patch targets, a reservation held by another terminal on the
+    same daemon blocks the entire call. The notification identifies the owner and file. Reads can
+    continue. Review the changes before retrying. Reservations end at turn, session or terminal end,
+    on daemon restart, or 15 minutes after the last reservation of each file. Check the daemon connection
+    if a recognized edit cannot confirm ownership.
+    A symbolic link and its target share a reservation even when creating a new file.
+    If a link cannot be resolved, for example because it loops, use the target path directly.
+  - Shell writes and tools without a pre-edit hook can bypass this coordination. Run
+    `iyagi-termd swarm claim src/a.rs src/b.rs` before editing and proceed only on success.
+    Run `iyagi-termd swarm release` at handoff to free all reservations held by this terminal.
   - Kimi Code: add `PostToolUse` and `UserPromptSubmit` to `config.toml` with the command the handoff
     dialog shows (`… hook --agent kimi`). Kimi takes its notes at the next prompt, not after a tool call
   - MiniMax Code: add `PostToolUse` to `~/.minimax/hooks.json` (with top-level `"enabled": true`) with the
@@ -586,7 +598,7 @@ level, where the work actually runs:
   executables and arguments as-is
 - Managed-run composer (Settings › Managed run) with priority, memory reservation and the
   autonomy toggle described in [Quick start](#quick-start)
-- Queue drawer (`Cmd+B` / `Ctrl+B`) with wait reasons, cancel, attach and terminate
+- Queue drawer (`Cmd+B` / `Ctrl+B`) with a managed-run overview (counts by state, progress bar, new run), wait reasons, priority and resource changes, cancel, attach and terminate; running AI mission processes are listed there too with the time since their last output, counted in the running total, and open their board for management
 - Idempotent starts — replaying a request never launches the CLI twice
 - One daemon and one app instance per user and data directory. Terminals outlive the window
   and the app, but not a daemon restart. **Settings › General** shows when the running daemon is

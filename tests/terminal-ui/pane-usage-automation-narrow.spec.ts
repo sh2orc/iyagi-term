@@ -39,7 +39,8 @@ async function sixPanes(page: Page): Promise<void> {
 
 /** 모든 pane에서 Claude Code가 돈다(모델이 붙은 배지) — 두 줄 규칙은 에이전트 배지가 있는 머리글에만 적용된다. */
 async function claudeInEveryPane(page: Page): Promise<Array<{ sessionId: string }>> {
-  await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(6);
+  // 터미널 여섯 개가 뜨는 데는 부하가 높으면 5초가 넘는다(부하 20~28에서 3~5개까지만 떴다) — 배치 시험이 그 때문에 붉어지지 않게 기다린다.
+  await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(6, { timeout: 20_000 });
   await page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => {
     Object.values(m.useWorkbenchStore.getState().panes).forEach((pane, i) => {
       window.__mockDaemon.client.reportAgent(pane.workloadId, {
@@ -185,5 +186,73 @@ test("소유자의 배치(1280×800, 2×3)에서는 자동 입력 배지 옆의 
     await expect(header.locator(".pane-usage"), `${index}번 CPU·RAM 칸`).toBeVisible();
     await expect(header.locator(".pane-usage"), `${index}번 CPU·RAM 칸`).toContainText("CPU");
     await expectIntact(header, `${index}번`);
+  }
+});
+
+/** 모든 pane의 Claude가 5시간 한도에 막혀 있다 — "⏳ 4시간 12분 · 다른 AI로 이어서" 배지가 붙는다. */
+async function limitInEveryPane(page: Page): Promise<void> {
+  await page.evaluate(`import("/src/store/workbenchStore.ts").then((m) => {
+    const now = Date.now();
+    Object.values(m.useWorkbenchStore.getState().panes).forEach((pane, i) => {
+      window.__mockDaemon.client.reportAgent(pane.workloadId, {
+        agent: "claude", pid: 4242 + i, detected_at_ms: 1, session_status: "idle",
+        session_id: "0123456789abcdef" + i, model: "glm-5.4[1m]", model_source: "transcript",
+        usage_limits: { observed_at_unix_ms: now, five_hour: { used_percent: 100, resets_at_unix_ms: now + 252 * 60_000 } },
+      });
+    });
+  })`);
+  await expect(page.locator(".pane-usage-limit")).toHaveCount(6);
+}
+
+// 한도 배지는 CPU·RAM과 나란히 서려면 머리글이 570px쯤 필요하다. 그보다 좁으면 ⋯·×가 머리글 밖으로 밀려 잘렸다
+// (1280px 창의 2×3에서 55px). 680px 이하에서는 CPU·RAM 칸을 비운다(paneAgentBadge.css).
+for (const size of [OWNER, { width: 1440, height: 800 }, { width: 1728, height: 800 }]) {
+  test(`사용량 한도 배지가 붙은 여섯 분할 창(${size.width}px)에서 ⋯·×가 머리글 안에 남고 배지는 잘리지 않는다`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await prepare(page);
+    await sixPanes(page);
+    await claudeInEveryPane(page);
+    await limitInEveryPane(page);
+
+    for (const [index, header] of (await page.locator(".terminal-pane .pane-header").all()).entries()) {
+      expect(await contentWidth(header), `${index}번 머리글 내용 폭`).toBeLessThanOrEqual(680);
+      await expectIntact(header, `${index}번`);
+      const badge = header.locator(".pane-usage-limit");
+      await expect(badge, `${index}번 한도 배지`).toContainText("다른 AI로 이어서");
+      expect(await badge.evaluate((el) => el.scrollWidth - el.clientWidth), `${index}번 한도 배지 잘림`).toBeLessThanOrEqual(1);
+      expect(await usageState(header), `${index}번 CPU·RAM 칸`).toBe("hidden");
+    }
+  });
+}
+
+test("머리글이 350px보다 좁으면 사용량 한도 배지가 말줄임으로 줄어 ⋯·×를 밀어내지 않는다", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await prepare(page);
+  await sixPanes(page);
+  await claudeInEveryPane(page);
+  await limitInEveryPane(page);
+
+  for (const [index, header] of (await page.locator(".terminal-pane .pane-header").all()).entries()) {
+    expect(await contentWidth(header), `${index}번 머리글 내용 폭`).toBeLessThan(340);
+    await expectIntact(header, `${index}번`);
+    // 남은 시간이 보일 만큼은 남는다.
+    expect((await header.locator(".pane-usage-limit").boundingBox())!.width, `${index}번 한도 배지 폭`).toBeGreaterThanOrEqual(100);
+  }
+});
+
+test("넓은 분할 창에서는 사용량 한도 배지 옆의 CPU·RAM 칸이 그대로 보인다", async ({ page }) => {
+  await page.setViewportSize({ width: 2200, height: 800 });
+  await prepare(page);
+  await sixPanes(page);
+  await claudeInEveryPane(page);
+  await limitInEveryPane(page);
+
+  for (const [index, header] of (await page.locator(".terminal-pane .pane-header").all()).entries()) {
+    expect(await contentWidth(header), `${index}번 머리글 내용 폭`).toBeGreaterThan(680);
+    await expect(header.locator(".pane-usage"), `${index}번 CPU·RAM 칸`).toContainText("CPU");
+    expect(await usageState(header), `${index}번 CPU·RAM 칸`).toBe("whole");
+    await expectIntact(header, `${index}번`);
+    const badge = header.locator(".pane-usage-limit");
+    expect(await badge.evaluate((el) => el.scrollWidth - el.clientWidth), `${index}번 한도 배지 잘림`).toBeLessThanOrEqual(1);
   }
 });

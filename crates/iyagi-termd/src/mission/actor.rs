@@ -44,7 +44,34 @@ struct LiveRun {
     token: u64,
     starting: Option<std::thread::JoinHandle<Result<(), StartFailure>>>,
     activity: RunActivity,
+    /// Passes in a row whose event lost the revision race.
+    conflicts: u32,
+    /// Passes that asked the adapter to stop and got no confirmation.
+    unclosed: u32,
 }
+
+impl LiveRun {
+    fn stop_unconfirmed(&mut self, run_id: &Id) {
+        self.unclosed += 1;
+        if self.unclosed == UNCLOSED_WARN_PASSES {
+            tracing::warn!(
+                %run_id,
+                mission_id = %self.mission_id,
+                passes = self.unclosed,
+                "the run's process stop is still unconfirmed; the run stays live until it is"
+            );
+        }
+    }
+}
+
+/// A lost revision race is retried on the next pass without a word, which is
+/// right for one race. This many in a row is a commit that cannot win (a
+/// finished Run stayed `running` for hours that way): say so once.
+const CONFLICT_WARN_PASSES: u32 = 20;
+
+/// A stop is confirmed within seconds. After this many passes (a minute or
+/// more) the Run is still shown as running with nothing in the log: say so once.
+const UNCLOSED_WARN_PASSES: u32 = 600;
 
 /// Coalesced display output for one live run (audit F1): per-token text
 /// deltas accumulate here in memory, and one flush applies them through the
@@ -580,6 +607,7 @@ impl MissionActor {
                         if matches!(live.adapter.close(&id), CancelReceipt::Confirmed { .. }) {
                             live.closed = true;
                         } else {
+                            live.stop_unconfirmed(&id);
                             live.pending = Some(event);
                             break;
                         }
@@ -590,6 +618,7 @@ impl MissionActor {
                         Some(&live.workspace),
                     ) {
                         Ok(outcome) => {
+                            live.conflicts = 0;
                             if matches!(event, AdapterEvent::ApprovalRequested { .. }) {
                                 live.waiting = true;
                                 if let Some(host) = &self.host_admission {
@@ -608,6 +637,12 @@ impl MissionActor {
                             }
                         }
                         Err(error) if error.code == MissionErrorCode::RevisionConflict => {
+                            live.conflicts += 1;
+                            if live.conflicts == CONFLICT_WARN_PASSES {
+                                tracing::warn!(run_id = %id, mission_id = %live.mission_id, terminal,
+                                    passes = live.conflicts,
+                                    "adapter event keeps losing the mission revision race; still retrying");
+                            }
                             live.pending = Some(event);
                             break;
                         }
@@ -663,15 +698,18 @@ impl MissionActor {
                     && live
                         .interrupted
                         .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
-                    && matches!(live.adapter.close(&id), CancelReceipt::Confirmed { .. })
                 {
-                    live.closed = true;
-                    live.pending = Some(AdapterEvent::Failed {
-                        run_id: id.clone(),
-                        fencing_token: live.token,
-                        code: MissionErrorCode::InvalidState,
-                        message: "run was cancelled".into(),
-                    });
+                    if matches!(live.adapter.close(&id), CancelReceipt::Confirmed { .. }) {
+                        live.closed = true;
+                        live.pending = Some(AdapterEvent::Failed {
+                            run_id: id.clone(),
+                            fencing_token: live.token,
+                            code: MissionErrorCode::InvalidState,
+                            message: "run was cancelled".into(),
+                        });
+                    } else {
+                        live.stop_unconfirmed(&id);
+                    }
                 }
                 // A run that went quiet flushes its last partial window on a
                 // later tick; an active stream flushes at most once per
@@ -983,6 +1021,8 @@ impl MissionActor {
                     token,
                     starting,
                     activity: RunActivity::default(),
+                    conflicts: 0,
+                    unclosed: 0,
                 },
             );
         }

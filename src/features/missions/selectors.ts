@@ -13,7 +13,7 @@ import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
-import { waitingForQuota } from "./executionKind";
+import { isInternalIntegration, waitingForQuota } from "./executionKind";
 import { automaticWaitKey } from "./orchestrationLanes";
 import type { Verification } from "../../generated/Verification";
 import type { MissionStoreState } from "./store";
@@ -69,16 +69,15 @@ function countByMission<T extends { mission_id: string }>(matches: (item: T) => 
 }
 
 const liveRuns = countByMission<Run>(run => LIVE_RUN_STATES.includes(run.state));
-const openDecisions = countByMission<Decision>(decision => decision.state === "open");
 
 /** `실행 N` — live Run 수(05 §5). */
-export function selectLiveRunCount(state: MissionStoreState, missionId: string): number {
+export function selectLiveRunCount(state: Pick<MissionStoreState, "runs">, missionId: string): number {
   return liveRuns(state.runs, missionId);
 }
 
-/** `결정 N` — open Decision 수(05 §5). */
-export function selectOpenDecisionCount(state: MissionStoreState, missionId: string): number {
-  return openDecisions(state.decisions, missionId);
+/** 탭 배지도 배너에서 실제로 열 수 있는 요청만 센다. */
+export function selectOpenDecisionCount(state: RequestState, missionId: string): number {
+  return selectOpenDecisions(state, missionId).length;
 }
 
 const succeededTasks = countByMission<Task>(task => task.state === "succeeded");
@@ -319,13 +318,84 @@ export function matchesTaskInput(task: Task, decision: Decision): boolean {
     (task.state === "awaiting_input" && (!task.active_run_id || !decision.requesting_run_id)));
 }
 
-/** 실행별 승인은 재배정 후 다른 실행의 조작으로 연결하지 않는다. */
+export function matchesRequestPlan(mission: Mission, request: Decision) {
+  return request.plan_revision === mission.plan_revision &&
+    (request.candidate_id === null || request.candidate_id === mission.candidate_id);
+}
+
+export function agentRequest(request: Decision): request is Decision & {
+  kind: "product" | "approval";
+  requesting_run_id: string;
+  affected_task_ids: [string];
+} {
+  return (request.kind === "product" || request.kind === "approval") &&
+    !!request.requesting_run_id && request.affected_task_ids.length === 1;
+}
+
+/** 실행이 지정된 질문과 승인은 다른 실행의 조작으로 연결하지 않는다. */
 export function isCurrentRequest(decision: Decision, lookup: (id: string) => Task | undefined): boolean {
-  if (decision.kind !== "approval" || !decision.affected_task_ids.length) return true;
+  if (!agentRequest(decision) && (decision.kind !== "approval" || !decision.affected_task_ids.length)) return true;
   return decision.affected_task_ids.some(id => {
     const task = lookup(id);
     return task && matchesTaskInput(task, decision);
   });
+}
+
+function canHaveFailure(task: Task) {
+  return task.state === "failed" || (task.state === "cancelled" && isInternalIntegration(task));
+}
+
+// Task, run and decision updates can arrive separately after a retry.
+export function currentFailedRun(task: Task, primary: Run | null): Run | null {
+  const run = displayRun(task, primary);
+  if (!run || run.attempt !== task.attempt_count || !canHaveFailure(task)) return null;
+  return run.state === "failed" || (run.state === "cancelled" && isInternalIntegration(task)) ? run : null;
+}
+
+/** Keep one recovery per failed task without folding unrelated questions or approvals into it. */
+export function currentRequestsForMission(
+  requests: readonly Decision[], mission: Mission, lookup: (id: string) => Task | undefined,
+  primary: (task: Task) => Run | null,
+): readonly Decision[] {
+  const recoveries = new Map<string, Decision>();
+  const bound = new Set<string>();
+  for (const item of requests) {
+    if (item.state !== "open" || item.mission_id !== mission.id || !isTaskFailureDecision(item) ||
+        item.affected_task_ids.length !== 1 || item.plan_revision !== mission.plan_revision ||
+        item.candidate_id !== mission.candidate_id) continue;
+    const task = lookup(item.affected_task_ids[0]);
+    if (!task || task.mission_id !== mission.id || !canHaveFailure(task)) continue;
+    // Once a run is specified, wait for its matching record instead of reviving a generic prompt.
+    if (item.requesting_run_id) {
+      if (!bound.has(task.id)) recoveries.delete(task.id);
+      bound.add(task.id);
+      if (currentFailedRun(task, primary(task))?.id !== item.requesting_run_id) continue;
+    } else if (bound.has(task.id)) continue;
+    const previous = recoveries.get(task.id);
+    if (!previous || requestOrder(item, previous) < 0) recoveries.set(task.id, item);
+  }
+  return requests.filter(item => {
+    if (item.state !== "open" || item.mission_id !== mission.id) return false;
+    if (isTaskFailureDecision(item)) return recoveries.get(item.affected_task_ids[0]) === item;
+    if (!agentRequest(item)) return isCurrentRequest(item, lookup);
+    const task = lookup(item.affected_task_ids[0]);
+    if (!task || !matchesRequestPlan(mission, item) || !matchesTaskInput(task, item)) return false;
+    const run = primary(task);
+    // An active assignment can precede its run record. After exit only the
+    // completed attempt can identify which question will resume the task.
+    if (!run || run.id !== item.requesting_run_id) return task.active_run_id === item.requesting_run_id;
+    return acceptsRunInput(task, run);
+  });
+}
+
+/** The queue, phase panel and recipient should all offer the same next decision. */
+export function firstBlockingDecision(missionId: string, decisions: readonly Decision[], lookup: (id: string) => Task | undefined) {
+  let first: Decision | undefined;
+  for (const item of decisions) {
+    if (item.mission_id !== missionId || item.state !== "open" || !item.blocking || !isCurrentRequest(item, lookup)) continue;
+    if (!first || decisionOrder(item, first) < 0) first = item;
+  }
+  return first;
 }
 
 function taskDecisionPriority(task: Task, item: Decision) {
@@ -365,34 +435,44 @@ export function taskInputs(task: Task, decisions: readonly Decision[], runId?: s
     matchesTaskInput(task, d)).sort(requestOrder);
 }
 
+function acceptsRunInput(task: Task, run: Run): boolean {
+  if (run.mission_id !== task.mission_id || run.task_id !== task.id || run.attempt !== task.attempt_count) return false;
+  if (task.active_run_id) return run.id === task.active_run_id && (run.state === "awaiting_input" || run.state === "running");
+  return task.state === "awaiting_input" && run.state === "succeeded";
+}
+
 /** 실행이 끝나면 그 시도에서 반환된 질문만 남고, 승인은 실행 중에만 유효하다. */
 export function runInputs(task: Task, run: Run | null | undefined, decisions: readonly Decision[]): Decision[] {
-  if (!run || run.mission_id !== task.mission_id || run.task_id !== task.id) return [];
-  const live = run.id === task.active_run_id && (run.state === "awaiting_input" || run.state === "running");
-  if (!live && (task.active_run_id || task.state !== "awaiting_input" ||
-    run.state !== "succeeded" || run.attempt !== task.attempt_count)) return [];
-  const inputs = taskInputs(task, decisions, run.id);
-  return live ? inputs : inputs.filter(input => input.kind === "product");
+  if (!run || !acceptsRunInput(task, run)) return [];
+  return taskInputs(task, decisions, run.id);
 }
 
 // 배너와 작업 목록, 상세 패널이 같은 결정을 읽을 때 실행 로그마다 정렬하지 않는다.
-const openBySnapshot = new WeakMap<MissionStoreState["decisions"], Map<string, readonly Decision[]>>();
+type RequestState = Pick<MissionStoreState, "missions" | "decisions" | "tasks" | "runs">;
+const openBySnapshot = new WeakMap<MissionStoreState["decisions"], Map<string, Decision[]>>();
+const noRequests: readonly Decision[] = [];
 
 /** 열린 결정 중 현재 배정에서 처리할 수 있는 요청을 생성 순으로 반환한다. */
-export function selectOpenDecisions(state: MissionStoreState, missionId: string): readonly Decision[] {
+export function selectOpenDecisions(state: RequestState, missionId: string): readonly Decision[] {
   let byMission = openBySnapshot.get(state.decisions);
   if (!byMission) {
     byMission = new Map();
+    for (const item of Object.values(state.decisions)) {
+      if (item.state !== "open") continue;
+      const list = byMission.get(item.mission_id);
+      if (list) list.push(item);
+      else byMission.set(item.mission_id, [item]);
+    }
+    for (const list of byMission.values()) list.sort(decisionOrder);
     openBySnapshot.set(state.decisions, byMission);
   }
-  let requests = byMission.get(missionId);
-  if (!requests) {
-    requests = Object.values(state.decisions)
-      .filter(d => d.mission_id === missionId && d.state === "open").sort(decisionOrder);
-    byMission.set(missionId, requests);
-  }
-  // 배정만 변경될 수도 있으므로 실행과 연결된 승인은 현재 작업을 기준으로 다시 확인한다.
-  return requests.filter(d => isCurrentRequest(d, id => state.tasks[id]));
+  const requests = byMission.get(missionId);
+  if (!requests) return noRequests;
+  if (!requests.some(d => d.kind === "approval" || agentRequest(d) || isTaskFailureDecision(d))) return requests;
+  const mission = state.missions[missionId];
+  return mission
+    ? currentRequestsForMission(requests, mission, id => state.tasks[id], task => selectPrimaryRun(state, task))
+    : requests.filter(d => isCurrentRequest(d, id => state.tasks[id]));
 }
 
 /** mission 전체 Decision 목록(생성 순) — obsolete 안내의 링크 대상 포함. */

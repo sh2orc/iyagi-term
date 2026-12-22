@@ -1,6 +1,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium, expect, type Page, test } from "@playwright/test";
-import { harnessMissions, prepare } from "./helpers";
+import { harnessMissions, keepCreateExtrasOpen, prepare } from "./helpers";
+
+test.beforeEach(({ page }) => keepCreateExtrasOpen(page));
 
 test("빈 화면에서 팀 조회 실패 후 Tab과 Enter로 첫 미션 작성 화면을 연다", async ({ page }) => {
   await prepare(page);

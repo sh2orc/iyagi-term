@@ -35,14 +35,15 @@ export function usePickedProvider(): [string | null, (key: string) => void] {
 }
 
 /** Pick one provider; quick setup then shows only that provider's card. */
-export function ProviderTabs({ routes, keys, shown, onPick }: {
+export function ProviderTabs({ routes, keys, shown, onPick, disabled }: {
+  disabled?: boolean;
   routes: readonly SetupRoute[]; keys: StoredKeys; shown: string | undefined; onPick: (key: string) => void;
 }): JSX.Element | null {
   const { t } = useI18n();
   if (routes.length < 2) return null;
   // One Tab stop for the whole row: arrows, Home and End move between providers.
   const move = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (disabled || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const last = routes.length - 1, at = routes.findIndex(route => route.key === shown);
     const to = event.key === "ArrowRight" ? (at === last ? 0 : at + 1) : event.key === "ArrowLeft" ? (at <= 0 ? last : at - 1)
       : event.key === "Home" ? 0 : event.key === "End" ? last : -1;
@@ -54,7 +55,7 @@ export function ProviderTabs({ routes, keys, shown, onPick }: {
   return <div className="mission-provider-tabs" role="tablist" aria-label={t("missions.settings.runtime")} onKeyDown={move}>
     {routes.map(route => {
       const ready = routeReady(route, keys);
-      return <button type="button" role="tab" key={route.key} data-provider-tab={route.key}
+      return <button type="button" role="tab" key={route.key} data-provider-tab={route.key} disabled={disabled}
         aria-selected={route.key === shown} tabIndex={route.key === shown ? 0 : -1}
         data-ready={ready || undefined}
         title={ready ? t(route.keyStore ? `missions.quickSetup.${route.keyStore}Key.found` : "missions.quickSetup.login.found") : undefined}

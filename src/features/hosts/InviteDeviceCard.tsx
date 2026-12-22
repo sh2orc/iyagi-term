@@ -5,6 +5,7 @@ import { createVisibleTicker } from "../visibleTicker";
 import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import { hostErrorText } from "./hostErrors";
 import { invitationText } from "./invitation";
+import { InputHistory } from "./InputHistory";
 
 const QRCode = memo(lazy(async () => ({ default: (await import("qrcode.react")).QRCodeCanvas })));
 const tick = createVisibleTicker(1000);
@@ -362,6 +363,7 @@ export function InviteDeviceCard({ client, onLocalId }: {
               ))}
             </div>
           )}
+          {client.remoteInputSources && <InputHistory client={client} devices={devices} />}
         </>
       )}
     </section>

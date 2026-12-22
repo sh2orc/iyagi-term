@@ -4,11 +4,419 @@ import { t } from "../../i18n";
 import { loadedProjectId } from "../../store/workspaceStorage";
 import type { DaemonClient } from "../daemon/client";
 import { setMissionClient } from "./clientAccess";
-import { MissionMap } from "./MissionMap";
+import { MissionMap, roomIndex } from "./MissionMap";
 import FleetSpaces from "./FleetSpaces";
 import { click, dispatch, fakeMission, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
+
+it("조치 목록은 확인된 응답 대기와 결정 요청을 중복 집계하지 않고 화면 밖 실패 방으로 이동한다", async () => {
+  const waiting = fakeMission();
+  const decision = fakeMission({ open_decision_count: 3 });
+  const failures = Array.from({ length: 7 }, () => fakeMission({ state: "failed", phase: "done", repository_path: "/late" }));
+  const missions = [waiting, decision, ...Array.from({ length: 22 }, () => fakeMission()), ...failures];
+  const groups = new Map<string, string>();
+  const missionProgress = vi.fn(async ({ mission_ids }: { mission_ids: string[] }) => ({
+    items: mission_ids.map(mission_id => ({
+      mission_id, revision: "5", running: 1, current_task: null, total: 5, done: 1,
+      awaiting_input: [waiting.id, decision.id].includes(mission_id) ? 2 : 0, automatic_wait: 0, running_binding_ids: [],
+    })),
+  }));
+  const open = vi.fn();
+  const views = [
+    { id: "a", name: "A", rooms: [waiting.id, decision.id], zoom: 100, side: 1 },
+    { id: "b", name: "B", rooms: [waiting.id, failures[6].id], zoom: 100, side: 1 },
+  ];
+  setMissionClient({ missionProgress } as unknown as DaemonClient);
+  vi.useFakeTimers();
+  const ui = renderUi(<FleetSpaces missions={missions} groupNames={groups} zones={roomIndex(missions, groups)}
+    viewScope={{ candidates: missions, count: missions.length, choose: vi.fn(),
+      store: { views, snapshot: JSON.stringify(views), write: vi.fn(), membershipCurrent: () => true,
+        pinned: new Set<string>(), setPinned: vi.fn(), reorderPins: vi.fn() } }}
+    chooseZone={vi.fn()} cliByBinding={null} onOpen={open} />);
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(ui.container.querySelector('[data-zone="repo:/repo"] strong')?.textContent).toBe("! 2");
+    expect(ui.container.querySelector('[data-view-id="a"] strong')?.textContent).toBe("! 2");
+    expect(ui.container.querySelector('[data-view-id="b"] strong')?.textContent).toBe("! 2");
+    click(ui.container.querySelector(".fleet-saved-attention"));
+    expect(ui.container.querySelectorAll("[data-attention-id]")).toHaveLength(3);
+    click(ui.container.querySelector('[data-reason="waiting"]'));
+    expect(ui.container.querySelectorAll("[data-attention-id]")).toHaveLength(1);
+    expect(ui.container.querySelector("[data-attention-id]")?.getAttribute("data-attention-id")).toBe(waiting.id);
+    click(ui.container.querySelector("[data-review-id]"));
+    expect(ui.container.querySelector(`[data-room-review-id="${waiting.id}"]`)?.getAttribute("aria-pressed")).toBe("true");
+    expect(ui.container.querySelector('[data-view-id="a"] strong')?.textContent).toBe("! 2");
+    expect(ui.container.querySelector('[data-view-id="b"] strong')?.textContent).toBe("! 2");
+    for (const selector of ['[data-view-id="a"]', '[data-view-id="b"]', '[data-zone="repo:/repo"]']) {
+      expect(ui.container.querySelector(selector + " .fleet-unreviewed-count")?.textContent)
+        .toBe(t("missions.space.unreviewedCount", { count: 1 }));
+    }
+    expect(ui.container.querySelector(".fleet-saved-attention")?.textContent)
+      .toContain(t("missions.space.unreviewedCount", { count: 2 }));
+    expect(ui.container.querySelector('.fleet-attention-search option[value="b"]')?.textContent)
+      .toContain(t("missions.space.unreviewedCount", { count: 1 }));
+    const toggle = ui.container.querySelector<HTMLButtonElement>(".fleet-attention-toggle")!;
+    click(toggle);
+    click(ui.container.querySelector('[data-reason="waiting"]'));
+    expect(ui.container.querySelector("[data-review-id]")?.getAttribute("aria-pressed")).toBe("true");
+    expect(ui.container.querySelectorAll("[data-attention-id]")).toHaveLength(1);
+    expect(ui.container.querySelector("[data-attention-id]")?.getAttribute("data-attention-id")).toBe(waiting.id);
+    pressKey(ui.container.querySelector("[data-attention-id]")!, "Escape");
+    expect(document.activeElement).toBe(toggle);
+    click(toggle);
+    click(ui.container.querySelector('[data-reason="failed"]'));
+    expect(ui.container.querySelectorAll("[data-attention-id]")).toHaveLength(6);
+    click(ui.container.querySelector(".fleet-attention-list .fleet-zone-pager button:last-child"));
+    expect(ui.container.querySelectorAll("[data-space-id]")).toHaveLength(24);
+    expect(missionProgress).toHaveBeenCalledTimes(1);
+    click(ui.container.querySelector("[data-attention-id]"));
+    expect(document.activeElement?.getAttribute("data-space-id")).toBe(failures[6].id);
+    expect(ui.container.querySelector(".fleet-attention-list")).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); vi.useRealTimers(); setMissionClient(null); }
+});
+
+it("관심 보기 생성 버튼을 누르는 동안 결과 수가 같아도 방이 교체되면 새 선택을 확인한다", () => {
+  const write = vi.fn();
+  const spaces = (id: string) => {
+    const missions = [fakeMission({ id, open_decision_count: 1 })];
+    return <FleetSpaces missions={missions} groupNames={new Map()} cliByBinding={null} onOpen={vi.fn()}
+      viewScope={{ candidates: missions, count: 1, choose: vi.fn(),
+        store: { views: [], snapshot: "[]", write, membershipCurrent: () => true,
+          pinned: new Set<string>(), setPinned: vi.fn(), reorderPins: vi.fn() } }} />;
+  };
+  const ui = renderUi(spaces("before"));
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  try {
+    click(find(".fleet-attention-toggle"));
+    const create = find(".fleet-view-from-attention");
+    dispatch(create, new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    ui.rerender(spaces("after"));
+    dispatch(create, new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(find(".fleet-view-editor")).toBeNull();
+    expect(find(".fleet-step-status").textContent).toBe(t("missions.views.attentionChanged"));
+    click(create);
+    expect(find('.fleet-view-choices label[title$=" · after"] input:checked')).toBeTruthy();
+    ui.rerender(spaces("new"));
+    expect(find(".fleet-view-choices details input:checked")).toBeTruthy();
+    expect(find('.fleet-view-choices label[title$=" · new"]')).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("다음 미확인 구역은 검색 범위에서 확인한 그룹을 건너뛰고 대상 페이지와 초점을 맞춘다", () => {
+  const groups = new Map([["home", "Team 0"]]);
+  const items = [fakeMission({ id: "home", open_decision_count: 1 }),
+    ...Array.from({ length: 7 }, (_, i) => fakeMission({ id: "r" + i, repository_path: "/Team " + (i + 1),
+      open_decision_count: i === 6 ? 1 : 0 }))];
+  const choose = vi.fn();
+  const open = vi.fn();
+  const spaces = (rows: typeof items, zone?: string) => {
+    const zones = roomIndex(rows, groups);
+    return <FleetSpaces missions={zone ? zones.get(zone)!.items : rows} zones={zones} zone={zone}
+      chooseZone={choose} groupNames={groups} cliByBinding={null} onOpen={open} />;
+  };
+  const ui = renderUi(spaces(items));
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  try {
+    expect(find(".fleet-next-zone")).toBeNull();
+    click(find(".fleet-attention-toggle"));
+    click(find('[data-review-id="home"]'));
+    expect(find('[data-zone="group:Team 0"] strong').textContent).toBe("! 1");
+    expect(find('[data-zone="group:Team 0"] .fleet-unreviewed-count').textContent)
+      .toBe(t("missions.space.unreviewedCount", { count: 0 }));
+    const input = ui.container.querySelector<HTMLInputElement>(".fleet-zones input")!;
+    setValue(input, "team 0");
+    expect(find(".fleet-next-zone")).toBeNull();
+    setValue(input, "team");
+    expect(find(".fleet-next-zone bdi").textContent).toBe("Team 7");
+    click(find(".fleet-next-zone"));
+    expect(choose).toHaveBeenCalledWith("repo:/Team 7");
+    ui.rerender(spaces(items, "repo:/Team 7"));
+    expect(input.value).toBe("team");
+    expect(find(".fleet-zones .fleet-zone-pager span").textContent).toBe("2 / 2");
+    expect(document.activeElement).toBe(find('[data-zone="repo:/Team 7"]'));
+    expect(find(".fleet-next-zone")).toBeNull();
+    const updated = items.map(m => m.id === "home" ? { ...m, open_decision_count: 2 } : m);
+    ui.rerender(spaces(updated, "repo:/Team 7"));
+    expect(find(".fleet-next-zone bdi").textContent).toBe("Team 0");
+    const next = find(".fleet-next-zone");
+    dispatch(next, new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    ui.rerender(spaces(items.map(m => ({ ...m, open_decision_count: ["r2", "r6"].includes(m.id) ? 1 : 0 })), "repo:/Team 7"));
+    dispatch(next, new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(find(".fleet-zones [role=status]").textContent).toBe(t("missions.space.zoneChanged"));
+    click(next);
+    expect(choose).toHaveBeenLastCalledWith("repo:/Team 3");
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("조치 목록 복귀는 최신 결과에서 이전 방을 찾고 해결된 방은 다시 표시하지 않는다", () => {
+  const failures = Array.from({ length: 8 }, (_, i) => fakeMission({
+    id: "failure-" + i, title: "Check " + i, state: "failed", phase: "done",
+  }));
+  const spaces = (missions: typeof failures) => <FleetSpaces missions={missions} groupNames={new Map()}
+    cliByBinding={null} onOpen={vi.fn()} />;
+  const ui = renderUi(spaces(failures));
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  try {
+    const floor = find(".fleet-spaces");
+    floor.getBoundingClientRect = () => ({ top: 100, bottom: 400 } as DOMRect);
+    find('[data-space-id="failure-0"]').getBoundingClientRect = () =>
+      ({ top: 180 - floor.scrollTop, bottom: 320 - floor.scrollTop } as DOMRect);
+    floor.scrollTop = 110;
+    click(find(".fleet-attention-toggle"));
+    click(find('[data-reason="failed"]'));
+    setValue(ui.container.querySelector<HTMLInputElement>(".fleet-attention-search input")!, "check");
+    click(find(".fleet-attention-list .fleet-zone-pager button:last-child"));
+    click(find('[data-attention-id="failure-7"]'));
+    floor.scrollTop = 0;
+    // A refresh moved the same room onto the first page.
+    ui.rerender(spaces([failures[7], ...failures.slice(0, 7)]));
+    click(find(".fleet-attention-return button"));
+    expect(find(".fleet-attention-list .fleet-zone-pager span").textContent).toBe("1 / 2");
+    expect(find('[data-reason="failed"]').getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement?.getAttribute("data-attention-id")).toBe("failure-7");
+    expect(floor.scrollTop).toBe(110);
+    expect(find(".fleet-attention-return")).toBeNull();
+    click(find('[data-attention-id="failure-7"]'));
+    ui.rerender(spaces(failures.slice(0, 7)));
+    click(find(".fleet-attention-return button"));
+    expect(find('[data-attention-id="failure-7"]')).toBeNull();
+    expect(document.activeElement?.getAttribute("data-attention-id")).toBe("failure-0");
+    click(find('[data-attention-id="failure-0"]'));
+    ui.rerender(spaces([]));
+    click(find(".fleet-attention-return button"));
+    expect(find(".fleet-attention-list [role=status]")).toBeTruthy();
+    expect(document.activeElement).toBe(find(".fleet-attention-search input"));
+  } finally { ui.unmount(); }
+});
+
+it("조치 목록의 검색과 사유를 유지해 페이지를 넘나들고 갱신 중 바뀐 목적지는 다시 확인한다", () => {
+  const failures = Array.from({ length: 8 }, (_, i) => fakeMission({
+    id: "job-" + i, title: "Check " + i, state: "failed", phase: "done",
+  }));
+  const decision = fakeMission({ title: "Check decision", open_decision_count: 1 });
+  const other = fakeMission({ title: "Deploy", state: "failed", phase: "done" });
+  const open = vi.fn();
+  const spaces = (rows: typeof failures) => <FleetSpaces missions={[decision, ...rows, other]} groupNames={new Map()}
+    cliByBinding={null} onOpen={open} />;
+  const ui = renderUi(spaces(failures));
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  const focused = () => document.activeElement?.getAttribute("data-space-id");
+  const status = () => find(".fleet-attention-steps [role=status]").textContent;
+  try {
+    click(find(".fleet-attention-toggle"));
+    setValue(ui.container.querySelector<HTMLInputElement>(".fleet-attention-search input")!, "CHECK");
+    click(find('[data-reason="failed"]'));
+    click(find('[data-attention-id="job-5"]'));
+    expect(status()).toBe("6 / 8");
+    expect(find(".fleet-locate-attention")).toBeNull();
+    pressKey(document.activeElement!, "]", { isComposing: true });
+    pressKey(document.activeElement!, "]", { ctrlKey: true });
+    dispatch(document.activeElement!, new KeyboardEvent("keydown", { bubbles: true, key: "]", repeat: true }));
+    expect(focused()).toBe("job-5");
+    pressKey(document.activeElement!, "]");
+    expect(focused()).toBe("job-6");
+    click(find(".fleet-attention-return button"));
+    expect(find(".fleet-attention-list .fleet-zone-pager span").textContent).toBe("2 / 2");
+    expect(document.activeElement?.getAttribute("data-attention-id")).toBe("job-6");
+    click(find('[data-attention-id="job-7"]'));
+    click(find('[data-attention-step="1"]'));
+    expect(focused()).toBe("job-0");
+    pressKey(document.activeElement!, "[");
+    expect(focused()).toBe("job-7");
+    const previous = find('[data-attention-step="-1"]');
+    dispatch(previous, new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    ui.rerender(spaces([...failures.slice(0, 6), failures[7]]));
+    dispatch(previous, new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(focused()).toBe("job-7");
+    expect(find(".fleet-step-status").textContent).toBe(t("missions.space.attentionChanged"));
+    click(previous);
+    expect(focused()).toBe("job-5");
+    // Several rooms, including the one just visited, leave the list in one refresh.
+    ui.rerender(spaces([failures[1], failures[7]]));
+    click(find('[data-attention-step="1"]'));
+    expect(focused()).toBe("job-7");
+    ui.rerender(spaces([failures[7]]));
+    expect(find('[data-attention-step="1"]').hasAttribute("disabled")).toBe(true);
+    ui.rerender(spaces([]));
+    expect(find(".fleet-step-status").textContent).toBe(t("missions.space.noMatchesLeft"));
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("미확인만 탐색할 때 표시한 방을 건너뛰고 마지막 표시를 해제할 수 있다", () => {
+  const items = ["first", "middle", "last"].map(id => fakeMission({ id, title: id, open_decision_count: 1 }));
+  const open = vi.fn();
+  const ui = renderUi(<FleetSpaces missions={items} groupNames={new Map()} cliByBinding={null} onOpen={open} />);
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  const mark = (id: string) => find(`[data-review-id="${id}"]`);
+  try {
+    click(find(".fleet-attention-toggle"));
+    click(mark("middle"));
+    expect(find(".fleet-review-count").textContent).toBe(t("missions.space.reviewCount", { count: 1, total: 3 }));
+    click(find(".fleet-unreviewed-only"));
+    expect(ui.container.querySelectorAll("[data-attention-id]")).toHaveLength(2);
+    click(find(".fleet-attention-toggle"));
+    expect(find(".fleet-locate-attention").textContent).toContain(t("missions.space.nextUnreviewed") + " · 2");
+    click(find(".fleet-attention-toggle"));
+    click(find('[data-attention-id="first"]'));
+    click(mark("first"));
+    expect(mark("first").getAttribute("aria-pressed")).toBe("true");
+    click(find(".fleet-attention-toggle"));
+    click(find(".fleet-unreviewed-only"));
+    click(find(".fleet-attention-toggle"));
+    expect(find(".fleet-attention-steps [role=status]").textContent).toBe("1 / 3");
+    click(find(".fleet-attention-toggle"));
+    click(find(".fleet-unreviewed-only"));
+    click(find(".fleet-attention-toggle"));
+    pressKey(mark("first"), "]");
+    expect(document.activeElement?.getAttribute("data-space-id")).toBe("last");
+    click(mark("last"));
+    expect(find(".fleet-attention-steps").textContent).toContain(t("missions.space.allReviewed"));
+    expect(find('[data-attention-step="1"]').hasAttribute("disabled")).toBe(true);
+    click(mark("last"));
+    expect(mark("last").getAttribute("aria-pressed")).toBe("false");
+    click(find(".fleet-attention-return button"));
+    expect(find(".fleet-unreviewed-only").getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(find('[data-attention-id="last"]'));
+    click(mark("last"));
+    expect(document.activeElement).toBe(find(".fleet-unreviewed-only"));
+    expect(find(".fleet-attention-list").textContent).toContain(t("missions.space.allReviewed"));
+    click(find(".fleet-attention-toggle"));
+    expect(find(".fleet-locate-attention")).toBeNull();
+    click(find(".fleet-attention-toggle"));
+    expect(find(".fleet-unreviewed-only").getAttribute("aria-pressed")).toBe("true");
+    click(find(".fleet-unreviewed-only"));
+    expect(ui.container.querySelectorAll('[data-review-id][aria-pressed="true"]')).toHaveLength(3);
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("미확인 방 빠른 이동은 확인한 현재 방 다음부터 찾고 누르는 동안 바뀐 대상은 다시 확인한다", () => {
+  const items = ["a", "b", "c", "d"].map(id => fakeMission({ id, title: id, open_decision_count: 1 }));
+  const open = vi.fn();
+  const spaces = (rows: typeof items) => <FleetSpaces missions={rows} groupNames={new Map()} cliByBinding={null} onOpen={open} />;
+  const ui = renderUi(spaces(items));
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  try {
+    act(() => find('[data-space-id="b"]').focus());
+    click(find(".fleet-attention-toggle"));
+    click(find('[data-review-id="b"]'));
+    click(find(".fleet-unreviewed-only"));
+    click(find(".fleet-attention-toggle"));
+    const next = find(".fleet-locate-attention");
+    expect(next.title).toContain(" · c");
+    dispatch(next, new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    ui.rerender(spaces(items.filter(item => item.id !== "c")));
+    dispatch(next, new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(find(".fleet-step-status").textContent).toContain(t("missions.space.attentionChanged"));
+    expect(document.activeElement?.getAttribute("data-space-id")).toBe("b");
+    click(next);
+    expect(document.activeElement?.getAttribute("data-space-id")).toBe("d");
+    click(next);
+    expect(document.activeElement?.getAttribute("data-space-id")).toBe("a");
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("방에서 바로 확인하고 목록을 열지 않아도 이전·다음 확인 버튼으로 이동한다", () => {
+  const items = Array.from({ length: 27 }, (_, index) => fakeMission({
+    id: "room-" + index, open_decision_count: [0, 2, 26].includes(index) ? 1 : 0,
+  }));
+  const open = vi.fn();
+  const office = vi.fn();
+  const ui = renderUi(<FleetSpaces missions={items} groupNames={new Map()} cliByBinding={null}
+    onOpen={open} onOffice={office} onCreate={vi.fn()} />);
+  const find = (selector: string) => ui.container.querySelector<HTMLButtonElement>(selector)!;
+  const review = (index: number) => find(`[data-room-review-id="room-${index}"]`);
+  try {
+    expect(review(1)).toBeNull();
+    expect(review(26)).toBeNull();
+    click(review(0));
+    expect(review(0).getAttribute("aria-pressed")).toBe("true");
+    expect(find(".fleet-zone-sign").textContent).toContain(t("missions.space.shownUnreviewed", { count: 1 }));
+    expect(find(".fleet-attention-toggle").textContent).toContain(t("missions.space.unreviewedCount", { count: 2 }));
+    expect(find('[data-space-id="room-0"]').getAttribute("data-tone")).toBe("attention");
+    expect(find(".fleet-attention-list")).toBeNull();
+    pressKey(review(0), "]", { isComposing: true });
+    pressKey(review(0), "]", { ctrlKey: true });
+    expect(document.activeElement).toBe(review(0));
+    pressKey(review(0), "[");
+    expect(document.activeElement).toBe(review(26));
+    expect(review(26).tabIndex).toBe(0);
+    expect(review(0).tabIndex).toBe(-1);
+    pressKey(review(26), "]");
+    expect(document.activeElement).toBe(review(0));
+    click(find(".fleet-attention-toggle"));
+    expect(find('[data-review-id="room-0"]').getAttribute("aria-pressed")).toBe("true");
+    click(find(".fleet-unreviewed-only"));
+    click(find(".fleet-attention-toggle"));
+    click(review(2));
+    pressKey(review(2), "[");
+    expect(document.activeElement).toBe(review(26));
+    click(review(26));
+    expect(find(".fleet-locate-attention")).toBeNull();
+    click(review(26));
+    expect(find(".fleet-locate-attention").textContent).toContain(t("missions.space.nextUnreviewed") + " · 1");
+    expect(open).not.toHaveBeenCalled();
+    expect(office).not.toHaveBeenCalled();
+    click([...ui.container.querySelectorAll("button")].find(b => b.textContent === t("missions.space.arrange"))!);
+    expect(find("[data-room-review-id]")).toBeNull();
+  } finally { ui.unmount(); }
+});
+
+it("방 확인 버튼은 누르는 동안 요청이 바뀌면 표시를 막고 재배치와 요청 해소 후 초점을 복원한다", () => {
+  const item = fakeMission({ id: "desk", open_decision_count: 1 });
+  const spaces = (name: string, count: number) => <FleetSpaces missions={[{ ...item, open_decision_count: count }]}
+    groupNames={new Map([[item.id, name]])} cliByBinding={null} onOpen={vi.fn()} onOffice={vi.fn()} />;
+  const ui = renderUi(spaces("QA", 1));
+  const review = () => ui.container.querySelector<HTMLButtonElement>("[data-room-review-id]")!;
+  try {
+    act(() => review().focus());
+    dispatch(review(), new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    ui.rerender(spaces("QA", 2));
+    dispatch(review(), new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(review().getAttribute("aria-pressed")).toBe("false");
+    expect(ui.container.querySelector(".fleet-room-review-notice")?.textContent).toBe(t("missions.space.reviewChanged"));
+    click(review());
+    expect(ui.container.querySelector(".fleet-room-review-notice")).toBeNull();
+    ui.rerender(spaces("Ops", 2));
+    expect(document.activeElement).toBe(review());
+    expect(review().getAttribute("aria-pressed")).toBe("true");
+    ui.rerender(spaces("Ops", 0));
+    expect(review()).toBeNull();
+    expect(document.activeElement?.getAttribute("data-space-id")).toBe(item.id);
+  } finally { ui.unmount(); }
+});
+
+it("활동 시간만 바뀌면 확인 표시를 유지하고 새 요청이 생기면 다시 미확인으로 표시한다", () => {
+  const item = fakeMission({ id: "review", semantic_revision: "5", revision: "5", open_decision_count: 1 });
+  const spaces = (mission: typeof item) => <FleetSpaces missions={[mission]} groupNames={new Map()}
+    cliByBinding={null} onOpen={vi.fn()} />;
+  const ui = renderUi(spaces(item));
+  const find = (selector: string) => ui.container.querySelector<HTMLElement>(selector)!;
+  try {
+    click(find(".fleet-attention-toggle"));
+    click(find("[data-review-id]"));
+    ui.rerender(spaces({ ...item, revision: "6", active_time_ms: "7000" }));
+    expect(find("[data-review-id]").getAttribute("aria-pressed")).toBe("true");
+    click(find(".fleet-unreviewed-only"));
+    expect(find("[data-attention-id]")).toBeNull();
+    const changed = { ...item, semantic_revision: "7", revision: "7" };
+    ui.rerender(spaces(changed));
+    const button = find("[data-review-id]");
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    dispatch(button, new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    ui.rerender(spaces({ ...changed, open_decision_count: 2 }));
+    dispatch(button, new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(find(".fleet-step-status").textContent).toBe(t("missions.space.reviewChanged"));
+    expect(find("[data-review-id]").getAttribute("aria-pressed")).toBe("false");
+  } finally { ui.unmount(); }
+});
 
 it("3D 진행률을 재시도하면 마지막으로 탐색한 방에 초점을 돌려준다", async () => {
   const missions = [fakeMission(), fakeMission()];
@@ -81,7 +489,7 @@ it("3D 공간은 선택한 방이 가려진 만큼만 스크롤하고 초점을 
   try {
     const grid = ui.container.querySelector<HTMLElement>(".fleet-spaces")!;
     const rooms = grid.querySelectorAll<HTMLButtonElement>("[data-space-id]");
-    const rotate = grid.querySelector<HTMLButtonElement>(":scope > button")!;
+    const rotate = ui.container.querySelector<HTMLButtonElement>("[data-room-rotate]")!;
     rotate.focus();
     Object.defineProperties(grid, { clientHeight: { value: 200 }, scrollHeight: { value: 800 } });
     const bounds = (top: number, bottom: number) => () => ({ top, bottom } as DOMRect);
@@ -121,6 +529,101 @@ it("3D 공간에서 큰 방의 상단을 표시하고 같은 방의 그룹 순�
     measure.mockImplementation(() => ({ top: 40, bottom: 320 } as DOMRect));
     ui.rerender(spaces([b, a], b.id));
     expect(grid.scrollTop).toBe(170);
+  } finally { ui.unmount(); }
+});
+
+function renderRoomRanges(rows: ReturnType<typeof fakeMission>[]) {
+  const groups = new Map<string, string>();
+  const open = vi.fn();
+  const spaces = (items: typeof rows, zone?: string) => {
+    const zones = roomIndex(items, groups);
+    return <FleetSpaces missions={zone ? zones.get(zone)!.items : items} groupNames={groups} zones={zones} zone={zone}
+      chooseZone={vi.fn()} cliByBinding={null} onOpen={open} onCreate={vi.fn()} />;
+  };
+  const ui = renderUi(spaces(rows));
+  const room = (id: string) => ui.container.querySelector<HTMLButtonElement>(`[data-space-id="${id}"]`)!;
+  const order = () => [...ui.container.querySelectorAll<HTMLElement>("[data-choice-id]")].map(li => li.dataset.choiceId);
+  const extend = (id: string) => dispatch(room(id), new MouseEvent("click", { bubbles: true, shiftKey: true }));
+  click([...ui.container.querySelectorAll("button")].find(button => button.textContent === t("missions.space.arrange"))!);
+  return { ui, room, order, extend, open, spaces };
+}
+
+it("Shift 클릭은 표시된 구역 순서로 범위를 조정하고 다른 구역과 기존 선택의 순서를 보존한다", () => {
+  const rows = ["a", "x", "b", "c", "d", "y", "e"].map(id =>
+    fakeMission({ id, repository_path: ["x", "y"].includes(id) ? "/other" : "/main" }));
+  const { ui, room, order, extend, open, spaces } = renderRoomRanges(rows);
+  try {
+    click(room("x"));
+    click(room("c"));
+    expect(room("c").dataset.rangeStart).toBe("add");
+    extend("a");
+    expect(order()).toEqual(["x", "a", "b", "c"]);
+    extend("e");
+    expect(order()).toEqual(["x", "c", "d", "e"]);
+    extend("d");
+    expect(order()).toEqual(["x", "c", "d"]);
+    click(room("d"));
+    expect(room("d").dataset.rangeStart).toBe("remove");
+    extend("b");
+    expect(order()).toEqual(["x"]);
+    extend("d");
+    expect(order()).toEqual(["x", "c"]);
+    extend("y");
+    expect(order()).toEqual(["x", "c", "y"]);
+    expect(room("d").dataset.rangeStart).toBeUndefined();
+    ui.rerender(spaces(rows, "repo:/other"));
+    expect(room("y").dataset.rangeStart).toBeUndefined();
+    expect(order()).toEqual(["x", "c", "y"]);
+    ui.rerender(spaces(rows));
+    click(room("a"));
+    ui.rerender(spaces(rows.slice().reverse()));
+    expect(room("a").dataset.rangeStart).toBeUndefined();
+    extend("e");
+    expect(order()).toEqual(["x", "c", "y", "a", "e"]);
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("Shift 방향키는 짧은 마지막 줄까지 선택하고 구역 경계와 입력기 조합을 지킨다", () => {
+  const rows = ["a", "b", "c", "d", "e", "f"].map(id =>
+    fakeMission({ id, repository_path: id === "f" ? "/other" : "/main" }));
+  const { ui, room, order, open } = renderRoomRanges(rows);
+  try {
+    ui.container.querySelector<HTMLElement>(".fleet-rooms")!.style.gridTemplateColumns = "240px 240px 240px";
+    act(() => room("c").focus());
+    pressKey(room("c"), "ArrowDown", { shiftKey: true, isComposing: true });
+    expect(order()).toEqual([]);
+    pressKey(room("c"), "ArrowDown", { shiftKey: true });
+    expect(order()).toEqual(["c", "d", "e"]);
+    expect(document.activeElement).toBe(room("e"));
+    pressKey(room("e"), "ArrowRight", { shiftKey: true });
+    expect(document.activeElement).toBe(room("e"));
+    pressKey(room("e"), "ArrowLeft", { shiftKey: true });
+    expect(order()).toEqual(["c", "d"]);
+    pressKey(room("d"), "Home", { shiftKey: true });
+    expect(order()).toEqual(["a", "b", "c"]);
+    pressKey(room("a"), "ArrowRight");
+    pressKey(room("b"), " ", { shiftKey: true });
+    expect(order()).toEqual(["b", "c"]);
+    click(ui.container.querySelector('[data-choice-id="c"] [data-choice-move="0"]'));
+    expect(room("c").dataset.rangeStart).toBeUndefined();
+    pressKey(room("e"), "Enter", { shiftKey: true });
+    expect(order()).toEqual(["c", "b", "e"]);
+    expect(open).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("Shift+End는 화면에 나온 방까지만 선택하고 더 보기 이후에 같은 시작점부터 연장한다", () => {
+  const rows = Array.from({ length: 27 }, (_, i) => fakeMission({ id: String(i) }));
+  const { ui, room, order } = renderRoomRanges(rows);
+  try {
+    click(room("22"));
+    pressKey(room("22"), "End", { shiftKey: true });
+    expect(order()).toEqual(["22", "23"]);
+    click(ui.container.querySelector(".fleet-spaces > button:last-child"));
+    pressKey(room("24"), "End", { shiftKey: true });
+    expect(order()).toEqual(["22", "23", "24", "25", "26"]);
+    expect(document.activeElement).toBe(room("26"));
   } finally { ui.unmount(); }
 });
 
@@ -352,7 +855,7 @@ it("3D 공간에서 그룹이 바뀌면 같은 방의 초점을 복원하고 회
     act(() => room().focus());
     ui.rerender(spaces("Backend"));
     expect(document.activeElement).toBe(room());
-    const rotate = ui.container.querySelector<HTMLButtonElement>(".fleet-spaces > button")!;
+    const rotate = ui.container.querySelector<HTMLButtonElement>("[data-room-rotate]")!;
     act(() => rotate.focus());
     ui.rerender(spaces("Delivery"));
     expect(document.activeElement).toBe(rotate);
@@ -417,7 +920,7 @@ it("3D 방 이동과 회전은 팀 정보를 재사용하고 새 진행률과 �
     pressKey(room, "ArrowRight");
     expect(document.activeElement).toBe(next);
     expect(next.tabIndex).toBe(0);
-    click(ui.container.querySelector(".fleet-spaces > button"));
+    click(ui.container.querySelector("[data-room-rotate]"));
     expect(floor()).not.toBe(before);
     expect(readTitle).not.toHaveBeenCalled();
     expect(readBinding).not.toHaveBeenCalled();
@@ -463,7 +966,7 @@ it("3D 공간을 회전해도 같은 저장소의 팀과 선택한 작업을 구
     expect(rooms[1].textContent).toContain("Claude Code");
     const floor = () => rooms[0].querySelector("polygon")?.getAttribute("points");
     const before = floor();
-    click(ui.container.querySelector(".fleet-spaces > button"));
+    click(ui.container.querySelector("[data-room-rotate]"));
     expect(floor()).not.toBe(before);
     expect(rooms[1].getAttribute("aria-expanded")).toBe("true");
     click(rooms[0]);

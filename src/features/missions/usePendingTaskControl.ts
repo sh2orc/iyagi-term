@@ -8,9 +8,18 @@ type PendingControl = {
   clientVersion: number;
   reconnects: number;
   taskId: string;
-  action: "retry" | "cancel" | "model";
+  action: "retry" | "cancel" | "model" | "check";
 };
 const usePendingControls = create<PendingControl[]>(() => []);
+
+// Commands can outlive both the picker and the composer that started them.
+// Recheck the shared lock after each asynchronous step before a new send.
+export function modelAssignmentPending(taskId: string) {
+  const clientVersion = getMissionClientVersion();
+  const reconnects = useMissionConnectionStore.getState().reconnects;
+  return usePendingControls.getState().some(entry => entry.action === "model" && entry.taskId === taskId &&
+    entry.clientVersion === clientVersion && entry.reconnects === reconnects);
+}
 
 export function usePendingTaskControl(taskId: string | null) {
   const clientVersion = useSyncExternalStore(subscribeMissionClient, getMissionClientVersion, getMissionClientVersion);

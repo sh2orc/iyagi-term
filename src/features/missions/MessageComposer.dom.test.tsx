@@ -7,8 +7,10 @@ import { LeadConversation } from "./LeadConversation";
 import { MessageComposer } from "./MessageComposer";
 import { newBinding } from "./configuration";
 import { notifyBindingEdited } from "./usePendingBinding";
+import { usePendingTaskControl } from "./usePendingTaskControl";
 import { getMessageJournal, messageScope } from "./messageJournal";
-import { submitMessage } from "./messageSubmission";
+import { readdressDraft, submitMessage } from "./messageSubmission";
+import { useMissionStore } from "./store";
 import { RunDetail } from "./RunDetail";
 import { MISSION_TEXT_MAX_BYTES } from "./artifactUpload";
 import { click, fakeMission, fakeRun, fakeTask, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, seedStore, setValue, uploadMockText } from "./testSupport";
@@ -238,6 +240,128 @@ it("업로드 중 수신 작업을 바꿔도 지시와 응답은 원래 작업�
   expect(s.input(ui).value).toBe("둘째 담당의 초안"); ui.unmount();
 });
 
+it.each(["본문 업로드", "요청 저장"] as const)("%s 중 다른 화면의 배정이 시작되면 전송을 보류한다", async stage => {
+  const s = await setup("task");
+  const send = vi.spyOn(s.client, "missionMessage");
+  const journal = getMessageJournal();
+  let control!: ReturnType<typeof usePendingTaskControl>;
+  function OtherPanel() {
+    control = usePendingTaskControl(s.task.id);
+    return null;
+  }
+  const panel = renderUi(<OtherPanel />);
+  const ui = await s.mount();
+  if (stage === "본문 업로드") {
+    const commit = s.client.artifactCommit.bind(s.client);
+    vi.spyOn(s.client, "artifactCommit").mockImplementationOnce(async params => {
+      const ref = await commit(params);
+      control.beginControl("model");
+      return ref;
+    });
+  } else {
+    const save = journal.save.bind(journal);
+    vi.spyOn(journal, "save").mockImplementationOnce(async params => {
+      await save(params);
+      control.beginControl("model");
+    });
+  }
+  try {
+    setValue(s.input(ui), "이 지시를 보관하세요.");
+    click(s.button(ui));
+    await flushAsync(15);
+    expect(s.input(ui).value).toBe("이 지시를 보관하세요.");
+    expect(s.button(ui).disabled).toBe(true);
+    expect(ui.container.textContent).toContain(t("missions.composer.assignmentInterrupted"));
+    expect(await journal.load(messageScope(s.mission.id, s.task.id))).toBeNull();
+    await act(async () => { await submitMessage(s.mission, s.task); });
+    expect(send).not.toHaveBeenCalled();
+    act(() => control.endControl());
+    expect(s.button(ui).disabled).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    click(s.button(ui));
+    await flushAsync(15);
+    expect(send).toHaveBeenCalledOnce();
+  } finally { act(() => control.endControl()); ui.unmount(); panel.unmount(); s.client.dispose(); }
+});
+
+it.each(["누락", "시도 불일치", "다른 작업", "종료 중", "상태 미확인"])(
+  "실행 정보 %s 중 초안을 작성하고 동기화한 뒤 수신자를 직접 확인한다", async reason => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running", { binding_snapshot: newBinding("codex"), observed_model: "confirmed-model" });
+    const stale = reason === "시도 불일치" ? { ...run, attempt: run.attempt + 1 }
+      : reason === "다른 작업" ? { ...run, task_id: "other" }
+      : { ...run, state: reason === "종료 중" ? "stopping" as const : "unknown" as const };
+    seedStore({ missions: [mission], tasks: [task], runs: reason === "누락" ? [] : [stale] });
+    const { syncMission } = useMissionStore.getState();
+    const sync = vi.fn(async () => { seedStore({ runs: [run] }); });
+    useMissionStore.setState({ syncMission: sync });
+    const send = vi.spyOn(client, "missionMessage");
+    const upload = vi.spyOn(client, "artifactBegin");
+    const ui = renderUi(<MessageComposer mission={mission} task={task} recipient={task.title + " · cached-model"} placeholder="" />);
+    try {
+      await flushAsync();
+      const field = ui.container.querySelector("textarea")!;
+      const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+      const status = ui.container.querySelector(".team-check-run [role=status]")!;
+      expect(field.getAttribute("aria-label")).not.toContain("cached-model");
+      expect(ui.container.querySelector("[data-testid=task-recipient]")?.textContent).toContain(task.title);
+      expect(status.textContent).toBe(t(reason === "종료 중" ? "missions.composer.endedRun" : "missions.composer.checkRun"));
+      expect(field.getAttribute("aria-describedby")).toContain(status.id);
+      setValue(field, "동기화해도 남길 초안");
+      expect(button.disabled).toBe(true);
+      expect(readdressDraft(mission, task)).toBe(false);
+      pressKey(field, "Enter");
+      await act(async () => { await submitMessage(mission, task); });
+      expect(upload).not.toHaveBeenCalled();
+      click(ui.container.querySelector(".team-check-run button"));
+      expect(sync).toHaveBeenCalledWith(mission.id);
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe("동기화해도 남길 초안");
+      expect(button.disabled).toBe(true);
+      expect(ui.container.querySelector(".mission-draft-recipient")?.textContent).toContain("confirmed-model");
+      click(ui.container.querySelector("[data-testid=draft-recipient]"));
+      expect(button.disabled).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+    } finally { ui.unmount(); useMissionStore.setState({ syncMission }); client.dispose(); }
+  });
+
+it.each(["본문 업로드", "요청 저장"])("%s 도중 같은 실행이 중단되면 새 지시와 임시 요청을 남기지 않는다", async stage => {
+  const { client, mission, task: ready } = await setup("task");
+  const task = { ...ready, state: "running" as const };
+  const run = fakeRun(mission.id, task, "running");
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const journal = getMessageJournal();
+  const send = vi.spyOn(client, "missionMessage");
+  const stop = () => seedStore({ runs: [{ ...run, state: "stopping" }] });
+  if (stage === "본문 업로드") {
+    const commit = client.artifactCommit.bind(client);
+    vi.spyOn(client, "artifactCommit").mockImplementationOnce(async params => {
+      const ref = await commit(params);
+      stop();
+      return ref;
+    });
+  } else {
+    const save = journal.save.bind(journal);
+    vi.spyOn(journal, "save").mockImplementationOnce(async params => { await save(params); stop(); });
+  }
+  const ui = renderUi(<MessageComposer mission={mission} task={task} recipient={task.title} placeholder="" />);
+  try {
+    await flushAsync();
+    const field = ui.container.querySelector("textarea")!;
+    setValue(field, "종료 전 초안");
+    click(ui.container.querySelector("[data-testid=task-composer-send]"));
+    await flushAsync(15);
+    expect(send).not.toHaveBeenCalled();
+    expect(await journal.load(messageScope(mission.id, task.id))).toBeNull();
+    expect(ui.container.querySelector(".team-check-run")?.textContent).toContain(t("missions.composer.endedRun"));
+    expect(field.value).toBe("종료 전 초안");
+    expect(field.readOnly).toBe(false);
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it.each(["본문 업로드", "요청 저장"] as const)("%s 중 모델이 바뀌면 일반 지시도 전송을 멈추고 초안과 수신자 선택을 유지한다", async stage => {
   const s = await setup("task");
   const binding = { ...newBinding("codex"), model_id: "new-codex" };
@@ -313,6 +437,17 @@ it.each(["program", "auth_route", "credential_ref", "endpoint_ref"] as const)(
       expect(s.input(ui).value).toBe("메뉴 흐름을 확인하세요.");
       expect(ui.container.textContent).toContain(t("missions.composer.modelChanged"));
       expect(ui.container.innerHTML).not.toContain(edited[field]);
+      expect(s.button(ui).disabled).toBe(true);
+      expect(ui.container.querySelector(".mission-draft-recipient .link")?.textContent)
+        .toContain(t("missions.error.action.openSettings"));
+      setValue(s.input(ui), "메뉴 흐름을 다시 확인하세요.");
+      pressKey(s.input(ui), "Enter");
+      await flushAsync();
+      expect(send).not.toHaveBeenCalled();
+      click(ui.container.querySelector("[data-testid=draft-recipient]"));
+      expect(document.activeElement).toBe(s.input(ui));
+      expect(s.button(ui).disabled).toBe(false);
+      expect(send).not.toHaveBeenCalled();
       click(s.button(ui));
       await flushAsync(15);
       expect(send).toHaveBeenCalledOnce();

@@ -6,10 +6,11 @@ export interface MissionGroup {
   id: string;
   name: string;
   members: string[];
+  arranged?: boolean;
 }
 
 export type GroupSaveError = "changed" | "failed";
-type GroupWriteResult = { id: string } | { error: GroupSaveError };
+type GroupWriteResult = { id: string; snapshot: string } | { error: GroupSaveError };
 
 // A group is a local view, never an execution policy. Do not persist goals, logs or paths.
 const changed = "iyagi-mission-groups";
@@ -26,7 +27,7 @@ function read(key: string): string | null {
   try { return localStorage.getItem(key) ?? "[]"; } catch { return null; }
 }
 
-function decode(raw: string | null): MissionGroup[] | null {
+export function decodeMissionGroups(raw: string | null): MissionGroup[] | null {
   if (raw === null) return null;
   try {
     const rows: unknown = JSON.parse(raw);
@@ -42,20 +43,30 @@ function decode(raw: string | null): MissionGroup[] | null {
   } catch { return null; }
 }
 
+// A room can belong to only one group. Preview and save the same source removals.
+export function replaceMissionGroup(groups: MissionGroup[], next: MissionGroup) {
+  const selected = new Set(next.members);
+  return groups.map(group => group.id === next.id ? next
+    : { ...group, members: group.members.filter(member => !selected.has(member)) });
+}
+
 export function useMissionGroups() {
   const [key] = useState(() => `iyagi.missionGroups.v1.${loadedProjectId()}`);
   const raw = useSyncExternalStore(subscribe, () => read(key), () => "[]");
-  const groups = useMemo(() => decode(raw), [raw]);
+  const groups = useMemo(() => decodeMissionGroups(raw), [raw]);
 
-  function write(rows: MissionGroup[]) {
+  function write(value: MissionGroup[] | string, current?: string) {
     try {
-      localStorage.setItem(key, JSON.stringify(rows));
+      const snapshot = typeof value === "string" ? value : JSON.stringify(value);
+      if (snapshot === current) return snapshot;
+      localStorage.setItem(key, snapshot);
       window.dispatchEvent(new Event(changed));
-      return true;
-    } catch { return false; }
+      return snapshot;
+    } catch { return null; }
   }
 
-  function writeCurrent(id: string, rows: MissionGroup[]): GroupWriteResult {
+  function writeCurrent(id: string, value: MissionGroup[] | string): GroupWriteResult {
+    if (key !== `iyagi.missionGroups.v1.${loadedProjectId()}`) return { error: "changed" };
     const current = read(key);
     if (current === null) return { error: "failed" };
     if (current !== raw) {
@@ -63,19 +74,31 @@ export function useMissionGroups() {
       window.dispatchEvent(new Event(changed));
       return { error: "changed" };
     }
-    return write(rows) ? { id } : { error: "failed" };
+    const snapshot = write(value, current);
+    return snapshot ? { id, snapshot } : { error: "failed" };
   }
 
-  function save(id: string | null, name: string, members: string[]): GroupWriteResult {
+  function restore(snapshot: string, expected: string): { groups: MissionGroup[] } | { error: GroupSaveError } {
+    if (raw !== expected) return { error: "changed" };
+    const restored = decodeMissionGroups(snapshot);
+    if (!restored) return { error: "failed" };
+    // Keep the exact stored representation so the next history step can compare it.
+    const result = writeCurrent("", snapshot);
+    return "error" in result ? result : { groups: restored };
+  }
+
+  function save(id: string | null, name: string, members: string[], arrange = false): GroupWriteResult {
     if (!groups || !name.trim()) return { error: "failed" };
     let nextId: string;
     try { nextId = id ?? newRequestId(); } catch { return { error: "failed" }; }
-    const next = { id: nextId, name: name.trim(), members: [...new Set(members)] };
-    const selected = new Set(next.members);
-    const rows = groups.map(group => group.id === id ? next
-      : { ...group, members: group.members.filter(member => !selected.has(member)) });
-    if (!id) rows.push(next);
-    else if (!rows.includes(next)) return { error: "changed" };
+    const next: MissionGroup = { id: nextId, name: name.trim(), members: [...new Set(members)] };
+    const arranged = arrange || groups.find(group => group.id === id)?.arranged === true;
+    if (arranged) next.arranged = true;
+    const rows = replaceMissionGroup(groups, next);
+    if (id === null) {
+      if (rows.includes(next)) return { error: "failed" };
+      rows.push(next);
+    } else if (!rows.includes(next)) return { error: "changed" };
     return writeCurrent(next.id, rows);
   }
 
@@ -86,9 +109,16 @@ export function useMissionGroups() {
     return writeCurrent(id, rows);
   }
 
+  // A multi-room move back to repositories may affect several groups. Commit it in one write.
+  function detach(ids: ReadonlySet<string>): GroupWriteResult {
+    if (!groups || !ids.size) return { error: "failed" };
+    const rows = groups.map(group => ({ ...group, members: group.members.filter(id => !ids.has(id)) }));
+    return writeCurrent("", rows);
+  }
+
   function attach(id: string, missionId: string): "attached" | "assignedElsewhere" | "failed" {
     // 생성 응답을 다시 받기 전에 다른 창에서 배정한 작업은 소속과 표시 순서를 유지한다.
-    const rows = decode(read(key));
+    const rows = decodeMissionGroups(read(key));
     if (!rows) return "failed";
     const owner = rows.find(group => group.members.includes(missionId));
     if (owner) return owner.id === id ? "attached" : "assignedElsewhere";
@@ -97,5 +127,6 @@ export function useMissionGroups() {
     target.members.push(missionId);
     return write(rows) ? "attached" : "failed";
   }
-  return { groups: groups ?? [], available: groups !== null, snapshot: raw, save, remove, attach };
+  return { groups: groups ?? [], available: groups !== null, snapshot: raw, save, remove, attach, detach, restore,
+    unchanged: () => raw !== null && read(key) === raw };
 }

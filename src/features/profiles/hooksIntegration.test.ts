@@ -66,7 +66,7 @@ describe("classifyHooksStatus", () => {
 });
 
 describe("manualSnippet", () => {
-  it("claude는 Notification·SessionStart·SessionEnd·PostToolUse·PreToolUse 다섯 이벤트 모두를 담는다", () => {
+  it("claude는 편집 전후와 점유 해제를 포함한 여섯 이벤트를 등록한다", () => {
     const snippet = manualSnippet("claude", "iyagi-termd hook");
     const parsed = JSON.parse(snippet);
     expect(Object.keys(parsed.hooks).sort()).toEqual([
@@ -75,8 +75,9 @@ describe("manualSnippet", () => {
       "PreToolUse",
       "SessionEnd",
       "SessionStart",
+      "Stop",
     ]);
-    for (const event of ["Notification", "SessionStart", "SessionEnd", "PostToolUse", "PreToolUse"]) {
+    for (const event of ["Notification", "SessionStart", "SessionEnd", "PostToolUse", "PreToolUse", "Stop"]) {
       expect(parsed.hooks[event][0].hooks[0]).toEqual({
         type: "command",
         command: "iyagi-termd hook",
@@ -88,7 +89,7 @@ describe("manualSnippet", () => {
   it("codex는 SessionStart·SessionEnd·Stop을 담고 Notification은 없다", () => {
     const snippet = manualSnippet("codex", "iyagi-termd hook --agent codex");
     const parsed = JSON.parse(snippet);
-    expect(Object.keys(parsed.hooks).sort()).toEqual(["PostToolUse", "SessionEnd", "SessionStart", "Stop"]);
+    expect(Object.keys(parsed.hooks).sort()).toEqual(["PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop"]);
     expect(parsed.hooks.Notification).toBeUndefined();
     expect(parsed.hooks.SessionStart[0].hooks[0].command).toBe(
       "iyagi-termd hook --agent codex",
@@ -119,7 +120,8 @@ describe("addedLines", () => {
       label: "Stop",
       env: { SessionStart: "existing", NOTE: "iyagi-termd hook" },
       hooks: {
-        PreToolUse: [{ hooks: [{ type: "command", command: "iyagi-termd hook" }] }],
+        // Codex 관리 대상 밖의 이벤트(PreToolUse는 이제 Codex도 관리한다).
+        Notification: [{ hooks: [{ type: "command", command: "iyagi-termd hook" }] }],
         Stop: [{ hooks: [{ type: "command", command }] }],
       },
     }, null, 2);

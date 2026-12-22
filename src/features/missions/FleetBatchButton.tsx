@@ -17,7 +17,8 @@ type BatchTargets =
   | { orderedDrafts: readonly Mission[]; targets?: ReadonlySet<string> };
 
 export function FleetBatchButton({ targets = [], orderedDrafts, actionKey, onTargetsChanged, onClick, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & BatchTargets & {
-  actionKey?: string;
+  // Reorder history uses immutable snapshots. Equal membership alone cannot identify an order.
+  actionKey?: string | ReadonlySet<string>;
   onTargetsChanged: () => void;
 }) {
   const capture = () => {

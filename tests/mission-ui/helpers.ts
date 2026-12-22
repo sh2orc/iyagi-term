@@ -8,6 +8,21 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 import type { DaemonClient } from "../../src/features/daemon/client";
 
+/**
+ * 완료 조건·세부 작업은 새 AI 작업 창의 접힌 "세부 작업 · 완료 조건 · 그룹 · 도움말" 안에 있다.
+ * 그 안의 입력을 다루는 스펙은 창이 열릴 때 이 구역을 한 번 펴 둔다. 화면을 불러오기 전에 부른다.
+ */
+export async function keepCreateExtrasOpen(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    new MutationObserver(() => {
+      const more = document.querySelector<HTMLDetailsElement>("[data-testid=create-more]:not([data-test-opened])");
+      if (!more) return;
+      more.dataset.testOpened = "";
+      more.open = true;
+    }).observe(document, { childList: true, subtree: true });
+  });
+}
+
 /** 첫 실행 셸 선택 모달이 뜨지 않게 기본 프로필 + 한국어를 미리 심는다. */
 export async function prepare(page: Page): Promise<void> {
   await page.addInitScript(() => {

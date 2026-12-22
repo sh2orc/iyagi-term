@@ -374,7 +374,8 @@ export interface Rpc {
   'workspace.cleanup': { params: { request_id: Id; mission_id: Id }; result: { removed: number; freed_bytes: U64; kept: { path: string; reason: string }[] } };
   'binding.list': { params: Record<string, never>; result: { bindings: Binding[] } };
   'binding.save': { params: { request_id: Id; expected_revision: U64; binding: Binding }; result: { binding: Binding } };
-  'binding.probe': { params: { binding_id: Id }; result: { binding: Binding; models: { id: string; efforts: string[] }[]; installation: 'verified' | 'not_found' | 'failed' | 'timed_out' | 'output_limit' | 'unrecognized_version' } };
+  // session_check tests a saved Codex subscription in a temporary workspace without changing its revision.
+  'binding.probe': { params: { binding_id: Id; session_check?: { expected_revision: U64; full_access: boolean; allow_network: boolean; read_only: boolean; writable: boolean } }; result: { binding: Binding; models: { id: string; efforts: string[] }[]; installation: 'verified' | 'not_found' | 'failed' | 'timed_out' | 'output_limit' | 'unrecognized_version' } };
   // Read-only first-run discovery; stores nothing, never returns credential contents. Always codex, claude, opencode.
   'runtime.detect': { params: Record<string, never>; result: { runtimes: { runtime: RuntimeKind; program: string; version: string | null; installation: 'verified' | 'not_found' | 'failed' | 'timed_out' | 'output_limit' | 'unrecognized_version'; login: 'found' | 'not_found' | 'unknown'; configured_model_id: string | null; suggested_provider_id: string; proven_model_id: string | null; models: { id: string; efforts: string[] }[]; verified_roles: Role[]; grade: CompatibilityGrade; experimental_roles: Role[] }[] } };
   'repository.inspect': { params: { path: string }; result: { repository_id: Id; canonical_path: string; head_oid: GitOid; clean: boolean; dirty_paths: string[]; verification_supported: boolean } };

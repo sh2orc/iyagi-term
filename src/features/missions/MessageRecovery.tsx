@@ -4,12 +4,13 @@ import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { useMissionStore } from "./store";
 import { useMissionConnectionStore } from "./missionConnection";
+import { usePendingTaskControl } from "./usePendingTaskControl";
 import { selectDecisionByAnswerMessage } from "./selectors";
 import { canReplaceInstruction, useDraftRecipientChange, instructionRecipient, messageExcessBytes, previousInstructionRun, readdressDraft,
-  restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft, useUnsentReplacementText } from "./messageSubmission";
-import { llmName } from "./labels";
-import { InstructionRecipient } from "./InstructionRecipient";
-import { DisabledConnection } from "./DisabledConnection";
+  restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft, useRecipientRunProblem, useUnsentReplacementText } from "./messageSubmission";
+import { runModelText, llmName } from "./labels";
+import { InstructionRecipient, RecipientRunNotice } from "./InstructionRecipient";
+import { ConnectionSettingsLink, DisabledConnection } from "./DisabledConnection";
 import { MessageSyncNotice } from "./MessageComposer";
 import { teamBindingId } from "./officeAssignment";
 import { useBindingCatalog } from "./usePendingBinding";
@@ -17,7 +18,7 @@ import "./missionMessages.css";
 
 type Props = { mission: Mission; message: Message; text: string | null; bodyError: boolean;
   original?: Message; replacement?: Message; recipientLabel?: string;
-  sendGuard?: () => boolean; sendBlocked?: boolean };
+  sendGuard?: () => boolean; sendBlocked?: boolean; comparing?: boolean };
 
 function jump(id: string): void {
   const element = document.getElementById(`mission-message-${id}`);
@@ -70,6 +71,11 @@ export function MessageRecovery(props: Props): JSX.Element | null {
   const sizeErrorId = useId();
   const excessBytes = useMemo(() => messageExcessBytes(draft), [draft]);
   const unresolved = !!state.attempt?.params;
+  const runProblem = useRecipientRunProblem(eligible && !unresolved ? target : undefined);
+  const runHintId = useId();
+  const { pendingAction } = usePendingTaskControl(open || unresolved ? target?.id ?? null : null);
+  const assigning = !target?.active_run_id && pendingAction === "model";
+  const holdSend = (assigning || props.comparing) && (!unresolved || state.attempt?.unsent);
   const connection = useMissionConnectionStore(s => open || unresolved || saved ? s.status : "unknown");
   const offline = connection === "disconnected";
   const nextBindingId = target && !target.active_run_id ? teamBindingId(target, mission.role_bindings) : null;
@@ -91,8 +97,18 @@ export function MessageRecovery(props: Props): JSX.Element | null {
   }, [assigned, reviewedRecipient, recipient, target, mission, unavailable, state.recipient, message.id]);
   const needsRecipient = !unresolved && !!target && (recipient !== reviewedRecipient ||
     (state.recipient !== undefined && state.recipient !== recipient));
-  const { previousModel } = useDraftRecipientChange(mission, target,
+  const { previousModel, previousRun, routeChanged } = useDraftRecipientChange(mission, target,
     open && needsRecipient ? state.recipient ?? reviewedRecipient : undefined, assigned);
+  // A draft may have been readdressed since the original instruction failed.
+  // Only label a saved draft with a run that matches its own attempt.
+  const draftRun = useMissionStore(s => {
+    if (!previousRun || previousRun.id === prior?.id || !target) return;
+    const run = s.runs[previousRun.id];
+    if (run?.id === previousRun.id && run.mission_id === mission.id &&
+        run.task_id === target.id && run.attempt === previousRun.attempt) return run;
+  });
+  const routeNotice = !unconfirmed && routeChanged && target && assigned;
+  const routeError = routeNotice && error === t("missions.composer.modelChanged");
   const action = t(state.attempt?.unsent ? "missions.composer.retrySend"
     : unresolved ? "missions.messageRecovery.checkReceipt" : "missions.messageRecovery.send");
   const [retryBlocked, setRetryBlocked] = useState(false);
@@ -122,11 +138,11 @@ export function MessageRecovery(props: Props): JSX.Element | null {
       disabled={!state.ready || busy || (needsOriginal && (props.bodyError || props.text === null))}
       onClick={() => {
         if (needsOriginal) setMessageDraft(mission.id, message.target_task_id, props.text || "", message.id,
-          previous ? "" : nextBindingId ? undefined : recipient);
-        setReviewedRecipient(state.recipient ?? (previous ? undefined : recipient));
+          previous || runProblem ? "" : nextBindingId ? undefined : recipient);
+        setReviewedRecipient(state.recipient ?? (previous || runProblem ? undefined : recipient));
         setOpen(true);
       }} data-testid="message-replace-open">
-      {t("missions.messageRecovery.open")}
+      {t(state.ready && draft.trim() ? "missions.talk.resumeDraft" : "missions.messageRecovery.open")}
     </button> : null}
     {(open && eligible && !saved) || unresolved ? <div className="mission-message-recovery-form">
       <p className="muted">{t(message.delivery === "unknown" ? "missions.messageRecovery.unknown" : "missions.messageRecovery.rejected")}</p>
@@ -137,17 +153,20 @@ export function MessageRecovery(props: Props): JSX.Element | null {
         {prior.binding_snapshot?.effort && " · Effort " + prior.binding_snapshot.effort}
       </p>}
       <label htmlFor={`replacement-${message.id}`}>{t("missions.messageRecovery.body")} · {props.recipientLabel ?? target?.title ?? t("missions.lead.composerLabel")}
-        {!unresolved && target && assigned?.enabled !== false &&
+        {!unresolved && !runProblem && target && assigned?.enabled !== false &&
           <InstructionRecipient mission={mission} task={target} assigned={assigned}
-            previousProvider={previousModel?.provider} showDefaultEffort={!!assigned} />}
+            previousProvider={previousModel?.provider ?? draftRun?.binding_snapshot?.provider_id} showDefaultEffort={!!assigned} />}
       </label>
       <textarea ref={body} id={`replacement-${message.id}`} rows={3} value={draft} autoFocus disabled={!state.ready || busy || unresolved}
-        aria-invalid={excessBytes > 0 || undefined} aria-describedby={excessBytes > 0 ? sizeErrorId : undefined}
+        aria-invalid={excessBytes > 0 || undefined}
+        aria-describedby={[excessBytes > 0 && sizeErrorId, runProblem && !offline && runHintId].filter(Boolean).join(" ") || undefined}
         onChange={event => setMessageDraft(mission.id, message.target_task_id, event.target.value, message.id,
-          unconfirmed || needsRecipient || offline ? "" : recipient)} data-testid="message-replacement-body" />
+          runProblem || unconfirmed || needsRecipient || offline ? "" : recipient)} data-testid="message-replacement-body" />
       {excessBytes > 0 ? <p id={sizeErrorId} role="alert">
         {t("missions.messageRecovery.tooLarge", { excess: excessBytes.toLocaleString(language) })}
       </p> : null}
+      {runProblem && !offline && <RecipientRunNotice id={runHintId} missionId={mission.id}
+        problem={runProblem} focusEditor={() => body.current?.focus()} />}
       {target && assigned?.enabled === false ? <DisabledConnection task={target} binding={assigned} busy={busy} />
         : unconfirmed && <div role="status">
           {t(catalog.failed ? "missions.office.catalogError" : unavailable ? "missions.composer.modelMissing" : "missions.messageRecovery.checkingModel")}
@@ -156,11 +175,17 @@ export function MessageRecovery(props: Props): JSX.Element | null {
           </button>}
         </div>}
       {!unconfirmed && needsRecipient && <>
-        <p role="status">{previousModel
+        {routeNotice && target && <p role={routeError ? "alert" : "status"}>
+          {t("missions.composer.modelChanged")}{" "}
+          <ConnectionSettingsLink task={target} binding={routeNotice} busy={offline || busy} />
+        </p>}
+        {!runProblem && (previousModel || !routeNotice) && <p role="status">{previousModel
           ? [t("missions.composer.draftModel"), previousModel.provider, previousModel.model,
             "Effort " + (previousModel.effort ?? t("missions.settings.effortDefault"))].filter(Boolean).join(" · ")
-          : t(target?.active_run_id ? "missions.messageRecovery.newAgent" : "missions.messageRecovery.nextRun")}</p>
-        <button type="button" disabled={busy || offline || props.sendBlocked} data-testid="message-replacement-recipient"
+          : draftRun ? [t("missions.composer.draftModel"), t("missions.team.attempt", { n: draftRun.attempt }),
+              runModelText(draftRun), draftRun.binding_snapshot?.provider_id].filter(Boolean).join(" · ")
+          : t(target?.active_run_id ? "missions.messageRecovery.newAgent" : "missions.messageRecovery.nextRun")}</p>}
+        <button type="button" disabled={!!runProblem || busy || offline || props.sendBlocked || holdSend} data-testid="message-replacement-recipient"
           onClick={() => {
             if (!target || !readdressDraft(mission, target, assigned, message.id)) return;
             setReviewedRecipient(recipient);
@@ -169,7 +194,8 @@ export function MessageRecovery(props: Props): JSX.Element | null {
           {t(target?.active_run_id ? "missions.talk.readdress" : "missions.messageRecovery.selectNext")}
         </button>
       </>}
-      <button type="button" disabled={unconfirmed || needsRecipient || offline || !state.ready || busy || (props.sendBlocked && (!unresolved || state.attempt?.unsent)) ||
+      {holdSend && !offline && <small role="status">{t(assigning ? "missions.composer.assigning" : "missions.talk.comparing")}</small>}
+      <button type="button" disabled={!!runProblem || holdSend || unconfirmed || needsRecipient || offline || !state.ready || busy || (props.sendBlocked && (!unresolved || state.attempt?.unsent)) ||
           (!unresolved && (!draft.trim() || excessBytes > 0))}
         onClick={event => {
           submitter.current = document.activeElement === event.currentTarget ? event.currentTarget : null;
@@ -192,7 +218,7 @@ export function MessageRecovery(props: Props): JSX.Element | null {
       onReturnFocus={() => savedNotice.current?.focus({ preventScroll: true })} />}
     {(saved || replacement) && draft && !unresolved && <UnsentReplacementDraft message={message} replacement={replacement} />}
     {!state.ready && error ? <button type="button" onClick={() => void restoreMessageDraft(mission.id, message.target_task_id, message.id)}>{t("missions.composer.restoreRetry")}</button> : null}
-    {error ? <p className="mission-area-error" role="alert">{t(!state.ready ? "missions.composer.restoreError"
+    {error && !routeError && !(runProblem && !offline && error === t("missions.composer.runInterrupted")) ? <p className="mission-area-error" role="alert">{t(!state.ready ? "missions.composer.restoreError"
       : state.attempt?.unsent ? "missions.composer.notSent" : unresolved ? "missions.composer.receiptError" : "missions.lead.sendError", { message: error })}</p> : null}
   </div>;
 }

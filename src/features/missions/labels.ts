@@ -15,7 +15,7 @@ import type { Run } from "../../generated/Run";
 import type { RunState } from "../../generated/RunState";
 import type { TaskState } from "../../generated/TaskState";
 import type { Task } from "../../generated/Task";
-import { automaticWaitKey, waitsForDependency } from "./orchestrationLanes";
+import { automaticWaitKey, waitsForDependency, type EditWait } from "./orchestrationLanes";
 import type { VerificationStatus } from "../../generated/VerificationStatus";
 import type { InputIntegrity } from "../../generated/InputIntegrity";
 import type { DecisionOption } from "../../generated/DecisionOption";
@@ -36,9 +36,48 @@ export function matchesModelTerm(fields: string, term: string) {
   return term === "high" ? /\bhigh\b/.test(fields) : fields.includes(term);
 }
 
-export function matchesTaskWords(ordinal: number, words: string[], fields: string) {
+// "Effort low" refers to a level, even when a connection is called "Workflow".
+// Keep partial queries searchable and accept additional levels reported by a CLI.
+export function explicitEffort(terms: readonly string[], isLevel: (term: string) => boolean) {
+  return terms.find((term, index) => terms[index - 1] === "effort" &&
+    (/^(low|medium|high|xhigh|max|auto|minimal|none|ultra|persistent)$/.test(term) || isLevel(term)));
+}
+
+// Only path-like terms search assigned scopes. A folder named "high" must
+// not turn an effort search into a match. Never treat a sibling as a child.
+export function matchingTaskPath(paths: readonly string[] | undefined, word: string, wait?: EditWait) {
+  if (!/[./\\]/.test(word)) return;
+  const query = word.replaceAll("\\", "/").replace(/^\.\//, "");
+  if (!query || query.split("/").includes("..")) return;
+  // Prefer a matching filename over a containing directory, even when the
+  // task was assigned just that directory and only its peer named the file.
+  let folder: string | undefined;
+  const matches = (path: string) => {
+    const scope = path.normalize("NFC").toLowerCase();
+    if (scope.endsWith("/") && query.startsWith(scope)) folder ??= path;
+    return scope.includes(query);
+  };
+  if (wait) {
+    for (const entry of wait) {
+      const shared = entry.paths.find(matches);
+      if (shared) return shared;
+    }
+  }
+  return paths?.find(matches) ?? folder;
+}
+
+export function previewEditPaths(paths: readonly string[], words: readonly string[]) {
+  if (paths.length < 2) return paths;
+  for (const word of words) {
+    const match = matchingTaskPath(paths, word);
+    if (match) return match === paths[0] ? paths : [match, ...paths.filter(path => path !== match)];
+  }
+  return paths;
+}
+
+export function matchesTaskWords(ordinal: number, words: string[], fields: string, paths?: readonly string[], wait?: EditWait) {
   return words.every(word => /^#\d+$/.test(word)
-    ? ordinal + 1 === Number(word.slice(1)) : matchesModelTerm(fields, word));
+    ? ordinal + 1 === Number(word.slice(1)) : matchesModelTerm(fields, word) || !!matchingTaskPath(paths, word, wait));
 }
 
 // 같은 제목의 작업도 관제와 오피스에서 동일한 작업 번호로 구분한다.
@@ -67,6 +106,12 @@ export function taskDisplayNames(tasks: readonly Task[], format: (task: Task) =>
 /** The LLM a connection runs, as people name it: GLM and MiniMax, not the Claude Code that launches them. */
 export function llmName(binding: Pick<OfficeBinding, "runtime" | "provider_id">): string {
   return otherLlm(binding.runtime, binding.provider_id) ?? runtimeNames[binding.runtime];
+}
+
+/** Under a "CLI" label and in the CLI search: the CLI, with the LLM it launches when that is not its own. */
+export function cliName(binding: Pick<OfficeBinding, "runtime" | "provider_id">): string {
+  const other = otherLlm(binding.runtime, binding.provider_id);
+  return runtimeNames[binding.runtime] + (other ? ` (${other})` : "");
 }
 
 export function modelText(binding?: OfficeBinding | null, model: string | null | undefined = binding?.model_id) {
@@ -153,7 +198,7 @@ export function runCliNames(runs: readonly Run[], liveCount: number): string {
   const names = new Set<string>();
   for (const run of runs) {
     if (liveCount && !LIVE_RUN_STATES.includes(run.state)) continue;
-    if (run.binding_snapshot) names.add(llmName(run.binding_snapshot));
+    if (run.binding_snapshot) names.add(cliName(run.binding_snapshot));
   }
   return [...names].join(", ");
 }
@@ -191,6 +236,9 @@ export function taskStatusDisplay(task: TaskState | Task, liveRunState: RunState
   }
   switch (state) {
     case "planned":
+      // 선행 작업이 없으면 기다리는 것은 실행 자리뿐이다. 데몬은 시작 전까지 planned로 둔다.
+      // shortcut: 선행 작업이 모두 끝난 planned는 아직 "선행 할 일 대기"로 보인다, 호출부가 선행 상태를 넘길 수 있게 되면 넓힌다.
+      if (typeof task !== "string" && task.depends_on.length === 0) return { labelKey: "missions.taskStatus.ready", glyph: "…" };
       return { labelKey: "missions.taskStatus.planned", glyph: "◷" };
     case "ready":
       return { labelKey: "missions.taskStatus.ready", glyph: "…" };
@@ -444,8 +492,9 @@ export function normalizeDebugCode(code: string): string {
 }
 
 /** Task.blocked_code → 짧은 이유. 모르면 "진행 불가". */
-export function blockedReasonLabel(t: LabelTranslate, code: string | null | undefined): string {
-  if (!code) return t("missions.blocked.unknown");
+export function blockedReasonLabel(t: LabelTranslate, code: string | null | undefined,
+  fallback: "missions.blocked.unknown" | "missions.taskStatus.failed" = "missions.blocked.unknown"): string {
+  if (!code) return t(fallback);
   const direct = Object.hasOwn(BLOCKED_KEYS, code) ? BLOCKED_KEYS[code] : undefined;
   if (direct) return t(direct);
   if (code.startsWith("capability_")) return t("missions.blocked.capability");
@@ -453,7 +502,13 @@ export function blockedReasonLabel(t: LabelTranslate, code: string | null | unde
   if (code.startsWith("provider_blocked:")) return t("missions.blocked.providerBlocked");
   const normalizedCode = normalizeDebugCode(code);
   const normalized = Object.hasOwn(BLOCKED_KEYS, normalizedCode) ? BLOCKED_KEYS[normalizedCode] : undefined;
-  return normalized ? t(normalized) : t("missions.blocked.unknown");
+  return normalized ? t(normalized) : t(fallback);
+}
+
+export function failureAttemptLabel(t: LabelTranslate, run: Run): string {
+  const reason = run.failure_code === "INTERNAL" ? attemptInternalLabel(t, run)
+    : blockedReasonLabel(t, run.failure_code, "missions.taskStatus.failed");
+  return t("missions.team.attempt", { n: run.attempt }) + " · " + reason;
 }
 
 /** Buttons beside the status already explain how to recover. */

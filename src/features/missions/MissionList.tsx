@@ -34,7 +34,7 @@ import { focusedRepositoryHint, openMissionCreate } from "./entry";
 import { openNewMissionFrom } from "./followUp";
 import { missionListReturn, openFleetOffice, openMissionFromFleet, rememberMissionList, useMissionEntryState } from "./entryPoints";
 import { MissionErrorNotice, prepareMissionError, type MissionTranslate, type MissionUiError } from "./errors";
-import { llmName, missionStateLabelKey, phaseLabelKey, primaryCliNames } from "./labels";
+import { cliName, missionStateLabelKey, phaseLabelKey, primaryCliNames } from "./labels";
 import {
   isFinishedMissionState,
   fleetAttention,
@@ -51,7 +51,8 @@ import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import { WorkspaceCleanup, useWorkspaceUsage } from "./WorkspaceCleanup";
 import { formatStorageSize } from "./workspaceUsage";
 import { FLEET_PAGE_SIZE, MissionFleet } from "./MissionFleet";
-import { type DashboardDraft, type DashboardReader, FleetToday, MissionDashboard, retainCardSelection } from "./MissionDashboard";
+import { type DashboardDraft, type DashboardReader, FleetToday, MissionDashboard, retainCardSelection, retainRoomSelection } from "./MissionDashboard";
+import type { RoomRosterOrder, RoomSearch } from "./roomPlacementHistory";
 import { FleetOutputToggle } from "./FleetOutputToggle";
 import { FleetBatchButton } from "./FleetBatchButton";
 import { useFleetPins } from "./useFleetPins";
@@ -117,12 +118,16 @@ function isUnresolved({ group, mission }: SearchRow): boolean {
   return group !== "archived" && (group !== "finished" || mission.state === "failed");
 }
 
-function canMatchCli(row: SearchRow, filter: MissionListFilter, pinScope: ReadonlySet<string> | null): boolean {
+function inFleetScope(row: SearchRow, filter: MissionListFilter, pinScope: ReadonlySet<string> | null): boolean {
   const { group, mission } = row;
-  if (group === "archived" || !mission.role_bindings.length || (pinScope && !pinScope.has(mission.id))) return false;
+  if (group === "archived" || (pinScope && !pinScope.has(mission.id))) return false;
   if (filter === "attention") return !!fleetAttention(mission, group);
   if (filter === "unresolved") return isUnresolved(row);
   return filter === "all" || filter === group || filter === mission.state;
+}
+
+function canMatchCli(row: SearchRow, filter: MissionListFilter, pinScope: ReadonlySet<string> | null): boolean {
+  return !!row.mission.role_bindings.length && inFleetScope(row, filter, pinScope);
 }
 
 type ListKind = "active" | "archived";
@@ -280,6 +285,12 @@ function searchFields({ title, repository_path }: SearchableMission, fallbackTit
   return [fold(title || fallbackTitle), fold(repository_path)];
 }
 
+function fleetSearchFields(mission: Mission, group: string, cliByBinding: ReadonlyMap<string, string> | null) {
+  const backups = mission.role_bindings.flatMap(role => role.fallback_binding_ids)
+    .map(id => cliByBinding?.get(id)).filter(Boolean).join(", ");
+  return [group, primaryCliNames(mission, cliByBinding), backups].map(fold);
+}
+
 export function missionMatchesQuery(mission: SearchableMission, query: string): boolean {
   const needle = fold(query.trim());
   return !needle || mission.id?.toLowerCase() === needle ||
@@ -392,10 +403,10 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   const [filter, setFilter] = useState<MissionListFilter>(filters?.filter ?? "all");
   const [sort, setSort] = useState<MissionSort>(filters?.sort ?? "updated");
   const [query, setQuery] = useState(filters?.query ?? "");
-  const updateSearch = (value: string) => {
+  const updateSearch = useCallback((value: string) => {
     setQuery(value);
     if (fleet) setFleetPage(0);
-  };
+  }, [fleet]);
   const criteria = useRef({ query, filter, sort });
   useLayoutEffect(() => { criteria.current = { query, filter, sort }; }, [query, filter, sort]);
   useLayoutEffect(() => {
@@ -457,7 +468,19 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
   const fleetRefreshKey = `${refresh}-${connectionKey}`;
   const activeReady = !disconnected && loadedKeys.active === connectionKey;
   const archivedReady = !disconnected && loadedKeys.archived === connectionKey;
-  const [view, setView] = useState<MissionMapView>(initial?.fleetView?.view ?? "cards");
+  const viewKey = "iyagi.fleet.view.v1." + projectId;
+  const [view, setView] = useState<MissionMapView>(() => {
+    if (initial?.fleetView) return initial.fleetView.view;
+    try {
+      const saved = localStorage.getItem(viewKey);
+      if (saved === "cards" || saved === "groups" || saved === "status" || saved === "repository") return saved;
+    } catch { /* Storage is optional. */ }
+    return "spaces";
+  });
+  const changeView = useCallback((next: MissionMapView) => {
+    setView(next);
+    try { localStorage.setItem(viewKey, next); } catch { /* Keep the choice for this window. */ }
+  }, [viewKey]);
   const [manage, setManage] = useState(initial?.fleetView?.manage ?? false);
   const saveViewDraft = useRef<() => void>(null);
   const readDashboard = useRef<DashboardReader>(null);
@@ -506,12 +529,15 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
         if (!previous) return previous;
         const { dashboard } = previous;
         const cards = dashboard?.cards && retainCardSelection(dashboard.cards, items);
+        const spaces = membershipChanged && dashboard?.spaces ? retainRoomSelection(dashboard.spaces, items) : dashboard?.spaces;
         let picker = previous.picker;
         if (picker?.current) {
           const retained = retainBatchSelection(picker.current, items);
           if (retained !== picker.current) picker = { current: retained };
         }
-        if (dashboard && cards && cards !== dashboard.cards) return { dashboard: { ...dashboard, cards }, picker };
+        if (dashboard && (cards !== dashboard.cards || spaces !== dashboard.spaces)) {
+          return { dashboard: { ...dashboard, cards: cards ?? null, spaces }, picker };
+        }
         return picker === previous.picker ? previous : { ...previous, picker };
       });
     }
@@ -813,11 +839,11 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
         setCliLookup(previous => {
           const prior = previous?.key === connectionKey ? previous.names : null;
           // 이름이 같으면 검색 색인과 이미 좁힌 결과를 그대로 쓴다.
-          if (prior && prior.size === bindings.length && bindings.every(b => prior.get(b.id) === llmName(b))) {
+          if (prior && prior.size === bindings.length && bindings.every(b => prior.get(b.id) === cliName(b))) {
             return previous?.resolvedScope === bindingScope && !previous.failedAt
               ? previous : { key: connectionKey, names: prior, resolvedScope: bindingScope };
           }
-          return { key: connectionKey, names: new Map(bindings.map(b => [b.id, llmName(b)])), resolvedScope: bindingScope };
+          return { key: connectionKey, names: new Map(bindings.map(b => [b.id, cliName(b)])), resolvedScope: bindingScope };
         });
       } catch (error) {
         if (!valid()) return;
@@ -884,9 +910,7 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
       if (row.matched || !fleetFields) return row.matched;
       let extra = fleetFields.get(row.mission);
       if (!extra) {
-        const backups = row.mission.role_bindings.flatMap(role => role.fallback_binding_ids)
-          .map(id => cliByBinding?.get(id)).filter(Boolean).join(", ");
-        extra = [groupNames.get(row.mission.id) ?? "", primaryCliNames(row.mission, cliByBinding), backups].map(fold);
+        extra = fleetSearchFields(row.mission, groupNames.get(row.mission.id) ?? "", cliByBinding);
         fleetFields.set(row.mission, extra);
       }
       return extra.some(field => field.includes(needle));
@@ -895,6 +919,33 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
     if (retained && found.length === retained.length) return retained;
     return found;
   }, [sortedRows, needle, fallbackTitle, exactMission, rowsByMission, fleetFields, groupNames, cliByBinding]);
+  // A restore may bring rooms back into the text search. Use the same order as
+  // fleetMissions before filtering by text or applying manual group positions.
+  const roomRosterOrder = useCallback<RoomRosterOrder>(ids => {
+    const found = sortedRows.filter(row => ids.has(row.mission.id));
+    if (filter !== "all") return found.map(row => row.mission.id);
+    const byGroup = new Map(ALL_GROUPS.map(group => [group, [] as string[]]));
+    for (const row of found) byGroup.get(row.group)?.push(row.mission.id);
+    return ALL_GROUPS.flatMap(group => byGroup.get(group) ?? []);
+  }, [sortedRows, filter]);
+  const roomSearch = useMemo((): RoomSearch | undefined => {
+    if (!fleet || !needle) return;
+    const matches = (id: string, destination: string) => {
+      if (exactMission) return exactMission.id === id;
+      const mission = listedMissions.get(id);
+      return !!mission && (searchFields(mission, fallbackTitle).some(field => field.includes(needle)) ||
+        fleetSearchFields(mission, destination, cliByBinding).some(field => field.includes(needle)));
+    };
+    return {
+      query, matches,
+      canReveal(id) {
+        const mission = listedMissions.get(id);
+        const row = mission && rowsByMission.get(mission);
+        return !!row && inFleetScope(row, filter, pinScope) && !matches(id, groupNames.get(id) ?? "");
+      },
+      clear: () => updateSearch(""),
+    };
+  }, [fleet, query, needle, exactMission, fallbackTitle, cliByBinding, listedMissions, rowsByMission, groupNames, filter, pinScope, updateSearch]);
   useLayoutEffect(() => {
     if (lastSearch.current?.source !== sortedRows || lastSearch.current.extra !== fleetFields) lastSearch.current = null;
     const previous = lastSearch.current;
@@ -1993,8 +2044,9 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
             // Esc로 검색어를 지울 때는 입력 변경 이벤트가 발생하지 않는다.
             cancelPendingReturn();
             updateSearch("");
-          } else if (inspected) inspect(null);
-          else if (!cancelCardStep.current?.()) onClose();
+          } else if (inspected) {
+            if (view !== "spaces" || !cancelCardStep.current?.()) inspect(null);
+          } else if (!cancelCardStep.current?.()) onClose();
           return;
         }
         const jump = event.key === "Home" || event.key === "End";
@@ -2314,11 +2366,11 @@ export function MissionList({ onClose }: { onClose: () => void }): JSX.Element {
               activeReady && entry.enabled && !entry.hidden
               ? <FleetContinuation key={inspected.id} mission={inspected} create={createFromFleet} targetsCurrent={targetsCurrent} />
               : undefined}
-            groups={groups} groupNames={groupNames} onOpen={openMission}
+            groups={groups} groupNames={groupNames} roomSearch={roomSearch} roomRosterOrder={roomRosterOrder} onOpen={openMission}
             onDecision={openDashboardDecision}
             onRepair={openDashboardTask}
             onModelChoice={openDashboardModel}
-            view={view} onViewChange={setView} detailId={detailId} inspectorOnly={compactFleet && manage}
+            view={view} onViewChange={changeView} detailId={detailId} inspectorOnly={compactFleet && manage}
             initialDraft={fleetDraft?.dashboard} readDashboard={readDashboard} pendingInspectionId={inspectedId}
             saveViewDraft={saveViewDraft} cancelCardStep={cancelCardStep}
             onSelectionModeChange={compactFleet ? undefined : setSelectingCards}

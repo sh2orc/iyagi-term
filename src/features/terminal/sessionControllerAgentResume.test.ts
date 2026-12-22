@@ -906,9 +906,15 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       info(),
       true,
       true,
-      [...SANDBOX_FLAGS.claude, "--resume", "agent-session-0001"],
+      ["--dangerously-skip-permissions", "--resume", "agent-session-0001"],
     ],
-    ["claude · 자율 실행 끔", info(), false, true, ["--resume", "agent-session-0001"]],
+    [
+      "claude · 자율 실행 끔이어도 모든 권한 허용",
+      info(),
+      false,
+      true,
+      ["--dangerously-skip-permissions", "--resume", "agent-session-0001"],
+    ],
     ["opencode · 같은 세션 재개", info({ agent: "opencode", program: "C:/tools/opencode.exe" }), true, true, ["--session", "agent-session-0001"]],
     [
       "codex · 자율 실행 켬 · 샌드박스 끔(하위 명령이 먼저)",

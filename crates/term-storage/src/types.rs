@@ -252,6 +252,19 @@ pub struct InputSource {
     pub bytes: u64,
 }
 
+/// Terminal input from one source since a moment: how much arrived and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputSourceTotal {
+    pub origin: InputOrigin,
+    /// The paired device, for [`InputOrigin::Remote`].
+    pub device_id: Option<String>,
+    pub inputs: u64,
+    pub bytes: u64,
+    /// Start of the first and of the last counted minute, in wall-clock ms.
+    pub first_minute_ms: u64,
+    pub last_minute_ms: u64,
+}
+
 /// `sessions` row projection for the sessions listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {

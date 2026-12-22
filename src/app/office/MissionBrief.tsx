@@ -15,7 +15,7 @@ import { fleetChatPosition, type FleetChatPosition } from "../../features/missio
 import { activePhaseLabelKey, missionStateLabelKey, runtimeNames } from "../../features/missions/labels";
 import { assignmentKey, type OfficeBinding } from "../../features/missions/officeAssignment";
 import { useReviewEvidence } from "../../features/missions/ReviewEvidence";
-import { isCurrentRequest, isReturnedQuestion, requestOrder, selectMissionRuns, selectPriorAuthFailure } from "../../features/missions/selectors";
+import { isReturnedQuestion, requestOrder, selectMissionRuns, selectOpenDecisions, selectPriorAuthFailure } from "../../features/missions/selectors";
 import { openMissionTabAndSync, useMissionStore } from "../../features/missions/store";
 import { showMissionBoard, useMissionUiStore, type OfficeSeat } from "../../features/missions/uiStore";
 import { UsageSummary } from "../../features/missions/UsageSummary";
@@ -34,8 +34,7 @@ export function useOfficeNavigation(mission: Mission | undefined, pinned?: Offic
     let focusTaskId = pinnedTaskId;
     if (decisionId) {
       const decision = state.decisions[decisionId];
-      if (decision?.mission_id !== mission.id || decision.state !== "open" ||
-          !isCurrentRequest(decision, id => state.tasks[id])) return;
+      if (!decision || !selectOpenDecisions(state, live.id).includes(decision)) return;
       focusTaskId = decision.affected_task_ids.length === 1 ? decision.affected_task_ids[0] : undefined;
     }
     if (focusTaskId && state.tasks[focusTaskId]?.mission_id !== mission.id) focusTaskId = undefined;

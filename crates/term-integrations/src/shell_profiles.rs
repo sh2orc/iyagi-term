@@ -372,8 +372,9 @@ pub fn render_script(
          # `|| true`: 두 별칭이 없으면 unalias가 1을 돌려주는데, 사용자의\n\
          # `setopt err_exit`가 스크립트 첫 줄에서 소싱을 끊어버리는 것을 막는다.\n\
          unalias ccd ccg ccm 2>/dev/null || true\n\
-         # IYAGI_DAEMON_BIN은 실행 가능할 때만 쓴다(옛 데몬이 남긴 죽은 경로 무시).\n\
-         __iyagi_daemon() {{ local bin=\"${{IYAGI_DAEMON_BIN-}}\"; [ -n \"$bin\" ] && [ -x \"$bin\" ] || bin=\"{binary}\"; \"$bin\" \"$@\"; }}\n\
+         # IYAGI_DAEMON_BIN은 실행 가능한 절대 경로일 때만 쓴다(옛 데몬이 남긴 죽은 경로와,\n\
+         # 지금 폴더를 기준으로 한 상대 경로는 무시).\n\
+         __iyagi_daemon() {{ local bin=\"${{IYAGI_DAEMON_BIN-}}\"; [ -n \"$bin\" ] && [ -x \"$bin\" ] && [[ \"$bin\" == /* ]] || bin=\"{binary}\"; \"$bin\" \"$@\"; }}\n\
          # 권한 플래그는 한 곳에서 고른다: IYAGI_NO_SANDBOX=1이면 샌드박스 없이 띄운다.\n\
          __iyagi_claude_flags() {{\n\
            if [ \"${{IYAGI_NO_SANDBOX-}}\" = \"1\" ]; then flags=(--dangerously-skip-permissions)\n\
@@ -1348,6 +1349,49 @@ mod tests {
                 run(function, "1").ends_with("-- --dangerously-skip-permissions x\n"),
                 "{function}"
             );
+        }
+    }
+
+    /// 상대 경로 `IYAGI_DAEMON_BIN`은 지금 폴더에 놓인 프로그램을 실행할 수 있어 쓰지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_daemon_override_is_ignored() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !Path::new("/bin/zsh").is_file() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let fake = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho {name} \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let baked = fake("baked");
+        // 지금 폴더에 실행 파일이 있어도 이름만 적힌 값은 쓰지 않는다.
+        fake("iyagi-termd");
+        let script = dir.path().join("profiles.zsh");
+        std::fs::write(
+            &script,
+            render_script(&baked, "/d", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL),
+        )
+        .unwrap();
+        for value in ["iyagi-termd", "./iyagi-termd"] {
+            let out = std::process::Command::new("/bin/zsh")
+                .args([
+                    "-fc",
+                    &format!(
+                        "source {} && ccd x",
+                        shell_quote(&script.display().to_string())
+                    ),
+                ])
+                .current_dir(dir.path())
+                .env("IYAGI_DAEMON_BIN", value)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{value}: {out:?}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(stdout.starts_with("baked "), "{value}: {stdout}");
         }
     }
 

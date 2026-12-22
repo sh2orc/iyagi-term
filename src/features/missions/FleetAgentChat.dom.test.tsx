@@ -111,16 +111,18 @@ it.each(["교체", "목록 없음", "지난 시도"] as const)("종료된 질문
     showOutput={false} onDecision={open} />);
   try {
     await flushAsync(12);
+    if (mode === "지난 시도") {
+      expect(ui.container.querySelector(".fleet-open-decision")).toBeNull();
+      expect(client.bindingList).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      return;
+    }
     const button = ui.container.querySelector(".fleet-open-decision")!;
     expect(button.textContent).toContain(t("missions.fleet.requestedBy", { cli: "Claude Code" }));
-    if (mode === "지난 시도") {
-      expect(client.bindingList).not.toHaveBeenCalled();
-      expect(button.textContent).not.toContain("Codex");
-    } else {
-      expect(client.bindingList).toHaveBeenCalledTimes(1);
-      const model = mode === "목록 없음" ? t("missions.office.modelUnknown") : "Codex · next-codex";
-      expect(button.textContent).toContain(t("missions.talk.afterReply", { model }));
-    }
+    expect(client.bindingList).toHaveBeenCalledTimes(1);
+    const model = mode === "목록 없음" ? t("missions.office.modelUnknown") : "Codex · next-codex";
+    expect(button.textContent).toContain(t("missions.talk.afterReply", { model }));
     expect(read).not.toHaveBeenCalled();
     ui.rerender(<InspectorExecutionCounts mission={mission} primaryClis="" refreshKey="same"
       showOutput onDecision={open} />);

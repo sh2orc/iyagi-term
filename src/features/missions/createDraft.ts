@@ -68,6 +68,13 @@ export interface MissionCreateDraft {
   undo?: OutlineUndo | null;
   groupId?: string;
   templateId: string | null;
+  /** Last known team name and one-step switch history belong to this window only. */
+  teamPreview?: { templateId: string; revision: string; label: string; hint?: string; clientVersion: number };
+  appliedTeam?: {
+    id: string;
+    clientVersion: number;
+    previous?: { templateId: string | null; revision?: string; chosen: boolean; edited: boolean };
+  };
   teamDraft?: MissionTeamDraft;
   teamEdits?: MissionTeamEdit[];
   primaryOnly?: boolean;

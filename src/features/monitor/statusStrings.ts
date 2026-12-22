@@ -10,6 +10,7 @@ import { t } from "../../i18n";
 import type { QueueReason } from "../../generated/QueueReason";
 import type { TerminalConnection } from "../../generated/TerminalConnection";
 import type { WorkloadState } from "../../generated/WorkloadState";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { formatGiB } from "./format";
 
 export interface QueueWaitContext {
@@ -187,6 +188,33 @@ export function exitReasonText(exit: ExitInfoLike): string {
       base = t("monitor.exit.unknown");
   }
   return exit.detail ? `${base} — ${t("monitor.exit.detail", { detail: exit.detail })}` : base;
+}
+
+// 데몬이 작업을 FAILED·INTERRUPTED로 끝낼 때 남기는 코드(orchestrator의 fail_workload, 시작 기록 실패, 재시작 복구).
+const WORKLOAD_FAILURE_KEY: Record<string, string> = {
+  SPAWN_FAILED: "monitor.failure.spawnFailed",
+  GROUP_ATTACH_FAILED: "monitor.failure.groupAttachFailed",
+  CAPABILITY_UNAVAILABLE: "monitor.failure.capabilityUnavailable",
+  DAEMON_UNAVAILABLE: "monitor.failure.daemonUnavailable",
+  INVALID_ARGUMENT: "monitor.failure.invalidArgument",
+  STARTING_WRITE_FAILED: "monitor.failure.startingWriteFailed",
+  JOURNAL_LIMIT: "monitor.exit.journalLimit",
+  DISK_FULL: "monitor.exit.diskFull",
+  DAEMON_RESTART: "monitor.interrupted",
+};
+
+/**
+ * 창이 없어 종료 정보를 받지 못한 작업의 실패·중단 사유 한 줄 — 데몬 요약의 종료 코드·오류 코드로 만든다.
+ * 코드는 문장 뒤에 근거로 그대로 남긴다(exitReasonText와 같은 모양). 성공·취소는 상태 문구로 충분해 null이다.
+ */
+export function workloadFailureText(workload: Pick<WorkloadSummary, "state" | "exit_code" | "last_error_code">): string | null {
+  if (workload.state !== "FAILED" && workload.state !== "INTERRUPTED") return null;
+  const code = workload.last_error_code;
+  // 코드 없는 중단은 지금까지처럼 재시작으로 안내한다(interruptedText).
+  const base = workload.state === "FAILED" && workload.exit_code != null ? t("monitor.exit.processExit", { code: workload.exit_code })
+    : !code ? t(workload.state === "INTERRUPTED" ? "monitor.interrupted" : "monitor.exit.unknown")
+    : t(Object.hasOwn(WORKLOAD_FAILURE_KEY, code) ? WORKLOAD_FAILURE_KEY[code] : "monitor.exit.unknown");
+  return code ? `${base} — ${t("monitor.exit.detail", { detail: code })}` : base;
 }
 
 /** 1 MiB 초과 붙여넣기 거절 + 파일 전달 안내 (02 §6, 04 §6). */

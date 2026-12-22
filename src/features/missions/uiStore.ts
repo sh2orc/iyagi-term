@@ -18,12 +18,19 @@ import type { Phase } from "../../generated/Phase";
 import type { ModelChoiceTarget } from "./orchestrationLanes";
 
 export type TeamFilter = "all" | "running" | "awaiting" | "waiting" | "done";
-export type BoardFilter = "all" | "missions.board.hideCompleted" | TaskStatusDisplay["labelKey"];
+// Keep only IDs across board remounts. Resolve the overlap and focus target from the current board.
+export type EditChatLink = {
+  waitingId: string;
+  fromChat?: boolean;
+  board?: { source: "card" | "crew" | "flow"; taskId: string; runId?: string };
+};
+export type BoardFilter = "all" | "missions.board.hideCompleted" | "missions.team.editWait" | TaskStatusDisplay["labelKey"];
 export type BoardJumpSource = { kind: "card"; taskId: string }
-  | { kind: "crew"; taskId: string }
+  | { kind: "crew"; taskId: string; waitingId?: string }
   | { kind: "flow"; anchor: string; parentId?: string }
   | { kind: "chat"; anchor: string };
 export type DetailTab = "activity" | "exec" | "changes" | "verification";
+export type SeatTab = Extract<DetailTab, "activity" | "changes" | "verification">;
 // A pinned attempt is read-only. A live terminal always needs an explicit selection.
 export type OfficeSeat = {
   taskId: string;
@@ -89,12 +96,13 @@ export interface MissionUiState {
     expanded: boolean; target: string; lastPeer: string | null; replyRunId?: string;
     /** 다른 수신자를 보는 동안에도 작성 중이던 실행을 기억한다. */
     draftRuns?: ReadonlyMap<string, string>;
+    editLink?: EditChatLink;
     returnNote?: NoteOrigin;
     /** 다른 담당자의 받은 메모를 보느라 가려진 새 메모 ID. */
     pendingPeers?: readonly string[];
   };
   /** 복귀 시 한 번 찾아갈 카드나 대화. 대화는 열었던 실행에서만 이어 간다. */
-  boardOrigin?: { taskId: string; crewRole?: string; chatRunId?: string; chatNote?: NoteOrigin; modelChoice?: ModelChoiceTarget; processRunId?: string; replyMessageId?: string };
+  boardOrigin?: { taskId: string; seatTab?: SeatTab; crewRole?: string; chatRunId?: string; chatNote?: NoteOrigin; modelChoice?: ModelChoiceTarget; processRunId?: string; replyMessageId?: string };
   /** One-shot board focus can be consumed while the office still needs its original seat. */
   officeReturn?: (OfficeSeat & { chat?: FleetChatPosition; source?: "decision" | "stage" })
     | { source: "stage" | "decision"; taskId?: never; chat?: never };
@@ -102,10 +110,12 @@ export interface MissionUiState {
   boardJump?: {
     taskId: string;
     showAll: boolean;
+    collapseOnReturn?: boolean;
     source?: BoardJumpSource;
     returnSeat?: { taskId: string; chat?: FleetChatPosition };
   };
   boardCompact: boolean;
+  boardListOpen?: boolean;
   /** current는 현재 단계를 따라가고, 단계 이름은 사용자가 펼쳐 둔 기록을 유지한다. */
   boardStage?: "current" | Exclude<Phase, "done">;
   /** 오피스에서 명시적으로 연 단계로 한 번만 이동한다. */
@@ -157,7 +167,7 @@ export interface MissionUiStoreState {
   getUi(missionId: string): MissionUiState;
   patchUi(missionId: string, patch: Partial<MissionUiState>): void;
   /** 사용자의 task 선택(같은 행 재클릭은 유지 — 목록 흔들기 없음). */
-  selectTask(missionId: string, taskId: string | null, origin?: { from: "board"; crewRole?: string; runId?: string; process?: boolean; replyMessageId?: string }): void;
+  selectTask(missionId: string, taskId: string | null, origin?: { from: "board"; seatTab?: SeatTab; crewRole?: string; runId?: string; process?: boolean; replyMessageId?: string }): void;
   /**
    * 자동 선택 — 선택이 비어 있을 때만 채운다. side sheet는 열지 않는다(중간 폭에서
    * 사용자가 고르기 전에는 상세가 목록을 가리지 않는다 — 05 §7).
@@ -198,7 +208,7 @@ export function defaultMissionUi(): MissionUiState {
 }
 
 const boardFilters: readonly BoardFilter[] = [
-  "all", "missions.board.hideCompleted", "missions.runState.stopping", "missions.blocked.awaitingDependency",
+  "all", "missions.board.hideCompleted", "missions.team.editWait", "missions.runState.stopping", "missions.blocked.awaitingDependency",
   "missions.blocked.providerRateLimited", "missions.blocked.transientRetry", "missions.blocked.planFormatRepair",
   "missions.requiredRepair.assigned", "missions.requiredRepair.applyPending",
   "missions.taskStatus.planned", "missions.taskStatus.ready", "missions.taskStatus.starting",
@@ -275,11 +285,12 @@ export const useMissionUiStore = create<MissionUiStoreState>((set, get) => ({
           selectedTaskId: taskId,
           retryBindingHint: undefined,
           boardOrigin: taskId && origin ? { taskId, crewRole: origin.crewRole,
+            ...(origin.seatTab && { seatTab: origin.seatTab }),
             ...(origin.replyMessageId && { replyMessageId: origin.replyMessageId }),
             ...(origin.process && { processRunId: origin.runId }) } : undefined,
           selectedRunId: origin?.runId ?? null,
           rightPane: "detail",
-          detailTab: "activity",
+          detailTab: origin?.seatTab ?? "activity",
           narrowView: "team",
           selectedByUser: taskId !== null,
           sheetOpen: taskId !== null,

@@ -48,6 +48,13 @@ The daemon uses the OS credential store first. On Linux, if that store is unavai
 
 ## Codex authentication
 
+For Codex subscriptions, saving a team and continuing or starting a new mission checks each primary connection in a temporary workspace. Roles using the same connection share a CLI process. The check opens ephemeral sessions for the required read and write modes, checks sign-in, model, advertised effort levels and approval settings, and stops before sending a task or starting inference. Repository-specific settings and subsequent model responses may still differ.
+
+- **Save team only** keeps your role assignments and defers the session check until mission creation. Installation checks and consent still apply to new connections.
+- If setup fails, follow the prompt to the affected role’s model, effort or permission settings. Your goal stays in the form. Changing a setting does not start a mission.
+- In the failed task’s details or team board, **Check connection only** opens a temporary session for the current retry model without resuming work or consuming an attempt. Older logs containing only `thread/start was rejected` do not identify the original cause.
+- **Check session and retry** verifies the latest settings before requesting a retry. The same check applies to retries from a recovery decision. API key connections check model and effort during actual startup.
+
 For **ChatGPT subscription**, sign in with official Codex CLI, then save a model connection with runtime **Codex**, provider `openai`, and authentication **Subscription**. The daemon and CLI must use the same `CODEX_HOME` (default: `.codex` in your home directory). Codex manages login and token refresh. The daemon requires a ChatGPT account; an API key login cannot satisfy a subscription binding. [Official authentication guide](https://learn.chatgpt.com/docs/auth)
 
 For an **API key**, register a Codex-specific connection with the daemon. The OpenCode section below explains CLI builds, data directories, and stdin:

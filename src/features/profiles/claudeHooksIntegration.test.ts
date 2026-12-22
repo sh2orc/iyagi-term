@@ -52,7 +52,7 @@ describe("claudeHooksIntegration.classifyHooksStatus", () => {
 });
 
 describe("claudeHooksIntegration.manualSnippet", () => {
-  it("Notification·SessionStart·SessionEnd·PostToolUse·PreToolUse 다섯 이벤트를 모두 담는다", () => {
+  it("편집 전후와 점유 해제를 포함한 여섯 이벤트를 모두 담는다", () => {
     const parsed = JSON.parse(manualSnippet("iyagi-termd hook"));
     expect(Object.keys(parsed.hooks).sort()).toEqual([
       "Notification",
@@ -60,6 +60,7 @@ describe("claudeHooksIntegration.manualSnippet", () => {
       "PreToolUse",
       "SessionEnd",
       "SessionStart",
+      "Stop",
     ]);
   });
 });

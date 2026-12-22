@@ -581,7 +581,7 @@ impl MissionService {
             task.workspace_id = Some(id);
             self.commit_actor(
                 snapshot.mission.clone(),
-                "engine.prepare_workspace",
+                super::timing::PREPARE_WORKSPACE_METHOD,
                 vec![
                     Entity::Run(Box::new(run.clone())),
                     Entity::Task(Box::new(task.clone())),
@@ -1673,7 +1673,7 @@ impl MissionService {
         upserts.push(Entity::Task(Box::new(task)));
         self.commit_actor_effects(
             mission,
-            "engine.adapter_event",
+            super::timing::ADAPTER_EVENT_METHOD,
             upserts,
             team_intents,
             updates,

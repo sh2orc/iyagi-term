@@ -4,8 +4,10 @@ import { useI18n } from "../../i18n";
 import { mentionsSignIn } from "./authRecovery";
 import { moreRequestsLabel, useReplyDrafts } from "./decisionAnswers";
 import { approvalText, fileChangeRequest } from "./FileChangeApproval";
-import { nextModelText } from "./labels";
+import { nextModelText, roleLabel } from "./labels";
+import { agentRequest, isReconciledDecision } from "./selectors";
 import { assignmentKey, type OfficeBinding } from "./officeAssignment";
+import { useMissionStore } from "./store";
 import { formatClock, useArtifactText } from "./viewUtils";
 import "./chatRequests.css";
 
@@ -62,6 +64,29 @@ export function RequestPreview({ kind, question, fallback, priorAuth }: {
   </> : null;
 }
 
+export function RequestLink({ request, draft, navigate, label, localTitle }: {
+  request: Decision;
+  draft: boolean;
+  navigate: (request: Decision) => void;
+  label?: string;
+  localTitle?: string;
+}) {
+  const { t } = useI18n();
+  const task = useMissionStore(s => request.affected_task_ids.length === 1 ? s.tasks[request.affected_task_ids[0]] : undefined);
+  const action = !localTitle && !agentRequest(request) ? "missions.fleet.openInBoard" : draft ? "missions.decision.resumeDraft" : null;
+  return <button type="button" className="fleet-review-choice" data-fleet-next-request={label ? request.id : undefined}
+    data-banner-request={localTitle ? request.id : undefined}
+    data-fleet-pick-request={!localTitle && !label ? request.id : undefined} onClick={() => navigate(request)}>
+    {label && <strong>{label}</strong>}
+    {request.blocking && <b>{t("missions.decision.blocking")}</b>}
+    <span>{localTitle ?? t(isReconciledDecision(request) ? "missions.recovery.summary" : `missions.banner.kind.${request.kind}`)}</span>
+    <time dateTime={request.created_at}>{formatClock(request.created_at)}</time>
+    {task?.mission_id === request.mission_id &&
+      <bdi>#{task.ordinal + 1} {roleLabel(t, task.role)} · {task.title}</bdi>}
+    <span className="fleet-review-action">{action && t(action)} <span aria-hidden="true">→</span></span>
+  </button>;
+}
+
 type Props = {
   requests: readonly Decision[];
   showOutput: boolean;
@@ -96,10 +121,32 @@ export function MoreRequests({ requests, showOutput, open, disabled, name }: Pro
   const drafts = useReplyDrafts(requests[0]?.mission_id);
   const rest = requests.slice(1);
   const summary = moreRequestsLabel(t, rest, drafts);
-  return <details className="chat-requests" onToggle={event => setExpanded(event.currentTarget.open)}>
+  return <details className="chat-requests" onToggle={event => setExpanded(event.currentTarget.open)}
+    onKeyDown={event => {
+      if (!event.currentTarget.open || event.defaultPrevented || event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+        // Keep navigation inside this request list even when the surrounding task list handles arrows.
+        event.preventDefault();
+        event.stopPropagation();
+        const choices = [...event.currentTarget.querySelectorAll<HTMLElement>("summary, button:not(:disabled)")];
+        const index = choices.findIndex(choice => choice === event.target);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1
+          : event.key === "ArrowUp" ? Math.max(0, index - 1) : Math.min(choices.length - 1, index + 1);
+        choices[next]?.focus();
+        return;
+      }
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      event.currentTarget.querySelector("summary")?.focus();
+      event.currentTarget.open = false;
+      setExpanded(false);
+    }}>
     <summary aria-label={name ? summary + " · " + name : undefined}>{summary}</summary>
     {expanded && <div>
-      {rest.map(item => <button key={item.id} type="button" disabled={disabled} onClick={() => open(item.id)}>
+      {rest.map(item => <button key={item.id} type="button" data-request-id={item.id} disabled={disabled} onClick={() => open(item.id)}>
         <time dateTime={item.created_at}>{formatClock(item.created_at)}</time>
         {item.blocking && <b>{t("missions.decision.blocking")}</b>}
         <span>{t(requestAction(item, drafts))} ↗</span>

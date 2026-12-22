@@ -1,20 +1,22 @@
-import { type Ref, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, type Ref, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
-import { compactBlockedReason, modelText, roleLabel, type TaskStatusDisplay } from "./labels";
+import { compactBlockedReason, failureAttemptLabel, modelText, roleLabel, type TaskStatusDisplay } from "./labels";
 import { messageTargetAcceptsInput } from "./messageSubmission";
-import { TaskContact, TaskModelAction, type ManageTask } from "./TaskPrerequisites";
+import { BoardEditWaitLinks, TaskContact, TaskModelAction, WaitingDecision, type ManageTask, type OpenBoardChat } from "./TaskPrerequisites";
+import { useRunStalled } from "./lastOutput";
 import { officeAssignment, officeExecution, teamAssignment, type OfficeBinding } from "./officeAssignment";
-import { lanes, needsModelChoice, type Lane } from "./orchestrationLanes";
+import { editWaitText, lanes, needsModelChoice, type EditWait, type Lane } from "./orchestrationLanes";
+import { MoreEditPaths } from "./MoreEditPaths";
 import { taskStage, waitingForQuota } from "./executionKind";
 import { automaticWaitText } from "./RateLimitNotice";
-import { decisionOrder, isTaskFailureDecision, matchesTaskInput, selectPrimaryRun, taskInputs } from "./selectors";
+import { currentFailedRun, decisionOrder, firstBlockingDecision, isTaskFailureDecision, matchesTaskInput, selectPrimaryRun, taskInputs } from "./selectors";
 import { useMissionStore } from "./store";
-import { rememberBoardSeat, useMissionUiStore } from "./uiStore";
+import { rememberBoardSeat, useMissionUiStore, type SeatTab } from "./uiStore";
 
 export type CrewTask = {
   task: Task;
@@ -23,6 +25,7 @@ export type CrewTask = {
   decision?: Decision;
   repairOwner?: Task;
   repairSources?: readonly Task[];
+  editWait?: EditWait;
 };
 type Station = {
   role: Task["role"];
@@ -32,13 +35,17 @@ type Station = {
   succeeded: number;
 };
 
+export type OpenCrewTask = (id: string, instruct: boolean, crewRole?: string, seatTab?: SeatTab) => void;
+
+type EditPeer = { task: Task; paths: readonly string[] };
+
 type CrewActions = {
   mission: Mission;
   decisions: readonly Decision[];
   disconnected: boolean;
   successors: ReadonlyMap<string, { tasks: Task[] }>;
-  open: (id: string, instruct: boolean, crewRole?: string) => void;
-  openChat: (id: string) => void;
+  open: OpenCrewTask;
+  openChat: OpenBoardChat;
   openDecision: (id: string) => void;
   manage?: ManageTask;
 };
@@ -63,7 +70,8 @@ export function useCrewWork(state: Mission["state"], work: CrewTask[]) {
   }, [state, running, runs, work]);
 }
 
-export type FocusCrewTask = (taskId: string) => boolean;
+type EditReturn = { waitingId: string; action: "chat" | "card"; runId?: string };
+export type FocusCrewTask = (taskId: string, back?: EditReturn) => boolean;
 
 function decisionAction(decision: Decision, task?: Task) {
   if (isTaskFailureDecision(decision)) return "missions.board.recoveryOptions";
@@ -71,12 +79,15 @@ function decisionAction(decision: Decision, task?: Task) {
   return task && matchesTaskInput(task, decision) ? "missions.talk.answer" : "missions.board.decide";
 }
 
-export function MissionCrew({ mission, work, decisions, models, done, focusTask, focusRef, openDecision, open, openChat, manage, disconnected, successors, returnTo }: CrewActions & {
+export function MissionCrew({ attention, speakers, rosterId, mission, work, decisions, models, done, focusTask, focusRef, openDecision, open, openChat, manage, disconnected, successors, returnTo }: CrewActions & {
+  attention: CrewAttentionState;
+  speakers?: ReadonlyMap<string, ReactNode>;
+  rosterId?: string;
   work: CrewTask[];
   focusRef: Ref<FocusCrewTask>;
   models?: ReadonlyMap<string, OfficeBinding>;
   done: number;
-  focusTask: (id: string) => void;
+  focusTask: (id: string, waitingId?: string) => void;
   returnTo?: { taskId: string; role: string };
 }) {
   const { t } = useI18n();
@@ -87,37 +98,63 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
     select(taskId);
   };
   const compact = useMissionUiStore(state => state.getUi(mission.id).boardCompact);
+  const candidate = mission.candidate_id;
+  const hasChanges = useMissionStore(s => !!candidate && !!s.candidates[candidate]);
+  const hasChecks = useMissionStore(s => !!candidate &&
+    Object.values(s.verifications).some(check => check.candidate_id === candidate));
   const heading = useRef<HTMLHeadingElement>(null);
   const teamTitle = useRef<HTMLElement>(null);
   const grid = useRef<HTMLDivElement>(null);
+  const editQueue = useRef<HTMLDetailsElement>(null);
   const focusedSeat = useRef<{ element: HTMLElement; card: HTMLElement; role: string } | null>(null);
   const origin = useRef<string | null>(returnTo?.role ?? null);
   const originTask = useRef(returnTo?.taskId);
-  const { stations, byId } = useMemo(() => {
-    const byId = new Map<string, CrewTask>();
+  const { byId, editWaits, waiters, queue, priorities } = attention;
+  const stations = useMemo(() => {
     const byRole = new Map<Task["role"], Station>();
     for (const entry of mission.role_bindings) {
       byRole.set(entry.role, { role: entry.role, bindingId: entry.primary_binding_id, tasks: [], succeeded: 0 });
     }
     for (const item of work) {
       const { task } = item;
-      byId.set(task.id, item);
       const role = task.role;
       const seat: Station = byRole.get(role) ?? { role, tasks: [], succeeded: 0 };
       seat.tasks.push(item);
       if (item.task.state === "succeeded" && item.status !== "missions.requiredRepair.applyPending") seat.succeeded++;
       if (!seat.current || lanes.indexOf(item.lane) < lanes.indexOf(seat.current.lane)
+        || (item.lane === "attention" && seat.current.lane === "attention" &&
+          (priorities.get(task.id) ?? Infinity) < (priorities.get(seat.current.task.id) ?? Infinity))
         || (item.lane === "finished" && seat.current.lane === "finished" && item.task.updated_at > seat.current.task.updated_at)) {
         seat.current = item;
       }
       byRole.set(role, seat);
     }
-    return { stations: [...byRole.values()], byId };
-  }, [mission.role_bindings, work]);
+    return [...byRole.values()];
+  }, [mission.role_bindings, work, priorities]);
   const selected = selectedId ? byId.get(selectedId) : undefined;
   const station = selected && stations.find(seat => seat.role === selected.task.role);
   const currentId = selected?.task.id;
-  useImperativeHandle(focusRef, () => (id: string) => {
+  useImperativeHandle(focusRef, () => (id: string, back?: EditReturn) => {
+    // One owner can be linked from several rows. Return to the exact row
+    // even when another owner has finished or the task list was filtered.
+    if (back) {
+      const { waitingId, action } = back;
+      const queue = editQueue.current;
+      const row = queue && [...queue.querySelectorAll<HTMLElement>("[data-edit-waiter]")]
+        .find(item => item.dataset.editWaiter === waitingId);
+      if (queue && row) {
+        const selector = action === "chat" ? "[data-edit-chat]" : "[data-crew-owner]";
+        const trigger = [...row.querySelectorAll<HTMLButtonElement>(selector)]
+          .find(button => (button.dataset.editChat ?? button.dataset.crewOwner) === id &&
+            (!back.runId || button.dataset.instructRun === back.runId));
+        queue.open = true;
+        if (action === "card") rememberBoardSeat(mission.id, waitingId);
+        (trigger ?? row.querySelector<HTMLButtonElement>("[data-edit-task]"))?.focus();
+        return true;
+      }
+      // Once released, follow the task that was waiting, even if it started.
+      if (byId.has(waitingId)) id = waitingId;
+    }
     const item = byId.get(id);
     if (!item) return false;
     rememberBoardSeat(mission.id, id);
@@ -162,11 +199,17 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
   const otherInput = selected && currentDecision && !matchesTaskInput(selected.task, currentDecision)
     ? taskInputs(selected.task, decisions)[0] : undefined;
   const repairOwner = selected?.repairOwner;
+  const editGate = editWaits.length ? firstBlockingDecision(mission.id, decisions, id => byId.get(id)?.task) : undefined;
+  const previewPaths = editWaits.length === 1 && editWaits[0].wait.length === 1
+    ? editWaits[0].wait[0].paths : undefined;
+  const editPeers = selected?.editWait?.map(({ owner, paths }) => ({ task: owner, paths }))
+    ?? (currentId ? waiters.get(currentId) : undefined) ?? [];
   const view = { models, mission, focusTask, disconnected, prefix };
   const taskLink = (item: CrewTask, showRole = false) => <button type="button" key={item.task.id} className="crew-link"
     data-state={item.lane} data-flow-task={item.task.id} aria-pressed={selectedId === item.task.id}
     onClick={() => explore(item.task.id)}>
-    <span>{item.task.ordinal + 1} · {item.decision ? t(`missions.banner.kind.${item.decision.kind}`) : t(item.status)}</span>
+    <span>{item.task.ordinal + 1} · {item.decision ? t(`missions.banner.kind.${item.decision.kind}`)
+      : item.editWait ? editWaitText(t, item.editWait) : t(item.status)}</span>
     <strong>{item.task.title}</strong>
     {showRole && <small>{roleLabel(t, item.task.role)}</small>}
   </button>;
@@ -178,7 +221,7 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
       return item ? taskLink(item, true) : <span key={id}>{t("missions.board.missing")}</span>;
     })}
   </div>;
-  return <section className="mission-crew" aria-label={t("missions.crew.title")}>
+  return <section id={rosterId} className="mission-crew" aria-label={t("missions.crew.title")}>
     {stations.length > 0 && <DeskSymbols prefix={prefix} />}
     <div className="mission-crew-header">
       <strong ref={teamTitle} tabIndex={-1}>{t("missions.crew.title")}</strong>
@@ -188,8 +231,28 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
         onClick={() => useMissionUiStore.getState().patchUi(mission.id, { boardCompact: !compact })}>{t("missions.crew.compact")}</button>}
     </div>
     {work.length > 0 && <progress aria-label={t("missions.office.success")} max={work.length} value={done} />}
-    <CrewAttention key={mission.id} mission={mission} decisions={decisions} disconnected={disconnected} showingSeats={!selected} teamTitle={teamTitle}
-      byId={byId} successors={successors} openDecision={openDecision} open={open} openChat={openChat} manage={manage} />
+    {!!editWaits.length && <details ref={editQueue} className="crew-edit-waits">
+      <summary>{t("missions.crew.editQueue", { count: editWaits.length })}
+        {previewPaths && <> · <bdi>{previewPaths[0]}</bdi>
+          {previewPaths.length > 1 && <> (+{previewPaths.length - 1})</>}</>}
+      </summary>
+      {editGate ? <p className="muted">{t("missions.board.editDecision")}{" "}
+        <WaitingDecision source="crew" missionId={mission.id} decisions={decisions} open={openDecision}
+          disabled={disconnected} owners={editWaits.flatMap(({ wait }) => wait.map(entry => entry.owner))} />
+      </p> : <p className="muted">{t("missions.board.editResume")}</p>}
+      {editWaits.map(({ task, wait }) => <div key={task.id} data-edit-waiter={task.id}>
+        <button type="button" className="link" data-edit-task={task.id}
+          aria-label={t("missions.crew.locate") + " · #" + (task.ordinal + 1) + " " + task.title}
+          onClick={() => focusTask(task.id, task.id)}>#{task.ordinal + 1} {task.title} →</button>
+        {messageTargetAcceptsInput(mission, task) && <button type="button" data-edit-chat={task.id}
+          aria-label={t("missions.talk.direct") + " · #" + (task.ordinal + 1) + " " + task.title}
+          onClick={() => openChat(task.id, task.id)}>{t("missions.talk.direct")} →</button>}
+        <BoardEditWaitLinks source="crew" wait={wait} waitingId={task.id} locate={id => focusTask(id, task.id)}
+          disconnected={disconnected} decisions={decisions} openDecision={openDecision} openChat={openChat} />
+      </div>)}
+    </details>}
+    <CrewAttention key={mission.id} mission={mission} queue={queue} disconnected={disconnected} showingSeats={!selected} teamTitle={teamTitle}
+      byId={byId} openDecision={openDecision} open={open} openChat={openChat} manage={manage} />
     {selected && station ? <div className="crew-flow" onKeyDown={event => {
       if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
       event.preventDefault();
@@ -203,6 +266,14 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
         </h3>
       </div>
       {station.tasks.length > 1 && <div className="crew-parallel">{station.tasks.map(task => taskLink(task))}</div>}
+      {!!editPeers.length && <div className="crew-edit-peers">
+        <strong>{t(selected.editWait ? "missions.crew.waitingOnEdits" : "missions.crew.waitingOnMe")} · {editPeers.length}</strong>
+        {editPeers.map(({ task, paths }) => <div key={task.id} className="edit-wait-scopes">
+          <button type="button" className="link" data-edit-peer={task.id}
+            onClick={() => explore(task.id)}>#{task.ordinal + 1} {task.title} · <bdi>{paths[0]}</bdi> →</button>
+          {paths.length > 1 && <MoreEditPaths paths={paths} task={`#${task.ordinal + 1} ${task.title}`} />}
+        </div>)}
+      </div>}
       <div className="crew-path">
         {related(selected.task.depends_on, true)}
         <FlowArrow connected={selected.task.depends_on.length > 0} />
@@ -223,9 +294,10 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
           onClick={() => openDecision(otherInput.id)}>{t(decisionAction(otherInput, selected.task))}</button>}
         <TaskModelAction mission={mission} item={selected} disconnected={disconnected} manage={manage} />
         <button type="button" onClick={() => open(selected.task.id, false, origin.current ?? undefined)}>{t("missions.office.showDetail")}</button>
-        {mission.state !== "draft" && messageTargetAcceptsInput(mission, selected.task) && <button type="button"
+        {!speakers?.has(selected.task.id) && mission.state !== "draft" && messageTargetAcceptsInput(mission, selected.task) && <button type="button"
           onClick={() => openChat(selected.task.id)}>{t("missions.detail.instruct")}</button>}
       </div>
+      {!!speakers?.size && <div className="team-speakers">{[...speakers.values()]}</div>}
     </div> : <div className="mission-crew-grid" ref={grid} tabIndex={-1} data-compact={compact || undefined}>
       {stations.flatMap(seat => {
         const key = seat.role ?? "auto";
@@ -236,22 +308,32 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
         for (const item of seat.tasks) {
           if (item === seat.current) continue;
           if (item.task.state === "running" || item.task.state === "awaiting_input") visible.push(item);
-          else if (item.lane === "attention") hiddenAlerts++;
+          else if (item.lane === "attention" && (item.decision || priorities.has(item.task.id))) hiddenAlerts++;
         }
         return visible.map(current => <div key={current?.task.id ?? key} className="crew-seat"
           onFocusCapture={event => { focusedSeat.current = { element: event.target, card: event.currentTarget, role: key }; }}
           onBlurCapture={event => { if (event.relatedTarget) focusedSeat.current = null; }}>
-          <CrewStation {...view} seat={{ ...seat, current }} compact={compact} parallel={visible.length > 1} />
+          <CrewStation {...view} seat={{ ...seat, current }} compact={compact} parallel={visible.length > 1} open={open} />
+          {current && speakers?.get(current.task.id)}
           {current && <div className="crew-seat-actions">
             <button type="button" data-flow-role={key} data-crew-explore={current.task.id} className="crew-explore"
               onClick={() => { origin.current = key; originTask.current = current.task.id; explore(current.task.id); }}>
               <span className="mission-sr-only">{roleLabel(t, seat.role)} · #{current.task.ordinal + 1} · {current.task.title}</span>
               {current === seat.current && hiddenAlerts > 0 && <span>{t("missions.board.attention")} {hiddenAlerts}</span>}
+              {waiters.has(current.task.id) && <span>{t("missions.crew.editImpact", { count: waiters.get(current.task.id)!.length })}</span>}
               {t("missions.crew.flow")} {seat.tasks.length} ›
             </button>
             <TaskModelAction mission={mission} item={current} disconnected={disconnected} manage={manage} />
-            <TaskContact source="crew" item={current} mission={mission} decisions={decisions} disconnected={disconnected}
-              openDecision={openDecision} openChat={openChat} />
+            {!speakers?.has(current.task.id) && <TaskContact source="crew" item={current} mission={mission} decisions={decisions} disconnected={disconnected}
+              openDecision={openDecision} openChat={openChat} />}
+            {current.task.state === "succeeded" && <>
+              {hasChanges && <button type="button" data-seat-changes={current.task.id}
+                aria-label={t("missions.detail.tab.changesAll") + " · #" + (current.task.ordinal + 1) + " " + current.task.title}
+                onClick={() => open(current.task.id, false, undefined, "changes")}>{t("missions.detail.tab.changesAll")}</button>}
+              {hasChecks && <button type="button" data-seat-checks={current.task.id}
+                aria-label={t("missions.detail.tab.verificationAll") + " · #" + (current.task.ordinal + 1) + " " + current.task.title}
+                onClick={() => open(current.task.id, false, undefined, "verification")}>{t("missions.detail.tab.verificationAll")}</button>}
+            </>}
           </div>}
         </div>);
       })}
@@ -259,40 +341,67 @@ export function MissionCrew({ mission, work, decisions, models, done, focusTask,
   </section>;
 }
 
-type Attention = {
+type CrewAttentionItem = {
   key: string;
   task?: Task;
   decision?: Decision;
   priority: number;
   impact: number;
+  edits: number;
   status: string;
 };
 
-const attentionPreview = 3;
-
-function CrewAttention({ mission, decisions, byId, successors, disconnected, open, openChat, openDecision, manage, showingSeats, teamTitle }:
-  CrewActions & { byId: ReadonlyMap<string, CrewTask>; showingSeats: boolean; teamTitle: { current: HTMLElement | null } }) {
-  const { t } = useI18n();
-  const [expanded, setExpanded] = useState(false);
-  const listId = useId();
-  const group = useRef<HTMLDivElement>(null);
-  const focused = useRef<HTMLElement | null>(null);
-  const queue = useMemo(() => {
-    const entries: Attention[] = [];
-    const covered = new Set<string>();
-    const impact = (tasks: Task[]) => {
-      const waiting = new Set<string>();
-      for (const task of tasks) {
-        if (task.state === "succeeded") continue;
-        for (const next of successors.get(task.id)?.tasks ?? []) {
-          if (next.state === "planned" || next.state === "blocked") waiting.add(next.id);
+// The workflow and Check first share one queue, independent of card filters.
+export function useCrewAttention(missionId: string, byId: ReadonlyMap<string, CrewTask>,
+  decisions: readonly Decision[], successors: CrewActions["successors"]) {
+  const { editWaits, waiters } = useMemo(() => {
+    const editWaits: { task: Task; wait: EditWait }[] = [];
+    const waiters = new Map<string, EditPeer[]>();
+    for (const item of byId.values()) {
+      const { task } = item;
+      if (item.editWait) {
+        editWaits.push({ task, wait: item.editWait });
+        for (const { owner, paths } of item.editWait) {
+          const peers = waiters.get(owner.id) ?? [];
+          peers.push({ task, paths });
+          waiters.set(owner.id, peers);
         }
       }
-      return waiting.size;
+    }
+    return { editWaits, waiters };
+  }, [byId]);
+  const queue = useMemo(() => {
+    const entries: CrewAttentionItem[] = [];
+    const covered = new Set<string>();
+    const downstream = new Set<string>();
+    const impact = (tasks: Task[]) => {
+      const waiting = new Set<string>();
+      const edits = new Set<string>();
+      const chain = new Set<string>();
+      for (const task of tasks) {
+        if (task.state === "succeeded") continue;
+        for (const peer of waiters.get(task.id) ?? []) edits.add(peer.task.id);
+        const failed = task.state === "failed" && byId.get(task.id)?.lane === "attention";
+        for (const next of successors.get(task.id)?.tasks ?? []) {
+          if (next.state === "planned" || next.state === "blocked") waiting.add(next.id);
+          if (failed && next.state === "blocked" && next.blocked_code === "dependency_failed") chain.add(next.id);
+        }
+      }
+      // Set iteration visits newly added descendants once, including shared successors.
+      for (const id of chain) {
+        downstream.add(id);
+        waiting.add(id);
+        for (const next of successors.get(id)?.tasks ?? []) {
+          if (next.state === "blocked" && next.blocked_code === "dependency_failed") chain.add(next.id);
+        }
+      }
+      // A single decision may cover several writers holding the same follow-up.
+      for (const id of edits) waiting.delete(id);
+      return { impact: waiting.size + edits.size, edits: edits.size };
     };
     // Each request gets one entry, including decisions that apply to the entire mission.
     for (const decision of decisions) {
-      if (decision.state !== "open" || decision.mission_id !== mission.id) continue;
+      if (decision.state !== "open" || decision.mission_id !== missionId) continue;
       const affected = decision.affected_task_ids.flatMap(id => byId.get(id)?.task ?? []);
       const asking = affected.filter(task => matchesTaskInput(task, decision));
       if (decision.kind === "approval" && decision.affected_task_ids.length && !asking.length) continue;
@@ -300,33 +409,61 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
       if (failure) {
         covered.add(failure.id);
         entries.push({ key: "decision-" + decision.id, decision, task: failure,
-          priority: decision.blocking ? 0 : 2, impact: impact([failure]), status: "missions.taskStatus.failed" });
+          priority: decision.blocking ? 0 : 2, ...impact([failure]), status: "missions.taskStatus.failed" });
         continue;
       }
       // An approval only covers the run that requested it, even if the plan lists other tasks.
       const coveredTasks = decision.blocking && decision.kind !== "approval" ? affected : asking;
       for (const task of coveredTasks) covered.add(task.id);
       entries.push({ key: "decision-" + decision.id, decision, task: asking[0] ?? affected[0],
-        priority: decision.blocking ? 0 : asking.length ? 1 : 3, impact: impact(coveredTasks),
+        priority: decision.blocking ? 0 : asking.length ? 1 : 3, ...impact(coveredTasks),
         status: asking.length ? "missions.taskStatus.awaitingInput"
           : decision.blocking ? "missions.decision.title" : "missions.office.nonBlocking" });
     }
     for (const { task, lane, status, decision } of byId.values()) {
       if (lane !== "attention" || covered.has(task.id)) continue;
-      // A downstream dependency error is already counted on the failed task.
-      // Any independent request on that downstream task was added above.
-      if (task.state === "blocked" && task.blocked_code === "dependency_failed" && task.depends_on.some(id => {
-        const parent = byId.get(id);
-        return parent?.lane === "attention" && parent.task.state === "failed";
-      })) continue;
       const input = status === "missions.taskStatus.awaitingInput";
       if (decision && !input && task.state !== "failed" && task.state !== "blocked") continue;
       entries.push({ key: `task-${task.id}-${task.active_run_id ?? task.attempt_count}-${status}`,
-        task, priority: input ? 1 : 2, impact: impact([task]), status });
+        task, priority: input ? 1 : 2, ...impact([task]), status });
     }
-    return entries.sort((a, b) => a.priority - b.priority || b.impact - a.impact ||
-      (a.decision && b.decision ? decisionOrder(a.decision, b.decision) : Number(!!b.decision) - Number(!!a.decision)));
-  }, [byId, decisions, successors, mission.id]);
+    // Children can arrive before their parent. Keep independent requests on them.
+    return entries.filter(item => item.decision || !item.task || !downstream.has(item.task.id))
+      .sort((a, b) => a.priority - b.priority || (a.priority ? b.impact - a.impact : 0) ||
+        (a.decision && b.decision ? decisionOrder(a.decision, b.decision) : Number(!!b.decision) - Number(!!a.decision)));
+  }, [byId, decisions, successors, waiters, missionId]);
+  const priorities = useMemo(() => {
+    const order = new Map<string, number>();
+    queue.forEach(({ task, decision }, index) => {
+      if (!task || order.has(task.id)) return;
+      // An unrelated note on a task should not promote it above a recovery.
+      if (decision && !decision.blocking && !isTaskFailureDecision(decision) && !matchesTaskInput(task, decision)) return;
+      order.set(task.id, index);
+    });
+    return order;
+  }, [queue]);
+  return { byId, queue, priorities, editWaits, waiters };
+}
+
+export type CrewAttentionState = ReturnType<typeof useCrewAttention>;
+
+const attentionPreview = 3;
+
+// Only visible rows subscribe to runs. The full diagnostic stays in the task details.
+function FailureSummary({ task }: { task: Task }) {
+  const { t } = useI18n();
+  const run = useMissionStore(s => currentFailedRun(task, selectPrimaryRun(s, task)));
+  return <>{run ? failureAttemptLabel(t, run) : t("missions.taskStatus.failed")}</>;
+}
+
+function CrewAttention({ mission, queue, byId, disconnected, open, openChat, openDecision, manage, showingSeats, teamTitle }:
+  Omit<CrewActions, "decisions" | "successors"> & { byId: ReadonlyMap<string, CrewTask>; queue: readonly CrewAttentionItem[];
+    showingSeats: boolean; teamTitle: { current: HTMLElement | null } }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
+  const group = useRef<HTMLDivElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     if (expanded && queue.length <= attentionPreview) setExpanded(false);
     // An answer from another window must never put focus on a different action.
@@ -338,7 +475,7 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
   const first = queue[0];
   // Single recovery and model actions already have a direct shortcut in the workflow or seat.
   if (queue.length === 1 && !first.impact && first.task &&
-      ((mission.state === "running" && first.task.state === "failed" && taskStage(first.task) === mission.phase &&
+      ((mission.state === "running" && first.task.required && first.task.state === "failed" && taskStage(first.task) === mission.phase &&
         isTaskFailureDecision(first.decision)) ||
        (showingSeats && manage && needsModelChoice(mission, byId.get(first.task.id))))) return null;
   const visible = expanded ? queue : queue.slice(0, attentionPreview);
@@ -353,11 +490,12 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
       </button>}
     </div>
     <div id={listId} className="crew-attention-list" data-expanded={expanded || undefined}>
-      {visible.map(({ key, decision, task, status, impact }) => {
+      {visible.map(({ key, decision, task, status, impact, edits }) => {
         const instruct = status === "missions.taskStatus.awaitingInput" && task && mission.state !== "draft"
           && messageTargetAcceptsInput(mission, task);
         const recover = task && (task.state === "failed" || task.state === "blocked") && manage;
-        const label = decision ? t(`missions.banner.kind.${decision.kind}`)
+        const label = task?.state === "failed" && (!decision || isTaskFailureDecision(decision)) ? <FailureSummary task={task} />
+          : decision ? t(`missions.banner.kind.${decision.kind}`)
           : task?.state === "blocked" ? compactBlockedReason(t, task.blocked_code) : t(status);
         const action = decision ? decisionAction(decision, task)
           : recover && task && needsModelChoice(mission, byId.get(task.id)) ? "missions.board.chooseModel"
@@ -375,7 +513,8 @@ function CrewAttention({ mission, decisions, byId, successors, disconnected, ope
             <strong>{task ? <><span>#{task.ordinal + 1}</span> <bdi>{task.title}</bdi></> : mission.title}</strong>
             <span>{task ? roleLabel(t, task.role) : t("missions.office.whole")} · {label}
               {status === "missions.office.nonBlocking" && " · " + t(status)}
-              {impact > 0 && " · " + t("missions.office.impact", { count: impact })}</span>
+              {impact > edits && " · " + t("missions.office.impact", { count: impact - edits })}
+              {edits > 0 && " · " + t("missions.crew.editImpact", { count: edits })}</span>
           </span>
           <span className="crew-attention-action">{t(action)} →</span>
         </button>;
@@ -393,7 +532,8 @@ function FlowArrow({ connected }: { connected: boolean }) {
   </svg>;
 }
 
-function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, compact, parallel }: {
+function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, compact, parallel, open }: {
+  open?: OpenCrewTask;
   compact?: boolean;
   parallel?: boolean;
   seat: Station; prefix: string; mission: Mission; models?: ReadonlyMap<string, OfficeBinding>;
@@ -406,32 +546,38 @@ function CrewStation({ seat, prefix, mission, models, focusTask, disconnected, c
   const assigned = models?.get(task?.binding_id ?? seat.bindingId ?? "");
   const { run, binding, model, labelKey } = teamAssignment(task, primary, assigned);
   const execution = task && officeExecution(mission.state, task, run);
+  // 프로세스가 끝난 채 결과 저장이 걸린 실행을 "실행 중"으로만 보이지 않게 한다(끊긴 연결의 옛 상태로는 말하지 않는다).
+  const stalled = useRunStalled(run) && !disconnected;
   const lane = seat.current?.lane === "attention" ? "attention" : execution?.lane ?? seat.current?.lane ?? "idle";
   const request = seat.current?.decision;
   const status = !seat.current ? t("missions.crew.idle")
     : request && !isTaskFailureDecision(request) && (request.blocking || (task && matchesTaskInput(task, request)))
       ? t(`missions.banner.kind.${request.kind}`)
+    : seat.current.editWait ? editWaitText(t, seat.current.editWait)
     : task && waitingForQuota(task) && !disconnected && lane === "waiting" && !seat.current.repairOwner
       ? automaticWaitText(task, i18n)
     : task?.state === "blocked" && !seat.current.repairOwner
     ? compactBlockedReason(t, task.blocked_code) : t(seat.current.status);
   const cli = modelText(binding, model);
   const source = t(labelKey);
+  // A queued task can still have a previous attempt. Don't present that log as the new worker.
+  const inspect = open && run && task && (task.state === "running" || task.state === "awaiting_input" ||
+    task.state === "succeeded" || task.state === "failed") ? open : undefined;
   const content = <>
     <DeskFigure prefix={prefix} role={seat.role ?? undefined} compact={compact} />
-    <strong>{roleLabel(t, seat.role)}{parallel && task && ` · #${task.ordinal + 1}`}</strong>
+    <strong>{roleLabel(t, seat.role)}{task && (parallel || seat.tasks.length > 1) && ` · #${task.ordinal + 1}`}</strong>
     <span className="crew-model" title={cli ? source + " · " + cli : undefined}>
       {cli && <small>{source}</small>}
       {cli || (seat.role ? t("missions.office.modelUnknown") : "—")}
     </span>
     <span className="crew-status">{lane === "attention" ? "! " : lane === "finished" && task?.state === "succeeded" ? "✓ " : "● "}
-      {status}{!parallel && seat.tasks.length > 1 && ` · ${seat.succeeded}/${seat.tasks.length}`}</span>
-    {task && <span className="crew-task">{task.title}</span>}
+      {status}{stalled && ` · ${t("missions.process.resultStalled")}`}{!parallel && seat.tasks.length > 1 && ` · ${seat.succeeded}/${seat.tasks.length}`}</span>
+    {task && <span className="crew-task">{inspect && <span className="crew-record">{t("missions.detail.tab.activity")} ›</span>}{task.title}</span>}
   </>;
   return task ? <button type="button" className="crew-station" data-state={lane} data-role={seat.role} data-crew-task={task.id}
     data-success={lane === "finished" && task.state === "succeeded" || undefined}
-    data-live={!disconnected && execution?.lane === "running" && lane === "running" || undefined}
-    title={[t("missions.crew.locate"), task.title, cli, status].filter(Boolean).join(" · ")}
-    onClick={() => focusTask(task.id)}>{content}</button>
+    data-live={!disconnected && !stalled && execution?.lane === "running" && lane === "running" || undefined}
+    title={[t(inspect ? "missions.detail.tab.activity" : "missions.crew.locate"), task.title, cli, status].filter(Boolean).join(" · ")}
+    onClick={() => inspect ? inspect(task.id, false, undefined, "activity") : focusTask(task.id)}>{content}</button>
     : <div className="crew-station" data-state="idle" data-role={seat.role}>{content}</div>;
 }

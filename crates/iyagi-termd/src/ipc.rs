@@ -29,7 +29,7 @@ use crate::auth::constant_time_eq;
 use crate::dispatch;
 use crate::state::{CoalescedOut, ConnHandle, ConnRole, DaemonState};
 
-mod input_ledger;
+pub(crate) mod input_ledger;
 
 /// This daemon's build id, reported in `HelloResult.daemon_version`: the crate
 /// version plus the commit/source fingerprint stamped at build time by `build.rs`

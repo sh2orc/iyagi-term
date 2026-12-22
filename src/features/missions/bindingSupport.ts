@@ -1,5 +1,6 @@
 import { shallow } from "zustand/shallow";
 import type { Binding } from "../../generated/Binding";
+import type { BindingProbeResult } from "../../generated/BindingProbeResult";
 import type { LocalEvidence } from "../../generated/LocalEvidence";
 import type { Role } from "../../generated/Role";
 import type { Support } from "../../generated/Support";
@@ -25,6 +26,66 @@ export function sameBindingSelection(before: Binding, after: Binding): boolean {
   return runs > 0 && BigInt(nextRevision) - BigInt(revision) === BigInt(runs);
 }
 
+// Installation checks update capability and version evidence. They must
+// preserve the selected account, model, consent, cost and resource limits.
+function sameLaunchSettings(before: Binding, after: Binding) {
+  return after.enabled && before.runtime === after.runtime &&
+    before.program === after.program && before.provider_id === after.provider_id &&
+    before.auth_route === after.auth_route && before.credential_ref === after.credential_ref &&
+    before.endpoint_ref === after.endpoint_ref && before.model_id === after.model_id &&
+    (before.experimental_version ?? null) === (after.experimental_version ?? null) &&
+    before.estimated_run_cost_usd_micros === after.estimated_run_cost_usd_micros &&
+    shallow(before.resource_policy, after.resource_policy);
+}
+
+export function sameLaunchTarget(before: Binding, after: Binding) {
+  return before.id === after.id && sameLaunchSettings(before, after) &&
+    (before.effort ?? null) === (after.effort ?? null);
+}
+
+// A probe can reorder the list by revision. Prefer a usable connection with
+// the requested name, then use a stable ID to break ties.
+export function preferredBinding(matches: readonly Binding[], label: string): Binding | undefined {
+  let best: Binding | undefined;
+  let bestRank = Infinity;
+  for (const item of matches) {
+    const rank = (validResourcePolicy(item.resource_policy) ? 0 : 2) + (item.label === label ? 0 : 1);
+    if (!best || rank < bestRank || (rank === bestRank && item.id < best.id)) {
+      best = item;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+export function effortVariant(source: Binding, effort: string | null, known: readonly Binding[]) {
+  const matches = known.filter(item => (item.effort ?? null) === effort && sameLaunchSettings(source, item));
+  return matches.find(item => item.id === source.id) ?? preferredBinding(matches, source.label);
+}
+
+// One team preparation only. A saved option and a detected model can point
+// to the same connection. Only reuse the exact document returned by a
+// successful installation probe, never an earlier revision or a session check.
+export class TeamBindingChecks {
+  private readonly verified = new Map<Binding, BindingProbeResult>();
+  constructor(public bindings: Binding[]) {}
+
+  get hasResults() {
+    return this.verified.size > 0;
+  }
+
+  get(binding: Binding) {
+    return this.verified.get(binding);
+  }
+
+  record(result: BindingProbeResult) {
+    if (result.installation !== "verified") return;
+    const { binding } = result;
+    this.bindings = [...this.bindings.filter(item => item.id !== binding.id), binding];
+    this.verified.set(binding, result);
+  }
+}
+
 const roleKinds: Record<Role, TaskKind> = {
   lead: "plan", researcher: "research", architect: "design", builder: "implement",
   test_author: "test_author", reviewer: "review", specialist: "consult",
@@ -35,7 +96,7 @@ export function roleTaskKind(role: Role): TaskKind {
   return roleKinds[role];
 }
 /** term_core::mission::capability::writes_workspace 사본. */
-function writesWorkspace(kind: TaskKind): boolean {
+export function writesWorkspace(kind: TaskKind): boolean {
   return ["implement", "test_author", "integrate", "document"].includes(kind);
 }
 export function bindingSupportsTask(

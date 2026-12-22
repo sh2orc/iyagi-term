@@ -27,6 +27,7 @@ import {
   selectMissionRuns,
   selectMissionTitle,
   selectOpenDecisionCount,
+  selectOpenDecisions,
   selectPrimaryRun,
   selectPriorAuthFailure,
   selectSucceededTaskCount,
@@ -91,6 +92,72 @@ describe("mission selectors — 05 §5 label 규칙", () => {
       expect(taskDecisions(tasks, items).get(worker.id)?.id).toBe("request-2");
       expect(taskInputs(worker, items).map(d => d.id)).toEqual(["request-2", "request-3", "request-1"]);
     }
+  });
+
+  it("종료된 시도의 질문은 현재 실행 기록이 도착한 뒤에만 표시하며 모델만 바뀌면 유지한다", () => {
+    const team = { ...mission("m", "팀", ""), plan_revision: 3, candidate_id: "candidate" };
+    const worker = { ...task("t-1", "m", 1, "awaiting_input"), attempt_count: 2, active_run_id: null };
+    const current = { ...run("new", "m", "succeeded"), attempt: 2 };
+    const question: Decision = {
+      ...decision("question", "m", "open"), kind: "product", affected_task_ids: [worker.id],
+      plan_revision: 3, candidate_id: team.candidate_id, requesting_run_id: current.id,
+    };
+    const general = { ...question, id: "general", requesting_run_id: null, affected_task_ids: [] };
+    const state = {
+      missions: { m: team }, tasks: { [worker.id]: worker },
+      decisions: {
+        question, general,
+        old: { ...question, id: "old", requesting_run_id: "old", blocking: true },
+        plan: { ...question, id: "plan", plan_revision: 2 },
+        other: { ...question, id: "other", candidate_id: "another" },
+        approval: { ...question, id: "approval", kind: "approval" as const },
+      },
+      runs: { old: { ...run("old", "m", "succeeded"), attempt: 1 } },
+    };
+    expect(selectOpenDecisions(state, "m")).toEqual([general]);
+    const updated = { ...state, runs: { ...state.runs, new: current } };
+    const reassigned = { ...updated, tasks: { [worker.id]: { ...worker, binding_id: "codex" } } };
+    expect(selectOpenDecisions(reassigned, "m").map(d => d.id)).toEqual(["general", "question"]);
+    expect(selectOpenDecisionCount(reassigned, "m")).toBe(2);
+    expect(selectOpenDecisions({ ...updated, tasks: { [worker.id]: { ...worker, attempt_count: 3 } } }, "m"))
+      .toEqual([general]);
+    const live = { ...updated, tasks: { [worker.id]: { ...worker, active_run_id: current.id } } };
+    expect(selectOpenDecisions(live, "m")).toEqual([general]);
+    const active = { ...current, state: "awaiting_input" as const };
+    expect(selectOpenDecisionCount({ ...live, runs: { new: active } }, "m")).toBe(3);
+    expect(selectOpenDecisions({ ...live, runs: { new: { ...active, attempt: 1 } } }, "m")).toEqual([general]);
+  });
+
+  it("실패한 실행이 늦게 도착해도 이전 시도나 다른 후보의 복구 요청을 연결하지 않는다", () => {
+    const base = { ...mission("m", "팀", ""), plan_revision: 2, candidate_id: "candidate" };
+    const worker = { ...task("t-1", "m", 1, "failed"), attempt_count: 2, active_run_id: null };
+    const latest = { ...run("new", "m", "failed"), attempt: 2 };
+    const recovery: Decision = {
+      ...decision("current", "m", "open"), kind: "recovery", affected_task_ids: [worker.id],
+      plan_revision: 2, candidate_id: base.candidate_id, requesting_run_id: latest.id,
+      options: [{ id: "stop_failed_mission", label: "Stop" }], blocking: true,
+    };
+    const state = {
+      missions: { m: base }, tasks: { [worker.id]: worker },
+      decisions: {
+        old: { ...recovery, id: "old", requesting_run_id: "old" },
+        generic: { ...recovery, id: "generic", requesting_run_id: null },
+        another: { ...recovery, id: "another", candidate_id: "other" },
+        duplicate: { ...recovery, id: "duplicate", blocking: false },
+        current: recovery,
+      },
+      runs: { old: { ...run("old", "m", "failed"), attempt: 1 } },
+    };
+    expect(selectOpenDecisions(state, "m")).toEqual([]);
+    const updated = { ...state, runs: { ...state.runs, new: latest } };
+    expect(selectOpenDecisions(updated, "m")).toEqual([recovery]);
+    expect(selectOpenDecisions({ ...updated, tasks: {
+      [worker.id]: { ...worker, active_run_id: "reassigned" },
+    } }, "m")).toEqual([]);
+    const cancelled: Task = { ...worker, state: "cancelled", kind: "integrate", role: null, binding_id: null };
+    const ended = { ...updated, runs: { new: { ...latest, state: "cancelled" as const } } };
+    expect(selectOpenDecisions(ended, "m")).toEqual([]);
+    expect(selectOpenDecisions({ ...ended, tasks: { [worker.id]: cancelled } }, "m")).toEqual([recovery]);
   });
 
   it("실행 이력 1000건은 결정만 갱신될 때 다시 필터링하거나 정렬하지 않는다", () => {

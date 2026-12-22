@@ -29,6 +29,7 @@ export function fleetChatPosition(taskId: string, { runId, noteCursor, returnNot
 
 export type FleetInbox = {
   last?: Message;
+  oldestQueued?: Message;
   peers: Message[];
   queued: number;
   issues: Message[];
@@ -93,6 +94,7 @@ export function fleetInboxes(
   messages: readonly Message[],
   activeRun: (taskId: string) => string | null | undefined,
   isAnswer: (messageId: string) => boolean,
+  includeUnassignedIssues = false,
 ) {
   const inboxes = new Map<string, FleetInbox>();
   function inboxFor(taskId: string) {
@@ -115,15 +117,20 @@ export function fleetInboxes(
     const taskId = message.target_task_id;
     if (!taskId || message.mission_id !== missionId || message.role === "system") continue;
     const runId = activeRun(taskId);
-    // 실행 전 좌석에는 특정 실행에 배정되지 않은 대기 지시만 보인다.
+    // 오피스의 빈 좌석에는 대기 지시만, 팀 작업에는 배정 전 전송 문제도 표시한다.
     if (!runId) {
-      if (runId === undefined || message.run_id || message.role !== "user" || message.delivery !== "queued") continue;
+      if (runId === undefined || message.run_id || message.role !== "user") continue;
+      if (message.delivery !== "queued" &&
+          !(includeUnassignedIssues && (message.delivery === "unknown" || message.delivery === "rejected"))) continue;
     } else if (message.run_id && message.run_id !== runId) continue;
     const inbox = inboxFor(taskId);
     if (message.role === "user") {
       if (isAnswer(message.id) || inbox.replacements.has(message.id)) continue;
       if (newerNote(message, inbox.last)) inbox.last = message;
-      if (message.delivery === "queued") inbox.queued++;
+      if (message.delivery === "queued") {
+        inbox.queued++;
+        if (!inbox.oldestQueued || newerNote(inbox.oldestQueued, message)) inbox.oldestQueued = message;
+      }
       if (message.delivery === "unknown" || message.delivery === "rejected") inbox.issues.push(message);
     } else if (message.role === "agent" && (message.run_id || message.delivery === "queued")) {
       inbox.peers.push(message);
@@ -136,20 +143,25 @@ export function fleetInboxes(
   return inboxes;
 }
 
-// 좌석과 열린 대화가 같은 스냅샷을 읽을 때 메시지를 한 번만 분류한다.
-const byMessages = new WeakMap<readonly Message[], {
-  tasks: MissionStoreState["tasks"];
-  decisions: MissionStoreState["decisions"];
-  inboxes: ReadonlyMap<string, FleetInbox>;
-}>();
-
-export function selectFleetInboxes(state: MissionStoreState, missionId: string) {
-  const messages = selectMissionMessages(state, missionId);
-  const { tasks, decisions } = state;
-  const cached = byMessages.get(messages);
-  if (cached && cached.tasks === tasks && cached.decisions === decisions) return cached.inboxes;
-  const inboxes = fleetInboxes(missionId, messages, id => tasks[id]?.mission_id === missionId ? tasks[id].active_run_id : undefined,
-    id => !!selectDecisionByAnswerMessage(state, missionId, id));
-  byMessages.set(messages, { tasks, decisions, inboxes });
-  return inboxes;
+// 화면별로 스냅샷을 한 번만 분류하고 목록과 각 행이 같은 결과를 사용한다.
+function createInboxSelector(includeUnassignedIssues: boolean) {
+  const byMessages = new WeakMap<readonly Message[], {
+    tasks: MissionStoreState["tasks"];
+    decisions: MissionStoreState["decisions"];
+    inboxes: ReadonlyMap<string, FleetInbox>;
+  }>();
+  return (state: MissionStoreState, missionId: string) => {
+    const messages = selectMissionMessages(state, missionId);
+    const { tasks, decisions } = state;
+    const cached = byMessages.get(messages);
+    if (cached && cached.tasks === tasks && cached.decisions === decisions) return cached.inboxes;
+    const inboxes = fleetInboxes(missionId, messages,
+      id => tasks[id]?.mission_id === missionId ? tasks[id].active_run_id : undefined,
+      id => !!selectDecisionByAnswerMessage(state, missionId, id), includeUnassignedIssues);
+    byMessages.set(messages, { tasks, decisions, inboxes });
+    return inboxes;
+  };
 }
+
+export const selectFleetInboxes = createInboxSelector(false);
+export const selectTaskInboxes = createInboxSelector(true);

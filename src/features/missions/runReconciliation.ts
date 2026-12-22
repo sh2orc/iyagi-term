@@ -53,6 +53,25 @@ export function runUserAttested(run: (RunFacts & Pick<Run, "reconciliation_kind"
   return run != null && run.reconciliation_ref !== null && run.reconciliation_kind === USER_ATTESTED_RECONCILIATION;
 }
 
+/** PID는 재사용될 수 있다 — 이 실행 시도에 붙은 프로세스 기록만 쓴다. */
+export function ownedExec(execs: Record<string, ExecRecord>, run: Run): ExecRecord | undefined {
+  if (runUserAttested(run)) return undefined;
+  const exec = run.exec_id ? execs[run.exec_id] : undefined;
+  return exec && exec.id === run.exec_id && exec.mission_id === run.mission_id && exec.run_id === run.id
+    ? exec : undefined;
+}
+
+/**
+ * 호스트 자원 장부에 자리를 잡은 실행(모든 작업): 데몬은 프로세스 종료를 기록할 때까지 —
+ * 재시작 뒤 되찾은 기록 포함 — 예약을 유지하고, 관리 실행의 동시 실행 상한에 함께 센다.
+ */
+export function selectLiveExecRuns(state: { runs: Record<string, Run>; execs: Record<string, ExecRecord> }): Run[] {
+  return Object.values(state.runs).filter(run => {
+    const exec = ownedExec(state.execs, run);
+    return exec !== undefined && exec.state !== "exited";
+  });
+}
+
 /** 이 작업에서 실행 자리를 잡고 있는 실행 수(종료 확인 대기). */
 export function selectSlotHoldingRunCount(state: { runs: Record<string, Run> }, missionId: string): number {
   let count = 0;

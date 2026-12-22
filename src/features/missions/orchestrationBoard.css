@@ -26,7 +26,8 @@
 }
 .mission-flow-header > span { min-width: 0; overflow-wrap: anywhere; color: var(--accent); }
 .mission-flow-header .mission-fleet-wait { border: 0; padding: 0; }
-.mission-flow-header .mission-fleet-wait bdi {
+.mission-flow-header .mission-fleet-wait bdi,
+.mission-flow-task-title {
   display: inline-block;
   max-width: min(32ch, 100%);
   vertical-align: bottom;
@@ -244,8 +245,7 @@
   gap: 6px 12px;
 }
 .orchestration-summary { font-size: 13px; margin-bottom: 12px; }
-.board-counts summary { cursor: pointer; padding: 6px 0; color: var(--fg-muted); }
-.board-counts[open] { flex-basis: 100%; }
+.board-counts { flex: 1 1 380px; font-size: 12px; color: var(--fg-muted); }
 .board-counts > :is(span, strong) { display: inline-block; margin-inline-end: 12px; }
 .orchestration-peek {
   display: flex;
@@ -281,6 +281,30 @@
 .orchestration-queue [aria-current="true"] { font-weight: 600; color: var(--accent); }
 .orchestration-queue [role="alert"] { color: var(--danger); font-weight: 500; }
 .orchestration-queue :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.board-task-list > summary {
+  cursor: pointer;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  font-weight: 600;
+}
+.board-task-list > summary:hover { border-color: var(--accent); }
+.board-task-list > summary span {
+  margin-inline-start: 12px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  font-weight: 400;
+}
+.board-task-list input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.board-task-list select { max-width: 100%; }
+.board-task-list[open] > summary { margin-bottom: 8px; }
+.crew-record {
+  float: inline-end;
+  margin-inline-start: 6px;
+  color: var(--accent);
+  font-weight: 600;
+}
 .orchestration-lanes {
   display: grid;
   gap: 12px;
@@ -350,6 +374,7 @@
   .mission-flow-tasks button, .mission-flow-parents button, .mission-flow-parents summary,
   .orchestration-board > p > button,
   .orchestration-board > .orchestration-summary :is(button, input, select),
+  .board-task-list :is(summary, input, select),
   .orchestration-card button, .orchestration-card summary { min-height: 44px; }
 }
 
@@ -372,6 +397,33 @@
   font-variant-numeric: tabular-nums;
 }
 .mission-crew-header strong { margin-inline-end: auto; }
+.crew-edit-waits { font-size: 12px; overflow-wrap: anywhere; }
+.crew-edit-waits summary { cursor: pointer; color: var(--fg-muted); padding: 5px 0; }
+.crew-edit-waits > div, .crew-edit-peers, .edit-wait-owner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.crew-edit-waits > div + div { border-top: 1px solid var(--border); margin-top: 6px; padding-top: 6px; }
+.crew-edit-peers { justify-content: center; padding-block: 5px; max-height: 132px; overflow: auto; }
+.edit-wait-links, .mission-flow-tasks .edit-wait-links {
+  display: grid;
+  flex: 1 1 100%;
+  min-width: 0;
+  gap: 3px;
+}
+.edit-wait-owner bdi { color: var(--fg-muted); }
+.crew-edit-waits [data-edit-task], .edit-wait-owner button, .crew-edit-peers button.link {
+  white-space: normal;
+  text-align: start;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: 30px;
+}
 .mission-crew .crew-density { font-size: 12px; min-height: 30px; }
 .mission-crew .crew-density[aria-pressed="true"] {
   color: var(--accent);
@@ -678,6 +730,60 @@
   font-size: 13px;
 }
 .team-talk > header, .team-note header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.team-talk > header label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.team-talk > .mission-crew {
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+.team-talk > .mission-crew:first-child { margin: 0; padding: 0; border: 0; }
+.team-editor { margin-block-start: 8px; border-top: 1px solid var(--border); }
+.team-editor .team-collapse-chat { margin-inline-end: 6px; }
+.team-edit-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-block: 6px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.team-edit-context > button, .team-edit-peers [data-edit-others], .team-edit-peers > button {
+  min-height: 32px;
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  text-align: start;
+  color: var(--accent);
+}
+.team-edit-peers { display: contents; }
+.team-edit-peers strong { color: var(--warn); }
+.team-edit-peers > div:not([hidden], .more-edit-paths) {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-height: min(12rem, 28vh);
+  overflow: auto;
+  padding: 4px;
+  border-inline-start: 2px solid var(--border);
+}
+.team-edit-peers .edit-wait-owner + .edit-wait-owner {
+  padding-block-start: 4px;
+  border-top: 1px solid var(--border);
+}
+.crew-seat:has([aria-pressed=true].team-speaker, .team-speaker-request > .link[aria-pressed=true]) .crew-station {
+  border-color: var(--accent);
+}
+.mission-crew-grid[data-compact] .crew-seat > [data-speaker-task] { grid-column: 1 / -1; grid-row: 2; }
+.mission-crew-grid .team-speaker-name {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
 .team-talk > header > button:last-child { margin-inline-start: auto; }
 .team-talk select { max-width: 100%; margin: 8px 8px 8px 0; }
 .team-talk .team-show-agent { min-height: 32px; padding: 4px 6px; }
@@ -715,7 +821,7 @@
   margin-top: 8px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
 }
-.team-speakers .team-speaker {
+.team-talk .team-speaker {
   display: grid;
   grid-template-columns: 42px minmax(0, 1fr);
   gap: 4px 8px;
@@ -726,6 +832,21 @@
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+.mission-crew .team-speaker {
+  grid-template-columns: minmax(0, 1fr);
+  height: auto;
+  min-height: 36px;
+  font-size: 12px;
+  border-radius: 4px 4px 10px 10px;
+}
+.mission-crew .team-speaker > span:first-child { display: flex; gap: 4px 8px; flex-wrap: wrap; align-items: baseline; }
+.mission-crew .team-speaker b { color: var(--accent); }
+.mission-crew .team-speaker-request b { color: var(--warn); }
+.mission-crew .team-speaker:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (any-pointer: coarse) {
+  .mission-crew .team-speaker, .team-editor .team-collapse-chat, .team-editor .team-note-return, .team-edit-context button,
+  .edit-wait-owner button, .crew-edit-waits [data-edit-task], .crew-edit-waits [data-edit-chat] { min-height: 44px; }
 }
 .team-speaker[aria-pressed=true] { border-color: var(--accent); }
 .team-speaker-slot, .team-speaker-request {

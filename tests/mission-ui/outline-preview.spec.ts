@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
-import { prepare } from "./helpers";
+import { keepCreateExtrasOpen, prepare } from "./helpers";
+
+test.beforeEach(({ page }) => keepCreateExtrasOpen(page));
 
 test.use({ hasTouch: true });
 

@@ -3053,6 +3053,18 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async bindingProbe(params: BindingProbeParams): Promise<BindingProbeResult> {
+    if (params.session_check) {
+      const binding = (await this.bindingList()).bindings.find(item => item.id === params.binding_id);
+      if (!binding) throw new RpcClientError("NOT_FOUND", "알 수 없는 binding입니다.");
+      if (binding.revision !== params.session_check.expected_revision) {
+        throw new RpcClientError("MODEL_UNAVAILABLE", "Connection changed", false, { reason_code: "binding_revision_changed" });
+      }
+      if (!binding.enabled || binding.runtime !== "codex" || binding.auth_route !== "subscription" ||
+          !(params.session_check.writable || params.session_check.read_only)) {
+        throw new RpcClientError("INVALID_ARGUMENT", "Invalid session check");
+      }
+      return { binding, models: [], installation: "verified" };
+    }
     const binding = this.bindings.get(params.binding_id);
     if (!binding) throw new RpcClientError("NOT_FOUND", "알 수 없는 binding입니다.");
     // 유료 추론 없이 메타데이터 확인 + 무추론 자가 진단만 한다(§3, 11 §6).

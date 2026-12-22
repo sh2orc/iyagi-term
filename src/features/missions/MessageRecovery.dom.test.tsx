@@ -198,6 +198,48 @@ it("확인된 revision 거절은 최신 revision으로만 새 요청을 만든�
   ui.unmount();
 });
 
+it("재전송 초안의 담당자가 다시 바뀌면 원래 지시와 초안의 모델을 구분하고 실행을 확인한 뒤 선택한다", async () => {
+  const { client, props, send } = setup();
+  const task = fakeTask(props.mission.id, "running");
+  const first = fakeRun(props.mission.id, task, "failed", { binding_snapshot: newBinding("claude"), requested_model: "first" });
+  const message = { ...props.message, target_task_id: task.id, run_id: first.id };
+  const second = { ...task, attempt_count: 2 };
+  const draftRun = fakeRun(props.mission.id, second, "running", {
+    binding_snapshot: { ...newBinding("codex"), effort: "medium" }, observed_model: "draft-codex",
+  });
+  const third = { ...task, attempt_count: 3 };
+  const current = fakeRun(props.mission.id, third, "running", {
+    binding_snapshot: { ...newBinding("codex"), effort: "high" }, observed_model: "current-codex",
+  });
+  seedStore({ tasks: [second], runs: [first, draftRun], messages: [message] });
+  const ui = renderUi(<MessageRecovery {...props} message={message} />);
+  const choose = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=message-replacement-recipient]")!;
+  const button = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=message-replacement-send]")!;
+  try {
+    const field = await open(ui);
+    click(choose());
+    setValue(field, "두 번째 담당자에게 쓰던 요청");
+    expect(button().disabled).toBe(false);
+    act(() => seedStore({ tasks: [third] }));
+    expect(choose().disabled).toBe(true);
+    expect(button().disabled).toBe(true);
+    expect(ui.container.querySelector(".team-check-run")?.textContent).toContain(t("missions.composer.checkRun"));
+    act(() => seedStore({ runs: [current] }));
+    expect(ui.container.querySelector("label")?.textContent).toContain("current-codex · Effort high");
+    expect(ui.container.querySelector("label")?.textContent).not.toContain("draft-codex");
+    expect(ui.container.querySelector(".mission-message-recovery-form [role=status]")?.textContent)
+      .toContain("draft-codex · Effort medium");
+    expect(button().disabled).toBe(true);
+    act(() => seedStore({ runs: [{ ...draftRun, attempt: 4 }] }));
+    expect(ui.container.textContent).not.toContain("draft-codex");
+    click(choose());
+    expect(button().disabled).toBe(false);
+    expect(field.value).toBe("두 번째 담당자에게 쓰던 요청");
+    expect(uploadTextArtifact).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it.each([true, false])("이전 지시를 새 실행에 보내려면 담당자를 다시 선택한다 (편집 중 교체: %s)", async duringEdit => {
   const { props, send } = setup();
   const task = fakeTask(props.mission.id, "running");
@@ -452,6 +494,12 @@ it.each(["비활성화", "인증 변경"])("재전송 직전 %s 시 초안을 �
     expect(field.value).toBe("수정된 지시");
     expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain(
       t(mode === "비활성화" ? "missions.composer.modelDisabled" : "missions.composer.modelChanged"));
+    if (mode === "인증 변경") {
+      expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=message-replacement-send]")?.disabled).toBe(true);
+      click(ui.container.querySelector("[data-testid=message-replacement-recipient]"));
+      expect(document.activeElement).toBe(field);
+      expect(send).not.toHaveBeenCalled();
+    }
     submit(ui);
     await flushAsync(8);
     expect(send).toHaveBeenCalledTimes(1);
@@ -590,6 +638,9 @@ it.each(["인증 변경", "이름 변경", "응답 유실"])("기록 저장 후 
       expect(field.value).toBe("수정된 지시");
       expect(field.disabled).toBe(false);
       expect(ui.container.textContent).toContain(t("missions.composer.modelChanged"));
+      expect(ui.container.querySelector<HTMLButtonElement>("[data-testid=message-replacement-send]")?.disabled).toBe(true);
+      click(ui.container.querySelector("[data-testid=message-replacement-recipient]"));
+      expect(send).not.toHaveBeenCalled();
       submit(ui);
       await flushAsync(8);
       expect(send).toHaveBeenCalledOnce();

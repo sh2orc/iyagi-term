@@ -1,19 +1,85 @@
 import type { Task } from "../../generated/Task";
 import type { Mission } from "../../generated/Mission";
+import { writesWorkspace } from "./bindingSupport";
+import type { MissionTranslate } from "./errors";
 import { blockedByBinding, isDeterministicIntegration, taskRunsInPhase, waitingForQuota } from "./executionKind";
 import type { CrewTask } from "./MissionCrew";
 
 export const lanes = ["attention", "running", "waiting", "finished"] as const;
 export type Lane = typeof lanes[number];
 
+export type EditWait = readonly { owner: Task; paths: readonly string[] }[];
+
+export function editWaitText(t: MissionTranslate, wait: EditWait) {
+  return wait.length === 1 ? t("missions.board.editWait", { path: wait[0].paths[0] })
+    : t("missions.board.editWaitMany", { count: wait.length });
+}
+
+// Mirror engine::writer_busy for display only. A trailing slash reserves a subtree.
+function covers(scope: string, path: string) {
+  return scope === path || (scope.endsWith("/") && (path === scope.slice(0, -1) || path.startsWith(scope)));
+}
+
+function writerScopes(owner: Task) {
+  const scopes = owner.contract.allowed_paths;
+  return { owner, scopes, exact: new Set(scopes), folders: scopes.filter(scope => scope.endsWith("/")) };
+}
+
+function sharedPaths(task: Task, writer: ReturnType<typeof writerScopes>) {
+  const paths = new Set<string>();
+  for (const ours of task.contract.allowed_paths) {
+    // A file can only overlap itself or an enclosing folder. Reuse the
+    // writer's lookup across the queue instead of scanning all its files.
+    if (!ours.endsWith("/")) {
+      if (writer.exact.has(ours) || writer.folders.some(folder => covers(folder, ours))) paths.add(ours);
+      continue;
+    }
+    for (const theirs of writer.scopes) {
+      if (covers(ours, theirs)) paths.add(theirs);
+      else if (covers(theirs, ours)) paths.add(ours);
+    }
+  }
+  return [...paths];
+}
+
+export function editWaits(mission: Mission, tasks: ReadonlyMap<string, Task>, held: readonly string[], target?: Task) {
+  const waits = new Map<string, EditWait>();
+  if (mission.state !== "running") return waits;
+  const writers = [...new Set(held)].map(id => tasks.get(id))
+    .filter((task): task is Task => !!task && writesWorkspace(task.kind))
+    .sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id))
+    .map(writerScopes);
+  if (!writers.length) return waits;
+  for (const task of target ? [target] : tasks.values()) {
+    if (task.active_run_id || task.dispatch_after_unix_ms || !writesWorkspace(task.kind) || !taskRunsInPhase(task, mission) ||
+        !(task.state === "ready" || task.state === "planned" || waitsForDependency(task)) ||
+        !task.depends_on.every(id => tasks.get(id)?.state === "succeeded")) continue;
+    // Count tasks, not paths. Keep contract order for the collapsed preview.
+    const owners: EditWait[number][] = [];
+    for (const writer of writers) {
+      const { owner } = writer;
+      if (owner.id === task.id) continue;
+      const paths = sharedPaths(task, writer);
+      if (paths.length) owners.push({ owner, paths });
+    }
+    if (owners.length) waits.set(task.id, owners);
+  }
+  return waits;
+}
+
 type ChoiceItem = Pick<CrewTask, "task" | "decision" | "repairOwner">;
 
-// Quota holds can also be left to the scheduler. Never count them as user decisions.
-export function canOpenModelChoice(mission: Mission, item?: ChoiceItem): boolean {
+// Queue shortcuts are optional. They never count as decisions or paused runs.
+function queuedState(task: Task): "ready" | "planned" | undefined {
+  return !task.active_run_id && !task.blocked_code && !task.dispatch_after_unix_ms &&
+    (task.state === "ready" || task.state === "planned") ? task.state : undefined;
+}
+
+export function canOpenModelChoice(mission: Mission, item?: ChoiceItem, includeQueue = false): boolean {
   return !!item && !item.decision && !item.repairOwner && !mission.archived_at &&
     ["running", "paused", "pausing"].includes(mission.state) && item.task.mission_id === mission.id &&
     item.task.kind !== "verify" && !isDeterministicIntegration(item.task) &&
-    (blockedByBinding(item.task) || waitingForQuota(item.task));
+    (blockedByBinding(item.task) || waitingForQuota(item.task) || (includeQueue && !!queuedState(item.task)));
 }
 
 export function needsModelChoice(mission: Mission, item?: ChoiceItem): boolean {
@@ -22,19 +88,24 @@ export function needsModelChoice(mission: Mission, item?: ChoiceItem): boolean {
 
 // Cross-view navigation carries only the assignment the user saw.
 export type ModelChoiceTarget = Pick<Task, "mission_id" | "id" | "binding_id" | "attempt_count" | "blocked_code"> &
-  { resetAt?: Task["dispatch_after_unix_ms"] };
+  { resetAt?: Task["dispatch_after_unix_ms"]; queue?: {
+    state: "ready" | "planned"; role: Task["role"]; assignment: string | undefined;
+  } };
 
-export function modelChoiceTarget(task: Task): ModelChoiceTarget {
+export function modelChoiceTarget(task: Task, assignment?: string): ModelChoiceTarget {
   const { mission_id, id, binding_id, attempt_count, blocked_code } = task;
+  const state = queuedState(task);
   return { mission_id, id, binding_id, attempt_count, blocked_code,
+    ...(state && { queue: { state, role: task.role, assignment } }),
     ...(waitingForQuota(task) && { resetAt: task.dispatch_after_unix_ms }) };
 }
 
-export function sameModelHold(target: ModelChoiceTarget, task?: Task): boolean {
+export function sameModelHold(target: ModelChoiceTarget, task?: Task, assignment?: string): boolean {
   return !!task && task.mission_id === target.mission_id && task.id === target.id &&
     task.binding_id === target.binding_id && task.attempt_count === target.attempt_count &&
-    task.blocked_code === target.blocked_code && (blockedByBinding(task) ||
-      (waitingForQuota(task) && task.dispatch_after_unix_ms === target.resetAt));
+    task.blocked_code === target.blocked_code && (target.queue
+      ? queuedState(task) === target.queue.state && task.role === target.queue.role && assignment === target.queue.assignment
+      : blockedByBinding(task) || (waitingForQuota(task) && task.dispatch_after_unix_ms === target.resetAt));
 }
 
 export function waitsForDependency(task: Task): boolean {

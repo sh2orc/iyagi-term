@@ -52,6 +52,7 @@
 //! legacy text-input process seam for existing callers and fixtures.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+mod activity;
 pub mod auth;
 mod authenticated;
 mod kimi;
@@ -407,6 +408,10 @@ pub struct PrintRunDriver {
     /// Whether the activity tail ends on a line boundary, so a whole line
     /// (an API retry notice) never sticks to streamed text.
     activity_at_line_start: bool,
+    /// Workspace the run works in: tool lines show paths relative to it.
+    cwd: PathBuf,
+    /// Tool calls announced by the assistant and not yet answered, by id.
+    pending_tools: HashMap<String, (&'static str, String)>,
 }
 
 impl PrintRunDriver {
@@ -424,6 +429,8 @@ impl PrintRunDriver {
             first_error: None,
             activity_at_line_start: true,
             turn_error: None,
+            cwd: PathBuf::new(),
+            pending_tools: HashMap::new(),
         }
     }
 
@@ -474,6 +481,17 @@ impl PrintRunDriver {
                         self.emit_activity(text);
                     }
                 }
+                // A new text block opens its own line: two messages with no
+                // tool call between them ran together into one sentence.
+                let starts_text = value.pointer("/event/type").and_then(Value::as_str)
+                    == Some("content_block_start")
+                    && value
+                        .pointer("/event/content_block/type")
+                        .and_then(Value::as_str)
+                        == Some("text");
+                if starts_text && !self.activity_at_line_start {
+                    self.emit_activity("\n");
+                }
             }
             "assistant" => {
                 if let Some(slug) = value.get("error").and_then(Value::as_str) {
@@ -496,9 +514,37 @@ impl PrintRunDriver {
                         }
                     }
                 }
+                // A tool call is named in the log when its result arrives.
+                if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                let call = activity::tool_call(block, &self.cwd);
+                                self.pending_tools.insert(id.to_string(), call);
+                            }
+                        }
+                    }
+                }
             }
-            // Turn-complete user/tool messages carry no display text here.
-            "user" => {}
+            // A tool result closes its call with one line, so a run that only
+            // reads and edits files does not look stalled. The result's content
+            // never reaches the log.
+            "user" => {
+                if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some((category, target)) = self.pending_tools.remove(id) else {
+                            continue;
+                        };
+                        let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                        let body = activity::tool_line(category, &target, failed);
+                        let line = super::codex::activity_line(&body, self.activity_at_line_start);
+                        self.emit_activity(&line);
+                    }
+                }
+            }
             "result" => {
                 if self.envelope.is_some() {
                     self.duplicate_final = true;
@@ -1359,12 +1405,14 @@ impl ClaudePrintAdapter {
         let owned_sessions = Arc::clone(&self.inner.owned_sessions);
         let run_id = run.run_id.clone();
         let token = run.fencing_token;
+        let cwd = plan.cwd.clone();
         let thread_slot = Arc::clone(&slot);
         let mut source = process.source;
         let thread = std::thread::Builder::new()
             .name(format!("{}-run-{run_id}", self.name()))
             .spawn(move || {
                 let mut driver = PrintRunDriver::new(run_id, token, bus);
+                driver.cwd = cwd;
                 let mut stream = gemini.then(super::gemini::Stream::default);
                 driver.requires_structured_result = gemini || source.requires_structured_result();
                 let initialization = source.initialize();
@@ -1905,6 +1953,66 @@ mod driver_tests {
         assert_eq!(
             activity_text(&[no_status.to_string()]),
             "[provider error, retry 1/10]\n"
+        );
+    }
+
+    /// A run that only read and edited files looked stalled: each finished
+    /// tool call is one line, and neither its input nor its result is copied.
+    #[test]
+    fn finished_tool_calls_are_shown_without_their_inputs_or_results() {
+        let delta =
+            r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"Looking"}}}"#;
+        let call = |id: &str, name: &str, input: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}]}}}}"#
+            )
+        };
+        let result = |id: &str, is_error: bool| {
+            format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"private output","is_error":{is_error}}}]}}}}"#
+            )
+        };
+        assert_eq!(
+            activity_text(&[
+                delta.to_string(),
+                call("t1", "Read", r#"{"file_path":"src/main.rs"}"#),
+                result("t1", false),
+                call(
+                    "t2",
+                    "Grep",
+                    r#"{"pattern":"private pattern","path":"src"}"#
+                ),
+                call(
+                    "t3",
+                    "Edit",
+                    r#"{"file_path":"src/lib.rs","old_string":"private old"}"#
+                ),
+                result("t2", false),
+                result("t3", true),
+                // A result without a call, and the prompt echo, add nothing.
+                result("unknown", false),
+                r#"{"type":"user","message":{"content":"private prompt"}}"#.to_string(),
+            ]),
+            "Looking\n[read:done] src/main.rs\n[search:done] src\n[files:failed] src/lib.rs\n"
+        );
+    }
+
+    #[test]
+    fn a_new_text_block_starts_on_its_own_line() {
+        let start = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#;
+        let delta = |text: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{text}"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            activity_text(&[
+                start.to_string(),
+                delta("First."),
+                start.to_string(),
+                delta("Second."),
+            ]),
+            "First.\nSecond."
         );
     }
 

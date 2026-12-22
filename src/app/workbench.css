@@ -1625,6 +1625,9 @@ input[type="checkbox"]:focus-visible {
   margin: 4px 0;
 }
 
+/* 서랍의 AI 작업 행: 프로세스 상태는 누를 수 없으므로 링크 색 대신 옆 글자와 같은 색을 쓴다. */
+.workload-meta .mission-process-status { color: inherit; }
+
 .badge {
   border: 1px solid var(--border);
   border-radius: 3px;
@@ -1682,6 +1685,35 @@ input[type="checkbox"]:focus-visible {
 .queue-policy-problem {
   flex: 1 0 100%;
   color: var(--warn);
+}
+
+/* 관리 실행 한눈에 보기(JobOverview): 제목·새 실행 한 줄, 상태별 개수 한 줄, 진행 막대. */
+.job-overview {
+  margin-bottom: 8px;
+}
+
+.job-overview-head,
+.job-overview-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0 0 4px;
+}
+
+.job-overview-head {
+  justify-content: space-between;
+}
+
+.job-overview-counts {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.job-overview progress {
+  display: block;
+  width: 100%;
+  height: 6px;
 }
 
 /* ---- modals & toast ----------------------------------------------------- */

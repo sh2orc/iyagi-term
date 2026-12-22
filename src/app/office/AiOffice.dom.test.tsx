@@ -608,6 +608,67 @@ it.each([false, true])("tracks the active seat and distinguishes role defaults f
   }
 });
 
+it("담당 경로로 좌석을 찾고 편집 대기 연결을 양방향으로 따라가며 종료하면 연결이 사라진다", async () => {
+  resetAllMissionState();
+  const previous = useWorkbenchStore.getState();
+  const mission = fakeMission();
+  useWorkbenchStore.setState({ missionProtocol: 1, modal: { kind: "ai-office", missionId: mission.id } });
+  const owner = fakeTask(mission.id, "running", { title: "화면", ordinal: 0 });
+  const waiter = fakeTask(mission.id, "ready", { title: "검토 준비", ordinal: 1 });
+  owner.contract.allowed_paths = ["src/ui/form.ts", "src/ui/input.ts"];
+  waiter.contract.allowed_paths = ["src/ui/"];
+  const run = fakeRun(mission.id, owner, "running");
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  vi.spyOn(client, "missionList").mockResolvedValue({ items: [mission], next_cursor: null });
+  vi.spyOn(client, "missionSnapshot").mockResolvedValue({
+    mission_id: mission.id, next_cursor: null, expires_at: mission.created_at, revision: mission.revision, at_seq: "5",
+    snapshot_id: "office-edit", entities: [{ kind: "mission", value: mission }, { kind: "task", value: owner },
+      { kind: "run", value: run }, { kind: "task", value: waiter }],
+  });
+  const stop = startMissionSync(client);
+  const ui = renderUi(<AiOffice initialMission={mission.id} terminals={[]} />);
+  const selected = () => ui.container.querySelector('.office-desk[aria-pressed="true"]');
+  const link = () => ui.container.querySelector<HTMLButtonElement>("[data-office-edit]")!;
+  try {
+    await flushAsync();
+    const search = ui.container.querySelector<HTMLInputElement>(".office-finder input")!;
+    setValue(search, "form.ts #2");
+    const match = ui.container.querySelector(".office-search-results button")!;
+    expect(match.textContent).toContain("src/ui/form.ts");
+    click(match);
+    expect(selected()?.textContent).toContain(t("missions.team.editWait"));
+    const wire = ui.container.querySelector("[data-edit-from]");
+    expect(wire?.getAttribute("data-edit-from")).toBe(owner.id);
+    expect(wire?.getAttribute("data-edit-to")).toBe(waiter.id);
+    expect(link().textContent).toContain("src/ui/form.ts");
+    const more = () => ui.container.querySelector(".office-links .more-edit-paths button");
+    click(more());
+    expect(ui.container.querySelector(".office-links .more-edit-paths li")?.textContent).toBe("src/ui/input.ts");
+    expect(selected()?.textContent).toContain(waiter.title);
+    expect(ui.container.querySelectorAll("[data-edit-from]")).toHaveLength(1);
+    link().focus();
+    click(link());
+    expect(document.activeElement).toBe(selected());
+    expect(selected()?.textContent).toContain(owner.title);
+    expect(link().dataset.officeEdit).toBe(waiter.id);
+    expect(more()?.getAttribute("aria-expanded")).toBe("false");
+    click(link());
+    expect(selected()?.textContent).toContain(waiter.title);
+    act(() => seedStore({ tasks: [{ ...owner, state: "succeeded", active_run_id: null }],
+      runs: [{ ...run, state: "succeeded" }] }));
+    expect(link()).toBeNull();
+    expect(more()).toBeNull();
+    expect(ui.container.querySelector("[data-edit-from]")).toBeNull();
+    expect(selected()?.textContent).not.toContain(t("missions.team.editWait"));
+  } finally {
+    ui.unmount();
+    stop();
+    client.dispose();
+    resetAllMissionState();
+    useWorkbenchStore.setState(previous);
+  }
+});
+
 it("복구 연결선으로 원본 좌석과 Lead를 오가고 적용 대기 중에는 검토 요청만 연다", async () => {
   resetAllMissionState();
   const previous = useWorkbenchStore.getState();

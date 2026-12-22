@@ -70,14 +70,12 @@ export function classifyHooksStatus(
 /**
  * CLI별 관리 이벤트 목록 — Rust 쪽(`claude_hooks::MANAGED_EVENTS` /
  * `codex_hooks::MANAGED_EVENTS`)과 반드시 같아야 한다. Claude만
- * `Notification`(승인 알림)과 `PostToolUse`(스웜: 파일 접촉 보고·동료 알림 수신)와
- * `PreToolUse`(거절 규칙: 자격 증명 저장소 접근·기기 장악 명령을 막는다)를 갖는다. Codex는 세션 생명주기에 응답 끝(`Stop`)을
- * 더한다 — 작업 상태를 스스로 알리지 않는 Codex에서 자동 입력의 "응답이 끝나면"이
- * 쓰는 유일한 신호다(Claude는 세션 레지스트리가 알린다).
+ * `Notification`으로 승인 알림을 받는다. 두 CLI 모두 파일 수정 전 점유를 확인하고
+ * 수정 후 알림을 보내며 응답이나 세션이 끝나면 점유를 해제한다.
  */
 const MANAGED_EVENTS: Record<HookCli, readonly string[]> = {
-  claude: ["Notification", "SessionStart", "SessionEnd", "PostToolUse", "PreToolUse"],
-  codex: ["SessionStart", "SessionEnd", "Stop", "PostToolUse"],
+  claude: ["Notification", "SessionStart", "SessionEnd", "PostToolUse", "PreToolUse", "Stop"],
+  codex: ["SessionStart", "SessionEnd", "Stop", "PreToolUse", "PostToolUse"],
 };
 
 /** 우리가 넣는 hook 엔트리의 `timeout`(초) — Rust 쪽과 동일. */

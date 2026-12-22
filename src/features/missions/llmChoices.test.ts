@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Binding } from "../../generated/Binding";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import { newBinding } from "./configuration";
-import { llmName, modelText, primaryCliNames } from "./labels";
+import { cliName, llmName, modelText, primaryCliNames } from "./labels";
 import { llmMix, llmOf, llmShortcuts, menuOptions, modelLabel } from "./llmChoices";
 import { anthropicModelId, type SetupRoute, type TeamOption } from "./QuickSetup";
 
@@ -97,6 +97,9 @@ describe("LLM units", () => {
     expect(llmName({ runtime: "opencode", provider_id: "zai-coding-plan" })).toBe("OpenCode");
     expect(llmOf(detected(route("opencode", "zai-coding-plan"), "zai-coding-plan/glm-5.3"))).toEqual({ key: "opencode", name: "OpenCode" });
     expect(modelText(glm)).toBe("GLM · glm-5.4[1m]");
+    // Under a "CLI" label, and for the CLI search, the launcher stays in the name.
+    expect([glm, claude].map(cliName)).toEqual(["Claude Code (GLM)", "Claude Code"]);
+    expect(llmName({ runtime: "claude", provider_id: "constructor" })).toBe("Claude Code");
     const names = new Map([glm, claude].map(binding => [binding.id, llmName(binding)]));
     const team = { role_bindings: [{ primary_binding_id: "g" }, { primary_binding_id: "c" }, { primary_binding_id: "g" }] };
     expect(primaryCliNames(team as never, names)).toBe("GLM, Claude Code");

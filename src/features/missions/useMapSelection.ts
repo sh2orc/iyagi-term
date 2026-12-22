@@ -2,6 +2,27 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 
 type Location = { id: string; button: HTMLButtonElement; group: number; index: number };
 
+// Resume a comparison without moving focus or scrolling the surrounding dialog.
+export function revealListRow(list: HTMLElement | null, selector: string) {
+  const row = list?.querySelector<HTMLElement>(selector);
+  if (!list || !row || list.scrollHeight <= list.clientHeight) return;
+  const box = list.getBoundingClientRect();
+  const item = row.getBoundingClientRect();
+  if (item.top < box.top || item.height > box.height) list.scrollTop += item.top - box.top;
+  else if (item.bottom > box.bottom) list.scrollTop += item.bottom - box.bottom;
+}
+
+// Only scroll the tab strip, keeping the inspector and surrounding dialog in place.
+export function revealPressedTab(list: HTMLElement | null) {
+  if (!list || list.scrollWidth <= list.clientWidth) return;
+  const active = list.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
+  if (!active) return;
+  const item = active.getBoundingClientRect();
+  const box = list.getBoundingClientRect();
+  if (item.left < box.left) list.scrollLeft += item.left - box.left;
+  else if (item.right > box.right) list.scrollLeft += item.right - box.right;
+}
+
 // Track the rendered position, including the visible page in cards and 3D rooms.
 // A progress update alone must not snap a manually scrolled list back to the selection.
 export function useMapSelection(selected?: string, cursor?: string | null) {

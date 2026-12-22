@@ -1,4 +1,5 @@
 import type { Role } from "../../generated/Role";
+import type { EditWait } from "../../features/missions/orchestrationLanes";
 
 // Project the voxel models once, then instance them with SVG. No GPU context or render loop per seat.
 // The camera never moves, so its orthographic view transform is three constants —
@@ -144,7 +145,8 @@ const gear: Record<Role, string> = {
 
 export interface Seat {
   id: string;
-  task?: { ordinal: number; title: string };
+  task?: { ordinal: number; title: string; paths?: readonly string[] };
+  editWait?: EditWait;
   draftLabel?: string;
   title: string;
   subtitle: string;

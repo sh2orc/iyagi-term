@@ -6,14 +6,19 @@
 import { act, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamList, type TeamListProps } from "./TeamList";
+import { openTeamIssue } from "./TaskDeliveryLink";
+import { updateAnswer } from "./decisionAnswers";
+import { useMissionUiStore } from "./uiStore";
 import {
   click,
   compatibleBinding,
   fakeDecision,
+  fakeMessage,
   fakeMission,
   fakeRun,
   fakeTask,
   installMockClient,
+  pressKey,
   renderUi,
   resetAllMissionState,
   seedStore,
@@ -52,6 +57,214 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("TeamList 상태 렌더링", () => {
+  it("전송 문제 선택 중 배정이나 시도가 바뀌거나 전달이 확인되면 이전 링크를 열지 않는다", () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "ready");
+    const message = fakeMessage(mission.id, "user", { target_task_id: task.id, delivery: "unknown" });
+    const open = vi.fn();
+    const next = { ...task, state: "running" as const };
+    const run = fakeRun(mission.id, next, "running");
+    seedStore({ missions: [mission], tasks: [next], runs: [run], messages: [message] });
+    openTeamIssue(open, { task, message });
+    seedStore({ tasks: [{ ...task, attempt_count: task.attempt_count + 1 }] });
+    openTeamIssue(open, { task, message });
+    seedStore({ tasks: [task], messages: [{ ...message, delivery: "delivered" }] });
+    openTeamIssue(open, { task, message });
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("검색 밖의 현재 실행과 배정 전 지시만 모아 오래된 전송 문제부터 연다", () => {
+    const mission = fakeMission();
+    const active = fakeTask(mission.id, "running", { ordinal: 0 });
+    const waiting = fakeTask(mission.id, "ready", { ordinal: 1 });
+    const run = fakeRun(mission.id, active, "running");
+    const target = { target_task_id: active.id, run_id: run.id };
+    const first = fakeMessage(mission.id, "user", { ...target, delivery: "unknown" });
+    const pending = fakeMessage(mission.id, "user", { target_task_id: waiting.id,
+      created_at: "2026-09-13T01:01:00Z", delivery: "rejected" });
+    const last = fakeMessage(mission.id, "user", { ...target, delivery: "rejected", created_at: "2026-09-13T01:02:00Z" });
+    const answer = fakeMessage(mission.id, "user", { target_task_id: waiting.id, delivery: "unknown" });
+    const decision = fakeDecision(mission.id, { state: "answered", answer_message_id: answer.id });
+    const stale = fakeMessage(mission.id, "user", { ...target, run_id: "old", delivery: "rejected" });
+    const lead = fakeMessage(mission.id, "user", { delivery: "unknown" });
+    seedStore({ missions: [mission], tasks: [active, waiting], runs: [run], decisions: [decision],
+      messages: [answer, last, lead, stale, pending, first] });
+    const open = vi.fn();
+    const list = (offline = false, filtered = true) => <TeamList missionId={mission.id} selectedTaskId={null}
+      filter={filtered ? "done" : "waiting"} search={filtered ? "missing" : ""}
+      disconnected={offline} onOpenInstructions={open} onSelectTask={vi.fn()} onFilterChange={vi.fn()} onSearchChange={vi.fn()} />;
+    const view = renderUi(list());
+    const items = () => Array.from(view.container.querySelectorAll<HTMLButtonElement>("[data-team-issue]"));
+    const group = () => view.container.querySelector<HTMLDetailsElement>(".team-delivery-issues");
+    try {
+      expect(view.container.querySelector("[data-task-id]")).toBeNull();
+      expect(group()?.querySelector("summary")?.textContent).toBe(t("missions.team.deliveryIssues", { count: 3 }));
+      group()!.open = true;
+      expect(items().map(button => button.dataset.teamIssue)).toEqual([first.id, pending.id, last.id]);
+      expect(items()[0].textContent).toContain(t("missions.delivery.unknown"));
+      expect(items()[1].textContent).toContain(t("missions.delivery.rejected"));
+      click(items()[1]);
+      expect(open).toHaveBeenCalledWith(waiting.id, undefined, {
+        runId: null, messageId: pending.id, review: true, fromIssues: true,
+      });
+      view.rerender(list(true));
+      expect(group()).toBeNull();
+      view.rerender(list(false, false));
+      expect(view.container.querySelector("[data-task-delivery]")?.getAttribute("data-delivery")).toBe("rejected");
+      group()!.open = true;
+      items()[0].focus();
+      act(() => seedStore({ runs: [{ ...run, state: "stopping" }] }));
+      expect(items().map(button => button.dataset.teamIssue)).toEqual([pending.id]);
+      expect(document.activeElement).toBe(group()?.querySelector("summary"));
+      items()[0].focus();
+      act(() => seedStore({ messages: [fakeMessage(mission.id, "user", {
+        target_task_id: waiting.id, delivery: "queued", supersedes_message_id: pending.id,
+      })] }));
+      expect(group()).toBeNull();
+      expect(document.activeElement).toBe(view.container.querySelector("[data-testid=team-search]"));
+      expect(view.container.querySelector("[data-task-delivery]")?.getAttribute("data-delivery")).toBe("queued");
+    } finally { view.unmount(); }
+  });
+
+  it("대체된 지시와 결정 답변을 제외하고 전송 문제, 가장 오래 기다린 지시, 최근 전달 순으로 연결한다", () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    const target = { target_task_id: task.id, run_id: run.id };
+    const queued = fakeMessage(mission.id, "user", { ...target, delivery: "queued" });
+    const later = fakeMessage(mission.id, "user", { ...target, delivery: "queued", created_at: "2026-09-13T01:01:00Z" });
+    const issue = fakeMessage(mission.id, "user", { ...target, delivery: "rejected", created_at: "2026-09-13T01:02:00Z" });
+    const success = fakeMessage(mission.id, "user", { ...target, created_at: "2026-09-13T01:03:00Z" });
+    const answer = fakeMessage(mission.id, "user", { ...target, delivery: "unknown", created_at: "2026-09-13T01:04:00Z" });
+    const old = fakeMessage(mission.id, "user", { ...target, run_id: "previous", delivery: "rejected" });
+    const decision = fakeDecision(mission.id, { state: "answered", answer_message_id: answer.id });
+    seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision],
+      messages: [answer, old, success, later, issue, queued] });
+    const open = vi.fn();
+    const list = (offline = false) => <TeamList missionId={mission.id} selectedTaskId={null} filter="all" search=""
+      disconnected={offline} onOpenInstructions={open} onSelectTask={vi.fn()} onFilterChange={vi.fn()} onSearchChange={vi.fn()} />;
+    const view = renderUi(list());
+    const link = () => view.container.querySelector("[data-task-delivery]");
+    try {
+      expect(link()?.textContent).toContain(t("missions.delivery.rejected"));
+      click(link());
+      expect(open).toHaveBeenLastCalledWith(task.id, undefined, { runId: run.id, messageId: issue.id, review: true });
+      act(() => seedStore({ messages: [{ ...success, supersedes_message_id: issue.id }] }));
+      expect(link()?.textContent).toContain(t("missions.talk.queuedInstructions", { count: 2 }));
+      click(link());
+      expect(open).toHaveBeenLastCalledWith(task.id, undefined, { runId: run.id, messageId: queued.id, review: false });
+      act(() => seedStore({ messages: [{ ...queued, delivery: "delivered" }, { ...later, delivery: "delivered" }] }));
+      expect(link()?.textContent).toContain(t("missions.team.instructionDelivered"));
+      click(link());
+      expect(open).toHaveBeenLastCalledWith(task.id, undefined, { runId: run.id, messageId: success.id, review: false });
+      view.rerender(list(true));
+      expect(link()).toBeNull();
+      view.rerender(list());
+      act(() => seedStore({ runs: [{ ...run, state: "stopping" }] }));
+      expect(link()).toBeNull();
+    } finally { view.unmount(); }
+  });
+
+  it("편집 담당자의 현재 질문과 승인을 우선하고 다른 시도나 종료 중인 실행으로 지시를 연결하지 않는다", () => {
+    const mission = fakeMission();
+    const owner = fakeTask(mission.id, "running", { ordinal: 0 });
+    const waiting = fakeTask(mission.id, "ready", { ordinal: 1 });
+    owner.contract.allowed_paths = ["lib/"];
+    waiting.contract.allowed_paths = ["lib/api.ts"];
+    const run = fakeRun(mission.id, owner, "running");
+    const request = { requesting_run_id: run.id, affected_task_ids: [owner.id] };
+    const question = fakeDecision(mission.id, { ...request, kind: "product", blocking: false });
+    const approval = fakeDecision(mission.id, { ...request, kind: "approval", blocking: true });
+    const gate = fakeDecision(mission.id, { kind: "plan", blocking: true, affected_task_ids: [owner.id] });
+    const previous = fakeDecision(mission.id, { ...request, kind: "approval", requesting_run_id: "previous" });
+    seedStore({ missions: [mission], tasks: [owner, waiting], runs: [run], decisions: [previous, gate] });
+    const instruct = vi.fn(), decide = vi.fn();
+    useMissionUiStore.setState({ showFleetOutput: false });
+    const handle = renderUi(<TeamList missionId={mission.id} filter="waiting" selectedTaskId={null} search=""
+      onOpenInstructions={instruct} onOpenDecision={decide} onSelectTask={vi.fn()}
+      onFilterChange={vi.fn()} onSearchChange={vi.fn()} />);
+    const contact = () => handle.container.querySelector("[data-contact-owner]");
+    try {
+      expect(contact()?.textContent).toContain(t("missions.team.instructOwner"));
+      click(contact());
+      expect(instruct).toHaveBeenCalledWith(owner.id, waiting.id);
+      act(() => seedStore({ decisions: [question, approval] }));
+      expect(contact()?.textContent).toContain(t("missions.talk.reviewApproval"));
+      click(contact());
+      expect(decide).toHaveBeenLastCalledWith(approval.id);
+      act(() => updateAnswer(question, { text: "아직 보내지 않은 내용" }));
+      const more = handle.container.querySelector<HTMLDetailsElement>(".edit-wait-owner .chat-requests")!;
+      const summary = more.querySelector("summary")!;
+      expect(summary.textContent).toContain(t("missions.decision.draftCount", { count: 1 }));
+      expect(summary.getAttribute("aria-label")).toContain(owner.title);
+      expect(more.querySelector("button")).toBeNull();
+      act(() => {
+        more.open = true;
+        more.dispatchEvent(new Event("toggle"));
+      });
+      const extra = more.querySelector("button")!;
+      expect(more.querySelectorAll("button")).toHaveLength(1);
+      expect(extra.textContent).toContain(t("missions.decision.resumeDraft"));
+      expect(more.textContent).not.toContain("아직 보내지 않은 내용");
+      expect(more.querySelector(".fleet-question-preview")).toBeNull();
+      summary.focus();
+      pressKey(summary, "ArrowDown");
+      expect(document.activeElement).toBe(extra);
+      click(extra);
+      expect(decide).toHaveBeenLastCalledWith(question.id);
+      extra.focus();
+      act(() => seedStore({ decisions: [{ ...approval, state: "answered" }] }));
+      expect(handle.container.querySelector(".edit-wait-owner .chat-requests")).toBeNull();
+      expect(document.activeElement).toBe(contact());
+      expect(contact()?.textContent).toContain(t("missions.decision.resumeDraft"));
+      click(contact());
+      expect(decide).toHaveBeenLastCalledWith(question.id);
+      expect(instruct).toHaveBeenCalledTimes(1);
+      act(() => seedStore({ runs: [{ ...run, state: "stopping" }] }));
+      expect(contact()).toBeNull();
+      expect(handle.container.querySelector("[data-team-owner]")).not.toBeNull();
+      act(() => seedStore({ runs: [{ ...run, attempt: run.attempt + 1 }] }));
+      expect(contact()).toBeNull();
+    } finally {
+      handle.unmount();
+      updateAnswer(question, { text: "" });
+    }
+  });
+
+  it("검색으로 담당자가 가려져도 겹치는 경로와 담당자를 연결하고 연결이 끊기면 이전 점유를 숨긴다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    const owner = fakeTask(MISSION_ID, "running", { ordinal: 0 });
+    const waiting = fakeTask(MISSION_ID, "ready", { ordinal: 1 });
+    const sibling = fakeTask(MISSION_ID, "ready", { ordinal: 2 });
+    owner.contract.allowed_paths = ["src/화면/item.ts", "src/화면/form.ts"].map(path => path.normalize("NFD"));
+    waiting.contract.allowed_paths = ["src/화면/".normalize("NFD")];
+    sibling.contract.allowed_paths = ["src/화면-kit/"];
+    const run = fakeRun(MISSION_ID, owner, "running");
+    seedStore({ missions: [mission], tasks: [owner, waiting, sibling], runs: [run] });
+    const select = vi.fn();
+    const view = (disconnected = false, search = "src\\화면\\form.ts") => <TeamList missionId={MISSION_ID} selectedTaskId={null}
+      filter="waiting" search={search} disconnected={disconnected}
+      onSelectTask={select} onFilterChange={vi.fn()} onSearchChange={vi.fn()} />;
+    const handle = renderUi(view());
+    try {
+      expect(handle.container.querySelectorAll("[data-task-id]")).toHaveLength(1);
+      expect(handle.container.querySelector("[data-task-id]")?.getAttribute("data-task-id")).toBe(waiting.id);
+      expect(handle.container.textContent).toContain(t("missions.team.editWait"));
+      expect(handle.container.querySelector(".edit-wait-scopes bdi")?.textContent?.normalize()).toBe("src/화면/form.ts");
+      handle.rerender(view(false, "form.ts #2"));
+      expect(handle.container.querySelectorAll("[data-team-owner]")).toHaveLength(1);
+      click(handle.container.querySelector(".more-edit-paths button"));
+      expect(handle.container.querySelector(".more-edit-paths li")?.textContent?.normalize()).toBe("src/화면/item.ts");
+      click(handle.container.querySelector("[data-team-owner]"));
+      expect(select).toHaveBeenCalledWith(owner.id, waiting.id);
+      handle.rerender(view(true, "form.ts #2"));
+      expect(handle.container.querySelector("[data-task-id]")).toBeNull();
+      handle.rerender(view(true));
+      expect(handle.container.querySelector("[data-team-owner]")).toBeNull();
+      expect(handle.container.textContent).toContain(t("missions.office.unconfirmed"));
+    } finally { handle.unmount(); }
+  });
+
   it("복구 담당과 후속 대기를 구분하고 적용 전 계획은 완료 수와 완료 목록에서 제외한다", () => {
     const mission = fakeMission();
     const source = fakeTask(mission.id, "failed", { title: "Auth UI" });

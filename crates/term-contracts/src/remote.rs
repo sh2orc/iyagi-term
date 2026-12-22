@@ -143,6 +143,42 @@ pub struct RemoteHostStatus {
     pub last_error: Option<RemoteError>,
 }
 
+/// Where terminal input that reached the daemon came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "lowercase")]
+pub enum InputOrigin {
+    /// A person at this computer, through the app's own window.
+    Local,
+    /// A paired device.
+    Remote,
+}
+
+/// Terminal input from one source since a moment: how much arrived and when.
+/// Counts only — the text itself is never kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InputSourceTotal {
+    pub origin: InputOrigin,
+    /// The paired device, for [`InputOrigin::Remote`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// Inputs (keystroke chunks, pastes) received.
+    pub inputs: u64,
+    pub bytes: u64,
+    /// Start of the first and of the last counted minute, in wall-clock ms.
+    pub first_minute_ms: u64,
+    pub last_minute_ms: u64,
+}
+
+/// `remote.input_sources` result.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InputSourcesResult {
+    /// This computer first, then paired devices by device id.
+    pub sources: Vec<InputSourceTotal>,
+}
+
 /// Where a launch executes. R1 implies `local`; R2 adds remote hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export)]

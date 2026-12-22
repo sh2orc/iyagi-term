@@ -35,6 +35,21 @@ describe("queue wait context across hosts", () => {
     expect(queueWaitText("WAIT_CONCURRENCY", remote)).toContain("2");
   });
 
+  it("adds this daemon's AI mission runs to the local running count only", () => {
+    expect(queueWaitContext(entry("local-wait"), workloads, host, {}, 2).runningManaged).toBe(3);
+    expect(queueWaitContext(entry("remote-wait"), workloads, host, {}, 2).runningManaged).toBe(2);
+    const rows = queueRows([entry("local-wait"), entry("remote-wait")], workloads, host, {}, 2);
+    expect(rows.map(row => row.context.runningManaged)).toEqual([3, 2]);
+  });
+
+  it("prefers the daemon ledger's count for the local host and leaves other hosts alone", () => {
+    expect(queueWaitContext(entry("local-wait"), workloads, host, {}, 2, 5).runningManaged).toBe(5);
+    expect(queueWaitContext(entry("local-wait"), workloads, host, {}, 2, 0).runningManaged).toBe(0);
+    expect(queueWaitContext(entry("remote-wait"), workloads, host, {}, 2, 5).runningManaged).toBe(2);
+    const rows = queueRows([entry("local-wait"), entry("remote-wait")], workloads, host, {}, 2, 5);
+    expect(rows.map(row => row.context.runningManaged)).toEqual([5, 2]);
+  });
+
   it("does not guess host data for missing or ambiguous workload identities", () => {
     const unknown = { runningManaged: null, needBytes: null, safeAvailableBytes: null };
     expect(queueWaitContext(entry("missing"), workloads, host)).toEqual(unknown);

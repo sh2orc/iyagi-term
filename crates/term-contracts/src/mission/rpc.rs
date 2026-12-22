@@ -418,6 +418,21 @@ pub struct BindingSaveResult {
 #[serde(deny_unknown_fields)]
 pub struct BindingProbeParams {
     pub binding_id: Id,
+    /// Read-only session check for a saved Codex subscription. No binding revision update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_check: Option<CodexSessionCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSessionCheck {
+    pub expected_revision: U64String,
+    pub full_access: bool,
+    pub allow_network: bool,
+    pub read_only: bool,
+    pub writable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

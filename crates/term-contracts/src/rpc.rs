@@ -333,6 +333,8 @@ pub mod methods {
     pub const REMOTE_PAIR_CANCEL: &str = "remote.pair_cancel";
     pub const REMOTE_DEVICES: &str = "remote.devices";
     pub const REMOTE_REVOKE: &str = "remote.revoke";
+    /// Input per source since a moment (local connections and paired devices): counts only.
+    pub const REMOTE_INPUT_SOURCES: &str = "remote.input_sources";
     pub const HOST_INFO: &str = "host.info";
     pub const HOST_LIST_CLIS: &str = "host.list_clis";
     pub const HOST_LOCATE_PROGRAM: &str = "host.locate_program";

@@ -67,13 +67,43 @@ export function useHostWaitText(waiting: boolean): string | null {
   return useHostWait(waiting).reason;
 }
 
-export function useHostWait(waiting: boolean, missionId?: string, taskId?: string) {
-  const host = useWorkbenchStore((s) => s.host);
-  const active = useWorkbenchStore((s) => s.page === "terminal");
+/** 장부 응답이 이보다 오래되면(조회가 멈췄거나 답이 오지 않으면) 없는 것으로 보고 목록으로 센다. */
+export const LEDGER_STALE_MS = 3 * HOST_WAIT_POLL_MS;
+
+/** 자원 장부가 지금 쓰고 있는 동시 실행 자리와 그 상한(상한을 모르면 null). */
+export interface LedgerUsage { active: number; concurrency: number | null }
+
+/**
+ * host.info `reservation_placement_v1`의 `active`/`concurrency` — 데몬이 동시 실행 상한과 비교하는
+ * 바로 그 수다(관리 실행·AI 작업 프로세스·데몬의 AI 호출). 구 데몬·형식 오류는 null.
+ */
+export function ledgerUsageOf(info: HostInfo | null): LedgerUsage | null {
+  const ledger = info?.reservation_placement_v1;
+  const count = (value: unknown): number | null =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const active = count(ledger?.active);
+  return active === null ? null : { active, concurrency: count(ledger?.concurrency) || null };
+}
+
+/** `enabled`인 동안의 장부 사용량. 응답 전·실패·오래된 응답은 null — 호출부가 목록으로 센다. */
+export function useLedgerUsage(enabled: boolean): LedgerUsage | null {
+  const info = useHostInfo(enabled);
+  // 응답마다 새 객체다: 다음 응답이 오면 이 표시는 저절로 풀린다.
+  const [stale, setStale] = useState<HostInfo | null>(null);
+  useEffect(() => {
+    if (!info) return;
+    const timer = setTimeout(() => setStale(info), LEDGER_STALE_MS);
+    return () => clearTimeout(timer);
+  }, [info]);
+  return info === stale ? null : ledgerUsageOf(info);
+}
+
+/** `enabled`인 동안 host.info를 5초마다(보이는 창에서만) 다시 읽는다. 응답 전·실패는 null. */
+export function useHostInfo(enabled: boolean, missionId?: string, taskId?: string): HostInfo | null {
   const [info, setInfo] = useState<HostInfo | null>(null);
   useEffect(() => {
     setInfo(null);
-    if (!waiting || !active) return;
+    if (!enabled) return;
     let mounted = true;
     let requestId = 0;
     let lastApplied = 0;
@@ -102,7 +132,14 @@ export function useHostWait(waiting: boolean, missionId?: string, taskId?: strin
       stopPolling();
       unsubscribe();
     };
-  }, [waiting, active, missionId, taskId]);
+  }, [enabled, missionId, taskId]);
+  return info;
+}
+
+export function useHostWait(waiting: boolean, missionId?: string, taskId?: string) {
+  const host = useWorkbenchStore((s) => s.host);
+  const active = useWorkbenchStore((s) => s.page === "terminal");
+  const info = useHostInfo(waiting && active, missionId, taskId);
   const rank = active && waiting && missionId && taskId ? info?.mission_queue_v1 : undefined;
   const queue = rank && Number.isSafeInteger(rank.position) && Number.isSafeInteger(rank.total) &&
     rank.position > 0 && rank.position <= rank.total ? { position: rank.position, total: rank.total } : null;

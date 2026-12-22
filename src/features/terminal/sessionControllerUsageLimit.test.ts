@@ -381,6 +381,19 @@ describe("스웜 알림", () => {
     pty_session_id: "pty-leaf-1",
   });
 
+  it("편집 충돌은 거절된 터미널에 담당자와 파일을 표시한다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    controller.handleEvent({
+      kind: "intervention.reported",
+      payload: notice("swarm_edit_busy", "codex 12345678\n/repo/app.rs"),
+    });
+    expect(useNotificationStore.getState().items[0]).toMatchObject({
+      sessionId: "pty-leaf-1",
+      title: t("notifications.swarmEditBusy.title"),
+      detail: t("notifications.swarmEditBusy.detail", { agent: "codex 12345678", path: "/repo/app.rs" }),
+    });
+  });
+
   it("같은 파일 수정과 동료 메시지를 언어별 문구로 그 터미널에 붙인다", () => {
     const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
     controller.handleEvent({

@@ -7,7 +7,10 @@ import { prepare } from "../mission-ui/helpers";
  * 않는다. 브라우저 기본 링은 상자에 붙어 체크된 상자와 섞였고 WebKit에서는 배경과의 대비가 2:1 남짓이었다.
  * 화면마다 따로 정한 모양(종료 대화상자 3px)은 그대로다.
  */
-type Screen = { name: string; open: (page: Page) => Promise<void>; box: string; offset: string };
+type Screen = { name: string; open: (page: Page) => Promise<void>; box: string; offset: string; ringOnClick?: true };
+
+// 동의 체크박스는 Z.ai·MiniMax 카드에만 있고, 빠른 설정은 고른 제공자의 카드 하나만 보여 준다.
+const ZAI_TAB = '[data-provider-tab="claude:zai-coding-plan"]';
 
 /** 화면 상태를 바로 바꿔 연다. `ready`가 참이 될 때까지 기다렸다가 연다. */
 function viaStore(body: string, ready?: string) {
@@ -47,21 +50,32 @@ const SCREENS: Screen[] = [
     open: async (page) => {
       await page.getByRole("button", { name: "설정", exact: true }).click();
       await page.locator(".settings-nav button").filter({ hasText: /^AI 작업/ }).click();
+      await page.locator(".mission-settings").locator(ZAI_TAB).click();
     },
     box: ".mission-settings [data-testid=quick-setup-experimental-consent]",
     offset: "2px",
   },
   {
     // 팀이 아직 없으면 새 작업 대화상자에 빠른 설정 카드(흰 바탕)가 나온다 — 설정 › AI 작업의 같은 카드와 같은 모양.
+    // 카드는 접힌 "설치 안내 및 연결 설정" 안에 있다.
     name: "새 AI 작업 대화상자 › 빠른 설정 동의",
-    open: async (page) => { await page.getByTestId("new-mission-button").click(); },
+    open: async (page) => {
+      await page.getByTestId("new-mission-button").click();
+      const setup = page.getByTestId("create-quick-setup");
+      await setup.locator(".mission-team-single > summary").click();
+      await setup.locator(ZAI_TAB).click();
+    },
     box: "[data-testid=mission-create] [data-testid=quick-setup-experimental-consent]",
     offset: "2px",
+    // 시작이 막히면 대화상자가 막은 칸으로 초점을 직접 옮기므로, 이 구역은 :focus만으로도 같은 테두리를 그린다(createFlow.css).
+    ringOnClick: true,
   },
   {
     name: "새 AI 작업 대화상자 › 완료 조건의 사용자 확인",
     open: async (page) => {
       await page.getByTestId("new-mission-button").click();
+      // 완료 조건은 접힌 "세부 작업 · 완료 조건 · 그룹 · 도움말" 안에 있다.
+      await page.getByTestId("create-more").locator("> summary").click();
       await page.getByTestId("create-requirements").locator("summary").click();
     },
     box: "[data-testid=create-req-human-0]",
@@ -165,7 +179,7 @@ async function expectKeyboardRing(page: Page, box: Locator, webkit: boolean, off
 }
 
 for (const screen of SCREENS) {
-  test(`체크박스 초점 — ${screen.name}: 마우스로는 테두리가 없고, 키보드로는 배경과 구분되는 테두리`, async ({ page, browserName }) => {
+  test(`체크박스 초점 — ${screen.name}: ${screen.ringOnClick ? "초점이 있으면 언제나" : "마우스로는 테두리가 없고, 키보드로는"} 배경과 구분되는 테두리`, async ({ page, browserName }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await prepare(page);
     await screen.open(page);
@@ -177,7 +191,10 @@ for (const screen of SCREENS) {
     await box.click();
     await box.click();
     expect(await box.isChecked()).toBe(checked);
-    expect((await ring(box)).style).toBe("none");
+    const clicked = await ring(box);
+    // `ringOnClick` 구역은 눌러서 초점이 갔을 때 키보드와 같은 테두리다.
+    if (screen.ringOnClick && clicked.focused) expect(clicked).toMatchObject({ style: "solid", width: "2px", offset: screen.offset });
+    else expect(clicked.style).toBe("none");
     await page.mouse.move(2, 2);
 
     await expectKeyboardRing(page, box, browserName === "webkit", screen.offset);

@@ -565,6 +565,56 @@
   opacity: 1;
 }
 
+.mission-team-header:has(.team-delivery-issues, .reply-issues) {
+  max-height: calc(100% - 56px);
+  overflow-y: auto;
+}
+.team-delivery-issues,
+.mission-team-header .reply-issues {
+  flex: 0 0 auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.team-delivery-issues summary,
+.mission-team-header .reply-issues summary {
+  cursor: pointer;
+  color: var(--warn);
+  line-height: 24px;
+  font-weight: 600;
+}
+.team-delivery-items {
+  max-height: min(22vh, 184px);
+  overflow-y: auto;
+  margin-block: 4px;
+  padding-inline-start: 2.3em;
+}
+.team-delivery-items li::marker { color: var(--fg-muted); }
+.team-delivery-items button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  width: 100%;
+  height: auto;
+  padding: 5px 6px;
+  text-align: start;
+  font-size: inherit;
+  white-space: normal;
+}
+.team-delivery-items bdi {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.team-delivery-items span {
+  color: var(--warn);
+  font-variant-numeric: tabular-nums;
+}
+.team-delivery-items [data-delivery="rejected"] span { color: var(--danger); }
+.team-delivery-issues :is(button, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .mission-team-list {
   list-style: none;
   margin: 0;
@@ -694,6 +744,51 @@
   padding: 0 8px 2px 28px;
   font-size: 11px;
   flex-wrap: wrap;
+}
+
+:is(.mission-task-extra, .reply-issue) .edit-wait-links,
+:is(.mission-task-extra, .reply-issue) .edit-wait-owner {
+  display: grid;
+  min-width: 0;
+  max-width: 100%;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+:is(.mission-task-extra, .reply-issue) .edit-wait-owner:has([data-contact-owner]) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.mission-workspace .task-delivery-link {
+  grid-column: 1 / -1;
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+  color: var(--fg-muted);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.mission-workspace .task-delivery-link[data-delivery="queued"] { color: var(--accent); }
+.mission-workspace .task-delivery-link:is([data-delivery="unknown"], [data-delivery="rejected"]) { color: var(--warn); }
+.mission-workspace .task-delivery-link:hover { text-decoration: underline; }
+:is(.mission-task-extra, .reply-issue) [data-team-owner] {
+  text-align: start;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+:is(.mission-task-extra, .reply-issue) [data-contact-owner] {
+  min-height: 26px;
+  max-width: 11ch;
+  height: auto;
+  white-space: normal;
+  font-size: inherit;
+  padding: 3px 6px;
 }
 
 .mission-team-request,
@@ -1442,7 +1537,10 @@
 /* mission create simplification */
 .mission-create-repo-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mission-create-repo-status { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
-.mission-create-warning { margin: 0; padding: 6px 8px; border-left: 3px solid var(--warn); border-radius: 4px; font-size: 12px; line-height: 1.5; color: var(--warn); }
+/* 왼쪽 띠만 둥글게: 네 모서리를 모두 둥글리면 WebKit이 테두리 없는 오른쪽 모서리에 호를 그린다. */
+/* 실행 기록 아래 한 줄에서는 프로세스 상태가 링크처럼 보이지 않게 본문 색을 따른다. */
+.run-liveness .mission-process-status { color: inherit; }
+.mission-create-warning { margin: 0; padding: 6px 8px; border-left: 3px solid var(--warn); border-radius: 4px 0 0 4px; font-size: 12px; line-height: 1.5; color: var(--warn); }
 .mission-create-section { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; min-width: 0; }
 .mission-create-section > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--fg-muted); overflow-wrap: anywhere; }
 .mission-create-section[open] > summary { margin-bottom: 8px; }

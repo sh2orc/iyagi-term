@@ -22,6 +22,7 @@ import { officeAssignment, officeExecution, replyBindingId, teamAssignment, team
 import { automaticWaitKey, laneFor, modelChoiceTarget, canOpenModelChoice, sameModelHold, type ModelChoiceTarget } from "../../features/missions/orchestrationLanes";
 import { automaticWaitText } from "../../features/missions/RateLimitNotice";
 import { repairDisplay, useRepairLinks } from "../../features/missions/useRepairLinks";
+import { useEditWaits } from "../../features/missions/useEditWaits";
 import { AttemptRecord, RunDetail } from "../../features/missions/RunDetail";
 import { LIVE_RUN_STATES, matchesTaskInput, runReportLabelKey, selectAutoSelectTaskId, selectOpenDecisions,
   runInputs, selectPrimaryRun, selectTaskList, selectTaskRuns, taskDecisions } from "../../features/missions/selectors";
@@ -331,6 +332,7 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
   const decisions = useMissionStore(useShallow(s => selectOpenDecisions(s, missionId)));
   const pending = useMemo(() => taskDecisions(byId, decisions), [byId, decisions]);
   const repairs = useRepairLinks(missionId, pending);
+  const editing = useEditWaits(mission, byId, pending, repairs);
   const inboxes = useMissionStore(s => selectFleetInboxes(s, missionId));
   // 같은 관제에서 연 방만 이어간다. 다른 작업이나 같은 할 일의 새 실행은 별도 메모함이다.
   const [visit] = useState(() => {
@@ -553,12 +555,15 @@ function MissionRoom({ missionId, refresh, selection, select: changeSelection }:
     const modelText = model ?? (id || item.active_run_id ? t("missions.office.modelUnknown") : "");
     const waitingFor = item.state === "planned" || item.state === "blocked"
       ? item.depends_on.filter(id => labels.has(id) && !completed.has(id)) : [];
+    const editWait = editing.get(item.id);
     const status = owner || applying ? t(repairDisplay(item).labelKey)
+      : editWait ? t("missions.team.editWait")
       : automaticWaitKey(item) && !request ? automaticWaitText(item, i18n)
       : item.state === "blocked" ? compactBlockedReason(t, item.blocked_code)
       : t(execution?.labelKey ?? taskStatusDisplay(item.state, run?.state ?? null).labelKey);
     return {
-      id: item.id, task: { ordinal: item.ordinal, title: item.title }, title: labels.get(item.id)!, parents: item.depends_on, waitingFor,
+      id: item.id, task: { ordinal: item.ordinal, title: item.title, paths: item.contract.allowed_paths },
+      title: labels.get(item.id)!, parents: item.depends_on, waitingFor, editWait,
       draftLabel: answers?.length
         ? t(drafts.has(item.id) ? "missions.decision.bothDrafts" : "missions.decision.replyDraft")
         : drafts.has(item.id) ? t("missions.talk.draft") : undefined,

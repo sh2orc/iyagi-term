@@ -284,6 +284,7 @@ impl ProtocolPeer for RecordedPeer {
 /// run. Admission/resource accounting reconciliation is listed as a gap in
 /// O08.md; the recorded-stream evidence in this ticket does not depend on it.
 pub struct LivePeer {
+    scope: Option<super::auth::AuthScope>,
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     reader: Mutex<LineReader<ChildStdout>>,
@@ -300,7 +301,19 @@ impl LivePeer {
     /// Spawn the app-server: explicit program path + argv (never a shell
     /// string), piped stdio, `cwd` as working directory.
     pub fn spawn(program: &Path, argv: &[String], cwd: &Path) -> Result<Arc<Self>, PeerError> {
+        Self::launch(program, argv, cwd, None)
+    }
+
+    pub(super) fn launch(
+        program: &Path,
+        argv: &[String],
+        cwd: &Path,
+        auth: Option<&super::auth::AuthLaunch>,
+    ) -> Result<Arc<Self>, PeerError> {
         let mut command = Command::new(program);
+        if let Some(auth) = auth {
+            command.env_clear().envs(&auth.environment);
+        }
         command
             .args(argv)
             .current_dir(cwd)
@@ -333,6 +346,7 @@ impl LivePeer {
         let stdin = child.stdin.take();
         let group_id = child.id();
         Ok(Arc::new(LivePeer {
+            scope: auth.map(|a| a.scope.clone()),
             reader: Mutex::new(LineReader::new(stdout)),
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
@@ -433,6 +447,10 @@ impl Drop for LivePeer {
 }
 
 impl ProtocolPeer for LivePeer {
+    fn auth_scope(&self) -> Option<super::auth::AuthScope> {
+        self.scope.clone()
+    }
+
     fn send(&self, message: &Value) -> Result<(), PeerError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(PeerError("app-server peer already closed".into()));

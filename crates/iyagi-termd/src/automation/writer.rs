@@ -1877,11 +1877,13 @@ pub(super) const TOKEN_PREFIXES: &[(&str, usize)] = &[
 ];
 
 /// 이 이름으로 끝나는 값(`DB_PASSWORD=…`·`"api_key": "…"`)은 비밀로 본다(소문자, `_`·`-`·`.`를
-/// 뺀 꼴).
+/// 뺀 꼴). 이름이 `key`로 끝나는 것은 값이 토큰 꼴일 때만 본다 — `AWS_SECRET_ACCESS_KEY=`·
+/// `AccountKey=`·`?key=`에는 알려진 접두사가 없고, `primary_key=id`은 비밀이 아니다.
 const SECRET_NAMES: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
+    "pass",
     "secret",
     "token",
     "apikey",
@@ -1894,7 +1896,8 @@ const SECRET_NAMES: &[&str] = &[
 
 /// 터미널 출력에서 비밀로 보이는 값을 가린다 — 외부 API로 보내기 전에. 개인 키 블록, 잘
 /// 알려진 키·토큰 꼴(`sk-…`·`ghp_…`·`AKIA…`·JWT …), `Bearer …`·`Basic …`, 이름이 비밀번호·
-/// 토큰·키인 값(`API_KEY=…`·`"password": "…"`), 주소 안의 비밀번호(`://user:pass@`).
+/// 토큰·키인 값(`API_KEY=…`·`"password": "…"`), 주소 안의 비밀번호(`://user:pass@`),
+/// 슬랙·디스코드 웹훅 주소.
 pub(crate) fn mask_secrets(text: &str) -> String {
     mask_text(text, false)
 }
@@ -1967,6 +1970,8 @@ fn mask_line(line: &str, mask_short_password: bool) -> String {
     auth_scheme_spans(line, &mut spans);
     assignment_spans(line, &mut spans, mask_short_password);
     url_userinfo_spans(line, &mut spans);
+    webhook_url_spans(line, &mut spans);
+    netrc_password_spans(line, &mut spans);
     if spans.is_empty() {
         return line.to_string();
     }
@@ -2183,11 +2188,13 @@ fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>, mask_short_pass
             || (quote.is_some() && cookie);
         // .npmrc의 _auth만 구분해 always-auth 같은 일반 설정은 보존한다.
         let npm_auth = separator == b'=' && line[start..end].eq_ignore_ascii_case("_auth");
-        if !header
-            && !short_password
-            && !npm_auth
-            && !SECRET_NAMES.iter().any(|secret| name.ends_with(secret))
-        {
+        let named = header
+            || short_password
+            || npm_auth
+            || SECRET_NAMES.iter().any(|secret| name.ends_with(secret));
+        // 따옴표 없는 `key: …`는 문장·주소의 사용자 정보(`HTTP://Name:pass@host`)일 수 있어 두지 않는다.
+        let any_key = !named && name.ends_with("key") && (separator == b'=' || quote.is_some());
+        if !named && !any_key {
             continue;
         }
         if header && quote.is_none() {
@@ -2243,6 +2250,8 @@ fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>, mask_short_pass
             }
         };
         let value = &line[value_start..value_end];
+        let key_like =
+            value.len() >= 8 || value.len() >= 6 && value.bytes().any(|b| b.is_ascii_digit());
         let reference = !cli_option
             && quote.is_none()
             && (value.starts_with(['$', '{', '<', '%']) || value.contains('('));
@@ -2255,8 +2264,58 @@ fn assignment_spans(line: &str, spans: &mut Vec<(usize, usize)>, mask_short_pass
             && !prefix.is_empty()
             && !prefix.ends_with(['-', ']', '>'])
             && (value.len() < 6 || value.chars().all(char::is_alphabetic));
-        if !value.is_empty() && value != MASKED && !reference && !prose {
+        if !value.is_empty() && value != MASKED && !reference && !prose && (!any_key || key_like) {
             spans.push((value_start, value_end));
+        }
+    }
+}
+
+/// 슬랙·디스코드 웹훅 주소는 주소 자체가 비밀이다 — 호스트부터 경로 끝까지 가린다.
+fn webhook_url_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
+    let lower = line.to_ascii_lowercase();
+    for host in [
+        "hooks.slack.com/services/",
+        "discord.com/api/webhooks/",
+        "discordapp.com/api/webhooks/",
+    ] {
+        for (at, _) in lower.match_indices(host) {
+            let end = line[at..]
+                .find(|c: char| c.is_whitespace() || "\"'<>\\`)]".contains(c))
+                .map_or(line.len(), |offset| at + offset);
+            spans.push((at, end));
+        }
+    }
+}
+
+/// `.netrc`의 한 줄(`machine 호스트 login 사용자 password 값`)에는 대입 기호가 없어 대입
+/// 규칙에 걸리지 않는다 — `password` 다음의 낱말을 가린다.
+fn netrc_password_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
+    const WORD: &str = "password";
+    let bytes = line.as_bytes();
+    let lower = line.to_ascii_lowercase();
+    if !lower.trim_start().starts_with("machine ") {
+        return;
+    }
+    for (at, _) in lower.match_indices(WORD) {
+        let word_start = at + WORD.len();
+        if at > 0 && is_word_byte(bytes[at - 1])
+            || !bytes
+                .get(word_start)
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let start = word_start
+            + bytes[word_start..]
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .unwrap_or(bytes.len() - word_start);
+        let end = bytes[start..]
+            .iter()
+            .position(|b| b.is_ascii_whitespace())
+            .map_or(bytes.len(), |offset| start + offset);
+        if end > start {
+            spans.push((start, end));
         }
     }
 }
@@ -6297,6 +6356,67 @@ Tests:  12 passed
             mask_secrets(code),
             "[redacted private key]\n    return Err(Unsupported);\n}"
         );
+    }
+
+    /// 알려진 접두사가 없어 앞서는 새어 나가던 것: `key`·`pass`로 끝나는 이름의 값과 웹훅 주소.
+    /// 이름뿐인 설정(`primary_key=id`)과 짧은 글은 그대로 둔다.
+    #[test]
+    fn generic_key_names_and_webhook_addresses_are_masked() {
+        for (raw, masked) in [
+            (
+                "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "export AWS_SECRET_ACCESS_KEY=[redacted]",
+            ),
+            ("AccountKey=abcDEF123456", "AccountKey=[redacted]"),
+            (
+                "curl 'https://maps.example/api?key=Zx9QwErTyUiOp&lang=ko'",
+                "curl 'https://maps.example/api?key=[redacted]&lang=ko'",
+            ),
+            ("pass=hunter2", "pass=[redacted]"),
+            (
+                "HTTP://FixtureKey:x-oauth-basic@git.example/c",
+                "HTTP://[redacted]@git.example/c",
+            ),
+            (
+                "client --pass hunter2 --verbose",
+                "client --pass [redacted] --verbose",
+            ),
+            (
+                r#""AccountKey": "abcDEF123456""#,
+                r#""AccountKey": "[redacted]""#,
+            ),
+            (
+                "curl -X POST https://hooks.slack.com/services/T0A1B2C3/B0D4E5F6/abcdef -d '{}'",
+                "curl -X POST https://[redacted] -d '{}'",
+            ),
+            (
+                r#"{"url": "https://discord.com/api/webhooks/123456789012345678/AbCdEfGh"}"#,
+                r#"{"url": "https://[redacted]"}"#,
+            ),
+            (
+                "machine api.example.com login alice password hunter2secret",
+                "machine api.example.com login alice password [redacted]",
+            ),
+            (
+                "machine git.example.org login bob password abc123 macdef upload",
+                "machine git.example.org login bob password [redacted] macdef upload",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), masked, "{raw}");
+            assert_eq!(mask_prompt(raw), masked, "{raw}");
+        }
+        for plain in [
+            "primary_key=id",
+            "cache_key=max",
+            r#"{"key": "value", "name": "kim"}"#,
+            "sort key: name",
+            "Hotkey: ctrl+alt+x",
+            "PWD=/Users/kim/project/app",
+            "the machine needs a password reset",
+        ] {
+            assert_eq!(mask_secrets(plain), plain);
+            assert_eq!(mask_prompt(plain), plain);
+        }
     }
 
     /// AI에게 보내는 글에는 터미널에 찍힌 비밀도, 저장된 API 키도 실리지 않는다.

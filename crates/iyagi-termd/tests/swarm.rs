@@ -102,6 +102,48 @@ fn post_tool_use(
 }
 
 #[test]
+fn claude_and_codex_reserve_before_writing_and_release_on_stop() {
+    let daemon = DaemonProc::spawn("swarm-claim", Some(common::relaxed_admission(json!({}))));
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let a = live_shell(&mut control);
+    let b = live_shell(&mut control);
+    let repo = tempfile::tempdir().unwrap();
+    let edit = json!({
+        "hook_event_name": "PreToolUse", "cwd": repo.path(), "tool_name": "Edit",
+        "tool_input": { "file_path": "./shared.rs", "old_string": "old", "new_string": "new" }
+    });
+    assert!(hook(&daemon, Some(&a), "claude", edit).is_none());
+    let patch = json!({
+        "hook_event_name": "PreToolUse", "cwd": repo.path(), "tool_name": "apply_patch",
+        "tool_input": { "command": "*** Begin Patch\n*** Add File: other.rs\n+a\n*** Update File: shared.rs\n@@\n-a\n+b\n*** End Patch" }
+    });
+    let output = run(
+        &daemon,
+        Some(&b),
+        &["hook", "--agent", "codex"],
+        &patch.to_string(),
+    );
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let answer = &reply["hookSpecificOutput"];
+    assert_eq!(answer["permissionDecision"], "deny");
+    assert!(answer["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains(&a[..8]));
+    let notice = control
+        .wait_event("intervention.reported", Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(notice["notification_type"], "swarm_edit_busy");
+    assert_eq!(notice["pty_session_id"], json!(b));
+    let stop = json!({ "hook_event_name": "Stop" });
+    assert!(hook(&daemon, Some(&a), "claude", stop).is_none());
+    assert!(hook(&daemon, Some(&b), "codex", patch).is_none());
+    let released = run(&daemon, Some(&b), &["swarm", "release"], "");
+    assert!(String::from_utf8_lossy(&released.stdout).contains("released 2"));
+}
+
+#[test]
 fn an_edit_and_a_message_reach_the_peer_terminal_through_its_next_hook() {
     let daemon = DaemonProc::spawn("swarm", Some(common::relaxed_admission(json!({}))));
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);

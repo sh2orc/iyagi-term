@@ -21,7 +21,9 @@ import type { MutationResult } from "../../generated/MutationResult";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { modelEfforts } from "../codexModels";
 import { bindingSupportsRole, canAssignTask, installationCheckFailed, sameBindingSelection, validResourcePolicy } from "./bindingSupport";
+import { sameModelVersion, sameLaunchSettings, sameCostAndResources, effortVariants, isFailureAlternative } from "./retryBindings";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
 import { microsToDollars } from "./costs";
 import { retryResourceChanges, useRetryCostHint } from "./RetryModel";
@@ -29,13 +31,14 @@ import { MissionErrorNotice, missionError, retryPathConflict, retryPathError, St
 import { blockedByBinding, canAssignBeforeDispatch, isDeterministicIntegration } from "./executionKind";
 import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
 import { mutateWithResync } from "./mutation";
-import { assignmentKey, teamBindingId } from "./officeAssignment";
+import { checkCodexSession, usesCodexLogin, withSessionEffort } from "./codexSession";
+import { assignmentKey, teamBindingId, type OfficeBinding } from "./officeAssignment";
 import { requiredRepairOwner } from "./RequiredRepairNotice";
-import { isReturnedQuestion, matchesFailureDecision, selectPrimaryRun, selectTaskActionGuard, taskActionGuardHolds, type TaskActionGuard } from "./selectors";
+import { currentFailedRun, isReturnedQuestion, matchesFailureDecision, selectPrimaryRun, selectTaskActionGuard, taskActionGuardHolds, type TaskActionGuard } from "./selectors";
 import { syncMissionFromHint, useMissionStore, type MissionStoreState } from "./store";
-import { blockedReasonLabel, distinctBindingNames, matchesModelTerm, modelText, roleLabel, runModelText, runtimeNames } from "./labels";
+import { blockedReasonLabel, distinctBindingNames, explicitEffort, matchesModelTerm, modelText, roleLabel, runModelText, runtimeNames } from "./labels";
 import { useMissionUiStore } from "./uiStore";
-import { notifyBindingEdited, retryRouteChanges, sameAuthSettings, subscribeBindingCatalog } from "./usePendingBinding";
+import { matchesReviewedSession, notifyBindingEdited, retryRouteChanges, sameAuthSettings, subscribeBindingCatalog } from "./usePendingBinding";
 import { newRequestId } from "./viewUtils";
 
 export type ReassignAction = "retry" | "reassign";
@@ -113,41 +116,6 @@ export function canChangeBlockedModel(state: MissionStoreState, mission: Mission
     matchesBlockedAttempt(state, mission, task, decision, bindingId);
 }
 
-// Compare the launch target, ignoring the connection ID, display name and usage statistics.
-function sameModelRoute(a: Binding, b: Binding) {
-  return a.model_id.trim() === b.model_id.trim() && sameAuthSettings(a, b) === true;
-}
-
-function sameLaunchSettings(a: Binding, b: Binding) {
-  return sameModelRoute(a, b) && a.effort === b.effort;
-}
-
-function sameCostAndResources(a: Binding, b: Binding) {
-  return a.estimated_run_cost_usd_micros === b.estimated_run_cost_usd_micros &&
-    shallow(a.resource_policy, b.resource_policy);
-}
-
-// Offer a shortcut only when changing effort cannot also change the account, cost or execution limits.
-function effortVariants(selected: Binding, candidates: Binding[], task: Task) {
-  if (!selected.model_id.trim()) return [];
-  const matches = candidates.filter(item => sameModelRoute(selected, item) &&
-    sameCostAndResources(selected, item) && selected.experimental_version === item.experimental_version &&
-    canAssignTask(item, task.kind));
-  // Duplicate levels require choosing a named connection from the main list.
-  return matches.length > 1 && matches.includes(selected) &&
-    new Set(matches.map(item => item.effort ?? "")).size === matches.length ? matches : [];
-}
-
-function isFailureAlternative(binding: Binding, assignedId: Task["binding_id"], failed: Binding | null) {
-  if (binding.id !== assignedId && binding.id !== failed?.id) {
-    // 이름과 ID만 다른 복사본은 모델 변경이 아니다. CLI 기본 모델은 동일하다고 추정하지 않는다.
-    return !failed || !binding.model_id.trim() || !sameLaunchSettings(binding, failed) ||
-      !sameCostAndResources(binding, failed) || binding.runtime_version !== failed.runtime_version ||
-      (binding.experimental_version ?? null) !== (failed.experimental_version ?? null);
-  }
-  return failed?.id === binding.id && !!binding.model_id.trim() && !sameLaunchSettings(binding, failed);
-}
-
 // 실패 결정에서 바로 재시도하면 해당 결정도 종료된다. 재동기화 후 같은 실패인지 다시 확인한다.
 export function canRetryFailureWithModel(state: MissionStoreState, mission: Mission, task: Task, decision: Decision, binding?: Binding) {
   const current = state.decisions[decision.id];
@@ -183,6 +151,7 @@ type CatalogState =
 
 export interface ModelReassignPickerProps {
   office?: boolean;
+  fromQueueChat?: boolean;
   reviewingRetry?: boolean;
   /** Change only the next assignment while a completed run waits for an answer. */
   questionId?: string;
@@ -194,6 +163,7 @@ export interface ModelReassignPickerProps {
   action: ReassignAction;
   pathConflict?: ReturnType<typeof retryPathConflict>;
   workspaceError?: MissionUiError;
+  retrySession?: { model: OfficeBinding; error: Pick<MissionUiError, "message" | "reasonCode"> };
   onWorkspaceCollision?: (error: MissionUiError, guard: TaskActionGuard) => void;
   taskControl?: { busy: boolean; begin: () => boolean; end: () => void };
   onOpenSettings?: (retryGuard?: TaskActionGuard) => void;
@@ -229,10 +199,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const previousRunId = props.blockedDecision?.requesting_run_id;
   const previousBinding = useMissionStore(s => previousRunId ? s.runs[previousRunId]?.binding_snapshot?.id : undefined);
   const failedRun = useMissionStore(s => {
-    if (props.action !== "retry" || props.task.state !== "failed") return null;
-    const run = selectPrimaryRun(s, props.task);
-    return run?.state === "failed" && run.attempt === props.task.attempt_count
-      && run.task_id === props.task.id && run.mission_id === props.mission.id ? run : null;
+    if (props.action !== "retry" || props.task.state !== "failed" || props.task.mission_id !== props.mission.id) return null;
+    return currentFailedRun(props.task, selectPrimaryRun(s, props.task));
   });
   const failedBinding = failedRun?.binding_snapshot ?? null;
   const repeatsAuth = (binding: Binding) => failedRun?.failure_code === "AUTH_REQUIRED" &&
@@ -268,6 +236,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   // 선택기를 열 때가 아니라 실제 목록을 읽은 연결에 선택과 제출을 묶는다.
   const sessionCurrent = () => catalog.status === "ready" && catalog.current();
   const [selected, setSelected] = useState<Binding | null>(null);
+  // Only an explicit row choice disambiguates a level. Preserve it across
+  // effort comparisons, never across a different row or catalog snapshot.
+  const [namedChoice, setNamedChoice] = useState<Binding>();
   const [selectionNotice, setSelectionNotice] = useState<"policy" | { removed: Binding } | { updatedId: string; cleared?: boolean }>();
   // 목록이 줄어든 뒤 검색어를 지워도 입력창과 키보드 초점을 유지한다.
   const [filters, setFilters] = useState<{ query: string; runtime?: Binding["runtime"]; effort?: string }>();
@@ -305,7 +276,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     ? [...bindingErrors].filter(([, failure]) => failure.action === "login") : [];
   const reusesAuth = (binding: Binding) =>
     repeatsAuth(binding) || loginFailures.some(([previous]) => sameAuthSettings(previous, binding));
-  const selectBinding = (binding: Binding) => {
+  const selectBinding = (binding: Binding, keepNamedChoice = false) => {
+    if (!keepNamedChoice) setNamedChoice(binding);
     setSelectionNotice(undefined);
     // 추가 허용 실패 후 기존 연결을 다시 선택하면 해당 연결의 복구 안내로 돌아간다.
     if (pickerError?.selectionChanged || (pickerError?.policyUpdate && bindingErrors.has(binding)) ||
@@ -340,7 +312,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const reviewing = props.reviewingRetry && (!hint || expandedHint !== hint);
   const browsing = props.reviewingRetry && !reviewing;
   const inlineRetry = props.action === "retry" && !props.office && !props.reviewingRetry;
-  const trackSelection = props.office || inlineRetry;
+  const confirmAssignment = !!props.fromQueueChat && props.action === "reassign";
+  const trackSelection = props.office || inlineRetry || confirmAssignment;
   const confirmBeforeSubmit = trackSelection || repairHold;
   const canAddBindings = manageBindings && !props.mission.archived_at && ["running", "paused"].includes(props.mission.state);
   const eligibleConnection = (binding: Binding) => (!reviewing || binding === fromSettings) &&
@@ -350,6 +323,26 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const bindings = catalog.status === "ready" ? catalog.bindings.filter((binding) =>
     eligibleConnection(binding) && props.mission.policy.allowed_binding_ids.includes(binding.id)
   ) : [];
+  // Keep a confirmed rejection on its exact settings while comparing other candidates.
+  const session = props.action === "retry" && !needsSync && !disconnected && !catalogChanged &&
+    !reviewing && !browsing && catalog.status === "ready" ? props.retrySession : undefined;
+  // A failure decision excludes the failed model from selectable alternatives.
+  // Keep it as evidence only, so its rejection can still guide the comparison.
+  const checkedBinding = session && catalog.status === "ready" ? catalog.bindings.find(item =>
+    item.id === session.model.id && props.mission.policy.allowed_binding_ids.includes(item.id) &&
+    matchesReviewedSession(session.model, item, props.task.kind)) : undefined;
+  const rejection = (binding: Binding) => {
+    const reason = (bindingErrors.get(binding) ?? (binding === checkedBinding ? session?.error : undefined))?.reasonCode;
+    return reason === "codex_effort" || reason === "codex_model" ? reason : undefined;
+  };
+  // An effort-only change cannot fix an unavailable model. Leave siblings
+  // selectable, but don't suggest them as a recovery or mark them as tested.
+  const rejectedModels = [...bindingErrors.keys()].filter(binding => rejection(binding) === "codex_model");
+  if (checkedBinding && !bindingErrors.has(checkedBinding) && rejection(checkedBinding) === "codex_model") {
+    rejectedModels.push(checkedBinding);
+  }
+  const modelUnavailable = (binding: Binding) => rejectedModels.some(item =>
+    binding === item || (!!item.model_id.trim() && sameModelVersion(item, binding)));
   const assigned = recoveringBinding || waitingAssignment ? bindings.find(binding => binding.id === props.task.binding_id) : undefined;
   // 새로고침 뒤에도 허용 당시와 같은 실행 설정인 경우에만 표시와 순서를 유지한다.
   const granted = grant && !grant.changed && catalog.status === "ready"
@@ -504,9 +497,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   // Search the display text only. Keep the full, unfiltered lists for all eligibility checks.
   const filtering = filteredBySetting || terms.length > 0;
   // “Effort low”는 연결 이름의 “flow”나 모델 이름의 “low”와 구분한다.
-  const effortTerm = terms.find((term, index) => terms[index - 1] === "effort" &&
-    (term === defaultEffort || /^(low|medium|high|xhigh|max|auto|minimal|none)$/.test(term) ||
-      options.some(binding => binding.effort?.toLowerCase() === term)));
+  const effortTerm = explicitEffort(terms, term =>
+    term === defaultEffort || options.some(binding => binding.effort?.toLowerCase() === term));
   const matchesQuery = (binding: Binding) => {
     if (effortTerm && (binding.effort?.toLowerCase() || defaultEffort) !== effortTerm) return false;
     const name = connectionLabel(binding).normalize("NFC").toLowerCase();
@@ -541,7 +533,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     !canAssignTask(settingsTarget, props.task.kind);
   const matchCount = visibleBindings.length + visibleAdditional.length + unavailableCount + Number(recoveryMatch);
   const noMatches = catalog.status === "ready" && filtering && matchCount === 0;
-  const retryIssue = (binding: Binding) => repeatsFailure(binding) || reusesAuth(binding) || rejectsBinding(bindingErrors.get(binding));
+  const retryIssue = (binding: Binding) => repeatsFailure(binding) || reusesAuth(binding) || modelUnavailable(binding) ||
+    !!rejection(binding) || rejectsBinding(bindingErrors.get(binding));
   // 실패 설정을 피할 수 있는 목록을 우선하고, 두 목록의 조건이 같으면 현재 CLI를 유지한다.
   const bestMatch = (matches: Binding[]) => {
     let rank = 0;
@@ -645,6 +638,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
       + (failedRun?.dispatch_state === "unsent" ? " · " + t("missions.notice.cliNotSent") : "")
     : connectionLabel(binding, showDefaultEffort);
   const optionHint = (binding: Binding) => {
+    const rejected = rejection(binding);
+    if (rejected) return " · " + t(rejected === "codex_effort"
+      ? "missions.detail.effortRejected" : "missions.detail.modelRejected");
     const failure = bindingErrors.get(binding);
     if (!failure || !rejectsBinding(failure)) {
       return reusesAuth(binding) ? " · " + t("missions.detail.sharedAuthOption") : "";
@@ -703,11 +699,43 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     ? catalog.bindings.find(binding => binding.id === assignedId) : undefined);
   const officeComparison = props.office && selectionAvailable && before &&
     (!sameCostAndResources(before, selected) || (failedBinding ? !repeatsFailure(selected) : before.id !== selected.id));
-  const variants = selectionAvailable && confirmBeforeSubmit && !reviewing
-    ? effortVariants(selected, visibleBindings, props.task) : [];
+  const compareEffort = selectionAvailable && confirmBeforeSubmit && !reviewing && !modelUnavailable(selected);
+  // Resolve duplicate levels before search. Hiding a namesake must not turn
+  // a level into a shortcut to a particular account or saved connection.
+  const allVariants = compareEffort ? effortVariants(selected, bindings, props.task, namedChoice) : [];
+  const visibleVariants = filtering ? allVariants.filter(matches) : allVariants;
+  const variants = visibleVariants.length > 1 ? visibleVariants : [];
+  const showVariantLabels = variants.some(item => item.label.trim() !== variants[0].label.trim());
+  const effortLabel = (item: Binding) => {
+    const level = item.effort || defaultEffortLabel;
+    const label = item.label.trim();
+    return nameFor(item, showVariantLabels && label ? level + " · " + label : level);
+  };
   const selectedSharesAuth = selectionAvailable && reusesAuth(selected);
-  const showComparison = !!reviewTarget || inlineRetry || officeComparison || repairHold || variants.length > 0 ||
-    (selectedSharesAuth && !rejectsBinding(bindingError ?? undefined));
+  const hiddenLevels = filtering && !catalogChanged && !disconnected && !selectedSharesAuth
+    ? allVariants.length - visibleVariants.length : 0;
+  const effortQuery = (choices: Binding[]) => {
+    if (choices.every(matchesQuery)) return query;
+    // Keep the user's model name and casing when removing a level like “Effort high”.
+    const names = choices.map(item => connectionLabel(item).normalize("NFC").toLowerCase());
+    return query.trim().split(/\s+/).filter((_, index) => {
+      const term = terms[index];
+      if (term === "effort" || (terms[index - 1] === "effort" && term === effortTerm)) return false;
+      return names.every(name => matchesModelTerm(name, term));
+    }).join(" ");
+  };
+  const retryEffortSettings = props.action === "retry" && props.task.state === "failed" &&
+    !props.task.active_run_id && !!props.onOpenSettings && !props.reviewingRetry && !needsSync &&
+    !disconnected && !catalogChanged;
+  const offerEffortSettings = compareEffort && retryEffortSettings && !error && !selectedSharesAuth &&
+    !rejection(selected) &&
+    !hiddenLevels && !!selected.model_id.trim() && (
+      (!!selected.effort && !variants.some(item => !item.effort)) ||
+      modelEfforts(selected.runtime, selected.provider_id, selected.model_id).some(level =>
+        level !== selected.effort && !variants.some(item => item.effort === level))
+    );
+  const showComparison = !!reviewTarget || inlineRetry || confirmAssignment || officeComparison || repairHold || variants.length > 0 ||
+    hiddenLevels > 0 || offerEffortSettings || (selectedSharesAuth && !rejectsBinding(bindingError ?? undefined));
   const effortSelect = useRef<HTMLSelectElement>(null);
   const beforeLabel = replacedRun ? "missions.detail.replacedAttempt" : failedBinding ? "missions.detail.reviewPrevious"
     : props.task.binding_id ? "missions.detail.reviewAssigned" : "missions.crew.default";
@@ -955,6 +983,14 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           const task = state.tasks[guard.taskId];
           if (guard.holdingRunId || !task || task.mission_id !== latest.id || task.blocked_code !== props.task.blocked_code ||
             latest.archived_at || !["running", "paused", "pausing"].includes(latest.state)) return null;
+          // A resync can change a queued task's inherited model without changing
+          // its own binding_id. Keep the comparison tied to the original chat.
+          if (confirmAssignment) {
+            const chat = useMissionUiStore.getState().getUi(latest.id).teamChat;
+            if (!chat?.expanded || chat.target !== task.id || task.role !== props.task.role ||
+                task.dispatch_after_unix_ms || task.active_run_id ||
+                teamBindingId(task, latest.role_bindings) !== teamBindingId(props.task, props.mission.role_bindings)) return null;
+          }
           // 추가 허용도 정책을 변경하므로 최신 시도의 종료 확인이 유지될 때만 보낸다.
           if (reconciledAssignment) {
             const run = selectPrimaryRun(state, task);
@@ -1056,10 +1092,19 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           showFreshCatalog();
           return;
         }
+        if (!allowOnly && usesCodexLogin(current)) {
+          await checkCodexSession(client, current, [props.task.kind], latest.policy);
+          if (edited || !sessionCurrent() || !pickerRef.current ||
+              useMissionStore.getState().missions[latest.id]?.revision !== latest.revision) throw new StaleActionError();
+        }
         const request = submit(latest, current.revision);
         if (!request) throw new StaleActionError();
         return request;
       };
+      if (!manageBindings && usesCodexLogin(binding)) {
+        await checkCodexSession(client, binding, [props.task.kind], props.mission.policy);
+        if (edited || !sessionCurrent() || !pickerRef.current) throw new StaleActionError();
+      }
       const result = await mutateWithResync<MutationResult | undefined>(
         props.mission.id, manageBindings ? checkedSelection : submit, sessionCurrent,
       );
@@ -1081,7 +1126,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
       if (pickerRef.current) props.onClose();
     } catch (cause) {
       if (sessionCurrent()) {
-        const failure = missionError(t, cause, props.mission.id);
+        const failure = withSessionEffort(t, missionError(t, cause, props.mission.id), allowOnly ? undefined : binding.effort);
         if (retryPathError(failure) && props.action === "retry"
           && !allowOnly && pickerRef.current && taskActionGuardHolds(useMissionStore.getState(), guard)) {
           props.onWorkspaceCollision?.(failure, guard);
@@ -1141,12 +1186,13 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     refreshCatalog();
   };
 
-  const openBindingSettings = (target: Binding) => {
+  const openBindingSettings = (target: Binding, focusEffort = false) => {
     props.onClose();
     useWorkbenchStore.getState().openSettings("missions", target.id, {
       missionId: props.mission.id, taskId: props.task.id,
       // 설정이 열리기 전에 다른 창에서 재시도해도 원래 실패만 검토한다.
       ...(props.action === "retry" && { retryGuard: guard }),
+      ...(focusEffort && { retryAttempt: guard.attemptCount, focusEffort: true }),
     });
   };
   const authSettingsButton = (binding: Binding) => props.onOpenSettings && manageBindings && (
@@ -1219,6 +1265,58 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
 
   // 연결별 오류는 확정 버튼에 연결하고, 정책·동기화 등 공통 안내는 목록 끝에 둔다.
   const retryModel = props.action === "retry" && requestBinding ? connectionLabel(requestBinding) : undefined;
+  const prior = !error && (!selectionAvailable || selected === checkedBinding) ? session : undefined;
+  const editEffortButton = (target: Binding) => <button type="button" className="link"
+    data-testid="edit-retry-effort" disabled={locked} onClick={event => {
+      if (event.detail > 1 || locked || !sessionCurrent() || !taskActionGuardHolds(useMissionStore.getState(), guard)) return;
+      openBindingSettings(target, true);
+    }}>{t("missions.detail.editRetryEffort")}</button>;
+  const rejected = error?.reasonCode === "codex_effort" ? requestBinding
+    : prior?.error.reasonCode === "codex_effort" ? checkedBinding : null;
+  const editReviewedEffort = !!reviewTarget && rejected === reviewTarget && usesCodexLogin(reviewTarget) && !catalogChanged;
+  const repairTarget = rejected && usesCodexLogin(rejected) && confirmBeforeSubmit &&
+    !reviewing && !browsing && !disconnected && !needsSync && !catalogChanged ? rejected : null;
+  // A filter can hide the default or the only other saved level. Compare only
+  // permitted, unambiguous choices. This path never probes, grants or dispatches.
+  const comparisonPool = repairTarget && !bindings.includes(repairTarget) ? [repairTarget, ...bindings] : bindings;
+  const alternatives = repairTarget ? effortVariants(repairTarget, comparisonPool, props.task).filter(item =>
+    item.effort !== repairTarget.effort && isAlternative(item) && !bindingErrors.has(item)) : [];
+  const fallback = alternatives.find(item => !item.effort);
+  const single = fallback ?? (alternatives.length === 1 ? alternatives[0] : undefined);
+  const replacingEffortMenu = !fallback && alternatives.length > 0 && repairTarget === selected;
+  const compareEffortChoice = (choice: Binding) => {
+    if (!repairTarget || locked || !sessionCurrent() || !taskActionGuardHolds(useMissionStore.getState(), guard)) return;
+    flushSync(() => {
+      if (!visibleBindings.includes(choice)) {
+        setFilters({ query: effortQuery([repairTarget, choice]), runtime: matchesRuntime(choice) ? runtime : undefined });
+      }
+      // A rejection supplied by the failed run is not a user selection.
+      selectBinding(choice, repairTarget === selected);
+    });
+    (effortSelect.current ?? optionButton(choice) ?? pickerRef.current)?.focus();
+  };
+  const effortRepair = repairTarget && <>
+    {single ? <button type="button" data-testid={fallback ? "compare-default-effort" : "compare-saved-effort"}
+      disabled={locked} onClick={event => {
+        if (event.detail <= 1) compareEffortChoice(single);
+      }}>{fallback ? t("missions.detail.compareDefaultEffort")
+        : t("missions.detail.compareSavedEffort", { effort: single.effort ?? defaultEffortLabel })}</button>
+      : alternatives.length > 1 && <label className="mission-retry-effort">
+        {t("missions.detail.sameModelEffort")}
+        <select data-testid="compare-saved-effort" disabled={locked} value="" onChange={event => {
+          const next = alternatives.find(item => item.id === event.target.value);
+          if (next) compareEffortChoice(next);
+        }}>
+          <option value="" disabled>{t("missions.detail.chooseEffortToCompare")}</option>
+          {alternatives.map(item => <option key={item.id} value={item.id}>{item.effort}</option>)}
+        </select>
+      </label>}
+    {!fallback && (retryEffortSettings ? editEffortButton(repairTarget)
+      : props.action === "reassign" && props.onOpenSettings && manageBindings &&
+        <button type="button" disabled={locked} onClick={() => openBindingSettings(repairTarget)}>
+          {t("missions.detail.editEffort")}
+        </button>)}
+  </>;
   const recoveryActions = (
     <>
       {error && !needsSync ? <MissionErrorNotice key={pickerError ? "picker" : selected?.id} error={error} messageId={errorId}
@@ -1227,6 +1325,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         actionContext={retryModel}
         messageRef={inlineError || props.action === "retry" ? errorMessage : undefined} loginBinding={loginBinding}
         onAction={error.action === "resync" ? resync : undefined} /> : null}
+      {requestBinding && error && effortRepair}
       {loginBinding && authSettingsButton(loginBinding)}
       {canRefreshBindings && (!reviewTarget || catalogChanged || error) && <>
         {catalogChanged && (
@@ -1252,9 +1351,11 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         : filtering && !visibleSupported ? "missions.detail.reassignPick"
         : props.questionId ? "missions.decision.reassignHint"
         : props.blockedDecision ? "missions.decision.blocked.pickModel"
+        : repairTarget && retryEffortSettings && !bindings.length ? "missions.detail.sameModelEffort"
         : approvalNeeded && !needsSync ? "missions.decision.failure.allowFirst"
         : props.failureDecision ? (conflict === "workspace" ? retryHint : conflict ? "missions.detail.reassignPick" : "missions.decision.failure.retryHint")
         : repairHold ? "missions.detail.reviewRepair"
+        : confirmAssignment ? "missions.detail.compareAssignment"
         : !props.office && props.action === "reassign" && !disconnected && !needsSync && !checking && visibleSupported
           ? "missions.detail.assignOnPick" : "missions.detail.reassignPick")}</p>
       {replacedRun && !selectionAvailable && !needsSync && !disconnected &&
@@ -1263,6 +1364,12 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         #{props.task.ordinal + 1} · {t("missions.detail.reassignScope", { role: roleLabel(t, props.task.role) })}
         {conflict === "git" && <> · {t(retryHint)}</>}
       </p>
+      {prior && checkedBinding && <>
+        <p className="muted" role="status" data-testid="retry-session-issue">
+          {connectionLabel(checkedBinding)} · {prior.error.message}
+        </p>
+        {effortRepair}
+      </>}
       {(removed || selectionNotice === "policy" || (updateNotice?.cleared && !hiddenGrant && !missingGrant && !disabledGrant)) &&
         !selectionAvailable && catalog.status === "ready" && !needsSync && !disconnected &&
         <p role="status">{removed
@@ -1393,7 +1500,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
       ) : reviewTarget ? (
         confirmSelection(reviewTarget, directApproval)
       ) : !reviewing && !filtering && bindings.length === 0 && !approvalNeeded ? (
-        <p className="muted" role="status">{t(emptyLabel)}</p>
+        repairTarget && retryEffortSettings ? null : <p className="muted" role="status">{t(emptyLabel)}</p>
       ) : (
         visibleBindings.map((binding) => {
           const supported = canAssignTask(binding, props.task.kind);
@@ -1420,6 +1527,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
               disabled={locked || !supported}
               title={supported
                 ? props.office ? t("missions.office.drag")
+                  : confirmAssignment ? t("missions.detail.compareAssignment")
                   : repairHold ? t("missions.detail.reviewRepair")
                   : browsing ? t("missions.detail.chooseForReview")
                   : props.questionId ? t("missions.decision.reassignHint")
@@ -1455,21 +1563,28 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
                   {otherAuthButton}
                   {selectedSharesAuth && !error && !reviewing && !revealTarget && !visibleAlternative &&
                     authSettingsButton(binding)}
-                  {variants.length > 0 && <label className="mission-retry-effort">
+                  {variants.length > 0 && !replacingEffortMenu && <label className="mission-retry-effort">
                     {t("missions.detail.sameModelEffort")}
                     <select ref={effortSelect} disabled={locked} value={binding.id}
                       aria-describedby={comparisonId} onChange={event => {
                         const next = variants.find(item => item.id === event.target.value);
-                        if (!next || locked) return;
-                        // The comparison moves to the new row. Stay on the selector until explicitly confirmed.
-                        flushSync(() => selectBinding(next));
-                        effortSelect.current?.focus();
+                        if (!next || locked || !sessionCurrent() || !taskActionGuardHolds(useMissionStore.getState(), guard)) return;
+                        flushSync(() => selectBinding(next, true));
+                        (effortSelect.current ?? optionButton(next) ?? pickerRef.current)?.focus();
                       }}>
                       {variants.map(item => <option key={item.id} value={item.id}>
-                        {item.effort || defaultEffortLabel}{repeatsFailure(item) && " · " + failureMarker(item)}{optionHint(item)}
+                        {effortLabel(item)}{repeatsFailure(item) && " · " + failureMarker(item)}{optionHint(item)}
                       </option>)}
                     </select>
                   </label>}
+                  {hiddenLevels > 0 && !replacingEffortMenu && <button type="button" className="link" data-testid="show-retry-efforts"
+                    disabled={locked} onClick={event => {
+                      if (event.detail > 1 || locked || !sessionCurrent() || !taskActionGuardHolds(useMissionStore.getState(), guard)) return;
+                      // Relax only the filters that hide levels. The choice and its error stay attached.
+                      flushSync(() => setFilters({ runtime, query: effortQuery(allVariants) }));
+                      (effortSelect.current ?? optionButton(binding))?.focus();
+                    }}>{t("missions.detail.showHiddenEfforts", { count: hiddenLevels })}</button>}
+                  {offerEffortSettings && editEffortButton(binding)}
                   {confirmSelection(binding)}
                   {inlineError && recoveryActions}
                 </div>
@@ -1546,8 +1661,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
         useWorkbenchStore.getState().openSettings("missions", editHint.id, {
           missionId: props.mission.id, taskId: props.task.id,
           retryAttempt: editHint.guard.attemptCount, retryGuard: editHint.guard,
+          ...(editReviewedEffort && { focusEffort: true }),
         });
-      }}>{t("missions.detail.editRetryModel")}</button>}
+      }}>{t(editReviewedEffort ? "missions.detail.editRetryEffort" : "missions.detail.editRetryModel")}</button>}
       {canExpandReview && <button type="button" disabled={locked} onClick={() => {
         pickerRef.current?.focus();
         setAdditionalExpanded(true);

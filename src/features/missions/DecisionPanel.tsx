@@ -36,17 +36,19 @@ import { FileChangeApproval, fileChangeRequest, approvalText } from "./FileChang
 import { openNewMissionFrom } from "./followUp";
 import { blockedReasonLabel, decisionOptionEffect, decisionOptionLabel, distinctBindingNames, nextModelText, roleLabel, runModelText, runtimeNames } from "./labels";
 import { RetryModel, retryBindingUnavailable } from "./RetryModel";
+import { checkCodexSession, sessionDiagnosis, sessionResult, usesCodexLogin, withSessionEffort } from "./codexSession";
 import { usePendingTaskControl } from "./usePendingTaskControl";
 import { canAssignReply, canChangeBlockedModel, canRetryFailureWithModel, ModelReassignPicker } from "./ModelReassignPicker";
 import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
 import { isFinishedMissionState } from "./missionStatus";
 import { mutateWithResync } from "./mutation";
 import { RecoveryCoverageNotice } from "./RecoveryNotice";
-import { isCurrentRequest, isReconciledDecision, isReturnedQuestion, isTaskFailureDecision, matchesTaskInput, planningSetupFailureKey, runInputs, selectPreviousInternalFailure, selectPriorAuthFailure,
+import { agentRequest, isReconciledDecision, isReturnedQuestion, isTaskFailureDecision, planningSetupFailureKey, runInputs, selectOpenDecisions, selectPreviousInternalFailure, selectPriorAuthFailure,
   selectTaskActionGuard, taskActionGuardHolds } from "./selectors";
 import { syncMissionFromHint, useMissionStore } from "./store";
 import { assignmentKey } from "./officeAssignment";
-import { matchesReviewedBinding, notifyBindingEdited, retryAuthStatus, reviewedInstallationFailed, reviewedTaskUnsupported, subscribeBindingEdits, useBindingCatalog, usePendingBindings } from "./usePendingBinding";
+import { matchesReviewedBinding, matchesReviewedSession, notifyBindingEdited, retryAuthStatus, reviewedCodexSubscription,
+  reviewedInstallationFailed, reviewedTaskUnsupported, sameReviewedSession, subscribeBindingEdits, useBindingCatalog, usePendingBindings } from "./usePendingBinding";
 import { isInternalIntegration, newRequestId, useArtifactText } from "./viewUtils";
 import "./decisions.css";
 
@@ -93,7 +95,7 @@ export function decisionLimitCode(decision: Decision, affected: readonly Task[],
 }
 
 /** 모델 변경으로 풀 수 있는 실패 code. */
-const MODEL_FAILURES = ["AUTH_REQUIRED", "MODEL_UNAVAILABLE", "CAPABILITY_UNSUPPORTED", "PROVIDER_RATE_LIMITED"];
+const MODEL_FAILURES = ["AUTH_REQUIRED", "MODEL_UNAVAILABLE", "CAPABILITY_UNSUPPORTED", "PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE"];
 
 function conflictPaths(text: string | null | undefined): string[] {
   if (!text) return [];
@@ -222,7 +224,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const approval = decision.kind === "approval" ? approvalText(question.text)?.trim() : null;
   const fileChange = fileChangeRequest(approval);
   const approvalUnavailable = decision.kind === "approval" && (!approval || fileChange?.details_available === false);
-  const { text, draftContext, draftBinding, assignmentDraft, busy, error, lastAnswer } = useDecisionAnswer(decision);
+  const { text, draftContext, draftBinding, assignmentDraft, busy, error: answerError, lastAnswer } = useDecisionAnswer(decision);
   /** option = change_model 선택지(재배정 후 답변), remedy = 실패 결정의 모델 변경(재배정+재시도). */
   const [pickerMode, setPickerMode] = useState<"option" | "remedy" | "question" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
@@ -284,6 +286,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const [failureRetry, setFailureRetry] = useState(0);
   const failureResult = useArtifactText(failureRef, failureRetry);
   const failureLine = useMemo(() => firstLine(failureResult.text), [failureResult.text]);
+  const diagnosis = failureRef && sessionResult(run) ? sessionDiagnosis(t, failureResult.text, run?.binding_snapshot?.effort) : null;
+  const sessionReason = diagnosis?.message;
   const offline = useMissionConnectionStore(s => s.status === "disconnected");
   const missingRequest = (plan || decision.kind === "approval" || decision.kind === "product") && question.text === null;
   const questionWaiting = missingRequest && (offline || !getMissionClient());
@@ -314,7 +318,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const recoveryRetry = reconciled && !closed && !integrationRecovery && task?.kind !== "verify"
     && hasOption("retry_reconciled_task");
   const showRetryModel = (canRetryFailure && !choosingFailureModel) || recoveryRetry;
-  const pendingId = replyId ?? (reassignedBlock || showRetryModel ? task?.binding_id : null);
+  const pendingId = replyId ?? (reassignedBlock || canRetryFailure || recoveryRetry ? task?.binding_id : null);
   const catalog = useBindingCatalog(pendingId ? [pendingId] : []);
   const pending = pendingId ? catalog.models?.get(pendingId) : undefined;
   const nextBinding = replyId ? pending : undefined;
@@ -373,10 +377,11 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const tooLarge = new TextEncoder().encode(trimmed).byteLength > DECISION_ANSWER_MAX_BYTES;
   const context = productContext(decision, task, replyKey);
   const draftChanged = product && !!trimmed && draftContext !== context;
-  const resumePending = useRef(!!props.resumeReplyFrom);
+  // Consume each explicit resume once, including repeat visits to an open panel.
+  const handledResume = useRef<DecisionPanelProps["resumeReplyFrom"]>(undefined);
   useEffect(() => {
-    if (!resumePending.current || productQuestionUnavailable) return;
-    resumePending.current = false;
+    if (!props.resumeReplyFrom || handledResume.current === props.resumeReplyFrom || productQuestionUnavailable) return;
+    handledResume.current = props.resumeReplyFrom;
     // 늦게 도착한 질문이 다른 입력란의 초점을 빼앗거나 변경된 배정 안내를 건너뛰지 않는다.
     if (draftChanged || !product || !trimmed || closed || busy || choosingModel ||
         document.activeElement !== props.resumeReplyFrom?.current) return;
@@ -402,6 +407,18 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     && task.mission_id === props.mission.id && run.mission_id === props.mission.id
     && run.task_id === task.id && run.attempt === task.attempt_count;
   const currentFailure = failedAttempt && !task.active_run_id;
+  // A newer preflight supersedes the historical result. Neither belongs to a
+  // different account, CLI version, model or effort after editing the connection.
+  const rejected = lastAnswer?.rejectedSession;
+  const error = rejected && (!currentFailure || rejected.runId !== run.id || !sameReviewedSession(rejected.model, pending) ||
+    reviewedTaskUnsupported(pending, task.kind))
+    ? null : answerError;
+  const historicalSession = currentFailure && run.binding_snapshot && reviewedCodexSubscription(pending) &&
+    matchesReviewedSession(pending, run.binding_snapshot, task.kind) ? diagnosis : null;
+  const retryIssue = rejected ? error : !answerError && !busy ? historicalSession : null;
+  const retrySession = canRetryFailure && pending && retryIssue &&
+    (retryIssue.reasonCode === "codex_model" || retryIssue.reasonCode === "codex_effort")
+    ? { model: pending, error: retryIssue } : undefined;
   const recoveryRecord = reconciled && !closed && task && run && run.reconciliation_ref
     && decision.mission_id === props.mission.id && task.mission_id === props.mission.id
     && run.mission_id === task.mission_id && run.task_id === task.id && run.attempt === task.attempt_count
@@ -424,8 +441,10 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     internalFailure ? selectPreviousInternalFailure(state, task, run) : null);
   const canChangeModel = !closed && task !== null && task.kind !== "verify"
     && (hasOption("change_model") || (canRetryFailure && (
-      (failureCode !== null && MODEL_FAILURES.includes(failureCode)) ||
+      !!retrySession || (failureCode !== null && MODEL_FAILURES.includes(failureCode)) ||
       choosingFailureModel || (retryUnavailable && (catalog.failed || !!catalog.models)))));
+  const compareEffort = retrySession?.error.reasonCode === "codex_effort";
+  const footerRemedy = !!rejected && !!retrySession && error?.action === "change_model";
   const pickerAction = task?.state === "failed" || task?.state === "cancelled" ? "retry" : "reassign";
 
   useEffect(() => {
@@ -447,7 +466,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   else if (reconciled && attemptParams && run) {
     situation = t(integrationRecovery ? "missions.decision.situation.integrationRecovery" : "missions.decision.situation.reconciled", attemptParams);
   } else if (failure && attemptParams && run) {
-    const reason = !planSetupFailure && !internalFailure && run.failure_code ? blockedReasonLabel(t, run.failure_code) : null;
+    const reason = diagnosis?.reasonCode === "codex_effort" ? t("missions.detail.effortRejected")
+      : diagnosis?.reasonCode === "codex_model" ? t("missions.detail.modelRejected")
+      : !planSetupFailure && !internalFailure && run.failure_code ? blockedReasonLabel(t, run.failure_code) : null;
     situation = reason && reason !== blockedReasonLabel(t, null)
       ? t("missions.decision.situation.failure", { ...attemptParams, reason })
       : t("missions.decision.situation.failurePlain", attemptParams);
@@ -514,6 +535,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
     if (productQuestionUnavailable || optionBlocked(optionId)) return;
     if (answerBusy(decision)) return;
     const attempt = { optionId, withText, bindingId, context: productContext(decision, task, replyKey, optionId) };
+    let checkingRetrySession = false;
+    let cliChanged = false;
     let assignmentEdited = false;
     let connectionTurnedOff = false;
     const client = getMissionClient();
@@ -556,8 +579,10 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           current.plan_revision !== decision.plan_revision || current.plan_revision !== mission.plan_revision ||
           current.candidate_id !== decision.candidate_id ||
           (current.candidate_id !== null && current.candidate_id !== mission.candidate_id) ||
-          !isCurrentRequest(current, id => state.tasks[id])) return false;
-        if (props.office) {
+          !selectOpenDecisions(state, mission.id).includes(current)) return false;
+        // If this panel showed a run, losing its record during upload must not
+        // downgrade the reply to a task-only check.
+        if (props.office || (run && agentRequest(current))) {
           const recipient = task && state.tasks[task.id];
           if (!recipient || !current.requesting_run_id || current.affected_task_ids.length !== 1 ||
             mission.archived_at || mission.state === "stopping" ||
@@ -565,8 +590,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         }
         if (product) {
           const latest = current.affected_task_ids.length === 1 ? state.tasks[current.affected_task_ids[0]] : null;
-          if (current.affected_task_ids.length === 1 && (!latest || latest.mission_id !== current.mission_id ||
-            (current.requesting_run_id && !matchesTaskInput(latest, current)))) return false;
+          if (current.affected_task_ids.length === 1 && (!latest || latest.mission_id !== current.mission_id)) return false;
           if (productContext(current, latest, replyKey, optionId) !== attempt.context) return false;
         }
       }
@@ -596,12 +620,24 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           const { bindings } = await client.bindingList();
           if (!canResume()) throw new StaleActionError();
           const fresh = bindings.find(binding => binding.id === reviewedId);
-          if (!fresh || !matchesReviewedBinding(pending, fresh, retrying ? task?.kind : undefined)) {
+          // Codex can gain or lose an effort level when the CLI changes without a model edit.
+          const matches = fresh && matchesReviewedBinding(pending, fresh, retrying ? task?.kind : undefined);
+          cliChanged = !!(fresh && matches && retrying && task && usesCodexLogin(fresh) &&
+            !matchesReviewedSession(pending, fresh, task.kind));
+          if (!fresh || !matches || cliChanged) {
             connectionTurnedOff = fresh?.enabled === false;
             notifyBindingEdited(client, reviewedId);
             throw new StaleActionError();
           }
           bindingRevision = fresh.revision;
+          if (retrying && task && usesCodexLogin(fresh)) {
+            checkingRetrySession = !!retryTask;
+            await checkCodexSession(client, fresh, [task.kind], latest.policy);
+            checkingRetrySession = false;
+            if (!canResume() || useMissionStore.getState().missions[latest.id]?.revision !== latest.revision) {
+              throw new StaleActionError();
+            }
+          }
         }
         const store = useMissionStore.getState();
         const current = store.decisions[decision.id];
@@ -620,15 +656,20 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       if (props.office && sessionCurrent()) await syncMissionFromHint(props.mission.id, result.event_seq);
       updateAnswer(decision, { busy: false, ...(withText ? { text: "" } : {}) });
     } catch (cause) {
-      const error = missionError(t, cause, props.mission.id);
+      const error = withSessionEffort(t, missionError(t, cause, props.mission.id), checkingRetrySession ? pending?.effort : undefined);
       const revisionChanged = error.reasonCode === "binding_revision_changed";
       if (reviewedId && revisionChanged && sessionCurrent()) notifyBindingEdited(client, reviewedId);
-      const issue = assignmentEdited && (cause instanceof StaleActionError || revisionChanged)
+      const staleCheck = checkingRetrySession && !canResume();
+      const issue = assignmentEdited && (staleCheck || cause instanceof StaleActionError || revisionChanged)
         ? { message: t(connectionTurnedOff ? "missions.detail.connectionTurnedOff"
+            : cliChanged ? "missions.decision.failure.cliChanged"
             : retrying ? "missions.detail.retryModelChanged" : "missions.composer.modelChanged"),
             code: null, reasonCode: null, detail: null, action: null }
-        : error;
-      updateAnswer(decision, { busy: false, error: issue, lastAnswer: attempt });
+        : staleCheck ? missionError(t, new StaleActionError()) : error;
+      const rejectedSession = checkingRetrySession && pending && run && !staleCheck &&
+        (issue.reasonCode === "codex_effort" || issue.reasonCode === "codex_model")
+        ? { runId: run.id, model: pending } : undefined;
+      updateAnswer(decision, { busy: false, error: issue, lastAnswer: { ...attempt, rejectedSession } });
     } finally {
       stopWatching?.();
       if (retrying) taskControl.endControl();
@@ -688,6 +729,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       : integrationRecovery && option.id === "retry_reconciled_task" ? t("missions.integration.rebuild")
       : collision && (option.id === "retry_failed_task" || option.id === "retry_reconciled_task")
         ? t("missions.detail.actionRetryAfterMove")
+      : option.id === "retry_failed_task" && (historicalSession || retrySession)
+        ? t("missions.codexSession.retry")
       : decisionOptionLabel(t, option, decision.kind);
 
   const submitText = () => {
@@ -814,7 +857,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         <p className="muted" data-testid="decision-failed-model">
           {t("missions.decision.failure.model", { model: runModelText(run) })}
         </p>}
-      {failureRef && (failureResult.text === null && (offline || !getMissionClient()) ? (
+      {failureRef && !(choosingFailureModel && retrySession && sessionReason) &&
+        (failureResult.text === null && (offline || !getMissionClient()) ? (
         <p role="status">{t("missions.board.runResultOffline")}</p>
       ) : failureResult.error ? (
         <div role="alert" className="mission-error-actions">
@@ -828,21 +872,23 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         <p role="status">{t("missions.result.candidateLoading")}</p>
       ) : (
         <p role="status" className="mission-decision-failure-line" data-testid="decision-failure-message">
-          {failureLine ? t("missions.decision.failure.message", { line: failureLine }) : t("missions.board.runResultEmpty")}
+          {sessionReason && (!historicalSession || rejected) && <>{t("missions.detail.reviewPrevious")} · </>}
+          {sessionReason ?? (failureLine ? t("missions.decision.failure.message", { line: failureLine }) : t("missions.board.runResultEmpty"))}
         </p>
       ))}
       {failure && failureCode === "PROVIDER_RATE_LIMITED" ? (
         <p className="muted" data-testid="decision-rate-limit-reset">{t("missions.decision.failure.reset", { time: resetText })}</p>
       ) : null}
       {!closed && controlBusy && (
-        <p role="status">{t(taskControl.pendingAction === "cancel" ? "missions.detail.cancelPending"
+        <p role="status">{t(taskControl.pendingAction === "check" ? "missions.codexSession.checking"
+          : taskControl.pendingAction === "cancel" ? "missions.detail.cancelPending"
           : reconciled && taskControl.pendingAction === "model" ? "missions.detail.reassignPending"
           : "missions.detail.retryPending")}</p>
       )}
       {(authStatus === "changed" || authStatus === "shared") && run?.binding_snapshot &&
         <p role="status">{t(authStatus === "shared" ? "missions.error.sharedAuthSettings" : "missions.error.previousConnection",
           { runtime: runtimeNames[run.binding_snapshot.runtime] })}</p>}
-      {failure && !closed && (showLoginHelp || canChangeModel) ? (
+      {failure && !closed && (showLoginHelp || (canChangeModel && !footerRemedy)) ? (
         <div className="mission-error-actions" data-testid="decision-remedies">
           {showLoginHelp ? (
             <>
@@ -860,7 +906,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
               </button>
             </>
           ) : null}
-          {canChangeModel && !hasOption("change_model") ? (
+          {canChangeModel && !footerRemedy && !hasOption("change_model") ? (
             <button type="button" disabled={busy || controlBusy} aria-expanded={choosingFailureModel} onClick={() => {
               if (choosingFailureModel) {
                 panelRef.current?.querySelector<HTMLElement>(".mission-reassign-picker")?.focus();
@@ -869,7 +915,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
               setLoginOpen(false);
               setPickerMode("remedy");
             }} data-testid="decision-change-model">
-              {t(collision ? "missions.detail.actionReassignAfterMove" : "missions.detail.actionReassign")}
+              {t(collision ? "missions.detail.actionReassignAfterMove"
+                : compareEffort ? "missions.decision.failure.compareEffort"
+                : "missions.detail.actionReassign")}
             </button>
           ) : null}
         </div>
@@ -1031,6 +1079,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             end: taskControl.endControl,
           } : undefined}
           failureDecision={choosingFailureModel ? decision : undefined}
+          retrySession={choosingFailureModel ? retrySession : undefined}
           pathConflict={choosingFailureModel ? collision : undefined}
           workspaceError={choosingFailureModel ? workspaceError : undefined}
           onWorkspaceCollision={choosingFailureModel ? failureError => {
@@ -1092,7 +1141,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
                       ? t("missions.decision.planDraftHint", { action: t("missions.decision.option.revise") })
                       : decisionOptionEffect(t, option, decision.kind)}
                     {(option.id === "retry_failed_task" || option.id === "retry_reconciled_task") && retryId && task && !choosingFailureModel && <>{" "}
-                      <RetryModel mission={props.mission} task={task} saved={pending} previous={run?.binding_snapshot} catalog={catalog} busy={busy || controlBusy} />
+                      <RetryModel mission={props.mission} task={task} saved={pending} previous={run?.binding_snapshot}
+                        catalog={catalog} busy={busy || controlBusy} effortRejected={compareEffort} failureDecisionId={decision.id} />
                     </>}
                   </p>
                 </div>
@@ -1129,8 +1179,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
         ) : null}
         {error && !closed && product && answerChanged && lastAnswer?.optionId &&
           <p role="status">{t("missions.decision.chooseAgain")}</p>}
-        {error && !closed && !(choosingFailureModel && workspaceError) ? (
+        {error && !closed && !(choosingFailureModel && (workspaceError || rejected)) ? (
           <MissionErrorNotice
+            actionText={footerRemedy && compareEffort ? t("missions.decision.failure.compareEffort") : undefined}
             error={error.action === "retry" && retryDisabled
               ? { ...error, action: null }
               : withSupportedActions(error, task && (product ? canAssignAnswer : !failure || canRetryFailure)
@@ -1140,6 +1191,11 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             }}
             onAction={(action) => {
               if (action === "resync") void useMissionStore.getState().syncMission(props.mission.id);
+              else if (action === "open_settings" && error.reasonCode?.startsWith("codex_") && task && retryId) {
+                useWorkbenchStore.getState().openSettings("missions", retryId, {
+                  missionId: props.mission.id, taskId: task.id, retryAttempt: task.attempt_count,
+                });
+              }
               else if (action === "open_settings") openSettings();
               else if (action === "change_model" && task) setPickerMode(product ? "question" : hasOption("change_model") ? "option" : "remedy");
             }}

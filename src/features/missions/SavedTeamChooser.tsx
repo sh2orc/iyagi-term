@@ -1,10 +1,12 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
+import { searchText, usePickerSearch } from "./usePickerSearch";
 import type { Binding } from "../../generated/Binding";
 import type { Role } from "../../generated/Role";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { useI18n } from "../../i18n";
 import { checkTeamRoles, missionRoleBindings, REVIEWED_TEAM_ROLES, teamRequiresReview } from "./configuration";
-import { distinctBindingNames, missionTitleIds, roleLabel } from "./labels";
+import { distinctBindingNames, explicitEffort, matchesModelTerm, roleLabel } from "./labels";
+import { teamChoiceLabels } from "./teamChoiceLabels";
 import { MissionIcon } from "./MissionIcon";
 import "./savedTeamChooser.css";
 
@@ -23,29 +25,17 @@ const roleNames: Partial<Record<Role, string>> = {
   reviewer: "missions.flow.reviewing", integrator: "missions.flow.integrating",
 };
 
-const normalize = (value: string) => value.normalize("NFC").toLowerCase();
-
 /** The comparison uses the same catalog and review override as the editor. Opening it performs no RPCs. */
 export function SavedTeamChooser({ mode, teams, bindings, review, currentId, disabled, choose }: Props) {
   const { t } = useI18n();
-  const id = useId();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const searchInput = useRef<HTMLInputElement>(null);
-  const results = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
+  const { id, trigger, input, results, query, changeQuery, terms, close, onKeyDown } = usePickerSearch(open, setOpen);
   const copy = mode === "copy";
-  useLayoutEffect(() => {
-    if (!open) return;
-    // Show the list above the fixed action bar without opening a touch keyboard.
-    if (!window.matchMedia?.("(any-pointer: coarse)")?.matches) searchInput.current?.focus({ preventScroll: true });
-    results.current?.parentElement?.scrollIntoView?.({ block: "nearest" });
-  }, [open]);
   const cards = useMemo(() => {
     if (!open || !bindings) return [];
     const catalog = new Map(bindings.map(binding => [binding.id, binding]));
     const displayName = distinctBindingNames(bindings);
-    const suffixes = missionTitleIds(teams.map(team => ({ id: team.id, title: team.label })), "");
+    const choices = teamChoiceLabels(t, teams, bindings, review);
     const current = teams.find(team => team.id === currentId);
     const ordered = current ? [current, ...teams.filter(team => team !== current)] : teams;
     return ordered.map(team => {
@@ -66,16 +56,16 @@ export function SavedTeamChooser({ mode, teams, bindings, review, currentId, dis
           const key = roleNames[role];
           return key ? t(key) : roleLabel(t, role);
         }).join(" · ");
-        return {
-          key, roles, tasks, runtime: binding?.runtime,
-          label: binding ? displayName(binding) : t("missions.team.unavailable"),
-        };
+        const level = binding && (binding.effort || t("missions.settings.effortDefault"));
+        const label = binding ? displayName(binding) + (binding.effort ? "" : " · Effort " + level)
+          : t("missions.team.unavailable");
+        const search = searchText([label, tasks, ...roles.map(role => roleLabel(t, role))].join(" "));
+        return { key, roles, tasks, runtime: binding?.runtime, label, search, level: level && searchText(level) };
       });
       const { missing, experimental } = checkTeamRoles(team, assigned, includeReview);
-      const suffix = suffixes.get(team.id);
+      const suffix = choices.get(team.id)?.suffix;
       const name = suffix ? team.label + " · " + suffix : team.label;
-      const search = normalize([name, ...models.flatMap(model =>
-        [model.label, model.tasks, ...model.roles.map(role => roleLabel(t, role))])].join(" "));
+      const search = searchText(name);
       // A team without a reviewer can seed a reviewed draft. Leave that required slot empty.
       const needsReviewer = copy && missing.length === 1 && missing[0] === "reviewer" &&
         !active.some(entry => entry.role === "reviewer");
@@ -83,67 +73,39 @@ export function SavedTeamChooser({ mode, teams, bindings, review, currentId, dis
       return { team, name, models, search, includeReview, missing, experimental, blocked, needsReviewer };
     });
   }, [open, teams, bindings, currentId, review, copy, t]);
-  const terms = normalize(query).trim().split(/\s+/);
-  const matches = cards.filter(card => terms.every(term => card.search.includes(term)));
-  const close = () => {
-    setOpen(false);
-    setQuery("");
-    trigger.current?.focus();
-  };
+  const requestedLevel = explicitEffort(terms, term => term === searchText(t("missions.settings.effortDefault")) ||
+    cards.some(card => card.models.some(model => model.level === term)));
+  const requestedRoles = requestedLevel ? REVIEWED_TEAM_ROLES.filter(role => {
+    const key = roleNames[role];
+    return terms.includes(role) || (key && terms.includes(searchText(t(key))));
+  }) : [];
+  // For an explicit effort query, the role and level must belong to the same
+  // assignment. Ordinary text can still describe several members of a team.
+  const matches = cards.filter(card => requestedLevel
+    ? card.models.some(model => model.level === requestedLevel && requestedRoles.every(role => model.roles.includes(role)) &&
+      terms.every(term => matchesModelTerm(card.search, term) || matchesModelTerm(model.search, term)))
+    : terms.every(term => matchesModelTerm(card.search, term) ||
+      card.models.some(model => matchesModelTerm(model.search, term))));
   const pick = (card: typeof cards[number]) => {
     if (disabled || card.blocked) return;
     close();
     choose(card.team);
   };
-  return <div className="saved-team-chooser" data-mode={mode} onKeyDown={event => {
-    if (!open || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!event.repeat) close();
-    }
-  }}>
+  return <div className="saved-team-chooser" data-mode={mode} onKeyDown={onKeyDown}>
     <div className="saved-team-heading">
       {!copy && <strong>{t("missions.create.team")}</strong>}
       <button type="button" ref={trigger} data-testid="browse-saved-teams" disabled={disabled || (!open && !bindings)}
-        aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => open ? close() : setOpen(true)}
-        onKeyDown={event => {
-          if (!open || event.key !== "ArrowDown") return;
-          event.preventDefault();
-          (searchInput.current ?? results.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
-        }}>
+        aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => open ? close() : setOpen(true)}>
         <MissionIcon name="team" />
         {t(copy ? "missions.savedTeams.copy" : "missions.savedTeams.compare", { count: teams.length })}
       </button>
     </div>
     {open && <div className="saved-team-panel" id={id}>
       {copy && <p className="muted">{t("missions.savedTeams.copyHint")}</p>}
-      {teams.length > 3 && <input ref={searchInput} type="search" aria-label={t("missions.savedTeams.search")}
+      {(teams.length > 3 || query !== "") && <input ref={input} type="search" aria-label={t("missions.savedTeams.search")}
         placeholder={t("missions.savedTeams.search")} value={query} disabled={disabled}
-        onChange={event => {
-          setQuery(event.currentTarget.value);
-          if (results.current) results.current.scrollTop = 0;
-        }}
-        onKeyDown={event => {
-          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-          if (event.key === "ArrowDown") {
-            event.preventDefault();
-            results.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-          } else if (event.key === "Enter") {
-            event.preventDefault();
-            if (!event.repeat && matches.length === 1) pick(matches[0]);
-          }
-        }} />}
-      <div className="saved-team-results" ref={results} onKeyDown={event => {
-        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        const choices = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
-        const index = choices.findIndex(button => button === event.target);
-        if (index < 0) return;
-        event.preventDefault();
-        if (event.key === "ArrowUp" && index === 0) (searchInput.current ?? trigger.current)?.focus();
-        else choices[index + (event.key === "ArrowUp" ? -1 : 1)]?.focus();
-      }}>
+        onChange={event => changeQuery(event.currentTarget.value)} />}
+      <div className="saved-team-results" ref={results}>
         {matches.map(card => {
           const current = currentId === card.team.id;
           return <button type="button" className="saved-team-card" key={card.team.id}

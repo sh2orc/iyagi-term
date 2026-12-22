@@ -14,7 +14,7 @@ use term_contracts::workload::WorkloadRecord;
 use crate::enums::*;
 use crate::error::{StorageError, StorageResult};
 use crate::types::{
-    InputOrigin, InputSource, QueuedWorkload, RequestOutcome, RequestResolution,
+    InputOrigin, InputSource, InputSourceTotal, QueuedWorkload, RequestOutcome, RequestResolution,
     ScheduledCommandCursor, SessionRecord,
 };
 
@@ -79,6 +79,51 @@ struct InputSourceRow {
     device_id: Option<String>,
     inputs: i64,
     bytes: i64,
+}
+
+/// Input per source since `since_ms`: how much arrived and when. This computer comes
+/// first (`local` sorts before `remote`), then the paired devices by device id.
+pub(crate) fn input_source_totals(
+    conn: &Connection,
+    since_ms: u64,
+) -> StorageResult<Vec<InputSourceTotal>> {
+    let mut stmt = conn.prepare(
+        "SELECT origin, device_id, SUM(inputs), SUM(bytes), MIN(minute_ms), MAX(minute_ms)
+         FROM input_sources
+         WHERE minute_ms >= ?1
+         GROUP BY origin, device_id
+         ORDER BY origin, device_id",
+    )?;
+    let rows = stmt.query_map(params![since_ms as i64], input_source_total)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn input_source_total(row: &Row) -> rusqlite::Result<InputSourceTotal> {
+    let origin: String = row.get(0)?;
+    let origin = match origin.as_str() {
+        "local" => InputOrigin::Local,
+        "remote" => InputOrigin::Remote,
+        _ => {
+            return Err(rusqlite::Error::InvalidColumnType(
+                0,
+                "origin".into(),
+                Type::Text,
+            ));
+        }
+    };
+    let count = |index: usize| -> rusqlite::Result<u64> {
+        u64::try_from(row.get::<_, i64>(index)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error))
+        })
+    };
+    Ok(InputSourceTotal {
+        origin,
+        device_id: row.get(1)?,
+        inputs: count(2)?,
+        bytes: count(3)?,
+        first_minute_ms: count(4)?,
+        last_minute_ms: count(5)?,
+    })
 }
 
 /// Parse helper shared with write ops: outcome + workload id strings from the

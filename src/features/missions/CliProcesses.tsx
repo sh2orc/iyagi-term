@@ -4,28 +4,26 @@ import type { Run } from "../../generated/Run";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { roleLabel, runModelText, runStateLabel, runtimeNames } from "./labels";
+import { STALLED_MS, closedProcessAt, useLivenessNow } from "./lastOutput";
 import { officeAssignment } from "./officeAssignment";
-import { runHoldsExecutionSlot, runUserAttested } from "./runReconciliation";
+import { ownedExec, runHoldsExecutionSlot, runUserAttested } from "./runReconciliation";
 import { LIVE_RUN_STATES, runReportLabelKey, selectMissionRuns, selectPrimaryRun } from "./selectors";
-import { useMissionStore, type MissionStoreState } from "./store";
-
-// A PID can be reused. Only display evidence attached to this exact attempt.
-function ownedExec(execs: MissionStoreState["execs"], run: Run) {
-  if (runUserAttested(run)) return undefined;
-  const exec = run.exec_id ? execs[run.exec_id] : undefined;
-  return exec && exec.id === run.exec_id && exec.mission_id === run.mission_id && exec.run_id === run.id
-    ? exec : undefined;
-}
+import { useMissionStore } from "./store";
 
 export function ProcessStatus({ run, disconnected }: { run: Run; disconnected: boolean }) {
   const { t } = useI18n();
   const exec = useMissionStore(s => ownedExec(s.execs, run));
+  // 프로세스는 끝났는데 실행이 아직 "실행 중"인 구간: 1분이 넘으면 저장이 걸린 것이므로 달리 말한다.
+  const closing = exec?.state === "exited" && run.state === "running";
+  const now = useLivenessNow(closing);
+  const stalled = now - closedProcessAt(run, exec) >= STALLED_MS;
   if (runUserAttested(run)) return <span>{t("missions.attest.label")}</span>;
   if (disconnected && exec?.state !== "exited") return <span>{t("missions.disconnected")}</span>;
   return <span className="mission-process-status">
     {t(exec ? `missions.process.${exec.state}` : "missions.process.untracked")}
     {exec?.identity && ` · PID ${exec.identity.pid}`}
     {exec?.state === "exited" && exec.exit_code != null && ` · ${t("missions.process.exitCode", { code: exec.exit_code })}`}
+    {closing && ` · ${t(stalled ? "missions.process.resultStalled" : "missions.process.savingResult")}`}
   </span>;
 }
 
@@ -46,6 +44,8 @@ export function CliProcesses({ missionId, tasks, active, disconnected, manage, o
   const returnLink = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     if (!returnRunId) return;
+    const list = toggle.current?.closest<HTMLDetailsElement>(".board-task-list");
+    if (list) list.open = true;
     if (!expanded) setExpanded(true);
     else (returnLink.current ?? toggle.current)?.focus();
   }, [returnRunId, expanded]);
@@ -70,6 +70,10 @@ export function CliProcesses({ missionId, tasks, active, disconnected, manage, o
     }
     return ids;
   }));
+  // 접힌 요약에서도 저장이 걸린 실행 수가 보이게 한다(행의 표시와 같은 기준).
+  const closedAt = rows.map(row => closedProcessAt(row.run, row.exec)).filter(at => !Number.isNaN(at));
+  const now = useLivenessNow(closedAt.length > 0);
+  const stalled = closedAt.filter(at => now - at >= STALLED_MS).length;
   if (!rows.length) return null;
   const spawned = rows.filter(row => row.exec?.state === "spawned").length;
   const stopping = rows.filter(row => row.exec?.state === "stopping").length;
@@ -79,6 +83,7 @@ export function CliProcesses({ missionId, tasks, active, disconnected, manage, o
       {t("missions.process.title")} · {disconnected ? t("missions.disconnected")
         : t("missions.process.summary", { spawned, stopping, total: rows.length })}
       {!disconnected && unknown > 0 && ` · ${t("missions.process.unknown")} ${unknown}`}
+      {!disconnected && stalled > 0 && ` · ${t("missions.process.resultStalled")} ${stalled}`}
     </button>
     <ul id={id} hidden={!expanded}>
       {expanded && rows.map(({ run, binding, task }) => {

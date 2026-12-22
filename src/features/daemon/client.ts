@@ -12,6 +12,7 @@ import type { DetectedShell } from "../terminal/shellProfiles";
 import type { GatewayPolicy } from "../../generated/GatewayPolicy";
 import type { GatewayPolicyParams } from "../../generated/GatewayPolicyParams";
 import type { GatewayStatus } from "../../generated/GatewayStatus";
+import type { InputSourcesResult } from "../../generated/InputSourcesResult";
 import type { AgentSessionForgetParams } from "../../generated/AgentSessionForgetParams";
 import type { AgentSessionForgetResult } from "../../generated/AgentSessionForgetResult";
 import type { AgentSessionListParams } from "../../generated/AgentSessionListParams";
@@ -566,6 +567,8 @@ export interface DaemonClient {
   remotePairCancel?(expiresAtMs: number): Promise<void>;
   remoteDevices?(): Promise<RemoteDevice[]>;
   remoteRevoke?(deviceId: string): Promise<boolean>;
+  /** Input per source since `sinceMs` (this computer and paired devices): counts only. Older daemons lack it. */
+  remoteInputSources?(sinceMs?: number): Promise<InputSourcesResult>;
   hostInfo?(target?: MissionQueueTarget): Promise<HostInfo>;
   hostListShells?(): Promise<DetectedShell[]>;
   hostLocateProgram?(name: string): Promise<string | null>;

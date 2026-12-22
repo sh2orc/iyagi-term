@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use term_contracts::ids::{SessionId, WorkloadId};
-use term_storage::{InputOrigin, InputSource};
+use term_storage::{InputOrigin, InputSource, Storage};
 
 use super::Origin;
 use crate::state::DaemonState;
@@ -59,9 +59,46 @@ impl Counts {
         finished.sort_by_key(|left| left.1.minute_ms);
         finished
     }
+
+    /// Every counted minute, the running one included, oldest first.
+    fn take_all(&mut self) -> Vec<(Source, Count)> {
+        let mut all: Vec<_> = self.0.drain().collect();
+        all.sort_by_key(|(_, count)| count.minute_ms);
+        all
+    }
 }
 
 static COUNTS: OnceLock<Mutex<Counts>> = OnceLock::new();
+
+fn counts() -> std::sync::MutexGuard<'static, Counts> {
+    COUNTS
+        .get_or_init(|| Mutex::new(Counts::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write counted minutes to the ledger. A minute that cannot be written is dropped with a
+/// note in the log: it is only a count, and the next one repeats the attempt.
+fn write(storage: &Storage, rows: Vec<(Source, Count)>) {
+    for (source, count) in rows {
+        let row = InputSource {
+            minute_ms: count.minute_ms,
+            origin: if source.remote_device.is_some() {
+                InputOrigin::Remote
+            } else {
+                InputOrigin::Local
+            },
+            device_id: source.remote_device,
+            session_id: source.session_id,
+            workload_id: source.workload_id,
+            inputs: count.inputs,
+            bytes: count.bytes,
+        };
+        if let Err(error) = storage.record_input_source(row) {
+            tracing::debug!(%error, "input ledger write failed");
+        }
+    }
+}
 
 /// Bytes in a base64 body, padding included.
 fn decoded_bytes(data: &str) -> u64 {
@@ -94,33 +131,15 @@ pub(super) fn note(state: &Arc<DaemonState>, params: &Value, origin: &Origin) {
         },
     };
     let now_ms = crate::remote::wall_now_ms();
-    let mut counts = COUNTS
-        .get_or_init(|| Mutex::new(Counts::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let finished = counts.note(source, decoded_bytes(data), now_ms);
-    drop(counts);
-    for (source, count) in finished {
-        let row = InputSource {
-            minute_ms: count.minute_ms,
-            origin: if source.remote_device.is_some() {
-                InputOrigin::Remote
-            } else {
-                InputOrigin::Local
-            },
-            device_id: source.remote_device,
-            session_id: source.session_id,
-            workload_id: source.workload_id,
-            inputs: count.inputs,
-            bytes: count.bytes,
-        };
-        let storage = Arc::clone(&state.storage);
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = storage.record_input_source(row) {
-                tracing::debug!(%error, "input ledger write failed");
-            }
-        });
-    }
+    let finished = counts().note(source, decoded_bytes(data), now_ms);
+    let storage = Arc::clone(&state.storage);
+    tokio::task::spawn_blocking(move || write(&storage, finished));
+}
+
+/// The daemon is about to report the totals: write every counted minute now, the running
+/// one included. Later inputs of that minute start a new row; the report adds rows up.
+pub(crate) fn flush(storage: &Storage) {
+    write(storage, counts().take_all());
 }
 
 #[cfg(test)]
@@ -171,6 +190,27 @@ mod tests {
         let finished = counts.note(local, 1, t0 + 2 * MINUTE_MS);
         assert_eq!(finished.len(), 1);
         assert_eq!((finished[0].1.inputs, finished[0].1.bytes), (2, 3));
+    }
+
+    /// A report of the totals hands over the running minute too, then counts start anew.
+    #[test]
+    fn a_flush_hands_over_the_running_minute_and_empties_the_counts() {
+        let mut counts = Counts::default();
+        let local = source(None);
+        let phone = source(Some("phone"));
+        counts.note(local.clone(), 4, 1_000);
+        counts.note(phone, 6, 2_000);
+        let rows = counts.take_all();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|(_, count)| count.bytes).sum::<u64>(), 10);
+        assert!(counts.take_all().is_empty());
+        // More input in the same minute is counted from zero; the report adds the rows.
+        counts.note(local, 3_000, 1_000);
+        let again = counts.take_all();
+        assert_eq!(
+            (again.len(), again[0].1.inputs, again[0].1.bytes),
+            (1, 1, 3_000)
+        );
     }
 
     #[test]

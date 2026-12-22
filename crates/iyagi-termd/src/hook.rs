@@ -3,10 +3,12 @@
 //! spec `02-runner.md` §8).
 //!
 //! 동작: 표준 입력으로 hook 페이로드(JSON)를 한 번 읽고, 이벤트 이름에
-//! 따라 둘 중 하나의 RPC를 실행 데몬에 보낸다.
+//! 따라 필요한 RPC를 실행 데몬에 보낸다.
 //!
 //! | hook 이벤트 | RPC |
 //! |---|---|
+//! | Claude/Codex `PreToolUse` (파일 편집) | `swarm.claim` — 점유할 수 없으면 호출 거절 |
+//! | Claude/Codex `Stop`/`SessionEnd` | `swarm.release` 후 세션 보고 |
 //! | `SessionStart`/`SessionEnd`/`UserPromptSubmit`/`Stop` | `agent_session.report` |
 //! | `TurnStarted`/`StopFailure` (Kimi), `SubscriptionLimit` (OpenCode) | `agent_session.report` |
 //! | `Notification`/`PermissionRequest` | `intervention.report` |
@@ -14,7 +16,7 @@
 //! | 그 밖 | 아무것도 하지 않는다 |
 //!
 //! **이 명령은 실행·승인·입력 주입을 하지 않는다**(§2.1: 알림 텍스트를
-//! 읽고 PTY에 yes를 넣지 않는다). 하나만 예외다 — 스웜 알림(다른 에이전트가
+//! 읽고 PTY에 yes를 넣지 않는다). 편집 거절은 hook 출력으로 전달한다. 스웜 알림(다른 에이전트가
 //! 이 터미널이 만지던 파일을 고쳤다, 동료의 메시지)은 hook 출력으로
 //! CLI의 컨텍스트에 덧붙는다([`crate::swarm`]). 그리고 **무슨 일이 있어도 0으로
 //! 끝난다** — hook이 실패를 들고 돌아가면 CLI가 사용자에게 오류를 보인다.
@@ -129,6 +131,30 @@ fn report_from_stdin(data_dir: &std::path::Path, agent: &str) -> Result<(), Stri
     }
 
     let origin = HookOrigin::from_process();
+    let pty = origin.pty_session_id.as_deref();
+    if let Some((method, params)) = crate::swarm::claims::hook_request(&payload, agent, pty) {
+        let reply = post(data_dir, method, params);
+        if method == crate::swarm::methods::CLAIM {
+            // An updated app refreshes this hook while the old daemon keeps running.
+            // That daemon holds no claims, so there is no owner to protect.
+            if predates_claims(&reply) {
+                return Ok(());
+            }
+            // Only a recognized edit in an Iyagi PTY reaches here. A missing or
+            // malformed reply must not authorize a second writer.
+            let result = reply.as_ref().ok().and_then(|r| r.get("result"));
+            if let Some(output) =
+                crate::swarm::claims::decision(result.unwrap_or(&serde_json::Value::Null))
+            {
+                println!("{output}");
+            }
+            return reply.map(drop);
+        }
+        // Session capture must still run if the release RPC failed.
+        if let Err(error) = reply {
+            eprintln!("iyagi-termd hook: {error}");
+        }
+    }
     let encode =
         |report: serde_json::Result<serde_json::Value>| report.map_err(|e| format!("encode: {e}"));
     let reported = match classify(&payload, agent, &origin) {
@@ -142,7 +168,6 @@ fn report_from_stdin(data_dir: &std::path::Path, agent: &str) -> Result<(), Stri
     };
     // 스웜: 만진 파일을 알리고 쌓인 알림을 받아 CLI가 읽는 hook 출력으로 내보낸다.
     // 앞의 보고와 따로다 — 그쪽이 거절돼도 알림은 전한다.
-    let pty = origin.pty_session_id.as_deref();
     let touch = crate::swarm::hook_touch(&payload, agent, pty, &origin.ancestor_pids);
     if let Some((event, params)) = touch {
         let reply = post(data_dir, crate::swarm::methods::TOUCH, params)?;
@@ -151,6 +176,13 @@ fn report_from_stdin(data_dir: &std::path::Path, agent: &str) -> Result<(), Stri
         }
     }
     reported
+}
+
+/// A daemon older than `swarm.claim` answers it with "unknown method".
+fn predates_claims(reply: &Result<serde_json::Value, String>) -> bool {
+    reply
+        .as_ref()
+        .is_err_and(|error| error.contains("unknown method"))
 }
 
 /// 요청 하나를 보내고 데몬의 거절을 오류로 바꾼다.
@@ -593,6 +625,18 @@ mod tests {
 
     const CLAUDE_SOURCE: &str = "claude-code-hook";
     const SESSION: &str = "7db2598e-c360-48fe-a2d5-0240993c9f7a";
+
+    #[test]
+    fn a_daemon_older_than_file_claims_does_not_block_edits() {
+        let old = r#"daemon rejected: {"code":"INVALID_ARGUMENT","message":"unknown method \"swarm.claim\""}"#;
+        assert!(predates_claims(&Err(old.to_string())));
+        assert!(!predates_claims(&Err(
+            "daemon rejected: {\"code\":\"INTERNAL\"}".to_string()
+        )));
+        assert!(!predates_claims(&Ok(
+            serde_json::json!({ "result": { "claimed": false } })
+        )));
+    }
 
     /// 거절 규칙: 막히는 Claude 도구 호출은 그 답만 돌아오고, 허용된 호출·다른 CLI·
     /// 다른 이벤트에는 아무 답도 없다.

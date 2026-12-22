@@ -28,6 +28,7 @@ import {
   compatibleBinding,
   dispatch,
   fakeCandidate,
+  fakeDecision,
   fakeMission,
   fakeRun,
   fakeTask,
@@ -53,6 +54,150 @@ function recordTaskSnapshot(mission: Mission, patch: Partial<MissionSyncStatus> 
     loading: false, dirty: false, error: null, hintSeq: null, ...patch,
   } } }));
 }
+
+it.each(["same", "catalog", "changed-account", "changed-version", "legacy", "verified"] as const)(
+  "저장된 강도 오류는 동일한 실행 설정에만 표시하고 새 확인 결과를 우선한다 (%s)", async mode => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const current = { ...compatibleBinding(), model_id: "alpha", effort: "high" };
+    const fallback = { ...current, id: crypto.randomUUID(), effort: null };
+    const mission = fakeMission();
+    mission.policy.allowed_binding_ids = [current.id, fallback.id];
+    const task = fakeTask(mission.id, "failed", { binding_id: current.id });
+    const run = fakeRun(mission.id, task, "failed", {
+      failure_code: mode === "catalog" ? "MODEL_UNAVAILABLE" : "PROVIDER_UNAVAILABLE",
+      binding_snapshot: mode === "changed-account" ? { ...current, credential_ref: "previous" }
+        : mode === "changed-version" ? { ...current, runtime_version: "previous" } : current,
+      result_ref: await uploadMockText(client, mode === "legacy" ? "thread/start was rejected"
+        : mode === "catalog" ? "Codex model/list rejected [effort]" : "Codex turn/start rejected [effort] (RPC -32602)"),
+    });
+    task.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [current, fallback] });
+    const probe = vi.spyOn(client, "bindingProbe");
+    const control = vi.spyOn(client, "missionTaskControl");
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      if (mode === "verified") {
+        click(ui.container.querySelector("[data-testid=task-check-session]"));
+        await flushAsync();
+        expect(ui.container.querySelector("[data-testid=session-verified]")).not.toBeNull();
+      }
+      const change = ui.container.querySelector("[data-testid=task-reassign]");
+      expect(change?.textContent === t("missions.decision.failure.compareEffort")).toBe(mode === "same" || mode === "catalog");
+      click(change);
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=reassign-picker]")).not.toBeNull();
+      expect(!!ui.container.querySelector("[data-testid=compare-default-effort]")).toBe(mode === "same" || mode === "catalog");
+      if (mode === "changed-version") expect(ui.container.querySelector("[data-testid=retry-session-issue]")).toBeNull();
+      expect(probe).toHaveBeenCalledTimes(mode === "verified" ? 1 : 0);
+      expect(control).not.toHaveBeenCalled();
+    } finally { ui.unmount(); client.dispose(); }
+  },
+);
+
+it.each([["xhigh", null], ["xhigh", "low"], [null, "medium"]] as const)(
+  "연결 확인에서 거절된 강도를 표시하고 대안 비교와 실행을 분리한다 · %s → %s", async (effort, level) => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const current = { ...compatibleBinding(), model_id: "selected", revision: "4", effort };
+  const fallback = { ...current, id: crypto.randomUUID(), effort: level, revision: "6" };
+  const mission = fakeMission();
+  mission.policy.allowed_binding_ids = [current.id, fallback.id];
+  const task = fakeTask(mission.id, "failed", { binding_id: current.id });
+  const run = fakeRun(mission.id, task, "failed", { binding_snapshot: current, failure_code: "MODEL_UNAVAILABLE" });
+  task.active_run_id = null;
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [current, fallback] });
+  const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+    new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: "codex_effort" }));
+  const control = vi.spyOn(client, "missionTaskControl");
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+  try {
+    await flushAsync();
+    click(ui.container.querySelector("[data-testid=task-check-session]"));
+    await flushAsync();
+    const compare = ui.container.querySelector("[data-testid=mission-error-action][data-action=change_model]");
+    expect(compare?.textContent).toBe(t("missions.decision.failure.compareEffort"));
+    click(compare);
+    await flushAsync();
+    const issue = ui.container.querySelector("[data-testid=retry-session-issue]");
+    expect(issue?.textContent).toContain(t(effort ? "missions.codexSession.effort" : "missions.codexSession.defaultEffortRejected"));
+    if (effort) expect(issue?.textContent).toContain(effort);
+    else expect(ui.container.querySelector("[data-testid=compare-default-effort]")).toBeNull();
+    click(ui.container.querySelector(level ? "[data-testid=compare-saved-effort]" : "[data-testid=compare-default-effort]"));
+    const levels = ui.container.querySelector<HTMLSelectElement>(".mission-retry-effort select")!;
+    expect(levels.value).toBe(fallback.id);
+    expect([...levels.options].find(item => item.value === current.id)?.textContent).toContain(t("missions.detail.effortRejected"));
+    expect(levels.selectedOptions[0].textContent).not.toContain(t("missions.detail.effortRejected"));
+    expect(ui.container.querySelector("[data-testid=confirm-model-retry]")).not.toBeNull();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(control).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("연결만 확인하면 현재 모델의 세션만 열고 실패한 작업을 재개하지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const previous = useMissionConnectionStore.getState();
+  const binding = { ...compatibleBinding(), revision: "4", model_id: "selected", effort: "xhigh" };
+  const mission = fakeMission({ phase: "planning" });
+  mission.policy.allowed_binding_ids = [binding.id];
+  mission.policy.full_access = true;
+  const task = fakeTask(mission.id, "failed", { kind: "plan", role: "lead", binding_id: binding.id });
+  const run = fakeRun(mission.id, task, "failed", {
+    binding_snapshot: { ...binding, model_id: "previous" }, failure_code: "PROVIDER_UNAVAILABLE",
+    result_ref: await uploadMockText(client, "thread/start was rejected"),
+  });
+  task.active_run_id = null;
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings: [binding] });
+  const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+    new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: "codex_effort" }));
+  const control = vi.spyOn(client, "missionTaskControl");
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+  try {
+    await flushAsync();
+    const check = () => ui.container.querySelector("[data-testid=task-check-session]");
+    click(check());
+    await flushAsync();
+    expect(probe).toHaveBeenCalledWith({ binding_id: binding.id, session_check: {
+      expected_revision: "4", read_only: true, writable: false, full_access: true, allow_network: mission.policy.allow_network,
+    } });
+    expect(ui.container.textContent).toContain(t("missions.codexSession.effort"));
+    click(check());
+    await flushAsync();
+    expect(ui.container.querySelector("[data-testid=session-verified]")?.textContent).toContain("selected");
+    expect(ui.container.textContent).not.toContain(t("missions.codexSession.effort"));
+    expect(control).not.toHaveBeenCalled();
+    act(() => useMissionConnectionStore.setState(state => ({ reconnects: state.reconnects + 1 })));
+    expect(ui.container.querySelector("[data-testid=session-verified]")).toBeNull();
+  } finally {
+    ui.unmount();
+    useMissionConnectionStore.setState(previous);
+    client.dispose();
+  }
+});
+
+it("기존 Codex 세션 거절 기록을 일반적인 연결 실패와 구분한다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed", { kind: "plan", role: "lead" });
+  const run = fakeRun(mission.id, task, "failed", {
+    binding_snapshot: newBinding("codex"), failure_code: "PROVIDER_UNAVAILABLE",
+    result_ref: await uploadMockText(client, "thread/start was rejected"),
+  });
+  task.active_run_id = null;
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />);
+  try {
+    await flushAsync();
+    const notice = ui.container.querySelector('[data-testid="cli-failure"]');
+    expect(notice?.textContent).toContain(t("missions.codexSession.legacy"));
+    expect(notice?.textContent).not.toContain(t("missions.notice.cliCheck"));
+  } finally {
+    ui.unmount();
+    client.dispose();
+  }
+});
 
 it.each(["succeeded", "failed"] as const)("활동 탭에서 %s 할 일의 마지막 실행 결과만 요청해 원문을 확인한다", async state => {
   const client = installMockClient();
@@ -123,6 +268,68 @@ it("실행 기록 탭을 떠난 동안 연결이 바뀌면 복귀할 때만 펼�
 });
 
 describe("RunDetail 헤더", () => {
+  it("편집 담당자가 있으면 자원 대기 대신 담당자와 경로를 표시하고 점유 해제 후 조회한다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const info = vi.spyOn(client, "hostInfo");
+    const mission = fakeMission();
+    const owner = fakeTask(mission.id, "running");
+    const task = fakeTask(mission.id, "ready");
+    owner.contract.allowed_paths = ["src/"];
+    task.contract.allowed_paths = ["src/api.ts"];
+    const run = fakeRun(mission.id, owner, "running");
+    seedStore({ missions: [mission], tasks: [owner, task], runs: [run] });
+    const select = vi.fn();
+    const open = vi.fn();
+    const instruct = vi.fn();
+    const gate = fakeDecision(mission.id, { blocking: true });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity"
+      onDetailTabChange={noop} onSelectRelatedTask={select} onOpenQuestion={open} onOpenInstructions={instruct} />);
+    try {
+      const notice = () => ui.container.querySelector("[data-testid=detail-waiting]")!;
+      expect(notice().textContent).toContain("src/api.ts");
+      expect(notice().textContent).not.toContain(t("missions.team.readyReason"));
+      expect(info).not.toHaveBeenCalledWith({ mission_id: mission.id, task_id: task.id });
+      click(notice().querySelector("[data-detail-owner]"));
+      expect(select).toHaveBeenCalledWith(owner, task.id);
+      click(notice().querySelector("[data-contact-owner]"));
+      expect(instruct).toHaveBeenCalledWith(owner.id, task.id);
+      const approval = fakeDecision(mission.id, { kind: "approval", blocking: true, affected_task_ids: [owner.id],
+        requesting_run_id: run.id, created_at: "2026-09-12T00:00:00Z" });
+      act(() => seedStore({ decisions: [approval] }));
+      expect(notice().querySelector("[data-detail-gate]")).toBeNull();
+      act(() => seedStore({ decisions: [gate] }));
+      expect(notice().textContent).toContain("src/api.ts");
+      click(notice().querySelector("[data-contact-owner]"));
+      expect(open).toHaveBeenLastCalledWith(approval.id);
+      click(notice().querySelector("[data-detail-gate]"));
+      expect(open).toHaveBeenLastCalledWith(gate.id);
+      expect(info).not.toHaveBeenCalledWith({ mission_id: mission.id, task_id: task.id });
+      act(() => seedStore({ runs: [{ ...run, state: "succeeded" }], decisions: [gate] }));
+      expect(notice().querySelector("[data-contact-owner]")).toBeNull();
+      expect(notice().querySelector("[data-detail-owner]")).toBeNull();
+      click(notice().querySelector("[data-detail-gate]"));
+      expect(open).toHaveBeenCalledWith(gate.id);
+      expect(info).not.toHaveBeenCalledWith({ mission_id: mission.id, task_id: task.id });
+      await act(async () => seedStore({ decisions: [{ ...gate, state: "answered" }] }));
+      expect(info).toHaveBeenCalledWith({ mission_id: mission.id, task_id: task.id });
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
+  it("새 실행을 막지 않는 질문만 남으면 자원 대기 안내를 보여 준다", async () => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission({ open_decision_count: 1 });
+    const task = fakeTask(mission.id, "ready");
+    const question = fakeDecision(mission.id, { blocking: false });
+    seedStore({ missions: [mission], tasks: [task], decisions: [question] });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      const notice = ui.container.querySelector("[data-testid=detail-waiting]")!;
+      expect(notice.querySelector("[data-detail-gate]")).toBeNull();
+      expect(notice.textContent).toContain(t("missions.team.readyReason"));
+    } finally { ui.unmount(); client.dispose(); }
+  });
+
   it("계획과 별개로 데몬의 자원 대기 순위를 갱신하고 잘못된 순위와 이전 할 일의 순위를 숨긴다", async () => {
     const client = installMockClient({ resourceIntervalMs: 0 });
     const host = await client.hostInfo();
@@ -3341,7 +3548,8 @@ describe("RunDetail 제어", () => {
       if (mode === "예상 비용") expect(model.textContent).toContain(t("missions.detail.retryMissingEstimate"));
       list.mockResolvedValue({ bindings: [after] });
       if (mode === "데몬 충돌") {
-        list.mockResolvedValueOnce({ bindings: [before] });
+        // 재시도의 목록 확인과 Codex 세션 확인(mock은 목록을 읽는다)까지는 이전 연결이 보인다.
+        list.mockResolvedValueOnce({ bindings: [before] }).mockResolvedValueOnce({ bindings: [before] });
         control.mockRejectedValueOnce(new RpcClientError("MODEL_UNAVAILABLE", "changed", false, {
           reason_code: "binding_revision_changed",
         }));

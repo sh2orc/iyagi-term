@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type TouchEvent } from "react";
 import { useI18n } from "../../i18n";
-import { matchesModelTerm, matchesTaskWords } from "../../features/missions/labels";
+import { matchesModelTerm, matchesTaskWords, matchingTaskPath, previewEditPaths } from "../../features/missions/labels";
+import { MoreEditPaths } from "../../features/missions/MoreEditPaths";
 import type { VisibleNoteSender } from "../../features/missions/FleetAgentChat";
 import { withoutStatusGlyph } from "../../features/terminal/osc";
 import { Desk, seatTitle, type Seat, terminalWorkstation, workstation } from "./Desk";
@@ -200,7 +201,18 @@ export function Floor({ seats, current, select, mission = false, following, conv
   const waitingFor = new Set(seat.waitingFor);
   const incoming: number[] = [], outgoing: number[] = [], waiting: number[] = [];
   const repairPlan: number[] = [], failedSources: number[] = [];
+  const editing: number[] = [], waitingOnEdits: number[] = [];
+  const editPaths = new Map<number, readonly string[]>();
   seats.forEach((other, i) => {
+    const owner = seat.editWait?.find(entry => entry.owner.id === other.id);
+    const waiter = other.editWait?.find(entry => entry.owner.id === current);
+    if (owner) {
+      editing.push(i);
+      editPaths.set(i, owner.paths);
+    } else if (waiter) {
+      waitingOnEdits.push(i);
+      editPaths.set(i, waiter.paths);
+    }
     if (other.id === seat.repairPlan) repairPlan.push(i);
     if (other.repairPlan === current) failedSources.push(i);
     if (waitingFor.has(other.id)) waiting.push(i);
@@ -219,7 +231,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
     const fields = [s.title, s.subtitle, s.status, s.context, s.reason, s.draftLabel, s.instruction?.label, s.instruction?.detail, s.notes?.label];
     const matches = !s.task
       ? fields.some(field => field?.normalize().toLowerCase().includes(needle))
-      : matchesTaskWords(s.task.ordinal, words, [...fields, s.role].join(" ").normalize().toLowerCase());
+      : matchesTaskWords(s.task.ordinal, words, [...fields, s.role].join(" ").normalize().toLowerCase(), s.task.paths, s.editWait);
     return matches ? [i] : [];
   }) : [];
   const matchIndex = results.indexOf(index);
@@ -264,23 +276,33 @@ export function Floor({ seats, current, select, mission = false, following, conv
     if (next === index) setFocus(n => n + 1);
     else jump(next);
   }
-  function links(items: number[], key: string) {
+  function links(items: number[], key: string, paths?: ReadonlyMap<number, readonly string[]>) {
     if (!items.length) return null;
     return <div className="office-links">
       <strong>{t(key)}</strong>
-      {items.map(i => <button type="button" key={seats[i].id} onClick={event => {
-        // 선택이 바뀌면 기존 선행·후속 작업 버튼이 사라진다.
-        focusLinkedDesk.current = document.activeElement === event.currentTarget;
-        jump(i);
-      }}>
-        {seats[i].title} · {seats[i].status}
-      </button>)}
+      {items.map(i => {
+        const shared = paths?.get(i);
+        const scopes = shared && previewEditPaths(shared, words);
+        const title = scopes ? seatTitle(seats[i]) : seats[i].title;
+        const link = <button type="button" key={seats[i].id} data-office-edit={scopes && seats[i].id} onClick={event => {
+          // 선택이 바뀌면 기존 선행·후속 작업 버튼이 사라진다.
+          focusLinkedDesk.current = document.activeElement === event.currentTarget;
+          jump(i);
+        }}>
+          {title} · {seats[i].status}
+          {scopes && <> · <bdi>{scopes[0]}</bdi></>}
+        </button>;
+        return scopes && scopes.length > 1 ? <div className="edit-wait-scopes" key={seats[i].id}>
+          {link}
+          <MoreEditPaths paths={scopes} task={title} />
+        </div> : link;
+      })}
     </div>;
   }
   const destination = previewRecipient ? seats.findIndex(s => s.id === previewRecipient) : index;
   const sender = noteSender && destination >= 0 && noteSender.taskId !== seats[destination].id
     ? seats.findIndex(s => s.id === noteSender.taskId) : -1;
-  function wire(from: number, to: number, kind?: "note" | "repair") {
+  function wire(from: number, to: number, kind?: "note" | "repair" | "edit") {
     const note = kind === "note";
     const x = (i: number) => (i % columns + .5) * size;
     const y = (i: number) => Math.floor(i / columns) * height + height * (note ? .31 : .38);
@@ -302,6 +324,8 @@ export function Floor({ seats, current, select, mission = false, following, conv
       markerEnd="url(#office-note-arrow)" />;
     if (kind === "repair") return <path key={"repair-" + from} d={path} data-repair-from={seats[from].id}
       data-repair-to={seats[to].id} markerEnd="url(#office-repair-arrow)" />;
+    if (kind === "edit") return <path key={`edit-${from}-${to}`} d={path} data-edit-from={seats[from].id}
+      data-edit-to={seats[to].id} markerEnd="url(#office-edit-arrow)" />;
     const unresolved = seats[to].waitingFor?.includes(seats[from].id);
     // 양 끝이 모두 실행 중이 아니면(끝났거나 멈춘 미션) 흐름 표시를 멈춰 매 프레임 다시 그리지 않는다.
     const idle = !seats[from].typing && !seats[to].typing;
@@ -428,7 +452,8 @@ export function Floor({ seats, current, select, mission = false, following, conv
             const text = part.normalize().toLowerCase();
             return words.some(word => matchesModelTerm(text, word));
           });
-        const detail = [...new Set(hints), result.draftLabel, result.subtitle, result.context].filter(Boolean).join(" · ");
+        const path = words.map(word => matchingTaskPath(result.task?.paths, word, result.editWait)).find(Boolean);
+        const detail = [path, ...new Set(hints), result.draftLabel, result.subtitle, result.context].filter(Boolean).join(" · ");
         return <button type="button" key={result.id} data-tone={result.tone} aria-pressed={i === index}
           title={[name, result.status, detail].join(" · ")}
           onFocus={event => { focusedMatch.current = event.currentTarget; }}
@@ -473,10 +498,15 @@ export function Floor({ seats, current, select, mission = false, following, conv
               <marker id="office-note-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
                 <path d="M0 0L10 5L0 10Z" fill="#e2acff" />
               </marker>
+              <marker id="office-edit-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path d="M0 0L10 5L0 10Z" fill="#ffae78" />
+              </marker>
             </defs>
             {waiting.map(i => wire(i, index))}
             {incoming.map(i => wire(i, index))}
             {outgoing.map(i => wire(index, i))}
+            {editing.map(i => wire(i, index, "edit"))}
+            {waitingOnEdits.map(i => wire(index, i, "edit"))}
             {repairPlan.map(i => wire(index, i, "repair"))}
             {failedSources.map(i => wire(i, index, "repair"))}
             {sender >= 0 && wire(sender, destination, "note")}
@@ -538,7 +568,7 @@ export function Floor({ seats, current, select, mission = false, following, conv
       <button type="button" onClick={() => { setFocus(n => n + 1); viewport.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus(); }}>◎ {t("missions.office.locate")}</button>
     </div>
     {(sender >= 0 || waiting.length > 0 || incoming.length > 0 || outgoing.length > 0 ||
-      repairPlan.length > 0 || failedSources.length > 0) && <div className="office-flow"
+      repairPlan.length > 0 || failedSources.length > 0 || editPaths.size > 0) && <div className="office-flow"
       onFocusCapture={event => { focusedRunControl.current = event.target; }}
       onBlurCapture={event => { if (event.relatedTarget) focusedRunControl.current = null; }}>
       {sender >= 0 && noteSender && <div className="office-links office-note-sender">
@@ -549,6 +579,8 @@ export function Floor({ seats, current, select, mission = false, following, conv
       </div>}
       {links(repairPlan, "missions.requiredRepair.view")}
       {links(failedSources, "missions.requiredRepair.source")}
+      {links(editing, "missions.crew.waitingOnEdits", editPaths)}
+      {links(waitingOnEdits, "missions.crew.waitingOnMe", editPaths)}
       {links(waiting, "missions.office.waitingFor")}
       {links(incoming, "missions.board.requires")}
       {links(outgoing, "missions.board.next")}

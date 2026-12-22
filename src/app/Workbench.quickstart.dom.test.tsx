@@ -84,6 +84,9 @@ it.each(["settings", "empty", "settings-retry", "settings-active"] as const)("%s
     click(createButton);
     await settle();
     expect((find('[data-testid="create-team"]') as HTMLSelectElement).value).toBe(team.id);
+    // 목표와 폴더를 채우기 전에는 기본 단추가 빠진 입력을 가리킨다.
+    setValue(find('[data-testid="create-repo"]') as HTMLInputElement, "/fixture");
+    setValue(find('[data-testid="create-goal"]') as HTMLTextAreaElement, "Check the build");
     if (scenario === "empty") {
       const full = find('[data-testid="create-plan-full"]') as HTMLInputElement;
       const review = find('[data-testid="create-plan-confirm"]');
@@ -96,8 +99,6 @@ it.each(["settings", "empty", "settings-retry", "settings-active"] as const)("%s
       expect(guide).toContain(submit.textContent);
       click(full);
     }
-    setValue(find('[data-testid="create-repo"]') as HTMLInputElement, "/fixture");
-    setValue(find('[data-testid="create-goal"]') as HTMLTextAreaElement, "Check the build");
     if (scenario === "settings-retry") {
       const connections = await client.bindingList();
       const create = vi.spyOn(client, "missionCreate").mockRejectedValueOnce(

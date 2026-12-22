@@ -407,6 +407,187 @@ it.each(["비용 변경", "비용 삭제", "자원 변경"] as const)(
   },
 );
 
+it.each(["allowed", "other-account", "different-cost", "different-version", "not-allowed", "ambiguous"] as const)(
+  "강도 오류의 기본값 비교는 이미 허용한 동일 실행 조건에만 제공한다 · %s", async mode => {
+    const client = installMockClient();
+    const selected = { ...compatibleBinding(), model_id: "alpha", effort: "high" };
+    const fallback = { ...selected, id: crypto.randomUUID(), effort: null, revision: "8",
+      ...(mode === "other-account" && { credential_ref: "other" }),
+      ...(mode === "different-version" && { runtime_version: "different" }),
+      ...(mode === "different-cost" && { estimated_run_cost_usd_micros: "901" }) };
+    const bindings = [selected, fallback, ...["one", "two", "three"].map(model_id =>
+      ({ ...compatibleBinding(), model_id, effort: "medium" }))];
+    if (mode === "ambiguous") bindings.push({ ...fallback, id: crypto.randomUUID() });
+    const mission = fakeMission();
+    mission.policy.allowed_binding_ids = bindings.filter(item => mode !== "not-allowed" || item !== fallback).map(item => item.id);
+    const task = fakeTask(mission.id, "failed", { binding_id: selected.id });
+    seedStore({ missions: [mission], tasks: [task] });
+    vi.spyOn(client, "bindingList").mockResolvedValue({ bindings });
+    const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+      new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: "codex_effort" }));
+    const control = vi.spyOn(client, "missionTaskControl").mockResolvedValue({
+      mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+    });
+    const update = vi.spyOn(client, "missionPolicyUpdate");
+    const ui = renderUi(<ModelReassignPicker mission={mission} task={task} action="retry" onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      const filter = ui.container.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.detail.filterEffort")}"]`)!;
+      setValue(filter, "high");
+      click(ui.container.querySelector(`[data-model-option="${selected.id}"]`));
+      const confirm = () => click(ui.container.querySelector("[data-testid=confirm-model-retry]"));
+      confirm();
+      await flushAsync();
+      expect(ui.container.textContent).toContain(t("missions.codexSession.effort"));
+      const compare = ui.container.querySelector("[data-testid=compare-default-effort]");
+      if (mode === "allowed") {
+        click(compare);
+        expect(ui.container.querySelector<HTMLSelectElement>(".mission-retry-effort select")?.value).toBe(fallback.id);
+        expect(probe).toHaveBeenCalledTimes(1);
+        expect(control).not.toHaveBeenCalled();
+        confirm();
+        await flushAsync();
+        expect(control).toHaveBeenCalledWith(expect.objectContaining({ binding_id: fallback.id, expected_binding_revision: "8" }));
+      } else {
+        expect(compare).toBeNull();
+        expect(ui.container.querySelector("[data-testid=compare-saved-effort]")).toBeNull();
+        expect(ui.container.querySelector("[data-testid=show-retry-efforts]")).toBeNull();
+        expect(control).not.toHaveBeenCalled();
+      }
+      expect(update).not.toHaveBeenCalled();
+    } finally { ui.unmount(); client.dispose(); }
+  },
+);
+
+it.each(["one", "several", "model", "changed", "duplicate-default"] as const)(
+  "Codex 강도 거절 후 필터에 가려진 저장 강도를 비교하고 확인한 연결만 재시도한다 · %s", async mode => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const high = { ...compatibleBinding(), model_id: "alpha", effort: "high" };
+    const low = { ...high, id: crypto.randomUUID(), effort: "low", revision: "7" };
+    const medium = { ...high, id: crypto.randomUUID(), effort: "medium" };
+    const other = { ...high, id: crypto.randomUUID(), effort: null, credential_ref: "other" };
+    const expensive = { ...high, id: crypto.randomUUID(), effort: "max", estimated_run_cost_usd_micros: "901" };
+    const bindings = [high, low, medium, other, expensive,
+      ...(mode === "duplicate-default" ? [1, 2].map(() => ({ ...high, id: crypto.randomUUID(), effort: null })) : [])];
+    const mission = fakeMission();
+    mission.policy.allowed_binding_ids = bindings.filter(item => item !== medium || mode === "several").map(item => item.id);
+    const task = fakeTask(mission.id, "failed", { binding_id: high.id, active_run_id: null });
+    seedStore({ missions: [mission], tasks: [task] });
+    const list = vi.spyOn(client, "bindingList").mockResolvedValue({ bindings });
+    const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+      new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: mode === "model" ? "codex_model" : "codex_effort" }));
+    const control = vi.spyOn(client, "missionTaskControl").mockResolvedValue({
+      mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+    });
+    const update = vi.spyOn(client, "missionPolicyUpdate");
+    const ui = renderUi(<ModelReassignPicker mission={mission} task={task} action="retry" onClose={vi.fn()} />);
+    try {
+      await flushAsync();
+      const search = ui.container.querySelector<HTMLInputElement>(".mission-model-search input")!;
+      setValue(search, "Alpha Effort high");
+      const option = () => ui.container.querySelector(`[data-model-option="${high.id}"]`);
+      click(option());
+      const confirm = () => click(ui.container.querySelector("[data-testid=confirm-model-retry]"));
+      confirm();
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=compare-default-effort]")).toBeNull();
+      const compare = ui.container.querySelector<HTMLSelectElement | HTMLButtonElement>("[data-testid=compare-saved-effort]");
+      if (mode === "model") {
+        expect(option()?.textContent).toContain(t("missions.detail.modelRejected"));
+        expect(compare).toBeNull();
+        expect(ui.container.querySelector("[data-testid=show-retry-efforts]")).toBeNull();
+        setValue(search, "Alpha");
+        const sibling = ui.container.querySelector(`[data-model-option="${low.id}"]`);
+        expect(sibling?.textContent).not.toContain(t("missions.detail.modelRejected"));
+        click(sibling);
+        expect(ui.container.querySelector(".mission-retry-effort")).toBeNull();
+        expect(control).not.toHaveBeenCalled();
+        return;
+      }
+      expect(option()?.textContent).toContain(t("missions.detail.effortRejected"));
+      if (mode === "several") {
+        const select = compare as HTMLSelectElement;
+        expect([...select.options].map(item => item.value)).toEqual(["", low.id, medium.id]);
+        setValue(select, low.id);
+      } else {
+        expect(compare?.textContent).toBe(t("missions.detail.compareSavedEffort", { effort: "low" }));
+        click(compare);
+      }
+      expect(search.value).toBe("Alpha");
+      expect(document.activeElement).toBe(ui.container.querySelector(".mission-retry-effort select"));
+      expect(ui.container.querySelector("[data-testid=retry-comparison]")?.lastElementChild?.textContent).toContain("Effort low");
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(control).not.toHaveBeenCalled();
+      if (mode === "changed") list.mockResolvedValue({ bindings: bindings.map(item =>
+        item === low ? { ...low, effort: "medium", revision: "8" } : item) });
+      confirm();
+      await flushAsync();
+      if (mode === "changed") {
+        expect(probe).toHaveBeenCalledTimes(1);
+        expect(control).not.toHaveBeenCalled();
+        expect(ui.container.textContent).toContain(t("missions.detail.bindingChanged"));
+      } else {
+        expect(control).toHaveBeenCalledTimes(1);
+        expect(control).toHaveBeenCalledWith(expect.objectContaining({ binding_id: low.id, expected_binding_revision: "7" }));
+      }
+      expect(update).not.toHaveBeenCalled();
+    } finally { ui.unmount(); client.dispose(); }
+  },
+);
+
+it.each([true, false])("이름 검색으로 같은 강도의 연결 하나만 남아도 다른 강도를 안전하게 비교한다 · office %s", async office => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const high = { ...compatibleBinding(), label: "Alpha", model_id: "shared", effort: "high" };
+  const copy = { ...high, id: crypto.randomUUID(), label: "Beta", revision: "8" };
+  const low = { ...high, id: crypto.randomUUID(), effort: "low", revision: "4" };
+  const bindings = [high, copy, low, ...["one", "two"].map(model_id => ({ ...compatibleBinding(), model_id }))];
+  const mission = fakeMission();
+  mission.policy.allowed_binding_ids = bindings.map(item => item.id);
+  const task = fakeTask(mission.id, "failed", { binding_id: high.id });
+  seedStore({ missions: [mission], tasks: [task] });
+  vi.spyOn(client, "bindingList").mockResolvedValue({ bindings });
+  const probe = vi.spyOn(client, "bindingProbe");
+  const control = vi.spyOn(client, "missionTaskControl").mockResolvedValue({
+    mission_id: mission.id, revision: "6", event_seq: "6", entity_ids: [],
+  });
+  const ui = renderUi(<ModelReassignPicker office={office} mission={mission} task={task} action="retry" onClose={vi.fn()} />);
+  const option = (id: string) => ui.container.querySelector(`[data-model-option="${id}"]`);
+  const effort = () => ui.container.querySelector<HTMLSelectElement>(".mission-retry-effort select");
+  try {
+    await flushAsync();
+    const search = ui.container.querySelector<HTMLInputElement>(".mission-model-search input")!;
+    setValue(search, "Alpha");
+    expect(option(copy.id)).toBeNull();
+    click(option(low.id));
+    expect(effort()).toBeNull();
+    expect(ui.container.querySelector("[data-testid=show-retry-efforts]")).toBeNull();
+    setValue(search, "shared");
+    click(option(copy.id));
+    expect(effort()?.value).toBe(copy.id);
+    expect(effort()?.selectedOptions[0].textContent).toBe("high · Beta");
+    expect([...effort()!.options].map(item => item.value)).toEqual([copy.id, low.id]);
+    setValue(effort()!, low.id);
+    expect(document.activeElement).toBe(effort());
+    expect(effort()?.selectedOptions[0].textContent).toBe("low · Alpha");
+    expect(option(low.id)?.getAttribute("aria-pressed")).toBe("true");
+    expect([...effort()!.options].map(item => item.value)).toEqual([copy.id, low.id]);
+    setValue(effort()!, copy.id);
+    expect(option(copy.id)?.getAttribute("aria-pressed")).toBe("true");
+    expect(ui.container.querySelector("[data-testid=retry-comparison]")?.lastElementChild?.textContent).toContain("Beta");
+    if (!office) {
+      click(option(low.id));
+      expect(effort()).toBeNull();
+    }
+    expect(probe).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+    click(ui.container.querySelector("[data-testid=confirm-model-retry]"));
+    await flushAsync();
+    expect(control).toHaveBeenCalledTimes(1);
+    const confirmed = office ? copy : low;
+    expect(control).toHaveBeenCalledWith(expect.objectContaining({ binding_id: confirmed.id, expected_binding_revision: confirmed.revision }));
+  } finally { ui.unmount(); client.dispose(); }
+});
+
 it.each([true,false])("같은 모델의 강도 선택은 보이는 허용 연결만 비교하고 확정 전에는 재시도하지 않는다 · office %s", async office => {
   const client = installMockClient();
   const low = { ...compatibleBinding(), model_id: "shared", effort: "low", revision: "2" };
@@ -437,10 +618,22 @@ it.each([true,false])("같은 모델의 강도 선택은 보이는 허용 연결
     expect(ui.container.querySelector("[data-testid=retry-comparison]")?.lastElementChild?.textContent).toContain("Effort high");
     expect(control).not.toHaveBeenCalled();
     const filter = ui.container.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.detail.filterEffort")}"]`)!;
+    const search = ui.container.querySelector<HTMLInputElement>(".mission-model-search input")!;
+    setValue(search, office ? "Shared Effort high" : "shared");
     setValue(filter,"high");
     expect(ui.container.querySelector("[data-testid=confirm-model-retry]")).toBeNull();
     click(ui.container.querySelector(`[data-model-option="${high.id}"]`));
     expect(effort()).toBeNull();
+    const show = ui.container.querySelector("[data-testid=show-retry-efforts]");
+    expect(show?.textContent).toBe(t("missions.detail.showHiddenEfforts", { count: 1 }));
+    click(show);
+    expect(filter.value).toBe("*");
+    expect(search.value).toBe(office ? "Shared" : "shared");
+    expect(document.activeElement).toBe(effort());
+    expect(effort().value).toBe(high.id);
+    expect([...effort().options].map(item => item.value)).toEqual([low.id, high.id]);
+    expect(ui.container.querySelector("[data-testid=show-retry-efforts]")).toBeNull();
+    expect(control).not.toHaveBeenCalled();
     click(ui.container.querySelector("[data-testid=confirm-model-retry]"));
     await flushAsync();
     expect(control).toHaveBeenCalledTimes(1);
@@ -1944,7 +2137,8 @@ it.each(["선택기", "데몬"])("%s에서 연결 변경을 감지하면 열린 
     expect(model()).toBe("before-edit");
     click(ui.container.querySelector("[data-testid=task-reassign]"));
     await flushAsync();
-    if (source === "데몬") list.mockResolvedValueOnce({ bindings: [binding] });
+    // 선택기의 목록 확인과 Codex 세션 확인(mock은 목록을 읽는다)까지는 이전 연결이 보인다.
+    if (source === "데몬") list.mockResolvedValueOnce({ bindings: [binding] }).mockResolvedValueOnce({ bindings: [binding] });
     list.mockResolvedValue({ bindings: [{ ...binding, model_id: "after-edit", revision: "5" }] });
     click(ui.container.querySelector("[data-testid=reassign-picker] button"));
     await flushAsync();
@@ -1976,6 +2170,8 @@ it.each(["통계만 갱신", "인증 변경", "추가 저장", "지원 중단"] 
         ...first.capabilities, events: { supported: false, reason_code: "not_checked" },
       };
       vi.mocked(client.bindingList).mockResolvedValueOnce({ bindings: [fresh] });
+      // 통계만 바뀐 연결은 Codex 세션 확인(mock은 목록을 읽는다)에서도 같은 revision으로 보여야 한다.
+      if (mode === "통계만 갱신") vi.mocked(client.bindingList).mockResolvedValueOnce({ bindings: [fresh] });
       click(ui.container.querySelector("button"));
       click(ui.container.querySelector("[data-testid=confirm-model-retry]"));
       await flushAsync();
@@ -2715,9 +2911,11 @@ it.each(["비활성", "미지원"] as const)("사용 불가 오류 후 새로고
     const refresh = [...ui.container.querySelectorAll("button")]
       .find(button => button.textContent === t("missions.detail.refreshBindings"))!;
     refresh.focus();
+    // 재시도 전 Codex 세션 확인도 mock에서는 목록을 읽는다. 새로고침은 목록을 한 번만 더 읽어야 한다.
+    const reads = vi.mocked(client.bindingList).mock.calls.length;
     click(refresh);
     await flushAsync();
-    expect(client.bindingList).toHaveBeenCalledTimes(3);
+    expect(client.bindingList).toHaveBeenCalledTimes(reads + 1);
     expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=reassign-picker]"));
     expect(ui.container.querySelector('[role="alert"], button.primary, button[aria-pressed=true], .office-drag')).toBeNull();
     if (reason === "비활성") {

@@ -9,6 +9,28 @@ AI missions are a preview available in every build. Operational and internal det
 2. Choose **Model for the whole team** or select a saved **Team**. Adjust **Reasoning effort** if the model supports it. Check permissions, then choose **Start task**. Saving a team is optional. Uncommitted changes are included by default. To approve the plan before execution, choose **Review first** and **Request plan**.
 3. Follow progress in **Team monitor**. Review changes in **Result**, select **Accept this result**, then use the commands under **Bring the result in** to apply it to your branch.
 
+In **New AI mission** or **Create team**, you can check the model and reasoning effort before entering a goal or folder. **Check Codex connections** uses saved settings. **Save and check Codex connections** saves the connections needed for your selection first. They remain saved even if the check fails. Neither action sends the goal or creates a team or mission.
+
+The check covers primary Codex connections signed in with an OpenAI subscription. Roles sharing a connection get one check covering their combined permissions. Other CLIs and fallback connections are excluded. Launch checks the Codex connections again.
+
+If a check stops partway through, the error shows where it stopped, which roles passed and which are still waiting. For temporary errors such as a timeout after at least one successful check, choose **Resume from failed connection** to retry that connection and check the remaining ones. Choose **Recheck all** if you switched accounts. If the first connection failed or sign-in failed, resolve the issue and choose **Check Codex connections again**.
+
+Your goal and team name stay in place and the mission stays idle. Check again after changing models, effort, role assignments or permissions. If another window changed a connection, choose **Refresh connections** and review the updated model and effort.
+
+In a new mission, select **View connection issue** at the top to see the affected roles and cause. **Refresh needed** takes you to the refresh button. **Review team setup** takes you to the setup notice.
+
+If a temporary connection error interrupts launch, choose **Recheck connections only** beside the error. If some connections already passed, choose **Resume checks without starting**. This shortcut requires the same saved connections and role assignments. It keeps the goal local and the mission idle. After the check, start the mission or request a plan when ready.
+
+After a connection failure or timeout, select **Choose another model** when available. If everyone uses one connection and effort, the shared picker opens. If only some roles share the failed connection, **Change together** applies a new model only to the listed roles. For example, replacing the builder and reviewer leaves the lead and integrator settings intact.
+
+If no alternative works for all affected roles, the first role with an alternative gets focus. Choose **Customize by role** for individual assignments. **Undo** restores a group’s model and effort in one step. Choosing a model does not save the team or start a mission.
+
+Keep the same Codex roles, model and effort in the open form to use the exact connection you checked. If the connection changes or disappears before you save or start, the form shows the affected roles and keeps your goal and team name. **Save team only** checks each role assignment without opening a new session. Launch checks the session again with the current permissions.
+
+If Codex rejects a shared model before launch, choose **Change model** to return to the team picker. For an effort error, choose **Reasoning effort**. If only the builder and reviewer failed on the same connection, pick a level they both support. The lead and integrator keep their levels. Choose **Customize by role** to set different levels.
+
+For a rejected explicit level, you can also choose **Use defaults only for unavailable effort levels**. If the default was rejected, select a specific level or another model. The changes stay in the draft. Use **Undo** to restore the group together, or review the changes and start or save when ready.
+
 With an empty goal, choose **Fix a bug**, **Add a feature** or **Review code**. Replace the selected text with the subject of your task. Choosing an example leaves permissions unchanged and does not start the mission.
 
 Check the goal status, working folder, model or team name and permission mode at the top. Select any item to jump to its settings. If the bottom button reads **Enter a goal** or **Choose a working folder**, it takes you to the missing field without starting the mission.
@@ -19,7 +41,7 @@ Press `Cmd/Ctrl+Enter` in the goal field to submit. Expand **Tasks, acceptance c
 
 ## Continue a draft
 
-In **Mission overview**, find the folder and goal under **Drafts**, then choose **Continue draft**. Choose **New AI mission** to start a separate draft in the same folder. The list stays in this window and may be lost on refresh.
+In **Mission overview**, find the folder and goal under **Drafts**, then choose **Continue draft**. For similar goals, check the last selected team name. Choose **New AI mission** to start a separate draft in the same folder. The list stays in this window and may be lost on refresh.
 
 For an unsent draft, choose **Discard draft** and confirm to remove just that draft. If you already sent a request, choose **Review request**. Opening it does not resend the request.
 
@@ -27,26 +49,66 @@ For an unsent draft, choose **Discard draft** and confirm to remove just that dr
 
 In **Mission overview → New AI mission**, open **Compare saved teams** when you have at least two teams. Compare roles, models, effort and review settings, then select a team. Your goal and folder stay in place.
 
+When teams share a name and CLI, check the model and effort in the team list or draft list. Hover over the team button at the top of the composer for the selected models and effort. If it shows **Per-role effort**, select the button to inspect the role settings. Skipping review removes the reviewer's model and effort from the summary unless another role also uses them.
+
 Choose **Create team** in **Mission overview**. When one verified, signed-in model can cover the required roles, the editor suggests it for the team. Leave the name blank to use the suggestion.
 
 Choose **Use models from a saved team** to copy its primary models and reasoning effort by role. Backup models are excluded. The new team keeps its name and review setting. If review is on and the source has no reviewer, select a reviewer model before saving. **Undo** restores the previous assignments.
 
-Both lists offer search by name, model or role when you have four or more teams. Press Enter to select a single match or use the up and down arrows to move through the results. Press Esc inside the list to close it without changing your selection.
+Both lists offer search by name, model or role when you have four or more teams. Search for `Builder Effort high` to find teams whose builder uses high effort. This excludes teams where only the reviewer uses high or the builder uses xhigh. Press Enter to select a single match or use the up and down arrows to move through the results. Press Esc inside the list to close it without changing your selection.
+
+When a model menu has four or more options, use **Search** beside it. The team menu applies your choice to the whole team. A role menu changes only that role. Filter by **Detected models** or **Saved connections** and narrow the results by model name or reasoning effort. Press Enter to select a single match.
+
+If a saved Codex model has no effort menu in a new mission, choose **Check available effort levels** to open its settings in the team editor. If the CLI lists other levels but omits the saved one, choose a new level or **Use defaults only for unavailable effort levels**. The same action in team settings leaves other roles unchanged. An empty or missing list preserves the saved level.
+
+Choose **Effort** under the search box, then select a result. Select the current model again to change only its effort.
+
+- **Keep model settings** preserves each model’s configured effort. Typing a search such as `Codex xhigh` leaves the settings unchanged.
+- **Use default effort** clears the explicit level for the selected roles. For example, search beside the Builder model to reset only the Builder.
+- Choosing a level such as **xhigh** shows models that offer it. Selecting a result applies the model and effort together.
+
+If no models match, press ↓ in the search box to review which filters you can remove and how many results each change would show. For example, if the model you want does not support xhigh, choose **Clear effort filter** to keep the model name. Assignments stay unchanged until you pick a result. Choose **Clear search and filters** to start over or press Esc to cancel.
+
+Editing a saved team for a new task leaves the original team intact. The connection check determines whether the selected settings can run.
+
+When you change only the effort on a saved connection, the app looks for a match with the same account, model, cost, resource limits and experimental consent. It prefers a matching name. If none of the connections match the settings, the app creates a separate connection and preserves the original.
+
+Roles that use the same connection and effort share one installation check during team setup. Each role still has its own read or write requirements. If a connection changes while saving in Settings, choose **Review team setup** beside the affected role to focus its model selector. Review the change and save again. Your team name and other assignments stay in place.
+
+In Settings, Quick Setup and team creation show a reuse notice when the selected model and effort match a previously approved experimental connection. If the connection changes during saving or checking, team creation stops. Review the model and effort before saving again.
+
+If the CLI installation check times out, check the executable path and installation, then save again on the same screen. The form keeps your team name, models and saved connection. You may still need to verify model access for your account after the installation check succeeds.
+
+In Quick Setup, if the Codex session check times out, choose **Recheck session and create team**. If the saved connection and its revision still match, the app skips the installation check and checks the session again. If the connection changed, review the model and effort before starting again.
+
+If Codex rejects an explicit effort level, choose **Use default effort** or pick another level. If it rejects the default, pick an explicit level or switch models when no levels are available. Choose **Create team with this model** to continue.
+
+If you cannot save a team, select the message with the arrow or press Enter in the name field to go to the setting that needs attention. When the team is ready, Enter in the name field saves it and opens the mission composer.
 
 In compact view, select **Implement** to open just the builder’s model and reasoning effort settings where supported. Select another robot to switch roles. Choose **Done editing** or press Esc in the editor to collapse it and keep your changes. **Edit all roles** shows the entire lineup. Turning off review removes the reviewer.
 
 - **Save team and draft mission** opens the composer with the team selected. You decide when to start.
 - **Save team only** returns to the overview and leaves any existing mission draft unchanged. Choose **New AI mission with this team** beside the confirmation to use it right away.
 
+Select a draft in the overview and choose **Continue with saved team** to keep its goal and working folder while changing teams. **Continue as is** keeps the existing assignments. Submitted missions do not offer a team change.
+
+If the goal or folder is missing, use the link beside the team name to reach the field. Changing teams does not start the mission.
+
+After reopening the draft in this window, you can still choose **Switch back** to return to the previous team or restore earlier model and effort edits. Your latest goal and folder stay in place. The shortcut disappears if the previous team was edited or deleted, or if the connection changed.
+
+If a temporary Codex connection error interrupts a team save, select **Recheck connections only** beside the error. If some connections passed, choose **Resume checks without starting**. Renaming the team keeps your model and effort choices. When the check finishes, choose a save action again. **Save team and draft mission** rechecks all primary Codex subscription sessions. **Save team only** checks the assignments without opening a Codex session.
+
 If you pressed Esc during team setup, choose **Continue team setup** to restore the name, manual model choices and review setting in the same window and connection.
 
 Select a saved team in **New AI mission**. If it uses several models, expand the model summary. Select a role name such as **Builder · implementation** beside a model to change that role’s model and effort. Even with the same model, you can set high effort for implementation and low effort for review. Choose **Back to saved team** to see the original settings again.
 
-To use one model for all roles, choose **Change model and effort or create a team**, then **Model for the whole team**. Choose **Undo** to restore your previous settings.
+For your first mission without a saved team, the app suggests one verified, signed-in model if it can handle the required roles. Agents using the same model can work in parallel on independent tasks. If no single model covers those roles, check the suggested assignments by role.
+
+With a saved team selected, use **Model for the whole team** to choose a saved connection that supports all assigned roles. Select **Find another model** to see detected options or **Customize by role** to change individual assignments. When the model or effort differs from the saved team, this mission skips the team's backup models. Choose **Back to saved team** to restore the original assignments.
 
 If a model error prevents mission creation, choose **Change model**. Pick another model in the composer, check the goal and repository, then start again. Changing the model does not retry automatically.
 
-Before starting, check **Run settings** for review status and the parallel limit. The summary also shows when network access is allowed. Expand it to change these settings.
+Before starting, check **Run settings** for review status and the parallel limit. Above two, the summary also states the limit of one model connection (two at a time). The summary also shows when network access is allowed. Expand it to change these settings.
 
 If the mission was created but failed to start, choose **Start again** to retry the same mission. Saved settings are locked during this step. If a repository change or another issue requires recreating the mission, you can edit the inputs again.
 
@@ -72,7 +134,23 @@ In AI Office, select a different model to compare it with the current assignment
 
 If you see **Model connection disabled**, choose **Open settings** to enable and save that connection. You can also choose another model when answering a question or retrying a task. Your draft stays in place. Check the receiving model and Effort, then send or retry when ready.
 
-When **Effort for this model** appears, use it to change the level without searching again. It lists permitted connections in the current results with matching account, cost and execution settings. If several connections share a level, choose one from the model list. The task starts only when you confirm **Retry with this model**.
+When **Effort for this model** appears, use it to compare permitted connections with matching account, CLI version, cost and execution settings. The task starts only when you confirm **Retry with this model**.
+
+If several connections share a level, choose one from the model list. Filtering the list down to one match does not select it. For example, if you have two high connections and one low connection, pick the high connection you want first. You can then compare low in the effort menu and switch back to high with your original connection selected.
+
+Use **Show filtered effort levels** to see more choices while keeping the current model selected. If the level you need is missing, choose **Set effort for this retry** when available. Change the level and select **Check connection and review retry**. Once the connection is ready, the original task opens for comparison. The team’s original connection stays unchanged. Only **Retry with this model** starts the task.
+
+If a Codex connection fails and the cause is unclear, choose **Check connection only**. For **Model rejected**, choose another model under **Change model**.
+
+For **Effort rejected**, choose **Set effort for this retry**. If Codex rejected the default, specify a supported level or choose another model. If the new level is rejected, the same button takes you back to the effort field for that model.
+
+In task details or **Open decision**, choose **Compare reasoning effort levels** to review saved levels for the same model. If Codex rejected an explicit level and a matching connection uses the default, choose **Compare default effort**. Comparing levels does not start the task. After a change of account, model or CLI version, the previous failure remains in the history and the new connection is evaluated separately.
+
+Select **Use default effort** to clear the explicit level in this retry draft only. Compare the old and new levels, then choose **Check connection and review retry**. If you chose **Change model** in a recovery decision, the failed settings and renamed copies are ineligible. You can reuse the same connection after restoring login.
+
+If a saved connection needs an installation check or the last check failed, choose **Check connection and review retry**. Only the selected connection is checked, even if others use the same model and effort. Once the check succeeds and the connection supports the task, the original task opens for review. Choose **Check now** to stay in settings. If the mission is pausing, wait for it to pause before allowing a new connection.
+
+If no default connection is available, you can compare another saved effort for the same model. When several levels are available, use **Choose an effort to compare**. The shortcut can reveal filtered choices. It only lists permitted connections with matching account, CLI version, cost and execution settings. Comparing leaves the team unchanged. Select **Retry with this model** to recheck the chosen connection and request a run.
 
 The model picker shows a search field when it has five or more options. When multiple CLIs or effort levels are available, use the filters to narrow the list. For example, choose **Codex** and **Effort high** to match both settings regardless of the connection name. **Effort Default** means the connection has no explicit effort setting. Results include connections that need approval.
 
@@ -84,7 +162,15 @@ When you create a single-model team in Quick setup, the app reuses or creates a 
 
 Changing effort checks for a matching connection and creates one if needed. Your original team keeps its settings. If a connection changed while you were editing, review the updated model and effort for the listed roles and start again. Your goal stays in the draft.
 
-Reopening the draft in the same app session restores your model and effort choices. Save a team to reuse them after a reload. **Fill roles with missing connections** replaces unavailable assignments and fills empty roles. **Undo** restores the previous models and effort levels.
+Reopening the draft in the same app session restores your model and effort choices. Save a team to reuse them after a reload. **Fill roles with missing connections** replaces unavailable assignments and fills empty roles.
+
+In the team editor, expand the change summary to compare models and effort levels by role. **Undo** and **Redo** cover the last 10 steps. Changing several roles together counts as one step. The team name and review setting stay as they are. With a model selector or assignment button focused, use ⌘Z and ⇧⌘Z, or Ctrl+Z and Ctrl+Shift+Z on Windows and Linux. In search and team name fields, these shortcuts edit text.
+
+When starting a task from a saved team, expand **Roles changed from the saved team** to compare saved and current settings for active roles. **Restore saved settings** resets the model and effort for just that role. Other roles using the same model and the saved team stay unchanged. The restore button is hidden if the original connection is unavailable.
+
+Choose **Restore all** to reset the changed roles together. This option appears when two or more roles differ and all can be restored. A single **Undo** brings back the previous assignments. While review is off, the reviewer keeps their existing model and effort even if you change the shared settings or restore all active roles.
+
+Making a new assignment after undo clears redo. Closing the editor or rescanning CLIs clears history. Restoring assignments does not restore earlier connection checks or pending consent.
 
 If your model is missing, open **Installation and connection settings** or **Settings → AI missions → Quick setup**. Install your CLI, sign in and click **Search again**. Choose **Use experimentally** only if you understand and accept the warning.
 
@@ -97,6 +183,10 @@ The model list is grouped by LLM: Codex, Claude Code, GLM, MiniMax and Kimi. An 
 Kimi is listed after you install the Kimi Code CLI and sign in with `kimi login`. Model names are the ones in the Kimi CLI's config (`~/.kimi-code/config.toml`). It has no verification record yet, so you must agree to **Use experimentally**. The app runs Kimi in its manual approval mode: it rejects file changes in planning and review tasks and every shell command, and approves only file edits inside the workspace in building tasks. Kimi runs some tools, such as a web fetch, without asking. So the app stops the run as soon as Kimi starts a tool other than file reading, search, editing and its to-do list (web fetch, sub-agents, MCP, scheduling and so on). Web fetch and web search pass only when the mission allows network access. The app cannot stop Kimi from reading files outside the workspace. You cannot choose a reasoning effort.
 
 ## Parallel work and orchestration
+
+In **Team monitor → Waiting**, check the shared path and select **View current owner** to jump to the task holding it.
+
+Within a mission, a writer waits if its assigned files or folders overlap with another active writer’s scope. The scheduler checks again when the first run releases its slot. Waiting costs no attempts. To keep independent tasks running in parallel, specify distinct paths in the goal, such as `src/api/` for one task and `src/ui/` for another.
 
 In **Mission overview**, select a card or a 3D room to see each active agent’s model and configured Effort, when available. Once the Lead takes over a failure, the failed task and any tasks waiting solely on that repair appear under **Waiting**. Select **View Lead repair plan** to open the task. When approval is needed, **Review repair plan** opens the proposal without applying it.
 
@@ -112,7 +202,23 @@ Choose **Manage run** to open the task without losing your search. Expand a stag
 
 In **Team tasks** and **Team monitor**, combine a task number, role, model, and reasoning effort in the search field. For example, `Codex high #3` finds task 3 if it uses Codex with high effort. While a retry is queued, search uses the next assignment. See **Attempt history** or **Last run** for the previous model. If the assignment fails to load, **Refresh model list** reloads it without restarting any work.
 
-In **Team monitor → Team overview**, task numbers distinguish agents working in parallel in the same role. Choose **Chat** on a card to write to that agent, or open a pending question or approval request directly from the card. Choose **Show in team** in the conversation to find the agent again. If you open a card in the task list, **← Team overview** restores your search and returns you to the agent.
+In **Team tasks**, **Team monitor**, and **AI office**, search for `src/ui/form.ts` to find tasks assigned that file or one of its parent folders. To search by folder, include the trailing slash, as in `src/ui/`.
+
+Choose **Team monitor → Task list → Waiting for edits** to see which tasks are waiting for another edit to finish. In **Team tasks** or task details, select the task beside the overlapping path to open its run history. Select a desk in **AI office** to see orange dashed arrows from the editor to waiting desks. Use the linked task buttons to move between desks in either view.
+
+To contact the editor, choose **Give instructions** beside the overlapping path in **Team tasks**. If the editor is waiting for an answer or approval, the button opens that request instead. Opening the composer or request never sends a message or grants approval. Use the back button above the log to return to the original task or list. Your draft stays with the editor’s task.
+
+In **Team tasks**, the time on an instruction link shows when you sent it. Each task or editor shows unresolved delivery issues first, then the oldest queued instruction, then the most recently delivered instruction. Select the status to open that instruction’s history or recovery options. **Instruction delivered** confirms delivery. Check the task status separately for completion. To resend, review the original and the recipient before sending.
+
+Expand **All tasks · Delivery issues** to see unresolved instructions for current runs and tasks awaiting assignment, oldest first. The list includes tasks hidden by search or filters. **Delivery failed** means the instruction was rejected. For **Delivery unconfirmed**, check the agent’s history before resending because it may have arrived. Selecting an entry opens its original text and never resends it automatically.
+
+When you start from the team list of delivery issues, you can switch tasks in the review panel. Drafts stay with their original instructions. The list marks drafts already loaded in the app. Open an entry marked **Draft** and choose **Resume draft** to continue editing.
+
+After an issue is resolved, the panel suggests a failed or unconfirmed follow-up first, then the oldest remaining issue. Check the task number and recipient before selecting **Review next delivery issue**. Opening a receipt from an individual task keeps the review limited to that task.
+
+In **Team monitor → Team overview**, task numbers distinguish agents working in parallel in the same role. Select an agent marked **Execution record** to open its log. Completed tasks offer **All result changes** and **All verification** when available. These open the team's current results. Returning to the monitor brings the same task back into focus. Use **Chat** to send instructions, or open a pending question or approval request on the card.
+
+Expand **Task list** for search, filters, CLI processes and tasks by status. If overlapping edits are waiting, expand the notice in **Team overview** and choose **View current owner**. The list opens even when a filter hides the owner. If Codex rejected a session, check the workflow header for a recorded reason from this attempt. Open the execution record for more detail.
 
 Select an agent in **Task flow** and check the task number next to **Show seat in AI Office**. Use that button or **AI Office** in the toolbar to open the selected seat. When you view a past attempt in **Team tasks**, the toolbar opens the same record in AI Office.
 
@@ -122,7 +228,219 @@ Choose **Chat** for a running agent or **Write for next run** for a waiting task
 
 Select the draft count at the top of the map to open the indicated **Instruction** or **Reply**. Instructions and answers to questions have separate drafts at the same desk. Use the same button to move to the next draft. You can read and copy instructions for finished tasks. Search for `Draft` to pick a desk directly. Check the recipient again if the run or assignment changes.
 
-In **Team overview → Check first**, use the task number and role to open a question, approval, or recovery request. The three highest-priority items appear first. Choose **Show more** to see the rest. A failed task shows how many downstream tasks are waiting. Separate requests on those tasks still appear individually.
+In **Team overview → Check first**, use the task number and role to open a question, approval, or recovery request. The three highest-priority items appear first. Choose **Show more** to see the rest.
+
+When several required tasks stall in the current stage, the workflow header shows which task to open by number and title. Blocking decisions and requests for input take priority. Among failures of equal priority, start with the one holding up the most work. For example, if a failed implementation blocks integration and integration blocks review, the implementation shows two waiting tasks. Each task counts once even if several paths lead to it. Separate approvals still appear individually.
+
+When several tasks fail at once, check the task number, attempt and failure reason in **Mission overview** details or **Check first**, then select **View retry and recovery options**. For a blocking recovery request, look for the same task number in the workflow header. Earlier attempts stay in **Team tasks → Attempt history** after their recovery requests leave the list.
+
+**Mission overview** opens in **3D rooms** on your first visit, with a zone for each repository. Your device remembers the last view you chose for each project. Select a zone to see only its rooms. With seven or more zones you can search by name or path. Your zone search and page are restored when you return from cards. If the selection is outside the results, choose **Show selected zone**. Choose **All zones** to reset the view, **Next needing attention** to cycle through rooms that need review, or **Locate selected room** to return to the room open in the inspector.
+
+Open **Attention list**, filter by reason, and select a team to find its room. The list includes rooms waiting for input only when live progress confirms it. A room with both a pending decision and a waiting agent counts once under decisions. Press Esc to close the list.
+
+Choose **○ Mark reviewed** at the bottom of a room needing attention to mark it without opening its details or AI Office. Choose **✓ Reviewed** to clear the mark. Narrow rooms and the attention list use **○** and **✓**.
+
+With the list closed, focus a room or its office entry button and press `[` or `]` to move between rooms needing attention. Starting from a review button keeps focus on the destination’s review button so you can press Space to toggle the mark. **Unreviewed only** skips marked rooms in the list and when stepping between rooms. After closing the list, use **Next unreviewed room** to continue.
+
+Review marks and the **Unreviewed only** setting are shared across the floor and saved views during the current overview session, including visits to cards and AI Office. A room needs review again when the request or reason changes. Opening a fresh overview clears the marks and resets the filter. Marking a room leaves mission state, decisions and alert counts unchanged.
+
+Mark a room or enable **Unreviewed only** to see unreviewed counts on zone and saved view tabs. For example, **! 3 · Unreviewed 1** means you have reviewed two of three rooms needing attention. The zone heading counts the rooms shown on the floor. Its tab also includes rooms behind **Show more**. The list buttons and saved view menu show counts before applying the search and reason filters inside the list.
+
+**Next zone with unreviewed rooms** moves to another zone within the current view and zone search results, wrapping after the last zone. **Next unreviewed room** starts after the current room even if you just marked it. If the destination changes while you press either button, check the new destination and press again.
+
+Choose **Create view** to name a set of rooms from different zones. In **Arrange rooms**, choose **Save selected rooms to a view**. Saving keeps the current selection. Finish arranging to open the view. A room can belong to several views without changing groups. The view name, room IDs, zoom and angle are saved per project on this device.
+
+Use **Find views** to search by view name, room title or ID, group, or repository path. Room matches respect the overview filters. A shared room appears under each view it belongs to. Choose **Views with unreviewed alerts** to narrow the list to views that still need review.
+
+Select **☆** beside **Edit view** or in **Find views** to move a view to the front of the tabs and lists. New pins go after the existing pins. Select **★** to unpin. Combine **Pinned views only** with **Views with unreviewed alerts** to check your frequent views first.
+
+In **Find views → Pinned views only**, when at least two views match, drag a view name onto another result or focus its name and press Alt+↑ or Alt+↓. Use **←** or **→** to move one place and **⇤** or **⇥** to move to the first or last match across all pages. Changes save immediately.
+
+Views hidden by the search or alert filter keep their positions. For example, if the order is A, B, C and only A and C match, moving C to the first result gives C, B, A.
+
+Use **Undo reorder** and **Redo reorder** to step through the last 10 moves. Each button shows how many steps remain. With **Pinned views only** on, focus a result or button and use ⌘Z and ⇧⌘Z on macOS or Ctrl+Z and Ctrl+Shift+Z on Windows and Linux. In the search field these shortcuts edit text.
+
+To skip several steps, open **Order history** and select a step to preview it. Use ↑ and ↓ to browse, Home for the newest step, or End for step 0. Step 0 shows the order just before the oldest move still in history. Select **Changed views only** to review which views will move, including any outside the current results. **Restore this order** applies the full pinned order at once and keeps later steps available for redo. Press Esc to close the preview and keep your filters.
+
+The order preview shows up to 24 views per page. With seven or more pins, search the preview by name, position such as `#25`, or both, as in `Deploy #25`. Positions refer to the full pinned order at the selected step, even with **Changed views only** enabled. Preview searches leave the **Find views** filters and the full restore unchanged.
+
+In the preview search field, press Enter or ↓ to focus the first result on the current page. Press Esc in the field to clear the query and return to your earlier position. In the results, ↑ and ↓ cross page boundaries. Home and End reach the first and last views. Select a name or press Enter to open that view without changing the pinned order. Reopen **Find views** to return to the comparison.
+
+Each step remembers the last view and page you visited, separately for the full order and **Changed views only**. You can continue the comparison after visiting Cards or group instructions in the same dashboard. Closing and reopening the preview starts at the current order.
+
+Closing the finder preserves the move history. Undo and redo restore the full original move even if you change filters. Select **Open this view** if the moved view is outside the current results. A new move after undo clears the redo steps. Changing which views are pinned or reordering them in another window clears the history.
+
+Pins are saved per project on this device. Changing a pin in another window preserves open drafts and the default destination for rooms shared by several views.
+
+Select a view name to open it at its saved angle and zoom, or select a room underneath to jump to it. Press Enter to open a single result or use ↓ and ↑ to navigate several results. Reopening **Find views** after a jump or returning from Cards restores your search and page. Press Esc to clear the filters, then Esc again to close the search.
+
+In **Attention list** or **Saved rooms needing attention**, filter the rooms you want to revisit and choose **Save results to a view**. For example, select **Failed** and **Unreviewed only** to select unreviewed failures across all pages. A room in multiple saved views appears once.
+
+Uncheck any rooms you want to exclude. Turn off **Selected only** to add other rooms. Enter a name for a new view. If you have saved views, choose **Save rooms to a view** and select an existing one under **Save to**. **Add current zone** shows how many rooms are still available to add.
+
+When adding to an existing view, expand **Already included** to see which duplicates will be skipped. **Add rooms** keeps the original room order, filtered rooms, angle and zoom. The button is disabled if all selected rooms are already included. To remove an existing room, open **Edit view** for that view.
+
+If another window changes saved views, saving pauses. Choose **Use latest views** to continue with your draft name and search filters. When adding rooms, the editor skips rooms removed in the other window. Expand the list of skipped rooms to check their names and IDs before continuing.
+
+If the destination was deleted, use **Choose a destination** to pick another view. If the view you were editing changed or was deleted, choose **Copy to a new view** and enter a unique name. In each case, review the rooms and save when ready.
+
+Saved rooms stay in the view as their status changes. New matches do not join automatically. If you started from an attention list, choose **Back to attention list** after saving to return to the original view and search position. Cancel to reopen the list immediately if the original zone and view are still available.
+
+A saved view shows the chosen rooms that match the overview search and filters. The attention list and each zone’s instruction recipients follow the same selection. Filtered rooms appear separately in the editor and stay in the view until you deselect them. **All rooms** clears the saved view selection while keeping your search and filters. **Edit view → Delete view** keeps the rooms and groups intact.
+
+The **!** badge on each saved view counts rooms needing attention. Open **Saved rooms needing attention** to see all such rooms that match the overview filters. A room in multiple views counts once in this list. Waiting for input includes only rooms confirmed on the current floor. Finish arranging rooms before opening the list.
+
+Choose a view and reason, or search by mission, group, repository or ID. Press Enter in the search field to jump to a single match. The arrow shows which view will open. For a room in multiple views, the current view takes priority unless you choose another. Press Esc to clear the search and again to close the list.
+
+Choose a room from either attention list to see its position and the total beside the filters. Use ‹ and › or the `[` and `]` keys to move between matching rooms. Moving past the last room takes you to the first. If the room you were reviewing drops out, the counter shows how many remain. Room review buttons and navigation shortcuts are unavailable while arranging rooms.
+
+Choose **Back to attention list** to restore the original view, zone, zoom, angle and list filters on the page with the last room you visited. The current overview filters still apply. Resolved rooms drop out. The most recent return position stays available across visits to cards or AI Office. If the previous view or zone is unavailable, adjust the overview filters or choose × to end the review.
+
+In **Arrange rooms**, select rooms across zones. Each zone shows its selected count beside a checkmark. The selection button in a zone header affects only the rooms shown there. Choose a name in the numbered list to find its room.
+
+Click the first room, then Shift+click the last room in the same zone. Selecting the first room adds the range. Deselecting it removes the range. Use Shift+arrow keys to extend or shrink the range, or Shift+Home and Shift+End to reach the first or last visible room in the zone. Previous selections keep their order, including rooms in other zones. New rooms follow display order.
+
+**Show more** lets you extend the range from the same starting room. Switching zones or views, reordering the floor, or editing the numbered list resets the starting point.
+
+Drag a room name to the desired position in the numbered list. The ↑ and ↓ buttons move it one place, while ⇤ and ⇥ move it to the start or end. With a name focused, browse with ↑, ↓, Home and End, or hold Alt with those keys to move the room. Use × or Delete to deselect it. The order takes effect when you create a group or place the rooms.
+
+With three or more rooms, choose **#** beside a room in the full list or focus its name and press F2. Enter the final position as `4` or `#4`. For example, moving the first room to position four places it just after the room currently in fourth place. Review the placement hint and choose **Move** or press Enter. Esc cancels the entry.
+
+If you know the room to place it next to, open the **Position number** menu and choose **Before a room** or **After a room**. Search the other selected rooms by name, ID, repository, zone or selection number. For example, `Review #4` looks for “Review” in the fourth room of the full selection. Press Enter to select a single match. Check the proposed position and choose **Move**. Esc in the search box clears the query first.
+
+If rooms from the same zone are scattered through the numbered list, clear the search and zone filter and choose **Group by zone**. Zones follow their first appearance in the list. Rooms keep their order within each zone. For example, A1, B1, A2, B2 becomes A1, A2, B1, B2. The selection keeps the same rooms and any open placement preview reflects the new order.
+
+**Zone order** appears in the full list when rooms are grouped by zone and at least one of the zones has multiple rooms. Check the room numbers, then use ↑ or ↓ to move a zone one place or ⇤ or ⇥ to move it to the start or end. Moving B to the start gives B1, B2, A1, A2. Choose **Undo reorder** once to return the whole zone to its previous position.
+
+With at least three zones, choose **#** next to **Zone order** or press F2 in the zone selector. Enter `3` and choose **Move** to put the zone third. With **Before a zone** or **After a zone**, search by zone name or position. Here `#3` means the third zone. Rooms keep their order within each zone.
+
+When your selection spans several zones, use **Filter selection by zone** to choose a group (◆) or repository (▱). This separates grouped rooms from ungrouped rooms in the same repository. The floor view stays unchanged. Use **Keep only this zone** or **Remove this zone’s rooms** to change the placement targets.
+
+If your selection includes rooms both inside and outside the current zone, choose **View rooms in other zones**. For example, choosing it in Ship shows only rooms **Outside ◆ Ship** in the numbered list. Visiting a room from this list keeps Ship as the reference zone. Press the same button again or choose **All zones** to clear the zone filter. To remove all rooms outside Ship from the placement, clear the search first and choose **Remove rooms shown**. Use **Undo selection** to restore the previous selection and filter.
+
+With at least seven rooms or multiple zones selected, search by room name, ID, repository or zone. While searching, the zone menu shows matches out of selected rooms. For example, `1 / 3` means one of three selected rooms matches. If all matches are outside your zone filter, choose **View matches across all zones** to clear the zone filter and keep the query. Even with a zone filter, `#7` finds the seventh room in the full selection. Press Enter or ↓ to focus the first match. Choose a result to browse only matching rooms on the floor. Switching to cards and back preserves the zone filter, query and the last room you visited.
+
+Results keep their original numbers. Choose **Show in full order** or press Esc on a result to return to that room in the full list and reorder it. Press Esc in the search field to clear the query. When the field is empty, Esc clears the zone filter. **Placement still applies to all selected rooms when you filter the list by zone or search.**
+
+When some rooms match, use **Keep only matches** or **Remove matches** to change the selection. For example, if two of eight rooms match, keeping selects those two and removing selects the other six. The remaining rooms keep their relative order. Their numbers and the preview update immediately. The groups stay unchanged until you apply the placement.
+
+After keeping or removing matches, you can continue searching with fewer than seven rooms. The last ten changes include both selection and order changes. Use **Undo selection** and **Redo selection** for steps that kept or removed matches. Use **Undo reorder** and **Redo reorder** for grouping by zone and manual order changes. The number after each arrow shows how many rooms will be selected. Undo restores the zone filter, query and original numbering for that step. Redo shows all remaining rooms. Switching to cards and back preserves the history.
+
+Open **Selection history** to see the zone filter, query and room count for each step. Use ↑ and ↓ to compare steps, Home for the latest and End for step 0, just before the earliest retained change. Browsing keeps the current selection intact. Choose **Changes only** to see rooms that would be selected, deselected or reordered. For example, `#4 → #2` means the fourth room would become the second. Search by `#number` to find a room by its position after applying the step. Switch between **Use current numbers** and **Use compared selection numbers** to see which room occupies that position in each order. The query and zone filter stay in place. Removing a room can renumber the rooms after it without changing their relative order. Those rooms are excluded from the reorder count.
+
+When the history spans multiple zones, **Rooms by zone** compares the current selection with the preview. For example, `0 → 2` means the step would select two rooms in a zone where none are currently selected. Even when the count stays the same, as in `2 → 2`, the menu shows how many rooms would change order next to the zone name. Choosing a zone narrows the comparison list and leaves the floor view unchanged.
+
+The list remembers the last room and page for each combination of step, zone and **Changes only** setting. When you try a new combination, the list follows the last room if it is still visible. Clearing the search returns you to your earlier position. Switching to cards and back preserves the step, zone, query and list position.
+
+**Use this selection** applies the entire step across **all zones**, even when you filter the preview. Saved groups stay unchanged.
+
+On buttons in the numbered list and its search tools, use ⌘Z and ⇧⌘Z to undo or redo selection changes. On Windows and Linux, use Ctrl+Z and Ctrl+Shift+Z. In the search field these shortcuts edit text. Reaching either end of the selection history leaves saved groups intact.
+
+Narrowing or reordering the selection after undo replaces the later steps. Manually selecting or deselecting rooms clears the selection history. If a previously excluded room leaves the monitor list, only steps that would bring it back are removed. After placement, use **Undo move** to reverse the group change.
+
+Create a group to move the selected rooms together. Choosing an existing group name immediately places all selected rooms at the end in numbered order, including rooms already in that group. With seven or more groups, use **Find a destination group** to narrow the list. With rooms selected, press Enter or ↓ in the search field to focus the first result’s **Preview** button.
+
+Choose **Preview** beside a group to compare placing rooms at the start or end. Choose **Append incoming rooms only** to keep the relative order of existing members. The preview includes changes to rooms left in other groups and counts affected rooms outside the current list. Choose **Apply placement** to save or press Esc to close the preview.
+
+Switch between three lists in the preview.
+
+- **Changes** compares current and proposed positions. Moving a pinned room can change floor numbers in both the source and destination groups even when saved positions stay the same. These rooms show both numbers and a **Floor number only** badge.
+- **Saved order** shows the proposed destination order, including rooms that stay in place. Rooms hidden by overview filters or the saved view leave gaps in the numbering. Their names and IDs stay hidden.
+- **Floor order after placement** shows rooms that will match the current filters and saved view, with pinned rooms first. Rooms moved together can appear in separate ranges.
+
+When the placement or restore preview lists more than one route, use **All routes** to filter by the exact source and destination. For example, `Source → Ship` shows rooms moving from Source to Ship. `Within Ship` shows rooms staying in Ship. Ungrouped endpoints are listed together as **Original repository**. You can combine a route with a search. Each route remembers the last room and page you visited. **Filtering leaves the full move or restore intact.**
+
+The selected route carries across all three placement lists. Each list button shows how many rooms on the route belong to that list before search, position filters and **Moving rooms only**. Rooms that stay in the source group but change position appear only in **Changes**. Rooms leaving the overview search still appear in **Saved order** and are excluded from **Floor order after placement**. The count beside **Apply placement** shows the full number of target rooms.
+
+If a list search, number comparison, **Moving rooms only**, or a restore filter hides any rooms on the selected route, choose **Show all on this route**. This temporarily shows every room on the route in the current list. Dashboard filters and the saved view still apply. Choose **Return to previous filters** or press `Esc` in the list to return to the original results and the last room you visited. Changing a search or filter, switching lists, or selecting another restore step also ends the temporary view.
+
+In **Changes**, search for `Ship #2` to find a listed room that will occupy floor position 2 in Ship. Choose **Use current numbers** to find the listed room occupying that spot now. Choose **Use projected numbers** to switch back. Each option remembers the last room you visited. Clearing the search resets the default to projected numbers.
+
+In all three lists, **Selected #2** identifies the second room in your numbered selection. Enter `#2` and turn on **Selection numbers** to find that room even if its saved or floor number differs. Reordering zones updates the selection numbers. Turn the option off to return to the previous numbering or clear the search to restore the default for that list.
+
+With two or more rooms selected, choose **Edit order** beside a selected room in the preview. The numbered list suspends its search and zone filter and focuses that room. After reordering, choose **Return to preview** or press Esc in the numbered list to restore the filters and return to the same room. If its new number no longer matches the preview search, choose **Restore search** to reapply the original query. Entering a new search or selecting another zone in the numbered list keeps the new filters.
+
+With three or more rooms selected, choose **Reference** beside a room in the preview. Choose **Before / after** beside another room to open the editor with that reference selected. For example, given A, B, C, choose C as the reference and edit A. The editor suggests **After a room**. Choose **Move** to change the selection to B, C, A. Choose **Apply placement** to save it to the group.
+
+The reference name and selection number stay visible across searches and pages. Once the placement is defined, the bar also shows the proposed saved and floor positions. Choose **Find reference room** to visit the current room. Press Esc to return with the preview search and page intact.
+
+Open **Compare neighbours** to see the rooms immediately before and after the reference in selection, saved and projected floor order, independent of preview filters. **Unlisted** preserves a saved slot for a room outside the current dashboard. The floor places pinned rooms first and omits rooms that will leave the search after placement. Select a room in the table to visit it. PageUp and PageDown move between visible rooms in that row. Press Esc to return to the table and Esc again to collapse it.
+
+Use the pencil button beside a movable neighbour or focus its name and press `F2` to open **Before / after** with the reference already selected. **Return to preview** restores both lists’ filters and takes you back to the edited room in the table. If the room is no longer adjacent in any row, focus returns to **Compare neighbours**.
+
+Choose **View changes** beside **Undo reorder** or **Redo reorder** to see the rooms that would change position. The button shows the room count. For example, `#3 → #2` means the third room in the current selection would become the second. Searching this list or visiting a room leaves the placement preview filters intact. Press Esc in the search field to clear it and Esc again to close the list.
+
+The undo and redo lists each remember their search, numbering choice, page and last visited room. Returning from Cards to Spaces reopens the list you were viewing. When a list is collapsed, its search appears below **View changes**. Press `↓` on that button to go to the last visited room. If it is unavailable, focus moves to the first result or to the search field if there are no matches. Changing the reference room or the selection history resets both lists.
+
+**Undo reorder** and **Redo reorder** in the table change only the pending selection order. They stop at changes to the set of selected rooms and leave saved groups intact. The reference bar and table also support `Ctrl+Z` and `Ctrl+Shift+Z`. Use Command in place of Ctrl on macOS.
+
+Choose **Clear reference** to remove it. In **Append incoming rooms only** mode, this shortcut is available between incoming rooms when at least two are moving. If the reference leaves the moving set, the preview clears it and closes any unfinished entry opened from that reference.
+
+The preview tells you when pinning changes the relative order of selected rooms. For example, a pinned room placed after the reference room may appear before it on the floor. The preview counts rooms that appear on the opposite side of the reference room. With **Append incoming rooms only**, rooms already in the group are marked **skipped**.
+
+Each list remembers its own search and last visited room. For example, a pinned room in saved position seven might appear first on the floor. Find it with `#7` in **Saved order** or `#1` in **Floor order after placement**. Both lists support search at any size.
+
+Open **All positions** in either list to find rooms whose saved and projected floor numbers match or differ. For example, **↑6** means the floor number is six lower than the saved number, as in saved position seven and floor position one. Pins and hidden rooms can both affect the numbers. In **Saved order**, choose **No floor number** to see rooms that will leave the overview search results after placement.
+
+Route counts reflect the position filter, and position counts reflect the selected route. Both reflect the list search and **Moving rooms only** setting. Each list remembers its own position filter. In the search field, each press of Esc clears one active condition, starting with the query, then the position filter, then the route. These filters leave placement targets and order unchanged.
+
+In **Changes**, choose **Saved 7 →** or **Floor position 1 →** next to a room to open its page in the corresponding list and focus the room. Both order lists also link to each other and to **Changes →**. Only lists containing the room have a button. From the room name, press Tab to reach the desired button and Enter to follow it.
+
+If a search, a position filter, or **Moving rooms only** hides the room in the destination list, the preview temporarily pauses those filters there. Following a link from **Show all on this route** keeps the selected route and placement targets intact. Choose **Restore search** or **Restore filters**, or press Esc on a room or in the search field to recover the filters and your position in the results. Switching lists also restores the filters. Entering a new query or choosing a new position filter replaces the paused filters.
+
+Searching the preview or showing only moving rooms preserves both sets of numbers. On a multi-page list, choose **Go to first moving room** to jump to the first moving room in the results. A room matching only its original group name is marked **Outside search after placement** in **Saved order** and omitted from **Floor order after placement**. Clear the overview search to see those rooms again.
+
+To insert rooms within a group, choose **Preview before/after** on a destination room card. This sets the reference room even if its group is outside the destination search results. Switch between **Before a room** and **After a room** to compare the reference room’s current and projected floor numbers. The saved order stays unchanged until you choose **Apply placement**. Press Esc to close the preview and return to the card button.
+
+You can also choose a reference room in the group preview. The list respects overview filters and the active saved view, and excludes rooms being moved. In the reference search, `#7` means the **current** floor number shown on the card. Combine it with a room name, ID or repository path. Press Enter to choose a single match. Esc in the search field clears the query first.
+
+Choose **Moving rooms only** to check the proposed sequence. In **Append incoming rooms only** mode this excludes existing members. If you chose a reference room, use **Reference and moving rooms only** to see where the sequence starts or ends. Saved positions and impact counts still include hidden rooms. If the reference room drops out of the results or joins the selection, choose a reference room again before applying.
+
+Dragging a selected room onto another room in a group or choosing **Place before this room** saves the new order immediately. Pinned rooms come first. Choose **Return to repository** to remove a room from its group. Moving a room leaves the working directory and active runs unchanged.
+
+While the overview stays open, visiting Cards or the saved view editor keeps the selection order, draft group name and destination search. An open preview also remembers the placement mode, reference room and its search, active list, moving room filter, and each list’s search and page. The preview recalculates positions from the current list when you return. Closing the overview discards the draft.
+
+If an overview filter hides the reference room, choose it again even if you clear the filter. If a room being moved drops out or the groups change in another view, the selection clears and the preview closes.
+
+Select a room name in the numbered list, selection history, placement preview or move history to locate it on the floor. When the list contains multiple rooms, the card shows the current position and total. With the card focused, press Page Up or Page Down or use the arrows beside the count to follow list order across pages and zones. If you filtered the list, you’ll visit only matching rooms.
+
+When the list spans multiple zones, use the menu below the position on the room card to jump to a zone. Zones appear in order of first occurrence, with counts across all filtered pages. Even in a placement preview, rooms are grouped by their current zone. With the card focused, press `Shift + Page Up` or `Shift + Page Down` to move to the previous or next zone. The first visit takes you to the zone’s first matching room. Returning during the same visit brings you back to the last room you viewed there.
+
+When a list mixes rooms from several zones, turn on **Zone only**. The arrows and `Page Up` and `Page Down` follow rooms in the current zone in list order. The counter shows your position within that zone. You can switch zones while this option is on. Turn it off to continue through the full results from the same room. Search results and placement targets stay unchanged.
+
+Press Esc or choose **Back** to restore the original zone and focus the list entry for the last room you visited. **Zone only** turns off when you leave the visit. The selection order, query and comparison step stay in place. Using the keyboard arrow keys to move to another room or filtering out the current room ends list navigation.
+
+Back in the list, when there is no paused search to restore, Esc closes selection history, the placement preview or move history. Closing a preview returns focus to the room or group button that opened it. Press Esc again to clear the selection. With no rooms selected, Esc exits arrangement mode.
+
+**Move history** keeps the last 10 changes while the overview stays open. Browse with ↑ and ↓, jump to the latest step with Home, or press End for step 0, the layout just before the oldest retained move. Browsing leaves the layout unchanged. Select a room name to find its current location. At the current step, recently moved rooms in a group show their floor number and saved position. Automatically sorted groups show the sorting mode in place of a saved position.
+
+Visiting Cards, the saved view editor or group instructions keeps your comparison step, search, route and restore filter. Each step remembers the last page and room you visited for that search and filter. If overview filters move the room to another page, that page opens when you return. If the room is hidden, only the remaining results appear. Closing and reopening history starts at the current layout. A group layout change in another window closes the old history.
+
+Preview and move history lists show up to 24 rooms per page. Move history and **Changes** support search even with a single visible room. Search across pages by name, ID, repository path and current or proposed group name. When you include a `#number`, the group name is matched against the same layout as the number. Rooms hidden by overview filters stay out of search results. Clear the search to return to the previous page and room. **Searching the list leaves the full move or restore intact.**
+
+In the search field, press Enter or ↓ to focus the first result on the current page, or Esc to clear the search. In the results, ↑ and ↓ cross page boundaries. Home and End jump to the first and last result. Press Enter on a room to locate it on the floor.
+
+Select another step to preview groups that will be created or removed, changes to group membership and order, and how many affected rooms are outside the current list. Saved positions include filtered rooms. Floor numbers reflect the overview filters and saved view, with pinned rooms first in each group. The preview accounts for rooms that will reappear in search results. If the numbers change while you press Restore, review the preview and press the button again.
+
+In move history, `#2` finds rooms currently in floor position 2 at the current step. At another step it finds rooms that would occupy position 2 after restoring. Choose **Use current numbers** or **Use restored numbers** to compare results while keeping the query and restore filter. Combine it with a group name, such as `Ship #2`. Numbering starts at 1 in each group. Rooms returning to their repository or leaving the overview search have no restored floor number. Selecting a room name takes you to its current location.
+
+In the restore preview, **Moved directly** counts rooms you moved between the two steps whose locations differ. **Affected indirectly** counts other rooms whose saved locations change as a result. Saved location totals include hidden rooms.
+
+Choose **Floor number only** to see rooms that keep their group and saved position but move on the floor. These rooms have a separate count and are searchable by restored floor number. **Unchanged** shows rooms moved at the selected step whose saved locations and floor numbers still match. When results span several pages, you can jump to the first directly moved room.
+
+Route counts reflect the search and restore filter. Restore filter counts reflect the search and selected route. If another step has no rooms on that route, the list stays empty until you choose another route or **All routes**. In the search field, each press of Esc clears one active condition in order, starting with the query, then the route, then the restore filter.
+
+When you search the overview by group name, the restore preview counts rooms that will leave or return to the results. **Outside search after restore** marks visible rooms that will drop out. Rooms already hidden by search are counted without showing their names.
+
+**Restore this layout** applies the whole layout at once, including rooms outside the filtered list. Focus follows the last room you focused in the list if its location changes and it stays visible. Otherwise, directly moved rooms take priority. Your draft group name stays in place and later steps remain available for redo. If a selected room will leave the search results, the preview warns that restoring will clear the entire placement selection. Press Esc to close the history without restoring.
+
+If overview search hides rooms you just moved or restored, choose **Clear search and find recently moved rooms**. This clears the overview search and focuses the first room it reveals. Status filters, pinned-only mode and the active saved view stay in effect. Rooms excluded by those filters stay hidden.
+
+Use **Undo move** and **Redo move** to go back or forward one step. While arranging, use ⌘Z and ⇧⌘Z on a room on the floor or a move history button. On Windows and Linux, use Ctrl+Z and Ctrl+Shift+Z. In text fields, these shortcuts edit text. Saving a new move after undo clears the redo steps. A group change in another window clears the history to preserve the newer layout.
+
+Use **Group instructions** to choose recipients in a zone. **Show more teams** extends the recipient list to the other teams in that zone that match the current overview filters. Newly listed teams stay unchecked. Select search results together or choose **Review recipients** to see just the selected teams and remove any you want to exclude. If the search hides any selected teams, review the recipients or clear the search before sending. Reopening the panel in the same overview restores the zone’s draft text. Choose the recipients again. Each selected Lead receives the same request and may revise the plan. Teams with drafts or pending receipts in the Lead conversation are skipped. Check the result for each team.
+
+Choose **Stop queued sends** or switch views to stop sends that have yet to start. Check the result separately for any team already being processed. In the same overview, expand **Last group instruction** in 3D rooms to see the latest results by team. When only some teams have confirmed saves, filter the report to see skipped, unsent and uncertain results together. Use **Find room** for teams in the current zone and filters. The report keeps no copy of the instruction text.
 
 In **Mission overview**, cards and **3D rooms** show running tasks separately from tasks awaiting input. Several approval requests for one task count as one waiting task. If another agent is still working, you’ll see the title of a running task.
 
@@ -214,7 +532,7 @@ Log previews use the last eight nonempty lines available for the current run. If
 
 **AI Office** opens at your chat recipient’s seat with the task draft. If no chat is open, it follows your pinned log. Select a working agent and choose **Chat** below the map to write to it. **Go to chat** returns to the open conversation.
 
-When a pinned run ends, its saved log stays at the same seat. You can also open earlier runs from **Attempt history** at the seat or **CLI processes → Execution record** on the team board. These logs are read-only. Choose **View current task** to check the assigned model and send instructions.
+When a pinned run ends, its saved log stays at the same seat. You can also open earlier runs from **Attempt history** at the seat or **Task list → CLI processes → Execution record** on the team board. These logs are read-only. Choose **View current task** to check the assigned model and send instructions.
 
 When you enter a room from the fleet view, you can continue reading the same note in either view. Choose **Reply** in the office and return to the fleet view to continue chatting with the sender. **Back to received note** takes you to the original note and draft. Closing the chat in the office also closes it in the fleet view. Your pinned log stays in place. If the note is no longer available, choose **Jump to latest** to open the newest note for that run.
 
@@ -226,15 +544,27 @@ Turn on **Live output** to preview a seat’s question or approval summary at th
 
 When a run ends with a question, check the model and Effort. If the assignment changes, the request shows the original CLI and the model that will receive your reply. If you see **Model connection disabled**, open the question to re-enable the connection or choose another model.
 
+Check the task number and title in the **Decision needed** banner before answering a question or reviewing an approval. Changing the model alone keeps the question open. Starting a new attempt removes the previous question from the list. **Previous request closed** means the reply panel closed. Choose **Open** to review the new request.
+
+After you reply to an agent, the banner briefly shows the task number and saved decision. If another question opens, the previous reply keeps its own status line. **Queued for the next run** means the next attempt is due to receive your reply. **Delivered** confirms receipt.
+
+When several requests are pending, choose **More decision requests** to switch tasks. Blocking requests come first, then the oldest within each priority. Each question keeps its own draft. Choose **Resume reply** to continue writing, or press Esc in the list to collapse it and keep the current question open.
+
 The seat shows when an answer, approval or denial has been saved. **Awaiting delivery** changes to **Delivered** once receipt is confirmed. Choose **Next request** to review a blocking request first. Requests with the same priority appear in arrival order.
 
 Search for **Reply draft** in AI Office or choose **Resume reply** on the board to return to an unfinished answer. Collapsed request lists show the number of drafts. Lists and search results keep the reply text private. Drafts stay in memory until you reload or close the window.
 
 In **Team monitor**, select **Needs a response** even when Team chat is collapsed. Blocking requests open first, with the oldest request first at each priority. A question shared by several agents counts once. Opening a request never sends a reply or grants approval.
 
-A saved reply can still be rejected or have unconfirmed delivery. Open **Mission overview → Mission details → Check reply delivery**, select the entry, then choose the attempt number. This opens the log of the run that requested approval or the later run designated to receive the answer. If that link cannot be verified, the log stays unavailable. Replies are never resent automatically. Check the log before sending again.
+In **Team tasks**, expand **Replies awaiting delivery** below the search field. Queued replies appear oldest first. While an answer waits for the next run, you can see the assigned model, Effort and reason for waiting when available. Choose **Open task** to check progress. Once a run is assigned to receive the answer, choose its attempt number to open the log. Confirmed deliveries leave the list.
 
-Press **Esc** in the log to return to the reply, then again to return to mission details. Focus returns to the selected entry if the issue is still open. **Check reply delivery** is also available in **Team monitor** and **AI Office**.
+Choose **View decision blocking new runs** even when filters hide the waiting tasks. For **Waiting for edits**, choose **Edit owner** beside the overlapping path to see which task is editing it. On narrow screens, returning to the list keeps your filters and focuses the same owner. If the edit has finished, focus returns to **Open task** for that reply.
+
+In **Replies awaiting delivery**, choose **Give instructions** beside the editor to open the composer. When the editor needs a response, the same spot shows **Answer decision** or **Review approval request**. Choose **Resume reply** to continue a draft. If the assignment has changed, review it before sending. Opening a request or composer never sends a message or grants approval.
+
+Failed and unconfirmed deliveries appear first in the same list under **Check reply delivery**. They stay available after the banner clears, even when filters hide the task. Choose the attempt number to open the log of the run that requested approval or the later run designated to receive the answer. On narrow screens, choose **Team tasks** again to return to the list. If the link cannot be verified, the log stays unavailable. Replies are never resent automatically. Check the log before sending again.
+
+You can also open the log from **Mission overview → Mission details → Check reply delivery**. Here, press **Esc** in the log to return to the reply, then again to return to mission details. Focus returns to the selected entry if the issue is still open. **Check reply delivery** is also available in **Team monitor** and **AI Office**.
 
 Review decisions that affect the whole team in **Team monitor**. You can also choose **Team monitor** from a seat’s request to open it there. Choose **Return to seat in AI Office** to go back.
 
@@ -264,7 +594,35 @@ If the sender is still on the same run, choose **Reply** to open that agent’s 
 
 For example, while writing to the API agent, you can preview a note the UI agent received and reply to the reviewer who sent it. Choose **Resume draft · API** to continue writing your original message. If there’s no draft, the button reads **Back to previous chat**. Choose **Back to received note · UI** to revisit the note first. You can still return to your API draft from there while the original run is active.
 
-In **Team monitor → Team chat**, select a working robot to message its task or contact Lead about the whole mission. Bubbles show run logs. Delivery confirms receipt. Check the result to see what changed.
+In **Team monitor**, select a robot to see its run log. Choose **Chat** or its speech bubble to write instructions. A question or approval opens the corresponding decision. Use the separate instruction button below it to send a message. Choose **Collapse chat** or press Esc while typing to keep your draft and return to the card. Delivery confirms receipt. Check the result to see what changed.
+
+In **Team overview**, expand **Waiting for overlapping edits**. Select a title to open the waiting task or **View current owner** to open a task editing those files. You can message either task. Choose **← Team overview** on the card or **Collapse chat** to return to the same row. If the wait has ended, you return to the task that was waiting.
+
+A waiting task counts once, even when several tasks or files are involved. Each owner shows one overlapping path. Choose **2 more paths**, for example, to see the other files and folders. Press Esc in the list to collapse just the paths. Owners and their paths disappear when their runs finish.
+
+Search for a filename such as `form.ts` in Team tasks, the Team monitor task list or AI Office. Results include tasks assigned to the parent folder that are waiting for edits to that file. Add a task number to narrow the search, as in `form.ts #3`. In AI Office you can expand overlapping paths from either end of the connection before switching seats.
+
+When a task is waiting for both an edit and an approval, review the owner's request beside the path. **View decision blocking new runs** shows the oldest blocking request without a visible shortcut, including its type and the task number when it applies to one task. You can still open the request here if search hides the owner. If the button remains after the files are released, resolve the decision before new runs can start.
+
+Use **Task flow** to move between the owners and the tasks waiting for them. Above the composer, select **View current owner** to inspect that task. Choose **← Team chat** to return to your original recipient and draft.
+
+In the progress view or on a task card, choose **Give instructions** beside the overlap to write to the owner. **Collapse chat** returns you to the original row. A pending approval or question from the current run takes priority. While the run is stopping you can still inspect the task, but you cannot send it instructions.
+
+While you chat with the owner, look above the composer for the waiting task and overlapping path. If a decision is still needed after the files are released, choose **View decision blocking new runs**. Once the task starts, you can open its question or approval request beside its name. Your recipient and draft stay in place.
+
+After **Collapse chat**, reopen the same conversation or draft to return to the original task. Choose **Go to chat** or **Resume draft** to switch to that task. If it has finished, you can read the remaining draft or open the task card. Selecting a different task from the recipient list clears the return link.
+
+When several edits overlap, select the **overlapping task count** above the composer to see the other owners and paths. Select a task title to inspect its card or **Give instructions** to switch recipients. Each task keeps its own draft. If you see **Needs a response**, open the question or approval request in the list. Press **Esc** inside the list to collapse it. When only one other owner remains, their task appears automatically.
+
+If an owner has several questions or approvals, blocking requests come first, oldest first within each priority. Expand **More decision requests** to open another request or resume a draft reply. Use ↑ and ↓ to move between requests. Press **Esc** to collapse just the request list. Opening a request keeps your chat recipient unchanged.
+
+If you opened **Give instructions** from the waiting task’s composer, choose **Back to task #…** or press **Esc** to return to its draft. You can leave the team monitor and come back to both drafts. If the run has changed, confirm the recipient before sending.
+
+For a planned or ready task, choose **Change model** above the chat composer, compare the model and effort and select **Assign model**. You can keep writing while comparing. **Return to model comparison** takes you back to your selection. Before confirming, press **Esc** in the composer to close the comparison and keep chatting. If the task starts or you switch recipients, your draft stays in place.
+
+You can send or resend instructions from this chat after closing the comparison or completing the assignment. If a model change interrupts a send, review your draft and send it again. You can still check receipts for earlier sends during assignment.
+
+If the CLI path, sign-in method, credential reference or endpoint changes after you start a draft for a queued task, review the recipient even when the model and effort look the same. Use **Open settings** to inspect the connection, select the next recipient and send when ready. Drafts saved by older versions may require a one-time recipient check.
 
 Each card shows the model and any recorded Effort. **Live input available** means the current run can receive instructions. **Next run only** means the instruction waits until the next run. Sending it does not start a run. If **Run status unconfirmed** persists, choose **Resync** above the composer. Your draft stays in place.
 
@@ -272,9 +630,9 @@ Select the draft count and recipient at the top of Team chat to open that draft.
 
 When you enter Team monitor from the fleet or AI Office, you can resume the note you were reading. If live output is off, enable **Show received notes in this chat**. While replying, the inbox heading shows who received the original note and the composer shows who will receive your reply. Browsing other notes keeps the reply addressed to the same agent. **Back to received note** restores the original note and that recipient’s draft. Choose **Show all messages** to see the team history.
 
-**Team chat** shows four agents by default. Agents with pending questions or approvals, new notes, delivery issues, drafts or an active conversation stay visible even when there are more than four. **Needs a response** counts each request once. Choose **Show more agents** to expand the list or **Resume draft** to keep writing to an agent.
+**Live output** controls log, question and note previews across the fleet, Team monitor and AI Office. Four chat previews appear by default. Cards with pending requests, new notes, delivery issues, drafts or an active conversation also keep their previews. Select **Show more chat previews** to see the rest. You can still choose **Chat** on a card with a collapsed preview.
 
-Team chat puts robots with blocking requests first, then sorts requests of equal priority from oldest to newest. Expand **More decision requests** under a robot to open another request without switching chat recipients. If the model changed after an agent asked a question, **Requested via** identifies the original CLI and **After reply** shows the next model.
+The request shortcut in Team chat prioritizes blocking requests, then the oldest request at each priority. Expand **More decision requests** under a robot to open another request without switching chat recipients. If the model changed after an agent asked a question, **Requested via** identifies the original CLI and **After reply** shows the next model.
 
 Check the role, model and Effort under **After your reply**. If a settings change interrupts sending, your draft stays available. Review the new settings, edit the reply or choose **Keep existing text**, then select **Send answer**.
 
@@ -306,6 +664,8 @@ When you return to a chat in the fleet, team view or AI Office, choose **Chat wi
 
 If the agent changes while you write or you start a draft in a chat whose run has ended, your draft stays in place. You must select a recipient before sending, even after switching views or reopening the app. Older drafts without a saved recipient also need a one-time check.
 
+New sends and resends pause if the active run is missing, does not match the task and attempt, or is stopping or finished. Choose **Resync** to check the recipient while keeping your draft. For a draft started while the run was unconfirmed, review the model and Effort, select the recipient and send it yourself. You can still check delivery of an earlier request using its original request ID.
+
 When records are available, compare the attempt number, model and Effort for the previous and current runs. If you wrote the draft while the task was waiting, you can also see what changed since then.
 
 - For a running task, choose **Select current agent**.
@@ -324,7 +684,7 @@ Workers can address notes to other tasks in the same mission. Codex can send not
 New batches default to parallel starts. Choose sequential execution before starting if order matters. Saved batches keep their original mode.
 
 1. Enter a goal in **New AI mission**. Before adding tasks, open **Plan parallel work** and choose a limit of two to four concurrent runs. Give each task a separate scope, such as the search API and the search interface.
-2. The last step depends on all the independent tasks. Edit the steps and prerequisites, check the team's role assignments and select **Request plan**. Check the Lead's proposed dependencies before approving the plan. Available resources, connection limits and pending decisions can reduce concurrency.
+2. The last step depends on all the independent tasks. Edit the steps and prerequisites, check the team's role assignments and select **Request plan**. Check the Lead's proposed dependencies before approving the plan. Available resources, connection limits and pending decisions can reduce concurrency. One model connection runs up to two tasks at a time. A task waiting on that limit says so in its details; assigning another model lets it start now.
 3. In **Team monitor**, the **Mission workflow** shows the current stage from planning through implementation, integration, verification, review and acceptance. Select a stage for its task history. **View verification logs** and **View findings** open the corresponding section for the current candidate. Failed checks or serious review findings can send the mission back to planning for repairs.
    - Turn on **Follow current stage** to see the latest stage as the mission advances or returns to planning for repairs. This is on by default from 3D rooms and AI Office. Selecting a stage manually stops automatic changes.
    - **Running in parallel** counts simultaneous tasks across the team, including a plan repair running alongside implementation. Runs starting up or waiting for input can also occupy slots.
@@ -343,7 +703,7 @@ New batches default to parallel starts. Choose sequential execution before start
 5. Open **Mission overview**. When the app detects AI in open terminals, each pane running an agent gets its own robot. Select **Needs input** to find requests or **New output** to see unread activity. Select a robot to jump to its exact pane. For agents that do not report their status, recent output is used to estimate activity.
    - Select **Team missions** to compare progress across missions. Select **Needs attention** to see pending decisions, results awaiting confirmation and failed missions. Select a mission to see **Mission details**, then open **Team monitor** to manage runs. Use **Terminal agents** to return to your open terminals.
    - Open **Filters and tools** for sorting, detailed status filters and page controls. Expand **Other views** to group missions by group, status or repository.
-   - Open **Retry settings** for a failed AI task and pick a saved connection. If you change the model or Effort, select **Prepare and check connection**. The original connection stays unchanged. A separate one is saved only if no connection matches. Changes saved under **Edit shared connection** apply to other tasks using that connection.
+   - In **Retry settings** for a failed AI task, change the model or effort and select **Check connection and review retry**. Choose **Prepare connection only** to stay in settings. Both options preserve the original connection and save a separate one only if no connection matches. Changes saved under **Edit shared connection** apply to other tasks using that connection.
    - If the installation check is interrupted after saving, select **Check now** to check the same connection again. **Return to task without retrying** keeps the assignment and run state unchanged. Expand **Other AI task settings** for team and verification settings.
    - If the original connection is missing, select **Choose another connection**. Pick a saved connection or select **New model connection**.
    - In run details, **Review before retrying** compares the CLI, model and Effort of the last failed attempt with your selection. It shows the current assignment if no run snapshot is available. Choose **Edit model and Effort** to keep editing your selection.
@@ -370,6 +730,8 @@ New missions default to **FULL ACCESS** in both the mission view and fleet dashb
 With **FULL ACCESS**, Codex reviews command rules automatically. The app declines any additional command or file approval prompts that reach it. OpenCode grants one-time approvals only for tools allowed in the session. Turn off **FULL ACCESS** to review requests yourself. Changes apply to future runs and leave open decisions intact.
 
 Select a task in the team dashboard to view its activity. Codex review decisions appear separately from command exit codes, durations and file changes. Commands show the executable and common actions. Older entries without command details are grouped by count.
+
+Below a running log, one line shows the process state, its PID and the time since the last output. Use it to tell a quiet run from a dead one. Agents based on Claude Code add one line for each finished file read, search, edit and command; inputs and results are not recorded. When the process has exited but the run is still open, the line adds **saving the result**. If that lasts over a minute a notice appears; if it does not clear, choose **Stop this task's run** and retry.
 
 Select **Commands** to see command records in the current log window, including file reads, directory listings and searches. Blocked requests appear as declined. Approval alone does not count as a command. Even with **2 lines of context** on, F8 and Shift+F8 move only between command issues. If new output arrives while you are inspecting an issue, press End in the log to see the latest results with the same filter.
 
@@ -421,7 +783,7 @@ Each mission opens in its own tab. The left side is the **Lead conversation** (y
 
 - **Quick controls** — The ☰ badge counts running and paused missions. Pause or resume a mission in the list or its header. Active runs finish when paused. To end the mission and stop its runs, choose **Stop** in the header and confirm.
 - **Header**: title, state and phase, active execution time. **Mission controls ▾** has **Pause new runs**, **Resume**, **Stop mission**, **Limits for this mission…**, and **Change the team…**. While pausing or stopping, it shows how many runs are waiting for stop confirmation and **Open the first run**.
-- **Decision banner**: `Decision needed N: …` with **Open**. The decision panel shows a one-line situation, the material to decide on (proposed tasks, file changes, conflicting files, affected tasks), option buttons with what each one does, and **Details**. After you answer, it moves to the next open decision and briefly shows “Answer saved”. Decisions never force a tab switch.
+- **Decision banner** shows how many requests need a decision. Choose **Open** to review the proposed tasks, file changes, conflicts or affected tasks and see what each option does. After you answer, the next open request appears. The banner briefly shows the saved decision and any available delivery status. You stay on the same tab.
 - **Awaiting acceptance**: when the phase changes to awaiting acceptance, the lower right switches to Result once (the Result tab on narrow windows). After that your choice is kept. The dot next to Result means acceptance is pending.
 - **Tasks list**: each row shows a status glyph and label (Waiting on upstream, Ready, Starting, Running, Needs input, Awaiting review, Blocked, Task done, Failed, Cancelled, Superseded by plan), the model, and attempts. A second line adds the waiting reason, attempt history, and an **Experimental connection** badge. After three minutes without activity a run shows “checking”; that is not a failure. Counters `Running N · Done N · Decisions N`, filters All / Running / Needs input / Waiting / Done, and search by title, role, or model are at the top.
 - **Task details**: role, model, attempt, recorded run time, a one-line status notice (+ **Details**), controls (**Stop this task's run**, **Retry**, **Change model**) with the reason when disabled, and **Send more instructions to this task**. Tabs: Activity (follows new output, stops when you scroll up, **Jump to latest**), and Changes / Verification (items for this task first, from the whole result).

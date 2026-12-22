@@ -4,6 +4,22 @@ import { useI18n } from "../../i18n";
 import { runModelText, llmName } from "./labels";
 import { teamAssignment, type OfficeBinding } from "./officeAssignment";
 import { useMissionStore } from "./store";
+import type { RecipientRunProblem } from "./messageSubmission";
+
+export function RecipientRunNotice({ missionId, problem, id, focusEditor }: {
+  missionId: string; problem: RecipientRunProblem;
+  id: string; focusEditor: () => void;
+}) {
+  const { t } = useI18n();
+  const checking = useMissionStore(s => !!s.sync[missionId]?.loading);
+  return <div className="mission-draft-recipient team-check-run">
+    <span id={id} role="status">{t(checking ? "missions.sync.loading" : problem)}</span>
+    <button type="button" disabled={checking} onClick={() => {
+      focusEditor();
+      void useMissionStore.getState().syncMission(missionId);
+    }}>{t("missions.sync.retry")}</button>
+  </div>;
+}
 
 // Show the same upcoming assignment that will be checked when sending.
 export function InstructionRecipient({ mission, task, assigned, showDefaultEffort, previous, previousProvider }: {

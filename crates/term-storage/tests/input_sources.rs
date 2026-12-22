@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::{open, raw_conn};
 use term_contracts::ids::{SessionId, WorkloadId};
-use term_storage::{InputOrigin, InputSource, Storage};
+use term_storage::{InputOrigin, InputSource, InputSourceTotal, Storage};
 
 const DAY_MS: u64 = 86_400_000;
 const START_MS: u64 = 1_700_000_640_000; // a round minute
@@ -54,6 +54,51 @@ fn minutes_are_saved_with_their_origin_and_read_oldest_first() {
         storage.list_input_sources(0, 1).expect("list"),
         vec![remote.clone()]
     );
+}
+
+#[test]
+fn totals_add_up_per_source_since_a_moment_with_this_computer_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = open_storage(&dir.path().join("meta.db3"));
+    assert!(storage.input_source_totals(0).expect("totals").is_empty());
+    // Two minutes from this computer, one from a paired device, and an older minute
+    // from a device that is no longer paired.
+    for row in [
+        source(START_MS, InputOrigin::Local, 2, 20),
+        source(START_MS + 60_000, InputOrigin::Local, 3, 30),
+        source(START_MS + 30_000, InputOrigin::Remote, 5, 50),
+        source(START_MS - DAY_MS, InputOrigin::Remote, 100, 9_000),
+    ] {
+        storage.record_input_source(row).expect("record");
+    }
+
+    let totals = storage.input_source_totals(START_MS).expect("totals");
+    assert_eq!(
+        totals,
+        vec![
+            InputSourceTotal {
+                origin: InputOrigin::Local,
+                device_id: None,
+                inputs: 5,
+                bytes: 50,
+                first_minute_ms: START_MS,
+                last_minute_ms: START_MS + 60_000,
+            },
+            InputSourceTotal {
+                origin: InputOrigin::Remote,
+                device_id: Some("device-a".into()),
+                inputs: 5,
+                bytes: 50,
+                first_minute_ms: START_MS + 30_000,
+                last_minute_ms: START_MS + 30_000,
+            },
+        ]
+    );
+    // Without a lower bound the older minute counts too.
+    let all = storage.input_source_totals(0).expect("totals");
+    assert_eq!(all.len(), 2);
+    assert_eq!((all[1].inputs, all[1].bytes), (105, 9_050));
+    assert_eq!(all[1].first_minute_ms, START_MS - DAY_MS);
 }
 
 #[test]

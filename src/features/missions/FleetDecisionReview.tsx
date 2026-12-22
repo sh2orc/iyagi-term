@@ -12,9 +12,9 @@ import { deliveryLabelKey, missionTitleIds, roleLabel } from "./labels";
 import { useMissionConnectionStore } from "./missionConnection";
 import { fleetAttention, isFinishedMissionState } from "./missionStatus";
 import { ReplyRecord, savedReplyLabel } from "./ReplyIssues";
-import { isCurrentRequest, isReconciledDecision, isTaskReply, replyRecipientRun, requestOrder, runInputs, selectOpenDecisions } from "./selectors";
+import { agentRequest, isCurrentRequest, isTaskReply, matchesRequestPlan, replyRecipientRun, requestOrder, runInputs, selectOpenDecisions } from "./selectors";
 import { type MissionStoreState, useMissionStore } from "./store";
-import { formatClock } from "./viewUtils";
+import { RequestLink } from "./ChatRequests";
 
 // Keep the full approval UI and its model picker out of the initial dashboard load.
 const DecisionPanel = lazy(async () => {
@@ -66,48 +66,13 @@ export function reviewableRequest(d: Decision, task?: Task, run?: Run) {
   return !!task && d.affected_task_ids.length === 1 && runInputs(task, run, [d]).length === 1;
 }
 
-function matchesPlan(mission: Mission, request: Decision) {
-  return request.plan_revision === mission.plan_revision &&
-    (request.candidate_id === null || request.candidate_id === mission.candidate_id);
-}
-
-function agentRequest(request: Decision): request is Decision & {
-  kind: "product" | "approval";
-  requesting_run_id: string;
-  affected_task_ids: [string];
-} {
-  return (request.kind === "product" || request.kind === "approval") &&
-    !!request.requesting_run_id && request.affected_task_ids.length === 1;
-}
-
 function availableRequest(state: MissionStoreState, mission: Mission, request: Decision) {
-  if (request.state !== "open" || request.mission_id !== mission.id || !matchesPlan(mission, request)) return false;
+  if (request.state !== "open" || request.mission_id !== mission.id || !matchesRequestPlan(mission, request)) return false;
   // A stale run's question must not become a link to a different run on the board.
   if (agentRequest(request)) {
     return reviewableRequest(request, state.tasks[request.affected_task_ids[0]], state.runs[request.requesting_run_id]);
   }
   return isCurrentRequest(request, id => state.tasks[id]);
-}
-
-function RequestLink({ request, draft, navigate, label }: {
-  request: Decision;
-  draft: boolean;
-  navigate: (request: Decision) => void;
-  label?: string;
-}) {
-  const { t } = useI18n();
-  const task = useMissionStore(s => request.affected_task_ids.length === 1 ? s.tasks[request.affected_task_ids[0]] : undefined);
-  const action = !agentRequest(request) ? "missions.fleet.openInBoard" : draft ? "missions.decision.resumeDraft" : null;
-  return <button type="button" className="fleet-review-choice" data-fleet-next-request={label ? request.id : undefined}
-    data-fleet-pick-request={!label ? request.id : undefined} onClick={() => navigate(request)}>
-    {label && <strong>{label}</strong>}
-    {request.blocking && <b>{t("missions.decision.blocking")}</b>}
-    <span>{t(isReconciledDecision(request) ? "missions.recovery.summary" : `missions.banner.kind.${request.kind}`)}</span>
-    <time dateTime={request.created_at}>{formatClock(request.created_at)}</time>
-    {task?.mission_id === request.mission_id &&
-      <bdi>#{task.ordinal + 1} {roleLabel(t, task.role)} · {task.title}</bdi>}
-    <span className="fleet-review-action">{action && t(action)} <span aria-hidden="true">→</span></span>
-  </button>;
 }
 
 function RequestPicker({ requests, drafts, navigate }: {
@@ -156,7 +121,7 @@ export function FleetReplyShortcuts({ missions, selectedId, resume }: {
     for (const [id, team] of visible) {
       for (const key of drafts.get(id)!) {
         const d = s.decisions[key];
-        if (!d || d.mission_id !== id || d.kind !== "product" || !matchesPlan(team, d)) continue;
+        if (!d || d.mission_id !== id || d.kind !== "product" || !matchesRequestPlan(team, d)) continue;
         const task = s.tasks[d.affected_task_ids[0]];
         if (task && reviewableRequest(d, task, d.requesting_run_id ? s.runs[d.requesting_run_id] : undefined)) {
           pending.set(d, task);
@@ -241,7 +206,7 @@ export function FleetDecisionReview({ mission, target, close, next, openBoard, a
     back.current?.scrollIntoView?.({ block: "nearest" });
   }, []);
   const active = current && !current.archived_at && current.state !== "stopping" && !isFinishedMissionState(current.state);
-  const reviewing = active && same && matchesPlan(current, decision) && reviewableRequest(decision, task, run);
+  const reviewing = active && same && matchesRequestPlan(current, decision) && reviewableRequest(decision, task, run);
   useLayoutEffect(() => {
     if (!reviewing && document.activeElement === document.body) back.current?.focus();
   }, [reviewing, delivery]);

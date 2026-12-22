@@ -37,7 +37,7 @@ pub use error::{StorageError, StorageResult};
 pub use ids::{AttemptId, TaskId};
 pub use storage::Storage;
 pub use types::{
-    AgentSessionUpsert, InputOrigin, InputSource, LaunchIntent, LaunchIntentOutcome,
-    ProcessOwnershipRow, QueuedWorkload, ReconciledWorkload, RequestMethod, RequestOutcome,
-    RequestResolution, ScheduledCommandCursor, SessionRecord,
+    AgentSessionUpsert, InputOrigin, InputSource, InputSourceTotal, LaunchIntent,
+    LaunchIntentOutcome, ProcessOwnershipRow, QueuedWorkload, ReconciledWorkload, RequestMethod,
+    RequestOutcome, RequestResolution, ScheduledCommandCursor, SessionRecord,
 };

@@ -14,8 +14,8 @@ import { utf8ByteLength } from "../schedule/scheduleText";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { getMissionClient, getMissionClientVersion } from "./clientAccess";
 import { matchesRecipientRun, teamBindingId, type OfficeBinding } from "./officeAssignment";
-import { matchesReviewedBinding, notifyBindingEdited, subscribeBindingEdits } from "./usePendingBinding";
-import { syncMissionFromHint, useMissionStore } from "./store";
+import { instructionRouteKey, matchesReviewedBinding, notifyBindingEdited, subscribeBindingEdits } from "./usePendingBinding";
+import { syncMissionFromHint, useMissionStore, type MissionStoreState } from "./store";
 import { selectDecisionByAnswerMessage, selectMissionMessages } from "./selectors";
 import { errorText, newRequestId, isDeterministicIntegration } from "./viewUtils";
 import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody, type PendingRecipients } from "./messageJournal";
@@ -23,6 +23,7 @@ import { sha256HexAuto } from "../daemon/sha256";
 import { isTauri } from "../bridge/ipc";
 import { encryptedDraftPersistence } from "../summary/draftPersistence";
 import { missionError } from "./errors";
+import { modelAssignmentPending } from "./usePendingTaskControl";
 
 // 데몬 오류는 다른 작업 화면처럼 사람 문장으로 — 원문 "REVISION_CONFLICT: expected revision…"이 한국어 화면에도 그대로 보였다.
 // 코드 없는 오류(이 앱이 만든 번역 문구·저장소 오류)는 문구를 그대로 둔다.
@@ -143,6 +144,22 @@ export function useHasTaskDraft(missionId: string, taskId: string) {
   return useDraftStore(s => hasEditableDraft(s.entries[key]));
 }
 
+// Replacement drafts belong to individual instructions, even on one task.
+// Only inspect loaded slots. Listing problems must not restore their bodies.
+export function useRecoveryDraftIds(issues: readonly Message[]) {
+  const scopes = useMemo(() => issues.map(message => ({
+    id: message.id, key: messageScope(message.mission_id, message.target_task_id, message.id),
+  })), [issues]);
+  return useDraftStore(useShallow(state => {
+    const ids = new Set<string>();
+    for (const { id, key } of scopes) {
+      const draft = state.entries[key];
+      if (draft?.ready && !draft.savedBodyHash && hasEditableDraft(draft)) ids.add(id);
+    }
+    return ids;
+  }));
+}
+
 // 팀 대화는 이미 열린 초안의 유무만 구독한다. 수신자마다 저장소를 읽거나 전송 확인 건을 초안으로 표시하지 않는다.
 export function useMessageDraftRecipients(missionId: string, tasks: readonly Task[]) {
   const scopes = useMemo(() => {
@@ -250,6 +267,22 @@ export function messageTargetAcceptsInput(mission: Mission, task: Task | null): 
 }
 
 type RecipientRun = Pick<Run, "id" | "task_id" | "mission_id" | "attempt" | "state">;
+export type RecipientRunProblem = "missions.composer.checkRun" | "missions.composer.endedRun";
+
+// A task without an active run can queue input. Once it names a run, wait
+// for the matching snapshot, including when the task update arrives first.
+function recipientRunProblem(task: Task | null | undefined, runs: MissionStoreState["runs"]): RecipientRunProblem | null {
+  if (!task?.active_run_id) return null;
+  const run = runs[task.active_run_id];
+  if (!run || !matchesRecipientRun(task, run) || run.state === "unknown") return "missions.composer.checkRun";
+  if (run.state === "prepared" || run.state === "starting" ||
+      run.state === "running" || run.state === "awaiting_input") return null;
+  return "missions.composer.endedRun";
+}
+
+export function useRecipientRunProblem(task?: Task) {
+  return useMissionStore(s => recipientRunProblem(task, s.runs));
+}
 
 export function liveRecipient(mission: Mission, task: Task, run: RecipientRun) {
   return task.mission_id === mission.id && matchesRecipientRun(task, run) &&
@@ -272,6 +305,7 @@ export function instructionRecipient(task: Task | null | undefined, mission: Mis
   if (!task.active_run_id && assigned && assigned.id === id) {
     return JSON.stringify([...identity, {
       runtime: assigned.runtime, model: assigned.model_id, effort: assigned.effort ?? null, provider: assigned.provider_id,
+      route: instructionRouteKey(assigned),
     }]);
   }
   return JSON.stringify(identity);
@@ -283,6 +317,7 @@ export function useDraftRecipientChange(mission: Mission, task: Task | undefined
   previous: string | undefined, assigned?: OfficeBinding): {
     previousRun?: { id: string; attempt: number };
     previousModel?: { model: string; effort: string | null; provider?: string };
+    routeChanged?: boolean;
   } {
   const current = useMissionStore(s => {
     if (!previous || !task?.active_run_id) return;
@@ -299,14 +334,18 @@ export function useDraftRecipientChange(mission: Mission, task: Task | undefined
       return { previousRun: { id: runId, attempt } };
     }
     const next = task.active_run_id ? current?.binding_snapshot : assigned;
-    const before: { model?: unknown; runtime?: unknown; effort?: unknown; provider?: unknown } | null = identity[4];
+    const before: { model?: unknown; runtime?: unknown; effort?: unknown; provider?: unknown; route?: unknown } | null = identity[4];
     if (!next || runId !== null || typeof before?.model !== "string") return {};
+    const route = !task.active_run_id && identity[3] === next.id && typeof before.route === "string"
+      ? instructionRouteKey(next) : undefined;
+    const routeChanged = !!route && route !== before.route;
     const provider = typeof before.provider === "string" ? before.provider : undefined;
     const model = current?.observed_model?.trim() || current?.requested_model?.trim() || next.model_id;
     if (before.runtime !== next.runtime || before.model !== model || before.effort !== (next.effort ?? null)
       || (provider !== undefined && provider !== next.provider_id)) {
-      return { previousModel: { model: before.model, effort: typeof before.effort === "string" ? before.effort : null, provider } };
+      return { routeChanged, previousModel: { model: before.model, effort: typeof before.effort === "string" ? before.effort : null, provider } };
     }
+    return { routeChanged };
   } catch { /* A draft with unreadable metadata still requires recipient selection. */ }
   return {};
 }
@@ -317,9 +356,11 @@ export function readdressDraft(mission: Mission, task: Task, assigned?: OfficeBi
   const latest = store.tasks[task.id];
   const current = store.missions[mission.id];
   const nextId = !task.active_run_id && teamBindingId(task, mission.role_bindings);
-  if (nextId && (!assigned || assigned.id !== nextId || assigned.enabled === false)) return false;
+  if ((!task.active_run_id && modelAssignmentPending(task.id)) ||
+      (nextId && (!assigned || assigned.id !== nextId || assigned.enabled === false))) return false;
   const recipient = instructionRecipient(task, mission, assigned);
   if (!current || !latest || !messageTargetAcceptsInput(current, latest) ||
+    recipientRunProblem(latest, store.runs) ||
     instructionRecipient(latest, current, assigned) !== recipient) return false;
   const key = messageScope(mission.id, task.id, sourceId);
   const draft = useDraftStore.getState().entries[key];
@@ -359,16 +400,38 @@ export function messageRequestRejected(cause: unknown): boolean {
   ].includes(String(cause.code));
 }
 
+// Use the same receipt and synchronous lock as the team composer. Never replay an
+// older request or overwrite a personal draft on behalf of a group.
+export async function sendRoomInstruction(mission: Mission, text: string, eligible: () => boolean) {
+  const key = messageScope(mission.id, null);
+  if (!eligible() || !text.trim() || messageExcessBytes(text) || isEmptyTaskExtension(text)) return "skipped";
+  const previous = useDraftStore.getState().entries[key];
+  if (previous?.attempt || previous?.text || previous?.operation || previous?.deferredText) return "occupied";
+  await restoreMessageDraft(mission.id, null, null, true);
+  const draft = useDraftStore.getState().entries[key];
+  if (!eligible() || !messageTargetAcceptsInput(mission, null)) return "skipped";
+  if (!draft?.ready || draft.busy || draft.operation || draft.error || draft.attempt || draft.text || draft.deferredText) {
+    return "occupied";
+  }
+  setMessageDraft(mission.id, null, text);
+  await submitMessage(mission, null, undefined, eligible);
+  const result = useDraftStore.getState().entries[key];
+  // A declined submit can leave a previous send’s receipt on the unchanged draft.
+  return result?.savedEventSeq && result.savedEventSeq !== draft.savedEventSeq &&
+    !result.text && !result.error && !result.attempt ? "saved" : "review";
+}
+
 export async function submitMessage(mission: Mission, task: Task | null, source?: Message, eligible?: () => boolean,
   assigned?: OfficeBinding | null): Promise<void> {
   const taskId = source ? source.target_task_id : task?.id ?? null;
   const key = messageScope(mission.id, taskId, source?.id ?? null);
   const draft = useDraftStore.getState().entries[key] ?? EMPTY;
   if (!draft.ready || draft.busy) return;
+  if (task && !task.active_run_id && (!draft.attempt?.params || draft.attempt.unsent) && modelAssignmentPending(task.id)) return;
   // After a journal write fails, a remounted editor may have no catalog yet.
   // Keep the original selection for the fresh binding check below.
   const originalBinding = draft.attempt?.unsent ? draft.attempt.reviewedBinding : undefined;
-  const reviewed = assigned ?? originalBinding;
+  const reviewed = originalBinding ?? assigned;
   const recipient = draft.attempt?.unsent ? draft.attempt.recipient : instructionRecipient(task, mission, reviewed);
   if (task && !draft.attempt?.params && draft.recipient !== undefined && draft.recipient !== recipient) return;
   const latestTarget = () => {
@@ -389,7 +452,10 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
         })
       : (!taskId || (!!latestTask && sameRecipient)) && messageTargetAcceptsInput(latestMission, latestTask ?? null);
     const changed = !source && !!latestTask && !sameRecipient && messageTargetAcceptsInput(latestMission, latestTask);
-    return { mission: latestMission, changed, allowed: allowed && (!eligible || eligible()) };
+    const assigning = !!latestTask && !latestTask.active_run_id && modelAssignmentPending(latestTask.id);
+    const runProblem = recipientRunProblem(latestTask, store.runs);
+    return { mission: latestMission, changed, assigning, runProblem,
+      allowed: !assigning && !runProblem && allowed && (!eligible || eligible()) };
   };
   if (!draft.attempt?.params && (!latestTarget().allowed || !draft.text.trim()
     || (!source && !task && isEmptyTaskExtension(draft.text))
@@ -437,8 +503,8 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       if (!current()) return;
       // A failed journal write can outlive a catalog refresh. The persisted
       // recipient deliberately omits CLI paths and authentication references.
-      if (!fresh?.enabled || edited || !matchesReviewedBinding(reviewed, fresh) ||
-        (attempt.unsent && reviewed !== originalBinding && !matchesReviewedBinding(originalBinding, fresh)) ||
+      if (!fresh?.enabled || edited || !matchesReviewedBinding(reviewed ?? undefined, fresh) ||
+        (attempt.unsent && (!originalBinding || (assigned && assigned !== originalBinding && !matchesReviewedBinding(assigned, fresh)))) ||
         instructionRecipient(task, mission, fresh) !== recipient) {
         attempt = { ...attempt, params: undefined, unsent: false };
         if (!edited) notifyBindingEdited(client, pendingId);
@@ -451,6 +517,8 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       if (!latest.allowed || version !== getMissionClientVersion()) {
         attempt = { ...attempt, params: undefined, unsent: false };
         if (version !== getMissionClientVersion()) throw new Error(t("missions.sync.noClient"));
+        if (latest.assigning) throw new Error(t("missions.composer.assignmentInterrupted"));
+        if (latest.runProblem) throw new Error(t("missions.composer.runInterrupted"));
         if (latest.changed) { update({ attempt }); return; }
         throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
       }
@@ -475,6 +543,8 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       await getMessageJournal().forget(attempt.params!);
       attempt = { ...attempt, params: undefined, unsent: false };
       if (version !== getMissionClientVersion()) throw new Error(t("missions.sync.noClient"));
+      if (target.assigning) throw new Error(t("missions.composer.assignmentInterrupted"));
+      if (target.runProblem) throw new Error(t("missions.composer.runInterrupted"));
       if (edited) throw new Error(t("missions.composer.modelChanged"));
       if (target.changed) {
         update({ attempt });

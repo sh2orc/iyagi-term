@@ -666,6 +666,7 @@ impl crate::client::Client {
     /// 바인딩 probe(설치 상태·실행 가능한 모델 목록 — 데몬이 실측).
     pub async fn binding_probe(&self, binding_id: &str) -> Result<BindingProbeResult, BridgeError> {
         let params = serde_json::to_value(BindingProbeParams {
+            session_check: None,
             binding_id: binding_id.parse().map_err(|_| {
                 BridgeError::invalid_argument("binding_id must be the binding Id string")
             })?,

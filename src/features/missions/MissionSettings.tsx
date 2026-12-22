@@ -5,6 +5,9 @@ import type { DaemonClient } from "../daemon/client";
 import { modelEfforts } from "../codexModels";
 import type { Binding } from "../../generated/Binding";
 import type { BindingProbeResult } from "../../generated/BindingProbeResult";
+import type { Mission } from "../../generated/Mission";
+import type { Run } from "../../generated/Run";
+import type { Task } from "../../generated/Task";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import type { TemplateSaveParams } from "../../generated/TemplateSaveParams";
 import type { ProbeModel } from "../../generated/ProbeModel";
@@ -22,14 +25,18 @@ import { CUSTOM_MODEL_OPTION, bindingForSave, findReadyTeam, dollarsToMicros, mi
 import { microsToDollars } from "./costs";
 import { MissionStartSteps } from "./MissionStartSteps";
 import { MissionGuide } from "./MissionGuide";
+import { isFailureAlternative } from "./retryBindings";
 import { openMissionRecoveryList, requestNewMission, useMissionEntryState } from "./entryPoints";
 import { isFinishedMissionState } from "./missionStatus";
 import { notifyBindingAvailability, notifyBindingEdited, sameAuthSettings } from "./usePendingBinding";
 import { openMissionTabAndSync, useMissionStore, type MissionStoreState } from "./store";
+import { getMissionClientVersion } from "./clientAccess";
+import { missionError } from "./errors";
+import { withSessionEffort } from "./codexSession";
 import { displayRun, selectPrimaryRun, selectTaskActionGuard, taskActionGuardHolds, type TaskActionGuard } from "./selectors";
 import { useMissionUiStore } from "./uiStore";
-import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, minimaxModelChoices, MINIMAX_PROVIDER_ID, modelChoices, runtimeNames, withEffort, zaiModelChoices } from "./QuickSetup";
-import { bindingSupportsRole, bindingTrust, canAssignTask, installationCheckFailed, localEvidenceSummary, sameBindingSelection, validResourcePolicy, type BindingTrust } from "./bindingSupport";
+import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, minimaxModelChoices, MINIMAX_PROVIDER_ID, modelChoices, prepareRouteBinding, runtimeNames, savedEffortLevels, withEffort, zaiModelChoices } from "./QuickSetup";
+import { bindingSupportsRole, bindingTrust, canAssignTask, effortVariant, installationCheckFailed, localEvidenceSummary, preferredBinding, sameBindingSelection, sameLaunchTarget, TeamBindingChecks, validResourcePolicy, type BindingTrust } from "./bindingSupport";
 import { bindingLabel, distinctBindingNames, repeatedMissionTitles, roleLabel } from "./labels";
 import "./missions.css";
 import "./createFlow.css";
@@ -68,6 +75,20 @@ function matchesRetryTarget(item:Binding, target:Binding) {
   return item.enabled && sameTarget(item,target) && item.effort===target.effort &&
     item.estimated_run_cost_usd_micros===target.estimated_run_cost_usd_micros &&
     shallow(item.resource_policy,target.resource_policy);
+}
+
+// Only a "change model" decision requires a different launch. Login recovery may reuse the original.
+function acceptsRetryChoice(run:Run | null, task:Task, guard:TaskActionGuard | undefined, candidate:Binding) {
+  if (!guard?.requireFailureAlternative) return true;
+  return !!run && run.id===guard.failedRunId && run.task_id===task.id && run.mission_id===task.mission_id && run.state==="failed" &&
+    run.attempt===task.attempt_count && isFailureAlternative(candidate,task.binding_id,run.binding_snapshot);
+}
+
+function matchingRetryChoices(run:Run | null, task:Task, guard:TaskActionGuard | undefined,
+  bindings:Binding[], draft:Binding) {
+  const matches=bindings.filter(item=>matchesRetryTarget(item,draft));
+  const options=matches.filter(item=>acceptsRetryChoice(run,task,guard,item));
+  return {options,needsChange:matches.length>0 && !options.length};
 }
 
 function shortConnectionLabel(binding: Binding): string {
@@ -208,6 +229,21 @@ function BackToTask({missionId,taskId,busy,discard}:{
   </>;
 }
 
+function canOfferRetry(mission: Mission, task: Task, candidate: Binding, review: boolean) {
+  return task.state === "failed" && !task.active_run_id && task.kind !== "verify" && !isDeterministicIntegration(task) &&
+    (mission.state === "running" || mission.state === "paused" ||
+      (review && mission.state === "pausing" && mission.policy.allowed_binding_ids.includes(candidate.id)));
+}
+
+// The picker rechecks the exact connection revision. This transition grants no permissions and dispatches no task.
+function openTaskFromSettings(mission: Mission, taskId: string, candidate: Binding | null,
+  guard: TaskActionGuard | undefined, review: boolean) {
+  if (openMissionTabAndSync(mission.id, mission.title) === null) return;
+  useMissionUiStore.getState().openTaskDetail(mission.id, taskId, undefined, candidate && guard ? {
+    id: candidate.id, revision: candidate.revision, guard, openPicker: review,
+  } : undefined);
+}
+
 function ReturnToTask({missionId,taskId,busy,candidates,openPicker=false,retryGuard,needsCheck=false}:{
   missionId:string;taskId:string;busy:boolean;candidates:readonly Binding[];openPicker?:boolean;retryGuard:TaskActionGuard | undefined;
   needsCheck?:boolean;
@@ -219,6 +255,7 @@ function ReturnToTask({missionId,taskId,busy,candidates,openPicker=false,retryGu
   const current=useMissionStore(s=>!!retryGuard && retryGuard.taskId===taskId && taskActionGuardHolds(s,retryGuard));
   const profileDirty=useWorkbenchStore(s=>s.profileDirty);
   const creating=useWorkbenchStore(s=>s.missionCreate!==null);
+  const failedRun=useMissionStore(s=>current && retryGuard?.failedRunId ? s.runs[retryGuard.failedRunId] : null);
   if (!mission || mission.archived_at || task?.mission_id!==missionId || creating) return null;
   const compatible=candidates.filter(candidate=>canAssignTask(candidate,task.kind));
   if (needsCheck || !compatible.length) {
@@ -231,16 +268,15 @@ function ReturnToTask({missionId,taskId,busy,candidates,openPicker=false,retryGu
     </span>;
   }
   // 복귀는 상세만 연다. 설정에서 고른 연결을 기존 할 일에 자동 배정하지 않는다.
-  const review=current && openPicker;
-  const staleReview=openPicker && !!retryGuard && !current;
   const candidate=compatible.length===1 ? compatible[0] : null;
-  const replacement=current && candidate && (openPicker || candidate.id!==task.binding_id) &&
-    task.state==="failed" && !task.active_run_id && task.kind!=="verify" && !isDeterministicIntegration(task) &&
-    (mission.state==="running" || mission.state==="paused" ||
-      (review && mission.state==="pausing" && mission.policy.allowed_binding_ids.includes(candidate.id))) ? candidate : null;
+  const needsChange=current && !!candidate && !acceptsRetryChoice(failedRun,task,retryGuard,candidate);
+  const review=current && openPicker && !needsChange;
+  const staleReview=openPicker && !!retryGuard && !current;
+  const replacement=current && !needsChange && candidate && (openPicker || candidate.id!==task.binding_id) &&
+    canOfferRetry(mission,task,candidate,review) ? candidate : null;
   return <>
-    {staleReview && <span id={hintId} className="mission-settings-actions-note" role="status">
-      {t("missions.settings.retryStale")}
+    {(staleReview || needsChange) && <span id={hintId} className="mission-settings-actions-note" role="status">
+      {t(staleReview ? "missions.settings.retryStale" : "missions.detail.reviewChangeRequired")}
     </span>}
     {replacement && <span id={hintId} className="mission-settings-actions-note" role="status">
       {t(mission.policy.allowed_binding_ids.includes(replacement.id)
@@ -249,13 +285,10 @@ function ReturnToTask({missionId,taskId,busy,candidates,openPicker=false,retryGu
         {model:bindingLabel(replacement),action:t("missions.detail.actionReassign"),allow:t("missions.detail.allowBinding")})}
     </span>}
     <button type="button" className={review ? "primary" : undefined} disabled={busy || profileDirty} data-testid="binding-return-task"
-      aria-describedby={replacement || staleReview ? hintId : undefined} onClick={()=>{
-      if (openMissionTabAndSync(missionId,mission.title)!==null) {
-        useMissionUiStore.getState().openTaskDetail(missionId,taskId,undefined,replacement && retryGuard ? {
-          id:replacement.id,revision:replacement.revision,guard:retryGuard,openPicker:review,
-        } : undefined);
-      }
-    }}>{t("missions.settings.returnToTask",{task:task.title})}</button>
+      aria-describedby={replacement || staleReview || needsChange ? hintId : undefined}
+      onClick={()=>openTaskFromSettings(mission,taskId,replacement,retryGuard,review)}>
+      {t(review && replacement ? "missions.settings.reviewTask" : "missions.settings.returnToTask",{task:task.title})}
+    </button>
     {profileDirty && <span className="mission-settings-actions-note">{t("profile.closeUnsaved")}</span>}
   </>;
 }
@@ -271,6 +304,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const [bindingGone,setBindingGone]=useState(false);
   const bindingGoneId=useId();
   const resourceRepairId=useId();
+  const retryHintId=useId();
   const requestedBinding=useWorkbenchStore(s=>s.page==="settings" && s.settingsGroup==="missions" ? s.settingsBindingId : null);
   const settingsOrigin=useWorkbenchStore(s=>s.page==="settings" && s.settingsGroup==="missions" ? s.settingsBindingOrigin : null);
   const requestedOrigin=requestedBinding ? settingsOrigin : null;
@@ -286,7 +320,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       ? selectTaskActionGuard(state,task) : undefined);
   },[settingsOrigin,requestedBinding]);
   const [recovery,setRecovery]=useState<{bindingId:string|null;missionId:string;taskId:string;client:DaemonClient;
-    retryAttempt?:number;retryGuard?:TaskActionGuard;reviewOnReturn?:boolean;editShared?:boolean} | null>(null);
+    retryAttempt?:number;retryGuard?:TaskActionGuard;reviewOnReturn?:boolean;editShared?:boolean;focusEffort?:boolean} | null>(null);
   // 요청을 비우는 동기 렌더(외부 스토어)와 복구 상태가 반영되는 렌더 사이에도 재시도 화면을 유지한다.
   // 없으면 그 한 렌더가 팀 목록과 OpenCode 모델을 불필요하게 조회한다.
   const consumedRetry=useRef<typeof requestedOrigin>(null);
@@ -313,17 +347,24 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       taskActionGuardHolds(state,recovery.retryGuard);
   };
   const currentAttempt=useMissionStore(retryCurrent);
-  const failedAuth=useMissionStore(state=>{
+  const failedRun=useMissionStore(state=>{
     if (!currentAttempt || !retryTask) return null;
     const run=displayRun(retryTask,selectPrimaryRun(state,retryTask));
-    return run?.state==="failed" && run.failure_code==="AUTH_REQUIRED" ? run.binding_snapshot : null;
+    return run?.state==="failed" ? run : null;
   });
+  const failedAuth=failedRun?.failure_code==="AUTH_REQUIRED" ? failedRun.binding_snapshot : null;
+  const needsAlternative=(item:Binding)=>!!retryTask && currentAttempt &&
+    !acceptsRetryChoice(failedRun,retryTask,recovery?.retryGuard,item);
   const retryHeading=useRef<HTMLParagraphElement>(null);
+  const retryEffort=useRef<HTMLSelectElement>(null);
+  const focusEffort=retryMode && recovery?.focusEffort;
   useEffect(()=>{
     if (!retryMode) return;
-    retryHeading.current?.focus({preventScroll:true});
-    retryHeading.current?.scrollIntoView?.({block:"center"});
-  },[retryMode]);
+    const field=retryEffort.current;
+    const target=focusEffort && field && !field.disabled ? field : retryHeading.current;
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView?.({block:"center"});
+  },[retryMode,focusEffort]);
   useEffect(()=>{
     if (!addOrigin || useWorkbenchStore.getState().settingsBindingOrigin!==addOrigin) return;
     useWorkbenchStore.setState({settingsBindingOrigin:null});
@@ -339,6 +380,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const [savedFields,setSavedFields]=useState(emptyTeam);
   const {teamName,team,pickEfforts}=teamDraft ?? savedFields;
   const editTeam=(patch:Partial<TeamFields>)=>{
+    if (teamIssue && (patch.team || patch.pickEfforts)) setError(null);
     const next={...(teamDraft ?? savedFields),...patch};
     if (patch.team && !patch.pickEfforts) {
       next.pickEfforts={...pickEfforts};
@@ -358,7 +400,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const commandFields = commandDraft ?? savedCommand;
   const { repositoryPath, commandTitle, program, args, cwd } = commandFields;
   const editCommand = (patch: Partial<typeof emptyCommand>) => {
-    if (error && typeof error !== "string" && (error.field in patch || "repositoryPath" in patch)) setError(null);
+    if (error && typeof error !== "string" && error.field!=="team" && (error.field in patch || "repositoryPath" in patch)) setError(null);
     session.command.setState({...commandFields, ...patch}, true);
   };
   const [repository,setRepository]=useState<RepositoryInspectResult|null>(null),[commands,setCommands]=useState<VerificationCommand[]|null>(null);
@@ -366,7 +408,9 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     <strong>{command.title}</strong><code>{command.program} {command.argv.join(" ")}</code>
   </li>),[commands]);
   type CommandField = "commandTitle" | "program" | "args";
-  const [error,setError]=useState<string | { field: CommandField; message: string } | null>(null);
+  const [error,setError]=useState<string | { field: CommandField; message: string }
+    | { field:"team"; roles: Role[]; message: string } | null>(null);
+  const teamIssue=error && typeof error!=="string" && error.field==="team" ? error : null;
   const [busy,setBusy]=useState(false),[notice,setNotice]=useState<string|{installation:InstallationStatus}|null>(null);
   const errorId = useId();
   const noticeId = useId();
@@ -553,6 +597,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     if (!item.enabled) return t("missions.settings.disabledModel",{model:label});
     if (!retryMode) return label;
     return [label,!item.effort && "Effort "+t("missions.settings.effortDefault"),
+      needsAlternative(item) && t(item.id===failedRun?.binding_snapshot?.id
+        ? "missions.detail.lastFailedBinding" : "missions.detail.sameFailedSettings"),
       failedAuth && sameAuthSettings(failedAuth,item)===false && t("missions.settings.differentAuth")]
       .filter(Boolean).join(" · ");
   };
@@ -589,17 +635,28 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     ? savedBinding.model_id!==binding.model_id || savedBinding.effort!==binding.effort
     : JSON.stringify(savedBinding)!==JSON.stringify(binding)
       || estimatedCost!==(savedBinding.estimated_run_cost_usd_micros ? microsToDollars(BigInt(savedBinding.estimated_run_cost_usd_micros)) : ""));
+  const captureRequest=()=>{
+    const requestId=useWorkbenchStore.getState().settingsRequestId;
+    const version=getMissionClientVersion();
+    return ()=>mounted.current && requestId===useWorkbenchStore.getState().settingsRequestId &&
+      version===getMissionClientVersion();
+  };
   const checkRetryConnection=async(target:Binding)=>{
+    const sameRequest=captureRequest();
     if (!retryCurrent(useMissionStore.getState())) throw new Error(t("missions.settings.retryStale"));
     setUnconfirmed(current=>new Set(current).add(target.id));
     catalogRequested.current.set(target.id,target);
     let result:BindingProbeResult;
     try {
       result=await client.bindingProbe({binding_id:target.id});
-    } catch {
+    } catch (cause) {
+      if (!sameRequest() || !retryCurrent(useMissionStore.getState())) return;
+      // Use the localized diagnosis only. Raw CLI output can contain paths or account data.
+      const issue=withSessionEffort(t,missionError(t,cause),target.effort);
+      if (issue.action) throw new Error(issue.message);
       throw new Error(t("missions.settings.retryCheckFailed",{action:t("missions.settings.probeNow")}));
     }
-    if (!mounted.current) return;
+    if (!sameRequest() || !retryCurrent(useMissionStore.getState())) return;
     const checked=result.binding;
     if (checked.id!==target.id || !matchesRetryTarget(checked,target) ||
       BigInt(checked.revision)<BigInt(target.revision) || BigInt(checked.revision)<(bindingRevisions.current.get(target.id)??0n)) {
@@ -612,21 +669,56 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     bindingRevisions.current.set(checked.id,BigInt(checked.revision));
     bindingSaved(checked,result);
     setBinding(checked);
+    // A successful installation check needs stored evidence before it can replace a failed check.
+    if (result.installation==="verified" && (!checked.checked_at || installationCheckFailed(checked))) {
+      throw new Error(t("missions.settings.retryCheckIncomplete"));
+    }
     if (result.installation==="verified") markConfirmed(checked.id);
     if (retryCurrent(useMissionStore.getState())) setNotice({installation:result.installation});
+    return result.installation==="verified" ? checked : undefined;
+  };
+  // A delayed check must not close another draft, leave a new settings page or
+  // carry a candidate into a different attempt.
+  const reviewCheckedRetry=(checked:Binding | undefined)=>{
+    if (!checked?.checked_at || !recovery?.retryGuard) return;
+    const workbench=useWorkbenchStore.getState();
+    const state=useMissionStore.getState();
+    if (workbench.page!=="settings" || workbench.settingsGroup!=="missions" || workbench.profileDirty ||
+        workbench.missionCreate || workbench.modal || !retryCurrent(state)) return;
+    const mission=state.missions[recovery.missionId], task=state.tasks[recovery.taskId];
+    if (!acceptsRetryChoice(selectPrimaryRun(state,task),task,recovery.retryGuard,checked) ||
+        !canAssignTask(checked,task.kind) || !canOfferRetry(mission,task,checked,true)) return;
+    openTaskFromSettings(mission,task.id,checked,recovery.retryGuard,true);
   };
   // A retry may reuse an identical connection, but must never rewrite the team's original.
-  const prepareRetry=()=>perform(async()=>{
+  const prepareRetry=(review:boolean)=>perform(async()=>{
     if (!savedBinding || !recovery || !retryTask || !retryCurrent(useMissionStore.getState())) throw new Error(t("missions.error.stale"));
-    const {bindings:latest}=await client.bindingList();
+    const sameRequest=captureRequest();
+    let latest:Binding[];
+    try {
+      latest=(await client.bindingList()).bindings;
+    } catch {
+      if (!sameRequest() || !retryCurrent(useMissionStore.getState())) return;
+      throw new Error(t("missions.detail.reassignLoadFailed"));
+    }
+    if (!sameRequest() || !retryCurrent(useMissionStore.getState())) return;
     const source=latest.find(item=>item.id===binding.id);
-    if (!mounted.current || !retryCurrent(useMissionStore.getState())) throw new Error(t("missions.error.stale"));
     if (!source || !source.enabled || !sameCatalogSource(binding,source) || !sameBindingSelection(savedBinding,source)) {
       notifyBindingEdited(client,binding.id);
       setBindings(latest);
       if (source) setBinding(source);
       else { setBindingGone(true); setBinding(newBinding()); }
       throw new Error(t("missions.detail.bindingChanged"));
+    }
+    // An explicit saved selection must keep its ID even if another connection has identical settings.
+    if (!bindingDirty) {
+      const state=useMissionStore.getState();
+      const mission=state.missions[recovery.missionId], task=state.tasks[recovery.taskId];
+      if (!canOfferRetry(mission,task,source,true) ||
+          !acceptsRetryChoice(selectPrimaryRun(state,task),task,recovery.retryGuard,source)) return;
+      const checked=await checkRetryConnection(source);
+      if (review && sameRequest()) reviewCheckedRetry(checked);
+      return;
     }
     const model=binding.model_id.trim();
     if (!model) throw new Error(t("missions.settings.selectModel"));
@@ -637,8 +729,14 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       label:model===source.model_id ? source.label : runtimeNames[source.runtime]+" · "+model,
       runtime_version:null, checked_at:null, capabilities:fresh.capabilities, local_evidence:null, experimental_version:null,
     });
-    const allowed=useMissionStore.getState().missions[recovery.missionId].policy.allowed_binding_ids;
-    const options=latest.filter(item=>matchesRetryTarget(item,draft));
+    const snapshot=useMissionStore.getState();
+    const allowed=snapshot.missions[recovery.missionId].policy.allowed_binding_ids;
+    const run=selectPrimaryRun(snapshot,retryTask);
+    const {options,needsChange}=matchingRetryChoices(run,retryTask,recovery.retryGuard,latest,draft);
+    if (needsChange) {
+      setBindings(latest);
+      return;
+    }
     const assignable=options.filter(item=>canAssignTask(item,retryTask.kind));
     const permitted=assignable.filter(item=>allowed.includes(item.id));
     // 허용 범위가 같다면 목록 순서와 무관하게 재확인이 필요 없는 연결을 우선한다.
@@ -648,18 +746,16 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     const target=existing ?? (await client.bindingSave({
       request_id:newRequestId(),expected_revision:"0",binding:draft,
     })).binding;
-    if (!mounted.current) return;
+    if (!sameRequest()) return;
     if (!matchesRetryTarget(target,draft)) throw new Error(t("missions.detail.bindingChanged"));
     bindingSaved(target);
     setBinding(target);
     setModelManual(false);
     if (!retryCurrent(useMissionStore.getState())) throw new Error(t("missions.settings.retryStale"));
-    if (ready) {
-      setNotice(t("missions.settings.retryReuse"));
-      return;
-    }
+    if (ready) setNotice(t("missions.settings.retryReuse"));
     // Keep the saved connection selectable even if checking its installation fails.
-    await checkRetryConnection(target);
+    const checked=ready ?? await checkRetryConnection(target);
+    if (review && sameRequest()) reviewCheckedRetry(checked);
   });
   // Record the one consent this connection needs; its value is the version observed at the time
   // (display only — an updated CLI does not ask again, 11 §3.4).
@@ -672,7 +768,10 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     setBinding(saved);setBindings(list=>list.map(b=>b.id===saved.id?saved:b));setNotice(t("missions.settings.saved"));
   });
   const probe=()=>perform(async()=>{
-    if (retryMode) return checkRetryConnection(binding);
+    if (retryMode) {
+      await checkRetryConnection(binding);
+      return;
+    }
     if (retryOrigin) setUnconfirmed(current=>new Set(current).add(binding.id));
     const result=await client.bindingProbe({binding_id:binding.id});
     if (!acceptProbe(binding.id,result.binding)) return;
@@ -809,6 +908,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     }
     if (choices.length>0 || blocked) groups.push({key:"opencode",label:runtimeNames.opencode,choices,blocked,hintKey:blocked?"missions.settings.opencodeTeamHint":null});
   }
+  const routeMatch=(known: Binding[], draft: Binding, effort: string)=>
+    preferredBinding(known.filter(b=>b.enabled && sameTarget(b,draft) && (b.effort ?? "")===effort),draft.label);
   const teamModelName=useMemo(()=>distinctBindingNames(bindings.filter(item=>item.enabled)
     .map(item=>({...item,effort:null}))),[bindings]);
   const assignments=roles.map(role=>{
@@ -818,25 +919,48 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     const stored=source?.effort ?? "";
     const effort=pickEfforts[role] ?? stored;
     const detected=source && detectedRuntimes[source.runtime];
-    const catalog=source && detected?.program===source.program ? providerModels(detected,source.provider_id) : [];
+    const catalog=source && detected?.installation==="verified" && detected.program===source.program
+      ? providerModels(detected,source.provider_id) : [];
     const advertised=source && probedModels[source.id]?.find(item=>item.id===source.model_id)?.efforts;
-    const levels=choice ? pickEffortOptions(choice) : [...new Set([
-      ...(source ? modelEfforts(source.runtime, source.provider_id, source.model_id,
-        advertised?.length ? advertised : catalog.find(item=>item.id===source.model_id)?.efforts) : []),
-      ...(stored ? [stored] : []),
-    ])];
+    const levels=choice ? pickEffortOptions(choice) : source
+      ? savedEffortLevels(source,catalog.find(item=>item.id===source.model_id)?.efforts,advertised) : [];
     const label=choice ? runtimeNames[choice.runtime]+" · "+choiceLabel(choice)
       : source ? teamModelName(source,bindingLabel({...source,effort:null})) : "";
     const invalid=!!effort && !levels.includes(effort);
-    const consent=choice ? choiceNeedsConsent(choice) : !!source?.experimental_version && effort!==stored;
-    return {role,value,choice,source,stored,effort,levels,label,invalid,consent,key:JSON.stringify([value,effort])};
+    const experimental=choice ? choiceNeedsConsent(choice) : !!source?.experimental_version && effort!==stored;
+    const draft=choice ? draftFor(choice) : null;
+    if (draft) draft.label=sourceLabels.get(value) ?? draft.label;
+    const resolveMatch=(known: Binding[])=>draft ? routeMatch(known,draft,effort)
+      : source ? effortVariant(source,effort || null,known) : undefined;
+    const match=choice || effort!==stored ? resolveMatch(bindings) : source;
+    const priorConsent=experimental && match?.experimental_version ? match : undefined;
+    const consent=experimental && !priorConsent;
+    return {role,value,choice,source,stored,effort,levels,label,invalid,consent,priorConsent,match,resolveMatch,draft,key:JSON.stringify([value,effort])};
   });
   const assigned=assignments.map(item=>item.value);
   const sameModelForAll=assigned[0]&&assigned.every(id=>id===assigned[0])?assigned[0]:"";
   const mixedRoles = assigned.some(Boolean) && !sameModelForAll;
   const mixedEfforts=!!sameModelForAll && assignments.some(item=>item.effort!==assignments[0].effort);
   const [initiallyMixed] = useState(mixedRoles || mixedEfforts);
-  const invalidEffort=assignments.find(item=>item.invalid);
+  const effortErrorId=useId();
+  const rolesSummary=useRef<HTMLElement>(null);
+  const reviewTeamRole=(role:Role)=>{
+    const details=rolesSummary.current?.closest("details");
+    if (!details) return;
+    details.open=true;
+    details.querySelector<HTMLSelectElement>(`[data-team-model="${role}"]`)?.focus();
+  };
+  const invalidEfforts=assignments.filter(item=>item.invalid);
+  const invalidEffort=invalidEfforts[0];
+  const resetInvalidEfforts=()=>{
+    const next={...pickEfforts};
+    for (const {role,stored} of invalidEfforts) {
+      if (stored) next[role]="";
+      else delete next[role];
+    }
+    editTeam({pickEfforts:next});
+    rolesSummary.current?.focus();
+  };
   const consentChoices=[...new Map(assignments.filter(item=>item.consent).map(item=>[item.key,item])).values()];
   const teamConsentNeeded=consentChoices.length>0;
   const consentKey=JSON.stringify(consentChoices.map(item=>[item.key,
@@ -853,80 +977,103 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     if (invalidEffort) return;
     if (teamConsentNeeded && !teamConsent) throw new Error(t("missions.settings.teamConsentRequired"));
     // Match effort as well as model so another team's saved connection is never retuned.
-    let known=bindings;
-    if (assignments.some(item=>item.source && item.effort!==item.stored)) {
-      known=(await client.bindingList()).bindings;
-      for (const {source} of assignments) {
-        if (!source) continue;
-        const latest=known.find(item=>item.id===source.id);
-        if (!latest || !sameBindingSelection(source,latest)) {
-          setBindings(known);
-          setConsentedTeam(null);
-          throw new Error(t("missions.detail.bindingChanged"));
-        }
-      }
+    const {bindings:known}=await client.bindingList();
+    const checks=new TeamBindingChecks(known);
+    // Check every selected source before the first write, including the
+    // account lending its credentials to another OpenCode model.
+    const stale=assignments.filter(({source,choice,match,priorConsent,resolveMatch})=>{
+      const original=source ?? (choice?.from ? bindingsById.get(choice.from) : undefined);
+      const latest=original && known.find(item=>item.id===original.id);
+      const target=match && resolveMatch(known);
+      return (original && (!latest || !sameBindingSelection(original,latest))) ||
+        (match && (!target || !sameLaunchTarget(match,target))) ||
+        (priorConsent && (!target || !sameBindingSelection(priorConsent,target)));
+    });
+    if (stale.length) {
+      setBindings(known);
+      setConsentedTeam(null);
+      setError({field:"team",roles:stale.map(item=>item.role),message:t("missions.detail.bindingChanged")});
+      return;
     }
     const resolved=new Map<string, Binding>();
     const ids: Record<string, string>={};
-    const unsupported: Role[]=[];
-    for (const {role,value,choice,key,effort} of assignments) {
+    for (const {role,value,choice,key,effort,draft,resolveMatch} of assignments) {
       const wantEffort=effort || null;
       let connection=resolved.get(key);
       if (!choice) {
-        const existing=known.find(b=>b.id===value && b.enabled);
+        const existing=checks.bindings.find(b=>b.id===value && b.enabled);
         if (!existing) throw new Error(t("missions.settings.teamRequired"));
         if (!validResourcePolicy(existing.resource_policy)) throw new Error(t("missions.team.repairConnection", { model: bindingLabel(existing) }));
         if (!connection) {
-          const prepared=await withEffort(client,existing,wantEffort,known,(saved,result)=>{
-            if (saved.runtime==="opencode") catalogRequested.current.set(saved.id,saved);
-            bindingSaved(saved,result);
+          const prepared=await withEffort(client,existing,wantEffort,checks,{
+            onSaved:(saved,result)=>{
+              if (saved.runtime==="opencode") catalogRequested.current.set(saved.id,saved);
+              bindingSaved(saved,result);
+            },
+            onFailure:reason=>{
+              if (reason==="missions.teamPicker.probeChanged") setBindingRequest(count=>count+1);
+              throw new Error(t(reason));
+            },
           });
           if (!prepared) throw new Error(t("missions.teamPicker.failed",{role:roleLabel(t,role),model:bindingLabel(existing)}));
-          if (prepared!==existing) known=[...known.filter(b=>b.id!==prepared.id),prepared];
           connection=prepared;
         }
       } else if (!connection) {
-        const draft=draftFor(choice);
         if (!draft) throw new Error(t("missions.settings.teamRequired"));
         const version=choiceVersion(choice);
         const wantConsent=choiceNeedsConsent(choice) ? version : null;
-        const matches=known.filter(b=>b.enabled && sameTarget(b,draft) && (b.effort ?? null)===wantEffort);
-        const existing=matches.find(binding=>validResourcePolicy(binding.resource_policy)) ?? matches[0];
-        let current=existing ?? null;
-        if (current) {
-          // 동의는 연결당 한 번(11 §3.4): 이미 기록돼 있으면 값이 달라도 다시 쓰지 않는다.
-          const consentChanged=wantConsent!==null && !current.experimental_version;
-          if (consentChanged) {
-            const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:current.revision,
-              binding:bindingForSave({...current,experimental_version:wantConsent})});
-            current=saved;
-          }
-        } else {
-          const {binding:saved}=await client.bindingSave({request_id:newRequestId(),expected_revision:"0",
-            binding:{...draft,label:sourceLabels.get(value) ?? draft.label,effort:wantEffort,experimental_version:wantConsent}});
-          current=saved;
-        }
-        if (current.id!==(existing?.id ?? draft.id) || !current.enabled || !sameTarget(current,draft) || (current.effort ?? null)!==wantEffort) {
+        const existing=resolveMatch(checks.bindings);
+        const current=await prepareRouteBinding(client,existing,{
+          ...draft,effort:wantEffort,experimental_version:wantConsent,
+        });
+        if (!current) {
+          setBindingRequest(count=>count+1);
           throw new Error(t("missions.teamPicker.probeChanged"));
         }
         // Publish the saved id before probing so a failed probe can retry on the same connection.
         // This probe also serves as OpenCode's catalog request when the new connection appears.
         if (!validResourcePolicy(current.resource_policy)) throw new Error(t("missions.team.repairConnection", { model: bindingLabel(current) }));
-        if (current.runtime==="opencode") catalogRequested.current.set(current.id,current);
-        if (current!==existing) bindingSaved(current);
-        const probe=await client.bindingProbe({binding_id:current.id});
-        const probed=probe.binding;
-        if (!probed.enabled || probed.id!==current.id || !sameTarget(probed,draft) || (probed.effort ?? null)!==wantEffort) {
-          setBindingRequest(count=>count+1);
-          throw new Error(t("missions.teamPicker.probeChanged"));
+        if (checks.get(current)) {
+          connection=current;
+        } else {
+          if (current.runtime==="opencode") catalogRequested.current.set(current.id,current);
+          if (current!==existing) bindingSaved(current);
+          const probe=await client.bindingProbe({binding_id:current.id});
+          if (!sameLaunchTarget(current,probe.binding)) {
+            setBindingRequest(count=>count+1);
+            throw new Error(t("missions.teamPicker.probeChanged"));
+          }
+          bindingSaved(probe.binding,probe);
+          if (probe.installation!=="verified") {
+            throw new Error(t(`missions.settings.probeStatus.${probe.installation}`));
+          }
+          checks.record(probe);
+          connection=probe.binding;
         }
-        known=[...known.filter(b=>b.id!==probed.id),probed];
-        bindingSaved(probed,probe);
-        connection=probed;
       }
       resolved.set(key,connection);
       ids[role]=connection.id;
-      if (!bindingSupportsRole(connection,role)) unsupported.push(role);
+    }
+    // A slower installation check can overlap an edit to an earlier role.
+    // Only reread after async preparation. A team of unchanged saved IDs
+    // already has a fresh snapshot from the preflight above.
+    const finalBindings=checks.hasResults ? (await client.bindingList()).bindings : known;
+    const unsupported: Role[]=[];
+    const changed=assignments.filter(({role,key})=>{
+      const selected=resolved.get(key);
+      const expected=checks.bindings.find(item=>item.id===ids[role]);
+      const latest=finalBindings.find(item=>item.id===ids[role]);
+      if (!selected || !expected || !latest || !sameLaunchTarget(selected,expected) ||
+          !sameBindingSelection(expected,latest)) return true;
+      if (!bindingSupportsRole(latest,role)) unsupported.push(role);
+      return false;
+    });
+    if (changed.length) {
+      setBindings(finalBindings);
+      setConsentedTeam(null);
+      setError({field:"team",roles:changed.map(item=>item.role),
+        message:t("missions.teamPicker.changed",{roles:changed.map(({role})=>roleLabel(t,role)).join(", ")})});
+      return;
     }
     const role_bindings=roles.map(role=>({role,primary_binding_id:ids[role],fallback_binding_ids:[]}));
     const draft = { label, repository_id: null, role_bindings, policy: missionPolicy([...new Set(Object.values(ids))]) };
@@ -1098,13 +1245,14 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   };
   const setupOrigin=recovery?.bindingId===null && recovery.client===client && binding===initialBinding.current &&
     !estimatedCost && !modelManual ? recovery : null;
-  const justSaved = !setupOrigin && !entry.hidden && !teamDraft && preparedTeam?.source === "manual" &&
+  const justSaved = !invalidEffort && !setupOrigin && !entry.hidden && !teamDraft && preparedTeam?.source === "manual" &&
     readyTeam?.id === preparedTeam.id ? readyTeam : undefined;
   const recoveryTeam=setupOrigin && preparedTeam?.source==="manual" && !teamDraft
     ? templates.find(template=>template.id===preparedTeam.id) : undefined;
   const setup=<>
     {/* 설정 검색(schema.ts missionQuickSetup·missionGuide)이 스크롤할 자리 — 각 블록이 직접 표식을 단다. */}
     <QuickSetup client={client} headingRef={setupHeading} settingId="missionQuickSetup" onTeamCreated={reloadSaved} onBindingSaved={bindingSaved} onDetected={runtimesDetected}
+      savedConnections={bindingStatus==="ready" ? {bindings,refresh:()=>setBindingRequest(value=>value+1)} : undefined}
       onSetupStart={setupOrigin ? ()=>setPreparedTeam(null) : undefined}
       renderTaskRecovery={setupOrigin && preparedTeam?.source!=="manual" ? id=>{
         const candidate=bindingsById.get(id);
@@ -1125,24 +1273,51 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     <MissionGuide settingId="missionGuide" />
   </>;
   const repairsResources=(!retryMode || !!savedBinding?.enabled) && !validResourcePolicy(binding.resource_policy);
+  const needsChange=currentAttempt && !!retryTask && !!savedBinding?.enabled && !!recovery?.retryGuard?.requireFailureAlternative &&
+    (bindingDirty ? matchingRetryChoices(failedRun,retryTask,recovery.retryGuard,bindings,
+      bindingForSave({...binding,model_id:storedModelId})).needsChange : needsAlternative(savedBinding));
+  const waitingForPause=useMissionStore(state=>{
+    if (!currentAttempt || !retryTask || !savedBinding?.enabled || bindingDirty) return false;
+    const mission=state.missions[retryTask.mission_id];
+    return mission?.state==="pausing" && !mission.policy.allowed_binding_ids.includes(savedBinding.id);
+  });
+  const retryBlocked=needsChange || waitingForPause;
+  const changeHint=retryBlocked ? retryHintId : undefined;
+  const effortChange=retryMode && bindingDirty && savedBinding && sameTarget(savedBinding,binding)
+    ? t("missions.settings.retryEffortChange",{
+      before:savedBinding.effort || t("missions.settings.effortDefault"),
+      after:binding.effort || t("missions.settings.effortDefault"),
+    }) : null;
   const canReturnWithModel=savedBinding?.enabled && !bindingDirty && !probeFailed && !unconfirmed.has(savedBinding.id) &&
     !!savedBinding.checked_at && !failedInstallation(savedBinding);
-  const offerBack=(retryMode && !currentAttempt) || !canReturnWithModel ||
+  const offerBack=(retryMode && !currentAttempt) || retryBlocked || !canReturnWithModel ||
     !retryTask || !savedBinding || !canAssignTask(savedBinding,retryTask.kind);
   const discardDraft=bindingDirty || (!savedBinding && !retryMode &&
     (binding!==initialBinding.current || !!estimatedCost || modelManual));
   const needsRecheck=retryMode && savedBinding && unconfirmed.has(savedBinding.id) && !bindingDirty;
+  const canPrepareAndReview=currentAttempt && !profileDirty && !composerOpen &&
+    retryTask && retryTask.kind!=="verify" && !isDeterministicIntegration(retryTask);
+  const checkAndReview=canPrepareAndReview && !bindingDirty && !!savedBinding?.enabled && !canReturnWithModel &&
+    !retryBlocked && !repairsResources && binding.revision!=="0";
+  const prepareDisabled=busy || needsChange || !savedBinding?.enabled || !storedModelId || !currentAttempt;
   const retryHint=!currentAttempt ? "missions.settings.retryStale"
+    : needsChange ? "missions.detail.reviewChangeRequired"
+    : waitingForPause ? "missions.detail.reviewAllowPaused"
     : !savedBinding && bindingGone ? "missions.settings.bindingGone"
     : !savedBinding ? "missions.settings.retryPickConnection"
     : !savedBinding.enabled ? "missions.settings.retryDisabled"
     : bindingDirty ? "missions.settings.retryDraft"
+    : checkAndReview ? "missions.settings.retryCheckReview"
     : needsRecheck ? "missions.settings.retryCheckAgain"
     : "missions.settings.retryChoose";
   const modelSettings=<>
     {/* 카드 아래쪽 저장 버튼을 눌러도 결과가 보이도록 스크롤 위쪽에 붙여 둔다. */}
     {error||notice?<div className="mission-settings-status">
       {error?<p id={errorId} role="alert" className="mission-area-error" data-testid="mission-settings-error">{typeof error === "string" ? error : error.message}</p>:null}
+      {teamIssue && <button type="button" className="link" disabled={busy} data-testid="review-team-role"
+        aria-describedby={errorId} onClick={()=>reviewTeamRole(teamIssue.roles[0])}>
+        {t("missions.teamPicker.reviewSetup")} · {roleLabel(t,teamIssue.roles[0])} →
+      </button>}
       {notice?<p id={noticeId} role={probeFailed ? "alert" : "status"}
         className={probeFailed ? "mission-area-error" : "mission-settings-ok"} data-testid="mission-settings-notice">
         {typeof notice==="string" ? notice : t(`missions.settings.probeStatus.${notice.installation}`)}
@@ -1178,18 +1353,18 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           {bindings.length > enabledBindings.length && <> · {t("missions.settings.disabledCount",{count:bindings.length-enabledBindings.length})}</>}
         </summary>
         <div className="mission-settings-advanced-body">
-          {retryMode && (!currentAttempt || (!repairsResources && !error && !busy && !notice)) && <div className="mission-settings-meta">
-            <p ref={retryHeading} id={bindingGone ? bindingGoneId : undefined} tabIndex={-1}
+          {retryMode && (!currentAttempt || retryBlocked || (!repairsResources && !error && !busy && !notice)) && <div className="mission-settings-meta">
+            <p ref={retryHeading} id={changeHint ?? (bindingGone ? bindingGoneId : undefined)} tabIndex={-1}
               className={currentAttempt ? "mission-settings-actions-note" : "mission-area-error"}
-              role={currentAttempt ? undefined : "alert"}>
-              {t(retryHint)}
+              role={!currentAttempt ? "alert" : retryBlocked ? "status" : undefined}>
+              {!retryBlocked && effortChange && <strong>{effortChange} · </strong>}{t(retryHint)}
             </p>
           </div>}
           {(!retryMode || currentAttempt) && <>
           <div className="mission-field-grid">
             <Field label={t("missions.settings.savedModels")} span>
               <select ref={savedModels} aria-label={t("missions.settings.savedModels")}
-                aria-describedby={bindingGone ? bindingGoneId : repairsResources ? resourceRepairId : undefined}
+                aria-describedby={bindingGone ? bindingGoneId : repairsResources ? resourceRepairId : changeHint}
                 value={binding.revision==="0"?"":binding.id} disabled={busy} onChange={e=>{
                 setModelManual(false);
                 setBinding(bindings.find(b=>b.id===e.target.value)??newBinding());
@@ -1209,7 +1384,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
               {t("missions.settings.bindingGone")}
             </p>}
             {repairsResources && <p id={resourceRepairId} role="status" className="mission-field-note"
-              ref={retryMode ? retryHeading : undefined} tabIndex={retryMode ? -1 : undefined}>
+              ref={retryMode && !retryBlocked ? retryHeading : undefined} tabIndex={retryMode ? -1 : undefined}>
               {retryMode ? t("missions.settings.retryResourceHint")
                 : t("missions.settings.resourceRepairHint",{action:t("missions.settings.saveModel")})}
             </p>}
@@ -1267,7 +1442,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
               {manualModel ? <input aria-label={t("missions.settings.modelCustomInput")} value={binding.model_id} disabled={busy} autoComplete="off" spellCheck={false} onChange={e=>changeModel(e.target.value)}/> : null}
             </Field>
             {effortOptions.length>0 || retryMode ? <Field label={t("missions.settings.effort")}>
-              <select aria-label={t("missions.settings.effort")} value={binding.effort??""} disabled={busy || !effortOptions.length} onChange={e=>setBinding({...binding,effort:e.target.value||null})}>
+              <select ref={retryEffort} aria-label={t("missions.settings.effort")} aria-describedby={changeHint}
+                value={binding.effort??""} disabled={busy || !effortOptions.length} onChange={e=>setBinding({...binding,effort:e.target.value||null})}>
                 <option value="">{t(effortOptions.length ? "missions.settings.effortDefault" : "missions.teamPicker.defaultOnly")}</option>
                 {effortOptions.map(effort=><option key={effort} value={effort}>{effort}</option>)}
               </select>
@@ -1298,10 +1474,24 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           </div>
           <div className="mission-settings-actions">
             {retryMode ? <>
-              {bindingDirty && <button type="button" className="primary" data-testid="prepare-retry-model"
-                aria-describedby={repairsResources ? resourceRepairId : undefined}
-                disabled={busy || !savedBinding?.enabled || !storedModelId || !currentAttempt}
-                onClick={()=>void prepareRetry()}>{t("missions.settings.retryPrepare")}</button>}
+              {focusEffort && binding.effort && savedBinding?.enabled && <button type="button" className="link"
+                data-testid="retry-default-effort" disabled={busy} onClick={()=>{
+                  if (!retryCurrent(useMissionStore.getState())) return;
+                  setBinding({...binding,effort:null});
+                  setNotice(null);
+                  setError(null);
+                  retryEffort.current?.focus();
+                }}>{t("missions.settings.retryDefaultEffort")}</button>}
+              {((bindingDirty && canPrepareAndReview) || checkAndReview) && <button type="button" className="primary" data-testid="prepare-and-review-retry"
+                aria-describedby={changeHint ?? (repairsResources ? resourceRepairId : undefined)}
+                disabled={checkAndReview ? busy : prepareDisabled} onClick={()=>void prepareRetry(true)}>
+                {t("missions.settings.prepareAndReview")}
+              </button>}
+              {bindingDirty && <button type="button" className={canPrepareAndReview ? "link" : "primary"} data-testid="prepare-retry-model"
+                aria-describedby={changeHint ?? (repairsResources ? resourceRepairId : undefined)}
+                disabled={prepareDisabled} onClick={()=>void prepareRetry(false)}>
+                {t("missions.settings.retryPrepare")}
+              </button>}
               {bindingDirty && savedBinding && <button type="button" disabled={busy} onClick={()=>{
                 setBinding(savedBinding);
                 setModelManual(false);
@@ -1311,13 +1501,14 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
             </> : <button type="button" className="primary" disabled={busy} aria-describedby={repairsResources ? resourceRepairId : undefined}
               onClick={()=>void saveBinding()}>{t("missions.settings.saveModel")}</button>}
             {/* 처음 열었던 연결 대신 다른 저장 모델을 골라도 원래 할 일로 돌아갈 수 있다. */}
-            {recovery && recovery.client===client && savedBinding?.enabled && !bindingDirty && !probeFailed && !repairsResources && !needsRecheck &&
+            {recovery && recovery.client===client && savedBinding?.enabled && !bindingDirty && !retryBlocked && !checkAndReview && !probeFailed && !repairsResources && !needsRecheck &&
               <ReturnToTask missionId={recovery.missionId} taskId={recovery.taskId} busy={busy} candidates={[savedBinding]}
                 retryGuard={recovery.retryGuard} needsCheck={!canReturnWithModel}
                 openPicker={retryMode ? currentAttempt : !!recovery.reviewOnReturn &&
                   (recovery.bindingId===null || savedBinding.id===recovery.bindingId)}/>}
             {(!retryMode || (!bindingDirty && savedBinding?.enabled)) &&
-              <button type="button" disabled={busy||binding.revision==="0"||bindingDirty} onClick={()=>void probe()}>{t("missions.settings.probeNow")}</button>}
+              <button type="button" className={checkAndReview ? "link" : undefined}
+                disabled={busy||binding.revision==="0"||bindingDirty} onClick={()=>void probe()}>{t("missions.settings.probeNow")}</button>}
             {retryMode && !bindingDirty && <button type="button" className="link" disabled={busy} onClick={()=>{
               setBinding(savedBinding ?? newBinding());
               setModelManual(false);
@@ -1348,9 +1539,11 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     if (!item.levels.length && !item.invalid && !mixed) return null;
     const name=shared ? item.label : roleLabel(t,item.role);
     const label=t(mixed ? "missions.teamPicker.applyEffort" : "missions.teamPicker.effort");
+    const invalid=shared ? !!invalidEffort : item.invalid;
     return <Field label={label}>
       <select aria-label={name+" · "+label} disabled={busy} data-team-effort={shared ? "all" : item.role}
-        value={mixed ? "__mixed__" : item.effort} aria-invalid={(shared ? !!invalidEffort : item.invalid) || undefined}
+        value={mixed ? "__mixed__" : item.effort} aria-invalid={invalid || undefined}
+        aria-describedby={invalid ? effortErrorId : undefined}
         onChange={event=>{
           const value=event.target.value;
           const next={...pickEfforts};
@@ -1399,7 +1592,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           onChange={e=>editTeam({teamName:e.target.value})}/>
       </Field>
       <details className="mission-settings-advanced mission-team-roles" open={initiallyMixed}>
-        <summary>{t("missions.settings.rolesTitle")}
+        <summary ref={rolesSummary}>{t("missions.settings.rolesTitle")}
           {(mixedRoles || mixedEfforts) && <span className="mission-team-role-summary">
             {assignments.map(item=><span key={item.role}>
               {roleLabel(t,item.role)} · {mixedRoles && (item.label || t("missions.settings.selectModel"))}
@@ -1411,6 +1604,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           {assignments.map(item=><div className="mission-settings-model-row" key={item.role}>
             <Field label={roleLabel(t,item.role)}>
               <select aria-label={roleLabel(t,item.role)} value={item.value} disabled={busy}
+                data-team-model={item.role} aria-describedby={teamIssue?.roles.includes(item.role) ? errorId : undefined}
                 onChange={e=>editTeam({team:{...team,[item.role]:e.target.value}})}>
                 {renderTeamOptions(item)}
               </select>
@@ -1425,9 +1619,17 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
         <summary>{t("missions.settings.otherConnections")}</summary>
         {connectionHelp.filter(item => !item.selected).map(item => item.note)}
       </details>}
-      {invalidEffort && <p role="alert" className="mission-area-error">{t("missions.teamPicker.effortUnavailable", {
-        model:roleLabel(t,invalidEffort.role)+" · "+invalidEffort.label, effort:invalidEffort.effort,
-      })}</p>}
+      {invalidEffort && <div className="mission-settings-actions">
+        <p id={effortErrorId} role="alert" className="mission-area-error">
+          {invalidEfforts.length===1 ? t("missions.teamPicker.effortUnavailable", {
+            model:roleLabel(t,invalidEffort.role)+" · "+invalidEffort.label, effort:invalidEffort.effort,
+          }) : t("missions.teamPicker.effortsUnavailable",{
+            roles:invalidEfforts.map(item=>roleLabel(t,item.role)+" ("+item.effort+")").join(", "),
+          })}
+        </p>
+        <button type="button" className="mission-effort-repair" disabled={busy} aria-describedby={effortErrorId}
+          onClick={resetInvalidEfforts}>{t("missions.teamPicker.resetUnavailable",{count:invalidEfforts.length})}</button>
+      </div>}
       {teamConsentNeeded?<div className="mission-settings-consent" data-testid="team-experimental">
         <label className="mission-settings-consent-toggle">
           <input type="checkbox" checked={teamConsent} disabled={busy} data-testid="team-experimental-consent"
@@ -1438,6 +1640,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           models:consentChoices.map(item=>item.label+(item.effort ? " · Effort "+item.effort : "")).join(", "),
         })}</p>
       </div>:null}
+      {!teamConsentNeeded && assignments.some(item=>item.priorConsent) &&
+        <small className="muted">{t("missions.teamPicker.reusingExperimental")}</small>}
       <div className="mission-settings-actions">
         {justSaved
           ? <button type="button" key="open" className="primary" data-testid="start-with-saved-team"
@@ -1454,6 +1658,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
           <span role="status" className="mission-settings-actions-note">{t("automation.ver.stage.editing")}</span>
           <button type="button" disabled={busy} onClick={()=>{
             draftStore.setState(null,true);
+            if (teamIssue) setError(null);
             setConsentedTeam(null);
             session.pending=null;
           }}>{t("automation.ver.reset")}</button>

@@ -17,7 +17,9 @@ import {
   roleLabel,
   runStateLabel,
   severityLabel,
+  taskStatusDisplay,
 } from "./labels";
+import { fakeTask } from "./testSupport";
 
 beforeEach(() => {
   useI18nStore.setState({ language: "ko" });
@@ -132,4 +134,12 @@ it("무결성 라벨(missions.integrity.*)도 결과 접두어 없이 보장 수
   useI18nStore.setState({ language: "ko" });
   expect(t(inputIntegrityLabelKey("enforced"))).toBe("입력 쓰기 차단 보장");
   expect(t(inputIntegrityLabelKey("observed"))).toBe("입력 쓰기 차단 미보장");
+});
+
+it("선행 작업이 없는 대기 할 일을 선행 할 일 대기로 부르지 않는다", () => {
+  const key = (overrides: Parameters<typeof fakeTask>[2]) => taskStatusDisplay(fakeTask("m1", "planned", overrides), null).labelKey;
+  expect(key({ depends_on: [] })).toBe("missions.taskStatus.ready");
+  expect(key({ depends_on: ["t0"] })).toBe("missions.taskStatus.planned");
+  // 선행 관계를 모르는 호출(상태 문자열만 넘김)은 그대로다.
+  expect(taskStatusDisplay("planned", null).labelKey).toBe("missions.taskStatus.planned");
 });

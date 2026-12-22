@@ -162,6 +162,13 @@ export const ko = {
   "monitor.exit.oomKill": "메모리 상한을 초과해 OS가 강제 종료했습니다",
   "monitor.exit.unknown": "종료 사유를 확인할 수 없습니다",
   "monitor.exit.detail": "근거: {detail}",
+  // workloadFailureText — 창 없이 끝난 관리 실행의 실패 사유(데몬이 남긴 오류 코드별)
+  "monitor.failure.spawnFailed": "프로그램을 시작하지 못했습니다. 실행 파일과 작업 폴더를 확인한 뒤 다시 실행하세요",
+  "monitor.failure.groupAttachFailed": "프로세스를 관리 그룹에 묶지 못해 시작을 멈췄습니다. 다시 실행해 보세요",
+  "monitor.failure.capabilityUnavailable": "이 컴퓨터에서 필요한 기능을 쓸 수 없어 시작하지 못했습니다",
+  "monitor.failure.daemonUnavailable": "실행 관리자가 실행 상태를 저장하지 못해 시작을 멈췄습니다. 다시 실행해 보세요",
+  "monitor.failure.invalidArgument": "실행 설정이 올바르지 않아 시작하지 못했습니다. 설정을 확인한 뒤 다시 실행하세요",
+  "monitor.failure.startingWriteFailed": "시작 기록을 저장하지 못해 실행하지 않았습니다. 다시 실행해 보세요",
   // 디스크 여유 공간 급감 안내(diskDrainNotice) — 하한에 닿기 전에 토스트·알림 센터로 먼저 알린다.
   "monitor.diskDrain.title": "디스크 여유 공간이 빠르게 줄고 있습니다",
   "monitor.diskDrain.toast": "{title} — 여유 {free}, {when} {floor} 하한",
@@ -325,6 +332,12 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.exit.oomKill": "The OS killed it for exceeding its memory limit",
   "monitor.exit.unknown": "Exit cause could not be determined",
   "monitor.exit.detail": "Evidence: {detail}",
+  "monitor.failure.spawnFailed": "The program could not be started. Check the executable and the working folder, then run it again",
+  "monitor.failure.groupAttachFailed": "The start was stopped because the processes could not be placed in a managed group. Try running it again",
+  "monitor.failure.capabilityUnavailable": "It could not start because a required capability is unavailable on this computer",
+  "monitor.failure.daemonUnavailable": "The start was stopped because the run manager could not save the run's state. Try running it again",
+  "monitor.failure.invalidArgument": "It could not start because its launch settings are not valid. Check the settings, then run it again",
+  "monitor.failure.startingWriteFailed": "It was not run because the start record could not be saved. Try running it again",
   // Disk free-space drain warning (diskDrainNotice): shown before the floor is reached.
   "monitor.diskDrain.title": "Disk space is draining fast",
   "monitor.diskDrain.toast": "{title} — {free} left, {floor} floor {when}",

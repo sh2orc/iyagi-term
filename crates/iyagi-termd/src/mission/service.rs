@@ -1822,6 +1822,50 @@ impl MissionService {
                     format!("binding {} not found", params.binding_id),
                 )
             })?;
+        if let Some(check) = params.session_check {
+            use term_contracts::mission::types::{AuthRoute, TaskKind};
+            let target = self.observed_binding(&binding)?;
+            // A connection edit cannot be fixed by refreshing the mission revision.
+            let changed = || {
+                Self::with_reason(
+                    MissionRpcError::new(MissionErrorCode::ModelUnavailable, "connection changed"),
+                    "binding_revision_changed",
+                )
+            };
+            if target.revision != check.expected_revision {
+                return Err(changed());
+            }
+            if !target.enabled
+                || target.runtime != RuntimeKind::Codex
+                || target.auth_route != AuthRoute::Subscription
+                || !(check.writable || check.read_only)
+            {
+                return Err(MissionRpcError::new(
+                    MissionErrorCode::InvalidArgument,
+                    "invalid session check",
+                ));
+            }
+            let mut kinds = Vec::new();
+            if check.read_only {
+                kinds.push(TaskKind::Research);
+            }
+            if check.writable {
+                kinds.push(TaskKind::Implement);
+            }
+            self.validate_launch_target(&target, &kinds)?;
+            let result = crate::agent_runtime::codex::session::check(&target, &check);
+            let current = self.current_binding_document(&target.id)?;
+            if current.as_ref() != Some(&binding) {
+                return Err(changed());
+            }
+            result?;
+            let result = BindingProbeResult {
+                binding: target,
+                installation: InstallationStatus::Verified,
+                models: Vec::new(),
+            };
+            return Ok(serde_json::to_value(result).unwrap_or(Value::Null).into());
+        }
         let binding: Binding = serde_json::from_value(binding).map_err(|e| {
             MissionRpcError::new(MissionErrorCode::Internal, format!("stored binding: {e}"))
         })?;

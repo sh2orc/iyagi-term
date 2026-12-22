@@ -3,12 +3,13 @@ import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
-import { InstructionRecipient } from "./InstructionRecipient";
-import { DisabledConnection } from "./DisabledConnection";
+import { InstructionRecipient, RecipientRunNotice } from "./InstructionRecipient";
+import { ConnectionSettingsLink, DisabledConnection } from "./DisabledConnection";
 import { useMissionStore } from "./store";
+import { usePendingTaskControl } from "./usePendingTaskControl";
 import { teamBindingId, type OfficeBinding } from "./officeAssignment";
 import { useDraftRecipientChange, instructionRecipient, isEmptyTaskExtension, messageExcessBytes, messageTargetAcceptsInput, readdressDraft,
-  restoreMessageDraft, setMessageDraft, submitMessage, taskExtensionPrefix, useMessageDraft } from "./messageSubmission";
+  restoreMessageDraft, setMessageDraft, submitMessage, taskExtensionPrefix, useMessageDraft, useRecipientRunProblem } from "./messageSubmission";
 import "./missionMessages.css";
 
 type Props = {
@@ -95,30 +96,37 @@ export function MessageComposer(props: Props): JSX.Element {
   const unsent = draft.attempt?.unsent;
   const allowed = messageTargetAcceptsInput(mission, task ?? null);
   const offline = props.disconnected === true;
+  const { pendingAction } = usePendingTaskControl(task?.id ?? null);
+  const assigning = task && !task.active_run_id && pendingAction === "model" && (!unresolved || unsent);
+  const runProblem = useRecipientRunProblem(allowed && !unresolved ? task : undefined);
+  const recipientLabel = runProblem && task ? `#${task.ordinal + 1} · ${task.title}` : props.recipient;
+  const sendBlocked = assigning || props.sendBlocked || !!runProblem;
   const assigned = props.assigned;
   const bindingId = task && !task.active_run_id ? teamBindingId(task, mission.role_bindings) : null;
   // An active run keeps its launch snapshot. Only queued input needs a usable next connection.
-  const needsModel = !!bindingId && allowed && (!unresolved || unsent) && !props.sendBlocked;
+  const needsModel = !!bindingId && allowed && (!unresolved || unsent) && !sendBlocked;
   const disabledModel = needsModel && assigned?.enabled === false && assigned.id === bindingId ? assigned : null;
   const unconfirmed = !!disabledModel || (needsModel && !unresolved && assigned?.id !== bindingId);
   const recipient = instructionRecipient(task, mission, assigned);
-  const needsRecipient = task && !unconfirmed && allowed && !unresolved && !props.sendBlocked && draft.ready &&
+  const needsRecipient = task && !unconfirmed && allowed && !unresolved && !sendBlocked && draft.ready &&
     !!draft.text.trim() && draft.recipient !== undefined && draft.recipient !== recipient;
-  const { previousModel, previousRun } = useDraftRecipientChange(mission, task, needsRecipient ? draft.recipient : undefined, assigned);
+  const { previousModel, previousRun, routeChanged } = useDraftRecipientChange(mission, task, needsRecipient ? draft.recipient : undefined, assigned);
   const recipientHintId = useId();
   const timingId = useId();
-  const timing = !offline && allowed && !unresolved && !unconfirmed && props.deliveryHint;
+  const timing = !offline && !runProblem && allowed && (assigning ? t("missions.composer.assigning")
+    : !unresolved && !unconfirmed && props.deliveryHint);
   const extensionHintId = useId();
   const emptyExtension = !task && allowed && !unresolved && isEmptyTaskExtension(draft.text);
   // 작성 중 수신이 종료돼도 남은 초안은 키보드로 선택해 복사할 수 있게 한다.
   const copyableDraft = !allowed && draft.ready && !unresolved && !!draft.text;
   const sizeErrorId = useId();
   const sendErrorId = useId();
-  const sendError = previousModel ? null : draft.error;
+  const sendError = previousModel || (routeChanged && draft.error === t("missions.composer.modelChanged"))
+    || (runProblem && !offline && draft.error === t("missions.composer.runInterrupted")) ? null : draft.error;
   const sendDescription = draft.ready && sendError ? sendErrorId : undefined;
   const offlineNoteId = useId();
   const excessBytes = useMemo(() => messageExcessBytes(draft.text), [draft.text]);
-  const disabled = offline || unconfirmed || !draft.ready || draft.busy || !!needsRecipient || (props.sendBlocked && (!unresolved || unsent)) ||
+  const disabled = offline || unconfirmed || !draft.ready || draft.busy || !!needsRecipient || (sendBlocked && (!unresolved || unsent)) ||
     (!unresolved && (!allowed || !draft.text.trim() || emptyExtension || excessBytes > 0));
   const send = () => submitMessage(mission, task ?? null, undefined, props.eligible, assigned);
 
@@ -162,9 +170,9 @@ export function MessageComposer(props: Props): JSX.Element {
   }
 
   return <div className={`mission-composer${task ? " mission-task-composer" : ""}`} data-testid={task ? "task-composer" : undefined}
-    role="group" aria-label={props.recipient} tabIndex={-1}>
+    role="group" aria-label={recipientLabel} tabIndex={-1}>
     <div className="mission-composer-recipient">
-      <span data-testid={task ? "task-recipient" : "lead-recipient"}>{props.recipient}</span>
+      <span data-testid={task ? "task-recipient" : "lead-recipient"}>{recipientLabel}</span>
       {!task && allowed && draft.ready && !draft.busy && !unresolved && !draft.text
         && (mission.state === "running" || mission.state === "paused") && (
           <button type="button" className="link" data-testid="lead-add-task" onClick={() => {
@@ -174,6 +182,8 @@ export function MessageComposer(props: Props): JSX.Element {
         )}
     </div>
     {timing && <small id={timingId} className="muted" data-testid="task-delivery-hint">{timing}</small>}
+    {runProblem && !offline && <RecipientRunNotice id={recipientHintId} missionId={mission.id}
+      problem={runProblem} focusEditor={() => inputRef.current?.focus()} />}
     {disabledModel && task && !offline ? <div id={recipientHintId}>
       <DisabledConnection task={task} binding={disabledModel} busy={draft.busy} />
     </div> : unconfirmed && !offline && !sendError && <p className="muted" role="status" id={recipientHintId}>
@@ -181,13 +191,15 @@ export function MessageComposer(props: Props): JSX.Element {
     </p>}
     {needsRecipient && task && <div className="mission-draft-recipient">
       <span id={recipientHintId} role="status">
+        {routeChanged && t("missions.composer.modelChanged") + " "}
         {previousModel ? <>
           {t("missions.composer.draftModel")} {previousModel.provider && previousModel.provider + " · "}{previousModel.model} · Effort {previousModel.effort ?? t("missions.settings.effortDefault")}
           {" → "}{t(task.active_run_id ? "missions.composer.currentAgent" : "missions.composer.nextModel")}
-        </> : t("missions.composer.reviewRecipient")}
+        </> : t(routeChanged ? "missions.composer.nextModel" : "missions.composer.reviewRecipient")}
         <InstructionRecipient mission={mission} task={task} assigned={assigned}
           previous={previousRun} previousProvider={previousModel?.provider} showDefaultEffort={!task.active_run_id} />
       </span>
+      {routeChanged && assigned && <ConnectionSettingsLink task={task} binding={assigned} busy={offline || draft.busy} />}
       <button type="button" data-testid="draft-recipient" disabled={offline || draft.busy}
         onClick={() => {
           if ((!props.eligible || props.eligible()) && readdressDraft(mission, task, assigned)) inputRef.current?.focus();
@@ -195,14 +207,15 @@ export function MessageComposer(props: Props): JSX.Element {
     </div>}
     <div className="mission-composer-row">
       <textarea ref={inputRef} className="mission-composer-input" value={draft.text} placeholder={props.placeholder}
-        aria-label={props.recipient} rows={2} aria-invalid={excessBytes > 0 || undefined}
+        aria-label={recipientLabel} rows={2} aria-invalid={excessBytes > 0 || undefined}
         aria-describedby={[timing ? timingId : null, excessBytes > 0 ? sizeErrorId : null, emptyExtension ? extensionHintId : null,
-          offline ? offlineNoteId : null, needsRecipient || (unconfirmed && !offline && !sendError) ? recipientHintId : null, sendDescription].filter(Boolean).join(" ") || undefined}
+          offline ? offlineNoteId : null, needsRecipient || (!offline && (runProblem || (unconfirmed && !sendError))) ? recipientHintId : null, sendDescription].filter(Boolean).join(" ") || undefined}
         // 보내는 동안은 읽기 전용만 — disabled면 브라우저가 초점을 빼서 Enter로 보낸 뒤 이어 쓸 수 없었다.
         disabled={!draft.busy && ((!draft.ready && !!draft.error) || unresolved || (!allowed && !copyableDraft))}
         readOnly={draft.busy || copyableDraft}
         data-testid={task ? "task-composer-input" : "lead-composer"}
-        onChange={event => setMessageDraft(mission.id, task?.id ?? null, event.target.value, null, recipient, props.pinnedRunId)}
+        onChange={event => setMessageDraft(mission.id, task?.id ?? null, event.target.value, null,
+          runProblem ? "" : recipient, props.pinnedRunId)}
         onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={() => { composingRef.current = false; }}
         onBlur={() => { composingRef.current = false; }}

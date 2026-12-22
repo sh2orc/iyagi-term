@@ -1,4 +1,5 @@
-//! 스웜: 같은 체크아웃에서 따로 띄운 에이전트 터미널끼리의 조율(낙관적, 잠금 없음).
+//! 스웜: 같은 체크아웃에서 따로 띄운 에이전트 터미널끼리의 조율.
+//! 지원되는 편집 도구는 PreToolUse에서 한 호출의 모든 경로를 먼저 점유한다.
 //!
 //! * 접촉 기록 — CLI의 `PostToolUse` hook이 "어느 터미널이 어떤 파일을 읽었고
 //!   고쳤는지"를 알린다(`swarm.touch`). A가 고친 파일을 B가 최근에 읽었거나
@@ -27,9 +28,13 @@ use term_contracts::{InterventionKind, InterventionReport, RpcError};
 
 use crate::state::DaemonState;
 
+pub(crate) mod claims;
+
 /// 스웜 RPC 이름. 훅과 `iyagi-termd swarm`만 부른다(앱 화면은 개입 알림으로 본다).
 pub mod methods {
     pub const TOUCH: &str = "swarm.touch";
+    pub const CLAIM: &str = "swarm.claim";
+    pub const RELEASE: &str = "swarm.release";
     pub const SEND: &str = "swarm.send";
     pub const PEERS: &str = "swarm.peers";
     pub const INBOX: &str = "swarm.inbox";
@@ -38,7 +43,12 @@ pub mod methods {
 pub fn is_method(method: &str) -> bool {
     matches!(
         method,
-        methods::TOUCH | methods::SEND | methods::PEERS | methods::INBOX
+        methods::TOUCH
+            | methods::CLAIM
+            | methods::RELEASE
+            | methods::SEND
+            | methods::PEERS
+            | methods::INBOX
     )
 }
 
@@ -112,6 +122,7 @@ impl Notice {
 
 #[derive(Default)]
 struct Inner {
+    claims: claims::Claims,
     /// 파일 경로 → 터미널별 마지막 접촉.
     files: HashMap<String, HashMap<SessionId, Touch>>,
     inbox: HashMap<SessionId, VecDeque<Notice>>,
@@ -277,8 +288,9 @@ impl Board {
     }
 
     /// 끝난 터미널의 수신함·디렉터리·발신 기록을 버린다(파일 접촉은 TTL로 낡는다).
-    fn retain_sessions(&self, alive: &dyn Fn(&SessionId) -> bool) {
+    fn retain_sessions(&self, snapshot: Instant, alive: &dyn Fn(&SessionId) -> bool) {
         let mut guard = self.lock();
+        guard.claims.retain_live(snapshot, alive);
         guard.inbox.retain(|id, _| alive(id));
         guard.hooked.retain(|id, _| alive(id));
         guard.sent.retain(|id, _| alive(id));
@@ -406,10 +418,11 @@ pub fn rpc(state: &Arc<DaemonState>, method: &str, params: &Value) -> Result<Val
         Some(id) => SessionId::parse(id).ok(),
         None => by_ancestors(state, params),
     };
+    let snapshot = Instant::now();
     let mut all = members(state);
     state
         .swarm
-        .retain_sessions(&|id| all.iter().any(|m| &m.id == id));
+        .retain_sessions(snapshot, &|id| all.iter().any(|m| &m.id == id));
     let me = me.and_then(|id| all.iter().position(|m| m.id == id));
     if method == methods::TOUCH {
         // hook 등록은 전역이다 — 이 데몬의 터미널이 아니면 조용히 넘어간다.
@@ -420,6 +433,8 @@ pub fn rpc(state: &Arc<DaemonState>, method: &str, params: &Value) -> Result<Val
     }
     let me = me.ok_or_else(|| invalid("session is not a running terminal of this daemon"))?;
     match method {
+        methods::CLAIM => Ok(claims::handle(state, &all, &all[me], params)),
+        methods::RELEASE => Ok(claims::release(&state.swarm, &all[me].id)),
         methods::SEND => send(state, &all, me, params),
         methods::PEERS => Ok(peers(state, &all, me)),
         _ => Ok(json!({ "notices": state.swarm.drain(&all[me].id, usize::MAX) })),
@@ -563,12 +578,17 @@ fn peers(state: &Arc<DaemonState>, all: &[Member], me: usize) -> Value {
     let now = Instant::now();
     let list: Vec<Value> = all
         .iter()
-        .filter(|m| m.id != all[me].id && (m.hook || m.agent.is_some()))
-        .map(|m| {
+        .filter(|m| m.id != all[me].id)
+        .filter_map(|m| {
+            let reserved = state.swarm.lock().claims.paths(&m.id, now);
+            if reserved.is_empty() && !m.hook && m.agent.is_none() {
+                return None;
+            }
             let mut peer = describe(m);
             peer["same_repo"] = json!(repo_root(&m.cwd) == root);
             peer["editing"] = json!(state.swarm.editing(&m.id, now));
-            peer
+            peer["reserved"] = json!(reserved);
+            Some(peer)
         })
         .collect();
     json!({ "me": describe(&all[me]), "repo": root, "peers": list })
@@ -637,24 +657,7 @@ pub fn hook_touch(
         params["cwd"] = json!(cwd);
     }
     if event == "PostToolUse" {
-        let input = payload.get("tool_input");
-        let one = || -> Vec<String> {
-            ["file_path", "notebook_path", "path", "filePath"]
-                .iter()
-                .find_map(|key| text_param(input?, key))
-                .map(str::to_string)
-                .into_iter()
-                .collect()
-        };
-        let (edit, paths) = match payload.get("tool_name").and_then(Value::as_str) {
-            Some(
-                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit" | "write" | "multiedit",
-            ) => (true, one()),
-            Some("Read" | "read") => (false, one()),
-            // Codex의 패치는 `apply_patch` 말고도 코드 모드의 `exec`
-            // (`tools.apply_patch(…)`)나 셸 명령에 실려 온다 — 도구 이름을 가리지 않는다.
-            _ => (true, patch_paths(input)),
-        };
+        let (edit, paths) = tool_paths(payload, PATHS_MAX);
         if !paths.is_empty() {
             params["paths"] = json!(paths);
             params["edit"] = json!(edit);
@@ -666,10 +669,31 @@ pub fn hook_touch(
     Some((event, params))
 }
 
+fn tool_paths(payload: &Value, limit: usize) -> (bool, Vec<String>) {
+    let input = payload.get("tool_input");
+    let one = || -> Vec<String> {
+        ["file_path", "notebook_path", "path", "filePath"]
+            .iter()
+            .find_map(|key| text_param(input?, key))
+            .map(str::to_string)
+            .into_iter()
+            .collect()
+    };
+    match payload.get("tool_name").and_then(Value::as_str) {
+        Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit" | "write" | "multiedit") => {
+            (true, one())
+        }
+        Some("Read" | "read") => (false, one()),
+        // Codex의 패치는 `apply_patch` 말고도 코드 모드의 `exec`
+        // (`tools.apply_patch(…)`)나 셸 명령에 실려 온다 — 도구 이름을 가리지 않는다.
+        _ => (true, patch_paths(input, limit)),
+    }
+}
+
 /// Codex `apply_patch` 본문이 고치는 파일들(`*** Update File: path` 줄). 문서는 본문이
 /// `tool_input.command`에 온다고만 한다 — 열쇠 이름과 문자열·배열 여부에 기대지 않고
 /// 입력의 모든 문자열에서 머리줄을 찾는다.
-fn patch_paths(input: Option<&Value>) -> Vec<String> {
+fn patch_paths(input: Option<&Value>, limit: usize) -> Vec<String> {
     fn gather<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a str>) {
         match value {
             Value::String(text) => out.push(text),
@@ -690,6 +714,13 @@ fn patch_paths(input: Option<&Value>) -> Vec<String> {
     if !text.contains("*** Begin Patch") {
         return Vec::new();
     }
+    // Code mode can wrap the patch in a quoted string with escaped line breaks.
+    // Leave backslashes alone in ordinary multi-line patches.
+    let text = if text.contains("*** Begin Patch\\n") || text.contains("*** Begin Patch\\r\\n") {
+        text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    } else {
+        text
+    };
     const HEADERS: [&str; 4] = [
         "*** Add File: ",
         "*** Update File: ",
@@ -703,7 +734,7 @@ fn patch_paths(input: Option<&Value>) -> Vec<String> {
         })
         .map(|path| path.trim().to_string())
         .filter(|path| !path.is_empty())
-        .take(PATHS_MAX)
+        .take(limit)
         .collect()
 }
 
@@ -746,6 +777,13 @@ fn context_text(result: &Value) -> Option<String> {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum SwarmCommand {
+    /// Reserve all listed files together before using a tool without a pre-edit hook.
+    Claim {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Release this terminal's file reservations after handing off the edits.
+    Release,
     /// List the other agent terminals and the files they edited recently.
     Peers,
     /// Send a note to one peer (id from `peers`) or to every agent in this repository.
@@ -766,6 +804,17 @@ pub fn run_cli(data_dir: &Path, command: SwarmCommand) -> i32 {
         return 2;
     };
     let (method, params) = match command {
+        SwarmCommand::Claim { paths } => {
+            let Ok(cwd) = std::env::current_dir() else {
+                eprintln!("iyagi-termd swarm: cannot resolve current directory");
+                return 1;
+            };
+            (
+                methods::CLAIM,
+                json!({ "session": session, "cwd": cwd, "paths": paths }),
+            )
+        }
+        SwarmCommand::Release => (methods::RELEASE, json!({ "session": session })),
         SwarmCommand::Peers => (methods::PEERS, json!({ "session": session })),
         SwarmCommand::Inbox => (methods::INBOX, json!({ "session": session })),
         SwarmCommand::Send { to, text } => (
@@ -787,6 +836,17 @@ pub fn run_cli(data_dir: &Path, command: SwarmCommand) -> i32 {
     }
     let result = reply.get("result").cloned().unwrap_or_default();
     match method {
+        methods::CLAIM => {
+            if result["claimed"] != true {
+                eprintln!(
+                    "{}",
+                    text_param(&result, "denied").unwrap_or("reservation failed")
+                );
+                return 1;
+            }
+            println!("files reserved");
+        }
+        methods::RELEASE => println!("released {} file(s)", result["released"]),
         methods::INBOX => println!(
             "{}",
             context_text(&result).unwrap_or_else(|| "no notes".to_string())
@@ -819,6 +879,9 @@ fn print_members(heading: &str, list: &Value) {
             line.push_str("  (no hook: reads notes with `swarm inbox`)");
         }
         println!("{line}");
+        for path in peer["reserved"].as_array().into_iter().flatten() {
+            println!("      reserved {}", path.as_str().unwrap_or("-"));
+        }
         for path in peer["editing"].as_array().into_iter().flatten() {
             println!("      editing {}", path.as_str().unwrap_or("-"));
         }

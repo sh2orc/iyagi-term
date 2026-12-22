@@ -8,7 +8,9 @@
  */
 
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { harnessFailNextStart, harnessMissions, prepare } from "./helpers";
+import { harnessFailNextStart, harnessMissions, keepCreateExtrasOpen, prepare } from "./helpers";
+
+test.beforeEach(({ page }) => keepCreateExtrasOpen(page));
 
 const QUICK_TEAM = "Codex · gpt-5.6-luna";
 
@@ -55,20 +57,27 @@ async function fillRepositoryAndRequirement(dialog: Locator): Promise<void> {
   await expect(dialog.getByTestId("create-submit-reason")).toHaveCount(0);
 }
 
-test("창 너비에 따라 목표와 팀을 나란히 또는 한 열로 보여 주고 입력값을 유지한다", async ({ page }) => {
+test("창 너비에 따라 목표 아래에 팀과 작업 권한을 나란히 또는 한 열로 보여 주고 입력값을 유지한다", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByTestId("new-mission-button").click();
   const form = await fillDialog(page, "넓은 화면에서 시작한 작업");
   const goal = form.getByTestId("create-goal");
   const team = form.getByTestId("create-team");
   const selected = await team.inputValue();
+  const policy = form.locator(".mission-create-policy");
   const goalBox = (await goal.boundingBox())!;
   const teamBox = (await team.boundingBox())!;
-  expect(teamBox.x).toBeGreaterThan(goalBox.x + goalBox.width);
-  expect(teamBox.y).toBeLessThan(goalBox.y + goalBox.height);
+  expect(teamBox.y).toBeGreaterThan(goalBox.y + goalBox.height);
+  // 고정된 단계 칩 머리말이 목표 질문을 덮지 않는다(스크롤 상자의 안쪽 여백만큼 내려앉던 회귀).
+  const heading = (await form.locator(".mission-create-heading").boundingBox())!;
+  const prompt = (await form.getByText("어떤 업무를 맡길까요?", { exact: true }).boundingBox())!;
+  expect(prompt.y).toBeGreaterThanOrEqual(heading.y + heading.height);
+  expect((await policy.boundingBox())!.x).toBeGreaterThan(teamBox.x + teamBox.width);
   await page.setViewportSize({ width: 375, height: 667 });
   const narrowGoal = (await goal.boundingBox())!;
-  expect((await team.boundingBox())!.y).toBeGreaterThan(narrowGoal.y + narrowGoal.height);
+  const narrowTeam = (await team.boundingBox())!;
+  expect(narrowTeam.y).toBeGreaterThan(narrowGoal.y + narrowGoal.height);
+  expect((await policy.boundingBox())!.y).toBeGreaterThan(narrowTeam.y + narrowTeam.height);
   await expect(goal).toHaveValue("넓은 화면에서 시작한 작업");
   await expect(team).toHaveValue(selected);
   expect(await form.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
@@ -210,15 +219,19 @@ test("목표와 저장소 누락 및 비용 형식 오류를 화면 순서대로
   await field("cost-cap").fill("1.12345678");
   await settings.press("Enter");
   for (const [name, message, value] of [
-    ["goal", /목표를 입력하세요/, "검색 정렬 개선"],
-    ["repo", /Git 저장소 경로를 입력하세요/, "/repo"],
+    // 빈 목표·폴더는 시작 버튼이 채울 칸으로 안내한다. 오류 표시는 잘못 채운 값에만 붙는다.
+    ["goal", "목표 입력하기", "검색 정렬 개선"],
+    ["repo", "작업 폴더 선택", "/repo"],
     ["cost-cap", /소수점 이하 6자리/, "1.25"],
   ] as const) {
+    if (typeof message === "string") await expect(field("submit")).toHaveText(message);
     await field("submit").press("Enter");
     const input = field(name);
     await expect(input).toBeFocused({ timeout: 1500 });
-    await expect(input).toHaveAttribute("aria-invalid", "true");
-    await expect(input).toHaveAccessibleDescription(message);
+    if (typeof message !== "string") {
+      await expect(input).toHaveAttribute("aria-invalid", "true");
+      await expect(input).toHaveAccessibleDescription(message);
+    }
     await input.fill(value);
     await expect(input).not.toHaveAttribute("aria-invalid", "true");
   }
@@ -647,9 +660,9 @@ test.describe("좁은 화면의 작업 작성", () => {
     await expect(repo).toBeHidden();
     const submit = form.getByTestId("create-submit");
     await expect(submit).toBeEnabled();
+    await expect(submit).toHaveText("목표 입력하기");
     await submit.press("Enter");
     await expect(goal).toBeFocused();
-    await expect(goal).toHaveAccessibleDescription(/목표를 입력하세요/);
     await page.keyboard.insertText("검색 개선");
     await page.keyboard.press("Control+Enter");
 

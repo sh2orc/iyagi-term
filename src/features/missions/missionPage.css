@@ -95,6 +95,47 @@
 .mission-decision-banner.saved {
   background: color-mix(in srgb, var(--ok) 12%, var(--bg-panel));
 }
+.mission-decision-banner.saved:is([data-reply-delivery="saved"], [data-reply-delivery="queued"]) {
+  background: var(--bg-panel);
+}
+.mission-decision-banner.saved:is([data-reply-delivery="unknown"], [data-reply-delivery="rejected"]) {
+  background: color-mix(in srgb, var(--warn) 14%, var(--bg-panel));
+}
+.mission-saved-reply {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+[data-reply-delivery="delivered"] .mission-saved-reply { color: var(--ok); }
+:is([data-reply-delivery="unknown"], [data-reply-delivery="rejected"]) .mission-saved-reply { color: var(--warn); }
+
+.mission-request-toggle {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: 28px;
+}
+.mission-request-toggle[aria-expanded=true] { border-color: var(--accent); }
+.mission-request-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 6px 12px;
+  max-height: min(24%, 200px);
+  min-height: 0;
+  overflow-y: auto;
+  scroll-padding-block: 6px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.mode-narrow .mission-decision-banner:has(.mission-request-toggle) {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.mode-narrow .mission-decision-banner:has(.mission-request-toggle) > span { flex-basis: 100%; }
 
 /* ---- 헤더 제어(§8) --------------------------------------------------------- */
 
@@ -450,6 +491,16 @@
   overflow: hidden;
 }
 .mission-workspace-toolbar > button:last-child { margin-left: auto; }
+.mission-workspace-toolbar .mission-edit-back {
+  min-width: 0;
+  max-width: min(36ch, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+  text-align: start;
+  color: var(--accent);
+}
 .mission-workspace-content .mission-detail-header {
   max-height: 40%;
   min-height: 0;

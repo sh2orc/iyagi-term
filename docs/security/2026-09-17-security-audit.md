@@ -169,7 +169,7 @@
 | `ccd`·`ccg`·`ccm` | 구현. macOS는 같은 샌드박스 플래그, `IYAGI_NO_SANDBOX=1`이면 옛 동작. PowerShell은 그대로 | `term-integrations/src/shell_profiles.rs` |
 | "모든 터미널"을 겨눈 AI 작성 규칙 | 구현. 보호 모드로만 저장된다 | `automationForm.ts`, `AutomationPage.tsx` |
 | Claude `PreToolUse` 거절 규칙 | 구현. 자격 증명 저장소 접근, Keychain 읽기, `sudo`·`doas`, 디스크 초기화·종료, 다운로드를 셸에 바로 넘기는 명령, `rm -rf /` | `term-integrations/src/tool_policy.rs`, `iyagi-termd/src/hook.rs`, `claude_hooks.rs` |
-| 입력 출처 기록 | 구현. `session.input`을 분 단위로 출처(이 컴퓨터의 사람·페어링된 기기)와 횟수·바이트만 저장하고 30일 뒤 지운다. 본문은 저장하지 않는다. 읽는 화면은 아직 없다 | `iyagi-termd/src/ipc/input_ledger.rs`, `term-storage/migrations/0016_input_sources.sql` |
+| 입력 출처 기록 | 구현. `session.input`을 분 단위로 출처(이 컴퓨터의 사람·페어링된 기기)와 횟수·바이트만 저장하고 30일 뒤 지운다. 본문은 저장하지 않는다. 읽는 수단은 0.1.49에는 없었고 바로 뒤에 붙였다(아래) | `iyagi-termd/src/ipc/input_ledger.rs`, `term-storage/migrations/0016_input_sources.sql` |
 | 페어링된 기기가 자동 입력 규칙을 만들거나 고치는 것 | 막음 | `ipc.rs` `method_allowed_for_origin` |
 | 평문 `http://` AI 주소 | 루프백만 허용 | `term-contracts/src/automation.rs`, `automationSpec.ts` |
 | 파일 권한 | `data/journals`·`data/missions*`·`logs` 0700, 저널 세그먼트·DB와 `-wal`·`-shm` 0600 | `paths.rs`, `journal.rs`, `storage.rs`, `main.rs` |
@@ -179,4 +179,13 @@
 
 **데몬 쪽 자동 입력 차단은 넣지 않았다.** AI가 쓴 글이 맨 셸에 닿으면 검토로 보내는 판정을 `automation/mod.rs`에 넣었다가 되돌렸다. `tests/automation.rs`의 통합 시험 12개가 맨 셸에 AI 글을 바로 쓰는 동작에 의존하고, "모든 터미널"을 고른 AI 규칙은 사용자의 명시적 선택이기도 하다. 대신 폼에서 그 조합을 보호 모드로만 저장하게 했다. API로 직접 만든 규칙과 예전에 저장된 규칙은 예전 동작을 유지한다.
 
-**남은 것:** FULL ACCESS 규칙이 보안 질문에 자동으로 답하는 것, 외부 전송 전 가리기의 누락(`pass=`·`AccountKey=`·`?key=`), 로컬 게이트웨이를 정책 지점으로 쓰는 것, 입력 출처 기록을 보는 화면, Claude 훅 카드의 안내 문구에 `PreToolUse` 더하기, GitHub의 룰셋·`release` 환경·Dependabot 알림 켜기(소유자만 가능).
+**0.1.49 뒤, 아직 커밋 전:** 외부 전송 전 가리기(`automation/writer.rs`)를 넓혔다. 알려진 접두사가 없어 새어 나가던 것 — `pass`로 끝나는 이름의 값, `key`로 끝나는 이름의 토큰 꼴 값(`AWS_SECRET_ACCESS_KEY=`·`AccountKey=`·`?key=`; `=`이거나 따옴표가 붙은 `:`일 때만이라 `primary_key=id`·`HTTP://Name:pass@host`은 그대로다), 슬랙·디스코드 웹훅 주소. 시험 `generic_key_names_and_webhook_addresses_are_masked`. `.netrc` 형식의 줄(`machine … password 값`)도 가린다.
+
+**0.1.49 뒤, 아직 커밋 전(이어서):**
+
+- **입력 출처 기록을 읽는 수단.** `remote.input_sources {since_ms?}`는 출처별 횟수·바이트·첫 분·마지막 분을 돌려준다(`since_ms`가 없으면 최근 30일). `remote.*`는 로컬 연결 전용이라 페어링된 기기는 부를 수 없다. 보고를 내기 직전에 세고 있던 분까지 써서, 방금 입력한 것도 보인다. 설정 → 호스트 패널의 "입력 기록"이 이를 보여 준다(`hosts/InputHistory.tsx`).
+- **`IYAGI_DAEMON_BIN`이 상대 경로면 쓰지 않는다.** `ccd`·`ccg`·`ccm`이 지금 폴더에 놓인 프로그램을 실행할 수 있었다.
+
+Rust 1.98으로 데몬 lib 1,273개, 통합 `input_sources`·`automation` 69개·`summary`가 통과하고 clippy `-D warnings`를 통과했다. 프런트엔드는 관련 vitest 43개 파일과 `tsc --noEmit`을 통과했다. 실제 앱에서 입력 기록이 어떻게 보이는지는 확인하지 않았다.
+
+**남은 것:** FULL ACCESS 규칙이 보안 질문에 자동으로 답하는 것, 로컬 게이트웨이를 정책 지점으로 쓰는 것, GitHub의 룰셋·`release` 환경·Dependabot 보안 알림 켜기(소유자만 가능).

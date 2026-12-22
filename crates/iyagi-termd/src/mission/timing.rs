@@ -23,6 +23,14 @@ const CHANGES_INLINE_BYTES: usize = 15 * 1024;
 /// still advance `revision`/event seq, but never `semantic_revision`.
 pub(super) const TIME_CHECKPOINT_METHOD: &str = "engine.time_checkpoint";
 pub(super) const ACTIVITY_METHOD: &str = "engine.activity";
+/// A Run's adapter event. Applying a result captures the workspace through
+/// Git, which can outlast one checkpoint interval: with an exact CAS the
+/// commit then lost to the time checkpoint on every pass and the finished
+/// Run stayed `running`, leaving a new candidate ref behind each time.
+pub(super) const ADAPTER_EVENT_METHOD: &str = "engine.adapter_event";
+/// A Run's workspace claim. Composing its input from dependency patches is Git
+/// work between the read and this commit, retried from the start on a lost CAS.
+pub(super) const PREPARE_WORKSPACE_METHOD: &str = "engine.prepare_workspace";
 
 pub(super) fn is_housekeeping(method: &str) -> bool {
     matches!(method, TIME_CHECKPOINT_METHOD | ACTIVITY_METHOD)
@@ -68,12 +76,15 @@ fn unlisted_transitions(current: &[Entity], upserts: &[Entity]) -> Vec<String> {
         .collect()
 }
 
-/// User RPC mutations whose expected_revision may predate housekeeping-only
-/// commits. Engine/actor commits keep their exact CAS.
+/// Mutations whose expected_revision may predate housekeeping-only commits:
+/// user RPCs, a Run's adapter event and its workspace claim. Other engine
+/// commits keep their exact CAS.
 fn tolerates_housekeeping(method: &str) -> bool {
     matches!(
         method,
-        methods::MISSION_CONTROL
+        ADAPTER_EVENT_METHOD
+            | PREPARE_WORKSPACE_METHOD
+            | methods::MISSION_CONTROL
             | methods::MISSION_MESSAGE
             | methods::MISSION_TASK_CONTROL
             | methods::MISSION_DECISION_ANSWER

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { shallow } from "zustand/shallow";
 import type { Binding } from "../../generated/Binding";
 import type { Task } from "../../generated/Task";
+import { sha256Hex } from "../daemon/sha256";
 import { bindingSupportsTask, canAssignTask, installationCheckFailed } from "./bindingSupport";
 import { blockedByBinding, waitingForQuota } from "./executionKind";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
@@ -12,12 +13,18 @@ import { assignmentKey, type OfficeBinding } from "./officeAssignment";
 type BindingName = OfficeBinding & { label: string };
 
 // Keep opaque references off display objects and out of serialized UI keys.
-const launchDetails = new WeakMap<OfficeBinding, Pick<Binding,
-  "program" | "auth_route" | "credential_ref" | "endpoint_ref" | "estimated_run_cost_usd_micros" | "resource_policy" | "capabilities"> &
-  { installationFailed: boolean }>();
+type LaunchSettings = Pick<Binding,
+  "program" | "runtime_version" | "experimental_version" | "auth_route" | "credential_ref" | "endpoint_ref" |
+  "estimated_run_cost_usd_micros" | "resource_policy" | "capabilities">;
+const launchDetails = new WeakMap<OfficeBinding, LaunchSettings & { installationFailed: boolean }>();
 
 export function reviewedInstallationFailed(binding?: OfficeBinding) {
   return !!binding && launchDetails.get(binding)?.installationFailed === true;
+}
+
+export function reviewedCodexSubscription(binding?: OfficeBinding) {
+  return binding?.runtime === "codex" && binding.provider_id === "openai" &&
+    launchDetails.get(binding)?.auth_route === "subscription";
 }
 
 export function reviewedTaskUnsupported(binding: OfficeBinding | undefined, kind: Task["kind"]) {
@@ -33,6 +40,23 @@ export function reviewedEstimate(binding?: OfficeBinding) {
 
 export function reviewedResources(binding?: OfficeBinding) {
   return binding && launchDetails.get(binding)?.resource_policy;
+}
+
+// Keep the same identity after restoring a draft without storing the CLI
+// path or account and endpoint references. Labels and run statistics don't
+// change where an instruction goes. Cache only immutable catalog projections.
+const routeKeys = new WeakMap<OfficeBinding, string>();
+export function instructionRouteKey(binding: OfficeBinding | Binding) {
+  const projected = launchDetails.get(binding);
+  const route = projected ?? ("auth_route" in binding ? binding : undefined);
+  if (!route) return undefined;
+  const cached = projected && routeKeys.get(binding);
+  if (cached) return cached;
+  const key = sha256Hex(new TextEncoder().encode(JSON.stringify([
+    binding.id, route.program, route.auth_route, route.credential_ref, route.endpoint_ref,
+  ])));
+  if (projected) routeKeys.set(binding, key);
+  return key;
 }
 
 // A model or Effort edit alone does not change sign-in. A connection can keep
@@ -72,13 +96,34 @@ export function retryRouteChanges(t: LabelTranslate, before: Binding, target: Bi
   return changes;
 }
 
+function sameLaunchSettings(a: LaunchSettings, b: LaunchSettings, retry: boolean) {
+  return a.program === b.program && a.auth_route === b.auth_route &&
+    a.credential_ref === b.credential_ref && a.endpoint_ref === b.endpoint_ref &&
+    (!retry || (a.estimated_run_cost_usd_micros === b.estimated_run_cost_usd_micros &&
+      shallow(a.resource_policy, b.resource_policy)));
+}
+
 export function matchesReviewedBinding(reviewed: OfficeBinding | undefined, fresh: Binding, retryKind?: Task["kind"]) {
   const details = reviewed && launchDetails.get(reviewed);
   return !!details && reviewed?.enabled !== false && fresh.enabled && assignmentKey(reviewed) === assignmentKey(fresh) &&
-    (!retryKind || (canAssignTask(fresh, retryKind) && details.estimated_run_cost_usd_micros === fresh.estimated_run_cost_usd_micros &&
-      shallow(details.resource_policy, fresh.resource_policy))) &&
-    details.program === fresh.program && details.auth_route === fresh.auth_route &&
-    details.credential_ref === fresh.credential_ref && details.endpoint_ref === fresh.endpoint_ref;
+    (!retryKind || canAssignTask(fresh, retryKind)) && sameLaunchSettings(details, fresh, !!retryKind);
+}
+
+// A model or effort rejected by one CLI version may work after an upgrade.
+function sameCliVersion(a: LaunchSettings, b: LaunchSettings) {
+  return a.runtime_version === b.runtime_version && (a.experimental_version ?? null) === (b.experimental_version ?? null);
+}
+
+export function matchesReviewedSession(reviewed: OfficeBinding | undefined, binding: Binding, kind: Task["kind"]) {
+  const details = reviewed && launchDetails.get(reviewed);
+  return !!details && sameCliVersion(details, binding) && matchesReviewedBinding(reviewed, binding, kind);
+}
+
+// Decisions can reopen in another view with a fresh catalog projection.
+export function sameReviewedSession(checked: OfficeBinding, current: OfficeBinding | undefined) {
+  if (!current || !current.enabled || assignmentKey(checked) !== assignmentKey(current)) return false;
+  const a = launchDetails.get(checked), b = launchDetails.get(current);
+  return !!a && !!b && !b.installationFailed && sameCliVersion(a, b) && sameLaunchSettings(a, b, true);
 }
 
 // Editing a connection keeps its ID. Invalidate only mounted views that display it.
@@ -142,6 +187,7 @@ export function useBindingCatalog(ids: readonly string[], refresh = 0, tasks?: r
         const { id, label, model_id, runtime, provider_id, effort, program, auth_route, credential_ref, endpoint_ref } = binding;
         const name = { id, label, model_id, runtime, provider_id, effort, enabled: binding.enabled };
         launchDetails.set(name, { capabilities: binding.capabilities, installationFailed: installationCheckFailed(binding), program, auth_route, credential_ref, endpoint_ref,
+          runtime_version: binding.runtime_version, experimental_version: binding.experimental_version,
           estimated_run_cost_usd_micros: binding.estimated_run_cost_usd_micros, resource_policy: { ...binding.resource_policy } });
         models.set(id, name);
       }

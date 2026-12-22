@@ -37,7 +37,7 @@ test("실행 설정의 병렬 수와 로컬 명령 제한을 지운 뒤 키보�
     await field.press("Tab");
     await expect(field).toHaveValue("3");
   }
-  await expect(summary).toContainText("동시 실행 최대 3개 · 로컬 명령 3분");
+  await expect(summary).toContainText("동시 실행 최대 3개(연결당 2개) · 로컬 명령 3분");
   // 병렬 수는 비우고 나가면 허용 최소값으로 되돌린다.
   await parallel.selectText();
   await parallel.press("Backspace");

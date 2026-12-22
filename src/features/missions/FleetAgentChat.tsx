@@ -8,7 +8,7 @@ import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { ChatRequests } from "./ChatRequests";
 import { deliveryReviewLabel, selectFleetInboxes, type ChatAddress, type FleetChatPosition, type NoteCursor, type NoteStamp } from "./fleetInbox";
 import { PeerNoteReader } from "./PeerNoteReader";
-import { deliveryLabelKey, instructionDeliveryKey, missionTitleIds, roleLabel, runModelText, llmName } from "./labels";
+import { deliveryLabelKey, instructionDeliveryKey, missionTitleIds, roleLabel, runModelText, cliName } from "./labels";
 import { MessageComposer } from "./MessageComposer";
 import { liveRecipient, messageTargetAcceptsInput, readdressDraft, useHasTaskDraft } from "./messageSubmission";
 import { missionReadGuard, useMissionConnectionStore } from "./missionConnection";
@@ -73,7 +73,7 @@ function labeledRecipient(store: MissionStoreState, target: FleetRecipient, fall
     id: run.id, title: store.tasks[run.task_id]?.title ?? "",
   })), fallback);
   const binding = store.runs[target.runId]?.binding_snapshot;
-  return { ...target, label: labels.get(target.runId), cli: binding && llmName(binding) };
+  return { ...target, label: labels.get(target.runId), cli: binding && cliName(binding) };
 }
 
 // Opening a restored chat leaves any hidden draft addressed to its original run.

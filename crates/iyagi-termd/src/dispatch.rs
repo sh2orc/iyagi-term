@@ -809,6 +809,13 @@ pub async fn route(
         methods::REMOTE_PAIR_CANCEL => remote_pair_cancel(&state, &request.params).map(Some),
         methods::REMOTE_DEVICES => Ok(Some(json!({ "devices": state.remote.devices() }))),
         methods::REMOTE_REVOKE => remote_revoke(&state, &request.params).map(Some),
+        methods::REMOTE_INPUT_SOURCES => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            return defer_blocking(&request.id, move || {
+                remote_input_sources(&state, &params).map(Some)
+            });
+        }
         methods::HOST_INFO => {
             let state = Arc::clone(&state);
             let target = request.params.get("mission_queue_v1").cloned();
@@ -3542,6 +3549,55 @@ fn remote_status(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcError
     }))
 }
 
+/// `remote.input_sources`: 출처별 입력량(이 컴퓨터·페어링 기기). 횟수와 바이트만이다 — 입력한
+/// 글은 어디에도 없다. `since_ms`가 없으면 최근 30일.
+fn remote_input_sources(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    use term_contracts::remote::{InputOrigin, InputSourceTotal, InputSourcesResult};
+    const DAY_MS: u64 = 86_400_000;
+    let since_ms = match params.get("since_ms") {
+        None | Some(serde_json::Value::Null) => {
+            crate::remote::wall_now_ms().saturating_sub(30 * DAY_MS)
+        }
+        Some(value) => value.as_u64().ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidArgument,
+                "since_ms must be a non-negative integer (unix ms)",
+            )
+        })?,
+    };
+    // The ledger keeps unix ms as a signed integer.
+    if since_ms > i64::MAX as u64 {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "since_ms is too far in the future",
+        ));
+    }
+    // The report adds rows up, so the minutes still being counted can be written now.
+    crate::ipc::input_ledger::flush(&state.storage);
+    let stored = state
+        .storage
+        .input_source_totals(since_ms)
+        .map_err(|e| RpcError::new(ErrorCode::DaemonUnavailable, e.to_string()))?;
+    let sources = stored
+        .into_iter()
+        .map(|row| InputSourceTotal {
+            origin: match row.origin {
+                term_storage::InputOrigin::Local => InputOrigin::Local,
+                term_storage::InputOrigin::Remote => InputOrigin::Remote,
+            },
+            device_id: row.device_id,
+            inputs: row.inputs,
+            bytes: row.bytes,
+            first_minute_ms: row.first_minute_ms,
+            last_minute_ms: row.last_minute_ms,
+        })
+        .collect();
+    encode(&InputSourcesResult { sources })
+}
+
 fn remote_enable(
     state: &Arc<DaemonState>,
     params: &serde_json::Value,
@@ -4003,6 +4059,43 @@ mod tests {
         };
         assert!(ack.get("error").is_none());
         assert_eq!(reply.await["error"]["message"], "summary_cancelled");
+    }
+
+    /// `binding.probe` and `runtime.detect` run a CLI for over a second. Awaited
+    /// inline they held every later request on the connection, typed input too.
+    #[tokio::test]
+    async fn a_cli_probe_is_answered_off_the_request_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), tokio::runtime::Handle::current())
+            .unwrap()
+            .state;
+        let conn = ConnectionId::generate();
+        let probe = RpcRequest::new(
+            "probe",
+            "binding.probe",
+            serde_json::json!({"binding_id": term_contracts::ids::SessionId::generate()}),
+        );
+        let Outcome::Deferred(reply) = route(
+            state.clone(),
+            &conn,
+            ConnRole::Control,
+            None,
+            &probe,
+            &mut 0,
+        )
+        .await
+        else {
+            panic!("binding.probe held the connection's request loop");
+        };
+        let reply = reply.await;
+        assert_eq!(reply["id"], "probe");
+        assert!(reply.get("error").is_some(), "no such binding: {reply}");
+        // Every other mission RPC is still answered in wire order.
+        let list = RpcRequest::new("list", "mission.list", serde_json::json!({}));
+        assert!(matches!(
+            route(state, &conn, ConnRole::Control, None, &list, &mut 0).await,
+            Outcome::Reply(_)
+        ));
     }
 
     /// 셸 pid가 재사용되면(같은 pid, 다른 시작 토큰) 그 프로세스의 hook 보고를
@@ -4845,15 +4938,19 @@ async fn dispatch_mission(
     };
     let params = request.params.clone();
     let method = request.method.clone();
-    let admission = state.clone();
-    let handled = tokio::task::spawn_blocking(move || {
+    let id = request.id.clone();
+    // These RPCs can start provider CLIs even without a mission Run.
+    let starts_cli = {
         use term_contracts::mission::rpc::methods;
-        // These RPCs can start provider CLIs even without a mission Run.
-        // Control, cancellation and recovery must remain available at capacity.
-        let _lease = if matches!(
+        matches!(
             method.as_str(),
             methods::BINDING_PROBE | methods::RUNTIME_DETECT
-        ) {
+        )
+    };
+    let admission = state.clone();
+    let work = move || {
+        // Control, cancellation and recovery must remain available at capacity.
+        let _lease = if starts_cli {
             Some(admission.model_lease().map_err(|message| {
                 MissionRpcError::new(MissionErrorCode::ProviderUnavailable, message)
             })?)
@@ -4865,36 +4962,51 @@ async fn dispatch_mission(
             Some(call) => call.measure_result(handle),
             None => handle(),
         }
-    })
-    .await
-    .unwrap_or_else(|join| {
-        Err(MissionRpcError::new(
-            MissionErrorCode::Internal,
-            format!("mission handler panicked: {join}"),
-        ))
-    });
-    match handled {
-        Ok(handled) => {
-            if let Some((mission_id, latest_seq)) = handled.notify {
-                state.broadcast_control(
-                    term_contracts::rpc::RpcEventKind::MissionChanged,
-                    serde_json::json!({
-                        "mission_id": mission_id.to_string(),
-                        "latest_seq": latest_seq.to_string(),
-                    }),
-                );
-            }
-            let response = RpcResponse::ok(request.id.clone(), handled.result);
-            Outcome::Reply(serde_json::to_value(&response).unwrap_or_default())
-        }
-        Err(error) => {
-            let response = serde_json::json!({
-                "v": term_contracts::rpc::PROTOCOL_VERSION,
-                "id": request.id,
-                "error": error,
+    };
+    let reply = async move {
+        // They used to queue on the request loop. Keep one at a time: each asks
+        // for an admission lease once, and one asked at capacity is refused.
+        static CLI_PROBES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _turn = if starts_cli {
+            Some(CLI_PROBES.lock().await)
+        } else {
+            None
+        };
+        let handled = tokio::task::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|join| {
+                Err(MissionRpcError::new(
+                    MissionErrorCode::Internal,
+                    format!("mission handler panicked: {join}"),
+                ))
             });
-            Outcome::Reply(response)
+        match handled {
+            Ok(handled) => {
+                if let Some((mission_id, latest_seq)) = handled.notify {
+                    state.broadcast_control(
+                        term_contracts::rpc::RpcEventKind::MissionChanged,
+                        serde_json::json!({
+                            "mission_id": mission_id.to_string(),
+                            "latest_seq": latest_seq.to_string(),
+                        }),
+                    );
+                }
+                let response = RpcResponse::ok(id, handled.result);
+                serde_json::to_value(&response).unwrap_or_default()
+            }
+            Err(error) => serde_json::json!({
+                "v": term_contracts::rpc::PROTOCOL_VERSION,
+                "id": id,
+                "error": error,
+            }),
         }
+    };
+    if starts_cli {
+        // Running a CLI takes over a second. Awaited inline it held every later
+        // request on this connection, typed input included (see `defer_blocking`).
+        Outcome::Deferred(Box::pin(reply))
+    } else {
+        Outcome::Reply(reply.await)
     }
 }
 

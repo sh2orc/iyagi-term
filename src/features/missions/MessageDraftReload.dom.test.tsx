@@ -102,6 +102,48 @@ it.each(["같은 실행", "새 실행", "시도 불일치", "수신자 정보 �
   } finally { ui.unmount(); client.dispose(); }
 });
 
+it.each(["같은 연결", "다른 계정", "이전 버전"] as const)(
+  "대기 지시를 복원할 때 연결 정보 원문을 저장하지 않고 담당자를 다시 확인한다 · %s", async mode => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const mission = fakeMission();
+    const old = { ...compatibleBinding(), model_id: "alpha", program: "/local/test/bin/agent",
+      credential_ref: "keyring:" + crypto.randomUUID(), endpoint_ref: crypto.randomUUID() };
+    const task = fakeTask(mission.id, "ready", { binding_id: old.id });
+    seedStore({ missions: [mission], tasks: [task] });
+    const text = "기존 화면을 검토해 주세요.";
+    const recipient = instructionRecipient(task, mission, old)!;
+    expect(recipient).not.toContain(old.program);
+    expect(recipient).not.toContain(old.credential_ref);
+    expect(recipient).not.toContain(old.endpoint_ref);
+    const legacy = JSON.stringify([task.id, null, task.attempt_count, old.id, {
+      runtime: old.runtime, model: old.model_id, effort: old.effort, provider: old.provider_id,
+    }]);
+    storage.loadOne.mockResolvedValueOnce({ text, recipient: mode === "이전 버전" ? legacy : recipient, revision: 1 });
+    storage.save.mockClear();
+    const current = { ...old, label: "Renamed", revision: "8",
+      credential_ref: mode === "다른 계정" ? "keyring:" + crypto.randomUUID() : old.credential_ref };
+    const send = vi.spyOn(client, "missionMessage");
+    const ui = renderUi(<MessageComposer mission={mission} task={task} assigned={current} recipient={task.title} placeholder="" />);
+    try {
+      await flushAsync();
+      const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=task-composer-send]")!;
+      const review = ui.container.querySelector("[data-testid=draft-recipient]");
+      expect(button.disabled).toBe(mode !== "같은 연결");
+      expect(ui.container.innerHTML).not.toContain(current.credential_ref);
+      expect(!!ui.container.querySelector(".mission-draft-recipient .link")).toBe(mode === "다른 계정");
+      if (mode === "같은 연결") expect(review).toBeNull();
+      else {
+        click(review);
+        await flushAsync();
+        expect(storage.save.mock.calls.at(-1)?.[1]).toEqual({ text, recipient: instructionRecipient(task, mission, current) });
+        expect(button.disabled).toBe(false);
+      }
+      expect(ui.container.querySelector("textarea")?.value).toBe(text);
+      expect(send).not.toHaveBeenCalled();
+    } finally { ui.unmount(); client.dispose(); }
+  },
+);
+
 it("두 대화의 저장이 모두 끝날 때까지 새로고침 확인을 요청한다", async () => {
   const warn = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
   let finish!: () => void;

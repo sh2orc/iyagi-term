@@ -14,6 +14,7 @@ import {
   pasteTooLargeText,
   priorityText,
   queueWaitText,
+  workloadFailureText,
   workloadStateText,
   isAbnormalExit,
   isCleanExit,
@@ -119,5 +120,67 @@ describe("isCleanExit — 오버레이 없이 창을 닫을 종료인가(04-ui �
     expect(isCleanExit({ code: 0, reason: "oom_kill", detail: "oom_kill 1" })).toBe(false);
     expect(isCleanExit({ code: 0, reason: "journal_limit", detail: null })).toBe(false);
     expect(isCleanExit({ code: 0, reason: "unknown", detail: null })).toBe(false);
+  });
+});
+
+describe("workloadFailureText — 창 없이 끝난 작업의 실패·중단 사유", () => {
+  const failed = (last_error_code: string | null, exit_code: number | null = null) =>
+    workloadFailureText({ state: "FAILED", exit_code, last_error_code });
+  const KNOWN: Array<[code: string, key: string]> = [
+    ["SPAWN_FAILED", "monitor.failure.spawnFailed"],
+    ["GROUP_ATTACH_FAILED", "monitor.failure.groupAttachFailed"],
+    ["CAPABILITY_UNAVAILABLE", "monitor.failure.capabilityUnavailable"],
+    ["DAEMON_UNAVAILABLE", "monitor.failure.daemonUnavailable"],
+    ["INVALID_ARGUMENT", "monitor.failure.invalidArgument"],
+    ["STARTING_WRITE_FAILED", "monitor.failure.startingWriteFailed"],
+    ["JOURNAL_LIMIT", "monitor.exit.journalLimit"],
+    ["DISK_FULL", "monitor.exit.diskFull"],
+    ["DAEMON_RESTART", "monitor.interrupted"],
+  ];
+
+  it.each(["ko", "en"] as const)("알려진 코드는 %s 문장으로 말하고 코드는 근거로 남긴다", (language) => {
+    useI18nStore.setState({ language });
+    for (const [code, key] of KNOWN) {
+      const sentence = translate(language, key);
+      // 사전에 없는 키는 키 그대로 나온다 — 두 언어 모두 문장이 있어야 한다.
+      expect(sentence, code).not.toBe(key);
+      expect(failed(code), code).toBe(`${sentence} — ${translate(language, "monitor.exit.detail", { detail: code })}`);
+    }
+    expect(translate("ko", "monitor.failure.spawnFailed")).not.toBe(translate("en", "monitor.failure.spawnFailed"));
+  });
+
+  it("시작 실패는 무엇을 확인할지 말한다", () => {
+    expect(failed("SPAWN_FAILED")).toBe("프로그램을 시작하지 못했습니다. 실행 파일과 작업 폴더를 확인한 뒤 다시 실행하세요 — 근거: SPAWN_FAILED");
+    useI18nStore.setState({ language: "en" });
+    expect(failed("SPAWN_FAILED")).toBe("The program could not be started. Check the executable and the working folder, then run it again — Evidence: SPAWN_FAILED");
+  });
+
+  it("모르는 코드는 확인할 수 없다고 말하고 코드를 그대로 보인다", () => {
+    expect(failed("SOMETHING_NEW")).toBe("종료 사유를 확인할 수 없습니다 — 근거: SOMETHING_NEW");
+    // 객체 기본 속성 이름이 코드로 와도 사전 키로 쓰지 않는다.
+    expect(failed("constructor")).toBe("종료 사유를 확인할 수 없습니다 — 근거: constructor");
+    expect(workloadFailureText({ state: "INTERRUPTED", exit_code: null, last_error_code: "SOMETHING_NEW" }))
+      .toBe("종료 사유를 확인할 수 없습니다 — 근거: SOMETHING_NEW");
+  });
+
+  it("코드가 없으면 실패는 확인 불가로, 중단은 재시작 안내로 말한다", () => {
+    expect(failed(null)).toBe("종료 사유를 확인할 수 없습니다");
+    expect(workloadFailureText({ state: "FAILED" })).toBe("종료 사유를 확인할 수 없습니다");
+    expect(failed("")).toBe("종료 사유를 확인할 수 없습니다");
+    expect(workloadFailureText({ state: "INTERRUPTED", exit_code: null, last_error_code: null })).toBe(translate("ko", "monitor.interrupted"));
+  });
+
+  it("종료 코드가 있으면 그 코드를 먼저 말하고, 오류 코드가 함께 오면 근거로 붙인다", () => {
+    expect(failed(null, 2)).toBe("프로세스가 종료 코드 2로 끝났습니다");
+    expect(failed("JOURNAL_LIMIT", 1)).toBe("프로세스가 종료 코드 1로 끝났습니다 — 근거: JOURNAL_LIMIT");
+    // 중단된 작업의 종료 코드는 결과가 아니다 — 재시작 안내가 먼저다.
+    expect(workloadFailureText({ state: "INTERRUPTED", exit_code: 0, last_error_code: "DAEMON_RESTART" }))
+      .toBe(`${translate("ko", "monitor.interrupted")} — 근거: DAEMON_RESTART`);
+  });
+
+  it("성공·취소·진행 중인 작업에는 사유를 붙이지 않는다", () => {
+    for (const state of ["SUCCEEDED", "CANCELLED", "RUNNING", "QUEUED"] as const) {
+      expect(workloadFailureText({ state, exit_code: 143, last_error_code: "SPAWN_FAILED" }), state).toBeNull();
+    }
   });
 });

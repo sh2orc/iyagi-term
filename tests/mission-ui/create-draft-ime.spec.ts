@@ -1,38 +1,39 @@
 import { beginComposition } from "../compose";
 import { expect, test, type Page } from "@playwright/test";
-import { prepare } from "./helpers";
+import { keepCreateExtrasOpen, prepare } from "./helpers";
+
+test.beforeEach(({ page }) => keepCreateExtrasOpen(page));
 
 test.beforeEach(async ({ page }) => {
   await prepare(page);
   await page.getByTestId("new-mission-button").click();
 });
 
-test("작성 사이드바의 닫기와 목표, 작업 구성 단추를 Tab과 Shift+Tab으로 순서대로 이동한다", async ({ page }) => {
+test("작성 사이드바의 닫기와 단계 칩, 목표를 Tab과 Shift+Tab으로 순서대로 이동한다", async ({ page }) => {
   const panel = page.getByTestId("mission-create-sidebar");
   const goal = panel.getByTestId("create-goal");
   const close = panel.getByRole("button", { name: "닫기", exact: true });
-  const outline = panel.getByTestId("outline-open");
-  const add = panel.getByRole("button", { name: "직접 추가", exact: true });
+  const chip = (name: string) => panel.locator(`.mission-jump [data-jump="${name}"]`);
+  const chips = ["mission", "folder", "team", "access"].map(chip);
   await expect(goal).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await expect(close).toBeFocused({ timeout: 1500 });
-  for (const control of [goal, outline, add]) {
-    await page.keyboard.press("Tab");
+  for (const control of [...chips].reverse().concat(close)) {
+    await page.keyboard.press("Shift+Tab");
     await expect(control).toBeFocused({ timeout: 1500 });
   }
-  for (const control of [outline, goal, close]) {
-    await page.keyboard.press("Shift+Tab");
+  for (const control of [...chips, goal]) {
+    await page.keyboard.press("Tab");
     await expect(control).toBeFocused({ timeout: 1500 });
   }
   await page.keyboard.press("Escape");
   await expect(panel).toBeHidden();
 });
 
-test("320px에서 Shift+Tab으로 이동한 닫기 버튼 하단을 부제가 가리지 않는다", async ({ page }) => {
+test("320px에서 Shift+Tab으로 이동한 닫기 버튼 하단을 단계 칩이 가리지 않는다", async ({ page }) => {
   const panel = page.getByTestId("mission-create-sidebar");
   await expect(panel.getByTestId("create-goal")).toBeFocused();
   await page.setViewportSize({ width: 320, height: 667 });
-  await page.keyboard.press("Shift+Tab");
+  // 목표 앞에는 단계 칩 넷이 있다.
+  for (let step = 0; step < 5; step++) await page.keyboard.press("Shift+Tab");
   const close = panel.getByRole("button", { name: "닫기", exact: true });
   await expect(close).toBeFocused();
   await expect(close).toBeInViewport({ ratio: 1 });
@@ -46,7 +47,7 @@ test("미션 작성 중 닫기와 취소 사이에서 Shift+Tab과 Tab으로 초
   const close = panel.getByRole("button", { name: "닫기", exact: true });
   const cancel = panel.getByRole("button", { name: "취소", exact: true });
   await expect(panel.getByTestId("create-goal")).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
+  await close.focus();
   await expect(close).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   expect.soft(await panel.evaluate(el => el.contains(document.activeElement))).toBe(true);

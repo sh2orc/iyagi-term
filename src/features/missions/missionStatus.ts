@@ -34,7 +34,7 @@ export function missionListGroup(mission: Pick<Mission, "state" | "phase" | "ope
 }
 
 /** 관제 필터와 카드가 같은 기준으로 조치 사유를 표시한다. */
-export function fleetAttention(mission: Mission, group = missionListGroup(mission)) {
+export function fleetAttention(mission: Mission, group = missionListGroup(mission)): "decision" | "acceptance" | "failed" | null {
   if (group === "decision" || group === "acceptance") return group;
   return group === "finished" && mission.state === "failed" ? "failed" : null;
 }
@@ -75,18 +75,17 @@ export function missionTabBadge(input: MissionTabBadgeInput): MissionTabBadge | 
  * 아직 안 뽑은 백그라운드 탭은 `mission.list` 요약(open_decision_count·state·phase)을 쓴다.
  */
 export function selectMissionTabBadge(
-  state: Pick<MissionStoreState, "missions" | "sync" | "decisions" | "runs">,
+  state: Pick<MissionStoreState, "missions" | "sync" | "decisions" | "runs" | "tasks">,
   missionId: string,
 ): MissionTabBadge | null {
   const mission = state.missions[missionId];
   const status = state.sync[missionId];
   const snapshotBacked = status !== undefined && status.atSeq !== "0";
-  const full = state as MissionStoreState;
   return missionTabBadge({
     state: mission?.state ?? null,
     phase: mission?.phase ?? null,
-    decisions: snapshotBacked ? selectOpenDecisionCount(full, missionId) : (mission?.open_decision_count ?? 0),
-    liveRuns: snapshotBacked ? selectLiveRunCount(full, missionId) : null,
+    decisions: snapshotBacked ? selectOpenDecisionCount(state, missionId) : (mission?.open_decision_count ?? 0),
+    liveRuns: snapshotBacked ? selectLiveRunCount(state, missionId) : null,
   });
 }
 

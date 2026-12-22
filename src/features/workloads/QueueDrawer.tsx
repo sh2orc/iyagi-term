@@ -1,6 +1,7 @@
 /**
  * QueueDrawer (04-ui.md §1·§7): 우측 drawer, 기본 닫힘.
- * - 대기열: wait_reason 문구(§7 그대로), effective priority, 순서, 자원 변경(QueuedPolicyEditor).
+ * - 맨 위: 관리 실행 현황·새 실행(JobOverview).
+ * - 대기열: wait_reason 문구(§7 그대로), effective priority, 순서, 우선순위·자원 변경(QueuedPrioritySelect·QueuedPolicyEditor).
  * - 관리 작업 목록: 상태, usage(cpu_cores, resident/accounted/committed을
  *   서로 다른 라벨로), root_exited badge, cancel(workload.cancel).
  * - "터미널 연결": 살아 있는 PTY는 attach, 종료된 Codex·Claude는 기록으로 재개.
@@ -25,11 +26,16 @@ import {
   priorityText,
   exitReasonText,
   queueWaitText,
+  workloadFailureText,
   workloadStateText,
 } from "../monitor/statusStrings";
 import { displayMetric, formatCores, formatGiB, parseU64 } from "../monitor/format";
 import { queueRows } from "../monitor/queueContext";
 import { QueuedPolicyEditor } from "./QueuedPolicyEditor";
+import { JobOverview, QueuedPrioritySelect } from "./JobOverview";
+import { AiRunList } from "./AiRunList";
+import { useLedgerUsage } from "../missions/hostWait";
+import { useLiveExecRuns } from "../missions/liveExecs";
 
 const ATTACH_ALL_CONCURRENCY = 3;
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
@@ -134,7 +140,12 @@ function QueueDrawerContent(): JSX.Element {
     listener => manager?.subscribe(listener) ?? (() => undefined), readHosts, readHosts,
   ) ?? [];
 
-  const rows = queueRows(queue, allWorkloads, host, remoteHosts ?? {});
+  // AI 작업 실행은 관리 작업이 아니지만 같은 동시 실행 자리를 쓴다 — 현황·대기 문장에 함께 센다.
+  const aiRuns = useLiveExecRuns(true);
+  // 데몬 장부가 센 자리 수: 목록에 없는 데몬 AI 호출까지 포함한다. 현황에는 목록 수와 따로 보이고,
+  // 대기 문장은 이 수를 쓴다(둘은 같은 응답이다). 응답이 없거나 오래되면 위 목록으로 센다.
+  const ledger = useLedgerUsage(true);
+  const rows = queueRows(queue, allWorkloads, host, remoteHosts ?? {}, aiRuns.length, ledger?.active ?? null);
   const queueHosts = rows.map(({ workload }) => workload && !isFinishedWorkload(workload.state) ? workload : undefined);
   const seenQueueKeys = new Set<string>();
   // 순번은 호스트별로 매겨진다. 취소 요청에 쓰는 호스트를 그대로 표시하고, 모호한 행은 추정하지 않는다.
@@ -202,6 +213,8 @@ function QueueDrawerContent(): JSX.Element {
           ×
         </button>
       </header>
+      {/* 종료 쪽은 아래 "최근 종료"에 보이는 행만 센다 — 목록에 없는 실패를 경고하지 않는다. */}
+      <JobOverview workloads={[...workloads, ...finished]} memory={workloadMemory} aiRunning={aiRuns.length} slots={ledger} />
       <ReliefPolicyToggle />
       {recoverable.length > 0 && <section aria-label={t("handoff.reservations")}>
         <h3>{t("handoff.reservations")}</h3>
@@ -262,6 +275,7 @@ function QueueDrawerContent(): JSX.Element {
                 <div className="queue-entry-actions">
                   <QueueCancelButton hostId={hostId} workloadId={entry.workload_id}
                     title={hostLabel ? `${hostLabel} · ${title}` : title} />
+                  <QueuedPrioritySelect entry={entry} workload={workload} title={hostLabel ? `${hostLabel} · ${title}` : title} />
                   <QueuedPolicyEditor workload={workload} title={title} hostLabel={hostLabel} />
                 </div>
               </li>
@@ -302,6 +316,7 @@ function QueueDrawerContent(): JSX.Element {
         </ul>
         {workloads.length === 0 ? <p className="muted">{t("queue.noWorkloads")}</p> : null}
       </section>
+      <AiRunList runs={aiRuns} />
       {finished.length > 0 ? (
         <section className="finished-list" aria-label={t("queue.finished.section")}>
           <div className="workload-list-head">
@@ -326,7 +341,8 @@ function QueueDrawerContent(): JSX.Element {
               const pane = paneIndex.paneFor(workload);
               const title = paneIndex.titleFor(workload, workloadMemory);
               const state = workloadStateText(workload.state);
-              const reason = pane?.exit ? exitReasonText(pane.exit) : null;
+              // 창이 없는 관리 실행(대기하다 시작했거나 창을 닫은 실행)의 실패·중단은 데몬 요약으로 이유를 댄다.
+              const reason = pane?.exit ? exitReasonText(pane.exit) : workload.mode === "managed" ? workloadFailureText(workload) : null;
               // 마지막으로 실행한 에이전트가 있으면 이름 앞에 그 표시를 붙인다.
               const agent = workloadListAgent(workload, workloadMemory);
               return (

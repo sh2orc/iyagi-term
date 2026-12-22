@@ -7,7 +7,13 @@ import { DeskFigure, DeskSymbols } from "../../app/office/Desk";
 import { fleetCrew, fleetShell } from "./fleetShell";
 import { InspectorExecutionCounts, type FleetInspectorPosition, type FleetInspectorReader } from "./MissionFleet";
 import FleetSpaces, { type SpacesDraft, type SpacesPosition, type SpacesReader } from "./FleetSpaces";
-import { MissionMap, missionMapLayout, type MissionMapView } from "./MissionMap";
+import { arrangeRooms, pinnedFirst } from "./roomLayout";
+import type { RoomRosterOrder, RoomSearch } from "./roomPlacementHistory";
+import { retainRefinements } from "./roomSelectionHistory";
+import { useRoomViewStore, type RoomView } from "./roomViewStorage";
+import { createInstructionLog } from "./RoomInstructionReport";
+import type { InstructionDrafts } from "./RoomInstructions";
+import { roomIndex, roomZoneKey, MissionMap, missionMapLayout, type MissionMapView } from "./MissionMap";
 import { useMapSelection } from "./useMapSelection";
 import { GroupSelection, type GroupBoardDraft, type GroupSelectionDraft } from "./MissionGroups";
 import { FleetBatchButton } from "./FleetBatchButton";
@@ -40,6 +46,8 @@ interface Props {
   cliByBinding: Bindings;
   groups: MissionGroup[];
   groupNames: ReadonlyMap<string, string>;
+  roomSearch?: RoomSearch;
+  roomRosterOrder?: RoomRosterOrder;
   filtered: boolean;
   onCreate?: (group?: string, repository?: string) => void;
   onOpen: (mission: Mission) => void;
@@ -115,6 +123,31 @@ function retainSelectedCards(selection: CardSelection, missions: readonly Missio
 export function retainCardSelection(draft: CardDraft, missions: readonly Mission[]): CardDraft {
   const selection = draft.selection && retainSelectedCards(draft.selection, missions);
   return selection === draft.selection ? draft : { ...draft, selection };
+}
+
+// A room that briefly disappeared while the floor was closed must be chosen again.
+export function retainRoomSelection(draft: SpacesDraft, missions: readonly Mission[]): SpacesDraft {
+  const placement = draft.placement;
+  const choice = placement?.choice;
+  if (!placement || !choice) return draft;
+  const { preview } = placement;
+  const missing = new Set(choice.refinements?.moves[0].before ?? choice.ids);
+  let missingAnchor = preview?.anchorId;
+  for (const m of missions) {
+    if (m.archived_at != null) continue;
+    missing.delete(m.id);
+    if (m.id === missingAnchor) missingAnchor = undefined;
+    if (!missing.size && !missingAnchor) break;
+  }
+  if (!missing.size && !missingAnchor) return draft;
+  if (missing.size && (!choice.refinements || [...missing].some(id => choice.ids.has(id)))) {
+    return { ...draft, placement: { ...placement, choice: undefined, preview: undefined, invalid: true } };
+  }
+  return { ...draft, placement: {
+    ...placement,
+    choice: missing.size ? { ...choice, refinements: retainRefinements(choice.refinements, id => !missing.has(id)) } : choice,
+    preview: preview && missingAnchor ? { ...preview, anchorId: null, onlyBlock: false } : preview,
+  } };
 }
 
 export type DashboardPosition = {
@@ -541,7 +574,7 @@ const MissionCards = memo(function MissionCards({ missions, cliByBinding, select
 });
 
 export const MissionDashboard = memo(function MissionDashboard({
-  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onRepair, onModelChoice, onOffice, onCreate, filtered, refreshKey, groups, groupNames,
+  missions, listedMissions, selected, onSelect, cliByBinding, onOpen, onDecision, onRepair, onModelChoice, onOffice, onCreate, filtered, refreshKey, groups, groupNames, roomSearch, roomRosterOrder,
   pins, onPinsChange, targetsCurrent, disabled, getControlTargets, onControl, onControlChanged, view, onViewChange, detailId, inspectorOnly, saveViewDraft, cancelCardStep,
   onSelectionModeChange, initialDraft, readDashboard, pendingInspectionId, continuation,
 }: Props) {
@@ -561,10 +594,11 @@ export const MissionDashboard = memo(function MissionDashboard({
   const pinAction = useMemo(() => ({ selectedId, pinned }), [selectedId, pinned]);
   const pinPointer = useRef<typeof pinAction | null>(null);
   const pinSpace = useRef<typeof pinAction | null>(null);
-  const prioritized = useMemo(() => !inspectorOnly && pins.size ? [
-    ...missions.filter(m => pins.has(m.id)), ...missions.filter(m => !pins.has(m.id)),
-  ] : missions, [missions, pins, inspectorOnly]);
   const mode = inspectorOnly ? "cards" : view === "groups" && !onCreate ? "status" : view;
+  const prioritized = useMemo(() => {
+    const rows = mode === "spaces" ? arrangeRooms(missions, groups) : missions;
+    return inspectorOnly ? rows : pinnedFirst(rows, pins);
+  }, [missions, groups, mode, pins, inspectorOnly]);
   // 카드 화면과 진행률 구독은 해제하고, 다른 보기에서는 탐색 위치와 편집 중인 값만 보관한다.
   const readCards = useRef<CardReader>(null);
   const [cardDraft, setCardDraft] = useState(initialDraft?.cards ?? null);
@@ -573,6 +607,57 @@ export const MissionDashboard = memo(function MissionDashboard({
   const readGroups = useRef<() => GroupBoardDraft | null>(null);
   const readSpaces = useRef<SpacesReader>(null);
   const [spacesDraft, setSpacesDraft] = useState(initialDraft?.spaces);
+  useLayoutEffect(() => {
+    if (!spacesDraft) return;
+    const { placement, viewEditor, viewSearch, pinHistory } = spacesDraft;
+    if (mode === "spaces") {
+      if ((placement || viewEditor || viewSearch || pinHistory) && readSpaces.current) {
+        setSpacesDraft({ ...spacesDraft, placement: undefined, viewEditor: undefined, viewSearch: undefined, pinHistory: undefined });
+      }
+      return;
+    }
+    const retained = retainRoomSelection(spacesDraft, missions);
+    if (retained !== spacesDraft) setSpacesDraft(retained);
+  }, [spacesDraft, mode, missions]);
+  const [zone, setZone] = useState(initialDraft?.spaces?.zone);
+  const viewStore = useRoomViewStore();
+  const [roomViewId, setRoomViewId] = useState(initialDraft?.spaces?.roomViewId);
+  const saved = mode === "spaces" ? viewStore.views?.find(v => v.id === roomViewId) : undefined;
+  // A room opened from a different tab must remain reachable when returning to the floor.
+  const activeView = saved && (!selectedId || saved.rooms.includes(selectedId)) ? saved : undefined;
+  const viewIds = useMemo(() => activeView && new Set(activeView.rooms), [activeView]);
+  const scoped = useMemo(() => viewIds ? prioritized.filter(m => viewIds.has(m.id)) : prioritized, [prioritized, viewIds]);
+  const scopedSearch = useMemo(() => {
+    if (!viewIds || !roomSearch) return roomSearch;
+    return { ...roomSearch, canReveal: (id: string) => viewIds.has(id) && roomSearch.canReveal(id) };
+  }, [viewIds, roomSearch]);
+  useLayoutEffect(() => {
+    if (mode === "spaces" && roomViewId && !activeView && viewStore.views) {
+      setRoomViewId(undefined);
+      setZone(undefined);
+    }
+  }, [mode, roomViewId, activeView, viewStore.views]);
+  const chooseRoomView = useCallback((next?: RoomView, nextZone?: string) => {
+    if (selected && ((next && !next.rooms.includes(selected.id)) ||
+        (nextZone && nextZone !== roomZoneKey(selected, groupNames)))) onSelect(null);
+    setRoomViewId(next?.id);
+    setZone(nextZone);
+  }, [selected, groupNames, onSelect]);
+  const [instructionLog] = useState(createInstructionLog);
+  const [instructionDrafts] = useState<InstructionDrafts>(() => new Map());
+  // Build the directory from summaries only. Pagination and live reads start inside the chosen zone.
+  const zones = useMemo(() => mode === "spaces" ? roomIndex(scoped, groupNames) : undefined,
+    [mode, scoped, groupNames]);
+  const requested = zone && zones ? zones.get(zone) : undefined;
+  const focusedZone = requested && (!selected || requested.items.includes(selected)) ? requested : undefined;
+  const mapMissions = focusedZone?.items ?? scoped;
+  useLayoutEffect(() => {
+    if (zone && zones?.size && !focusedZone) setZone(undefined);
+  }, [zone, zones, focusedZone]);
+  const chooseZone = useCallback((key?: string) => {
+    if (selected && key && !zones?.get(key)?.items.includes(selected)) onSelect(null);
+    setZone(key);
+  }, [selected, zones, onSelect]);
   const readInspector = useRef<FleetInspectorReader>(null);
   const [resume, setResume] = useState<(FleetInspectorPosition & { focusRequest?: boolean; reply?: Decision }) | undefined>(initialDraft?.inspector);
   // 같은 관제에서 작업을 오갈 때만 위치를 보관한다. 실행·메모 본문이나 구독은 보관하지 않는다.
@@ -632,7 +717,9 @@ export const MissionDashboard = memo(function MissionDashboard({
       return {
         cards,
         inspector,
-        spaces: spaces && { limit: spaces.limit, cursor: spaces.cursor, side: spaces.side },
+        spaces: spaces && { limit: spaces.limit, cursor: spaces.cursor, side: spaces.side, zoom: spaces.zoom,
+          zone: spaces.zone, roomViewId: spaces.roomViewId, attentionReturn: spaces.attentionReturn,
+          attentionMarks: spaces.attentionMarks, unreviewedOnly: spaces.unreviewedOnly || undefined },
       };
     },
     draft() {
@@ -655,10 +742,10 @@ export const MissionDashboard = memo(function MissionDashboard({
     const retained = retainCardSelection(cardDraft, missions);
     if (retained !== cardDraft) setCardDraft(retained);
   }, [cardDraft, mode, missions, inspectorOnly]);
-  // 상세 패널을 열기 전에는 화면에 그리는 방만 묶는다.
-  const roomNames = mode === "spaces" && selected ? groupNames : null;
+  // A focused zone is already ordered. Keep previous/next and reply shortcuts in the same scope.
+  const navigationZones = selected && !focusedZone ? zones : undefined;
   const { ordered, laneLayout, groupClusters, roomOrder } = useMemo(
-    () => missionMapLayout(mode, prioritized, groups, roomNames), [mode, prioritized, groups, roomNames]);
+    () => missionMapLayout(mode, mapMissions, groups, navigationZones), [mode, mapMissions, groups, navigationZones]);
   const fallbackTitle = t("missions.tabTitle");
   // 상세에서는 아직 화면에 그리지 않은 카드까지 이동할 수 있다.
   const destinations = selected ? ordered : null;
@@ -820,13 +907,17 @@ export const MissionDashboard = memo(function MissionDashboard({
   const map = <MissionMap missions={prioritized} pins={pins} cliByBinding={cliByBinding} filtered={filtered} inspectedId={selectedId}
     laneLayout={laneLayout} groupClusters={groupClusters}
     view={view} onViewChange={onViewChange} onCreate={onCreate} onOpen={inspect}
-    replyShortcuts={onDecision && <FleetReplyShortcuts missions={prioritized} selectedId={selectedId} resume={(mission, reply) => {
+    replyShortcuts={onDecision && <FleetReplyShortcuts missions={mapMissions} selectedId={selectedId} resume={(mission, reply) => {
       inspect(mission, targetsCurrent([mission]) ? reply : undefined);
     }} />}
     initialBoardDraft={initialDraft?.groups} readBoardDraft={readGroups}
     inspectorOnly={inspectorOnly} saveViewDraft={saveViewDraft} onLeaveCards={() => setCardDraft(readCards.current?.draft() ?? null)}
     onLeaveSpaces={() => { if (readSpaces.current) setSpacesDraft(readSpaces.current.draft()); }}
-    spaces={<FleetSpaces missions={prioritized} pins={pins} cliByBinding={cliByBinding} groupNames={groupNames} selected={selectedId}
+    spaces={<FleetSpaces missions={mapMissions} pins={pins} cliByBinding={cliByBinding} groupNames={groupNames} selected={selectedId}
+      zones={zones} zone={focusedZone ? zone : undefined} chooseZone={chooseZone} roomSearch={scopedSearch} roomRosterOrder={roomRosterOrder}
+      viewScope={{ store: viewStore, active: activeView, candidates: prioritized, count: scoped.length, choose: chooseRoomView }}
+      instructionDrafts={instructionDrafts} instructionLog={instructionLog} cancelStep={cancelCardStep}
+      onCreate={onCreate} targetsCurrent={targetsCurrent} disabled={disabled}
       refreshKey={refreshKey} onOpen={inspect} onOffice={onOffice} detailId={detailId}
       roomOrder={roomOrder} draft={spacesDraft} readDraft={readSpaces} />}
     cards={<MissionCards missions={prioritized} cliByBinding={cliByBinding} selected={selectedId} groupNames={groupNames}

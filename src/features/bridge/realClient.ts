@@ -42,6 +42,7 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import type { InputSourcesResult } from "../../generated/InputSourcesResult";
 import type { HandoffContext, HandoffPreview, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage, RemoteAccessStatus, RemoteDevice, PairingOffer, HostInfo } from "../daemon/client";
 import type { AutomationAiClearParams } from "../../generated/AutomationAiClearParams";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
@@ -392,6 +393,10 @@ export class RealDaemonClient implements DaemonClient {
   async remoteRevoke(deviceId: string): Promise<boolean> {
     const result = await this.rpc<{ revoked: boolean }>("remote.revoke", { device_id: deviceId });
     return result.revoked;
+  }
+
+  async remoteInputSources(sinceMs?: number): Promise<InputSourcesResult> {
+    return this.rpc("remote.input_sources", sinceMs === undefined ? {} : { since_ms: sinceMs });
   }
 
   hostInfo(target?: import("../daemon/client").MissionQueueTarget): Promise<HostInfo> {

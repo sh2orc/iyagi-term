@@ -1,0 +1,43 @@
+.mission-assignment-history {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 3px 12px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mission-assignment-history > :is(details, span) {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+.mission-assignment-history summary,
+.mission-assignment-history > span {
+  padding-block: 7px;
+  line-height: 16px;
+}
+.mission-assignment-history summary { cursor: pointer; }
+.mission-assignment-history summary:hover { color: var(--fg); }
+.mission-assignment-history dl {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 10px;
+  border-inline-start: 2px solid var(--border);
+}
+.mission-assignment-history dt { font-weight: 600; }
+.mission-assignment-history dd { margin: 2px 0 0; }
+.mission-assignment-history dd bdi:last-of-type { color: var(--fg); }
+.mission-assignment-history [data-restore-role] {
+  margin-inline-start: 8px;
+}
+.mission-assignment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-inline-start: auto;
+}
+.mission-assignment-history button { min-height: 30px; }
+@media (any-pointer: coarse), (max-width: 620px) {
+  .mission-assignment-history button, .mission-assignment-history summary { min-height: 40px; }
+}

@@ -11,6 +11,39 @@ import {
 
 beforeEach(() => { resetAllMissionState(); resetMissionConnectionForTests(); });
 
+it("이전 실행이나 교체된 지시의 바로가기를 열어도 다른 실패 원문을 대신 불러오지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "running");
+  const failed = fakeMessage(mission.id, "user", { target_task_id: task.id, run_id: run.id, delivery: "rejected",
+    body_ref: await uploadMockText(client, "처음 보낸 지시") });
+  const replacement = fakeMessage(mission.id, "user", { target_task_id: task.id, run_id: run.id, delivery: "unknown",
+    supersedes_message_id: failed.id, body_ref: await uploadMockText(client, "이후 교체한 지시") });
+  seedStore({ missions: [mission], tasks: [task], runs: [run], messages: [failed, replacement] });
+  const read = vi.spyOn(client, "artifactRead");
+  const detail = (messageId: string, runId: string) => <RunDetail mission={mission} task={task} detailTab="changes"
+    onDetailTabChange={vi.fn()} revealComposer deliveryTarget={{ messageId, runId, review: true }} />;
+  const view = renderUi(detail(failed.id, run.id));
+  try {
+    await flushAsync();
+    expect(view.container.querySelector(".task-instruction-review")).toBeNull();
+    view.rerender(detail(replacement.id, "previous"));
+    await flushAsync();
+    expect(view.container.querySelector(".task-instruction-review")).toBeNull();
+    expect(read.mock.calls.some(([p]) => [failed.body_ref.id, replacement.body_ref.id].includes(p.artifact_id))).toBe(false);
+    view.rerender(detail(replacement.id, run.id));
+    await flushAsync(5);
+    expect(view.container.querySelector(".team-original")?.textContent).toBe("이후 교체한 지시");
+    // AI Office keeps revealComposer set while a draft is visible.
+    view.rerender(<RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={vi.fn()} revealComposer />);
+    click(view.container.querySelector(".task-review-toggle"));
+    expect(view.container.querySelector(".task-instruction-review")).not.toBeNull();
+    click(view.container.querySelector(".task-review-toggle"));
+    expect(view.container.querySelector(".task-instruction-review")).toBeNull();
+  } finally { view.unmount(); client.dispose(); }
+});
+
 it("추가 지시에 현재 실행의 전달 시점과 전송 기록을 표시하고 다른 담당과 결정 답변은 제외한다", async () => {
   const client = installMockClient({ resourceIntervalMs: 0 });
   const mission = fakeMission();

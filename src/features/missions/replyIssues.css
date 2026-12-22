@@ -19,4 +19,9 @@
 }
 .reply-issue > span { flex: 1 1 16rem; min-width: 0; }
 .reply-issues .reply-issue small { display: block; color: var(--warn); }
-.reply-record { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.reply-issues summary span,
+.reply-issues summary[data-waiting-only],
+.reply-issues .reply-issue[data-delivery="queued"] small { color: var(--fg-muted); }
+.reply-issue > small { flex-basis: 100%; }
+.reply-issue > .edit-wait-links { flex-basis: 100%; }
+.reply-task, .reply-record { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }

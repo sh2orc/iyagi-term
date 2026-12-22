@@ -1,0 +1,158 @@
+.mission-model-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.mission-model-field > select:only-child { grid-column: 1 / -1; }
+.mission-model-field .mission-model-find {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+.mission-model-find .mission-icon { color: var(--accent); }
+.mission-model-finder {
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 9px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-panel));
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 400;
+}
+.mission-model-finder input[type="search"] {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.mission-model-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.mission-model-filters button {
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+}
+.mission-model-filters small {
+  margin-inline-start: auto;
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.mission-model-field .mission-model-level {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  color: var(--fg-muted);
+}
+.mission-model-field .mission-model-level select {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  min-height: 34px;
+  font: inherit;
+  color: var(--fg);
+}
+.mission-model-effort-hint { color: var(--accent); }
+.mission-model-empty {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.mission-model-empty > span { flex-basis: 100%; }
+.mission-model-empty button {
+  max-width: 100%;
+  min-height: 32px;
+  height: auto;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.mission-model-matches {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 4px;
+  margin: -4px;
+  max-height: clamp(145px, 31vh, 300px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 5px;
+}
+.mission-model-matches button {
+  display: grid;
+  grid-template-columns: 4px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 10px;
+  padding: 8px 10px;
+  text-align: start;
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--fg);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-raised);
+}
+.mission-model-matches button::before {
+  content: "";
+  grid-row: 1 / 3;
+  align-self: stretch;
+  background: var(--cli-color, var(--fg-muted));
+  border-radius: 3px;
+}
+.mission-model-matches button > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  grid-column: 2;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--fg-muted);
+}
+.mission-model-matches strong { color: var(--warn); }
+.mission-model-matches .mission-icon { grid-area: 1 / 3 / 3 / 4; color: var(--ok); }
+.mission-model-field button:is([aria-pressed="true"], [aria-expanded="true"], :enabled:hover) {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
+  border-color: var(--accent);
+  color: var(--fg);
+}
+@media (max-width: 620px), (any-pointer: coarse) {
+  .mission-model-field :is(button, select, input[type="search"]),
+  .mission-model-field .mission-model-level select { min-height: 44px; }
+  .mission-model-finder { padding: 7px; }
+}

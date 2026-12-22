@@ -443,7 +443,20 @@ impl MissionService {
         if start.binding.runtime == RuntimeKind::Fake {
             return Ok(());
         }
-        let mut binding = start.binding.clone();
+        let kind = if start.workspace_access.writable() {
+            TaskKind::Implement
+        } else {
+            TaskKind::Research
+        };
+        self.validate_launch_target(&start.binding, &[kind])
+    }
+
+    pub(super) fn validate_launch_target(
+        &self,
+        target: &Binding,
+        kinds: &[TaskKind],
+    ) -> Result<(), MissionRpcError> {
+        let mut binding = target.clone();
         let current = self.current_binding_document(&binding.id)?;
         let observed = self.current_observation(current.as_ref(), &binding);
         let observed = observed.ok_or_else(|| {
@@ -454,13 +467,9 @@ impl MissionService {
         })?;
         binding.capabilities =
             self.launch_capabilities(&binding, current.as_ref(), observed.version.as_deref());
-        let kind = match start.workspace_access {
-            crate::agent_runtime::WorkspaceAccess::ReadOnly
-            | crate::agent_runtime::WorkspaceAccess::DelegatedReadOnly => TaskKind::Research,
-            crate::agent_runtime::WorkspaceAccess::Write
-            | crate::agent_runtime::WorkspaceAccess::FullAccess => TaskKind::Implement,
-        };
-        self.require_launch_capability(&binding, current.as_ref(), kind)?;
+        for &kind in kinds {
+            self.require_launch_capability(&binding, current.as_ref(), kind)?;
+        }
         let actual =
             (self.installation_probe)(&binding.program, binding.runtime, observed.executable.as_ref()).map_err(|_| {
                 MissionRpcError::new(MissionErrorCode::CapabilityUnsupported,

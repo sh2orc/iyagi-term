@@ -54,7 +54,7 @@ describe("codexHooksIntegration.classifyHooksStatus", () => {
 describe("codexHooksIntegration.manualSnippet", () => {
   it("SessionStart·SessionEnd·Stop을 담고 Notification은 없다", () => {
     const parsed = JSON.parse(manualSnippet("iyagi-termd hook --agent codex"));
-    expect(Object.keys(parsed.hooks).sort()).toEqual(["PostToolUse", "SessionEnd", "SessionStart", "Stop"]);
+    expect(Object.keys(parsed.hooks).sort()).toEqual(["PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop"]);
     expect(parsed.hooks.Notification).toBeUndefined();
   });
 });

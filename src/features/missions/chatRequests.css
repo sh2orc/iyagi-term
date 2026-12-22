@@ -1,3 +1,13 @@
+.mission-team-request[data-team-gate],
+button[data-detail-gate],
+button[data-edit-decision],
+button[data-chat-gate] {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
 .reply-connection-off { color: var(--warn); overflow-wrap: anywhere; }
 .fleet-question-history {
   flex: 1 0 100%;
@@ -18,6 +28,20 @@
 .chat-requests { min-width: 0; max-width: 100%; }
 .chat-requests summary { cursor: pointer; color: var(--accent); }
 .chat-requests[open] { flex: 1 0 100%; }
+.edit-wait-owner .chat-requests { grid-column: 1 / -1; font-size: 12px; }
+.edit-wait-owner .chat-requests summary {
+  padding-block: 5px;
+  color: var(--accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.edit-wait-owner .chat-requests summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+@media (any-pointer: coarse) {
+  .edit-wait-owner .chat-requests summary { padding-block: 14px; }
+}
 .chat-requests > div { display: grid; gap: 4px; margin-top: 6px; max-height: 24vh; overflow: auto; padding: 3px; }
 .chat-requests button, button.chat-request-first {
   display: flex;
@@ -36,3 +60,20 @@
 :is(.chat-requests, .chat-request-first) b { color: var(--warn); }
 :is(.chat-requests, .chat-request-first) span { margin-inline-start: auto; }
 :is(.chat-requests, .chat-request-first) .fleet-question-preview { flex: 1 0 100%; }
+
+:is(.fleet-decision-review, .mission-request-list) .fleet-review-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 8px 10px;
+  min-height: 36px;
+  height: auto;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fleet-review-choice b { color: var(--warn); }
+.fleet-review-choice time { color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.fleet-review-choice bdi { flex: 1 1 12em; min-width: 0; }
+.fleet-review-choice .fleet-review-action { margin-inline-start: auto; color: var(--accent); }

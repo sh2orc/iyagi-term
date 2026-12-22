@@ -1,6 +1,6 @@
 /** Team navigation and a single, full-size execution workspace. */
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { cyclePanelTab, modalControls } from "../../app/dialogFocus";
 import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
@@ -15,7 +15,11 @@ import { openBoardOffice, openMissionFleet } from "./entryPoints";
 import { syncMissionFromHint, useMissionStore } from "./store";
 import {
   LIVE_RUN_STATES,
+  agentRequest,
+  isTaskReply,
   matchesTaskInput,
+  replyRecipientRun,
+  requestOrder,
   selectAutoSelectTaskId,
   selectLiveRunCount,
   selectMissionRuns,
@@ -27,12 +31,18 @@ import {
   defaultRightPane,
   rememberBoardSeat,
   useMissionUiStore,
+  type MissionUiState,
   type RightPane,
+  type SeatTab,
 } from "./uiStore";
 import { LeadConversation } from "./LeadConversation";
 import { PendingMessages } from "./PendingMessages";
 import { RoleInstructions } from "./RoleInstructions";
-import { TeamList } from "./TeamList";
+import { TeamList, type ReplyOwnerTarget } from "./TeamList";
+import { savedReplyLabel } from "./ReplyIssues";
+import { RequestLink } from "./ChatRequests";
+import { hasReplyDraft, moreRequestsLabel, useReplyDrafts } from "./decisionAnswers";
+import type { DeliveryTarget, OpenTaskInstructions } from "./TaskDeliveryLink";
 import { OrchestrationBoard } from "./OrchestrationBoard";
 import type { FlowResultTarget } from "./flowEvidence";
 import { AttemptRecord, RunDetail } from "./RunDetail";
@@ -53,7 +63,7 @@ import { useRepairLinks } from "./useRepairLinks";
 import { useBindingCatalog } from "./usePendingBinding";
 import { openNewMissionFrom } from "./followUp";
 import { repositoryName } from "./missionStatus";
-import { missionStateLabelKey, phaseLabelKey, runCliNames } from "./labels";
+import { deliveryLabelKey, missionStateLabelKey, phaseLabelKey, runCliNames, taskMatchesFilter } from "./labels";
 import { isCostDecision } from "./costs";
 import { approvalText, fileChangeRequest } from "./FileChangeApproval";
 import { MissionErrorNotice, missionError, type MissionErrorAction, type MissionUiError } from "./errors";
@@ -257,9 +267,48 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   }, [containerEl, mode, ui?.rightPane]);
   const patchUi = useMissionUiStore((s) => s.patchUi);
   const selectTaskInUi = useMissionUiStore((s) => s.selectTask);
-  const selectTeamTask = useCallback((taskId: string) => selectTaskInUi(missionId, taskId), [missionId, selectTaskInUi]);
+  const [composerJump, setComposerJump] = useState<{
+    taskId: string | null; focusInput?: boolean; delivery?: DeliveryTarget;
+  } | null>(null);
+  const [listReceipt, setListReceipt] = useState<{
+    missionId: string; taskId: string; issueId?: string; replyId?: string; instructRunId?: string;
+  } | null>(null);
+  const [editOrigin, setEditOrigin] = useState<{
+    missionId: string; owner: string; waitingId: string; action: "record" | "instruct" | "delivery"; fromList: boolean;
+  } & Pick<MissionUiState, "detailTab" | "boardOrigin"> | null>(null);
+  const selectTeamTask = useCallback((taskId: string, waitingId?: string, action: "record" | "instruct" | "delivery" = "record") => {
+    const current = useMissionUiStore.getState().getUi(missionId);
+    const fromDetail = waitingId && current.selectedTaskId === waitingId && !current.selectedRunId;
+    setListReceipt(null);
+    const boardOrigin = fromDetail && current.boardOrigin?.taskId === waitingId ? current.boardOrigin : undefined;
+    setEditOrigin(previous => waitingId ? {
+      missionId, owner: taskId, waitingId, action, boardOrigin, fromList: mode === "narrow" && !current.sheetOpen,
+      detailTab: fromDetail ? current.detailTab : "activity",
+    } : action === "delivery" && previous?.owner === taskId ? previous : null);
+    selectTaskInUi(missionId, taskId, boardOrigin ? { from: "board" } : undefined);
+  }, [missionId, mode, selectTaskInUi]);
+  const openInstructions = useCallback<OpenTaskInstructions>((taskId, waitingId, delivery) => {
+    selectTeamTask(taskId, waitingId, delivery ? "delivery" : "instruct");
+    if (delivery?.fromIssues) setEditOrigin(null);
+    if (delivery && !waitingId && mode === "narrow") {
+      setListReceipt({ missionId, taskId, issueId: delivery.fromIssues ? delivery.messageId : undefined });
+    }
+    setComposerJump({ taskId, focusInput: !delivery, delivery });
+  }, [selectTeamTask, missionId, mode]);
   const autoSelectTask = useMissionUiStore((s) => s.autoSelectTask);
   const openTaskDetail = useMissionUiStore((s) => s.openTaskDetail);
+  const openReply = useCallback((taskId: string, runId: string | undefined, replyId: string, owner?: ReplyOwnerTarget) => {
+    if (owner?.instructRunId) openInstructions(taskId, owner.waitingId);
+    else {
+      setComposerJump(null);
+      if (owner) selectTeamTask(taskId, owner.waitingId);
+      else {
+        setEditOrigin(null);
+        openTaskDetail(missionId, taskId, runId);
+      }
+    }
+    setListReceipt(mode === "narrow" ? { missionId, taskId, replyId, instructRunId: owner?.instructRunId } : null);
+  }, [mode, missionId, openTaskDetail, selectTeamTask, openInstructions]);
   const openAttempt = useCallback((run: Run) => {
     if (run.mission_id === missionId) openTaskDetail(missionId, run.task_id, run.id);
   }, [missionId, openTaskDetail]);
@@ -317,21 +366,70 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   }, [autoTaskId, selectedTaskId, missionId, autoSelectTask]);
   const selectedTaskLive = useMissionStore((s) => (selectedTaskId !== null ? s.tasks[selectedTaskId] ?? null : null));
   const previousSheetOpen = useRef(effectiveUi.sheetOpen);
+  const returnReceipt = mode === "narrow" && rightPane === "detail" &&
+    listReceipt?.missionId === missionId && listReceipt.taskId === selectedTaskId ? listReceipt : null;
+  const waitingId = editOrigin?.missionId === missionId && editOrigin.owner === selectedTaskId
+    ? editOrigin.waitingId : undefined;
+  const originalTask = useMissionStore(s => waitingId && s.tasks[waitingId]?.mission_id === missionId
+    ? s.tasks[waitingId] : undefined);
+  const returnToList = editOrigin?.fromList && mode === "narrow" && originalTask &&
+    (!!returnReceipt?.replyId || taskMatchesFilter(originalTask.state, effectiveUi.filter));
+  const returnToWaitingTask = () => {
+    if (!originalTask || !editOrigin) return;
+    if (returnToList) {
+      closeSheetInUi(missionId);
+      return;
+    }
+    // An edit can finish while the owner is open. Return to the task's
+    // current state even if it has left the filtered list.
+    flushSync(() => {
+      setEditOrigin(null);
+      selectTaskInUi(missionId, originalTask.id);
+      patchUi(missionId, { detailTab: editOrigin.detailTab, boardOrigin: editOrigin.boardOrigin });
+    });
+    const detail = containerRef.current?.querySelector(".mission-workspace-content");
+    const action = editOrigin.action === "delivery" ? "data-task-delivery"
+      : editOrigin.action === "instruct" ? "data-contact-owner" : "data-detail-owner";
+    (detail?.querySelector<HTMLElement>(`[${action}="${editOrigin.owner}"]`)
+      ?? detail?.querySelector<HTMLElement>(`[data-detail-owner="${editOrigin.owner}"]`)
+      ?? detail?.querySelector<HTMLElement>(".mission-detail-title"))?.focus();
+  };
   useEffect(() => {
     const changed = previousSheetOpen.current !== effectiveUi.sheetOpen;
     previousSheetOpen.current = effectiveUi.sheetOpen;
+    if (listReceipt && (!returnReceipt || !effectiveUi.sheetOpen)) setListReceipt(null);
+    if (editOrigin && (!waitingId || !effectiveUi.sheetOpen || rightPane !== "detail")) {
+      setEditOrigin(null);
+    }
     if (mode !== "narrow" || !changed || rightPane !== "detail") return;
     if (effectiveUi.sheetOpen && !effectiveUi.selectedRunId) {
       containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
     } else if (!effectiveUi.sheetOpen && selectedTaskId !== null) {
-      containerRef.current?.querySelector<HTMLElement>(`[data-task-id="${selectedTaskId}"]`)?.focus();
+      const team = containerRef.current?.querySelector(".mission-workspace-team");
+      // ReplyIssues focuses its own record on remount, even under a list filter.
+      if (returnReceipt?.replyId && team?.querySelector(".reply-issues")) return;
+      const issues = returnReceipt?.issueId ? team?.querySelector<HTMLDetailsElement>(".team-delivery-issues") : null;
+      if (issues) {
+        issues.open = true;
+        const buttons = Array.from(issues.querySelectorAll<HTMLButtonElement>("[data-team-issue]"));
+        (buttons.find(button => button.dataset.teamIssue === returnReceipt?.issueId) ?? buttons[0])?.focus();
+        return;
+      }
+      const receipt = returnReceipt && !returnReceipt.issueId && !returnReceipt.replyId
+        ? team?.querySelector<HTMLElement>(`.mission-task-extra > [data-task-delivery="${selectedTaskId}"]`) : null;
+      const source = waitingId ? team?.querySelector<HTMLElement>(`[data-task-id="${waitingId}"]`) : null;
+      const row = source?.closest(".mission-team-row-wrap");
+      const action = editOrigin?.action === "delivery" ? "data-task-delivery" : "data-contact-owner";
+      const contact = editOrigin && editOrigin.action !== "record" && row?.querySelector<HTMLElement>(`[${action}="${selectedTaskId}"]`);
+      const owner = contact || row?.querySelector<HTMLElement>(`[data-team-owner="${selectedTaskId}"]`);
+      (receipt ?? owner ?? source ?? team?.querySelector<HTMLElement>(`[data-task-id="${selectedTaskId}"]`)
+        ?? team?.querySelector<HTMLElement>(".mission-team-search"))?.focus();
     }
-  }, [mode, effectiveUi.sheetOpen, effectiveUi.selectedRunId, selectedTaskId, rightPane]);
+  }, [mode, effectiveUi.sheetOpen, effectiveUi.selectedRunId, selectedTaskId, rightPane, waitingId, editOrigin, listReceipt, returnReceipt]);
 
-  const [composerJump, setComposerJump] = useState<{ taskId: string | null } | null>(null);
-  const openBoardTask = useCallback((taskId: string, instruct: boolean, crewRole?: string) => {
+  const openBoardTask = useCallback((taskId: string, instruct: boolean, crewRole?: string, seatTab?: SeatTab) => {
     rememberBoardSeat(missionId, taskId);
-    selectTaskInUi(missionId, taskId, { from: "board", crewRole });
+    selectTaskInUi(missionId, taskId, { from: "board", crewRole, seatTab });
     if (instruct) setComposerJump({ taskId });
     else containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content")?.focus();
   }, [missionId, selectTaskInUi]);
@@ -339,34 +437,43 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     if (!composerJump) return;
     // The input is locked while the receipt is pending. Focus the group so
     // navigating here cannot also activate the check button with Enter.
-    const group = containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content .mission-composer");
+    const content = containerRef.current?.querySelector(".mission-workspace-content");
+    const panel = composerJump.delivery && content?.querySelector<HTMLElement>(
+      composerJump.delivery.review ? ".task-instruction-review" : ".task-instructions .receipt-history");
+    const group = panel ?? content?.querySelector<HTMLElement>(".mission-composer");
     group?.scrollIntoView?.({ block: "nearest" });
-    group?.focus({ preventScroll: true });
+    const input = composerJump.focusInput
+      ? group?.querySelector<HTMLTextAreaElement>("textarea:not(:disabled):not([readonly])") : null;
+    (input ?? group)?.focus({ preventScroll: true });
     setComposerJump(null);
   }, [composerJump]);
 
   // 결정 배너/패널(05 §8): 배너는 현재 질문을 이 페이지 안에서 연다.
   const openDecisions = useMissionStore(useShallow((s) => selectOpenDecisions(s, missionId)));
-  const needsRecovery = useMissionStore(s => openDecisions.some(decision =>
-    isTaskFailureDecision(decision) && decision.affected_task_ids.some(id => {
-      const task = s.tasks[id];
-      if (task?.mission_id !== missionId || task.state !== "failed") return false;
-      if (!decision.requesting_run_id) return true;
-      const run = s.runs[decision.requesting_run_id];
-      return run?.task_id === id && run.attempt === task.attempt_count && run.state === "failed";
-    })));
+  const needsRecovery = openDecisions.some(isTaskFailureDecision);
   const { decisionPanelId } = effectiveUi;
-  const setDecisionPanelId = useCallback((id: string | null) => {
+  const bannerButton = useRef<HTMLButtonElement>(null);
+  const [resumeRequest, setResumeRequest] = useState<{ id: string; from: RefObject<HTMLButtonElement> } | null>(null);
+  const setDecisionPanelId = useCallback((id: string | null, resume = false) => {
+    setResumeRequest(resume && id ? { id, from: { current: bannerButton.current } } : null);
     patchUi(missionId, { decisionPanelId: id });
   }, [missionId, patchUi]);
   const openTaskDecision = useCallback((id: string) => {
+    const request = selectOpenDecisions(useMissionStore.getState(), missionId).find(item => item.id === id);
+    if (!request || disconnected) return;
+    if (request.kind === "product" && hasReplyDraft(missionId, id)) {
+      // The action can move or disappear while the question and assignment load.
+      bannerButton.current?.focus({ preventScroll: true });
+      setDecisionPanelId(id, true);
+      return;
+    }
     flushSync(() => setDecisionPanelId(id));
     containerRef.current?.querySelector<HTMLElement>(".mission-decision-situation")?.focus();
-  }, [setDecisionPanelId]);
+  }, [missionId, disconnected, setDecisionPanelId]);
   const selectedDecision = useMissionStore((s) =>
     decisionPanelId !== null ? s.decisions[decisionPanelId] ?? null : null,
   );
-  // A reassignment can arrive before the old approval is marked obsolete.
+  // A retry or reassignment can arrive before the old request is marked obsolete.
   const stalePanel = selectedDecision?.state === "open" && !openDecisions.includes(selectedDecision);
   const panelDecision = stalePanel ? null : selectedDecision;
   useEffect(() => {
@@ -383,28 +490,45 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     ?? openDecisions[0] ?? null;
   const nextOpenDecisionId = nextOpenDecision?.id ?? null;
   const panelState = panelDecision?.state ?? null;
-  const [savedNotice, setSavedNotice] = useState(0);
-  const [savedVisible, setSavedVisible] = useState(false);
+  const panelFocus = useRef<HTMLElement | null>(null);
+  const [notice, setNotice] = useState<DecisionNotice | null>(null);
+  const focusWorkspace = useCallback(() => {
+    (officeBack.current ?? containerRef.current?.querySelector<HTMLButtonElement>(
+      '.mission-workspace-nav > button[aria-pressed="true"]') ?? containerRef.current)?.focus();
+  }, []);
+  useLayoutEffect(() => {
+    // On a handoff, read the new question before any of its actions. Leave
+    // focus alone if the user already moved to a different part of the page.
+    if (!panelFocus.current || panelFocus.current.isConnected) return;
+    panelFocus.current = null;
+    if (document.activeElement !== document.body) return;
+    const question = containerRef.current?.querySelector<HTMLElement>(".mission-decision-situation");
+    const banner = bannerButton.current;
+    if (question) question.focus();
+    else if (banner && !banner.disabled) banner.focus();
+    else focusWorkspace();
+  }, [decisionPanelId, stalePanel, disconnected, focusWorkspace]);
   useEffect(() => {
     if (stalePanel) {
+      // Do not put the user into a different agent's answer form.
+      setNotice({ kind: "closed", missionId });
       setDecisionPanelId(null);
       return;
     }
     if (decisionPanelId === null || panelState === null || panelState === "open") return;
     if (panelState === "answered") {
       // 답한 결정에 머물지 않는다: 다음 열린 결정으로, 없으면 패널을 닫는다.
-      setSavedNotice((count) => count + 1);
+      setNotice({ kind: "saved", missionId, decisionId: decisionPanelId });
       setDecisionPanelId(nextOpenDecisionId);
     } else if (nextOpenDecisionId === null) {
       setDecisionPanelId(null);
     }
-  }, [decisionPanelId, panelState, nextOpenDecisionId, setDecisionPanelId, stalePanel]);
+  }, [missionId, decisionPanelId, panelState, nextOpenDecisionId, setDecisionPanelId, stalePanel]);
   useEffect(() => {
-    if (savedNotice === 0) return;
-    setSavedVisible(true);
-    const timer = setTimeout(() => setSavedVisible(false), DECISION_SAVED_NOTICE_MS);
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), DECISION_SAVED_NOTICE_MS);
     return () => clearTimeout(timer);
-  }, [savedNotice]);
+  }, [notice]);
   const bannerDecision = panelDecision?.state === "open" ? panelDecision : nextOpenDecision;
 
   const onErrorAction = (action: MissionErrorAction) => {
@@ -521,14 +645,17 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
   const runDetail = (task: Task) =>
     guarded(
       <RunDetail
+        key={waitingId ? task.id : undefined}
         mission={mission}
         teamModels={models ?? null}
         task={task}
         revealComposer={composerJump?.taskId === task.id}
-        onSelectRelatedTask={related => {
+        deliveryTarget={composerJump?.taskId === task.id ? composerJump.delivery : undefined}
+        onOpenInstructions={openInstructions}
+        onSelectRelatedTask={(related, waitingId) => {
           flushSync(() => {
-            if (fromBoard) openBoardTask(related.id, false);
-            else selectTeamTask(related.id);
+            if (fromBoard && !waitingId) openBoardTask(related.id, false);
+            else selectTeamTask(related.id, waitingId);
           });
           containerRef.current?.querySelector<HTMLElement>(".mission-detail-title")?.focus();
         }}
@@ -570,6 +697,10 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       data-mode={mode}
       data-connection={connection.status}
       data-testid="mission-page"
+      onFocusCapture={event => {
+        panelFocus.current = event.target.closest(".mission-decision") ? event.target : null;
+      }}
+      onBlurCapture={event => { if (event.relatedTarget) panelFocus.current = null; }}
       role="region"
       aria-label={mission.title || t("missions.tabTitle")}
       tabIndex={-1}
@@ -599,14 +730,16 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       />
       <DecisionBanner
         decision={bannerDecision}
-        count={openDecisions.length}
+        requests={openDecisions}
+        trigger={bannerButton}
+        focusWorkspace={focusWorkspace}
         expanded={bannerDecision !== null && decisionPanelId === bannerDecision.id}
-        saved={savedVisible}
+        notice={notice?.missionId === missionId ? notice : null}
         disconnected={disconnected}
-        onToggle={() => {
-          if (bannerDecision === null) return;
-          const id = bannerDecision.id;
-          setDecisionPanelId(decisionPanelId === id ? null : id);
+        onChoose={request => {
+          if (disconnected || !selectOpenDecisions(useMissionStore.getState(), missionId).includes(request)) return;
+          if (decisionPanelId === request.id) return setDecisionPanelId(null);
+          openTaskDecision(request.id);
         }}
       />
       {decisionPanelId !== null && panelDecision && !disconnected ? (
@@ -614,13 +747,11 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           key={panelDecision.id}
           mission={mission}
           decision={panelDecision}
+          resumeReplyFrom={resumeRequest?.id === panelDecision.id ? resumeRequest.from : undefined}
           currentDecisionId={nextOpenDecisionId}
           onJumpToCurrent={() => setDecisionPanelId(nextOpenDecisionId)}
           onAnsweredFocus={() => {
-            if (!nextOpenDecisionId) {
-              (officeBack.current ?? containerRef.current?.querySelector<HTMLButtonElement>(
-                '.mission-workspace-nav > button[aria-pressed="true"]'))?.focus();
-            }
+            if (!nextOpenDecisionId) focusWorkspace();
           }}
           onOpenAttempt={openAttempt}
           onOpenTask={onOpenTask}
@@ -678,11 +809,17 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
             role={showContent ? "complementary" : "main"} tabIndex={showContent ? undefined : -1}>
             <TeamList
               missionId={missionId}
+              disconnected={disconnected}
+              revealTaskId={waitingId}
               models={models}
               selectedTaskId={rightPane === "detail" ? effectiveUi.selectedTaskId : null}
               filter={effectiveUi.filter}
               search={effectiveUi.search}
               onSelectTask={selectTeamTask}
+              onOpenInstructions={openInstructions}
+              onOpenReply={openReply}
+              returnReplyId={returnReceipt?.replyId}
+              returnInstructRunId={returnReceipt?.instructRunId}
               onOpenAttempt={openAttempt}
               onOpenDecision={disconnected ? undefined : openTaskDecision}
               focusOnlyOnMove={mode === "narrow"}
@@ -699,7 +836,8 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
               if (mode === "narrow" && rightPane === "detail" && event.key === "Escape"
                 && !event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
-                if (fromBoard) backToBoard();
+                if (originalTask) returnToWaitingTask();
+                else if (fromBoard) backToBoard();
                 else closeSheetInUi(missionId);
               }
             }}>
@@ -728,7 +866,13 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
             ) : rightPane === "result" ? resultReview() : (
               <>
                 <div className="mission-workspace-toolbar">
-                  {fromBoard ? (
+                  {originalTask ? (
+                    <button type="button" className="mission-edit-back" data-return-waiting={originalTask.id}
+                      title={originalTask.title} onClick={returnToWaitingTask}>
+                      ← {returnToList ? t("missions.workspace.back")
+                        : t("missions.team.returnTask", { number: originalTask.ordinal + 1 })} · {originalTask.title}
+                    </button>
+                  ) : fromBoard ? (
                     <button type="button" className="mission-board-back" onClick={backToBoard}>← {t("missions.flow.back")}</button>
                   ) : mode === "narrow" ? (
                     <button type="button" onClick={() => closeSheetInUi(missionId)}>{t("missions.workspace.back")}</button>
@@ -1482,6 +1626,28 @@ function MissionHeader(props: {
   );
 }
 
+type DecisionNotice = { missionId: string } & ({ kind: "saved"; decisionId: string } | { kind: "closed" });
+
+// The next request can already be open when the previous reply's receipt arrives.
+function useSavedReply(notice: DecisionNotice | null) {
+  return useMissionStore(useShallow(state => {
+    if (notice?.kind !== "saved") return null;
+    const decision = state.decisions[notice.decisionId];
+    if (decision?.mission_id !== notice.missionId || decision.state !== "answered" || !agentRequest(decision)) return null;
+    const task = state.tasks[decision.affected_task_ids[0]];
+    if (task?.mission_id !== notice.missionId) return null;
+    const message = decision.answer_message_id && state.messages[decision.answer_message_id];
+    const saved = { number: task.ordinal + 1, label: savedReplyLabel(decision) };
+    if (!message || !isTaskReply(message, decision) ||
+        (message.delivery === "delivered" && !replyRecipientRun(state, message, decision))) {
+      return { ...saved, delivery: "saved", status: null };
+    }
+    const status = message.delivery !== "queued" ? deliveryLabelKey(message.delivery)
+      : decision.kind === "product" && !message.run_id ? "missions.talk.answerQueued" : "missions.office.deliveryPending";
+    return { ...saved, delivery: message.delivery, status };
+  }));
+}
+
 /**
  * 결정 배너(05 §1·§8): 현재 질문의 종류별 짧은 제목 + 열기/접기.
  * 낭독 영역(aria-live polite)은 결정이 없을 때도 자리를 지켜, 답변 저장·새 결정이
@@ -1489,43 +1655,102 @@ function MissionHeader(props: {
  */
 function DecisionBanner(props: {
   decision: Decision | null;
-  count: number;
+  requests: readonly Decision[];
+  trigger: RefObject<HTMLButtonElement>;
+  focusWorkspace: () => void;
   expanded: boolean;
-  saved: boolean;
+  notice: DecisionNotice | null;
   disconnected: boolean;
-  onToggle: () => void;
+  onChoose: (request: Decision) => void;
 }): JSX.Element {
   const { t } = useI18n();
   const decision = props.decision;
+  const drafts = useReplyDrafts(decision?.mission_id);
+  const listId = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  const [listFor, setListFor] = useState<string | null>(null);
+  const canList = !!decision && props.requests.length > 1 && !props.disconnected;
+  const showing = canList && listFor === decision.id;
+  const other = useMemo(() => {
+    if (!canList) return [];
+    const items = props.requests.filter(item => item.id !== decision.id);
+    return showing ? items.sort(requestOrder) : items;
+  }, [props.requests, decision, canList, showing]);
+  const hasDraft = (request: Decision) => request.kind === "product" && drafts.has(request.id);
+  const choose = (request: Decision) => {
+    setListFor(null);
+    props.onChoose(request);
+  };
+  useLayoutEffect(() => {
+    if (!showing && listFor) setListFor(null);
+    // Requests may disappear from another window. Never focus a substituted row.
+    if (!focused.current || focused.current.isConnected) return;
+    focused.current = null;
+    if (document.activeElement !== document.body) return;
+    const trigger = toggle.current ?? props.trigger.current;
+    if (trigger && !trigger.disabled) trigger.focus();
+    else props.focusWorkspace();
+  });
+  const collapse = (event: ReactKeyboardEvent) => {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setListFor(null);
+    toggle.current?.focus();
+  };
+  const task = useMissionStore(s => decision && agentRequest(decision) ? s.tasks[decision.affected_task_ids[0]] : undefined);
   // 파일 변경 승인인지 알려면 승인 질문 본문이 필요하다 — 다른 종류는 읽지 않는다.
   const question = useArtifactText(decision?.kind === "approval" ? decision.question_ref : null);
   const fileChange = decision?.kind === "approval" ? fileChangeRequest(approvalText(question.text)) : null;
   const bannerText = decision
-    ? t("missions.banner.decision", { count: props.count, question: decisionBannerTitle(t, decision, fileChange !== null) })
+    ? t("missions.banner.decision", { count: props.requests.length, question: decisionBannerTitle(t, decision, fileChange !== null) })
     : "";
-  const text = [props.saved ? t("missions.banner.saved") : "", bannerText].filter((part) => part.length > 0).join(" · ");
-  const className = decision
-    ? "mission-decision-banner"
-    : props.saved
-      ? "mission-decision-banner saved"
-      : "mission-decision-live-idle";
-  return (
-    <div className={className} data-testid={decision ? "decision-banner" : props.saved ? "decision-saved" : "decision-live-idle"}>
-      <span aria-live="polite" data-testid={decision ? "decision-banner-text" : "decision-live-text"}>
-        {text}
+  const receipt = useSavedReply(props.notice);
+  const kind = props.notice?.kind;
+  const notice = receipt ? [`#${receipt.number}`, t(receipt.label), receipt.status && t(receipt.status)].filter(Boolean).join(" · ")
+    : kind === "saved" ? t("missions.banner.saved") : kind === "closed" ? t("missions.banner.closed") : "";
+  const target = task && `#${task.ordinal + 1} ${task.title}`;
+  const action = t(props.expanded ? "missions.banner.close" : decision && hasDraft(decision)
+    ? "missions.decision.resumeDraft" : "missions.banner.open");
+  const current = [bannerText, target].filter(Boolean).join(" · ");
+  const text = [notice, current].filter(Boolean).join(" · ");
+  const className = decision || kind === "closed" ? "mission-decision-banner"
+    : kind === "saved" ? "mission-decision-banner saved" : "mission-decision-live-idle";
+  return <>
+    <div className={className} data-reply-delivery={receipt?.delivery}
+      data-testid={decision ? "decision-banner" : kind ? `decision-${kind}` : "decision-live-idle"}>
+      <span aria-live="polite" title={text || undefined} data-testid={decision ? "decision-banner-text" : "decision-live-text"}>
+        {receipt ? <><span className="mission-saved-reply">{notice}</span>{current}</> : text}
       </span>
       {decision ? (
         <button
           type="button"
-          onClick={props.onToggle}
+          ref={props.trigger}
+          onClick={() => choose(decision)}
           aria-expanded={props.expanded}
+          aria-label={target ? action + " · " + target : undefined}
           disabled={props.disconnected}
           title={props.disconnected ? t("missions.banner.offline") : undefined}
           data-testid="decision-banner-open"
         >
-          {props.expanded ? t("missions.banner.close") : t("missions.banner.open")}
+          {action}
         </button>
       ) : null}
+      {canList && <button type="button" className="mission-request-toggle" ref={toggle}
+        aria-expanded={showing} aria-controls={showing ? listId : undefined}
+        onFocus={event => { focused.current = event.currentTarget; }}
+        onBlur={event => { if (event.relatedTarget) focused.current = null; }}
+        onKeyDown={showing ? collapse : undefined}
+        onClick={() => setListFor(showing ? null : decision.id)}>
+        {moreRequestsLabel(t, other, drafts)} <span aria-hidden="true">{showing ? "▴" : "▾"}</span>
+      </button>}
     </div>
-  );
+    {showing && <div id={listId} className="mission-request-list" role="group" aria-label={t("missions.banner.decisionAria")}
+      onKeyDown={collapse} onFocusCapture={event => { focused.current = event.target; }}
+      onBlurCapture={event => { if (event.relatedTarget) focused.current = null; }}>
+      {other.map(item => <RequestLink key={item.id} request={item} draft={hasDraft(item)}
+        localTitle={decisionBannerTitle(t, item, false)} navigate={choose} />)}
+    </div>}
+  </>;
 }

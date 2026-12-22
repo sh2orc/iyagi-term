@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
+import type { Binding } from "../../generated/Binding";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
 import { getMissionClient, getMissionClientVersion, subscribeMissionClient } from "./clientAccess";
@@ -35,6 +36,8 @@ function TeamEditor({ request, clientVersion }: {
   const [selection, setSelection] = useState(restored?.selection);
   const nameInput = useRef(restored?.name ?? "");
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const busy = saving || testing;
   const [saveTeam] = useState(() => restored?.saveTeam ?? createMissionTeamSaver());
   const prepare = useRef<PrepareRoles | null>(null);
   const pending = useRef(false);
@@ -65,10 +68,10 @@ function TeamEditor({ request, clientVersion }: {
     rememberTeam();
     returnToMissionFleet(request);
   };
-  const settings = () => {
+  const settings = (bindingId?: string) => {
     if (pending.current || useWorkbenchStore.getState().missionCreate !== request) return;
     rememberTeam();
-    useWorkbenchStore.getState().openSettings("missions");
+    useWorkbenchStore.getState().openSettings("missions", bindingId);
   };
   const save = async (name: string, saveOnly = false) => {
     if (!client || !prepare.current || pending.current || !templates || !entry.enabled) return;
@@ -76,10 +79,13 @@ function TeamEditor({ request, clientVersion }: {
     pending.current = true;
     setSaving(true);
     try {
-      const assigned = await prepare.current();
+      const bindings: Binding[] = [];
+      const assigned = await prepare.current(binding => bindings.push(binding));
       if (!assigned || useWorkbenchStore.getState().missionCreate !== request) return;
       if (!current()) throw new StaleActionError();
-      const team = await saveTeam(client, name, assigned, review);
+      const team = await saveTeam(client, name, assigned, review, {
+        bindings, saveOnly, current: () => current() && useWorkbenchStore.getState().missionCreate === request,
+      });
       if (useWorkbenchStore.getState().missionCreate !== request) return;
       if (!current()) throw new StaleActionError();
       useMissionCreateDraftStore.setState({ team: undefined });
@@ -109,7 +115,7 @@ function TeamEditor({ request, clientVersion }: {
     }}>
     <header className="mission-create-heading">
       <h2><MissionIcon name="team" />{t(restored ? "missions.fleet.resumeTeam" : "missions.fleet.createTeam")}</h2>
-      <button ref={close} type="button" className="icon-button" disabled={saving}
+      <button ref={close} type="button" className="icon-button" disabled={busy}
         onClick={leave} aria-label={t("missions.common.close")}>×</button>
     </header>
     <p className="muted mission-create-subtitle">{t("missions.fleet.createTeamHint")}</p>
@@ -118,14 +124,23 @@ function TeamEditor({ request, clientVersion }: {
         <button type="button" onClick={() => setRefresh(value => value + 1)}>{t("missions.common.retry")}</button>
       </div> : !templates && <p role="status">{t("missions.create.teamLoading")}</p>}
       <div className="mission-create-field mission-create-quick-setup">
-        <QuickSetup client={client} compact onOpenSettings={saving ? undefined : settings}
+        <QuickSetup client={client} compact onOpenSettings={busy ? undefined : () => settings()}
           missionTeam={{ createTeam: true, autoAssign: true, templates: templates ?? [], requireReview: review, onReview: setReview,
             initialName: restored?.name, onNameChange: value => { nameInput.current = value; },
             draft: selection, onDraft: setSelection,
-            disabled: saving || !templates, prepare, onSave: save, saving }} />
+            sessionCheck: {
+              policy: { full_access: false, allow_network: false },
+              begin: () => {
+                if (pending.current || !templates || useWorkbenchStore.getState().missionCreate !== request) return;
+                pending.current = true;
+                setTesting(true);
+                return () => { pending.current = false; setTesting(false); };
+              },
+            },
+            disabled: busy || !templates, prepare, onSave: save, onSessionSettings: settings, saving }} />
       </div>
     </>}
-    <button type="button" className="mission-team-back" ref={back} disabled={saving} onClick={leave}>
+    <button type="button" className="mission-team-back" ref={back} disabled={busy} onClick={leave}>
       ← {t("missions.fleet.backToFleet")}
     </button>
   </div>;

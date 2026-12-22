@@ -530,10 +530,18 @@ it("collects only actionable delivery problems from older pages and keeps the or
     open();
     expect(editor().value).toBe("Check pagination");
     setValue(editor(), "Check API pagination");
+    ui.rerender(<TeamConversation mission={mission} tasks={[api, finished]} disconnected={false}
+      focusTask={focusTask} comparingTaskId={api.id} />);
+    const resend = () => ui.container.querySelector<HTMLButtonElement>("[data-testid=message-replacement-send]")!;
+    expect(resend().disabled).toBe(true);
+    expect(choose.disabled).toBe(false);
+    expect(ui.container.querySelector(".team-delivery-review")?.textContent).toContain(t("missions.talk.comparing"));
     setValue(choose, lead.id);
     await flushAsync(20);
     open();
     expect(editor().value).toBe("Review scope");
+    expect(resend().disabled).toBe(false);
+    ui.rerender(<TeamConversation mission={mission} tasks={[api, finished]} disconnected={false} focusTask={focusTask} />);
     setValue(choose, first.id);
     await flushAsync();
     open();
@@ -881,6 +889,9 @@ it("실행 종료 후 남은 질문에 답하거나 다음 실행을 직접 선�
     expect(button.disabled).toBe(true);
     const next = ui.container.querySelector(".team-recipient-change button:last-child");
     expect(next?.textContent).toBe(t("missions.messageRecovery.selectNext"));
+    click(ui.container.querySelector(".team-speaker-request > .link"));
+    expect(document.activeElement).toBe(next);
+    expect(openDecision).toHaveBeenCalledTimes(1);
     click(next);
     expect(document.activeElement).toBe(field);
     expect(field.value).toBe("다음 실행의 추가 지시");
@@ -1622,7 +1633,7 @@ it("counts verification runs and connects waiting tasks to their prerequisites a
   const tasks = [verify, next, ready];
   const gate = fakeDecision(mission.id, { blocking: true });
   const focusTask = vi.fn(), openDecision = vi.fn();
-  seedStore({ missions: [mission], tasks, runs: [run] });
+  seedStore({ missions: [mission], tasks, runs: [run], decisions: [gate] });
   const props = { mission, tasks, focusTask, openDecision, disconnected: false };
   const ui = renderUi(<TeamConversation {...props} decisions={[gate]} />);
   try {
@@ -1634,7 +1645,7 @@ it("counts verification runs and connects waiting tasks to their prerequisites a
     click(ui.container.querySelector(".team-delivery [data-chat-locate]"));
     expect(focusTask).toHaveBeenCalledWith(verify.id, `parent:${next.id}:${verify.id}`);
     expect(ui.container.querySelector(".team-delivery .task-contact-chat")).toBeNull();
-    click(ui.container.querySelector(".team-delivery button"));
+    click(ui.container.querySelector(".team-delivery [data-chat-gate]"));
     expect(openDecision).toHaveBeenCalledWith(gate.id);
     setValue(select, ready.id);
     ui.rerender(<TeamConversation {...props} />);

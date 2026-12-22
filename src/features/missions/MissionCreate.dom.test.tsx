@@ -22,6 +22,7 @@ import { keepsTemplateModels } from "./MissionFallbacks";
 import { hasUnsavedMissionInput } from "./createDraft";
 import { setMissionClient } from "./clientAccess";
 import { applyConnection, resetMissionConnectionForTests } from "./missionConnection";
+import { notifyBindingEdited } from "./usePendingBinding";
 import { MissionCreateSidebar } from "./MissionCreateSidebar";
 import { openMissionCreate } from "./entry";
 import { openMissionFleet } from "./entryPoints";
@@ -58,13 +59,16 @@ import { t, useI18nStore } from "../../i18n";
 const quickSetupStub = vi.hoisted(() => ({
   compact: [] as Array<boolean | undefined>,
   template: null as TeamTemplate | null,
+  draft: null as { roleEfforts?: Record<string, string> } | null,
 }));
 
 vi.mock("./QuickSetup", async () => {
   const { createElement } = await import("react");
   return {
-    QuickSetup: (props: { compact?: boolean; onTeamCreated?: (template: TeamTemplate) => void }) => {
+    QuickSetup: (props: { compact?: boolean; onTeamCreated?: (template: TeamTemplate) => void;
+      missionTeam?: { draft?: typeof quickSetupStub.draft } }) => {
       quickSetupStub.compact.push(props.compact);
+      quickSetupStub.draft = props.missionTeam?.draft ?? null;
       return createElement("button", {
         type: "button",
         "data-testid": "quick-setup-stub",
@@ -84,6 +88,7 @@ beforeEach(() => {
   useWorkbenchStore.setState({ tabs: [], activeTabId: null, toast: null, modal: null, page: "terminal" });
   quickSetupStub.compact.length = 0;
   quickSetupStub.template = null;
+  quickSetupStub.draft = null;
 });
 
 afterEach(() => {
@@ -144,6 +149,361 @@ async function fillAndSubmit(handle: ReturnType<typeof renderUi>, goal: string) 
   click(submit);
   await flushAsync(60);
 }
+
+it("연결 시간 초과는 모델 옆에서 다시 확인하고 작업 시작과 입력 안내를 유지한다", async () => {
+  const client = await configuredClient();
+  const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+    new RpcClientError("MODEL_UNAVAILABLE", "timeout", true, { reason_code: "codex_timeout" }));
+  const upload = vi.spyOn(client, "artifactBegin");
+  const create = vi.spyOn(client, "missionCreate");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await fillRequired(ui);
+    const check = () => query<HTMLButtonElement>(ui, "check-team-session");
+    const submitLabel = query(ui, "create-submit").textContent;
+    click(check());
+    await flushAsync();
+    const notice = query(ui, "create-error");
+    expect(notice.parentElement).toBe(check().parentElement);
+    expect(notice.textContent).toContain(t("missions.codexSession.timeout"));
+    const jump = ui.container.querySelector<HTMLButtonElement>("[data-jump=team]")!;
+    expect(jump.hasAttribute("data-ready")).toBe(false);
+    expect(jump.textContent).toBe(t("missions.codexSession.reviewIssue"));
+    click(jump);
+    expect(document.activeElement).toBe(notice);
+    click(query(ui, "switch-session-model"));
+    expect(document.activeElement).toBe(ui.container.querySelector(".mission-saved-model-field select"));
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(check().textContent).toBe(t("missions.codexSession.retryCheck"));
+    expect(query(ui, "create-submit").textContent).toBe(submitLabel);
+    click(check());
+    await flushAsync();
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(query(ui, "create-error")).toBeNull();
+    expect(jump.hasAttribute("data-ready")).toBe(true);
+    expect(jump.hasAttribute("data-problem")).toBe(false);
+    expect(ui.container.textContent).toContain(t("missions.codexSession.teamReady", { count: 1 }));
+    expect(create).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("다른 창에서 연결을 바꾸면 목록만 새로 읽고 명시적으로 재확인할 때 새 버전을 사용한다", async () => {
+  const client = await configuredClient();
+  const probe = vi.spyOn(client, "bindingProbe");
+  const create = vi.spyOn(client, "missionCreate");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await fillRequired(ui);
+    const check = () => query<HTMLButtonElement>(ui, "check-team-session");
+    const [before] = (await client.bindingList()).bindings;
+    const { binding } = await client.bindingSave({
+      request_id: newRequestId(), expected_revision: before.revision, binding: { ...before, model_id: "replacement" },
+    });
+    const save = vi.spyOn(client, "bindingSave");
+    click(check());
+    await flushAsync();
+    expect(check().textContent).toBe(t("missions.codexSession.reload"));
+    expect(query(ui, "create-error").textContent).toContain(t("missions.codexSession.changed"));
+    const jump = ui.container.querySelector<HTMLButtonElement>("[data-jump=team]")!;
+    expect(jump.textContent).toBe(t("missions.codexSession.needsRefresh"));
+    expect(query(ui, "switch-session-model")).toBeNull();
+    click(jump);
+    expect(document.activeElement).toBe(check());
+    expect(probe).toHaveBeenCalledTimes(1);
+    click(check());
+    await flushAsync();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(query(ui, "create-error")).toBeNull();
+    expect(check().textContent).toBe(t("missions.codexSession.checkTeam"));
+    expect(jump.hasAttribute("data-problem")).toBe(false);
+    click(check());
+    await flushAsync();
+    expect(probe.mock.calls[1][0].session_check?.expected_revision).toBe(binding.revision);
+    expect(save).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it("목표와 폴더 없이 저장된 팀의 Codex 연결만 한 번씩 확인하고 권한 변경 시 결과를 지운다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const primary = { ...compatibleBinding(), model_id: "alpha", effort: "high" };
+  const second = { ...compatibleBinding(), model_id: "beta", effort: "low" };
+  const team = await saveMixedTeam(client, { lead: primary, builder: second, reviewer: primary, integrator: second });
+  const probe = vi.spyOn(client, "bindingProbe");
+  const save = vi.spyOn(client, "bindingSave");
+  const saveTeam = vi.spyOn(client, "templateSave");
+  const upload = vi.spyOn(client, "artifactBegin");
+  const create = vi.spyOn(client, "missionCreate");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await flushAsync();
+    setValue(query<HTMLSelectElement>(ui, "create-team"), team.id);
+    await flushAsync();
+    const check = () => query<HTMLButtonElement>(ui, "check-team-session");
+    expect(check().textContent).toBe(t("missions.codexSession.checkTeam"));
+    click(query(ui, "create-plan-full"));
+    click(check());
+    expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+    await flushAsync(15);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(probe.mock.calls.map(([params]) => params.binding_id)).toEqual([primary.id, second.id]);
+    expect(probe.mock.calls[0][0].session_check).toMatchObject({ full_access: true, read_only: true, writable: false });
+    expect(probe.mock.calls[1][0].session_check).toMatchObject({ full_access: true, writable: true });
+    expect(ui.container.textContent).toContain(t("missions.codexSession.teamReady", { count: 2 }));
+    click(query(ui, "create-plan-auto"));
+    expect(ui.container.textContent).not.toContain(t("missions.codexSession.teamReady", { count: 2 }));
+    probe.mockRejectedValueOnce(new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: "codex_effort" }));
+    click(check());
+    await flushAsync();
+    expect(query(ui, "create-error").textContent).toContain("alpha · Effort high");
+    expect(query(ui, "reset-rejected-effort")).not.toBeNull();
+    act(() => notifyBindingEdited(client, second.id));
+    expect(query(ui, "reset-rejected-effort")).not.toBeNull();
+    act(() => notifyBindingEdited(client, primary.id));
+    expect(query(ui, "reset-rejected-effort")).toBeNull();
+    expect(check().textContent).toBe(t("missions.codexSession.reload"));
+    expect(save).not.toHaveBeenCalled();
+    expect(saveTeam).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it.each(["resume", "restart", "edit", "external", "access", "inFlight", "auth"] as const)(
+  "두 번째 Codex 연결에서 중단된 팀을 확인한다 (%s)", async mode => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const first = { ...compatibleBinding(), model_id: "alpha", effort: "low" };
+    const second = { ...compatibleBinding(), model_id: "alpha", effort: "high" };
+    const last = { ...compatibleBinding(), model_id: "beta" };
+    await saveMixedTeam(client, { lead: first, builder: second, reviewer: last, integrator: second });
+    const original = client.bindingProbe.bind(client);
+    const probe = vi.spyOn(client, "bindingProbe").mockImplementationOnce(original)
+      .mockRejectedValueOnce(new RpcClientError("MODEL_UNAVAILABLE", "unavailable", mode !== "auth", {
+        reason_code: mode === "auth" ? "codex_auth" : "codex_timeout",
+      }));
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    const check = () => query<HTMLButtonElement>(ui, "check-team-session");
+    const resume = () => query<HTMLButtonElement>(ui, "resume-team-session");
+    const ids = () => probe.mock.calls.map(([params]) => params.binding_id);
+    try {
+      await fillRequired(ui);
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "진행 중인 목표");
+      click(check());
+      await flushAsync(15);
+      expect(ids()).toEqual([first.id, second.id]);
+      const notice = query(ui, "create-error").textContent;
+      expect(notice).toContain(t("missions.codexSession.stopped", { index: 2, total: 3 }));
+      expect(notice).toContain(t("missions.codexSession.passed", { roles: t("missions.role.lead") }));
+      expect(notice).toContain(t("missions.codexSession.pending", { roles: t("missions.role.reviewer") }));
+      expect(notice).toContain(t("missions.role.builder"));
+      expect(notice).toContain(t("missions.role.integrator"));
+      expect(notice).toContain("alpha · Effort high");
+      if (mode === "auth") {
+        expect(resume()).toBeNull();
+        expect(check().textContent).toBe(t("missions.codexSession.retryCheck"));
+        expect(notice).toContain(t("missions.codexSession.auth"));
+        return;
+      }
+      expect(resume().textContent).toBe(t("missions.codexSession.resumeCheck"));
+      expect(check().textContent).toBe(t("missions.codexSession.restartCheck"));
+      if (mode === "edit") {
+        act(() => notifyBindingEdited(client, first.id));
+      } else if (mode === "external") {
+        const before = (await client.bindingList()).bindings.find(item => item.id === first.id)!;
+        await client.bindingSave({ request_id: newRequestId(), expected_revision: before.revision,
+          binding: { ...before, model_id: "changed" } });
+        click(resume());
+      } else if (mode === "access") {
+        click(query(ui, "create-plan-auto"));
+      } else if (mode === "inFlight") {
+        probe.mockImplementationOnce(async () => {
+          notifyBindingEdited(client, last.id);
+          throw new RpcClientError("MODEL_UNAVAILABLE", "late", true, { reason_code: "codex_timeout" });
+        });
+        click(resume());
+      } else {
+        click(mode === "resume" ? resume() : check());
+      }
+      await flushAsync(20);
+      expect(resume()).toBeNull();
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("진행 중인 목표");
+      expect(create).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+      if (mode !== "resume" && mode !== "restart") {
+        expect(probe).toHaveBeenCalledTimes(mode === "inFlight" ? 3 : 2);
+        expect(check().textContent).toBe(t(mode === "access" ? "missions.codexSession.checkTeam" : "missions.codexSession.reload"));
+        expect(query(ui, "switch-session-model")).toBeNull();
+        return;
+      }
+      expect(ids()).toEqual([first.id, second.id, ...(mode === "resume" ? [] : [first.id]), second.id, last.id]);
+      expect(ui.container.textContent).toContain(t("missions.codexSession.teamReady", { count: 3 }));
+      probe.mockClear();
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(ids()).toEqual([first.id, second.id, last.id]);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); client.dispose(); }
+  },
+);
+
+it.each(["resume", "changed", "access", "reconnect"] as const)(
+  "시작 직전 중단된 연결만 확인하고 명시적으로 시작할 때 모든 역할을 다시 검사한다 (%s)", async mode => {
+    const client = installMockClient({ resourceIntervalMs: 0 });
+    const lead = { ...compatibleBinding(), model_id: "alpha", effort: "low" };
+    const builder = { ...compatibleBinding(), model_id: "alpha", effort: "high" };
+    const reviewer = { ...compatibleBinding(), model_id: "beta" };
+    await saveMixedTeam(client, { lead, builder, reviewer, integrator: builder });
+    const original = client.bindingProbe.bind(client);
+    const probe = vi.spyOn(client, "bindingProbe").mockImplementationOnce(original)
+      .mockRejectedValueOnce(new RpcClientError("MODEL_UNAVAILABLE", "timeout", true, { reason_code: "codex_timeout" }));
+    const upload = vi.spyOn(client, "artifactBegin");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    const ids = () => probe.mock.calls.map(([params]) => params.binding_id);
+    try {
+      await fillAndSubmit(ui, "지금은 연결만 확인");
+      const notice = query(ui, "create-error");
+      expect(ids()).toEqual([lead.id, builder.id]);
+      expect(notice.textContent).toContain(t("missions.codexSession.stopped", { index: 2, total: 3 }));
+      expect(notice.textContent).toContain(t("missions.codexSession.pending", { roles: t("missions.role.reviewer") }));
+      const retry = query<HTMLButtonElement>(ui, "check-launch-session");
+      expect(notice.contains(retry)).toBe(true);
+      expect(retry.textContent).toBe(t("missions.codexSession.resumeOnly"));
+      if (mode === "changed") {
+        const before = (await client.bindingList()).bindings.find(item => item.id === lead.id)!;
+        await client.bindingSave({ request_id: newRequestId(), expected_revision: before.revision,
+          binding: { ...before, model_id: "replacement" } });
+      }
+      const save = vi.spyOn(client, "bindingSave");
+      if (mode === "reconnect") {
+        act(() => {
+          applyConnection("connected", 1);
+          applyConnection("connected", 2);
+        });
+      } else click(mode === "access" ? query(ui, "create-plan-auto") : retry);
+      await flushAsync(25);
+      expect(query(ui, "check-launch-session")).toBeNull();
+      expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("지금은 연결만 확인");
+      expect(save).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      if (mode !== "resume") {
+        expect(ids()).toEqual([lead.id, builder.id]);
+        if (mode === "changed") expect(query(ui, "check-team-session").textContent).toBe(t("missions.codexSession.reload"));
+        return;
+      }
+      expect(ids()).toEqual([lead.id, builder.id, builder.id, reviewer.id]);
+      expect(query(ui, "create-error")).toBeNull();
+      expect(ui.container.textContent).toContain(t("missions.codexSession.teamReady", { count: 3 }));
+      probe.mockClear();
+      click(query(ui, "create-submit"));
+      await flushAsync(60);
+      expect(ids()).toEqual([lead.id, builder.id, reviewer.id]);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { ui.unmount(); client.dispose(); resetMissionConnectionForTests(); }
+  },
+);
+
+it("여러 역할의 Codex 거절 원인에 맞춰 공통 모델과 강도를 고치며 작업을 자동 제출하지 않는다", async () => {
+  const client = installMockClient({ resourceIntervalMs: 0 });
+  const binding = { ...compatibleBinding(), program: "/tools/codex", model_id: "gpt-6.3-astra", effort: "xhigh" };
+  await saveMixedTeam(client, { lead: binding, builder: binding, reviewer: binding, integrator: binding });
+  const probe = vi.spyOn(client, "bindingProbe")
+    .mockRejectedValueOnce(new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: "codex_model" }))
+    .mockRejectedValueOnce(new RpcClientError("MODEL_UNAVAILABLE", "rejected", false, { reason_code: "codex_effort" }));
+  const upload = vi.spyOn(client, "artifactBegin");
+  const create = vi.spyOn(client, "missionCreate");
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await fillAndSubmit(ui, "공통 모델로 검색 개선");
+    expect(query(ui, "check-launch-session")).toBeNull();
+    const action = () => click(query(ui, "create-error").querySelector("[data-testid=mission-error-action]"));
+    expect(query(ui, "switch-session-model")).toBeNull();
+    expect(query(ui, "reset-rejected-effort")).toBeNull();
+    action();
+    expect(document.activeElement).toBe(ui.container.querySelector(".mission-saved-model-field select"));
+    click(query(ui, "create-submit"));
+    await flushAsync(30);
+    action();
+    expect(document.activeElement).toBe(ui.container.querySelector("[data-saved-effort]"));
+    expect(query(ui, "switch-session-model")).toBeNull();
+    click(query(ui, "reset-rejected-effort"));
+    await flushAsync(20);
+    expect(query(ui, "create-error")).toBeNull();
+    // 빠른 설정은 스텁이다 — 거절된 역할의 강도를 기본값으로 되돌린 초안이 넘어갔는지 본다.
+    expect(query(ui, "quick-setup-stub")).not.toBeNull();
+    expect(quickSetupStub.draft?.roleEfforts).toEqual({ lead: "", builder: "", reviewer: "", integrator: "" });
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("공통 모델로 검색 개선");
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
+
+it.each(["ko", "en"] as const)("%s 시작 전 연결 실패에서 모델 선택으로 이동해도 목표를 전송하거나 재시도하지 않는다", async language => {
+  const previous = useI18nStore.getState().language;
+  useI18nStore.setState({ language });
+  const client = await configuredClient();
+  const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+    new RpcClientError("MODEL_UNAVAILABLE", "offline", true, { reason_code: "codex_connection" }));
+  const upload = vi.spyOn(client, "artifactBegin");
+  const create = vi.spyOn(client, "missionCreate");
+  const save = vi.spyOn(client, "bindingSave");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await fillAndSubmit(ui, "입력한 목표 유지");
+    const notice = query(ui, "create-error");
+    const jump = ui.container.querySelector<HTMLButtonElement>("[data-jump=team]")!;
+    expect(jump.textContent).toBe(t("missions.codexSession.reviewIssue"));
+    click(jump);
+    expect(document.activeElement).toBe(notice);
+    expect(notice.querySelector("[data-action=open_settings]")).not.toBeNull();
+    expect(query(ui, "check-launch-session").textContent).toBe(t("missions.codexSession.recheckOnly"));
+    const alternative = query(ui, "switch-session-model");
+    expect(alternative.textContent).toBe(t("missions.codexSession.switchModel"));
+    click(alternative);
+    expect(document.activeElement).toBe(ui.container.querySelector(".mission-saved-model-field select"));
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("입력한 목표 유지");
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); useI18nStore.setState({ language: previous }); }
+});
+
+it("세션 권한이 거절되면 목표를 전송하지 않고 사용자가 직접 권한을 바꾸도록 안내한다", async () => {
+  const client = await configuredClient();
+  const probe = vi.spyOn(client, "bindingProbe").mockRejectedValueOnce(
+    new RpcClientError("POLICY_DENIED", "Codex thread/start rejected [permissions]", false, { reason_code: "codex_permissions" }));
+  const upload = vi.spyOn(client, "artifactBegin");
+  const create = vi.spyOn(client, "missionCreate");
+  const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+  try {
+    await fillRequired(ui);
+    click(query(ui, "create-plan-full"));
+    setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "유지할 작업 목표");
+    click(query(ui, "create-submit"));
+    await flushAsync(30);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe.mock.calls[0][0].session_check).toMatchObject({ full_access: true, read_only: true, writable: true });
+    expect(upload).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    const notice = query(ui, "create-error");
+    expect(notice.textContent).toContain(t("missions.codexSession.permissions"));
+    click(notice.querySelector("[data-testid=mission-error-action]"));
+    expect(document.activeElement).toBe(query(ui, "create-plan-full"));
+    expect(query<HTMLInputElement>(ui, "create-plan-full").checked).toBe(true);
+    click(query(ui, "create-plan-auto"));
+    expect(query(ui, "create-error")).toBeNull();
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("유지할 작업 목표");
+    expect(create).not.toHaveBeenCalled();
+  } finally { ui.unmount(); client.dispose(); }
+});
 
 it.each(["미저장", "미검증", "설치 확인 실패"])("CLI 연결이 %s 상태면 제출을 차단하고 첫 역할의 설정 안내로 이동한다", async state => {
   const client = await configuredClient();
@@ -3340,20 +3700,26 @@ describe("MissionCreate 제출 흐름", () => {
       );
       act(() => { location.open = false; });
       submit.focus();
+      // 빈 경로는 시작 버튼이 채울 칸으로 안내하고, 오류 표시는 잘못된 경로에만 붙는다.
+      if (!value.trim()) expect(submit.textContent).toBe(t("missions.create.chooseFolder"));
       click(submit);
       await flushAsync(6);
-      const error = query<HTMLElement>(ui, "create-error");
-      expect(error.textContent).toContain(t(message));
       expect(location.open).toBe(true);
       expect(document.activeElement).toBe(path);
-      expect(path.getAttribute("aria-invalid")).toBe("true");
-      expect(document.getElementById(path.getAttribute("aria-describedby")!)).toBe(error);
       expect(create).not.toHaveBeenCalled();
-      setValue(path, " ");
-      expect(path.getAttribute("aria-invalid")).toBe("true");
-      const required = document.getElementById(path.getAttribute("aria-describedby")!);
-      expect(required?.textContent).toContain(t("missions.create.repoRequired"));
-      expect(required?.textContent).not.toContain(t("missions.error.reason.notRepository"));
+      if (value.trim()) {
+        const error = query<HTMLElement>(ui, "create-error");
+        expect(error.textContent).toContain(t(message));
+        expect(path.getAttribute("aria-invalid")).toBe("true");
+        expect(document.getElementById(path.getAttribute("aria-describedby")!)).toBe(error);
+        setValue(path, " ");
+        expect(path.getAttribute("aria-invalid")).toBe("true");
+        const required = document.getElementById(path.getAttribute("aria-describedby")!);
+        expect(required?.textContent).toContain(t("missions.create.repoRequired"));
+        expect(required?.textContent).not.toContain(t("missions.error.reason.notRepository"));
+      } else {
+        expect(query(ui, "create-error")).toBeNull();
+      }
       setValue(path, "/other");
       expect(path.hasAttribute("aria-invalid")).toBe(false);
       expect(path.hasAttribute("aria-describedby")).toBe(false);
@@ -3496,13 +3862,20 @@ describe("MissionCreate 제출 흐름", () => {
         query<HTMLDetailsElement>(ui, "create-location").open = false;
         query<HTMLDetailsElement>(ui, "create-requirements").open = false;
       });
-      for (const [field, correction] of [[goal, "검색 개선"], [path, "/fixture"], [condition, "검색 결과 확인"]] as const) {
+      // 빈 목표·폴더는 시작 버튼이 채울 칸으로 안내한다. 오류 표시는 잘못 채운 값에만 붙는다.
+      for (const [field, correction, guide] of [
+        [goal, "검색 개선", "missions.create.enterGoal"], [path, "/fixture", "missions.create.chooseFolder"],
+        [condition, "검색 결과 확인", null],
+      ] as const) {
         await act(async () => { submit.focus(); });
+        if (guide) expect(submit.textContent).toBe(t(guide));
         click(submit);
         expect(document.activeElement?.getAttribute("data-testid")).toBe(field.dataset.testid);
-        expect(field.getAttribute("aria-invalid")).toBe("true");
-        const error = document.getElementById(field.getAttribute("aria-describedby")!);
-        expect(error?.matches('[role="alert"]') || !!error?.querySelector('[role="alert"]')).toBe(true);
+        if (!guide) {
+          expect(field.getAttribute("aria-invalid")).toBe("true");
+          const error = document.getElementById(field.getAttribute("aria-describedby")!);
+          expect(error?.matches('[role="alert"]') || !!error?.querySelector('[role="alert"]')).toBe(true);
+        }
         expect(create).not.toHaveBeenCalled();
         setValue(field, correction);
         expect(field.hasAttribute("aria-invalid")).toBe(false);
@@ -3513,16 +3886,18 @@ describe("MissionCreate 제출 흐름", () => {
     } finally { ui.unmount(); }
   });
 
-  it("빈 목표는 검증 오류로 막는다", async () => {
-    await configuredClient();
+  it("빈 목표에서는 시작 버튼이 목표 입력란으로 안내하고 작업을 만들지 않는다", async () => {
+    const client = await configuredClient();
+    const create = vi.spyOn(client, "missionCreate");
     const onClose = vi.fn();
     const handle = renderUi(<MissionCreate onClose={onClose} />);
-    await fillAndSubmit(handle, "   ");
-    expect(handle.container.querySelector("[data-testid='create-error']")?.textContent).toContain(
-      "목표를 입력하세요",
-    );
-    expect(onClose).not.toHaveBeenCalled();
-    handle.unmount();
+    try {
+      await fillAndSubmit(handle, "   ");
+      expect(query<HTMLButtonElement>(handle, "create-submit").textContent).toBe(t("missions.create.enterGoal"));
+      expect(document.activeElement).toBe(query(handle, "create-goal"));
+      expect(create).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally { handle.unmount(); }
   });
 
   it.each([
@@ -3963,6 +4338,8 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
         expect(create).toHaveBeenCalledTimes(1);
         expect(control).toHaveBeenCalledTimes(1);
         act(() => setMissionClient(client));
+        // 팀 목록은 연결마다 다시 읽는다 — 읽기를 마친 뒤에야 다시 만들 수 있다.
+        await flushAsync();
       }
       click(query(ui, "create-recreate-head"));
       await flushAsync(60);
@@ -4253,7 +4630,7 @@ describe("MissionCreate 작성 초안 복원", () => {
     try {
       await flushAsync(6);
       if (source === "통합 관제") {
-        click(ui.container.querySelector(`[data-card-id="${failed.id}"]`));
+        click(ui.container.querySelector(`[data-space-id="${failed.id}"]`));
         await flushAsync();
         click(query(ui, "fleet-continue-mission"));
         await flushAsync(8);
@@ -4589,7 +4966,9 @@ describe("MissionCreate 작성 초안 복원", () => {
       const section = query<HTMLDetailsElement>(ui, "create-location");
       const path = query<HTMLInputElement>(ui, "create-repo");
       act(() => { section.open = false; });
-      click(query(ui, "create-fix-blocker"));
+      const submit = query<HTMLButtonElement>(ui, "create-submit");
+      expect(submit.textContent).toBe(t("missions.create.chooseFolder"));
+      click(submit);
       expect(section.open).toBe(true);
       expect(document.activeElement).toBe(path);
       for (const paths of [["/one", "/two"], ["/work/tab\tname"]]) {
@@ -5072,12 +5451,15 @@ describe("MissionCreate 저장소 확인", () => {
     });
     const ui = renderUi(<MissionCreate onClose={() => undefined} initialRepositoryPath="/work/dirty" />);
     await flushAsync(6);
-    expect(query<HTMLElement>(ui, "create-repo-dirty").textContent).toContain("커밋하지 않은 변경이 있습니다");
+    // 포함이 기본이라 경고 문장은 포함을 끌 때만 보인다.
+    expect(query<HTMLElement>(ui, "create-repo-dirty").textContent).not.toContain(t("missions.create.repoDirtyWarning"));
     const listed = [...query<HTMLElement>(ui, "create-repo-dirty-paths").querySelectorAll("li")].map((item) => item.textContent);
     expect(listed).toEqual(dirtyPaths.slice(0, 20));
     expect(query<HTMLElement>(ui, "create-repo-dirty-more").textContent).toBe(t("missions.create.repoDirtyMore", { count: 5 }));
     expect(query<HTMLElement>(ui, "create-repo-dirty").textContent).toContain(t("missions.create.repoDirtyUntracked"));
     expect(query<HTMLInputElement>(ui, "create-include-uncommitted").checked).toBe(true);
+    click(query(ui, "create-include-uncommitted"));
+    expect(query<HTMLElement>(ui, "create-repo-dirty").textContent).toContain(t("missions.create.repoDirtyWarning"));
     ui.unmount();
   });
 
@@ -5400,6 +5782,10 @@ describe("MissionCreate 팀", () => {
       expect(create).not.toHaveBeenCalled();
       expect(goal.value).toBe("로그인 오류 수정");
       expect(query(ui, "create-team-changed").textContent).toContain(t("missions.role.builder"));
+      const jump = ui.container.querySelector<HTMLButtonElement>("[data-jump=team]")!;
+      expect(jump.textContent).toBe(t("missions.teamPicker.reviewSetup"));
+      click(jump);
+      expect(document.activeElement).toBe(query(ui, "create-team-changed"));
       expect(query(ui, "create-team-preview").textContent).toContain("Effort high");
       click(query(ui, "create-submit"));
       await flushAsync(60);
@@ -5424,7 +5810,8 @@ describe("MissionCreate 팀", () => {
       const role = (name: string) => [...preview.querySelectorAll("dt")]
         .find(term => term.textContent?.includes(name))?.nextElementSibling?.textContent;
       expect(preview.querySelectorAll("dt")).toHaveLength(2);
-      expect(role(t("missions.role.lead"))).toBe("Codex · Main · codex · Effort high");
+      // 강도 목록을 모르는 Codex 모델은 지원 강도를 확인하는 길을 함께 보인다.
+      expect(role(t("missions.role.lead"))).toBe(`Codex · Main · codex · Effort high${t("missions.teamPicker.discoverEffort")} →`);
       expect(role(t("missions.role.builder"))).toBe("Claude Code · Main · sonnet · Effort " + t("missions.settings.effortDefault"));
       setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "로그인 오류 수정");
       click(query(ui, "create-submit"));
@@ -5451,9 +5838,15 @@ describe("MissionCreate 팀", () => {
       expect(label(second.id)).toBe("Mixed team · Claude Code, Gemini CLI");
       setValue(select, second.id);
       await flushAsync(6);
+      const jump = () => ui.container.querySelector<HTMLButtonElement>("[data-jump=team]")!;
+      expect(jump().title).toContain("Gemini CLI");
+      expect(jump().title).toContain("sonnet");
       click(query<HTMLInputElement>(ui, "create-review-skip"));
       expect(select.value).toBe(second.id);
       expect(label(second.id)).toBe("Mixed team · Claude Code");
+      expect(jump().title).not.toContain("Gemini CLI");
+      expect(jump().title).not.toContain("gemini");
+      expect(jump().title).toContain("sonnet");
       expect(label(first.id)).toBe("Mixed team · Codex");
     } finally { ui.unmount(); }
   });
@@ -5511,9 +5904,12 @@ describe("MissionCreate 팀", () => {
     const status = () => ui.container.querySelector(".mission-create-team [role=status]")?.textContent;
     expect(status()).toBe(t("missions.start.team", { team: first.label }));
     setValue(select, second.id);
-    expect(status()).toBeUndefined();
+    // 팀을 바꾸면 선택한 팀을 알리고 이전 팀으로 되돌릴 수 있다.
+    expect(status()).toBe(t("missions.teamPicker.applied", { team: second.label }));
     await flushAsync(6);
-    expect(status()).toBe(t("missions.start.team", { team: second.label }));
+    expect(status()).toBe(t("missions.teamPicker.applied", { team: second.label }));
+    expect(query(ui, "restore-previous-team").textContent).toBe(t("missions.teamPicker.restorePrevious", { team: first.label }));
+    expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
     setValue(select, "");
     expect(status()).toBeUndefined();
     ui.unmount();
@@ -5733,7 +6129,7 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
     expect(query<HTMLElement>(ui, "create-goal-hint").textContent).toBe(
       "완료 조건을 비우면 확정할 때 목표 달성 여부를 직접 확인합니다.",
     );
-    expect(runSettings.querySelector("summary")?.textContent).toBe("실행 설정 · 리뷰 포함 · 동시 실행 최대 4개 · 로컬 명령 60분 · 비용 상한 없음");
+    expect(runSettings.querySelector("summary")?.textContent).toBe("실행 설정 · 리뷰 포함 · 동시 실행 최대 4개(연결당 2개) · 로컬 명령 60분 · 비용 상한 없음");
     ui.unmount();
   });
 
@@ -5749,7 +6145,11 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
       click(summary);
       click(query(ui, "create-review-skip"));
       click(settings.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+      // 한 연결이 동시에 돌릴 수 있는 수를 넘게 고른 동안에만 그 한도를 알린다.
+      const note = () => settings.querySelector("[data-testid=create-parallel-note]")?.textContent;
+      expect(note()).toBe("모델 연결 하나는 동시에 2개까지 실행합니다. 더 많이 동시에 실행하려면 할 일에 서로 다른 모델을 배정하세요.");
       setValue(query(ui, "create-parallel"), "2");
+      expect(note()).toBeUndefined();
       click(summary);
       expect(settings.open).toBe(false);
       expect(summary.textContent).toContain("리뷰 생략 · 네트워크 허용 중 · 동시 실행 최대 2개");
@@ -6222,14 +6622,14 @@ describe("MissionCreate 안내 문구", () => {
     }
   });
 
-  it("제목 아래 부제를 보이고, 목표 바이트 수는 한도의 90%부터만 보인다", async () => {
+  it("어디서 열든 단계 칩이 있는 화면 하나이고, 목표 바이트 수는 한도의 90%부터만 보인다", async () => {
     await configuredClient();
     const ui = renderUi(<MissionCreate onClose={() => undefined} />);
     await flushAsync(6);
-    const subtitle = query<HTMLElement>(ui, "create-subtitle");
-    expect(subtitle.textContent).toBe(t("missions.create.subtitle"));
-    // 부제는 이제 제목 header(닫기 버튼 포함) 바로 다음 형제다.
-    expect(ui.container.querySelector("header.mission-create-heading")?.nextElementSibling).toBe(subtitle);
+    expect(query<HTMLElement>(ui, "create-subtitle")).toBeNull();
+    expect(query<HTMLElement>(ui, "mission-create").classList.contains("mission-create-fleet")).toBe(true);
+    expect([...ui.container.querySelectorAll(".mission-jump [data-jump]")].map(node => node.getAttribute("data-jump")))
+      .toEqual(["mission", "folder", "team", "access"]);
     const goal = query<HTMLTextAreaElement>(ui, "create-goal");
     setValue(goal, "짧은 목표");
     expect(query<HTMLElement>(ui, "create-goal-bytes")).toBeNull();

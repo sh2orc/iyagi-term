@@ -490,7 +490,7 @@ async fn model_list_gap_is_model_unavailable() {
     match next_event(&mut stream).await {
         AdapterEvent::Failed { code, message, .. } => {
             assert_eq!(code, MissionErrorCode::ModelUnavailable);
-            assert!(message.contains("gpt-5.1-codex"), "message: {message}");
+            assert_eq!(message, "Codex model/list rejected [model]");
         }
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -1413,6 +1413,11 @@ async fn requested_task_access_controls_sandbox_without_changing_capability_evid
             }
         }
         let peer = recorded.peer();
+        let init = sent_with_method(&peer, "initialize");
+        assert_eq!(
+            init["params"]["capabilities"]["experimentalApi"].as_bool(),
+            access.delegated().then_some(true)
+        );
         let thread = sent_with_method(&peer, "thread/start");
         let turn = sent_with_method(&peer, "turn/start");
         let policy = &turn["params"]["sandboxPolicy"];

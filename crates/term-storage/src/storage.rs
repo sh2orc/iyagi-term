@@ -27,8 +27,8 @@ use crate::mission::types::{
 use crate::ops;
 use crate::queries;
 use crate::types::{
-    AgentSessionUpsert, InputSource, LaunchIntent, LaunchIntentOutcome, QueuedWorkload,
-    ReconciledWorkload, RequestResolution, ScheduledCommandCursor, SessionRecord,
+    AgentSessionUpsert, InputSource, InputSourceTotal, LaunchIntent, LaunchIntentOutcome,
+    QueuedWorkload, ReconciledWorkload, RequestResolution, ScheduledCommandCursor, SessionRecord,
 };
 use crate::writer::{self, Flag, ReplySender, WriterCommand};
 
@@ -496,6 +496,11 @@ impl Storage {
     /// Counted minutes of terminal input from `since_ms` on, oldest first.
     pub fn list_input_sources(&self, since_ms: u64, limit: u32) -> StorageResult<Vec<InputSource>> {
         self.read(|conn| queries::list_input_sources(conn, since_ms, limit))
+    }
+
+    /// Input per source since `since_ms`: how much arrived and when, never the text.
+    pub fn input_source_totals(&self, since_ms: u64) -> StorageResult<Vec<InputSourceTotal>> {
+        self.read(|conn| queries::input_source_totals(conn, since_ms))
     }
 
     // -- scheduled commands ---------------------------------------------------

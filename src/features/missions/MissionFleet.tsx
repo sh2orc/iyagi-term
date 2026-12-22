@@ -28,15 +28,17 @@ import {
   deliveryReviewLabel, fleetChatPosition, fleetInboxes, instructionReceipt, newerNote, pendingNotes, rememberNote,
   type FleetChatPosition, type NoteCursor, type NoteStamp, type NoteVisit,
 } from "./fleetInbox";
-import { llmName, compactBlockedReason, deliveryLabelKey, instructionTimingKey, missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, roleLabel, runCliNames, runStateLabel, runtimeNames, taskStatusDisplay } from "./labels";
+import { cliName, compactBlockedReason, deliveryLabelKey, failureAttemptLabel, instructionTimingKey, missionStateLabelKey, missionTitleIds, phaseLabelKey, primaryCliNames, roleLabel, runCliNames, runStateLabel, runtimeNames, taskStatusDisplay } from "./labels";
 import { assignmentKey, officeExecution } from "./officeAssignment";
 import { repairLinks } from "./useRepairLinks";
 import { missionReadGuard, syncRetryDelayMs, useMissionConnectionStore } from "./missionConnection";
 import { fleetAttention, isFinishedMissionState, missionListGroup, repositoryName } from "./missionStatus";
 import { canOpenModelChoice, earlierWait, laneFor, lanes, modelChoiceTarget, needsModelChoice, sameModelHold, waitsForDependency, type ModelChoiceTarget } from "./orchestrationLanes";
 import { AutomaticWaitSummary, automaticWaitText } from "./RateLimitNotice";
-import { displayRun, hasRepeatedInternalFailure, isCurrentRequest, isReconciledDecision, isReturnedQuestion, LIVE_RUN_STATES, matchesTaskInput, requestOrder,
-  planningSetupFailureKey, selectPriorAuthFailure, selectPrimaryRun, selectRepairOwners, taskDecisions } from "./selectors";
+import { StalledMark } from "./RunLiveness";
+import { currentRequestsForMission, displayRun, hasRepeatedInternalFailure, isCurrentRequest, isReconciledDecision,
+  isReturnedQuestion, isTaskFailureDecision, LIVE_RUN_STATES, matchesTaskInput, planningSetupFailureKey, requestOrder,
+  selectOpenDecisions, selectPriorAuthFailure, selectPrimaryRun, selectRepairOwners, taskDecisions } from "./selectors";
 import { useBindingCatalog } from "./usePendingBinding";
 import { collectSnapshotPages, upsertMissionSummaries, useMissionStore } from "./store";
 import { formatClock } from "./viewUtils";
@@ -87,7 +89,13 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
   // Decisions and their tasks can arrive on separate snapshot pages.
   const byId = new Map(tasks.map(task => [task.id, task]));
   requests.sort(requestOrder);
-  const currentRequests = requests.filter(d => isCurrentRequest(d, id => byId.get(id)));
+  let runs: Record<string, Run> | undefined;
+  const runIndex = () => {
+    runs ??= Object.fromEntries([...pastRuns, ...activeRuns].map(run => [run.id, run]));
+    return runs;
+  };
+  const primaryRun = (task: Task) => selectPrimaryRun({ runs: runIndex() }, task);
+  const currentRequests = currentRequestsForMission(requests, mission, id => byId.get(id), primaryRun);
   // 상세 상단과 에이전트 행에서 같은 차단 요청을 먼저 열고, 지난 시도의 요청은 연결하지 않는다.
   const inputs = new Map<string, Pick<Decision, "id" | "kind"> & { count: number }>();
   for (const request of currentRequests) {
@@ -135,12 +143,6 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
   let runFailure: { taskId: string; title: string; attempt: number; code: NonNullable<Run["failure_code"]>; authBinding: Run["binding_snapshot"];
     assignedId: Task["binding_id"];
     repeatedInternal: boolean } | undefined;
-  let runs: Record<string, Run> | undefined;
-  const runIndex = () => {
-    runs ??= Object.fromEntries([...pastRuns, ...activeRuns].map(run => [run.id, run]));
-    return runs;
-  };
-  const primaryRun = (task: Task) => selectPrimaryRun({ runs: runIndex() }, task);
   let history: { runs: Record<string, Run>; tasks: Record<string, Task> } | undefined;
   let repairs: ReturnType<typeof repairLinks> | undefined;
   if (!mission.archived_at && ["running", "pausing", "paused"].includes(mission.state) &&
@@ -233,6 +235,7 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
   return {
     counts, done, total, failedTasks, commonFailureCode, commonSetupFailure, automaticWait, awaitingInput, awaitingReview, blocked, runFailure, repair,
     replyIssues: replyIssues(missionId, byId, receipts, id => answers.get(id)),
+    decisionCount: requests.length === mission.open_decision_count ? currentRequests.length : mission.open_decision_count,
     requests: currentRequests.map(request => {
       const task = request.affected_task_ids.length === 1 ? byId.get(request.affected_task_ids[0]) : undefined;
       const author = request.requesting_run_id ? runIndex()[request.requesting_run_id] : undefined;
@@ -243,6 +246,7 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
       const previous = inspector && history && returned ? selectPriorAuthFailure(history, task, author) : null;
       return {
         id: request.id, kind: request.kind, blocking: request.blocking, task: task?.title, nextBindingId,
+        failure: task && isTaskFailureDecision(request) ? { number: task.ordinal + 1, run: author } : null,
         review: inspector && reviewableRequest(request, task, author) ? request : undefined,
         reconciled: isReconciledDecision(request),
         authorAssignment: returned ? assignmentKey(author.binding_snapshot) : null,
@@ -266,7 +270,7 @@ function summarize(pages: SnapshotPage[], mission: Mission, inspector: boolean) 
         id: run.id, state: run.state, title: task?.title ?? "", waitingForInput: waitingRuns.has(run.id),
         task, task_id: run.task_id, mission_id: run.mission_id, attempt: run.attempt,
         timing: inspector && !input && task?.state === "running" ? instructionTimingKey(mission, run) : undefined,
-        cli: run.binding_snapshot && llmName(run.binding_snapshot),
+        cli: run.binding_snapshot && cliName(run.binding_snapshot),
         observedModel: run.observed_model?.trim(), requestedModel: run.requested_model?.trim(),
         assignedModel: run.binding_snapshot?.model_id?.trim(), effort: run.binding_snapshot?.effort,
         last: inbox?.last && { created_at: inbox.last.created_at, delivery: inbox.last.delivery, queued: inbox.queued },
@@ -1029,7 +1033,10 @@ function ExecutionCounts({
     onInitialNotes(notes.size ? notes : null);
   }, [summary, initialNotes, onInitialNotes]);
   const prefix = useId() + "-fleet-";
-  const requests = onDecision && missionListGroup(mission) === "decision" ? summary?.requests ?? [] : [];
+  const decisionCount = summary?.decisionCount ?? mission.open_decision_count;
+  const statusMission = decisionCount === mission.open_decision_count ? mission : { ...mission, open_decision_count: decisionCount };
+  const hasDecisions = missionListGroup(statusMission) === "decision";
+  const requests = onDecision && hasDecisions ? summary?.requests ?? [] : [];
   const replyDrafts = useReplyDrafts(mission.id);
   const request = requests[0];
   const draft = onReview && replyDrafts.size ? requests.find(item =>
@@ -1159,7 +1166,7 @@ function ExecutionCounts({
     const live = new Set(summary.activityRows.map(run => run.id));
     for (const key of cursors.keys()) if (!live.has(key)) cursors.delete(key);
   }, [summary, cursors]);
-  const waiting = mission.state === "running" && mission.phase !== "awaiting_acceptance" && !mission.open_decision_count &&
+  const waiting = mission.state === "running" && mission.phase !== "awaiting_acceptance" && !decisionCount &&
     summary?.live === 0 && summary.counts.waiting > 0 && !summary.counts.attention && !summary.counts.running;
   useLayoutEffect(() => {
     if (waiting) return registerWaiting?.();
@@ -1188,7 +1195,8 @@ function ExecutionCounts({
     const task = run && store.tasks[run.task_id];
     const reassigned = current && run && (!task || !latest || latest.requesting_run_id !== run.id ||
       task.active_run_id !== run.id || !matchesTaskInput(task, latest));
-    if (reassigned || (current && !latest) || (latest && (latest.mission_id !== id || latest.state !== "open" ||
+    const superseded = current && !selectOpenDecisions(store, id).some(item => item.id === requestId);
+    if (reassigned || superseded || (latest && (latest.mission_id !== id || latest.state !== "open" ||
         !isCurrentRequest(latest, taskId => store.tasks[taskId])))) {
       statusRef.current?.closest<HTMLElement>(".fleet-inspector")?.focus({ preventScroll: true });
       reload();
@@ -1199,9 +1207,10 @@ function ExecutionCounts({
     else onDecision?.(requestId);
   };
   const decisionButton = (item: FleetRequest) => {
-    const author = [item.role && roleLabel(t, item.role), item.task].filter(Boolean).join(" · ");
+    const author = [item.failure && "#" + item.failure.number, item.role && roleLabel(t, item.role), item.task].filter(Boolean).join(" · ");
     const next = item.nextBindingId ? assignments?.get(item.nextBindingId) : null;
-    const recipientCli = item.nextBindingId ? next && llmName(next) : item.cli;
+    // A CLI name, not the LLM: it is compared with `priorAuth`, and a sign-in belongs to the CLI.
+    const recipientCli = item.nextBindingId ? next && runtimeNames[next.runtime] : item.cli;
     // 대용량 변경 요청은 전체 결정을 열었을 때 읽는다.
     const preview = showOutput && (item === request || moreOpen) ? item.question : null;
     const resume = item === request && item.kind === "product" && replyDrafts.has(item.id);
@@ -1210,12 +1219,14 @@ function ExecutionCounts({
       data-fleet-draft={resume ? item.id : undefined}
       onClick={() => openRequest(item.id)}>
       <b>{item.blocking && t("missions.decision.blocking") + " · "}
-        {t(item.reconciled ? "missions.recovery.summary" : `missions.banner.kind.${item.kind}`)}</b>
+        {item.failure?.run ? failureAttemptLabel(t, item.failure.run)
+          : t(item.reconciled ? "missions.recovery.summary" : `missions.banner.kind.${item.kind}`)}</b>
       <bdi>{author}{author && (item.cli || item.nextBindingId) && " · "}
         <RequestModels cli={item.cli} authorAssignment={item.authorAssignment}
           authorProvider={item.authorProvider} next={item.nextBindingId ? next ?? null : undefined} /></bdi>
       <time dateTime={item.createdAt}>{formatClock(item.createdAt)}</time>
-      <span>{t(item.repairId && item.kind === "plan" ? "missions.requiredRepair.review"
+      <span>{t(item.failure ? "missions.board.recoveryOptions"
+        : item.repairId && item.kind === "plan" ? "missions.requiredRepair.review"
         : item.kind === "approval" ? "missions.talk.reviewApproval"
         : item.kind === "product" && replyDrafts.has(item.id) ? "missions.decision.resumeDraft"
         : onReview && item.review ? "missions.office.answerHere" : "missions.board.decide")} →</span>
@@ -1224,7 +1235,7 @@ function ExecutionCounts({
     </button>;
   };
   const showInput = mission.state === "running" && !!summary?.inputCount;
-  const missionStatus = <FleetMissionStatus mission={mission} awaitingOnly={showInput && summary?.awaitingOnly} />;
+  const missionStatus = <FleetMissionStatus mission={statusMission} awaitingOnly={showInput && summary?.awaitingOnly} />;
   const stats = snapshot && <>
     {snapshot.pastClis && <span>{t("missions.list.cliHistory", { names: snapshot.pastClis })}</span>}
     {!registerWaiting && <span className="fleet-usage">
@@ -1369,13 +1380,13 @@ function ExecutionCounts({
           })}
         </span>
       )}
-      {!request && missionListGroup(mission) === "decision" &&
+      {!request && hasDecisions &&
         !(mission.state === "running" && (summary.awaitingInput || summary.blocked?.needsDecision)) && (
           <span className="mission-list-decisions">
             {t("missions.fleet.openDecision", { action: t("missions.banner.open") })}
           </span>
         )}
-      {mission.state === "running" && !mission.open_decision_count && mission.phase === "planning" && mission.plan_revision === 0 &&
+      {mission.state === "running" && !decisionCount && mission.phase === "planning" && mission.plan_revision === 0 &&
         !summary.hasTasks && summary.live === 0 && (
           <span className="muted">{t("missions.fleet.firstPlan", { lead: t("missions.workspace.lead") })}</span>
         )}
@@ -1451,7 +1462,7 @@ function ExecutionCounts({
           : runStateLabel(t, waitingForInput ? "awaiting_input" : run.state);
         if (!onChat || !task || !liveRecipient(mission, task, run)) {
           return <span key={run.id} data-fleet-run={run.id} className={parallel ? "mission-fleet-run" : undefined}>
-            {sourceTag}{cli}{state}{taskLabel}{model}
+            {sourceTag}{cli}{state}<StalledMark runId={run.id} />{taskLabel}{model}
           </span>;
         }
         const role = roleLabel(t, task.role);
@@ -1469,7 +1480,7 @@ function ExecutionCounts({
           <DeskFigure compact role={task.role ?? undefined} prefix={prefix} />
           <div className="fleet-agent-info">
             <strong>{sourceTag}{role}{taskLabel}</strong>
-            <small className="muted">{cli}{state}{model}
+            <small className="muted">{cli}{state}<StalledMark runId={run.id} />{model}
               {!selectedChat && mission.state === "running" && run.timing && <> · {t(run.timing)}</>}
             </small>
             {!selectedChat && run.last && <small data-delivery={run.last.delivery}>

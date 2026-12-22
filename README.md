@@ -28,8 +28,8 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.49](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.49)** (2026-12-21) —
-Claude Code and Codex run in their own sandbox by default on macOS, agent terminals warn each other about edits to the same file, and starting an AI mission is simpler.
+**Latest: [0.1.50](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.50)** (2026-12-22) —
+Pick AI mission models by LLM, Kimi Code as a mission agent, file reservations between agent terminals, and Mission overview in 3D rooms.
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,17 +43,17 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.49_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.49/IYAGI.Term_0.1.49_aarch64.dmg) | 31.2 MB | `a71bea8a1e97258bd5650676ad343f97d7349b56f4c120f7d485add584b32bde` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.50_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.50/IYAGI.Term_0.1.50_aarch64.dmg) | 31.5 MB | `91d7b551a61183221c74c312a4b90e7239cc6c585363f1812d76f3a2359da202` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-Windows installers remain on 0.1.41; the 0.1.49 installer is available for macOS.
+Windows installers remain on 0.1.41; the 0.1.50 installer is available for macOS.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.49_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.50_aarch64.dmg
 ```
 
 ```powershell
@@ -182,7 +182,8 @@ level, where the work actually runs:
   terminal opens on the host you choose, or on one with enough free CPU, memory, GPU and journal
   disk. Remote access is off by default; the daemon accepts only paired devices, on a Tailscale or
   loopback address. On the host, enable remote access under **Invite to this computer** and
-  choose **Create invitation**. On the other device, paste the code or open the QR image within
+  choose **Create invitation**. **Input history** on the same card shows how much input this computer
+  and each paired device sent in the last 30 days: counts and bytes, never the text. On the other device, paste the code or open the QR image within
   five minutes, check the address and host ID, then connect. On a headless host, use
   `iyagi-termd remote pair --qr` or `iyagi-termd remote pair --invite` to issue an invitation.
   **Registered hosts › Check connection** shows the daemon response time and the state of
@@ -614,7 +615,8 @@ level, where the work actually runs:
 - Resource strip with CPU, RAM and pressure, disk, network, the AI agents in your terminals and
   the managed queue, plus 5-minute graphs with per-metric source and quality labels
 - Flow-controlled output (a slow view blocks only itself) and rolling session journals
-  (128 MiB per session, 2 GiB in total, 7-day retention)
+  (128 MiB per session, 2 GiB in total, 7-day retention; closed segments of sessions idle for an
+  hour are stored gzip-compressed and still replay)
 
 **AI missions (preview)**
 
@@ -624,6 +626,7 @@ level, where the work actually runs:
   OpenCode and Kimi Code adapters
 - In **New AI mission**, enter a goal and choose or create a group. If you have no saved team, **Autonomous** mode suggests signed-in CLIs for the roles they support. You can edit the assignments before starting.
 - Open **Mission overview → Mission map → Groups** to monitor missions across repositories. Groups are saved locally per project. Deleting a group leaves its missions running.
+- **Mission overview** opens in **3D rooms** the first time and then remembers the view you choose per project. Rooms are zoned by repository or group, with an **Attention list**, **Saved views**, **Arrange rooms** and **Group instructions** to the Leads of several teams.
 - In **Team monitor**, select a role to see its tasks and their dependencies. Open **Check first** for decisions and requests for input.
 - AI missions are enabled by default in release builds. A full real-model mission has passed end to end on macOS with a Codex
   subscription ([evidence](docs/orchestration/CODEX_MACOS_MISSION_01540.md),
@@ -813,7 +816,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.49** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.50** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

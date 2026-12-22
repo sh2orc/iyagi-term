@@ -5,6 +5,27 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.50 — 2026-12-22
+
+- **Pick AI mission models by LLM.** Model menus are grouped by LLM (Codex, Claude Code, GLM, MiniMax, Kimi) and list each model once. GLM and MiniMax connections are no longer labelled "Claude Code". **Search models** filters by model, CLI, connection or effort. A draft team can be compared with its saved team, with **Restore saved settings**, **Undo** and **Redo**.
+- **Kimi Code can work as a mission agent (experimental).** It needs the Kimi CLI and `kimi login`. Shell commands are refused, edits stay inside the workspace, and effort cannot be chosen.
+- **Codex connection checks.** **Check Codex connections** tests sign-in, model, effort and permissions without starting a task (subscription sign-ins only). A failed Codex task shows the specific reason, with **Check connection only** and **Check session and retry**.
+- **Running missions are easier to follow.** Tasks that would edit the same paths wait for each other (**Waiting for edits**) without using up attempts, and you can jump to the task that holds the files or give it instructions. Under a running log, one line shows the process state, the PID and the time since the last output. Agents based on Claude Code log one line per finished read, search, edit or command, never the contents. Task details say when a task waits because two runs already use the same model connection. Team lists show instructions that could not be sent and replies that still wait for delivery.
+- **Mission overview opens in 3D rooms** on the first visit and then remembers your choice per project. Rooms are zoned by repository or group. **Attention list** and **Mark reviewed** track what you have checked, **Saved views** keep named sets of rooms, **Arrange rooms** moves several rooms with a preview, undo and **Move history**, and **Group instructions** sends one request to the Leads of several teams.
+- **Swarm: file reservations for Claude Code and Codex.** An edit reserves its files, and an edit from another terminal to the same file is refused with a notice that names the owner and the file. Reading stays possible. Reservations end when the turn, session or terminal ends, or 15 minutes after the last reservation. `iyagi-termd swarm claim <files>` and `iyagi-termd swarm release` do the same by hand for shell writes. The "recently edited" warning now covers the last 15 minutes instead of 2 hours.
+- **Less disk use, faster CLI detection.** Journal segments of sessions idle for an hour are compressed with gzip (about 6.6× smaller in our measurement) and still replay. Workspaces of ended missions are removed after 7 idle days. Detecting installed CLIs on Apple Silicon takes about 1 second instead of 2–3.
+- **Queue drawer** has an overview of managed runs, lists running AI mission processes with the time since their last output, and lets you change the priority of queued runs. A managed run without a window shows why it failed.
+- **Security.** **Input history** in Settings › Hosts shows how much input this computer and each paired device sent in the last 30 days: counts and bytes, never the text. Auto Input masks more secrets in text it sends to an AI (values of names ending in `key` or `pass`, Slack and Discord webhook addresses, `.netrc` passwords).
+- **Resuming a Claude Code session always starts with every permission allowed** (`--dangerously-skip-permissions`, no sandbox), whatever the autonomy and sandbox settings say.
+- Fixes: a finished mission run could stay "running" for hours; the usage badge no longer pushes the buttons out of a narrow pane header.
+
+After updating, save your terminal work and restart the daemon in **Settings → General**. Restarting closes open terminals. Then choose **Apply** on the Claude and Codex hook cards in Settings, start new agent sessions, and trust the new Codex hook in `/hooks`. Until the daemon is restarted, file reservations stay off and edits work as before.
+
+The Apple Silicon DMG is signed with Developer ID, notarized by Apple and stapled. Windows installers remain on [0.1.41](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.41).
+
+- Size  31,511,810 bytes
+- SHA-256  `91d7b551a61183221c74c312a4b90e7239cc6c585363f1812d76f3a2359da202`
+
 ## 0.1.49 — 2026-12-21
 
 - **Claude Code and Codex now run inside their own sandbox when full autonomy is on (macOS default).** They still work without approval prompts, but file writes stay in the working folder and the internet is blocked. Codex also blocks local ports; Claude cannot read SSH credentials. If a task needs package installs or `git fetch`, turn on **Allow network access inside the Codex sandbox**, or turn off **Keep Claude in its sandbox** / **Keep Codex in its sandbox** in Settings. The `ccd`, `ccg` and `ccm` shell functions use the same sandbox once you apply them again in Settings; set `IYAGI_NO_SANDBOX=1` for the old behavior. A Claude profile that brings its own `--settings` is not sandboxed and asks for permission instead. Windows and Linux keep the previous behavior.

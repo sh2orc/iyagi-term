@@ -27,8 +27,8 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.49](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.49)** (2026-12-21) —
-macOS에서 Claude Code와 Codex가 기본으로 자체 샌드박스 안에서 돌고, 에이전트 터미널끼리 같은 파일 편집을 알려 주며, AI 작업을 시작하기가 쉬워졌습니다.
+**최신: [0.1.50](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.50)** (2026-12-22) —
+AI 작업의 모델을 LLM 기준으로 고르고, Kimi Code를 AI 작업 에이전트로 쓰며, 에이전트 터미널끼리 파일을 점유하고, 통합 관제가 3D 공간으로 열립니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
@@ -42,17 +42,17 @@ macOS에서 Claude Code와 Codex가 기본으로 자체 샌드박스 안에서 �
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.49_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.49/IYAGI.Term_0.1.49_aarch64.dmg) | 31.2 MB | `a71bea8a1e97258bd5650676ad343f97d7349b56f4c120f7d485add584b32bde` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.50_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.50/IYAGI.Term_0.1.50_aarch64.dmg) | 31.5 MB | `91d7b551a61183221c74c312a4b90e7239cc6c585363f1812d76f3a2359da202` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
-Windows 설치 파일은 0.1.41이며, 0.1.49 설치 파일은 macOS용입니다.
+Windows 설치 파일은 0.1.41이며, 0.1.50 설치 파일은 macOS용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.49_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.50_aarch64.dmg
 ```
 
 ```powershell
@@ -168,7 +168,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
   앱의 탭과 분할 창에서 함께 열고 보고 입력합니다. 새 터미널은 고른 호스트나 CPU·메모리·GPU·저널
   디스크에 여유가 있는 호스트에서 엽니다. 원격 접속은 기본으로 꺼져 있고, 데몬은 Tailscale이나 자기
   컴퓨터 주소에서 짝지은 기기만 받습니다. 호스트에서 **이 컴퓨터로 초대 → 원격 접속 켜기 → 초대 코드 발급**을
-  누르세요. 다른 기기에서 5분 안에 QR 이미지를 열거나 초대 코드를 붙여넣고 주소와 호스트 ID를
+  누르세요. 같은 카드의 **입력 기록**은 이 컴퓨터와 페어링된 기기가 최근 30일 동안 보낸 입력의 횟수와
+  바이트를 보여 줍니다. 입력한 내용은 저장하지 않습니다. 다른 기기에서 5분 안에 QR 이미지를 열거나 초대 코드를 붙여넣고 주소와 호스트 ID를
   확인한 뒤 연결하세요. 안드로이드에서는 QR을 직접 촬영할 수도 있습니다. 화면이 없는 호스트에서는
   `iyagi-termd remote pair --qr` 또는 `iyagi-termd remote pair --invite`로 발급하세요.
   **등록된 호스트 → 연결 진단**에서 데몬 응답 시간과 제어·데이터 연결 상태를 보고 다시 연결할 수 있습니다.
@@ -572,7 +573,7 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - CPU, RAM·압력, 디스크, 네트워크, 터미널의 AI 에이전트, 관리 대기열을 보여 주는 자원 스트립과
   지표별 출처·품질 라벨이 붙은 5분 그래프
 - 흐름 제어가 있는 출력(느린 뷰는 자기만 막힘)과 순환하는 세션 저널(세션당 128 MiB, 전체 2 GiB,
-  7일 보존)
+  7일 보존. 한 시간 동안 쉰 세션의 닫힌 조각은 gzip으로 압축해 두며 그대로 다시 볼 수 있습니다)
 
 **AI 작업(미리보기)**
 
@@ -581,6 +582,7 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
   Codex·Claude Code·OpenCode·Kimi Code 어댑터가 있습니다
 - **새 AI 작업**의 넓은 작성 화면에서 목표를 입력하고 작업 그룹을 선택하거나 새로 만듭니다. 저장된 팀이 없으면 **AI 자율 진행**에서 로그인과 역할 지원을 확인한 CLI를 자동 배치합니다. 시작 전에 배치를 바꿀 수 있습니다.
 - **통합 관제 → 작업 지도 → 그룹별**에서 여러 저장소의 작업을 모아 봅니다. 그룹은 이 기기에 프로젝트별로 저장됩니다. 그룹을 삭제해도 실행 중인 작업은 계속됩니다.
+- **통합 관제**는 처음 열 때 **3D 공간**으로 열리고, 이후에는 프로젝트별로 고른 보기를 기억합니다. 방은 저장소나 그룹별 구역으로 나뉘며, **조치 목록**, **관심 보기**, **방 배치**, 여러 팀의 Lead에게 보내는 **그룹 지시**를 씁니다.
 - **팀 관제**에서 역할을 선택하면 담당 작업과 선후 관계가 보입니다. 입력이나 결정이 필요한 항목은 **우선 확인**에서 처리합니다.
 - AI 작업은 릴리스 빌드에서도 기본으로 켜져 있습니다. macOS Codex 구독으로 실제 모델 전체 흐름이 종단 검증되었습니다
   ([증거](docs/orchestration/CODEX_MACOS_MISSION_01540.md), [사용법](docs/orchestration/USER_GUIDE_KR.md))
@@ -765,7 +767,7 @@ Linux용 교차 검사로 돌립니다. 다른 플랫폼에서만 컴파일되�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.49**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.50**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 
